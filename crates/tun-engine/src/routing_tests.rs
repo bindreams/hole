@@ -2855,6 +2855,48 @@ fn teardown_routes_keeps_the_id_whose_delete_fails_to_spawn() {
     );
 }
 
+/// The proxy still runs during teardown. A split left in the table with the
+/// bypass gone would send the proxy's own connections to the server back
+/// into the TUN, so the bypass delete is not attempted and stays recorded.
+#[skuld::test]
+fn teardown_routes_keeps_the_bypass_while_a_split_is_still_recorded() {
+    let attempted: RefCell<Vec<Vec<String>>> = RefCell::new(Vec::new());
+    #[allow(clippy::disallowed_methods)]
+    // exercising teardown_routes directly, with a scripted runner — no real netsh/route
+    let remaining = teardown_routes(
+        "utun7",
+        ipv4_server(),
+        "en0",
+        Some(ipv4_gateway()),
+        state::RouteForm::Via,
+        &planned_routes(ipv4_server()),
+        |_, argv, _phase| {
+            attempted.borrow_mut().push(argv.to_vec());
+            if argv.iter().any(|a| a == "128.0.0.0/1") {
+                Err(CommandFailure::Exit(1))
+            } else {
+                Ok(())
+            }
+        },
+        |_ids| {},
+    );
+    let attempted = attempted.into_inner();
+    assert!(
+        !attempted.iter().any(|argv| argv.iter().any(|a| a == "1.2.3.4")),
+        "the bypass delete ran while a split was still recorded: {attempted:?}"
+    );
+    assert_eq!(
+        attempted.len(),
+        SPLIT_ROUTES.len(),
+        "every split delete is still attempted: {attempted:?}"
+    );
+    assert_eq!(
+        remaining,
+        vec![RouteId::SplitV4High, RouteId::ServerBypass],
+        "the failed split and the bypass both stay recorded"
+    );
+}
+
 // checkpoint_installed — install's own advance-on-success-only checkpoint =============================================
 //
 // A pre-command checkpoint write that fails (ENOSPC, a transient AV/

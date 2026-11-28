@@ -650,6 +650,11 @@ fn run_teardown_commands<R>(
 /// persisted it — falls back to the old unscoped delete). Returns the ids
 /// still believed installed when done (empty on full success) — the caller
 /// decides whether to clear or keep the state file from that.
+///
+/// The bypass delete runs only once no split is still recorded, and is
+/// otherwise kept recorded: the proxy still runs during teardown, and a split
+/// left without the bypass would route its connections to the server back
+/// into the TUN.
 #[allow(clippy::too_many_arguments)] // private test/production seam — bundling into a struct adds more noise than the warning
 pub(crate) fn teardown_routes<R>(
     tun_name: &str,
@@ -659,23 +664,39 @@ pub(crate) fn teardown_routes<R>(
     route_form: state::RouteForm,
     installed: &[RouteId],
     runner: R,
-    checkpoint: impl FnMut(&[RouteId]),
+    mut checkpoint: impl FnMut(&[RouteId]),
 ) -> Vec<RouteId>
 where
     R: Fn(SystemTool, &[String], BestEffortPhase) -> Result<(), CommandFailure>,
 {
-    let cmds: Vec<RouteCommand> =
+    let (splits, bypass): (Vec<RouteCommand>, Vec<RouteCommand>) =
         build_teardown_commands(tun_name, server_ip, interface_name, original_gateway, route_form)
             .into_iter()
             .filter(|c| installed.contains(&c.id))
-            .collect();
+            .partition(|c| SPLIT_ROUTES.contains(&c.id));
     let mut still_installed = installed.to_vec();
     run_teardown_commands(
-        &cmds,
+        &splits,
         BestEffortPhase::Teardown,
         &mut still_installed,
-        runner,
-        checkpoint,
+        &runner,
+        &mut checkpoint,
+    );
+    if still_installed.iter().any(|id| SPLIT_ROUTES.contains(id)) {
+        if !bypass.is_empty() {
+            warn!(
+                remaining = ?still_installed,
+                "a split route is still recorded — keeping the server bypass so the proxy's own traffic stays off the TUN"
+            );
+        }
+        return still_installed;
+    }
+    run_teardown_commands(
+        &bypass,
+        BestEffortPhase::Teardown,
+        &mut still_installed,
+        &runner,
+        &mut checkpoint,
     );
     still_installed
 }
