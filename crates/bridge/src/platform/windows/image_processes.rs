@@ -8,8 +8,7 @@
 //! The Restart Manager names the processes using the file (`RmGetList`), by the file and not by a spelling of its
 //! path: a process keeps the path it was started by (an 8.3 alias, a `..`), which no comparison of paths can match.
 //! It also names processes that only hold the file open (Explorer reading its icon, a scanner), so one is ended only
-//! if its own image has the file's name. A service is never ended: the bridge's is stopped by its own uninstall step,
-//! which reports a failure to stop it.
+//! if its own image has the file's name. A service is never ended ([`is_ended`]).
 
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -64,7 +63,9 @@ pub fn end_processes_running(image: &Path) -> Result<(), EndProcessesError> {
 /// Whether a process the Restart Manager lists as `kind` is ended when its image has the file's name.
 fn is_ended(kind: RM_APP_TYPE) -> bool {
     match kind {
-        // The bridge: its own uninstall step stops it, and reports a failure to.
+        // The bridge is `hole bridge uninstall`'s to stop. A retirement that fails leaves the install's
+        // restart-on-failure in place, which the SCM fires on a process ended here: whether the bridge then runs again
+        // would be a race between that restart, a second later, and `RemoveFiles`.
         rm::RmService => false,
         rm::RmMainWindow => true,
         rm::RmOtherWindow => true,
