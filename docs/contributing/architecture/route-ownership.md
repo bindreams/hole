@@ -19,10 +19,10 @@ loopback server has no bypass, and `planned_routes` leaves it out.
 
 A delete command could in principle say "delete this route only if it is mine". No macOS command can, and a Windows
 delete can only narrow itself (see the tabs), so *provenance*, the record of what this run installed, is the handle the
-code relies on. It also outlives the interface: the device of a crashed run is gone. A stop releases in reverse of
-acquisition, the routes before the {term}`TUN` device that carries them (see [what one connect
-holds](overview.md#what-one-connect-holds)), because closing the device removes its routes with it and a delete that names
-the closed device fails, which leaves the route recorded.
+code relies on. It also outlives the interface: the device of a crashed run is gone. A stop releases the routes before
+the {term}`TUN` device that carries them (see [what one connect holds](overview.md#what-one-connect-holds)), because
+closing the device removes its routes with it and a delete that names the closed device fails, which leaves the route
+recorded.
 
 ````{tab-set}
 ---
@@ -86,7 +86,10 @@ in a crash, `installed` names at most one route more than the table confirms: th
 that fails stops the install before the command runs, since a mutation Hole could not record is not run. Teardown and
 recovery have no pre-write: they rewrite the record after each command, narrowing it. A route is dropped from the record
 only once its delete is confirmed gone ([what counts as gone](#what-counts-as-gone)); one that is not confirmed, or whose
-command fails to spawn, stays recorded so the next start retries it, and nothing after it is skipped.
+command fails to spawn, stays recorded so the next start retries it, and nothing after it is skipped except the server
+bypass. A stop's teardown deletes the bypass only once no split is still recorded, and otherwise keeps it recorded: the
+proxy still runs, and a split left without the bypass would carry the proxy's connections to the server back into the
+TUN.
 
 A setup command that fails to spawn is the one case where the record is left naming a route Hole never installed. The
 pre-command write has already named the id, and `setup_routes` corrects the record after a failed command only when the

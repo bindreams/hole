@@ -32,7 +32,10 @@ pub(crate) struct Plugins {
 /// 1. `dns`: restores OS DNS while routes, dispatcher and proxy are still live, so in-flight OS queries egress the
 ///    restored path.
 /// 2. `routes`: RAII teardown, while the TUN they name is still open. Closing the TUN removes its routes with it, so a
-///    later delete fails and the route record keeps them.
+///    later delete fails and the route record keeps them. A flow whose source is the TUN's address cannot leave by
+///    another interface once the splits are gone: Windows sends strong-host by default, and XNU scopes the route
+///    lookup to the interface that owns the source address (`in_selectsrcif`, `in6_selectroute`), finds none there,
+///    and fails the send with `EHOSTUNREACH`.
 /// 3. `dispatcher`: closes the TUN and cancels the handlers.
 /// 4. `plugins`: the chain is ended first, so it starts no further plugin, and the reap then kills by recorded
 ///    identity.
