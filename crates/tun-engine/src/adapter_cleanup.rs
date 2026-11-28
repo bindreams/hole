@@ -1,39 +1,30 @@
-//! Best-effort post-teardown wintun adapter cleanup.
+//! Removal of a test's own wintun adapter, for the privileged tests that create one and must not leave it behind
+//! when they fail.
 //!
-//! A safety net for paths where [`Dispatcher::drop`](../../bridge/src/dispatcher.rs)
-//! does not get to drain the engine task and let wintun's own Drop
-//! release the adapter:
+//! Test-only (`test-utils`): production closes its adapter through wintun's own `Drop` when the engine's driver
+//! ends, and a name glob here could match an adapter another process owns (bindreams/hole#1314).
 //!
-//! - **Panic / SIGKILL** paths where Drops don't run at all.
-//! - **Current-thread runtime** test paths where `block_in_place` would
-//!   panic, so `Dispatcher::drop` takes the abort-only fallback.
-//!
-//! Idempotent: no-op if the adapter is already gone. Requires admin
-//! privileges (the bridge runs elevated; in dev mode, dev-console requires
-//! an already-elevated shell). It starts a PowerShell, so it adds that
-//! process's cold-start time to teardown. On macOS the utun adapter is
-//! released when its file descriptor closes, so this is a no-op there.
+//! Idempotent: no-op if the adapter is already gone. Requires admin privileges. It starts a PowerShell. On macOS the
+//! utun adapter is released when its file descriptor closes, so this is a no-op there.
 
 /// Build the PowerShell script [`remove_adapter`] executes. Extracted so the
 /// escaping is unit-testable without spawning PowerShell or touching a real
-/// adapter. `cfg`-gated to Windows-or-test rather than bare `windows`:
-/// production has exactly one caller, [`remove_adapter`] (Windows-only), but
-/// the escaping is also exercised directly by `adapter_cleanup_tests.rs` on
-/// every platform — same convention as `identity::classify_incumbent`.
+/// adapter. `cfg`-gated to Windows-or-test rather than bare `windows`: its
+/// one caller, [`remove_adapter`], is Windows-only, but the escaping is also
+/// exercised directly by `adapter_cleanup_tests.rs` on every platform.
 ///
 /// `tun_name` reaches a **single-quoted** PowerShell string, where a literal
 /// `'` is the one character still given meaning (everything else, including
 /// a space or a newline, is literal content): it must be doubled (`''`) to
 /// escape it, or it would terminate the string early and let the remainder
-/// be evaluated as PowerShell. A space is passed straight through, never
-/// refused: a name such as `hole-tun 2` is real production input.
+/// be evaluated as PowerShell. A space is passed straight through.
 #[cfg(any(target_os = "windows", test))]
 fn build_remove_adapter_script(tun_name: &str) -> String {
     let escaped = tun_name.replace('\'', "''");
     // `-ErrorAction SilentlyContinue` on Get-NetAdapter swallows the
     // "no MSFT_NetAdapter objects found" error so the pipe's overall
-    // exit code is 0 when nothing matches (the dominant case after a
-    // clean stop — `Dispatcher::drop` already released the adapter).
+    // exit code is 0 when nothing matches (the test's device already
+    // released its adapter).
     format!(
         "Get-NetAdapter -Name '{tun}*' -ErrorAction SilentlyContinue | \
          ForEach-Object {{ Remove-NetAdapter -Name $_.Name -Confirm:$false -ErrorAction SilentlyContinue }}",
@@ -42,19 +33,17 @@ fn build_remove_adapter_script(tun_name: &str) -> String {
 }
 
 /// Remove every adapter whose name starts with `tun_name`: the script globs
-/// `'<tun_name>*'`, so `hole-tun` also matches `hole-tun 2` and any other
-/// adapter that merely shares the prefix, including a sibling bridge's
-/// (bindreams/hole#1314). Failures are logged, never returned: the caller is
-/// already tearing down.
+/// `'<tun_name>*'`, so a caller's name must share no prefix with an adapter
+/// it does not own (the privileged tests use names outside `hole-tun`).
+/// Failures are logged, never returned: the caller is already tearing down.
 #[cfg(target_os = "windows")]
 pub fn remove_adapter(tun_name: &str) {
     use tracing::{debug, warn};
     use util::system_tool::SystemPowershell;
 
-    // The callers' names share no prefix (production's `hole-tun`/`hole-tun 2`,
-    // and the privileged tests' deliberately non-matching names), so the one
-    // checkable invariant is a non-empty name: an empty one turns the glob
-    // below into `'*'` and deletes every adapter on the machine.
+    // The callers' names share no prefix, so the one checkable invariant is a
+    // non-empty name: an empty one turns the glob below into `'*'` and deletes
+    // every adapter on the machine.
     debug_assert!(
         !tun_name.is_empty(),
         "adapter_cleanup's provenance assumption drifted: an empty tun_name \
@@ -67,7 +56,7 @@ pub fn remove_adapter(tun_name: &str) {
 
     match result {
         Ok(out) if out.status.success() => {
-            debug!(tun = tun_name, "post-teardown adapter cleanup done");
+            debug!(tun = tun_name, "adapter cleanup done");
         }
         Ok(out) => {
             warn!(

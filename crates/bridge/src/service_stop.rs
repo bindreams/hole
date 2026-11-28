@@ -53,14 +53,14 @@ pub enum StopPhase {
     PersistTarget,
     /// Restore the OS DNS configuration.
     RestoreDns,
+    /// Delete the installed routes, while the TUN device they name is still open.
+    TearDownRoutes,
     /// Shut down the TUN dispatcher: closes the device, cancels connection handlers.
     StopEngine,
     /// Reap the tracked plugin processes.
     ReapPlugins,
     /// Stop the shadowsocks proxy task.
     StopProxy,
-    /// Delete the installed routes.
-    TearDownRoutes,
     /// Release the covers: the transient cover of a pending start, or the
     /// standing lockdown cover. A session stop also takes the post-teardown
     /// WFP/NDIS snapshots.
@@ -81,10 +81,10 @@ impl StopPhase {
         StopPhase::AcquireProxy,
         StopPhase::PersistTarget,
         StopPhase::RestoreDns,
+        StopPhase::TearDownRoutes,
         StopPhase::StopEngine,
         StopPhase::ReapPlugins,
         StopPhase::StopProxy,
-        StopPhase::TearDownRoutes,
         StopPhase::SettleCover,
         StopPhase::CloseEtw,
         StopPhase::DropResources,
@@ -99,10 +99,10 @@ impl StopPhase {
             StopPhase::AcquireProxy => 2,
             StopPhase::PersistTarget => 3,
             StopPhase::RestoreDns => 4,
-            StopPhase::StopEngine => 5,
-            StopPhase::ReapPlugins => 6,
-            StopPhase::StopProxy => 7,
-            StopPhase::TearDownRoutes => 8,
+            StopPhase::TearDownRoutes => 5,
+            StopPhase::StopEngine => 6,
+            StopPhase::ReapPlugins => 7,
+            StopPhase::StopProxy => 8,
             StopPhase::SettleCover => 9,
             StopPhase::CloseEtw => 10,
             StopPhase::DropResources => 11,
@@ -124,12 +124,12 @@ impl StopPhase {
             StopPhase::PersistTarget => Duration::from_secs(10),
             // External-command DNS restore.
             StopPhase::RestoreDns => Duration::from_secs(20),
+            // Route deletes through external commands.
+            StopPhase::TearDownRoutes => Duration::from_secs(30),
             StopPhase::StopEngine => Duration::from_secs(20),
             // Graceful stop, then kill, of the plugin processes.
             StopPhase::ReapPlugins => Duration::from_secs(20),
             StopPhase::StopProxy => Duration::from_secs(10),
-            // Route deletes through external commands.
-            StopPhase::TearDownRoutes => Duration::from_secs(30),
             StopPhase::SettleCover => Duration::from_secs(20),
             // A few synchronous Win32 calls and a thread join.
             StopPhase::CloseEtw => Duration::from_secs(15),

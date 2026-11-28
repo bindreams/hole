@@ -1075,9 +1075,8 @@ fn install_returns_a_guard_when_every_setup_command_succeeds() {
         .expect("install must succeed when the setup phase does");
 
     assert!(tmp.path().join(STATE_FILE_NAME).exists());
-    // `SystemRoutes::drop` issues REAL netsh/route commands and a
-    // `Remove-NetAdapter`, which the `Routing` test-isolation contract forbids
-    // from a unit test.
+    // `SystemRoutes::drop` issues REAL netsh/route commands, which the
+    // `Routing` test-isolation contract forbids from a unit test.
     std::mem::forget(routes);
 }
 
@@ -1115,9 +1114,8 @@ fn routed_families_reports_only_the_splits_that_landed() {
         stale: Vec::new(),
     };
     assert_eq!(both.routed_families(), RoutedFamilies { v4: true, v6: true });
-    // `SystemRoutes::drop` issues REAL netsh/route commands and a
-    // `Remove-NetAdapter`, which the `Routing` test-isolation contract forbids
-    // from a unit test — same reasoning as `install_returns_a_guard_when_every_setup_command_succeeds`.
+    // `SystemRoutes::drop` issues REAL netsh/route commands, which the
+    // `Routing` test-isolation contract forbids from a unit test — same reasoning as `install_returns_a_guard_when_every_setup_command_succeeds`.
     std::mem::forget(both);
 
     let v4_only = SystemRoutes {
@@ -2193,10 +2191,8 @@ mod macos_teardown_names_no_interface {
 // Teardown is independent of the interface arguments ==================================================================
 
 /// Teardown that embeds an interface name yields a command route(8) cannot
-/// run once that interface is gone — which is always, since
-/// `RunningState` closes the TUN before dropping the routes guard, and a
-/// crashed run's utun died with the process. Driving teardown with names that
-/// resolve to nothing must still emit every delete.
+/// run once that interface is gone, as a crashed run's utun is. Driving
+/// teardown with names that resolve to nothing must still emit every delete.
 #[skuld::test]
 fn teardown_emits_the_same_deletes_for_an_interface_that_no_longer_exists() {
     let live = teardown_argv("hole-tun", ipv4_server(), "en0");

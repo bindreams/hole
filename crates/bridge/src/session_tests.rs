@@ -156,10 +156,18 @@ fn teardown_runs_each_phase_once_in_release_order() {
     rt().block_on(async {
         let m = mocks();
         let chain_ended = Arc::new(AtomicBool::new(false));
+        // The driver owns the TUN device, so the device closes when the driver's future is gone.
+        let device_closed = Arc::new(AtomicBool::new(false));
         let mut session = TestSession::empty();
         session.dns = Some(applied_dns(&m.dns).await);
         session.dispatcher = Some(crate::dispatcher::dispatcher_tests::build_dispatcher_over_cancel(
-            |cancel| async move { cancel.cancelled().await },
+            |cancel| {
+                let closed = EndedFlag(Arc::clone(&device_closed));
+                async move {
+                    let _closed = closed;
+                    cancel.cancelled().await;
+                }
+            },
         ));
         session.expect_plugins(m.dir.path().to_path_buf());
         session.hold_plugin_chain(endless_chain(
@@ -171,13 +179,15 @@ fn teardown_runs_each_phase_once_in_release_order() {
         session.proxy = Some(running_proxy(&m.proxy).await);
         let proxy_state = m.proxy.state_handle();
 
-        // (phase, DNS restored, plugin chain gone, proxy stops, route teardowns) at the moment the phase is entered.
+        // (phase, DNS restored, device closed, plugin chain gone, proxy stops, route teardowns) at the moment the
+        // phase is entered.
         let mut seen = Vec::new();
         let torn = session
             .teardown(&mut |phase| {
                 seen.push((
                     phase,
                     m.dns_state.shutdown_called(),
+                    device_closed.load(Ordering::SeqCst),
                     chain_ended.load(Ordering::SeqCst),
                     proxy_state.stop_calls.load(Ordering::SeqCst),
                     m.routing_state.teardown_calls.load(Ordering::SeqCst),
@@ -185,15 +195,17 @@ fn teardown_runs_each_phase_once_in_release_order() {
             })
             .await;
 
-        // The chain ends inside `ReapPlugins`.
+        // The routes are deleted while the device that carries them is still open: a delete that names a closed
+        // device fails, and the route record keeps the route (bindreams/hole#1413). The chain ends inside
+        // `ReapPlugins`.
         assert_eq!(
             seen,
             vec![
-                (StopPhase::RestoreDns, false, false, 0, 0),
-                (StopPhase::StopEngine, true, false, 0, 0),
-                (StopPhase::ReapPlugins, true, false, 0, 0),
-                (StopPhase::StopProxy, true, true, 0, 0),
-                (StopPhase::TearDownRoutes, true, true, 1, 0),
+                (StopPhase::RestoreDns, false, false, false, 0, 0),
+                (StopPhase::TearDownRoutes, true, false, false, 0, 0),
+                (StopPhase::StopEngine, true, false, false, 0, 1),
+                (StopPhase::ReapPlugins, true, true, false, 0, 1),
+                (StopPhase::StopProxy, true, true, true, 0, 1),
             ]
         );
         assert!(torn.proxy.is_ok());
@@ -254,10 +266,10 @@ async fn session_logging_releases(m: &Mocks) -> (TestSession, Pin<Box<dyn Future
 const RELEASE_ORDER: [&str; 7] = [
     "engage ends",
     "dns",
+    "routes",
     "dispatcher",
     "plugins",
     "proxy",
-    "routes",
     "lockdown",
 ];
 

@@ -386,9 +386,9 @@ impl Drop for Dispatcher {
             }
             _ => {
                 // Current-thread runtime (skuld tests) or no runtime —
-                // `block_in_place` would panic. Abort and rely on the
-                // defensive `adapter_cleanup` in `SystemRoutes::drop` to
-                // sweep any leaked wintun adapter.
+                // `block_in_place` would panic. Abort: the runtime drops the
+                // aborted task's future, and with it the device, which
+                // releases the adapter.
                 self.driver_abort.abort();
             }
         }

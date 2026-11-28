@@ -19,8 +19,10 @@ loopback server has no bypass, and `planned_routes` leaves it out.
 
 A delete command could in principle say "delete this route only if it is mine". No macOS command can, and a Windows
 delete can only narrow itself (see the tabs), so *provenance*, the record of what this run installed, is the handle the
-code relies on. It also outlives the interface: the {term}`TUN` device is closed before the routes are dropped (see [what one connect
-holds](overview.md#what-one-connect-holds)), and the device of a crashed run is gone.
+code relies on. It also outlives the interface: the device of a crashed run is gone. A stop releases in reverse of
+acquisition, the routes before the {term}`TUN` device that carries them (see [what one connect
+holds](overview.md#what-one-connect-holds)), because closing the device removes its routes with it and a delete that names
+the closed device fails, which leaves the route recorded.
 
 ````{tab-set}
 ---

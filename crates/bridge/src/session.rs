@@ -31,18 +31,19 @@ pub(crate) struct Plugins {
 /// The fields are declared in release order, which is the order of [`Session::teardown`] and of `Drop`:
 /// 1. `dns`: restores OS DNS while routes, dispatcher and proxy are still live, so in-flight OS queries egress the
 ///    restored path.
-/// 2. `dispatcher`: closes the TUN and cancels the handlers.
-/// 3. `plugins`: the chain is ended first, so it starts no further plugin, and the reap then kills by recorded
+/// 2. `routes`: RAII teardown, while the TUN they name is still open. Closing the TUN removes its routes with it, so a
+///    later delete fails and the route record keeps them.
+/// 3. `dispatcher`: closes the TUN and cancels the handlers.
+/// 4. `plugins`: the chain is ended first, so it starts no further plugin, and the reap then kills by recorded
 ///    identity.
-/// 4. `proxy`: stopped with `stop().await`.
-/// 5. `routes`: RAII teardown.
+/// 5. `proxy`: stopped with `stop().await`.
 /// 6. `lockdown`: the standing cover, last, so its persistent filters outlive the routes. Its fate is the caller's.
 pub(crate) struct Session<R: Routing, D: Dns, Px> {
     pub(crate) dns: Option<D::Applied>,
+    pub(crate) routes: Option<R::Installed>,
     pub(crate) dispatcher: Option<crate::dispatcher::Dispatcher>,
     pub(crate) plugins: Option<Plugins>,
     pub(crate) proxy: Px,
-    pub(crate) routes: Option<R::Installed>,
     /// The standing lockdown cover, engaged only when intent is on. Whether a cover is engaged is a measured OS
     /// fact (`ProxyManager::cover_presence`); no site may derive it from this field. Written only by
     /// [`Self::hold_standing_cover`], read only by [`Self::teardown`].
@@ -63,10 +64,10 @@ impl<R: Routing, D: Dns, Px> Session<R, D, Option<Px>> {
     pub(crate) fn empty() -> Self {
         Self {
             dns: None,
+            routes: None,
             dispatcher: None,
             plugins: None,
             proxy: None,
-            routes: None,
             lockdown: None,
         }
     }
@@ -114,18 +115,18 @@ impl<R: Routing, D: Dns, Px> Session<R, D, Px> {
     fn map_proxy<Py>(self, f: impl FnOnce(Px) -> Py) -> Session<R, D, Py> {
         let Self {
             dns,
+            routes,
             dispatcher,
             plugins,
             proxy,
-            routes,
             lockdown,
         } = self;
         Session {
             dns,
+            routes,
             dispatcher,
             plugins,
             proxy: f(proxy),
-            routes,
             lockdown,
         }
     }
@@ -141,6 +142,14 @@ impl<R: Routing, D: Dns, Px: RunningProxy> Session<R, D, Option<Px>> {
         run_phase(on_phase, StopPhase::RestoreDns, self.dns.take(), |mut d| async move {
             d.shutdown().await
         })
+        .await;
+
+        run_phase(
+            on_phase,
+            StopPhase::TearDownRoutes,
+            self.routes.take(),
+            |routes| async move { drop(routes) },
+        )
         .await;
 
         let engine_exit = run_phase(
@@ -181,14 +190,6 @@ impl<R: Routing, D: Dns, Px: RunningProxy> Session<R, D, Option<Px>> {
             }
             None => Ok(()),
         };
-
-        run_phase(
-            on_phase,
-            StopPhase::TearDownRoutes,
-            self.routes.take(),
-            |routes| async move { drop(routes) },
-        )
-        .await;
 
         Teardown {
             proxy,

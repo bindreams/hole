@@ -454,10 +454,8 @@ fn print_diagnostics(name1: &str, name2: &str) {
 /// Open both TUN devices and install the probe route on device 1 only.
 /// Device 2 stays live and addressed but carries nothing — its only job is
 /// to be a genuinely different, genuinely open interface for phase 3's
-/// mutation. Names deliberately do NOT start with `hole-tun`: the bridge's
-/// `adapter_cleanup` wildcard sweep matches `hole-tun*` and would delete a
-/// live adapter out from under this test on any bridge teardown running
-/// concurrently on the box.
+/// mutation. Names deliberately do NOT start with `hole-tun`, so they cannot
+/// collide with a bridge's adapter running on the box.
 #[cfg(target_os = "windows")]
 fn open_pair() -> (LiveTun, LiveTun, OwnedRoute) {
     crate::device::wintun::ensure_loaded().expect("HARNESS: ensure_loaded (wintun.dll)");

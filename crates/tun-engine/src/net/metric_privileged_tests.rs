@@ -20,9 +20,8 @@ use super::{set_interface_metric, Family, MetricOutcome, TUNNEL_INTERFACE_METRIC
 use crate::{Device, MutDeviceConfig, TUN};
 
 /// Deliberately NOT `hole-tun*` — see `device::ipv6_addr_privileged_tests`'s
-/// module doc for why (`adapter_cleanup::remove_adapter` sweeps `hole-tun*`,
-/// which would delete this test's adapter out from under a live production
-/// teardown running on the same box).
+/// module doc for why (`adapter_cleanup::remove_adapter` sweeps `<name>*`, so
+/// the test's own cleanup would delete a bridge's `hole-tun` on the same box).
 const DEVICE_NAME: &str = "metrict-hole";
 
 struct RemoveAdapter;

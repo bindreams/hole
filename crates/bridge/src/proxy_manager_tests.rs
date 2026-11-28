@@ -2462,8 +2462,8 @@ fn a_full_session_stop_enters_each_phase_before_the_work_it_names() {
             vec![
                 (StopPhase::PersistTarget, false, 0, 0),
                 (StopPhase::RestoreDns, false, 0, 0),
-                (StopPhase::StopProxy, true, 0, 0),
-                (StopPhase::TearDownRoutes, true, 1, 0),
+                (StopPhase::TearDownRoutes, true, 0, 0),
+                (StopPhase::StopProxy, true, 0, 1),
                 (StopPhase::SettleCover, true, 1, 1),
             ]
         );

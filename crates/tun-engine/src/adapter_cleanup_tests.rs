@@ -17,9 +17,8 @@ fn remove_adapter_quotes_a_name_containing_a_quote() {
     );
 }
 
-/// `hole-tun 2` (the disambiguated alias for a second concurrent bridge) must
-/// not be refused: a space is real production input, and refusing it would skip
-/// cleanup and leak the adapter. Same shape as
+/// A name with a space must not be refused: refusing it would skip cleanup and
+/// leak the adapter. Same shape as
 /// `remove_adapter_for_absent_name_is_silent_noop`: a name matching no real
 /// adapter completes cleanly regardless of privilege. Not gated to debug, since
 /// CI also runs this in `--release`, where a `debug_assert!` is compiled out;
@@ -34,9 +33,8 @@ fn remove_adapter_runs_for_a_name_containing_a_space() {
 /// The `debug_assert!` in `remove_adapter` is a provenance canary, not the
 /// charset filter `remove_adapter_runs_for_a_name_containing_a_space` above
 /// proves must NOT exist: no shared prefix or charset holds across every
-/// legitimate caller (production's `"hole-tun"`/`"hole-tun 2"` siblings AND
-/// the privileged tests' deliberately-different `"ipv6t-hole"`/
-/// `"metrict-hole"` fixtures — see `remove_adapter`'s doc), so the assert
+/// legitimate caller (the privileged tests' `"ipv6t-hole"`, `"metrict-hole"`
+/// and `"hole-test-gw"` fixtures), so the assert
 /// checks the one thing that IS true of all of them and whose violation is
 /// actually dangerous: the name is non-empty. An empty name would turn the
 /// cleanup glob into `'*'` and delete every adapter on the machine. Debug-only

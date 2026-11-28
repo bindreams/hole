@@ -51,13 +51,14 @@ file: layers.svg
 
 A start builds a `Session` ({src}`crates/bridge/src/session.rs`). Every acquisition is recorded in it the moment it
 exists, so a failure anywhere in the start, a stop and a health-check give-up all end in the same `Session::teardown`.
-The field order of `Session` is the release order:
+The field order of `Session` is the release order. Each resource is released before the one it depends on: the routes
+before the TUN device that carries them.
 
 1. `dns`: the resolver steering, undone first so queries still in flight leave by the restored path.
+1. `routes`: removed by RAII, while the TUN device they name is still open.
 1. `dispatcher`: closes the TUN device and cancels the connection handlers.
 1. `plugins`: the plugin chain, then a reap of the plugin processes by their recorded identity.
 1. `proxy`: the Shadowsocks client, stopped with `stop().await`.
-1. `routes`: removed by RAII.
 1. `lockdown`: the [standing kill-switch cover](kill-switch.md). `Session::teardown` does not release it: it hands the
    cover back still in force, after the routes are gone, and the caller releases it or lets go of it, so the cover's
    persistent filters can outlive the routes.
