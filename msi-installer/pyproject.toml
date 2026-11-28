@@ -28,4 +28,7 @@ markers = [
 ]
 
 [dependency-groups]
-dev = ["pytest"]
+dev = [
+    "pytest",
+    "pywin32>=312 ; sys_platform == 'win32'",
+]

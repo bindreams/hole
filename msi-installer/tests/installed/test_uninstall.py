@@ -9,10 +9,17 @@ shipped default.
 import json
 import re
 import shutil
+from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
 
 import pytest
+import pywintypes
+import win32api
+import win32con
+import win32event
+import win32process
+import win32security
 from member import ADMINISTRATORS_SID
 from support import (
     BIN_DIR,
@@ -33,6 +40,38 @@ from support import gsudo_environment, msi_path  # noqa: F401 (fixtures)
 pytestmark = pytest.mark.system_wide
 
 START_DETACHED = SCRIPTS / "start-detached.ps1"
+
+
+class Dashboard:
+    """A dashboard process, held open by this test from before the uninstall to after it.
+
+    The handle reads the process's own token and exit, and keeps its id from naming another process meanwhile.
+    """
+
+    def __init__(self, pid: int):
+        self.pid = pid
+        try:
+            self._handle = win32api.OpenProcess(
+                win32con.PROCESS_QUERY_LIMITED_INFORMATION | win32con.SYNCHRONIZE, False, pid
+            )
+        except pywintypes.error as e:
+            raise AssertionError(f"the dashboard (pid {pid}) could not be opened: it is not running") from e
+
+    def is_elevated(self) -> bool:
+        """Whether its token has Administrators enabled."""
+        token = win32security.OpenProcessToken(self._handle, win32security.TOKEN_QUERY)
+        groups = win32security.GetTokenInformation(token, win32security.TokenGroups)
+        return any(
+            win32security.ConvertSidToStringSid(sid) == ADMINISTRATORS_SID
+            and attributes & win32security.SE_GROUP_ENABLED
+            for sid, attributes in groups
+        )
+
+    def exited_at(self) -> datetime | None:
+        """When it exited, `None` while it runs."""
+        if win32event.WaitForSingleObject(self._handle, 0) != win32event.WAIT_OBJECT_0:
+            return None
+        return win32process.GetProcessTimes(self._handle)["ExitTime"]
 
 
 class Launch(Enum):
@@ -57,11 +96,7 @@ def start_dashboard_by_hand(environment: dict[str, str], scratch: Path) -> int:
         phase="starting the dashboard in the de-elevated child",
     )
     assert result.is_file(), f"the de-elevated child recorded no start (the launcher exited {code}): see above"
-    record = json.loads(result.read_text(encoding="utf-8"))
-    assert ADMINISTRATORS_SID not in record["enabled_group_sids"], (
-        "the de-elevated child still holds Administrators, so the dashboard it started is elevated"
-    )
-    return record["pid"]
+    return json.loads(result.read_text(encoding="utf-8"))["pid"]
 
 
 @pytest.mark.parametrize("restart_manager", list(RestartManager), ids=lambda rm: f"restart-manager-{rm.value}")
@@ -86,25 +121,34 @@ def test_uninstall_leaves_no_hole_process_running(
         match launch:
             case Launch.INSTALLER:
                 bridge = service_pid()
-                dashboards = [p.pid for p in running_hole_processes() if p.pid != bridge]
+                dashboards = [Dashboard(p.pid) for p in running_hole_processes() if p.pid != bridge]
                 assert dashboards, "the installer's LaunchApp left no dashboard running"
+                # The runner's shell is elevated, and so is what LaunchApp starts: this case is the elevated dashboard.
+                assert all(d.is_elevated() for d in dashboards), "the dashboard LaunchApp opened is not elevated"
             case Launch.BY_HAND:
                 kill_installed_hole_processes()
                 # Not `tmp_path`: the de-elevated child cannot write a folder this elevated process made with mode 0o700.
                 scratch = log_dir() / "uninstall" / re.sub(r"[^\w.-]+", "_", request.node.name)
                 shutil.rmtree(scratch, ignore_errors=True)
                 scratch.mkdir(parents=True)
-                dashboards = [start_dashboard_by_hand(gsudo_environment, scratch)]
+                dashboards = [Dashboard(start_dashboard_by_hand(gsudo_environment, scratch))]
+                assert not dashboards[0].is_elevated(), "the dashboard opened by hand is elevated"
         running = running_hole_processes()
-        assert {p.pid for p in running} >= set(dashboards), (
-            f"the dashboard ({dashboards}) is not running before the uninstall: {[str(p) for p in running]}"
+        print(
+            f"running before the uninstall: {[str(p) for p in running]}; the dashboard: {[d.pid for d in dashboards]}"
         )
-        print(f"running before the uninstall: {[str(p) for p in running]}; the dashboard: {dashboards}")
 
         check = restart_manager.checked_uninstall(uninstall_log, tests_passed=True)
+        started = datetime.now(timezone.utc)
         uninstall_msi(product_code, uninstall_log, restart_manager.properties)
         if check is not None:
             check()
 
         survivors = running_hole_processes()
         assert not survivors, f"Hole processes outlived the uninstall: {[str(p) for p in survivors]}"
+        # A dashboard that exited on its own before the uninstall began would make the check above pass for nothing.
+        for dashboard in dashboards:
+            exited = dashboard.exited_at()
+            assert exited is not None and exited >= started, (
+                f"the dashboard (pid {dashboard.pid}) exited at {exited}, before the uninstall began at {started}"
+            )
