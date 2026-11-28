@@ -30,7 +30,7 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::System::WindowsProgramming::SYSTEM_PROCESS_INFORMATION;
 
-use crate::service_scm::call_error::{win32_code_of_hresult, ScmCall};
+use crate::service_scm::call_error::{win32_code_of_hresult, Win32Call};
 
 /// `SystemProcessInformation`.
 const SYSTEM_PROCESS_INFORMATION_CLASS: SYSTEM_INFORMATION_CLASS = SYSTEM_INFORMATION_CLASS(5);
@@ -72,7 +72,7 @@ pub(crate) fn has_exited(process: &OwnedHandle) -> io::Result<bool> {
     } else if waited == WAIT_TIMEOUT {
         Ok(false)
     } else {
-        Err(ScmCall::WaitForSingleObject.failed_with(&io::Error::last_os_error()))
+        Err(Win32Call::WaitForSingleObject.failed_with(&io::Error::last_os_error()))
     }
 }
 

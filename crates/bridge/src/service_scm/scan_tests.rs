@@ -103,8 +103,8 @@ impl ProcessEnumerator for Host {
         }
         Ok(match &self.processes[&pid] {
             Process::Gone => Opened::NoSuchProcess,
-            Process::Stranger => Opened::NotTheService,
-            Process::Service | Process::ServiceExited => Opened::Service(handle()),
+            Process::Stranger => Opened::NotWanted,
+            Process::Service | Process::ServiceExited => Opened::Wanted(handle()),
             Process::Undetermined(code) => Opened::Undetermined { code: Some(*code) },
         })
     }

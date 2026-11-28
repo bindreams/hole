@@ -10,7 +10,7 @@ use std::io;
 
 use tracing::warn;
 
-use super::call_error::{scm_call_error, ScmCall, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER};
+use super::call_error::{win32_call_error, Win32Call, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER};
 use super::scan::{scan, ListedProcess, ProcessEnumerator, ScanFinding, ScanResult, Undetermined};
 use super::{Observed, ReportedPid};
 
@@ -67,12 +67,13 @@ pub struct Look {
 pub enum Opened<P> {
     /// No process has that id.
     NoSuchProcess,
-    /// A live process that is not the service's: its token lacks the service
-    /// SID, or the basis says a refusal to read it is a stranger's. The source
-    /// closes it before returning this, so it is never held.
-    NotTheService,
-    /// A live process of the service, proven by its token.
-    Service(P),
+    /// A live process that is not one of those wanted (for a service, its
+    /// token lacks the service SID), or the basis says a refusal to read it is
+    /// a stranger's. The source closes it before returning this, so it is never
+    /// held.
+    NotWanted,
+    /// A live process proven one of those wanted: for a service, by its token.
+    Wanted(P),
     /// A process of a host-wide scan that failed in a way the
     /// [`Basis::Scanned`] table does not decide ([`Verdict::Undetermined`]).
     /// Never the answer for an id the SCM named.
@@ -86,10 +87,10 @@ impl<P> Opened<P> {
     pub fn of_failure(basis: Basis, error: io::Error) -> io::Result<Opened<P>> {
         match basis.verdict(ProbeFailure::of_error(&error)) {
             Verdict::Gone => Ok(Opened::NoSuchProcess),
-            Verdict::NotOurs => Ok(Opened::NotTheService),
+            Verdict::NotOurs => Ok(Opened::NotWanted),
             Verdict::Fatal => Err(error),
             Verdict::Undetermined => Ok(Opened::Undetermined {
-                code: scm_call_error(&error).map(|typed| typed.code),
+                code: win32_call_error(&error).map(|typed| typed.code),
             }),
         }
     }
@@ -108,16 +109,16 @@ pub enum ProbeFailure {
 }
 
 impl ProbeFailure {
-    /// The kind `error` is. Only a typed [`ScmCallError`](super::call_error::ScmCallError)
+    /// The kind `error` is. Only a typed [`Win32CallError`](super::call_error::Win32CallError)
     /// carries the call, and `ERROR_INVALID_PARAMETER` is a missing process
     /// only from `OpenProcess`: from a call on a handle already open it is
     /// not.
     pub fn of_error(error: &io::Error) -> Self {
-        let Some(typed) = scm_call_error(error) else {
+        let Some(typed) = win32_call_error(error) else {
             return ProbeFailure::Other;
         };
         match (typed.call, typed.code) {
-            (ScmCall::OpenProcess, ERROR_INVALID_PARAMETER) => ProbeFailure::NoSuchProcess,
+            (Win32Call::OpenProcess, ERROR_INVALID_PARAMETER) => ProbeFailure::NoSuchProcess,
             (_, ERROR_ACCESS_DENIED) => ProbeFailure::AccessDenied,
             _ => ProbeFailure::Other,
         }
@@ -222,7 +223,7 @@ pub enum Named {
     /// A live process has the id and it is not the service's. It is not held
     /// and is never waited on; whether anything of the service is left is not
     /// known from it.
-    NotTheService,
+    NotWanted,
 }
 
 impl Named {
@@ -249,7 +250,7 @@ impl Named {
                     ProcessFate::Unheld
                 }
             }
-            Named::NotTheService => ProcessFate::Unheld,
+            Named::NotWanted => ProcessFate::Unheld,
         })
     }
 }
@@ -396,7 +397,7 @@ impl<P> ProcessHolds<P> {
     /// is dropped and the second look is acted on as a first one, so a service
     /// that keeps changing is followed, one pass per real change, with no count.
     /// A process that fails the SID check is dropped the same way and reported
-    /// as [`Named::NotTheService`]; it is never held, unless the first look's id
+    /// as [`Named::NotWanted`]; it is never held, unless the first look's id
     /// may not be valid and the second names it in a state whose id is: it is
     /// then opened again under the second look's claim, the valid one, where a
     /// refusal is fatal ([`ReportedPid::rejection_stands_under`], [`Basis::verdict`]).
@@ -430,8 +431,8 @@ impl<P> ProcessHolds<P> {
                         named: Named::NoSuchProcess,
                     });
                 }
-                Opened::NotTheService => None,
-                Opened::Service(process) => Some(process),
+                Opened::NotWanted => None,
+                Opened::Wanted(process) => Some(process),
                 Opened::Undetermined { .. } => {
                     unreachable!("an id the SCM named is never undetermined: Basis::verdict gives that only to a scan")
                 }
@@ -473,7 +474,7 @@ impl<P> ProcessHolds<P> {
                             "the process the SCM names does not carry the service SID: it will not be waited on"
                         );
                     }
-                    Named::NotTheService
+                    Named::NotWanted
                 }
             };
             return Ok(Hold { reading: again, named });

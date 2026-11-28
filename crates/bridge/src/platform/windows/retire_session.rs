@@ -15,13 +15,13 @@ use windows_service::service::{
 };
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
-use super::service_processes::ServiceProcesses;
+use super::service_processes::HeldProcesses;
 use super::service_sid::ServiceSid;
 use super::start_type_lock::{log_wait, Held, StartTypeLock};
 use super::stop_session::StopSession;
 use super::{apply_failure_actions, open_error_is_absent, scm_failure, FAILURE_ACTIONS_ACCESS, SERVICE_NAME};
 use crate::disable_record::{Changer, RecordKey, RecordState};
-use crate::service_scm::call_error::{win32_code_of_hresult, ScmCall, ScmCallError};
+use crate::service_scm::call_error::{win32_code_of_hresult, Win32Call, Win32CallError};
 use crate::service_scm::hold::Look;
 use crate::service_scm::retire::{FailureActions, Opening, ServiceSession, StartConfig, StartWrite, Survivors};
 use crate::service_scm::scan::ScanFinding;
@@ -82,11 +82,11 @@ impl RetireSession {
     ) -> Result<Opening<Self, GoneSession>, Box<dyn std::error::Error>> {
         let held = lock.acquire_noting_wait(on_busy)?;
         let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
-            .map_err(|e| scm_failure(ScmCall::OpenScManager, e))?;
+            .map_err(|e| scm_failure(Win32Call::OpenScManager, e))?;
         let service = match manager.open_service(name, session_access()) {
             Ok(service) => service,
             Err(e) if open_error_is_absent(&e) => return Ok(Opening::Absent(GoneSession::new(name, held))),
-            Err(e) => return Err(scm_failure(ScmCall::OpenService, e).into()),
+            Err(e) => return Err(scm_failure(Win32Call::OpenService, e).into()),
         };
         // The first handle keeps the entry, so this open cannot find it gone.
         let stop = StopSession::open()?;
@@ -103,7 +103,7 @@ impl RetireSession {
 /// alone.
 pub struct GoneSession {
     sid: ServiceSid,
-    processes: ServiceProcesses,
+    processes: HeldProcesses,
     /// The start-type lock the open took, held while the survivors are waited
     /// out. Last, so it is released after the processes are closed.
     _held: Held,
@@ -113,7 +113,7 @@ impl GoneSession {
     fn new(name: &str, held: Held) -> Self {
         Self {
             sid: ServiceSid::of(name),
-            processes: ServiceProcesses::default(),
+            processes: HeldProcesses::default(),
             _held: held,
         }
     }
@@ -191,7 +191,7 @@ impl ServiceSession for RetireSession {
             FailureActions::None => self
                 .service
                 .update_failure_actions(no_restart_failure_actions())
-                .map_err(|e| scm_failure(ScmCall::ChangeServiceConfig2, e)),
+                .map_err(|e| scm_failure(Win32Call::ChangeServiceConfig2, e)),
             FailureActions::Restart => apply_failure_actions(&self.service),
         }
     }
@@ -199,7 +199,7 @@ impl ServiceSession for RetireSession {
     fn delete(&mut self) -> io::Result<()> {
         self.service
             .delete()
-            .map_err(|e| scm_failure(ScmCall::DeleteService, e))
+            .map_err(|e| scm_failure(Win32Call::DeleteService, e))
     }
 }
 
@@ -208,7 +208,7 @@ pub(super) fn read_start_type(service: &Service) -> io::Result<StartType> {
     service
         .query_config()
         .map(|config| start_type_from(config.start_type))
-        .map_err(|e| scm_failure(ScmCall::QueryServiceConfig, e))
+        .map_err(|e| scm_failure(Win32Call::QueryServiceConfig, e))
 }
 
 /// Writes the start type of an open service (needs `SERVICE_CHANGE_CONFIG`).
@@ -232,8 +232,8 @@ pub(super) fn write_start_type(service: &Service, to: StartWrite) -> io::Result<
         )
     }
     .map_err(|e| {
-        ScmCallError {
-            call: ScmCall::ChangeServiceConfig,
+        Win32CallError {
+            call: Win32Call::ChangeServiceConfig,
             code: win32_code_of_hresult(e.code().0),
         }
         .into_io()

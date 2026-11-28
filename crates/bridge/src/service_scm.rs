@@ -228,7 +228,7 @@ mod system {
     };
     use windows::Win32::System::Threading::SleepEx;
 
-    use super::call_error::{self, win32_code_of_hresult, ScmCall, ScmCallError};
+    use super::call_error::{self, win32_code_of_hresult, Win32Call, Win32CallError};
     use super::registration::{Arming, Registration, Settle};
     use super::{states_to_arm, Observed, WantState};
 
@@ -526,8 +526,8 @@ mod system {
                     tracing::warn!("SCM notify client lagging: arming again on fresh handles");
                     continue;
                 }
-                return Err(ScmCallError {
-                    call: ScmCall::NotifyServiceStatusChange,
+                return Err(Win32CallError {
+                    call: Win32Call::NotifyServiceStatusChange,
                     code: rc,
                 }
                 .into_io());
@@ -566,8 +566,8 @@ mod system {
 
         fn start(&mut self) -> io::Result<()> {
             let r = unsafe { StartServiceW(self.handles.service(), None) }.map_err(|e| {
-                ScmCallError {
-                    call: ScmCall::StartService,
+                Win32CallError {
+                    call: Win32Call::StartService,
                     code: win32_code_of_hresult(e.code().0),
                 }
                 .into_io()

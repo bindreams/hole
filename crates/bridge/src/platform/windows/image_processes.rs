@@ -27,9 +27,9 @@ use windows::Win32::System::RestartManager::{
 };
 use windows::Win32::System::Threading::{GetCurrentProcessId, QueryFullProcessImageNameW, PROCESS_NAME_WIN32};
 
-use super::service_processes::{open_listed_process_where, ServiceProcesses};
+use super::service_processes::{open_listed_process_where, HeldProcesses};
 use crate::disable_record::has_exited;
-use crate::service_scm::call_error::{ScmCall, ScmCallError};
+use crate::service_scm::call_error::{Win32Call, Win32CallError};
 use crate::service_scm::hold::Opened;
 use crate::service_scm::retire::{wait_out_survivors_with, Survivors};
 use crate::service_scm::scan::{ListedProcess, ProcessEnumerator, ScanFinding};
@@ -56,7 +56,7 @@ pub fn end_processes_running(image: &Path) -> Result<(), EndProcessesError> {
     session.register(image).map_err(EndProcessesError::Session)?;
     let mut survivors = ImageSurvivors {
         users: ImageUsers { session, names },
-        processes: ServiceProcesses::default(),
+        processes: HeldProcesses::default(),
     };
     wait_out_survivors_with(&mut survivors, EndProcessesError::Scan, EndProcessesError::Exit)
 }
@@ -123,7 +123,7 @@ fn short_path(path: &Path) -> io::Result<PathBuf> {
         // SAFETY: `wide` is NUL-terminated and `buffer` is writable for its length.
         let len = unsafe { GetShortPathNameW(PCWSTR(wide.as_ptr()), Some(&mut buffer)) } as usize;
         if len == 0 {
-            return Err(ScmCall::GetShortPathName.failed_with(&io::Error::last_os_error()));
+            return Err(Win32Call::GetShortPathName.failed_with(&io::Error::last_os_error()));
         }
         // Too small: `len` is the size needed, NUL included.
         if len >= buffer.len() {
@@ -149,7 +149,7 @@ fn image_path(process: &OwnedHandle) -> io::Result<PathBuf> {
         )
     }
     .map_err(|e| {
-        ScmCall::QueryFullProcessImageName
+        Win32Call::QueryFullProcessImageName
             .failed_with_windows(&e)
             .into_io_unlogged()
     })?;
@@ -167,7 +167,7 @@ impl RmSession {
         let mut key = [0u16; CCH_RM_SESSION_KEY as usize + 1];
         // SAFETY: `handle` and `key` (`CCH_RM_SESSION_KEY` characters and a NUL) are writable locals.
         let code = unsafe { RmStartSession(&mut handle, None, PWSTR(key.as_mut_ptr())) };
-        rm_result(ScmCall::RmStartSession, code)?;
+        rm_result(Win32Call::RmStartSession, code)?;
         Ok(Self(handle))
     }
 
@@ -176,7 +176,7 @@ impl RmSession {
         let wide: Vec<u16> = file.as_os_str().encode_wide().chain([0]).collect();
         // SAFETY: `wide` is NUL-terminated and live for the call.
         let code = unsafe { RmRegisterResources(self.0, Some(&[PCWSTR(wide.as_ptr())]), None, None) };
-        rm_result(ScmCall::RmRegisterResources, code)
+        rm_result(Win32Call::RmRegisterResources, code)
     }
 
     /// Every process using the registered file now.
@@ -192,7 +192,7 @@ impl RmSession {
                 users.resize(needed as usize, RM_PROCESS_INFO::default());
                 continue;
             }
-            rm_result(ScmCall::RmGetList, code)?;
+            rm_result(Win32Call::RmGetList, code)?;
             users.truncate(count as usize);
             return Ok(users);
         }
@@ -209,11 +209,11 @@ impl Drop for RmSession {
     }
 }
 
-fn rm_result(call: ScmCall, code: WIN32_ERROR) -> io::Result<()> {
+fn rm_result(call: Win32Call, code: WIN32_ERROR) -> io::Result<()> {
     if code == ERROR_SUCCESS {
         Ok(())
     } else {
-        Err(ScmCallError { call, code: code.0 }.into_io())
+        Err(Win32CallError { call, code: code.0 }.into_io())
     }
 }
 
@@ -261,7 +261,7 @@ impl ProcessEnumerator for ImageUsers {
 /// The processes running the image, ended and waited out.
 struct ImageSurvivors {
     users: ImageUsers,
-    processes: ServiceProcesses,
+    processes: HeldProcesses,
 }
 
 impl Survivors for ImageSurvivors {

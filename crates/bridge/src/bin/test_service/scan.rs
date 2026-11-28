@@ -15,7 +15,7 @@ use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::path::PathBuf;
 
 use hole_bridge::platform::os::{scan_service_processes, ServiceSid};
-use hole_bridge::service_scm::call_error::{win32_code_of_hresult, ScmCall, ScmCallError};
+use hole_bridge::service_scm::call_error::{win32_code_of_hresult, Win32Call, Win32CallError};
 use hole_bridge::service_scm::hold::{Basis, ProbeFailure};
 use hole_bridge::service_scm::ReportedPid;
 use windows::core::PWSTR;
@@ -89,8 +89,8 @@ fn measure(service: &str) -> String {
             Ok(handle) => unsafe { OwnedHandle::from_raw_handle(handle.0) },
             Err(e) => {
                 let code = (e.code().0 as u32) & 0xFFFF;
-                let failed = ScmCallError {
-                    call: ScmCall::OpenProcess,
+                let failed = Win32CallError {
+                    call: Win32Call::OpenProcess,
                     code,
                 }
                 .into_io_unlogged();
@@ -156,7 +156,7 @@ fn classified(failed: &std::io::Error) -> String {
     let kind = ProbeFailure::of_error(failed);
     let code = failed
         .get_ref()
-        .and_then(|inner| inner.downcast_ref::<ScmCallError>())
+        .and_then(|inner| inner.downcast_ref::<Win32CallError>())
         .map(|typed| format!("{} win32={}", typed.call.name(), typed.code))
         .unwrap_or_default();
     format!(

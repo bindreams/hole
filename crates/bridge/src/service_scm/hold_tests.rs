@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 
 use super::*;
-use crate::service_scm::call_error::{io_error_is_a_refused_process_open, ScmCall, ScmCallError};
+use crate::service_scm::call_error::{io_error_is_a_refused_process_open, Win32Call, Win32CallError};
 use crate::service_scm::ReportedPid;
 
 /// What the fake OS did, in order: `read`, `open(pid)`, `close(pid)`.
@@ -73,13 +73,13 @@ impl ProcessSource for Script {
         };
         if let Some(index) = self.refused_once.iter().position(|refused| *refused == pid) {
             self.refused_once.remove(index);
-            return Ok(Opened::NotTheService);
+            return Ok(Opened::NotWanted);
         }
         if self.strangers.contains(&pid) {
             // Dropped here, as the real source drops a process it rejects.
-            return Ok(Opened::NotTheService);
+            return Ok(Opened::NotWanted);
         }
-        Ok(Opened::Service(handle))
+        Ok(Opened::Wanted(handle))
     }
 
     fn has_exited(&mut self, process: &Handle) -> io::Result<bool> {
@@ -293,7 +293,7 @@ fn a_process_without_the_service_sid_is_never_held() {
     let mut holds = ProcessHolds::default();
     let got = named_by(&mut holds, &mut source);
     assert_eq!(got.reading, reading(Observed::Running, 100));
-    assert_eq!(got.named, Named::NotTheService);
+    assert_eq!(got.named, Named::NotWanted);
     assert!(held_pids(&holds).is_empty());
     // The source closes a rejected process as it returns it.
     assert_eq!(*log.borrow(), vec!["read", "open(100)", "close(100)", "read"]);
@@ -337,7 +337,7 @@ fn a_process_that_is_not_the_services_under_a_valid_claim_is_still_reported() {
     source.strangers.push(7);
     let mut holds = ProcessHolds::default();
     let got = named_by(&mut holds, &mut source);
-    assert_eq!(got.named, Named::NotTheService);
+    assert_eq!(got.named, Named::NotWanted);
     assert!(held_pids(&holds).is_empty());
     assert_eq!(source.bases, vec![Basis::Named(ReportedPid::Valid)]);
 }
@@ -354,7 +354,7 @@ fn a_refusal_under_a_pending_state_stands_while_the_claim_stays_pending() {
     source.strangers.push(7);
     let mut holds = ProcessHolds::default();
     let got = named_by(&mut holds, &mut source);
-    assert_eq!(got.named, Named::NotTheService);
+    assert_eq!(got.named, Named::NotWanted);
     assert_eq!(source.bases, vec![Basis::Named(ReportedPid::MayBeInvalid)]);
 }
 
@@ -414,7 +414,7 @@ fn a_stranger_is_not_confused_with_a_process_that_has_exited() {
     stranger.strangers.push(100);
     assert_eq!(
         named_by(&mut ProcessHolds::default(), &mut stranger).named,
-        Named::NotTheService
+        Named::NotWanted
     );
 }
 
@@ -744,22 +744,22 @@ fn a_probe_on_a_state_that_names_no_process_is_a_contract_violation() {
     Basis::Named(ReportedPid::Never).verdict(ProbeFailure::AccessDenied);
 }
 
-fn typed(call: ScmCall, code: u32) -> io::Error {
-    ScmCallError { call, code }.into_io()
+fn typed(call: Win32Call, code: u32) -> io::Error {
+    Win32CallError { call, code }.into_io()
 }
 
 #[skuld::test]
 fn a_failure_is_classified_once_from_the_call_and_its_win32_code() {
     let table = [
         // OpenProcess answers a pid no process has with ERROR_INVALID_PARAMETER.
-        (ScmCall::OpenProcess, 87, ProbeFailure::NoSuchProcess),
-        (ScmCall::OpenProcess, 5, ProbeFailure::AccessDenied),
-        (ScmCall::OpenProcessToken, 5, ProbeFailure::AccessDenied),
-        (ScmCall::GetTokenInformation, 5, ProbeFailure::AccessDenied),
-        (ScmCall::OpenProcess, 1, ProbeFailure::Other),
+        (Win32Call::OpenProcess, 87, ProbeFailure::NoSuchProcess),
+        (Win32Call::OpenProcess, 5, ProbeFailure::AccessDenied),
+        (Win32Call::OpenProcessToken, 5, ProbeFailure::AccessDenied),
+        (Win32Call::GetTokenInformation, 5, ProbeFailure::AccessDenied),
+        (Win32Call::OpenProcess, 1, ProbeFailure::Other),
         // 87 from a call on a handle already open names no missing process.
-        (ScmCall::OpenProcessToken, 87, ProbeFailure::Other),
-        (ScmCall::GetTokenInformation, 87, ProbeFailure::Other),
+        (Win32Call::OpenProcessToken, 87, ProbeFailure::Other),
+        (Win32Call::GetTokenInformation, 87, ProbeFailure::Other),
     ];
     for (call, code, want) in table {
         assert_eq!(ProbeFailure::of_error(&typed(call, code)), want, "{call:?} {code}");
@@ -776,24 +776,24 @@ fn a_failure_is_classified_once_from_the_call_and_its_win32_code() {
 fn a_failed_probe_resolves_by_the_basis_table() {
     let valid = Basis::Named(ReportedPid::Valid);
     let may_be_invalid = Basis::Named(ReportedPid::MayBeInvalid);
-    let denied = || typed(ScmCall::OpenProcess, 5);
+    let denied = || typed(Win32Call::OpenProcess, 5);
 
     assert!(matches!(
-        Opened::<()>::of_failure(valid, typed(ScmCall::OpenProcess, 87)),
+        Opened::<()>::of_failure(valid, typed(Win32Call::OpenProcess, 87)),
         Ok(Opened::NoSuchProcess)
     ));
     assert!(matches!(
         Opened::<()>::of_failure(may_be_invalid, denied()),
-        Ok(Opened::NotTheService)
+        Ok(Opened::NotWanted)
     ));
     assert!(matches!(
         Opened::<()>::of_failure(Basis::Scanned, denied()),
-        Ok(Opened::NotTheService)
+        Ok(Opened::NotWanted)
     ));
     let fatal = Opened::<()>::of_failure(valid, denied()).expect_err("fatal");
     assert!(io_error_is_a_refused_process_open(&fatal), "{fatal}");
     assert!(matches!(
-        Opened::<()>::of_failure(Basis::Scanned, typed(ScmCall::GetTokenInformation, 1)),
+        Opened::<()>::of_failure(Basis::Scanned, typed(Win32Call::GetTokenInformation, 1)),
         Ok(Opened::Undetermined { code: Some(1) })
     ));
 }
@@ -825,7 +825,7 @@ impl ProcessSource for DeniedToken {
     }
     fn open(&mut self, _: u32, basis: Basis) -> io::Result<Opened<Handle>> {
         self.0.bases.push(basis);
-        Opened::of_failure(basis, typed(ScmCall::OpenProcessToken, 5))
+        Opened::of_failure(basis, typed(Win32Call::OpenProcessToken, 5))
     }
     fn has_exited(&mut self, process: &Handle) -> io::Result<bool> {
         self.0.has_exited(process)
@@ -1058,7 +1058,7 @@ fn a_scanned_process_named_in_a_pending_state_stays_an_orphan() {
 
 /// What a wait after `look` does to the holds: the pids it terminates, then
 /// the pids it waits on (every held process). The same two reads
-/// `ServiceProcesses::await_exits` makes, off the wait the look asks for.
+/// `HeldProcesses::await_exits` makes, off the wait the look asks for.
 fn wait_plan(holds: &ProcessHolds<Handle>, look: Look) -> (Vec<u32>, Vec<u32>) {
     let wait = look.exit_wait();
     let terminated = if wait.terminates_orphans() {

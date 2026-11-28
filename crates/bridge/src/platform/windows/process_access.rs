@@ -49,7 +49,7 @@ use windows::Win32::System::Threading::{
     GetCurrentProcess, PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 
-use crate::service_scm::call_error::{ScmCall, ScmCallError};
+use crate::service_scm::call_error::{Win32Call, Win32CallError};
 
 /// What the retirement opens a process with to hold it: to wait for its exit and
 /// to read its creation time and token.
@@ -118,7 +118,7 @@ impl AdministratorsSid {
                 &mut size,
             )
         }
-        .map_err(|e| ScmCall::CreateWellKnownSid.failed_with_windows(&e).into_io_unlogged())?;
+        .map_err(|e| Win32Call::CreateWellKnownSid.failed_with_windows(&e).into_io_unlogged())?;
         Ok(Self { sid })
     }
 
@@ -155,7 +155,7 @@ fn widened(old: *const ACL, entry: &EXPLICIT_ACCESS_W) -> io::Result<(LocalMemor
     // SAFETY: `old` is a valid ACL and `entry` points at a live SID; the call allocates `new`.
     unsafe { SetEntriesInAclW(Some(std::slice::from_ref(entry)), Some(old), &mut new) }
         .ok()
-        .map_err(|e| ScmCall::SetEntriesInAcl.failed_with_windows(&e).into_io_unlogged())?;
+        .map_err(|e| Win32Call::SetEntriesInAcl.failed_with_windows(&e).into_io_unlogged())?;
     Ok((LocalMemory(HLOCAL(new.cast())), new))
 }
 
@@ -179,7 +179,7 @@ fn apply_to_process(entry: &EXPLICIT_ACCESS_W) -> io::Result<()> {
         )
     }
     .ok()
-    .map_err(|e| ScmCall::GetSecurityInfo.failed_with_windows(&e).into_io_unlogged())?;
+    .map_err(|e| Win32Call::GetSecurityInfo.failed_with_windows(&e).into_io_unlogged())?;
     let _descriptor = LocalMemory(HLOCAL(descriptor.0));
     if old.is_null() {
         return Ok(());
@@ -198,7 +198,7 @@ fn apply_to_process(entry: &EXPLICIT_ACCESS_W) -> io::Result<()> {
         )
     }
     .ok()
-    .map_err(|e| ScmCall::SetSecurityInfo.failed_with_windows(&e).into_io_unlogged())
+    .map_err(|e| Win32Call::SetSecurityInfo.failed_with_windows(&e).into_io_unlogged())
 }
 
 /// Merges `entry` into the default DACL of this process's token.
@@ -208,7 +208,7 @@ fn apply_to_token_default(entry: &EXPLICIT_ACCESS_W) -> io::Result<()> {
 }
 
 fn widen_token_default(token: HANDLE, entry: &EXPLICIT_ACCESS_W) -> io::Result<()> {
-    let buffer = super::token::information(token, TokenDefaultDacl).map_err(ScmCallError::into_io_unlogged)?;
+    let buffer = super::token::information(token, TokenDefaultDacl).map_err(Win32CallError::into_io_unlogged)?;
     // SAFETY: on success `buffer` holds a `TOKEN_DEFAULT_DACL`, whose ACL lives in the same allocation.
     let old = unsafe { (*buffer.as_ptr().cast::<TOKEN_DEFAULT_DACL>()).DefaultDacl };
     if old.is_null() {
@@ -227,7 +227,11 @@ fn widen_token_default(token: HANDLE, entry: &EXPLICIT_ACCESS_W) -> io::Result<(
             size_of::<TOKEN_DEFAULT_DACL>() as u32,
         )
     }
-    .map_err(|e| ScmCall::SetTokenInformation.failed_with_windows(&e).into_io_unlogged())
+    .map_err(|e| {
+        Win32Call::SetTokenInformation
+            .failed_with_windows(&e)
+            .into_io_unlogged()
+    })
 }
 
 #[cfg(test)]

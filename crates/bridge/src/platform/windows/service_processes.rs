@@ -23,7 +23,7 @@ use windows::Win32::System::Threading::{
 };
 
 use crate::disable_record::{creation_time_of, has_exited, Stamp};
-use crate::service_scm::call_error::{win32_code_of_hresult, ScmCall, ScmCallError};
+use crate::service_scm::call_error::{win32_code_of_hresult, Win32Call, Win32CallError};
 use crate::service_scm::hold::{Basis, Look, Opened, ProcessHolds, ProcessSource};
 use crate::service_scm::scan::{scan, ListedProcess, ProcessEnumerator, ScanFinding, ScanResult};
 use crate::service_scm::settle::{ExitWait, SCM_REQUERY_MILLIS};
@@ -56,7 +56,7 @@ pub(super) fn open_listed_process_where(
     let is_the_listed_one = |process: &OwnedHandle| {
         // SAFETY: `process` is the live handle opened with the query right.
         let created = unsafe { creation_time_of(HANDLE(process.as_raw_handle())) }
-            .map_err(|error| ScmCall::GetProcessTimes.failed_with(&error))?;
+            .map_err(|error| Win32Call::GetProcessTimes.failed_with(&error))?;
         Ok(created == listed.created)
     };
     open_process_where(listed.pid, Basis::Scanned, is_the_listed_one, is_member)
@@ -86,8 +86,8 @@ fn open_process_where(
         }
         Err(e) => Opened::of_failure(
             basis,
-            ScmCallError {
-                call: ScmCall::OpenProcess,
+            Win32CallError {
+                call: Win32Call::OpenProcess,
                 code: win32_code_of_hresult(e.code().0),
             }
             .into_io_unlogged(),
@@ -106,8 +106,8 @@ fn opened_from_token_read<P>(
     has_exited: impl FnOnce(&P) -> io::Result<bool>,
 ) -> io::Result<Opened<P>> {
     match read {
-        Ok(true) => Ok(Opened::Service(process)),
-        Ok(false) => Ok(Opened::NotTheService),
+        Ok(true) => Ok(Opened::Wanted(process)),
+        Ok(false) => Ok(Opened::NotWanted),
         Err(error) if has_exited(&process)? => {
             tracing::debug!(
                 error = &error as &dyn std::error::Error,
@@ -167,7 +167,7 @@ impl ProcessEnumerator for HostProcesses<'_> {
 /// [`Basis::verdict`] for `Basis::Scanned`. A listed process gone by its probe
 /// is in `vanished`: only [`ScanResult::finding`] says whether the scan found
 /// nothing. One scan, with no scan before it; a wait goes through
-/// [`ServiceProcesses::hold_scanned`], which remembers the last.
+/// [`HeldProcesses::hold_scanned`], which remembers the last.
 pub fn scan_service_processes(service: &ServiceSid) -> io::Result<ScanResult<OwnedHandle>> {
     scan(&mut HostProcesses { service }, &[])
 }
@@ -180,23 +180,23 @@ fn terminate(pid: u32, held: &OwnedHandle) -> io::Result<()> {
 }
 
 /// Opens process `pid` to end it and ends it, each failure named for its call.
-fn end_process(pid: u32) -> Result<(), ScmCallError> {
+fn end_process(pid: u32) -> Result<(), Win32CallError> {
     // The held handle has no terminate right; asking for it there would turn a refusal into "not the service's".
     // SAFETY: plain FFI call; no pointer is passed.
     let handle = unsafe { OpenProcess(RETIREMENT_TERMINATE_ACCESS, false, pid) }
-        .map_err(|e| ScmCall::OpenProcess.failed_with_windows(&e))?;
+        .map_err(|e| Win32Call::OpenProcess.failed_with_windows(&e))?;
     // SAFETY: `OpenProcess` returned a new handle this value now owns.
     let handle = unsafe { OwnedHandle::from_raw_handle(handle.0) };
     // SAFETY: `handle` is the live handle just opened with the terminate right.
     unsafe { TerminateProcess(HANDLE(handle.as_raw_handle()), 1) }
-        .map_err(|e| ScmCall::TerminateProcess.failed_with_windows(&e))
+        .map_err(|e| Win32Call::TerminateProcess.failed_with_windows(&e))
 }
 
 /// `ended`, the outcome of ending `process`, as an error unless it failed
 /// because the process had already exited.
 fn terminated_or_gone<P>(
     process: &P,
-    ended: Result<(), ScmCallError>,
+    ended: Result<(), Win32CallError>,
     has_exited: impl FnOnce(&P) -> io::Result<bool>,
 ) -> io::Result<()> {
     match ended {
@@ -212,13 +212,13 @@ fn terminated_or_gone<P>(
     }
 }
 
-/// Every process a retirement has seen its service run.
+/// The processes a wait holds: those a retirement has seen its service run, or those running an image.
 #[derive(Default)]
-pub(super) struct ServiceProcesses {
+pub(super) struct HeldProcesses {
     holds: ProcessHolds<OwnedHandle>,
 }
 
-impl ServiceProcesses {
+impl HeldProcesses {
     /// Reads the service through `source`, holds the process it names, and
     /// says whether that process is still alive.
     pub(super) fn look<S: ProcessSource<Process = OwnedHandle>>(&mut self, source: &mut S) -> io::Result<Look> {
@@ -300,7 +300,7 @@ impl ServiceProcesses {
             if waited == WAIT_TIMEOUT && millis.is_some() {
                 return Ok(());
             }
-            return Err(ScmCall::WaitForSingleObject.failed_with(&io::Error::last_os_error()));
+            return Err(Win32Call::WaitForSingleObject.failed_with(&io::Error::last_os_error()));
         }
         Ok(())
     }

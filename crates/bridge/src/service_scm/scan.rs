@@ -153,8 +153,8 @@ pub fn scan<E: ProcessEnumerator>(
         }
         match host.open(listed)? {
             Opened::NoSuchProcess => result.gone_at_probe(listed, vanished_before),
-            Opened::NotTheService => {}
-            Opened::Service(process) => {
+            Opened::NotWanted => {}
+            Opened::Wanted(process) => {
                 if host.has_exited(&process)? {
                     result.gone_at_probe(listed, vanished_before);
                 } else {

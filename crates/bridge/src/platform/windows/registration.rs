@@ -16,7 +16,7 @@ use windows_service::service::Service;
 use super::scm_failure;
 use super::service_sid::{apply_service_sid, ensure_own_service_sid, SidRepairOutcome};
 use super::SERVICE_DESCRIPTION;
-use crate::service_scm::call_error::ScmCall;
+use crate::service_scm::call_error::Win32Call;
 
 /// The configuration of a just-created service that `install` cannot do
 /// without, so its failure fails the install: the description, and the service
@@ -25,7 +25,7 @@ use crate::service_scm::call_error::ScmCall;
 pub fn configure_new_service(service: &Service) -> io::Result<()> {
     service
         .set_description(SERVICE_DESCRIPTION)
-        .map_err(|e| scm_failure(ScmCall::ChangeServiceConfig2, e))?;
+        .map_err(|e| scm_failure(Win32Call::ChangeServiceConfig2, e))?;
     apply_service_sid(service)
 }
 

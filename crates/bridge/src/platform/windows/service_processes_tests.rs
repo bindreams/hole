@@ -8,10 +8,10 @@ use windows::Win32::System::Threading::{
 
 use super::{
     has_exited, open_process, opened_from_token_read, scan_service_processes, terminated_or_gone, ExitWait,
-    HostProcesses, ServiceProcesses, ServiceSid,
+    HeldProcesses, HostProcesses, ServiceSid,
 };
 use crate::disable_record::Stamp;
-use crate::service_scm::call_error::{io_error_is_a_refused_process_open, scm_call_error, ScmCall, ScmCallError};
+use crate::service_scm::call_error::{io_error_is_a_refused_process_open, win32_call_error, Win32Call, Win32CallError};
 use crate::service_scm::hold::{Basis, Opened, ProcessSource, Reading};
 use crate::service_scm::scan::{ListedProcess, ProcessEnumerator};
 use crate::service_scm::{Observed, ReportedPid};
@@ -20,8 +20,8 @@ use crate::test_support::reap_child::EchoChild;
 const VALID: Basis = Basis::Named(ReportedPid::Valid);
 const MAY_BE_INVALID: Basis = Basis::Named(ReportedPid::MayBeInvalid);
 
-fn read_failed(call: ScmCall, code: u32) -> io::Result<bool> {
-    Err(ScmCallError { call, code }.into_io())
+fn read_failed(call: Win32Call, code: u32) -> io::Result<bool> {
+    Err(Win32CallError { call, code }.into_io())
 }
 
 fn never_exited(_: &()) -> io::Result<bool> {
@@ -32,7 +32,7 @@ fn never_exited(_: &()) -> io::Result<bool> {
 fn a_token_that_carries_the_sid_is_the_service_on_every_basis() {
     for basis in [VALID, MAY_BE_INVALID, Basis::Scanned] {
         let got = opened_from_token_read((), basis, Ok(true), never_exited);
-        assert!(matches!(got, Ok(Opened::Service(()))), "{basis:?}");
+        assert!(matches!(got, Ok(Opened::Wanted(()))), "{basis:?}");
     }
 }
 
@@ -40,7 +40,7 @@ fn a_token_that_carries_the_sid_is_the_service_on_every_basis() {
 fn a_token_that_lacks_the_sid_is_not_the_service_on_every_basis() {
     for basis in [VALID, MAY_BE_INVALID, Basis::Scanned] {
         let got = opened_from_token_read((), basis, Ok(false), never_exited);
-        assert!(matches!(got, Ok(Opened::NotTheService)), "{basis:?}");
+        assert!(matches!(got, Ok(Opened::NotWanted)), "{basis:?}");
     }
 }
 
@@ -50,10 +50,10 @@ fn a_token_that_lacks_the_sid_is_not_the_service_on_every_basis() {
 /// as the refused open of its process, not a process to leave behind.
 #[skuld::test]
 fn a_denied_token_on_a_valid_id_is_a_refused_open() {
-    let got = opened_from_token_read((), VALID, read_failed(ScmCall::OpenProcessToken, 5), never_exited);
+    let got = opened_from_token_read((), VALID, read_failed(Win32Call::OpenProcessToken, 5), never_exited);
     let error = got.expect_err("an unreadable service process fails");
     assert!(io_error_is_a_refused_process_open(&error), "{error}");
-    let got = opened_from_token_read((), VALID, read_failed(ScmCall::GetTokenInformation, 5), never_exited);
+    let got = opened_from_token_read((), VALID, read_failed(Win32Call::GetTokenInformation, 5), never_exited);
     assert!(io_error_is_a_refused_process_open(&got.expect_err("fails")));
 }
 
@@ -62,8 +62,8 @@ fn a_denied_token_on_a_valid_id_is_a_refused_open() {
 #[skuld::test]
 fn a_denied_token_where_a_stranger_is_possible_is_not_the_service() {
     for basis in [MAY_BE_INVALID, Basis::Scanned] {
-        let got = opened_from_token_read((), basis, read_failed(ScmCall::OpenProcessToken, 5), never_exited);
-        assert!(matches!(got, Ok(Opened::NotTheService)), "{basis:?}");
+        let got = opened_from_token_read((), basis, read_failed(Win32Call::OpenProcessToken, 5), never_exited);
+        assert!(matches!(got, Ok(Opened::NotWanted)), "{basis:?}");
     }
 }
 
@@ -72,14 +72,19 @@ fn a_denied_token_where_a_stranger_is_possible_is_not_the_service() {
 #[skuld::test]
 fn another_token_failure_is_fatal_for_a_named_id_and_undetermined_for_a_scan() {
     for basis in [VALID, MAY_BE_INVALID] {
-        let got = opened_from_token_read((), basis, read_failed(ScmCall::GetTokenInformation, 122), never_exited);
+        let got = opened_from_token_read(
+            (),
+            basis,
+            read_failed(Win32Call::GetTokenInformation, 122),
+            never_exited,
+        );
         let error = got.expect_err("fails");
         assert!(io_error_is_a_refused_process_open(&error), "{basis:?}: {error}");
     }
     let got = opened_from_token_read(
         (),
         Basis::Scanned,
-        read_failed(ScmCall::GetTokenInformation, 122),
+        read_failed(Win32Call::GetTokenInformation, 122),
         never_exited,
     );
     assert!(matches!(got, Ok(Opened::Undetermined { code: Some(122) })));
@@ -90,7 +95,7 @@ fn another_token_failure_is_fatal_for_a_named_id_and_undetermined_for_a_scan() {
 #[skuld::test]
 fn a_token_that_cannot_be_read_from_a_process_that_has_exited_is_no_process() {
     for basis in [VALID, MAY_BE_INVALID, Basis::Scanned] {
-        let got = opened_from_token_read((), basis, read_failed(ScmCall::OpenProcessToken, 5), |_| Ok(true));
+        let got = opened_from_token_read((), basis, read_failed(Win32Call::OpenProcessToken, 5), |_| Ok(true));
         assert!(matches!(got, Ok(Opened::NoSuchProcess)), "{basis:?}");
     }
 }
@@ -108,7 +113,7 @@ fn a_process_whose_token_the_handle_cannot_open_is_not_readable() {
     let read = ServiceSid::everyone().is_in_token_of(&process);
     assert!(read.is_err(), "the token cannot be read through this handle: {read:?}");
     let for_a_scan = opened_from_token_read(process, Basis::Scanned, read, has_exited);
-    assert!(matches!(for_a_scan, Ok(Opened::NotTheService)));
+    assert!(matches!(for_a_scan, Ok(Opened::NotWanted)));
 }
 
 /// The real open of an id no process has.
@@ -145,7 +150,7 @@ fn the_scan_for_a_sid_nothing_carries_finds_nothing() {
 /// A live process held is counted; nothing held is not.
 #[skuld::test]
 fn service_processes_count_what_they_hold() {
-    let mut processes = ServiceProcesses::default();
+    let mut processes = HeldProcesses::default();
     assert_eq!(processes.held(), 0);
     // SAFETY: plain FFI call.
     let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, GetCurrentProcessId()) }
@@ -180,8 +185,8 @@ fn an_id_held_by_a_process_with_another_creation_time_is_no_process() {
         .expect("snapshot")
         .expect("the child is listed");
     for (service, same) in [
-        (ServiceSid::everyone(), "Service"),
-        (ServiceSid::nothing_carries(), "NotTheService"),
+        (ServiceSid::everyone(), "Wanted"),
+        (ServiceSid::nothing_carries(), "NotWanted"),
     ] {
         let mut host = HostProcesses { service: &service };
         let open = |host: &mut HostProcesses<'_>, created: u64| {
@@ -196,7 +201,7 @@ fn an_id_held_by_a_process_with_another_creation_time_is_no_process() {
             assert!(matches!(got, Opened::NoSuchProcess), "{same}, created {created}");
         }
         match (open(&mut host, stamp.created), same) {
-            (Opened::Service(_), "Service") | (Opened::NotTheService, "NotTheService") => {}
+            (Opened::Wanted(_), "Wanted") | (Opened::NotWanted, "NotWanted") => {}
             (_, _) => panic!("the process with the listed creation time is {same}"),
         }
     }
@@ -212,7 +217,7 @@ fn the_terminating_wait_ends_an_orphan_that_would_not_exit() {
     let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, child.pid()) }.expect("open the child");
     // SAFETY: `OpenProcess` returned a new handle this value now owns.
     let held = unsafe { OwnedHandle::from_raw_handle(handle.0) };
-    let mut processes = ServiceProcesses::default();
+    let mut processes = HeldProcesses::default();
     processes.holds.adopt(child.pid(), held);
     assert!(
         processes.holds.any_alive(has_exited).expect("state read"),
@@ -242,7 +247,7 @@ impl ProcessSource for NamesChild {
     }
 
     fn open(&mut self, pid: u32, _: Basis) -> io::Result<Opened<OwnedHandle>> {
-        Ok(Opened::Service(open_for_waiting(pid)))
+        Ok(Opened::Wanted(open_for_waiting(pid)))
     }
 
     fn has_exited(&mut self, process: &OwnedHandle) -> io::Result<bool> {
@@ -267,7 +272,7 @@ fn open_for_waiting(pid: u32) -> OwnedHandle {
 fn the_terminating_wait_waits_on_the_services_own_process_and_ends_only_the_orphan() {
     let mut service = EchoChild::spawn();
     let mut orphan = EchoChild::spawn();
-    let mut processes = ServiceProcesses::default();
+    let mut processes = HeldProcesses::default();
     processes
         .look(&mut NamesChild(service.pid()))
         .expect("hold the named process");
@@ -300,7 +305,7 @@ fn the_paced_wait_wakes_on_a_live_process_a_scan_found_and_ends_none() {
     // children spawned before it, which would keep their EOF from arriving.
     let mut orphan = EchoChild::spawn();
     let mut service = EchoChild::spawn();
-    let mut processes = ServiceProcesses::default();
+    let mut processes = HeldProcesses::default();
     processes
         .look(&mut NamesChild(service.pid()))
         .expect("hold the named process");
@@ -336,7 +341,7 @@ fn the_paced_wait_wakes_on_a_live_process_a_scan_found_and_ends_none() {
 /// With no processes held there is nothing to wake for.
 #[skuld::test]
 fn a_wait_over_nothing_held_returns() {
-    let processes = ServiceProcesses::default();
+    let processes = HeldProcesses::default();
     for interval in [None, Some(1)] {
         processes.wait_on_each(interval).expect("wait");
     }
@@ -348,7 +353,7 @@ fn a_wait_over_nothing_held_returns() {
 #[skuld::test]
 fn the_paced_wait_with_nothing_held_takes_its_interval() {
     const INTERVAL_MILLIS: u32 = 300;
-    let processes = ServiceProcesses::default();
+    let processes = HeldProcesses::default();
     // Test of timing: the delay is the behavior under test.
     let started = std::time::Instant::now();
     processes.wait_on_each(Some(INTERVAL_MILLIS)).expect("wait");
@@ -365,10 +370,10 @@ fn the_paced_wait_with_nothing_held_takes_its_interval() {
 /// The call a failed attempt to end a process names is the call that failed.
 #[skuld::test]
 fn a_failed_attempt_to_end_a_process_names_the_call_that_failed() {
-    for call in [ScmCall::OpenProcess, ScmCall::TerminateProcess] {
-        let error = terminated_or_gone(&(), Err(ScmCallError { call, code: 5 }), never_exited)
+    for call in [Win32Call::OpenProcess, Win32Call::TerminateProcess] {
+        let error = terminated_or_gone(&(), Err(Win32CallError { call, code: 5 }), never_exited)
             .expect_err("the process is still running");
-        let typed = scm_call_error(&error).expect("the failure is typed");
+        let typed = win32_call_error(&error).expect("the failure is typed");
         assert_eq!((typed.call, typed.code), (call, 5));
     }
 }
@@ -389,8 +394,8 @@ fn a_process_that_had_exited_is_ended_and_the_failure_is_debug_logged() {
             .finish(),
     );
 
-    for call in [ScmCall::OpenProcess, ScmCall::TerminateProcess] {
-        terminated_or_gone(&(), Err(ScmCallError { call, code: 5 }), |_| Ok(true)).expect("it had exited");
+    for call in [Win32Call::OpenProcess, Win32Call::TerminateProcess] {
+        terminated_or_gone(&(), Err(Win32CallError { call, code: 5 }), |_| Ok(true)).expect("it had exited");
     }
     terminated_or_gone(&(), Ok(()), |_| {
         panic!("a process that was ended is not asked whether it exited")

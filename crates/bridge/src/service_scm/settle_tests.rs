@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 
 use super::*;
-use crate::service_scm::call_error::{ScmCall, ScmCallError};
+use crate::service_scm::call_error::{Win32Call, Win32CallError};
 
 // The look table ======================================================================================================
 
@@ -130,8 +130,8 @@ fn what_follows_an_accepted_stop_is_told_by_the_process_fate() {
 // The loop on a recording actor =======================================================================================
 
 fn marked() -> io::Error {
-    ScmCallError {
-        call: ScmCall::NotifyServiceStatusChange,
+    Win32CallError {
+        call: Win32Call::NotifyServiceStatusChange,
         code: 1072,
     }
     .into_io()

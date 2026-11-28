@@ -6,7 +6,7 @@ use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 
 use super::{information, open_own_token};
-use crate::service_scm::call_error::ScmCall;
+use crate::service_scm::call_error::Win32Call;
 
 #[skuld::test]
 fn information_returns_what_the_class_names() {
@@ -22,7 +22,7 @@ fn information_returns_what_the_class_names() {
 #[skuld::test]
 fn information_of_a_bad_handle_is_a_typed_failure_of_the_call() {
     let typed = information(HANDLE::default(), TokenSessionId).expect_err("no token behind a null handle");
-    assert_eq!(typed.call, ScmCall::GetTokenInformation);
+    assert_eq!(typed.call, Win32Call::GetTokenInformation);
     // ERROR_INVALID_HANDLE.
     assert_eq!(typed.code, 6);
 }
