@@ -37,29 +37,39 @@ use super::service_sid::ServiceSid;
 /// valid, one that may not be valid, and one found by scanning the host each
 /// mean is one table, `Basis::verdict`.
 pub(super) fn open_process(pid: u32, service: &ServiceSid, basis: Basis) -> io::Result<Opened<OwnedHandle>> {
-    open_process_where(pid, service, basis, |_| Ok(true))
+    open_process_where(pid, basis, |_| Ok(true), |process| service.is_in_token_of(process))
 }
 
 /// [`open_process`] for the process a listing named: the id held by a process
 /// with another creation time is the OS's reuse of it, and the listed process
 /// is gone ([`Opened::NoSuchProcess`]) whatever the stranger's token carries.
 pub(super) fn open_listed_process(listed: ListedProcess, service: &ServiceSid) -> io::Result<Opened<OwnedHandle>> {
-    open_process_where(listed.pid, service, Basis::Scanned, |process| {
+    open_listed_process_where(listed, |process| service.is_in_token_of(process))
+}
+
+/// [`open_listed_process`] that keeps the process if `is_member` reads it as
+/// one of those wanted, in place of the service SID in its token.
+pub(super) fn open_listed_process_where(
+    listed: ListedProcess,
+    is_member: impl FnOnce(&OwnedHandle) -> io::Result<bool>,
+) -> io::Result<Opened<OwnedHandle>> {
+    let is_the_listed_one = |process: &OwnedHandle| {
         // SAFETY: `process` is the live handle opened with the query right.
         let created = unsafe { creation_time_of(HANDLE(process.as_raw_handle())) }
             .map_err(|error| ScmCall::GetProcessTimes.failed_with(&error))?;
         Ok(created == listed.created)
-    })
+    };
+    open_process_where(listed.pid, Basis::Scanned, is_the_listed_one, is_member)
 }
 
-/// [`open_process`] that keeps the process only if `is_the_one` says it is the
-/// one wanted, which is read before its token. A failed read is resolved by
-/// `basis` like a failed open.
+/// Opens process `pid` and keeps it only if `is_the_one` says it is the one
+/// wanted, read first, and `is_member` then reads it as one of those wanted. A
+/// failed read is resolved by `basis` like a failed open.
 fn open_process_where(
     pid: u32,
-    service: &ServiceSid,
     basis: Basis,
     is_the_one: impl FnOnce(&OwnedHandle) -> io::Result<bool>,
+    is_member: impl FnOnce(&OwnedHandle) -> io::Result<bool>,
 ) -> io::Result<Opened<OwnedHandle>> {
     // SAFETY: plain FFI call; no pointer is passed.
     match unsafe { OpenProcess(RETIREMENT_HOLD_ACCESS, false, pid) } {
@@ -71,7 +81,7 @@ fn open_process_where(
                 Ok(false) => return Ok(Opened::NoSuchProcess),
                 Err(error) => return Opened::of_failure(basis, error),
             }
-            let read = service.is_in_token_of(&process);
+            let read = is_member(&process);
             opened_from_token_read(process, basis, read, has_exited)
         }
         Err(e) => Opened::of_failure(
@@ -85,10 +95,10 @@ fn open_process_where(
     }
 }
 
-/// `process`, classified by what reading its token for the service SID gave.
-/// A token that cannot be read is resolved by `basis`, unless the process has
-/// exited: a process that ends under the read explains the failure and is
-/// simply gone.
+/// `process`, classified by what reading whether it is wanted gave (its token
+/// for the service SID, or what `is_member` reads). A read that failed is
+/// resolved by `basis`, unless the process has exited: a process that ends
+/// under the read explains the failure and is simply gone.
 fn opened_from_token_read<P>(
     process: P,
     basis: Basis,
@@ -220,9 +230,16 @@ impl ServiceProcesses {
     /// found. A process the scan cannot tell is warned about by the scan and
     /// never fails it.
     pub(super) fn hold_scanned(&mut self, service: &ServiceSid) -> io::Result<ScanFinding> {
-        self.holds
-            .hold_scanned(&mut HostProcesses { service })
-            .map(|scanned| scanned.finding)
+        self.hold_scanned_by(&mut HostProcesses { service })
+    }
+
+    /// [`hold_scanned`](Self::hold_scanned) of the processes `enumerator` lists
+    /// and opens, in place of those that carry a service's token.
+    pub(super) fn hold_scanned_by<E: ProcessEnumerator<Process = OwnedHandle>>(
+        &mut self,
+        enumerator: &mut E,
+    ) -> io::Result<ScanFinding> {
+        self.holds.hold_scanned(enumerator).map(|scanned| scanned.finding)
     }
 
     /// How many processes are held, exited or not.
@@ -233,17 +250,16 @@ impl ServiceProcesses {
     /// Terminates every held orphan that has not exited ([`ProcessHolds::orphans`]):
     /// a process only a scan found, or held only on an id the SCM named in a
     /// pending state. A process named in a valid state is not one. Each is proven
-    /// the service's by its token, and the held handle keeps its id from being
-    /// reused, so the id names the same process at the second open.
+    /// wanted by the probe that held it (the service's token, or what a
+    /// [`hold_scanned_by`](Self::hold_scanned_by) enumerator reads), and the held
+    /// handle keeps its id from being reused, so the id names the same process at
+    /// the second open.
     fn terminate_live(&self) -> io::Result<()> {
         for (pid, process) in self.holds.orphans() {
             if has_exited(process)? {
                 continue;
             }
-            info!(
-                pid,
-                "terminating a process of the service the SCM has not proven it told to stop"
-            );
+            info!(pid, "terminating a process that nothing has proven was told to stop");
             terminate(pid, process)?;
         }
         Ok(())

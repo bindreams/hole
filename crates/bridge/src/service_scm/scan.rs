@@ -107,15 +107,17 @@ impl<P> ScanResult<P> {
 pub trait ProcessEnumerator {
     /// An open process; closes when dropped.
     type Process;
-    /// Every process on the host now, every one: a listing that stops early
-    /// is an error, never a short list. No id in it may be one that never
+    /// Every process now that the scan may be for (every one on the host, or
+    /// every one using a file), every one: a listing that stops early is an
+    /// error, never a short list. No id in it may be one that never
     /// opens, or the scan would report it vanished forever. The creation time
     /// is the listing's own, taken with the id.
     fn list(&mut self) -> io::Result<Vec<ListedProcess>>;
     /// The id of the calling process, which a scan never waits on.
     fn this_process(&self) -> u32;
-    /// Open the process the listing named and read its token for the service
-    /// SID, resolving a failure by the [`Basis::Scanned`](super::hold::Basis)
+    /// Open the process the listing named and read whether it is one the scan
+    /// is for (a service's: its token carries the service SID), resolving a
+    /// failure by the [`Basis::Scanned`](super::hold::Basis)
     /// table. A process that holds the id with another creation time is not
     /// the listed one (the OS reused the id): it is [`Opened::NoSuchProcess`],
     /// whatever its token carries.

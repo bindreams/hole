@@ -3,8 +3,9 @@
 use std::io;
 
 /// A Win32 call whose failure is reported by name: the SCM's entry points, the
-/// process and token calls that go with a service, and the calls that grant
-/// access to the service's own process.
+/// process and token calls that go with a service, the calls that grant
+/// access to the service's own process, and the calls that find the processes
+/// running an image.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScmCall {
     OpenScManager,
@@ -32,6 +33,11 @@ pub enum ScmCall {
     SetEntriesInAcl,
     SetSecurityInfo,
     SetTokenInformation,
+    QueryFullProcessImageName,
+    GetShortPathName,
+    RmStartSession,
+    RmRegisterResources,
+    RmGetList,
 }
 
 impl ScmCall {
@@ -62,6 +68,11 @@ impl ScmCall {
             ScmCall::SetEntriesInAcl => "SetEntriesInAcl",
             ScmCall::SetSecurityInfo => "SetSecurityInfo",
             ScmCall::SetTokenInformation => "SetTokenInformation",
+            ScmCall::QueryFullProcessImageName => "QueryFullProcessImageName",
+            ScmCall::GetShortPathName => "GetShortPathName",
+            ScmCall::RmStartSession => "RmStartSession",
+            ScmCall::RmRegisterResources => "RmRegisterResources",
+            ScmCall::RmGetList => "RmGetList",
         }
     }
 
@@ -96,6 +107,11 @@ impl ScmCall {
             ScmCall::SetEntriesInAcl => false,
             ScmCall::SetSecurityInfo => false,
             ScmCall::SetTokenInformation => false,
+            ScmCall::QueryFullProcessImageName => true,
+            ScmCall::GetShortPathName => false,
+            ScmCall::RmStartSession => false,
+            ScmCall::RmRegisterResources => false,
+            ScmCall::RmGetList => false,
         }
     }
 

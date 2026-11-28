@@ -69,6 +69,11 @@ fn each_call_has_its_win32_name() {
         (ScmCall::SetEntriesInAcl, "SetEntriesInAcl"),
         (ScmCall::SetSecurityInfo, "SetSecurityInfo"),
         (ScmCall::SetTokenInformation, "SetTokenInformation"),
+        (ScmCall::QueryFullProcessImageName, "QueryFullProcessImageName"),
+        (ScmCall::GetShortPathName, "GetShortPathName"),
+        (ScmCall::RmStartSession, "RmStartSession"),
+        (ScmCall::RmRegisterResources, "RmRegisterResources"),
+        (ScmCall::RmGetList, "RmGetList"),
     ];
     for (call, name) in table {
         assert_eq!(call.name(), name);
@@ -211,8 +216,13 @@ fn only_opening_and_identifying_the_process_is_opening_the_service_process() {
         ScmCall::CreateService,
         ScmCall::StartServiceCtrlDispatcher,
         ScmCall::LookupAccountName,
+        ScmCall::GetShortPathName,
+        ScmCall::RmStartSession,
+        ScmCall::RmRegisterResources,
+        ScmCall::RmGetList,
     ];
     assert!(ScmCall::OpenProcess.is_opening_the_service_process());
+    assert!(ScmCall::QueryFullProcessImageName.is_opening_the_service_process());
     assert!(ScmCall::OpenProcessToken.is_opening_the_service_process());
     assert!(ScmCall::GetTokenInformation.is_opening_the_service_process());
     assert!(ScmCall::GetProcessTimes.is_opening_the_service_process());

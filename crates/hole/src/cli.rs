@@ -61,6 +61,16 @@ pub(crate) enum Command {
         #[command(subcommand)]
         action: PathAction,
     },
+    /// Internal (the MSI's uninstall): end every other process running this
+    /// executable, so none outlives the files it runs from.
+    #[cfg(target_os = "windows")]
+    #[command(hide = true)]
+    EndProcesses {
+        /// Override the log directory (the MSI passes the one directory every
+        /// principal can read).
+        #[arg(long)]
+        log_dir: Option<std::path::PathBuf>,
+    },
 }
 
 /// Proxy lifecycle subcommands. Thin wrappers over `BridgeRequest::Start` /
@@ -413,6 +423,8 @@ pub(crate) fn resolve_cli_log_dir(command: &Command) -> Option<std::path::PathBu
                 | BridgeAction::Uninstall { log_dir: Some(d), .. }
                 | BridgeAction::ReleaseCovers { log_dir: Some(d) },
         } => Some(d.clone()),
+        #[cfg(target_os = "windows")]
+        Command::EndProcesses { log_dir: Some(d) } => Some(d.clone()),
         _ => Some(hole_common::logging::resolve_log_dir(None)),
     }
 }
@@ -561,10 +573,35 @@ pub(crate) fn dispatch(command: Command) -> ! {
             Command::Bridge { action } => handle_bridge(action),
             Command::Proxy { action } => handle_proxy(action),
             Command::Path { action } => handle_path(action),
+            #[cfg(target_os = "windows")]
+            Command::EndProcesses {
+                log_dir: _, // consumed by `resolve_cli_log_dir` already
+            } => handle_end_processes(),
         }
     };
 
     std::process::exit(code)
+}
+
+#[cfg(target_os = "windows")]
+fn handle_end_processes() -> i32 {
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => {
+            cli_log!(error, "could not find this executable: {e}");
+            return 1;
+        }
+    };
+    if let Err(e) = hole_bridge::platform::os::end_processes_running(&exe) {
+        cli_log!(
+            error,
+            "could not end the processes running this executable: {e}{}",
+            elevation_hint()
+        );
+        return 1;
+    }
+    cli_log!(info, "no other process runs this executable");
+    0
 }
 
 fn handle_upgrade(yes: bool) -> i32 {

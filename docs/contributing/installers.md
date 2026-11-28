@@ -17,11 +17,15 @@ msiexec /i target\release\hole.msi /quiet           # install (drop /quiet for t
 `hole-msi` builds the front end first, because a release build embeds `ui/dist/` (see [Building in
 detail](build.md#the-front-end-toggle)).
 
-### Who stops the running service
+### Who stops the running app and service
 
 With Hole running, Windows Installer's uninstall dialog lists the app and the `HoleBridge` service, and its default
-closes both. If the person declines, the `BridgeUninstall` action (`hole bridge uninstall`, before `RemoveFiles`) stops
-the service anyway and the uninstall completes with the app left running.
+closes both. If the person declines, or Restart Manager is off, Hole's own actions end both before `RemoveFiles`:
+`BridgeUninstall` (`hole bridge uninstall`) stops the service, and `EndProcesses` (`hole end-processes`, as LocalSystem)
+ends every other process running the installed `hole.exe`, the app of each signed-in user included, elevated or not.
+Restart Manager names the processes using the file, and one is ended if its own image is named `hole.exe`, so a process
+that only holds the file open is left alone. An upgrade skips `EndProcesses`: the running app relaunches itself on the
+new version.
 
 ### The install, E2E and uninstall run
 
@@ -129,7 +133,7 @@ everything answers, minutes when a wait or a command runs to its bound.
 The machine must bind IPv6 on the tunnel's adapter: where it does not, the product makes the IPv6 split routes non-fatal,
 and the case fails on its route check.
 
-The last install before the upgrade checks what the person waits on
+The next install checks what the person waits on
 ({src}`msi-installer/tests/installed/test_bridge_children.py`): the installed `hole.exe` starts no `powershell.exe` or `pwsh.exe`,
 no `pnputil.exe` and no `netsh wfp` command from a `HoleBridge` service start, through the user's first request, until the
 bridge answers the user's `hole proxy stop` of a full tunnel and then of a SOCKS-only proxy. The module turns on
@@ -137,6 +141,11 @@ process-creation auditing with command lines and reads the Security log (event 4
 settings under `target\` first and puts them back afterwards; after an interrupted run, `hole-msi-cleanup` puts them
 back. It also fails when the read holds no route command of the bridge's, or when the log has overwritten records
 written during the run or recorded that it lost some.
+
+Four more installs each uninstall with the dashboard open ({src}`msi-installer/tests/installed/test_uninstall.py`): the
+one `LaunchApp` opened, or one the installing user opened by hand, not elevated, through `gsudo`; each with Restart
+Manager off and on. A case fails if any `hole.exe` runs after the uninstall. The other modules kill the app after their
+install, so their uninstalls do not see it.
 
 ```{warning}
 This installs Hole system-wide on the machine you run it on. Use a throwaway machine or virtual machine, not the one you

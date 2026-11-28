@@ -37,6 +37,9 @@ use repair_session::{RepairSession, ENABLE_ACCESS, READ_ACCESS, REPAIR_ACCESS};
 #[path = "windows/status_session.rs"]
 mod status_session;
 use status_session::StatusSession;
+#[path = "windows/image_processes.rs"]
+mod image_processes;
+pub use image_processes::{end_processes_running, EndProcessesError};
 #[path = "windows/process_access.rs"]
 pub mod process_access;
 #[path = "windows/registration.rs"]

@@ -448,10 +448,12 @@ fn deleted<S: ServiceSession>(session: &mut S, hardening: Hardening) {
     }
 }
 
-/// What waiting out the processes of a service the SCM has no entry for needs.
+/// What waiting out the processes a scan finds needs: those of a service the
+/// SCM has no entry for, or those running an image an uninstall removes.
 pub trait Survivors {
-    /// Scan for the live processes that carry the service's token, other than
-    /// the calling one, and hold them. Says what the scan itself found.
+    /// Scan for the live processes wanted (for a service, those that carry its
+    /// token), other than the calling one, and hold them. Says what the scan
+    /// itself found.
     fn hold_scanned(&mut self) -> io::Result<ScanFinding>;
     /// Wait until every held process has exited.
     fn await_exits(&mut self) -> io::Result<()>;
@@ -467,12 +469,22 @@ pub trait Survivors {
 /// listing, which the next scan finds. Every other iteration waits out the
 /// held processes (a process exit, or nothing to wait on) and scans again.
 pub fn wait_out_survivors<W: Survivors>(survivors: &mut W) -> Result<(), RetireError> {
+    wait_out_survivors_with(survivors, RetireError::Hold, RetireError::Exit)
+}
+
+/// [`wait_out_survivors`], with a failed scan reported as `hold` and a failed
+/// wait as `exit`.
+pub fn wait_out_survivors_with<W: Survivors, E>(
+    survivors: &mut W,
+    hold: fn(io::Error) -> E,
+    exit: fn(io::Error) -> E,
+) -> Result<(), E> {
     loop {
-        let finding = survivors.hold_scanned().map_err(RetireError::Hold)?;
+        let finding = survivors.hold_scanned().map_err(hold)?;
         if finding.ends_the_wait() {
             return Ok(());
         }
-        survivors.await_exits().map_err(RetireError::Exit)?;
+        survivors.await_exits().map_err(exit)?;
     }
 }
 
