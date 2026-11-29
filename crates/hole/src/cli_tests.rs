@@ -1748,3 +1748,19 @@ fn end_processes_warns_of_the_service_processes_it_left() {
         assert_eq!(code, 0, "{log}");
     }
 }
+
+// Uninstall-only commands =============================================================================================
+
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn remove_autostart_logs_where_the_msi_says() {
+    // The MSI passes the one directory every principal can read; the installed-lane test reads that log.
+    let cli = Cli::try_parse_from(["hole", "remove-autostart", "--log-dir", r"C:\ProgramData\hole\logs"])
+        .expect("parse remove-autostart --log-dir");
+    let command = cli.command.expect("a subcommand");
+
+    assert_eq!(
+        resolve_cli_log_dir(&command),
+        Some(std::path::PathBuf::from(r"C:\ProgramData\hole\logs"))
+    );
+}

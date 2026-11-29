@@ -37,6 +37,7 @@ fn main() {
     std::fs::create_dir_all(&cache_icons_dir).expect("failed to create .cache/icons/");
 
     emit_version_env(&repo_root);
+    emit_product_name_env();
     generate_icons(icons_dir, &cache_icons_dir, svgs_mtime);
     generate_tray_icons(icons_dir);
 
@@ -214,6 +215,15 @@ fn emit_version_env(repo_root: &Path) {
 
     let version = xtask_lib::version::display_version(repo_root, xtask_lib::version::Group::Hole);
     println!("cargo:rustc-env=HOLE_VERSION={version}");
+}
+
+/// `productName` of the merged config: the name the app registers itself under at login (`launch::AUTOSTART_NAME`).
+fn emit_product_name_env() {
+    let conf = tauri_conf();
+    let name = conf["productName"]
+        .as_str()
+        .expect("tauri.conf.json productName must be a string");
+    println!("cargo:rustc-env=HOLE_PRODUCT_NAME={name}");
 }
 
 // Icons ===============================================================================================================

@@ -17,3 +17,9 @@ pub const NO_SHOW_DASHBOARD: &str = "--no-show-dashboard";
 /// an unknown variable is inert, where an unknown flag is a parse error that
 /// would stop the successor ever arming its exit-wait.
 pub const NO_DASHBOARD_ENV: &str = "HOLE_NO_DASHBOARD";
+
+/// The name of Hole's OS autostart registration: the `Run` and
+/// `StartupApproved\Run` value on Windows, the LaunchAgent plist on macOS. It is
+/// the product name, which every installed release registered under, so the
+/// uninstall finds the entries they wrote.
+pub const AUTOSTART_NAME: &str = env!("HOLE_PRODUCT_NAME");

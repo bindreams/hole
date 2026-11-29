@@ -71,6 +71,16 @@ pub(crate) enum Command {
         #[arg(long)]
         log_dir: Option<std::path::PathBuf>,
     },
+    /// Internal (the MSI's uninstall): delete every account's start-on-login
+    /// entry that this machine's registry holds.
+    #[cfg(target_os = "windows")]
+    #[command(hide = true)]
+    RemoveAutostart {
+        /// Override the log directory (the MSI passes the one directory every
+        /// principal can read).
+        #[arg(long)]
+        log_dir: Option<std::path::PathBuf>,
+    },
 }
 
 /// Proxy lifecycle subcommands. Thin wrappers over `BridgeRequest::Start` /
@@ -424,7 +434,7 @@ pub(crate) fn resolve_cli_log_dir(command: &Command) -> Option<std::path::PathBu
                 | BridgeAction::ReleaseCovers { log_dir: Some(d) },
         } => Some(d.clone()),
         #[cfg(target_os = "windows")]
-        Command::EndProcesses { log_dir: Some(d) } => Some(d.clone()),
+        Command::EndProcesses { log_dir: Some(d) } | Command::RemoveAutostart { log_dir: Some(d) } => Some(d.clone()),
         _ => Some(hole_common::logging::resolve_log_dir(None)),
     }
 }
@@ -577,6 +587,10 @@ pub(crate) fn dispatch(command: Command) -> ! {
             Command::EndProcesses {
                 log_dir: _, // consumed by `resolve_cli_log_dir` already
             } => handle_end_processes(),
+            #[cfg(target_os = "windows")]
+            Command::RemoveAutostart {
+                log_dir: _, // consumed by `resolve_cli_log_dir` already
+            } => handle_remove_autostart(),
         }
     };
 
@@ -642,6 +656,25 @@ fn end_processes_failure(e: &hole_bridge::platform::os::EndProcessesError) -> St
             "ended what it could of the processes running this executable; {e}; {}",
             services_left(report)
         ),
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn handle_remove_autostart() -> i32 {
+    match hole_bridge::platform::os::remove_autostart_entries(hole::launch::AUTOSTART_NAME) {
+        Ok(summary) => {
+            cli_log!(
+                info,
+                "deleted {} start-on-login values from {} registry roots",
+                summary.removed,
+                summary.roots
+            );
+            0
+        }
+        Err(e) => {
+            cli_log!(error, "{e}{}", elevation_hint());
+            1
+        }
     }
 }
 
