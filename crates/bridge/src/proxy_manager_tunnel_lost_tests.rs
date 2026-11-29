@@ -37,11 +37,12 @@ fn connected(h: &Harness) -> Target {
 // During the start ====================================================================================================
 
 /// Outcome A: wintun's orphan sweep deletes the adapter while it restarts, so the split routes name an interface
-/// that is gone and the install fails. The start opens a fresh device and connects.
+/// that is gone and the install fails, over an engine whose read the deletion ended. The start opens a fresh device
+/// and connects.
 #[skuld::test]
 fn a_device_deleted_during_the_start_is_opened_again() {
     current_thread_rt().block_on(async {
-        let mut h = harness(MockTunnel::with_fates([DeviceFate::Deleted]));
+        let mut h = harness(MockTunnel::with_fates([DeviceFate::EngineEnded]));
         h.routing.fail_next_installs.store(1, Ordering::SeqCst);
 
         let result = h.pm.start(&test_config()).await;
@@ -226,10 +227,9 @@ fn a_cancel_of_a_start_that_ran_again_lifts_its_block() {
 fn a_cancel_ends_a_start_that_runs_again() {
     current_thread_rt().block_on(async {
         let mut h = harness(MockTunnel::with_fates([
-            DeviceFate::Deleted,
+            DeviceFate::EngineEnded,
             DeviceFate::ParksUntilCancelled,
         ]));
-        h.routing.fail_next_installs.store(1, Ordering::SeqCst);
         let cancel = CancellationToken::new();
         let tunnel = Arc::clone(&h.tunnel);
 

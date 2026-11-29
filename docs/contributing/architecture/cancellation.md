@@ -66,7 +66,9 @@ the running one, gives the target up for a dead proxy or plugin, and starts a se
 The restart runs with a child of the process's root token, so it holds the start slot like any start, and a stop or the
 process's exit cancels it there. Each settle runs as a task of its own, which the supervisor awaits: a settle that
 panics is logged, and the supervisor goes on watching. A start that takes the lock between a death and the supervisor
-does not answer "already running": it reads the same ends, settles the dead session the same way, and takes its place.
+does not answer "already running": it reads the same ends, tears the dead session down with the same event, and takes
+its place. Its block is settled against the `Connected` target the start moves toward, so the start installs over it,
+and a start that then fails leaves none ([the kill switch](kill-switch.md), T9).
 
 ## A start's token does not outlive the start
 

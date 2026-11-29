@@ -51,8 +51,8 @@ pub enum DispatcherStartError {
     /// [`DeviceLost`](Self::DeviceLost).
     #[error("{0}")]
     Device(tun_engine::DeviceError),
-    /// The adapter was deleted while the open held it: a step failed and the interface no longer resolves. Holds the
-    /// step's own error. The start runs again.
+    /// The adapter was deleted while the open held it: a step answered that its interface is gone. Holds the step's
+    /// own error. The start runs again.
     #[error("the TUN device was deleted while it was being set up: {0}")]
     DeviceLost(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("{0}")]
@@ -110,11 +110,6 @@ pub trait Tunnel: Send + Sync {
     /// Open a device and start its engine. `Ok(None)` when `cancel` fired while the device was being built;
     /// [`DispatcherStartError::DeviceLost`] when the adapter was deleted while the open held it.
     fn open<'a>(&'a self, spec: TunnelSpec, cancel: &'a CancellationToken) -> OpenFuture<'a>;
-
-    /// Whether the OS still has the interface `identity` names: on Windows its LUID, never the alias, which another
-    /// adapter can take. `false` once the device is deleted; `true` says nothing about whether the device still
-    /// works, which [`Dispatcher::is_running`] answers.
-    fn device_present(&self, identity: &TunIdentity) -> bool;
 }
 
 /// The production [`Tunnel`]: a real device through [`Dispatcher::new`].
@@ -124,10 +119,6 @@ impl Tunnel for SystemTunnel {
     fn open<'a>(&'a self, spec: TunnelSpec, cancel: &'a CancellationToken) -> OpenFuture<'a> {
         #[allow(clippy::disallowed_methods)] // the one sanctioned caller; see clippy.toml
         Box::pin(Dispatcher::new(spec, cancel))
-    }
-
-    fn device_present(&self, identity: &TunIdentity) -> bool {
-        tun_engine::gateway::identity_resolves(identity)
     }
 }
 
@@ -348,53 +339,56 @@ fn configure_tunnel_device(c: &mut MutDeviceConfig) {
 
 /// Give hole-tun the lowest possible interface metric so Windows prefers whatever resolver Hole advertises over the
 /// physical adapter's (the confining half is `tun_engine::dns_confine`). Each family's answer goes through
-/// [`metric_step`], which asks whether the interface still resolves while `device` is still held.
+/// [`metric_step`] while `device` is still held.
 #[cfg(target_os = "windows")]
 fn set_tunnel_metric(device: &Device) -> Result<(), DispatcherStartError> {
     use tun_engine::net::metric::{set_interface_metric, Family, TUNNEL_INTERFACE_METRIC};
     let luid = device.identity().luid();
-    let resolves = || tun_engine::gateway::interface_resolves(device.identity().alias());
     for family in [Family::V4, Family::V6] {
         let outcome = set_interface_metric(luid, TUNNEL_INTERFACE_METRIC, family);
-        metric_step(family, outcome, device.ipv6_assigned(), resolves)?;
+        metric_step(family, outcome, device.ipv6_assigned())?;
     }
     Ok(())
 }
 
-/// What one family's metric `outcome` means for the start. A missing IPv4 row is fatal: a v4 row must exist for an
-/// adapter that was just created. A missing IPv6 row over a live interface is logged and accepted: its cause is the
-/// device's `Ipv6StackAbsent` `verdict` (see `tun_engine::net::metric`'s module doc). A failure, or a missing row of
-/// either family, over an interface that no longer resolves is [`DispatcherStartError::DeviceLost`]: the adapter was
-/// deleted, and the start must not go on over it.
+/// What one family's metric `outcome` means for the start. A missing row is the step's own answer that the adapter is
+/// gone, [`DispatcherStartError::DeviceLost`], for IPv4 always: a v4 row exists on any adapter just created. For IPv6
+/// the build's recorded `verdict` decides: over an assigned address the row existed, so it was deleted; with
+/// `Ipv6StackAbsent` the adapter never had one (see `tun_engine::net::metric`'s module doc), which is logged and
+/// accepted. A failed call is the start's failure.
 #[cfg(target_os = "windows")]
 fn metric_step(
     family: tun_engine::net::metric::Family,
     outcome: std::io::Result<tun_engine::net::metric::MetricOutcome>,
     verdict: Option<Assigned>,
-    interface_resolves: impl FnOnce() -> bool,
 ) -> Result<(), DispatcherStartError> {
     use tun_engine::net::metric::{Family, MetricOutcome};
-    let failure = match (family, outcome) {
-        (_, Ok(MetricOutcome::Applied)) => return Ok(()),
-        (Family::V4, Ok(MetricOutcome::NoInterfaceRow)) => {
-            std::io::Error::other("hole-tun has no IPv4 interface row immediately after creation")
-        }
-        (Family::V6, Ok(MetricOutcome::NoInterfaceRow)) => {
-            if interface_resolves() {
-                warn!(?verdict, "hole-tun has no IPv6 interface row; IPv6 metric not set");
-                return Ok(());
-            }
-            return Err(DispatcherStartError::DeviceLost(Box::new(std::io::Error::other(
-                "hole-tun has no IPv6 interface row",
-            ))));
-        }
-        (Family::V4, Err(e)) => std::io::Error::other(format!("failed to set hole-tun's IPv4 interface metric: {e}")),
-        (Family::V6, Err(e)) => std::io::Error::other(format!("failed to set hole-tun's IPv6 interface metric: {e}")),
+    let lost = |row: &str| -> Result<(), DispatcherStartError> {
+        Err(DispatcherStartError::DeviceLost(Box::new(std::io::Error::other(
+            row.to_owned(),
+        ))))
     };
-    if interface_resolves() {
-        Err(failure.into())
-    } else {
-        Err(DispatcherStartError::DeviceLost(Box::new(failure)))
+    match (family, outcome) {
+        (_, Ok(MetricOutcome::Applied)) => Ok(()),
+        (Family::V4, Ok(MetricOutcome::NoInterfaceRow)) => lost("hole-tun has no IPv4 interface row"),
+        (Family::V6, Ok(MetricOutcome::NoInterfaceRow)) => match verdict {
+            Some(Assigned::Address) => lost("hole-tun has no IPv6 interface row over its assigned address"),
+            Some(Assigned::Ipv6StackAbsent) => {
+                warn!(?verdict, "hole-tun has no IPv6 interface row; IPv6 metric not set");
+                Ok(())
+            }
+            // No address was asked for, so the build recorded nothing to read the row against.
+            None => {
+                warn!("hole-tun has no IPv6 interface row and no IPv6 address was requested; IPv6 metric not set");
+                Ok(())
+            }
+        },
+        (Family::V4, Err(e)) => {
+            Err(std::io::Error::other(format!("failed to set hole-tun's IPv4 interface metric: {e}")).into())
+        }
+        (Family::V6, Err(e)) => {
+            Err(std::io::Error::other(format!("failed to set hole-tun's IPv6 interface metric: {e}")).into())
+        }
     }
 }
 

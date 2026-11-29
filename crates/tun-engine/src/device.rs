@@ -155,9 +155,8 @@ impl Device {
             // Read the index from the CREATED device, never from the requested
             // name: macOS can grant a different one.
             Some(cidr) => {
-                let lost = |e| lost_if_deleted(e, || crate::gateway::interface_resolves(identity.alias()));
-                let index = interface_index_from(tun.tun_index().map_err(|e| e.to_string())).map_err(lost)?;
-                let verdict = ipv6_addr::assign(index, cidr).map_err(lost)?;
+                let index = interface_index_from(tun.tun_index())?;
+                let verdict = ipv6_addr::assign(index, cidr)?;
                 if verdict == Assigned::Ipv6StackAbsent {
                     warn!(
                         interface_index = index,
@@ -262,26 +261,48 @@ fn v4_mask(prefix_len: u8) -> [u8; 4] {
     mask.to_be_bytes()
 }
 
-/// A post-create step's `error`, or [`DeviceError::Lost`] when the device's interface no longer resolves: the adapter
-/// was deleted under the build. Asked here, while the build still holds the device: dropping it deletes an adapter
-/// this process created, so any later answer would be "gone".
-fn lost_if_deleted(error: DeviceError, interface_resolves: impl FnOnce() -> bool) -> DeviceError {
-    if interface_resolves() {
-        error
-    } else {
-        DeviceError::Lost(Box::new(error))
-    }
-}
-
 /// The device's interface index, or the reason there isn't one. `0` is a
 /// reserved sentinel — real indices start at 1 — so it reads as a broken
-/// device handle, never as a host without IPv6.
-fn interface_index_from(raw: Result<i32, String>) -> Result<u32, DeviceError> {
+/// device handle, never as a host without IPv6. A read that says the adapter is gone is [`DeviceError::Lost`].
+fn interface_index_from(raw: tun::Result<i32>) -> Result<u32, DeviceError> {
     match raw {
         Ok(index) if index > 0 => Ok(index as u32),
         Ok(index) => Err(DeviceError::InterfaceIndex {
             message: format!("the TUN reported interface index {index}; real indices start at 1"),
         }),
-        Err(message) => Err(DeviceError::InterfaceIndex { message }),
+        Err(e) if index_read_names_a_deleted_adapter(&e) => {
+            Err(DeviceError::Lost(Box::new(DeviceError::InterfaceIndex {
+                message: e.to_string(),
+            })))
+        }
+        Err(e) => Err(DeviceError::InterfaceIndex { message: e.to_string() }),
     }
+}
+
+/// Whether a failed index read says the adapter was deleted under the build: wintun reads the index off the
+/// adapter's LUID, and a deleted adapter's LUID is not found (measured: `ERROR_FILE_NOT_FOUND`, 5 of 5).
+#[cfg(target_os = "windows")]
+fn index_read_names_a_deleted_adapter(error: &tun::Error) -> bool {
+    match error {
+        tun::Error::WintunError(wintun_bindings::Error::Io(e)) => e
+            .raw_os_error()
+            .is_some_and(|code| names_a_deleted_interface(windows::Win32::Foundation::WIN32_ERROR(code as u32))),
+        _ => false,
+    }
+}
+
+/// Whether a failed index read says the adapter was deleted under the build: never on macOS, where a `utun`
+/// lives as long as the descriptor the build holds.
+#[cfg(not(target_os = "windows"))]
+fn index_read_names_a_deleted_adapter(_error: &tun::Error) -> bool {
+    false
+}
+
+/// Whether `code`, from an IP Helper call on the build's own interface index or LUID, says the interface is gone.
+/// A deleted adapter answers `ERROR_FILE_NOT_FOUND` (measured on the index read and on `ConvertInterfaceIndexToLuid`);
+/// `ERROR_NOT_FOUND` is IP Helper's other answer for an object that does not exist.
+#[cfg(target_os = "windows")]
+pub(crate) fn names_a_deleted_interface(code: windows::Win32::Foundation::WIN32_ERROR) -> bool {
+    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND};
+    code == ERROR_FILE_NOT_FOUND || code == ERROR_NOT_FOUND
 }

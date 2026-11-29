@@ -13,6 +13,8 @@ use tun_engine::routing::failclosed::{lockdown_state, CoverLock};
 use tun_engine::routing::CoverPresence;
 
 use super::*;
+use crate::coverage::Coverage;
+use crate::proxy::ProxyError;
 use crate::proxy_manager::proxy_manager_tests::{
     test_config, MockProxy, MockProxyState, MockRouting, MockRoutingState,
 };
@@ -492,6 +494,90 @@ fn a_start_before_the_supervisor_settles_a_dead_proxy_starts_a_new_session() {
             2,
             "the supervisor leaves the new session alone"
         );
+        drop(pm);
+        h.finish(supervisor).await;
+    });
+}
+
+/// With the kill switch on, a Connect that replaces a dead proxy's session settles its block against the `Connected`
+/// target the Connect moves toward, not the `Off` the death recorded: the host stays blocked from the teardown to the
+/// new install.
+#[skuld::test]
+fn a_start_that_replaces_a_dead_session_keeps_the_lockdown_block() {
+    current_thread_rt().block_on(async {
+        let h = harness(MockTunnel::new());
+        h.connect().await;
+        let mut supervisor = h.supervisor();
+        h.proxy_state.crash();
+
+        let started = h.proxy.lock().await.start(&test_config()).await;
+
+        assert!(started.is_ok(), "got {started:?}");
+        assert_eq!(
+            h.proxy_state.stop_calls.load(Ordering::SeqCst),
+            1,
+            "PRECONDITION: the dead session was torn down"
+        );
+        assert_eq!(
+            h.routing.release_all_calls.load(Ordering::SeqCst),
+            0,
+            "the block must not be lifted between the dead session's teardown and the new install"
+        );
+        assert_eq!(h.presence(), CoverPresence::Live);
+        let pm = after_the_settle(&mut supervisor, &h.proxy).await;
+        drop(pm);
+        h.finish(supervisor).await;
+    });
+}
+
+/// The same Connect, failing over a live device: it leaves no block, the one it kept from the dead session included.
+#[skuld::test]
+fn a_start_that_replaces_a_dead_session_and_fails_leaves_no_block() {
+    current_thread_rt().block_on(async {
+        let h = harness(MockTunnel::with_fates([DeviceFate::Works, DeviceFate::FailsToOpen]));
+        h.connect().await;
+        let mut supervisor = h.supervisor();
+        h.proxy_state.crash();
+
+        let started = h.proxy.lock().await.start(&test_config()).await;
+
+        assert!(started.is_err(), "PRECONDITION: the second open fails, got {started:?}");
+        assert_eq!(h.tunnel.opens(), 2, "PRECONDITION: the start reached its open");
+        assert_eq!(h.presence(), CoverPresence::Absent, "a failed Connect leaves no block");
+        let pm = after_the_settle(&mut supervisor, &h.proxy).await;
+        drop(pm);
+        h.finish(supervisor).await;
+    });
+}
+
+/// The same Connect, cancelled by the user before it runs: the Cancel lifts the block it kept, as for a start that
+/// ran.
+#[skuld::test]
+fn a_cancelled_start_that_replaces_a_dead_session_lifts_the_block() {
+    current_thread_rt().block_on(async {
+        let h = harness(MockTunnel::new());
+        h.connect().await;
+        let mut supervisor = h.supervisor();
+        h.proxy_state.crash();
+        let cancel = h.root.child_token();
+        cancel.cancel();
+
+        let started = h
+            .proxy
+            .lock()
+            .await
+            .start_cancellable(&test_config(), Coverage::Uncovered, cancel)
+            .await;
+
+        assert!(matches!(started, Err(ProxyError::Cancelled)), "got {started:?}");
+        assert_eq!(
+            h.proxy_state.stop_calls.load(Ordering::SeqCst),
+            1,
+            "PRECONDITION: the dead session was torn down"
+        );
+        assert_eq!(h.tunnel.opens(), 1, "PRECONDITION: the cancelled start opened nothing");
+        assert_eq!(h.presence(), CoverPresence::Absent, "the Cancel lifts the block");
+        let pm = after_the_settle(&mut supervisor, &h.proxy).await;
         drop(pm);
         h.finish(supervisor).await;
     });

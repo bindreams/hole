@@ -146,15 +146,23 @@ its own `Device` on its own thread, which releases the adapter.
 ### A device deleted while it is set up
 
 Windows can delete Hole's adapter after `Device::build` has created it and before `Dispatcher::new` returns; wintun's
-orphan sweep does. From that moment the adapter's alias no longer resolves, although the open still holds the adapter,
-and the next step fails: the interface-index read, the IPv6 assignment or the IPv4 metric. The IPv6 metric instead finds
-no interface row, which on a live interface means the host has no IPv6 stack.
+orphan sweep does. The open still holds the adapter, and the next step answers that its interface is gone. These
+answers are read as the device's loss:
 
-So each of these steps, on a failure or a missing row, asks whether the interface still resolves
-(`gateway::interface_resolves`, the rule `Tunnel::device_present` also uses). If it does not, the failure is the device's
-loss: `DeviceError::Lost` from `Device::build`, `DispatcherStartError::DeviceLost` from `Dispatcher::new`. The start then
-runs again over a new device. The question is asked while the step still holds the device: dropping the device deletes an
-adapter this process created, so after the drop the interface never resolves, whatever made the step fail.
+| Step                     | The answer                                                                                                                 |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------------- |
+| The interface-index read | `ERROR_FILE_NOT_FOUND` (measured) or `ERROR_NOT_FOUND` from the LUID-to-index conversion                                   |
+| The IPv6 assignment      | `ERROR_FILE_NOT_FOUND` (measured) or `ERROR_NOT_FOUND` from `ConvertInterfaceIndexToLuid` or `CreateUnicastIpAddressEntry` |
+| The IPv4 metric          | no interface row                                                                                                           |
+| The IPv6 metric          | no interface row, over an address the assignment put in (`Assigned::Address`)                                              |
+
+Each step reads its answer where its result is produced: `DeviceError::Lost` from
+`Device::build`, `DispatcherStartError::DeviceLost` from `Dispatcher::new`. The start then runs again over a new device.
+Any other failure is the start's failure. No lookup of the interface afterwards decides it: right after a deletion, CI
+found the IPv4 row gone while the adapter's alias still resolved, and its LUID resolved too.
+
+The deletion also ends the engine's read (`ERROR_HANDLE_EOF`, at every step and under a running session), so a deletion
+the open did not see ends the engine, and the start or the supervisor reads that end as the device's loss.
 
 ## The interface metric (Windows)
 
@@ -165,9 +173,9 @@ Hole never surfaces, so the IPv6 metric would land or vanish from run to run wit
 the absence as `MetricOutcome::NoInterfaceRow`, which the caller logs at `warn`. That removes the silent part of the
 failure. The row's presence is ordered by `Device::build`: it waits for the IPv6 half (see
 [above](#windows-wait-for-the-ipv6-half-then-assign)) before `Dispatcher::new` sets the metric, so a
-`NoInterfaceRow` for IPv6 on an interface that still resolves follows from `Assigned::Ipv6StackAbsent`, whose
-expiry-as-absence is contested in bindreams/hole#1301. On an interface that no longer resolves it is a deleted adapter
-([above](#a-device-deleted-while-it-is-set-up)). No test asserts the row is present.
+`NoInterfaceRow` for IPv6 follows from the build's recorded verdict: with `Assigned::Ipv6StackAbsent`, whose
+expiry-as-absence is contested in bindreams/hole#1301, the interface never had an IPv6 half; with `Assigned::Address` it
+had one, and the adapter was deleted ([above](#a-device-deleted-while-it-is-set-up)). No test asserts the row is present.
 
 ## Related pages
 

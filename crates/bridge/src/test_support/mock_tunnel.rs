@@ -41,14 +41,10 @@ pub(crate) fn dispatcher_over<F: Future<Output = ()> + Send + 'static>(
 /// unless a test says otherwise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DeviceFate {
-    /// The engine runs until stopped or [`MockTunnelState::end_engine`]; the device stays present.
+    /// The engine runs until stopped or [`MockTunnelState::end_engine`].
     Works,
-    /// The engine has ended by the time the open returns, and the device is still present: an adapter Windows
-    /// restarted under the session.
+    /// The engine has ended by the time the open returns: an adapter Windows restarted or deleted under the session.
     EngineEnded,
-    /// The device is gone by the time the open returns, and the engine still runs: an adapter deleted under an
-    /// engine whose read has not failed.
-    Deleted,
     /// The open waits for the start's cancel and returns `Ok(None)`, as a device build the cancel preempted.
     ParksUntilCancelled,
     /// The adapter is deleted at `HeldPoint` while the open still holds it: the open fails with the error
@@ -93,8 +89,6 @@ impl HeldPoint {
 }
 
 struct Opened {
-    luid: u64,
-    present: bool,
     end: Option<oneshot::Sender<()>>,
     ended: Option<oneshot::Receiver<()>>,
 }
@@ -148,10 +142,9 @@ impl MockTunnelState {
     }
 
     /// Delete the device of open `index` (0-based) under its running engine, and return once the engine has ended:
-    /// its interface stops resolving and the engine's read fails, as measured on Windows (the read returned
-    /// `ERROR_HANDLE_EOF` while `pnputil /remove-device` ran, 5 of 5).
+    /// a deletion's only effect the session sees, as measured on Windows (the read returned `ERROR_HANDLE_EOF` while
+    /// `pnputil /remove-device` ran, 5 of 5).
     pub(crate) async fn delete_device(&self, index: usize) {
-        self.opened.lock().unwrap()[index].present = false;
         self.end_engine(index).await;
     }
 }
@@ -216,7 +209,7 @@ impl Tunnel for MockTunnel {
                     }
                     .into());
                 }
-                DeviceFate::Works | DeviceFate::EngineEnded | DeviceFate::Deleted => {}
+                DeviceFate::Works | DeviceFate::EngineEnded => {}
             }
 
             let luid = 0xFEED + index as u64;
@@ -243,22 +236,8 @@ impl Tunnel for MockTunnel {
             } else {
                 (Some(end_tx), Some(ended_rx))
             };
-            self.state.opened.lock().unwrap().push(Opened {
-                luid,
-                present: fate != DeviceFate::Deleted,
-                end,
-                ended,
-            });
+            self.state.opened.lock().unwrap().push(Opened { end, ended });
             Ok(Some(dispatcher))
         })
-    }
-
-    fn device_present(&self, identity: &TunIdentity) -> bool {
-        let opened = self.state.opened.lock().unwrap();
-        opened
-            .iter()
-            .find(|d| d.luid == identity.luid())
-            .expect("device_present asked about a device this tunnel never opened")
-            .present
     }
 }

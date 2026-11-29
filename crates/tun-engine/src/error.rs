@@ -175,8 +175,8 @@ pub enum DeviceError {
     /// The created device's OS interface index could not be read, or is not a real one.
     #[error("the TUN's interface index could not be read: {message}")]
     InterfaceIndex { message: String },
-    /// A step after the device was created failed, and its interface no longer resolves: the adapter was deleted
-    /// while the build held it. Holds the step's own error.
+    /// A step after the device was created answered that its interface is gone: the adapter was deleted while the
+    /// build held it. Holds the step's own error.
     #[error("the TUN device was deleted while it was being set up: {0}")]
     Lost(#[source] Box<DeviceError>),
 }

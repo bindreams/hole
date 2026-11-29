@@ -149,11 +149,12 @@ async fn cancel_during_phase_5_preempts_the_device_build() {
 
 // metric_step =========================================================================================================
 
-/// What one family's metric call means for the start, for each answer the OS can give and whether the TUN's interface
-/// still resolves then. Windows stops resolving a deleted adapter's alias at once, while the start still holds it.
+/// What one family's metric call means for the start, for each answer the OS can give and each verdict the build can
+/// record. A missing row is read off the step's own answer: CI found the IPv4 row gone right after a deletion while the
+/// adapter's alias and LUID still resolved, so no lookup afterwards can tell.
 #[cfg(target_os = "windows")]
 #[skuld::test]
-fn metric_step_decides_the_start_from_the_outcome_and_the_interface() {
+fn metric_step_decides_the_start_from_the_step_and_the_builds_verdict() {
     use tun_engine::net::metric::{Family, MetricOutcome};
 
     #[derive(Debug, PartialEq)]
@@ -162,24 +163,46 @@ fn metric_step_decides_the_start_from_the_outcome_and_the_interface() {
         Fails,
         DeviceLost,
     }
+    use Assigned::{Address, Ipv6StackAbsent};
     let failed = || Err(std::io::Error::from_raw_os_error(1168));
-    let rows: [(Family, std::io::Result<MetricOutcome>, bool, Expect); 10] = [
-        (Family::V4, Ok(MetricOutcome::Applied), false, Expect::Continues),
-        (Family::V4, Ok(MetricOutcome::NoInterfaceRow), true, Expect::Fails),
-        (Family::V4, Ok(MetricOutcome::NoInterfaceRow), false, Expect::DeviceLost),
-        (Family::V4, failed(), true, Expect::Fails),
-        (Family::V4, failed(), false, Expect::DeviceLost),
-        (Family::V6, Ok(MetricOutcome::Applied), false, Expect::Continues),
+    let rows: [(Family, std::io::Result<MetricOutcome>, Option<Assigned>, Expect); 11] = [
+        (Family::V4, Ok(MetricOutcome::Applied), Some(Address), Expect::Continues),
+        (
+            Family::V4,
+            Ok(MetricOutcome::NoInterfaceRow),
+            Some(Address),
+            Expect::DeviceLost,
+        ),
+        (
+            Family::V4,
+            Ok(MetricOutcome::NoInterfaceRow),
+            Some(Ipv6StackAbsent),
+            Expect::DeviceLost,
+        ),
+        (Family::V4, failed(), Some(Address), Expect::Fails),
+        (Family::V6, Ok(MetricOutcome::Applied), Some(Address), Expect::Continues),
+        // The row existed when the address went in: a deleted adapter, and the start must not go on over it.
+        (
+            Family::V6,
+            Ok(MetricOutcome::NoInterfaceRow),
+            Some(Address),
+            Expect::DeviceLost,
+        ),
         // A host without an IPv6 stack: logged, and the start goes on.
-        (Family::V6, Ok(MetricOutcome::NoInterfaceRow), true, Expect::Continues),
-        // A deleted adapter: the start must not go on over it.
-        (Family::V6, Ok(MetricOutcome::NoInterfaceRow), false, Expect::DeviceLost),
-        (Family::V6, failed(), true, Expect::Fails),
-        (Family::V6, failed(), false, Expect::DeviceLost),
+        (
+            Family::V6,
+            Ok(MetricOutcome::NoInterfaceRow),
+            Some(Ipv6StackAbsent),
+            Expect::Continues,
+        ),
+        (Family::V6, Ok(MetricOutcome::NoInterfaceRow), None, Expect::Continues),
+        (Family::V6, failed(), Some(Address), Expect::Fails),
+        (Family::V6, failed(), Some(Ipv6StackAbsent), Expect::Fails),
+        (Family::V4, Ok(MetricOutcome::Applied), None, Expect::Continues),
     ];
-    for (family, outcome, resolves, expect) in rows {
-        let row = format!("{family:?} {outcome:?} resolves={resolves}");
-        let got = match metric_step(family, outcome, Some(Assigned::Address), || resolves) {
+    for (family, outcome, verdict, expect) in rows {
+        let row = format!("{family:?} {outcome:?} {verdict:?}");
+        let got = match metric_step(family, outcome, verdict) {
             Ok(()) => Expect::Continues,
             Err(DispatcherStartError::DeviceLost(_)) => Expect::DeviceLost,
             Err(DispatcherStartError::Io(_)) => Expect::Fails,

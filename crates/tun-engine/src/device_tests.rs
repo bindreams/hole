@@ -57,34 +57,34 @@ fn interface_index_from_names_the_index_read_in_its_message() {
     );
 }
 
-// A post-create step's failure ----------------------------------------------------------------------------------------
+// An index read on a deleted adapter ----------------------------------------------------------------------------------
 
-/// The adapter was deleted while the build held it: its interface no longer resolves, so the step's failure is the
-/// device's loss, and the step's own error is kept beneath it.
+/// The index read B2 measured after `pnputil /remove-device` deleted the held adapter (5 of 5), and IP Helper's other
+/// code for an absent object: the read names a deleted adapter, so the build reports the device's loss and keeps the
+/// read's own error beneath it.
+#[cfg(target_os = "windows")]
 #[skuld::test]
-fn a_step_failure_over_a_deleted_interface_is_the_device_lost() {
-    let step = DeviceError::Ipv6Assign {
-        index: 10,
-        message: "ConvertInterfaceIndexToLuid failed with Win32 error 2".into(),
-    };
-    let err = lost_if_deleted(step, || false);
-    let DeviceError::Lost(inner) = &err else {
-        panic!("expected Lost, got {err:?}");
-    };
-    assert!(
-        matches!(**inner, DeviceError::Ipv6Assign { index: 10, .. }),
-        "got {inner:?}"
-    );
+fn an_index_read_that_finds_no_adapter_is_the_device_lost() {
+    for code in [2, 1168] {
+        let read = tun::Error::WintunError(wintun_bindings::Error::Io(std::io::Error::from_raw_os_error(code)));
+        let err = interface_index_from(Err(read)).unwrap_err();
+        let DeviceError::Lost(inner) = &err else {
+            panic!("os error {code}: expected Lost, got {err:?}");
+        };
+        assert!(
+            matches!(**inner, DeviceError::InterfaceIndex { .. }),
+            "os error {code}: got {inner:?}"
+        );
+    }
 }
 
-/// A step that fails over an interface the OS still has is that step's failure, never a lost device: a lost device
-/// starts again, and a persistent failure would then start again forever.
+/// Any other failed read is the read's failure, never a lost device: a lost device starts again, and a persistent
+/// failure would then start again forever.
+#[cfg(target_os = "windows")]
 #[skuld::test]
-fn a_step_failure_over_a_live_interface_is_the_step_failure() {
-    let step = DeviceError::InterfaceIndex {
-        message: "the TUN reported interface index 0; real indices start at 1".into(),
-    };
-    let err = lost_if_deleted(step, || true);
+fn an_index_read_that_fails_otherwise_is_the_reads_failure() {
+    let read = tun::Error::WintunError(wintun_bindings::Error::Io(std::io::Error::from_raw_os_error(5)));
+    let err = interface_index_from(Err(read)).unwrap_err();
     assert!(matches!(err, DeviceError::InterfaceIndex { .. }), "got {err:?}");
 }
 

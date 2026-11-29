@@ -24,10 +24,9 @@ state outside the seam (see [what the seam does not cover](#what-the-seam-does-n
   `default_route`) and the kill-switch covers ([the kill switch](kill-switch.md)). `Routing::install` returns a
   `Splits` guard and a `Bypass` guard, each removing its routes when dropped.
 - `Dns` owns pointing the operating system's resolvers at the {term}`TUN` device. `Dns::apply` returns an `Applied` guard.
-- `Tunnel` owns the TUN device and the engine over it. `Tunnel::open` returns a `Dispatcher`, and
-  `Tunnel::device_present` says whether the OS still has its interface. `MockTunnel` hands out real `Dispatcher`s over a
-  stand-in engine, so a test states what each device does (it works, its engine ends, it is deleted, it is deleted
-  while the open holds it, its open fails).
+- `Tunnel` owns the TUN device and the engine over it. `Tunnel::open` returns a `Dispatcher`. `MockTunnel` hands out
+  real `Dispatcher`s over a stand-in engine, so a test states what each device does (it works, its engine ends, it is
+  deleted while the open holds it, its open fails).
 
 `ProxyManager` is generic over the first three and holds the `Tunnel` as a trait object; `ProxyManager::new_with_dns`
 is the constructor a test uses to hand it all four mocks. A mock keeps its state in an `Arc` that the test clones out before moving the mock into the manager.

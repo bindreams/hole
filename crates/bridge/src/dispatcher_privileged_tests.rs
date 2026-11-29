@@ -23,8 +23,6 @@
 //!   Windows.
 //! - `dispatcher_opens_tun_and_reads_its_deletion_as_lost` (Windows): deletes the adapter while the open still
 //!   holds it, the way wintun's orphan sweep can, and asserts that the metric step reads it as the device's loss.
-//! - `dispatcher_opens_tun_and_finds_it_absent_by_luid_once_deleted` (Windows): the same deletion, read by
-//!   `SystemTunnel::device_present`, which resolves the identity's LUID.
 //!
 //! Runs on the elevated `tun` lane only — the `TUN` label (reused from
 //! `crate::test_support::skuld_fixtures`, this crate's "elevated lane" bucket)
@@ -159,7 +157,7 @@ async fn dispatcher_opens_tun_and_reads_its_deletion_as_lost() {
     let device = Device::build(configure_tunnel_device).expect("the production device must open");
     let alias = device.identity().alias().to_string();
     assert!(
-        tun_engine::gateway::interface_resolves(&alias),
+        tun_engine::gateway::interface_index_by_name(&alias).is_ok(),
         "PRECONDITION: the adapter just opened resolves as {alias:?}"
     );
 
@@ -171,29 +169,6 @@ async fn dispatcher_opens_tun_and_reads_its_deletion_as_lost() {
         matches!(result, Err(DispatcherStartError::DeviceLost(_))),
         "a deleted adapter must be read as the device's loss, got {result:?}"
     );
-}
-
-/// The adapter deleted while this process holds it: its LUID no longer resolves, so `device_present` reads it gone.
-/// Asked of the LUID, the concrete object, not of the alias another adapter could take.
-#[cfg(target_os = "windows")]
-#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
-async fn dispatcher_opens_tun_and_finds_it_absent_by_luid_once_deleted() {
-    let _guard = debug_subscriber_guard();
-    tun_engine::device::wintun::ensure_loaded().expect("wintun.dll must be resolvable");
-    let device = Device::build(configure_tunnel_device).expect("the production device must open");
-    let identity = device.identity().clone();
-    assert!(
-        SystemTunnel.device_present(&identity),
-        "PRECONDITION: the adapter just opened is present"
-    );
-
-    remove_hole_adapter();
-
-    assert!(
-        !SystemTunnel.device_present(&identity),
-        "a deleted adapter's LUID must not resolve while the device is held"
-    );
-    drop(device);
 }
 
 /// Delete Hole's adapter with `pnputil /remove-device`, the measured stand-in for wintun's orphan sweep.
