@@ -6,14 +6,15 @@ socks-only proxy, until the bridge answers. Each of those programs costs the per
 snapshots that once ran them made a Disconnect take 7 to 17 seconds and left the bridge unanswering for up to 20
 seconds after each start (bindreams/hole#1387).
 
-The bridge has no reason to start either program at any time, so the test reads once, over the whole run from the
-service start to the last stop, every process the installed `hole.exe` created. The processes are read from Windows'
+The bridge has no reason to start either program at any time, so the test reads once every process the installed
+`hole.exe` created from the service start until the last stop is answered. A child started after that would escape the
+read, but none exists: Hole's shipped code starts neither program anywhere. The processes are read from Windows'
 Security log: the module turns on process-creation auditing (event 4688) and puts the machine's audit policy back
 afterwards. The creator is matched by its image path, which a reused pid cannot fake. The run ends with a process of the
 test's own under a name unique to the run, and the read waits until the log holds it, then checks every record it got,
 the ones after the end process included. It misses a process created before the end process only if the log records
-that process later than the end process. Windows documents no order for these records: this is assumed, unmeasured.
-Any route command in the run shows that the read sees the bridge's children at all.
+that process after the read that found the end process. Windows documents no order for these records: this is assumed,
+unmeasured. Any route command in the run shows that the read sees the bridge's children at all.
 
 The far side is the `ss_plugin_server` example with no plugin, as in `test_full_tunnel.py`: it needs the example built
 (`cargo build -p plugin-e2e --example ss_plugin_server`). No page is fetched.
@@ -29,6 +30,7 @@ import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NoReturn
 
 import pytest
 from connect_journey import SOCKS_PORT, fail_unless_started, report_teardown_failure, run_far_side, server_entry
@@ -245,19 +247,38 @@ def disconnect(member: UnelevatedMember, tunnel_mode: str) -> None:
 def test_the_bridge_starts_no_powershell_or_pnputil_from_its_start_to_its_last_stop(member: UnelevatedMember):
     assert_only_the_bridges_grant_admits(member.recorded("version"))
     after = newest_record()
+    failures: list[BaseException] = []
     try:
         answer_after_a_service_start(member)
         for tunnel_mode in ("full", "socks-only"):
             disconnect(member, tunnel_mode)
-    finally:
-        # Read even when a step failed: what ran until then is still the answer.
+    except (Exception, pytest.fail.Exception) as step:
+        failures.append(step)
+    # Read even when a step failed: what ran until then is still the answer.
+    try:
         started = [c for c in created_until_now(after) if c.creator == HOLE_EXE]
-        lines = [f"  {c.image} (pid {c.pid}, created by pid {c.creator_pid})" for c in started] or ["  (none)"]
-        print("\n".join([f"=== processes {HOLE_EXE} (bridge or CLI) started ===", *lines]), flush=True)
-    # Today route commands are the bridge's only children in this run. bindreams/hole#1430 replaces them with API
-    # calls; this then needs another child the bridge is known to start.
-    assert any(c.name in ROUTE_COMMANDS for c in started), (
-        "the read saw no route command anywhere in the run, so it would not see a PowerShell either"
-    )
+    except (Exception, pytest.fail.Exception) as read:
+        _raise_in_order([*failures, read])
+    lines = [f"  {c.image} (pid {c.pid}, created by pid {c.creator_pid})" for c in started] or ["  (none)"]
+    print("\n".join([f"=== processes {HOLE_EXE} (bridge or CLI) started ===", *lines]), flush=True)
+    # Only a run whose steps all passed ran a route command for sure. Today route commands are the bridge's only
+    # children in this run. bindreams/hole#1430 replaces them with API calls; this then needs another child the bridge
+    # is known to start.
+    if not failures and not any(c.name in ROUTE_COMMANDS for c in started):
+        failures.append(
+            AssertionError("the read saw no route command anywhere in the run, so it would not see a PowerShell either")
+        )
     forbidden = [f"{c.image} (created by pid {c.creator_pid})" for c in started if c.name in FORBIDDEN]
-    assert not forbidden, f"hole.exe (bridge or CLI) started {', '.join(forbidden)}: the person waited on it"
+    if forbidden:
+        failures.append(
+            AssertionError(f"hole.exe (bridge or CLI) started {', '.join(forbidden)}: the person waited on it")
+        )
+    if failures:
+        _raise_in_order(failures)
+
+
+def _raise_in_order(failures: list[BaseException]) -> NoReturn:
+    """Raises the one failure, or every failure as a group in the order they happened."""
+    if len(failures) == 1:
+        raise failures[0]
+    raise BaseExceptionGroup("the case failed more than once, in this order", failures)

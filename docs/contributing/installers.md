@@ -131,14 +131,15 @@ and the case fails on its route check.
 
 The last install before the upgrade checks what the person waits on
 ({src}`msi-installer/tests/installed/test_bridge_children.py`): the installed `hole.exe` starts no `powershell.exe` and
-no `pnputil.exe` from a `HoleBridge` service start, through the user's first request, to the user's `hole proxy stop` of
-a full tunnel and then of a SOCKS-only proxy. The module turns on process-creation auditing and reads, once at the end,
-every process `hole.exe` created from the Security log (event 4688); the machine's audit policy is put back afterwards.
-The run ends with a process the test starts under a name unique to the run, and the read waits, for at most 2 minutes,
-until the log holds it, then checks every record it got. It misses a process created before that one only if the log
-records it later, which Windows neither rules out nor documents. The read must hold a route command the bridge ran
-anywhere in the run, so a read that sees none of the bridge's children fails instead of passing. It also fails when the
-log has overwritten records written during the run.
+no `pnputil.exe` from a `HoleBridge` service start, through the user's first request, until the bridge answers the
+user's `hole proxy stop` of a full tunnel and then of a SOCKS-only proxy. A child started after that answer would escape
+the read, but Hole's shipped code starts neither program anywhere. The module turns on process-creation auditing and
+reads, once at the end, every process `hole.exe` created from the Security log (event 4688); the machine's audit policy
+is put back afterwards. The run ends with a process the test starts under a name unique to the run, and the read waits,
+for at most 2 minutes, until the log holds it, then checks every record it got. It misses a process created before that
+one only if the log records it after the read that found the test's own, which Windows neither rules out nor documents.
+The read must hold a route command the bridge ran anywhere in the run, so a read that sees none of the bridge's children
+fails instead of passing. It also fails when the log has overwritten records written during the run.
 
 ```{warning}
 This installs Hole system-wide on the machine you run it on. Use a throwaway machine or virtual machine, not the one you
