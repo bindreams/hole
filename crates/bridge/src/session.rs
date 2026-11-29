@@ -8,7 +8,8 @@
 use std::path::PathBuf;
 
 use tracing::{debug, warn};
-use tun_engine::routing::{InstalledRoutes, Routing};
+use tun_engine::routing::{InstallResult, Routing};
+use tun_engine::RoutingError;
 
 use crate::dns::system::{Dns, DnsApplied};
 use crate::proxy::plugin::PluginChain;
@@ -43,7 +44,7 @@ pub(crate) struct Plugins {
 /// 5. `proxy`: stopped with `stop().await`.
 /// 6. `bypass`: the server bypass route, once the proxy dials the server no more. A split that outlived its delete
 ///    would otherwise carry the proxy's connections to the server back into the TUN. `install` added it before the
-///    splits for the same reason.
+///    splits for the same reason, and a failed install hands it back for this release.
 /// 7. `lockdown`: the standing cover, last, so its persistent filters outlive the routes. Its fate is the caller's.
 pub(crate) struct Session<R: Routing, D: Dns, Px> {
     pub(crate) dns: Option<D::Applied>,
@@ -109,10 +110,23 @@ impl<R: Routing, D: Dns, Px> Session<R, D, Px> {
         self.plugins.as_ref()?.chain.as_ref()
     }
 
-    /// Take ownership of both route guards of one install. Returns the split guard, which knows the routed families.
-    pub(crate) fn hold_routes(&mut self, routes: InstalledRoutes<R::Splits, R::Bypass>) -> &R::Splits {
-        self.bypass = Some(routes.bypass);
-        self.splits.insert(routes.splits)
+    /// Take ownership of the route guards of one install, whether it succeeded or not: a failed install hands back
+    /// the bypass if it went in, and the teardown releases it after the proxy, as a stop does. Returns the split
+    /// guard, which knows the routed families, or the install's error.
+    pub(crate) fn hold_routes(
+        &mut self,
+        install: InstallResult<R::Splits, R::Bypass>,
+    ) -> Result<&R::Splits, RoutingError> {
+        match install {
+            Ok(routes) => {
+                self.bypass = Some(routes.bypass);
+                Ok(self.splits.insert(routes.splits))
+            }
+            Err(failure) => {
+                self.bypass = failure.bypass;
+                Err(failure.error)
+            }
+        }
     }
 
     /// Take ownership of the standing cover (`None` when intent is off).

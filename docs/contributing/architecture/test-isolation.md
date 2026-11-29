@@ -39,11 +39,10 @@ bypassed the guard would run the real teardown from a unit test, where no mock c
 {src}`clippy.toml` lists the free functions behind each seam as disallowed methods, so a call from anywhere else fails
 the lint:
 
-- `setup_routes` and `teardown_routes` in `tun_engine::routing`. `SystemRouting::install` is the one caller of
-  `setup_routes`. `teardown_routes` has one caller, `SystemRouting::rollback_and_record`, the rollback of a failed
-  install; the guards' drops delete through the same per-command runner without it. Crash
+- `setup_routes` in `tun_engine::routing`. `SystemRouting::install` is its one caller. Routes are deleted by the guards'
+  drops and by the rollback of a failed install, which shares the guards' release; neither is a free function. Crash
   recovery of routes is a different path: `recover_routes` is a free function that the bridge calls directly and not
-  through the trait, and it does not call `teardown_routes`.
+  through the trait.
 - The Win32 DNS calls `SetInterfaceDnsSettings`, `GetInterfaceDnsSettings` and `DnsFlushResolverCache`, banned by their
   `windows` crate paths. Only the `Win32Real` backend in {src}`crates/bridge/src/dns/system/windows.rs` calls them.
   `DnsFlushResolverCache` is the exception to the guarantee: `windows-rs` does not expose it, so `Win32Real` declares it

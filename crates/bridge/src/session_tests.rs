@@ -12,7 +12,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
-use tun_engine::routing::Routing;
+use tun_engine::routing::{RouteId, Routing};
 use tun_engine::TunIdentity;
 
 type TestSession = Session<MockRouting, MockDns, Option<MockRunning>>;
@@ -56,11 +56,12 @@ async fn running_proxy(proxy: &MockProxy) -> MockRunning {
     proxy.start(config).await.unwrap()
 }
 
-fn installed_routes(
+/// What `routing.install` answers for the session's server.
+fn install_routes(
     routing: &MockRouting,
-) -> tun_engine::routing::InstalledRoutes<<MockRouting as Routing>::Splits, <MockRouting as Routing>::Bypass> {
+) -> tun_engine::routing::InstallResult<<MockRouting as Routing>::Splits, <MockRouting as Routing>::Bypass> {
     let gateway = routing.default_gateway(SERVER_IP).unwrap();
-    routing.install(&tun(), SERVER_IP, &gateway).unwrap()
+    routing.install(&tun(), SERVER_IP, &gateway)
 }
 
 fn standing_cover(routing: &MockRouting) -> <MockRouting as Routing>::Cover {
@@ -176,7 +177,7 @@ fn teardown_runs_each_phase_once_in_release_order() {
             EndedFlag(Arc::clone(&chain_ended)),
             CancellationToken::new(),
         ));
-        session.hold_routes(installed_routes(&m.routing));
+        session.hold_routes(install_routes(&m.routing)).unwrap();
         session.hold_standing_cover(Some(standing_cover(&m.routing)));
         session.proxy = Some(running_proxy(&m.proxy).await);
         let proxy_state = m.proxy.state_handle();
@@ -231,6 +232,37 @@ fn teardown_runs_each_phase_once_in_release_order() {
 }
 
 #[skuld::test]
+fn a_failed_install_s_bypass_is_released_after_the_proxy_stops() {
+    // The install failed after its bypass went in: the proxy still runs, so the bypass goes only once it has stopped.
+    rt().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let routing = MockRouting::failing_routes(dir.path().to_path_buf(), [RouteId::SplitV4High]);
+        let routing_state = routing.state();
+        let proxy = MockProxy::new();
+        let proxy_state = proxy.state_handle();
+        let mut session = TestSession::empty();
+        session.proxy = Some(running_proxy(&proxy).await);
+
+        assert!(session.hold_routes(install_routes(&routing)).is_err());
+
+        // (phase, proxy stops, bypass deleted) at the moment the phase is entered.
+        let bypass_deleted = || routing_state.events.lock().unwrap().contains(&"bypass");
+        let mut seen = Vec::new();
+        let _ = session
+            .teardown(&mut |phase| {
+                seen.push((phase, proxy_state.stop_calls.load(Ordering::SeqCst), bypass_deleted()));
+            })
+            .await;
+
+        assert_eq!(
+            seen,
+            vec![(StopPhase::StopProxy, 0, false), (StopPhase::TearDownBypass, 1, false)]
+        );
+        assert_eq!(*routing_state.events.lock().unwrap(), ["bypass"]);
+    });
+}
+
+#[skuld::test]
 fn an_empty_session_enters_no_phase() {
     rt().block_on(async {
         let mut seen = Vec::new();
@@ -264,7 +296,7 @@ async fn session_logging_releases(m: &Mocks) -> (TestSession, Pin<Box<dyn Future
     session.expect_plugins(m.dir.path().to_path_buf());
     session.hold_plugin_chain(endless_chain((), chain_cancel));
     session.proxy = Some(running_proxy(&m.proxy).await);
-    session.hold_routes(installed_routes(&m.routing));
+    session.hold_routes(install_routes(&m.routing)).unwrap();
     session.hold_standing_cover(Some(standing_cover(&m.routing)));
     (session, chain_watch)
 }
@@ -354,7 +386,7 @@ fn a_proxy_that_fails_to_stop_does_not_stop_the_later_phases() {
         let proxy_state = m.proxy.state_handle();
         proxy_state.fail_stop.store(true, Ordering::SeqCst);
         let mut session = TestSession::empty();
-        session.hold_routes(installed_routes(&m.routing));
+        session.hold_routes(install_routes(&m.routing)).unwrap();
         session.hold_standing_cover(Some(standing_cover(&m.routing)));
         session.proxy = Some(running_proxy(&m.proxy).await);
 

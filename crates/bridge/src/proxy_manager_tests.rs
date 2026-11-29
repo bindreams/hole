@@ -22,7 +22,8 @@ use tokio_util::sync::CancellationToken;
 use tun_engine::gateway::{GatewayInfo, NextHop};
 use tun_engine::routing::failclosed::{lockdown_state, CoverKind, CoverLock, InstallStamp};
 use tun_engine::routing::{
-    self, state as route_state, InstalledRoutes, RouteId, RoutedFamilies, RoutesInstalled, Routing,
+    self, state as route_state, InstallFailure, InstallResult, InstalledRoutes, RouteId, RoutedFamilies,
+    RoutesInstalled, Routing,
 };
 use tun_engine::{RoutingError, TunIdentity};
 
@@ -395,7 +396,7 @@ impl MockRouting {
     /// `install` succeeds but excludes `ids` from the persisted/returned
     /// `installed` set — simulating a partial route failure (e.g. another
     /// VPN already holding one of the split prefixes).
-    fn failing_routes(state_dir: PathBuf, ids: impl IntoIterator<Item = RouteId>) -> Self {
+    pub(crate) fn failing_routes(state_dir: PathBuf, ids: impl IntoIterator<Item = RouteId>) -> Self {
         let m = Self::new(state_dir);
         m.state.fail_routes_for.lock().unwrap().extend(ids);
         m
@@ -415,7 +416,7 @@ impl Routing for MockRouting {
         tun: &TunIdentity,
         server_ip: IpAddr,
         gateway: &GatewayInfo,
-    ) -> Result<InstalledRoutes<MockRoutes, MockBypass>, RoutingError> {
+    ) -> InstallResult<MockRoutes, MockBypass> {
         let tun_name = tun.alias();
         let interface_name = gateway.interface_name.as_str();
         self.state.install_calls.fetch_add(1, Ordering::SeqCst);
@@ -458,7 +459,7 @@ impl Routing for MockRouting {
             // Defensive: match `SystemRouting::install`'s error path —
             // clear the stale file we just wrote.
             let _ = route_state::remove(&route_state::file(&self.state_dir));
-            return Err(RoutingError::RouteSetup("mock install failure".into()));
+            return Err(RoutingError::RouteSetup("mock install failure".into()).into());
         }
 
         // Mirror the real install's all-or-nothing contract for the IPv4 splits and the server bypass.
@@ -470,27 +471,35 @@ impl Routing for MockRouting {
             .iter()
             .any(|id| !installed.contains(id) && !matches!(id, RouteId::SplitV6Low | RouteId::SplitV6High));
         if missing_fatal {
-            // Roll back (clear the file we just wrote) and fail closed.
-            // Unlike `rollback_and_record`, this unconditionally clears
-            // rather than consulting `persisted.stale` — stale-group
-            // interaction with fail-closed rollback is untested at this
-            // layer and is covered only by routing_tests.rs.
-            let _ = route_state::remove(&route_state::file(&self.state_dir));
-            return Err(RoutingError::RouteSetup(format!(
-                "route install incomplete: {}/{} routes confirmed",
-                installed.len(),
-                planned.len()
-            )));
+            // Fail closed as `rollback_and_record` does: the splits are rolled back, and a bypass that went in is
+            // handed back with the error, its guard owning the record. Unlike `rollback_and_record`, the record is
+            // otherwise cleared unconditionally, never consulting `persisted.stale`: stale-group interaction with the
+            // rollback is covered only by routing_tests.rs.
+            let bypass = installed.contains(&RouteId::ServerBypass).then(|| MockBypass {
+                state: Arc::clone(&self.state),
+                state_dir: self.state_dir.clone(),
+            });
+            if bypass.is_none() {
+                let _ = route_state::remove(&route_state::file(&self.state_dir));
+            }
+            return Err(InstallFailure {
+                error: RoutingError::RouteSetup(format!(
+                    "route install incomplete: {}/{} routes confirmed",
+                    installed.len(),
+                    planned.len()
+                )),
+                bypass,
+            });
         }
 
         Ok(InstalledRoutes {
             splits: MockRoutes {
                 state: Arc::clone(&self.state),
-                state_dir: self.state_dir.clone(),
                 installed,
             },
             bypass: MockBypass {
                 state: Arc::clone(&self.state),
+                state_dir: self.state_dir.clone(),
             },
         })
     }
@@ -613,7 +622,6 @@ impl Routing for MockRouting {
 
 pub(crate) struct MockRoutes {
     state: Arc<MockRoutingState>,
-    state_dir: PathBuf,
     /// The routes `install` actually recorded — mirrors `SystemSplitRoutes.installed`.
     installed: Vec<RouteId>,
 }
@@ -623,18 +631,20 @@ impl Drop for MockRoutes {
         self.state.teardown_calls.fetch_add(1, Ordering::SeqCst);
         self.state.events.lock().unwrap().push("routes");
         *self.state.last_teardown_installed.lock().unwrap() = Some(self.installed.clone());
-        let _ = route_state::remove(&route_state::file(&self.state_dir));
     }
 }
 
-/// The server-bypass guard: logs "bypass" to `events` when dropped.
+/// The server-bypass guard: logs "bypass" to `events` when dropped and, released last as in production, removes the
+/// route record.
 pub(crate) struct MockBypass {
     state: Arc<MockRoutingState>,
+    state_dir: PathBuf,
 }
 
 impl Drop for MockBypass {
     fn drop(&mut self) {
         self.state.events.lock().unwrap().push("bypass");
+        let _ = route_state::remove(&route_state::file(&self.state_dir));
     }
 }
 
@@ -2093,7 +2103,7 @@ fn sample_traffic_resets_on_restart() {
 
 /// A stop runs the mock routing's teardown, not a real routing subprocess. The teardown RAII guard
 /// is the `Routing::Splits` associated type, so `MockRoutes::drop` (not
-/// `routing::teardown_routes`) runs on stop. If a bypass were reintroduced, `teardown_calls` would
+/// `SystemSplitRoutes::drop`) runs on stop. If a bypass were reintroduced, `teardown_calls` would
 /// stay at 0 after a clean start then stop.
 #[skuld::test]
 fn stop_runs_mock_teardown_not_real_netsh() {

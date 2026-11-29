@@ -17,7 +17,7 @@ use tokio::task::JoinHandle;
 use tun_engine::gateway::{GatewayInfo, NextHop};
 use tun_engine::routing::failclosed::{lockdown_state, CoverLock};
 use tun_engine::routing::{
-    self as routing, state as route_state, InstalledRoutes, RoutedFamilies, RoutesInstalled, Routing,
+    self as routing, state as route_state, InstallResult, InstalledRoutes, RoutedFamilies, RoutesInstalled, Routing,
 };
 use tun_engine::{RoutingError, TunIdentity};
 
@@ -268,12 +268,7 @@ impl Routing for MockRouting {
     type Splits = MockRoutes;
     type Bypass = ();
 
-    fn install(
-        &self,
-        tun: &TunIdentity,
-        server_ip: IpAddr,
-        gateway: &GatewayInfo,
-    ) -> Result<InstalledRoutes<MockRoutes, ()>, RoutingError> {
+    fn install(&self, tun: &TunIdentity, server_ip: IpAddr, gateway: &GatewayInfo) -> InstallResult<MockRoutes, ()> {
         let interface_name = gateway.interface_name.as_str();
         // Match SystemRouting ordering: write the state file BEFORE
         // any mutation, so tests that assert on `bridge-routes.json`

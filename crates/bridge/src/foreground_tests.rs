@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use tokio::io::AsyncBufReadExt as _;
 use tokio::task::JoinHandle;
 use tun_engine::gateway::{GatewayInfo, NextHop};
-use tun_engine::routing::{InstalledRoutes, RoutedFamilies, RoutesInstalled, Routing};
+use tun_engine::routing::{InstallResult, InstalledRoutes, RoutedFamilies, RoutesInstalled, Routing};
 use tun_engine::{RoutingError, TunIdentity};
 
 #[skuld::test]
@@ -142,12 +142,7 @@ impl Routing for StubRouting {
     type Splits = StubRoutes;
     type Bypass = ();
     type Cover = StubCover;
-    fn install(
-        &self,
-        _: &TunIdentity,
-        _: IpAddr,
-        _: &GatewayInfo,
-    ) -> Result<InstalledRoutes<StubRoutes, ()>, RoutingError> {
+    fn install(&self, _: &TunIdentity, _: IpAddr, _: &GatewayInfo) -> InstallResult<StubRoutes, ()> {
         Ok(InstalledRoutes {
             splits: StubRoutes {
                 _state_dir: self.state_dir.clone(),

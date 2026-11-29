@@ -9,12 +9,12 @@ routes Hole may delete is a separate question, answered in [route ownership](rou
 Every route command runs in a *phase*, and a phase belongs to one of two families. The code is in
 {src}`crates/tun-engine/src/routing.rs`.
 
-|                                 | Fatal                                                                                                                             | Best-effort                                                                                                        |
-| ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| Phases                          | `FatalPhase::Setup` (and the macOS firewall engage)                                                                               | `BestEffortPhase`: `Teardown`, `RecoverSplit`, `RecoverBypass` (and the macOS firewall recovery)                   |
-| Runner                          | `run_setup_commands`, reached through `setup_routes`. The macOS firewall engage uses no route runner (`run_capturing`)            | `run_teardown_commands`, reached through `teardown_routes`; `recover_groups` for recovery and for install's sweep  |
-| A command that does not confirm | Stops the phase and returns a `RouteCommandError`                                                                                 | Is logged and kept in the record; the next command still runs                                                      |
-| Why                             | A route that was never installed but is reported as installed sends traffic outside the tunnel while the app says it is protected | A cleanup that stops at the first failure strands routes, and leaves the user worse off than if Hole had never run |
+|                                 | Fatal                                                                                                                             | Best-effort                                                                                                                       |
+| ------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| Phases                          | `FatalPhase::Setup` (and the macOS firewall engage)                                                                               | `BestEffortPhase`: `Teardown`, `RecoverSplit`, `RecoverBypass` (and the macOS firewall recovery)                                  |
+| Runner                          | `run_setup_commands`, reached through `setup_routes`. The macOS firewall engage uses no route runner (`run_capturing`)            | `run_teardown_commands`, reached through the route guards and the rollback; `recover_groups` for recovery and for install's sweep |
+| A command that does not confirm | Stops the phase and returns a `RouteCommandError`                                                                                 | Is logged and kept in the record; the next command still runs                                                                     |
+| Why                             | A route that was never installed but is reported as installed sends traffic outside the tunnel while the app says it is protected | A cleanup that stops at the first failure strands routes, and leaves the user worse off than if Hole had never run                |
 
 Install is not transactional: a command can fail halfway through the set. That is why *teardown* is best-effort too, and
 not only crash recovery. The defensive teardown after a failed install may be asked to delete a route that never went in,
@@ -65,11 +65,15 @@ A partial route set is a real state. When `setup_routes` reports a failure, `Sys
 things and nothing else; its doc comment is the source of truth.
 
 1. It issues no further setup commands.
-1. It runs teardown narrowed to the routes that the per-command checkpointing confirmed installed, never to the planned set.
-1. It clears the persisted record only once nothing is left unconfirmed. A command whose fate is unknown stays recorded for
-   the next start to retry. That includes a command that could not be spawned, even though it certainly did not run: see
+1. It deletes the split routes that the per-command checkpointing confirmed installed, never the planned set. The bypass
+   stays for the session to release after its proxy: see
+   [the bypass goes in first and comes out last](route-ownership.md#the-bypass-goes-in-first-and-comes-out-last).
+1. It clears the persisted record only once nothing is left unconfirmed, and while the bypass is in, leaves the record to
+   the bypass's guard. A command whose fate is unknown stays recorded for the next start to retry. That includes a
+   command that could not be spawned, even though it certainly did not run: see
    [checkpointing](route-ownership.md#checkpointing).
-1. It returns `Err(RoutingError::RouteSetup)`. No route guard is built, so no caller can report the tunnel up.
+1. It returns `Err(InstallFailure)`, carrying `RoutingError::RouteSetup` and the bypass's guard if the bypass went in. No
+   split guard is built, so no caller can report the tunnel up.
 
 A command that ran but did not confirm is the same failure. If `setup_routes` finishes without error but fewer routes are
 confirmed than `planned_routes(server_ip)` lists, `install_with` rolls back and returns `Err` too. A partial tunnel is

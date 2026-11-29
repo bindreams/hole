@@ -1814,7 +1814,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             return Err(ProxyError::Cancelled);
         }
         // Install the routes — NOW traffic starts flowing to the TUN.
-        let splits = session.hold_routes(routing.install(&tun_identity, server_ip, &gw_info)?);
+        let splits = session.hold_routes(routing.install(&tun_identity, server_ip, &gw_info))?;
         // The families `splits` itself confirmed landed; see `RoutesInstalled::routed_families`.
         let routed = splits.routed_families();
         info!(

@@ -129,7 +129,11 @@ fn install_over(dir: &Path) -> (Option<String>, bool) {
             std::mem::forget(routes);
             (None, ran.get())
         }
-        Err(e) => (Some(e.to_string()), ran.get()),
+        Err(e) => {
+            // A bypass guard's drop would run a real route command too.
+            std::mem::forget(e.bypass);
+            (Some(e.error.to_string()), ran.get())
+        }
     }
 }
 
@@ -450,8 +454,11 @@ fn a_checkpoint_refused_mid_install_fails_the_install_as_state_unreadable() {
     );
 
     match result {
-        Err(RoutingError::StateUnreadable { path: named }) => assert_eq!(named, path),
-        Err(other) => panic!("expected StateUnreadable, got: {other}"),
+        Err(InstallFailure {
+            error: RoutingError::StateUnreadable { path: named },
+            bypass: None,
+        }) => assert_eq!(named, path),
+        Err(other) => panic!("expected StateUnreadable with no bypass, got: {other:?}"),
         Ok(routes) => {
             std::mem::forget(routes);
             panic!("an install whose record turned unreadable must fail");
@@ -471,9 +478,6 @@ fn teardown_over_a_record_whose_read_fails_leaves_it_and_names_it() {
     let logs = logs_of(|| {
         // The delete is not confirmed, so the route would stay recorded.
         routing.rollback_and_record(
-            "hole-tun",
-            server(),
-            "en0",
             &[RouteId::SplitV4Low],
             persisted,
             vec![RouteId::ServerBypass],
@@ -675,9 +679,6 @@ fn teardown_with_no_record_is_silent() {
 /// A rollback that confirmed every delete: nothing is left to record.
 fn roll_back_everything(routing: &SystemRouting) {
     routing.rollback_and_record(
-        "hole-tun",
-        server(),
-        "en0",
         &[RouteId::SplitV4Low],
         state::RouteState {
             original_gateway: Some("192.168.1.1".parse().unwrap()),

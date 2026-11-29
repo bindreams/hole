@@ -72,9 +72,10 @@ one guard per kind (`InstalledRoutes`): the splits' guard, dropped while the TUN
 after the proxy has stopped. The stop always attempts the bypass delete then, whatever became of the splits. Both guards
 narrow one record, and the one that empties it removes the file.
 
-The rollback of a failed install runs while the proxy still runs, so it deletes the bypass only once no split is still
-recorded, and otherwise keeps it recorded for the next start. Crash recovery and the sweep before an install run with no
-proxy of the recorded session, and delete the bypass after the splits regardless.
+The rollback of a failed install also runs while the proxy still runs. It deletes the splits that went in, never the
+bypass, and hands the bypass's guard back with the error (`InstallFailure`). The session holds it like a stop's, and its
+teardown releases it after the proxy has stopped. Crash recovery and the sweep before an install delete a recorded
+group's bypass after its splits.
 
 ## The record
 
@@ -100,8 +101,7 @@ in a crash, `installed` names at most one route more than the table confirms: th
 that fails stops the install before the command runs, since a mutation Hole could not record is not run. Teardown and
 recovery have no pre-write: they rewrite the record after each command, narrowing it. A route is dropped from the record
 only once its delete is confirmed gone ([what counts as gone](#what-counts-as-gone)); one that is not confirmed, or whose
-command fails to spawn, stays recorded so the next start retries it, and nothing after it is skipped, except the bypass
-delete of a rollback ([the bypass goes in first and comes out last](#the-bypass-goes-in-first-and-comes-out-last)).
+command fails to spawn, stays recorded so the next start retries it, and nothing after it is skipped.
 
 A setup command that fails to spawn is the one case where the record is left naming a route Hole never installed. The
 pre-command write has already named the id, and `setup_routes` corrects the record after a failed command only when the
