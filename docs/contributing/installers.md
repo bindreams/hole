@@ -129,6 +129,15 @@ everything answers, minutes when a wait or a command runs to its bound.
 The machine must bind IPv6 on the tunnel's adapter: where it does not, the product makes the IPv6 split routes non-fatal,
 and the case fails on its route check.
 
+The last install before the upgrade checks what the person waits on
+({src}`msi-installer/tests/installed/test_bridge_children.py`): the `HoleBridge` service starts no `powershell.exe` and
+no `pnputil.exe` from its start until it answers the user's first request, nor from the user's `hole proxy stop` until
+the answer, for a full tunnel and for a SOCKS-only proxy. The module turns on process-creation auditing and reads the
+service's child processes from the Security log (event 4688); the machine's audit policy is put back afterwards. Each
+window ends with a process the test starts once the bridge has answered, and the read waits, for at most 2 minutes, until
+the log holds it. The full-tunnel stop must show the bridge's own route deletes, so a read that sees none of the
+bridge's children fails instead of passing.
+
 ```{warning}
 This installs Hole system-wide on the machine you run it on. Use a throwaway machine or virtual machine, not the one you
 work on.
@@ -141,7 +150,7 @@ cargo xtask run hole-msi-cleanup          # after an interrupted run
 ```
 
 It needs the MSI built beforehand (`cargo xtask build hole-msi`, or the one `MSI_UNDER_TEST` names), the repo's
-`node_modules`, and for the connect, member-access and full-tunnel cases `cargo build -p plugin-e2e --example ss_plugin_server` plus
+`node_modules`, and for the connect, member-access, full-tunnel and bridge-children cases `cargo build -p plugin-e2e --example ss_plugin_server` plus
 the `galoshes` and `ex-ray` builds `hole-msi` leaves (`cargo xtask build galoshes` alone builds both). The target builds none of these, so
 run `cargo xtask build frontend-build` once if `hole-msi` has not left `node_modules`. The run refuses to start, before
 it changes anything, when:

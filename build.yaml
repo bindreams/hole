@@ -201,6 +201,10 @@ targets:
     # dials out of the machine's real interface: it needs the internet,
     # and the machine's routes and DNS are the tunnel's for a few seconds.
     #
+    # The bridge-children case (test_bridge_children.py) turns on process-creation
+    # auditing and checks that a service start and a stop, full tunnel and
+    # SOCKS-only, start no PowerShell or `pnputil` before the bridge answers.
+    #
     # Run in this order: each file installs for itself, and the upgrade refuses a
     # machine with Hole on it (see test_upgrade.py).
     #
@@ -213,7 +217,7 @@ targets:
       - uv lock --check --offline --directory msi-installer
       - .github/scripts/retry.sh uv sync --directory msi-installer --group dev
       - uv run --directory msi-installer --group dev provision-e2e-tools
-    run: uv run --directory msi-installer --group dev pytest -v -s -m system_wide tests/installed/test_lifecycle.py tests/installed/test_cli_output.py tests/installed/test_connect.py tests/installed/test_member_access.py tests/installed/test_full_tunnel.py tests/installed/test_upgrade.py
+    run: uv run --directory msi-installer --group dev pytest -v -s -m system_wide tests/installed/test_lifecycle.py tests/installed/test_cli_output.py tests/installed/test_connect.py tests/installed/test_member_access.py tests/installed/test_full_tunnel.py tests/installed/test_bridge_children.py tests/installed/test_upgrade.py
 
   hole-msi-cleanup:
     # Uninstalls what an interrupted `hole-msi-install-tests` left (a step timeout
