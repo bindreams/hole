@@ -135,9 +135,10 @@ no `pnputil.exe` from a `HoleBridge` service start, through the user's first req
 a full tunnel and then of a SOCKS-only proxy. The module turns on process-creation auditing and reads, once at the end,
 every process `hole.exe` created from the Security log (event 4688); the machine's audit policy is put back afterwards.
 The run ends with a process the test starts under a name unique to the run, and the read waits, for at most 2 minutes,
-until the log holds it. That bound assumes the log records the processes created before it no later than it, which
-Windows does not document. The full-tunnel stop must show the bridge's own route commands, so a read that sees none of
-the bridge's children fails instead of passing.
+until the log holds it, then checks every record it got. It misses a process created before that one only if the log
+records it later, which Windows neither rules out nor documents. The read must hold a route command the bridge ran
+anywhere in the run, so a read that sees none of the bridge's children fails instead of passing. It also fails when the
+log has overwritten records written during the run.
 
 ```{warning}
 This installs Hole system-wide on the machine you run it on. Use a throwaway machine or virtual machine, not the one you

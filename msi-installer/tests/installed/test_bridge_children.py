@@ -10,10 +10,10 @@ The bridge has no reason to start either program at any time, so the test reads 
 service start to the last stop, every process the installed `hole.exe` created. The processes are read from Windows'
 Security log: the module turns on process-creation auditing (event 4688) and puts the machine's audit policy back
 afterwards. The creator is matched by its image path, which a reused pid cannot fake. The run ends with a process of the
-test's own under a name unique to the run, and the read waits until the log holds it. That bounds the read only if the
-log records every process created before the end process no later than the end process itself. Windows documents no
-order for these records: this is assumed, unmeasured. The route commands of the full-tunnel stop show that the read
-sees the bridge's children at all.
+test's own under a name unique to the run, and the read waits until the log holds it, then checks every record it got,
+the ones after the end process included. It misses a process created before the end process only if the log records
+that process later than the end process. Windows documents no order for these records: this is assumed, unmeasured.
+Any route command in the run shows that the read sees the bridge's children at all.
 
 The far side is the `ss_plugin_server` example with no plugin, as in `test_full_tunnel.py`: it needs the example built
 (`cargo build -p plugin-e2e --example ss_plugin_server`). No page is fetched.
@@ -47,7 +47,7 @@ MSIEXEC_LOG_STEM = "msi-bridge-children"
 HOLE_EXE = BIN_DIR / "hole.exe"
 # Image names, compared case-insensitively, that the bridge may never start.
 FORBIDDEN = ("powershell.exe", "pnputil.exe")
-# What the bridge runs to delete a split route on Windows.
+# What the bridge runs to change routes on Windows: the read must hold one from anywhere in the run.
 ROUTE_COMMANDS = ("netsh.exe", "route.exe")
 
 # `auditpol`'s "Process Creation" subcategory, by GUID: its name is localized.
@@ -66,9 +66,11 @@ class Created:
     """One process-creation record."""
 
     record: int
-    pid: int
-    # The creator's image path: `Path` compares it case-insensitively on Windows.
-    creator: Path
+    pid: int | None
+    # The creator's image path, `None` where the record has none: `Path` compares it case-insensitively on Windows.
+    creator: Path | None
+    creator_pid: int | None
+    # Empty where the record has none.
     image: str
 
     @property
@@ -89,16 +91,18 @@ $rows = foreach ($e in $events) {
     $data = @{}
     foreach ($d in ([xml]$e.ToXml()).Event.EventData.Data) { if ($d.Name) { $data[$d.Name] = $d.'#text' } }
     [pscustomobject]@{
-        record = $e.RecordId; pid = $data.NewProcessId; creator = $data.ParentProcessName; image = $data.NewProcessName
+        record = $e.RecordId; pid = $data.NewProcessId; creator = $data.ParentProcessName
+        creator_pid = $data.ProcessId; image = $data.NewProcessName
     }
 }
 ConvertTo-Json -InputObject @($rows) -Compress
 """
 
-_NEWEST_RECORD = """
+# `HOLE_OLDEST` is `1` for the oldest record, empty for the newest.
+_EDGE_RECORD = """
 $ErrorActionPreference = 'Stop'
 try {
-    (Get-WinEvent -LogName Security -MaxEvents 1).RecordId
+    (Get-WinEvent -LogName Security -MaxEvents 1 -Oldest:($env:HOLE_OLDEST -eq '1')).RecordId
 } catch {
     if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw }
     0
@@ -122,31 +126,56 @@ def _pwsh(script: str, env: dict[str, str] | None = None) -> str:
 
 
 def newest_record() -> int:
-    return int(_pwsh(_NEWEST_RECORD).strip())
+    """The newest record's id, 0 when the log is empty."""
+    return int(_pwsh(_EDGE_RECORD, {"HOLE_OLDEST": ""}).strip())
+
+
+def oldest_record() -> int:
+    """The oldest record's id, 0 when the log is empty."""
+    return int(_pwsh(_EDGE_RECORD, {"HOLE_OLDEST": "1"}).strip())
+
+
+def _process_id(value: str | None) -> int | None:
+    # Hexadecimal (`0x1a2c`).
+    return None if value is None else int(value, 16)
 
 
 def created_after(record: int) -> list[Created]:
     rows = json.loads(_pwsh(_READ_CREATED, {"HOLE_AFTER": str(record)}) or "[]")
-    # The process id is hexadecimal (`0x1a2c`).
-    return [Created(int(r["record"]), int(r["pid"], 16), Path(r["creator"]), r["image"]) for r in rows]
+    return [
+        Created(
+            record=int(r["record"]),
+            pid=_process_id(r["pid"]),
+            creator=Path(r["creator"]) if r["creator"] else None,
+            creator_pid=_process_id(r["creator_pid"]),
+            image=r["image"] or "",
+        )
+        for r in rows
+    ]
 
 
 def created_until_now(after: int) -> list[Created]:
-    """Every process created since record `after` and before a process this test starts now, oldest first.
+    """Every process recorded since record `after`, once the log holds a process this test starts now; oldest first.
 
     That process is a copy of `cmd.exe` under a name unique to this call, so no other record carries its name. Fails
-    when the log has not recorded it within `AUDIT_RECORD_SECONDS`.
+    when the log has not recorded it within `AUDIT_RECORD_SECONDS`, or has overwritten a record after `after`.
     """
-    with tempfile.TemporaryDirectory() as folder:
+    # A scanner may still hold the copy after it exits; a leftover in the temporary folder is harmless.
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
         end = Path(folder) / f"hole-bridge-children-end-{uuid.uuid4().hex}.exe"
         shutil.copyfile(Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe", end)
         subprocess.run([str(end), "/d", "/c", "exit 0"], check=True)
     deadline = time.monotonic() + AUDIT_RECORD_SECONDS
     while True:
         created = created_after(after)
-        mark = next((c for c in created if c.name == end.name.casefold()), None)
-        if mark is not None:
-            return sorted((c for c in created if c.record < mark.record), key=lambda c: c.record)
+        if any(c.name == end.name.casefold() for c in created):
+            # Read after the records: the oldest id only grows, so this also held when they were read.
+            oldest = oldest_record()
+            assert oldest <= after + 1, (
+                f"the Security log overwrote records after {after} (its oldest is now {oldest}), "
+                "so the read may have missed processes: enlarge the log"
+            )
+            return sorted(created, key=lambda c: c.record)
         assert time.monotonic() < deadline, (
             f"the Security log did not record this test's own process ({end.name}) within {AUDIT_RECORD_SECONDS}s: "
             "process-creation auditing is not on"
@@ -216,16 +245,19 @@ def disconnect(member: UnelevatedMember, tunnel_mode: str) -> None:
 def test_the_bridge_starts_no_powershell_or_pnputil_from_its_start_to_its_last_stop(member: UnelevatedMember):
     assert_only_the_bridges_grant_admits(member.recorded("version"))
     after = newest_record()
-    answer_after_a_service_start(member)
-    for tunnel_mode in ("full", "socks-only"):
-        disconnect(member, tunnel_mode)
-    started = [c for c in created_until_now(after) if c.creator == HOLE_EXE]
-    lines = [f"  {c.image} (pid {c.pid})" for c in started] or ["  (none)"]
-    print("\n".join([f"=== processes {HOLE_EXE} started ===", *lines]), flush=True)
-    # Today the route commands are the bridge's only children in this run. bindreams/hole#1430 replaces them with API
+    try:
+        answer_after_a_service_start(member)
+        for tunnel_mode in ("full", "socks-only"):
+            disconnect(member, tunnel_mode)
+    finally:
+        # Read even when a step failed: what ran until then is still the answer.
+        started = [c for c in created_until_now(after) if c.creator == HOLE_EXE]
+        lines = [f"  {c.image} (pid {c.pid}, created by pid {c.creator_pid})" for c in started] or ["  (none)"]
+        print("\n".join([f"=== processes {HOLE_EXE} (bridge or CLI) started ===", *lines]), flush=True)
+    # Today route commands are the bridge's only children in this run. bindreams/hole#1430 replaces them with API
     # calls; this then needs another child the bridge is known to start.
     assert any(c.name in ROUTE_COMMANDS for c in started), (
-        "the read saw none of the bridge's route commands, so it would not see a PowerShell either"
+        "the read saw no route command anywhere in the run, so it would not see a PowerShell either"
     )
-    forbidden = [c.image for c in started if c.name in FORBIDDEN]
-    assert not forbidden, f"the bridge started {', '.join(forbidden)}: the person waited on it"
+    forbidden = [f"{c.image} (created by pid {c.creator_pid})" for c in started if c.name in FORBIDDEN]
+    assert not forbidden, f"hole.exe (bridge or CLI) started {', '.join(forbidden)}: the person waited on it"
