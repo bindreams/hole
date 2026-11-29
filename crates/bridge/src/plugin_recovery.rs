@@ -122,7 +122,7 @@ pub(crate) fn reap_loaded_with(
     let mut all_accounted = true;
     for record in &state.plugins {
         let id = match restore(record) {
-            Err(e) if settles_the_record(&e) => {
+            Err(e) if hole_common::identity_record::refuses_the_record(&e) => {
                 // Accounted: a foreign-platform / foreign-boot-session record can
                 // never name a killable process on this host, so keeping the file
                 // for it would litter forever.
@@ -193,34 +193,6 @@ pub(crate) fn reap_loaded_with(
             file = plugin_state::STATE_FILE_NAME,
             "keeping the unaccounted records in the plugin state file for the next start"
         );
-    }
-}
-
-/// Whether a failed restore SETTLES the record: the refusal is about the
-/// record's own contents, so no later start on this host could restore it and
-/// keeping the file for it would litter forever.
-///
-/// `ScopeUnreadable` is the one record error that is not about the contents —
-/// this host's boot session momentarily could not be read, raised before the
-/// record is validated at all — so an otherwise perfectly restorable record
-/// lands here. It, and any error that is not a record error, leave the record
-/// unsettled. Both `Error` and `RecordErrorKind` are `#[non_exhaustive]`; a kind
-/// cosca adds later reads as unsettled, which keeps the file rather than
-/// forgetting a live plugin.
-fn settles_the_record(e: &cosca::error::Error) -> bool {
-    use cosca::error::RecordErrorKind as K;
-    match e {
-        cosca::error::Error::IdentityRecord { kind, .. } => matches!(
-            kind,
-            K::UnknownVersion
-                | K::ForeignPlatform
-                | K::InvalidPid
-                | K::ForeignBootSession
-                | K::MissingBootSession
-                | K::ForeignPidNamespace
-                | K::MissingPidNamespace
-        ),
-        _ => false,
     }
 }
 

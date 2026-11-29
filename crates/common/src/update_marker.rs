@@ -32,9 +32,9 @@ pub const MARKER_FILE: &str = "update-in-progress.json";
 pub enum Marker {
     Absent,
     /// A marker file EXISTS but its driver cannot be identified — a regular file
-    /// that could not be opened, an unparseable body, or a version this build
-    /// does not know, of the marker or of its driver's identity record. A
-    /// cutover claim either way.
+    /// that could not be opened, an unparseable body, a marker version this build
+    /// does not know, or a driver identity record cosca refuses for its contents
+    /// (its version, platform or pid, among others). A cutover claim either way.
     Unreadable,
     /// Whether a marker exists could not be established: the directory did not
     /// open, the name holds something that is not a regular file, or the name
@@ -153,16 +153,19 @@ pub fn read(log_dir: &Path) -> Marker {
 fn marker_of(loaded: Loaded<MarkerInfo>) -> Marker {
     match loaded {
         Loaded::Absent => Marker::Absent,
-        // A driver record of another version than cosca restores names nothing this build can assess, as a marker of
-        // another version does: the previous release stamps one.
-        Loaded::Current { value, .. } if value.driver.version != cosca::identity::RECORD_VERSION => {
-            tracing::warn!(
-                record_version = value.driver.version,
-                "the update marker's driver is an identity record of a version this build does not read"
-            );
-            Marker::Unreadable
-        }
-        Loaded::Current { value, .. } => Marker::Present(value),
+        // A driver record cosca refuses for its contents names nothing this build can assess, as a marker of another
+        // version does. The previous release stamps one (record version 1); the limit that leaves is stated in
+        // docs/contributing/architecture/update-cutover.md, and a later cosca record bump is the same case.
+        Loaded::Current { value, .. } => match cosca::identity::ProcessId::try_from(&value.driver) {
+            Err(e) if crate::identity_record::refuses_the_record(&e) => {
+                tracing::debug!(
+                    error = &e as &dyn std::error::Error,
+                    "the update marker's driver is an identity record this build refuses"
+                );
+                Marker::Unreadable
+            }
+            _ => Marker::Present(value),
+        },
         Loaded::Obsolete { .. } => Marker::Unreadable,
         Loaded::Newer { .. } => Marker::Unreadable,
         Loaded::Corrupt { .. } => Marker::Unreadable,
@@ -230,10 +233,11 @@ impl std::error::Error for NoMarkerToStamp {}
 /// initiator stamps the frozen child's identity here so the marker names the
 /// driver, not the initiator.
 ///
-/// Anything but [`Marker::Present`] is an `Err`. Succeeding would leave the
-/// marker naming the INITIATOR, which the cutover then stops — and the GUI
-/// resolves that identity as dead and reports a failed update on a successful
-/// one. Failing costs nothing: the caller kills the still-suspended child and
+/// Anything but a current-schema marker is an `Err`; its driver record is not
+/// looked at, so one cosca refuses (which reads as [`Marker::Unreadable`]) is
+/// replaced. Succeeding would leave the marker naming the INITIATOR, which the
+/// cutover then stops — and the GUI resolves that identity as dead and reports a
+/// failed update on a successful one. Failing costs nothing: the caller kills the still-suspended child and
 /// clears the marker, so no cutover is claimed.
 pub fn stamp_driver(log_dir: &Path, driver: &cosca::identity::ProcessIdRecord) -> io::Result<()> {
     let (_, outcome) = marker_file(log_dir)

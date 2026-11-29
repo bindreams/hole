@@ -2,20 +2,15 @@ use super::*;
 use util::dir::testing::{plant_link, runner_is_the_system, user_dir, SystemScratch};
 use util::versioned_file::CreateOutcome;
 
-/// A marker naming a chosen pid. Synthetic, so a test can pick the pid it
-/// discriminates on; inert data, so a `Windows` record builds on every host.
+/// A marker naming a chosen pid. Synthetic, so a test can pick the pid it discriminates on; of this host's platform and
+/// scope, so cosca would restore it here.
 fn info(pid: u32) -> MarkerInfo {
-    MarkerInfo {
-        driver: cosca::identity::ProcessIdRecord {
-            version: cosca::identity::RECORD_VERSION,
-            platform: cosca::identity::Platform::Windows,
-            pid,
-            token: 133_700_000_000_000_000,
-            boot_id: None,
-            pid_ns: None,
-            token_kind: None,
-        },
-    }
+    let mut driver = cosca::identity::ProcessId::current()
+        .to_record()
+        .expect("persist this process's identity");
+    driver.pid = pid;
+    driver.token = 133_700_000_000_000_000;
+    MarkerInfo { driver }
 }
 
 /// The marker's payload, or a failure naming which arm answered instead.
@@ -295,6 +290,31 @@ fn a_driver_record_of_a_newer_version_reads_unreadable() {
     assert!(matches!(read(dir.path()), Marker::Unreadable), "{:?}", read(dir.path()));
 }
 
+#[skuld::test]
+fn a_driver_record_cosca_refuses_for_its_contents_reads_unreadable() {
+    // Each is a current-schema marker whose driver record cosca refuses for what the record holds, not for anything
+    // about this host: no driver it names can be assessed here.
+    let mut invalid_pid = info(4242);
+    invalid_pid.driver.pid = 0;
+    let mut foreign = info(4242);
+    foreign.driver.platform = cosca::identity::Platform::Other("plan9".into());
+
+    for (case, marker) in [
+        ("a pid that names no process", invalid_pid),
+        ("another platform", foreign),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        claim(dir.path(), &marker, None).unwrap();
+
+        assert!(
+            matches!(read(dir.path()), Marker::Unreadable),
+            "{case}: {:?}",
+            read(dir.path())
+        );
+        assert!(is_present(dir.path()), "{case}: it is still a cutover claim");
+    }
+}
+
 #[cfg(unix)]
 #[skuld::test]
 fn claim_writes_mode_0644() {
@@ -334,7 +354,16 @@ fn wire_form_v3() {
     // a contract with the previous release, which declares `deny_unknown_fields`: exactly `version` and `driver`. The
     // driver is cosca's identity record at the version this build restores (2 since cosca 0.7).
     let dir = tempfile::tempdir().unwrap();
-    claim(dir.path(), &info(4242), None).unwrap();
+    let driver = cosca::identity::ProcessIdRecord {
+        version: cosca::identity::RECORD_VERSION,
+        platform: cosca::identity::Platform::Windows,
+        pid: 4242,
+        token: 133_700_000_000_000_000,
+        boot_id: None,
+        pid_ns: None,
+        token_kind: None,
+    };
+    claim(dir.path(), &MarkerInfo { driver }, None).unwrap();
 
     let bytes = std::fs::read(dir.path().join(MARKER_FILE)).unwrap();
     let on_disk: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
@@ -365,8 +394,9 @@ fn a_v2_marker_reads_as_unreadable() {
 }
 
 #[skuld::test]
-fn stamp_driver_refuses_anything_but_a_present_marker() {
-    // Pins [`stamp_driver`]'s contract: nothing but `Present` may be stamped, and a refusal leaves the file as it was.
+fn stamp_driver_refuses_anything_but_a_current_schema_marker() {
+    // Pins [`stamp_driver`]'s contract: nothing but a current-schema marker may be stamped, and a refusal leaves the
+    // file as it was.
     let newer = br#"{"version":99,"driver":{}}"#.as_slice();
     let absent = tempfile::tempdir().unwrap();
     let refused = stamp_driver(absent.path(), &info(1).driver).expect_err("an absent marker must fail the stamp");

@@ -860,16 +860,12 @@ async fn update_failed_clears_when_marker_gone() {
     );
 }
 
-// The previous release stamps its driver at an identity-record version this build refuses. A driver nothing can
-// assess holds the mask for good in a wedge, so the marker must surface the failure instead.
-#[skuld::test]
-async fn wedge_with_a_driver_record_of_another_version_surfaces_failure() {
-    let dir = tempfile::tempdir().unwrap();
-    let previous = r#"{"version":3,"driver":{"v":1,"platform":"windows","pid":4242,"token":"133700000000000000"}}"#;
-    std::fs::write(dir.path().join(hole_common::update_marker::MARKER_FILE), previous).unwrap();
+/// A wedged cutover (bridge unreachable) under a marker whose driver record cosca refuses, read through the production
+/// driver liveness: a driver nothing can assess would hold the mask for good, so the failure must surface instead.
+async fn assert_wedge_surfaces_failure(case: &str, dir: &std::path::Path) {
     let link = super::BridgeLink::with_service_log_dir_and_liveness(
         "/nonexistent/socket".into(),
-        dir.path().to_path_buf(),
+        dir.to_path_buf(),
         noop_hook(),
         super::production_driver_liveness(),
     );
@@ -878,8 +874,28 @@ async fn wedge_with_a_driver_record_of_another_version_surfaces_failure() {
     let s = link.cell().snapshot();
     assert!(
         !s.running && s.error.as_deref() == Some(super::UPDATE_FAILED),
-        "a wedged cutover whose driver this build cannot read must report the failed update; got {s:?}"
+        "{case}: a wedged cutover whose driver this build cannot read must report the failed update; got {s:?}"
     );
+}
+
+// The previous release stamps its driver at an identity-record version this build refuses.
+#[skuld::test]
+async fn wedge_with_a_driver_record_of_another_version_surfaces_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let previous = r#"{"version":3,"driver":{"v":1,"platform":"windows","pid":4242,"token":"133700000000000000"}}"#;
+    std::fs::write(dir.path().join(hole_common::update_marker::MARKER_FILE), previous).unwrap();
+    assert_wedge_surfaces_failure("record v1", dir.path()).await;
+}
+
+#[skuld::test]
+async fn wedge_with_a_driver_record_whose_pid_names_no_process_surfaces_failure() {
+    let mut driver = cosca::identity::ProcessId::current()
+        .to_record()
+        .expect("persist this process's identity");
+    driver.pid = 0;
+    let dir = tempfile::tempdir().unwrap();
+    hole_common::update_marker::claim(dir.path(), &marker_naming(driver), None).unwrap();
+    assert_wedge_surfaces_failure("pid 0", dir.path()).await;
 }
 
 // reload_if_running Status leg also surfaces the wedge.
