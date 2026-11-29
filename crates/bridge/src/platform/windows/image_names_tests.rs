@@ -6,7 +6,7 @@ use super::{ImageFileKind, ImageNames};
 fn hole() -> ImageNames {
     ImageNames {
         long: OsString::from("hole.exe"),
-        short: OsString::from("HOLE~1.EXE"),
+        short: Some(OsString::from("HOLE~1.EXE")),
         leftover_aliases: vec![OsString::from("HOLEEX~1.1"), OsString::from("HOLEEX~2.OLD")],
     }
 }
@@ -25,7 +25,7 @@ fn a_name_is_the_image_or_a_leftover_by_the_long_name_ignoring_case() {
         ("HOLEEX~1.1", Some(Leftover)),
         ("holeex~2.old", Some(Leftover)),
         ("HOLEEX~3.OLD", None),
-        // The alias names the image only: an update's rename gives a leftover the long name.
+        // A leftover is the long name's, or its own alias: the image's alias with `.old-` names nothing.
         ("HOLE~1.EXE.old-0.7.1", None),
         ("hole.exe.old", None),
         ("hole.exe.older-0.7.1", None),
@@ -40,7 +40,7 @@ fn a_name_is_the_image_or_a_leftover_by_the_long_name_ignoring_case() {
     }
 }
 
-/// A folder entry that cannot be read is skipped: the leftovers after it are still found.
+/// A folder entry that cannot be read is carried as a failure: the leftovers after it are still found.
 #[skuld::test]
 fn an_unreadable_entry_does_not_hide_the_leftovers_after_it() {
     let dir = Path::new(r"C:\Program Files\hole\bin");
@@ -54,5 +54,13 @@ fn an_unreadable_entry_does_not_hide_the_leftovers_after_it() {
 
     let got = hole().leftovers_among(entries);
 
-    assert_eq!(got, [dir.join("hole.exe.old-0.6.0"), dir.join("HOLE.EXE.OLD-0.7.1")]);
+    assert_eq!(
+        got.paths,
+        [dir.join("hole.exe.old-0.6.0"), dir.join("HOLE.EXE.OLD-0.7.1")]
+    );
+    assert!(
+        matches!(got.failures[..], [super::LeftoverFailure::Entry(ref error)] if error.raw_os_error() == Some(5)),
+        "{:?}",
+        got.failures
+    );
 }

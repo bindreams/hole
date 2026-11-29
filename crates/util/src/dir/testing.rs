@@ -40,24 +40,33 @@ pub fn state_dir_linked_to_a_system_folder(base: &Path) -> PathBuf {
     link
 }
 
-/// A folder nobody may add a file or a subfolder to, until the guard drops: the state of a `ProgramData` folder whose
-/// ACL a machine tightened, which a reader can still read from. Windows only; on unix an open directory carries no
-/// such right.
+/// A folder whose access is denied to everyone in part, until the guard drops. Windows only; on unix an open
+/// directory carries no such rights.
 #[cfg(windows)]
-#[must_use = "the folder is writable again when this drops"]
-pub struct AddDenied(PathBuf);
+#[must_use = "the folder's access is restored when this drops"]
+pub struct Denied(PathBuf);
 
 #[cfg(windows)]
-impl AddDenied {
-    /// `*S-1-1-0` is Everyone; `WD` adds a file, `AD` a subfolder.
-    pub fn to(dir: &Path) -> AddDenied {
-        platform::icacls(dir, &["/deny", "*S-1-1-0:(WD,AD)"]);
-        AddDenied(dir.to_path_buf())
+impl Denied {
+    /// Nobody may add a file or a subfolder to `dir`: the state of a `ProgramData` folder whose ACL a machine
+    /// tightened, which a reader can still read from. `*S-1-1-0` is Everyone; `WD` adds a file, `AD` a subfolder.
+    pub fn adding(dir: &Path) -> Denied {
+        Denied::to(dir, "*S-1-1-0:(WD,AD)")
+    }
+
+    /// Nobody may list `dir` (`RD`), so no name in it can be looked up by a listing, as `GetShortPathNameW` does.
+    pub fn listing(dir: &Path) -> Denied {
+        Denied::to(dir, "*S-1-1-0:(RD)")
+    }
+
+    fn to(dir: &Path, ace: &str) -> Denied {
+        platform::icacls(dir, &["/deny", ace]);
+        Denied(dir.to_path_buf())
     }
 }
 
 #[cfg(windows)]
-impl Drop for AddDenied {
+impl Drop for Denied {
     fn drop(&mut self) {
         platform::icacls(&self.0, &["/remove:d", "*S-1-1-0"]);
     }

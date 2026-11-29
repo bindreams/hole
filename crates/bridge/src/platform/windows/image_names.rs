@@ -35,10 +35,33 @@ pub(crate) enum ImageFileKind {
 pub(crate) struct ImageNames {
     /// The image's long file name.
     long: OsString,
-    /// Its 8.3 alias: the long name again where the volume keeps none.
-    short: OsString,
+    /// Its 8.3 alias, the long name again where the volume keeps none; `None` where no file was read
+    /// ([`by_long_name`](Self::by_long_name)).
+    short: Option<OsString>,
     /// The 8.3 aliases of its leftovers ([`with_aliases_of`](Self::with_aliases_of)).
     leftover_aliases: Vec<OsString>,
+}
+
+/// The leftovers beside an image, and each failure to tell or ask about one. None of these fails a pass: only the
+/// image's own names may, and the pass reports these once it has ended what it could.
+#[must_use]
+#[derive(Debug, Default)]
+pub(crate) struct Leftovers {
+    pub(crate) paths: Vec<PathBuf>,
+    pub(crate) failures: Vec<LeftoverFailure>,
+}
+
+/// A failure to tell the leftovers of an image, or to ask about one.
+#[derive(Debug, thiserror::Error)]
+pub enum LeftoverFailure {
+    #[error("the folder of the image could not be listed: {0}")]
+    List(io::Error),
+    #[error("an entry of the folder of the image could not be read: {0}")]
+    Entry(io::Error),
+    #[error("the 8.3 alias of {} could not be read: {error}", .file.to_string_lossy())]
+    Alias { file: OsString, error: io::Error },
+    #[error("the Restart Manager could not be asked about {}: {error}", .file.to_string_lossy())]
+    Register { file: OsString, error: io::Error },
 }
 
 /// What follows the long name in a leftover's name, before its version.
@@ -49,7 +72,7 @@ impl ImageNames {
     pub(crate) fn of(image: &Path) -> io::Result<Self> {
         Ok(Self {
             long: named(image, Conversion::Long)?,
-            short: named(image, Conversion::Short)?,
+            short: Some(named(image, Conversion::Short)?),
             leftover_aliases: Vec::new(),
         })
     }
@@ -59,66 +82,77 @@ impl ImageNames {
     pub(crate) fn by_long_name(long: &OsStr) -> Self {
         Self {
             long: long.to_os_string(),
-            short: long.to_os_string(),
+            short: None,
             leftover_aliases: Vec::new(),
         }
     }
 
     /// These names, with the 8.3 alias of each of `leftovers` naming that leftover. One gone since it was listed has
-    /// none: nothing runs it.
-    pub(crate) fn with_aliases_of(mut self, leftovers: &[PathBuf]) -> io::Result<Self> {
-        for leftover in leftovers {
-            match converted(leftover, Conversion::Short) {
-                Ok(alias) => self.leftover_aliases.push(file_name(&alias)?),
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(Conversion::Short.call().failed_with(&error)),
+    /// none: nothing runs it. An alias that cannot be read is a failure `leftovers` carries.
+    pub(crate) fn with_aliases_of(mut self, leftovers: &mut Leftovers) -> Self {
+        for leftover in &leftovers.paths {
+            let alias = match converted(leftover, Conversion::Short) {
+                Ok(alias) => file_name(&alias),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) => Err(Conversion::Short.call().failed_with(&error)),
+            };
+            match alias {
+                Ok(alias) => self.leftover_aliases.push(alias),
+                Err(error) => leftovers.failures.push(LeftoverFailure::Alias {
+                    file: leftover.file_name().unwrap_or_default().to_os_string(),
+                    error,
+                }),
             }
         }
-        Ok(self)
+        self
     }
 
     /// What `name`, a file name, is to the image, if anything.
     pub(crate) fn kind_of(&self, name: &OsStr) -> Option<ImageFileKind> {
-        let name: Vec<u16> = name.encode_wide().collect();
-        let long: Vec<u16> = self.long.encode_wide().collect();
-        if same(&name, &long) || same(&name, &self.short.encode_wide().collect::<Vec<u16>>()) {
+        let name = wide(name);
+        let long = wide(&self.long);
+        if same(&name, &long) || self.short.as_deref().is_some_and(|short| same(&name, &wide(short))) {
             return Some(ImageFileKind::Image);
         }
         let prefix: Vec<u16> = long.into_iter().chain(LEFTOVER.encode_utf16()).collect();
         let leftover = name.get(..prefix.len()).is_some_and(|start| same(start, &prefix))
-            || self
-                .leftover_aliases
-                .iter()
-                .any(|alias| same(&name, &alias.encode_wide().collect::<Vec<u16>>()));
+            || self.leftover_aliases.iter().any(|alias| same(&name, &wide(alias)));
         leftover.then_some(ImageFileKind::Leftover)
     }
 
-    /// The leftovers of the image beside `image`. An entry of the folder that cannot be read is logged and skipped.
-    pub(crate) fn leftovers_beside(&self, image: &Path) -> io::Result<Vec<PathBuf>> {
-        let dir = image
+    /// The leftovers of the image beside `image`. A folder that cannot be listed, or an entry of it that cannot be
+    /// read, is a failure the value carries; the entries after it are still read.
+    pub(crate) fn leftovers_beside(&self, image: &Path) -> Leftovers {
+        let listed = image
             .parent()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the image path names no folder"))?;
-        Ok(self.leftovers_among(std::fs::read_dir(dir)?.map(|entry| entry.map(|entry| entry.path()))))
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the image path names no folder"))
+            .and_then(std::fs::read_dir);
+        match listed {
+            Ok(entries) => self.leftovers_among(entries.map(|entry| entry.map(|entry| entry.path()))),
+            Err(error) => Leftovers {
+                paths: Vec::new(),
+                failures: vec![LeftoverFailure::List(error)],
+            },
+        }
     }
 
     /// The leftovers among `entries`, a folder's listing.
-    fn leftovers_among(&self, entries: impl IntoIterator<Item = io::Result<PathBuf>>) -> Vec<PathBuf> {
-        entries
-            .into_iter()
-            .filter_map(|entry| match entry {
-                Ok(path) => path
-                    .file_name()
-                    .is_some_and(|name| self.kind_of(name) == Some(ImageFileKind::Leftover))
-                    .then_some(path),
-                Err(error) => {
-                    tracing::warn!(
-                        error = &error as &dyn std::error::Error,
-                        "a folder entry could not be read: skipped"
-                    );
-                    None
+    fn leftovers_among(&self, entries: impl IntoIterator<Item = io::Result<PathBuf>>) -> Leftovers {
+        let mut leftovers = Leftovers::default();
+        for entry in entries {
+            match entry {
+                Ok(path) => {
+                    if path
+                        .file_name()
+                        .is_some_and(|name| self.kind_of(name) == Some(ImageFileKind::Leftover))
+                    {
+                        leftovers.paths.push(path);
+                    }
                 }
-            })
-            .collect()
+                Err(error) => leftovers.failures.push(LeftoverFailure::Entry(error)),
+            }
+        }
+        leftovers
     }
 }
 
@@ -126,6 +160,10 @@ impl ImageNames {
 fn same(a: &[u16], b: &[u16]) -> bool {
     // SAFETY: both slices are live for the call.
     unsafe { CompareStringOrdinal(a, b, true) == CSTR_EQUAL }
+}
+
+fn wide(name: &OsStr) -> Vec<u16> {
+    name.encode_wide().collect()
 }
 
 fn file_name(path: &Path) -> io::Result<OsString> {

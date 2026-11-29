@@ -141,7 +141,7 @@ fn load_reads_a_folder_nobody_may_add_to() {
     let dir = dir();
     let file = VersionedFile::<OsRecordFile>::new(dir.path());
     file.store(&record("one"), &DefaultPlacement::default()).unwrap();
-    let _denied = crate::dir::testing::AddDenied::to(dir.path());
+    let _denied = crate::dir::testing::Denied::adding(dir.path());
 
     assert!(matches!(file.load(), Loaded::Current { value, .. } if value == record("one")));
 }

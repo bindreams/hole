@@ -753,7 +753,7 @@ fn a_symlink_at_the_marker_claims_no_cutover() {
 fn a_marker_in_a_folder_nobody_may_add_to_is_still_read() {
     let tmp = tempfile::tempdir().unwrap();
     claim(tmp.path(), &info(4242), None).unwrap();
-    let _denied = util::dir::testing::AddDenied::to(tmp.path());
+    let _denied = util::dir::testing::Denied::adding(tmp.path());
 
     assert_eq!(present(tmp.path()), restored(&info(4242)));
 }

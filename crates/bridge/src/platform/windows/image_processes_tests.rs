@@ -8,7 +8,10 @@ use windows::Win32::System::RestartManager::{
 };
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE};
 
-use super::{end_processes_listed_by, is_ended, EndProcessesError, FileUsers, ImageNames, ImageUsers};
+use super::{
+    end_processes_listed_by, is_ended, EndProcessesError, FileUsers, ImageNames, ImageUsers, LeftoverFailure,
+    Leftovers, Unfinished,
+};
 use crate::disable_record::Stamp;
 use crate::platform::os::process_access::RETIREMENT_HOLD_ACCESS;
 use crate::service_scm::call_error::{win32_call_error, Win32Call, Win32CallError};
@@ -116,16 +119,19 @@ fn a_listed_process_that_cannot_be_opened_fails_the_pass_after_the_others_are_en
         "precondition: this caller can still open the refused child"
     );
 
-    let got = end_processes_listed_by(&mut listed(&[&refused, &running]));
+    let got = end_processes_listed_by(&mut listed(&[&refused, &running]), Vec::new());
 
     match got {
-        Err(EndProcessesError::Unprobed(found)) => assert_eq!(
-            found,
-            [Undetermined {
-                pid: refused.pid(),
-                code: Some(5)
-            }]
-        ),
+        Err(EndProcessesError::Unfinished(Unfinished { unprobed, leftovers })) => {
+            assert_eq!(
+                unprobed,
+                [Undetermined {
+                    pid: refused.pid(),
+                    code: Some(5)
+                }]
+            );
+            assert!(leftovers.is_empty(), "{leftovers:?}");
+        }
         other => panic!("the pass did not fail on the process it could not open: {other:?}"),
     }
     // The later child first: a child holds the control sockets of those spawned before it.
@@ -153,13 +159,13 @@ fn a_process_that_cannot_be_ended_is_reported_after_every_other_is_ended() {
         "precondition: this caller can still end the refused child"
     );
 
-    let got = end_processes_listed_by(&mut listed(&[&refused, &running]));
+    let got = end_processes_listed_by(&mut listed(&[&refused, &running]), Vec::new());
 
     match got {
-        Err(EndProcessesError::Exit { error, unprobed }) => {
+        Err(EndProcessesError::Exit { error, left }) => {
             let typed = win32_call_error(&error).expect("the failure is typed");
             assert_eq!((typed.call, typed.code), (Win32Call::OpenProcess, 5), "{error}");
-            assert_eq!(unprobed, [], "every process was told");
+            assert_eq!(left.unprobed, [], "every process was told");
         }
         other => panic!("the pass did not fail on the process it could not end: {other:?}"),
     }
@@ -184,12 +190,65 @@ fn a_leftover_deleted_before_it_is_asked_about_is_skipped() {
 
     let names = ImageNames::of(&image).expect("the image's names");
 
-    let got = super::end_processes_using(&image, names, vec![gone]);
+    let got = super::end_processes_using(
+        &image,
+        names,
+        Leftovers {
+            paths: vec![gone],
+            failures: Vec::new(),
+        },
+    );
 
     assert!(
         matches!(got, Ok(super::EndReport { exited: 0, .. })),
         "a deleted leftover failed the pass: {got:?}"
     );
+}
+
+/// A leftover whose alias cannot be read, though it exists, does not keep the pass from ending the processes running
+/// the image: the failure is reported once they are ended.
+#[skuld::test]
+fn a_leftover_whose_alias_cannot_be_read_is_reported_after_the_image_s_processes_are_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("parked.exe");
+    std::fs::copy(std::env::current_exe().expect("current_exe"), &image).unwrap();
+    let mut running = EchoChild::spawn_from(&image);
+    let locked = dir.path().join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    let unreadable = locked.join("parked.exe.old-0.0.1");
+    std::fs::write(&unreadable, b"leftover").unwrap();
+    // A folder nobody may list: the alias read of a file in it is refused (`ERROR_ACCESS_DENIED`), not "not found".
+    let _denied = util::dir::testing::Denied::listing(&locked);
+
+    let names = ImageNames::of(&image).expect("the image's names");
+
+    let got = super::end_processes_using(
+        &image,
+        names,
+        Leftovers {
+            paths: vec![unreadable],
+            failures: Vec::new(),
+        },
+    );
+
+    assert!(
+        !running.release_and_wait().success(),
+        "the process running the image was not ended: {got:?}"
+    );
+    match got {
+        Err(EndProcessesError::Unfinished(Unfinished { unprobed, leftovers })) => {
+            assert_eq!(unprobed, []);
+            match &leftovers[..] {
+                [LeftoverFailure::Alias { file, error }] => {
+                    assert_eq!(file, "parked.exe.old-0.0.1");
+                    let typed = win32_call_error(error).expect("the failure is typed");
+                    assert_eq!((typed.call, typed.code), (Win32Call::GetShortPathName, 5), "{error}");
+                }
+                other => panic!("the leftover's failure is not the one reported: {other:?}"),
+            }
+        }
+        other => panic!("the leftover's failure was not reported after the pass: {other:?}"),
+    }
 }
 
 /// A pass with a process it cannot end and one it cannot tell reports both.
@@ -201,14 +260,14 @@ fn a_pass_that_cannot_end_one_process_and_cannot_tell_another_reports_both() {
     set_process_dacl(&cannot_end, OPEN_BUT_NOT_END);
     set_process_dacl(&cannot_tell, NO_ACCESS);
 
-    let got = end_processes_listed_by(&mut listed(&[&cannot_end, &cannot_tell, &running]));
+    let got = end_processes_listed_by(&mut listed(&[&cannot_end, &cannot_tell, &running]), Vec::new());
 
     match got {
-        Err(EndProcessesError::Exit { error, unprobed }) => {
+        Err(EndProcessesError::Exit { error, left }) => {
             let typed = win32_call_error(&error).expect("the failure is typed");
             assert_eq!((typed.call, typed.code), (Win32Call::OpenProcess, 5), "{error}");
             assert_eq!(
-                unprobed,
+                left.unprobed,
                 [Undetermined {
                     pid: cannot_tell.pid(),
                     code: Some(5)
@@ -232,17 +291,17 @@ fn a_failed_scan_reports_the_processes_the_scan_before_it_could_not_tell() {
     let mut running = EchoChild::spawn();
     set_process_dacl(&cannot_tell, NO_ACCESS);
 
-    let got = end_processes_listed_by(&mut users_from(ListedOnce(Cell::new(Some(entries(&[
-        &cannot_tell,
-        &running,
-    ]))))));
+    let got = end_processes_listed_by(
+        &mut users_from(ListedOnce(Cell::new(Some(entries(&[&cannot_tell, &running]))))),
+        Vec::new(),
+    );
 
     match got {
-        Err(EndProcessesError::Scan { error, unprobed }) => {
+        Err(EndProcessesError::Scan { error, left }) => {
             let typed = win32_call_error(&error).expect("the failure is typed");
             assert_eq!((typed.call, typed.code), (Win32Call::RmGetList, 5), "{error}");
             assert_eq!(
-                unprobed,
+                left.unprobed,
                 [Undetermined {
                     pid: cannot_tell.pid(),
                     code: Some(5)
@@ -264,7 +323,7 @@ fn a_failed_scan_reports_the_processes_the_scan_before_it_could_not_tell() {
 fn a_failure_to_end_a_process_is_printed_once() {
     let error = EndProcessesError::Exit {
         error: io::Error::other("the cause"),
-        unprobed: Vec::new(),
+        left: Unfinished::default(),
     };
 
     let mut printed = error.to_string();

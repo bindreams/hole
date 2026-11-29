@@ -41,7 +41,8 @@ use status_session::StatusSession;
 mod image_names;
 #[path = "windows/image_processes.rs"]
 mod image_processes;
-pub use image_processes::{end_processes_running, EndProcessesError, EndReport};
+pub use image_names::LeftoverFailure;
+pub use image_processes::{end_processes_running, EndProcessesError, EndReport, Unfinished};
 #[path = "windows/process_access.rs"]
 pub mod process_access;
 #[path = "windows/registration.rs"]
@@ -497,14 +498,11 @@ const LIVE_BINARY: &str = "hole.exe";
 /// later start. No delete cap — the set is bounded by the number of past updates.
 pub(crate) fn sweep_old_binaries(install_dir: &Path) {
     let live = install_dir.join(LIVE_BINARY);
-    let old = match image_names::ImageNames::by_long_name(OsStr::new(LIVE_BINARY)).leftovers_beside(&live) {
-        Ok(old) => old,
-        Err(e) => {
-            tracing::warn!(error = &e as &dyn std::error::Error, dir = %install_dir.display(), "old-binary sweep: the leftovers could not be listed");
-            return;
-        }
-    };
-    for path in old {
+    let old = image_names::ImageNames::by_long_name(OsStr::new(LIVE_BINARY)).leftovers_beside(&live);
+    for failure in &old.failures {
+        tracing::warn!(error = failure as &dyn std::error::Error, dir = %install_dir.display(), "old-binary sweep: skipped what could not be read");
+    }
+    for path in old.paths {
         if let Err(e) = std::fs::remove_file(&path) {
             // Still mapped by a live process — expected; a later start retries.
             tracing::debug!(error = &e as &dyn std::error::Error, file = ?path.file_name(), "old-binary sweep: still mapped, deferring");

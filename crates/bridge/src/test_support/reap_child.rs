@@ -72,10 +72,14 @@ impl EchoChild {
     /// sleep. The `accept`/`read` are unbounded because the child either
     /// dials or dies.
     pub fn spawn() -> EchoChild {
+        EchoChild::spawn_from(&std::env::current_exe().expect("current_exe"))
+    }
+
+    /// [`spawn`](Self::spawn) from `exe`, a copy of this test binary.
+    pub fn spawn_from(exe: &std::path::Path) -> EchoChild {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind control listener");
         let addr = listener.local_addr().expect("control listener address");
 
-        let exe = std::env::current_exe().expect("current_exe");
         let child = std::process::Command::new(exe)
             .env(MODE_ENV, "echo")
             .env(CONTROL_ENV, addr.to_string())

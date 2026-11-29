@@ -11,8 +11,10 @@
 //! if its own image has one of the file's names ([`ImageNames`]). A service is never ended ([`is_ended`]).
 //!
 //! An in-place update renames the running image aside ([`old_name`]) and moves the new one onto its path; an app
-//! started before it runs on from the old file, whose name its image path then shows. So the files asked about are
-//! the image and every such leftover beside it.
+//! started before it runs on from the old file, whose name its image path then shows, or the 8.3 alias the volume
+//! gave it where the app was started by the image's alias. So the files asked about are the image and every such
+//! leftover beside it. Only the image's own names fail the pass before it ends a process; a leftover that cannot be
+//! listed, named or asked about is reported once the pass is over.
 //!
 //! [`old_name`]: crate::cutover::os::windows::old_name
 
@@ -30,7 +32,7 @@ use windows::Win32::System::RestartManager::{
 };
 use windows::Win32::System::Threading::{GetCurrentProcessId, QueryFullProcessImageNameW, PROCESS_NAME_WIN32};
 
-use super::image_names::ImageNames;
+use super::image_names::{ImageNames, LeftoverFailure, Leftovers};
 use super::service_processes::{open_listed_process_where, HeldProcesses};
 use crate::disable_record::has_exited;
 use crate::service_scm::call_error::{Win32Call, Win32CallError};
@@ -39,42 +41,66 @@ use crate::service_scm::retire::{wait_out_survivors_with, Survivors};
 use crate::service_scm::scan::{ListedProcess, ProcessEnumerator, ScanFinding, Undetermined};
 use crate::service_scm::settle::ExitWait;
 
-/// Why [`end_processes_running`] failed, by the step that failed.
+/// Why [`end_processes_running`] failed, by the step that failed. Only the image's own names and the Restart
+/// Manager's session fail before a process is ended; what the pass could not tell or ask about is reported after it
+/// ([`Unfinished`]).
 #[derive(Debug, thiserror::Error)]
 pub enum EndProcessesError {
-    #[error("the images an update renamed aside could not be listed: {0}")]
-    OldImages(io::Error),
-    #[error("the names of the image or of its leftovers could not be read: {0}")]
+    #[error("the names of the image could not be read: {0}")]
     Names(io::Error),
     #[error("the Restart Manager could not be asked which processes use the image: {0}")]
     Session(io::Error),
-    /// A scan failed; `unprobed` are those the scan before it could not tell, as in [`Unprobed`](Self::Unprobed).
-    #[error("the processes running the image could not be found: {error}{}", also_unprobed(.unprobed))]
-    Scan {
-        error: io::Error,
-        unprobed: Vec<Undetermined>,
-    },
-    /// A process could not be ended; `unprobed` are those the last scan could not tell, as in
-    /// [`Unprobed`](Self::Unprobed).
-    #[error("a process running the image could not be ended: {error}{}", also_unprobed(.unprobed))]
-    Exit {
-        error: io::Error,
-        unprobed: Vec<Undetermined>,
-    },
-    /// The pass ended every process it could tell, and these are left: the Restart Manager lists each as using the
-    /// image, and it could not be opened or read.
-    #[error("processes using the image could not be told from the others and may still run it: {}", described(.0))]
-    Unprobed(Vec<Undetermined>),
+    /// A scan failed; `left` is what the pass left before it.
+    #[error("the processes running the image could not be found: {error}{}", also(.left))]
+    Scan { error: io::Error, left: Unfinished },
+    /// A process could not be ended; `left` is what the pass left besides.
+    #[error("a process running the image could not be ended: {error}{}", also(.left))]
+    Exit { error: io::Error, left: Unfinished },
+    /// The pass ended every process it could tell, and left these.
+    #[error("{0}")]
+    Unfinished(Unfinished),
 }
 
-fn also_unprobed(processes: &[Undetermined]) -> String {
-    if processes.is_empty() {
+/// What a pass could not tell or ask about. Each process it names may still run the image.
+#[derive(Debug, Default)]
+pub struct Unfinished {
+    /// The processes the Restart Manager lists as using the image that could not be opened or read.
+    pub unprobed: Vec<Undetermined>,
+    /// Each failure to tell the image's leftovers or ask about one.
+    pub leftovers: Vec<LeftoverFailure>,
+}
+
+impl Unfinished {
+    fn is_empty(&self) -> bool {
+        self.unprobed.is_empty() && self.leftovers.is_empty()
+    }
+}
+
+impl std::fmt::Display for Unfinished {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut clauses = Vec::new();
+        if !self.unprobed.is_empty() {
+            clauses.push(format!(
+                "processes using the image could not be told from the others and may still run it: {}",
+                described(&self.unprobed)
+            ));
+        }
+        if !self.leftovers.is_empty() {
+            let each: Vec<String> = self.leftovers.iter().map(ToString::to_string).collect();
+            clauses.push(format!(
+                "the leftovers of the image could not all be asked about: {}",
+                each.join("; ")
+            ));
+        }
+        f.write_str(&clauses.join("; and "))
+    }
+}
+
+fn also(left: &Unfinished) -> String {
+    if left.is_empty() {
         return String::new();
     }
-    format!(
-        "; and processes using the image could not be told from the others: {}",
-        described(processes)
-    )
+    format!("; and {left}")
 }
 
 fn described(processes: &[Undetermined]) -> String {
@@ -101,32 +127,44 @@ pub struct EndReport {
 /// returns once each has exited and a scan of its own finds none left ([`wait_out_survivors_with`]).
 pub fn end_processes_running(image: &Path) -> Result<EndReport, EndProcessesError> {
     let names = ImageNames::of(image).map_err(EndProcessesError::Names)?;
-    let leftovers = names.leftovers_beside(image).map_err(EndProcessesError::OldImages)?;
+    let leftovers = names.leftovers_beside(image);
     end_processes_using(image, names, leftovers)
 }
 
 /// [`end_processes_running`] once the leftovers beside `image` are listed. One deleted since is no failure: it has no
 /// alias to read ([`ImageNames::with_aliases_of`]), and the Restart Manager takes a missing file and names no process
-/// using it.
+/// using it. Any other failure to ask about a leftover is reported after the pass ([`Unfinished`]).
 fn end_processes_using(
     image: &Path,
     names: ImageNames,
-    leftovers: Vec<PathBuf>,
+    mut leftovers: Leftovers,
 ) -> Result<EndReport, EndProcessesError> {
-    let names = names.with_aliases_of(&leftovers).map_err(EndProcessesError::Names)?;
-    let mut images = vec![image.to_path_buf()];
-    images.extend(leftovers);
+    let names = names.with_aliases_of(&mut leftovers);
     let session = RmSession::start().map_err(EndProcessesError::Session)?;
-    session.register(&images).map_err(EndProcessesError::Session)?;
-    end_processes_listed_by(&mut ImageUsers {
-        listing: session,
-        names,
-        services: Vec::new(),
-    })
+    session.register(image).map_err(EndProcessesError::Session)?;
+    for leftover in &leftovers.paths {
+        if let Err(error) = session.register(leftover) {
+            leftovers.failures.push(LeftoverFailure::Register {
+                file: leftover.file_name().unwrap_or_default().to_os_string(),
+                error,
+            });
+        }
+    }
+    end_processes_listed_by(
+        &mut ImageUsers {
+            listing: session,
+            names,
+            services: Vec::new(),
+        },
+        leftovers.failures,
+    )
 }
 
-/// [`end_processes_running`] of the processes `users` lists.
-fn end_processes_listed_by<L: FileUsers>(users: &mut ImageUsers<L>) -> Result<EndReport, EndProcessesError> {
+/// [`end_processes_running`] of the processes `users` lists, reporting `leftovers` after it.
+fn end_processes_listed_by<L: FileUsers>(
+    users: &mut ImageUsers<L>,
+    leftovers: Vec<LeftoverFailure>,
+) -> Result<EndReport, EndProcessesError> {
     let mut survivors = ImageSurvivors {
         users,
         processes: HeldProcesses::default(),
@@ -134,11 +172,14 @@ fn end_processes_listed_by<L: FileUsers>(users: &mut ImageUsers<L>) -> Result<En
     };
     let waited = wait_out_survivors_with(&mut survivors, WaitFailure::Scan, WaitFailure::Exit);
     // What the last scan could not tell is left, whether the wait ended or failed after it.
-    let unprobed = std::mem::take(&mut survivors.undetermined);
+    let left = Unfinished {
+        unprobed: std::mem::take(&mut survivors.undetermined),
+        leftovers,
+    };
     match waited {
-        Err(WaitFailure::Scan(error)) => Err(EndProcessesError::Scan { error, unprobed }),
-        Err(WaitFailure::Exit(error)) => Err(EndProcessesError::Exit { error, unprobed }),
-        Ok(()) if !unprobed.is_empty() => Err(EndProcessesError::Unprobed(unprobed)),
+        Err(WaitFailure::Scan(error)) => Err(EndProcessesError::Scan { error, left }),
+        Err(WaitFailure::Exit(error)) => Err(EndProcessesError::Exit { error, left }),
+        Ok(()) if !left.is_empty() => Err(EndProcessesError::Unfinished(left)),
         Ok(()) => Ok(EndReport {
             exited: survivors.processes.held(),
             services_left: std::mem::take(&mut survivors.users.services),
@@ -214,14 +255,11 @@ impl RmSession {
         Ok(Self(handle))
     }
 
-    /// Asks the session about `files`.
-    fn register(&self, files: &[PathBuf]) -> io::Result<()> {
-        let wide: Vec<Vec<u16>> = files
-            .iter()
-            .map(|file| file.as_os_str().encode_wide().chain([0]).collect())
-            .collect();
-        let names: Vec<PCWSTR> = wide.iter().map(|file| PCWSTR(file.as_ptr())).collect();
-        // SAFETY: each name is NUL-terminated, and `wide` keeps them live for the call.
+    /// Asks the session about `file`.
+    fn register(&self, file: &Path) -> io::Result<()> {
+        let wide: Vec<u16> = file.as_os_str().encode_wide().chain([0]).collect();
+        let names = [PCWSTR(wide.as_ptr())];
+        // SAFETY: the name is NUL-terminated, and `wide` keeps it live for the call.
         let code = unsafe { RmRegisterResources(self.0, Some(&names), None, None) };
         rm_result(Win32Call::RmRegisterResources, code)
     }
