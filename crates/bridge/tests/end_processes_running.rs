@@ -19,6 +19,7 @@ mod windows {
     use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::path::{Path, PathBuf};
 
+    use hole_bridge::cutover::os::windows::old_name;
     use hole_bridge::platform::os::end_processes_running;
     use windows::core::PCWSTR;
     use windows::Win32::Storage::FileSystem::GetShortPathNameW;
@@ -64,25 +65,44 @@ mod windows {
     #[skuld::test]
     fn every_process_running_the_image_is_ended_however_it_was_started() {
         let dir = tempfile::tempdir().unwrap();
-        let image = idle_copy(&dir.path().join("long folder name"), "parked.exe");
-        // Each spelling is the path the process's image name keeps: the kernel does not normalize it.
-        let roundabout = dir
-            .path()
-            .join("long folder name")
-            .join("..")
-            .join("long folder name")
-            .join("parked.exe");
-        let running = [
-            start(&image, None),
-            start(&roundabout, None),
-            start(&short_spelling(&image), None),
-        ];
+        let image = idle_copy(&dir.path().join("long folder name"), "parked image.exe");
+        // A process's image path keeps the 8.3 aliases it was started by. (`CreateProcess` resolves a `..`.)
+        let short = short_spelling(&image);
+        assert_ne!(
+            short.file_name(),
+            image.file_name(),
+            "the volume keeps no 8.3 alias for {}: the short spelling cannot be started",
+            image.display()
+        );
+        let running = [start(&image, None), start(&short, None)];
 
         end_processes_running(&image).expect("end the processes running the image");
 
         for (n, child) in running.iter().enumerate() {
             assert!(exited(child), "process {n} running the image is still alive");
         }
+    }
+
+    /// An update renames the running image aside (`<file>.old-<version>`) and moves the new one onto its path; the app
+    /// started before it runs on from the old file until it restarts.
+    #[skuld::test]
+    fn a_process_running_an_image_an_update_renamed_aside_is_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = idle_copy(dir.path(), "parked.exe");
+        let before_the_update = start(&image, None);
+        std::fs::rename(&image, old_name(&image, "0.0.1")).unwrap();
+        let after_the_update = start(&idle_copy(dir.path(), "parked.exe"), None);
+
+        end_processes_running(&image).expect("end the processes running the image");
+
+        assert!(
+            exited(&before_the_update),
+            "the process running the image renamed aside is still alive"
+        );
+        assert!(
+            exited(&after_the_update),
+            "the process running the new image is still alive"
+        );
     }
 
     #[skuld::test]

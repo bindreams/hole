@@ -165,7 +165,7 @@ pub fn scan<E: ProcessEnumerator>(
                 warn!(
                     pid,
                     ?code,
-                    "a process on the host could not be told from the service's: not waited on"
+                    "a listed process could not be told from those the scan is for: not waited on"
                 );
                 result.undetermined.push(Undetermined { pid, code });
             }

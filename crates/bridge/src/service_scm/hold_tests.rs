@@ -731,6 +731,9 @@ fn the_verdict_for_every_basis_and_failure() {
         (Basis::Scanned, NoSuchProcess, Gone),
         (Basis::Scanned, AccessDenied, NotOurs),
         (Basis::Scanned, Other, Undetermined),
+        (Basis::FileUser, NoSuchProcess, Gone),
+        (Basis::FileUser, AccessDenied, Undetermined),
+        (Basis::FileUser, Other, Undetermined),
     ];
     for (basis, failure, want) in table {
         assert_eq!(basis.verdict(failure), want, "{basis:?} {failure:?}");

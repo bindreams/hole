@@ -74,8 +74,8 @@ pub enum Opened<P> {
     NotWanted,
     /// A live process proven one of those wanted: for a service, by its token.
     Wanted(P),
-    /// A process of a host-wide scan that failed in a way the
-    /// [`Basis::Scanned`] table does not decide ([`Verdict::Undetermined`]).
+    /// A process of a scan that failed in a way the [`Basis::Scanned`] or
+    /// [`Basis::FileUser`] table does not decide ([`Verdict::Undetermined`]).
     /// Never the answer for an id the SCM named.
     Undetermined { code: Option<u32> },
 }
@@ -135,6 +135,9 @@ pub enum Basis {
     /// The id came from listing every process on the host: there is no prior
     /// that it is the service's.
     Scanned,
+    /// The Restart Manager named the id as a process using a file: it runs the
+    /// file or holds it open, so a refusal is not a stranger's to pass over.
+    FileUser,
 }
 
 /// What a failed probe means for the question "is this the service's
@@ -167,6 +170,8 @@ impl Basis {
     ///   and fatal.
     /// - Scanned: a denial is a process of another principal; any other code
     ///   proves nothing either way and is reported.
+    /// - FileUser: the process uses the file, so neither a denial nor any other
+    ///   code says it does not run it; both are reported.
     ///
     /// A missing process is [`Verdict::Gone`] on every basis.
     ///
@@ -194,6 +199,11 @@ impl Basis {
                 ProbeFailure::AccessDenied => Verdict::NotOurs,
                 ProbeFailure::Other => Verdict::Undetermined,
             },
+            Basis::FileUser => match failure {
+                ProbeFailure::NoSuchProcess => Verdict::Gone,
+                ProbeFailure::AccessDenied => Verdict::Undetermined,
+                ProbeFailure::Other => Verdict::Undetermined,
+            },
         }
     }
 
@@ -205,6 +215,7 @@ impl Basis {
             Basis::Named(ReportedPid::MayBeInvalid) => false,
             Basis::Named(ReportedPid::Never) => false,
             Basis::Scanned => false,
+            Basis::FileUser => false,
         }
     }
 }

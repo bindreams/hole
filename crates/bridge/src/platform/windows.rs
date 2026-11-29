@@ -39,7 +39,7 @@ mod status_session;
 use status_session::StatusSession;
 #[path = "windows/image_processes.rs"]
 mod image_processes;
-pub use image_processes::{end_processes_running, EndProcessesError};
+pub use image_processes::{end_processes_running, EndProcessesError, EndReport};
 #[path = "windows/process_access.rs"]
 pub mod process_access;
 #[path = "windows/registration.rs"]
@@ -485,9 +485,8 @@ fn sweep_marker_then_ready_with<S: FnOnce(), R: FnOnce() -> std::io::Result<()>>
     report_running()
 }
 
-/// Prefix of a rename-away leftover from a cutover swap (`<file>.old-<ver>`); see
-/// `cutover::os::windows::old_name`.
-const OLD_BINARY_PREFIX: &str = "hole.exe.old-";
+/// The live binary whose rename-away leftovers the sweep removes.
+const LIVE_BINARY: &str = "hole.exe";
 
 /// Sweep `hole.exe.old-*` leftovers from the install dir. The cutover swap renames
 /// the live binary aside and tries a best-effort delete, which fails while an old
@@ -495,22 +494,17 @@ const OLD_BINARY_PREFIX: &str = "hole.exe.old-";
 /// removes the survivors. A still-mapped file's delete fails and is left for a
 /// later start. No delete cap — the set is bounded by the number of past updates.
 pub(crate) fn sweep_old_binaries(install_dir: &Path) {
-    let entries = match std::fs::read_dir(install_dir) {
-        Ok(e) => e,
+    let old = match crate::cutover::os::windows::old_images_of(&install_dir.join(LIVE_BINARY)) {
+        Ok(old) => old,
         Err(e) => {
             tracing::warn!(error = &e as &dyn std::error::Error, dir = %install_dir.display(), "old-binary sweep: read_dir failed");
             return;
         }
     };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        if !name.starts_with(OLD_BINARY_PREFIX) {
-            continue;
-        }
-        if let Err(e) = std::fs::remove_file(entry.path()) {
+    for path in old {
+        if let Err(e) = std::fs::remove_file(&path) {
             // Still mapped by a live process — expected; a later start retries.
-            tracing::debug!(error = &e as &dyn std::error::Error, file = %name, "old-binary sweep: still mapped, deferring");
+            tracing::debug!(error = &e as &dyn std::error::Error, file = ?path.file_name(), "old-binary sweep: still mapped, deferring");
         }
     }
 }

@@ -1,14 +1,16 @@
-//! A file's Windows access list, read back as text, for the tests that assert who a file admits.
+//! A file's Windows access list, read back as text, for the tests that assert who a file admits; and a process's,
+//! set from text, for the tests of a process the caller may not open or end.
 
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 
 use windows::core::{HSTRING, PWSTR};
-use windows::Win32::Foundation::{LocalFree, HLOCAL};
+use windows::Win32::Foundation::{LocalFree, HANDLE, HLOCAL};
 use windows::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
     GetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT,
 };
-use windows::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+use windows::Win32::Security::{SetKernelObjectSecurity, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
 
 /// Read `path`'s DACL back as an SDDL string: the protected flag shows up as `D:P` and each ACE as a
 /// `(A;;...;SID)` clause.
@@ -50,6 +52,24 @@ pub(crate) fn printed_sddl(sddl: &str) -> String {
     }
     // SAFETY: `psd` is a valid LocalAlloc'd descriptor from the call above, handed over to be freed.
     unsafe { descriptor_sddl(psd) }
+}
+
+/// Replaces the DACL of `process`, a handle with `WRITE_DAC`, with the one in `sddl`.
+pub(crate) fn set_process_dacl(process: &impl AsRawHandle, sddl: &str) {
+    let wide = HSTRING::from(sddl);
+    let mut psd = PSECURITY_DESCRIPTOR::default();
+    // SAFETY: `wide` outlives the call; `psd` is an out-param Windows fills with a LocalAlloc'd descriptor freed below.
+    unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(&wide, SDDL_REVISION_1, &mut psd, None)
+            .expect("ConvertStringSecurityDescriptorToSecurityDescriptorW failed");
+    }
+    // SAFETY: `process` is a live handle and `psd` the valid descriptor from the call above.
+    let set = unsafe { SetKernelObjectSecurity(HANDLE(process.as_raw_handle()), DACL_SECURITY_INFORMATION, psd) };
+    // SAFETY: `psd` came from LocalAlloc in the call above and nothing else frees it.
+    unsafe {
+        let _ = LocalFree(Some(HLOCAL(psd.0)));
+    }
+    set.expect("SetKernelObjectSecurity failed");
 }
 
 /// One entry of an access list in SDDL: `(type;flags;rights;;;trustee)`.

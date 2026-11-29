@@ -24,7 +24,7 @@ use windows::Win32::System::Threading::{
 
 use crate::disable_record::{creation_time_of, has_exited, Stamp};
 use crate::service_scm::call_error::{win32_code_of_hresult, Win32Call, Win32CallError};
-use crate::service_scm::hold::{Basis, Look, Opened, ProcessHolds, ProcessSource};
+use crate::service_scm::hold::{Basis, Look, Opened, ProcessHolds, ProcessSource, Scanned};
 use crate::service_scm::scan::{scan, ListedProcess, ProcessEnumerator, ScanFinding, ScanResult};
 use crate::service_scm::settle::{ExitWait, SCM_REQUERY_MILLIS};
 
@@ -44,13 +44,15 @@ pub(super) fn open_process(pid: u32, service: &ServiceSid, basis: Basis) -> io::
 /// with another creation time is the OS's reuse of it, and the listed process
 /// is gone ([`Opened::NoSuchProcess`]) whatever the stranger's token carries.
 pub(super) fn open_listed_process(listed: ListedProcess, service: &ServiceSid) -> io::Result<Opened<OwnedHandle>> {
-    open_listed_process_where(listed, |process| service.is_in_token_of(process))
+    open_listed_process_where(listed, Basis::Scanned, |process| service.is_in_token_of(process))
 }
 
 /// [`open_listed_process`] that keeps the process if `is_member` reads it as
-/// one of those wanted, in place of the service SID in its token.
+/// one of those wanted, in place of the service SID in its token, and
+/// resolves a failure by `basis`, the listing's.
 pub(super) fn open_listed_process_where(
     listed: ListedProcess,
+    basis: Basis,
     is_member: impl FnOnce(&OwnedHandle) -> io::Result<bool>,
 ) -> io::Result<Opened<OwnedHandle>> {
     let is_the_listed_one = |process: &OwnedHandle| {
@@ -59,7 +61,7 @@ pub(super) fn open_listed_process_where(
             .map_err(|error| Win32Call::GetProcessTimes.failed_with(&error))?;
         Ok(created == listed.created)
     };
-    open_process_where(listed.pid, Basis::Scanned, is_the_listed_one, is_member)
+    open_process_where(listed.pid, basis, is_the_listed_one, is_member)
 }
 
 /// Opens process `pid` and keeps it only if `is_the_one` says it is the one
@@ -111,7 +113,7 @@ fn opened_from_token_read<P>(
         Err(error) if has_exited(&process)? => {
             tracing::debug!(
                 error = &error as &dyn std::error::Error,
-                "the token of a process that has exited cannot be read"
+                "a process that has exited cannot be read"
             );
             Ok(Opened::NoSuchProcess)
         }
@@ -231,15 +233,17 @@ impl HeldProcesses {
     /// never fails it.
     pub(super) fn hold_scanned(&mut self, service: &ServiceSid) -> io::Result<ScanFinding> {
         self.hold_scanned_by(&mut HostProcesses { service })
+            .map(|scanned| scanned.finding)
     }
 
     /// [`hold_scanned`](Self::hold_scanned) of the processes `enumerator` lists
-    /// and opens, in place of those that carry a service's token.
+    /// and opens, in place of those that carry a service's token, with the
+    /// processes the scan could not decide.
     pub(super) fn hold_scanned_by<E: ProcessEnumerator<Process = OwnedHandle>>(
         &mut self,
         enumerator: &mut E,
-    ) -> io::Result<ScanFinding> {
-        self.holds.hold_scanned(enumerator).map(|scanned| scanned.finding)
+    ) -> io::Result<Scanned> {
+        self.holds.hold_scanned(enumerator)
     }
 
     /// How many processes are held, exited or not.
@@ -253,16 +257,21 @@ impl HeldProcesses {
     /// wanted by the probe that held it (the service's token, or what a
     /// [`hold_scanned_by`](Self::hold_scanned_by) enumerator reads), and the held
     /// handle keeps its id from being reused, so the id names the same process at
-    /// the second open.
+    /// the second open. One that cannot be ended does not spare the rest: each
+    /// failure is logged as its call's ([`Win32CallError::into_io`]), and the
+    /// first is returned once every orphan was tried.
     fn terminate_live(&self) -> io::Result<()> {
+        let mut first_failure = None;
         for (pid, process) in self.holds.orphans() {
             if has_exited(process)? {
                 continue;
             }
             info!(pid, "terminating a process that nothing has proven was told to stop");
-            terminate(pid, process)?;
+            if let Err(error) = terminate(pid, process) {
+                first_failure.get_or_insert(error);
+            }
         }
-        Ok(())
+        first_failure.map_or(Ok(()), Err)
     }
 
     /// Waits on every held process as `wait` says, after ending the orphans if

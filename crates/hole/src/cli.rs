@@ -592,15 +592,23 @@ fn handle_end_processes() -> i32 {
             return 1;
         }
     };
-    if let Err(e) = hole_bridge::platform::os::end_processes_running(&exe) {
-        cli_log!(
-            error,
-            "could not end the processes running this executable: {e}{}",
-            elevation_hint()
-        );
-        return 1;
-    }
-    cli_log!(info, "no other process runs this executable");
+    let report = match hole_bridge::platform::os::end_processes_running(&exe) {
+        Ok(report) => report,
+        Err(e) => {
+            cli_log!(
+                error,
+                "could not end the processes running this executable: {e}{}",
+                elevation_hint()
+            );
+            return 1;
+        }
+    };
+    cli_log!(
+        info,
+        "{} other processes running this executable have exited; services left to their own uninstall step: {:?}",
+        report.exited,
+        report.services_left
+    );
     0
 }
 
