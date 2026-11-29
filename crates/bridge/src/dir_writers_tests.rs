@@ -7,7 +7,8 @@
 //! - A hard link, a symlink or a FIFO planted at a name the writer acts on is never written through, and the file it
 //!   leads to is left as it was (content, mode, owner). The writer also answers the name: it takes it over or removes
 //!   it, or refuses it with a typed refusal ([`AtAPlantedName`]); one that fails for another reason, or succeeds and
-//!   leaves the name alone, fails the test.
+//!   leaves the name alone, fails the test. A writer that acts only on files may leave a link at the name
+//!   ([`AtAPlantedName::RemovesOnlyAFile`]).
 //! - A second run in the same layout succeeds, with or without a link the user owns on the path: the folders the
 //!   first run made must pass the walk of the second.
 //!
@@ -53,8 +54,8 @@ enum AtAPlantedName {
     ClaimedElsewhere,
     /// Writes under another name and leaves the planted one as it was.
     WritesElsewhere,
-    /// Removes a regular file at the name, a hard link included, and leaves a link as it was: the sweep of an update's
-    /// leftovers, which are files.
+    /// Removes a regular file at the name, a hard link included, and may leave anything else there: the sweep of an
+    /// update's leftovers, which are files.
     RemovesOnlyAFile,
 }
 
@@ -143,7 +144,7 @@ struct Afterwards {
     holds_another_name: bool,
     /// The victim is a file of the owner the writer was given: a hard link to it is the owner's own file.
     victim_is_the_owners: bool,
-    /// The name is a symlink or a FIFO, not a file.
+    /// The name is there and is not a regular file, as a planted symlink or FIFO is not.
     name_is_a_link: bool,
 }
 
@@ -304,8 +305,10 @@ fn windows_writers() -> Vec<Writer> {
         run: |dir, _| {
             // The install folder is there before the bridge runs from it.
             std::fs::create_dir_all(dir)?;
-            crate::platform::os::sweep_old_binaries(dir);
-            Ok(())
+            match crate::platform::os::sweep_old_binaries(dir)? {
+                failures if failures.is_empty() => Ok(()),
+                failures => Err(io::Error::other(format!("{failures:?}"))),
+            }
         },
     }]
 }

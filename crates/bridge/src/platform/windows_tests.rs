@@ -100,6 +100,12 @@ fn restart_failure_actions_configures_restart_on_failure() {
     assert!(matches!(fa.reset_period, ServiceFailureResetPeriod::After(d) if !d.is_zero()));
 }
 
+/// The sweep opened and listed its folder.
+fn assert_no_sweep_failure(swept: std::io::Result<Vec<LeftoverFailure>>) {
+    let failures = swept.expect("the install folder opens");
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
 #[skuld::test]
 fn sweep_old_binaries_removes_old_suffixed_and_spares_live() {
     let dir = tempfile::tempdir().unwrap();
@@ -110,12 +116,12 @@ fn sweep_old_binaries_removes_old_suffixed_and_spares_live() {
     for p in [&old1, &old2, &live, &other] {
         std::fs::write(p, b"x").unwrap();
     }
-    sweep_old_binaries(dir.path());
+    assert_no_sweep_failure(sweep_old_binaries(dir.path()));
     assert!(!old1.exists(), "rename-away leftover must be swept");
     assert!(!old2.exists(), "rename-away leftover must be swept");
     assert!(live.exists(), "the live binary must be spared");
     assert!(other.exists(), "unrelated files must be spared");
-    sweep_old_binaries(dir.path()); // idempotent on a clean dir
+    assert_no_sweep_failure(sweep_old_binaries(dir.path())); // idempotent on a clean dir
 }
 
 /// The leftovers are swept by their names alone: the live binary need not be there.
@@ -124,7 +130,7 @@ fn sweep_old_binaries_removes_old_suffixed_without_a_live_binary() {
     let dir = tempfile::tempdir().unwrap();
     let old = dir.path().join("hole.exe.old-0.2.1");
     std::fs::write(&old, b"x").unwrap();
-    sweep_old_binaries(dir.path());
+    assert_no_sweep_failure(sweep_old_binaries(dir.path()));
     assert!(!old.exists(), "rename-away leftover must be swept");
 }
 
@@ -134,7 +140,7 @@ fn sweep_old_binaries_removes_a_leftover_by_the_name_the_folder_lists() {
     let dir = tempfile::tempdir().unwrap();
     let old = std::path::PathBuf::from(format!(r"\\?\{}\hole.exe.old-0.0.1.", dir.path().display()));
     std::fs::write(&old, b"x").unwrap();
-    sweep_old_binaries(dir.path());
+    assert_no_sweep_failure(sweep_old_binaries(dir.path()));
     assert!(!old.exists(), "rename-away leftover must be swept");
 }
 
@@ -151,8 +157,9 @@ fn the_sweep_removes_in_the_folder_it_opened_and_not_in_one_put_at_its_path() {
     std::fs::create_dir(&install).unwrap();
     std::fs::write(install.join("hole.exe.old-0.0.1"), b"theirs").unwrap();
 
-    sweep_old_binaries_in(&folder);
+    let failures = sweep_old_binaries_in(&folder);
 
+    assert!(failures.is_empty(), "{failures:?}");
     assert!(
         !moved.join("hole.exe.old-0.0.1").exists(),
         "the leftover in the opened folder must be swept"

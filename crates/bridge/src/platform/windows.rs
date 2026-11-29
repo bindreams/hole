@@ -496,18 +496,14 @@ const LIVE_BINARY: &str = "hole.exe";
 /// GUI/bridge still maps the inode; the next bridge start (once nothing maps it)
 /// removes the survivors. A still-mapped file's delete fails and is left for a
 /// later start. No delete cap — the set is bounded by the number of past updates.
-pub(crate) fn sweep_old_binaries(install_dir: &Path) {
-    match util::dir::Dir::open(install_dir, false, None) {
-        Ok(folder) => sweep_old_binaries_in(&folder),
-        Err(error) => {
-            tracing::warn!(error = &error as &dyn std::error::Error, dir = %install_dir.display(), "old-binary sweep: the install dir could not be opened")
-        }
-    }
+/// Returns what could not be read, or the failure to open the folder.
+pub(crate) fn sweep_old_binaries(install_dir: &Path) -> std::io::Result<Vec<LeftoverFailure>> {
+    Ok(sweep_old_binaries_in(&util::dir::Dir::open(install_dir, false, None)?))
 }
 
 /// [`sweep_old_binaries`] in `folder`, listed and removed from through its handle: a custom install folder can be one
 /// a user may change.
-fn sweep_old_binaries_in(folder: &util::dir::Dir) {
+fn sweep_old_binaries_in(folder: &util::dir::Dir) -> Vec<LeftoverFailure> {
     let old = match folder.reader() {
         Ok(reader) => leftovers::leftovers_in(&reader, std::ffi::OsStr::new(LIVE_BINARY)),
         Err(error) => leftovers::Leftovers {
@@ -515,30 +511,35 @@ fn sweep_old_binaries_in(folder: &util::dir::Dir) {
             failures: vec![leftovers::LeftoverFailure::List(error)],
         },
     };
-    for failure in &old.failures {
-        tracing::warn!(
-            error = failure as &dyn std::error::Error,
-            "old-binary sweep: skipped what could not be read"
-        );
-    }
     for name in old.names {
         if let Err(e) = folder.unlink(&name) {
             // Still mapped by a live process — expected; a later start retries.
             tracing::debug!(error = &e as &dyn std::error::Error, file = ?name, "old-binary sweep: still mapped, deferring");
         }
     }
+    old.failures
 }
 
-/// Resolve the install dir from `current_exe` and sweep its `hole.exe.old-*`
-/// leftovers. Thin wrapper so the dir-scanning core (`sweep_old_binaries`) stays
-/// table-testable.
+/// Resolve the install dir from `current_exe`, sweep its `hole.exe.old-*`
+/// leftovers and log what the sweep could not do. Thin wrapper so the
+/// dir-scanning core (`sweep_old_binaries`) stays table-testable.
 fn sweep_old_binaries_in_install_dir() {
-    match std::env::current_exe()
+    let Some(install_dir) = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf))
-    {
-        Some(install_dir) => sweep_old_binaries(&install_dir),
-        None => tracing::warn!("old-binary sweep: could not resolve install dir from current_exe"),
+    else {
+        tracing::warn!("old-binary sweep: could not resolve install dir from current_exe");
+        return;
+    };
+    match sweep_old_binaries(&install_dir) {
+        Ok(failures) => {
+            for failure in &failures {
+                tracing::warn!(error = failure as &dyn std::error::Error, dir = %install_dir.display(), "old-binary sweep: skipped what could not be read");
+            }
+        }
+        Err(error) => {
+            tracing::warn!(error = &error as &dyn std::error::Error, dir = %install_dir.display(), "old-binary sweep: the install dir could not be opened")
+        }
     }
 }
 

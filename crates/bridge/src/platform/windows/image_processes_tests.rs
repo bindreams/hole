@@ -324,8 +324,9 @@ fn a_listed_process_that_cannot_be_opened_fails_the_pass_after_the_others_are_en
 }
 
 /// The Restart Manager names the kernel's System process (pid 4) as a user of a file the kernel holds, as one being
-/// copied or renamed. No caller without privileges may open it, so the pass runs as one: it passes the process over
-/// and ends the rest, and neither fails on it nor names it as a service left running.
+/// copied or renamed. The pass passes it over and ends the rest, and neither fails on it nor names it as a service left
+/// running, whether or not it may open it: run without privileges, an elevated caller may, and one that is not elevated
+/// may not, which a pass that probed it would fail on.
 #[skuld::test]
 fn a_listing_that_names_the_system_process_leaves_the_pass_successful() {
     let mut running = EchoChild::spawn();
@@ -343,9 +344,6 @@ fn a_listing_that_names_the_system_process_leaves_the_pass_successful() {
     let listing = Listed(listing);
 
     let got = util::dir::testing::as_unprivileged_thread(move || {
-        // SAFETY: plain FFI call.
-        let opened = unsafe { OpenProcess(IMAGE_HOLD_ACCESS, false, 4) };
-        assert!(opened.is_err(), "precondition: this caller can open the System process");
         end_processes_listed_by(&mut users_from(listing), Vec::new())
     });
 

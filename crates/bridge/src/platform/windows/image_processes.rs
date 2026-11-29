@@ -309,7 +309,7 @@ impl FileUser {
 
     fn fate(self) -> Fate {
         match self {
-            // It runs no image, and no caller but the kernel may open it.
+            // It runs no image, and is never Hole's.
             FileUser::System => Fate::PassOver,
             // The bridge is `hole bridge uninstall`'s to stop. A retirement that fails leaves the install's
             // restart-on-failure in place, which the SCM fires on a process ended here: whether the bridge then runs
