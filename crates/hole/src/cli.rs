@@ -603,12 +603,15 @@ fn handle_end_processes() -> i32 {
             return 1;
         }
     };
-    cli_log!(
-        info,
-        "{} other processes running this executable have exited; services left to their own uninstall step: {:?}",
-        report.exited,
-        report.services_left
-    );
+    let exited = match report.exited {
+        1 => "1 other process running this executable has exited".to_string(),
+        n => format!("{n} other processes running this executable have exited"),
+    };
+    let services = match report.services_left.as_slice() {
+        [] => "none".to_string(),
+        pids => pids.iter().map(u32::to_string).collect::<Vec<_>>().join(", "),
+    };
+    cli_log!(info, "{exited}; services using it, not ended: {services}");
     0
 }
 
