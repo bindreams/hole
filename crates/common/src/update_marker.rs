@@ -33,8 +33,7 @@ pub enum Marker {
     Absent,
     /// A marker file EXISTS but its driver cannot be identified — a regular file
     /// that could not be opened, an unparseable body, a marker version this build
-    /// does not know, or a driver identity record that did not restore here
-    /// (one cosca refuses for its version, platform or pid, among others). A
+    /// does not know, or a driver identity record that did not restore here. A
     /// cutover claim either way.
     Unreadable,
     /// Whether a marker exists could not be established: the directory did not
@@ -188,9 +187,6 @@ fn marker_of(loaded: Loaded<MarkerInfo>) -> Marker {
 ///
 /// `Transient` (this host's boot session could not be read) arises only on Linux, where no Hole GUI ships. It reads
 /// `Unreadable` all the same: the record may name a live driver, but nothing here can watch it.
-///
-/// The previous release stamps a record this build refuses (record version 1); the limit that leaves is stated in
-/// docs/contributing/architecture/update-cutover.md, and a later cosca record bump is the same case.
 fn marker_for(info: &MarkerInfo, verdict: crate::identity_record::RecordVerdict) -> Marker {
     use crate::identity_record::RecordVerdict;
     match verdict {

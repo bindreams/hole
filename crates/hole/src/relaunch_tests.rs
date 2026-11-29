@@ -12,7 +12,7 @@ fn the_death_watch_returns_when_a_live_predecessor_exits() {
 
     // The precondition the whole pid-reuse duty rests on, asserted rather than
     // assumed: a child that died early would otherwise steer this into the
-    // vacuous `Gone` arm.
+    // vacuous `Ok(None)` arm.
     let Ok(Some(predecessor)) = cosca::Process::open_pid(pid) else {
         panic!("the predecessor must be alive when its identity is read");
     };
@@ -32,8 +32,7 @@ fn a_gone_predecessor_still_completes_the_handshake() {
 
 #[skuld::test]
 fn an_unassessable_predecessor_still_completes_the_handshake() {
-    // Failing here would fail the successor's launch over a predecessor it
-    // merely could not open.
+    // Reported and treated as nothing to wait for, not returned as an error.
     let unassessable = cosca::error::Error::Unassessable {
         detail: "access denied".into(),
         source: None,

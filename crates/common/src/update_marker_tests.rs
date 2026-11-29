@@ -323,8 +323,8 @@ fn a_driver_record_cosca_refuses_for_its_contents_reads_unreadable() {
 #[skuld::test]
 fn a_driver_record_that_did_not_restore_reads_unreadable_whatever_the_reason() {
     // Masking needs a driver to watch; a marker whose driver did not restore has none, and a mask with no driver
-    // never ends in the wedge it exists for. Only the refused case can be built from a real record, so the rest are
-    // classified errors handed to the marker's decision directly.
+    // never ends in the wedge it exists for. No real record yields the transient or unrecognised verdicts, so every
+    // verdict is injected into `marker_for`.
     use crate::identity_record::RecordVerdict;
     let record_error = |kind| cosca::error::Error::IdentityRecord {
         kind,
@@ -371,9 +371,10 @@ fn a_driver_record_failing_for_a_new_reason_is_logged_again_at_warn() {
     };
     let transient = || RecordVerdict::Transient(record_error(cosca::error::RecordErrorKind::ScopeUnreadable));
     let refused = || RecordVerdict::Refused(record_error(cosca::error::RecordErrorKind::InvalidPid));
-    // No other test reads this pid.
-    let info = info(0x7e57_0f03);
-    let warned = |verdict| {
+    // No other test reads these pids.
+    let first_record = info(0x7e57_0f03);
+    let second_record = info(0x7e57_0f04);
+    let warned = |info: &MarkerInfo, verdict| {
         let writer = garter::test_utils::WaitableWriter::new();
         let subscriber = tracing_subscriber::registry().with(
             tracing_subscriber::fmt::layer()
@@ -383,16 +384,35 @@ fn a_driver_record_failing_for_a_new_reason_is_logged_again_at_warn() {
         );
         {
             let _guard = garter::tracing_test::set_default_in_current_thread(subscriber);
-            marker_for(&info, verdict);
+            marker_for(info, verdict);
         }
         let log = writer.snapshot();
         assert!(log.contains("did not restore"), "the read logs nothing; got:\n{log}");
         log.contains(" WARN ")
     };
 
-    assert!(warned(transient()), "the first failure of a record is a warning");
-    assert!(!warned(transient()), "the same failure again is not");
-    assert!(warned(refused()), "a new reason for the same record is a warning");
+    assert!(
+        warned(&first_record, transient()),
+        "the first failure of a record is a warning"
+    );
+    assert!(!warned(&first_record, transient()), "the same failure again is not");
+    assert!(
+        warned(&first_record, refused()),
+        "a new reason for the same record is a warning"
+    );
+    let restored = marker_for(
+        &first_record,
+        RecordVerdict::Valid(cosca::identity::ProcessId::current()),
+    );
+    assert!(matches!(restored, Marker::Present(_)), "{restored:?}");
+    assert!(
+        warned(&first_record, refused()),
+        "the same failure after the record restored is a warning"
+    );
+    assert!(
+        warned(&second_record, refused()),
+        "another record failing for the same reason is a warning"
+    );
 }
 
 #[cfg(unix)]
@@ -452,7 +472,7 @@ fn stamp_driver_replaces_a_driver_record_cosca_refuses() {
 fn wire_form_v3() {
     // Pins the bytes this release writes. This file crosses a privilege boundary and a version boundary; its keys are
     // a contract with the previous release, which declares `deny_unknown_fields`: exactly `version` and `driver`. The
-    // driver is cosca's identity record at the version this build restores (2 since cosca 0.7).
+    // driver is cosca's identity record at the version this build restores.
     let dir = tempfile::tempdir().unwrap();
     let driver = cosca::identity::ProcessIdRecord {
         version: cosca::identity::RECORD_VERSION,

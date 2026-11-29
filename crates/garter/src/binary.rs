@@ -943,8 +943,10 @@ pub(crate) async fn root_exit_watch_within(
     }
 }
 
-/// `watch` run on the child's unreaped root, or `gone` if the root is already gone. Opened by identity where the child
-/// has one; a child whose identity the OS did not report is opened by pid, which an unreaped root keeps its own.
+/// `watch` run on `child`'s root without reaping it. Opened by identity where the child has one; a child whose
+/// identity the OS did not report is opened by pid, which cannot be recycled while the root is unreaped. The root must
+/// be unreaped: one already gone breaks that contract, is reported, and answers `gone`.
+/// `crates/dev-console/src/supervise.rs` holds a copy of this helper; keep the two identical.
 async fn watch_unreaped_root<T>(
     child: &cosca::tokio::Child,
     gone: T,
@@ -956,7 +958,11 @@ async fn watch_unreaped_root<T>(
     };
     match root {
         Some(root) => watch(root).await,
-        None => Ok(gone),
+        None => {
+            debug_assert!(false, "the unreaped root, pid {}, is gone", child.pid());
+            tracing::warn!(pid = child.pid(), "the unreaped root is gone; treating it as exited");
+            Ok(gone)
+        }
     }
 }
 
@@ -1013,7 +1019,7 @@ impl PluginTree for cosca::tokio::Child {
     /// the reap is therefore not retried by the drop.
     fn disarm(&mut self) {
         if kill_tree_addresses_a_releasable_id(self.containment()) {
-            // Only a Windows job's disarm can fail, and a job's kill is not a `killpg`.
+            // Only a job's detach can fail, and this branch never holds a job: its kill is not a `killpg`.
             if let Err(e) = self.detach() {
                 debug_assert!(false, "a process group's disarm cannot fail: {e}");
                 tracing::warn!(

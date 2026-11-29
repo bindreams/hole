@@ -109,14 +109,12 @@ pub type SelfHealHook = std::sync::Arc<dyn Fn(Option<String>) + Send + Sync>;
 
 /// The path-free failure reason surfaced when a Windows update cutover wedges —
 /// its driver died mid-swap with the marker still present — and, on every
-/// platform, when a marker whose driver cannot be identified is present and an
+/// platform, when [a marker whose driver cannot be identified] is present and an
 /// exchange shows the proxy not running (the bridge unreachable, or reporting
-/// it stopped). A driver record that did not restore reads as
-/// [`Marker::Unreadable`], decided in `marker_for` in
-/// `hole_common::update_marker`. GUI-set (not a bridge death reason), so it flows
-/// through `map_status_response` unchanged and cannot leak PII.
+/// it stopped). GUI-set (not a bridge death reason), so it flows through
+/// `map_status_response` unchanged and cannot leak PII.
 ///
-/// [`Marker::Unreadable`]: hole_common::update_marker::Marker::Unreadable
+/// [a marker whose driver cannot be identified]: hole_common::update_marker::Marker::Unreadable
 pub(crate) const UPDATE_FAILED: &str = "The update didn't finish and the connection was lost.";
 
 /// Resolves the cutover DRIVER's liveness from its restored identity. Injected so

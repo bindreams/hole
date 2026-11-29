@@ -78,7 +78,8 @@ without internet. Work down this list and stop when the internet is back. The fi
    {term}`kill switch` off.
 
 1. **Restart the computer.** Hole's bridge starts with the computer, and when it starts it cleans up the routes and
-   plugin processes that a crashed run left behind. If **Unblock Network** is in the tray menu afterwards,
+   plugin processes that a crashed run left behind. After updating from 0.7.1 on macOS, a plugin left running by a
+   crashed 0.7.1 bridge keeps running until you restart the Mac. If **Unblock Network** is in the tray menu afterwards,
    choose it.
 
 1. **Stop the bridge and unlock from a terminal.** This step needs an administrator terminal, so it is for someone

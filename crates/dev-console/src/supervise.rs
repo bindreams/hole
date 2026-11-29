@@ -578,11 +578,12 @@ fn debug_assert_root_unreaped(child: &Child, what: &str) {
     );
 }
 
-/// `watch` run on `child`'s root without reaping it, or `gone` if the root is already gone. Opened by identity where
-/// the child has one; a child whose identity the OS did not report is opened by pid, which an unreaped root keeps its
-/// own.
+/// `watch` run on `child`'s root without reaping it. Opened by identity where the child has one; a child whose
+/// identity the OS did not report is opened by pid, which cannot be recycled while the root is unreaped. The root must
+/// be unreaped: one already gone breaks that contract, is reported, and answers `gone`.
+/// `crates/garter/src/binary.rs` holds a copy of this helper; keep the two identical.
 async fn watch_unreaped_root<T>(
-    child: &Child,
+    child: &cosca::tokio::Child,
     gone: T,
     watch: impl AsyncFnOnce(cosca::tokio::Process) -> Result<T, cosca::error::Error>,
 ) -> Result<T, cosca::error::Error> {
@@ -592,7 +593,14 @@ async fn watch_unreaped_root<T>(
     };
     match root {
         Some(root) => watch(root).await,
-        None => Ok(gone),
+        None => {
+            debug_assert!(false, "the unreaped root, pid {}, is gone", child.pid());
+            enote!(
+                "{YELLOW}the unreaped root, pid {}, is gone; treating it as exited{RESET}",
+                child.pid()
+            );
+            Ok(gone)
+        }
     }
 }
 

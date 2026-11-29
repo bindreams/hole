@@ -125,13 +125,11 @@ pub(crate) fn reap_loaded_with(
         let id = match RecordVerdict::of(restore(record)) {
             RecordVerdict::Valid(id) => id,
             RecordVerdict::Refused(e) => {
-                // Accounted: a foreign-platform / foreign-boot-session record can
-                // never name a killable process on this host, so keeping the file
-                // for it would litter forever.
+                // Accounted: no attempt here restores the record, so keeping the file for it would litter forever.
                 tracing::error!(
                     pid = record.pid,
                     error = &e as &dyn std::error::Error,
-                    "recorded plugin identity cannot be restored on this host; nothing here can name it"
+                    "recorded plugin identity is a record this build cannot read (an earlier release's format, or another platform or boot); it is dropped without a kill"
                 );
                 accounted.push(record.clone());
                 continue;
@@ -160,11 +158,11 @@ pub(crate) fn reap_loaded_with(
             }
         };
 
-        // Diagnostic only. `Process::kill` answers `Ok` for a killed process,
-        // for a recycled pid it deliberately spared, and for one already gone,
-        // so the return value alone collapses three outcomes into one. A race
-        // between this read and the kill can mislabel a log line and can never
-        // misroute a kill — the kill is cosca's own identity-checked call.
+        // Diagnostic only. `kill` answers `Ok` for a killed process, for a
+        // recycled pid it spared, and for one already gone, so its return
+        // value alone collapses three outcomes into one. A race between this
+        // read and the kill can mislabel a log line and can never misroute a
+        // kill — the kill is cosca's own identity-checked call.
         let observation = observe(id);
         match kill(id) {
             Ok(()) => {

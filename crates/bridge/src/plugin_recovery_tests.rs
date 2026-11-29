@@ -49,7 +49,7 @@ fn the_reap_kills_the_recorded_process() {
 }
 
 /// A plugin the stop has just ended is still exiting when the reap runs, and Windows refuses `TerminateProcess` on a
-/// process until its exit completes. The reap accounts for it as for one it killed.
+/// process that is already exiting. The reap accounts for it as for one it killed.
 #[cfg(windows)]
 #[skuld::test]
 fn the_reap_accounts_for_a_plugin_whose_exit_has_begun() {
@@ -120,13 +120,42 @@ fn an_unrestorable_record_is_not_killed() {
 
     assert!(
         child.echoes(),
-        "a record that does not restore names no killable process: the child stopped answering"
+        "a record this build cannot read is not killed: the child stopped answering"
     );
     let pid = child.pid();
     assert!(
         log.contains("plan9") && log.contains(&pid.to_string()),
         "the rejected record must be reported for pid {pid}; got:\n{log}"
     );
+}
+
+#[skuld::test]
+fn a_record_from_the_previous_release_is_dropped_without_a_kill() {
+    // 0.7.1 writes the same schema-2 file with cosca's identity record at version 1, which this build cannot read.
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = EchoChild::spawn();
+    let live = child.record();
+    let previous = format!(
+        r#"{{"version":2,"plugins":[{{"v":1,"platform":"{}","pid":{},"token":"{}"}}]}}"#,
+        live.platform.as_str(),
+        live.pid,
+        live.token
+    );
+    std::fs::write(dir.path().join(plugin_state::STATE_FILE_NAME), previous).unwrap();
+    let loaded = recorded(dir.path());
+    assert!(
+        matches!(loaded.as_slice(), [r] if r.version == 1 && r.pid == live.pid && r.token == live.token),
+        "precondition: the file loads as current with the live child's version-1 record; got {loaded:?}"
+    );
+
+    let log = captured(|| reap_recorded_plugins(dir.path()));
+
+    assert!(child.echoes(), "a record this build cannot read is not killed");
+    assert!(
+        !state_file_exists(dir.path()),
+        "a record this build cannot read is dropped; got:\n{log}"
+    );
+    child.release_and_wait();
 }
 
 // Dispositions: only a reap that accounted for every record may delete the file =======================================

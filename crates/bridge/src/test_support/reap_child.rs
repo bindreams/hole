@@ -154,8 +154,8 @@ impl EchoChild {
 #[cfg(windows)]
 impl EchoChild {
     /// Terminate the child and return while its exit is under way but not complete: the process still exists as
-    /// itself and is not signalled, which is the state a plugin the stop just ended is in when the reap runs. A
-    /// debugger attached to the child holds it there by not continuing its exit-process event.
+    /// itself and is not signalled. A debugger attached to the child holds it there by not continuing its exit-process
+    /// event.
     pub fn terminate_and_hold_exit(&mut self) -> ExitHold {
         let hold = ExitHold::attach(self.pid());
         if let Err(e) = self.child.kill() {

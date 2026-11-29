@@ -86,7 +86,7 @@ does two jobs:
 
 - The app holds its last snapshot while a marker is set, instead of flashing *Disconnected*. A marker that names no
   identifiable driver reports the failed update instead. That includes a driver identity record of a version this
-  build's cosca does not read, as 0.7.1 writes. An app started during such an update shows the failure until the new
+  build does not read, as 0.7.1 writes: an app started during an update from 0.7.1 shows the failure until the new
   bridge's sweep, and the first reply after the sweep retracts it.
 - The bridge's shutdown reads it to name its cause: with a marker set the event is `CutoverRestart`, without one
   `ProcessExiting` (`shutdown_reason` in {src}`crates/bridge/src/foreground.rs`). Only the *transient* cover's fate

@@ -97,11 +97,9 @@ pub fn await_predecessor() -> std::io::Result<()> {
 /// is an INPUT, so there is no way to reach the `READY` print without having
 /// resolved first — the pid-reuse ordering guard is structural.
 ///
-/// An unassessable predecessor proceeds rather than failing: an `Err` here
-/// returns before `READY` is printed, so the predecessor's `read_line` reports a
-/// broken handshake while the successor launches anyway. Proceeding keeps both
-/// processes agreed on the handover, with the single-instance forward-and-exit
-/// as the fallback. Any other failed open is returned, after `READY`.
+/// `READY` is always written first. An unassessable predecessor is reported and
+/// treated as nothing to wait for. Any other failed open is returned, for the
+/// caller to report before it launches anyway.
 fn handshake_then_wait<W: std::io::Write>(
     pid: cosca::identity::RawPid,
     predecessor: Result<Option<cosca::Process>, cosca::error::Error>,
