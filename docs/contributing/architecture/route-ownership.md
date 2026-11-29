@@ -34,17 +34,14 @@ sync-group: os
 ```{tab-item} Windows
 :sync: windows
 
-`route delete <server> mask 255.255.255.255 <gateway>` accepts a gateway, and it scopes which entry is deleted. The
-install knows the gateway, so the record carries it as `original_gateway` and the bypass teardown uses it. A takeover
-VPN's route to the same destination has a different gateway, so Hole's delete fails to match it and is a no-op. That
-scoping is from `route.exe`'s documented syntax; nothing in the tree measures a takeover.
-
-The split-route deletes name the TUN interface (`netsh interface ip delete route 0.0.0.0/1 <tun name>`, and the `ipv6`
-form for the other two), so they match an entry on that interface only. That is from `netsh`'s syntax; nothing in the tree
-measures a delete against a route another VPN placed on the same prefix.
-
-A record from an old schema has no gateway. Schemas 1 and 2 never stored one, so `original_gateway` is `None` and the
-bypass delete falls back to the unscoped form. That is a disclosed residual.
+Every delete names an interface, by the index its LUID has when the delete runs: the splits
+`netsh interface ip delete route 0.0.0.0/1 <tun index>` (and the `ipv6` form for the other two), the bypass
+`netsh interface ip delete route <server>/32 <uplink index> nexthop=<gateway>`. The record keeps each interface's LUID
+(`tun_luid`, `interface_luid`), which outlives a rename of the adapter, where an alias does not: after a rename the old
+alias can name another interface, or none. A delete matches an entry on that interface only, and the `nexthop` scopes
+the bypass delete to the entry through that gateway, so a takeover VPN's route to the same destination is not matched.
+That scoping is from `netsh`'s syntax, and a delete by index and by next hop was measured in a Windows 11 VM for
+[#1416](https://github.com/bindreams/hole/issues/1416); nothing in the tree measures a takeover.
 ```
 ```{tab-item} macOS
 :sync: macos
@@ -90,13 +87,14 @@ replaced, removed or acted on, and a connect is refused over it.
 | Field                                     | Holds                                                                                                         |
 | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
 | `tun_name`, `server_ip`, `interface_name` | What the run installed against                                                                                |
-| `original_gateway`                        | The gateway the bypass went through; `None` only for a record migrated from schema 1 or 2                     |
+| `tun_luid`, `interface_luid`              | The LUIDs of the TUN and the uplink, the interfaces of the splits and of the bypass; zero on macOS            |
+| `original_gateway`                        | The gateway the bypass went through; the unspecified address for an on-link bypass                            |
 | `route_form`                              | `Via` or `OnLink`: which shape of bypass command was used                                                     |
 | `installed`                               | The `RouteId`s this run got into the table: the only routes a delete may touch                                |
 | `stale`                                   | Groups an earlier `install` or recovery could not confirm gone, each with its own copy of the identity fields |
 
-`route_form` is a field of its own, apart from `original_gateway`, because "no gateway was ever recorded" (a migrated
-record) and "the route was on-link" are different facts. A migrated record is read as `Via`.
+The record is schema 5. A record of schema 4 or older names its interfaces by alias only, so it is dropped as obsolete:
+nothing is deleted for it, it blocks no connect, and the next write replaces it.
 
 ## Checkpointing
 
@@ -125,22 +123,24 @@ leaves it as it is and deletes no route, because what it names cannot be told ap
 
 ## One command, issued once
 
-`state::coalesce` is the one place that folds groups together. Groups with the same identity (`tun_name`, `server_ip`,
-`interface_name`, `original_gateway`, `route_form`, the tuple that decides the argv) merge into one whose `installed` is the
-union; each survivor is cut to `planned_routes(server_ip)`, because an id with no possible teardown command can never
+`state::coalesce` is the one place that folds groups together. Groups with the same identity (every field but
+`installed`, the tuple that decides the commands) merge into one whose `installed` is the union; each survivor is cut to `planned_routes(server_ip)`, because an id with no possible teardown command can never
 drain and would keep `stale` non-empty for ever; an empty survivor is dropped.
 
 Without that, a reconnect to the same server, which shares `tun_name` and often `server_ip` with a carried-forward
 group, would issue a byte-identical delete twice. On Windows the first delete removes the route and the second exits
 non-zero, which costs a read of the route table ([what counts as gone](#what-counts-as-gone)). On macOS the split deletes are unscoped, so the second one removes whatever a third party claimed
 after the first freed the prefix, which is the harm route ownership exists to prevent. `recover_groups` also runs every
-group's split deletes before any bypass delete, and issues each distinct argv once across all groups: a split delete's
-argv depends on `tun_name` alone, so two groups with different servers can still produce the same command.
+group's split deletes before any bypass delete, and issues each distinct command once across all groups: a split delete
+depends on the TUN alone, and a macOS bypass delete on the server alone, so two groups can produce the same command. A
+command is its argv and the route it deletes, and a confirmation narrows only the groups whose own command it is: on
+Windows two sessions to one server on different uplinks have two bypasses, each deleted and judged on its own.
 
 ## What counts as gone
 
-`exec_one` (an add) and `exec_teardown` (a delete) decide from the process result whether the route's state is
-confirmed. The fatal phase asks whether the add worked; every best-effort phase asks whether the route is gone.
+An add is judged by its process result (`exec_one`): the fatal phase asks whether the add worked. A delete is judged by
+its exit code, then on Windows by the table read when the code is non-zero (`exec_teardown`): every best-effort phase
+asks whether the route is gone.
 
 - **macOS** `route(8)` is read as exiting 0 whenever it gets as far as the routing socket, so a zero exit is no evidence
   of success. A non-zero exit is: the command never reached the kernel, so neither oracle confirms anything. Past that,
@@ -149,29 +149,33 @@ confirmed. The fatal phase asks whether the add worked; every best-effort phase 
   other failure text keeps the route recorded. Parsing a tool's diagnostics is fragile. Like the reading of `route(8)`
   above, the oracle rests on source reading, not on a measurement in the tree.
 
-- **Windows** `route.exe` and `netsh` exit non-zero on a failed add, so the exit code is enough there. For a delete it is
+- **Windows** `netsh` exits non-zero on a failed add, so the exit code is enough there. For a delete it is
   not: `netsh ... delete route` exits 1 for a route that is still there, one that is already gone, and one whose
   interface no longer exists, and only its text differs (measured on Windows 11 in
-  [#1416](https://github.com/bindreams/hole/issues/1416)). Exit 0 confirms. Otherwise `route_table::lookup_route` reads
-  the active route table through IP Helper (`GetIpForwardTable2`), by the LUID of the interface the delete names and the
-  destination prefix:
+  [#1416](https://github.com/bindreams/hole/issues/1416)). Before the delete runs, the LUID the record keeps is turned
+  into the interface's index; when no interface has that LUID, the interface is gone and its routes with it, and no
+  delete runs. Exit 0 confirms. Otherwise `route_table::lookup_route` reads the active route table through IP Helper
+  (`GetIpForwardTable2`), by the interface's LUID and the destination prefix:
 
-  | The table says                                                                                       | The route                      |
-  | ---------------------------------------------------------------------------------------------------- | ------------------------------ |
-  | no interface has that alias: the adapter was deleted                                                 | is gone, and leaves the record |
-  | the interface has no route to that prefix: a crash's phantom adapter, or a new one before its routes | is gone, and leaves the record |
-  | the interface has a route to that prefix                                                             | stays recorded                 |
-  | the read failed                                                                                      | stays recorded                 |
+  | The table says                                                                                           | The route                      |
+  | -------------------------------------------------------------------------------------------------------- | ------------------------------ |
+  | no interface has that LUID: the interface is gone                                                        | is gone, and leaves the record |
+  | the interface has no route to that prefix: a phantom adapter a crash or a restart left, or a new adapter | is gone, and leaves the record |
+  | the interface has a route to that prefix                                                                 | stays recorded                 |
+  | the read failed                                                                                          | stays recorded                 |
 
   Every `netsh` add is `store=active`. netsh defaults to the persistent store, whose routes outlive a crash on the phantom
-  adapter and come back with the next adapter of the same name. `route_table_privileged_tests.rs` checks the read against
-  routes it adds on a wintun adapter, and `msi-installer/tests/installed/test_route_record.py` checks the installed
-  product after an adapter restart and after a bridge crash.
+  adapter and come back with the next adapter of the same name. `route_table_privileged_tests.rs` checks the read and the
+  delete by index against routes it adds on a wintun adapter, and `msi-installer/tests/installed/test_route_record.py`
+  checks the installed product after an adapter restart and after a bridge crash. A restart (`pnputil /restart-device`)
+  leaves the adapter a phantom with no IP interface; the bridge's engine, reading an error from it, then closes it, and
+  the adapter is deleted within a second.
 
 ## The on-link bypass
 
 When the route to the server has no gateway (`NextHop::OnLink`), Windows has no address to scope the delete by, so the
-bypass is added and deleted with `netsh interface ip ... route <server>/32 <interface>`, as the IPv6 bypass always is.
+bypass is added and deleted with `netsh interface ip ... route <server>/32 <uplink index>` and no `nexthop`, as the IPv6
+bypass always is.
 `route_form` says which argv to rebuild. macOS has no interface-scoped IPv4 bypass form, so `reject_macos_on_link`
 refuses an on-link default route there before `install` is reached.
 
