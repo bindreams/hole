@@ -18,14 +18,17 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use ::windows::Win32::Foundation::{
-    ERROR_HOST_UNREACHABLE, ERROR_NETWORK_UNREACHABLE, ERROR_NOT_FOUND, NO_ERROR, WIN32_ERROR,
+    ERROR_HOST_UNREACHABLE, ERROR_NETWORK_UNREACHABLE, ERROR_NOT_FOUND, ERROR_NOT_SUPPORTED, NO_ERROR, WIN32_ERROR,
 };
-use ::windows::Win32::NetworkManagement::IpHelper::{ConvertInterfaceLuidToAlias, GetBestRoute2, MIB_IPFORWARD_ROW2};
+use ::windows::Win32::NetworkManagement::IpHelper::{
+    ConvertInterfaceLuidToAlias, FreeMibTable, GetBestRoute2, GetIpInterfaceTable, IF_TYPE_SOFTWARE_LOOPBACK,
+    MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_TABLE,
+};
 use ::windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use ::windows::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_INET};
 use tracing::{debug, warn};
 
-use super::{GatewayError, RouteHop};
+use super::{GatewayError, HostIpv6, RouteHop};
 
 /// Windows caps an interface alias at `NDIS_IF_MAX_STRING_SIZE` (255) WCHARs,
 /// plus the NUL `ConvertInterfaceLuidToAlias` writes.
@@ -124,6 +127,55 @@ fn interface_alias(luid: &NET_LUID_LH, interface_index: u32) -> Result<String, G
     Ok(String::from_utf16_lossy(&buf[..len]))
 }
 
+// Host IPv6 ===========================================================================================================
+
+/// IPv6 is [`HostIpv6::Disabled`] when no interface but loopback has an IPv6 IP interface. That is what
+/// `DisabledComponents=0xFF` leaves, and undoing it takes a restart, so no interface gains IPv6 during the session.
+pub(crate) fn host_ipv6() -> HostIpv6 {
+    host_ipv6_from(ipv6_interface_luids())
+}
+
+/// The LUID of every interface in `GetIpInterfaceTable(AF_INET6)`, or the status it failed with.
+pub(crate) fn ipv6_interface_luids() -> Result<Vec<u64>, WIN32_ERROR> {
+    let mut table: *mut MIB_IPINTERFACE_TABLE = std::ptr::null_mut();
+    // SAFETY: `table` is a live out-parameter for a table IP Helper allocates.
+    let status = unsafe { GetIpInterfaceTable(AF_INET6, &mut table) };
+    if status != NO_ERROR {
+        return Err(status);
+    }
+    // SAFETY: on `NO_ERROR` the table is non-null and `Table` is a flexible array of `NumEntries` rows, read before it
+    // is freed. `InterfaceLuid` is a union whose `.Value` is its u64 representation.
+    unsafe {
+        let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
+        let luids = rows.iter().map(|row| row.InterfaceLuid.Value).collect();
+        FreeMibTable(table.cast());
+        Ok(luids)
+    }
+}
+
+/// Classify a read of the IPv6 interface table. A read that failed for any reason but Microsoft's "no IPv6 interface"
+/// (`ERROR_NOT_FOUND`) or "no IPv6 stack" (`ERROR_NOT_SUPPORTED`) is [`HostIpv6::Enabled`]: it fails closed.
+pub(crate) fn host_ipv6_from(read: Result<Vec<u64>, WIN32_ERROR>) -> HostIpv6 {
+    match read {
+        Ok(luids) if luids.iter().any(|&luid| !is_loopback(luid)) => HostIpv6::Enabled,
+        Ok(_) => HostIpv6::Disabled,
+        Err(ERROR_NOT_FOUND) => HostIpv6::Disabled,
+        Err(ERROR_NOT_SUPPORTED) => HostIpv6::Disabled,
+        Err(status) => {
+            warn!(
+                status = status.0,
+                "GetIpInterfaceTable(AF_INET6) failed; IPv6 counts as enabled"
+            );
+            HostIpv6::Enabled
+        }
+    }
+}
+
+/// Whether `luid` names a loopback interface: its `IfType`, the LUID's top 16 bits, is `IF_TYPE_SOFTWARE_LOOPBACK`.
+fn is_loopback(luid: u64) -> bool {
+    (luid >> 48) as u32 == IF_TYPE_SOFTWARE_LOOPBACK
+}
+
 // SOCKADDR_INET conversion ============================================================================================
 
 pub(crate) fn to_sockaddr_inet(addr: IpAddr) -> SOCKADDR_INET {
@@ -168,3 +220,7 @@ pub(crate) fn from_sockaddr_inet(sa: &SOCKADDR_INET) -> IpAddr {
 #[cfg(test)]
 #[path = "windows_tests.rs"]
 mod windows_tests;
+
+#[cfg(test)]
+#[path = "windows_privileged_tests.rs"]
+mod windows_privileged_tests;

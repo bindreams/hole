@@ -12,6 +12,9 @@ pub mod error;
 #[cfg(target_os = "windows")]
 #[path = "gateway/windows.rs"]
 mod platform;
+#[cfg(target_os = "macos")]
+#[path = "gateway/macos.rs"]
+mod platform;
 
 pub use error::GatewayError;
 
@@ -68,14 +71,15 @@ pub struct GatewayInfo {
     /// by it. Zero on macOS, which has no LUID: the record keeps the zero, and no
     /// macOS route reads it.
     pub interface_luid: u64,
-    /// What the uplink's IPv6 probe found.
+    /// What IPv6 can do through this interface: see [`Ipv6Uplink`].
     pub ipv6: Ipv6Uplink,
 }
 
-/// What the uplink's IPv6 probe found: whether IPv6 reaches out through it now, and whether it can during the session.
+/// Whether IPv6 reaches out through the uplink now, and whether it can during the session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ipv6Uplink {
-    /// This host cannot open an IPv6 socket, so no IPv6 can leave it during the session.
+    /// IPv6 is disabled on this host, as each platform's `host_ipv6` reads it, so no IPv6 can leave it during the
+    /// session.
     StackUnavailable,
     /// The host has IPv6, but the uplink reaches no IPv6 destination now. A route can appear during the session (a
     /// router advertisement).
@@ -120,7 +124,7 @@ pub fn get_default_gateway_info() -> Result<GatewayInfo, GatewayError> {
     let hop = platform::best_route(dest)?;
     let ipv6 = hop
         .as_ref()
-        .map(|h| probe_ipv6(h.interface_index))
+        .map(|h| uplink_ipv6(platform::host_ipv6(), h.interface_index))
         .unwrap_or(Ipv6Uplink::NoRouteNow);
     classify_hop(hop, ipv6)
 }
@@ -172,7 +176,7 @@ pub fn get_default_gateway_info() -> Result<GatewayInfo, GatewayError> {
         .map(|gw| gw.ip_addr)
         .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
 
-    let ipv6 = probe_ipv6(interface_index);
+    let ipv6 = uplink_ipv6(platform::host_ipv6(), interface_index);
     let info = classify_hop(
         Some(RouteHop {
             next_hop,
@@ -198,7 +202,7 @@ pub fn upstream_route(dest: IpAddr) -> Result<GatewayInfo, GatewayError> {
     let hop = platform::best_route(dest)?;
     let ipv6 = hop
         .as_ref()
-        .map(|h| probe_ipv6(h.interface_index))
+        .map(|h| uplink_ipv6(platform::host_ipv6(), h.interface_index))
         .unwrap_or(Ipv6Uplink::NoRouteNow);
     classify_hop(hop, ipv6)
 }
@@ -312,29 +316,47 @@ pub fn interface_index_by_name(name: &str) -> std::io::Result<u32> {
 
 // IPv6 availability probes ============================================================================================
 
-/// What `interface_index` finds for IPv6. Only a socket the host cannot open reads as
-/// [`Ipv6Uplink::StackUnavailable`]: an interface that refuses IPv6 scoping (no IPv6 binding on it) or reaches no
-/// IPv6 destination is [`Ipv6Uplink::NoRouteNow`], since IPv6 can still appear on this host during the session.
+/// Whether IPv6 is enabled on this host, as the platform's `host_ipv6` reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostIpv6 {
+    /// No interface can carry IPv6 during the session.
+    Disabled,
+    /// IPv6 can leave the host, now or once a route appears.
+    Enabled,
+}
+
+/// What IPv6 can do through the uplink at `interface_index` on a host whose IPv6 is `host`. A host with IPv6 disabled
+/// is [`Ipv6Uplink::StackUnavailable`] without a probe; on any other, an uplink that reaches no IPv6 destination now is
+/// [`Ipv6Uplink::NoRouteNow`].
+fn uplink_ipv6(host: HostIpv6, interface_index: u32) -> Ipv6Uplink {
+    match host {
+        HostIpv6::Disabled => Ipv6Uplink::StackUnavailable,
+        HostIpv6::Enabled if routes_ipv6(interface_index) => Ipv6Uplink::Routed,
+        HostIpv6::Enabled => Ipv6Uplink::NoRouteNow,
+    }
+}
+
+/// Whether an IPv6 destination is reachable through `interface_index` now. A socket that cannot be opened or scoped
+/// to the interface (no IPv6 binding on it) reaches nothing.
 ///
 /// A socket probe on both platforms: `connect()` on a UDP socket sends nothing — it is a route lookup **plus
 /// source-address selection** — and `GetBestRoute2` reports the second half separately, so a route-table replacement
 /// is not equivalent on a host that has a route but no usable source address.
-fn probe_ipv6(interface_index: u32) -> Ipv6Uplink {
+fn routes_ipv6(interface_index: u32) -> bool {
     let Ok(socket) = socket2::Socket::new(
         socket2::Domain::IPV6,
         socket2::Type::DGRAM,
         Some(socket2::Protocol::UDP),
     ) else {
-        return Ipv6Uplink::StackUnavailable;
+        return false;
     };
     if bind_to_interface_v6(&socket, interface_index).is_err() {
-        return Ipv6Uplink::NoRouteNow;
+        return false;
     }
     let target: std::net::SocketAddrV6 = "[2606:4700:4700::1111]:443".parse().unwrap();
-    match socket.connect(&socket2::SockAddr::from(std::net::SocketAddr::V6(target))) {
-        Ok(()) => Ipv6Uplink::Routed,
-        Err(_) => Ipv6Uplink::NoRouteNow,
-    }
+    socket
+        .connect(&socket2::SockAddr::from(std::net::SocketAddr::V6(target)))
+        .is_ok()
 }
 
 #[cfg(test)]

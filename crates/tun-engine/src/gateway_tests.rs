@@ -224,24 +224,31 @@ fn a_nameable_default_interface_returns_the_os_index_not_the_default_net_one() {
     assert!(log.is_empty(), "success must log nothing at WARN: {log}");
 }
 
-// probe_ipv6 ==========================================================================================================
+// uplink_ipv6 =========================================================================================================
 
-/// An interface that reaches no IPv6 destination, on a host whose IPv6 stack works, reads as "no route now", never as
+/// On a host with IPv6 disabled the uplink reads as "no stack", whatever its own probe would find: no interface can
+/// carry IPv6 during the session, so the IPv6 splits are not fatal there.
+#[skuld::test]
+fn an_uplink_on_a_host_with_ipv6_disabled_reads_as_stack_unavailable() {
+    for interface_index in [1, u32::MAX] {
+        assert_eq!(
+            uplink_ipv6(HostIpv6::Disabled, interface_index),
+            Ipv6Uplink::StackUnavailable,
+            "uplink index {interface_index}"
+        );
+    }
+}
+
+/// An interface that reaches no IPv6 destination, on a host with IPv6 enabled, reads as "no route now", never as
 /// "no stack": an IPv6 route can still appear during the session. No interface has index `u32::MAX`.
 #[skuld::test]
 fn an_interface_that_reaches_no_ipv6_on_a_host_with_ipv6_reads_as_no_route_now() {
-    socket2::Socket::new(
-        socket2::Domain::IPV6,
-        socket2::Type::DGRAM,
-        Some(socket2::Protocol::UDP),
-    )
-    .expect("precondition: this host opens IPv6 sockets");
-    assert_eq!(probe_ipv6(u32::MAX), Ipv6Uplink::NoRouteNow);
+    assert_eq!(uplink_ipv6(HostIpv6::Enabled, u32::MAX), Ipv6Uplink::NoRouteNow);
 }
 
 /// The loopback interface (index 1 on Windows and macOS) takes IPv6 scoping but routes no global destination: the
 /// probe's route lookup fails, which reads as "no route now".
 #[skuld::test]
 fn a_loopback_uplink_reaches_no_global_ipv6_and_reads_as_no_route_now() {
-    assert_eq!(probe_ipv6(1), Ipv6Uplink::NoRouteNow);
+    assert_eq!(uplink_ipv6(HostIpv6::Enabled, 1), Ipv6Uplink::NoRouteNow);
 }

@@ -4,7 +4,7 @@
 //!
 //! It needs no IPv6 connectivity at all. The source-selection question is a
 //! `/128` question answered by a packet-free UDP `connect` — the kernel's own
-//! route and source lookup, the idiom `gateway::probe_ipv6` already uses. So a
+//! route and source lookup, the idiom `gateway::routes_ipv6` already uses. So a
 //! red here is the product gap, not an IPv4-only runner; and a green here
 //! while the full-tunnel transit oracle's IPv6 arm is red points at capture or
 //! environment rather than at the address.

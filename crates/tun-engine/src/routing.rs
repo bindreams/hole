@@ -55,10 +55,10 @@ pub enum RouteId {
 }
 
 impl RouteId {
-    /// Whether a failed add of this route stops the install, for an uplink whose IPv6 probe found `uplink`. An IPv6
-    /// split is fatal wherever IPv6 can leave through the uplink during the session, now or once a route appears:
-    /// IPv6 that no split captures leaves outside the tunnel, so the start fails closed. Only a host with no IPv6
-    /// stack starts without the IPv6 splits.
+    /// Whether a failed add of this route stops the install, for an uplink whose IPv6 is `uplink`. An IPv6 split is
+    /// fatal wherever IPv6 can leave through the uplink during the session, now or once a route appears: IPv6 that no
+    /// split captures leaves outside the tunnel, so the start fails closed. Only a host with IPv6 disabled starts
+    /// without the IPv6 splits.
     pub fn add_is_fatal(self, uplink: Ipv6Uplink) -> bool {
         match (self, uplink) {
             (RouteId::SplitV4Low, _) => true,
@@ -226,7 +226,7 @@ const SPLIT_DESTINATIONS: [(RouteId, IpCidr); 4] = [
 /// it would capture the proxy's own connections to the server. Being fatal,
 /// a bypass that fails stops the install before any split is added.
 ///
-/// Routes 4 and 5 are non-fatal only on a host with no IPv6 stack (`gateway.ipv6`) — see
+/// Routes 4 and 5 are non-fatal only on a host with IPv6 disabled (`gateway.ipv6`) — see
 /// [`RouteId::add_is_fatal`].
 ///
 /// The server bypass (#1) is omitted when `server_ip` is loopback (checked in
