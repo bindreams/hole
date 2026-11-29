@@ -943,10 +943,21 @@ pub(crate) async fn root_exit_watch_within(
     }
 }
 
-/// The child's root as a watchable process. Opened by pid, which an unreaped child keeps its own, so the open names
-/// this child with or without an identity; `None` only for a process already gone.
-fn open_unreaped_root(child: &cosca::tokio::Child) -> Result<Option<cosca::tokio::Process>, cosca::error::Error> {
-    cosca::tokio::Process::open_pid(child.pid())
+/// `watch` run on the child's unreaped root, or `gone` if the root is already gone. Opened by identity where the child
+/// has one; a child whose identity the OS did not report is opened by pid, which an unreaped root keeps its own.
+async fn watch_unreaped_root<T>(
+    child: &cosca::tokio::Child,
+    gone: T,
+    watch: impl AsyncFnOnce(cosca::tokio::Process) -> Result<T, cosca::error::Error>,
+) -> Result<T, cosca::error::Error> {
+    let root = match child.id() {
+        Some(id) => cosca::tokio::Process::open(id)?,
+        None => cosca::tokio::Process::open_pid(child.pid())?,
+    };
+    match root {
+        Some(root) => watch(root).await,
+        None => Ok(gone),
+    }
 }
 
 impl PluginTree for cosca::tokio::Child {
@@ -955,20 +966,12 @@ impl PluginTree for cosca::tokio::Child {
     }
 
     async fn wait_root_exit(&self) -> Result<(), cosca::error::Error> {
-        let pidfd_watch = match open_unreaped_root(self) {
-            Ok(Some(root)) => root.wait().await,
-            Ok(None) => Ok(()),
-            Err(e) => Err(e),
-        };
+        let pidfd_watch = watch_unreaped_root(self, (), async |root| root.wait().await).await;
         root_exit_watch(self.pid(), pidfd_watch).await
     }
 
     async fn wait_root_exit_within(&self, grace: std::time::Duration) -> Result<bool, cosca::error::Error> {
-        let pidfd_watch = match open_unreaped_root(self) {
-            Ok(Some(root)) => root.wait_timeout(grace).await,
-            Ok(None) => Ok(true),
-            Err(e) => Err(e),
-        };
+        let pidfd_watch = watch_unreaped_root(self, true, async |root| root.wait_timeout(grace).await).await;
         root_exit_watch_within(self.pid(), grace, pidfd_watch).await
     }
 

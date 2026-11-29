@@ -554,12 +554,7 @@ pub(crate) async fn wait_and_kill_leftovers(
     what: &str,
 ) -> Result<std::process::ExitStatus, cosca::error::Error> {
     debug_assert_root_unreaped(child, what);
-    let watched = match cosca::tokio::Process::open_pid(child.pid()) {
-        Ok(Some(root)) => root.wait().await,
-        Ok(None) => Ok(()),
-        Err(e) => Err(e),
-    };
-    match watched {
+    match watch_unreaped_root(child, (), async |root| root.wait().await).await {
         Ok(()) => kill_tree_reporting(child, what),
         Err(e) => {
             let tree = if cfg!(windows) {
@@ -583,13 +578,27 @@ fn debug_assert_root_unreaped(child: &Child, what: &str) {
     );
 }
 
-/// Whether `child`'s root exits within `timeout`, read without reaping it. Opened by pid, which an unreaped root keeps
-/// its own; `None` from the open is a root already gone.
-async fn root_exited_within(child: &Child, timeout: Duration) -> Result<bool, cosca::error::Error> {
-    match cosca::tokio::Process::open_pid(child.pid())? {
-        Some(root) => root.wait_timeout(timeout).await,
-        None => Ok(true),
+/// `watch` run on `child`'s root without reaping it, or `gone` if the root is already gone. Opened by identity where
+/// the child has one; a child whose identity the OS did not report is opened by pid, which an unreaped root keeps its
+/// own.
+async fn watch_unreaped_root<T>(
+    child: &Child,
+    gone: T,
+    watch: impl AsyncFnOnce(cosca::tokio::Process) -> Result<T, cosca::error::Error>,
+) -> Result<T, cosca::error::Error> {
+    let root = match child.id() {
+        Some(id) => cosca::tokio::Process::open(id)?,
+        None => cosca::tokio::Process::open_pid(child.pid())?,
+    };
+    match root {
+        Some(root) => watch(root).await,
+        None => Ok(gone),
     }
+}
+
+/// Whether `child`'s root exits within `timeout`, read without reaping it.
+async fn root_exited_within(child: &Child, timeout: Duration) -> Result<bool, cosca::error::Error> {
+    watch_unreaped_root(child, true, async |root| root.wait_timeout(timeout).await).await
 }
 
 /// Signal-only, so the caller's wait is what reaps. A refusal is reported
