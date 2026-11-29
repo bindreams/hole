@@ -138,7 +138,6 @@ fn kind_of_says_what_a_name_is_without_following_it() {
     assert_eq!(dir.kind_of(&name("absent")).unwrap(), None);
 }
 
-#[cfg(unix)]
 #[skuld::test]
 fn names_lists_every_entry_of_every_kind_and_not_dot_or_dotdot() {
     let tmp = tempfile::tempdir().unwrap();
@@ -154,7 +153,6 @@ fn names_lists_every_entry_of_every_kind_and_not_dot_or_dotdot() {
     assert_eq!(names, [".hidden", "file", "folder", "link"].map(name));
 }
 
-#[cfg(unix)]
 #[skuld::test]
 fn names_of_an_empty_directory_is_empty_and_lists_it_again_after_a_change() {
     let tmp = tempfile::tempdir().unwrap();

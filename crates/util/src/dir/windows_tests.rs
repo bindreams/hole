@@ -552,3 +552,51 @@ fn rights_for_a_variant_that_fixes_its_own_are_refused() {
 
     let _ = open_file_with(&dir.file, "f".as_ref(), OpenFile::Read, Some(FILE_GENERIC_WRITE.0));
 }
+
+// A file opened to be executed ----------------------------------------------------------------------------------------
+
+#[skuld::test]
+fn a_file_opened_for_execute_holds_the_execute_right_and_no_right_to_change_it() {
+    use windows::Win32::Storage::FileSystem::{FILE_APPEND_DATA, FILE_EXECUTE, FILE_WRITE_DATA};
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("image.exe"), b"image").unwrap();
+    let dir = ReadDir::open(tmp.path()).unwrap();
+
+    let file = dir.open_for_execute("image.exe".as_ref()).unwrap();
+
+    let granted = granted_access(&file);
+    assert_eq!(granted & FILE_EXECUTE.0, FILE_EXECUTE.0, "{granted:#x}");
+    assert_eq!(
+        granted & (FILE_WRITE_DATA.0 | FILE_APPEND_DATA.0 | DELETE.0),
+        0,
+        "{granted:#x}"
+    );
+}
+
+#[skuld::test]
+fn a_file_opened_for_execute_can_be_renamed_and_removed_while_it_is_held() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("image.exe"), b"image").unwrap();
+    let dir = ReadDir::open(tmp.path()).unwrap();
+    let _held = dir.open_for_execute("image.exe".as_ref()).unwrap();
+
+    std::fs::rename(tmp.path().join("image.exe"), tmp.path().join("moved.exe")).unwrap();
+    std::fs::remove_file(tmp.path().join("moved.exe")).unwrap();
+}
+
+#[skuld::test]
+fn open_for_execute_refuses_a_link_and_a_folder_and_finds_nothing_at_a_free_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("target.exe"), b"theirs").unwrap();
+    std::os::windows::fs::symlink_file(tmp.path().join("target.exe"), tmp.path().join("link.exe")).unwrap();
+    std::fs::create_dir(tmp.path().join("folder.exe")).unwrap();
+    let dir = ReadDir::open(tmp.path()).unwrap();
+
+    let link = dir.open_for_execute("link.exe".as_ref()).unwrap_err();
+    assert_eq!(Refusal::from_error(&link), Some(&Refusal::Symlink), "{link:?}");
+    assert!(dir.open_for_execute("folder.exe".as_ref()).is_err());
+    let absent = dir.open_for_execute("absent.exe".as_ref()).unwrap_err();
+    assert_eq!(absent.kind(), io::ErrorKind::NotFound, "{absent:?}");
+    let nested = dir.open_for_execute(r"a\b.exe".as_ref()).unwrap_err();
+    assert_eq!(nested.kind(), io::ErrorKind::InvalidInput, "{nested:?}");
+}

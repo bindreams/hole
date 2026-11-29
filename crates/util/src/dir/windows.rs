@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Component, Path, Prefix};
 
@@ -23,8 +23,8 @@ use windows::Wdk::Storage::FileSystem::{
     NTCREATEFILE_CREATE_OPTIONS,
 };
 use windows::Win32::Foundation::{
-    LocalFree, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, ERROR_SUCCESS, HANDLE, HLOCAL,
-    NTSTATUS, OBJECT_ATTRIBUTE_FLAGS, OBJ_CASE_INSENSITIVE, UNICODE_STRING,
+    LocalFree, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, ERROR_NO_MORE_FILES,
+    ERROR_SUCCESS, HANDLE, HLOCAL, NTSTATUS, OBJECT_ATTRIBUTE_FLAGS, OBJ_CASE_INSENSITIVE, UNICODE_STRING,
 };
 use windows::Win32::Security::Authorization::{GetSecurityInfo, SetSecurityInfo, SE_FILE_OBJECT};
 use windows::Win32::Security::{
@@ -32,9 +32,10 @@ use windows::Win32::Security::{
     SE_PRIVILEGE_ENABLED, SE_RESTORE_NAME, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES,
 };
 use windows::Win32::Storage::FileSystem::{
-    GetFileInformationByHandle, GetFileType, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ACCESS_RIGHTS, FILE_ADD_FILE,
-    FILE_ADD_SUBDIRECTORY, FILE_APPEND_DATA, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FileFullDirectoryInfo, GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileType,
+    BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ACCESS_RIGHTS, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY, FILE_APPEND_DATA,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_EXECUTE, FILE_FULL_DIR_INFO,
+    FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
     FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES, READ_CONTROL,
     SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
 };
@@ -628,6 +629,17 @@ struct Opening {
 /// [`open_file`] with `caller_rights`: `None` is the variant's own rights. A variant that does not take the caller's
 /// rights panics when given some, rather than opening with something the caller did not ask for.
 fn open_file_with(dir: &File, name: &OsStr, how: OpenFile, caller_rights: Option<u32>) -> io::Result<File> {
+    let own_rights = opening(how).own_rights;
+    let rights = match (how.takes_caller_rights(), caller_rights) {
+        (true, given) => given.unwrap_or(own_rights),
+        (false, None) => own_rights,
+        (false, Some(given)) => panic!("{how:?} fixes its own rights, and was given {given:#x}"),
+    };
+    open_file_as(dir, name, how, rights)
+}
+
+/// What `how` asks of the system.
+fn opening(how: OpenFile) -> Opening {
     let own_file = [
         FILE_NON_DIRECTORY_FILE,
         FILE_OPEN_FOR_BACKUP_INTENT,
@@ -635,7 +647,7 @@ fn open_file_with(dir: &File, name: &OsStr, how: OpenFile, caller_rights: Option
     ];
     // `FILE_APPEND_DATA` without `FILE_WRITE_DATA`: every write lands at the end.
     let append = FILE_APPEND_DATA.0 | FILE_READ_ATTRIBUTES.0;
-    let opening = match how {
+    match how {
         OpenFile::CreateNew { .. } => Opening {
             own_rights: DEFAULT_RIGHTS,
             share: SHARE_NO_DELETE,
@@ -666,12 +678,13 @@ fn open_file_with(dir: &File, name: &OsStr, how: OpenFile, caller_rights: Option
             disposition: FILE_CREATE,
             flags: options(&own_file),
         },
-    };
-    let rights = match (how.takes_caller_rights(), caller_rights) {
-        (true, given) => given.unwrap_or(opening.own_rights),
-        (false, None) => opening.own_rights,
-        (false, Some(given)) => panic!("{how:?} fixes its own rights, and was given {given:#x}"),
-    };
+    }
+}
+
+/// `how`'s open of `name` with `rights`, which must include `FILE_READ_ATTRIBUTES` where `how` looks at what it
+/// opened ([`OpenFile::refusal_of`]).
+fn open_file_as(dir: &File, name: &OsStr, how: OpenFile, rights: u32) -> io::Result<File> {
+    let opening = opening(how);
     let file = nt_open(
         Some(dir),
         &wide(name)?,
@@ -732,6 +745,61 @@ pub(super) fn id_of(dir: &File, name: &OsStr) -> io::Result<Option<FileId>> {
 /// No unix ids; see [`secure_dir`].
 pub(super) fn ids_of(_dir: &File, _name: &OsStr) -> io::Result<Option<(u32, u32)>> {
     Ok(None)
+}
+
+/// Every name in `dir`, listed through a handle opened again from it with `FILE_LIST_DIRECTORY`: an open of the empty
+/// name relative to a handle opens the same file.
+pub(super) fn names(dir: &File) -> io::Result<Vec<OsString>> {
+    let listing = nt_open(
+        Some(dir),
+        &[],
+        FILE_LIST_DIRECTORY,
+        SHARE_ALL,
+        FILE_OPEN,
+        options(&[FILE_DIRECTORY_FILE, FILE_OPEN_FOR_BACKUP_INTENT]),
+    )?;
+    // `u64`s keep the entries, whose fields are at most 8-byte aligned, aligned.
+    let mut buffer = vec![0u64; 8 * 1024];
+    let mut names = Vec::new();
+    loop {
+        // SAFETY: `listing` is an open directory with the list right, synchronous; `buffer` is writable for its size.
+        let listed = unsafe {
+            GetFileInformationByHandleEx(
+                HANDLE(listing.as_raw_handle()),
+                FileFullDirectoryInfo,
+                buffer.as_mut_ptr().cast(),
+                (buffer.len() * size_of::<u64>()) as u32,
+            )
+        };
+        match listed {
+            Ok(()) => {}
+            Err(err) if err.code() == ERROR_NO_MORE_FILES.to_hresult() => return Ok(names),
+            Err(err) => return Err(err.into()),
+        }
+        let mut offset = 0usize;
+        loop {
+            // SAFETY: the call wrote a chain of entries from the start of `buffer`; `offset` is the start of one of
+            // them, which holds its `FileNameLength` bytes of name after the fixed fields.
+            let (name, next) = unsafe {
+                let entry = buffer.as_ptr().cast::<u8>().add(offset).cast::<FILE_FULL_DIR_INFO>();
+                let units = (*entry).FileNameLength as usize / size_of::<u16>();
+                let name = std::slice::from_raw_parts((&raw const (*entry).FileName).cast::<u16>(), units);
+                (OsString::from_wide(name), (*entry).NextEntryOffset as usize)
+            };
+            if name != "." && name != ".." {
+                names.push(name);
+            }
+            if next == 0 {
+                break;
+            }
+            offset += next;
+        }
+    }
+}
+
+/// [`OpenFile::Read`]'s open of `name`, with the right to execute the file in place of the right to read it.
+pub(super) fn open_for_execute(dir: &File, name: &OsStr) -> io::Result<File> {
+    open_file_as(dir, name, OpenFile::Read, FILE_EXECUTE.0 | FILE_READ_ATTRIBUTES.0)
 }
 
 pub(super) fn kind_of(dir: &File, name: &OsStr) -> io::Result<Option<EntryKind>> {
