@@ -24,8 +24,17 @@ use crate::service_scm::scan::Undetermined;
 use crate::test_support::dacl::set_process_dacl;
 use crate::test_support::reap_child::EchoChild;
 
+/// `entry` with `name` as the service name the Restart Manager reports.
+fn named_service(mut entry: RM_PROCESS_INFO, name: &str) -> RM_PROCESS_INFO {
+    entry.strServiceShortName = [0; 64];
+    for (slot, unit) in entry.strServiceShortName.iter_mut().zip(name.encode_utf16()) {
+        *slot = unit;
+    }
+    entry
+}
+
 #[skuld::test]
-fn a_service_is_the_only_kind_left_running_and_the_system_process_is_passed_over_whatever_its_kind() {
+fn a_service_is_known_by_its_service_name_and_left_running_and_the_system_process_is_passed_over() {
     let kinds = [
         (RmService, Fate::LeaveRunning),
         (RmMainWindow, Fate::End),
@@ -36,7 +45,7 @@ fn a_service_is_the_only_kind_left_running_and_the_system_process_is_passed_over
         (RmUnknownApp, Fate::End),
         (RM_APP_TYPE(77), Fate::End),
     ];
-    for (kind, fate) in kinds {
+    for (kind, unnamed) in kinds {
         let user = |pid| RM_PROCESS_INFO {
             Process: RM_UNIQUE_PROCESS {
                 dwProcessId: pid,
@@ -46,7 +55,14 @@ fn a_service_is_the_only_kind_left_running_and_the_system_process_is_passed_over
             ..Default::default()
         };
         assert_eq!(FileUser::of(&user(1234)), FileUser::Process(kind), "{kind:?}");
-        assert_eq!(FileUser::of(&user(1234)).fate(), fate, "{kind:?}");
+        assert_eq!(FileUser::of(&user(1234)).fate(), unnamed, "{kind:?}");
+        let service = named_service(user(1234), "WinDefend");
+        assert_eq!(
+            FileUser::of(&service),
+            FileUser::Service,
+            "{kind:?} with a service name"
+        );
+        assert_eq!(FileUser::Service.fate(), Fate::LeaveRunning);
         assert_eq!(FileUser::of(&user(4)), FileUser::System, "{kind:?}");
     }
     assert_eq!(FileUser::System.fate(), Fate::PassOver);
@@ -192,6 +208,58 @@ fn a_service_using_the_image_is_left_running_and_named() {
     assert!(
         !running.release_and_wait().success(),
         "the process beside the service was not ended"
+    );
+    assert!(service.release_and_wait().success(), "the service was ended");
+}
+
+/// The Restart Manager reports a service by its service name, whatever kind it gives it: Defender's `MsMpEng.exe` is
+/// `RmCritical`, as is a service this caller may not shut down. Such a service is left running and named, never
+/// probed, so one the pass may not open does not fail it.
+#[skuld::test]
+fn a_service_the_restart_manager_names_is_left_running_and_named_whatever_its_kind() {
+    let mut service = EchoChild::spawn();
+    let mut unopenable = EchoChild::spawn();
+    let mut running = EchoChild::spawn();
+    let (service_exit, unopenable_exit) = (exit_of(&service), exit_of(&unopenable));
+    set_process_dacl(&unopenable, NO_ACCESS);
+    let mut listing = entries(&[&service, &unopenable, &running]);
+    for (entry, name) in listing.iter_mut().zip(["HoleTestService", "WinDefend"]) {
+        entry.ApplicationType = RmCritical;
+        *entry = named_service(*entry, name);
+    }
+    let (unopenable_pid, listing) = (unopenable.pid(), Listed(listing));
+
+    let got = util::dir::testing::as_unprivileged_thread(move || {
+        // SAFETY: plain FFI call.
+        let opened = unsafe { OpenProcess(IMAGE_HOLD_ACCESS, false, unopenable_pid) };
+        assert!(
+            opened.is_err(),
+            "precondition: this caller can still open the unopenable service"
+        );
+        end_processes_listed_by(&mut users_from(listing), Vec::new())
+    });
+
+    for exit in [&service_exit, &unopenable_exit] {
+        assert!(!has_exited(exit).expect("state read"), "a service was ended: {got:?}");
+    }
+    match got {
+        Ok(report) => assert_eq!(
+            report,
+            super::EndReport {
+                exited: 1,
+                services_left: vec![service.pid(), unopenable.pid()],
+            }
+        ),
+        other => panic!("a named service failed the pass: {other:?}"),
+    }
+    // The later child first: a child holds the control sockets of those spawned before it.
+    assert!(
+        !running.release_and_wait().success(),
+        "the process beside the services was not ended"
+    );
+    assert!(
+        unopenable.release_and_wait().success(),
+        "the unopenable service was ended"
     );
     assert!(service.release_and_wait().success(), "the service was ended");
 }

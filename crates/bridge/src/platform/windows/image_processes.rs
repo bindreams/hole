@@ -275,6 +275,8 @@ enum FileUser {
     /// The kernel's System process ([`SYSTEM_PROCESS_ID`]), listed for a file the kernel or a driver holds, as one
     /// being copied or renamed.
     System,
+    /// A service: one the Restart Manager gives a service name, whatever kind it gives it.
+    Service,
     /// Any other process, of the kind the Restart Manager gives it.
     Process(RM_APP_TYPE),
 }
@@ -292,10 +294,14 @@ enum Fate {
 
 impl FileUser {
     fn of(user: &RM_PROCESS_INFO) -> FileUser {
-        match user.Process.dwProcessId {
-            SYSTEM_PROCESS_ID => FileUser::System,
-            _ => FileUser::Process(user.ApplicationType),
+        if user.Process.dwProcessId == SYSTEM_PROCESS_ID {
+            return FileUser::System;
         }
+        // Defender's `MsMpEng.exe` is listed with its service name and the kind `RmCritical`.
+        if user.strServiceShortName[0] != 0 {
+            return FileUser::Service;
+        }
+        FileUser::Process(user.ApplicationType)
     }
 
     fn fate(self) -> Fate {
@@ -305,11 +311,14 @@ impl FileUser {
             // The bridge is `hole bridge uninstall`'s to stop. A retirement that fails leaves the install's
             // restart-on-failure in place, which the SCM fires on a process ended here: whether the bridge then runs
             // again would be a race between that restart, a second later, and `RemoveFiles`.
+            FileUser::Service => Fate::LeaveRunning,
+            // Listed as a service with no service name: left running all the same.
             FileUser::Process(rm::RmService) => Fate::LeaveRunning,
             FileUser::Process(rm::RmMainWindow) => Fate::End,
             FileUser::Process(rm::RmOtherWindow) => Fate::End,
             FileUser::Process(rm::RmConsole) => Fate::End,
             FileUser::Process(rm::RmExplorer) => Fate::End,
+            // Restart Manager cannot shut it down: it is critical, or this caller lacks the right.
             FileUser::Process(rm::RmCritical) => Fate::End,
             FileUser::Process(rm::RmUnknownApp) => Fate::End,
             // A kind newer than these bindings: a process all the same.
