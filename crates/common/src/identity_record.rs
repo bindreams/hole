@@ -26,10 +26,25 @@ impl RecordVerdict {
             Ok(id) => return Self::Valid(id),
             Err(e) => e,
         };
-        let kind = match &e {
-            Error::IdentityRecord { kind, .. } => *kind,
-            _ => return Self::Unrecognised(e),
-        };
+        match &e {
+            Error::IdentityRecord { kind, .. } => Self::of_record_error(*kind, e),
+            Error::Quote(_) => Self::Unrecognised(e),
+            Error::Io(_) => Self::Unrecognised(e),
+            Error::Unsupported { .. } => Self::Unrecognised(e),
+            Error::Containment { .. } => Self::Unrecognised(e),
+            Error::NoConsole { .. } => Self::Unrecognised(e),
+            Error::Elevation { .. } => Self::Unrecognised(e),
+            Error::Unassessable { .. } => Self::Unrecognised(e),
+            Error::MemberNotKilled { .. } => Self::Unrecognised(e),
+            Error::NotThreadGroupLeader { .. } => Self::Unrecognised(e),
+            Error::MayHaveStarted { .. } => Self::Unrecognised(e),
+            // A variant a later cosca adds.
+            _ => Self::Unrecognised(e),
+        }
+    }
+
+    /// Classify `e`, a record error of `kind`.
+    fn of_record_error(kind: RecordErrorKind, e: Error) -> Self {
         match kind {
             RecordErrorKind::UnknownVersion => Self::Refused(e),
             RecordErrorKind::ForeignPlatform => Self::Refused(e),
@@ -41,6 +56,7 @@ impl RecordVerdict {
             RecordErrorKind::ForeignTokenKind => Self::Refused(e),
             RecordErrorKind::MissingTokenKind => Self::Refused(e),
             RecordErrorKind::ScopeUnreadable => Self::Transient(e),
+            // A kind a later cosca adds.
             _ => Self::Unrecognised(e),
         }
     }

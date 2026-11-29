@@ -183,8 +183,11 @@ fn marker_of(loaded: Loaded<MarkerInfo>) -> Marker {
 }
 
 /// What a current-schema marker means, given the verdict on its driver record. Only a restored driver can be
-/// watched, so every other verdict is a claim whose driver cannot be identified: a mask needs a driver whose death
-/// ends it, and one without would never end in the wedge the marker exists to catch.
+/// watched, so every other verdict is a claim whose driver cannot be identified. On Windows a mask ends when its
+/// driver dies, and one with no driver to watch would never end in the wedge the marker exists to catch.
+///
+/// `Transient` (this host's boot session could not be read) arises only on Linux, where no Hole GUI ships. It reads
+/// `Unreadable` all the same: the record may name a live driver, but nothing here can watch it.
 ///
 /// The previous release stamps a record this build refuses (record version 1); the limit that leaves is stated in
 /// docs/contributing/architecture/update-cutover.md, and a later cosca record bump is the same case.
@@ -210,17 +213,18 @@ fn marker_for(info: &MarkerInfo, verdict: crate::identity_record::RecordVerdict)
     }
 }
 
-/// The driver record whose failure to restore was last logged at `warn!`. The marker is read on every bridge
-/// exchange, so its reason is logged once, when it first appears, and at `debug!` after.
-static UNRESTORED_DRIVER: std::sync::Mutex<Option<cosca::identity::ProcessIdRecord>> = std::sync::Mutex::new(None);
+/// The driver record, and the reason it did not restore, last logged at `warn!`. The marker is read on every bridge
+/// exchange, so a reason is logged once, when it first appears for a record, and at `debug!` after.
+static UNRESTORED_DRIVER: std::sync::Mutex<Option<(cosca::identity::ProcessIdRecord, &'static str)>> =
+    std::sync::Mutex::new(None);
 
 fn note_unrestored(driver: &cosca::identity::ProcessIdRecord, reason: &'static str, e: &cosca::error::Error) {
     let first = {
         let mut last = UNRESTORED_DRIVER
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let first = last.as_ref() != Some(driver);
-        *last = Some(driver.clone());
+        let first = !matches!(last.as_ref(), Some((logged, r)) if logged == driver && *r == reason);
+        *last = Some((driver.clone(), reason));
         first
     };
     match first {
@@ -242,7 +246,7 @@ fn note_restored(driver: &cosca::identity::ProcessIdRecord) {
     let mut last = UNRESTORED_DRIVER
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if last.as_ref() == Some(driver) {
+    if last.as_ref().is_some_and(|(logged, _)| logged == driver) {
         *last = None;
     }
 }

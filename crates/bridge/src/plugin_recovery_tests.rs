@@ -258,7 +258,7 @@ fn a_failed_kill_keeps_the_file() {
 }
 
 #[skuld::test]
-fn an_unreadable_boot_session_keeps_the_file_where_a_foreign_record_clears_it() {
+fn a_transient_or_unrecognised_restore_keeps_the_file_where_a_refused_one_clears_it() {
     // `ScopeUnreadable` is the one record error that is not about the record's
     // contents: this host's own boot session could not be read, and cosca raises
     // it BEFORE validating the record, so a perfectly restorable record lands

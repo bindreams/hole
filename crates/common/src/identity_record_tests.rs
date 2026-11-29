@@ -43,11 +43,53 @@ fn every_record_error_but_an_unreadable_scope_refuses_the_record() {
 
 #[skuld::test]
 fn an_error_that_is_not_a_record_error_is_unrecognised() {
-    let e = Error::Unassessable {
+    let unassessable = || Error::Unassessable {
         detail: "injected".into(),
         source: None,
     };
-    assert_eq!(verdict_name(&RecordVerdict::of(Err(e))), "Unrecognised");
+    let cases = [
+        Error::Quote(cosca::error::QuoteError {
+            pos: 0,
+            kind: cosca::error::QuoteErrorKind::TrailingBackslash,
+        }),
+        Error::Io(std::io::Error::other("injected")),
+        Error::Unsupported {
+            op: "injected".into(),
+            platform: "injected",
+            detail: "injected".into(),
+        },
+        Error::Containment {
+            detail: "injected".into(),
+        },
+        Error::NoConsole {
+            detail: "injected".into(),
+        },
+        Error::Elevation {
+            kind: cosca::error::ElevationErrorKind::AuthFailed,
+            detail: "injected".into(),
+        },
+        unassessable(),
+        Error::MemberNotKilled {
+            pid: 4242,
+            source: Box::new(unassessable()),
+            note: None,
+        },
+        Error::NotThreadGroupLeader {
+            pid: 4242,
+            detail: "injected".into(),
+            source: std::io::Error::other("injected"),
+        },
+        Error::MayHaveStarted {
+            fate: cosca::error::ChildFate::Gone,
+            wrapper_elevated: false,
+            source: Box::new(unassessable()),
+            unreaped: None,
+        },
+    ];
+    for e in cases {
+        let case = format!("{e:?}");
+        assert_eq!(verdict_name(&RecordVerdict::of(Err(e))), "Unrecognised", "{case}");
+    }
 }
 
 #[skuld::test]

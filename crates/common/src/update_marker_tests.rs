@@ -359,6 +359,42 @@ fn a_driver_record_that_restored_reads_present_naming_it() {
     assert!(matches!(got, Marker::Present(named) if named == id), "{got:?}");
 }
 
+// `serial`: the log-once memory is process-wide, and a parallel read of another record would reset it.
+#[skuld::test(serial)]
+fn a_driver_record_failing_for_a_new_reason_is_logged_again_at_warn() {
+    use crate::identity_record::RecordVerdict;
+    use tracing_subscriber::layer::{Layer, SubscriberExt};
+    let record_error = |kind| cosca::error::Error::IdentityRecord {
+        kind,
+        detail: "injected".into(),
+        source: None,
+    };
+    let transient = || RecordVerdict::Transient(record_error(cosca::error::RecordErrorKind::ScopeUnreadable));
+    let refused = || RecordVerdict::Refused(record_error(cosca::error::RecordErrorKind::InvalidPid));
+    // No other test reads this pid.
+    let info = info(0x7e57_0f03);
+    let warned = |verdict| {
+        let writer = garter::test_utils::WaitableWriter::new();
+        let subscriber = tracing_subscriber::registry().with(
+            tracing_subscriber::fmt::layer()
+                .with_writer(writer.clone())
+                .with_ansi(false)
+                .with_filter(tracing_subscriber::filter::LevelFilter::DEBUG),
+        );
+        {
+            let _guard = garter::tracing_test::set_default_in_current_thread(subscriber);
+            marker_for(&info, verdict);
+        }
+        let log = writer.snapshot();
+        assert!(log.contains("did not restore"), "the read logs nothing; got:\n{log}");
+        log.contains(" WARN ")
+    };
+
+    assert!(warned(transient()), "the first failure of a record is a warning");
+    assert!(!warned(transient()), "the same failure again is not");
+    assert!(warned(refused()), "a new reason for the same record is a warning");
+}
+
 #[cfg(unix)]
 #[skuld::test]
 fn claim_writes_mode_0644() {
