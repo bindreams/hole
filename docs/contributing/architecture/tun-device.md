@@ -125,14 +125,11 @@ platforms, before any assignment, a device whose interface index is unavailable 
 `Device::build` logs a warning for `Ipv6StackAbsent` and records it; `Dispatcher::ipv6_assigned()` exposes it, and
 `ProxyManager::bring_up_tunnel` logs it with the routes it installed.
 
-**Route installation reads a different measurement.** Whether the two IPv6 split routes are fatal is decided by
-`gateway::tun_ipv6_available(tun_name)` ({src}`crates/tun-engine/src/gateway.rs`), a probe of the TUN interface at install
-time that asks whether a socket can bind to it over IPv6. The two split routes are fatal exactly when that probe says yes
-(`SetupCommand::fatal` in {src}`crates/tun-engine/src/routing.rs`); the IPv4 splits and the server bypass are always fatal.
-Non-fatal means issued and tolerated, never omitted. The upstream's IPv6 reachability (`GatewayInfo::ipv6_available`) is not an
-operand: a host whose security software unbinds IPv6 from new adapters has a reachable upstream and an unusable tunnel,
-and reading the upstream there would refuse a connection that works. The probe answers a different question from
-`ipv6_assigned()`, which reports what the assignment did.
+**Route installation reads a different measurement.** Whether the two IPv6 split routes are fatal is decided by the
+uplink's IPv6 reachability (`GatewayInfo::ipv6_available`), not by the TUN: they are fatal when the uplink reaches IPv6,
+because IPv6 no split captures would leave outside the tunnel (`RouteId::add_is_fatal` in
+{src}`crates/tun-engine/src/routing.rs`). The IPv4 splits and the server bypass are always fatal. Non-fatal means issued
+and tolerated, never omitted. See [route failure policy](route-failure-policy.md#fatality-is-per-command).
 
 ### The build is cooperative
 

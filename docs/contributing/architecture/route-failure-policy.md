@@ -44,14 +44,14 @@ fails stays recorded, is under [what counts as gone](route-ownership.md#what-cou
 
 Within the fatal phase, one method decides: `RouteId::add_is_fatal`, which sets `SetupCommand::fatal`. The IPv4 splits
 and the server bypass are always fatal.
-The two IPv6 splits (`::/1` and `8000::/1`) are fatal only when the TUN device has an IPv6 binding, which
-`gateway::tun_ipv6_available` probes by the TUN's own name once the OS has created it. The probe is of the TUN, not of the
-upstream interface that `GatewayInfo::ipv6_available` measures, because the TUN's name is what those commands carry.
+The two IPv6 splits (`::/1` and `8000::/1`) are fatal when the uplink reaches IPv6 (`GatewayInfo::ipv6_available`):
+IPv6 that no split captures would then leave outside the tunnel. This holds whatever the TUN's own IPv6 binding, so a
+host whose security software unbinds IPv6 from new adapters, while the uplink keeps it, fails the start.
 
-Where a host has no IPv6 on the TUN (a `DisabledComponents` setting, or an EDR policy that unbinds IPv6 from new
-adapters), the two IPv6 commands may fail outright, and the start goes on without them. The install succeeds with the
-IPv4 splits and the bypass, and `RoutesInstalled::routed_families` reports IPv6 as not routed. A tolerated command whose
-fate is unknown (it could not be spawned) stays recorded, so the stop deletes it, and it does not count as routed.
+Where the uplink has no IPv6 route, there is no IPv6 to leak, and the start goes on without the IPv6 splits if they fail.
+The install succeeds with the IPv4 splits and the bypass, and `RoutesInstalled::routed_families` reports IPv6 as not
+routed. A tolerated command whose fate is unknown (it could not be spawned) stays recorded, so the stop deletes it, and
+it does not count as routed.
 
 ## A failed install
 
@@ -78,8 +78,9 @@ command that could not be spawned.
 
 ## The accepted trade
 
-A false start failure is preferred to a silent leak, so install treats every unconfirmed command as a failure, with one
-reading of the OS's answer. On Windows `CreateIpForwardEntry2` answers `ERROR_OBJECT_ALREADY_EXISTS` only for a route
+A false start failure is preferred to a silent leak, so install treats every unconfirmed fatal command as a failure.
+The IPv6 splits on an uplink with no IPv6 route are not fatal, since nothing can leak there (see
+[fatality is per command](#fatality-is-per-command)). One reading of the OS's answer counts as confirmed. On Windows `CreateIpForwardEntry2` answers `ERROR_OBJECT_ALREADY_EXISTS` only for a route
 with the same interface, prefix and next hop as the one asked for: the route is in the table and carries the traffic
 it was meant to (`AddRouteOutcome::Present`). The install uses it and does not record it, so the stop leaves it to
 whoever put it there. `route_table_privileged_tests.rs` checks both halves in the elevated lane: an
