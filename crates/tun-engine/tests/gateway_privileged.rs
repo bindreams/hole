@@ -75,8 +75,7 @@ mod windows_impl {
     /// is the route this lookup must find.
     const TEST_DEST: &str = "10.254.0.7";
 
-    /// Removes the adapter on the way out, including on panic, so a failing
-    /// test leaves no wintun adapter behind.
+    /// Removes the adapter on the way out, including on panic.
     struct AdapterGuard;
 
     impl Drop for AdapterGuard {

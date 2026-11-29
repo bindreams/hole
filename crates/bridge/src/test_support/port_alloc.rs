@@ -273,10 +273,6 @@ fn capture_windows_tcp_state(port: u16) {
         Err(e) => eprintln!("[wait_for_port] netsh show interfaces spawn failed: {e}"),
     }
 
-    // A test-process TCP control-loopback probe was removed once it had
-    // shown loopback can break machine-wide; the failure capture stays
-    // focused on cheap evidence we don't already have.
-
     // ICMP loopback probe. If ping 127.0.0.1 succeeds while TCP
     // connects hang, we're seeing the SYN-not-transmitted shape
     // documented in microsoft/Windows-Containers#620 (Windows Server
