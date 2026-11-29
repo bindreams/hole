@@ -125,11 +125,11 @@ platforms, before any assignment, a device whose interface index is unavailable 
 `Device::build` logs a warning for `Ipv6StackAbsent` and records it; `Dispatcher::ipv6_assigned()` exposes it, and
 `ProxyManager::bring_up_tunnel` logs it with the routes it installed.
 
-**Route installation reads a different measurement.** Whether the two IPv6 split routes are fatal is decided by the
-uplink's IPv6 probe (`GatewayInfo::ipv6`), not by the TUN: they are fatal on every host with an IPv6 stack, whether or
-not the uplink reaches IPv6 yet, because IPv6 no split captures would leave outside the tunnel (`RouteId::add_is_fatal` in
-{src}`crates/tun-engine/src/routing.rs`). The IPv4 splits and the server bypass are always fatal. Non-fatal means issued
-and tolerated, never omitted. See [route failure policy](route-failure-policy.md#fatality-is-per-command).
+**Route installation reads a different measurement.** Whether the two IPv6 split routes are fatal is decided by
+`GatewayInfo::ipv6`, read from the host before the TUN exists, not by the TUN: they are fatal on every host with IPv6
+enabled, whether or not the uplink reaches IPv6 yet, because IPv6 no split captures would leave outside the tunnel
+(`RouteId::add_is_fatal` in {src}`crates/tun-engine/src/routing.rs`). The IPv4 splits and the server bypass are always
+fatal. Non-fatal means issued and tolerated, never omitted. See [route failure policy](route-failure-policy.md#fatality-is-per-command).
 
 ### The build is cooperative
 

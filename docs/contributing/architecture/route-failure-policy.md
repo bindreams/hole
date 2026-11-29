@@ -44,16 +44,25 @@ fails stays recorded, is under [what counts as gone](route-ownership.md#what-cou
 
 Within the fatal phase, one method decides: `RouteId::add_is_fatal`, which sets `SetupCommand::fatal`. The IPv4 splits
 and the server bypass are always fatal.
-The two IPv6 splits (`::/1` and `8000::/1`) are fatal on every host that has an IPv6 stack, as the uplink's probe
-reports it (`GatewayInfo::ipv6`, an `Ipv6Uplink`). They are fatal when the uplink reaches IPv6 now (`Routed`), and also
-when it does not yet (`NoRouteNow`): a router advertisement can add an IPv6 route during the session, and IPv6 that no
-split captures would then leave outside the tunnel. This holds whatever the TUN's own IPv6 binding, so a host whose
-security software unbinds IPv6 from new adapters fails the start.
+The two IPv6 splits (`::/1` and `8000::/1`) are fatal on every host with IPv6 enabled, as `GatewayInfo::ipv6` (an
+`Ipv6Uplink`) reports it. They are fatal when the uplink reaches IPv6 now (`Routed`), and also when it does not yet
+(`NoRouteNow`): a router advertisement can add an IPv6 route during the session, and IPv6 that no split captures would
+then leave outside the tunnel. This holds whatever the TUN's own IPv6 binding, so a host whose security software unbinds
+IPv6 from new adapters fails the start.
 
-Only on a host that cannot open an IPv6 socket at all (`StackUnavailable`) is there no IPv6 to leak, and the start goes
-on without the IPv6 splits if they fail. The install succeeds with the IPv4 splits and the bypass, and
-`RoutesInstalled::routed_families` reports IPv6 as not routed. A tolerated command whose fate is unknown (it could not be spawned) stays recorded, so the stop deletes it, and
-it does not count as routed.
+Only on a host with IPv6 disabled (`StackUnavailable`) is there no IPv6 to leak, and the start goes on without the IPv6
+splits if they fail. The install succeeds with the IPv4 splits and the bypass, and `RoutesInstalled::routed_families`
+reports IPv6 as not routed. A tolerated command whose fate is unknown (it could not be spawned) stays recorded, so the
+stop deletes it, and it does not count as routed.
+
+Each platform reads "disabled" its own way, in its `host_ipv6`:
+
+- **Windows** ({src}`crates/tun-engine/src/gateway/windows.rs`): no interface but loopback has an IPv6 IP interface
+  (`GetIpInterfaceTable`). That is the state `DisabledComponents=0xFF` leaves, and undoing it takes a restart, so no
+  interface gains IPv6 during the session. On such a host `hole-tun` gets no IPv6 interface either and the `::/1` add
+  is refused, so without this rule no start could succeed. A table that cannot be read counts as IPv6 enabled.
+- **macOS** ({src}`crates/tun-engine/src/gateway/macos.rs`): the host cannot open an IPv6 socket. An interface list
+  with no IPv6 address does not count, since a network service's IPv6 can be turned back on without a restart.
 
 ## A failed install
 
@@ -81,7 +90,7 @@ command that could not be spawned.
 ## The accepted trade
 
 A false start failure is preferred to a silent leak, so install treats every unconfirmed fatal command as a failure.
-The IPv6 splits on a host with no IPv6 stack are not fatal, since nothing can leak there (see
+The IPv6 splits on a host with IPv6 disabled are not fatal, since nothing can leak there (see
 [fatality is per command](#fatality-is-per-command)). One reading of the OS's answer counts as confirmed. On Windows `CreateIpForwardEntry2` answers `ERROR_OBJECT_ALREADY_EXISTS` only for a route
 with the same interface, prefix and next hop as the one asked for: the route is in the table and carries the traffic
 it was meant to (`AddRouteOutcome::Present`). The install uses it and does not record it, so the stop leaves it to
