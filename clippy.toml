@@ -13,7 +13,7 @@ reason = "Must call sender.ready().await before send_request() (tower::Service c
 
 [[disallowed-methods]]
 path = "tun_engine::routing::setup_routes"
-reason = "Route setup must go through `Routing::install`, so unit tests mock it instead of shelling out to real `netsh` (see the Bridge trait-contract enforcement comment above and docs/contributing/architecture/test-isolation.md). Only `SystemRouting::install` in tun-engine may call this."
+reason = "Route setup must go through `Routing::install`, so unit tests mock it instead of adding real routes through IP Helper (Windows, by LUID) or `route(8)` (macOS) (see the Bridge trait-contract enforcement comment above and docs/contributing/architecture/test-isolation.md). Only `SystemRouting::install` in tun-engine may call this."
 
 # System tools — spawn by absolute path --------------------------------------------------------------------------------
 #

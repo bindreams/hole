@@ -159,9 +159,9 @@ impl TunIdentity {
         }
     }
 
-    /// The adapter's interface LUID. Zero and meaningless on macOS, where
-    /// there is no LUID concept — nothing reads it there
-    /// (`dns_confine` is Windows-gated entirely).
+    /// The adapter's interface LUID: on Windows the split routes and the DNS-egress
+    /// confinement name the adapter by it. Zero on macOS, which has no LUID: the
+    /// route record keeps the zero, and no macOS code acts on it.
     pub fn luid(&self) -> u64 {
         self.luid
     }

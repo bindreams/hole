@@ -113,13 +113,15 @@ A crash between a command's pre-command write and the write that narrows the rec
 including when the add found the route already in the table (`AddRouteOutcome::Present`). The next recovery deletes it,
 and with it an identical route Hole did not add ([#1437](https://github.com/bindreams/hole/issues/1437)). A narrowing
 write that fails without a crash leaves the same id on disk until a later write lands. The install knows the route is
-not its own, so neither the rollback's record nor the guards' writes name it.
+not its own, so neither the rollback's record nor the guards' writes name it, and a guard's release that deletes
+nothing still removes a record that names nothing.
 
-A setup command that fails to spawn is the one case where a rollback leaves the record naming a route Hole may never
-have installed. The pre-command write has already named the id, and `setup_routes` corrects the record after a failed
-command only when the OS answered (`CommandFailure::answered`: `route` exited non-zero, or IP Helper refused the add);
-on `CommandFailure::Spawn` it leaves the id, and `SetupFailure::uncertain` hands it to `install_with`, which keeps it
-recorded after the rollback. The next recovery then deletes it like any other recorded route. On
+A setup command that fails to spawn is the one case where the record names a route Hole may never have installed. The
+pre-command write has already named the id, and `setup_routes` corrects the record after a failed command only when the
+OS answered (`CommandFailure::answered`: `route` exited non-zero, or IP Helper refused the add). On
+`CommandFailure::Spawn` the id moves to `setup_routes`'s `uncertain` set, and every later write keeps naming it, whether
+the command was fatal or not. After a rollback the next recovery deletes it like any other recorded route; after a
+complete install the stop does. On
 macOS the split and bypass deletes are unscoped, so if another VPN holds that prefix by then, the delete takes its route
 down. A spawn failure means the `route` binary could not be started at all. Windows starts no process for a route, so
 the case is macOS's alone.
@@ -183,7 +185,9 @@ asks whether the route is gone.
 ## The on-link bypass
 
 When the route to the server has no gateway (`NextHop::OnLink`), Windows has no address to scope the delete by, so the
-bypass is added and deleted on-link, on the uplink's LUID with no next hop, as the IPv6 bypass always is.
+bypass is added and deleted on-link, on the uplink's LUID with no next hop. An IPv6 bypass takes the same two forms,
+from the route to the server: through its gateway (a link-local address, named without a scope, since the LUID names
+the interface), or on-link.
 `route_form` says which form to rebuild. macOS has no interface-scoped IPv4 bypass form, so `reject_macos_on_link`
 refuses an on-link default route there before `install` is reached.
 

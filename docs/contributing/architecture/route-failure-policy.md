@@ -42,27 +42,22 @@ fails stays recorded, is under [what counts as gone](route-ownership.md#what-cou
 
 ## Fatality is per command
 
-Within the fatal phase, one field decides: `SetupCommand::fatal`. The IPv4 splits and the server bypass are always fatal.
+Within the fatal phase, one method decides: `RouteId::add_is_fatal`, which sets `SetupCommand::fatal`. The IPv4 splits
+and the server bypass are always fatal.
 The two IPv6 splits (`::/1` and `8000::/1`) are fatal only when the TUN device has an IPv6 binding, which
 `gateway::tun_ipv6_available` probes by the TUN's own name once the OS has created it. The probe is of the TUN, not of the
 upstream interface that `GatewayInfo::ipv6_available` measures, because the TUN's name is what those commands carry.
 
-The intent: where a host has no IPv6 on the TUN (a `DisabledComponents` setting, or an EDR policy that unbinds IPv6 from
-new adapters), the two IPv6 commands may fail outright, a host with no IPv6 stack has no IPv6 traffic to leak, and so the
-start should go on without them.
-
-```{warning}
-Today the tolerance does not reach the start. The flag stops at `run_setup_commands`: it drops a tolerated command from the confirmed set and carries on. `install_with`
-then compares that set with `planned_routes`, which always lists both IPv6 splits, so on an unbound TUN the install
-still fails ([a failed install](#a-failed-install)). The per-command flag decides whether the runner stops, not whether
-the start succeeds. The unit tests cover the flag in `run_setup_commands` only; none runs `install_with` over it.
-Tracked in [#1299](https://github.com/bindreams/hole/issues/1299).
-```
+Where a host has no IPv6 on the TUN (a `DisabledComponents` setting, or an EDR policy that unbinds IPv6 from new
+adapters), the two IPv6 commands may fail outright, and the start goes on without them. The install succeeds with the
+IPv4 splits and the bypass, and `RoutesInstalled::routed_families` reports IPv6 as not routed. A tolerated command whose
+fate is unknown (it could not be spawned) stays recorded, so the stop deletes it, and it does not count as routed.
 
 ## A failed install
 
-A partial route set is a real state. When `setup_routes` reports a failure, `SystemRouting::install_with` does four
-things and nothing else; its doc comment is the source of truth.
+A partial route set is a real state. When `setup_routes` reports a failure (a fatal command that did not confirm, or a
+record write before a command), `SystemRouting::install_with` does four things and nothing else; its doc comment is the
+source of truth.
 
 1. It issues no further setup commands.
 1. It deletes the split routes that the per-command checkpointing confirmed installed, never the planned set. The bypass
@@ -75,20 +70,19 @@ things and nothing else; its doc comment is the source of truth.
 1. It returns `Err(InstallFailure)`, carrying `RoutingError::RouteSetup` and the bypass's guard if the bypass went in. No
    split guard is built, so no caller can report the tunnel up.
 
-A command that ran but did not confirm is the same failure. If `setup_routes` finishes without error but a route
-`planned_routes(server_ip)` lists is neither added nor already in the table, `install_with` rolls back and returns `Err`
-too. A partial tunnel is worse than no tunnel: the user believes traffic is captured when some of it is not. The error
-text names the suspected cause, another process holding a conflicting route: one on the same prefix that is not
-identical, which an add on Windows does not report as already there. A route whose command ran and did not confirm is
-not left in the record, and Hole's stop leaves it alone; the exception is a command that could not be spawned.
+A fatal command that ran but did not confirm is the same failure: a partial tunnel is worse than no tunnel, since the
+user believes traffic is captured when some of it is not. A common cause is another process holding a conflicting
+route: one on the same prefix that is not identical, which an add on Windows does not report as already there. A route
+whose command ran and did not confirm is not left in the record, and Hole's stop leaves it alone; the exception is a
+command that could not be spawned.
 
 ## The accepted trade
 
 A false start failure is preferred to a silent leak, so install treats every unconfirmed command as a failure, with one
 reading of the OS's answer. On Windows `CreateIpForwardEntry2` answers `ERROR_OBJECT_ALREADY_EXISTS` only for a route
 with the same interface, prefix and next hop as the one asked for: the route is in the table and carries the traffic
-it was meant to (`AddRouteOutcome::Present`). The install counts it toward completeness and does not record it, so the
-stop leaves it to whoever put it there. `route_table_privileged_tests.rs` checks both halves in the elevated lane: an
+it was meant to (`AddRouteOutcome::Present`). The install uses it and does not record it, so the stop leaves it to
+whoever put it there. `route_table_privileged_tests.rs` checks both halves in the elevated lane: an
 identical route is answered "already exists", and one through another next hop goes in beside it. Every other answer,
 and on macOS every `route add` that does not confirm, fails the install: a stranded route is better surfaced than
 routed around.

@@ -57,15 +57,16 @@ pub struct GatewayInfo {
     pub gateway_ip: IpAddr,
     /// The route's form — see [`NextHop`].
     pub next_hop: NextHop,
-    /// The interface's name: on Windows its connection alias (e.g., "Wi-Fi"), which route commands do not use (they
-    /// name `interface_index`); on macOS its BSD name (e.g., "en0"), which they do.
+    /// The interface's name: on Windows its connection alias (e.g., "Wi-Fi"), which routes do not use (IP Helper
+    /// names the interface by `interface_luid`); on macOS its BSD name (e.g., "en0"), which `route(8)` does.
     pub interface_name: String,
-    /// OS interface index (used by bypass socket helpers to bind to the
-    /// upstream NIC, and by the Windows bypass route to name it).
+    /// OS interface index, used by bypass socket helpers to bind to the upstream NIC. No route names it: an index
+    /// can change when an adapter is disabled and enabled.
     pub interface_index: u32,
     /// The interface's LUID, from the same route row as `interface_index`: the
-    /// route record names the bypass's interface by it. Zero on macOS, which has
-    /// no LUID; nothing reads it there.
+    /// Windows bypass's add and delete and the route record name its interface
+    /// by it. Zero on macOS, which has no LUID: the record keeps the zero, and no
+    /// macOS route reads it.
     pub interface_luid: u64,
     /// Whether the upstream interface can reach an IPv6 destination.
     pub ipv6_available: bool,
