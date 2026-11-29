@@ -611,7 +611,10 @@ fn handle_end_processes() -> i32 {
         [] => "none".to_string(),
         pids => pids.iter().map(u32::to_string).collect::<Vec<_>>().join(", "),
     };
-    cli_log!(info, "{exited}; services using it, not ended: {services}");
+    cli_log!(
+        info,
+        "{exited}; process ids of the services using it, not ended: {services}"
+    );
     0
 }
 
