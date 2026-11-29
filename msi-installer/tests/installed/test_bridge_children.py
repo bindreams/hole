@@ -89,8 +89,12 @@ ConvertTo-Json -InputObject @($rows) -Compress
 
 _NEWEST_RECORD = """
 $ErrorActionPreference = 'Stop'
-$newest = @(Get-WinEvent -LogName Security -MaxEvents 1)
-if ($newest.Count -eq 0) { 0 } else { $newest[0].RecordId }
+try {
+    (Get-WinEvent -LogName Security -MaxEvents 1).RecordId
+} catch {
+    if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw }
+    0
+}
 """
 
 
@@ -202,6 +206,7 @@ def test_a_service_start_answers_before_any_snapshot(member: UnelevatedMember):
 def test_a_disconnect_answers_before_any_snapshot(member: UnelevatedMember, tunnel_mode: str):
     assert_only_the_bridges_grant_admits(member.recorded("version"))
     machine = WindowsMachine(member)
+    member.phase = f"in a {tunnel_mode} proxy"
     config = member.scratch / "server.json"
     with run_far_side("none", member.scratch, machine) as server:
         config.write_text(json.dumps(server_entry(server.description, None)), encoding="utf-8")
