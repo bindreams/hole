@@ -15,26 +15,26 @@ pub enum RoutingError {
     Gateway(#[source] GatewayError),
     #[error("route setup failed: {0}")]
     RouteSetup(String),
-    /// An IPv6 split refused on a Windows host whose `DisabledComponents` turns IPv6 off on native interfaces only
-    /// ([`Ipv6Uplink::NativeOff`](crate::Ipv6Uplink::NativeOff)): Hole's adapter has no IPv6, and a tunnel interface
-    /// can still carry it out, so the start fails closed.
+    /// An IPv6 split refused on a Windows host whose `DisabledComponents` is set to turn IPv6 off on native interfaces
+    /// only ([`Ipv6Uplink::NativeOff`](crate::Ipv6Uplink::NativeOff)): with that setting Hole's adapter has no IPv6,
+    /// and a tunnel interface can carry it out, so the start fails closed.
     #[error(
-        "IPv6 split refused on a host with IPv6 off on native interfaces only \
-         (DisabledComponents=0x{disabled_components:X}): {source}"
+        "IPv6 split refused on a host whose DisabledComponents (0x{disabled_components:X}) is set to turn IPv6 off on \
+         native interfaces only"
     )]
     Ipv6NativeOff {
         disabled_components: u32,
         #[source]
         source: RouteCommandError,
     },
-    /// An IPv6 split refused on a Windows host whose IPv6 settings changed since it started
-    /// ([`Ipv6Uplink::RestartPending`](crate::Ipv6Uplink::RestartPending)).
+    /// An IPv6 split refused on a Windows host where only loopback has IPv6 and `DisabledComponents` is not set to turn
+    /// it off everywhere ([`Ipv6Uplink::LoopbackOnly`](crate::Ipv6Uplink::LoopbackOnly)).
     #[error(
-        "IPv6 split refused on a host whose IPv6 settings changed since Windows started \
-         (DisabledComponents {}): {source}",
-        disabled_components_now(*disabled_components)
+        "IPv6 split refused on a host where only loopback has IPv6 and DisabledComponents, {}, does not turn it off \
+         everywhere",
+        disabled_components_text(*disabled_components)
     )]
-    Ipv6RestartPending {
+    Ipv6LoopbackOnly {
         disabled_components: Option<u32>,
         #[source]
         source: RouteCommandError,
@@ -51,11 +51,11 @@ fn state_unreadable(record: &dyn std::fmt::Display) -> String {
     format!("the route record {record} cannot be read; it is left as it is, and no route is installed over it")
 }
 
-/// What `DisabledComponents` holds now, after "DisabledComponents ".
-fn disabled_components_now(value: Option<u32>) -> String {
+/// `DisabledComponents` as a message names it: its value, or "not set".
+fn disabled_components_text(value: Option<u32>) -> String {
     match value {
-        Some(value) => format!("is now 0x{value:X}"),
-        None => "is no longer set".to_owned(),
+        Some(value) => format!("0x{value:X}"),
+        None => "not set".to_owned(),
     }
 }
 
@@ -74,16 +74,20 @@ impl RoutingError {
             RoutingError::Ipv6NativeOff {
                 disabled_components, ..
             } => format!(
-                "IPv6 is turned off on network adapters but left on for tunnel adapters (DisabledComponents is \
-                 0x{disabled_components:X} in HKLM\\SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters). Hole's \
-                 adapter cannot carry IPv6, and IPv6 could still leave through a tunnel adapter outside Hole. Set \
-                 DisabledComponents to 0xFF to turn IPv6 off everywhere, or delete it, then restart Windows."
+                "Windows is set to turn IPv6 off on network adapters but not on tunnel adapters (DisabledComponents is \
+                 0x{disabled_components:X} in HKLM\\SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters). With \
+                 that setting Hole's adapter cannot carry IPv6, and a tunnel adapter outside Hole can. Set \
+                 DisabledComponents to 0xFF to turn IPv6 off everywhere, or delete it, then restart Windows: Windows \
+                 applies the setting only when it starts."
             ),
-            RoutingError::Ipv6RestartPending {
+            RoutingError::Ipv6LoopbackOnly {
                 disabled_components, ..
             } => format!(
-                "IPv6 settings changed since Windows started (DisabledComponents {}). Restart Windows to apply them.",
-                disabled_components_now(*disabled_components)
+                "IPv6 is not available on any network adapter, but Windows is not set to turn IPv6 off everywhere \
+                 (DisabledComponents is {}). If you changed this setting, restart Windows. Otherwise set \
+                 DisabledComponents to 0xFF in HKLM\\SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters and \
+                 restart, or turn IPv6 back on for your network adapter.",
+                disabled_components_text(*disabled_components)
             ),
             RoutingError::StateUnreadable { .. } => state_unreadable(&crate::routing::state::STATE_FILE_NAME),
         }

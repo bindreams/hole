@@ -10,6 +10,8 @@
 //! ## What this module models
 //!
 //! - A [`UdpFlow`](crate::UdpFlow) held open by a peer the caller owns.
+//! - A [`RouteCommandError`](crate::RouteCommandError) the OS refused ([`refused_route_command`]), the source of a
+//!   [`RoutingError`](crate::RoutingError) a consumer maps.
 //! - An in-memory TUN device ([`SimTun`]/[`SimWire`]) an [`Engine`](crate::Engine)
 //!   can be driven over via [`Engine::from_io`](crate::Engine::from_io),
 //!   plus the packet builders ([`udp_packet`], [`tcp_syn`]) to inject
@@ -31,10 +33,12 @@
 
 pub mod flow;
 pub mod packet;
+pub mod route;
 pub mod router;
 pub mod wire;
 
 pub use flow::{udp_flow, UdpFlowPeer};
 pub use packet::{tcp_syn, udp_packet};
+pub use route::refused_route_command;
 pub use router::{recording_router, Dispatch};
 pub use wire::{packet_pair, Direction, SimTun, SimWire, WireTap};

@@ -130,9 +130,8 @@ fn interface_alias(luid: &NET_LUID_LH, interface_index: u32) -> Result<String, G
     Ok(String::from_utf16_lossy(&buf[..len]))
 }
 
-/// Whether a global IPv6 destination is reachable through `interface_index` now: `GetBestRoute2` restricted to that
-/// interface finds a route and an IPv6 source address for it. Any failure, an interface with no IPv6 among them,
-/// reaches nothing.
+/// Whether a global IPv6 destination is reachable through `interface_index` now, as [`routes_ipv6_from`] reads
+/// `GetBestRoute2` restricted to that interface.
 pub(super) fn routes_ipv6(interface_index: u32) -> bool {
     let dest_sa = to_sockaddr_inet(IpAddr::V6(super::IPV6_PROBE_DESTINATION));
     let mut row = MIB_IPFORWARD_ROW2::default();
@@ -151,13 +150,24 @@ pub(super) fn routes_ipv6(interface_index: u32) -> bool {
     };
     if status != NO_ERROR {
         debug!(interface_index, status = status.0, "no IPv6 route through the uplink");
+    }
+    routes_ipv6_from(status, &best_source)
+}
+
+/// Whether a `GetBestRoute2` answer for a global IPv6 destination reaches it: a route, and an IPv6 source address
+/// that can leave the link. A failure, an IPv4, absent, unspecified or link-local source among them, reaches nothing.
+pub(crate) fn routes_ipv6_from(status: WIN32_ERROR, best_source: &SOCKADDR_INET) -> bool {
+    if status != NO_ERROR {
         return false;
     }
     // SAFETY: `si_family` is readable from every variant of the union.
     if unsafe { best_source.si_family } != AF_INET6 {
         return false;
     }
-    !from_sockaddr_inet(&best_source).is_unspecified()
+    let IpAddr::V6(source) = from_sockaddr_inet(best_source) else {
+        unreachable!("an AF_INET6 source reads as IPv6");
+    };
+    !source.is_unspecified() && !source.is_unicast_link_local()
 }
 
 // Host IPv6 ===========================================================================================================
@@ -229,8 +239,8 @@ const DISABLED_NATIVE: u32 = 0x10;
 /// Classify a read of `DisabledComponents` and of the IPv6 interface table:
 /// - both bits set: [`HostIpv6::Disabled`] when the table shows the value in effect (no interface but loopback);
 /// - the native bit alone: [`HostIpv6::NativeOff`], whatever the table, which can list a tunnel interface;
-/// - neither, or the tunnel bit alone, or no value: [`HostIpv6::RestartPending`] when the table shows no interface but
-///   loopback, since that is not what the value says.
+/// - neither, or the tunnel bit alone, or no value: [`HostIpv6::LoopbackOnly`] when the table shows no interface but
+///   loopback, since the value does not explain it.
 ///
 /// A read of either that failed for an undocumented reason is [`HostIpv6::Enabled`]: it fails closed. For the table,
 /// Microsoft documents `ERROR_NOT_FOUND` ("no IPv6 interface") and `ERROR_NOT_SUPPORTED` ("no IPv6 stack").
@@ -273,7 +283,7 @@ pub(crate) fn host_ipv6_from(
     if bits == (DISABLED_TUNNEL | DISABLED_NATIVE) {
         return HostIpv6::Disabled;
     }
-    HostIpv6::RestartPending {
+    HostIpv6::LoopbackOnly {
         disabled_components: value,
     }
 }

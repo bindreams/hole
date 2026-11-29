@@ -79,12 +79,17 @@ pub enum Ipv6Uplink {
     /// IPv6 is disabled on this host, as each platform's `host_ipv6` reads it, so no IPv6 can leave it during the
     /// session.
     StackUnavailable,
-    /// Windows: `DisabledComponents` turns IPv6 off on native interfaces, Hole's adapter among them, and leaves it on
-    /// for tunnel interfaces, which can carry IPv6 out during the session. The uplink reaches no IPv6 destination now.
-    NativeOff { disabled_components: u32 },
-    /// Windows: no interface but loopback has IPv6, yet `DisabledComponents` (`None`: absent) does not turn it off. The
-    /// value changed since Windows started, so an adapter can gain IPv6 during the session.
-    RestartPending { disabled_components: Option<u32> },
+    /// Windows: `DisabledComponents` is set to turn IPv6 off on native interfaces, Hole's adapter among them, and not on
+    /// tunnel interfaces, which can carry IPv6 out during the session. Windows applies the value at a restart, so it
+    /// may not be in effect yet; `reaches_now` says whether the uplink reaches an IPv6 destination now.
+    NativeOff {
+        disabled_components: u32,
+        reaches_now: bool,
+    },
+    /// Windows: no interface but loopback has IPv6, and `DisabledComponents` (`None`: absent) is not set to turn it off
+    /// everywhere: the value changed since Windows started, or IPv6 is unbound from every adapter. An adapter can gain
+    /// IPv6 during the session.
+    LoopbackOnly { disabled_components: Option<u32> },
     /// The host has IPv6, but the uplink reaches no IPv6 destination now. A route can appear during the session (a
     /// router advertisement).
     NoRouteNow,
@@ -97,8 +102,8 @@ impl Ipv6Uplink {
     pub fn reaches_now(self) -> bool {
         match self {
             Ipv6Uplink::StackUnavailable => false,
-            Ipv6Uplink::NativeOff { .. } => false,
-            Ipv6Uplink::RestartPending { .. } => false,
+            Ipv6Uplink::NativeOff { reaches_now, .. } => reaches_now,
+            Ipv6Uplink::LoopbackOnly { .. } => false,
             Ipv6Uplink::NoRouteNow => false,
             Ipv6Uplink::Routed => true,
         }
@@ -130,7 +135,7 @@ pub fn get_default_gateway_info() -> Result<GatewayInfo, GatewayError> {
     let hop = platform::best_route(dest)?;
     let ipv6 = hop
         .as_ref()
-        .map(|h| uplink_ipv6(platform::host_ipv6(), h.interface_index))
+        .map(|h| uplink_ipv6(platform::host_ipv6(), || platform::routes_ipv6(h.interface_index)))
         .unwrap_or(Ipv6Uplink::NoRouteNow);
     classify_hop(hop, ipv6)
 }
@@ -182,7 +187,7 @@ pub fn get_default_gateway_info() -> Result<GatewayInfo, GatewayError> {
         .map(|gw| gw.ip_addr)
         .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
 
-    let ipv6 = uplink_ipv6(platform::host_ipv6(), interface_index);
+    let ipv6 = uplink_ipv6(platform::host_ipv6(), || platform::routes_ipv6(interface_index));
     let info = classify_hop(
         Some(RouteHop {
             next_hop,
@@ -208,7 +213,7 @@ pub fn upstream_route(dest: IpAddr) -> Result<GatewayInfo, GatewayError> {
     let hop = platform::best_route(dest)?;
     let ipv6 = hop
         .as_ref()
-        .map(|h| uplink_ipv6(platform::host_ipv6(), h.interface_index))
+        .map(|h| uplink_ipv6(platform::host_ipv6(), || platform::routes_ipv6(h.interface_index)))
         .unwrap_or(Ipv6Uplink::NoRouteNow);
     classify_hop(hop, ipv6)
 }
@@ -330,26 +335,43 @@ pub(crate) enum HostIpv6 {
     /// See [`Ipv6Uplink::NativeOff`]. Only Windows reads it.
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     NativeOff { disabled_components: u32 },
-    /// See [`Ipv6Uplink::RestartPending`]. Only Windows reads it.
+    /// See [`Ipv6Uplink::LoopbackOnly`]. Only Windows reads it.
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-    RestartPending { disabled_components: Option<u32> },
+    LoopbackOnly { disabled_components: Option<u32> },
     /// IPv6 can leave the host, now or once a route appears.
     Enabled,
 }
 
-/// What IPv6 can do through the uplink at `interface_index` on a host whose IPv6 is `host`. A host with IPv6 disabled
-/// is [`Ipv6Uplink::StackUnavailable`] without a probe. On any other an uplink that reaches an IPv6 destination now is
-/// [`Ipv6Uplink::Routed`], since a value not yet in effect leaves IPv6 working; one that reaches none keeps the host's
-/// reading, [`Ipv6Uplink::NoRouteNow`] for a host with IPv6 enabled.
-fn uplink_ipv6(host: HostIpv6, interface_index: u32) -> Ipv6Uplink {
+/// What IPv6 can do through the uplink on a host whose IPv6 is `host`; `routes_now` asks whether the uplink reaches an
+/// IPv6 destination now (production: the platform's `routes_ipv6`).
+///
+/// A host with IPv6 disabled is [`Ipv6Uplink::StackUnavailable`], unasked. Under every other reading the uplink is
+/// asked, because `DisabledComponents` takes effect only at a restart: on a host where it was written and Windows has
+/// not restarted, IPv6 still works, and without the answer the DNS forwarder's IPv6 upstream and the IPv6 bypass would
+/// be off until the restart. [`Ipv6Uplink::NativeOff`] keeps the answer beside the value. Under
+/// [`HostIpv6::LoopbackOnly`] an uplink that reaches IPv6 contradicts the table read, so it reads as
+/// [`Ipv6Uplink::Routed`].
+fn uplink_ipv6(host: HostIpv6, routes_now: impl FnOnce() -> bool) -> Ipv6Uplink {
     match host {
         HostIpv6::Disabled => Ipv6Uplink::StackUnavailable,
-        HostIpv6::NativeOff { .. } if platform::routes_ipv6(interface_index) => Ipv6Uplink::Routed,
-        HostIpv6::NativeOff { disabled_components } => Ipv6Uplink::NativeOff { disabled_components },
-        HostIpv6::RestartPending { .. } if platform::routes_ipv6(interface_index) => Ipv6Uplink::Routed,
-        HostIpv6::RestartPending { disabled_components } => Ipv6Uplink::RestartPending { disabled_components },
-        HostIpv6::Enabled if platform::routes_ipv6(interface_index) => Ipv6Uplink::Routed,
-        HostIpv6::Enabled => Ipv6Uplink::NoRouteNow,
+        HostIpv6::NativeOff { disabled_components } => Ipv6Uplink::NativeOff {
+            disabled_components,
+            reaches_now: routes_now(),
+        },
+        HostIpv6::LoopbackOnly { disabled_components } => {
+            if routes_now() {
+                Ipv6Uplink::Routed
+            } else {
+                Ipv6Uplink::LoopbackOnly { disabled_components }
+            }
+        }
+        HostIpv6::Enabled => {
+            if routes_now() {
+                Ipv6Uplink::Routed
+            } else {
+                Ipv6Uplink::NoRouteNow
+            }
+        }
     }
 }
 

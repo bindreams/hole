@@ -225,71 +225,32 @@ fn a_nameable_default_interface_returns_the_os_index_not_the_default_net_one() {
 }
 
 // uplink_ipv6 =========================================================================================================
+//
+// Every reading against every answer is `windows_tests.rs`'s table; these run the platform's real route lookup.
 
-/// On a host with IPv6 disabled the uplink reads as "no stack", whatever its own probe would find: no interface can
-/// carry IPv6 during the session, so the IPv6 splits are not fatal there.
+/// On a host with IPv6 disabled the uplink reads as "no stack" whatever its route lookup would answer: no interface
+/// can carry IPv6 during the session, so the IPv6 splits are not fatal there.
 #[skuld::test]
 fn an_uplink_on_a_host_with_ipv6_disabled_reads_as_stack_unavailable() {
-    for interface_index in [1, u32::MAX] {
-        assert_eq!(
-            uplink_ipv6(HostIpv6::Disabled, interface_index),
-            Ipv6Uplink::StackUnavailable,
-            "uplink index {interface_index}"
-        );
-    }
+    assert_eq!(uplink_ipv6(HostIpv6::Disabled, || true), Ipv6Uplink::StackUnavailable);
 }
 
 /// An interface that reaches no IPv6 destination, on a host with IPv6 enabled, reads as "no route now", never as
 /// "no stack": an IPv6 route can still appear during the session. No interface has index `u32::MAX`.
 #[skuld::test]
 fn an_interface_that_reaches_no_ipv6_on_a_host_with_ipv6_reads_as_no_route_now() {
-    assert_eq!(uplink_ipv6(HostIpv6::Enabled, u32::MAX), Ipv6Uplink::NoRouteNow);
+    assert_eq!(
+        uplink_ipv6(HostIpv6::Enabled, || platform::routes_ipv6(u32::MAX)),
+        Ipv6Uplink::NoRouteNow
+    );
 }
 
 /// The loopback interface (index 1 on Windows and macOS) takes IPv6 scoping but routes no global destination: the
-/// probe's route lookup fails, which reads as "no route now".
+/// route lookup fails, which reads as "no route now".
 #[skuld::test]
 fn a_loopback_uplink_reaches_no_global_ipv6_and_reads_as_no_route_now() {
-    assert_eq!(uplink_ipv6(HostIpv6::Enabled, 1), Ipv6Uplink::NoRouteNow);
-}
-
-/// On a host whose IPv6 is off on native interfaces only, or changed since Windows started, an uplink that reaches no
-/// IPv6 destination keeps what the host read: a refused IPv6 split is then reported with the setting behind it.
-#[skuld::test]
-fn an_uplink_that_reaches_no_ipv6_keeps_the_hosts_reading() {
-    let readings = [
-        (
-            HostIpv6::NativeOff {
-                disabled_components: 0x10,
-            },
-            Ipv6Uplink::NativeOff {
-                disabled_components: 0x10,
-            },
-        ),
-        (
-            HostIpv6::RestartPending {
-                disabled_components: None,
-            },
-            Ipv6Uplink::RestartPending {
-                disabled_components: None,
-            },
-        ),
-        (
-            HostIpv6::RestartPending {
-                disabled_components: Some(0x20),
-            },
-            Ipv6Uplink::RestartPending {
-                disabled_components: Some(0x20),
-            },
-        ),
-    ];
-    for (host, uplink) in readings {
-        for interface_index in [1, u32::MAX] {
-            assert_eq!(
-                uplink_ipv6(host, interface_index),
-                uplink,
-                "{host:?}, uplink index {interface_index}"
-            );
-        }
-    }
+    assert_eq!(
+        uplink_ipv6(HostIpv6::Enabled, || platform::routes_ipv6(1)),
+        Ipv6Uplink::NoRouteNow
+    );
 }

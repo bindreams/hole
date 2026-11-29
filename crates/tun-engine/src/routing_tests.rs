@@ -984,28 +984,34 @@ fn a_complete_install_keeps_recorded_a_non_fatal_add_that_never_ran() {
     );
 }
 
-/// An uplink on a host whose `DisabledComponents` is `disabled_components` and turns IPv6 off on native interfaces only.
-fn native_off_gw(disabled_components: u32) -> GatewayInfo {
-    gateway_info(ipv4_gateway(), "en0", Ipv6Uplink::NativeOff { disabled_components })
-}
-
-/// An uplink on a host with no IPv6 interface whose `DisabledComponents` (`disabled_components`) does not turn IPv6 off.
-fn restart_pending_gw(disabled_components: Option<u32>) -> GatewayInfo {
+/// An uplink on a host whose `DisabledComponents` is `disabled_components` and set to turn IPv6 off on native
+/// interfaces only.
+fn native_off_gw(disabled_components: u32, reaches_now: bool) -> GatewayInfo {
     gateway_info(
         ipv4_gateway(),
         "en0",
-        Ipv6Uplink::RestartPending { disabled_components },
+        Ipv6Uplink::NativeOff {
+            disabled_components,
+            reaches_now,
+        },
     )
 }
 
-/// IPv6 off on native interfaces only can still leave through a tunnel interface, and a setting changed since Windows
-/// started can give an adapter IPv6 during the session: the IPv6 splits stay fatal.
+/// An uplink on a host where only loopback has IPv6 and `DisabledComponents` (`disabled_components`) is not set to
+/// turn it off everywhere.
+fn loopback_only_gw(disabled_components: Option<u32>) -> GatewayInfo {
+    gateway_info(ipv4_gateway(), "en0", Ipv6Uplink::LoopbackOnly { disabled_components })
+}
+
+/// IPv6 set to be off on native interfaces only can still leave through a tunnel interface, and an adapter can gain
+/// IPv6 on a host where only loopback has it and the value does not turn it off: the IPv6 splits stay fatal.
 #[skuld::test]
 fn every_setup_command_is_fatal_when_the_registry_explains_the_missing_ipv6() {
     for gateway in [
-        native_off_gw(0x10),
-        restart_pending_gw(None),
-        restart_pending_gw(Some(0x20)),
+        native_off_gw(0x10, false),
+        native_off_gw(0x10, true),
+        loopback_only_gw(None),
+        loopback_only_gw(Some(0x20)),
     ] {
         for cmd in build_setup_commands(&tun("hole-tun"), ipv4_server(), &gateway) {
             assert!(cmd.fatal, "{cmd:?} on an uplink with {:?}", gateway.ipv6);
@@ -1042,46 +1048,42 @@ fn install_with_ipv6_refused(gateway: &GatewayInfo) -> (RoutingError, Option<Vec
     (failure.error, record)
 }
 
-/// A refused IPv6 split on a host with IPv6 off on native interfaces only fails the start closed, with an error that
-/// names `DisabledComponents` and how to change it.
+/// A refused IPv6 split on a host set to turn IPv6 off on native interfaces only fails the start closed, with the
+/// error that names `DisabledComponents`, whether or not the uplink reaches IPv6 now. Its text is in the IPv6
+/// decision table (`gateway/windows_tests.rs`).
 #[skuld::test]
 fn a_refused_ipv6_split_on_a_host_with_ipv6_off_on_native_interfaces_only_names_the_setting() {
-    let (error, record) = install_with_ipv6_refused(&native_off_gw(0x30));
-    assert_eq!(
-        record,
-        Some(vec![RouteId::ServerBypass]),
-        "the rollback deletes the IPv4 splits"
-    );
-    let RoutingError::Ipv6NativeOff {
-        disabled_components,
-        ref source,
-    } = error
-    else {
-        panic!("expected the named error, got {error:?}");
-    };
-    assert_eq!(disabled_components, 0x30);
-    assert_eq!(source.index, 3, "the ::/1 add, command 4 of the phase");
-    assert_eq!(
-        error.redacted(),
-        "IPv6 is turned off on network adapters but left on for tunnel adapters (DisabledComponents is 0x30 in \
-         HKLM\\SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters). Hole's adapter cannot carry IPv6, and IPv6 \
-         could still leave through a tunnel adapter outside Hole. Set DisabledComponents to 0xFF to turn IPv6 off \
-         everywhere, or delete it, then restart Windows."
-    );
-}
-
-/// A refused IPv6 split on a host whose IPv6 settings changed since Windows started fails the start closed, with an
-/// error that says a restart applies them.
-#[skuld::test]
-fn a_refused_ipv6_split_on_a_host_whose_ipv6_settings_changed_since_windows_started_asks_for_a_restart() {
-    for (disabled_components, now) in [(None, "is no longer set"), (Some(0x20), "is now 0x20")] {
-        let (error, record) = install_with_ipv6_refused(&restart_pending_gw(disabled_components));
+    for reaches_now in [false, true] {
+        let (error, record) = install_with_ipv6_refused(&native_off_gw(0x30, reaches_now));
         assert_eq!(
             record,
             Some(vec![RouteId::ServerBypass]),
             "the rollback deletes the IPv4 splits"
         );
-        let RoutingError::Ipv6RestartPending {
+        let RoutingError::Ipv6NativeOff {
+            disabled_components,
+            ref source,
+        } = error
+        else {
+            panic!("expected the named error, reaches_now {reaches_now}, got {error:?}");
+        };
+        assert_eq!(disabled_components, 0x30);
+        assert_eq!(source.index, 3, "the ::/1 add, command 4 of the phase");
+    }
+}
+
+/// A refused IPv6 split on a host where only loopback has IPv6 and `DisabledComponents` does not turn it off
+/// everywhere fails the start closed, with the error that names the value.
+#[skuld::test]
+fn a_refused_ipv6_split_on_a_host_where_only_loopback_has_ipv6_names_the_setting() {
+    for disabled_components in [None, Some(0x20)] {
+        let (error, record) = install_with_ipv6_refused(&loopback_only_gw(disabled_components));
+        assert_eq!(
+            record,
+            Some(vec![RouteId::ServerBypass]),
+            "the rollback deletes the IPv4 splits"
+        );
+        let RoutingError::Ipv6LoopbackOnly {
             disabled_components: named,
             ref source,
         } = error
@@ -1090,19 +1092,13 @@ fn a_refused_ipv6_split_on_a_host_whose_ipv6_settings_changed_since_windows_star
         };
         assert_eq!(named, disabled_components);
         assert_eq!(source.index, 3, "the ::/1 add, command 4 of the phase");
-        assert_eq!(
-            error.redacted(),
-            format!(
-                "IPv6 settings changed since Windows started (DisabledComponents {now}). Restart Windows to apply them."
-            )
-        );
     }
 }
 
 /// Only a refused IPv6 split comes from the setting: a refused IPv4 split on the same host keeps the general error.
 #[skuld::test]
 fn a_refused_ipv4_split_keeps_the_general_error_whatever_the_registry_says() {
-    for gateway in [native_off_gw(0x10), restart_pending_gw(None)] {
+    for gateway in [native_off_gw(0x10, false), loopback_only_gw(None)] {
         let tmp = tempfile::tempdir().unwrap();
         let routing = SystemRouting::new(tmp.path().to_path_buf(), None);
         let result = routing.install_with(

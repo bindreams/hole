@@ -1,6 +1,8 @@
 #![allow(clippy::disallowed_methods)] // attended test: bare-name host tools
 use super::*;
-use crate::{GLOBAL_NET_STATE, TUN};
+use crate::gateway::{uplink_ipv6, Ipv6Uplink};
+use crate::routing::RouteId;
+use crate::{RoutingError, GLOBAL_NET_STATE, TUN};
 use std::net::{IpAddr, Ipv4Addr};
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{
@@ -182,7 +184,7 @@ fn gateway_global_net_state_interface_alias_matches_get_netadapter_name() {
     );
 }
 
-// Host IPv6 ===========================================================================================================
+// The IPv6 decision ===================================================================================================
 
 /// A LUID as IP Helper packs it: the interface type in the top 16 bits, the per-type index below the 24 reserved bits.
 fn luid(if_type: u32, net_luid_index: u64) -> u64 {
@@ -205,120 +207,359 @@ const PREFER_IPV4: u32 = 0x20;
 /// No `DisabledComponents` value: Windows's default, IPv6 on.
 const ABSENT: Result<u32, WIN32_ERROR> = Err(ERROR_FILE_NOT_FOUND);
 
-/// `DisabledComponents=0xFF` after a restart, measured in a VM: loopback is the host's only IPv6 IP interface.
-#[skuld::test]
-fn a_host_with_ipv6_disabled_reads_disabled() {
-    for value in [DISABLE_ALL, DISABLE_NATIVE_AND_TUNNEL, u32::MAX] {
-        for table in [
-            Ok(vec![luid(LOOPBACK, 0)]),
-            Ok(Vec::new()),
-            Err(ERROR_NOT_FOUND),
-            Err(ERROR_NOT_SUPPORTED),
-        ] {
-            assert_eq!(
-                host_ipv6_from(table.clone(), Ok(value)),
-                HostIpv6::Disabled,
-                "DisabledComponents {value:#x}, table {table:?}"
-            );
-        }
+/// What `GetBestRoute2` answers for the uplink-scoped lookup of a global IPv6 destination.
+#[derive(Debug, Clone, Copy)]
+enum Answer {
+    /// `NO_ERROR`, with this source address.
+    Source(&'static str),
+    /// `NO_ERROR`, with the source left zeroed (`AF_UNSPEC`).
+    NoSource,
+    /// The lookup failed with this status.
+    Failed(WIN32_ERROR),
+}
+
+impl Answer {
+    fn reaches(self) -> bool {
+        let (status, source) = match self {
+            Answer::Source(addr) => (NO_ERROR, to_sockaddr_inet(addr.parse().unwrap())),
+            Answer::NoSource => (NO_ERROR, SOCKADDR_INET::default()),
+            Answer::Failed(status) => (status, SOCKADDR_INET::default()),
+        };
+        routes_ipv6_from(status, &source)
     }
 }
 
-/// `DisabledComponents=0x10` after a restart, measured in a VM: IPv6 is off on native interfaces, Hole's adapter among
-/// them, and on for tunnel interfaces. The value decides alone: a tunnel interface holding IPv6 is in the table too.
-#[skuld::test]
-fn a_host_with_ipv6_off_on_native_interfaces_only_reads_native_off() {
-    for value in [DISABLE_NATIVE, DISABLE_NATIVE | PREFER_IPV4, 0x1E] {
-        for table in [
-            Ok(vec![luid(LOOPBACK, 0)]),
-            Ok(vec![luid(LOOPBACK, 0), luid(TUNNEL, 2)]),
-            Err(ERROR_NOT_FOUND),
-            Err(ERROR_NOT_ENOUGH_MEMORY),
-        ] {
-            assert_eq!(
-                host_ipv6_from(table.clone(), Ok(value)),
-                HostIpv6::NativeOff {
-                    disabled_components: value
-                },
-                "DisabledComponents {value:#x}, table {table:?}"
-            );
-        }
+/// Answers that reach IPv6: a global source, and the site-local source the VM's uplink had at default (L14 1).
+const ROUTED: &[Answer] = &[Answer::Source("2001:db8::5"), Answer::Source("fec0::1e80:9afa:1")];
+/// Answers that reach nothing: a link-local or unspecified source, an IPv4 or absent one, a failed lookup.
+const NOT_ROUTED: &[Answer] = &[
+    Answer::Source("fe80::1"),
+    Answer::Source("::"),
+    Answer::Source("10.0.0.5"),
+    Answer::NoSource,
+    Answer::Failed(ERROR_NETWORK_UNREACHABLE),
+    Answer::Failed(ERROR_NOT_FOUND),
+];
+
+type Table = Result<Vec<u64>, WIN32_ERROR>;
+
+/// No interface but loopback, including the two statuses Microsoft documents as "no IPv6 interface" and "no IPv6
+/// stack".
+fn loopback_only() -> Vec<Table> {
+    vec![
+        Ok(vec![luid(LOOPBACK, 0)]),
+        Ok(Vec::new()),
+        Err(ERROR_NOT_FOUND),
+        Err(ERROR_NOT_SUPPORTED),
+    ]
+}
+/// Another interface has IPv6: an adapter, Hole's or another wintun adapter, or a tunnel interface.
+fn with_adapter() -> Vec<Table> {
+    vec![
+        Ok(vec![luid(LOOPBACK, 0), luid(ETHERNET, 1)]),
+        Ok(vec![luid(ETHERNET, 1)]),
+        Ok(vec![luid(LOOPBACK, 0), luid(WINTUN, 3)]),
+        Ok(vec![luid(LOOPBACK, 0), luid(TUNNEL, 2)]),
+    ]
+}
+/// A table read that failed for an undocumented reason.
+fn unreadable() -> Vec<Table> {
+    vec![Err(ERROR_NOT_ENOUGH_MEMORY), Err(ERROR_INVALID_PARAMETER)]
+}
+fn every_table() -> Vec<Table> {
+    [loopback_only(), with_adapter(), unreadable()].concat()
+}
+fn readable_tables() -> Vec<Table> {
+    [loopback_only(), with_adapter()].concat()
+}
+
+/// The reading the uplink should get; the value of `DisabledComponents` comes from the row.
+#[derive(Debug, Clone, Copy)]
+enum Uplink {
+    StackUnavailable,
+    NativeOff { reaches_now: bool },
+    LoopbackOnly,
+    NoRouteNow,
+    Routed,
+}
+
+/// What a refused IPv6 split puts in the toast.
+#[derive(Debug, Clone, Copy)]
+enum Toast {
+    /// The command's own error.
+    Command,
+    NativeOff,
+    LoopbackOnly,
+}
+
+struct Row {
+    case: &'static str,
+    values: &'static [Result<u32, WIN32_ERROR>],
+    tables: fn() -> Vec<Table>,
+    answers: &'static [&'static [Answer]],
+    uplink: Uplink,
+    v6_fatal: bool,
+    toast: Toast,
+}
+
+const NATIVE_OFF_VALUES: &[Result<u32, WIN32_ERROR>] =
+    &[Ok(DISABLE_NATIVE), Ok(DISABLE_NATIVE | PREFER_IPV4), Ok(0x1E)];
+/// Values that leave an adapter its IPv6, or have not taken effect yet.
+const ADAPTER_VALUES: &[Result<u32, WIN32_ERROR>] = &[
+    ABSENT,
+    Ok(0),
+    Ok(DISABLE_TUNNEL),
+    Ok(PREFER_IPV4),
+    Ok(0xEE),
+    Ok(DISABLE_NATIVE_AND_TUNNEL),
+    Ok(DISABLE_ALL),
+];
+const UNREADABLE_VALUES: &[Result<u32, WIN32_ERROR>] = &[Err(ERROR_ACCESS_DENIED), Err(ERROR_UNSUPPORTED_TYPE)];
+
+/// A case marked "VM" was measured on the installed product (reports L14, L12j and L12k, conditions numbered there).
+/// The rest follow from `DisabledComponents` taking effect only at a restart.
+const ROWS: &[Row] = &[
+    Row {
+        case: "IPv6 off everywhere, in effect (VM: L14 4, L12j 2, L12k 3): connects without the IPv6 splits",
+        values: &[Ok(DISABLE_ALL), Ok(DISABLE_NATIVE_AND_TUNNEL), Ok(u32::MAX)],
+        tables: loopback_only,
+        answers: &[ROUTED, NOT_ROUTED],
+        uplink: Uplink::StackUnavailable,
+        v6_fatal: false,
+        toast: Toast::Command,
+    },
+    Row {
+        case:
+            "IPv6 off on native interfaces only (VM: L12j 4, L12k 2), whatever the table: a tunnel interface keeps it",
+        values: NATIVE_OFF_VALUES,
+        tables: every_table,
+        answers: &[NOT_ROUTED],
+        uplink: Uplink::NativeOff { reaches_now: false },
+        v6_fatal: true,
+        toast: Toast::NativeOff,
+    },
+    Row {
+        case: "IPv6 off on native interfaces only, written and not applied: the uplink still reaches IPv6",
+        values: NATIVE_OFF_VALUES,
+        tables: with_adapter,
+        answers: &[ROUTED],
+        uplink: Uplink::NativeOff { reaches_now: true },
+        v6_fatal: true,
+        toast: Toast::NativeOff,
+    },
+    Row {
+        case: "only loopback has IPv6 and the value does not explain it: 0xFF deleted without a restart (VM: L12k 4), \
+               or IPv6 unbound from every adapter (VM: L12j 3)",
+        values: &[ABSENT, Ok(0), Ok(DISABLE_TUNNEL), Ok(PREFER_IPV4), Ok(0xEE)],
+        tables: loopback_only,
+        answers: &[NOT_ROUTED],
+        uplink: Uplink::LoopbackOnly,
+        v6_fatal: true,
+        toast: Toast::LoopbackOnly,
+    },
+    Row {
+        case: "only loopback has IPv6, yet the uplink reaches IPv6: the two reads disagree",
+        values: &[ABSENT, Ok(PREFER_IPV4)],
+        tables: loopback_only,
+        answers: &[ROUTED],
+        uplink: Uplink::Routed,
+        v6_fatal: true,
+        toast: Toast::Command,
+    },
+    Row {
+        case: "an adapter has IPv6 and the uplink reaches IPv6 (VM: default, L14 1, L12j 1, L12k 1 and 5), whatever \
+               value is not applied yet",
+        values: ADAPTER_VALUES,
+        tables: with_adapter,
+        answers: &[ROUTED],
+        uplink: Uplink::Routed,
+        v6_fatal: true,
+        toast: Toast::Command,
+    },
+    Row {
+        case: "an adapter has IPv6 and the uplink reaches none now, a link-local source among them: a route can appear",
+        values: ADAPTER_VALUES,
+        tables: with_adapter,
+        answers: &[NOT_ROUTED],
+        uplink: Uplink::NoRouteNow,
+        v6_fatal: true,
+        toast: Toast::Command,
+    },
+    Row {
+        case: "DisabledComponents unreadable or not a DWORD: no proof of anything, fails closed",
+        values: UNREADABLE_VALUES,
+        tables: readable_tables,
+        answers: &[NOT_ROUTED],
+        uplink: Uplink::NoRouteNow,
+        v6_fatal: true,
+        toast: Toast::Command,
+    },
+    Row {
+        case: "DisabledComponents unreadable, the uplink reaches IPv6",
+        values: UNREADABLE_VALUES,
+        tables: readable_tables,
+        answers: &[ROUTED],
+        uplink: Uplink::Routed,
+        v6_fatal: true,
+        toast: Toast::Command,
+    },
+    Row {
+        case: "the table unreadable: no proof that IPv6 is off, fails closed",
+        values: &[ABSENT, Ok(DISABLE_ALL), Ok(PREFER_IPV4)],
+        tables: unreadable,
+        answers: &[NOT_ROUTED],
+        uplink: Uplink::NoRouteNow,
+        v6_fatal: true,
+        toast: Toast::Command,
+    },
+];
+
+/// The `::/1` add refused, command 4 of 5, as an install reports it.
+fn refused() -> crate::RouteCommandError {
+    crate::sim::refused_route_command(3, 5)
+}
+
+/// `DisabledComponents` as a toast names it.
+fn named(value: Option<u32>) -> String {
+    value.map_or("not set".to_owned(), |value| format!("0x{value:X}"))
+}
+
+/// The toast text of a refused IPv6 split, after the bridge's "route setup failed: ".
+fn toast(kind: Toast, disabled_components: Option<u32>) -> String {
+    match kind {
+        Toast::Command => format!("route setup failed: {}", refused()),
+        Toast::NativeOff => format!(
+            "Windows is set to turn IPv6 off on network adapters but not on tunnel adapters (DisabledComponents is {} \
+             in HKLM\\SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters). With that setting Hole's adapter \
+             cannot carry IPv6, and a tunnel adapter outside Hole can. Set DisabledComponents to 0xFF to turn IPv6 off \
+             everywhere, or delete it, then restart Windows: Windows applies the setting only when it starts.",
+            named(disabled_components)
+        ),
+        Toast::LoopbackOnly => format!(
+            "IPv6 is not available on any network adapter, but Windows is not set to turn IPv6 off everywhere \
+             (DisabledComponents is {}). If you changed this setting, restart Windows. Otherwise set DisabledComponents \
+             to 0xFF in HKLM\\SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters and restart, or turn IPv6 back \
+             on for your network adapter.",
+            named(disabled_components)
+        ),
     }
 }
 
-/// Loopback is the only IPv6 interface, but `DisabledComponents` does not turn IPv6 off: the value changed since the
-/// restart that put it in effect (or IPv6 is unbound from every adapter). An adapter can gain IPv6 during the session.
+/// From what Windows reports (`DisabledComponents`, the IPv6 interface table, the uplink's route lookup) to what a
+/// refused route add does to the start: whether it is fatal, and the error and toast it gives. Every mismatch is
+/// collected, so one run shows each row and check that fails.
 #[skuld::test]
-fn a_host_with_no_ipv6_interface_that_the_registry_does_not_explain_reads_restart_pending() {
-    for (value, disabled_components) in [
-        (ABSENT, None),
-        (Ok(0), Some(0)),
-        (Ok(DISABLE_TUNNEL), Some(DISABLE_TUNNEL)),
-        (Ok(PREFER_IPV4), Some(PREFER_IPV4)),
-        (Ok(0xEE), Some(0xEE)),
-    ] {
-        for table in [
-            Ok(vec![luid(LOOPBACK, 0)]),
-            Ok(Vec::new()),
-            Err(ERROR_NOT_FOUND),
-            Err(ERROR_NOT_SUPPORTED),
-        ] {
-            assert_eq!(
-                host_ipv6_from(table.clone(), value),
-                HostIpv6::RestartPending { disabled_components },
-                "DisabledComponents {value:x?}, table {table:?}"
-            );
+fn the_ipv6_decision_from_what_windows_reports_to_the_toast() {
+    // (row, check) -> (how many combinations failed it, the first of them).
+    let mut failures = std::collections::BTreeMap::<(&str, String), (usize, String)>::new();
+    let mut checked = 0usize;
+    for row in ROWS {
+        for &value in row.values {
+            let disabled_components = value.ok();
+            for table in (row.tables)() {
+                for &answer in row.answers.iter().copied().flatten() {
+                    checked += 1;
+                    let at = format!("DisabledComponents {value:x?}, table {table:x?}, {answer:?}");
+                    let mut check = |ok: bool, what: String, detail: String| {
+                        if !ok {
+                            let entry = failures
+                                .entry((row.case, what))
+                                .or_insert((0, format!("{at}: {detail}")));
+                            entry.0 += 1;
+                        }
+                    };
+                    let uplink = uplink_ipv6(host_ipv6_from(table.clone(), value), || answer.reaches());
+                    let expected = match row.uplink {
+                        Uplink::StackUnavailable => Ipv6Uplink::StackUnavailable,
+                        Uplink::NativeOff { reaches_now } => Ipv6Uplink::NativeOff {
+                            disabled_components: disabled_components.unwrap(),
+                            reaches_now,
+                        },
+                        Uplink::LoopbackOnly => Ipv6Uplink::LoopbackOnly { disabled_components },
+                        Uplink::NoRouteNow => Ipv6Uplink::NoRouteNow,
+                        Uplink::Routed => Ipv6Uplink::Routed,
+                    };
+                    check(
+                        uplink == expected,
+                        "uplink reading".into(),
+                        format!("got {uplink:?}, expected {expected:?}"),
+                    );
+                    // What the DNS forwarder's IPv6 upstream and the IPv6 bypass read.
+                    let reaches = match row.uplink {
+                        Uplink::StackUnavailable => false,
+                        Uplink::NativeOff { reaches_now } => reaches_now,
+                        Uplink::LoopbackOnly => false,
+                        Uplink::NoRouteNow => false,
+                        Uplink::Routed => true,
+                    };
+                    check(
+                        uplink.reaches_now() == reaches,
+                        format!("reaches IPv6 now is {reaches}"),
+                        format!("{uplink:?}"),
+                    );
+
+                    for id in [RouteId::SplitV4Low, RouteId::SplitV4High, RouteId::ServerBypass] {
+                        check(id.add_is_fatal(uplink), format!("{id:?} fatal"), format!("{uplink:?}"));
+                        let error = id.add_failure(uplink, refused());
+                        check(
+                            error.redacted() == toast(Toast::Command, None),
+                            format!("{id:?} toast"),
+                            format!("{error:?}"),
+                        );
+                    }
+                    for id in [RouteId::SplitV6Low, RouteId::SplitV6High] {
+                        check(
+                            id.add_is_fatal(uplink) == row.v6_fatal,
+                            format!("{id:?} fatal is {}", row.v6_fatal),
+                            format!("{uplink:?}"),
+                        );
+                        let error = id.add_failure(uplink, refused());
+                        let variant = match (row.toast, &error) {
+                            (Toast::Command, RoutingError::RouteSetup(_)) => true,
+                            (
+                                Toast::NativeOff,
+                                RoutingError::Ipv6NativeOff {
+                                    disabled_components: v, ..
+                                },
+                            ) => Some(*v) == disabled_components,
+                            (
+                                Toast::LoopbackOnly,
+                                RoutingError::Ipv6LoopbackOnly {
+                                    disabled_components: v, ..
+                                },
+                            ) => *v == disabled_components,
+                            _ => false,
+                        };
+                        check(
+                            variant,
+                            format!("{id:?} error is {:?}", row.toast),
+                            format!("{error:?}"),
+                        );
+                        let expected = toast(row.toast, disabled_components);
+                        let got = error.redacted();
+                        check(
+                            got == expected,
+                            format!("{id:?} toast"),
+                            format!("got {got:?}, expected {expected:?}"),
+                        );
+                    }
+                }
+            }
         }
     }
+    let report: Vec<String> = failures
+        .iter()
+        .map(|((case, what), (count, first))| format!("- {case}\n  {what}: {count} failed, first: {first}"))
+        .collect();
+    assert!(
+        report.is_empty(),
+        "{} of {checked} combinations checked:\n{}",
+        report.len(),
+        report.join("\n")
+    );
 }
 
-/// A `DisabledComponents` that could not be read, or is not a DWORD, is no proof that IPv6 is off, nor that it changed.
-#[skuld::test]
-fn a_failed_registry_read_reads_enabled() {
-    for status in [ERROR_ACCESS_DENIED, ERROR_UNSUPPORTED_TYPE] {
-        for table in [Ok(vec![luid(LOOPBACK, 0)]), Ok(vec![luid(ETHERNET, 1)])] {
-            assert_eq!(
-                host_ipv6_from(table.clone(), Err(status)),
-                HostIpv6::Enabled,
-                "{status:?}, table {table:?}"
-            );
-        }
-    }
-}
-
-/// Any interface but loopback holding IPv6, the uplink or not, routed or not, means IPv6 can leave this host. With
-/// `DisabledComponents` set to turn it off, that is a host not restarted since.
-#[skuld::test]
-fn a_host_with_any_other_ipv6_interface_reads_enabled() {
-    for other in [luid(ETHERNET, 1), luid(WINTUN, 3)] {
-        for value in [ABSENT, Ok(0), Ok(DISABLE_TUNNEL), Ok(PREFER_IPV4), Ok(DISABLE_ALL)] {
-            assert_eq!(
-                host_ipv6_from(Ok(vec![luid(LOOPBACK, 0), other]), value),
-                HostIpv6::Enabled,
-                "LUID {other:#x}, DisabledComponents {value:x?}"
-            );
-            assert_eq!(
-                host_ipv6_from(Ok(vec![other]), value),
-                HostIpv6::Enabled,
-                "LUID {other:#x} alone, DisabledComponents {value:x?}"
-            );
-        }
-    }
-}
-
-/// A table that could not be read is no proof that IPv6 is off: the read fails closed.
-#[skuld::test]
-fn a_failed_table_read_reads_enabled() {
-    for status in [ERROR_NOT_ENOUGH_MEMORY, ERROR_INVALID_PARAMETER] {
-        for value in [Ok(DISABLE_ALL), ABSENT] {
-            assert_eq!(
-                host_ipv6_from(Err(status), value),
-                HostIpv6::Enabled,
-                "{status:?}, DisabledComponents {value:x?}"
-            );
-        }
-    }
-}
+// The reads, on this host =============================================================================================
 
 /// A scratch key under `HKCU\Software`, deleted with everything in it when dropped.
 struct ScratchKey(String);

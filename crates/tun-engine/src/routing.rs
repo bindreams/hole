@@ -63,27 +63,27 @@ impl RouteId {
         match (self, uplink) {
             (RouteId::SplitV4Low, Ipv6Uplink::StackUnavailable) => true,
             (RouteId::SplitV4Low, Ipv6Uplink::NativeOff { .. }) => true,
-            (RouteId::SplitV4Low, Ipv6Uplink::RestartPending { .. }) => true,
+            (RouteId::SplitV4Low, Ipv6Uplink::LoopbackOnly { .. }) => true,
             (RouteId::SplitV4Low, Ipv6Uplink::NoRouteNow) => true,
             (RouteId::SplitV4Low, Ipv6Uplink::Routed) => true,
             (RouteId::SplitV4High, Ipv6Uplink::StackUnavailable) => true,
             (RouteId::SplitV4High, Ipv6Uplink::NativeOff { .. }) => true,
-            (RouteId::SplitV4High, Ipv6Uplink::RestartPending { .. }) => true,
+            (RouteId::SplitV4High, Ipv6Uplink::LoopbackOnly { .. }) => true,
             (RouteId::SplitV4High, Ipv6Uplink::NoRouteNow) => true,
             (RouteId::SplitV4High, Ipv6Uplink::Routed) => true,
             (RouteId::SplitV6Low, Ipv6Uplink::StackUnavailable) => false,
             (RouteId::SplitV6Low, Ipv6Uplink::NativeOff { .. }) => true,
-            (RouteId::SplitV6Low, Ipv6Uplink::RestartPending { .. }) => true,
+            (RouteId::SplitV6Low, Ipv6Uplink::LoopbackOnly { .. }) => true,
             (RouteId::SplitV6Low, Ipv6Uplink::NoRouteNow) => true,
             (RouteId::SplitV6Low, Ipv6Uplink::Routed) => true,
             (RouteId::SplitV6High, Ipv6Uplink::StackUnavailable) => false,
             (RouteId::SplitV6High, Ipv6Uplink::NativeOff { .. }) => true,
-            (RouteId::SplitV6High, Ipv6Uplink::RestartPending { .. }) => true,
+            (RouteId::SplitV6High, Ipv6Uplink::LoopbackOnly { .. }) => true,
             (RouteId::SplitV6High, Ipv6Uplink::NoRouteNow) => true,
             (RouteId::SplitV6High, Ipv6Uplink::Routed) => true,
             (RouteId::ServerBypass, Ipv6Uplink::StackUnavailable) => true,
             (RouteId::ServerBypass, Ipv6Uplink::NativeOff { .. }) => true,
-            (RouteId::ServerBypass, Ipv6Uplink::RestartPending { .. }) => true,
+            (RouteId::ServerBypass, Ipv6Uplink::LoopbackOnly { .. }) => true,
             (RouteId::ServerBypass, Ipv6Uplink::NoRouteNow) => true,
             (RouteId::ServerBypass, Ipv6Uplink::Routed) => true,
         }
@@ -93,11 +93,13 @@ impl RouteId {
     /// host whose `DisabledComponents` explains it names the value; every other failure is the command's own.
     pub(crate) fn add_failure(self, uplink: Ipv6Uplink, error: RouteCommandError) -> RoutingError {
         let named = |error: RouteCommandError| match uplink {
-            Ipv6Uplink::NativeOff { disabled_components } => RoutingError::Ipv6NativeOff {
+            Ipv6Uplink::NativeOff {
+                disabled_components, ..
+            } => RoutingError::Ipv6NativeOff {
                 disabled_components,
                 source: error,
             },
-            Ipv6Uplink::RestartPending { disabled_components } => RoutingError::Ipv6RestartPending {
+            Ipv6Uplink::LoopbackOnly { disabled_components } => RoutingError::Ipv6LoopbackOnly {
                 disabled_components,
                 source: error,
             },
@@ -2336,9 +2338,9 @@ impl std::fmt::Display for RouteOp {
 
 /// What a route command is called in a failure a person reads: the tool macOS runs, the API Windows calls.
 #[cfg(target_os = "macos")]
-const ROUTE_PROGRAM: &str = "route";
+pub(crate) const ROUTE_PROGRAM: &str = "route";
 #[cfg(target_os = "windows")]
-const ROUTE_PROGRAM: &str = "IP Helper";
+pub(crate) const ROUTE_PROGRAM: &str = "IP Helper";
 
 /// The four split routes on the TUN whose LUID is `tun_luid`, on-link, in [`SPLIT_ROUTES`] order.
 #[cfg(target_os = "windows")]

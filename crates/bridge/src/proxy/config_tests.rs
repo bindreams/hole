@@ -425,6 +425,58 @@ fn an_unreadable_route_record_reaches_the_toast_as_its_file_name_only() {
     }
 }
 
+/// Capture `ERROR` records for the duration of `body`.
+fn errors_logged(body: impl FnOnce()) -> String {
+    use tracing_subscriber::layer::{Layer, SubscriberExt};
+    let writer = crate::test_support::log_capture::VecWriter::new();
+    let subscriber = tracing_subscriber::registry().with(
+        tracing_subscriber::fmt::layer()
+            .with_writer(writer.clone())
+            .with_ansi(false)
+            .with_filter(tracing_subscriber::filter::LevelFilter::ERROR),
+    );
+    {
+        let _guard = garter::tracing_test::set_default_in_current_thread(subscriber);
+        body();
+    }
+    writer.snapshot_string()
+}
+
+/// A refused IPv6 split that `DisabledComponents` explains reaches the toast as the setting to change, and the log
+/// with the refused command beneath it.
+#[skuld::test]
+fn a_refused_ipv6_split_reaches_the_toast_as_the_setting_and_the_log_with_the_refused_command() {
+    let errors = [
+        tun_engine::RoutingError::Ipv6NativeOff {
+            disabled_components: 0x10,
+            source: tun_engine::sim::refused_route_command(3, 5),
+        },
+        tun_engine::RoutingError::Ipv6LoopbackOnly {
+            disabled_components: None,
+            source: tun_engine::sim::refused_route_command(3, 5),
+        },
+    ];
+    for error in errors {
+        let toast = error.redacted();
+        let refused = tun_engine::sim::refused_route_command(3, 5).to_string();
+        let mut converted = None;
+        let logged = errors_logged(|| converted = Some(ProxyError::from(error)));
+        let converted = converted.unwrap();
+
+        assert!(matches!(converted, ProxyError::RouteSetup(_)), "{converted:?}");
+        match hole_common::protocol::StartError::from(&converted) {
+            hole_common::protocol::StartError::Failed { message } => {
+                assert_eq!(message, format!("route setup failed: {toast}"))
+            }
+            other => panic!("expected StartError::Failed, got {other:?}"),
+        }
+        assert!(
+            logged.contains(&refused),
+            "the log names the refused command {refused:?}: {logged:?}"
+        );
+    }
+}
+
 // Key-material classification -----------------------------------------------------------------------------------------
 //
 // The 2022-blake3 ciphers take the password as base64 key material, so
