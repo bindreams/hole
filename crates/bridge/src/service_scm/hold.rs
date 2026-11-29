@@ -576,7 +576,8 @@ impl<P> ProcessHolds<P> {
 pub struct Scanned {
     pub finding: ScanFinding,
     /// The processes the scan could not decide, each already warned of by the
-    /// scan. No wait reads this list.
+    /// scan. The service's wait passes over them; the uninstall's pass over an
+    /// image fails on them.
     pub undetermined: Vec<Undetermined>,
 }
 
