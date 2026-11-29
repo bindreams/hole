@@ -234,6 +234,7 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
                 crate::proxy::ShadowsocksProxy::new(),
                 // No owner: the service daemon runs as SYSTEM and its dirs are SYSTEM-owned by design.
                 tun_engine::routing::SystemRouting::new(state_dir.clone(), None),
+                crate::dispatcher::SystemTunnel,
             )
             .with_plugin_source(service_plugin_source()),
         ));

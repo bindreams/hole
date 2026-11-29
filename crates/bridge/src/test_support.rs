@@ -26,6 +26,7 @@ pub(crate) mod http_connect_client;
 pub(crate) mod http_target;
 pub(crate) mod log_capture;
 pub(crate) mod mock_dns;
+pub(crate) mod mock_tunnel;
 pub(crate) mod net_discovery;
 pub(crate) mod plugin_install;
 pub(crate) mod port_alloc;

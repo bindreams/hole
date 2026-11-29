@@ -424,6 +424,7 @@ fn mock_proxy_in(state_dir: PathBuf) -> Arc<Mutex<ProxyManager<MockProxy, MockRo
     Arc::new(Mutex::new(ProxyManager::new(
         MockProxy::new(),
         MockRouting::new(state_dir),
+        crate::test_support::mock_tunnel::MockTunnel::new(),
     )))
 }
 
@@ -435,7 +436,11 @@ fn mock_proxy_with_cover_presence(
 ) -> Arc<Mutex<ProxyManager<MockProxy, MockRouting>>> {
     let state_dir = tempfile::tempdir().unwrap().keep();
     let routing = MockRouting::new(state_dir).with_cover_presence(presence);
-    let pm = ProxyManager::new(MockProxy::new(), routing);
+    let pm = ProxyManager::new(
+        MockProxy::new(),
+        routing,
+        crate::test_support::mock_tunnel::MockTunnel::new(),
+    );
     Arc::new(Mutex::new(pm))
 }
 
@@ -455,7 +460,11 @@ fn mock_proxy_with_release_state() -> (
     let routing = MockRouting::new(state_dir.clone()).with_cover_presence(tun_engine::routing::CoverPresence::Live);
     let release_all_calls = Arc::clone(&routing.release_all_calls);
     let fail_release = Arc::clone(&routing.fail_release);
-    let pm = ProxyManager::new(MockProxy::new(), routing);
+    let pm = ProxyManager::new(
+        MockProxy::new(),
+        routing,
+        crate::test_support::mock_tunnel::MockTunnel::new(),
+    );
     (Arc::new(Mutex::new(pm)), release_all_calls, fail_release, state_dir)
 }
 
@@ -466,19 +475,34 @@ fn mock_proxy_with_traffic() -> (Arc<Mutex<ProxyManager<MockProxy, MockRouting>>
     let routing = MockRouting::new(state_dir);
     let mock = MockProxy::new();
     let traffic = Arc::clone(&mock.traffic);
-    (Arc::new(Mutex::new(ProxyManager::new(mock, routing))), traffic)
+    (
+        Arc::new(Mutex::new(ProxyManager::new(
+            mock,
+            routing,
+            crate::test_support::mock_tunnel::MockTunnel::new(),
+        ))),
+        traffic,
+    )
 }
 
 fn failing_proxy() -> Arc<Mutex<ProxyManager<MockProxy, MockRouting>>> {
     let state_dir = tempfile::tempdir().unwrap().keep();
     let routing = MockRouting::new(state_dir);
-    Arc::new(Mutex::new(ProxyManager::new(MockProxy::failing(), routing)))
+    Arc::new(Mutex::new(ProxyManager::new(
+        MockProxy::failing(),
+        routing,
+        crate::test_support::mock_tunnel::MockTunnel::new(),
+    )))
 }
 
 fn gateway_failing_proxy() -> Arc<Mutex<ProxyManager<MockProxy, MockRouting>>> {
     let state_dir = tempfile::tempdir().unwrap().keep();
     let routing = MockRouting::failing_gateway(state_dir);
-    Arc::new(Mutex::new(ProxyManager::new(MockProxy::new(), routing)))
+    Arc::new(Mutex::new(ProxyManager::new(
+        MockProxy::new(),
+        routing,
+        crate::test_support::mock_tunnel::MockTunnel::new(),
+    )))
 }
 
 /// Only the SERVER-SCOPED `default_gateway` fails; `default_route`
@@ -486,7 +510,11 @@ fn gateway_failing_proxy() -> Arc<Mutex<ProxyManager<MockProxy, MockRouting>>> {
 fn server_gateway_failing_proxy() -> Arc<Mutex<ProxyManager<MockProxy, MockRouting>>> {
     let state_dir = tempfile::tempdir().unwrap().keep();
     let routing = MockRouting::failing_server_gateway_only(state_dir);
-    Arc::new(Mutex::new(ProxyManager::new(MockProxy::new(), routing)))
+    Arc::new(Mutex::new(ProxyManager::new(
+        MockProxy::new(),
+        routing,
+        crate::test_support::mock_tunnel::MockTunnel::new(),
+    )))
 }
 
 fn gated_proxy(
@@ -496,7 +524,11 @@ fn gated_proxy(
     let state_dir = tempfile::tempdir().unwrap().keep();
     let routing = MockRouting::new(state_dir);
     let mock = MockProxy::gated(gate).with_entered_signal(entered);
-    Arc::new(Mutex::new(ProxyManager::new(mock, routing)))
+    Arc::new(Mutex::new(ProxyManager::new(
+        mock,
+        routing,
+        crate::test_support::mock_tunnel::MockTunnel::new(),
+    )))
 }
 
 fn sample_config() -> ProxyConfig {
@@ -1104,7 +1136,11 @@ fn lockdown_off_releases_covers_through_the_same_path() {
 
 /// The IPC state over `routing`: handlers read the state dir from it.
 fn ipc_state_over(routing: MockRouting) -> Arc<IpcState<MockProxy, MockRouting>> {
-    ipc_state(Arc::new(Mutex::new(ProxyManager::new(MockProxy::new(), routing))))
+    ipc_state(Arc::new(Mutex::new(ProxyManager::new(
+        MockProxy::new(),
+        routing,
+        crate::test_support::mock_tunnel::MockTunnel::new(),
+    ))))
 }
 
 #[skuld::test]
@@ -1704,6 +1740,7 @@ fn ipc_state_with_persist_gate(
     let proxy = Arc::new(Mutex::new(ProxyManager::new(
         MockProxy::new(),
         MockRouting::new(dir.clone()),
+        crate::test_support::mock_tunnel::MockTunnel::new(),
     )));
     let gate = Arc::new(tokio::sync::Notify::new());
     let (entered_tx, entered_rx) = oneshot::channel();
@@ -1796,6 +1833,8 @@ async fn a_second_start_cannot_begin_while_the_first_is_still_persisting() {
 
     persist_gate.notify_one();
     let _ = start_a.await.expect("A task panicked").expect("A's start must succeed");
+    // The session holds a dispatcher, which a test stops rather than drops (its `DebugDropBomb`).
+    state.proxy.lock().await.stop().await.unwrap();
 }
 
 #[skuld::test]
@@ -1863,7 +1902,11 @@ fn ipc_state_with_dir(dir: PathBuf) -> Arc<IpcState<MockProxy, MockRouting>> {
 /// test that needs its `start` calls to behave differently across a
 /// start/reload sequence (e.g. succeed then fail).
 fn ipc_state_with_dir_and_proxy(dir: PathBuf, proxy: MockProxy) -> Arc<IpcState<MockProxy, MockRouting>> {
-    ipc_state(Arc::new(Mutex::new(ProxyManager::new(proxy, MockRouting::new(dir)))))
+    ipc_state(Arc::new(Mutex::new(ProxyManager::new(
+        proxy,
+        MockRouting::new(dir),
+        crate::test_support::mock_tunnel::MockTunnel::new(),
+    ))))
 }
 
 #[skuld::test]
@@ -1903,6 +1946,8 @@ async fn reload_persists_the_new_config_on_the_hot_swap_path() {
         ),
         other => panic!("expected Target::Connected after a successful reload, got {other:?}"),
     }
+    // The session holds a dispatcher, which a test stops rather than drops (its `DebugDropBomb`).
+    state.proxy.lock().await.stop().await.unwrap();
 }
 
 #[skuld::test]
@@ -1939,6 +1984,8 @@ async fn reload_persists_the_new_config_on_the_stop_start_path() {
         ),
         other => panic!("expected Target::Connected after a successful reload, got {other:?}"),
     }
+    // The session holds a dispatcher, which a test stops rather than drops (its `DebugDropBomb`).
+    state.proxy.lock().await.stop().await.unwrap();
 }
 
 #[skuld::test]
@@ -2435,7 +2482,11 @@ async fn started_proxy() -> (
     let mock = MockProxy::new();
     let fail_stop = Arc::clone(&mock.fail_stop);
     let crashed = Arc::clone(&mock.crashed);
-    let proxy = Arc::new(Mutex::new(ProxyManager::new(mock, routing)));
+    let proxy = Arc::new(Mutex::new(ProxyManager::new(
+        mock,
+        routing,
+        crate::test_support::mock_tunnel::MockTunnel::new(),
+    )));
     proxy.lock().await.start(&sample_config()).await.expect("mock start");
     (proxy, fail_stop, crashed)
 }
@@ -3464,10 +3515,11 @@ fn emit_third_party_line(addr: &str) {
 async fn start_request_arms_redaction_before_it_logs() {
     let (subscriber, writer) = redacting_capture();
     let token = hole_common::logging::redact_arm::token_for(REDACT_ENTRY_ID);
+    let state = ipc_state(mock_proxy());
     {
         let _g = garter::tracing_test::set_default_in_current_thread(subscriber);
         let _ = super::handle_start(
-            axum::extract::State(ipc_state(mock_proxy())),
+            axum::extract::State(state.clone()),
             axum::http::HeaderMap::new(),
             Json(redaction_config()),
         )
@@ -3487,6 +3539,8 @@ async fn start_request_arms_redaction_before_it_logs() {
     );
     assert!(!log.contains(REDACT_ADDR), "the address reached the log: {log}");
     assert!(log.contains(&token), "the token is missing from the log: {log}");
+    // The session holds a dispatcher, which a test stops rather than drops (its `DebugDropBomb`).
+    state.proxy.lock().await.stop().await.unwrap();
 }
 
 /// The `/v1/test-server` handler is its own route with its own arming call: it
@@ -3567,6 +3621,7 @@ async fn an_outgoing_error_carrying_the_address_is_redacted() {
     let proxy = Arc::new(Mutex::new(ProxyManager::new(
         MockProxy::failing_with(&format!("creating connection to {REDACT_ADDR}:443 failed")),
         MockRouting::new(tempfile::tempdir().unwrap().keep()),
+        crate::test_support::mock_tunnel::MockTunnel::new(),
     )));
 
     let result = super::handle_start(
@@ -3694,6 +3749,8 @@ async fn an_unblock_during_the_post_start_persist_is_not_reverted() {
         StartupBehavior::AlwaysConnect,
         "the on_startup push is a preference and stands whatever the unblock did"
     );
+    // The session holds a dispatcher, which a test stops rather than drops (its `DebugDropBomb`).
+    state.proxy.lock().await.stop().await.unwrap();
 }
 
 /// An unblock that could not record `Off` has not unblocked anything a start should yield to: the counter a start

@@ -31,8 +31,8 @@ holds it. Product and install: [README.md](README.md). Everything else: [docs/in
   [DNS forwarder](docs/contributing/architecture/dns-forwarder.md#how-the-operating-system-reaches-it)
 - **Listener selection.** `build_ss_config` rejects invalid listener combinations up front. →
   [datapath](docs/contributing/architecture/datapath.md#the-listener-the-datapath-dials)
-- **Bridge trait seam.** OS-mutating bridge I/O, `Drop` cleanup included, goes through the `Proxy`, `Routing` and
-  `Dns` traits, never the raw free functions (clippy-enforced). →
+- **Bridge trait seam.** OS-mutating bridge I/O, `Drop` cleanup included, goes through the `Proxy`, `Routing`,
+  `Dns` and `Tunnel` traits, never the raw free functions (clippy-enforced). →
   [test isolation](docs/contributing/architecture/test-isolation.md)
 - **Datapath test seams.** Router and datapath seams make the drop path and the TUN loop testable without the OS. →
   [testing](docs/contributing/testing.md#which-lane-proves-what)

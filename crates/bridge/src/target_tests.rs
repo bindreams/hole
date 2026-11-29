@@ -190,6 +190,20 @@ fn a_blip_leaves_the_target_connected() {
 }
 
 #[skuld::test]
+fn a_lost_tunnel_leaves_the_target_connected() {
+    let config = test_config();
+    let current = Target::Connected {
+        config: Box::new(config.clone()),
+    };
+    assert_eq!(
+        target_after(current, SessionEvent::TunnelLost),
+        Target::Connected {
+            config: Box::new(config)
+        }
+    );
+}
+
+#[skuld::test]
 fn giving_up_moves_the_target_off() {
     let current = Target::Connected {
         config: Box::new(test_config()),
@@ -213,6 +227,7 @@ fn no_event_revives_an_off_target() {
         SessionEvent::CutoverRestart,
         SessionEvent::Blipped,
         SessionEvent::ProcessExiting,
+        SessionEvent::TunnelLost,
     ] {
         assert_eq!(
             target_after(Target::Off, ev),

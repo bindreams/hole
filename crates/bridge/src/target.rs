@@ -583,6 +583,10 @@ pub enum SessionEvent {
     /// asked for reconnect-on-boot never authorised a disconnect just
     /// because the machine is rebooting.
     ProcessExiting,
+    /// The session's TUN device was lost under it (the OS restarted or deleted
+    /// the adapter) while the proxy and plugin still ran. The session is torn
+    /// down and started again, so the target stays.
+    TunnelLost,
 }
 
 impl SessionEvent {
@@ -601,6 +605,21 @@ impl SessionEvent {
         match self {
             SessionEvent::GaveUp => true,
             SessionEvent::UserStopped
+            | SessionEvent::CutoverRestart
+            | SessionEvent::Blipped
+            | SessionEvent::ProcessExiting => false,
+            // The session is about to start again; a restart that fails records its own reason.
+            SessionEvent::TunnelLost => false,
+        }
+    }
+
+    /// Whether the session this event tore down starts again at once
+    /// (`ProxyManager::settle_health`).
+    pub fn restarts_session(self) -> bool {
+        match self {
+            SessionEvent::TunnelLost => true,
+            SessionEvent::UserStopped
+            | SessionEvent::GaveUp
             | SessionEvent::CutoverRestart
             | SessionEvent::Blipped
             | SessionEvent::ProcessExiting => false,
@@ -631,6 +650,7 @@ pub fn target_after(current: Target, ev: SessionEvent) -> Target {
         (current, SessionEvent::CutoverRestart) => current,
         (current, SessionEvent::Blipped) => current,
         (current, SessionEvent::ProcessExiting) => current,
+        (current, SessionEvent::TunnelLost) => current,
     }
 }
 

@@ -1,6 +1,6 @@
 # The seams: how tests stay off the machine
 
-Everything in the {term}`bridge` that changes the machine goes through one of three traits, so a unit test can swap the
+Everything in the {term}`bridge` that changes the machine goes through one of four traits, so a unit test can swap the
 real operating system for a mock. The [architecture overview](overview.md#the-trait-seams) names the traits.
 
 A unit test that reached the real `netsh`, `route` or `pfctl` would change the routes of the machine it runs on, and on a
@@ -9,13 +9,14 @@ machine: **production I/O that changes the host's network state goes through the
 `Drop`.** Reads are held to it only where they decide something. The Windows WFP and NDIS diagnostic snapshots read host
 state outside the seam (see [what the seam does not cover](#what-the-seam-does-not-cover)).
 
-## The three traits
+## The four traits
 
-| Trait     | Defined in                              | Mock                                                           |
-| --------- | --------------------------------------- | -------------------------------------------------------------- |
-| `Proxy`   | {src}`crates/bridge/src/proxy.rs`       | `MockProxy` in {src}`crates/bridge/src/proxy_manager_tests.rs` |
-| `Routing` | {src}`crates/tun-engine/src/routing.rs` | `MockRouting` in the same file                                 |
-| `Dns`     | {src}`crates/bridge/src/dns/system.rs`  | `MockDns` in {src}`crates/bridge/src/test_support/mock_dns.rs` |
+| Trait     | Defined in                              | Mock                                                                 |
+| --------- | --------------------------------------- | -------------------------------------------------------------------- |
+| `Proxy`   | {src}`crates/bridge/src/proxy.rs`       | `MockProxy` in {src}`crates/bridge/src/proxy_manager_tests.rs`       |
+| `Routing` | {src}`crates/tun-engine/src/routing.rs` | `MockRouting` in the same file                                       |
+| `Dns`     | {src}`crates/bridge/src/dns/system.rs`  | `MockDns` in {src}`crates/bridge/src/test_support/mock_dns.rs`       |
+| `Tunnel`  | {src}`crates/bridge/src/dispatcher.rs`  | `MockTunnel` in {src}`crates/bridge/src/test_support/mock_tunnel.rs` |
 
 - `Proxy::start` returns a single-use `RunningProxy` handle. Starting a shadowsocks server, and stopping it, go
   through it.
@@ -23,9 +24,12 @@ state outside the seam (see [what the seam does not cover](#what-the-seam-does-n
   `default_route`) and the kill-switch covers ([the kill switch](kill-switch.md)). `Routing::install` returns a
   `Splits` guard and a `Bypass` guard, each removing its routes when dropped.
 - `Dns` owns pointing the operating system's resolvers at the {term}`TUN` device. `Dns::apply` returns an `Applied` guard.
+- `Tunnel` owns the TUN device and the engine over it. `Tunnel::open` returns a `Dispatcher`, and
+  `Tunnel::device_present` says whether the OS still has its interface. `MockTunnel` hands out real `Dispatcher`s over a
+  stand-in engine, so a test states what each device does (it works, its engine ends, it is deleted).
 
-`ProxyManager` is generic over all three, and `ProxyManager::new_with_dns` is the constructor a test uses to hand it
-all three mocks. A mock keeps its state in an `Arc` that the test clones out before moving the mock into the manager.
+`ProxyManager` is generic over the first three and holds the `Tunnel` as a trait object; `ProxyManager::new_with_dns`
+is the constructor a test uses to hand it all four mocks. A mock keeps its state in an `Arc` that the test clones out before moving the mock into the manager.
 
 ## Cleanup goes through the trait too
 

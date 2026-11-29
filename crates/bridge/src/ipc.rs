@@ -387,14 +387,7 @@ async fn handle_status<P: Proxy + 'static, R: Routing + 'static>(
     // lock held and silently undo this.
     let snapshot = {
         let mut pm = state.proxy.lock().await;
-        if let Some(event) = pm.check_health() {
-            if let Err(e) = pm.stop_with(event).await {
-                tracing::error!(
-                    error = &e as &dyn std::error::Error,
-                    "error tearing down proxy after a failed health check"
-                );
-            }
-        }
+        pm.settle_health().await;
         StatusResponse {
             running: pm.state() == ProxyState::Running,
             uptime_secs: pm.uptime_secs(),
@@ -415,7 +408,7 @@ async fn handle_status<P: Proxy + 'static, R: Routing + 'static>(
             blocked_until_connected: pm.blocked_until_connected(),
         }
     };
-    // Ordering is load-bearing and must stay: `check_health` above can tear a
+    // Ordering is load-bearing and must stay: `settle_health` above can tear a
     // dead session down, and that teardown can release the cover. Measuring
     // presence after it is what stops a reply advertising a cover that no
     // longer exists.
@@ -1312,14 +1305,7 @@ async fn handle_metrics<P: Proxy + 'static, R: Routing + 'static>(
     State(state): State<Arc<IpcState<P, R>>>,
 ) -> Json<MetricsResponse> {
     let mut pm = state.proxy.lock().await;
-    if let Some(event) = pm.check_health() {
-        if let Err(e) = pm.stop_with(event).await {
-            tracing::error!(
-                error = &e as &dyn std::error::Error,
-                "error tearing down proxy after a failed health check"
-            );
-        }
-    }
+    pm.settle_health().await;
     let filter = if pm.state() == ProxyState::Running {
         Some(hole_common::protocol::FilterMetrics::default())
     } else {

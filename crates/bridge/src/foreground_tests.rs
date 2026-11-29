@@ -254,6 +254,7 @@ fn foreground_run_accepts_ipc_and_shuts_down() {
             let proxy = std::sync::Arc::new(tokio::sync::Mutex::new(ProxyManager::new(
                 StubProxy,
                 StubRouting::new(state_dir),
+                crate::test_support::mock_tunnel::MockTunnel::new(),
             )));
             let proxy_shutdown = std::sync::Arc::clone(&proxy);
 

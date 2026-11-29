@@ -6,7 +6,9 @@
 //! just hands it a prepared Device + Router and drives the engine's run
 //! loop on a background task.
 
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -51,6 +53,69 @@ pub enum DispatcherStartError {
     Io(#[from] std::io::Error),
 }
 
+// Tunnel ==============================================================================================================
+
+/// What a start hands [`Tunnel::open`]: the inputs the engine's router is built from.
+pub struct TunnelSpec {
+    /// SS SOCKS5 listen port on 127.0.0.1.
+    pub local_port: u16,
+    /// Upstream interface index for bypass sockets.
+    pub iface_index: u32,
+    /// Whether the upstream has IPv6.
+    pub ipv6_available: bool,
+    /// Human-readable plugin identifier, for diagnostic logs.
+    pub plugin_name: Option<String>,
+    /// Whether the plugin carries UDP. When `false`, the router drops UDP flows whose rule resolved to `Proxy`
+    /// instead of falling back to the clear-text bypass (privacy invariant).
+    pub plugin_supports_udp: bool,
+    pub rules: RuleSet,
+    /// The in-tunnel DNS interceptor, `Some` whenever DNS is enabled: the router diverts UDP/53 flows to it.
+    pub local_dns_endpoint: Option<LocalDnsEndpoint>,
+}
+
+impl TunnelSpec {
+    pub(crate) fn into_router(self) -> Arc<HoleRouter> {
+        let proxy_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), self.local_port);
+        Arc::new(HoleRouter::with_local_dns(
+            Socks5Endpoint::new(proxy_addr, self.plugin_name, self.plugin_supports_udp),
+            InterfaceEndpoint::new(self.iface_index, self.ipv6_available),
+            LoggingDropSink::new(),
+            self.local_dns_endpoint,
+            self.rules,
+        ))
+    }
+}
+
+/// What [`Tunnel::open`] returns.
+pub type OpenFuture<'a> = Pin<Box<dyn Future<Output = Result<Option<Dispatcher>, DispatcherStartError>> + Send + 'a>>;
+
+/// The TUN device and the engine over it: the seam beside `Proxy`, `Routing` and `Dns`
+/// (docs/contributing/architecture/test-isolation.md).
+pub trait Tunnel: Send + Sync {
+    /// Open a device and start its engine. `Ok(None)` when `cancel` fired while the device was being built.
+    fn open<'a>(&'a self, spec: TunnelSpec, cancel: &'a CancellationToken) -> OpenFuture<'a>;
+
+    /// Whether the OS still has an interface by `identity`'s name. `false` once the device is deleted; `true` says
+    /// nothing about whether the device still works, which [`Dispatcher::is_running`] answers.
+    fn device_present(&self, identity: &TunIdentity) -> bool;
+}
+
+/// The production [`Tunnel`]: a real device through [`Dispatcher::new`].
+pub struct SystemTunnel;
+
+impl Tunnel for SystemTunnel {
+    fn open<'a>(&'a self, spec: TunnelSpec, cancel: &'a CancellationToken) -> OpenFuture<'a> {
+        #[allow(clippy::disallowed_methods)] // the one sanctioned caller; see clippy.toml
+        Box::pin(Dispatcher::new(spec, cancel))
+    }
+
+    fn device_present(&self, identity: &TunIdentity) -> bool {
+        tun_engine::gateway::interface_index_by_name(identity.alias()).is_ok()
+    }
+}
+
+// Dispatcher ==========================================================================================================
+
 /// Awaits `handle` in place and classifies how the driver task ended. No
 /// bound: `Driver::run` observes its cancellation token at every await
 /// (see `tun_engine::engine::{dns, egress}`), so this can only hang if
@@ -89,38 +154,11 @@ pub struct Dispatcher {
 }
 
 impl Dispatcher {
-    /// Create and start the dispatcher.
+    /// Create and start the dispatcher over a new TUN device.
     ///
-    /// - `local_port`: SS SOCKS5 listen port on 127.0.0.1.
-    /// - `iface_index`: upstream interface index for bypass sockets.
-    /// - `ipv6_available`: whether the upstream has IPv6.
-    /// - `plugin_name`: optional human-readable plugin identifier, for
-    ///   diagnostic logs. Kept adjacent to `plugin_supports_udp` — both
-    ///   describe the plugin.
-    /// - `plugin_supports_udp`: whether the configured plugin can carry
-    ///   UDP through the SS tunnel. When `false`, the router's cascade
-    ///   drops UDP flows whose rule resolved to `Proxy` instead of
-    ///   falling back to the clear-text bypass (privacy invariant).
-    /// - `rules`: compiled filter rules.
-    /// - `local_dns_endpoint`: optional in-tunnel DNS interceptor. When
-    ///   `Some`, the router diverts UDP/53 flows to it. Callers pass
-    ///   `Some` whenever DNS is enabled (and not SocksOnly mode).
-    /// - `cancel`: the start's cancel token. `Ok(None)` means it fired while
-    ///   the device was being built; the half-built device is dropped on the
-    ///   blocking thread that owns it, releasing the adapter.
-    // Every parameter is an independent start-time input; bundling them into a
-    // struct adds more noise than the warning.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn new(
-        local_port: u16,
-        iface_index: u32,
-        ipv6_available: bool,
-        plugin_name: Option<String>,
-        plugin_supports_udp: bool,
-        rules: RuleSet,
-        local_dns_endpoint: Option<LocalDnsEndpoint>,
-        cancel: &CancellationToken,
-    ) -> Result<Option<Self>, DispatcherStartError> {
+    /// `cancel` is the start's cancel token. `Ok(None)` means it fired while the device was being built; the
+    /// half-built device is dropped on the blocking thread that owns it, releasing the adapter.
+    pub async fn new(spec: TunnelSpec, cancel: &CancellationToken) -> Result<Option<Self>, DispatcherStartError> {
         // Open the TUN device.
         let v4_cidr = TUN_SUBNET
             .parse()
@@ -207,18 +245,9 @@ impl Dispatcher {
         // Captured BEFORE `Engine::build` consumes `device` below.
         let identity = device.identity().clone();
 
-        // Build the two endpoints, the drop sink, and the HoleRouter.
-        let proxy_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), local_port);
-        let proxy = Socks5Endpoint::new(proxy_addr, plugin_name, plugin_supports_udp);
-        let bypass = InterfaceEndpoint::new(iface_index, ipv6_available);
-        let drops = LoggingDropSink::new();
-        let router = Arc::new(HoleRouter::with_local_dns(
-            proxy,
-            bypass,
-            drops,
-            local_dns_endpoint,
-            rules,
-        ));
+        let local_port = spec.local_port;
+        let iface_index = spec.iface_index;
+        let router = spec.into_router();
 
         // Build the engine. DNS queries traverse the tunnel like any other
         // traffic (no DnsInterceptor), and names are recovered from TLS/HTTP
@@ -227,19 +256,25 @@ impl Dispatcher {
         let engine = Engine::build(device, router_for_engine, |_c| {})
             .map_err(|e| std::io::Error::other(format!("failed to build engine: {e}")))?;
 
-        // Cancellation token drives shutdown.
+        let dispatcher = Self::spawn(router, identity, ipv6_assigned, |cancel| engine.run(cancel));
+        debug!("Dispatcher started (local_port={local_port}, iface_index={iface_index})");
+        Ok(Some(dispatcher))
+    }
+
+    /// Run `driver` as this dispatcher's engine task, handed the dispatcher's own cancel token. [`Self::new`] runs
+    /// the engine through it.
+    pub(crate) fn spawn<F: Future<Output = ()> + Send + 'static>(
+        router: Arc<HoleRouter>,
+        identity: TunIdentity,
+        ipv6_assigned: Option<Assigned>,
+        driver: impl FnOnce(CancellationToken) -> F,
+    ) -> Self {
         #[allow(clippy::disallowed_methods)]
         // Dispatcher owns its own subsystem cancel scope (tied to its lifecycle, not the start-cancel). See clippy.toml CancellationToken::new rule.
         let subsystem_cancel = CancellationToken::new();
-        let cancel_for_driver = subsystem_cancel.clone();
-        let driver_handle = tokio::spawn(async move {
-            engine.run(cancel_for_driver).await;
-        });
+        let driver_handle = tokio::spawn(driver(subsystem_cancel.clone()));
         let driver_abort = driver_handle.abort_handle();
-
-        debug!("Dispatcher started (local_port={local_port}, iface_index={iface_index})");
-
-        Ok(Some(Self {
+        Self {
             router,
             cancel: subsystem_cancel,
             driver_handle: Some(driver_handle),
@@ -249,7 +284,13 @@ impl Dispatcher {
             ),
             ipv6_assigned,
             identity,
-        }))
+        }
+    }
+
+    /// Whether the engine task is still running. It ends on its own when the device fails under it (a read error,
+    /// a closed device), and after [`Self::shutdown`].
+    pub fn is_running(&self) -> bool {
+        self.driver_handle.as_ref().is_some_and(|h| !h.is_finished())
     }
 
     /// What the OS TUN interface ended up holding for [`TUN_SUBNET6`]; `None`
@@ -397,7 +438,7 @@ impl Drop for Dispatcher {
 
 #[cfg(test)]
 #[path = "dispatcher_tests.rs"]
-pub(crate) mod dispatcher_tests;
+mod dispatcher_tests;
 
 #[cfg(test)]
 #[path = "dispatcher_privileged_tests.rs"]

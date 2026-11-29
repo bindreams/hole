@@ -1,48 +1,16 @@
 #![allow(clippy::disallowed_methods)] // fixtures build their own root CancellationToken; see clippy.toml
 
-use std::future::Future;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use tokio::sync::oneshot;
 
 use super::*;
-use crate::drop_sink::LoggingDropSink;
-use crate::endpoint::{InterfaceEndpoint, Socks5Endpoint};
-use crate::filter::rules::RuleSet;
-use crate::hole_router::HoleRouter;
+use crate::test_support::mock_tunnel::dispatcher_over;
 
 /// Builds a `Dispatcher` without a TUN device, backed by a stand-in
 /// "driver" task whose body the caller controls.
 fn build_dispatcher(driver_body: impl Future<Output = ()> + Send + 'static) -> Dispatcher {
-    build_dispatcher_over_cancel(|_| driver_body)
-}
-
-/// [`build_dispatcher`] whose driver body receives the dispatcher's own cancel token, so a body can end exactly when
-/// the dispatcher is told to stop.
-pub(crate) fn build_dispatcher_over_cancel<F: Future<Output = ()> + Send + 'static>(
-    driver_body: impl FnOnce(CancellationToken) -> F,
-) -> Dispatcher {
-    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1080);
-    let router = Arc::new(HoleRouter::new(
-        Socks5Endpoint::new(addr, None, false),
-        InterfaceEndpoint::new(0, false),
-        LoggingDropSink::new(),
-        RuleSet::default(),
-    ));
-    let cancel = CancellationToken::new();
-    let driver_handle = tokio::spawn(driver_body(cancel.clone()));
-    let driver_abort = driver_handle.abort_handle();
-
-    Dispatcher {
-        router,
-        cancel,
-        driver_handle: Some(driver_handle),
-        driver_abort,
-        bomb: drop_bomb::DebugDropBomb::new("Dispatcher dropped without shutdown().await"),
-        ipv6_assigned: None,
-        identity: tun_engine::TunIdentity::synthetic(0xFEED, "dispatcher-tests-tun"),
-    }
+    dispatcher_over(|_| driver_body)
 }
 
 // drain ===============================================================================================================

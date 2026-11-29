@@ -794,7 +794,11 @@ fn idle_manager() -> (
 ) {
     let dir = tempfile::tempdir().unwrap();
     let routing = MockRouting::new(dir.path().to_path_buf());
-    let pm = ProxyManager::new(MockProxy::new(), routing);
+    let pm = ProxyManager::new(
+        MockProxy::new(),
+        routing,
+        crate::test_support::mock_tunnel::MockTunnel::new(),
+    );
     (Arc::new(tokio::sync::Mutex::new(pm)), dir)
 }
 

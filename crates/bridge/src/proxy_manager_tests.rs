@@ -206,6 +206,8 @@ pub(crate) struct MockRoutingState {
     install_calls: AtomicU32,
     pub(crate) teardown_calls: AtomicU32,
     fail_install: AtomicBool,
+    /// The next this-many `install` calls fail as `fail_install` does; later ones do not.
+    fail_next_installs: AtomicU32,
     fail_gateway: AtomicBool,
     pub(crate) cover_engage_calls: AtomicU32,
     pub(crate) cover_disengage_calls: AtomicU32,
@@ -281,6 +283,7 @@ impl Default for MockRoutingState {
             install_calls: AtomicU32::new(0),
             teardown_calls: AtomicU32::new(0),
             fail_install: AtomicBool::new(false),
+            fail_next_installs: AtomicU32::new(0),
             fail_gateway: AtomicBool::new(false),
             cover_engage_calls: AtomicU32::new(0),
             cover_disengage_calls: AtomicU32::new(0),
@@ -455,7 +458,12 @@ impl Routing for MockRouting {
         route_state::write(&route_state::file(&self.state_dir), &persisted, None)
             .map_err(|e| RoutingError::RouteSetup(format!("mock persist failed: {e}")))?;
 
-        if self.state.fail_install.load(Ordering::SeqCst) {
+        let fails_once = self
+            .state
+            .fail_next_installs
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+            .is_ok();
+        if self.state.fail_install.load(Ordering::SeqCst) || fails_once {
             // Defensive: match `SystemRouting::install`'s error path —
             // clear the stale file we just wrote.
             let _ = route_state::remove(&route_state::file(&self.state_dir));
@@ -901,7 +909,7 @@ fn current_thread_rt() -> tokio::runtime::Runtime {
 fn new_manager(proxy: MockProxy) -> (ProxyManager<MockProxy, MockRouting>, tempfile::TempDir) {
     let dir = tempfile::tempdir().unwrap();
     let routing = MockRouting::new(dir.path().to_path_buf());
-    let pm = ProxyManager::new(proxy, routing);
+    let pm = ProxyManager::new(proxy, routing, crate::test_support::mock_tunnel::MockTunnel::new());
     (pm, dir)
 }
 
@@ -918,7 +926,7 @@ fn new_manager_capturing(
     let dir = tempfile::tempdir().unwrap();
     let routing = MockRouting::new(dir.path().to_path_buf());
     let state = routing.state();
-    let pm = ProxyManager::new(proxy, routing);
+    let pm = ProxyManager::new(proxy, routing, crate::test_support::mock_tunnel::MockTunnel::new());
     (pm, state, dir)
 }
 
@@ -930,7 +938,7 @@ fn new_manager_with_routing(
     routing: MockRouting,
     dir: tempfile::TempDir,
 ) -> (ProxyManager<MockProxy, MockRouting>, tempfile::TempDir) {
-    let pm = ProxyManager::new(proxy, routing);
+    let pm = ProxyManager::new(proxy, routing, crate::test_support::mock_tunnel::MockTunnel::new());
     (pm, dir)
 }
 
@@ -948,7 +956,7 @@ fn new_manager_with_lockdown(
 ) -> ProxyManager<MockProxy, MockRouting> {
     lockdown_state::set_enabled(&routing.lock_covers(), enabled, None).unwrap();
     let install_exe = fake_install_with_unspawnable_ex_ray(routing.state_dir());
-    let mut pm = ProxyManager::new(proxy, routing);
+    let mut pm = ProxyManager::new(proxy, routing, crate::test_support::mock_tunnel::MockTunnel::new());
     pm.set_bridge_exe_for_test(install_exe);
     pm
 }
@@ -965,7 +973,7 @@ fn new_manager_with_dns(
     ProxyManager<MockProxy, MockRouting, crate::test_support::mock_dns::MockDns>,
     tempfile::TempDir,
 ) {
-    let pm = ProxyManager::new_with_dns(proxy, routing, dns);
+    let pm = ProxyManager::new_with_dns(proxy, routing, dns, crate::test_support::mock_tunnel::MockTunnel::new());
     (pm, dir)
 }
 
@@ -1302,7 +1310,10 @@ fn watched_manager(
         routing: routing.state(),
         dns: dns.state_handle(),
     };
-    (ProxyManager::new_with_dns(proxy, routing, dns), watched)
+    (
+        ProxyManager::new_with_dns(proxy, routing, dns, crate::test_support::mock_tunnel::MockTunnel::new()),
+        watched,
+    )
 }
 
 /// What the start released must be exactly what it acquired, and a stop afterwards must find nothing left to stop.
@@ -1611,10 +1622,11 @@ fn a_start_cancelled_at_its_pre_flight_check_reaps_recorded_plugins() {
         let mut config = test_config();
         config.server.plugin = Some("ex-ray".into());
 
-        let err = ProxyManager::<MockProxy, MockRouting, crate::test_support::mock_dns::MockDns>::start_inner(
+        let outcome = ProxyManager::<MockProxy, MockRouting, crate::test_support::mock_dns::MockDns>::start_inner(
             &MockProxy::new(),
             &MockRouting::new(dir.path().to_path_buf()),
             &crate::test_support::mock_dns::MockDns::new(),
+            &crate::test_support::mock_tunnel::MockTunnel::new(),
             &config,
             IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)),
             None,
@@ -1626,11 +1638,12 @@ fn a_start_cancelled_at_its_pre_flight_check_reaps_recorded_plugins() {
             )),
             cancel,
         )
-        .await
-        .err()
-        .expect("a cancelled start fails");
+        .await;
 
-        assert!(matches!(err, ProxyError::Cancelled), "got {err:?}");
+        assert!(
+            matches!(outcome, StartInnerOutcome::Failed(ProxyError::Cancelled)),
+            "a cancelled start fails as cancelled"
+        );
         assert!(
             !child.echoes(),
             "the recorded plugin must not answer after the cancelled start"
@@ -1671,7 +1684,7 @@ fn an_unexpected_death_moves_the_target_off() {
         let proxy_state = proxy.state_handle();
         let dir = tempfile::tempdir().unwrap();
         let routing = MockRouting::new(dir.path().to_path_buf());
-        let mut pm = ProxyManager::new(proxy, routing);
+        let mut pm = ProxyManager::new(proxy, routing, crate::test_support::mock_tunnel::MockTunnel::new());
         pm.start(&test_config()).await.unwrap();
         target_records::save(
             dir.path(),
@@ -1973,7 +1986,11 @@ fn a_plugin_chain_death_moves_the_target_off() {
     current_thread_rt().block_on(async {
         let dir = tempfile::tempdir().unwrap();
         let routing = MockRouting::new(dir.path().to_path_buf());
-        let mut pm = ProxyManager::new(MockProxy::new(), routing);
+        let mut pm = ProxyManager::new(
+            MockProxy::new(),
+            routing,
+            crate::test_support::mock_tunnel::MockTunnel::new(),
+        );
         pm.start(&test_config()).await.unwrap();
         target_records::save(
             dir.path(),
@@ -2491,7 +2508,8 @@ fn a_full_session_stop_enters_each_phase_before_the_work_it_names() {
         let routing_state = routing.state();
         let proxy = MockProxy::new();
         let proxy_state = proxy.state_handle();
-        let mut pm = ProxyManager::new_with_dns(proxy, routing, dns);
+        let mut pm =
+            ProxyManager::new_with_dns(proxy, routing, dns, crate::test_support::mock_tunnel::MockTunnel::new());
         let mut config = test_config();
         config.local_port = upstream.port();
         config.dns.enabled = true;
@@ -2501,14 +2519,14 @@ fn a_full_session_stop_enters_each_phase_before_the_work_it_names() {
 
         let seen = stop_recording_phases(&mut pm, || dns_state.shutdown_called(), &proxy_state, &routing_state).await;
 
-        // The dispatcher and plugin chain do not exist under the mocks, so their
-        // phases are not entered: a phase names work that is about to run.
+        // No plugin is configured, so its phase is not entered: a phase names work that is about to run.
         assert_eq!(
             seen,
             vec![
                 (StopPhase::PersistTarget, false, 0, 0),
                 (StopPhase::RestoreDns, false, 0, 0),
                 (StopPhase::TearDownSplits, true, 0, 0),
+                (StopPhase::StopEngine, true, 0, 1),
                 (StopPhase::StopProxy, true, 0, 1),
                 (StopPhase::TearDownBypass, true, 1, 1),
                 (StopPhase::SettleCover, true, 1, 1),
@@ -2522,7 +2540,11 @@ fn stopping_an_idle_manager_enters_only_the_target_persist() {
     rt().block_on(async {
         let dir = tempfile::tempdir().unwrap();
         let routing = MockRouting::new(dir.path().to_path_buf());
-        let mut pm = ProxyManager::new(MockProxy::new(), routing);
+        let mut pm = ProxyManager::new(
+            MockProxy::new(),
+            routing,
+            crate::test_support::mock_tunnel::MockTunnel::new(),
+        );
         let mut seen = Vec::new();
         pm.stop_with_progress(SessionEvent::UserStopped, |phase| seen.push(phase))
             .await
@@ -3398,7 +3420,12 @@ fn windows_set_servers_failure_aborts_the_start() {
 
         let dir = tempfile::tempdir().unwrap();
         let routing = MockRouting::new(dir.path().to_path_buf());
-        let mut pm = ProxyManager::new_with_dns(MockProxy::new(), routing, dns);
+        let mut pm = ProxyManager::new_with_dns(
+            MockProxy::new(),
+            routing,
+            dns,
+            crate::test_support::mock_tunnel::MockTunnel::new(),
+        );
 
         let mut config = test_config();
         config.local_port = upstream.port();
@@ -6855,7 +6882,11 @@ fn lockdown_enabled_reports_armed_when_the_intent_file_is_unreadable() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join(lockdown_state::STATE_FILE_NAME), b"{corrupt").unwrap();
     let routing = MockRouting::new(dir.path().to_path_buf());
-    let pm = ProxyManager::new(MockProxy::new(), routing);
+    let pm = ProxyManager::new(
+        MockProxy::new(),
+        routing,
+        crate::test_support::mock_tunnel::MockTunnel::new(),
+    );
 
     assert!(pm.lockdown_enabled(), "a corrupt intent must read as ARMED");
     assert!(
@@ -6877,7 +6908,11 @@ fn a_corrupt_intent_file_still_engages_the_transient_cover() {
         std::fs::write(dir.path().join(lockdown_state::STATE_FILE_NAME), b"{corrupt").unwrap();
         let routing = MockRouting::new(dir.path().to_path_buf());
         let st = routing.state();
-        let mut pm = ProxyManager::new(MockProxy::new(), routing);
+        let mut pm = ProxyManager::new(
+            MockProxy::new(),
+            routing,
+            crate::test_support::mock_tunnel::MockTunnel::new(),
+        );
         let mut cfg = test_config();
         cfg.server.server = closed.ip().to_string().into();
         cfg.server.server_port = closed.port();
@@ -6913,7 +6948,11 @@ fn an_adopted_cover_makes_the_connect_path_expect_a_standing_cover() {
         let dir = tempfile::tempdir().unwrap();
         let routing = MockRouting::new(dir.path().to_path_buf());
         let st = routing.state();
-        let mut pm = ProxyManager::new(MockProxy::new(), routing);
+        let mut pm = ProxyManager::new(
+            MockProxy::new(),
+            routing,
+            crate::test_support::mock_tunnel::MockTunnel::new(),
+        );
 
         assert!(
             !pm.standing_cover_expected(),
@@ -6939,7 +6978,11 @@ fn a_user_stop_that_dropped_a_standing_cover_clears_only_the_live_half() {
         let dir = tempfile::tempdir().unwrap();
         let routing = MockRouting::new(dir.path().to_path_buf());
         let st = routing.state();
-        let mut pm = ProxyManager::new(MockProxy::new(), routing);
+        let mut pm = ProxyManager::new(
+            MockProxy::new(),
+            routing,
+            crate::test_support::mock_tunnel::MockTunnel::new(),
+        );
         pm.set_standing_cover_adopted(true);
         pm.start(&test_config()).await.unwrap();
 
@@ -6976,7 +7019,11 @@ fn a_cutover_stop_keeps_the_claim() {
     rt().block_on(async {
         let dir = tempfile::tempdir().unwrap();
         let routing = MockRouting::new(dir.path().to_path_buf());
-        let mut pm = ProxyManager::new(MockProxy::new(), routing);
+        let mut pm = ProxyManager::new(
+            MockProxy::new(),
+            routing,
+            crate::test_support::mock_tunnel::MockTunnel::new(),
+        );
         pm.set_standing_cover_adopted(true);
         pm.start(&test_config()).await.unwrap();
         // `cover_step`'s `Off` arm ignores intent outright, so reaching the
@@ -7016,7 +7063,11 @@ fn a_cutover_leaves_the_persisted_target_connected() {
     rt().block_on(async {
         let dir = tempfile::tempdir().unwrap();
         let routing = MockRouting::new(dir.path().to_path_buf());
-        let mut pm = ProxyManager::new(MockProxy::new(), routing);
+        let mut pm = ProxyManager::new(
+            MockProxy::new(),
+            routing,
+            crate::test_support::mock_tunnel::MockTunnel::new(),
+        );
         pm.start(&test_config()).await.unwrap();
         let connected = Target::Connected {
             config: Box::new(test_config()),
@@ -7043,7 +7094,11 @@ fn an_adopted_kill_switch_survives_a_stop_and_start() {
         let dir = tempfile::tempdir().unwrap();
         let routing = MockRouting::new(dir.path().to_path_buf());
         let st = routing.state();
-        let mut pm = ProxyManager::new(MockProxy::new(), routing);
+        let mut pm = ProxyManager::new(
+            MockProxy::new(),
+            routing,
+            crate::test_support::mock_tunnel::MockTunnel::new(),
+        );
         pm.set_standing_cover_adopted(true);
 
         pm.start(&test_config()).await.unwrap();
@@ -7073,7 +7128,11 @@ fn a_config_edit_does_not_disarm_an_adopted_kill_switch() {
         let dir = tempfile::tempdir().unwrap();
         let routing = MockRouting::new(dir.path().to_path_buf());
         let st = routing.state();
-        let mut pm = ProxyManager::new(MockProxy::new(), routing);
+        let mut pm = ProxyManager::new(
+            MockProxy::new(),
+            routing,
+            crate::test_support::mock_tunnel::MockTunnel::new(),
+        );
         pm.set_standing_cover_adopted(true);
         pm.start(&test_config()).await.unwrap();
 
@@ -7101,7 +7160,7 @@ fn an_unexpected_session_death_retires_the_claim_too() {
         let dir = tempfile::tempdir().unwrap();
         let routing = MockRouting::new(dir.path().to_path_buf());
         let st = routing.state();
-        let mut pm = ProxyManager::new(proxy, routing);
+        let mut pm = ProxyManager::new(proxy, routing, crate::test_support::mock_tunnel::MockTunnel::new());
         pm.set_standing_cover_adopted(true);
         pm.start(&test_config()).await.unwrap();
         target_records::save(
@@ -7142,7 +7201,11 @@ fn a_user_stop_whose_release_does_not_confirm_keeps_the_claim_and_the_escape() {
         let dir = tempfile::tempdir().unwrap();
         let routing = MockRouting::new(dir.path().to_path_buf());
         let st = routing.state();
-        let mut pm = ProxyManager::new(MockProxy::new(), routing);
+        let mut pm = ProxyManager::new(
+            MockProxy::new(),
+            routing,
+            crate::test_support::mock_tunnel::MockTunnel::new(),
+        );
         pm.set_standing_cover_adopted(true);
         pm.start(&test_config()).await.unwrap();
 
@@ -7177,7 +7240,7 @@ fn a_crashed_session_whose_release_does_not_confirm_keeps_the_claim() {
         let dir = tempfile::tempdir().unwrap();
         let routing = MockRouting::new(dir.path().to_path_buf());
         let st = routing.state();
-        let mut pm = ProxyManager::new(proxy, routing);
+        let mut pm = ProxyManager::new(proxy, routing, crate::test_support::mock_tunnel::MockTunnel::new());
         pm.set_standing_cover_adopted(true);
         pm.start(&test_config()).await.unwrap();
 
@@ -7209,7 +7272,11 @@ fn turning_lockdown_off_mid_session_clears_a_stale_adopted_claim() {
     rt().block_on(async {
         let dir = tempfile::tempdir().unwrap();
         let routing = MockRouting::new(dir.path().to_path_buf());
-        let mut pm = ProxyManager::new(MockProxy::new(), routing);
+        let mut pm = ProxyManager::new(
+            MockProxy::new(),
+            routing,
+            crate::test_support::mock_tunnel::MockTunnel::new(),
+        );
         pm.set_standing_cover_adopted(true);
         pm.start(&test_config()).await.unwrap();
 
@@ -7236,7 +7303,11 @@ fn lockdown_reads_honor_an_out_of_process_off_over_a_stale_claim() {
     // any ProxyManager setter.
     let dir = tempfile::tempdir().unwrap();
     let routing = MockRouting::new(dir.path().to_path_buf());
-    let mut pm = ProxyManager::new(MockProxy::new(), routing);
+    let mut pm = ProxyManager::new(
+        MockProxy::new(),
+        routing,
+        crate::test_support::mock_tunnel::MockTunnel::new(),
+    );
     pm.set_standing_cover_adopted(true);
 
     lockdown_state::set_enabled(&CoverLock::acquire(dir.path()), false, None).unwrap();
@@ -7260,7 +7331,11 @@ fn an_out_of_process_unlock_prevents_the_next_start_from_re_engaging_the_cover()
         let dir = tempfile::tempdir().unwrap();
         let routing = MockRouting::new(dir.path().to_path_buf());
         let st = routing.state();
-        let mut pm = ProxyManager::new(MockProxy::new(), routing);
+        let mut pm = ProxyManager::new(
+            MockProxy::new(),
+            routing,
+            crate::test_support::mock_tunnel::MockTunnel::new(),
+        );
         pm.set_standing_cover_adopted(true);
 
         lockdown_state::set_enabled(&CoverLock::acquire(dir.path()), false, None).unwrap();
@@ -7418,3 +7493,6 @@ fn a_user_disconnect_with_an_unreachable_probe_releases_the_cover() {
         );
     });
 }
+
+#[path = "proxy_manager_tunnel_lost_tests.rs"]
+mod tunnel_lost;

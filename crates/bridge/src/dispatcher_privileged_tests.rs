@@ -74,7 +74,16 @@ async fn open_dispatcher_the_production_way() -> Dispatcher {
     tun_engine::device::wintun::ensure_loaded().expect("wintun.dll must be resolvable");
 
     let cancel = CancellationToken::new();
-    Dispatcher::new(0, 0, false, None, false, RuleSet::default(), None, &cancel)
+    let spec = TunnelSpec {
+        local_port: 0,
+        iface_index: 0,
+        ipv6_available: false,
+        plugin_name: None,
+        plugin_supports_udp: false,
+        rules: RuleSet::default(),
+        local_dns_endpoint: None,
+    };
+    Dispatcher::new(spec, &cancel)
         .await
         .unwrap_or_else(|e| {
             panic!(

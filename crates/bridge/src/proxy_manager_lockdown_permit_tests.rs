@@ -26,7 +26,11 @@ fn start_permits_the_plugin_binary_that_ran(#[fixture(dist_dir)] dist: &Path) {
         let routing = MockRouting::new(dir.path().to_path_buf());
         lockdown_state::set_enabled(&routing.lock_covers(), true, None).unwrap();
         let routing_state = routing.state();
-        let mut pm = ProxyManager::new(MockProxy::new(), routing);
+        let mut pm = ProxyManager::new(
+            MockProxy::new(),
+            routing,
+            crate::test_support::mock_tunnel::MockTunnel::new(),
+        );
         assert!(
             pm.standing_cover_expected(),
             "HARNESS: the lockdown intent set above must make install_lockdown reachable"
