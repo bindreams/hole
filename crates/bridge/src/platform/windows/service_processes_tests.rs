@@ -12,7 +12,7 @@ use windows::Win32::Foundation::{
 
 use super::{
     end_process, has_exited, open_process, opened_from_token_read, scan_service_processes, terminated_or_gone,
-    EndFailure, ExitWait, HeldProcesses, HostProcesses, ServiceSid,
+    EndFailure, ExitWait, HeldProcesses, HostProcesses, Membership, ServiceSid,
 };
 use crate::disable_record::Stamp;
 use crate::service_scm::call_error::{io_error_is_a_refused_process_open, win32_call_error, Win32Call, Win32CallError};
@@ -24,7 +24,7 @@ use crate::test_support::reap_child::EchoChild;
 const VALID: Basis = Basis::Named(ReportedPid::Valid);
 const MAY_BE_INVALID: Basis = Basis::Named(ReportedPid::MayBeInvalid);
 
-fn read_failed(call: Win32Call, code: u32) -> io::Result<bool> {
+fn read_failed<T>(call: Win32Call, code: u32) -> io::Result<T> {
     Err(Win32CallError { call, code }.into_io())
 }
 
@@ -35,7 +35,7 @@ fn never_exited(_: &()) -> io::Result<bool> {
 #[skuld::test]
 fn a_token_that_carries_the_sid_is_the_service_on_every_basis() {
     for basis in [VALID, MAY_BE_INVALID, Basis::Scanned] {
-        let got = opened_from_token_read((), basis, Ok(true), never_exited);
+        let got = opened_from_token_read((), basis, Ok(Membership::Wanted), never_exited);
         assert!(matches!(got, Ok(Opened::Wanted(()))), "{basis:?}");
     }
 }
@@ -43,7 +43,7 @@ fn a_token_that_carries_the_sid_is_the_service_on_every_basis() {
 #[skuld::test]
 fn a_token_that_lacks_the_sid_is_not_the_service_on_every_basis() {
     for basis in [VALID, MAY_BE_INVALID, Basis::Scanned] {
-        let got = opened_from_token_read((), basis, Ok(false), never_exited);
+        let got = opened_from_token_read((), basis, Ok(Membership::NotWanted), never_exited);
         assert!(matches!(got, Ok(Opened::NotWanted)), "{basis:?}");
     }
 }
@@ -116,7 +116,7 @@ fn a_process_whose_token_the_handle_cannot_open_is_not_readable() {
     let process = unsafe { OwnedHandle::from_raw_handle(handle.0) };
     let read = ServiceSid::everyone().is_in_token_of(&process);
     assert!(read.is_err(), "the token cannot be read through this handle: {read:?}");
-    let for_a_scan = opened_from_token_read(process, Basis::Scanned, read, has_exited);
+    let for_a_scan = opened_from_token_read(process, Basis::Scanned, read.map(Membership::wanted_if), has_exited);
     assert!(matches!(for_a_scan, Ok(Opened::NotWanted)));
 }
 

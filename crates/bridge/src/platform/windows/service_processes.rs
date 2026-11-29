@@ -34,6 +34,28 @@ use crate::service_scm::settle::{ExitWait, SCM_REQUERY_MILLIS};
 use super::process_access::{RETIREMENT_HOLD_ACCESS, RETIREMENT_TERMINATE_ACCESS};
 use super::service_sid::ServiceSid;
 
+/// What a read of a process found it to be.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Membership {
+    /// One of those wanted.
+    Wanted,
+    /// A live process that is not.
+    NotWanted,
+    /// A process that has exited, which the read could not tell: it is gone.
+    Exited,
+}
+
+impl Membership {
+    /// [`Membership::Wanted`] if `wanted`, else [`Membership::NotWanted`].
+    fn wanted_if(wanted: bool) -> Self {
+        if wanted {
+            Membership::Wanted
+        } else {
+            Membership::NotWanted
+        }
+    }
+}
+
 /// Open process `pid` for waiting and for reading its token, and keep it only
 /// if the token carries the service SID. A failure is resolved by `basis`
 /// ([`Opened::of_failure`]): what an id the SCM named in a state that makes it
@@ -45,7 +67,7 @@ pub(super) fn open_process(pid: u32, service: &ServiceSid, basis: Basis) -> io::
         basis,
         RETIREMENT_HOLD_ACCESS,
         |_| Ok(true),
-        |process| service.is_in_token_of(process),
+        |process| service.is_in_token_of(process).map(Membership::wanted_if),
     )
 }
 
@@ -54,7 +76,7 @@ pub(super) fn open_process(pid: u32, service: &ServiceSid, basis: Basis) -> io::
 /// is gone ([`Opened::NoSuchProcess`]) whatever the stranger's token carries.
 pub(super) fn open_listed_process(listed: ListedProcess, service: &ServiceSid) -> io::Result<Opened<OwnedHandle>> {
     open_listed_process_where(listed, Basis::Scanned, RETIREMENT_HOLD_ACCESS, |process| {
-        service.is_in_token_of(process)
+        service.is_in_token_of(process).map(Membership::wanted_if)
     })
 }
 
@@ -65,7 +87,7 @@ pub(super) fn open_listed_process_where(
     listed: ListedProcess,
     basis: Basis,
     access: PROCESS_ACCESS_RIGHTS,
-    is_member: impl FnOnce(&OwnedHandle) -> io::Result<bool>,
+    is_member: impl FnOnce(&OwnedHandle) -> io::Result<Membership>,
 ) -> io::Result<Opened<OwnedHandle>> {
     let is_the_listed_one = |process: &OwnedHandle| {
         // SAFETY: `process` is the live handle opened with the query right.
@@ -84,7 +106,7 @@ fn open_process_where(
     basis: Basis,
     access: PROCESS_ACCESS_RIGHTS,
     is_the_one: impl FnOnce(&OwnedHandle) -> io::Result<bool>,
-    is_member: impl FnOnce(&OwnedHandle) -> io::Result<bool>,
+    is_member: impl FnOnce(&OwnedHandle) -> io::Result<Membership>,
 ) -> io::Result<Opened<OwnedHandle>> {
     // SAFETY: plain FFI call; no pointer is passed.
     match unsafe { OpenProcess(access, false, pid) } {
@@ -117,12 +139,13 @@ fn open_process_where(
 fn opened_from_token_read<P>(
     process: P,
     basis: Basis,
-    read: io::Result<bool>,
+    read: io::Result<Membership>,
     has_exited: impl FnOnce(&P) -> io::Result<bool>,
 ) -> io::Result<Opened<P>> {
     let error = match read {
-        Ok(true) => return Ok(Opened::Wanted(process)),
-        Ok(false) => return Ok(Opened::NotWanted),
+        Ok(Membership::Wanted) => return Ok(Opened::Wanted(process)),
+        Ok(Membership::NotWanted) => return Ok(Opened::NotWanted),
+        Ok(Membership::Exited) => return Ok(Opened::NoSuchProcess),
         Err(error) => error,
     };
     match has_exited(&process) {

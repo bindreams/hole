@@ -13,12 +13,12 @@ use windows::Win32::System::RestartManager::{
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE};
 
 use super::{
-    end_processes_asking, end_processes_listed_by, is_ended, open_file, runs, EndProcessesError, FileSession,
-    ImageUsers, LeftoverFailure, Leftovers, Unfinished,
+    end_processes_asking, end_processes_listed_by, is_ended, is_protected, membership_when_refused, open_file, runs,
+    EndProcessesError, FileSession, ImageUsers, LeftoverFailure, Leftovers, Membership, Unfinished,
 };
 use crate::disable_record::{has_exited, Stamp};
 use crate::platform::os::leftovers::leftovers_beside;
-use crate::platform::os::process_access::IMAGE_HOLD_ACCESS;
+use crate::platform::os::process_access::{IMAGE_HOLD_ACCESS, IMAGE_QUERY_ACCESS};
 use crate::service_scm::call_error::{win32_call_error, Win32Call, Win32CallError};
 use crate::service_scm::scan::Undetermined;
 use crate::test_support::dacl::set_process_dacl;
@@ -309,6 +309,7 @@ fn a_leftover_deleted_before_it_is_asked_about_is_skipped() {
 
     let got = super::end_processes_using(
         &image,
+        open_file(&image).expect("open the image"),
         Leftovers {
             paths: vec![gone],
             failures: Vec::new(),
@@ -342,6 +343,7 @@ fn a_leftover_that_cannot_be_opened_is_reported_after_the_image_s_processes_are_
 
     let got = super::end_processes_using(
         &image,
+        open_file(&image).expect("open the image"),
         Leftovers {
             paths: vec![unopenable],
             failures: Vec::new(),
@@ -385,7 +387,11 @@ fn a_folder_that_cannot_be_listed_is_reported_after_the_image_s_processes_are_en
     let _denied = util::dir::testing::Denied::listing(&locked);
 
     let got = util::dir::testing::as_unprivileged_thread(|| {
-        super::end_processes_using(&image, leftovers_beside(&locked.join("parked.exe")))
+        super::end_processes_using(
+            &image,
+            open_file(&image).expect("open the image"),
+            leftovers_beside(&locked.join("parked.exe")),
+        )
     });
 
     assert!(
@@ -457,6 +463,7 @@ fn a_leftover_the_restart_manager_cannot_be_asked_about_is_reported_after_the_im
     let got = end_processes_asking(
         session,
         &image,
+        open_file(&image).expect("open the image"),
         Leftovers {
             paths: vec![refused.clone(), after.clone()],
             failures: Vec::new(),
@@ -550,8 +557,8 @@ fn a_process_that_cannot_be_asked_which_file_it_runs_is_not_told() {
         // SAFETY: `OpenProcess` returned a new handle this value now owns.
         unsafe { OwnedHandle::from_raw_handle(handle.0) }
     };
-    let held = process(IMAGE_HOLD_ACCESS);
-    let limited = process(windows::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION);
+    let held = process(IMAGE_QUERY_ACCESS);
+    let limited = process(IMAGE_HOLD_ACCESS);
 
     assert!(
         runs(&held, &image).expect("ask"),
@@ -690,6 +697,146 @@ fn a_failed_scan_reports_the_processes_the_scan_before_it_could_not_tell() {
         "the process the pass could end was not ended"
     );
     assert!(cannot_tell.release_and_wait().success());
+}
+
+/// A process the Restart Manager listed that has exited by its probe is gone, not a process running another file:
+/// the image it ran no longer answers for it (`STATUS_UNSUCCESSFUL`).
+#[skuld::test]
+fn a_listed_process_that_has_exited_is_gone() {
+    use crate::service_scm::scan::{ListedProcess, ProcessEnumerator};
+
+    let mut child = EchoChild::spawn();
+    let listed = entries(&[&child])[0].Process;
+    // Held, so the id names the exited process at the probe.
+    let _exit = exit_of(&child);
+    assert!(child.release_and_wait().success());
+    let mut users = users_from(Listed(Vec::new()));
+
+    let got = users.open(ListedProcess {
+        pid: listed.dwProcessId,
+        created: (u64::from(listed.ProcessStartTime.dwHighDateTime) << 32)
+            | u64::from(listed.ProcessStartTime.dwLowDateTime),
+    });
+
+    assert!(
+        matches!(got, Ok(super::Opened::NoSuchProcess)),
+        "a process that has exited is not gone: {got:?}"
+    );
+}
+
+/// A listed process that has exited by its probe may have started another first: the pass scans again, and ends the
+/// process the next listing names.
+#[skuld::test]
+fn a_listed_process_that_has_exited_makes_the_pass_scan_again() {
+    // `exited` is spawned last: a child holds the control sockets of those spawned before it.
+    let mut later = EchoChild::spawn();
+    let mut exited = EchoChild::spawn();
+    let listings = VecDeque::from([entries(&[&exited]), entries(&[&later])]);
+    // Held, so the id names the exited process at the probe.
+    let _exited_held = exit_of(&exited);
+    let later_exit = exit_of(&later);
+    assert!(exited.release_and_wait().success());
+
+    let got = end_processes_listed_by(&mut users_from(ListedInTurn(RefCell::new(listings))), Vec::new());
+
+    assert!(
+        has_exited(&later_exit).expect("state read"),
+        "the process the next listing named is still alive: {got:?}"
+    );
+    assert!(
+        !later.release_and_wait().success(),
+        "the process the next listing named was not ended"
+    );
+}
+
+/// A process the pass holds but may not ask which file it runs is not told, unless it is protected: no Hole process is,
+/// so a protected one runs another file. Where its protection cannot be read either, the refusal stands.
+#[skuld::test]
+fn a_process_that_may_not_be_asked_is_told_only_by_its_protection() {
+    let refused = || {
+        Win32CallError {
+            call: Win32Call::OpenProcess,
+            code: 5,
+        }
+        .into_io_unlogged()
+    };
+
+    let got = membership_when_refused(refused(), Ok(true));
+    assert!(matches!(got, Ok(Membership::NotWanted)), "a protected process: {got:?}");
+    for protected in [Ok(false), Err(io::Error::other("no protection level"))] {
+        let error = membership_when_refused(refused(), protected).expect_err("a process that is not told");
+        let typed = win32_call_error(&error).expect("the refusal is typed");
+        assert_eq!((typed.call, typed.code), (Win32Call::OpenProcess, 5), "{error}");
+    }
+}
+
+/// The protection of a process is read through the hold's own handle, and a process this test started has none.
+#[skuld::test]
+fn a_process_this_test_started_is_not_protected() {
+    let mut child = EchoChild::spawn();
+    // SAFETY: plain FFI call.
+    let handle = unsafe { OpenProcess(IMAGE_HOLD_ACCESS, false, child.pid()) }.expect("open the child");
+    // SAFETY: `OpenProcess` returned a new handle this value now owns.
+    let held = unsafe { OwnedHandle::from_raw_handle(handle.0) };
+
+    assert!(!is_protected(&held).expect("read the protection level"));
+    assert!(child.release_and_wait().success());
+}
+
+/// `SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION` for everyone: what the pass holds a process with, and not the
+/// right to ask which file it runs, as a protected process answers.
+const HELD_BUT_NOT_ASKED: &str = "D:(A;;0x101000;;;WD)";
+
+/// A process the pass can hold but may not ask which file it runs, and that is not protected, is not told: the pass
+/// ends the rest, then fails and names it.
+#[skuld::test]
+fn a_process_that_can_be_held_but_not_asked_is_not_told() {
+    let mut cannot_ask = EchoChild::spawn();
+    let mut running = EchoChild::spawn();
+    set_process_dacl(&cannot_ask, HELD_BUT_NOT_ASKED);
+    let (cannot_ask_pid, listing) = (cannot_ask.pid(), Listed(entries(&[&cannot_ask, &running])));
+
+    let got = util::dir::testing::as_unprivileged_thread(move || {
+        // SAFETY: plain FFI calls.
+        let (held, asked) = unsafe {
+            (
+                OpenProcess(IMAGE_HOLD_ACCESS, false, cannot_ask_pid),
+                OpenProcess(IMAGE_QUERY_ACCESS, false, cannot_ask_pid),
+            )
+        };
+        let (could_hold, could_ask) = (held.is_ok(), asked.is_ok());
+        for handle in [held, asked].into_iter().flatten() {
+            // SAFETY: `OpenProcess` returned a new handle this value now owns.
+            drop(unsafe { OwnedHandle::from_raw_handle(handle.0) });
+        }
+        assert!(
+            could_hold && !could_ask,
+            "precondition: this caller can hold the child and not ask it"
+        );
+        end_processes_listed_by(&mut users_from(listing), Vec::new())
+    });
+
+    match got {
+        Err(EndProcessesError::Unfinished(Unfinished { unprobed, refused, .. })) => {
+            assert!(refused.is_empty(), "{refused:?}");
+            assert_eq!(
+                unprobed,
+                [Undetermined {
+                    pid: cannot_ask.pid(),
+                    code: Some(5)
+                }]
+            );
+        }
+        other => panic!("the pass did not fail on the process it could not ask: {other:?}"),
+    }
+    assert!(
+        !running.release_and_wait().success(),
+        "the process the pass could ask was not ended"
+    );
+    assert!(
+        cannot_ask.release_and_wait().success(),
+        "the process the pass could not ask was ended"
+    );
 }
 
 /// A failure is printed once: as the message's cause or as the error's source, not both.

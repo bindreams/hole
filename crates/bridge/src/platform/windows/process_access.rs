@@ -57,10 +57,14 @@ use crate::service_scm::call_error::{Win32Call, Win32CallError};
 pub const RETIREMENT_HOLD_ACCESS: PROCESS_ACCESS_RIGHTS =
     PROCESS_ACCESS_RIGHTS(PROCESS_SYNCHRONIZE.0 | PROCESS_QUERY_LIMITED_INFORMATION.0);
 
-/// What the uninstall's pass over an image opens a process with to hold it: to wait for its exit, to read its creation
-/// time, and to ask which file it runs (`ProcessImageFileMapping` refuses `PROCESS_QUERY_LIMITED_INFORMATION`).
+/// What the uninstall's pass over an image opens a process with to hold it: to wait for its exit and to read its
+/// creation time and protection level. A protected process grants it.
 pub const IMAGE_HOLD_ACCESS: PROCESS_ACCESS_RIGHTS =
-    PROCESS_ACCESS_RIGHTS(PROCESS_SYNCHRONIZE.0 | PROCESS_QUERY_INFORMATION.0);
+    PROCESS_ACCESS_RIGHTS(PROCESS_SYNCHRONIZE.0 | PROCESS_QUERY_LIMITED_INFORMATION.0);
+
+/// What the pass over an image opens a process it holds with again, to ask which file it runs
+/// (`ProcessImageFileMapping` refuses `PROCESS_QUERY_LIMITED_INFORMATION`). A protected process refuses it.
+pub const IMAGE_QUERY_ACCESS: PROCESS_ACCESS_RIGHTS = PROCESS_QUERY_INFORMATION;
 
 /// What the retirement opens a process with to end it.
 pub const RETIREMENT_TERMINATE_ACCESS: PROCESS_ACCESS_RIGHTS = PROCESS_TERMINATE;

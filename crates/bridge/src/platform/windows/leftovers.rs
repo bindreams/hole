@@ -2,7 +2,7 @@
 //! before the update still runs.
 //!
 //! A leftover is a regular file named the image's file name, [`LEFTOVER_INFIX`] and a version. The name is compared
-//! ignoring case, as the file system compares names: the image's path is spelled as its caller was started.
+//! ignoring case, as the file system compares names.
 //!
 //! [`old_name`]: crate::cutover::os::windows::old_name
 

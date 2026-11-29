@@ -180,6 +180,24 @@ mod windows {
         assert!(exited(&running), "the process started by the long path is still alive");
     }
 
+    /// `current_exe` may spell the image by its 8.3 alias, and an update names its leftover from the image's long name:
+    /// a process running that leftover is ended all the same.
+    #[skuld::test(labels = [EIGHT_DOT_THREE_NAMES])]
+    fn an_image_named_by_its_8dot3_alias_ends_a_process_running_a_leftover_of_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = idle_copy(dir.path(), "parked image.exe");
+        let before_the_update = start(&image, None);
+        std::fs::rename(&image, old_name(&image, "0.0.1")).unwrap();
+        idle_copy(dir.path(), "parked image.exe");
+
+        end_processes_running(&short_spelling(&image)).expect("end the processes running the image");
+
+        assert!(
+            exited(&before_the_update),
+            "the process running the leftover of the image named by its alias is still alive"
+        );
+    }
+
     /// File names are compared as the file system compares them: an image named in another case still finds the
     /// leftovers an update renamed aside.
     #[skuld::test]

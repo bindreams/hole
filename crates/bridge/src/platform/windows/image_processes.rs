@@ -12,31 +12,39 @@
 //!
 //! An in-place update renames the running image aside ([`old_name`]) and moves the new one onto its path; an app
 //! started before it runs on from the old file. So the files asked about are the image and every such leftover beside
-//! it ([`leftovers_beside`]).
+//! it ([`leftovers_beside`]), named from the image file's long name however the image's path spells it.
+//!
+//! A protected process is never Hole's, so one that may not be asked which file it runs is passed over.
 //!
 //! [`old_name`]: crate::cutover::os::windows::old_name
 
+use std::ffi::OsString;
 use std::io;
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::OpenOptionsExt;
-use std::os::windows::io::{AsRawHandle, OwnedHandle};
-use std::path::Path;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::{Path, PathBuf};
 
 use windows::core::{PCWSTR, PWSTR};
 use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessImageFileMapping};
 use windows::Win32::Foundation::{
     RtlNtStatusToDosError, ERROR_MORE_DATA, ERROR_SUCCESS, HANDLE, STATUS_SUCCESS, STATUS_UNSUCCESSFUL, WIN32_ERROR,
 };
-use windows::Win32::Storage::FileSystem::{FILE_EXECUTE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
+use windows::Win32::Storage::FileSystem::{
+    GetFinalPathNameByHandleW, FILE_EXECUTE, FILE_NAME_NORMALIZED, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+};
 use windows::Win32::System::RestartManager::{
     self as rm, RmEndSession, RmGetList, RmRegisterResources, RmStartSession, CCH_RM_SESSION_KEY, RM_APP_TYPE,
     RM_PROCESS_INFO,
 };
-use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::System::Threading::{
+    GetCurrentProcessId, GetProcessInformation, OpenProcess, ProcessProtectionLevelInfo,
+    PROCESS_PROTECTION_LEVEL_INFORMATION, PROTECTION_LEVEL_NONE,
+};
 
 use super::leftovers::{leftovers_beside, LeftoverFailure, Leftovers};
-use super::process_access::IMAGE_HOLD_ACCESS;
-use super::service_processes::{open_listed_process_where, HeldProcesses};
+use super::process_access::{IMAGE_HOLD_ACCESS, IMAGE_QUERY_ACCESS};
+use super::service_processes::{open_listed_process_where, HeldProcesses, Membership};
 use crate::disable_record::has_exited;
 use crate::service_scm::call_error::{Win32Call, Win32CallError};
 use crate::service_scm::hold::{Basis, Opened, Refusal};
@@ -138,22 +146,29 @@ pub struct EndReport {
 /// Ends every process running `image`, or an image an update renamed aside from it, other than the calling one, and
 /// returns once each has exited and a scan of its own finds none left ([`wait_out_survivors_with`]).
 pub fn end_processes_running(image: &Path) -> Result<EndReport, EndProcessesError> {
-    end_processes_using(image, leftovers_beside(image))
+    let file = open_file(image).map_err(EndProcessesError::Image)?;
+    // `image` may name the file by its 8.3 alias; an update names its leftovers from the file's long name.
+    let named = own_path(image, &file).map_err(EndProcessesError::Image)?;
+    end_processes_using(image, file, leftovers_beside(&named))
 }
 
-/// [`end_processes_running`] once the leftovers beside `image` are listed.
-fn end_processes_using(image: &Path, leftovers: Leftovers) -> Result<EndReport, EndProcessesError> {
+/// [`end_processes_running`] once `image` is opened as `image_file` and the leftovers beside it are listed.
+fn end_processes_using(
+    image: &Path,
+    image_file: OwnedHandle,
+    leftovers: Leftovers,
+) -> Result<EndReport, EndProcessesError> {
     let session = RmSession::start().map_err(EndProcessesError::Session)?;
-    end_processes_asking(session, image, leftovers)
+    end_processes_asking(session, image, image_file, leftovers)
 }
 
 /// [`end_processes_using`] in `session`, which has been asked about no file yet.
 fn end_processes_asking<S: FileSession>(
     session: S,
     image: &Path,
+    image_file: OwnedHandle,
     leftovers: Leftovers,
 ) -> Result<EndReport, EndProcessesError> {
-    let image_file = open_file(image).map_err(EndProcessesError::Image)?;
     session.register(image).map_err(EndProcessesError::Session)?;
     let (mut files, failures) = ask_about_leftovers(&session, leftovers);
     files.insert(0, image_file);
@@ -225,7 +240,7 @@ enum WaitFailure {
     Wait(io::Error),
 }
 
-/// Whether a process the Restart Manager lists as `kind` is ended when its image has the file's name.
+/// Whether a process the Restart Manager lists as `kind` is ended when it runs one of the files.
 fn is_ended(kind: RM_APP_TYPE) -> bool {
     match kind {
         // The bridge is `hole bridge uninstall`'s to stop. A retirement that fails leaves the install's
@@ -254,9 +269,33 @@ fn open_file(path: &Path) -> io::Result<OwnedHandle> {
     Ok(file.into())
 }
 
-/// Whether `process`, opened with [`IMAGE_HOLD_ACCESS`], runs `file`, opened by [`open_file`]: whether `file` is the
+/// `image`, opened as `file`, with the file's long name in place of whatever name `image` gives it.
+fn own_path(image: &Path, file: &OwnedHandle) -> io::Result<PathBuf> {
+    let mut buffer = vec![0u16; 260];
+    loop {
+        // SAFETY: `file` is a live handle and `buffer` is writable for its length.
+        let len = unsafe { GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut buffer, FILE_NAME_NORMALIZED) }
+            as usize;
+        if len == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // Too small: `len` is the size needed, its NUL included.
+        if len >= buffer.len() {
+            buffer.resize(len, 0);
+            continue;
+        }
+        let path = PathBuf::from(OsString::from_wide(&buffer[..len]));
+        let name = path
+            .file_name()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "the image's final path names no file"))?;
+        return Ok(image.with_file_name(name));
+    }
+}
+
+/// Whether `process`, opened with [`IMAGE_QUERY_ACCESS`], runs `file`, opened by [`open_file`]: whether `file` is the
 /// file its image was mapped from, however either was named. That holds through a hard link and after the file was
-/// renamed.
+/// renamed. A process that has exited runs none: the class answers it `STATUS_UNSUCCESSFUL` for its own image too
+/// (measured on Windows 11 26100).
 fn runs(process: &OwnedHandle, file: &OwnedHandle) -> io::Result<bool> {
     let mut file = HANDLE(file.as_raw_handle());
     // SAFETY: `process` is live with the query right; the buffer is the one `HANDLE` the class reads.
@@ -290,6 +329,63 @@ fn runs_any(process: &OwnedHandle, files: &[OwnedHandle]) -> io::Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// Whether `process`, held as process `pid` with [`IMAGE_HOLD_ACCESS`], runs any of `files`, asked through a second
+/// handle with [`IMAGE_QUERY_ACCESS`]; the held one keeps the id from being reused meanwhile.
+fn membership_of(pid: u32, process: &OwnedHandle, files: &[OwnedHandle]) -> io::Result<Membership> {
+    // SAFETY: plain FFI call; no pointer is passed.
+    let query = match unsafe { OpenProcess(IMAGE_QUERY_ACCESS, false, pid) } {
+        // SAFETY: `OpenProcess` returned a new handle this value now owns.
+        Ok(handle) => unsafe { OwnedHandle::from_raw_handle(handle.0) },
+        Err(e) => {
+            let refused = Win32Call::OpenProcess.failed_with_windows(&e).into_io_unlogged();
+            return membership_when_refused(refused, is_protected(process));
+        }
+    };
+    if runs_any(&query, files)? {
+        return Ok(Membership::Wanted);
+    }
+    if has_exited(process)? {
+        return Ok(Membership::Exited);
+    }
+    Ok(Membership::NotWanted)
+}
+
+/// What a held process is when it may not be asked which file it runs (`refused`), by `protected`, whether it is
+/// protected. No Hole process is, so a protected one runs another file; any other is not told.
+fn membership_when_refused(refused: io::Error, protected: io::Result<bool>) -> io::Result<Membership> {
+    match protected {
+        Ok(true) => Ok(Membership::NotWanted),
+        Ok(false) => Err(refused),
+        Err(read) => {
+            tracing::warn!(
+                error = &read as &dyn std::error::Error,
+                "whether a process that may not be asked which file it runs is protected could not be read"
+            );
+            Err(refused)
+        }
+    }
+}
+
+/// Whether `process`, opened with [`IMAGE_HOLD_ACCESS`], is protected (a PP or PPL process).
+fn is_protected(process: &OwnedHandle) -> io::Result<bool> {
+    let mut level = PROCESS_PROTECTION_LEVEL_INFORMATION::default();
+    // SAFETY: `process` is live with the limited query right; `level` is the struct of the size passed.
+    unsafe {
+        GetProcessInformation(
+            HANDLE(process.as_raw_handle()),
+            ProcessProtectionLevelInfo,
+            (&raw mut level).cast(),
+            size_of::<PROCESS_PROTECTION_LEVEL_INFORMATION>() as u32,
+        )
+    }
+    .map_err(|e| {
+        Win32Call::GetProcessInformation
+            .failed_with_windows(&e)
+            .into_io_unlogged()
+    })?;
+    Ok(level.ProtectionLevel != PROTECTION_LEVEL_NONE)
 }
 
 // The Restart Manager =================================================================================================
@@ -403,7 +499,7 @@ impl<L: FileSession> ProcessEnumerator for ImageUsers<L> {
 
     fn open(&mut self, listed: ListedProcess) -> io::Result<Opened<OwnedHandle>> {
         open_listed_process_where(listed, Basis::FileUser, IMAGE_HOLD_ACCESS, |process| {
-            runs_any(process, &self.files)
+            membership_of(listed.pid, process, &self.files)
         })
     }
 

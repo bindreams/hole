@@ -70,6 +70,7 @@ fn each_call_has_its_win32_name() {
         (Win32Call::SetSecurityInfo, "SetSecurityInfo"),
         (Win32Call::SetTokenInformation, "SetTokenInformation"),
         (Win32Call::NtQueryInformationProcess, "NtQueryInformationProcess"),
+        (Win32Call::GetProcessInformation, "GetProcessInformation"),
         (Win32Call::RmStartSession, "RmStartSession"),
         (Win32Call::RmRegisterResources, "RmRegisterResources"),
         (Win32Call::RmGetList, "RmGetList"),
@@ -221,6 +222,7 @@ fn only_opening_and_identifying_the_process_is_opening_a_process() {
     ];
     assert!(Win32Call::OpenProcess.is_opening_a_process());
     assert!(Win32Call::NtQueryInformationProcess.is_opening_a_process());
+    assert!(Win32Call::GetProcessInformation.is_opening_a_process());
     assert!(Win32Call::OpenProcessToken.is_opening_a_process());
     assert!(Win32Call::GetTokenInformation.is_opening_a_process());
     assert!(Win32Call::GetProcessTimes.is_opening_a_process());
