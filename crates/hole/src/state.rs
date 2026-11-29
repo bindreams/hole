@@ -108,9 +108,13 @@ fn resolve_bridge_socket(override_path: Option<PathBuf>) -> (PathBuf, bool) {
 pub type SelfHealHook = std::sync::Arc<dyn Fn(Option<String>) + Send + Sync>;
 
 /// The path-free failure reason surfaced when a Windows update cutover wedges —
-/// its driver died mid-swap with the marker still present. GUI-set (not a bridge
-/// death reason), so it flows through `map_status_response` unchanged and cannot
-/// leak PII.
+/// its driver died mid-swap with the marker still present — and, on every
+/// platform, while a marker whose driver cannot be identified is present (a driver
+/// record cosca refuses reads as [`Marker::Unreadable`], decided in `marker_of` in
+/// `hole_common::update_marker`). GUI-set (not a bridge death reason), so it flows
+/// through `map_status_response` unchanged and cannot leak PII.
+///
+/// [`Marker::Unreadable`]: hole_common::update_marker::Marker::Unreadable
 pub(crate) const UPDATE_FAILED: &str = "The update didn't finish and the connection was lost.";
 
 /// Resolves the cutover DRIVER's liveness from its marker identity. Injected so
@@ -120,6 +124,9 @@ pub type DriverLiveness =
 
 /// Windows: the driver is alive iff the recorded identity names a running
 /// process; a refused or ambiguous probe is `Unknown`, never confirmed-dead.
+/// A record cosca refuses for its contents never reaches here: `marker_of` in
+/// `hole_common::update_marker` reads it as `Unreadable`, which unmasks with the
+/// failure on every platform.
 ///
 /// **Off Windows this stays unassessed, deliberately.** cosca's probe works on
 /// all three platforms, so dropping the `cfg` is tempting — do not. On macOS the
