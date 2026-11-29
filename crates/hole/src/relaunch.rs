@@ -89,11 +89,7 @@ pub fn await_predecessor() -> std::io::Result<()> {
     };
     // edition 2021: env mutation is still safe-callable.
     std::env::remove_var(AWAIT_ENV);
-    let predecessor = match cosca::Process::open_pid(pid) {
-        Ok(Some(p)) => cosca::identity::Resolved::Found(p),
-        Ok(None) => cosca::identity::Resolved::Gone,
-        Err(_) => cosca::identity::Resolved::Unknown,
-    };
+    let predecessor = cosca::Process::open_pid(pid);
     handshake_then_wait(pid, predecessor, &mut std::io::stdout())
 }
 
@@ -105,22 +101,23 @@ pub fn await_predecessor() -> std::io::Result<()> {
 /// returns before `READY` is printed, so the predecessor's `read_line` reports a
 /// broken handshake while the successor launches anyway. Proceeding keeps both
 /// processes agreed on the handover, with the single-instance forward-and-exit
-/// as the fallback.
+/// as the fallback. Any other failed open is returned, after `READY`.
 fn handshake_then_wait<W: std::io::Write>(
     pid: cosca::identity::RawPid,
-    predecessor: cosca::identity::Resolved<cosca::Process>,
+    predecessor: Result<Option<cosca::Process>, cosca::error::Error>,
     out: &mut W,
 ) -> std::io::Result<()> {
     writeln!(out, "{READY}")?;
     out.flush()?;
     match predecessor {
-        cosca::identity::Resolved::Found(p) => p.wait().map_err(std::io::Error::other),
-        cosca::identity::Resolved::Gone => Ok(()),
-        cosca::identity::Resolved::Unknown => {
+        Ok(Some(p)) => p.wait().map_err(std::io::Error::other),
+        Ok(None) => Ok(()),
+        Err(cosca::error::Error::Unassessable { .. }) => {
             // No subscriber exists yet, and stdout carries the handshake.
             eprintln!("hole: predecessor pid {pid} could not be assessed; proceeding");
             Ok(())
         }
+        Err(e) => Err(std::io::Error::other(e)),
     }
 }
 
