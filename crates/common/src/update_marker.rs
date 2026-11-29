@@ -7,7 +7,7 @@
 //! instead), (2) the bridge shutdown disarms the lockdown guard while it is set
 //! (cover persists).
 //!
-//! Only one reader needs the payload — the GUI resolving the driver's liveness.
+//! Only one reader needs the driver — the GUI resolving its liveness.
 //! Every other reader asks [`is_present`], so a marker it cannot parse still
 //! counts as a cutover claim — but a read that could not establish whether a
 //! marker exists at all does not, since it carries no evidence of one.
@@ -33,8 +33,9 @@ pub enum Marker {
     Absent,
     /// A marker file EXISTS but its driver cannot be identified — a regular file
     /// that could not be opened, an unparseable body, a marker version this build
-    /// does not know, or a driver identity record cosca refuses for its contents
-    /// (its version, platform or pid, among others). A cutover claim either way.
+    /// does not know, or a driver identity record that did not restore here
+    /// (one cosca refuses for its version, platform or pid, among others). A
+    /// cutover claim either way.
     Unreadable,
     /// Whether a marker exists could not be established: the directory did not
     /// open, the name holds something that is not a regular file, or the name
@@ -42,7 +43,8 @@ pub enum Marker {
     /// evidence a marker is there — so readers pass it through rather than
     /// report a cutover they could never retract.
     Indeterminate,
-    Present(MarkerInfo),
+    /// A marker whose driver identity restored here: the process whose death abandons the cutover.
+    Present(cosca::identity::ProcessId),
 }
 
 /// The marker's payload. The file is `{"version": <VERSION>, "driver": ...}`: the version is the framing's, and the
@@ -153,19 +155,10 @@ pub fn read(log_dir: &Path) -> Marker {
 fn marker_of(loaded: Loaded<MarkerInfo>) -> Marker {
     match loaded {
         Loaded::Absent => Marker::Absent,
-        // A driver record cosca refuses for its contents names nothing this build can assess, as a marker of another
-        // version does. The previous release stamps one (record version 1); the limit that leaves is stated in
-        // docs/contributing/architecture/update-cutover.md, and a later cosca record bump is the same case.
-        Loaded::Current { value, .. } => match cosca::identity::ProcessId::try_from(&value.driver) {
-            Err(e) if crate::identity_record::refuses_the_record(&e) => {
-                tracing::debug!(
-                    error = &e as &dyn std::error::Error,
-                    "the update marker's driver is an identity record this build refuses"
-                );
-                Marker::Unreadable
-            }
-            _ => Marker::Present(value),
-        },
+        Loaded::Current { value, .. } => marker_for(
+            &value,
+            crate::identity_record::RecordVerdict::of(cosca::identity::ProcessId::try_from(&value.driver)),
+        ),
         Loaded::Obsolete { .. } => Marker::Unreadable,
         Loaded::Newer { .. } => Marker::Unreadable,
         Loaded::Corrupt { .. } => Marker::Unreadable,
@@ -186,6 +179,71 @@ fn marker_of(loaded: Loaded<MarkerInfo>) -> Marker {
             // The read failed and the name could not be examined: no evidence a marker is there.
             UnreadableKind::Unprobed => Marker::Indeterminate,
         },
+    }
+}
+
+/// What a current-schema marker means, given the verdict on its driver record. Only a restored driver can be
+/// watched, so every other verdict is a claim whose driver cannot be identified: a mask needs a driver whose death
+/// ends it, and one without would never end in the wedge the marker exists to catch.
+///
+/// The previous release stamps a record this build refuses (record version 1); the limit that leaves is stated in
+/// docs/contributing/architecture/update-cutover.md, and a later cosca record bump is the same case.
+fn marker_for(info: &MarkerInfo, verdict: crate::identity_record::RecordVerdict) -> Marker {
+    use crate::identity_record::RecordVerdict;
+    match verdict {
+        RecordVerdict::Valid(id) => {
+            note_restored(&info.driver);
+            Marker::Present(id)
+        }
+        RecordVerdict::Refused(e) => {
+            note_unrestored(&info.driver, "is refused for its contents", &e);
+            Marker::Unreadable
+        }
+        RecordVerdict::Transient(e) => {
+            note_unrestored(&info.driver, "could not be checked on this host", &e);
+            Marker::Unreadable
+        }
+        RecordVerdict::Unrecognised(e) => {
+            note_unrestored(&info.driver, "failed with an error this build does not classify", &e);
+            Marker::Unreadable
+        }
+    }
+}
+
+/// The driver record whose failure to restore was last logged at `warn!`. The marker is read on every bridge
+/// exchange, so its reason is logged once, when it first appears, and at `debug!` after.
+static UNRESTORED_DRIVER: std::sync::Mutex<Option<cosca::identity::ProcessIdRecord>> = std::sync::Mutex::new(None);
+
+fn note_unrestored(driver: &cosca::identity::ProcessIdRecord, reason: &'static str, e: &cosca::error::Error) {
+    let first = {
+        let mut last = UNRESTORED_DRIVER
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let first = last.as_ref() != Some(driver);
+        *last = Some(driver.clone());
+        first
+    };
+    match first {
+        true => tracing::warn!(
+            reason,
+            error = e as &dyn std::error::Error,
+            "the update marker's driver identity record did not restore; the marker names no driver to watch"
+        ),
+        false => tracing::debug!(
+            reason,
+            error = e as &dyn std::error::Error,
+            "the update marker's driver identity record did not restore"
+        ),
+    }
+}
+
+/// A record that restores ends its logged failure, so a later one is logged again.
+fn note_restored(driver: &cosca::identity::ProcessIdRecord) {
+    let mut last = UNRESTORED_DRIVER
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if last.as_ref() == Some(driver) {
+        *last = None;
     }
 }
 
@@ -229,16 +287,16 @@ impl std::fmt::Display for NoMarkerToStamp {
 
 impl std::error::Error for NoMarkerToStamp {}
 
-/// Overwrite the marker's driver identity in place. The Windows cutover
-/// initiator stamps the frozen child's identity here so the marker names the
-/// driver, not the initiator.
+/// Overwrite the marker's driver identity in place. The Windows cutover initiator stamps the frozen child's identity
+/// here so the marker names the driver, not the initiator.
 ///
-/// Anything but a current-schema marker is an `Err`; its driver record is not
-/// looked at, so one cosca refuses (which reads as [`Marker::Unreadable`]) is
-/// replaced. Succeeding would leave the marker naming the INITIATOR, which the
-/// cutover then stops — and the GUI resolves that identity as dead and reports a
-/// failed update on a successful one. Failing costs nothing: the caller kills the still-suspended child and
-/// clears the marker, so no cutover is claimed.
+/// Anything but a current-schema marker is an `Err`. Succeeding there would leave the marker naming the INITIATOR,
+/// which the cutover then stops, and the GUI would resolve that identity as dead and report a failed update on a
+/// successful one. Failing costs nothing: the caller kills the still-suspended child and clears the marker, so no
+/// cutover is claimed.
+///
+/// The driver record already there is not looked at, so one that did not restore (the marker then reads as
+/// [`Marker::Unreadable`]) is replaced.
 pub fn stamp_driver(log_dir: &Path, driver: &cosca::identity::ProcessIdRecord) -> io::Result<()> {
     let (_, outcome) = marker_file(log_dir)
         .update(&MarkerPlacement { owner: None }, |observed| match &observed.loaded {

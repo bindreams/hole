@@ -2,6 +2,11 @@ use super::*;
 use util::dir::testing::{plant_link, runner_is_the_system, user_dir, SystemScratch};
 use util::versioned_file::CreateOutcome;
 
+/// The identity `info` restores to on this host.
+fn restored(info: &MarkerInfo) -> cosca::identity::ProcessId {
+    cosca::identity::ProcessId::try_from(&info.driver).expect("the fixture restores here")
+}
+
 /// A marker naming a chosen pid. Synthetic, so a test can pick the pid it discriminates on; of this host's platform and
 /// scope, so cosca would restore it here.
 fn info(pid: u32) -> MarkerInfo {
@@ -13,10 +18,10 @@ fn info(pid: u32) -> MarkerInfo {
     MarkerInfo { driver }
 }
 
-/// The marker's payload, or a failure naming which arm answered instead.
-fn present(dir: &std::path::Path) -> MarkerInfo {
+/// The marker's restored driver, or a failure naming which arm answered instead.
+fn present(dir: &std::path::Path) -> cosca::identity::ProcessId {
     match read(dir) {
-        Marker::Present(info) => info,
+        Marker::Present(id) => id,
         other => panic!("expected a readable marker, got {other:?}"),
     }
 }
@@ -37,7 +42,7 @@ fn valid_reads_as_present() {
     let Marker::Present(got) = read(dir.path()) else {
         panic!("a marker written at the current version must read as Present");
     };
-    assert_eq!(got, info);
+    assert_eq!(got, restored(&info));
     assert!(is_present(dir.path()));
 
     clear(dir.path()).unwrap();
@@ -157,13 +162,13 @@ fn claim_is_an_atomic_single_occupancy_claim() {
     let first = info(1);
     // First claim wins and the full content is readable (never a partial file).
     assert_eq!(claim(dir.path(), &first, None).unwrap(), CreateOutcome::Created);
-    assert_eq!(present(dir.path()), first);
+    assert_eq!(present(dir.path()), restored(&first));
 
     // A second claim loses (the race-free 409 guard) and does not overwrite the
     // first claim's content.
     let other = info(9999);
     assert_eq!(claim(dir.path(), &other, None).unwrap(), CreateOutcome::Taken);
-    assert_eq!(present(dir.path()).driver.pid, 1);
+    assert_eq!(present(dir.path()).pid(), 1);
 
     // No leftover temp file from either the win or the lost claim.
     assert_eq!(listing(dir.path()), [MARKER_FILE], "no stray temp after a claim");
@@ -171,7 +176,7 @@ fn claim_is_an_atomic_single_occupancy_claim() {
     // After a clear, the claim is available again.
     clear(dir.path()).unwrap();
     assert_eq!(claim(dir.path(), &other, None).unwrap(), CreateOutcome::Created);
-    assert_eq!(present(dir.path()).driver.pid, 9999);
+    assert_eq!(present(dir.path()).pid(), 9999);
 }
 
 #[skuld::test]
@@ -217,7 +222,7 @@ fn a_marker_with_a_second_name_is_an_unreadable_claim() {
             assert!(matches!(read(&state), Marker::Unreadable), "{:?}", read(&state));
             assert!(is_present(&state), "a refused name is still a cutover claim");
         }
-        false => assert_eq!(present(&state), info(4242)),
+        false => assert_eq!(present(&state), restored(&info(4242))),
     }
 }
 
@@ -265,7 +270,7 @@ fn a_regular_marker_file_that_cannot_be_read_is_an_unreadable_claim() {
                 "a file that is there and unreadable is a cutover claim"
             );
         }
-        Ok(_) => assert_eq!(present(dir.path()), info(4242)),
+        Ok(_) => assert_eq!(present(dir.path()), restored(&info(4242))),
     }
 }
 
@@ -315,6 +320,45 @@ fn a_driver_record_cosca_refuses_for_its_contents_reads_unreadable() {
     }
 }
 
+#[skuld::test]
+fn a_driver_record_that_did_not_restore_reads_unreadable_whatever_the_reason() {
+    // Masking needs a driver to watch; a marker whose driver did not restore has none, and a mask with no driver
+    // never ends in the wedge it exists for. Only the refused case can be built from a real record, so the rest are
+    // classified errors handed to the marker's decision directly.
+    use crate::identity_record::RecordVerdict;
+    let record_error = |kind| cosca::error::Error::IdentityRecord {
+        kind,
+        detail: "injected".into(),
+        source: None,
+    };
+    let not_a_record_error = cosca::error::Error::Unassessable {
+        detail: "injected".into(),
+        source: None,
+    };
+    for (case, verdict) in [
+        (
+            "refused",
+            RecordVerdict::Refused(record_error(cosca::error::RecordErrorKind::InvalidPid)),
+        ),
+        (
+            "transient",
+            RecordVerdict::Transient(record_error(cosca::error::RecordErrorKind::ScopeUnreadable)),
+        ),
+        ("unrecognised", RecordVerdict::Unrecognised(not_a_record_error)),
+    ] {
+        let got = marker_for(&info(4242), verdict);
+        assert!(matches!(got, Marker::Unreadable), "{case}: {got:?}");
+    }
+}
+
+#[skuld::test]
+fn a_driver_record_that_restored_reads_present_naming_it() {
+    let info = info(4242);
+    let id = restored(&info);
+    let got = marker_for(&info, crate::identity_record::RecordVerdict::Valid(id));
+    assert!(matches!(got, Marker::Present(named) if named == id), "{got:?}");
+}
+
 #[cfg(unix)]
 #[skuld::test]
 fn claim_writes_mode_0644() {
@@ -345,7 +389,27 @@ fn stamp_driver_replaces_the_driver_and_leaves_a_readable_marker() {
     let Marker::Present(got) = read(dir.path()) else {
         panic!("a stamped marker must stay readable");
     };
-    assert_eq!(got.driver, stamped);
+    assert_eq!(got, restored(&MarkerInfo { driver: stamped }));
+}
+
+#[skuld::test]
+fn stamp_driver_replaces_a_driver_record_cosca_refuses() {
+    // The initiator's claim reads `Unreadable` while its driver is refused, and the stamp must still name the real
+    // driver: refusing it would leave the marker naming nothing the GUI can watch.
+    let mut refused = info(111);
+    refused.driver.pid = 0;
+    let dir = tempfile::tempdir().unwrap();
+    claim(dir.path(), &refused, None).unwrap();
+    assert!(
+        matches!(read(dir.path()), Marker::Unreadable),
+        "precondition: {:?}",
+        read(dir.path())
+    );
+
+    let stamped = info(222).driver;
+    stamp_driver(dir.path(), &stamped).unwrap();
+
+    assert_eq!(present(dir.path()), restored(&MarkerInfo { driver: stamped }));
 }
 
 #[skuld::test]
@@ -526,7 +590,7 @@ fn claiming_and_clearing_through_a_users_link_to_the_users_folder_work() {
     plant_link(&real, &logs);
 
     claim(&logs, &info(1), None).unwrap();
-    assert_eq!(present(&real).driver.pid, 1);
+    assert_eq!(present(&real).pid(), 1);
     clear(&logs).unwrap();
 
     assert!(listing(&real).is_empty());
@@ -539,7 +603,7 @@ fn claim_creates_the_log_dir_when_it_is_missing() {
 
     claim(&logs, &info(1), None).unwrap();
 
-    assert_eq!(present(&logs).driver.pid, 1);
+    assert_eq!(present(&logs).pid(), 1);
     assert_eq!(listing(&logs), [MARKER_FILE], "no temp left behind");
 }
 
@@ -635,7 +699,7 @@ fn a_marker_in_a_folder_nobody_may_add_to_is_still_read() {
     claim(tmp.path(), &info(4242), None).unwrap();
     let _denied = util::dir::testing::AddDenied::to(tmp.path());
 
-    assert_eq!(present(tmp.path()), info(4242));
+    assert_eq!(present(tmp.path()), restored(&info(4242)));
 }
 
 #[cfg(unix)]

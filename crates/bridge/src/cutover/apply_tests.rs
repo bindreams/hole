@@ -100,10 +100,7 @@ fn record_spawned_driver_stamps_a_resolved_child() {
     let hole_common::update_marker::Marker::Present(got) = hole_common::update_marker::read(dir.path()) else {
         panic!("the stamped marker must be readable");
     };
-    assert_eq!(
-        cosca::identity::ProcessId::try_from(&got.driver).expect("the stamped driver must restore"),
-        me
-    );
+    assert_eq!(got, me);
 }
 
 #[cfg(target_os = "windows")]

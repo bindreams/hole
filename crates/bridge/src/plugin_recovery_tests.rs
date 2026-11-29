@@ -263,12 +263,25 @@ fn an_unreadable_boot_session_keeps_the_file_where_a_foreign_record_clears_it() 
     // contents: this host's own boot session could not be read, and cosca raises
     // it BEFORE validating the record, so a perfectly restorable record lands
     // here. Folding it in with the permanently-foreign kinds deletes the file and
-    // leaks a live plugin untraceably. Only Linux can raise it for real, so the
-    // restore is injected; the foreign-platform kind is the control.
-    for (kind, keep) in [
-        (cosca::error::RecordErrorKind::ScopeUnreadable, true),
-        (cosca::error::RecordErrorKind::ForeignPlatform, false),
-    ] {
+    // leaks a live plugin untraceably. An error this build does not classify says
+    // nothing about the record either. Only Linux can raise the first for real and
+    // no cosca restore raises the second, so the restore is injected; the
+    // foreign-platform kind is the control.
+    type MakeError = fn() -> cosca::error::Error;
+    let cases: [(&str, MakeError, bool); 3] = [
+        (
+            "ScopeUnreadable",
+            || record_error(cosca::error::RecordErrorKind::ScopeUnreadable),
+            true,
+        ),
+        ("not a record error", unassessable, true),
+        (
+            "ForeignPlatform",
+            || record_error(cosca::error::RecordErrorKind::ForeignPlatform),
+            false,
+        ),
+    ];
+    for (case, error, keep) in cases {
         let dir = tempfile::tempdir().unwrap();
         let record = seed_state_file(dir.path());
         let state = plugin_state::PluginState { plugins: vec![record] };
@@ -276,14 +289,14 @@ fn an_unreadable_boot_session_keeps_the_file_where_a_foreign_record_clears_it() 
         reap_loaded_with(
             Loaded::Current { value: state, found: 2 },
             dir.path(),
-            |_| Err(record_error(kind)),
+            |_| Err(error()),
             |_| panic!("a record that did not restore must never reach the kill"),
         );
 
         assert_eq!(
             state_file_exists(dir.path()),
             keep,
-            "{kind:?} must {} the state file",
+            "{case} must {} the state file",
             if keep { "keep" } else { "clear" }
         );
     }

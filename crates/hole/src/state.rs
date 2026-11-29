@@ -109,24 +109,22 @@ pub type SelfHealHook = std::sync::Arc<dyn Fn(Option<String>) + Send + Sync>;
 
 /// The path-free failure reason surfaced when a Windows update cutover wedges —
 /// its driver died mid-swap with the marker still present — and, on every
-/// platform, while a marker whose driver cannot be identified is present (a driver
-/// record cosca refuses reads as [`Marker::Unreadable`], decided in `marker_of` in
-/// `hole_common::update_marker`). GUI-set (not a bridge death reason), so it flows
+/// platform, when a marker whose driver cannot be identified is present and an
+/// exchange shows the proxy not running (the bridge unreachable, or reporting
+/// it stopped). A driver record that did not restore reads as
+/// [`Marker::Unreadable`], decided in `marker_for` in
+/// `hole_common::update_marker`. GUI-set (not a bridge death reason), so it flows
 /// through `map_status_response` unchanged and cannot leak PII.
 ///
 /// [`Marker::Unreadable`]: hole_common::update_marker::Marker::Unreadable
 pub(crate) const UPDATE_FAILED: &str = "The update didn't finish and the connection was lost.";
 
-/// Resolves the cutover DRIVER's liveness from its marker identity. Injected so
+/// Resolves the cutover DRIVER's liveness from its restored identity. Injected so
 /// `BridgeLink` stays testable and the masking decision stays `#[cfg]`-free.
-pub type DriverLiveness =
-    std::sync::Arc<dyn Fn(&hole_common::update_marker::MarkerInfo) -> cosca::identity::Liveness + Send + Sync>;
+pub type DriverLiveness = std::sync::Arc<dyn Fn(cosca::identity::ProcessId) -> cosca::identity::Liveness + Send + Sync>;
 
-/// Windows: the driver is alive iff the recorded identity names a running
-/// process; a refused or ambiguous probe is `Unknown`, never confirmed-dead.
-/// A record cosca refuses for its contents never reaches here: `marker_of` in
-/// `hole_common::update_marker` reads it as `Unreadable`, which unmasks with the
-/// failure on every platform.
+/// Windows: the driver is alive iff its identity names a running process; an
+/// ambiguous probe is `Unknown`, never confirmed-dead.
 ///
 /// **Off Windows this stays unassessed, deliberately.** cosca's probe works on
 /// all three platforms, so dropping the `cfg` is tempting — do not. On macOS the
@@ -135,24 +133,11 @@ pub type DriverLiveness =
 fn production_driver_liveness() -> DriverLiveness {
     #[cfg(target_os = "windows")]
     {
-        std::sync::Arc::new(|m: &hole_common::update_marker::MarkerInfo| {
-            match cosca::identity::ProcessId::try_from(&m.driver) {
-                Ok(id) => id.is_alive(),
-                // A refusal, not a magic value: an identity that cannot be
-                // restored here names nothing to assess.
-                Err(e) => {
-                    tracing::warn!(
-                        error = &e as &dyn std::error::Error,
-                        "cutover driver identity could not be restored"
-                    );
-                    cosca::identity::Liveness::Unknown
-                }
-            }
-        })
+        std::sync::Arc::new(|id: cosca::identity::ProcessId| id.is_alive())
     }
     #[cfg(not(target_os = "windows"))]
     {
-        std::sync::Arc::new(|_m| cosca::identity::Liveness::Unknown)
+        std::sync::Arc::new(|_id| cosca::identity::Liveness::Unknown)
     }
 }
 
@@ -217,7 +202,7 @@ impl BridgeLink {
         // Only `Present` has a driver to name; every other marker state has no
         // identity to resolve.
         let driver = match &marker {
-            hole_common::update_marker::Marker::Present(m) => (self.driver_liveness)(m),
+            hole_common::update_marker::Marker::Present(id) => (self.driver_liveness)(*id),
             _ => cosca::identity::Liveness::Unknown,
         };
         (marker, driver)

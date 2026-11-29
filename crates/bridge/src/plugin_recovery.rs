@@ -21,6 +21,7 @@
 
 use crate::plugin_state::{self, PluginState};
 use cosca::identity::{ProcessId, Resolved};
+use hole_common::identity_record::RecordVerdict;
 use std::path::Path;
 use util::versioned_file::Loaded;
 
@@ -121,8 +122,9 @@ pub(crate) fn reap_loaded_with(
     let mut accounted = Vec::new();
     let mut all_accounted = true;
     for record in &state.plugins {
-        let id = match restore(record) {
-            Err(e) if hole_common::identity_record::refuses_the_record(&e) => {
+        let id = match RecordVerdict::of(restore(record)) {
+            RecordVerdict::Valid(id) => id,
+            RecordVerdict::Refused(e) => {
                 // Accounted: a foreign-platform / foreign-boot-session record can
                 // never name a killable process on this host, so keeping the file
                 // for it would litter forever.
@@ -134,7 +136,7 @@ pub(crate) fn reap_loaded_with(
                 accounted.push(record.clone());
                 continue;
             }
-            Err(e) => {
+            RecordVerdict::Transient(e) => {
                 // Unaccounted: the refusal is about THIS HOST, not the record, so
                 // the record may still name a live plugin holding a server
                 // connection and a local port.
@@ -146,7 +148,16 @@ pub(crate) fn reap_loaded_with(
                 );
                 continue;
             }
-            Ok(id) => id,
+            RecordVerdict::Unrecognised(e) => {
+                // Unaccounted: nothing says the record names nothing, so it may name a live plugin.
+                all_accounted = false;
+                tracing::warn!(
+                    pid = record.pid,
+                    error = &e as &dyn std::error::Error,
+                    "recorded plugin identity failed to restore with an error this build does not classify; keeping the file"
+                );
+                continue;
+            }
         };
 
         // Diagnostic only. `Process::kill` answers `Ok` for a killed process,
