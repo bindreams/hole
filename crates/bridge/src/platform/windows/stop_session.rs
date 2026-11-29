@@ -21,7 +21,7 @@ use super::service_sid::ServiceSid;
 use super::{scm_failure, SERVICE_NAME};
 use crate::disable_record::has_exited;
 use crate::service_scm::call_error::{win32_code_of_hresult, Win32Call, Win32CallError};
-use crate::service_scm::hold::{Basis, Look, Opened, ProcessSource, Reading};
+use crate::service_scm::hold::{Basis, Look, Opened, ProcessSource, Reading, Refusal};
 use crate::service_scm::scan::ScanFinding;
 use crate::service_scm::settle::{ExitWait, StopActor};
 use crate::service_scm::{observed_from_state, Observed, SystemScmActor};
@@ -104,6 +104,10 @@ impl StopActor for StopSession {
     /// is never waited on.
     fn hold_scanned(&mut self) -> io::Result<ScanFinding> {
         self.processes.hold_scanned(&self.sid)
+    }
+
+    fn take_refusals(&mut self) -> Vec<Refusal> {
+        self.processes.take_refusals()
     }
 }
 

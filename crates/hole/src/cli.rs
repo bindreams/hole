@@ -622,9 +622,9 @@ fn end_processes_failure(e: &hole_bridge::platform::os::EndProcessesError) -> St
         EndProcessesError::Image(_) => format!("could not end the processes running this executable: {e}"),
         EndProcessesError::Session(_) => format!("could not end the processes running this executable: {e}"),
         EndProcessesError::Scan { .. } => format!("could not end the processes running this executable: {e}"),
-        // The pass went on past the process it could not end.
-        EndProcessesError::Exit { .. } => format!("could not end every process running this executable: {e}"),
-        // The pass ended every process it could tell.
+        EndProcessesError::Wait { .. } => {
+            format!("could not wait for the processes running this executable to exit: {e}")
+        }
         EndProcessesError::Unfinished(_) => {
             format!("ended what it could of the processes running this executable; {e}")
         }

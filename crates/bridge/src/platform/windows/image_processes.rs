@@ -39,7 +39,7 @@ use super::process_access::IMAGE_HOLD_ACCESS;
 use super::service_processes::{open_listed_process_where, HeldProcesses};
 use crate::disable_record::has_exited;
 use crate::service_scm::call_error::{Win32Call, Win32CallError};
-use crate::service_scm::hold::{Basis, Opened};
+use crate::service_scm::hold::{Basis, Opened, Refusal};
 use crate::service_scm::retire::{wait_out_survivors_with, Survivors};
 use crate::service_scm::scan::{ListedProcess, ProcessEnumerator, ScanFinding, Undetermined};
 use crate::service_scm::settle::ExitWait;
@@ -56,26 +56,28 @@ pub enum EndProcessesError {
     /// A scan failed; `left` is what the pass left before it.
     #[error("the processes running the image could not be found: {error}{}", also(.left))]
     Scan { error: io::Error, left: Unfinished },
-    /// A process could not be ended; `left` is what the pass left besides.
-    #[error("a process running the image could not be ended: {error}{}", also(.left))]
-    Exit { error: io::Error, left: Unfinished },
-    /// The pass ended every process it could tell, and left these.
+    /// The wait on a process it ended failed; `left` is what the pass left besides.
+    #[error("the exit of a process running the image could not be awaited: {error}{}", also(.left))]
+    Wait { error: io::Error, left: Unfinished },
+    /// The pass ended every process it could tell and end, waited until each had exited, and left these.
     #[error("{0}")]
     Unfinished(Unfinished),
 }
 
-/// What a pass could not tell or ask about. Each process it names may still run the image.
+/// What a pass could not tell, end or ask about. Each process it names may still run the image.
 #[derive(Debug, Default)]
 pub struct Unfinished {
     /// The processes the Restart Manager lists as using the image that could not be opened or read.
     pub unprobed: Vec<Undetermined>,
+    /// The processes running the image that refused their end.
+    pub refused: Vec<Refusal>,
     /// Each failure to tell the image's leftovers or ask about one.
     pub leftovers: Vec<LeftoverFailure>,
 }
 
 impl Unfinished {
     fn is_empty(&self) -> bool {
-        self.unprobed.is_empty() && self.leftovers.is_empty()
+        self.unprobed.is_empty() && self.refused.is_empty() && self.leftovers.is_empty()
     }
 }
 
@@ -86,6 +88,13 @@ impl std::fmt::Display for Unfinished {
             clauses.push(format!(
                 "processes using the image could not be told from the others and may still run it: {}",
                 described(&self.unprobed)
+            ));
+        }
+        if !self.refused.is_empty() {
+            let each: Vec<String> = self.refused.iter().map(ToString::to_string).collect();
+            clauses.push(format!(
+                "processes running the image could not be ended: {}",
+                each.join(", ")
             ));
         }
         if !self.leftovers.is_empty() {
@@ -191,15 +200,16 @@ fn end_processes_listed_by<L: FileSession>(
         processes: HeldProcesses::default(),
         undetermined: Vec::new(),
     };
-    let waited = wait_out_survivors_with(&mut survivors, WaitFailure::Scan, WaitFailure::Exit);
-    // What the last scan could not tell is left, whether the wait ended or failed after it.
+    let waited = wait_out_survivors_with(&mut survivors, WaitFailure::Scan, WaitFailure::Wait);
+    // What the last scan could not tell, and every refusal, is left, whether the wait ended or failed after it.
     let left = Unfinished {
         unprobed: std::mem::take(&mut survivors.undetermined),
+        refused: survivors.take_refusals(),
         leftovers,
     };
     match waited {
         Err(WaitFailure::Scan(error)) => Err(EndProcessesError::Scan { error, left }),
-        Err(WaitFailure::Exit(error)) => Err(EndProcessesError::Exit { error, left }),
+        Err(WaitFailure::Wait(error)) => Err(EndProcessesError::Wait { error, left }),
         Ok(()) if !left.is_empty() => Err(EndProcessesError::Unfinished(left)),
         Ok(()) => Ok(EndReport {
             exited: survivors.processes.held(),
@@ -211,7 +221,7 @@ fn end_processes_listed_by<L: FileSession>(
 /// Which step of the wait failed.
 enum WaitFailure {
     Scan(io::Error),
-    Exit(io::Error),
+    Wait(io::Error),
 }
 
 /// Whether a process the Restart Manager lists as `kind` is ended when its image has the file's name.
@@ -419,6 +429,10 @@ impl<L: FileSession> Survivors for ImageSurvivors<'_, L> {
     fn await_exits(&mut self) -> io::Result<()> {
         // Every process a scan holds is ended here, and the wait is on each one's exit.
         self.processes.await_exits(ExitWait::TerminateOrphansThenWait)
+    }
+
+    fn take_refusals(&mut self) -> Vec<Refusal> {
+        self.processes.take_refusals()
     }
 }
 

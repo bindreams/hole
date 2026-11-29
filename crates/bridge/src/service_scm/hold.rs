@@ -1,4 +1,5 @@
-//! Holding the processes a service shows, so their exit can be awaited.
+//! Holding processes so their exit can be awaited: those a service shows, or
+//! those a scan finds wanted.
 //!
 //! The SCM reports a service STOPPED before its process has exited, and
 //! `dwProcessId` is 0 once it has, so a process is opened while the service
@@ -102,7 +103,7 @@ impl<P> Opened<P> {
 pub enum ProbeFailure {
     /// `OpenProcess` found no process with the id.
     NoSuchProcess,
-    /// The caller may not open the process or read its token.
+    /// The caller may not open or read the process.
     AccessDenied,
     /// Any other code.
     Other,
@@ -140,13 +141,13 @@ pub enum Basis {
     FileUser,
 }
 
-/// What a failed probe means for the question "is this the service's
-/// process, and is it alive".
+/// What a failed probe means for the question "is this a wanted process, and
+/// is it alive".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
     /// There is no such process.
     Gone,
-    /// There is a process and it is not the service's.
+    /// There is a process and it is not a wanted one.
     NotOurs,
     /// A process the retirement cannot let go of cannot be probed: the
     /// retirement fails.
@@ -159,7 +160,7 @@ pub enum Verdict {
 impl Basis {
     /// The one table from a failed probe to what is done about it. It is
     /// derived from the documented error kinds; the whole-host probe
-    /// (`--scan-sid`) is what confirms the rows.
+    /// (`--scan-sid`) is what confirms the service's rows.
     ///
     /// - Named, valid id (RUNNING): the SCM holds the service's process while
     ///   it reports it, so the id is not a stranger's; a process that cannot
@@ -352,9 +353,30 @@ struct Held<P> {
     origin: Origin,
 }
 
+/// A process a wait could not end, and why.
+#[derive(Debug, thiserror::Error)]
+#[error("{pid} ({error})")]
+pub struct Refusal {
+    pub pid: u32,
+    pub error: io::Error,
+}
+
+/// The processes a wait could not end, which it left running.
+#[derive(Debug, thiserror::Error)]
+#[error("{}", described(.0))]
+pub struct Refusals(pub Vec<Refusal>);
+
+fn described(refusals: &[Refusal]) -> String {
+    let each: Vec<String> = refusals.iter().map(ToString::to_string).collect();
+    each.join(", ")
+}
+
 /// The processes held so far.
 pub struct ProcessHolds<P> {
     held: Vec<Held<P>>,
+    /// The processes that refused their end, still held so their ids are not
+    /// reused, and neither waited on nor held again ([`refuse`](Self::refuse)).
+    refused: Vec<(Held<P>, io::Error)>,
     /// The processes the last scan found gone or exited at their probe, which
     /// the next scan does not call vanished again ([`scan`]).
     vanished: Vec<ListedProcess>,
@@ -364,13 +386,14 @@ impl<P> Default for ProcessHolds<P> {
     fn default() -> Self {
         Self {
             held: Vec::new(),
+            refused: Vec::new(),
             vanished: Vec::new(),
         }
     }
 }
 
 impl<P> ProcessHolds<P> {
-    /// The held processes.
+    /// The held processes, but those that refused their end.
     pub fn processes(&self) -> impl Iterator<Item = &P> {
         self.held.iter().map(|held| &held.process)
     }
@@ -384,6 +407,31 @@ impl<P> ProcessHolds<P> {
             .iter()
             .filter(|held| held.origin.is_terminated_at_stopped())
             .map(|held| (held.pid, &held.process))
+    }
+
+    /// Records that held process `pid` refused its end with `error`. It is
+    /// waited on no more, a scan that finds it alive finds nothing to wait for
+    /// in it, and it is reported by [`take_refusals`](Self::take_refusals).
+    pub fn refuse(&mut self, pid: u32, error: io::Error) {
+        let at = self
+            .held
+            .iter()
+            .position(|held| held.pid == pid)
+            .expect("only a held process is ended, so only a held one refuses");
+        let held = self.held.remove(at);
+        self.refused.push((held, error));
+    }
+
+    /// The refusals so far, taken once the wait is over.
+    pub fn take_refusals(&mut self) -> Vec<Refusal> {
+        std::mem::take(&mut self.refused)
+            .into_iter()
+            .map(|(held, error)| Refusal { pid: held.pid, error })
+            .collect()
+    }
+
+    fn has_refused(&self, pid: u32) -> bool {
+        self.refused.iter().any(|(held, _)| held.pid == pid)
     }
 
     /// Read the service and hold the process it names.
@@ -522,7 +570,7 @@ impl<P> ProcessHolds<P> {
             observed: reading.observed,
             fate,
             held_alive,
-            ever_held: !self.held.is_empty(),
+            ever_held: !self.held.is_empty() || !self.refused.is_empty(),
         })
     }
 
@@ -538,10 +586,10 @@ impl<P> ProcessHolds<P> {
     }
 
     /// Hold `process`, the process `pid` a scan found, unless it is held
-    /// already; the redundant handle is dropped, and a process the SCM named
-    /// stays the service's.
+    /// already or refused its end; the redundant handle is dropped, and a
+    /// process the SCM named stays the service's.
     pub fn adopt(&mut self, pid: u32, process: P) {
-        if self.held.iter().all(|held| held.pid != pid) {
+        if self.held.iter().all(|held| held.pid != pid) && !self.has_refused(pid) {
             self.held.push(Held {
                 pid,
                 process,
@@ -550,12 +598,14 @@ impl<P> ProcessHolds<P> {
         }
     }
 
-    /// Hold every live process `enumerator` finds carrying the service's
-    /// token, so the next [`look`](Self::look) shows it alive. Says what the
-    /// scan itself found ([`ScanFinding`]), which the holds cannot: a process
-    /// that exited between its probe and the next look is no longer held alive.
+    /// Hold every live process `enumerator` finds wanted, so the next
+    /// [`look`](Self::look) shows it alive. Says what the scan itself found
+    /// ([`ScanFinding`]), which the holds cannot: a process that exited between
+    /// its probe and the next look is no longer held alive. A process that
+    /// refused its end is no process the scan finds alive.
     pub fn hold_scanned<E: ProcessEnumerator<Process = P>>(&mut self, enumerator: &mut E) -> io::Result<Scanned> {
-        let result = scan(enumerator, &self.vanished)?;
+        let mut result = scan(enumerator, &self.vanished)?;
+        result.alive.retain(|(pid, _)| !self.has_refused(*pid));
         let finding = result.finding();
         let ScanResult {
             alive,

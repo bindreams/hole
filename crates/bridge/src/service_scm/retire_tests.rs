@@ -137,6 +137,9 @@ impl StopActor for FakeSession<'_> {
         self.call("hold_scanned")?;
         Ok(ScanFinding::Nothing)
     }
+    fn take_refusals(&mut self) -> Vec<Refusal> {
+        Vec::new()
+    }
 }
 
 impl StartConfig for FakeSession<'_> {
@@ -868,6 +871,10 @@ fn every_settle_error_is_the_retire_error_of_its_step() {
         RetireError::from(SettleError::AwaitExit(io())),
         RetireError::Exit(_)
     ));
+    assert!(matches!(
+        RetireError::from(SettleError::Unended(Refusals(Vec::new()))),
+        RetireError::Unended(_)
+    ));
 }
 
 /// The error a caller prints names the call and the code: the step wraps it and
@@ -894,6 +901,8 @@ struct FakeSurvivors<'a> {
     findings: VecDeque<ScanFinding>,
     scan_fails: bool,
     await_fails: bool,
+    /// The processes the waits could not end.
+    refused: Vec<u32>,
 }
 
 impl<'a> FakeSurvivors<'a> {
@@ -903,6 +912,7 @@ impl<'a> FakeSurvivors<'a> {
             findings: findings.into(),
             scan_fails: false,
             await_fails: false,
+            refused: Vec::new(),
         }
     }
 }
@@ -921,6 +931,15 @@ impl Survivors for FakeSurvivors<'_> {
             return Err(io::Error::other("await"));
         }
         Ok(())
+    }
+    fn take_refusals(&mut self) -> Vec<Refusal> {
+        std::mem::take(&mut self.refused)
+            .into_iter()
+            .map(|pid| Refusal {
+                pid,
+                error: io::Error::other("refused"),
+            })
+            .collect()
     }
 }
 
@@ -974,6 +993,25 @@ fn a_scan_failure_is_a_hold_error_and_a_wait_failure_an_exit_error() {
     survivors.await_fails = true;
     let error = wait_out_survivors(&mut survivors).expect_err("the wait failed");
     assert!(matches!(error, RetireError::Exit(_)), "{error}");
+}
+
+/// A process that refused its end does not stop the wait: the scans go on until one finds nothing else, and the
+/// refusal then fails the wait.
+#[skuld::test]
+fn a_refusal_fails_the_wait_once_a_scan_finds_nothing_else() {
+    let log = Log::default();
+    let mut survivors = FakeSurvivors::new(&log, vec![ScanFinding::Alive, ScanFinding::Nothing]);
+    survivors.refused = vec![7];
+
+    let error = wait_out_survivors(&mut survivors).expect_err("a process was left running");
+
+    match error {
+        RetireError::Unended(Refusals(refusals)) => {
+            assert_eq!(refusals.iter().map(|refusal| refusal.pid).collect::<Vec<_>>(), [7]);
+        }
+        other => panic!("the refusal did not fail the wait: {other}"),
+    }
+    assert_eq!(logged(&log), ["hold_scanned", "await_exits", "hold_scanned"]);
 }
 
 #[skuld::test]
@@ -1116,6 +1154,9 @@ impl StopActor for Model {
     fn hold_scanned(&mut self) -> io::Result<ScanFinding> {
         self.step(None, |_| {})?;
         Ok(ScanFinding::Nothing)
+    }
+    fn take_refusals(&mut self) -> Vec<Refusal> {
+        Vec::new()
     }
 }
 
@@ -1272,6 +1313,10 @@ impl Survivors for ModelSurvivors {
     fn await_exits(&mut self) -> io::Result<()> {
         self.0.await_exits();
         Ok(())
+    }
+
+    fn take_refusals(&mut self) -> Vec<Refusal> {
+        self.0.holds.take_refusals()
     }
 }
 

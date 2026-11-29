@@ -22,7 +22,7 @@ use super::stop_session::StopSession;
 use super::{apply_failure_actions, open_error_is_absent, scm_failure, FAILURE_ACTIONS_ACCESS, SERVICE_NAME};
 use crate::disable_record::{Changer, RecordKey, RecordState};
 use crate::service_scm::call_error::{win32_code_of_hresult, Win32Call, Win32CallError};
-use crate::service_scm::hold::Look;
+use crate::service_scm::hold::{Look, Refusal};
 use crate::service_scm::retire::{FailureActions, Opening, ServiceSession, StartConfig, StartWrite, Survivors};
 use crate::service_scm::scan::ScanFinding;
 use crate::service_scm::settle::{ExitWait, StopActor};
@@ -131,6 +131,10 @@ impl Survivors for GoneSession {
         );
         self.processes.await_exits(ExitWait::TerminateOrphansThenWait)
     }
+
+    fn take_refusals(&mut self) -> Vec<Refusal> {
+        self.processes.take_refusals()
+    }
 }
 
 impl StopActor for RetireSession {
@@ -156,6 +160,10 @@ impl StopActor for RetireSession {
 
     fn hold_scanned(&mut self) -> io::Result<ScanFinding> {
         self.stop.hold_scanned()
+    }
+
+    fn take_refusals(&mut self) -> Vec<Refusal> {
+        self.stop.take_refusals()
     }
 }
 

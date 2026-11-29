@@ -367,19 +367,41 @@ fn the_paced_wait_with_nothing_held_takes_its_interval() {
         .expect("nothing held is nothing to wait for");
 }
 
-/// The call a failed attempt to end a process names is the call that failed.
+fn end_failed(call: Win32Call, code: u32) -> Result<(), Win32CallError> {
+    Err(Win32CallError { call, code })
+}
+
+/// A refused end names the call that refused: the open to end the process, or the end itself with any code but the
+/// one a process already going away gives.
 #[skuld::test]
-fn a_failed_attempt_to_end_a_process_names_the_call_that_failed() {
-    for call in [Win32Call::OpenProcess, Win32Call::TerminateProcess] {
-        let error = terminated_or_gone(&(), Err(Win32CallError { call, code: 5 }), never_exited)
-            .expect_err("the process is still running");
+fn a_refused_end_names_the_call_that_refused() {
+    for (call, code) in [(Win32Call::OpenProcess, 5), (Win32Call::TerminateProcess, 6)] {
+        let error =
+            terminated_or_gone(7, &(), end_failed(call, code), never_exited).expect_err("the process is still running");
         let typed = win32_call_error(&error).expect("the failure is typed");
-        assert_eq!((typed.call, typed.code), (call, 5));
+        assert_eq!((typed.call, typed.code), (call, code));
     }
 }
 
-/// A process that has exited is ended, whichever call failed; the failure is in
-/// the debug log.
+/// `TerminateProcess` answers a process whose end has begun with `ERROR_ACCESS_DENIED` while its handle is not yet
+/// signalled: the process is going away, and is waited on like one that was ended.
+#[skuld::test]
+fn a_process_already_going_away_is_no_refusal() {
+    let processes = [1u32, 2];
+
+    let got = super::terminate_each(
+        processes.iter().map(|pid| (*pid, pid)),
+        |_| Ok(false),
+        |_| end_failed(Win32Call::TerminateProcess, 5),
+    );
+
+    assert!(
+        got.is_empty(),
+        "a process already going away was taken for a refusal: {got:?}"
+    );
+}
+
+/// A process that has exited is ended, whichever call failed; the failure is in the debug log.
 #[skuld::test]
 fn a_process_that_had_exited_is_ended_and_the_failure_is_debug_logged() {
     use crate::test_support::log_capture::VecWriter;
@@ -394,10 +416,10 @@ fn a_process_that_had_exited_is_ended_and_the_failure_is_debug_logged() {
             .finish(),
     );
 
-    for call in [Win32Call::OpenProcess, Win32Call::TerminateProcess] {
-        terminated_or_gone(&(), Err(Win32CallError { call, code: 5 }), |_| Ok(true)).expect("it had exited");
+    for (call, code) in [(Win32Call::OpenProcess, 5), (Win32Call::TerminateProcess, 6)] {
+        terminated_or_gone(7, &(), end_failed(call, code), |_| Ok(true)).expect("it had exited");
     }
-    terminated_or_gone(&(), Ok(()), |_| {
+    terminated_or_gone(7, &(), Ok(()), |_| {
         panic!("a process that was ended is not asked whether it exited")
     })
     .expect("it was ended");
@@ -406,6 +428,68 @@ fn a_process_that_had_exited_is_ended_and_the_failure_is_debug_logged() {
     assert_eq!(log.lines().filter(|line| line.contains("DEBUG")).count(), 2, "{log}");
     assert!(log.contains("OpenProcess failed"), "{log}");
     assert!(log.contains("TerminateProcess failed"), "{log}");
+}
+
+/// A process that refuses its end is recorded with its id, and does not keep the others from being ended.
+#[skuld::test]
+fn a_refused_end_is_recorded_with_its_pid_and_spares_no_other() {
+    let ended = std::cell::RefCell::new(Vec::new());
+    let processes = [1u32, 2, 3];
+
+    let got = super::terminate_each(
+        processes.iter().map(|pid| (*pid, pid)),
+        |_| Ok(false),
+        |pid| {
+            ended.borrow_mut().push(pid);
+            match pid {
+                2 => end_failed(Win32Call::OpenProcess, 5),
+                _ => Ok(()),
+            }
+        },
+    );
+
+    assert_eq!(*ended.borrow(), [1, 2, 3]);
+    let refused: Vec<_> = got
+        .iter()
+        .map(|refusal| {
+            (
+                refusal.pid,
+                win32_call_error(&refusal.error).map(|typed| (typed.call, typed.code)),
+            )
+        })
+        .collect();
+    assert_eq!(refused, [(2, Some((Win32Call::OpenProcess, 5)))]);
+}
+
+/// Every refused end is logged with the id of the process that refused it.
+#[skuld::test]
+fn every_refused_end_is_logged_with_its_pid() {
+    use crate::test_support::log_capture::VecWriter;
+    use garter::tracing_test::set_default_in_current_thread;
+
+    let writer = VecWriter::new();
+    let _guard = set_default_in_current_thread(
+        tracing_subscriber::fmt()
+            .with_writer(writer.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    let processes = [41u32, 42, 43];
+
+    let got = super::terminate_each(
+        processes.iter().map(|pid| (*pid, pid)),
+        |_| Ok(false),
+        |pid| match pid {
+            41 => Ok(()),
+            _ => end_failed(Win32Call::OpenProcess, 5),
+        },
+    );
+
+    assert_eq!(got.len(), 2);
+    let log = writer.snapshot_string();
+    let refused: Vec<&str> = log.lines().filter(|line| line.contains("could not be ended")).collect();
+    assert_eq!(refused.len(), 2, "{log}");
+    assert!(refused[0].contains("pid=42") && refused[1].contains("pid=43"), "{log}");
 }
 
 /// A process whose exit cannot be read does not keep the others from being ended, and is still ended itself: once it
@@ -421,54 +505,89 @@ fn a_process_whose_exit_cannot_be_read_does_not_spare_the_others() {
             1 => read_failed(Win32Call::WaitForSingleObject, 6),
             _ => Ok(false),
         },
-        |pid, _| {
+        |pid| {
             ended.borrow_mut().push(pid);
             Ok(())
         },
     );
 
     assert_eq!(*ended.borrow(), [1, 2, 3]);
-    got.expect("every process was ended");
+    assert!(got.is_empty(), "{got:?}");
 }
 
-/// A process whose exit cannot be read does not hide a later process that could not be ended.
+/// A refused end of a process whose exit cannot then be read is the refusal.
 #[skuld::test]
-fn a_failed_end_after_a_failed_exit_read_is_reported() {
-    let processes = [1u32, 2];
-
-    let got = super::terminate_each(
-        processes.iter().map(|pid| (*pid, pid)),
-        |pid| match pid {
-            1 => read_failed(Win32Call::WaitForSingleObject, 6),
-            _ => Ok(false),
-        },
-        |pid, _| match pid {
-            2 => Err(Win32CallError {
-                call: Win32Call::TerminateProcess,
-                code: 5,
-            }
-            .into_io()),
-            _ => Ok(()),
-        },
-    );
-
-    let error = got.expect_err("the failed end is reported");
-    let typed = win32_call_error(&error).expect("the failure is typed");
-    assert_eq!((typed.call, typed.code), (Win32Call::TerminateProcess, 5));
-}
-
-/// An attempt to end a process that failed, on a process whose exit cannot then be read, reports the failed attempt.
-#[skuld::test]
-fn a_failed_attempt_to_end_a_process_whose_exit_cannot_be_read_is_reported() {
-    let error = terminated_or_gone(
-        &(),
-        Err(Win32CallError {
-            call: Win32Call::TerminateProcess,
-            code: 5,
-        }),
-        |_| read_failed(Win32Call::WaitForSingleObject, 6),
-    )
+fn a_refused_end_of_a_process_whose_exit_cannot_be_read_is_reported() {
+    let error = terminated_or_gone(7, &(), end_failed(Win32Call::OpenProcess, 5), |_| {
+        read_failed(Win32Call::WaitForSingleObject, 6)
+    })
     .expect_err("the process may still run");
     let typed = win32_call_error(&error).expect("the failure is typed");
-    assert_eq!((typed.call, typed.code), (Win32Call::TerminateProcess, 5));
+    assert_eq!((typed.call, typed.code), (Win32Call::OpenProcess, 5));
+}
+
+/// `SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION` for everyone: a process that can be waited on, not ended.
+const OPEN_BUT_NOT_END: &str = "D:(A;;0x101000;;;WD)";
+
+/// A process that refuses its end does not keep the terminating wait from the processes it ended: the wait returns
+/// once they have exited, not before, and holds the refusal.
+#[skuld::test]
+fn the_terminating_wait_waits_out_every_ended_process_beside_one_that_refuses() {
+    let mut refused = EchoChild::spawn();
+    let ended = EchoChild::spawn();
+    let mut processes = HeldProcesses::default();
+    processes.holds.adopt(refused.pid(), open_for_waiting(refused.pid()));
+    processes.holds.adopt(ended.pid(), open_for_waiting(ended.pid()));
+    let ended_exit = open_for_waiting(ended.pid());
+    crate::test_support::dacl::set_process_dacl(&refused, OPEN_BUT_NOT_END);
+    let refused_pid = refused.pid();
+
+    // An elevated runner's debug privilege would end the process whatever its access list says.
+    let mut processes = util::dir::testing::as_unprivileged_thread(move || {
+        // SAFETY: plain FFI call.
+        let opened = unsafe { OpenProcess(windows::Win32::System::Threading::PROCESS_TERMINATE, false, refused_pid) };
+        assert!(
+            opened.is_err(),
+            "precondition: this caller can still end the refused child"
+        );
+        processes
+            .await_exits(ExitWait::TerminateOrphansThenWait)
+            .expect("the wait ends once the ended process has exited");
+        processes
+    });
+
+    assert!(
+        has_exited(&ended_exit).expect("state read"),
+        "the wait returned before the process it ended had exited"
+    );
+    let refusals = processes.take_refusals();
+    assert_eq!(
+        refusals.iter().map(|refusal| refusal.pid).collect::<Vec<_>>(),
+        [refused.pid()]
+    );
+    assert!(
+        refused.release_and_wait().success(),
+        "the process that refused its end was ended"
+    );
+}
+
+/// A read that failed on a process whose exit cannot be read either is resolved by its basis, as on a process that has
+/// not exited: the failed exit read hides nothing.
+#[skuld::test]
+fn a_failed_read_whose_exit_cannot_be_read_is_resolved_by_its_basis() {
+    let exit_unread = |_: &()| read_failed(Win32Call::WaitForSingleObject, 6);
+    let got = opened_from_token_read(
+        (),
+        Basis::FileUser,
+        read_failed(Win32Call::NtQueryInformationProcess, 5),
+        exit_unread,
+    );
+    assert!(matches!(got, Ok(Opened::Undetermined { code: Some(5) })), "{got:?}");
+    let got = opened_from_token_read(
+        (),
+        Basis::Scanned,
+        read_failed(Win32Call::OpenProcessToken, 5),
+        exit_unread,
+    );
+    assert!(matches!(got, Ok(Opened::NotWanted)), "{got:?}");
 }

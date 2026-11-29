@@ -1668,6 +1668,7 @@ fn end_processes_says_it_ended_what_it_could_when_only_a_leftover_failed() {
     use hole_bridge::platform::os::{EndProcessesError, LeftoverFailure, Unfinished};
     let leftover_only = EndProcessesError::Unfinished(Unfinished {
         unprobed: Vec::new(),
+        refused: Vec::new(),
         leftovers: vec![LeftoverFailure::List(std::io::Error::other("refused"))],
     });
     let names = EndProcessesError::Image(std::io::Error::other("refused"));

@@ -1,4 +1,4 @@
-//! The processes a service has shown, held so their exit can be awaited.
+//! Processes held so their exit can be awaited ([`HeldProcesses`]): a service's, or those running an image.
 //!
 //! The SCM reports a service STOPPED before its process has exited, and the
 //! image the process maps cannot be removed until it has. Nothing the SCM
@@ -23,8 +23,8 @@ use windows::Win32::System::Threading::{
 };
 
 use crate::disable_record::{creation_time_of, has_exited, Stamp};
-use crate::service_scm::call_error::{win32_code_of_hresult, Win32Call, Win32CallError};
-use crate::service_scm::hold::{Basis, Look, Opened, ProcessHolds, ProcessSource, Scanned};
+use crate::service_scm::call_error::{win32_code_of_hresult, Win32Call, Win32CallError, ERROR_ACCESS_DENIED};
+use crate::service_scm::hold::{Basis, Look, Opened, ProcessHolds, ProcessSource, Refusal, Scanned};
 use crate::service_scm::scan::{scan, ListedProcess, ProcessEnumerator, ScanFinding, ScanResult};
 use crate::service_scm::settle::{ExitWait, SCM_REQUERY_MILLIS};
 
@@ -107,27 +107,37 @@ fn open_process_where(
     }
 }
 
-/// `process`, classified by what reading whether it is wanted gave (its token
-/// for the service SID, or what `is_member` reads). A read that failed is
-/// resolved by `basis`, unless the process has exited: a process that ends
-/// under the read explains the failure and is simply gone.
+/// `process`, classified by `read`, the answer to whether it is wanted. A read
+/// that failed is resolved by `basis`, unless the process has exited: a
+/// process that ends under the read explains the failure and is simply gone.
+/// Where that cannot be read, the failed read is resolved by `basis`.
 fn opened_from_token_read<P>(
     process: P,
     basis: Basis,
     read: io::Result<bool>,
     has_exited: impl FnOnce(&P) -> io::Result<bool>,
 ) -> io::Result<Opened<P>> {
-    match read {
-        Ok(true) => Ok(Opened::Wanted(process)),
-        Ok(false) => Ok(Opened::NotWanted),
-        Err(error) if has_exited(&process)? => {
+    let error = match read {
+        Ok(true) => return Ok(Opened::Wanted(process)),
+        Ok(false) => return Ok(Opened::NotWanted),
+        Err(error) => error,
+    };
+    match has_exited(&process) {
+        Ok(true) => {
             tracing::debug!(
                 error = &error as &dyn std::error::Error,
                 "a process that has exited cannot be read"
             );
             Ok(Opened::NoSuchProcess)
         }
-        Err(error) => Opened::of_failure(basis, error),
+        Ok(false) => Opened::of_failure(basis, error),
+        Err(read) => {
+            warn!(
+                error = &read as &dyn std::error::Error,
+                "whether a process that could not be read has exited could not be read"
+            );
+            Opened::of_failure(basis, error)
+        }
     }
 }
 
@@ -184,13 +194,6 @@ pub fn scan_service_processes(service: &ServiceSid) -> io::Result<ScanResult<Own
     scan(&mut HostProcesses { service }, &[])
 }
 
-/// Terminates the live process `held` is open on, whose id is `pid`. A failure
-/// is an error unless the process had exited by then: `TerminateProcess`
-/// answers an exited process with `ERROR_ACCESS_DENIED`.
-fn terminate(pid: u32, held: &OwnedHandle) -> io::Result<()> {
-    terminated_or_gone(held, end_process(pid), has_exited)
-}
-
 /// Opens process `pid` to end it and ends it, each failure named for its call.
 fn end_process(pid: u32) -> Result<(), Win32CallError> {
     // The held handle has no terminate right; asking for it there would turn a refusal into "not the service's".
@@ -204,27 +207,40 @@ fn end_process(pid: u32) -> Result<(), Win32CallError> {
         .map_err(|e| Win32Call::TerminateProcess.failed_with_windows(&e))
 }
 
-/// `ended`, the outcome of ending `process`, as an error unless it failed
-/// because the process had already exited. Where that cannot be read, the
-/// failed end is the error.
+/// `ended`, the outcome of ending process `pid`, held as `process`: whether the
+/// process refused its end. One that had exited by then did not, nor did one
+/// already going away: `TerminateProcess` on a handle that holds the right
+/// answers a process whose end has begun with `ERROR_ACCESS_DENIED`, before its
+/// handle is signalled. Where the exit cannot be read, the failed end is the
+/// refusal.
 fn terminated_or_gone<P>(
+    pid: u32,
     process: &P,
     ended: Result<(), Win32CallError>,
     has_exited: impl FnOnce(&P) -> io::Result<bool>,
 ) -> io::Result<()> {
     let Err(error) = ended else { return Ok(()) };
+    if (error.call, error.code) == (Win32Call::TerminateProcess, ERROR_ACCESS_DENIED) {
+        info!(
+            pid,
+            error = &error as &dyn std::error::Error,
+            "a process already going away could not be ended: waiting on its exit"
+        );
+        return Ok(());
+    }
     match has_exited(process) {
         Ok(true) => {
             tracing::debug!(
+                pid,
                 error = &error as &dyn std::error::Error,
                 "a process that has exited could not be ended"
             );
             Ok(())
         }
         Ok(false) => Err(error.into_io()),
-        // The failed end is what is reported.
         Err(read) => {
             warn!(
+                pid,
                 error = &read as &dyn std::error::Error,
                 "whether a process that could not be ended has exited could not be read"
             );
@@ -233,14 +249,14 @@ fn terminated_or_gone<P>(
     }
 }
 
-/// [`HeldProcesses::terminate_live`] of `orphans`, with the reads and the ends it makes. A process whose exit cannot
-/// be read is ended all the same; the failure reported is the first end that failed.
+/// [`HeldProcesses::terminate_live`] of `orphans`, ending each through `end`: the processes that refused their end.
+/// A process whose exit cannot be read is ended all the same, and one that refuses spares no other.
 fn terminate_each<'a, P: 'a>(
     orphans: impl IntoIterator<Item = (u32, &'a P)>,
     has_exited: impl Fn(&P) -> io::Result<bool>,
-    terminate: impl Fn(u32, &P) -> io::Result<()>,
-) -> io::Result<()> {
-    let mut first_failure = None;
+    end: impl Fn(u32) -> Result<(), Win32CallError>,
+) -> Vec<Refusal> {
+    let mut refusals = Vec::new();
     for (pid, process) in orphans {
         match has_exited(process) {
             Ok(true) => continue,
@@ -252,11 +268,16 @@ fn terminate_each<'a, P: 'a>(
             ),
         }
         info!(pid, "terminating a process that nothing has proven was told to stop");
-        if let Err(error) = terminate(pid, process) {
-            first_failure.get_or_insert(error);
+        if let Err(error) = terminated_or_gone(pid, process, end(pid), &has_exited) {
+            warn!(
+                pid,
+                error = &error as &dyn std::error::Error,
+                "a process could not be ended: it is not waited on, and is reported once the wait is over"
+            );
+            refusals.push(Refusal { pid, error });
         }
     }
-    first_failure.map_or(Ok(()), Err)
+    refusals
 }
 
 /// The processes a wait holds: those a retirement has seen its service run, or those running an image.
@@ -302,11 +323,12 @@ impl HeldProcesses {
     /// wanted by the probe that held it (the service's token, or what a
     /// [`hold_scanned_by`](Self::hold_scanned_by) enumerator reads), and the held
     /// handle keeps its id from being reused, so the id names the same process at
-    /// the second open. One whose exit cannot be read is ended all the same, and
-    /// one that cannot be ended does not spare the rest: each failure is logged,
-    /// and the first failed end is returned once every orphan was tried.
-    fn terminate_live(&self) -> io::Result<()> {
-        terminate_each(self.holds.orphans(), has_exited, terminate)
+    /// the second open. Each one that refuses its end is logged with its id and
+    /// recorded ([`ProcessHolds::refuse`]).
+    fn terminate_live(&mut self) {
+        for refusal in terminate_each(self.holds.orphans(), has_exited, end_process) {
+            self.holds.refuse(refusal.pid, refusal.error);
+        }
     }
 
     /// Waits on every held process as `wait` says, after ending the orphans if
@@ -314,13 +336,19 @@ impl HeldProcesses {
     /// until every process has exited: an external event with no bound of its
     /// own to choose (the exit of the service's own process, which the SCM has
     /// told to stop, or of an orphan [`terminate_live`](Self::terminate_live) just
-    /// ended). With one it returns once a process is still alive after the
-    /// interval, and the caller looks at the SCM again.
-    pub(super) fn await_exits(&self, wait: ExitWait) -> io::Result<()> {
+    /// ended or found going away). A process that refused its end is not waited
+    /// on. With an interval it returns once a process is still alive after it,
+    /// and the caller looks at the SCM again.
+    pub(super) fn await_exits(&mut self, wait: ExitWait) -> io::Result<()> {
         if wait.terminates_orphans() {
-            self.terminate_live()?;
+            self.terminate_live();
         }
         self.wait_on_each(wait.requery_millis())
+    }
+
+    /// The processes the waits could not end, taken once the wait is over.
+    pub(super) fn take_refusals(&mut self) -> Vec<Refusal> {
+        self.holds.take_refusals()
     }
 
     /// Waits on each held process in turn, for `millis` each, or until it exits

@@ -2507,6 +2507,10 @@ impl hole_bridge::service_scm::settle::StopActor for WatchedStop<'_> {
     fn hold_scanned(&mut self) -> std::io::Result<hole_bridge::service_scm::scan::ScanFinding> {
         self.inner.hold_scanned()
     }
+
+    fn take_refusals(&mut self) -> Vec<hole_bridge::service_scm::hold::Refusal> {
+        self.inner.take_refusals()
+    }
 }
 
 /// The update cutover's stop wait returns only once a service process that

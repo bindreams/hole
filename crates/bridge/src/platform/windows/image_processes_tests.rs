@@ -1,5 +1,7 @@
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::io;
+use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -8,13 +10,13 @@ use windows::Win32::System::RestartManager::{
     RmConsole, RmCritical, RmExplorer, RmMainWindow, RmOtherWindow, RmService, RmUnknownApp, RM_APP_TYPE,
     RM_PROCESS_INFO, RM_UNIQUE_PROCESS,
 };
-use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE};
+use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE};
 
 use super::{
     end_processes_asking, end_processes_listed_by, is_ended, open_file, runs, EndProcessesError, FileSession,
     ImageUsers, LeftoverFailure, Leftovers, Unfinished,
 };
-use crate::disable_record::Stamp;
+use crate::disable_record::{has_exited, Stamp};
 use crate::platform::os::leftovers::leftovers_beside;
 use crate::platform::os::process_access::IMAGE_HOLD_ACCESS;
 use crate::service_scm::call_error::{win32_call_error, Win32Call, Win32CallError};
@@ -74,9 +76,29 @@ impl FileSession for ListedOnce {
     }
 }
 
-/// `children`, listed as the Restart Manager lists a console process using the image.
-fn listed(children: &[&EchoChild]) -> ImageUsers<Listed> {
-    users_from(Listed(entries(children)))
+/// The Restart Manager's answers, stated in turn: each listing after the last repeats it.
+struct ListedInTurn(RefCell<VecDeque<Vec<RM_PROCESS_INFO>>>);
+
+impl FileSession for ListedInTurn {
+    fn register(&self, _: &Path) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn users(&self) -> io::Result<Vec<RM_PROCESS_INFO>> {
+        let mut listings = self.0.borrow_mut();
+        if listings.len() > 1 {
+            return Ok(listings.pop_front().expect("a listing"));
+        }
+        Ok(listings[0].clone())
+    }
+}
+
+/// A handle on `child` to read its exit by, with no wait.
+fn exit_of(child: &EchoChild) -> OwnedHandle {
+    // SAFETY: plain FFI call.
+    let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, child.pid()) }.expect("open the child");
+    // SAFETY: `OpenProcess` returned a new handle this value now owns.
+    unsafe { OwnedHandle::from_raw_handle(handle.0) }
 }
 
 fn users_from<L: FileSession>(listing: L) -> ImageUsers<L> {
@@ -110,6 +132,10 @@ fn entries(children: &[&EchoChild]) -> Vec<RM_PROCESS_INFO> {
         .collect()
 }
 
+// A process's access list binds only a caller without privileges: an elevated runner's debug privilege opens the
+// process whatever the list says, and its backup privilege lists a folder that denies it. So each pass over such a
+// process or folder runs on `util::dir::testing::as_unprivileged_thread`.
+
 /// `SYNCHRONIZE | PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION` for everyone: what the scan opens a
 /// process with, and not the right to end it.
 const OPEN_BUT_NOT_END: &str = "D:(A;;0x101400;;;WD)";
@@ -124,17 +150,25 @@ fn a_listed_process_that_cannot_be_opened_fails_the_pass_after_the_others_are_en
     let mut refused = EchoChild::spawn();
     let mut running = EchoChild::spawn();
     set_process_dacl(&refused, NO_ACCESS);
-    // SAFETY: plain FFI call.
-    let opened = unsafe { OpenProcess(IMAGE_HOLD_ACCESS, false, refused.pid()) };
-    assert!(
-        opened.is_err(),
-        "precondition: this caller can still open the refused child"
-    );
+    let (refused_pid, listing) = (refused.pid(), Listed(entries(&[&refused, &running])));
 
-    let got = end_processes_listed_by(&mut listed(&[&refused, &running]), Vec::new());
+    let got = util::dir::testing::as_unprivileged_thread(move || {
+        // SAFETY: plain FFI call.
+        let opened = unsafe { OpenProcess(IMAGE_HOLD_ACCESS, false, refused_pid) };
+        assert!(
+            opened.is_err(),
+            "precondition: this caller can still open the refused child"
+        );
+        end_processes_listed_by(&mut users_from(listing), Vec::new())
+    });
 
     match got {
-        Err(EndProcessesError::Unfinished(Unfinished { unprobed, leftovers })) => {
+        Err(EndProcessesError::Unfinished(Unfinished {
+            unprobed,
+            refused: refusals,
+            leftovers,
+        })) => {
+            assert!(refusals.is_empty(), "{refusals:?}");
             assert_eq!(
                 unprobed,
                 [Undetermined {
@@ -157,27 +191,51 @@ fn a_listed_process_that_cannot_be_opened_fails_the_pass_after_the_others_are_en
     );
 }
 
-/// A process the pass may not end does not keep it from ending the ones after it; the failure is reported once all
-/// were tried.
+/// A process the pass may not end does not keep it from ending the ones after it, or from waiting until they have
+/// exited; the refusal is reported with its process id once the pass is over.
 #[skuld::test]
 fn a_process_that_cannot_be_ended_is_reported_after_every_other_is_ended() {
     let mut refused = EchoChild::spawn();
     let mut running = EchoChild::spawn();
+    let running_exit = exit_of(&running);
     set_process_dacl(&refused, OPEN_BUT_NOT_END);
-    // SAFETY: plain FFI call.
-    let opened = unsafe { OpenProcess(PROCESS_TERMINATE, false, refused.pid()) };
+    let (refused_pid, listing) = (refused.pid(), Listed(entries(&[&refused, &running])));
+
+    let got = util::dir::testing::as_unprivileged_thread(move || {
+        // SAFETY: plain FFI call.
+        let opened = unsafe { OpenProcess(PROCESS_TERMINATE, false, refused_pid) };
+        assert!(
+            opened.is_err(),
+            "precondition: this caller can still end the refused child"
+        );
+        end_processes_listed_by(&mut users_from(listing), Vec::new())
+    });
+
     assert!(
-        opened.is_err(),
-        "precondition: this caller can still end the refused child"
+        has_exited(&running_exit).expect("state read"),
+        "the pass returned before the process it ended had exited: {got:?}"
     );
-
-    let got = end_processes_listed_by(&mut listed(&[&refused, &running]), Vec::new());
-
     match got {
-        Err(EndProcessesError::Exit { error, left }) => {
-            let typed = win32_call_error(&error).expect("the failure is typed");
-            assert_eq!((typed.call, typed.code), (Win32Call::OpenProcess, 5), "{error}");
-            assert_eq!(left.unprobed, [], "every process was told");
+        Err(EndProcessesError::Unfinished(Unfinished {
+            unprobed,
+            refused: refusals,
+            leftovers,
+        })) => {
+            assert_eq!(unprobed, [], "every process was told");
+            assert!(leftovers.is_empty(), "{leftovers:?}");
+            match &refusals[..] {
+                [refusal] => {
+                    assert_eq!(refusal.pid, refused.pid());
+                    let typed = win32_call_error(&refusal.error).expect("the failure is typed");
+                    assert_eq!(
+                        (typed.call, typed.code),
+                        (Win32Call::OpenProcess, 5),
+                        "{}",
+                        refusal.error
+                    );
+                }
+                other => panic!("the refusal is not the one reported: {other:?}"),
+            }
         }
         other => panic!("the pass did not fail on the process it could not end: {other:?}"),
     }
@@ -246,7 +304,12 @@ fn a_leftover_that_cannot_be_opened_is_reported_after_the_image_s_processes_are_
         "the process running the image was not ended: {got:?}"
     );
     match got {
-        Err(EndProcessesError::Unfinished(Unfinished { unprobed, leftovers })) => {
+        Err(EndProcessesError::Unfinished(Unfinished {
+            unprobed,
+            refused,
+            leftovers,
+        })) => {
+            assert!(refused.is_empty(), "{refused:?}");
             assert_eq!(unprobed, []);
             match &leftovers[..] {
                 [LeftoverFailure::Open { file, error }] => {
@@ -271,16 +334,22 @@ fn a_folder_that_cannot_be_listed_is_reported_after_the_image_s_processes_are_en
     let locked = dir.path().join("locked");
     std::fs::create_dir(&locked).unwrap();
     let _denied = util::dir::testing::Denied::listing(&locked);
-    let leftovers = leftovers_beside(&locked.join("parked.exe"));
 
-    let got = super::end_processes_using(&image, leftovers);
+    let got = util::dir::testing::as_unprivileged_thread(|| {
+        super::end_processes_using(&image, leftovers_beside(&locked.join("parked.exe")))
+    });
 
     assert!(
         !running.release_and_wait().success(),
         "the process running the image was not ended: {got:?}"
     );
     match got {
-        Err(EndProcessesError::Unfinished(Unfinished { unprobed, leftovers })) => {
+        Err(EndProcessesError::Unfinished(Unfinished {
+            unprobed,
+            refused,
+            leftovers,
+        })) => {
+            assert!(refused.is_empty(), "{refused:?}");
             assert_eq!(unprobed, []);
             match &leftovers[..] {
                 [LeftoverFailure::List(error)] => assert_eq!(error.raw_os_error(), Some(5), "{error}"),
@@ -355,7 +424,12 @@ fn a_leftover_the_restart_manager_cannot_be_asked_about_is_reported_after_the_im
         "the session was not asked about the image and every leftover"
     );
     match got {
-        Err(EndProcessesError::Unfinished(Unfinished { unprobed, leftovers })) => {
+        Err(EndProcessesError::Unfinished(Unfinished {
+            unprobed,
+            refused,
+            leftovers,
+        })) => {
+            assert!(refused.is_empty(), "{refused:?}");
             assert_eq!(unprobed, []);
             match &leftovers[..] {
                 [LeftoverFailure::Register { file, error }] => {
@@ -374,7 +448,6 @@ fn a_leftover_the_restart_manager_cannot_be_asked_about_is_reported_after_the_im
     }
 }
 
-/// A pass with a process it cannot end and one it cannot tell reports both.
 #[skuld::test]
 fn a_pass_that_cannot_end_one_process_and_cannot_tell_another_reports_both() {
     let mut cannot_end = EchoChild::spawn();
@@ -382,15 +455,20 @@ fn a_pass_that_cannot_end_one_process_and_cannot_tell_another_reports_both() {
     let mut running = EchoChild::spawn();
     set_process_dacl(&cannot_end, OPEN_BUT_NOT_END);
     set_process_dacl(&cannot_tell, NO_ACCESS);
+    let listing = Listed(entries(&[&cannot_end, &cannot_tell, &running]));
 
-    let got = end_processes_listed_by(&mut listed(&[&cannot_end, &cannot_tell, &running]), Vec::new());
+    let got = util::dir::testing::as_unprivileged_thread(move || {
+        end_processes_listed_by(&mut users_from(listing), Vec::new())
+    });
 
     match got {
-        Err(EndProcessesError::Exit { error, left }) => {
-            let typed = win32_call_error(&error).expect("the failure is typed");
-            assert_eq!((typed.call, typed.code), (Win32Call::OpenProcess, 5), "{error}");
+        Err(EndProcessesError::Unfinished(Unfinished { unprobed, refused, .. })) => {
             assert_eq!(
-                left.unprobed,
+                refused.iter().map(|refusal| refusal.pid).collect::<Vec<_>>(),
+                [cannot_end.pid()]
+            );
+            assert_eq!(
+                unprobed,
                 [Undetermined {
                     pid: cannot_tell.pid(),
                     code: Some(5)
@@ -441,17 +519,51 @@ fn a_process_that_cannot_be_asked_which_file_it_runs_is_not_told() {
     assert!(child.release_and_wait().success());
 }
 
+/// A process the pass may not end does not stop it: it waits out what it ended, scans again, and ends a process the
+/// next listing names, before it reports the refusal.
+#[skuld::test]
+fn a_process_that_cannot_be_ended_does_not_keep_the_pass_from_scanning_again() {
+    let mut refused = EchoChild::spawn();
+    let mut first = EchoChild::spawn();
+    let mut later = EchoChild::spawn();
+    let later_exit = exit_of(&later);
+    set_process_dacl(&refused, OPEN_BUT_NOT_END);
+    let listings = VecDeque::from([entries(&[&refused, &first]), entries(&[&refused, &later])]);
+
+    let got = util::dir::testing::as_unprivileged_thread(move || {
+        end_processes_listed_by(&mut users_from(ListedInTurn(RefCell::new(listings))), Vec::new())
+    });
+
+    assert!(
+        has_exited(&later_exit).expect("state read"),
+        "the process the next listing named is still alive: {got:?}"
+    );
+    match got {
+        Err(EndProcessesError::Unfinished(Unfinished { refused: refusals, .. })) => assert_eq!(
+            refusals.iter().map(|refusal| refusal.pid).collect::<Vec<_>>(),
+            [refused.pid()]
+        ),
+        other => panic!("the pass did not report the process it could not end: {other:?}"),
+    }
+    assert!(!later.release_and_wait().success());
+    assert!(!first.release_and_wait().success());
+    assert!(
+        refused.release_and_wait().success(),
+        "the process that could not be ended was ended"
+    );
+}
+
 /// A scan that fails after one that could not tell a process still reports that process.
 #[skuld::test]
 fn a_failed_scan_reports_the_processes_the_scan_before_it_could_not_tell() {
     let mut cannot_tell = EchoChild::spawn();
     let mut running = EchoChild::spawn();
     set_process_dacl(&cannot_tell, NO_ACCESS);
+    let listed = entries(&[&cannot_tell, &running]);
 
-    let got = end_processes_listed_by(
-        &mut users_from(ListedOnce(Cell::new(Some(entries(&[&cannot_tell, &running]))))),
-        Vec::new(),
-    );
+    let got = util::dir::testing::as_unprivileged_thread(move || {
+        end_processes_listed_by(&mut users_from(ListedOnce(Cell::new(Some(listed)))), Vec::new())
+    });
 
     match got {
         Err(EndProcessesError::Scan { error, left }) => {
@@ -477,8 +589,8 @@ fn a_failed_scan_reports_the_processes_the_scan_before_it_could_not_tell() {
 
 /// A failure is printed once: as the message's cause or as the error's source, not both.
 #[skuld::test]
-fn a_failure_to_end_a_process_is_printed_once() {
-    let error = EndProcessesError::Exit {
+fn a_failed_pass_prints_its_cause_once() {
+    let error = EndProcessesError::Scan {
         error: io::Error::other("the cause"),
         left: Unfinished::default(),
     };

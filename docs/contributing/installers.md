@@ -25,8 +25,9 @@ closes both. If the person declines, or Restart Manager is off, Hole's own actio
 ends every other process running the installed `hole.exe`, the app of each signed-in user included, elevated or not.
 Restart Manager names the processes using the file or a `hole.exe.old-<version>` an in-place update left beside it, and
 one is ended if one of those files is its image, whatever name it was started by, so a process that only holds the file
-open is left alone. A process Restart Manager names that cannot be opened is left running, and `EndProcesses` logs it
-and fails; the uninstall goes on. `EndProcesses` also fails, after ending every process it can, on leftovers it cannot
+open is left alone. A process Restart Manager names that cannot be opened, or that refuses to be ended, is left
+running, and `EndProcesses` logs it with its process id and fails once it has ended every other process, waited until
+each has exited and scanned again; the uninstall goes on. `EndProcesses` also fails that way on leftovers it cannot
 find, open or ask Restart Manager about.
 A Hole started while its uninstall runs is not ended. `EndProcesses` has no
 rollback partner: an uninstall that rolls back after it does not restart the app, and the person starts it again. An

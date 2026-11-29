@@ -1234,3 +1234,65 @@ fn a_failed_exit_check_ends_any_alive_with_that_error() {
         .expect_err("the check failed");
     assert_eq!(error.to_string(), "no state");
 }
+
+/// Every listed process is alive and wanted: what a scan finds of processes that refused their end.
+struct AllWanted(Vec<u32>);
+
+impl ProcessEnumerator for AllWanted {
+    type Process = ();
+
+    fn list(&mut self) -> io::Result<Vec<ListedProcess>> {
+        Ok(self.0.iter().map(|&pid| ListedProcess { pid, created: 0 }).collect())
+    }
+
+    fn this_process(&self) -> u32 {
+        1
+    }
+
+    fn open(&mut self, _: ListedProcess) -> io::Result<Opened<()>> {
+        Ok(Opened::Wanted(()))
+    }
+
+    fn has_exited(&mut self, _: &()) -> io::Result<bool> {
+        Ok(false)
+    }
+}
+
+/// A process that refused its end is no longer waited on, and a scan that finds it alive again finds nothing to wait
+/// for: the refusal is what is left of it.
+#[skuld::test]
+fn a_process_that_refused_its_end_is_neither_waited_on_nor_held_again() {
+    let mut holds = ProcessHolds::default();
+    holds.adopt(7, ());
+    holds.adopt(8, ());
+    holds.refuse(7, io::Error::other("refused"));
+
+    let scanned = holds.hold_scanned(&mut AllWanted(vec![7])).unwrap();
+
+    assert_eq!(
+        scanned.finding,
+        ScanFinding::Nothing,
+        "a scan found the refused process to wait for"
+    );
+    assert_eq!(
+        holds.orphans().map(|(pid, _)| pid).collect::<Vec<_>>(),
+        [8],
+        "the refused process is held again"
+    );
+    let refusals = holds.take_refusals();
+    assert_eq!(refusals.iter().map(|refusal| refusal.pid).collect::<Vec<_>>(), [7]);
+    assert_eq!(refusals[0].error.to_string(), "refused");
+}
+
+/// A scan that finds a process besides the refused one still finds it.
+#[skuld::test]
+fn a_scan_beside_a_refused_process_still_finds_the_others() {
+    let mut holds = ProcessHolds::default();
+    holds.adopt(7, ());
+    holds.refuse(7, io::Error::other("refused"));
+
+    let scanned = holds.hold_scanned(&mut AllWanted(vec![7, 9])).unwrap();
+
+    assert_eq!(scanned.finding, ScanFinding::Alive);
+    assert_eq!(holds.orphans().map(|(pid, _)| pid).collect::<Vec<_>>(), [9]);
+}
