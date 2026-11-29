@@ -4,7 +4,7 @@
 //! code. Current-thread runtime: once `end_engine` returns, the ended engine's `is_running` is already `false`.
 
 use super::*;
-use crate::test_support::mock_tunnel::{DeviceFate, MockTunnel, MockTunnelState};
+use crate::test_support::mock_tunnel::{DeviceFate, HeldPoint, MockTunnel, MockTunnelState};
 
 struct Harness {
     pm: ProxyManager<MockProxy, MockRouting>,
@@ -57,6 +57,50 @@ fn a_device_deleted_during_the_start_is_opened_again() {
         assert_eq!(h.routing.install_calls.load(Ordering::SeqCst), 2);
         assert_eq!(h.pm.check_health(), None, "the session runs over a live device");
         h.pm.stop().await.unwrap();
+    });
+}
+
+/// Outcome A inside the open: the adapter is deleted while the open still holds it, so the step after the deletion
+/// fails. At each such step the start opens a fresh device and connects.
+#[skuld::test]
+fn a_device_deleted_while_it_is_opened_is_opened_again() {
+    for point in HeldPoint::ALL {
+        current_thread_rt().block_on(async {
+            let mut h = harness(MockTunnel::with_fates([DeviceFate::DeletedDuringOpen(point)]));
+
+            let result = h.pm.start(&test_config()).await;
+
+            assert!(
+                result.is_ok(),
+                "{point:?}: the start must connect over a fresh device, got {result:?}"
+            );
+            assert_eq!(
+                h.tunnel.opens(),
+                2,
+                "{point:?}: the lost device is replaced by a second open"
+            );
+            assert_eq!(
+                h.pm.check_health(),
+                None,
+                "{point:?}: the session runs over a live device"
+            );
+            h.pm.stop().await.unwrap();
+        });
+    }
+}
+
+/// An open that fails over a device the OS still has is the start's failure, not a lost device: the start does not
+/// run again.
+#[skuld::test]
+fn an_open_that_fails_over_a_live_device_fails_the_start() {
+    current_thread_rt().block_on(async {
+        let mut h = harness(MockTunnel::with_fates([DeviceFate::FailsToOpen]));
+
+        let result = h.pm.start(&test_config()).await;
+
+        assert!(matches!(result, Err(ProxyError::RouteSetup(_))), "got {result:?}");
+        assert_eq!(h.tunnel.opens(), 1);
+        assert_eq!(h.pm.state(), ProxyState::Stopped);
     });
 }
 

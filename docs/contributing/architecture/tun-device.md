@@ -120,7 +120,8 @@ On Windows, the IPv6 wait expiring (see [above](#windows-wait-for-the-ipv6-half-
 IP Helper failure, in the registration, the existence query, the LUID lookup or the create, is
 `DeviceError::Ipv6Assign` and fails the start. On macOS every `ifconfig` failure is `Ipv6StackAbsent`. On both
 platforms, before any assignment, a device whose interface index is unavailable or not positive also fails the start with
-`DeviceError::Ipv6Assign`.
+`DeviceError::InterfaceIndex`. Either failure on an adapter that was deleted meanwhile is not fatal: the start runs again
+([below](#a-device-deleted-while-it-is-set-up)).
 
 `Device::build` logs a warning for `Ipv6StackAbsent` and records it; `Dispatcher::ipv6_assigned()` exposes it, and
 `ProxyManager::bring_up_tunnel` logs it with the routes it installed.
@@ -142,6 +143,19 @@ whole host is blocked by [the cover](kill-switch.md) during this phase, so a Can
 the window. Nothing is cancelled by dropping a future: when the cancel wins, the blocking task runs to completion and drops
 its own `Device` on its own thread, which releases the adapter.
 
+### A device deleted while it is set up
+
+Windows can delete Hole's adapter after `Device::build` has created it and before `Dispatcher::new` returns; wintun's
+orphan sweep does. From that moment the adapter's alias no longer resolves, although the open still holds the adapter,
+and the next step fails: the interface-index read, the IPv6 assignment or the IPv4 metric. The IPv6 metric instead finds
+no interface row, which on a live interface means the host has no IPv6 stack.
+
+So each of these steps, on a failure or a missing row, asks whether the interface still resolves
+(`gateway::interface_resolves`, the rule `Tunnel::device_present` also uses). If it does not, the failure is the device's
+loss: `DeviceError::Lost` from `Device::build`, `DispatcherStartError::DeviceLost` from `Dispatcher::new`. The start then
+runs again over a new device. The question is asked while the step still holds the device: dropping the device deletes an
+adapter this process created, so after the drop the interface never resolves, whatever made the step fail.
+
 ## The interface metric (Windows)
 
 `Dispatcher::new` gives `hole-tun` the lowest interface metric (`TUNNEL_INTERFACE_METRIC`) with `set_interface_metric`
@@ -151,8 +165,9 @@ Hole never surfaces, so the IPv6 metric would land or vanish from run to run wit
 the absence as `MetricOutcome::NoInterfaceRow`, which the caller logs at `warn`. That removes the silent part of the
 failure. The row's presence is ordered by `Device::build`: it waits for the IPv6 half (see
 [above](#windows-wait-for-the-ipv6-half-then-assign)) before `Dispatcher::new` sets the metric, so a
-`NoInterfaceRow` for IPv6 follows from `Assigned::Ipv6StackAbsent`, whose expiry-as-absence is contested in
-bindreams/hole#1301. No test asserts the row is present.
+`NoInterfaceRow` for IPv6 on an interface that still resolves follows from `Assigned::Ipv6StackAbsent`, whose
+expiry-as-absence is contested in bindreams/hole#1301. On an interface that no longer resolves it is a deleted adapter
+([above](#a-device-deleted-while-it-is-set-up)). No test asserts the row is present.
 
 ## Related pages
 

@@ -9,9 +9,9 @@ use std::sync::{Arc, Mutex};
 
 use tokio::sync::{oneshot, watch};
 use tokio_util::sync::CancellationToken;
-use tun_engine::TunIdentity;
+use tun_engine::{DeviceError, TunIdentity};
 
-use crate::dispatcher::{Dispatcher, OpenFuture, Tunnel, TunnelSpec};
+use crate::dispatcher::{Dispatcher, DispatcherStartError, OpenFuture, Tunnel, TunnelSpec};
 use crate::drop_sink::LoggingDropSink;
 use crate::endpoint::{InterfaceEndpoint, Socks5Endpoint};
 use crate::filter::rules::RuleSet;
@@ -51,6 +51,45 @@ pub(crate) enum DeviceFate {
     Deleted,
     /// The open waits for the start's cancel and returns `Ok(None)`, as a device build the cancel preempted.
     ParksUntilCancelled,
+    /// The adapter is deleted at `HeldPoint` while the open still holds it: the open fails with the error
+    /// [`Dispatcher::new`] returns then.
+    DeletedDuringOpen(HeldPoint),
+    /// The open fails over a device the OS still has: its IPv6 address could not be assigned.
+    FailsToOpen,
+}
+
+/// A step of the open, after the device is created, that fails once the adapter is deleted under it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeldPoint {
+    InterfaceIndex,
+    Ipv6Assign,
+    MetricV4,
+    MetricV6,
+}
+
+impl HeldPoint {
+    pub(crate) const ALL: [HeldPoint; 4] = [Self::InterfaceIndex, Self::Ipv6Assign, Self::MetricV4, Self::MetricV6];
+
+    /// The error the open returns when the adapter is deleted here, as each step reports it (measured on Windows).
+    fn open_error(self) -> DispatcherStartError {
+        let in_build = |step| DispatcherStartError::from(DeviceError::Lost(Box::new(step)));
+        let in_metric = |family| {
+            DispatcherStartError::DeviceLost(Box::new(std::io::Error::other(format!(
+                "hole-tun has no {family} interface row"
+            ))))
+        };
+        match self {
+            Self::InterfaceIndex => in_build(DeviceError::InterfaceIndex {
+                message: "The system cannot find the file specified. (os error 2)".into(),
+            }),
+            Self::Ipv6Assign => in_build(DeviceError::Ipv6Assign {
+                index: 10,
+                message: "ConvertInterfaceIndexToLuid failed with Win32 error 2".into(),
+            }),
+            Self::MetricV4 => in_metric("IPv4"),
+            Self::MetricV6 => in_metric("IPv6"),
+        }
+    }
 }
 
 struct Opened {
@@ -149,9 +188,20 @@ impl Tunnel for MockTunnel {
                 .pop_front()
                 .or(*self.state.rest.lock().unwrap())
                 .unwrap_or(DeviceFate::Works);
-            if fate == DeviceFate::ParksUntilCancelled {
-                cancel.cancelled().await;
-                return Ok(None);
+            match fate {
+                DeviceFate::ParksUntilCancelled => {
+                    cancel.cancelled().await;
+                    return Ok(None);
+                }
+                DeviceFate::DeletedDuringOpen(point) => return Err(point.open_error()),
+                DeviceFate::FailsToOpen => {
+                    return Err(DeviceError::Ipv6Assign {
+                        index: 10,
+                        message: "CreateUnicastIpAddressEntry failed with Win32 error 87".into(),
+                    }
+                    .into());
+                }
+                DeviceFate::Works | DeviceFate::EngineEnded | DeviceFate::Deleted => {}
             }
 
             let luid = 0xFEED + index as u64;

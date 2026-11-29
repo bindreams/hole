@@ -1412,9 +1412,11 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             cancel,
         )
         .await;
-        // Read after the last phase, so a device lost during any phase is seen. A cancel outranks it: the user asked
-        // for the start to end.
-        let lost = session.dispatcher.as_ref().is_some_and(|d| tunnel_lost(tunnel, d));
+        // A device deleted while the open held it is the open's own error. Past the open, the device is read after
+        // the last phase; an engine whose end has not arrived by then is caught by the next health check. A cancel
+        // outranks both: the user asked for the start to end.
+        let lost = matches!(acquired, Err(ProxyError::DeviceLost(_)))
+            || session.dispatcher.as_ref().is_some_and(|d| tunnel_lost(tunnel, d));
         let ending = match acquired {
             Err(ProxyError::Cancelled) => StartEnding::Cancelled,
             Ok(_) if lost => StartEnding::TunnelLost,

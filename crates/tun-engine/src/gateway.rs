@@ -287,6 +287,12 @@ pub fn interface_index_by_name(name: &str) -> std::io::Result<u32> {
     Ok(idx)
 }
 
+/// Whether the OS still has an interface named `name`. The bridge's lost-device rule: Windows stops resolving a
+/// deleted adapter's alias at once, even while this process holds the adapter open.
+pub fn interface_resolves(name: &str) -> bool {
+    interface_index_by_name(name).is_ok()
+}
+
 // IPv6 availability probes ============================================================================================
 
 /// A fresh IPv6 UDP socket scoped to `interface_index`, or `None` if that

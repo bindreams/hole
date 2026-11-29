@@ -155,8 +155,9 @@ impl Device {
             // Read the index from the CREATED device, never from the requested
             // name: macOS can grant a different one.
             Some(cidr) => {
-                let index = interface_index_from(tun.tun_index().map_err(|e| e.to_string()))?;
-                let verdict = ipv6_addr::assign(index, cidr)?;
+                let lost = |e| lost_if_deleted(e, || crate::gateway::interface_resolves(identity.alias()));
+                let index = interface_index_from(tun.tun_index().map_err(|e| e.to_string())).map_err(lost)?;
+                let verdict = ipv6_addr::assign(index, cidr).map_err(lost)?;
                 if verdict == Assigned::Ipv6StackAbsent {
                     warn!(
                         interface_index = index,
@@ -261,19 +262,26 @@ fn v4_mask(prefix_len: u8) -> [u8; 4] {
     mask.to_be_bytes()
 }
 
+/// A post-create step's `error`, or [`DeviceError::Lost`] when the device's interface no longer resolves: the adapter
+/// was deleted under the build. Asked here, while the build still holds the device: dropping it deletes an adapter
+/// this process created, so any later answer would be "gone".
+fn lost_if_deleted(error: DeviceError, interface_resolves: impl FnOnce() -> bool) -> DeviceError {
+    if interface_resolves() {
+        error
+    } else {
+        DeviceError::Lost(Box::new(error))
+    }
+}
+
 /// The device's interface index, or the reason there isn't one. `0` is a
 /// reserved sentinel — real indices start at 1 — so it reads as a broken
 /// device handle, never as a host without IPv6.
 fn interface_index_from(raw: Result<i32, String>) -> Result<u32, DeviceError> {
     match raw {
         Ok(index) if index > 0 => Ok(index as u32),
-        Ok(index) => Err(DeviceError::Ipv6Assign {
-            index: 0,
+        Ok(index) => Err(DeviceError::InterfaceIndex {
             message: format!("the TUN reported interface index {index}; real indices start at 1"),
         }),
-        Err(message) => Err(DeviceError::Ipv6Assign {
-            index: 0,
-            message: format!("the TUN's interface index is unavailable: {message}"),
-        }),
+        Err(message) => Err(DeviceError::InterfaceIndex { message }),
     }
 }

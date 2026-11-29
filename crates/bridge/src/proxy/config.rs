@@ -220,6 +220,10 @@ pub enum ProxyError {
         #[source]
         source: Box<dyn std::error::Error + Send + Sync>,
     },
+    /// The TUN adapter was deleted while the start opened it; holds the failed step's error. `start_inner` reads it
+    /// as a lost device, and `start_cancellable` runs the start again.
+    #[error("the TUN device was deleted while it was being set up: {0}")]
+    DeviceLost(#[source] Box<dyn std::error::Error + Send + Sync>),
 }
 
 impl From<&ProxyError> for hole_common::protocol::StartError {
@@ -254,6 +258,9 @@ impl From<&ProxyError> for hole_common::protocol::StartError {
             | ProxyError::NoTunnelConnection { .. }
             | ProxyError::ForeignAdapter { .. }
             | ProxyError::DnsConfinementFailed { .. } => StartError::Failed { message: e.to_string() },
+            // `start_cancellable` runs a start whose device was lost again, so this reaches a caller only through a
+            // bug there.
+            ProxyError::DeviceLost(_) => StartError::Failed { message: e.to_string() },
         }
     }
 }
@@ -288,6 +295,10 @@ impl From<tun_engine::DeviceError> for ProxyError {
             tun_engine::DeviceError::Ipv6Assign { index, message } => {
                 ProxyError::RouteSetup(format!("TUN IPv6 address on interface {index}: {message}"))
             }
+            tun_engine::DeviceError::InterfaceIndex { message } => {
+                ProxyError::RouteSetup(format!("TUN interface index: {message}"))
+            }
+            tun_engine::DeviceError::Lost(step) => ProxyError::DeviceLost(step),
         }
     }
 }
@@ -300,6 +311,7 @@ impl From<crate::dispatcher::DispatcherStartError> for ProxyError {
     fn from(e: crate::dispatcher::DispatcherStartError) -> Self {
         match e {
             crate::dispatcher::DispatcherStartError::Device(e) => e.into(),
+            crate::dispatcher::DispatcherStartError::DeviceLost(step) => ProxyError::DeviceLost(step),
             crate::dispatcher::DispatcherStartError::Io(e) => ProxyError::Runtime(e),
         }
     }

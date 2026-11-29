@@ -47,10 +47,25 @@ pub enum DriverExit {
 /// of a flattened `io::Error` whose type information is already gone.
 #[derive(Debug, thiserror::Error)]
 pub enum DispatcherStartError {
+    /// Never [`DeviceError::Lost`](tun_engine::DeviceError::Lost): the `From` impl makes that one
+    /// [`DeviceLost`](Self::DeviceLost).
     #[error("{0}")]
-    Device(#[from] tun_engine::DeviceError),
+    Device(tun_engine::DeviceError),
+    /// The adapter was deleted while the open held it: a step failed and the interface no longer resolves. Holds the
+    /// step's own error. The start runs again.
+    #[error("the TUN device was deleted while it was being set up: {0}")]
+    DeviceLost(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("{0}")]
     Io(#[from] std::io::Error),
+}
+
+impl From<tun_engine::DeviceError> for DispatcherStartError {
+    fn from(e: tun_engine::DeviceError) -> Self {
+        match e {
+            tun_engine::DeviceError::Lost(step) => Self::DeviceLost(step),
+            e => Self::Device(e),
+        }
+    }
 }
 
 // Tunnel ==============================================================================================================
@@ -92,7 +107,8 @@ pub type OpenFuture<'a> = Pin<Box<dyn Future<Output = Result<Option<Dispatcher>,
 /// The TUN device and the engine over it: the seam beside `Proxy`, `Routing` and `Dns`
 /// (docs/contributing/architecture/test-isolation.md).
 pub trait Tunnel: Send + Sync {
-    /// Open a device and start its engine. `Ok(None)` when `cancel` fired while the device was being built.
+    /// Open a device and start its engine. `Ok(None)` when `cancel` fired while the device was being built;
+    /// [`DispatcherStartError::DeviceLost`] when the adapter was deleted while the open held it.
     fn open<'a>(&'a self, spec: TunnelSpec, cancel: &'a CancellationToken) -> OpenFuture<'a>;
 
     /// Whether the OS still has an interface by `identity`'s name. `false` once the device is deleted; `true` says
@@ -110,7 +126,7 @@ impl Tunnel for SystemTunnel {
     }
 
     fn device_present(&self, identity: &TunIdentity) -> bool {
-        tun_engine::gateway::interface_index_by_name(identity.alias()).is_ok()
+        tun_engine::gateway::interface_resolves(identity.alias())
     }
 }
 
@@ -159,83 +175,14 @@ impl Dispatcher {
     /// `cancel` is the start's cancel token. `Ok(None)` means it fired while the device was being built; the
     /// half-built device is dropped on the blocking thread that owns it, releasing the adapter.
     pub async fn new(spec: TunnelSpec, cancel: &CancellationToken) -> Result<Option<Self>, DispatcherStartError> {
-        // Open the TUN device.
-        let v4_cidr = TUN_SUBNET
-            .parse()
-            .expect("TUN_SUBNET is a hard-coded valid CIDR string");
-        let v6_cidr: smoltcp::wire::Ipv6Cidr = TUN_SUBNET6
-            .parse()
-            .expect("TUN_SUBNET6 is a hard-coded valid CIDR string");
-
-        let built = build_or_cancel(cancel, move || {
-            Device::build(|c: &mut MutDeviceConfig| {
-                // On macOS the `tun` crate rejects any `Requested` name that
-                // doesn't already have the kernel's own `utunN` shape, so asking
-                // for the fixed `WINDOWS_TUN_ALIAS` there fails before Full mode
-                // can start. `KernelAssigned` instead asks the driver for the
-                // next free `utunN` and reads the real name back via
-                // `Device::identity` (docs/contributing/architecture/tun-device.md).
-                #[cfg(target_os = "macos")]
-                {
-                    c.tun_name = TunName::KernelAssigned;
-                }
-                #[cfg(target_os = "windows")]
-                {
-                    c.tun_name = WINDOWS_TUN_ALIAS.into();
-                }
-                c.mtu = 1400;
-                c.ipv4 = Some(v4_cidr);
-                c.ipv6 = Some(v6_cidr);
-            })
-        })
-        .await;
+        let built = build_or_cancel(cancel, || Device::build(configure_tunnel_device)).await;
         let Some(device) = built else {
             return Ok(None);
         };
         let device = device?;
 
-        // Give hole-tun the lowest possible interface metric so Windows
-        // prefers whatever resolver Hole advertises over the physical
-        // adapter's (the confining half is `tun_engine::dns_confine`).
-        // IPv4 absence is fatal: a v4 row must exist for an adapter that was
-        // just created. IPv6 absence is logged and accepted: the expected cause
-        // is the device's `Ipv6StackAbsent` verdict (see `tun_engine::net::metric`'s
-        // module doc); the other is a row that vanished after the address was
-        // assigned. The logged verdict tells them apart.
         #[cfg(target_os = "windows")]
-        {
-            use tun_engine::net::metric::{set_interface_metric, Family, MetricOutcome, TUNNEL_INTERFACE_METRIC};
-            let luid = device.identity().luid();
-            match set_interface_metric(luid, TUNNEL_INTERFACE_METRIC, Family::V4) {
-                Ok(MetricOutcome::Applied) => {}
-                Ok(MetricOutcome::NoInterfaceRow) => {
-                    return Err(
-                        std::io::Error::other("hole-tun has no IPv4 interface row immediately after creation").into(),
-                    );
-                }
-                Err(e) => {
-                    return Err(
-                        std::io::Error::other(format!("failed to set hole-tun's IPv4 interface metric: {e}")).into(),
-                    );
-                }
-            }
-            match set_interface_metric(luid, TUNNEL_INTERFACE_METRIC, Family::V6) {
-                Ok(MetricOutcome::Applied) => {}
-                Ok(MetricOutcome::NoInterfaceRow) => {
-                    // `Ipv6StackAbsent` (contested in bindreams/hole#1301) or a row
-                    // that vanished after assignment.
-                    warn!(
-                        verdict = ?device.ipv6_assigned(),
-                        "hole-tun has no IPv6 interface row; IPv6 metric not set"
-                    );
-                }
-                Err(e) => {
-                    return Err(
-                        std::io::Error::other(format!("failed to set hole-tun's IPv6 interface metric: {e}")).into(),
-                    );
-                }
-            }
-        }
+        set_tunnel_metric(&device)?;
 
         // Read BEFORE `Engine::build`: that consumes the device through
         // `Device::into_inner`, which returns only the `AsyncDevice` and the
@@ -357,6 +304,87 @@ impl Dispatcher {
         self.bomb.defuse();
         debug!("Dispatcher shutdown complete");
         exit
+    }
+}
+
+/// The TUN device every start opens.
+fn configure_tunnel_device(c: &mut MutDeviceConfig) {
+    // On macOS the `tun` crate rejects any `Requested` name that
+    // doesn't already have the kernel's own `utunN` shape, so asking
+    // for the fixed `WINDOWS_TUN_ALIAS` there fails before Full mode
+    // can start. `KernelAssigned` instead asks the driver for the
+    // next free `utunN` and reads the real name back via
+    // `Device::identity` (docs/contributing/architecture/tun-device.md).
+    #[cfg(target_os = "macos")]
+    {
+        c.tun_name = TunName::KernelAssigned;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        c.tun_name = WINDOWS_TUN_ALIAS.into();
+    }
+    c.mtu = 1400;
+    c.ipv4 = Some(
+        TUN_SUBNET
+            .parse()
+            .expect("TUN_SUBNET is a hard-coded valid CIDR string"),
+    );
+    c.ipv6 = Some(
+        TUN_SUBNET6
+            .parse()
+            .expect("TUN_SUBNET6 is a hard-coded valid CIDR string"),
+    );
+}
+
+/// Give hole-tun the lowest possible interface metric so Windows prefers whatever resolver Hole advertises over the
+/// physical adapter's (the confining half is `tun_engine::dns_confine`). Each family's answer goes through
+/// [`metric_step`], which asks whether the interface still resolves while `device` is still held.
+#[cfg(target_os = "windows")]
+fn set_tunnel_metric(device: &Device) -> Result<(), DispatcherStartError> {
+    use tun_engine::net::metric::{set_interface_metric, Family, TUNNEL_INTERFACE_METRIC};
+    let luid = device.identity().luid();
+    let resolves = || tun_engine::gateway::interface_resolves(device.identity().alias());
+    for family in [Family::V4, Family::V6] {
+        let outcome = set_interface_metric(luid, TUNNEL_INTERFACE_METRIC, family);
+        metric_step(family, outcome, device.ipv6_assigned(), resolves)?;
+    }
+    Ok(())
+}
+
+/// What one family's metric `outcome` means for the start. A missing IPv4 row is fatal: a v4 row must exist for an
+/// adapter that was just created. A missing IPv6 row over a live interface is logged and accepted: its cause is the
+/// device's `Ipv6StackAbsent` `verdict` (see `tun_engine::net::metric`'s module doc). A failure, or a missing row of
+/// either family, over an interface that no longer resolves is [`DispatcherStartError::DeviceLost`]: the adapter was
+/// deleted, and the start must not go on over it.
+#[cfg(target_os = "windows")]
+fn metric_step(
+    family: tun_engine::net::metric::Family,
+    outcome: std::io::Result<tun_engine::net::metric::MetricOutcome>,
+    verdict: Option<Assigned>,
+    interface_resolves: impl FnOnce() -> bool,
+) -> Result<(), DispatcherStartError> {
+    use tun_engine::net::metric::{Family, MetricOutcome};
+    let failure = match (family, outcome) {
+        (_, Ok(MetricOutcome::Applied)) => return Ok(()),
+        (Family::V4, Ok(MetricOutcome::NoInterfaceRow)) => {
+            std::io::Error::other("hole-tun has no IPv4 interface row immediately after creation")
+        }
+        (Family::V6, Ok(MetricOutcome::NoInterfaceRow)) => {
+            if interface_resolves() {
+                warn!(?verdict, "hole-tun has no IPv6 interface row; IPv6 metric not set");
+                return Ok(());
+            }
+            return Err(DispatcherStartError::DeviceLost(Box::new(std::io::Error::other(
+                "hole-tun has no IPv6 interface row",
+            ))));
+        }
+        (Family::V4, Err(e)) => std::io::Error::other(format!("failed to set hole-tun's IPv4 interface metric: {e}")),
+        (Family::V6, Err(e)) => std::io::Error::other(format!("failed to set hole-tun's IPv6 interface metric: {e}")),
+    };
+    if interface_resolves() {
+        Err(failure.into())
+    } else {
+        Err(DispatcherStartError::DeviceLost(Box::new(failure)))
     }
 }
 

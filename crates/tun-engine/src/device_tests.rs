@@ -12,8 +12,8 @@ fn interface_index_from_accepts_a_positive_index() {
 #[skuld::test]
 fn interface_index_from_rejects_a_negative_index() {
     let err = interface_index_from(Ok(-1)).unwrap_err();
-    let DeviceError::Ipv6Assign { message, .. } = &err else {
-        panic!("expected Ipv6Assign, got {err:?}");
+    let DeviceError::InterfaceIndex { message } = &err else {
+        panic!("expected InterfaceIndex, got {err:?}");
     };
     assert!(
         message.contains("-1"),
@@ -28,21 +28,64 @@ fn interface_index_from_rejects_a_negative_index() {
 fn interface_index_from_rejects_the_zero_sentinel() {
     let err = interface_index_from(Ok(0)).unwrap_err();
     assert!(
-        matches!(err, DeviceError::Ipv6Assign { .. }),
-        "expected Ipv6Assign, got {err:?}"
+        matches!(err, DeviceError::InterfaceIndex { .. }),
+        "expected InterfaceIndex, got {err:?}"
     );
 }
 
 #[skuld::test]
 fn interface_index_from_carries_a_failed_query_message() {
     let err = interface_index_from(Err("adapter handle closed".into())).unwrap_err();
-    let DeviceError::Ipv6Assign { message, .. } = &err else {
-        panic!("expected Ipv6Assign, got {err:?}");
+    let DeviceError::InterfaceIndex { message } = &err else {
+        panic!("expected InterfaceIndex, got {err:?}");
     };
     assert!(
         message.contains("adapter handle closed"),
         "the driver's own message survives: {message}"
     );
+}
+
+/// A failed index read is reported as what it is, not as an IPv6 assignment on a made-up interface `0`.
+#[skuld::test]
+fn interface_index_from_names_the_index_read_in_its_message() {
+    let err = interface_index_from(Err("The system cannot find the file specified. (os error 2)".into())).unwrap_err();
+    let text = err.to_string();
+    assert!(text.contains("interface index"), "got {text:?}");
+    assert!(
+        !text.contains("IPv6"),
+        "the index read is not an IPv6 assignment: {text:?}"
+    );
+}
+
+// A post-create step's failure ----------------------------------------------------------------------------------------
+
+/// The adapter was deleted while the build held it: its interface no longer resolves, so the step's failure is the
+/// device's loss, and the step's own error is kept beneath it.
+#[skuld::test]
+fn a_step_failure_over_a_deleted_interface_is_the_device_lost() {
+    let step = DeviceError::Ipv6Assign {
+        index: 10,
+        message: "ConvertInterfaceIndexToLuid failed with Win32 error 2".into(),
+    };
+    let err = lost_if_deleted(step, || false);
+    let DeviceError::Lost(inner) = &err else {
+        panic!("expected Lost, got {err:?}");
+    };
+    assert!(
+        matches!(**inner, DeviceError::Ipv6Assign { index: 10, .. }),
+        "got {inner:?}"
+    );
+}
+
+/// A step that fails over an interface the OS still has is that step's failure, never a lost device: a lost device
+/// starts again, and a persistent failure would then start again forever.
+#[skuld::test]
+fn a_step_failure_over_a_live_interface_is_the_step_failure() {
+    let step = DeviceError::InterfaceIndex {
+        message: "the TUN reported interface index 0; real indices start at 1".into(),
+    };
+    let err = lost_if_deleted(step, || true);
+    assert!(matches!(err, DeviceError::InterfaceIndex { .. }), "got {err:?}");
 }
 
 /// An empty `Requested` name is still rejected before any OS call — the

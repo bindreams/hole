@@ -146,3 +146,45 @@ async fn cancel_during_phase_5_preempts_the_device_build() {
     // Let the detached blocking thread finish so the runtime can shut down.
     release_tx.send(()).expect("the parked build is still receiving");
 }
+
+// metric_step =========================================================================================================
+
+/// What one family's metric call means for the start, for each answer the OS can give and whether the TUN's interface
+/// still resolves then. Windows stops resolving a deleted adapter's alias at once, while the start still holds it.
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn metric_step_decides_the_start_from_the_outcome_and_the_interface() {
+    use tun_engine::net::metric::{Family, MetricOutcome};
+
+    #[derive(Debug, PartialEq)]
+    enum Expect {
+        Continues,
+        Fails,
+        DeviceLost,
+    }
+    let failed = || Err(std::io::Error::from_raw_os_error(1168));
+    let rows: [(Family, std::io::Result<MetricOutcome>, bool, Expect); 10] = [
+        (Family::V4, Ok(MetricOutcome::Applied), false, Expect::Continues),
+        (Family::V4, Ok(MetricOutcome::NoInterfaceRow), true, Expect::Fails),
+        (Family::V4, Ok(MetricOutcome::NoInterfaceRow), false, Expect::DeviceLost),
+        (Family::V4, failed(), true, Expect::Fails),
+        (Family::V4, failed(), false, Expect::DeviceLost),
+        (Family::V6, Ok(MetricOutcome::Applied), false, Expect::Continues),
+        // A host without an IPv6 stack: logged, and the start goes on.
+        (Family::V6, Ok(MetricOutcome::NoInterfaceRow), true, Expect::Continues),
+        // A deleted adapter: the start must not go on over it.
+        (Family::V6, Ok(MetricOutcome::NoInterfaceRow), false, Expect::DeviceLost),
+        (Family::V6, failed(), true, Expect::Fails),
+        (Family::V6, failed(), false, Expect::DeviceLost),
+    ];
+    for (family, outcome, resolves, expect) in rows {
+        let row = format!("{family:?} {outcome:?} resolves={resolves}");
+        let got = match metric_step(family, outcome, Some(Assigned::Address), || resolves) {
+            Ok(()) => Expect::Continues,
+            Err(DispatcherStartError::DeviceLost(_)) => Expect::DeviceLost,
+            Err(DispatcherStartError::Io(_)) => Expect::Fails,
+            Err(other) => panic!("{row}: a metric step returns no {other:?}"),
+        };
+        assert_eq!(got, expect, "{row}");
+    }
+}
