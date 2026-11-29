@@ -14,7 +14,7 @@ from support import run_bounded
 PROCESS_CREATION = "{0CCE922B-69AE-11D9-BED3-505054503030}"
 
 SAVED = REPO_ROOT / "target" / ".hole-audit-settings-saved-by-the-msi-test-harness"
-# A save that did not finish: it changed nothing on the machine.
+# A save that did not finish, or the remains of a restore that did: nothing on the machine depends on it.
 _PARTIAL = SAVED.with_name(SAVED.name + ".partial")
 _POLICY = "audit-policy.csv"
 _COMMAND_LINES = "command-lines.json"
@@ -26,7 +26,7 @@ _INCLUDE_COMMAND_LINE = "ProcessCreationIncludeCmdLine_Enabled"
 
 def auditpol(*args: str, phase: str) -> str:
     # `auditpol` writes in the OEM code page.
-    return run_bounded(["auditpol", *args], phase, encoding="oem")
+    return run_bounded(["auditpol", *args], phase, check=True, encoding="oem").stdout
 
 
 def save() -> None:
@@ -35,10 +35,11 @@ def save() -> None:
         f"an earlier run's audit settings are still saved at {SAVED}: run `cargo xtask run hole-msi-cleanup` to put "
         "them back"
     )
+    command_lines = _read_command_line_setting()
     if _PARTIAL.exists():
         shutil.rmtree(_PARTIAL)
     _PARTIAL.mkdir(parents=True)
-    (_PARTIAL / _COMMAND_LINES).write_text(json.dumps(_read_command_line_setting()))
+    (_PARTIAL / _COMMAND_LINES).write_text(json.dumps(command_lines))
     auditpol("/backup", f"/file:{_PARTIAL / _POLICY}", phase="saving the audit policy")
     _PARTIAL.rename(SAVED)
 
@@ -61,7 +62,9 @@ def restore() -> None:
         return
     _write_command_line_setting(json.loads((SAVED / _COMMAND_LINES).read_text()))
     auditpol("/restore", f"/file:{SAVED / _POLICY}", phase="putting back the audit policy")
-    shutil.rmtree(SAVED)
+    # Renamed first, so an interrupted delete leaves no half of a save to put back.
+    SAVED.rename(_PARTIAL)
+    shutil.rmtree(_PARTIAL)
 
 
 def _read_command_line_setting() -> dict:
@@ -77,6 +80,10 @@ def _read_command_line_setting() -> dict:
             data, kind = winreg.QueryValueEx(key, _INCLUDE_COMMAND_LINE)
         except FileNotFoundError:
             return {"key": True, "value": None}
+    assert kind == winreg.REG_DWORD, (
+        f"HKLM\\{_AUDIT_KEY}\\{_INCLUDE_COMMAND_LINE} is registry type {kind}, not REG_DWORD: the harness saves only "
+        "a DWORD, so set or delete it by hand"
+    )
     return {"key": True, "value": [data, kind]}
 
 

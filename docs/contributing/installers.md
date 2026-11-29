@@ -130,8 +130,8 @@ The machine must bind IPv6 on the tunnel's adapter: where it does not, the produ
 and the case fails on its route check.
 
 The last install before the upgrade checks what the person waits on
-({src}`msi-installer/tests/installed/test_bridge_children.py`): the installed `hole.exe` starts no `powershell.exe`, no
-`pnputil.exe` and no `netsh wfp` command from a `HoleBridge` service start, through the user's first request, until the
+({src}`msi-installer/tests/installed/test_bridge_children.py`): the installed `hole.exe` starts no `powershell.exe` or `pwsh.exe`,
+no `pnputil.exe` and no `netsh wfp` command from a `HoleBridge` service start, through the user's first request, until the
 bridge answers the user's `hole proxy stop` of a full tunnel and then of a SOCKS-only proxy. The module turns on
 process-creation auditing with command lines and reads the Security log (event 4688). It saves the machine's audit
 settings under `target\` first and puts them back afterwards; after an interrupted run, `hole-msi-cleanup` puts them

@@ -42,7 +42,7 @@ MSIEXEC_LOG_STEM = "msi-bridge-children"
 # Both the bridge and the `hole` CLI: neither starts the programs below.
 HOLE_EXE = BIN_DIR / "hole.exe"
 # Image names, compared case-insensitively, that the bridge may never start.
-FORBIDDEN = ("powershell.exe", "pnputil.exe")
+FORBIDDEN = ("powershell.exe", "pwsh.exe", "pnputil.exe")
 
 # Failure bound on the Security log recording the test's own process: auditing that does not take never records it.
 AUDIT_RECORD_SECONDS = 2 * 60
@@ -136,7 +136,8 @@ try {
 
 
 def _pwsh(script: str, phase: str, env: dict[str, str]) -> str:
-    return run_bounded(["pwsh", "-NoProfile", "-NonInteractive", "-Command", script], phase, env=env)
+    command = ["pwsh", "-NoProfile", "-NonInteractive", "-Command", script]
+    return run_bounded(command, phase, check=True, env={**os.environ, **env}).stdout
 
 
 def newest_record() -> int:
@@ -181,7 +182,7 @@ def created_until_now(after: int) -> list[Created]:
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
         end = Path(folder) / f"hole-bridge-children-end-{uuid.uuid4().hex}.exe"
         shutil.copyfile(Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe", end)
-        run_bounded([str(end), "/d", "/c", "exit 0"], "the test's own end process")
+        run_bounded([str(end), "/d", "/c", "exit 0"], "the test's own end process", check=True)
     deadline = time.monotonic() + AUDIT_RECORD_SECONDS
     while True:
         read = read_after(after)

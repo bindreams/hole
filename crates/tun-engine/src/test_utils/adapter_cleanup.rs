@@ -40,6 +40,7 @@ fn build_remove_adapter_script(tun_name: &str) -> String {
 /// Failures are logged, never returned: the caller is already tearing down.
 #[cfg(target_os = "windows")]
 pub fn remove_adapter(tun_name: &str) {
+    use std::os::windows::process::CommandExt;
     use tracing::{debug, warn};
 
     // The callers' names share no prefix, so the one checkable invariant is a
@@ -53,8 +54,11 @@ pub fn remove_adapter(tun_name: &str) {
 
     let ps = build_remove_adapter_script(tun_name);
 
+    // So a test run from a process with no console opens no window.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let result = std::process::Command::new("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+        .creation_flags(CREATE_NO_WINDOW)
         .output();
 
     match result {
