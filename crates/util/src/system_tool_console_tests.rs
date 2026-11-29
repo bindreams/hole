@@ -17,7 +17,7 @@ use windows::Win32::System::Diagnostics::ToolHelp::{
 };
 use windows::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
-use crate::system_tool::{SystemPowershell, SystemTool};
+use crate::system_tool::SystemTool;
 
 /// The creation time of the process behind `handle`, in 100 ns ticks.
 ///
@@ -144,10 +144,4 @@ fn a_child_without_the_flag_inherits_the_console_and_owns_no_console_host() {
 fn a_system_tool_command_owns_a_windowless_console() {
     let cmd = SystemTool::Netsh.command().unwrap();
     assert!(child_owns_a_console_host(cmd, "help\r\n", ""));
-}
-
-#[skuld::test]
-fn a_system_powershell_command_owns_a_windowless_console() {
-    let cmd = SystemPowershell::command("[Console]::Out.WriteLine('up'); [Console]::In.ReadLine() | Out-Null").unwrap();
-    assert!(child_owns_a_console_host(cmd, "", "\r\n"));
 }

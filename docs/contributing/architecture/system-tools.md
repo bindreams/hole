@@ -28,12 +28,10 @@ tool started without the flag would open a visible console window.
 
 ### PowerShell
 
-A root PowerShell is deliberately not a `SystemTool` variant. Its module autoload reads `PSModulePath`, whose default begins
-with the invoking user's writable `Documents\WindowsPowerShell\Modules`, so a cmdlet resolved from there would run a planted
-module as SYSTEM or an administrator. `SystemPowershell::command(script)` is the only constructor, so a PowerShell without
-the module pin cannot be written. It sets `PSModulePath` to the system module directory in the child's environment, and
-prepends an assignment of the same value to every script. Both are needed: PowerShell rebuilds an inherited value that equals
-the machine's, with the user's directory in front, and autoload reads `$env:PSModulePath` as the script left it.
+PowerShell is not a `SystemTool`, and no production code starts it. A root PowerShell autoloads cmdlets from
+`PSModulePath`, whose default begins with the invoking user's writable `Documents\WindowsPowerShell\Modules`, so it
+would run a module planted there as SYSTEM or an administrator. With no sanctioned constructor, the process bans below
+refuse one in production code.
 
 ## What the compiler refuses
 

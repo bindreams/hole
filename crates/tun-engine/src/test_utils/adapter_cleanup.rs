@@ -7,6 +7,8 @@
 //! Idempotent: no-op if the adapter is already gone. Requires admin privileges. On macOS the utun adapter is released
 //! when its file descriptor closes, so this is a no-op there.
 
+#![allow(clippy::disallowed_methods)] // attended test: bare-name host tools
+
 /// Build the PowerShell script [`remove_adapter`] executes. Extracted so the
 /// escaping is unit-testable without spawning PowerShell or touching a real
 /// adapter. `cfg`-gated to Windows-or-test rather than bare `windows`: its
@@ -39,7 +41,6 @@ fn build_remove_adapter_script(tun_name: &str) -> String {
 #[cfg(target_os = "windows")]
 pub fn remove_adapter(tun_name: &str) {
     use tracing::{debug, warn};
-    use util::system_tool::SystemPowershell;
 
     // The callers' names share no prefix, so the one checkable invariant is a
     // non-empty name: an empty one turns the glob below into `'*'` and deletes
@@ -52,7 +53,9 @@ pub fn remove_adapter(tun_name: &str) {
 
     let ps = build_remove_adapter_script(tun_name);
 
-    let result = SystemPowershell::command(&ps).and_then(|mut c| c.output());
+    let result = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+        .output();
 
     match result {
         Ok(out) if out.status.success() => {

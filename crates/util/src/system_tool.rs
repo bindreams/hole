@@ -6,9 +6,9 @@
 //! *current directory* before System32 (see
 //! <https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-createprocessw>,
 //! "lpApplicationName"). [`SystemTool::command`] is the only way to build a
-//! `Command` for these tools, and its program is always an absolute path. A root
-//! PowerShell is the one tool that is not a [`SystemTool`]: it needs a script
-//! that confines its module path, so `SystemPowershell` (Windows) builds it.
+//! `Command` for these tools, and its program is always an absolute path.
+//! PowerShell is not one of them: no production code starts it, and a root one
+//! would autoload cmdlets from a module directory the invoking user can write.
 //!
 //! The Windows directory is read from the OS (`GetSystemDirectoryW`), never
 //! assumed to be `C:\Windows` and never replaced by a bare name when the read
@@ -132,58 +132,6 @@ mod tools {
         command.creation_flags(CREATE_NO_WINDOW);
     }
 
-    /// The system `powershell.exe`. Not a [`SystemTool`]: a
-    /// root PowerShell autoloads cmdlets from `PSModulePath`, whose default
-    /// begins with the invoking user's writable
-    /// `Documents\WindowsPowerShell\Modules`, so it may only be built together
-    /// with the script that confines that path, and [`command`](Self::command)
-    /// is its only constructor.
-    pub struct SystemPowershell;
-
-    impl SystemPowershell {
-        /// The absolute path of `powershell.exe`.
-        ///
-        /// # Errors
-        ///
-        /// When `GetSystemDirectoryW` fails (see
-        /// [`SystemTool::path`](super::SystemTool::path)).
-        pub fn path() -> io::Result<PathBuf> {
-            Ok(system_directory()?
-                .join("WindowsPowerShell")
-                .join("v1.0")
-                .join("powershell.exe"))
-        }
-
-        /// `powershell.exe -NoProfile -Command <script>`, where the script first
-        /// sets `$env:PSModulePath` to the system module directory. The child's
-        /// environment carries the same value, but that alone does not hold:
-        /// PowerShell rebuilds an inherited value equal to the machine's with the
-        /// user's writable directory in front, whereas autoload reads
-        /// `$env:PSModulePath` as the script left it.
-        ///
-        /// # Errors
-        ///
-        /// As [`path`](Self::path).
-        #[allow(clippy::disallowed_methods)] // a sanctioned constructor, like `SystemTool::command`
-        pub fn command(script: &str) -> io::Result<Command> {
-            let modules = module_directory()?;
-            let mut command = Command::new(Self::path()?);
-            hide_console_window(&mut command);
-            command
-                .env("PSModulePath", &modules)
-                .args(["-NoProfile", "-Command"])
-                .arg(super::module_path_script(&modules.to_string_lossy(), script));
-            Ok(command)
-        }
-    }
-
-    fn module_directory() -> io::Result<PathBuf> {
-        Ok(system_directory()?
-            .join("WindowsPowerShell")
-            .join("v1.0")
-            .join("Modules"))
-    }
-
     /// The system directory, read once. A failure is not cached: the next call
     /// asks the OS again.
     fn system_directory() -> io::Result<&'static PathBuf> {
@@ -238,9 +186,6 @@ mod tools {
 pub use tools::SystemTool;
 
 #[cfg(windows)]
-pub use tools::SystemPowershell;
-
-#[cfg(windows)]
 #[cfg(test)]
 pub(crate) use tools::{cached_system_directory, read_system_directory};
 
@@ -289,28 +234,6 @@ impl SystemTool {
         }
         out
     }
-}
-
-/// `script` preceded by an assignment of `$env:PSModulePath`.
-#[cfg(any(windows, test))]
-fn module_path_script(modules: &str, script: &str) -> String {
-    format!("$env:PSModulePath = {}; {script}", powershell_literal(modules))
-}
-
-/// `text` as a PowerShell single-quoted string. PowerShell treats U+2018..U+201B
-/// as single quotes too, so each is doubled along with the ASCII one.
-#[cfg(any(windows, test))]
-fn powershell_literal(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 2);
-    out.push('\'');
-    for c in text.chars() {
-        out.push(c);
-        if matches!(c, '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}') {
-            out.push(c);
-        }
-    }
-    out.push('\'');
-    out
 }
 
 #[cfg(test)]
