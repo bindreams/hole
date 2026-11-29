@@ -137,7 +137,7 @@ impl RecordKey {
 
 /// Whether `error` says the key or value is not there (`ERROR_FILE_NOT_FOUND`,
 /// what `RegOpenKeyEx` and `RegQueryValueEx` answer for either).
-pub(super) fn missing(error: &Error) -> bool {
+pub(crate) fn missing(error: &Error) -> bool {
     win32_code_of_hresult(error.code().0) == ERROR_FILE_NOT_FOUND.0
 }
 
