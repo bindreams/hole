@@ -2,7 +2,8 @@
 //! judgement rests on: `DeleteIpForwardEntry2` answers `ERROR_NOT_FOUND` for a route that is not there and for a LUID
 //! no interface has; `CreateIpForwardEntry2` writes nothing to the persistent store, answers
 //! `ERROR_OBJECT_ALREADY_EXISTS` for a route identical to one in the table, and adds a second route for the same
-//! interface and prefix through another next hop.
+//! interface and prefix through another next hop. An IPv6 route through a link-local next hop goes in and comes out
+//! with the next hop named without a scope: the LUID names its interface, as the IPv6 server bypass does.
 //!
 //! Runs on the elevated `tun` lane only (creating a wintun adapter and adding routes need elevation). Isolation is
 //! `serial = TUN` plus `.config/nextest.toml`'s `global_net_state` group. COUPLED NAMES: each test name carries
@@ -14,7 +15,7 @@
 
 #![allow(clippy::disallowed_methods)] // attended test: reads the persistent store through netsh
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::process::Command;
 
 use smoltcp::wire::IpCidr;
@@ -37,8 +38,11 @@ const PROBES: [&str; 2] = ["203.0.113.0/24", "2001:db8:1416::/48"];
 /// RFC 5737 TEST-NET-2: the persistent route that shows the persistent-store read can see one.
 const PERSISTENT_PROBE: &str = "198.51.100.0/24";
 /// Next hops on the adapter's own `10.255.240.0/24`.
-const NEXT_HOP: Ipv4Addr = Ipv4Addr::new(10, 255, 240, 2);
-const OTHER_HOP: Ipv4Addr = Ipv4Addr::new(10, 255, 240, 3);
+const NEXT_HOP: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 255, 240, 2));
+const OTHER_HOP: IpAddr = IpAddr::V4(Ipv4Addr::new(10, 255, 240, 3));
+/// Link-local next hops, the form an IPv6 router's address takes in a default route.
+const LINK_LOCAL_HOP: IpAddr = IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 2));
+const OTHER_LINK_LOCAL_HOP: IpAddr = IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 3));
 /// IfType 0 is reserved: no interface ever has a LUID of that type.
 const NEVER_A_LUID: u64 = 0x0000_0000_0000_0001;
 
@@ -67,11 +71,19 @@ fn runtime() -> tokio::runtime::Runtime {
         .expect("HARNESS: build tokio runtime")
 }
 
-fn op(luid: u64, destination: &str, next_hop: Option<Ipv4Addr>) -> RouteOp {
+fn op(luid: u64, destination: &str, next_hop: Option<IpAddr>) -> RouteOp {
     RouteOp {
         luid,
         destination: destination.parse().expect("literal"),
-        next_hop: next_hop.map(IpAddr::V4),
+        next_hop,
+    }
+}
+
+/// Another next hop of `hop`'s family.
+fn other_hop(hop: IpAddr) -> IpAddr {
+    match hop {
+        IpAddr::V4(_) => OTHER_HOP,
+        IpAddr::V6(_) => OTHER_LINK_LOCAL_HOP,
     }
 }
 
@@ -204,8 +216,11 @@ fn route_table_global_net_state_adds_and_deletes_a_route_on_its_interface_in_the
         }
 
         let on_link = PROBES.map(|prefix| op(luid, prefix, None));
-        let via = op(luid, PROBES[0], Some(NEXT_HOP));
-        for route in on_link.iter().chain([&via]) {
+        let via = [
+            op(luid, PROBES[0], Some(NEXT_HOP)),
+            op(luid, PROBES[1], Some(LINK_LOCAL_HOP)),
+        ];
+        for route in on_link.iter().chain(&via) {
             assert!(!in_active_table(route), "{route} before its add");
             let added = exec_one(route, FatalPhase::Setup);
             assert!(
@@ -218,14 +233,14 @@ fn route_table_global_net_state_adds_and_deletes_a_route_on_its_interface_in_the
                 "{route}: CreateIpForwardEntry2 wrote the route to the persistent store"
             );
 
-            if route.next_hop.is_some() {
-                let other = op(luid, PROBES[0], Some(OTHER_HOP));
+            if let Some(hop) = route.next_hop {
+                let other = RouteOp {
+                    next_hop: Some(other_hop(hop)),
+                    ..route.clone()
+                };
                 let judged = exec_teardown(&delete_command(&other), BestEffortPhase::Teardown);
                 assert!(judged.is_ok(), "{other}: no such route, so none is left: {judged:?}");
-                assert!(
-                    in_active_table(route),
-                    "{route}: a delete through {OTHER_HOP} removed it"
-                );
+                assert!(in_active_table(route), "{route}: the delete of {other} removed it");
             }
 
             let deleted = exec_teardown(&delete_command(route), BestEffortPhase::Teardown);

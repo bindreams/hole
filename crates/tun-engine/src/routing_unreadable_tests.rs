@@ -612,7 +612,7 @@ fn routes_over(
             installed,
             ..persisted_with_no_routes()
         },
-        &[],
+        Vec::new(),
     ))
 }
 
@@ -867,7 +867,6 @@ fn a_checkpoint_that_could_not_be_written_is_not_blamed_on_a_route_command() {
 fn a_failed_route_command_is_reported_as_that_command() {
     let failure = SetupFailure::Command(RouteCommandError {
         program: "route".into(),
-        id: RouteId::ServerBypass,
         index: 0,
         total: 9,
         failure: CommandFailure::Exit(1),

@@ -1803,9 +1803,8 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         let tun_identity = tun_engine::TunIdentity::synthetic(0xFEED, WINDOWS_TUN_ALIAS);
 
         // The TUN's IPv6 verdict, read from the dispatcher because `Engine::build` has consumed the
-        // device. Logged only. The probe of the TUN's own name decides whether the route runner stops at a
-        // failed IPv6 split, but `SystemRouting::install` fails the start on any missing planned route, an
-        // IPv6 split included (open, bindreams/hole#1299).
+        // device. Logged only. The probe of the TUN's own name decides whether a failed IPv6 split stops the
+        // start.
         let tun_ipv6 = session.dispatcher.as_ref().and_then(|d| d.ipv6_assigned());
 
         // Phase 6: cancel checkpoint before routing.install (sync; mid-

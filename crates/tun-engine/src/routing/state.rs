@@ -24,7 +24,7 @@ use super::{planned_routes, RouteId};
 
 // Types ===============================================================================================================
 
-/// The IPv4 server-bypass route's form when this record's own routes went
+/// The server-bypass route's form when this record's own routes went
 /// in — [`crate::gateway::NextHop`] at install time, persisted so a later
 /// teardown (possibly a different process, after a crash) rebuilds the
 /// matching delete command instead of guessing.
