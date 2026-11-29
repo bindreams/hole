@@ -2263,6 +2263,8 @@ fn platform_setup_commands(
     tun_ipv6_available: bool,
 ) -> Vec<SetupCommand> {
     let ipv6 = tun_ipv6_available;
+    // Every netsh add is `store=active`. netsh defaults to `persistent`, and a persistent route outlives a crash on
+    // the adapter the crash left as a phantom, then comes back with the next adapter of that name.
     let mut cmds = vec![
         // IPv4 low half: 0.0.0.0/1 via TUN
         SetupCommand::fatal(
@@ -2275,6 +2277,7 @@ fn platform_setup_commands(
                 "route".into(),
                 "0.0.0.0/1".into(),
                 tun_name.into(),
+                "store=active".into(),
             ],
         ),
         // IPv4 high half: 128.0.0.0/1 via TUN
@@ -2288,6 +2291,7 @@ fn platform_setup_commands(
                 "route".into(),
                 "128.0.0.0/1".into(),
                 tun_name.into(),
+                "store=active".into(),
             ],
         ),
         // IPv6 low half: ::/1 via TUN
@@ -2301,6 +2305,7 @@ fn platform_setup_commands(
                 "route".into(),
                 "::/1".into(),
                 tun_name.into(),
+                "store=active".into(),
             ],
             fatal: ipv6,
         },
@@ -2315,6 +2320,7 @@ fn platform_setup_commands(
                 "route".into(),
                 "8000::/1".into(),
                 tun_name.into(),
+                "store=active".into(),
             ],
             fatal: ipv6,
         },
@@ -2327,8 +2333,6 @@ fn platform_setup_commands(
         let (tool, args) = match (server_ip, gateway.next_hop) {
             // On-link has no gateway to name, so the route names the interface; only
             // `netsh interface ip` can do that, unlike the gateway form's `route add`.
-            // `store=active`: netsh defaults to `persistent`, which would outlive the
-            // session and uninstall.
             (IpAddr::V4(_), NextHop::OnLink) => (
                 SystemTool::Netsh,
                 vec![
@@ -2360,6 +2364,7 @@ fn platform_setup_commands(
                     "route".into(),
                     format!("{server_ip}/128"),
                     gateway.interface_name.clone(),
+                    "store=active".into(),
                 ],
             ),
         };
