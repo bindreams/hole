@@ -14,12 +14,6 @@ from enum import Enum
 from pathlib import Path
 
 import pytest
-import pywintypes
-import win32api
-import win32con
-import win32event
-import win32process
-import win32security
 from member import ADMINISTRATORS_SID
 from support import (
     BIN_DIR,
@@ -49,6 +43,10 @@ class Dashboard:
     """
 
     def __init__(self, pid: int):
+        import pywintypes  # Windows only
+        import win32api
+        import win32con
+
         self.pid = pid
         try:
             self._handle = win32api.OpenProcess(
@@ -59,6 +57,8 @@ class Dashboard:
 
     def is_elevated(self) -> bool:
         """Whether its token has Administrators enabled."""
+        import win32security  # Windows only
+
         token = win32security.OpenProcessToken(self._handle, win32security.TOKEN_QUERY)
         groups = win32security.GetTokenInformation(token, win32security.TokenGroups)
         return any(
@@ -69,6 +69,9 @@ class Dashboard:
 
     def exited_at(self) -> datetime | None:
         """When it exited, `None` while it runs."""
+        import win32event  # Windows only
+        import win32process
+
         if win32event.WaitForSingleObject(self._handle, 0) != win32event.WAIT_OBJECT_0:
             return None
         return win32process.GetProcessTimes(self._handle)["ExitTime"]
