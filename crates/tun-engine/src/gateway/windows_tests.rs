@@ -1,6 +1,6 @@
 #![allow(clippy::disallowed_methods)] // attended test: bare-name host tools
 use super::*;
-use crate::GLOBAL_NET_STATE;
+use crate::{GLOBAL_NET_STATE, TUN};
 use std::net::{IpAddr, Ipv4Addr};
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{
@@ -189,10 +189,12 @@ fn luid(if_type: u32, net_luid_index: u64) -> u64 {
     (u64::from(if_type) << 48) | (net_luid_index << 24)
 }
 
-/// `IF_TYPE_SOFTWARE_LOOPBACK`, `IF_TYPE_ETHERNET_CSMACD` and `IF_TYPE_PROP_VIRTUAL` (wintun), as `ifdef.h` numbers them.
+/// `IF_TYPE_SOFTWARE_LOOPBACK`, `IF_TYPE_ETHERNET_CSMACD`, `IF_TYPE_PROP_VIRTUAL` (wintun) and `IF_TYPE_TUNNEL`, as
+/// `ifdef.h` numbers them.
 const LOOPBACK: u32 = 24;
 const ETHERNET: u32 = 6;
 const WINTUN: u32 = 53;
+const TUNNEL: u32 = 131;
 
 /// `DisabledComponents` values, from Microsoft's "Configure IPv6 for advanced users" (KB 929852).
 const DISABLE_ALL: u32 = 0xFF;
@@ -222,44 +224,74 @@ fn a_host_with_ipv6_disabled_reads_disabled() {
     }
 }
 
-/// IPv6 unbound from every adapter, or turned off for only some interface kinds: an adapter added or rebound during
-/// the session gains IPv6, so the table's loopback-only answer is not enough.
+/// `DisabledComponents=0x10` after a restart, measured in a VM: IPv6 is off on native interfaces, Hole's adapter among
+/// them, and on for tunnel interfaces. The value decides alone: a tunnel interface holding IPv6 is in the table too.
 #[skuld::test]
-fn a_host_whose_ipv6_is_not_disabled_in_the_registry_reads_enabled() {
-    for value in [
-        ABSENT,
-        Ok(0),
-        Ok(DISABLE_NATIVE),
-        Ok(DISABLE_TUNNEL),
-        Ok(PREFER_IPV4),
-        Ok(0xEE),
-    ] {
-        assert_eq!(
-            host_ipv6_from(Ok(vec![luid(LOOPBACK, 0)]), value),
-            HostIpv6::Enabled,
-            "DisabledComponents {value:x?}"
-        );
+fn a_host_with_ipv6_off_on_native_interfaces_only_reads_native_off() {
+    for value in [DISABLE_NATIVE, DISABLE_NATIVE | PREFER_IPV4, 0x1E] {
+        for table in [
+            Ok(vec![luid(LOOPBACK, 0)]),
+            Ok(vec![luid(LOOPBACK, 0), luid(TUNNEL, 2)]),
+            Err(ERROR_NOT_FOUND),
+            Err(ERROR_NOT_ENOUGH_MEMORY),
+        ] {
+            assert_eq!(
+                host_ipv6_from(table.clone(), Ok(value)),
+                HostIpv6::NativeOff {
+                    disabled_components: value
+                },
+                "DisabledComponents {value:#x}, table {table:?}"
+            );
+        }
     }
 }
 
-/// A `DisabledComponents` that could not be read, or is not a DWORD, is no proof that IPv6 is off.
+/// Loopback is the only IPv6 interface, but `DisabledComponents` does not turn IPv6 off: the value changed since the
+/// restart that put it in effect (or IPv6 is unbound from every adapter). An adapter can gain IPv6 during the session.
+#[skuld::test]
+fn a_host_with_no_ipv6_interface_that_the_registry_does_not_explain_reads_restart_pending() {
+    for (value, disabled_components) in [
+        (ABSENT, None),
+        (Ok(0), Some(0)),
+        (Ok(DISABLE_TUNNEL), Some(DISABLE_TUNNEL)),
+        (Ok(PREFER_IPV4), Some(PREFER_IPV4)),
+        (Ok(0xEE), Some(0xEE)),
+    ] {
+        for table in [
+            Ok(vec![luid(LOOPBACK, 0)]),
+            Ok(Vec::new()),
+            Err(ERROR_NOT_FOUND),
+            Err(ERROR_NOT_SUPPORTED),
+        ] {
+            assert_eq!(
+                host_ipv6_from(table.clone(), value),
+                HostIpv6::RestartPending { disabled_components },
+                "DisabledComponents {value:x?}, table {table:?}"
+            );
+        }
+    }
+}
+
+/// A `DisabledComponents` that could not be read, or is not a DWORD, is no proof that IPv6 is off, nor that it changed.
 #[skuld::test]
 fn a_failed_registry_read_reads_enabled() {
     for status in [ERROR_ACCESS_DENIED, ERROR_UNSUPPORTED_TYPE] {
-        assert_eq!(
-            host_ipv6_from(Ok(vec![luid(LOOPBACK, 0)]), Err(status)),
-            HostIpv6::Enabled,
-            "{status:?}"
-        );
+        for table in [Ok(vec![luid(LOOPBACK, 0)]), Ok(vec![luid(ETHERNET, 1)])] {
+            assert_eq!(
+                host_ipv6_from(table.clone(), Err(status)),
+                HostIpv6::Enabled,
+                "{status:?}, table {table:?}"
+            );
+        }
     }
 }
 
 /// Any interface but loopback holding IPv6, the uplink or not, routed or not, means IPv6 can leave this host. With
-/// `DisabledComponents` set, that is a host not restarted since.
+/// `DisabledComponents` set to turn it off, that is a host not restarted since.
 #[skuld::test]
 fn a_host_with_any_other_ipv6_interface_reads_enabled() {
     for other in [luid(ETHERNET, 1), luid(WINTUN, 3)] {
-        for value in [ABSENT, Ok(DISABLE_ALL)] {
+        for value in [ABSENT, Ok(0), Ok(DISABLE_TUNNEL), Ok(PREFER_IPV4), Ok(DISABLE_ALL)] {
             assert_eq!(
                 host_ipv6_from(Ok(vec![luid(LOOPBACK, 0), other]), value),
                 HostIpv6::Enabled,
@@ -278,11 +310,13 @@ fn a_host_with_any_other_ipv6_interface_reads_enabled() {
 #[skuld::test]
 fn a_failed_table_read_reads_enabled() {
     for status in [ERROR_NOT_ENOUGH_MEMORY, ERROR_INVALID_PARAMETER] {
-        assert_eq!(
-            host_ipv6_from(Err(status), Ok(DISABLE_ALL)),
-            HostIpv6::Enabled,
-            "{status:?}"
-        );
+        for value in [Ok(DISABLE_ALL), ABSENT] {
+            assert_eq!(
+                host_ipv6_from(Err(status), value),
+                HostIpv6::Enabled,
+                "{status:?}, DisabledComponents {value:x?}"
+            );
+        }
     }
 }
 
@@ -366,7 +400,7 @@ fn get_netipinterface_ipv6_indices() -> std::collections::BTreeSet<u32> {
 
 /// `gateway_global_net_state_` prefix + `GLOBAL_NET_STATE`: reads the host's IPv6 interface table twice, and a
 /// concurrent test that creates a TUN would change it in between.
-#[skuld::test(labels = [GLOBAL_NET_STATE])]
+#[skuld::test(labels = [GLOBAL_NET_STATE], serial = TUN)]
 fn gateway_global_net_state_ipv6_interface_read_agrees_with_get_netipinterface() {
     let ours: std::collections::BTreeSet<u32> = ipv6_interface_luids()
         .expect("the IPv6 interface table must be readable on a healthy host")

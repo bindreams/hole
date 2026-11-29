@@ -584,7 +584,9 @@ fn a_checkpoint_that_could_not_be_written_reaches_the_toast_without_a_path() {
         .err();
     });
 
-    let toast = RoutingError::from(SetupFailure::Checkpoint(failure.unwrap())).redacted();
+    let toast = SetupFailure::Checkpoint(failure.unwrap())
+        .into_routing_error(crate::Ipv6Uplink::Routed)
+        .redacted();
     assert_eq!(
         toast,
         format!("route setup failed: the route record could not be written ({kind})")
@@ -855,7 +857,7 @@ fn a_checkpoint_that_could_not_be_written_is_not_blamed_on_a_route_command() {
         kind: std::io::ErrorKind::StorageFull,
     });
 
-    match RoutingError::from(failure) {
+    match failure.into_routing_error(crate::Ipv6Uplink::Routed) {
         RoutingError::RouteSetup(text) => {
             assert_eq!(text, "the route record could not be written (no storage space)");
         }
@@ -865,14 +867,17 @@ fn a_checkpoint_that_could_not_be_written_is_not_blamed_on_a_route_command() {
 
 #[skuld::test]
 fn a_failed_route_command_is_reported_as_that_command() {
-    let failure = SetupFailure::Command(RouteCommandError {
-        program: "route".into(),
-        index: 0,
-        total: 9,
-        failure: CommandFailure::Exit(1),
-    });
+    let failure = SetupFailure::Command {
+        id: RouteId::SplitV4Low,
+        error: RouteCommandError {
+            program: "route".into(),
+            index: 0,
+            total: 9,
+            failure: CommandFailure::Exit(1),
+        },
+    };
 
-    match RoutingError::from(failure) {
+    match failure.into_routing_error(crate::Ipv6Uplink::Routed) {
         RoutingError::RouteSetup(text) => assert_eq!(text, "`route` (command 1 of 9) exited with code 1"),
         other => panic!("expected RouteSetup, got: {other}"),
     }
@@ -883,7 +888,7 @@ fn a_refused_checkpoint_over_an_unreadable_record_is_reported_as_that_record() {
     let path = PathBuf::from("somewhere").join(STATE_FILE_NAME);
     let failure = SetupFailure::Checkpoint(CheckpointFailure::RecordUnreadable { path: path.clone() });
 
-    match RoutingError::from(failure) {
+    match failure.into_routing_error(crate::Ipv6Uplink::Routed) {
         RoutingError::StateUnreadable { path: named } => assert_eq!(named, path),
         other => panic!("expected StateUnreadable, got: {other}"),
     }

@@ -61,15 +61,56 @@ impl RouteId {
     /// without the IPv6 splits.
     pub fn add_is_fatal(self, uplink: Ipv6Uplink) -> bool {
         match (self, uplink) {
-            (RouteId::SplitV4Low, _) => true,
-            (RouteId::SplitV4High, _) => true,
+            (RouteId::SplitV4Low, Ipv6Uplink::StackUnavailable) => true,
+            (RouteId::SplitV4Low, Ipv6Uplink::NativeOff { .. }) => true,
+            (RouteId::SplitV4Low, Ipv6Uplink::RestartPending { .. }) => true,
+            (RouteId::SplitV4Low, Ipv6Uplink::NoRouteNow) => true,
+            (RouteId::SplitV4Low, Ipv6Uplink::Routed) => true,
+            (RouteId::SplitV4High, Ipv6Uplink::StackUnavailable) => true,
+            (RouteId::SplitV4High, Ipv6Uplink::NativeOff { .. }) => true,
+            (RouteId::SplitV4High, Ipv6Uplink::RestartPending { .. }) => true,
+            (RouteId::SplitV4High, Ipv6Uplink::NoRouteNow) => true,
+            (RouteId::SplitV4High, Ipv6Uplink::Routed) => true,
             (RouteId::SplitV6Low, Ipv6Uplink::StackUnavailable) => false,
+            (RouteId::SplitV6Low, Ipv6Uplink::NativeOff { .. }) => true,
+            (RouteId::SplitV6Low, Ipv6Uplink::RestartPending { .. }) => true,
             (RouteId::SplitV6Low, Ipv6Uplink::NoRouteNow) => true,
             (RouteId::SplitV6Low, Ipv6Uplink::Routed) => true,
             (RouteId::SplitV6High, Ipv6Uplink::StackUnavailable) => false,
+            (RouteId::SplitV6High, Ipv6Uplink::NativeOff { .. }) => true,
+            (RouteId::SplitV6High, Ipv6Uplink::RestartPending { .. }) => true,
             (RouteId::SplitV6High, Ipv6Uplink::NoRouteNow) => true,
             (RouteId::SplitV6High, Ipv6Uplink::Routed) => true,
-            (RouteId::ServerBypass, _) => true,
+            (RouteId::ServerBypass, Ipv6Uplink::StackUnavailable) => true,
+            (RouteId::ServerBypass, Ipv6Uplink::NativeOff { .. }) => true,
+            (RouteId::ServerBypass, Ipv6Uplink::RestartPending { .. }) => true,
+            (RouteId::ServerBypass, Ipv6Uplink::NoRouteNow) => true,
+            (RouteId::ServerBypass, Ipv6Uplink::Routed) => true,
+        }
+    }
+
+    /// The error of a failed fatal add of this route, for an uplink whose IPv6 is `uplink`. A refused IPv6 split on a
+    /// host whose `DisabledComponents` explains it names the value; every other failure is the command's own.
+    pub(crate) fn add_failure(self, uplink: Ipv6Uplink, error: RouteCommandError) -> RoutingError {
+        let named = |error: RouteCommandError| match uplink {
+            Ipv6Uplink::NativeOff { disabled_components } => RoutingError::Ipv6NativeOff {
+                disabled_components,
+                source: error,
+            },
+            Ipv6Uplink::RestartPending { disabled_components } => RoutingError::Ipv6RestartPending {
+                disabled_components,
+                source: error,
+            },
+            Ipv6Uplink::StackUnavailable => RoutingError::RouteSetup(error.to_string()),
+            Ipv6Uplink::NoRouteNow => RoutingError::RouteSetup(error.to_string()),
+            Ipv6Uplink::Routed => RoutingError::RouteSetup(error.to_string()),
+        };
+        match self {
+            RouteId::SplitV4Low => RoutingError::RouteSetup(error.to_string()),
+            RouteId::SplitV4High => RoutingError::RouteSetup(error.to_string()),
+            RouteId::SplitV6Low => named(error),
+            RouteId::SplitV6High => named(error),
+            RouteId::ServerBypass => RoutingError::RouteSetup(error.to_string()),
         }
     }
 }
@@ -651,12 +692,15 @@ where
             );
             continue;
         }
-        return Err(SetupFailure::Command(RouteCommandError {
-            program: ROUTE_PROGRAM.to_string(),
-            index,
-            total,
-            failure,
-        }));
+        return Err(SetupFailure::Command {
+            id: cmd.id,
+            error: RouteCommandError {
+                program: ROUTE_PROGRAM.to_string(),
+                index,
+                total,
+                failure,
+            },
+        });
     }
     Ok(present)
 }
@@ -1899,10 +1943,10 @@ impl SystemRouting {
     /// # What the failure path does
     ///
     /// A partially-installed route set is a real state: `setup_routes` is not
-    /// transactional. The path is taken when a fatal setup command fails, or a
-    /// record write before one. A failed non-fatal command does not take it: the
-    /// install succeeds without that route. It does exactly four things, and
-    /// nothing else:
+    /// transactional. The path is taken when a fatal setup command fails, a
+    /// record write before one, or the write that corrects the record after the
+    /// last. A failed non-fatal command does not take it: the install succeeds
+    /// without that route. It does exactly four things, and nothing else:
     ///
     /// 1. issues no further setup commands;
     /// 2. deletes the split routes among exactly the [`RouteId`]s the
@@ -1916,10 +1960,11 @@ impl SystemRouting {
     ///    teardown itself not confirming a delete) stays recorded for the next
     ///    start's crash recovery to retry, as
     ///    docs/contributing/architecture/route-failure-policy.md describes;
-    /// 4. returns `Err(InstallFailure)` with `RoutingError::RouteSetup` and the
-    ///    bypass guard if the bypass went in, or `StateUnreadable` over an
-    ///    unreadable record. No split guard is constructed, so no caller can
-    ///    report the tunnel up.
+    /// 4. returns `Err(InstallFailure)` with the bypass guard if the bypass went
+    ///    in, and the error [`RouteId::add_failure`] names for a failed add,
+    ///    `RoutingError::RouteSetup` for a failed write, or `StateUnreadable`
+    ///    over an unreadable record. No split guard is constructed, so no caller
+    ///    can report the tunnel up.
     fn install_with<Rs, Rt>(
         &self,
         tun: &crate::device::TunIdentity,
@@ -1980,7 +2025,7 @@ impl SystemRouting {
             Err(e) => {
                 let bypass = self.rollback_and_record(&installed, persisted, uncertain, teardown_runner);
                 return Err(InstallFailure {
-                    error: e.into(),
+                    error: e.into_routing_error(gateway.ipv6),
                     bypass,
                 });
             }
@@ -1991,7 +2036,8 @@ impl SystemRouting {
         let routed = union_ids(&installed, &present);
         // `persisted.installed` names what the file names: a failed narrowing write after the last command left it
         // naming a route that is not this install's. Write once more, so a crash from here on recovers only this
-        // install's routes; if that write fails too, the guards' release corrects the file.
+        // install's routes. If that write fails too, the install fails closed: a tunnel is never reported up over a
+        // record naming another's route.
         // `persisted.stale` carries forward whatever the pre-install sweep still could not confirm gone, handed to the
         // guards' shared record so their drops keep preserving it too.
         let recorded = union_ids(&installed, &uncertain);
@@ -2003,6 +2049,11 @@ impl SystemRouting {
                     error = &e as &dyn std::error::Error,
                     "failed to correct the route record at the end of the install"
                 );
+                let bypass = self.rollback_and_record(&installed, persisted, uncertain, teardown_runner);
+                return Err(InstallFailure {
+                    error: SetupFailure::Checkpoint(e).into_routing_error(gateway.ipv6),
+                    bypass,
+                });
             }
         }
         persisted.installed = recorded;

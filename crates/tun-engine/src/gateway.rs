@@ -28,11 +28,9 @@ pub(crate) use platform::from_sockaddr_inet;
 #[cfg(target_os = "windows")]
 pub(crate) use platform::to_sockaddr_inet;
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 
 use tracing::{debug, warn};
-
-use crate::net::bind_to_interface_v6;
 
 /// The upstream route's form: a real gateway to bypass through, or on-link
 /// (no gateway — the destination is directly reachable off the interface
@@ -81,6 +79,12 @@ pub enum Ipv6Uplink {
     /// IPv6 is disabled on this host, as each platform's `host_ipv6` reads it, so no IPv6 can leave it during the
     /// session.
     StackUnavailable,
+    /// Windows: `DisabledComponents` turns IPv6 off on native interfaces, Hole's adapter among them, and leaves it on
+    /// for tunnel interfaces, which can carry IPv6 out during the session. The uplink reaches no IPv6 destination now.
+    NativeOff { disabled_components: u32 },
+    /// Windows: no interface but loopback has IPv6, yet `DisabledComponents` (`None`: absent) does not turn it off. The
+    /// value changed since Windows started, so an adapter can gain IPv6 during the session.
+    RestartPending { disabled_components: Option<u32> },
     /// The host has IPv6, but the uplink reaches no IPv6 destination now. A route can appear during the session (a
     /// router advertisement).
     NoRouteNow,
@@ -93,6 +97,8 @@ impl Ipv6Uplink {
     pub fn reaches_now(self) -> bool {
         match self {
             Ipv6Uplink::StackUnavailable => false,
+            Ipv6Uplink::NativeOff { .. } => false,
+            Ipv6Uplink::RestartPending { .. } => false,
             Ipv6Uplink::NoRouteNow => false,
             Ipv6Uplink::Routed => true,
         }
@@ -321,43 +327,34 @@ pub fn interface_index_by_name(name: &str) -> std::io::Result<u32> {
 pub(crate) enum HostIpv6 {
     /// No interface can carry IPv6 during the session.
     Disabled,
+    /// See [`Ipv6Uplink::NativeOff`]. Only Windows reads it.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    NativeOff { disabled_components: u32 },
+    /// See [`Ipv6Uplink::RestartPending`]. Only Windows reads it.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    RestartPending { disabled_components: Option<u32> },
     /// IPv6 can leave the host, now or once a route appears.
     Enabled,
 }
 
 /// What IPv6 can do through the uplink at `interface_index` on a host whose IPv6 is `host`. A host with IPv6 disabled
-/// is [`Ipv6Uplink::StackUnavailable`] without a probe; on any other, an uplink that reaches no IPv6 destination now is
-/// [`Ipv6Uplink::NoRouteNow`].
+/// is [`Ipv6Uplink::StackUnavailable`] without a probe. On any other an uplink that reaches an IPv6 destination now is
+/// [`Ipv6Uplink::Routed`], since a value not yet in effect leaves IPv6 working; one that reaches none keeps the host's
+/// reading, [`Ipv6Uplink::NoRouteNow`] for a host with IPv6 enabled.
 fn uplink_ipv6(host: HostIpv6, interface_index: u32) -> Ipv6Uplink {
     match host {
         HostIpv6::Disabled => Ipv6Uplink::StackUnavailable,
-        HostIpv6::Enabled if routes_ipv6(interface_index) => Ipv6Uplink::Routed,
+        HostIpv6::NativeOff { .. } if platform::routes_ipv6(interface_index) => Ipv6Uplink::Routed,
+        HostIpv6::NativeOff { disabled_components } => Ipv6Uplink::NativeOff { disabled_components },
+        HostIpv6::RestartPending { .. } if platform::routes_ipv6(interface_index) => Ipv6Uplink::Routed,
+        HostIpv6::RestartPending { disabled_components } => Ipv6Uplink::RestartPending { disabled_components },
+        HostIpv6::Enabled if platform::routes_ipv6(interface_index) => Ipv6Uplink::Routed,
         HostIpv6::Enabled => Ipv6Uplink::NoRouteNow,
     }
 }
 
-/// Whether an IPv6 destination is reachable through `interface_index` now. A socket that cannot be opened or scoped
-/// to the interface (no IPv6 binding on it) reaches nothing.
-///
-/// A socket probe on both platforms: `connect()` on a UDP socket sends nothing — it is a route lookup **plus
-/// source-address selection** — and `GetBestRoute2` reports the second half separately, so a route-table replacement
-/// is not equivalent on a host that has a route but no usable source address.
-fn routes_ipv6(interface_index: u32) -> bool {
-    let Ok(socket) = socket2::Socket::new(
-        socket2::Domain::IPV6,
-        socket2::Type::DGRAM,
-        Some(socket2::Protocol::UDP),
-    ) else {
-        return false;
-    };
-    if bind_to_interface_v6(&socket, interface_index).is_err() {
-        return false;
-    }
-    let target: std::net::SocketAddrV6 = "[2606:4700:4700::1111]:443".parse().unwrap();
-    socket
-        .connect(&socket2::SockAddr::from(std::net::SocketAddr::V6(target)))
-        .is_ok()
-}
+/// The global IPv6 destination each platform's `routes_ipv6` asks a route and a source address for.
+const IPV6_PROBE_DESTINATION: Ipv6Addr = Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111);
 
 #[cfg(test)]
 #[path = "gateway_tests.rs"]

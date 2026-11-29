@@ -271,6 +271,9 @@ impl From<tun_engine::RoutingError> for ProxyError {
         match e {
             tun_engine::RoutingError::Gateway(s) => ProxyError::Gateway(s),
             tun_engine::RoutingError::RouteSetup(s) => ProxyError::RouteSetup(s),
+            // The runner logged the refused command; the toast says what to change.
+            tun_engine::RoutingError::Ipv6NativeOff { .. } => ProxyError::RouteSetup(e.redacted()),
+            tun_engine::RoutingError::Ipv6RestartPending { .. } => ProxyError::RouteSetup(e.redacted()),
             // The path is in the bridge log (tun-engine logged it); the toast names the file only.
             tun_engine::RoutingError::StateUnreadable { .. } => ProxyError::RouteSetup(e.redacted()),
         }

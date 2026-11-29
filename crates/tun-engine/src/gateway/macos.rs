@@ -16,6 +16,27 @@ pub(super) fn host_ipv6() -> HostIpv6 {
     }
 }
 
+/// Whether an IPv6 destination is reachable through `interface_index` now. A socket that cannot be opened or scoped
+/// to the interface (no IPv6 binding on it) reaches nothing.
+///
+/// `connect()` on a UDP socket sends nothing: it is a route lookup plus source-address selection.
+pub(super) fn routes_ipv6(interface_index: u32) -> bool {
+    let Ok(socket) = socket2::Socket::new(
+        socket2::Domain::IPV6,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    ) else {
+        return false;
+    };
+    if crate::net::bind_to_interface_v6(&socket, interface_index).is_err() {
+        return false;
+    }
+    let target = std::net::SocketAddrV6::new(super::IPV6_PROBE_DESTINATION, 443, 0, 0);
+    socket
+        .connect(&socket2::SockAddr::from(std::net::SocketAddr::V6(target)))
+        .is_ok()
+}
+
 #[cfg(test)]
 #[path = "macos_tests.rs"]
 mod macos_tests;

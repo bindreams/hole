@@ -15,6 +15,30 @@ pub enum RoutingError {
     Gateway(#[source] GatewayError),
     #[error("route setup failed: {0}")]
     RouteSetup(String),
+    /// An IPv6 split refused on a Windows host whose `DisabledComponents` turns IPv6 off on native interfaces only
+    /// ([`Ipv6Uplink::NativeOff`](crate::Ipv6Uplink::NativeOff)): Hole's adapter has no IPv6, and a tunnel interface
+    /// can still carry it out, so the start fails closed.
+    #[error(
+        "IPv6 split refused on a host with IPv6 off on native interfaces only \
+         (DisabledComponents=0x{disabled_components:X}): {source}"
+    )]
+    Ipv6NativeOff {
+        disabled_components: u32,
+        #[source]
+        source: RouteCommandError,
+    },
+    /// An IPv6 split refused on a Windows host whose IPv6 settings changed since it started
+    /// ([`Ipv6Uplink::RestartPending`](crate::Ipv6Uplink::RestartPending)).
+    #[error(
+        "IPv6 split refused on a host whose IPv6 settings changed since Windows started \
+         (DisabledComponents {}): {source}",
+        disabled_components_now(*disabled_components)
+    )]
+    Ipv6RestartPending {
+        disabled_components: Option<u32>,
+        #[source]
+        source: RouteCommandError,
+    },
     /// The route record is newer than this release, corrupt, or its read fails.
     /// It may name routes an earlier run left behind, so nothing is installed
     /// over it and it is left as it is. `Display` names the path: it is for
@@ -27,9 +51,18 @@ fn state_unreadable(record: &dyn std::fmt::Display) -> String {
     format!("the route record {record} cannot be read; it is left as it is, and no route is installed over it")
 }
 
+/// What `DisabledComponents` holds now, after "DisabledComponents ".
+fn disabled_components_now(value: Option<u32>) -> String {
+    match value {
+        Some(value) => format!("is now 0x{value:X}"),
+        None => "is no longer set".to_owned(),
+    }
+}
+
 impl RoutingError {
     /// The text for a toast: `Display`, with the record named by its file name
-    /// instead of its path. One exhaustive match, so a new variant must choose.
+    /// instead of its path, and the IPv6 setting errors told as what to change.
+    /// One exhaustive match, so a new variant must choose.
     ///
     /// `RouteSetup` and `Gateway` text is built path-free at its sources: a
     /// write failure names the `io::ErrorKind` only (`state_op_failed`), and
@@ -38,6 +71,20 @@ impl RoutingError {
         match self {
             RoutingError::Gateway(_) => self.to_string(),
             RoutingError::RouteSetup(_) => self.to_string(),
+            RoutingError::Ipv6NativeOff {
+                disabled_components, ..
+            } => format!(
+                "IPv6 is turned off on network adapters but left on for tunnel adapters (DisabledComponents is \
+                 0x{disabled_components:X} in HKLM\\SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters). Hole's \
+                 adapter cannot carry IPv6, and IPv6 could still leave through a tunnel adapter outside Hole. Set \
+                 DisabledComponents to 0xFF to turn IPv6 off everywhere, or delete it, then restart Windows."
+            ),
+            RoutingError::Ipv6RestartPending {
+                disabled_components, ..
+            } => format!(
+                "IPv6 settings changed since Windows started (DisabledComponents {}). Restart Windows to apply them.",
+                disabled_components_now(*disabled_components)
+            ),
             RoutingError::StateUnreadable { .. } => state_unreadable(&crate::routing::state::STATE_FILE_NAME),
         }
     }
@@ -100,17 +147,24 @@ pub(crate) enum CheckpointFailure {
 /// Why `setup_routes` stopped.
 #[derive(Debug, Error)]
 pub(crate) enum SetupFailure {
-    #[error("{0}")]
-    Command(#[source] RouteCommandError),
+    /// The add of route `id` failed.
+    #[error("{error}")]
+    Command {
+        id: crate::routing::RouteId,
+        #[source]
+        error: RouteCommandError,
+    },
     /// The record of the next command could not be written, so it did not run.
     #[error("{0}")]
     Checkpoint(#[source] CheckpointFailure),
 }
 
-impl From<SetupFailure> for RoutingError {
-    fn from(failure: SetupFailure) -> Self {
-        match failure {
-            SetupFailure::Command(e) => RoutingError::RouteSetup(e.to_string()),
+impl SetupFailure {
+    /// The error of an install through an uplink whose IPv6 is `uplink`: a failed add as
+    /// [`RouteId::add_failure`](crate::routing::RouteId::add_failure) names it.
+    pub(crate) fn into_routing_error(self, uplink: crate::Ipv6Uplink) -> RoutingError {
+        match self {
+            SetupFailure::Command { id, error } => id.add_failure(uplink, error),
             SetupFailure::Checkpoint(e @ CheckpointFailure::Io { .. }) => RoutingError::RouteSetup(e.to_string()),
             SetupFailure::Checkpoint(CheckpointFailure::RecordUnreadable { path }) => {
                 RoutingError::StateUnreadable { path }

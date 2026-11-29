@@ -252,3 +252,44 @@ fn an_interface_that_reaches_no_ipv6_on_a_host_with_ipv6_reads_as_no_route_now()
 fn a_loopback_uplink_reaches_no_global_ipv6_and_reads_as_no_route_now() {
     assert_eq!(uplink_ipv6(HostIpv6::Enabled, 1), Ipv6Uplink::NoRouteNow);
 }
+
+/// On a host whose IPv6 is off on native interfaces only, or changed since Windows started, an uplink that reaches no
+/// IPv6 destination keeps what the host read: a refused IPv6 split is then reported with the setting behind it.
+#[skuld::test]
+fn an_uplink_that_reaches_no_ipv6_keeps_the_hosts_reading() {
+    let readings = [
+        (
+            HostIpv6::NativeOff {
+                disabled_components: 0x10,
+            },
+            Ipv6Uplink::NativeOff {
+                disabled_components: 0x10,
+            },
+        ),
+        (
+            HostIpv6::RestartPending {
+                disabled_components: None,
+            },
+            Ipv6Uplink::RestartPending {
+                disabled_components: None,
+            },
+        ),
+        (
+            HostIpv6::RestartPending {
+                disabled_components: Some(0x20),
+            },
+            Ipv6Uplink::RestartPending {
+                disabled_components: Some(0x20),
+            },
+        ),
+    ];
+    for (host, uplink) in readings {
+        for interface_index in [1, u32::MAX] {
+            assert_eq!(
+                uplink_ipv6(host, interface_index),
+                uplink,
+                "{host:?}, uplink index {interface_index}"
+            );
+        }
+    }
+}

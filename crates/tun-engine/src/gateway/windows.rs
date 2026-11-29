@@ -130,11 +130,42 @@ fn interface_alias(luid: &NET_LUID_LH, interface_index: u32) -> Result<String, G
     Ok(String::from_utf16_lossy(&buf[..len]))
 }
 
+/// Whether a global IPv6 destination is reachable through `interface_index` now: `GetBestRoute2` restricted to that
+/// interface finds a route and an IPv6 source address for it. Any failure, an interface with no IPv6 among them,
+/// reaches nothing.
+pub(super) fn routes_ipv6(interface_index: u32) -> bool {
+    let dest_sa = to_sockaddr_inet(IpAddr::V6(super::IPV6_PROBE_DESTINATION));
+    let mut row = MIB_IPFORWARD_ROW2::default();
+    let mut best_source = SOCKADDR_INET::default();
+    // SAFETY: as in `best_route`; the lookup is scoped to `interface_index`.
+    let status = unsafe {
+        GetBestRoute2(
+            None,
+            interface_index,
+            None,
+            &dest_sa,
+            0,
+            &mut row as *mut MIB_IPFORWARD_ROW2,
+            &mut best_source as *mut SOCKADDR_INET,
+        )
+    };
+    if status != NO_ERROR {
+        debug!(interface_index, status = status.0, "no IPv6 route through the uplink");
+        return false;
+    }
+    // SAFETY: `si_family` is readable from every variant of the union.
+    if unsafe { best_source.si_family } != AF_INET6 {
+        return false;
+    }
+    !from_sockaddr_inet(&best_source).is_unspecified()
+}
+
 // Host IPv6 ===========================================================================================================
 
 /// IPv6 is [`HostIpv6::Disabled`] when `DisabledComponents` turns it off on native and tunnel interfaces and no
 /// interface but loopback has an IPv6 IP interface. The value takes effect, and is undone, only at a restart, so such a
-/// host gains no IPv6 interface during the session; the table shows that the value is in effect.
+/// host gains no IPv6 interface during the session; the table shows that the value is in effect. The other readings
+/// are [`host_ipv6_from`]'s.
 pub(crate) fn host_ipv6() -> HostIpv6 {
     host_ipv6_from(ipv6_interface_luids(), disabled_components())
 }
@@ -189,21 +220,27 @@ pub(crate) fn ipv6_interface_luids() -> Result<Vec<u64>, WIN32_ERROR> {
     }
 }
 
-/// `DisabledComponents` bits that turn IPv6 off on tunnel (0x01) and native (0x10) interfaces, per Microsoft's
-/// "Configure IPv6 for advanced users".
-const DISABLED_TUNNEL_AND_NATIVE: u32 = 0x11;
+/// `DisabledComponents` bit that turns IPv6 off on tunnel interfaces, per Microsoft's "Configure IPv6 for advanced
+/// users".
+const DISABLED_TUNNEL: u32 = 0x01;
+/// `DisabledComponents` bit that turns IPv6 off on native interfaces.
+const DISABLED_NATIVE: u32 = 0x10;
 
-/// Classify a read of `DisabledComponents` and of the IPv6 interface table. A read of either that failed for an
-/// undocumented reason is [`HostIpv6::Enabled`]: it fails closed. For the table, Microsoft documents
-/// `ERROR_NOT_FOUND` ("no IPv6 interface") and `ERROR_NOT_SUPPORTED` ("no IPv6 stack").
+/// Classify a read of `DisabledComponents` and of the IPv6 interface table:
+/// - both bits set: [`HostIpv6::Disabled`] when the table shows the value in effect (no interface but loopback);
+/// - the native bit alone: [`HostIpv6::NativeOff`], whatever the table, which can list a tunnel interface;
+/// - neither, or the tunnel bit alone, or no value: [`HostIpv6::RestartPending`] when the table shows no interface but
+///   loopback, since that is not what the value says.
+///
+/// A read of either that failed for an undocumented reason is [`HostIpv6::Enabled`]: it fails closed. For the table,
+/// Microsoft documents `ERROR_NOT_FOUND` ("no IPv6 interface") and `ERROR_NOT_SUPPORTED` ("no IPv6 stack").
 pub(crate) fn host_ipv6_from(
     table: Result<Vec<u64>, WIN32_ERROR>,
     disabled_components: Result<u32, WIN32_ERROR>,
 ) -> HostIpv6 {
-    match disabled_components {
-        Ok(value) if value & DISABLED_TUNNEL_AND_NATIVE == DISABLED_TUNNEL_AND_NATIVE => {}
-        Ok(_) => return HostIpv6::Enabled,
-        Err(ERROR_FILE_NOT_FOUND) => return HostIpv6::Enabled,
+    let value = match disabled_components {
+        Ok(value) => Some(value),
+        Err(ERROR_FILE_NOT_FOUND) => None,
         Err(status) => {
             warn!(
                 status = status.0,
@@ -211,19 +248,33 @@ pub(crate) fn host_ipv6_from(
             );
             return HostIpv6::Enabled;
         }
+    };
+    let bits = value.map_or(0, |value| value & (DISABLED_TUNNEL | DISABLED_NATIVE));
+    if let Some(value) = value.filter(|_| bits == DISABLED_NATIVE) {
+        return HostIpv6::NativeOff {
+            disabled_components: value,
+        };
     }
-    match table {
-        Ok(luids) if luids.iter().any(|&luid| !is_loopback(luid)) => HostIpv6::Enabled,
-        Ok(_) => HostIpv6::Disabled,
-        Err(ERROR_NOT_FOUND) => HostIpv6::Disabled,
-        Err(ERROR_NOT_SUPPORTED) => HostIpv6::Disabled,
+    let loopback_only = match table {
+        Ok(luids) => luids.iter().all(|&luid| is_loopback(luid)),
+        Err(ERROR_NOT_FOUND) => true,
+        Err(ERROR_NOT_SUPPORTED) => true,
         Err(status) => {
             warn!(
                 status = status.0,
                 "GetIpInterfaceTable(AF_INET6) failed; IPv6 counts as enabled"
             );
-            HostIpv6::Enabled
+            return HostIpv6::Enabled;
         }
+    };
+    if !loopback_only {
+        return HostIpv6::Enabled;
+    }
+    if bits == (DISABLED_TUNNEL | DISABLED_NATIVE) {
+        return HostIpv6::Disabled;
+    }
+    HostIpv6::RestartPending {
+        disabled_components: value,
     }
 }
 

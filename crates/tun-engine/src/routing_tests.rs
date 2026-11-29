@@ -14,7 +14,7 @@ use super::*;
 
 fn command_failure(failure: SetupFailure) -> RouteCommandError {
     match failure {
-        SetupFailure::Command(e) => e,
+        SetupFailure::Command { error, .. } => error,
         other => panic!("expected a failed command, got: {other}"),
     }
 }
@@ -984,6 +984,148 @@ fn a_complete_install_keeps_recorded_a_non_fatal_add_that_never_ran() {
     );
 }
 
+/// An uplink on a host whose `DisabledComponents` is `disabled_components` and turns IPv6 off on native interfaces only.
+fn native_off_gw(disabled_components: u32) -> GatewayInfo {
+    gateway_info(ipv4_gateway(), "en0", Ipv6Uplink::NativeOff { disabled_components })
+}
+
+/// An uplink on a host with no IPv6 interface whose `DisabledComponents` (`disabled_components`) does not turn IPv6 off.
+fn restart_pending_gw(disabled_components: Option<u32>) -> GatewayInfo {
+    gateway_info(
+        ipv4_gateway(),
+        "en0",
+        Ipv6Uplink::RestartPending { disabled_components },
+    )
+}
+
+/// IPv6 off on native interfaces only can still leave through a tunnel interface, and a setting changed since Windows
+/// started can give an adapter IPv6 during the session: the IPv6 splits stay fatal.
+#[skuld::test]
+fn every_setup_command_is_fatal_when_the_registry_explains_the_missing_ipv6() {
+    for gateway in [
+        native_off_gw(0x10),
+        restart_pending_gw(None),
+        restart_pending_gw(Some(0x20)),
+    ] {
+        for cmd in build_setup_commands(&tun("hole-tun"), ipv4_server(), &gateway) {
+            assert!(cmd.fatal, "{cmd:?} on an uplink with {:?}", gateway.ipv6);
+        }
+    }
+}
+
+/// Installs through `gateway` with both IPv6 adds refused; returns the error and the routes the record names after.
+fn install_with_ipv6_refused(gateway: &GatewayInfo) -> (RoutingError, Option<Vec<RouteId>>) {
+    let tmp = tempfile::tempdir().unwrap();
+    let routing = SystemRouting::new(tmp.path().to_path_buf(), None);
+    let seen = RefCell::new(Vec::new());
+    let result = routing.install_with(
+        &tun("hole-tun"),
+        ipv4_server(),
+        gateway,
+        fail_ipv6_splits(&seen),
+        by_words(|_, _| Ok(())),
+    );
+    let failure = match result {
+        Ok(routes) => {
+            // Disarmed: the guards' drops issue REAL route commands.
+            std::mem::forget(routes);
+            panic!(
+                "a refused IPv6 split fails the start on an uplink with {:?}",
+                gateway.ipv6
+            )
+        }
+        Err(failure) => failure,
+    };
+    let record = load_record(tmp.path()).map(|r| r.installed);
+    // Disarmed: the bypass guard's drop issues a REAL route command.
+    std::mem::forget(failure.bypass);
+    (failure.error, record)
+}
+
+/// A refused IPv6 split on a host with IPv6 off on native interfaces only fails the start closed, with an error that
+/// names `DisabledComponents` and how to change it.
+#[skuld::test]
+fn a_refused_ipv6_split_on_a_host_with_ipv6_off_on_native_interfaces_only_names_the_setting() {
+    let (error, record) = install_with_ipv6_refused(&native_off_gw(0x30));
+    assert_eq!(
+        record,
+        Some(vec![RouteId::ServerBypass]),
+        "the rollback deletes the IPv4 splits"
+    );
+    let RoutingError::Ipv6NativeOff {
+        disabled_components,
+        ref source,
+    } = error
+    else {
+        panic!("expected the named error, got {error:?}");
+    };
+    assert_eq!(disabled_components, 0x30);
+    assert_eq!(source.index, 3, "the ::/1 add, command 4 of the phase");
+    assert_eq!(
+        error.redacted(),
+        "IPv6 is turned off on network adapters but left on for tunnel adapters (DisabledComponents is 0x30 in \
+         HKLM\\SYSTEM\\CurrentControlSet\\Services\\Tcpip6\\Parameters). Hole's adapter cannot carry IPv6, and IPv6 \
+         could still leave through a tunnel adapter outside Hole. Set DisabledComponents to 0xFF to turn IPv6 off \
+         everywhere, or delete it, then restart Windows."
+    );
+}
+
+/// A refused IPv6 split on a host whose IPv6 settings changed since Windows started fails the start closed, with an
+/// error that says a restart applies them.
+#[skuld::test]
+fn a_refused_ipv6_split_on_a_host_whose_ipv6_settings_changed_since_windows_started_asks_for_a_restart() {
+    for (disabled_components, now) in [(None, "is no longer set"), (Some(0x20), "is now 0x20")] {
+        let (error, record) = install_with_ipv6_refused(&restart_pending_gw(disabled_components));
+        assert_eq!(
+            record,
+            Some(vec![RouteId::ServerBypass]),
+            "the rollback deletes the IPv4 splits"
+        );
+        let RoutingError::Ipv6RestartPending {
+            disabled_components: named,
+            ref source,
+        } = error
+        else {
+            panic!("expected the named error, got {error:?}");
+        };
+        assert_eq!(named, disabled_components);
+        assert_eq!(source.index, 3, "the ::/1 add, command 4 of the phase");
+        assert_eq!(
+            error.redacted(),
+            format!(
+                "IPv6 settings changed since Windows started (DisabledComponents {now}). Restart Windows to apply them."
+            )
+        );
+    }
+}
+
+/// Only a refused IPv6 split comes from the setting: a refused IPv4 split on the same host keeps the general error.
+#[skuld::test]
+fn a_refused_ipv4_split_keeps_the_general_error_whatever_the_registry_says() {
+    for gateway in [native_off_gw(0x10), restart_pending_gw(None)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let routing = SystemRouting::new(tmp.path().to_path_buf(), None);
+        let result = routing.install_with(
+            &tun("hole-tun"),
+            ipv4_server(),
+            &gateway,
+            |op: &RouteOp, _| {
+                if words(op).iter().any(|a| a == "0.0.0.0/1") {
+                    return Err(CommandFailure::Exit(1));
+                }
+                Ok(AddRouteOutcome::Added)
+            },
+            by_words(|_, _| Ok(())),
+        );
+        let Err(failure) = result else {
+            panic!("a refused IPv4 split fails the start");
+        };
+        assert!(matches!(failure.error, RoutingError::RouteSetup(_)), "{failure:?}");
+        // Disarmed: the bypass guard's drop issues a REAL route command.
+        std::mem::forget(failure.bypass);
+    }
+}
+
 #[skuld::test]
 fn a_host_with_ipv6_aborts_when_an_ipv6_add_fails() {
     let cmds = build_setup_commands(&tun("hole-tun"), ipv4_server(), &ipv4_gw());
@@ -1593,53 +1735,6 @@ fn a_rollback_does_not_record_a_route_already_in_the_table_whose_narrowing_write
     );
 }
 
-/// Every route is already in the table and the write that drops the last of them from the record fails: the stop
-/// removes the record, so no later recovery deletes a route this install did not add.
-#[skuld::test]
-fn a_stop_removes_a_record_a_failed_write_left_naming_a_route_already_in_the_table() {
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
-    let path = dir.join(STATE_FILE_NAME);
-    let routing = SystemRouting::new(dir.to_path_buf(), None);
-    let left_on_disk: RefCell<Option<Vec<u8>>> = RefCell::new(None);
-    // Disarmed: the guards' drops issue REAL route commands.
-    let mut result = ManuallyDrop::new(routing.install_with(
-        &tun("hole-tun"),
-        ipv4_server(),
-        &ipv4_gw(),
-        |op: &RouteOp, _| {
-            if words(op).iter().any(|a| a == "8000::/1") {
-                // The record as this add's pre-command write left it; the narrowing write after it fails.
-                *left_on_disk.borrow_mut() = Some(std::fs::read(&path).unwrap());
-                block_next_save(dir);
-            }
-            Ok(AddRouteOutcome::Present)
-        },
-        by_words(|_, _| unreachable!("a complete install must not roll back")),
-    ));
-    let routes = result
-        .as_mut()
-        .expect("routes already in the table complete the install");
-
-    // A failed write leaves the file it would have replaced.
-    std::fs::remove_dir(&path).unwrap();
-    std::fs::write(&path, left_on_disk.take().unwrap()).unwrap();
-    assert_eq!(
-        load_record(dir).expect("HARNESS: the restored record").installed,
-        [RouteId::SplitV6High],
-        "HARNESS: the record names the route its failed write did not drop"
-    );
-
-    routes
-        .splits
-        .teardown_with(by_words(|_, _| unreachable!("no route is this install's to delete")));
-    assert!(
-        !path.exists(),
-        "the stop leaves a record naming a route this install did not add: {:?}",
-        load_record(dir)
-    );
-}
-
 /// When the event whose message is `message` is logged, puts back at `path` the record `left` holds, in place of the
 /// directory `block_next_save` put there: a failed write leaves the file it would have replaced, and the next one lands.
 struct RestoreOn {
@@ -1724,6 +1819,60 @@ fn an_install_rewrites_a_record_a_failed_write_left_naming_a_route_already_in_th
         record.installed,
         Vec::<RouteId>::new(),
         "the record names a route this install did not add"
+    );
+}
+
+/// Every route is already in the table, the write that drops the last of them from the record fails, and so does the
+/// write that corrects it at the end of the install: the install fails closed instead of reporting a tunnel whose record
+/// names a route it did not add. Its rollback deletes nothing, and once the record can be written it removes it.
+#[skuld::test]
+fn an_install_whose_record_cannot_be_corrected_fails_closed() {
+    use tracing_subscriber::layer::SubscriberExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let path = dir.join(STATE_FILE_NAME);
+    let routing = SystemRouting::new(dir.to_path_buf(), None);
+    let left = Arc::new(Mutex::new(None));
+    let fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    // A failed write leaves the file it would have replaced; the writes after the correcting one land.
+    let _log = garter::tracing_test::set_default_in_current_thread(tracing_subscriber::registry().with(RestoreOn {
+        message: "failed to correct the route record at the end of the install",
+        path: path.clone(),
+        left: Arc::clone(&left),
+        fired: Arc::clone(&fired),
+    }));
+    // Disarmed: a guard's drop issues REAL route commands.
+    let result = ManuallyDrop::new(routing.install_with(
+        &tun("hole-tun"),
+        ipv4_server(),
+        &ipv4_gw(),
+        |op: &RouteOp, _| {
+            if words(op).iter().any(|a| a == "8000::/1") {
+                // The record as this add's pre-command write left it; every write from the narrowing one on fails.
+                *left.lock().unwrap() = Some(std::fs::read(&path).unwrap());
+                block_next_save(dir);
+            }
+            Ok(AddRouteOutcome::Present)
+        },
+        by_words(|_, _| unreachable!("no route is this install's to delete")),
+    ));
+    assert!(
+        fired.load(Ordering::SeqCst),
+        "HARNESS: the write that corrects the record failed"
+    );
+    let failure = result
+        .as_ref()
+        .err()
+        .expect("an install whose record names a route it did not add fails closed");
+    assert!(
+        failure.bypass.is_none(),
+        "the bypass was already there, so no guard for it comes back"
+    );
+    assert!(
+        !path.exists(),
+        "the rollback leaves a record naming a route this install did not add: {:?}",
+        load_record(dir)
     );
 }
 
