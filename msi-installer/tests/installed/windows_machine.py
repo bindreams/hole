@@ -35,6 +35,9 @@ _AF_UNSPEC = 0
 # shape: (context, the changed row or NULL, the notification type).
 _CHANGE_CALLBACK = ctypes.WINFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int)
 
+# What `ConvertInterfaceAliasToLuid` returns when no interface has the alias (ERROR_INVALID_PARAMETER).
+_ALIAS_NOT_FOUND = 87
+
 # Callbacks of registrations whose cancel failed: IP Helper may still call them, so they are never freed.
 _UNCANCELLED_CALLBACKS: list = []
 
@@ -179,6 +182,31 @@ class WindowsMachine:
             ),
             raw=f"$ network-state.ps1 -What snapshot\n{text}",
         )
+
+    def persistent_routes(self) -> tuple[Route, ...]:
+        """The routes of the persistent store: what Windows adds back to an adapter of the same name when one comes
+        back. The snapshot reads the active store only."""
+        text = self._state("persistent-routes")
+        try:
+            routes = json.loads(text)
+        except json.JSONDecodeError as e:
+            raise MachineReadError(f"network-state.ps1 -What persistent-routes printed no JSON ({e}):\n{text}") from e
+        return tuple(
+            sorted(
+                Route(route["destination"], route["gateway"], route["interface"], f"metric {route['metric']}")
+                for route in routes
+            )
+        )
+
+    def interface_named(self, alias: str) -> bool:
+        """Whether an interface, a phantom one included, has the alias `alias` (`ConvertInterfaceAliasToLuid`)."""
+        luid = ctypes.c_uint64()
+        status = ctypes.WinDLL("iphlpapi").ConvertInterfaceAliasToLuid(ctypes.c_wchar_p(alias), ctypes.byref(luid))
+        if status == _ALIAS_NOT_FOUND:
+            return False
+        if status != 0:
+            raise MachineReadError(f"ConvertInterfaceAliasToLuid({alias!r}) returned error {status}")
+        return True
 
     @contextmanager
     def watch_changes(self) -> Iterator[ChangeWatch]:

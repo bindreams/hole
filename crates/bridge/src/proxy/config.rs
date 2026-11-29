@@ -271,10 +271,19 @@ impl From<tun_engine::RoutingError> for ProxyError {
         match e {
             tun_engine::RoutingError::Gateway(s) => ProxyError::Gateway(s),
             tun_engine::RoutingError::RouteSetup(s) => ProxyError::RouteSetup(s),
+            tun_engine::RoutingError::Ipv6NativeOff { .. } => ProxyError::RouteSetup(setting_toast(&e)),
+            tun_engine::RoutingError::Ipv6LoopbackOnly { .. } => ProxyError::RouteSetup(setting_toast(&e)),
             // The path is in the bridge log (tun-engine logged it); the toast names the file only.
             tun_engine::RoutingError::StateUnreadable { .. } => ProxyError::RouteSetup(e.redacted()),
         }
     }
+}
+
+/// The toast of a refused IPv6 split that a Windows setting explains: what to change. The refused command, which the
+/// toast leaves out, is logged here as the error's source.
+fn setting_toast(e: &tun_engine::RoutingError) -> String {
+    tracing::error!(error = e as &dyn std::error::Error, "route setup failed");
+    e.redacted()
 }
 
 impl From<tun_engine::DeviceError> for ProxyError {

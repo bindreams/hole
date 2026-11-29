@@ -275,9 +275,11 @@ impl Routing for MockRouting {
         // see the same write-then-clear lifecycle as production.
         let persisted = route_state::RouteState {
             tun_name: tun.alias().to_owned(),
+            tun_luid: tun.luid(),
             server_ip,
             interface_name: interface_name.to_owned(),
-            original_gateway: Some(gateway.gateway_ip),
+            interface_luid: gateway.interface_luid,
+            original_gateway: gateway.gateway_ip,
             route_form: match gateway.next_hop {
                 NextHop::Via(_) => route_state::RouteForm::Via,
                 NextHop::OnLink => route_state::RouteForm::OnLink,
@@ -304,7 +306,8 @@ impl Routing for MockRouting {
             next_hop: NextHop::Via(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))),
             interface_name: "MockEthernet".into(),
             interface_index: 1,
-            ipv6_available: false,
+            interface_luid: 0,
+            ipv6: tun_engine::Ipv6Uplink::NoRouteNow,
         })
     }
 
@@ -322,7 +325,8 @@ impl Routing for MockRouting {
             next_hop: NextHop::Via(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))),
             interface_name: "MockEthernet".into(),
             interface_index: 1,
-            ipv6_available: false,
+            interface_luid: 0,
+            ipv6: tun_engine::Ipv6Uplink::NoRouteNow,
         })
     }
 

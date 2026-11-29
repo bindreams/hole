@@ -4,7 +4,9 @@
 #                            address detection and is not link-local; fails, saying so, if there is none
 #   -What snapshot           IP interfaces, routes, addresses and DNS servers as one JSON object, the same before a tunnel
 #                            starts and after it stops
-param([Parameter(Mandatory)][ValidateSet('default-interface', 'default-address', 'snapshot')][string]$What)
+#   -What persistent-routes  the routes of the persistent store, which Windows re-adds to an adapter when it comes back, as
+#                            a JSON array
+param([Parameter(Mandatory)][ValidateSet('default-interface', 'default-address', 'snapshot', 'persistent-routes')][string]$What)
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 
@@ -52,5 +54,10 @@ switch ($What) {
           [ordered]@{ interface = $_.InterfaceAlias; family = if ($_.AddressFamily -eq 2) { 'IPv4' } else { 'IPv6' }; servers = @($_.ServerAddresses) }
         })
     } | ConvertTo-Json -Depth 4 -Compress
+  }
+  'persistent-routes' {
+    ConvertTo-Json -Compress -InputObject @(Get-NetRoute -PolicyStore PersistentStore | ForEach-Object {
+        [ordered]@{ destination = $_.DestinationPrefix; gateway = $_.NextHop; interface = $_.InterfaceAlias; metric = $_.RouteMetric }
+      })
   }
 }

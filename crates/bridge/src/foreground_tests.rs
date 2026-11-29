@@ -156,7 +156,8 @@ impl Routing for StubRouting {
             next_hop: NextHop::Via(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             interface_name: "StubIf".into(),
             interface_index: 1,
-            ipv6_available: false,
+            interface_luid: 0,
+            ipv6: tun_engine::Ipv6Uplink::NoRouteNow,
         })
     }
     fn default_route(&self) -> Result<GatewayInfo, RoutingError> {
@@ -165,7 +166,8 @@ impl Routing for StubRouting {
             next_hop: NextHop::Via(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             interface_name: "StubIf".into(),
             interface_index: 1,
-            ipv6_available: false,
+            interface_luid: 0,
+            ipv6: tun_engine::Ipv6Uplink::NoRouteNow,
         })
     }
     fn install_failclosed_cover(

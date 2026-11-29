@@ -29,8 +29,7 @@ added, and the machine is back as it was.
 One address must not go into the tunnel: the {term}`Shadowsocks` server's. The tunnel's own connection to it would otherwise
 loop back into the tunnel. Hole adds a fifth route, a host route for the server's address that goes out through the
 machine's real network, not the tunnel. It names the real gateway as the next hop, or the real network interface itself
-where there is no gateway to name: for an IPv6 server always, and on Windows for an IPv4 server whose route has no
-gateway. It is left out when the server is on the same machine, since loopback is already more specific
+where there is no gateway to name: on Windows for a server whose route has no gateway, and on macOS for an IPv6 server. It is left out when the server is on the same machine, since loopback is already more specific
 than the halves.
 
 ```{dropdown} Why Hole deletes only routes it recorded

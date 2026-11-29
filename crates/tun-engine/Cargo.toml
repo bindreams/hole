@@ -83,6 +83,8 @@ windows = { version = "0.62", features = [
     # FWPM filter/value/condition structs (FWPM_FILTER0, FWP_VALUE0,
     # FWP_CONDITION_VALUE0) and FwpmFilterAdd0 are gated behind Win32_Security.
     "Win32_Security",
+    # `DisabledComponents`, read by the gateway's host IPv6 read.
+    "Win32_System_Registry",
     # RPC_C_AUTHN_WINNT for FwpmEngineOpen0's session auth.
     "Win32_System_Rpc",
 ] }

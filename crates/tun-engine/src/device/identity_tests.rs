@@ -7,42 +7,68 @@ const ALIAS_NOT_FOUND_STATUS: u32 = 87; // ERROR_INVALID_PARAMETER
 const SUCCESS_STATUS: u32 = 0;
 
 #[skuld::test]
-fn absent_alias_is_no_incumbent() {
-    let result = classify_incumbent(ALIAS_NOT_FOUND_STATUS, None, EXPECT);
+fn absent_alias_has_no_luid() {
+    let result = luid_answer(ALIAS_NOT_FOUND_STATUS, 0);
     assert!(
-        matches!(result, Ok(Incumbent::None)),
-        "an alias that does not resolve must classify as Incumbent::None (skip the check — the create path \
-         is never judged), got {result:?}"
+        matches!(result, Ok(None)),
+        "an alias that does not resolve must answer `None` (no incumbent: the create path is never judged), got \
+         {result:?}"
     );
 }
 
 #[skuld::test]
-fn matching_guid_is_ours() {
-    let result = classify_incumbent(SUCCESS_STATUS, Some(EXPECT), EXPECT);
+fn resolved_alias_answers_its_luid() {
+    let result = luid_answer(SUCCESS_STATUS, 0x35008000000000);
+    assert!(matches!(result, Ok(Some(0x35008000000000))), "got {result:?}");
+}
+
+#[skuld::test]
+fn a_luid_answers_its_index_or_that_no_interface_has_it() {
+    let no_such_interface = 2; // ERROR_FILE_NOT_FOUND
+    let access_denied = 5;
+    assert!(matches!(index_answer(SUCCESS_STATUS, 10), Ok(Some(10))));
+    assert!(matches!(index_answer(no_such_interface, 0), Ok(None)));
+    let failed = index_answer(access_denied, 0);
+    assert!(failed.is_err(), "a failed lookup is not an answer, got {failed:?}");
+}
+
+/// The real lookup, unprivileged: the loopback interface's LUID gives its index, and a LUID no interface has gives
+/// `None`.
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn luid_index_reads_the_os_interface_table() {
+    let loopback = crate::gateway::best_route(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+        .expect("HARNESS: route lookup for 127.0.0.1")
+        .expect("HARNESS: a route to 127.0.0.1");
+    let index = luid_index(loopback.interface_luid);
     assert!(
-        matches!(result, Ok(Incumbent::Ours)),
-        "a resolved GUID equal to the expected constant must classify as Ours, got {result:?}"
+        matches!(index, Ok(Some(i)) if i == loopback.interface_index),
+        "the loopback LUID {:#x} gives index {}, got {index:?}",
+        loopback.interface_luid,
+        loopback.interface_index
     );
+    // IfType 0 is reserved: no interface has a LUID of that type.
+    let nobody = luid_index(0x0000_0000_0000_0001);
+    assert!(matches!(nobody, Ok(None)), "got {nobody:?}");
+}
+
+#[skuld::test]
+fn matching_guid_is_ours() {
+    assert_eq!(classify_incumbent(EXPECT, EXPECT), Incumbent::Ours);
 }
 
 #[skuld::test]
 fn mismatched_guid_is_foreign() {
     let other: u128 = 0x9999_aaaa_bbbb_cccc_dddd_eeee_ffff_0000;
-    let result = classify_incumbent(SUCCESS_STATUS, Some(other), EXPECT);
-    assert!(
-        matches!(result, Ok(Incumbent::Foreign)),
-        "a resolved GUID that differs from the expected constant must classify as Foreign, got {result:?}"
-    );
+    assert_eq!(classify_incumbent(other, EXPECT), Incumbent::Foreign);
 }
 
-/// A non-`ALIAS_NOT_FOUND` failure must never be reported as `Foreign` —
-/// "cannot read" and "the GUID is not ours" are different facts, and
-/// mis-mapping the first as the second would refuse a start that could not
-/// even determine whether the adapter belongs to Hole.
+/// A failure other than "no such alias" is never an answer: "cannot read" is neither "no adapter" nor "the GUID is
+/// not ours", and reading it as either would adopt or refuse an adapter nobody looked at.
 #[skuld::test]
-fn read_failure_is_not_a_foreign_adapter() {
+fn read_failure_is_not_an_answer() {
     let access_denied_status: u32 = 5;
-    let result = classify_incumbent(access_denied_status, None, EXPECT);
+    let result = luid_answer(access_denied_status, 0);
     assert!(
         result.is_err(),
         "a genuine read failure must be Err, never silently classified, got {result:?}"

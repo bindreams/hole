@@ -93,7 +93,7 @@ impl Dispatcher {
     ///
     /// - `local_port`: SS SOCKS5 listen port on 127.0.0.1.
     /// - `iface_index`: upstream interface index for bypass sockets.
-    /// - `ipv6_available`: whether the upstream has IPv6.
+    /// - `ipv6_available`: whether the upstream reaches IPv6 now.
     /// - `plugin_name`: optional human-readable plugin identifier, for
     ///   diagnostic logs. Kept adjacent to `plugin_supports_udp` — both
     ///   describe the plugin.
@@ -253,10 +253,9 @@ impl Dispatcher {
     }
 
     /// What the OS TUN interface ended up holding for [`TUN_SUBNET6`]; `None`
-    /// when no IPv6 address was requested. Reported in the start log only. The
-    /// probe of the TUN's own name decides whether the route runner stops at a
-    /// failed IPv6 split, but `SystemRouting::install` fails the start on any
-    /// missing planned route, an IPv6 split included (open, bindreams/hole#1299).
+    /// when no IPv6 address was requested. Reported in the start log only:
+    /// whether a failed IPv6 split stops the start is decided from the
+    /// uplink's IPv6 (`RouteId::add_is_fatal`).
     pub fn ipv6_assigned(&self) -> Option<Assigned> {
         self.ipv6_assigned
     }

@@ -12,11 +12,11 @@ fn get_default_gateway_info_returns_valid_result() {
     );
     assert!(!info.interface_name.is_empty(), "interface name should not be empty");
     assert!(info.interface_index > 0, "interface index should be non-zero");
-    // ipv6_available is informational — just ensure it doesn't panic.
-    let _ = info.ipv6_available;
+    // ipv6 is informational — just ensure it does not panic.
+    let _ = info.ipv6;
 }
 
-// tun_ipv6_available probes the TUN's OWN interface, not upstream =====================================================
+// interface_index_by_name =============================================================================================
 
 #[skuld::test]
 fn interface_index_by_name_errs_for_an_unknown_name() {
@@ -25,21 +25,6 @@ fn interface_index_by_name_errs_for_an_unknown_name() {
         result.is_err(),
         "expected an error for a nonexistent interface, got {result:?}"
     );
-}
-
-#[skuld::test]
-fn tun_ipv6_available_is_false_when_the_adapter_cannot_be_resolved() {
-    // No adapter of this name exists on this host, so resolution fails —
-    // `false` is the safe default (the IPv6 route commands stop being fatal for
-    // the runner, and are never skipped; see `SetupCommand`).
-    assert!(!tun_ipv6_available("definitely-not-a-real-adapter-xyz"));
-}
-
-#[skuld::test]
-fn probe_ipv6_bound_is_false_for_an_interface_index_that_does_not_exist() {
-    // No live NIC has this index — the IPV6_UNICAST_IF/IPV6_BOUND_IF scoping
-    // call itself must fail, before any network I/O.
-    assert!(!probe_ipv6_bound(u32::MAX));
 }
 
 // classify_hop ========================================================================================================
@@ -52,13 +37,14 @@ fn hop(next_hop: IpAddr) -> RouteHop {
     RouteHop {
         next_hop,
         interface_index: 42,
+        interface_luid: 0x0047_0080_0000_0000,
         interface_alias: "ProtonVPN TUN".into(),
     }
 }
 
 #[skuld::test]
 fn classify_hop_maps_no_route_to_no_default_route() {
-    let err = classify_hop(None, false).expect_err("no route must be an error");
+    let err = classify_hop(None, Ipv6Uplink::NoRouteNow).expect_err("no route must be an error");
     assert!(matches!(err, GatewayError::NoDefaultRoute), "got {err:?}");
 }
 
@@ -69,13 +55,15 @@ fn classify_hop_maps_no_route_to_no_default_route() {
 /// this exists for.
 #[skuld::test]
 fn an_on_link_default_classifies_as_on_link_not_an_error() {
-    let info = classify_hop(Some(hop(IpAddr::V4(Ipv4Addr::UNSPECIFIED))), false).expect("on-link must not be refused");
+    let info = classify_hop(Some(hop(IpAddr::V4(Ipv4Addr::UNSPECIFIED))), Ipv6Uplink::NoRouteNow)
+        .expect("on-link must not be refused");
     assert_eq!(info.next_hop, NextHop::OnLink);
 }
 
 #[skuld::test]
 fn an_on_link_ipv6_default_classifies_as_on_link() {
-    let info = classify_hop(Some(hop(IpAddr::V6(Ipv6Addr::UNSPECIFIED))), false).expect("on-link must not be refused");
+    let info = classify_hop(Some(hop(IpAddr::V6(Ipv6Addr::UNSPECIFIED))), Ipv6Uplink::NoRouteNow)
+        .expect("on-link must not be refused");
     assert_eq!(info.next_hop, NextHop::OnLink);
 }
 
@@ -85,14 +73,14 @@ fn an_on_link_ipv6_default_classifies_as_on_link() {
 #[skuld::test]
 fn a_gateway_default_still_classifies_as_via() {
     let gateway = IpAddr::V4(Ipv4Addr::new(192, 168, 0, 1));
-    let info = classify_hop(Some(hop(gateway)), false).expect("a real next hop is usable");
+    let info = classify_hop(Some(hop(gateway)), Ipv6Uplink::NoRouteNow).expect("a real next hop is usable");
     assert_eq!(info.next_hop, NextHop::Via(gateway));
 }
 
 #[skuld::test]
 fn a_gateway_ipv6_default_classifies_as_via() {
     let gateway: IpAddr = "2001:db8::1".parse().unwrap();
-    let info = classify_hop(Some(hop(gateway)), false).expect("a real next hop is usable");
+    let info = classify_hop(Some(hop(gateway)), Ipv6Uplink::NoRouteNow).expect("a real next hop is usable");
     assert_eq!(info.next_hop, NextHop::Via(gateway));
 }
 
@@ -101,9 +89,10 @@ fn classify_hop_maps_empty_alias_to_interface_name_unavailable() {
     let nameless = RouteHop {
         next_hop: IpAddr::V4(Ipv4Addr::new(192, 168, 0, 1)),
         interface_index: 7,
+        interface_luid: 0x0047_0080_0000_0000,
         interface_alias: String::new(),
     };
-    let err = classify_hop(Some(nameless), false).expect_err("an unnamed adapter must be refused");
+    let err = classify_hop(Some(nameless), Ipv6Uplink::NoRouteNow).expect_err("an unnamed adapter must be refused");
     assert!(
         matches!(err, GatewayError::InterfaceNameUnavailable { interface_index: 7, .. }),
         "got {err:?}"
@@ -113,12 +102,16 @@ fn classify_hop_maps_empty_alias_to_interface_name_unavailable() {
 #[skuld::test]
 fn classify_hop_accepts_a_real_next_hop() {
     let gateway = IpAddr::V4(Ipv4Addr::new(192, 168, 0, 1));
-    let info = classify_hop(Some(hop(gateway)), true).expect("a real next hop is usable");
+    let info = classify_hop(Some(hop(gateway)), Ipv6Uplink::Routed).expect("a real next hop is usable");
     assert_eq!(info.gateway_ip, gateway);
     assert_eq!(info.next_hop, NextHop::Via(gateway));
     assert_eq!(info.interface_name, "ProtonVPN TUN");
     assert_eq!(info.interface_index, 42);
-    assert!(info.ipv6_available);
+    assert_eq!(
+        info.interface_luid, 0x0047_0080_0000_0000,
+        "the LUID comes from the same hop as the index"
+    );
+    assert_eq!(info.ipv6, Ipv6Uplink::Routed);
 }
 
 // macOS's on-link mapping =============================================================================================
@@ -130,7 +123,7 @@ fn classify_hop_accepts_a_real_next_hop() {
 
 #[skuld::test]
 fn reject_macos_on_link_refuses_on_link_as_no_default_route() {
-    let info = classify_hop(Some(hop(IpAddr::V4(Ipv4Addr::UNSPECIFIED))), false).unwrap();
+    let info = classify_hop(Some(hop(IpAddr::V4(Ipv4Addr::UNSPECIFIED))), Ipv6Uplink::NoRouteNow).unwrap();
     let err = reject_macos_on_link(info).expect_err("macOS must still refuse on-link");
     assert!(matches!(err, GatewayError::NoDefaultRoute), "got {err:?}");
 }
@@ -138,7 +131,7 @@ fn reject_macos_on_link_refuses_on_link_as_no_default_route() {
 #[skuld::test]
 fn reject_macos_on_link_passes_a_real_gateway_through_unchanged() {
     let gateway = IpAddr::V4(Ipv4Addr::new(192, 168, 0, 1));
-    let info = classify_hop(Some(hop(gateway)), true).unwrap();
+    let info = classify_hop(Some(hop(gateway)), Ipv6Uplink::Routed).unwrap();
     let passed = reject_macos_on_link(info.clone()).expect("a real gateway must not be refused");
     assert_eq!(passed, info);
 }
@@ -229,4 +222,35 @@ fn a_nameable_default_interface_returns_the_os_index_not_the_default_net_one() {
         );
     });
     assert!(log.is_empty(), "success must log nothing at WARN: {log}");
+}
+
+// uplink_ipv6 =========================================================================================================
+//
+// Every reading against every answer is `windows_tests.rs`'s table; these run the platform's real route lookup.
+
+/// On a host with IPv6 disabled the uplink reads as "no stack" whatever its route lookup would answer: no interface
+/// can carry IPv6 during the session, so the IPv6 splits are not fatal there.
+#[skuld::test]
+fn an_uplink_on_a_host_with_ipv6_disabled_reads_as_stack_unavailable() {
+    assert_eq!(uplink_ipv6(HostIpv6::Disabled, || true), Ipv6Uplink::StackUnavailable);
+}
+
+/// An interface that reaches no IPv6 destination, on a host with IPv6 enabled, reads as "no route now", never as
+/// "no stack": an IPv6 route can still appear during the session. No interface has index `u32::MAX`.
+#[skuld::test]
+fn an_interface_that_reaches_no_ipv6_on_a_host_with_ipv6_reads_as_no_route_now() {
+    assert_eq!(
+        uplink_ipv6(HostIpv6::Enabled, || platform::routes_ipv6(u32::MAX)),
+        Ipv6Uplink::NoRouteNow
+    );
+}
+
+/// The loopback interface (index 1 on Windows and macOS) takes IPv6 scoping but routes no global destination: the
+/// route lookup fails, which reads as "no route now".
+#[skuld::test]
+fn a_loopback_uplink_reaches_no_global_ipv6_and_reads_as_no_route_now() {
+    assert_eq!(
+        uplink_ipv6(HostIpv6::Enabled, || platform::routes_ipv6(1)),
+        Ipv6Uplink::NoRouteNow
+    );
 }

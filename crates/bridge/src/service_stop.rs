@@ -118,7 +118,7 @@ impl StopPhase {
     /// see the module doc.
     pub const fn wait_hint(self) -> Duration {
         match self {
-            // A startup recovery step that shells out (`netsh`, `route`) can
+            // A startup recovery step that deletes routes can
             // hold the main task for seconds; so can joining connection tasks.
             StopPhase::StopRequested => Duration::from_secs(10),
             // Normally immediate: the IPC connection tasks, the lock's holders,

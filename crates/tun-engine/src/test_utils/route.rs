@@ -66,8 +66,12 @@ pub struct OwnedRoute {
 impl OwnedRoute {
     /// Add `prefix` on `interface` (Windows: via `nexthop`, when the route is
     /// not on-link), after refusing to double up on a pre-existing route to
-    /// the same prefix. `nexthop` is Windows-only.
+    /// the same prefix. `nexthop` and an IPv6 `prefix` are Windows-only.
     pub fn add(prefix: &str, interface: &str, nexthop: Option<IpAddr>) -> Self {
+        assert!(
+            cfg!(target_os = "windows") || !is_ipv6(prefix),
+            "HARNESS: an IPv6 probe route is Windows-only"
+        );
         assert_no_pre_existing(prefix);
         let out = if cfg!(target_os = "windows") {
             // NOTE: no manual quotes around the interface value. `Command::args`
@@ -80,7 +84,7 @@ impl OwnedRoute {
             // against a runner interface name containing a space.
             let mut args = vec![
                 "interface".to_string(),
-                "ipv4".to_string(),
+                netsh_family(prefix).to_string(),
                 "add".to_string(),
                 "route".to_string(),
                 format!("prefix={prefix}"),
@@ -162,7 +166,7 @@ impl Drop for OwnedRoute {
             Command::new("netsh")
                 .args([
                     "interface",
-                    "ipv4",
+                    netsh_family(prefix),
                     "delete",
                     "route",
                     &format!("prefix={prefix}"),
@@ -186,6 +190,19 @@ impl Drop for OwnedRoute {
                  left modified"
             )),
         }
+    }
+}
+
+fn is_ipv6(prefix: &str) -> bool {
+    prefix.contains(':')
+}
+
+/// The `netsh interface` context for `prefix`'s family.
+fn netsh_family(prefix: &str) -> &'static str {
+    if is_ipv6(prefix) {
+        "ipv6"
+    } else {
+        "ipv4"
     }
 }
 

@@ -185,9 +185,11 @@ fn plugin_record() -> cosca::identity::ProcessIdRecord {
 fn route_record() -> route_state::RouteState {
     route_state::RouteState {
         tun_name: "hole-tun".to_owned(),
+        tun_luid: 0,
         server_ip: "192.0.2.1".parse().unwrap(),
         interface_name: "eth0".to_owned(),
-        original_gateway: Some("192.0.2.254".parse().unwrap()),
+        interface_luid: 0,
+        original_gateway: "192.0.2.254".parse().unwrap(),
         route_form: route_state::RouteForm::Via,
         installed: Vec::new(),
         stale: Vec::new(),

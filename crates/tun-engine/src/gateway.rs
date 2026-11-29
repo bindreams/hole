@@ -12,6 +12,9 @@ pub mod error;
 #[cfg(target_os = "windows")]
 #[path = "gateway/windows.rs"]
 mod platform;
+#[cfg(target_os = "macos")]
+#[path = "gateway/macos.rs"]
+mod platform;
 
 pub use error::GatewayError;
 
@@ -20,12 +23,14 @@ pub use error::GatewayError;
 /// path does not have `default-net`'s interface-type blind spot.
 #[cfg(target_os = "windows")]
 pub use platform::best_route;
+#[cfg(all(target_os = "windows", test))]
+pub(crate) use platform::from_sockaddr_inet;
+#[cfg(target_os = "windows")]
+pub(crate) use platform::to_sockaddr_inet;
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 
 use tracing::{debug, warn};
-
-use crate::net::bind_to_interface_v6;
 
 /// The upstream route's form: a real gateway to bypass through, or on-link
 /// (no gateway — the destination is directly reachable off the interface
@@ -53,14 +58,56 @@ pub struct GatewayInfo {
     pub gateway_ip: IpAddr,
     /// The route's form — see [`NextHop`].
     pub next_hop: NextHop,
-    /// Platform-appropriate interface name for route commands.
-    /// On Windows: connection alias (e.g., "Wi-Fi"). On macOS: BSD name (e.g., "en0").
+    /// The interface's name: on Windows its connection alias (e.g., "Wi-Fi"), which routes do not use (IP Helper
+    /// names the interface by `interface_luid`); on macOS its BSD name (e.g., "en0"), which `route(8)` does.
     pub interface_name: String,
-    /// OS interface index (used by bypass socket helpers to bind to the
-    /// upstream NIC).
+    /// OS interface index, used by bypass socket helpers to bind to the upstream NIC. No route names it: an index
+    /// can change when an adapter is disabled and enabled.
     pub interface_index: u32,
-    /// Whether the upstream interface can reach an IPv6 destination.
-    pub ipv6_available: bool,
+    /// The interface's LUID, from the same route row as `interface_index`: the
+    /// Windows bypass's add and delete and the route record name its interface
+    /// by it. Zero on macOS, which has no LUID: the record keeps the zero, and no
+    /// macOS route reads it.
+    pub interface_luid: u64,
+    /// What IPv6 can do through this interface: see [`Ipv6Uplink`].
+    pub ipv6: Ipv6Uplink,
+}
+
+/// Whether IPv6 reaches out through the uplink now, and whether it can during the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ipv6Uplink {
+    /// IPv6 is disabled on this host, as each platform's `host_ipv6` reads it, so no IPv6 can leave it during the
+    /// session.
+    StackUnavailable,
+    /// Windows: `DisabledComponents` is set to turn IPv6 off on native interfaces, Hole's adapter among them, and not on
+    /// tunnel interfaces, which can carry IPv6 out during the session. Windows applies the value at a restart, so it
+    /// may not be in effect yet; `reaches_now` says whether the uplink reaches an IPv6 destination now.
+    NativeOff {
+        disabled_components: u32,
+        reaches_now: bool,
+    },
+    /// Windows: no interface but loopback has IPv6, and `DisabledComponents` (`None`: absent) is not set to turn it off
+    /// everywhere: the value changed since Windows started, or IPv6 is unbound from every adapter. An adapter can gain
+    /// IPv6 during the session.
+    LoopbackOnly { disabled_components: Option<u32> },
+    /// The host has IPv6, but the uplink reaches no IPv6 destination now. A route can appear during the session (a
+    /// router advertisement).
+    NoRouteNow,
+    /// The uplink reaches an IPv6 destination now.
+    Routed,
+}
+
+impl Ipv6Uplink {
+    /// Whether a connection to an IPv6 destination can go out through the uplink now.
+    pub fn reaches_now(self) -> bool {
+        match self {
+            Ipv6Uplink::StackUnavailable => false,
+            Ipv6Uplink::NativeOff { reaches_now, .. } => reaches_now,
+            Ipv6Uplink::LoopbackOnly { .. } => false,
+            Ipv6Uplink::NoRouteNow => false,
+            Ipv6Uplink::Routed => true,
+        }
+    }
 }
 
 /// One upstream route, as the OS resolved it.
@@ -73,6 +120,8 @@ pub struct RouteHop {
     /// is **on-link** — there is no gateway address to point a bypass route at.
     pub next_hop: IpAddr,
     pub interface_index: u32,
+    /// The interface's LUID; zero on macOS (see [`GatewayInfo::interface_luid`]).
+    pub interface_luid: u64,
     /// OS interface alias.
     pub interface_alias: String,
 }
@@ -84,8 +133,11 @@ pub fn get_default_gateway_info() -> Result<GatewayInfo, GatewayError> {
     // a working IPv4-only host, which would render as "no default route".
     let dest = IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
     let hop = platform::best_route(dest)?;
-    let ipv6_available = hop.as_ref().map(|h| probe_ipv6(h.interface_index)).unwrap_or(false);
-    classify_hop(hop, ipv6_available)
+    let ipv6 = hop
+        .as_ref()
+        .map(|h| uplink_ipv6(platform::host_ipv6(), || platform::routes_ipv6(h.interface_index)))
+        .unwrap_or(Ipv6Uplink::NoRouteNow);
+    classify_hop(hop, ipv6)
 }
 
 /// `default-net` reports a failed query as text only, so that text becomes the
@@ -135,14 +187,15 @@ pub fn get_default_gateway_info() -> Result<GatewayInfo, GatewayError> {
         .map(|gw| gw.ip_addr)
         .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
 
-    let ipv6_available = probe_ipv6(interface_index);
+    let ipv6 = uplink_ipv6(platform::host_ipv6(), || platform::routes_ipv6(interface_index));
     let info = classify_hop(
         Some(RouteHop {
             next_hop,
             interface_index,
+            interface_luid: 0,
             interface_alias,
         }),
-        ipv6_available,
+        ipv6,
     )?;
     reject_macos_on_link(info)
 }
@@ -158,8 +211,11 @@ pub fn get_default_gateway_info() -> Result<GatewayInfo, GatewayError> {
 #[cfg(target_os = "windows")]
 pub fn upstream_route(dest: IpAddr) -> Result<GatewayInfo, GatewayError> {
     let hop = platform::best_route(dest)?;
-    let ipv6_available = hop.as_ref().map(|h| probe_ipv6(h.interface_index)).unwrap_or(false);
-    classify_hop(hop, ipv6_available)
+    let ipv6 = hop
+        .as_ref()
+        .map(|h| uplink_ipv6(platform::host_ipv6(), || platform::routes_ipv6(h.interface_index)))
+        .unwrap_or(Ipv6Uplink::NoRouteNow);
+    classify_hop(hop, ipv6)
 }
 
 /// Detect the upstream route to `dest` — see the Windows doc above for why
@@ -182,7 +238,7 @@ pub fn upstream_route(_dest: IpAddr) -> Result<GatewayInfo, GatewayError> {
 /// bypass — see `reject_macos_on_link`) rejects it itself, after this
 /// classification, rather than this shared function guessing on the caller's
 /// behalf.
-pub(crate) fn classify_hop(hop: Option<RouteHop>, ipv6_available: bool) -> Result<GatewayInfo, GatewayError> {
+pub(crate) fn classify_hop(hop: Option<RouteHop>, ipv6: Ipv6Uplink) -> Result<GatewayInfo, GatewayError> {
     let Some(hop) = hop else {
         warn!("no default route: nothing routes off this host");
         return Err(GatewayError::NoDefaultRoute);
@@ -216,7 +272,8 @@ pub(crate) fn classify_hop(hop: Option<RouteHop>, ipv6_available: bool) -> Resul
         next_hop,
         interface_name: hop.interface_alias,
         interface_index: hop.interface_index,
-        ipv6_available,
+        interface_luid: hop.interface_luid,
+        ipv6,
     })
 }
 
@@ -239,40 +296,21 @@ fn reject_macos_on_link(info: GatewayInfo) -> Result<GatewayInfo, GatewayError> 
 
 /// Resolve an interface's OS index from its route-command name (Windows:
 /// friendly name/alias, e.g. `hole-tun`; macOS: BSD name, e.g. `utun7`).
-/// Shared by upstream-gateway lookup and [`tun_ipv6_available`], which needs
-/// the TUN's own index rather than the upstream one.
 ///
 /// `pub` because `crates/bridge/src/dispatcher_privileged_tests.rs` uses it as
 /// the OS-name-table oracle for a `Dispatcher`'s `TunIdentity::alias`.
 #[cfg(target_os = "windows")]
 pub fn interface_index_by_name(name: &str) -> std::io::Result<u32> {
-    use windows::core::HSTRING;
-    use windows::Win32::Foundation::NO_ERROR;
-    use windows::Win32::NetworkManagement::IpHelper::{ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToIndex};
-    use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+    use crate::device::identity::{alias_luid, luid_index};
 
-    let alias = HSTRING::from(name);
-    let mut luid = NET_LUID_LH::default();
-    let err = unsafe { ConvertInterfaceAliasToLuid(&alias, &mut luid) };
-    if err != NO_ERROR {
-        return Err(std::io::Error::other(format!(
-            "ConvertInterfaceAliasToLuid: error {err:?}"
-        )));
-    }
-    let mut index = 0u32;
-    let err = unsafe { ConvertInterfaceLuidToIndex(&luid, &mut index) };
-    if err != NO_ERROR {
-        return Err(std::io::Error::other(format!(
-            "ConvertInterfaceLuidToIndex: error {err:?}"
-        )));
-    }
-    Ok(index)
+    let not_found = || std::io::Error::new(std::io::ErrorKind::NotFound, format!("no interface is named '{name}'"));
+    let luid = alias_luid(name)?.ok_or_else(not_found)?;
+    luid_index(luid)?.ok_or_else(not_found)
 }
 
 /// Resolve an interface's OS index from its route-command name (Windows:
-/// friendly name/alias; macOS: BSD name, e.g. `utun7`). Shared by
-/// upstream-gateway lookup and [`tun_ipv6_available`], which needs the TUN's
-/// own index rather than the upstream one.
+/// friendly name/alias; macOS: BSD name, e.g. `utun7`). Used by the
+/// upstream-gateway lookup.
 ///
 /// `pub` because `crates/bridge/src/dispatcher_privileged_tests.rs` uses it as
 /// the OS-name-table oracle for a `Dispatcher`'s `TunIdentity::alias`.
@@ -289,62 +327,56 @@ pub fn interface_index_by_name(name: &str) -> std::io::Result<u32> {
 
 // IPv6 availability probes ============================================================================================
 
-/// A fresh IPv6 UDP socket scoped to `interface_index`, or `None` if that
-/// interface has no IPv6 binding at all (e.g. `DisabledComponents`, or an EDR
-/// policy that unbinds IPv6 from the adapter) — the scoping call itself is
-/// what fails there, before any network I/O.
-fn bound_ipv6_socket(interface_index: u32) -> Option<socket2::Socket> {
-    let socket = socket2::Socket::new(
-        socket2::Domain::IPV6,
-        socket2::Type::DGRAM,
-        Some(socket2::Protocol::UDP),
-    )
-    .ok()?;
-    bind_to_interface_v6(&socket, interface_index).ok()?;
-    Some(socket)
+/// Whether IPv6 is enabled on this host, as the platform's `host_ipv6` reads it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostIpv6 {
+    /// No interface can carry IPv6 during the session.
+    Disabled,
+    /// See [`Ipv6Uplink::NativeOff`]. Only Windows reads it.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    NativeOff { disabled_components: u32 },
+    /// See [`Ipv6Uplink::LoopbackOnly`]. Only Windows reads it.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    LoopbackOnly { disabled_components: Option<u32> },
+    /// IPv6 can leave the host, now or once a route appears.
+    Enabled,
 }
 
-/// Whether `interface_index` has an IPv6 binding, with no attempt to reach
-/// anywhere. Used where the question is "can a route command targeting this
-/// specific interface succeed", not "can this interface reach the internet"
-/// — see [`tun_ipv6_available`].
-fn probe_ipv6_bound(interface_index: u32) -> bool {
-    bound_ipv6_socket(interface_index).is_some()
-}
-
-/// Whether `interface_index` can reach a real IPv6 destination. Used for the
-/// upstream gateway, where "bound but no route to the internet" is a
-/// legitimate state — see [`GatewayInfo::ipv6_available`]'s doc.
+/// What IPv6 can do through the uplink on a host whose IPv6 is `host`; `routes_now` asks whether the uplink reaches an
+/// IPv6 destination now (production: the platform's `routes_ipv6`).
 ///
-/// A socket probe on both platforms: `connect()` on a UDP
-/// socket sends nothing — it is a route lookup **plus source-address
-/// selection** — and `GetBestRoute2` reports the second half separately, so a
-/// route-table replacement is not equivalent on a host that has a route but no
-/// usable source address.
-fn probe_ipv6(interface_index: u32) -> bool {
-    let Some(socket) = bound_ipv6_socket(interface_index) else {
-        return false;
-    };
-    let target: std::net::SocketAddrV6 = "[2606:4700:4700::1111]:443".parse().unwrap();
-    socket
-        .connect(&socket2::SockAddr::from(std::net::SocketAddr::V6(target)))
-        .is_ok()
-}
-
-/// Whether the TUN device named `tun_name` has an IPv6 binding. Meant to be
-/// probed AFTER the OS creates the adapter, so it reflects the interface the
-/// IPv6 split-route commands (`SetupCommand`) actually target, unlike
-/// [`GatewayInfo::ipv6_available`], which measures the upstream interface the
-/// commands do NOT name. `false` on any resolution failure (including the
-/// adapter not existing yet). `SetupCommand::fatal` reads it to decide whether
-/// the route runner stops at a failure of an IPv6 split command; it never
-/// decides whether the command is issued.
-pub fn tun_ipv6_available(tun_name: &str) -> bool {
-    match interface_index_by_name(tun_name) {
-        Ok(index) => probe_ipv6_bound(index),
-        Err(_) => false,
+/// A host with IPv6 disabled is [`Ipv6Uplink::StackUnavailable`], unasked. Under every other reading the uplink is
+/// asked, because `DisabledComponents` takes effect only at a restart: on a host where it was written and Windows has
+/// not restarted, IPv6 still works, and without the answer the DNS forwarder's IPv6 upstream and the IPv6 bypass would
+/// be off until the restart. [`Ipv6Uplink::NativeOff`] keeps the answer beside the value. Under
+/// [`HostIpv6::LoopbackOnly`] an uplink that reaches IPv6 contradicts the table read, so it reads as
+/// [`Ipv6Uplink::Routed`].
+fn uplink_ipv6(host: HostIpv6, routes_now: impl FnOnce() -> bool) -> Ipv6Uplink {
+    match host {
+        HostIpv6::Disabled => Ipv6Uplink::StackUnavailable,
+        HostIpv6::NativeOff { disabled_components } => Ipv6Uplink::NativeOff {
+            disabled_components,
+            reaches_now: routes_now(),
+        },
+        HostIpv6::LoopbackOnly { disabled_components } => {
+            if routes_now() {
+                Ipv6Uplink::Routed
+            } else {
+                Ipv6Uplink::LoopbackOnly { disabled_components }
+            }
+        }
+        HostIpv6::Enabled => {
+            if routes_now() {
+                Ipv6Uplink::Routed
+            } else {
+                Ipv6Uplink::NoRouteNow
+            }
+        }
     }
 }
+
+/// The global IPv6 destination each platform's `routes_ipv6` asks a route and a source address for.
+const IPV6_PROBE_DESTINATION: Ipv6Addr = Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111);
 
 #[cfg(test)]
 #[path = "gateway_tests.rs"]

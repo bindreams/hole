@@ -10,11 +10,13 @@ fn sample_ipv4() -> RouteState {
     let server_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42));
     RouteState {
         tun_name: "hole-tun".into(),
+        tun_luid: 0x0035_0080_0000_0000,
         server_ip,
         interface_name: "en0".into(),
-        original_gateway: Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1))),
+        interface_luid: 0x0006_0080_0000_0000,
+        original_gateway: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)),
         route_form: RouteForm::Via,
-        // The order v0.6.0 installed and recorded them in, which the golden files below hold.
+        // The order an install adds and records them in, which the golden file below holds.
         installed: vec![
             RouteId::SplitV4Low,
             RouteId::SplitV4High,
@@ -30,26 +32,28 @@ fn sample_ipv6() -> RouteState {
     let server_ip = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1));
     RouteState {
         tun_name: "hole-tun".into(),
+        tun_luid: 0x0035_0080_0000_0000,
         server_ip,
         interface_name: "Wi-Fi".into(),
-        original_gateway: None,
+        interface_luid: 0x0047_0080_0000_0000,
+        original_gateway: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
         route_form: RouteForm::Via,
         installed: vec![RouteId::SplitV6Low],
         stale: Vec::new(),
     }
 }
 
-/// A record carrying a stale group from an earlier, still-unswept session —
-/// the schema-3 shape [`load_v1_migrates_to_the_full_planned_set`] and
-/// friends never exercise.
+/// A record carrying a stale group from an earlier, still-unswept session.
 fn sample_ipv4_with_stale() -> RouteState {
     let stale_server_ip = IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9));
     RouteState {
         stale: vec![StaleRecord {
             tun_name: "hole-tun".into(),
+            tun_luid: 0x0035_0080_0000_0000,
             server_ip: stale_server_ip,
             interface_name: "en1".into(),
-            original_gateway: Some(IpAddr::V4(Ipv4Addr::new(9, 9, 9, 1))),
+            interface_luid: 0x0006_0080_0000_0001,
+            original_gateway: IpAddr::V4(Ipv4Addr::new(9, 9, 9, 1)),
             route_form: RouteForm::Via,
             installed: vec![RouteId::ServerBypass],
         }],
@@ -124,7 +128,7 @@ fn unreadable_cases() -> Vec<(&'static str, String, CannotRead)> {
         ("empty", String::new(), CannotRead::Corrupt),
         (
             "wrong shape",
-            r#"{"version": 4, "server_ip": "203.0.113.1"}"#.into(),
+            r#"{"version": 5, "server_ip": "203.0.113.1"}"#.into(),
             CannotRead::Corrupt,
         ),
         (
@@ -141,7 +145,7 @@ fn unreadable_cases() -> Vec<(&'static str, String, CannotRead)> {
         ),
         (
             "newer",
-            r#"{"version": 5, "tun_name": "hole-tun", "server_ip": "203.0.113.1"}"#.into(),
+            r#"{"version": 6, "tun_name": "hole-tun", "server_ip": "203.0.113.1"}"#.into(),
             CannotRead::Newer,
         ),
         ("far newer", r#"{"version": 99}"#.into(), CannotRead::Newer),
@@ -200,7 +204,7 @@ fn file_whose_reads_fail(dir: &Path) -> RouteFile {
 #[skuld::test]
 fn a_read_that_fails_is_an_unreadable_record_with_its_kind() {
     let dir = tempfile::tempdir().unwrap();
-    let path = write_raw(dir.path(), r#"{"version": 4}"#);
+    let path = write_raw(dir.path(), r#"{"version": 5}"#);
     match read(&file_whose_reads_fail(dir.path())) {
         Found::Unreadable { path: found, cause } => {
             assert_eq!(found, path);
@@ -229,7 +233,7 @@ fn a_record_whose_read_fails_blocks_a_connect() {
 #[skuld::test]
 fn save_over_a_record_whose_read_fails_is_refused_and_leaves_it() {
     let dir = tempfile::tempdir().unwrap();
-    let bytes = r#"{"version": 4, "tun_name": "t"}"#;
+    let bytes = r#"{"version": 5, "tun_name": "t"}"#;
     let path = write_raw(dir.path(), bytes);
 
     let err = write(&file_whose_reads_fail(dir.path()), &sample_ipv4(), None).expect_err("must refuse");
@@ -261,7 +265,7 @@ fn a_route_record_with_a_second_name_reads_as_unreadable_when_the_runner_is_the_
 #[skuld::test]
 fn clear_over_a_record_whose_read_fails_keeps_it() {
     let dir = tempfile::tempdir().unwrap();
-    let bytes = r#"{"version": 4, "tun_name": "t"}"#;
+    let bytes = r#"{"version": 5, "tun_name": "t"}"#;
     let path = write_raw(dir.path(), bytes);
 
     let cleared = remove(&file_whose_reads_fail(dir.path())).unwrap();
@@ -326,15 +330,16 @@ fn save_creates_missing_dir() {
 
 // Golden files ========================================================================================================
 //
-// Bytes a shipped release wrote, hand-written from its `save` (v0.6.0 wrote
-// schema 4 with this exact layout), so a change to the type cannot also move
-// what it is checked against.
+// Bytes hand-written from what `save` must write for schema 5, so a change to the type cannot also move what it is
+// checked against.
 
-const V4_ON_DISK: &str = r#"{
-  "version": 4,
+const V5_ON_DISK: &str = r#"{
+  "version": 5,
   "tun_name": "hole-tun",
+  "tun_luid": 14918723521478656,
   "server_ip": "203.0.113.42",
   "interface_name": "en0",
+  "interface_luid": 1689399616077824,
   "original_gateway": "203.0.113.1",
   "route_form": "via",
   "installed": [
@@ -347,8 +352,10 @@ const V4_ON_DISK: &str = r#"{
   "stale": [
     {
       "tun_name": "hole-tun",
+      "tun_luid": 14918723521478656,
       "server_ip": "9.9.9.9",
       "interface_name": "en1",
+      "interface_luid": 1689399616077825,
       "original_gateway": "9.9.9.1",
       "route_form": "via",
       "installed": [
@@ -359,29 +366,29 @@ const V4_ON_DISK: &str = r#"{
 }"#;
 
 #[skuld::test]
-fn a_v4_file_written_by_v0_6_0_loads_as_it_was_written() {
+fn a_v5_file_loads_as_it_was_written() {
     let dir = tempfile::tempdir().unwrap();
-    std::fs::write(state_file(dir.path()), V4_ON_DISK).unwrap();
+    std::fs::write(state_file(dir.path()), V5_ON_DISK).unwrap();
     assert_eq!(load_record(dir.path()), Some(sample_ipv4_with_stale()));
 }
 
 #[skuld::test]
-fn save_writes_the_bytes_v0_6_0_wrote() {
+fn save_writes_the_v5_bytes() {
     let dir = tempfile::tempdir().unwrap();
     save(dir.path(), &sample_ipv4_with_stale(), None).unwrap();
-    assert_eq!(std::fs::read_to_string(state_file(dir.path())).unwrap(), V4_ON_DISK);
+    assert_eq!(std::fs::read_to_string(state_file(dir.path())).unwrap(), V5_ON_DISK);
 }
 
 // Unknown fields ======================================================================================================
 //
 // A record is the only evidence of what a run left in the routing table, so a
 // field this release does not know must not make it unreadable: it is
-// ignored, at every depth and in every version.
+// ignored, at every depth.
 
 #[skuld::test]
 fn route_record_with_an_unknown_field_still_loads() {
     let dir = tempfile::tempdir().unwrap();
-    let mut json: serde_json::Value = serde_json::from_str(V4_ON_DISK).unwrap();
+    let mut json: serde_json::Value = serde_json::from_str(V5_ON_DISK).unwrap();
     json["from_the_future"] = serde_json::json!({"anything": [1, 2]});
     json["stale"][0]["also_from_the_future"] = serde_json::json!("x");
     std::fs::write(state_file(dir.path()), json.to_string()).unwrap();
@@ -393,192 +400,44 @@ fn route_record_with_an_unknown_field_still_loads() {
     );
 }
 
-#[skuld::test]
-fn older_route_records_ignore_unknown_fields_at_every_level() {
-    let server_ip: IpAddr = "203.0.113.1".parse().unwrap();
-    let expected = |installed: Vec<RouteId>, original_gateway: Option<IpAddr>, stale: Vec<StaleRecord>| RouteState {
-        tun_name: "hole-tun".into(),
-        server_ip,
-        interface_name: "en0".into(),
-        original_gateway,
-        route_form: RouteForm::Via,
-        installed,
-        stale,
-    };
-    let stale_group = StaleRecord {
-        tun_name: "hole-tun".into(),
-        server_ip: "9.9.9.9".parse().unwrap(),
-        interface_name: "en1".into(),
-        original_gateway: Some("9.9.9.1".parse().unwrap()),
-        route_form: RouteForm::Via,
-        installed: vec![RouteId::ServerBypass],
-    };
-    let cases = [
-        (
-            serde_json::json!({
-                "version": 1, "tun_name": "hole-tun", "server_ip": "203.0.113.1", "interface_name": "en0",
-                "extra": true,
-            }),
-            expected(planned_routes(server_ip), None, Vec::new()),
-        ),
-        (
-            serde_json::json!({
-                "version": 2, "tun_name": "hole-tun", "server_ip": "203.0.113.1", "interface_name": "en0",
-                "installed": ["split-v4-low"], "extra": true,
-            }),
-            expected(vec![RouteId::SplitV4Low], None, Vec::new()),
-        ),
-        (
-            serde_json::json!({
-                "version": 3, "tun_name": "hole-tun", "server_ip": "203.0.113.1", "interface_name": "en0",
-                "original_gateway": "203.0.113.254", "installed": ["split-v4-low"], "extra": true,
-                "stale": [{
-                    "tun_name": "hole-tun", "server_ip": "9.9.9.9", "interface_name": "en1",
-                    "original_gateway": "9.9.9.1", "installed": ["server-bypass"], "extra": true,
-                }],
-            }),
-            expected(
-                vec![RouteId::SplitV4Low],
-                Some("203.0.113.254".parse().unwrap()),
-                vec![stale_group],
-            ),
-        ),
-    ];
-    for (json, expected) in cases {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(state_file(dir.path()), json.to_string()).unwrap();
-        assert_eq!(load_record(dir.path()), Some(expected), "{json}");
-    }
-}
-
-// Schema migration ====================================================================================================
+// Older schemas =======================================================================================================
 //
-// A schema bump must not silently turn recovery into a no-op: the state file
-// is the only record of what a crashed run leaked, so a rejected file leaves
-// the host on split routes pointing at a TUN that no longer exists.
+// Schemas 1 to 4 named the interfaces by alias only, which a rename of the adapter outdates. The floor is above them:
+// such a record is dropped, never read as one naming routes, and the next write replaces it.
+
+/// The schema-4 record 0.7.1 writes, with the routes of a whole session in it.
+const V4_ON_DISK: &str = r#"{
+  "version": 4,
+  "tun_name": "hole-tun",
+  "server_ip": "203.0.113.42",
+  "interface_name": "en0",
+  "original_gateway": "203.0.113.1",
+  "route_form": "via",
+  "installed": ["split-v4-low", "split-v4-high", "split-v6-low", "split-v6-high", "server-bypass"],
+  "stale": []
+}"#;
 
 #[skuld::test]
-fn load_v1_migrates_to_the_full_planned_set() {
-    let dir = tempfile::tempdir().unwrap();
-    let json = serde_json::json!({
-        "version": 1,
-        "tun_name": "hole-tun",
-        "server_ip": "203.0.113.1",
-        "interface_name": "en0",
-    });
-    std::fs::write(dir.path().join(STATE_FILE_NAME), json.to_string()).unwrap();
+fn a_record_of_schema_4_or_older_is_dropped() {
+    let records = [
+        V4_ON_DISK.to_owned(),
+        serde_json::json!({
+            "version": 1, "tun_name": "hole-tun", "server_ip": "203.0.113.1", "interface_name": "en0",
+        })
+        .to_string(),
+    ];
+    for bytes in records {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(state_file(dir.path()), &bytes).unwrap();
+        assert!(
+            matches!(read(&file(dir.path())), Found::Nothing),
+            "an obsolete record names nothing to act on: {bytes}"
+        );
+        assert_eq!(blocking(dir.path()), None, "and blocks no connect: {bytes}");
 
-    let loaded = load_record(dir.path()).expect("a v1 file must still drive recovery, not be discarded");
-    assert_eq!(loaded.tun_name, "hole-tun");
-    assert_eq!(loaded.interface_name, "en0");
-    assert_eq!(
-        loaded.installed,
-        planned_routes(loaded.server_ip),
-        "v1 had no provenance and deleted every planned route; the migration must delete the same set"
-    );
-    assert_eq!(loaded.original_gateway, None, "v1 never persisted a gateway");
-    assert_eq!(loaded.stale, Vec::new(), "v1 had no stale-group concept");
-}
-
-#[skuld::test]
-fn load_v2_migrates_preserving_installed_and_leaving_gateway_unknown() {
-    let dir = tempfile::tempdir().unwrap();
-    let json = serde_json::json!({
-        "version": 2,
-        "tun_name": "hole-tun",
-        "server_ip": "203.0.113.1",
-        "interface_name": "en0",
-        "installed": ["split-v4-low", "server-bypass"],
-    });
-    std::fs::write(dir.path().join(STATE_FILE_NAME), json.to_string()).unwrap();
-
-    let loaded = load_record(dir.path()).expect("a v2 file must still drive recovery, not be discarded");
-    assert_eq!(loaded.tun_name, "hole-tun");
-    assert_eq!(loaded.interface_name, "en0");
-    assert_eq!(
-        loaded.installed,
-        vec![RouteId::SplitV4Low, RouteId::ServerBypass],
-        "v2 DID have provenance — unlike v1, the migration must preserve it exactly, not widen to the full planned set"
-    );
-    assert_eq!(
-        loaded.original_gateway, None,
-        "v2 never persisted a gateway — the migrated record falls back to an unscoped delete"
-    );
-    assert_eq!(loaded.stale, Vec::new(), "v2 had no stale-group concept");
-}
-
-/// A record without a `route_form` field predates on-link support entirely,
-/// so every route it names was installed through a real gateway — teardown
-/// must pick the gateway delete form, never default to (or panic on) the
-/// interface-scoped form it never used.
-#[skuld::test]
-fn a_record_without_a_form_field_migrates_to_via() {
-    let dir = tempfile::tempdir().unwrap();
-    let json = serde_json::json!({
-        "version": 3,
-        "tun_name": "hole-tun",
-        "server_ip": "203.0.113.1",
-        "interface_name": "en0",
-        "original_gateway": "203.0.113.254",
-        "installed": ["server-bypass"],
-        "stale": [],
-    });
-    std::fs::write(dir.path().join(STATE_FILE_NAME), json.to_string()).unwrap();
-
-    let loaded = load_record(dir.path()).expect("a v3 file must still drive recovery, not be discarded");
-    assert_eq!(
-        loaded.route_form,
-        RouteForm::Via,
-        "a v3 record never had an on-link bypass"
-    );
-    assert_eq!(loaded.original_gateway, Some("203.0.113.254".parse().unwrap()));
-}
-
-/// The same migration, exercised on a carried-forward `stale` group nested
-/// inside the v3 record — `StaleRecordV3` must migrate too, not just the
-/// top-level fields.
-#[skuld::test]
-fn a_stale_group_without_a_form_field_migrates_to_via() {
-    let dir = tempfile::tempdir().unwrap();
-    let json = serde_json::json!({
-        "version": 3,
-        "tun_name": "hole-tun",
-        "server_ip": "203.0.113.1",
-        "interface_name": "en0",
-        "original_gateway": null,
-        "installed": [],
-        "stale": [{
-            "tun_name": "hole-tun",
-            "server_ip": "9.9.9.9",
-            "interface_name": "en1",
-            "original_gateway": "9.9.9.1",
-            "installed": ["server-bypass"],
-        }],
-    });
-    std::fs::write(dir.path().join(STATE_FILE_NAME), json.to_string()).unwrap();
-
-    let loaded = load_record(dir.path()).expect("a v3 file must still drive recovery, not be discarded");
-    assert_eq!(loaded.stale.len(), 1);
-    assert_eq!(loaded.stale[0].route_form, RouteForm::Via);
-}
-
-#[skuld::test]
-fn load_v1_loopback_migrates_without_the_bypass() {
-    let dir = tempfile::tempdir().unwrap();
-    let json = serde_json::json!({
-        "version": 1,
-        "tun_name": "hole-tun",
-        "server_ip": "127.0.0.1",
-        "interface_name": "en0",
-    });
-    std::fs::write(dir.path().join(STATE_FILE_NAME), json.to_string()).unwrap();
-
-    let loaded = load_record(dir.path()).unwrap();
-    assert!(
-        !loaded.installed.contains(&RouteId::ServerBypass),
-        "a loopback server never installs a bypass, got {:?}",
-        loaded.installed
-    );
+        save(dir.path(), &sample_ipv4(), None).expect("a write replaces an obsolete record");
+        assert_eq!(load_record(dir.path()), Some(sample_ipv4()));
+    }
 }
 
 // Canonical form ======================================================================================================
@@ -592,9 +451,11 @@ fn load_v1_loopback_migrates_without_the_bypass() {
 fn group(server_ip: IpAddr, installed: Vec<RouteId>) -> StaleRecord {
     StaleRecord {
         tun_name: "hole-tun".into(),
+        tun_luid: 0x0035_0080_0000_0000,
         server_ip,
         interface_name: "en0".into(),
-        original_gateway: Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))),
+        interface_luid: 0x0006_0080_0000_0000,
+        original_gateway: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
         route_form: RouteForm::Via,
         installed,
     }
@@ -768,7 +629,7 @@ fn a_corrupt_route_state_never_echoes_its_contents_into_the_log() {
 #[skuld::test]
 fn a_corrupt_route_state_body_never_echoes_its_contents_into_the_log() {
     const SECRET_ADDR: &str = "203.0.113.42";
-    let json = V4_ON_DISK.replacen(
+    let json = V5_ON_DISK.replacen(
         r#""route_form": "via""#,
         &format!(r#""route_form": "{SECRET_ADDR}""#),
         1,
@@ -788,7 +649,7 @@ fn a_corrupt_route_state_body_never_echoes_its_contents_into_the_log() {
     assert!(loaded.is_none(), "a corrupt record must not be acted on");
     assert!(!logs.contains(SECRET_ADDR), "the address reached bridge.log: {logs}");
     assert!(
-        logs.contains("line 7"),
+        logs.contains("line 9"),
         "position must survive so the warning stays actionable: {logs}"
     );
 }

@@ -191,7 +191,7 @@ any timeout:
 1. **`Access is denied (os error 5)` on a spawn.** Search the log for `file-lock holder`: `DistHarness::spawn` retries and
    lists the processes holding the file. Windows Defender (`MsMpEng.exe`) is the usual one, and as a protected process
    it may not be listable.
-1. **Routing subprocesses.** `proxy_manager_tests_never_spawn_routing_subprocess` asserts that start/stop cycles spawn
+1. **Route operations.** `proxy_manager_tests_never_issue_a_route_operation` asserts that start/stop cycles issue
    none. If it fails, a code path bypassed the `Routing` trait.
 1. **A new `std::process::Command::new` in `crates/bridge/src/`.** Clippy rejects it, so a hit carries an `#[allow]`, and
    each is a possible subprocess leak during a test.

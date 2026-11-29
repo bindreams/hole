@@ -229,6 +229,28 @@ def wait_until_service_running() -> None:
     assert state == "RUNNING", f"the {SERVICE} service is {state}, not RUNNING"
 
 
+def service_process() -> tuple[str, int]:
+    """The `HoleBridge` service's state and the id of its process (0 when it has none), read together."""
+    result = subprocess.run(["sc.exe", "queryex", SERVICE], capture_output=True, text=True, errors="replace")
+    state = re.search(r"STATE\s*:\s*(\d+)", result.stdout)
+    pid = re.search(r"PID\s*:\s*(\d+)", result.stdout)
+    assert result.returncode == 0 and state is not None and pid is not None, (
+        f"`sc queryex {SERVICE}` exited {result.returncode}: {result.stdout.strip()!r}"
+    )
+    return _SERVICE_STATES.get(int(state[1]), f"UNKNOWN ({state[1]})"), int(pid[1])
+
+
+def wait_until_service_restarted(old_pid: int) -> None:
+    """Return once the service manager has restarted the service after its process `old_pid` died: RUNNING again, in
+    another process.
+
+    Re-read with no cap, as `wait_until_service_running` does: a restart that never comes is the CI step's bound to
+    end. The service manager restarts the bridge on its own (the failure actions `bridge install` sets).
+    """
+    while (process := service_process())[0] != "RUNNING" or process[1] in (0, old_pid):
+        time.sleep(_SERVICE_REREAD_SECONDS)
+
+
 def _control_service(verb: str) -> None:
     result = subprocess.run(["sc.exe", verb, SERVICE], capture_output=True, text=True, errors="replace")
     assert result.returncode == 0, f"`sc {verb} {SERVICE}` exited {result.returncode}: {result.stdout.strip()}"

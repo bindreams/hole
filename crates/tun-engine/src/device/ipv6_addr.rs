@@ -25,7 +25,7 @@ pub enum Assigned {
     Address,
     /// The interface has no IPv6 half, so it cannot hold an IPv6 address and
     /// the assignment is a no-op. Says nothing about whether the *host* can
-    /// emit IPv6 — that is `GatewayInfo::ipv6_available`, an independent
+    /// emit IPv6 — that is `GatewayInfo::ipv6`, an independent
     /// question about upstream reachability.
     Ipv6StackAbsent,
 }

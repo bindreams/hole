@@ -35,8 +35,8 @@ pub enum GatewayError {
     RouteQueryFailed { code: u32, source: std::io::Error },
 
     /// A route was found but its interface could not be named. The alias is not
-    /// cosmetic — it is what `netsh interface ip add route`, the system-DNS
-    /// capture, and crash-recovery replay all key on.
+    /// cosmetic — the system-DNS capture keys on it, and the route record names
+    /// the uplink by it.
     #[error("The upstream network adapter could not be identified. See bridge.log for details.")]
     InterfaceNameUnavailable {
         interface_index: u32,

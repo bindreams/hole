@@ -19,7 +19,7 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tun_engine::gateway::{GatewayInfo, NextHop};
+use tun_engine::gateway::{GatewayInfo, Ipv6Uplink, NextHop};
 use tun_engine::routing::failclosed::{lockdown_state, CoverKind, CoverLock, InstallStamp};
 use tun_engine::routing::{
     self, state as route_state, InstallFailure, InstallResult, InstalledRoutes, RouteId, RoutedFamilies,
@@ -265,10 +265,8 @@ pub(crate) struct MockRoutingState {
     /// VPN already holds that prefix), analogous to `fail_cover_for_resolvers`.
     fail_routes_for: std::sync::Mutex<std::collections::HashSet<RouteId>>,
     /// The `installed` set `MockRoutes::drop` saw — the routes a test's mock
-    /// teardown "tore down". Under the fail-closed contract, a successful
-    /// install's `installed` is always the full planned set, so this is
-    /// currently only exercised to prove no teardown ran at all (`is_none()`
-    /// in `partial_route_failure_fails_closed_and_clears_state`).
+    /// teardown "tore down". Only exercised to prove no teardown ran at all
+    /// (`is_none()` in `partial_route_failure_fails_closed_and_clears_state`).
     pub(crate) last_teardown_installed: std::sync::Mutex<Option<Vec<RouteId>>>,
     /// What `lockdown_cover_presence` reports — a test's stand-in for the OS
     /// probe, settable independently of whether any session is running.
@@ -358,6 +356,9 @@ pub(crate) struct MockRouting {
     /// [`Self::with_gateway_interface_name`] to stand in for a foreign VPN
     /// adapter (`dns_apply_targets_only_the_hole_tun`).
     gateway_interface_name: String,
+    /// `GatewayInfo::ipv6` returned by `default_gateway` and `default_route`. Default `NoRouteNow`, an IPv4-only
+    /// uplink on a host with IPv6; [`Self::with_uplink_ipv6`] sets it.
+    uplink_ipv6: Ipv6Uplink,
 }
 
 impl MockRouting {
@@ -367,11 +368,17 @@ impl MockRouting {
             state_dir,
             gateway: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
             gateway_interface_name: "MockEthernet".into(),
+            uplink_ipv6: Ipv6Uplink::NoRouteNow,
         }
     }
 
     fn with_gateway_interface_name(mut self, name: &str) -> Self {
         self.gateway_interface_name = name.into();
+        self
+    }
+
+    fn with_uplink_ipv6(mut self, uplink: Ipv6Uplink) -> Self {
+        self.uplink_ipv6 = uplink;
         self
     }
 
@@ -442,9 +449,11 @@ impl Routing for MockRouting {
         // honest — they observe the same write-then-clear behavior.
         let persisted = route_state::RouteState {
             tun_name: tun_name.to_owned(),
+            tun_luid: tun.luid(),
             server_ip,
             interface_name: interface_name.to_owned(),
-            original_gateway: Some(gateway.gateway_ip),
+            interface_luid: gateway.interface_luid,
+            original_gateway: gateway.gateway_ip,
             route_form: match gateway.next_hop {
                 NextHop::Via(_) => route_state::RouteForm::Via,
                 NextHop::OnLink => route_state::RouteForm::OnLink,
@@ -462,15 +471,12 @@ impl Routing for MockRouting {
             return Err(RoutingError::RouteSetup("mock install failure".into()).into());
         }
 
-        // Mirror the real install's all-or-nothing contract for the IPv4 splits and the server bypass.
-        // The IPv6 splits are tolerated here (a narrowed `installed` returns `Ok`, the shape
-        // `routed_families` reports), but the real `SystemRouting::install` fails the start on any
-        // narrowing, a v6 split included (open, bindreams/hole#1299; route-failure-policy.md). So
-        // the mock diverges from the real install on every v6 narrowing.
+        // A missing route fails the install where the real install's does: `add_is_fatal` for this uplink. A missing
+        // non-fatal one narrows `installed`, the shape `routed_families` reports.
         let missing_fatal = planned
             .iter()
-            .any(|id| !installed.contains(id) && !matches!(id, RouteId::SplitV6Low | RouteId::SplitV6High));
-        if missing_fatal {
+            .position(|id| !installed.contains(id) && id.add_is_fatal(gateway.ipv6));
+        if let Some(index) = missing_fatal {
             // Fail closed as `rollback_and_record` does: the splits are rolled back, and a bypass that went in is
             // handed back with the error, its guard owning a record that names only it. Unlike
             // `rollback_and_record`, every split delete confirms and `persisted.stale` is never consulted:
@@ -492,9 +498,10 @@ impl Routing for MockRouting {
                 state_dir: self.state_dir.clone(),
             });
             return Err(InstallFailure {
+                // `RouteCommandError`'s shape, which the real install's failed command carries.
                 error: RoutingError::RouteSetup(format!(
-                    "route install incomplete: {}/{} routes confirmed",
-                    installed.len(),
+                    "`mock` (command {} of {}) was refused",
+                    index + 1,
                     planned.len()
                 )),
                 bypass,
@@ -524,7 +531,8 @@ impl Routing for MockRouting {
             next_hop: NextHop::Via(self.gateway),
             interface_name: self.gateway_interface_name.clone(),
             interface_index: 1,
-            ipv6_available: false,
+            interface_luid: 0,
+            ipv6: self.uplink_ipv6,
         })
     }
 
@@ -537,7 +545,8 @@ impl Routing for MockRouting {
             next_hop: NextHop::Via(self.gateway),
             interface_name: self.gateway_interface_name.clone(),
             interface_index: 1,
-            ipv6_available: false,
+            interface_luid: 0,
+            ipv6: self.uplink_ipv6,
         })
     }
 
@@ -2112,12 +2121,12 @@ fn sample_traffic_resets_on_restart() {
 
 // Routing mock isolation ==============================================================================================
 
-/// A stop runs the mock routing's teardown, not a real routing subprocess. The teardown RAII guard
+/// A stop runs the mock routing's teardown, not a real route delete. The teardown RAII guard
 /// is the `Routing::Splits` associated type, so `MockRoutes::drop` (not
 /// `SystemSplitRoutes::drop`) runs on stop. If teardown skipped the trait, `teardown_calls` would
 /// stay at 0 after a clean start then stop.
 #[skuld::test]
-fn stop_runs_mock_teardown_not_real_netsh() {
+fn stop_runs_mock_teardown_not_a_real_route_delete() {
     rt().block_on(async {
         let proxy = MockProxy::new();
         let dir = tempfile::tempdir().unwrap();
@@ -2140,10 +2149,10 @@ fn stop_runs_mock_teardown_not_real_netsh() {
 /// Runtime belt-and-suspenders for the compile-time `disallowed_methods`
 /// clippy lint. Runs serial so the global counter is exclusively owned
 /// during this test. Asserts absolute zero because any nonzero value
-/// proves a proxy_manager test path spawned a real routing subprocess.
+/// proves a proxy_manager test path issued a real route operation.
 #[skuld::test(serial)]
-fn proxy_manager_tests_never_spawn_routing_subprocess() {
-    routing::ROUTING_SUBPROCESS_SPAWN_COUNT.store(0, Ordering::SeqCst);
+fn proxy_manager_tests_never_issue_a_route_operation() {
+    routing::ROUTE_OPERATION_COUNT.store(0, Ordering::SeqCst);
 
     rt().block_on(async {
         let (mut pm, _dir) = new_manager(MockProxy::new());
@@ -2153,9 +2162,9 @@ fn proxy_manager_tests_never_spawn_routing_subprocess() {
         }
     });
 
-    let count = routing::ROUTING_SUBPROCESS_SPAWN_COUNT.load(Ordering::SeqCst);
-    eprintln!("proxy_manager start/stop cycles spawned {count} routing subprocesses");
-    assert_eq!(count, 0, "proxy_manager tests must not spawn routing subprocesses");
+    let count = routing::ROUTE_OPERATION_COUNT.load(Ordering::SeqCst);
+    eprintln!("proxy_manager start/stop cycles issued {count} route operations");
+    assert_eq!(count, 0, "proxy_manager tests must not issue route operations");
 }
 
 /// The fail-closed cover path must also never spawn a real routing subprocess
@@ -2164,7 +2173,7 @@ fn proxy_manager_tests_never_spawn_routing_subprocess() {
 /// engage/disengage counts.
 #[skuld::test(serial)]
 fn mock_cover_engage_disengage_never_spawns() {
-    routing::ROUTING_SUBPROCESS_SPAWN_COUNT.store(0, Ordering::SeqCst);
+    routing::ROUTE_OPERATION_COUNT.store(0, Ordering::SeqCst);
 
     let dir = tempfile::tempdir().unwrap();
     let routing = MockRouting::new(dir.path().to_path_buf());
@@ -2176,7 +2185,7 @@ fn mock_cover_engage_disengage_never_spawns() {
         drop(cover);
     }
 
-    assert_eq!(routing::ROUTING_SUBPROCESS_SPAWN_COUNT.load(Ordering::SeqCst), 0);
+    assert_eq!(routing::ROUTE_OPERATION_COUNT.load(Ordering::SeqCst), 0);
     assert_eq!(st.cover_engage_calls.load(Ordering::SeqCst), 10);
     assert_eq!(st.cover_disengage_calls.load(Ordering::SeqCst), 10);
 }
@@ -2857,13 +2866,10 @@ fn route_failure_clears_stale_state_file() {
     });
 }
 
-/// A partial route failure (another VPN already holds one of the split
-/// prefixes) must fail the whole `start` closed, not return a degraded
-/// tunnel: `SystemRouting::install` treats a narrowed `installed` as a hard error and rolls
-/// back, because a user who believes traffic is captured when some of it is not is worse off than
-/// one told Hole failed to connect. `MockRouting::failing_routes` mirrors that contract for the
-/// IPv4 splits and the server bypass only; it tolerates a missing v6 split where the real install
-/// fails (see the mock's `install`).
+/// A fatal route that does not go in (another VPN already holds one of the split prefixes) fails the whole `start`
+/// closed, not a degraded tunnel: `SystemRouting::install` rolls back, because a user who believes traffic is
+/// captured when some of it is not is worse off than one told Hole failed to connect. `MockRouting::failing_routes`
+/// fails the routes `RouteId::add_is_fatal` names for its uplink.
 #[skuld::test]
 fn partial_route_failure_fails_closed_and_clears_state() {
     rt().block_on(async {
@@ -2880,7 +2886,7 @@ fn partial_route_failure_fails_closed_and_clears_state() {
         config.server.server = "9.9.9.9".into();
 
         let err = pm.start(&config).await.unwrap_err();
-        assert!(err.to_string().contains("route install incomplete"), "got: {err}");
+        assert!(matches!(err, ProxyError::RouteSetup(_)), "got: {err}");
 
         assert_eq!(
             pm.state(),
@@ -2896,6 +2902,25 @@ fn partial_route_failure_fails_closed_and_clears_state() {
             "no split guard was ever handed out, so MockRoutes::drop must never have run"
         );
     });
+}
+
+/// The host `default_gateway` reports has IPv6, reached through the uplink now or not yet, so the IPv6 splits the
+/// install could not add fail the start: IPv6 no split captures would leave outside the tunnel.
+#[skuld::test]
+fn a_start_on_a_host_with_ipv6_fails_closed_when_the_ipv6_splits_fail() {
+    for uplink in [Ipv6Uplink::Routed, Ipv6Uplink::NoRouteNow] {
+        rt().block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let routing =
+                MockRouting::failing_routes(dir.path().to_path_buf(), [RouteId::SplitV6Low, RouteId::SplitV6High])
+                    .with_uplink_ipv6(uplink);
+            let (mut pm, _dir) = new_manager_with_routing(MockProxy::new(), routing, dir);
+
+            let err = pm.start(&test_config()).await.expect_err(&format!("{uplink:?}"));
+            assert!(matches!(err, ProxyError::RouteSetup(_)), "{uplink:?}, got: {err}");
+            assert_eq!(pm.state(), ProxyState::Stopped);
+        });
+    }
 }
 
 /// A failed install whose bypass went in hands its guard back; the start keeps it until the proxy has stopped, so the
@@ -2916,7 +2941,7 @@ fn a_failed_install_s_bypass_outlives_the_proxy_of_the_start() {
         config.server.server = "9.9.9.9".into();
 
         let err = pm.start(&config).await.unwrap_err();
-        assert!(err.to_string().contains("route install incomplete"), "got: {err}");
+        assert!(matches!(err, ProxyError::RouteSetup(_)), "got: {err}");
         assert_eq!(
             *events.lock().unwrap(),
             ["proxy", "bypass"],
@@ -7355,9 +7380,8 @@ fn proxy_start_diag_carries_no_address() {
 /// `routed_families` by `routed_families_reports_only_the_splits_that_landed`
 /// in tun-engine, `apply`'s use of the value by the per-platform DNS tests —
 /// but nothing proved the wire between them. A start whose IPv6 splits fail
-/// is the shape a host whose TUN has no IPv6 binding is meant to produce
-/// (those commands are non-fatal by design; the real install does not yet
-/// tolerate it, see route-failure-policy.md), so the value arriving as
+/// is the shape a host with no IPv6 stack produces (those commands are not
+/// fatal there, see `RouteId::add_is_fatal`), so the value arriving as
 /// `{v4: true, v6: false}` is the whole claim.
 #[skuld::test]
 fn the_installed_routed_families_reach_dns_apply() {
@@ -7370,7 +7394,8 @@ fn the_installed_routed_families_reach_dns_apply() {
 
         let dir = tempfile::tempdir().unwrap();
         let routing =
-            MockRouting::failing_routes(dir.path().to_path_buf(), [RouteId::SplitV6Low, RouteId::SplitV6High]);
+            MockRouting::failing_routes(dir.path().to_path_buf(), [RouteId::SplitV6Low, RouteId::SplitV6High])
+                .with_uplink_ipv6(Ipv6Uplink::StackUnavailable);
         let (mut pm, _dir) = new_manager_with_dns(MockProxy::new(), routing, dns, dir);
 
         let mut config = test_config();
