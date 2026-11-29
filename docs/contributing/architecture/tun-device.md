@@ -90,8 +90,8 @@ register-and-block would wait out the whole budget and report a present IPv6 hal
 The wait blocks on the callback and does not poll, up to `IPV6_INTERFACE_BUDGET`. When the budget expires the code
 treats the interface as having no IPv6 half and returns `Assigned::Ipv6StackAbsent`, so it takes elapsed time as proof of
 absence: an interface the kernel publishes after the budget gets no address, and the start only warns. Route
-installation reads a [different measurement](#what-is-fatal) and can still find IPv6 usable, installing the two fatal IPv6
-splits into a TUN with no IPv6 source address. This is a defect, tracked in
+installation reads a [different measurement](#what-is-fatal) and still installs the two fatal IPv6 splits, into a TUN
+with no IPv6 source address. This is a defect, tracked in
 [#1301](https://github.com/bindreams/hole/issues/1301).
 
 The address is then created with `CreateUnicastIpAddressEntry` and `DadState = IpDadStatePreferred`, which skips duplicate
@@ -126,8 +126,8 @@ platforms, before any assignment, a device whose interface index is unavailable 
 `ProxyManager::bring_up_tunnel` logs it with the routes it installed.
 
 **Route installation reads a different measurement.** Whether the two IPv6 split routes are fatal is decided by the
-uplink's IPv6 reachability (`GatewayInfo::ipv6_available`), not by the TUN: they are fatal when the uplink reaches IPv6,
-because IPv6 no split captures would leave outside the tunnel (`RouteId::add_is_fatal` in
+uplink's IPv6 probe (`GatewayInfo::ipv6`), not by the TUN: they are fatal on every host with an IPv6 stack, whether or
+not the uplink reaches IPv6 yet, because IPv6 no split captures would leave outside the tunnel (`RouteId::add_is_fatal` in
 {src}`crates/tun-engine/src/routing.rs`). The IPv4 splits and the server bypass are always fatal. Non-fatal means issued
 and tolerated, never omitted. See [route failure policy](route-failure-policy.md#fatality-is-per-command).
 
