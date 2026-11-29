@@ -166,14 +166,14 @@ async fn run_inner(
     owner: Option<(u32, u32)>,
     plugin_source: PluginSource,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let proxy = std::sync::Arc::new(tokio::sync::Mutex::new(
-        ProxyManager::new(
-            ShadowsocksProxy::new(),
-            SystemRouting::new(state_dir.to_path_buf(), owner),
-            crate::dispatcher::SystemTunnel,
-        )
-        .with_plugin_source(plugin_source),
-    ));
+    let pm = ProxyManager::new(
+        ShadowsocksProxy::new(),
+        SystemRouting::new(state_dir.to_path_buf(), owner),
+        crate::dispatcher::SystemTunnel,
+    )
+    .with_plugin_source(plugin_source);
+    let start_cancel = pm.start_cancel_handle();
+    let proxy = std::sync::Arc::new(tokio::sync::Mutex::new(pm));
     let proxy_shutdown = std::sync::Arc::clone(&proxy);
 
     // Bind BEFORE the liveness acquire and BEFORE recovery. If a second
@@ -216,7 +216,7 @@ async fn run_inner(
     // Root cancellation token for this process, created BEFORE reconciliation
     // and wired to the signal source immediately: `shutdown_signal()`
     // registers its handlers eagerly, so installing the bridge here (rather
-    // than at the `select!` below) is also what closes the boot window in
+    // than at the serve loop below) is also what closes the boot window in
     // which a SIGTERM had nothing to reach.
     #[allow(clippy::disallowed_methods)]
     // Process entry point — the root every bridge cancel scope descends from.
@@ -236,7 +236,7 @@ async fn run_inner(
         let shutdown = shutdown.clone();
         tokio::spawn(async move {
             signal.await;
-            shutdown.cancel();
+            start_cancel.exit(&shutdown);
         });
     }
 
@@ -298,13 +298,8 @@ async fn run_inner(
         tracing::warn!(error = &e as &dyn std::error::Error, "marker sweep task panicked");
     }
 
-    tokio::select! {
-        result = server.run() => {
-            if let Err(e) = result {
-                tracing::error!(error = &e as &dyn std::error::Error, "IPC server error");
-            }
-        }
-        _ = shutdown.cancelled() => {}
+    if let Err(e) = server.run_until(shutdown.cancelled()).await {
+        tracing::error!(error = &e as &dyn std::error::Error, "IPC server error");
     }
 
     // Neither event `shutdown_reason` can produce is a user disconnect, so

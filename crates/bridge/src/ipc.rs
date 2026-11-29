@@ -8,6 +8,7 @@ use crate::proxy::{Proxy, ProxyError};
 use crate::proxy_manager::{LockdownOffError, ProxyManager, ProxyState};
 use crate::server_test::{run_server_test, TestConfig};
 use crate::socket::LocalListener;
+use crate::start_cancel::{AttemptId, StartSlot};
 use crate::target::{self, Target};
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -33,13 +34,6 @@ use tracing::{debug, error, info};
 use util::versioned_file::{CreateOutcome, StoreError};
 
 // IPC state ===========================================================================================================
-
-/// Opaque per-attempt id minted by the client (a UUIDv4, in practice). The
-/// bridge only ever compares it for equality — never parses or orders it.
-/// Correctness rests on the client minting a fresh, never-reused id per connect
-/// attempt: that uniqueness is what makes a stale pre-arm un-matchable by any
-/// later attempt.
-type AttemptId = String;
 
 /// The `X-Hole-Attempt-Id` request header carrying the per-attempt idempotency
 /// key on `POST /v1/start` and `POST /v1/cancel`.
@@ -71,26 +65,6 @@ fn on_startup_from(headers: &axum::http::HeaderMap) -> Option<StartupBehavior> {
     StartupBehavior::from_header_value(headers.get(ON_STARTUP_HEADER).and_then(|v| v.to_str().ok()))
 }
 
-/// Per-attempt start-cancellation handoff. Held in a `std::sync::Mutex` because
-/// all access is a trivial read/write of a small struct, never held across
-/// `.await`, and the sync lock avoids any coupling with the async proxy mutex.
-///
-/// The cancel is scoped to a SPECIFIC attempt id (an idempotency key minted by
-/// the GUI per connect attempt and sent on both Start and Cancel). A pre-arm is
-/// therefore a *named* slot: only the start carrying that exact id consumes it,
-/// so a stale arm left by a cancel whose start already finished — or never
-/// arrived — can never silently cancel a later, unrelated attempt.
-#[derive(Default)]
-pub(crate) struct StartCancelState {
-    /// Id + token of the currently in-flight start, if any. Single-occupancy:
-    /// a concurrent second start is rejected (409) rather than overwriting.
-    pub(crate) in_flight: Option<(AttemptId, CancellationToken)>,
-    /// A cancel that found no matching in-flight start pre-arms here, scoped to
-    /// the exact attempt it named. Consumed only by a start carrying the same
-    /// id; superseded (cleared) by any other *proceeding* start. Last-writer-wins.
-    pub(crate) pre_armed: Option<AttemptId>,
-}
-
 /// Shared state for IPC handlers, holding the proxy manager and the
 /// start-cancellation handoff struct.
 pub(crate) struct IpcState<P: Proxy, R: Routing> {
@@ -116,8 +90,8 @@ pub(crate) struct IpcState<P: Proxy, R: Routing> {
     /// It is the persisted `Off` the start reads: it decides whether a start or reload may record `Connected` and
     /// its candidate, and only the tray's Unblock moves it.
     pub(crate) unblock_generation: Arc<std::sync::atomic::AtomicU64>,
-    // std::sync::Mutex — never held across .await. See StartCancelState docs.
-    pub(crate) start_cancel: Arc<std::sync::Mutex<StartCancelState>>,
+    /// The manager's [`StartSlot`], cloned at bind time: a Cancel or a Stop reaches the start without the proxy lock.
+    pub(crate) start_cancel: StartSlot,
     /// This bridge's build version, stamped on every response
     /// (`X-Hole-Bridge-Version`) and served at `/v1/version` so a
     /// freshly-updated GUI can detect a still-old bridge.
@@ -155,19 +129,20 @@ impl<P: Proxy, R: Routing> IpcState<P, R> {
         log_dir: PathBuf,
         socket_path: PathBuf,
     ) -> Self {
-        let (routing, unblock_generation, plugin_source) = {
+        let (routing, unblock_generation, plugin_source, start_cancel) = {
             let pm = proxy.try_lock().expect("proxy mutex must be uncontended at bind time");
             (
                 pm.routing_handle(),
                 pm.unblock_generation_handle(),
                 pm.plugin_source_handle(),
+                pm.start_cancel_handle(),
             )
         };
         Self {
             proxy,
             routing,
             unblock_generation,
-            start_cancel: Arc::new(std::sync::Mutex::new(StartCancelState::default())),
+            start_cancel,
             version: version.to_owned(),
             log_dir,
             socket_path,
@@ -191,6 +166,22 @@ pub struct IpcServer {
     listener: LocalListener,
     router: axum::Router,
     socket_path: PathBuf,
+    /// Run once, by [`Self::run_until`] before it aborts the connections: see [`drain_starts`].
+    drain: Option<Drain>,
+}
+
+/// [`drain_starts`] over one server's manager.
+type Drain = Box<dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send>;
+
+/// The process is stopping: end the start that holds the proxy lock, refuse every later one, and wait until the lock
+/// is free. A start aborted with its connection would be dropped, not cancelled: its teardown would not run, and the
+/// drop would lift the block a stop keeps.
+async fn drain_starts<P: Proxy + 'static, R: Routing + 'static>(
+    slot: StartSlot,
+    proxy: Arc<Mutex<ProxyManager<P, R>>>,
+) {
+    slot.stop_for_exit();
+    drop(proxy.lock().await);
 }
 
 impl IpcServer {
@@ -217,11 +208,14 @@ impl IpcServer {
         }
 
         let state = Arc::new(IpcState::new(proxy, version, log_dir, path.to_owned()));
+        let (slot, proxy) = (state.start_cancel.clone(), Arc::clone(&state.proxy));
+        let drain: Drain = Box::new(move || Box::pin(drain_starts(slot, proxy)));
         let router = build_router(state, version);
         Ok(Self {
             listener,
             router,
             socket_path: path.to_owned(),
+            drain: Some(drain),
         })
     }
 
@@ -271,12 +265,12 @@ impl IpcServer {
         self.run_until(std::future::pending()).await
     }
 
-    /// [`Self::run`] until `stop` completes, then abort the connection tasks
-    /// and wait for them to finish. On return nothing holds this server's
+    /// [`Self::run`] until `stop` completes, then end the start in flight ([`drain_starts`]), abort the connection
+    /// tasks and wait for them to finish. On return nothing holds this server's
     /// state (the proxy manager among it), so the caller can drop the last
     /// handle itself instead of leaving the drop to a task the runtime has
     /// not yet polled again.
-    pub async fn run_until(self, stop: impl std::future::Future<Output = ()>) -> std::io::Result<()> {
+    pub async fn run_until(mut self, stop: impl std::future::Future<Output = ()>) -> std::io::Result<()> {
         info!("IPC server listening");
         let mut tasks = tokio::task::JoinSet::new();
         tokio::pin!(stop);
@@ -307,6 +301,9 @@ impl IpcServer {
                     }
                 },
             }
+        }
+        if let Some(drain) = self.drain.take() {
+            drain().await;
         }
         tasks.shutdown().await;
         Ok(())
@@ -513,7 +510,7 @@ async fn handle_start<P: Proxy + 'static, R: Routing + 'static>(
     // IPC root: every bridge cancel scope descends from this token. See clippy.toml CancellationToken::new rule.
     let token = CancellationToken::new();
     {
-        let mut cs = state.start_cancel.lock().expect("start_cancel poisoned");
+        let mut cs = state.start_cancel.lock();
         // 1. Named consume: only a start carrying the exact armed id is
         //    cancelled. A stale arm for a different attempt cannot match here.
         if !attempt_id.is_empty() && cs.pre_armed.as_deref() == Some(attempt_id.as_str()) {
@@ -568,7 +565,7 @@ async fn handle_start<P: Proxy + 'static, R: Routing + 'static>(
     // branch on it — a violation (e.g. a future relaxation of single-occupancy)
     // then fails loudly in tests instead of silently masking.
     {
-        let mut cs = state.start_cancel.lock().expect("start_cancel poisoned");
+        let mut cs = state.start_cancel.lock();
         debug_assert!(
             matches!(&cs.in_flight, Some((cur, _)) if *cur == attempt_id),
             "in_flight slot must still hold this attempt at clear"
@@ -708,7 +705,7 @@ async fn handle_cancel<P: Proxy + 'static, R: Routing + 'static>(
     headers: axum::http::HeaderMap,
 ) -> Json<EmptyResponse> {
     let attempt_id = attempt_id_from(&headers);
-    let mut cs = state.start_cancel.lock().expect("start_cancel poisoned");
+    let mut cs = state.start_cancel.lock();
     match &cs.in_flight {
         Some((cur, tok)) if !attempt_id.is_empty() && *cur == attempt_id => {
             info!("cancelling in-flight proxy start for its attempt");
@@ -1236,7 +1233,11 @@ enum StageError {
 async fn handle_stop<P: Proxy + 'static, R: Routing + 'static>(
     State(state): State<Arc<IpcState<P, R>>>,
 ) -> Result<Json<EmptyResponse>, (StatusCode, Json<ErrorResponse>)> {
+    // Cancel the start that holds the lock (one whose device keeps being lost runs on with no cap), and any that takes
+    // it first. The guard drops while this stop still holds the lock.
+    let waiting = state.start_cancel.begin_stop();
     let mut pm = state.proxy.lock().await;
+    drop(waiting);
     // `stop()` persists `Target::Off` internally (`stop_with`'s
     // `persist_session_event`) before it tears anything down, so there is
     // nothing left for this handler to persist afterward.

@@ -54,6 +54,7 @@ use crate::dispatcher::{Dispatcher, Tunnel, TunnelSpec};
 use crate::reconciler::{teardown_cover_disposition, transient_cover_disposition, CoverDisposition};
 use crate::service_stop::StopPhase;
 use crate::session::Session;
+use crate::start_cancel::{CancelSource, StartSlot};
 use crate::target::{self, target_after, SessionEvent};
 
 use crate::dns::self_test::{
@@ -163,6 +164,18 @@ enum StartInnerOutcome<P: Proxy, R: Routing, D: Dns> {
     TunnelLost {
         standing_cover: Option<R::Cover>,
     },
+    /// The start was cancelled. Everything it held is released but the standing cover, which the caller settles by
+    /// who cancelled it ([`CancelSource`]).
+    Cancelled {
+        standing_cover: Option<R::Cover>,
+    },
+    Failed(ProxyError),
+}
+
+/// Why a run of [`ProxyManager::start_inner`] that did not start is ending, decided before its teardown.
+enum StartEnding {
+    Cancelled,
+    TunnelLost,
     Failed(ProxyError),
 }
 
@@ -282,6 +295,8 @@ pub struct ProxyManager<P: Proxy = ShadowsocksProxy, R: Routing = SystemRouting,
     /// the snapshot in [`Coverage::Covered`]: an Unblock since then means the user released the cover the start is
     /// about to engage.
     unblock_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// Where a start registers its token and a stop cancels it; see [`Self::start_cancel_handle`].
+    start_cancel: StartSlot,
     /// How the server hostname resolves; a test can inject a DoH querier.
     bootstrap: crate::dns::bootstrap::BootstrapResolver,
     /// Where bundled plugins resolve; a test can stage an install directory.
@@ -441,6 +456,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             ipv6_bypass_available: true,
             adopted_standing_cover: false,
             unblock_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            start_cancel: StartSlot::default(),
             bootstrap: Default::default(),
             plugin_source: Default::default(),
             #[cfg(test)]
@@ -498,6 +514,12 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
     /// handler that bumps it and the starts that read it share one counter.
     pub fn unblock_generation_handle(&self) -> Arc<std::sync::atomic::AtomicU64> {
         Arc::clone(&self.unblock_generation)
+    }
+
+    /// Clone of the start slot. `IpcState::new` and the entry points take it before the manager is shared, so a Cancel
+    /// or a stop reaches the start that holds the proxy lock without taking it.
+    pub(crate) fn start_cancel_handle(&self) -> StartSlot {
+        self.start_cancel.clone()
     }
 
     pub fn state(&self) -> ProxyState {
@@ -860,6 +882,9 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         if self.posture.session().is_some() {
             return Err(ProxyError::AlreadyRunning);
         }
+        // From here until this start returns, a stop reaches it through the slot; a stop already waiting cancels it now.
+        let slot = self.start_cancel.clone();
+        let _holder = slot.hold(&cancel);
         // `handle_unblock` takes no `state.proxy` lock, so it may have released every OS-level cover while this
         // manager was not holding it. A `PendingStart` whose cover it took is a zombie: the OS objects it claims
         // to hold are gone. Drop it before the reuse checks below can trust it (`pending()` filters it out too).
@@ -1100,6 +1125,10 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             .await;
             match outcome {
                 StartInnerOutcome::Started(state) => break Ok(*state),
+                StartInnerOutcome::Cancelled { standing_cover } => {
+                    self.settle_cancelled_start_cover(slot.cancel_source(), standing_cover);
+                    break Err(ProxyError::Cancelled);
+                }
                 StartInnerOutcome::Failed(e) => break Err(e),
                 StartInnerOutcome::TunnelLost { standing_cover } => {
                     warn!("the TUN device was lost during the start; starting again");
@@ -1334,7 +1363,8 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
     ///
     /// Every resource a phase acquires goes into one [`Session`] the moment it exists, so the `?` exits of
     /// [`Self::acquire`] need no unwinding of their own: on any `Err` this runs `Session::teardown`, the same
-    /// release `stop` runs, before returning the error. A failed start drops its standing cover, no exception.
+    /// release `stop` runs, before returning the error. A failed start drops its standing cover; a cancelled one, or one
+    /// whose device was lost, hands it back for the caller to settle.
     /// The teardown observes no cancel token, so a cancel that arrives during it cannot cut it short.
     ///
     /// Each long-running phase observes `cancel`; [`Self::acquire`] says how, and which phases are checked only at
@@ -1385,19 +1415,18 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         // Read after the last phase, so a device lost during any phase is seen. A cancel outranks it: the user asked
         // for the start to end.
         let lost = session.dispatcher.as_ref().is_some_and(|d| tunnel_lost(tunnel, d));
-        // `None`: the device was lost.
-        let failure = match acquired {
-            Err(ProxyError::Cancelled) => Some(ProxyError::Cancelled),
-            Ok(_) if lost => None,
+        let ending = match acquired {
+            Err(ProxyError::Cancelled) => StartEnding::Cancelled,
+            Ok(_) if lost => StartEnding::TunnelLost,
             Err(error) if lost => {
                 warn!(
                     error = &error as &dyn std::error::Error,
                     "a start phase failed after the TUN device was lost"
                 );
-                None
+                StartEnding::TunnelLost
             }
             Ok(meta) => return StartInnerOutcome::Started(Box::new(RunningState::new(session.commit(), meta))),
-            Err(error) => Some(error),
+            Err(error) => StartEnding::Failed(error),
         };
         let torn = session.teardown(&mut |_| {}).await;
         // The start's own outcome is what returns; a proxy that also failed to stop is logged, never masked.
@@ -1407,14 +1436,30 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
                 "proxy did not stop cleanly while releasing a failed start"
             );
         }
-        match failure {
-            Some(error) => {
+        match ending {
+            StartEnding::Failed(error) => {
                 Self::release_failed_start_cover(routing, torn.standing_cover);
                 StartInnerOutcome::Failed(error)
             }
-            None => StartInnerOutcome::TunnelLost {
+            StartEnding::Cancelled => StartInnerOutcome::Cancelled {
                 standing_cover: torn.standing_cover,
             },
+            StartEnding::TunnelLost => StartInnerOutcome::TunnelLost {
+                standing_cover: torn.standing_cover,
+            },
+        }
+    }
+
+    /// A cancelled start's standing cover, by who cancelled it: released for the user's Cancel, as a failed start's
+    /// is; kept for a stop, whose own event then settles it ([`Self::stop_with_progress`]).
+    fn settle_cancelled_start_cover(&self, source: CancelSource, cover: Option<R::Cover>) {
+        match source.standing_cover() {
+            CoverDisposition::ReleaseNow => Self::release_failed_start_cover(&self.routing, cover),
+            CoverDisposition::KeepEngaged => {
+                if let Some(cover) = cover {
+                    cover.disarm();
+                }
+            }
         }
     }
 
@@ -1921,7 +1966,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
     /// moves it to (see [`persist_session_event`](Self::persist_session_event)), not from `event` itself.
     /// Routes/DNS/proxy/plugin tear down identically regardless of `event`.
     ///
-    /// The posture is replaced with `Idle` up front. `Idle` is a no-op; `PendingStart` decides the held
+    /// The posture is replaced with `Idle` up front. `Idle` settles the standing cover only; `PendingStart` decides the held
     /// transient cover's fate directly from `event` (a separate mechanism from the standing cover, which
     /// `teardown_cover_disposition` governs); `Session` runs the full teardown.
     pub async fn stop_with(&mut self, event: SessionEvent) -> Result<(), ProxyError> {
@@ -1943,7 +1988,13 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         self.persist_session_event(event).await;
 
         match std::mem::replace(&mut self.posture, Posture::Idle) {
-            Posture::Idle => Ok(()),
+            // No session, but a block may be in force: one a start cancelled by this stop kept, one a failed start or
+            // restart left, or one this run adopted. The stop's event settles it as a session's teardown would.
+            Posture::Idle => {
+                on_phase(StopPhase::SettleCover);
+                self.settle_standing_cover(event, None);
+                Ok(())
+            }
             Posture::PendingStart(b) => {
                 // Fate of a block-until-connected cover a failed covered start
                 // left engaged. Clear the stale error/death so a
@@ -2192,12 +2243,17 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             return;
         }
         let config = config.expect("a running session has the config it started with");
-        if let Err(e) = self.start(&config).await {
-            warn!(
-                error = &e as &dyn std::error::Error,
-                "could not restart the session after its TUN device was lost"
-            );
-            self.death_reason = Some(TUNNEL_LOST_REASON);
+        match self.start(&config).await {
+            Ok(()) => {}
+            // A stop ended the restart; the stop says why the session is down.
+            Err(ProxyError::Cancelled) => {}
+            Err(e) => {
+                warn!(
+                    error = &e as &dyn std::error::Error,
+                    "could not restart the session after its TUN device was lost"
+                );
+                self.death_reason = Some(TUNNEL_LOST_REASON);
+            }
         }
     }
 }

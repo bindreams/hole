@@ -824,6 +824,7 @@ fn service_teardown_probes_the_event_before_waiting_on_the_proxy_and_drops_in_ph
             Event::Step("event"),
             Event::Reported(StopPhase::AcquireProxy),
             Event::Reported(StopPhase::PersistTarget),
+            Event::Reported(StopPhase::SettleCover),
             Event::Reported(StopPhase::CloseEtw),
             Event::Step("etw dropped"),
             Event::Reported(StopPhase::DropResources),
@@ -851,6 +852,7 @@ fn service_teardown_without_an_etw_consumer_does_not_enter_close_etw() {
         vec![
             Event::Reported(StopPhase::AcquireProxy),
             Event::Reported(StopPhase::PersistTarget),
+            Event::Reported(StopPhase::SettleCover),
             Event::Reported(StopPhase::DropResources),
         ]
     );

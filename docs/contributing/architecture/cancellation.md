@@ -42,6 +42,18 @@ Some phases cannot be interrupted from outside. The route commands (`route`, `ne
 cancel is seen at the phase boundary. Building the {term}`TUN` device is one: it waits for the operating system and runs on a blocking
 thread raced against the token ([the TUN device](tun-device.md#the-build-is-cooperative)).
 
+## A stop cancels the start it would wait for
+
+A start holds the proxy lock while it runs, and a start whose TUN device keeps being lost runs again with no cap. So a stop does not just wait for the lock. Every start registers its token in the
+`StartSlot` ({src}`crates/bridge/src/start_cancel.rs`) for as long as it holds the lock. A Disconnect cancels it there
+before it waits, and so does each entry point's shutdown signal, which also refuses every later start. A stopped IPC
+server waits for that start to end before it aborts its connections, so the start ends through its own teardown, not by
+being dropped with a connection.
+
+The start reads who cancelled it from the slot. After the user's Cancel it releases the lockdown block it installed, as
+a failed start does. After a stop it keeps the block, and the stop settles it by its own event once it holds the lock
+([kill switch](kill-switch.md#transitions), T8 and T10).
+
 ## A start's token does not outlive the start
 
 The token stays registered in `handle_start` until the session has committed and been persisted, so a Cancel can still

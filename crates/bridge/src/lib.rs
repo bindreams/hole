@@ -34,6 +34,7 @@ pub mod service_start;
 pub mod service_stop;
 pub(crate) mod session;
 pub mod socket;
+pub(crate) mod start_cancel;
 pub mod target;
 
 // Cross-cutting test helpers. Deviates from the sibling `foo_tests.rs`

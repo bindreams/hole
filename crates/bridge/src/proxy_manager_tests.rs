@@ -34,7 +34,8 @@ use tun_engine::{RoutingError, TunIdentity};
 /// clones `Arc` fields out before handing the mock to `ProxyManager::new`.
 #[derive(Default)]
 pub(crate) struct MockProxyState {
-    start_calls: AtomicU32,
+    /// `Proxy::start` calls.
+    pub(crate) start_calls: AtomicU32,
     /// Completed `RunningProxy::stop` calls.
     pub(crate) stop_calls: AtomicU32,
     /// `RunningProxy::stop` counts the call and then reports an error.
@@ -1641,8 +1642,8 @@ fn a_start_cancelled_at_its_pre_flight_check_reaps_recorded_plugins() {
         .await;
 
         assert!(
-            matches!(outcome, StartInnerOutcome::Failed(ProxyError::Cancelled)),
-            "a cancelled start fails as cancelled"
+            matches!(outcome, StartInnerOutcome::Cancelled { standing_cover: None }),
+            "a cancelled start ends as cancelled, holding no cover"
         );
         assert!(
             !child.echoes(),
@@ -2536,7 +2537,7 @@ fn a_full_session_stop_enters_each_phase_before_the_work_it_names() {
 }
 
 #[skuld::test]
-fn stopping_an_idle_manager_enters_only_the_target_persist() {
+fn stopping_an_idle_manager_persists_the_target_then_settles_the_cover() {
     rt().block_on(async {
         let dir = tempfile::tempdir().unwrap();
         let routing = MockRouting::new(dir.path().to_path_buf());
@@ -2549,7 +2550,7 @@ fn stopping_an_idle_manager_enters_only_the_target_persist() {
         pm.stop_with_progress(SessionEvent::UserStopped, |phase| seen.push(phase))
             .await
             .unwrap();
-        assert_eq!(seen, vec![StopPhase::PersistTarget]);
+        assert_eq!(seen, vec![StopPhase::PersistTarget, StopPhase::SettleCover]);
     });
 }
 
@@ -7496,3 +7497,6 @@ fn a_user_disconnect_with_an_unreachable_probe_releases_the_cover() {
 
 #[path = "proxy_manager_tunnel_lost_tests.rs"]
 mod tunnel_lost;
+
+#[path = "proxy_manager_stop_cancels_start_tests.rs"]
+mod stop_cancels_start;

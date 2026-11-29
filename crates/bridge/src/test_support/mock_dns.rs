@@ -39,6 +39,11 @@ pub(crate) struct MockDnsState {
     fail_with: Mutex<Option<FailKind>>,
     /// When `Some`, dropping a [`MockDnsApplied`] appends "dns" to this log.
     drop_log: Mutex<Option<EventLog>>,
+    /// `apply` waits for the start's cancel and returns `DnsError::Cancelled`: an apply still running when the cancel
+    /// comes.
+    parks_until_cancelled: std::sync::atomic::AtomicBool,
+    /// `apply` calls entered so far, counted before the call does anything.
+    entered: tokio::sync::watch::Sender<usize>,
 }
 
 /// Which [`DnsError`] variant [`MockDns::apply`] should return, chosen by a
@@ -55,6 +60,14 @@ pub(crate) enum FailKind {
 impl MockDnsState {
     pub(crate) fn calls(&self) -> Vec<DnsApplyCall> {
         self.calls.lock().unwrap().clone()
+    }
+
+    /// Resolves once `n` `apply` calls have been entered.
+    pub(crate) async fn applies_reach(&self, n: usize) {
+        let mut rx = self.entered.subscribe();
+        rx.wait_for(|entered| *entered >= n)
+            .await
+            .expect("the sender lives in this state");
     }
 
     pub(crate) fn shutdown_called(&self) -> bool {
@@ -82,6 +95,14 @@ impl MockDns {
         Arc::clone(&self.state)
     }
 
+    /// Every `apply` call waits for the start's cancel, then returns `DnsError::Cancelled`.
+    pub(crate) fn parks_until_cancelled(self) -> Self {
+        self.state
+            .parks_until_cancelled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self
+    }
+
     /// Make every subsequent `apply` call return the given error kind
     /// instead of recording a call.
     pub(crate) fn fail_with(self, kind: FailKind) -> Self {
@@ -99,8 +120,17 @@ impl Dns for MockDns {
         routed: RoutedFamilies,
         tun: tun_engine::TunIdentity,
         server_ip: IpAddr,
-        _cancel: CancellationToken,
+        cancel: CancellationToken,
     ) -> Result<Self::Applied, DnsError> {
+        self.state.entered.send_modify(|entered| *entered += 1);
+        if self
+            .state
+            .parks_until_cancelled
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            cancel.cancelled().await;
+            return Err(DnsError::Cancelled);
+        }
         if let Some(kind) = *self.state.fail_with.lock().unwrap() {
             return Err(match kind {
                 FailKind::Cancelled => DnsError::Cancelled,

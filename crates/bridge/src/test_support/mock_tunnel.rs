@@ -37,7 +37,8 @@ pub(crate) fn dispatcher_over<F: Future<Output = ()> + Send + 'static>(
     )
 }
 
-/// What one open's device does. Opens past the stated list get [`DeviceFate::Works`].
+/// What one open's device does. Opens past the stated list get [`MockTunnel::then_every`]'s fate, [`DeviceFate::Works`]
+/// unless a test says otherwise.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DeviceFate {
     /// The engine runs until stopped or [`MockTunnelState::end_engine`]; the device stays present.
@@ -62,6 +63,8 @@ struct Opened {
 #[derive(Default)]
 pub(crate) struct MockTunnelState {
     fates: Mutex<VecDeque<DeviceFate>>,
+    /// The fate of every open past `fates`; `None` is [`DeviceFate::Works`].
+    rest: Mutex<Option<DeviceFate>>,
     opened: Mutex<Vec<Opened>>,
     /// Opens entered so far, counted before the open does anything.
     entered: watch::Sender<usize>,
@@ -116,6 +119,12 @@ impl MockTunnel {
         Self { state: Arc::new(state) }
     }
 
+    /// Every open past the stated ones does `fate`.
+    pub(crate) fn then_every(self, fate: DeviceFate) -> Self {
+        *self.state.rest.lock().unwrap() = Some(fate);
+        self
+    }
+
     pub(crate) fn state_handle(&self) -> Arc<MockTunnelState> {
         Arc::clone(&self.state)
     }
@@ -138,6 +147,7 @@ impl Tunnel for MockTunnel {
                 .lock()
                 .unwrap()
                 .pop_front()
+                .or(*self.state.rest.lock().unwrap())
                 .unwrap_or(DeviceFate::Works);
             if fate == DeviceFate::ParksUntilCancelled {
                 cancel.cancelled().await;

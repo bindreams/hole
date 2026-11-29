@@ -3849,3 +3849,6 @@ fn status_reads_presence_off_the_routing_handle_not_the_proxy_manager() {
          inside the proxy lock: {sites:?}. Read it from `state.routing` instead."
     );
 }
+
+#[path = "ipc_stop_cancels_start_tests.rs"]
+mod stop_cancels_start;

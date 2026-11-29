@@ -463,15 +463,15 @@ pub fn run(
     rt.block_on(async {
         // The repair of this start writes it; the plugin source reads it.
         let verdict = RepairVerdict::default();
-        let proxy = std::sync::Arc::new(tokio::sync::Mutex::new(
-            crate::proxy_manager::ProxyManager::new(
-                crate::proxy::ShadowsocksProxy::new(),
-                // No owner: the launchd daemon runs as root and its dirs are root-owned by design.
-                tun_engine::routing::SystemRouting::new(state_dir.to_path_buf(), None),
-                crate::dispatcher::SystemTunnel,
-            )
-            .with_plugin_source(service_plugin_source(verdict.clone())),
-        ));
+        let pm = crate::proxy_manager::ProxyManager::new(
+            crate::proxy::ShadowsocksProxy::new(),
+            // No owner: the launchd daemon runs as root and its dirs are root-owned by design.
+            tun_engine::routing::SystemRouting::new(state_dir.to_path_buf(), None),
+            crate::dispatcher::SystemTunnel,
+        )
+        .with_plugin_source(service_plugin_source(verdict.clone()));
+        let start_cancel = pm.start_cancel_handle();
+        let proxy = std::sync::Arc::new(tokio::sync::Mutex::new(pm));
         let proxy_shutdown = std::sync::Arc::clone(&proxy);
 
         // Bind BEFORE the liveness acquire and BEFORE recovery — a second
@@ -506,7 +506,7 @@ pub fn run(
             tracing::warn!(error = &e as &dyn std::error::Error, "recover_dns_config task panicked");
         }
         // Root cancellation token for the launchd service, wired to the same
-        // SIGINT/SIGTERM source `serve_until_signal` consumes below. Created
+        // SIGINT/SIGTERM source the IPC server's `run_until` waits on below. Created
         // before reconciliation so a stop arriving mid-boot abandons the
         // auto-connect rather than racing it.
         #[allow(clippy::disallowed_methods)]
@@ -520,7 +520,7 @@ pub fn run(
             let shutdown = shutdown.clone();
             tokio::spawn(async move {
                 signal.await;
-                shutdown.cancel();
+                start_cancel.exit(&shutdown);
             });
         }
 
@@ -543,8 +543,9 @@ pub fn run(
         // launchd stops the daemon with SIGTERM; awaiting only ctrl_c (SIGINT)
         // here would skip the pm.stop() teardown below and leak routes/DNS.
         // `shutdown_signal()` handles SIGINT *and* SIGTERM (foreground.rs).
-        let shutdown_wait = shutdown.clone();
-        serve_until_signal(server.run(), async move { shutdown_wait.cancelled().await }).await;
+        if let Err(e) = server.run_until(shutdown.cancelled()).await {
+            tracing::error!(error = &e as &dyn std::error::Error, "IPC server error");
+        }
 
         // Clean shutdown: stop proxy before exiting. Neither event is a user
         // disconnect, so the target is left unchanged either way; only the
@@ -619,25 +620,6 @@ pub(crate) fn sweep_marker(log_dir: &std::path::Path) {
             error = &e as &dyn std::error::Error,
             "failed to clear update-in-progress marker"
         );
-    }
-}
-
-/// Drive the IPC server until it finishes or a shutdown signal arrives,
-/// whichever comes first. Extracted from `run` so the select can be
-/// unit-tested without delivering real OS signals.
-pub(crate) async fn serve_until_signal(
-    server: impl std::future::Future<Output = std::io::Result<()>>,
-    shutdown: impl std::future::Future<Output = ()>,
-) {
-    tokio::select! {
-        result = server => {
-            if let Err(e) = result {
-                tracing::error!(error = &e as &dyn std::error::Error, "IPC server error");
-            }
-        }
-        _ = shutdown => {
-            info!("received shutdown signal");
-        }
     }
 }
 
