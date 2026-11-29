@@ -1,20 +1,14 @@
-"""A person's waits on the installed bridge run no PowerShell and no `pnputil`.
+"""A person's waits on the installed bridge run no PowerShell, no `pnputil` and no WFP dump of `netsh`.
 
 The waits: a service start (every install, boot and update), until the bridge answers its first request; and a
 Disconnect (`hole proxy stop` as the installing user, not elevated, as the dashboard sends it) of a full-tunnel and of a
-socks-only proxy, until the bridge answers. Each of those programs costs the person seconds of a cold start, and the
-snapshots that once ran them made a Disconnect take 7 to 17 seconds and left the bridge unanswering for up to 20
-seconds after each start (bindreams/hole#1387).
+socks-only proxy, until the bridge answers. Each of those programs costs the person seconds of a cold start.
 
-The bridge has no reason to start either program at any time, so the test reads once every process the installed
-`hole.exe` created from the service start until the last stop is answered. A child started after that would escape the
-read, but none exists: Hole's shipped code starts neither program anywhere. The processes are read from Windows'
-Security log: the module turns on process-creation auditing (event 4688) and puts the machine's audit policy back
-afterwards. The creator is matched by its image path, which a reused pid cannot fake. The run ends with a process of the
-test's own under a name unique to the run, and the read waits until the log holds it, then checks every record it got,
-the ones after the end process included. It misses a process created before the end process only if the log records
-that process after the read that found the end process. Windows documents no order for these records: this is assumed,
-unmeasured. Any route command in the run shows that the read sees the bridge's children at all.
+The bridge has no reason to start any of them, so the test reads once, from the Security log (event 4688), every process
+the installed `hole.exe` created from the service start on. The read ends once the log holds a process of the test's
+own. It misses a child started after the last answer (Hole's shipped code starts none of them anywhere), or one the log
+records after the read that found the end process: Windows documents no record order, so that order is assumed,
+unmeasured.
 
 The far side is the `ss_plugin_server` example with no plugin, as in `test_full_tunnel.py`: it needs the example built
 (`cargo build -p plugin-e2e --example ss_plugin_server`). No page is fetched.
@@ -23,7 +17,6 @@ The far side is the `ss_plugin_server` example with no plugin, as in `test_full_
 import json
 import os
 import shutil
-import subprocess
 import tempfile
 import time
 import uuid
@@ -32,11 +25,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import NoReturn
 
+import audit_policy
 import pytest
 from connect_journey import SOCKS_PORT, fail_unless_started, report_teardown_failure, run_far_side, server_entry
 from member import UnelevatedMember, assert_only_the_bridges_grant_admits
 from member import member  # noqa: F401 (fixture)
-from support import BIN_DIR, SERVICE, restart_service
+from support import BIN_DIR, SERVICE, restart_service, run_bounded
 from support import gsudo_environment, installed_hole, msi_path  # noqa: F401 (fixtures)
 from windows_machine import WindowsMachine
 
@@ -49,11 +43,6 @@ MSIEXEC_LOG_STEM = "msi-bridge-children"
 HOLE_EXE = BIN_DIR / "hole.exe"
 # Image names, compared case-insensitively, that the bridge may never start.
 FORBIDDEN = ("powershell.exe", "pnputil.exe")
-# What the bridge runs to change routes on Windows: the read must hold one from anywhere in the run.
-ROUTE_COMMANDS = ("netsh.exe", "route.exe")
-
-# `auditpol`'s "Process Creation" subcategory, by GUID: its name is localized.
-PROCESS_CREATION = "{0CCE922B-69AE-11D9-BED3-505054503030}"
 
 # Failure bound on the Security log recording the test's own process: auditing that does not take never records it.
 AUDIT_RECORD_SECONDS = 2 * 60
@@ -74,30 +63,64 @@ class Created:
     creator_pid: int | None
     # Empty where the record has none.
     image: str
+    command_line: str
 
     @property
     def name(self) -> str:
         return Path(self.image).name.casefold()
 
+    @property
+    def _words(self) -> list[str]:
+        # A program path with a space splits into words, none of them a word checked below.
+        return self.command_line.casefold().split()
 
-_READ_CREATED = """
+    @property
+    def is_forbidden(self) -> bool:
+        return self.name in FORBIDDEN or (self.name == "netsh.exe" and "wfp" in self._words)
+
+    @property
+    def is_route_command(self) -> bool:
+        """A `route` or `netsh ... route` command, told by its command line, so a record without one is never it."""
+        match self.name:
+            case "route.exe":
+                return len(self._words) > 1
+            case "netsh.exe":
+                return "route" in self._words and "wfp" not in self._words
+            case _:
+                return False
+
+
+@dataclass(frozen=True)
+class SecurityLogRead:
+    created: list[Created]
+    # Records saying the log lost audit records: 4612 (the audit queue overflowed) and 1101 (the transport dropped them).
+    dropped: list[int]
+
+
+_READ_AFTER = """
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
 $ErrorActionPreference = 'Stop'
 try {
-    $events = @(Get-WinEvent -LogName Security -FilterXPath "*[System[EventID=4688 and EventRecordID>$env:HOLE_AFTER]]")
+    $events = @(Get-WinEvent -LogName Security `
+        -FilterXPath "*[System[(EventID=4688 or EventID=4612 or EventID=1101) and EventRecordID>$env:HOLE_AFTER]]")
 } catch {
     if ($_.FullyQualifiedErrorId -notlike 'NoMatchingEventsFound*') { throw }
     $events = @()
 }
-$rows = foreach ($e in $events) {
+$auditing = 'Microsoft-Windows-Security-Auditing'
+$created = foreach ($e in @($events | Where-Object { $_.Id -eq 4688 -and $_.ProviderName -eq $auditing })) {
     $data = @{}
     foreach ($d in ([xml]$e.ToXml()).Event.EventData.Data) { if ($d.Name) { $data[$d.Name] = $d.'#text' } }
     [pscustomobject]@{
         record = $e.RecordId; pid = $data.NewProcessId; creator = $data.ParentProcessName
-        creator_pid = $data.ProcessId; image = $data.NewProcessName
+        creator_pid = $data.ProcessId; image = $data.NewProcessName; command_line = $data.CommandLine
     }
 }
-ConvertTo-Json -InputObject @($rows) -Compress
+$dropped = foreach ($e in $events) {
+    if (($e.Id -eq 4612 -and $e.ProviderName -eq $auditing) -or
+        ($e.Id -eq 1101 -and $e.ProviderName -eq 'Microsoft-Windows-Eventlog')) { $e.RecordId }
+}
+ConvertTo-Json -InputObject @{ created = @($created); dropped = @($dropped) } -Compress -Depth 4
 """
 
 # `HOLE_OLDEST` is `1` for the oldest record, empty for the newest.
@@ -112,29 +135,18 @@ try {
 """
 
 
-def _pwsh(script: str, env: dict[str, str] | None = None) -> str:
-    result = subprocess.run(
-        ["pwsh", "-NoProfile", "-NonInteractive", "-Command", script],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        env=None if env is None else {**os.environ, **env},
-    )
-    assert result.returncode == 0, (
-        f"reading the Security log failed (exit {result.returncode}):\n{result.stdout}\n{result.stderr}"
-    )
-    return result.stdout
+def _pwsh(script: str, phase: str, env: dict[str, str]) -> str:
+    return run_bounded(["pwsh", "-NoProfile", "-NonInteractive", "-Command", script], phase, env=env)
 
 
 def newest_record() -> int:
     """The newest record's id, 0 when the log is empty."""
-    return int(_pwsh(_EDGE_RECORD, {"HOLE_OLDEST": ""}).strip())
+    return int(_pwsh(_EDGE_RECORD, "reading the Security log's newest record", {"HOLE_OLDEST": ""}).strip())
 
 
 def oldest_record() -> int:
     """The oldest record's id, 0 when the log is empty."""
-    return int(_pwsh(_EDGE_RECORD, {"HOLE_OLDEST": "1"}).strip())
+    return int(_pwsh(_EDGE_RECORD, "reading the Security log's oldest record", {"HOLE_OLDEST": "1"}).strip())
 
 
 def _process_id(value: str | None) -> int | None:
@@ -142,62 +154,76 @@ def _process_id(value: str | None) -> int | None:
     return None if value is None else int(value, 16)
 
 
-def created_after(record: int) -> list[Created]:
-    rows = json.loads(_pwsh(_READ_CREATED, {"HOLE_AFTER": str(record)}) or "[]")
-    return [
+def read_after(record: int) -> SecurityLogRead:
+    raw = json.loads(_pwsh(_READ_AFTER, "reading the Security log", {"HOLE_AFTER": str(record)}))
+    created = [
         Created(
             record=int(r["record"]),
             pid=_process_id(r["pid"]),
             creator=Path(r["creator"]) if r["creator"] else None,
             creator_pid=_process_id(r["creator_pid"]),
             image=r["image"] or "",
+            command_line=r["command_line"] or "",
         )
-        for r in rows
+        for r in raw["created"]
     ]
+    return SecurityLogRead(created, [int(d) for d in raw["dropped"]])
 
 
 def created_until_now(after: int) -> list[Created]:
     """Every process recorded since record `after`, once the log holds a process this test starts now; oldest first.
 
     That process is a copy of `cmd.exe` under a name unique to this call, so no other record carries its name. Fails
-    when the log has not recorded it within `AUDIT_RECORD_SECONDS`, or has overwritten a record after `after`.
+    when the log has not recorded it within `AUDIT_RECORD_SECONDS`, has overwritten a record after `after`, or has
+    recorded that it lost audit records.
     """
     # A scanner may still hold the copy after it exits; a leftover in the temporary folder is harmless.
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as folder:
         end = Path(folder) / f"hole-bridge-children-end-{uuid.uuid4().hex}.exe"
         shutil.copyfile(Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe", end)
-        subprocess.run([str(end), "/d", "/c", "exit 0"], check=True)
+        run_bounded([str(end), "/d", "/c", "exit 0"], "the test's own end process")
     deadline = time.monotonic() + AUDIT_RECORD_SECONDS
     while True:
-        created = created_after(after)
-        if any(c.name == end.name.casefold() for c in created):
+        read = read_after(after)
+        if any(c.name == end.name.casefold() for c in read.created):
             # Read after the records: the oldest id only grows, so this also held when they were read.
             oldest = oldest_record()
             assert oldest <= after + 1, (
                 f"the Security log overwrote records after {after} (its oldest is now {oldest}), "
                 "so the read may have missed processes: enlarge the log"
             )
-            return sorted(created, key=lambda c: c.record)
-        assert time.monotonic() < deadline, (
-            f"the Security log did not record this test's own process ({end.name}) within {AUDIT_RECORD_SECONDS}s: "
-            "process-creation auditing is not on"
-        )
+            assert not read.dropped, (
+                f"the Security log recorded that it lost audit records during the run (records {read.dropped}, "
+                "events 4612 or 1101), so the read may have missed processes"
+            )
+            return sorted(read.created, key=lambda c: c.record)
+        if time.monotonic() >= deadline:
+            _fail_unrecorded(end.name, after, read)
         time.sleep(_AUDIT_REREAD_SECONDS)
+
+
+def _fail_unrecorded(end: str, after: int, read: SecurityLogRead) -> NoReturn:
+    oldest, newest = oldest_record(), newest_record()
+    policy = audit_policy.auditpol(
+        "/get", f"/subcategory:{audit_policy.PROCESS_CREATION}", phase="reading the process-creation audit policy"
+    )
+    raise AssertionError(
+        f"the Security log did not record this test's own process ({end}) within {AUDIT_RECORD_SECONDS}s. "
+        f"The last read found {len(read.created)} process records after record {after}, and records of lost audits "
+        f"{read.dropped or 'none'}; the log now holds records {oldest} to {newest}. Either process-creation auditing "
+        f"is off, or the log is full and does not overwrite. `auditpol /get` says:\n{policy}"
+    )
 
 
 @pytest.fixture(scope="module", autouse=True)
 def process_auditing(installed_hole: Path) -> Iterator[None]:
-    """Process-creation auditing is on while the module runs; the machine's audit policy is put back afterwards."""
-    with tempfile.TemporaryDirectory() as folder:
-        backup = Path(folder) / "audit-policy.csv"
-        subprocess.run(["auditpol", "/backup", f"/file:{backup}"], check=True, capture_output=True)
-        subprocess.run(
-            ["auditpol", "/set", f"/subcategory:{PROCESS_CREATION}", "/success:enable"], check=True, capture_output=True
-        )
-        try:
-            yield
-        finally:
-            subprocess.run(["auditpol", "/restore", f"/file:{backup}"], check=True, capture_output=True)
+    """Process creations are recorded with their command lines while the module runs; the settings are put back after."""
+    audit_policy.save()
+    try:
+        audit_policy.enable()
+        yield
+    finally:
+        audit_policy.restore()
 
 
 # The waits ============================================================================================================
@@ -244,7 +270,7 @@ def disconnect(member: UnelevatedMember, tunnel_mode: str) -> None:
 # The case =============================================================================================================
 
 
-def test_the_bridge_starts_no_powershell_or_pnputil_from_its_start_to_its_last_stop(member: UnelevatedMember):
+def test_the_bridge_starts_no_powershell_pnputil_or_wfp_dump_from_its_start_to_its_last_stop(member: UnelevatedMember):
     assert_only_the_bridges_grant_admits(member.recorded("version"))
     after = newest_record()
     failures: list[BaseException] = []
@@ -256,19 +282,21 @@ def test_the_bridge_starts_no_powershell_or_pnputil_from_its_start_to_its_last_s
         failures.append(step)
     # Read even when a step failed: what ran until then is still the answer.
     try:
+        # By image path, which a reused pid cannot fake.
         started = [c for c in created_until_now(after) if c.creator == HOLE_EXE]
     except (Exception, pytest.fail.Exception) as read:
         _raise_in_order([*failures, read])
-    lines = [f"  {c.image} (pid {c.pid}, created by pid {c.creator_pid})" for c in started] or ["  (none)"]
-    print("\n".join([f"=== processes {HOLE_EXE} (bridge or CLI) started ===", *lines]), flush=True)
-    # Only a run whose steps all passed ran a route command for sure. Today route commands are the bridge's only
-    # children in this run. bindreams/hole#1430 replaces them with API calls; this then needs another child the bridge
-    # is known to start.
-    if not failures and not any(c.name in ROUTE_COMMANDS for c in started):
+    lines = [f"  {c.image}: {c.command_line} (pid {c.pid}, created by pid {c.creator_pid})" for c in started]
+    print("\n".join([f"=== processes {HOLE_EXE} (bridge or CLI) started ===", *(lines or ["  (none)"])]), flush=True)
+    # Positive control: route commands are the bridge's only children here. Skipped after a failed step, which may
+    # have run none.
+    if not failures and not any(c.is_route_command for c in started):
         failures.append(
-            AssertionError("the read saw no route command anywhere in the run, so it would not see a PowerShell either")
+            AssertionError(
+                "the read saw no route command line anywhere in the run, so it would not see a forbidden child either"
+            )
         )
-    forbidden = [f"{c.image} (created by pid {c.creator_pid})" for c in started if c.name in FORBIDDEN]
+    forbidden = [f"{c.image}: {c.command_line} (created by pid {c.creator_pid})" for c in started if c.is_forbidden]
     if forbidden:
         failures.append(
             AssertionError(f"hole.exe (bridge or CLI) started {', '.join(forbidden)}: the person waited on it")

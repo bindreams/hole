@@ -2,9 +2,11 @@
 
 Run through `cargo xtask run hole-msi-cleanup`. Idempotent: on a machine with nothing installed it only checks that.
 It uninstalls only a product the lifecycle suite recorded in its marker (`INSTALLED_MARKER`), by that ProductCode, so
-a developer's own install is reported, never removed.
+a developer's own install is reported, never removed. It also puts back the audit settings the bridge-children case
+saved (`audit_policy.SAVED`).
 """
 
+import audit_policy
 import pytest
 from support import (
     ensure_uninstalled,
@@ -43,3 +45,8 @@ def test_cleanup_leaves_nothing_installed():
     assert is_elevated(), "uninstalling needs an elevated shell"
     ensure_uninstalled(installed_suite_products(marker.product_codes), log_dir() / "msi-cleanup-uninstall.log")
     marker_path().unlink(missing_ok=True)
+
+
+def test_cleanup_puts_back_the_audit_settings():
+    audit_policy.restore()
+    assert not audit_policy.SAVED.exists(), f"{audit_policy.SAVED} is still there after the restore"

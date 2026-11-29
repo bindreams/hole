@@ -130,16 +130,13 @@ The machine must bind IPv6 on the tunnel's adapter: where it does not, the produ
 and the case fails on its route check.
 
 The last install before the upgrade checks what the person waits on
-({src}`msi-installer/tests/installed/test_bridge_children.py`): the installed `hole.exe` starts no `powershell.exe` and
-no `pnputil.exe` from a `HoleBridge` service start, through the user's first request, until the bridge answers the
-user's `hole proxy stop` of a full tunnel and then of a SOCKS-only proxy. A child started after that answer would escape
-the read, but Hole's shipped code starts neither program anywhere. The module turns on process-creation auditing and
-reads, once at the end, every process `hole.exe` created from the Security log (event 4688); the machine's audit policy
-is put back afterwards. The run ends with a process the test starts under a name unique to the run, and the read waits,
-for at most 2 minutes, until the log holds it, then checks every record it got. It misses a process created before that
-one only if the log records it after the read that found the test's own, which Windows neither rules out nor documents.
-The read must hold a route command the bridge ran anywhere in the run, so a read that sees none of the bridge's children
-fails instead of passing. It also fails when the log has overwritten records written during the run.
+({src}`msi-installer/tests/installed/test_bridge_children.py`): the installed `hole.exe` starts no `powershell.exe`, no
+`pnputil.exe` and no `netsh wfp` command from a `HoleBridge` service start, through the user's first request, until the
+bridge answers the user's `hole proxy stop` of a full tunnel and then of a SOCKS-only proxy. The module turns on
+process-creation auditing with command lines and reads the Security log (event 4688). It saves the machine's audit
+settings under `target\` first and puts them back afterwards; after an interrupted run, `hole-msi-cleanup` puts them
+back. It also fails when the read holds no route command of the bridge's, or when the log has overwritten records
+written during the run or recorded that it lost some.
 
 ```{warning}
 This installs Hole system-wide on the machine you run it on. Use a throwaway machine or virtual machine, not the one you
@@ -171,12 +168,14 @@ records both of its ProductCodes, so the cleanup removes whichever of the two an
 The tools the E2E needs (`tauri-driver`, `msedgedriver`, `gsudo`) download into `.cache/installer-e2e/`; nothing is added
 to `PATH` outside the test's child processes. Each phase that starts child processes has a failure bound
 (`GSUDO_SELFTEST_TIMEOUT_SECONDS`, `DASHBOARD_E2E_TIMEOUT_SECONDS` and, for each `hole` command of the connect,
-member-access and full-tunnel cases, and for each `curl`, Python probe and `network-state.ps1` read of the last,
-`HOLE_CLI_TIMEOUT_SECONDS` in {src}`msi-installer/tests/installed/support.py`), so a wedged phase fails by name and the
-uninstall still runs. The server of those cases is the tree's code: one behind a plugin panics when the plugin is not
-ready within 60 seconds, and one with no plugin that never reports ready ends at the CI step's limit. Install
-and uninstall logs go to `target\msi-test-logs\`, or to `MSI_TEST_LOG_DIR`. Nothing asserts what remains in
-`C:\ProgramData\hole` after the uninstall.
+member-access, full-tunnel and bridge-children cases, for each `curl`, Python probe and `network-state.ps1` read of the
+full tunnel, and for each Security-log read and `auditpol` call of the bridge children, `HOLE_CLI_TIMEOUT_SECONDS` in
+{src}`msi-installer/tests/installed/support.py`), so a wedged phase fails by name and the uninstall still runs. The
+bridge-children case also stops rereading the log `AUDIT_RECORD_SECONDS` after its own process exits. The server of
+those cases is the tree's code: one behind a plugin panics when the plugin is not ready within 60 seconds, and one with
+no plugin that never reports ready ends at the CI step's limit. Install and uninstall logs go to
+`target\msi-test-logs\`, or to `MSI_TEST_LOG_DIR`. Nothing asserts what remains in `C:\ProgramData\hole` after the
+uninstall.
 
 In CI the `installer-tests` step runs this target, and `installer-cleanup` (which always runs) runs the cleanup. The
 connect case's server is built by its own step, `installer-test-server`, right after the MSI build and before

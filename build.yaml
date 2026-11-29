@@ -202,7 +202,7 @@ targets:
     # and the machine's routes and DNS are the tunnel's for a few seconds.
     #
     # The bridge-children case (test_bridge_children.py) turns on process-creation
-    # auditing and checks that the bridge starts no PowerShell or `pnputil`
+    # auditing and checks that the bridge starts no PowerShell, `pnputil` or `netsh wfp`
     # from a service start through a stop of a full tunnel and of a SOCKS-only proxy.
     #
     # Run in this order: each file installs for itself, and the upgrade refuses a
@@ -221,7 +221,8 @@ targets:
 
   hole-msi-cleanup:
     # Uninstalls what an interrupted `hole-msi-install-tests` left (a step timeout
-    # or Ctrl-C skips its teardown) and verifies nothing is installed. Idempotent;
+    # or Ctrl-C skips its teardown), puts back the audit settings it saved, and
+    # verifies nothing is installed. Idempotent;
     # only removes the Hole that run installed. Elevated shell; needs no MSI.
     platforms: [windows/amd64]
     run: uv run --directory msi-installer --group dev pytest -v -s -m cleanup tests/installed/test_cleanup.py

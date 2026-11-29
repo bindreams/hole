@@ -177,6 +177,31 @@ def _kill_process_tree(child: subprocess.Popen) -> str:
     return outcome
 
 
+def run_bounded(
+    command: Sequence[str], phase: str, *, env: Mapping[str, str] | None = None, encoding: str = "utf-8"
+) -> str:
+    """Run `command`, a program that starts no children of its own, and return its stdout.
+
+    Fails naming `phase`, with the command's output, when it exits non-zero, and when it is still running after
+    `HOLE_CLI_TIMEOUT_SECONDS` (it is then killed). `env` adds to this process's environment.
+    """
+    try:
+        result = subprocess.run(
+            command,
+            check=False,
+            capture_output=True,
+            text=True,
+            encoding=encoding,
+            errors="replace",
+            timeout=HOLE_CLI_TIMEOUT_SECONDS,
+            env=None if env is None else {**os.environ, **env},
+        )
+    except subprocess.TimeoutExpired:
+        raise AssertionError(f"{phase} did not finish within {HOLE_CLI_TIMEOUT_SECONDS}s and was killed") from None
+    assert result.returncode == 0, f"{phase} failed (exit {result.returncode}):\n{result.stdout}\n{result.stderr}"
+    return result.stdout
+
+
 def kill_installed_hole_processes() -> None:
     """Kill the GUI the MSI's `LaunchApp` started (and any E2E leftover) under the install dir; the bridge is spared."""
     code = run_ps(KILL_HOLE, {"InstallDir": str(INSTALL_DIR)})
