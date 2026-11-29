@@ -57,10 +57,13 @@ stop deletes it, and it does not count as routed.
 
 Each platform reads "disabled" its own way, in its `host_ipv6`:
 
-- **Windows** ({src}`crates/tun-engine/src/gateway/windows.rs`): no interface but loopback has an IPv6 IP interface
-  (`GetIpInterfaceTable`). That is the state `DisabledComponents=0xFF` leaves, and undoing it takes a restart, so no
-  interface gains IPv6 during the session. On such a host `hole-tun` gets no IPv6 interface either and the `::/1` add
-  is refused, so without this rule no start could succeed. A table that cannot be read counts as IPv6 enabled.
+- **Windows** ({src}`crates/tun-engine/src/gateway/windows.rs`): two readings must agree. The registry value
+  `DisabledComponents` turns IPv6 off on native and tunnel interfaces (bits `0x10` and `0x01`, as `0xFF` does), and no
+  interface but loopback has an IPv6 IP interface (`GetIpInterfaceTable`), which shows the value is in effect. The value
+  takes effect, and is undone, only at a restart, so no interface gains IPv6 during the session. On such a host
+  `hole-tun` gets no IPv6 interface either and the `::/1` add is refused, so without this rule no start could succeed.
+  A host where IPv6 was only unbound from its adapters reads as enabled: an adapter added or rebound later gets IPv6.
+  A value or a table that cannot be read counts as IPv6 enabled.
 - **macOS** ({src}`crates/tun-engine/src/gateway/macos.rs`): the host cannot open an IPv6 socket. An interface list
   with no IPv6 address does not count, since a network service's IPv6 can be turned back on without a restart.
 
