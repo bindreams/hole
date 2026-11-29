@@ -442,8 +442,10 @@ impl Routing for MockRouting {
         // honest — they observe the same write-then-clear behavior.
         let persisted = route_state::RouteState {
             tun_name: tun_name.to_owned(),
+            tun_luid: tun.luid(),
             server_ip,
             interface_name: interface_name.to_owned(),
+            interface_luid: gateway.interface_luid,
             original_gateway: Some(gateway.gateway_ip),
             route_form: match gateway.next_hop {
                 NextHop::Via(_) => route_state::RouteForm::Via,
@@ -524,6 +526,7 @@ impl Routing for MockRouting {
             next_hop: NextHop::Via(self.gateway),
             interface_name: self.gateway_interface_name.clone(),
             interface_index: 1,
+            interface_luid: 0,
             ipv6_available: false,
         })
     }
@@ -537,6 +540,7 @@ impl Routing for MockRouting {
             next_hop: NextHop::Via(self.gateway),
             interface_name: self.gateway_interface_name.clone(),
             interface_index: 1,
+            interface_luid: 0,
             ipv6_available: false,
         })
     }

@@ -102,6 +102,8 @@ pub fn best_route(dest: IpAddr) -> Result<Option<RouteHop>, GatewayError> {
     Ok(Some(RouteHop {
         next_hop,
         interface_index,
+        // SAFETY: `NET_LUID_LH` is a union; `.Value` is its u64 representation.
+        interface_luid: unsafe { row.InterfaceLuid.Value },
         interface_alias,
     }))
 }

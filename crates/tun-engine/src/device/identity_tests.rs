@@ -23,6 +23,36 @@ fn resolved_alias_answers_its_luid() {
 }
 
 #[skuld::test]
+fn a_luid_answers_its_index_or_that_no_interface_has_it() {
+    let no_such_interface = 2; // ERROR_FILE_NOT_FOUND
+    let access_denied = 5;
+    assert!(matches!(index_answer(SUCCESS_STATUS, 10), Ok(Some(10))));
+    assert!(matches!(index_answer(no_such_interface, 0), Ok(None)));
+    let failed = index_answer(access_denied, 0);
+    assert!(failed.is_err(), "a failed lookup is not an answer, got {failed:?}");
+}
+
+/// The real lookup, unprivileged: the loopback interface's LUID gives its index, and a LUID no interface has gives
+/// `None`.
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn luid_index_reads_the_os_interface_table() {
+    let loopback = crate::gateway::best_route(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST))
+        .expect("HARNESS: route lookup for 127.0.0.1")
+        .expect("HARNESS: a route to 127.0.0.1");
+    let index = luid_index(loopback.interface_luid);
+    assert!(
+        matches!(index, Ok(Some(i)) if i == loopback.interface_index),
+        "the loopback LUID {:#x} gives index {}, got {index:?}",
+        loopback.interface_luid,
+        loopback.interface_index
+    );
+    // IfType 0 is reserved: no interface has a LUID of that type.
+    let nobody = luid_index(0x0000_0000_0000_0001);
+    assert!(matches!(nobody, Ok(None)), "got {nobody:?}");
+}
+
+#[skuld::test]
 fn matching_guid_is_ours() {
     assert_eq!(classify_incumbent(EXPECT, EXPECT), Incumbent::Ours);
 }

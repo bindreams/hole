@@ -52,6 +52,7 @@ fn hop(next_hop: IpAddr) -> RouteHop {
     RouteHop {
         next_hop,
         interface_index: 42,
+        interface_luid: 0x0047_0080_0000_0000,
         interface_alias: "ProtonVPN TUN".into(),
     }
 }
@@ -101,6 +102,7 @@ fn classify_hop_maps_empty_alias_to_interface_name_unavailable() {
     let nameless = RouteHop {
         next_hop: IpAddr::V4(Ipv4Addr::new(192, 168, 0, 1)),
         interface_index: 7,
+        interface_luid: 0x0047_0080_0000_0000,
         interface_alias: String::new(),
     };
     let err = classify_hop(Some(nameless), false).expect_err("an unnamed adapter must be refused");
@@ -118,6 +120,10 @@ fn classify_hop_accepts_a_real_next_hop() {
     assert_eq!(info.next_hop, NextHop::Via(gateway));
     assert_eq!(info.interface_name, "ProtonVPN TUN");
     assert_eq!(info.interface_index, 42);
+    assert_eq!(
+        info.interface_luid, 0x0047_0080_0000_0000,
+        "the LUID comes from the same hop as the index"
+    );
     assert!(info.ipv6_available);
 }
 

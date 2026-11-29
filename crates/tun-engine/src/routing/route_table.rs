@@ -1,8 +1,8 @@
 //! Whether a route a failed delete names is still in the active route table (Windows).
 //!
-//! `netsh ... delete route` exits 1 whether the route is still there or long gone: the adapter was deleted, a crash
-//! left it as a phantom, or a new adapter took its name. Only the text differs, and it is not read. So a delete that
-//! does not exit 0 is judged by the table, by the route's interface LUID and destination prefix.
+//! `netsh ... delete route` exits 1 whether the route is still there or long gone: the adapter was deleted, or a crash
+//! or a restart left it as a phantom. Only the text differs, and it is not read. So a delete that does not exit 0 is
+//! judged by the table, by the route's interface LUID and destination prefix.
 
 use std::io;
 use std::net::IpAddr;
@@ -16,7 +16,7 @@ use super::RouteTarget;
 /// What the active route table holds for one [`RouteTarget`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RoutePresence {
-    /// No adapter has the target's alias, so no route can sit on it.
+    /// The interface is gone: no interface has the target's LUID, so no route can sit on it.
     InterfaceAbsent,
     /// The adapter exists and holds no route to the target's prefix.
     RouteAbsent,
@@ -68,15 +68,16 @@ pub(crate) fn confirmed_absent(
 }
 
 /// Read the active route table for `target`: whether its interface exists, and whether it holds a route to its
-/// prefix.
+/// prefix. Both are keyed on the LUID, which outlives a rename of the adapter.
 pub(crate) fn lookup_route(target: &RouteTarget) -> io::Result<RoutePresence> {
     use windows::Win32::Foundation::{ERROR_NOT_FOUND, NO_ERROR};
     use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIpForwardTable2, MIB_IPFORWARD_TABLE2};
     use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
 
-    let Some(luid) = crate::device::identity::alias_luid(&target.interface)? else {
+    if crate::device::identity::luid_index(target.luid)?.is_none() {
         return Ok(RoutePresence::InterfaceAbsent);
-    };
+    }
+    let luid = target.luid;
     let family = match target.destination {
         IpCidr::Ipv4(_) => AF_INET,
         IpCidr::Ipv6(_) => AF_INET6,

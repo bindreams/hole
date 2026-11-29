@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use super::routing_tests::by_argv;
+use super::routing_tests::{by_argv, index_of, luid_of, tun};
 use super::state::STATE_FILE_NAME;
 use super::*;
 
@@ -28,17 +28,20 @@ fn gateway() -> GatewayInfo {
         gateway_ip,
         next_hop: gateway::NextHop::Via(gateway_ip),
         interface_name: "en0".into(),
-        interface_index: 1,
+        interface_luid: luid_of("en0"),
+        interface_index: index_of("en0"),
         ipv6_available: true,
     }
 }
 
-/// A schema-4 record, as a release wrote it, with one key from the future.
+/// A schema-5 record, as this release writes it, with one key from the future.
 const WITH_UNKNOWN_FIELD: &str = r#"{
-  "version": 4,
+  "version": 5,
   "tun_name": "hole-tun",
+  "tun_luid": 10,
   "server_ip": "9.9.9.9",
   "interface_name": "en0",
+  "interface_luid": 6,
   "original_gateway": "192.168.1.1",
   "route_form": "via",
   "installed": ["server-bypass"],
@@ -47,14 +50,14 @@ const WITH_UNKNOWN_FIELD: &str = r#"{
 }"#;
 
 /// Written by a release newer than this one; carries the server address.
-const NEWER: &str = r#"{"version": 5, "server_ip": "203.0.113.42", "tun_name": "hole-tun", "routes": []}"#;
+const NEWER: &str = r#"{"version": 6, "server_ip": "203.0.113.42", "tun_name": "hole-tun", "routes": []}"#;
 
 /// Each a file this release cannot read as a record.
 const CORRUPT: [(&str, &str); 4] = [
     ("not json", "not json { ."),
     (
         "wrong shape for its version",
-        r#"{"version": 4, "server_ip": "203.0.113.42"}"#,
+        r#"{"version": 5, "server_ip": "203.0.113.42"}"#,
     ),
     ("version zero", r#"{"version": 0, "server_ip": "203.0.113.42"}"#),
     ("version is a string", r#"{"version": "203.0.113.42"}"#),
@@ -113,7 +116,7 @@ fn install_over(dir: &Path) -> (Option<String>, bool) {
     let ran = Cell::new(false);
     let routing = SystemRouting::new(dir.to_path_buf(), None);
     let result = routing.install_with(
-        "hole-tun",
+        &tun("hole-tun"),
         server(),
         &gateway(),
         |_, _, _| {
@@ -183,7 +186,7 @@ fn install_sweeps_a_leftover_record_that_has_an_unknown_field() {
 
     // Disarmed: the guards' drops run real route commands.
     let result = ManuallyDrop::new(routing.install_with(
-        "hole-tun",
+        &tun("hole-tun"),
         server(),
         &gateway(),
         |_, _, _| Err(CommandFailure::Exit(1)),
@@ -395,8 +398,10 @@ fn the_stale_bypass_clear_leaves_a_record_whose_read_fails_alone_and_names_it() 
 fn persisted_with_no_routes() -> state::RouteState {
     state::RouteState {
         tun_name: "hole-tun".into(),
+        tun_luid: luid_of("hole-tun"),
         server_ip: server(),
         interface_name: "en0".into(),
+        interface_luid: luid_of("en0"),
         original_gateway: None,
         route_form: state::RouteForm::Via,
         installed: Vec::new(),
@@ -461,7 +466,7 @@ fn a_checkpoint_refused_mid_install_fails_the_install_as_state_unreadable() {
     let ran = Cell::new(false);
 
     let result = routing.install_with(
-        "hole-tun",
+        &tun("hole-tun"),
         server(),
         &gateway(),
         |_, _, _| {

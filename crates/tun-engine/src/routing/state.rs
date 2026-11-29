@@ -28,14 +28,6 @@ use super::{planned_routes, RouteId};
 /// in — [`crate::gateway::NextHop`] at install time, persisted so a later
 /// teardown (possibly a different process, after a crash) rebuilds the
 /// matching delete command instead of guessing.
-///
-/// A separate field from `original_gateway`, not folded into its `None`
-/// case: "no gateway was ever recorded" (a schema 1/2/3 migration, which
-/// predates on-link support entirely) and "the route WAS on-link" are
-/// different facts. Collapsing them would make a migrated record — which
-/// really did have a real gateway, just an unrecorded one — look on-link,
-/// emitting the interface-scoped delete for a route that was actually
-/// installed through a gateway.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RouteForm {
@@ -54,20 +46,24 @@ pub const STATE_FILE_NAME: &str = "bridge-routes.json";
 /// Persisted to `<state_dir>/bridge-routes.json` while active, cleared on
 /// clean shutdown. On next startup, recovery reads this file to clean up
 /// any routes leaked by a previous crashed run.
+///
+/// Windows names each route's interface by its LUID (`tun_luid`, `interface_luid`): a LUID outlives a rename of the
+/// adapter, where an alias does not. Both are zero on macOS, which has no LUID; its deletes name no interface.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RouteState {
     pub tun_name: String,
+    /// The TUN adapter's LUID: the split routes' interface.
+    pub tun_luid: u64,
     pub server_ip: IpAddr,
     pub interface_name: String,
+    /// The upstream interface's LUID: the server bypass's interface.
+    pub interface_luid: u64,
     /// The gateway `install` bypassed the tunnel through when this record's
-    /// own routes went in. `None` only for a record migrated from schema 1
-    /// or 2, which never persisted it — those deletes fall back to the old
-    /// unscoped form (a disclosed residual). A fresh write always sets `Some`.
+    /// own routes went in; the unspecified address for an on-link bypass. Every
+    /// record this release writes has `Some`.
     pub original_gateway: Option<IpAddr>,
     /// The form `original_gateway`'s bypass route was installed in — see
-    /// [`RouteForm`]. Migrated records default to [`RouteForm::Via`], same as
-    /// `original_gateway` defaulting to `None`: on-link support postdates
-    /// every schema this migrates from.
+    /// [`RouteForm`].
     pub route_form: RouteForm,
     /// The routes that run got into the table. Recovery deletes these and
     /// nothing else — see [`RouteId`] for the delete-side selectivity this
@@ -89,135 +85,23 @@ pub struct RouteState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StaleRecord {
     pub tun_name: String,
+    pub tun_luid: u64,
     pub server_ip: IpAddr,
     pub interface_name: String,
+    pub interface_luid: u64,
     pub original_gateway: Option<IpAddr>,
     pub route_form: RouteForm,
     pub installed: Vec<RouteId>,
 }
 
-// Schema history ------------------------------------------------------------------------------------------------------
-//
-// Each version is its own frozen type, linked to the one before it. The file's
-// framing carries the version, so no type below holds it.
-
-/// Schema 1: no `installed` field. Its teardown deleted every route an install
-/// for `server_ip` would have created, whether or not that install succeeded.
-#[derive(Debug, Deserialize)]
-pub struct RouteStateV1 {
-    tun_name: String,
-    server_ip: IpAddr,
-    interface_name: String,
-}
-
-impl Schema for RouteStateV1 {
-    const VERSION: u32 = 1;
-    type Prev = Obsolete<0>;
-
-    fn upgrade(prev: Obsolete<0>) -> Self {
-        match prev {}
-    }
-}
-
-/// Schema 2: like [`RouteState`] but without `original_gateway`/`stale` — the
-/// gateway a v2 record's own routes used was never persisted, and v2 had no
-/// concept of carried-forward leftovers.
-#[derive(Debug, Deserialize)]
-pub struct RouteStateV2 {
-    tun_name: String,
-    server_ip: IpAddr,
-    interface_name: String,
-    installed: Vec<RouteId>,
-}
-
-impl Schema for RouteStateV2 {
-    const VERSION: u32 = 2;
-    type Prev = RouteStateV1;
-
-    /// Reproduce v1's delete set exactly. A v1 file is written by a bridge
-    /// that has already crashed, so its leak is whatever that run planned;
-    /// assuming the full set cleans up at least as much as the old code did.
-    fn upgrade(prev: RouteStateV1) -> Self {
-        Self {
-            installed: planned_routes(prev.server_ip),
-            tun_name: prev.tun_name,
-            server_ip: prev.server_ip,
-            interface_name: prev.interface_name,
-        }
-    }
-}
-
-/// Schema 3: like [`RouteState`] but without `route_form` — a schema-3
-/// record predates on-link support entirely, so every route it names was
-/// installed through a real gateway.
-#[derive(Debug, Deserialize)]
-pub struct RouteStateV3 {
-    tun_name: String,
-    server_ip: IpAddr,
-    interface_name: String,
-    original_gateway: Option<IpAddr>,
-    installed: Vec<RouteId>,
-    stale: Vec<StaleRecordV3>,
-}
-
-/// [`StaleRecord`] without `route_form`, matching [`RouteStateV3`]'s vintage.
-#[derive(Debug, Deserialize)]
-pub struct StaleRecordV3 {
-    tun_name: String,
-    server_ip: IpAddr,
-    interface_name: String,
-    original_gateway: Option<IpAddr>,
-    installed: Vec<RouteId>,
-}
-
-impl Schema for RouteStateV3 {
-    const VERSION: u32 = 3;
-    type Prev = RouteStateV2;
-
-    /// The gateway v2 never persisted stays unknown, and there were no stale
-    /// groups.
-    fn upgrade(prev: RouteStateV2) -> Self {
-        Self {
-            tun_name: prev.tun_name,
-            server_ip: prev.server_ip,
-            interface_name: prev.interface_name,
-            original_gateway: None,
-            installed: prev.installed,
-            stale: Vec::new(),
-        }
-    }
-}
-
-impl From<StaleRecordV3> for StaleRecord {
-    fn from(old: StaleRecordV3) -> Self {
-        Self {
-            tun_name: old.tun_name,
-            server_ip: old.server_ip,
-            interface_name: old.interface_name,
-            original_gateway: old.original_gateway,
-            route_form: RouteForm::Via,
-            installed: old.installed,
-        }
-    }
-}
-
-/// Schema 4, the current one.
+/// Schema 5, the current one. Schema 4 and below named the interfaces by alias only, so their records are dropped
+/// (`Obsolete`): the routes they name are left as they are.
 impl Schema for RouteState {
-    const VERSION: u32 = 4;
-    type Prev = RouteStateV3;
+    const VERSION: u32 = 5;
+    type Prev = Obsolete<4>;
 
-    /// No older schema had an on-link bypass, so every group takes the
-    /// gateway form.
-    fn upgrade(prev: RouteStateV3) -> Self {
-        Self {
-            tun_name: prev.tun_name,
-            server_ip: prev.server_ip,
-            interface_name: prev.interface_name,
-            original_gateway: prev.original_gateway,
-            route_form: RouteForm::Via,
-            installed: prev.installed,
-            stale: prev.stale.into_iter().map(StaleRecord::from).collect(),
-        }
+    fn upgrade(prev: Obsolete<4>) -> Self {
+        match prev {}
     }
 }
 
@@ -226,19 +110,15 @@ impl VersionedState for RouteState {
     const ROLE: Role = Role::OsRecord;
 }
 
-// Asserted per schema so a break in the Prev chain fails at the broken link.
-util::assert_contiguous!(RouteStateV1);
-util::assert_contiguous!(RouteStateV2);
-util::assert_contiguous!(RouteStateV3);
 util::assert_contiguous!(RouteState);
 
 // Canonical form ======================================================================================================
 
 /// Reduce a list of route-provenance groups to canonical form:
 ///
-/// - groups sharing an identity (`tun_name`, `server_ip`, `interface_name`,
-///   `original_gateway`, `route_form`: the tuple that determines the teardown
-///   argv a group emits) merge into one whose `installed` is the union;
+/// - groups sharing an identity (every field but `installed`: the tuple that
+///   determines the teardown commands a group emits) merge into one whose
+///   `installed` is the union;
 /// - each surviving group's `installed` is sanitized against
 ///   `planned_routes(server_ip)`, since an id with no possible teardown command
 ///   can never drain and would pin the group non-empty forever;
@@ -255,8 +135,10 @@ pub fn coalesce(groups: Vec<StaleRecord>) -> Vec<StaleRecord> {
     for g in groups {
         match merged.iter_mut().find(|m| {
             m.tun_name == g.tun_name
+                && m.tun_luid == g.tun_luid
                 && m.server_ip == g.server_ip
                 && m.interface_name == g.interface_name
+                && m.interface_luid == g.interface_luid
                 && m.original_gateway == g.original_gateway
                 && m.route_form == g.route_form
         }) {

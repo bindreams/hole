@@ -79,6 +79,32 @@ fn luid_answer(status: u32, luid: u64) -> std::io::Result<Option<u64>> {
     }
 }
 
+/// The index of the interface whose LUID is `luid`, or `None` when no interface has it (the adapter was deleted, or
+/// never existed). Every other failure of the lookup is `Err`. A crash's phantom adapter still has its index.
+#[cfg(target_os = "windows")]
+pub fn luid_index(luid: u64) -> std::io::Result<Option<u32>> {
+    use windows::Win32::NetworkManagement::IpHelper::ConvertInterfaceLuidToIndex;
+    use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+
+    let mut index = 0u32;
+    // SAFETY: the LUID is an owned local and `index` an owned out-param. Pure read.
+    let rc = unsafe { ConvertInterfaceLuidToIndex(&NET_LUID_LH { Value: luid }, &mut index) };
+    index_answer(rc.0, index)
+}
+
+/// [`luid_index`]'s answer from `ConvertInterfaceLuidToIndex`'s status and the index it wrote. Pure, so the mapping is
+/// tested on every platform.
+#[cfg(any(target_os = "windows", test))]
+fn index_answer(status: u32, index: u32) -> std::io::Result<Option<u32>> {
+    // ERROR_FILE_NOT_FOUND: what the call returns for a LUID no interface has (measured on Windows 11).
+    const NO_SUCH_INTERFACE: u32 = 2;
+    match status {
+        0 => Ok(Some(index)),
+        NO_SUCH_INTERFACE => Ok(None),
+        other => Err(std::io::Error::from_raw_os_error(other as i32)),
+    }
+}
+
 /// The verdict on a resolved adapter whose GUID is `guid`. Pure, so it is tested on every platform.
 #[cfg(any(target_os = "windows", test))]
 fn classify_incumbent(guid: u128, expect: u128) -> Incumbent {

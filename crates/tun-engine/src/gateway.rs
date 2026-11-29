@@ -55,12 +55,16 @@ pub struct GatewayInfo {
     pub gateway_ip: IpAddr,
     /// The route's form — see [`NextHop`].
     pub next_hop: NextHop,
-    /// Platform-appropriate interface name for route commands.
-    /// On Windows: connection alias (e.g., "Wi-Fi"). On macOS: BSD name (e.g., "en0").
+    /// The interface's name: on Windows its connection alias (e.g., "Wi-Fi"), which route commands do not use (they
+    /// name `interface_index`); on macOS its BSD name (e.g., "en0"), which they do.
     pub interface_name: String,
     /// OS interface index (used by bypass socket helpers to bind to the
-    /// upstream NIC).
+    /// upstream NIC, and by the Windows bypass route to name it).
     pub interface_index: u32,
+    /// The interface's LUID, from the same route row as `interface_index`: the
+    /// route record names the bypass's interface by it. Zero on macOS, which has
+    /// no LUID; nothing reads it there.
+    pub interface_luid: u64,
     /// Whether the upstream interface can reach an IPv6 destination.
     pub ipv6_available: bool,
 }
@@ -75,6 +79,8 @@ pub struct RouteHop {
     /// is **on-link** — there is no gateway address to point a bypass route at.
     pub next_hop: IpAddr,
     pub interface_index: u32,
+    /// The interface's LUID; zero on macOS (see [`GatewayInfo::interface_luid`]).
+    pub interface_luid: u64,
     /// OS interface alias.
     pub interface_alias: String,
 }
@@ -142,6 +148,7 @@ pub fn get_default_gateway_info() -> Result<GatewayInfo, GatewayError> {
         Some(RouteHop {
             next_hop,
             interface_index,
+            interface_luid: 0,
             interface_alias,
         }),
         ipv6_available,
@@ -218,6 +225,7 @@ pub(crate) fn classify_hop(hop: Option<RouteHop>, ipv6_available: bool) -> Resul
         next_hop,
         interface_name: hop.interface_alias,
         interface_index: hop.interface_index,
+        interface_luid: hop.interface_luid,
         ipv6_available,
     })
 }
@@ -248,24 +256,11 @@ fn reject_macos_on_link(info: GatewayInfo) -> Result<GatewayInfo, GatewayError> 
 /// the OS-name-table oracle for a `Dispatcher`'s `TunIdentity::alias`.
 #[cfg(target_os = "windows")]
 pub fn interface_index_by_name(name: &str) -> std::io::Result<u32> {
-    use windows::Win32::Foundation::NO_ERROR;
-    use windows::Win32::NetworkManagement::IpHelper::ConvertInterfaceLuidToIndex;
-    use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+    use crate::device::identity::{alias_luid, luid_index};
 
-    let Some(luid) = crate::device::identity::alias_luid(name)? else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            format!("no interface is named '{name}'"),
-        ));
-    };
-    let mut index = 0u32;
-    let err = unsafe { ConvertInterfaceLuidToIndex(&NET_LUID_LH { Value: luid }, &mut index) };
-    if err != NO_ERROR {
-        return Err(std::io::Error::other(format!(
-            "ConvertInterfaceLuidToIndex: error {err:?}"
-        )));
-    }
-    Ok(index)
+    let not_found = || std::io::Error::new(std::io::ErrorKind::NotFound, format!("no interface is named '{name}'"));
+    let luid = alias_luid(name)?.ok_or_else(not_found)?;
+    luid_index(luid)?.ok_or_else(not_found)
 }
 
 /// Resolve an interface's OS index from its route-command name (Windows:

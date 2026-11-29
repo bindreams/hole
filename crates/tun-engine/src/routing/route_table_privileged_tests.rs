@@ -1,5 +1,6 @@
-//! Privileged-lane proof that [`lookup_route`] sees a route exactly while it is on the interface it names: it builds a
-//! real wintun adapter, adds and deletes probe routes on it, and reads the table between.
+//! Privileged-lane proof that [`lookup_route`] sees a route exactly while it is on the interface it names, and that a
+//! teardown deletes it by the index its LUID has: it builds a real wintun adapter, adds probe routes on it, deletes
+//! them with the production delete, and reads the table between.
 //!
 //! Runs on the elevated `tun` lane only (creating a wintun adapter and adding routes need elevation). Isolation is
 //! `serial = TUN` plus `.config/nextest.toml`'s `global_net_state` group. COUPLED NAMES: the test name carries
@@ -13,6 +14,7 @@ use std::net::{IpAddr, Ipv4Addr};
 
 use smoltcp::wire::IpCidr;
 
+use super::super::{exec_teardown, netsh_delete, BestEffortPhase, RouteId};
 use super::{lookup_route, RoutePresence, RouteTarget};
 use crate::device::{Device, MutDeviceConfig};
 use crate::test_utils::OwnedRoute;
@@ -29,8 +31,8 @@ impl Drop for RemoveAdapter {
     }
 }
 
-fn presence(interface: &str, prefix: IpCidr) -> RoutePresence {
-    let target = RouteTarget::new(interface, prefix);
+fn presence(luid: u64, prefix: IpCidr) -> RoutePresence {
+    let target = RouteTarget::new(luid, prefix);
     lookup_route(&target).unwrap_or_else(|e| panic!("reading the route table for {target:?} failed: {e}"))
 }
 
@@ -39,7 +41,7 @@ fn route_table_global_net_state_sees_a_route_only_on_its_own_interface_while_it_
     let loopback = crate::gateway::best_route(IpAddr::V4(Ipv4Addr::LOCALHOST))
         .expect("HARNESS: route lookup for 127.0.0.1")
         .expect("HARNESS: a route to 127.0.0.1")
-        .interface_alias;
+        .interface_luid;
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -56,33 +58,42 @@ fn route_table_global_net_state_sees_a_route_only_on_its_own_interface_while_it_
         })
         .expect("HARNESS: Device::build");
         let alias = device.identity().alias().to_string();
+        let luid = device.identity().luid();
 
         for text in PROBES {
             let prefix: IpCidr = text.parse().expect("literal");
             assert_eq!(
-                presence(&alias, prefix),
+                presence(luid, prefix),
                 RoutePresence::RouteAbsent,
                 "{text} before its add"
             );
 
             let route = OwnedRoute::add(text, &alias, None);
             assert_eq!(
-                presence(&alias, prefix),
+                presence(luid, prefix),
                 RoutePresence::RoutePresent,
                 "{text} after its add"
             );
             assert_eq!(
-                presence(&loopback, prefix),
+                presence(loopback, prefix),
                 RoutePresence::RouteAbsent,
-                "{text} is on {alias}, not on {loopback}: the read keys on the interface"
+                "{text} is on {alias}, not on loopback: the read keys on the interface"
             );
 
-            drop(route);
+            // The delete a teardown issues: netsh naming the interface by the index the LUID has now.
+            let delete = netsh_delete(RouteId::SplitV4Low, RouteTarget::new(luid, prefix), None);
+            let deleted = exec_teardown(&delete, BestEffortPhase::Teardown);
+            assert!(
+                deleted.is_ok(),
+                "{text}: the delete by index did not confirm: {deleted:?}"
+            );
             assert_eq!(
-                presence(&alias, prefix),
+                presence(luid, prefix),
                 RoutePresence::RouteAbsent,
                 "{text} after its delete"
             );
+            // The production delete removed it; the harness has nothing left to remove.
+            std::mem::forget(route);
         }
     });
 }
