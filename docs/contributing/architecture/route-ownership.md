@@ -23,8 +23,8 @@ code relies on. It also outlives the interface: the device of a crashed run is g
 
 A stop deletes the split routes
 before it closes the {term}`TUN` device that carries them (see [what one connect holds](overview.md#what-one-connect-holds)).
-On Windows closing the device removes its routes with it, so a later delete that names the closed device fails and the
-route stays recorded. On macOS a split delete names no interface, so one issued after the utun closed could remove
+On Windows closing the device removes its routes with it, so a later delete that names the closed device fails, and only
+a read of the route table can tell the route is gone ([what counts as gone](#what-counts-as-gone)). On macOS a split delete names no interface, so one issued after the utun closed could remove
 another owner's route to the same prefix.
 
 ````{tab-set}
@@ -131,17 +131,16 @@ union; each survivor is cut to `planned_routes(server_ip)`, because an id with n
 drain and would keep `stale` non-empty for ever; an empty survivor is dropped.
 
 Without that, a reconnect to the same server, which shares `tun_name` and often `server_ip` with a carried-forward
-group, would issue a byte-identical delete twice. On Windows the first delete removes the route, the second finds it
-absent and exits non-zero, which Windows never counts as confirmed ([what counts as gone](#what-counts-as-gone)), so the
-group stays recorded. On macOS the split deletes are unscoped, so the second one removes whatever a third party claimed
+group, would issue a byte-identical delete twice. On Windows the first delete removes the route and the second exits
+non-zero, which costs a read of the route table ([what counts as gone](#what-counts-as-gone)). On macOS the split deletes are unscoped, so the second one removes whatever a third party claimed
 after the first freed the prefix, which is the harm route ownership exists to prevent. `recover_groups` also runs every
 group's split deletes before any bypass delete, and issues each distinct argv once across all groups: a split delete's
 argv depends on `tun_name` alone, so two groups with different servers can still produce the same command.
 
 ## What counts as gone
 
-`exec_one` decides from the process result whether the route's state is confirmed. The fatal phase asks whether the add
-worked; every best-effort phase asks whether the route is gone.
+`exec_one` (an add) and `exec_teardown` (a delete) decide from the process result whether the route's state is
+confirmed. The fatal phase asks whether the add worked; every best-effort phase asks whether the route is gone.
 
 - **macOS** `route(8)` is read as exiting 0 whenever it gets as far as the routing socket, so a zero exit is no evidence
   of success. A non-zero exit is: the command never reached the kernel, so neither oracle confirms anything. Past that,
@@ -149,11 +148,25 @@ worked; every best-effort phase asks whether the route is gone.
   `macos_route_confirmed_absent` accepts a delete only if that text is absent or says `not in table` (already gone). Any
   other failure text keeps the route recorded. Parsing a tool's diagnostics is fragile. Like the reading of `route(8)`
   above, the oracle rests on source reading, not on a measurement in the tree.
+
 - **Windows** `route.exe` and `netsh` exit non-zero on a failed add, so the exit code is enough there. For a delete it is
-  not: the code records that an absent route and one that needed elevation both exited 1 with no distinguishing text. So
-  `route_confirmed_absent` trusts only exit 0, and a delete that fails for any reason stays recorded rather than risk
-  forgetting a route that is still there. That is a second disclosed residual. No test in the tree pins the observation
-  itself.
+  not: `netsh ... delete route` exits 1 for a route that is still there, one that is already gone, and one whose
+  interface no longer exists, and only its text differs (measured on Windows 11 in
+  [#1416](https://github.com/bindreams/hole/issues/1416)). Exit 0 confirms. Otherwise `route_table::lookup_route` reads
+  the active route table through IP Helper (`GetIpForwardTable2`), by the LUID of the interface the delete names and the
+  destination prefix:
+
+  | The table says                                                                                       | The route                      |
+  | ---------------------------------------------------------------------------------------------------- | ------------------------------ |
+  | no interface has that alias: the adapter was deleted                                                 | is gone, and leaves the record |
+  | the interface has no route to that prefix: a crash's phantom adapter, or a new one before its routes | is gone, and leaves the record |
+  | the interface has a route to that prefix                                                             | stays recorded                 |
+  | the read failed                                                                                      | stays recorded                 |
+
+  Every `netsh` add is `store=active`. netsh defaults to the persistent store, whose routes outlive a crash on the phantom
+  adapter and come back with the next adapter of the same name. `route_table_privileged_tests.rs` checks the read against
+  routes it adds on a wintun adapter, and `msi-installer/tests/installed/test_route_record.py` checks the installed
+  product after an adapter restart and after a bridge crash.
 
 ## The on-link bypass
 
