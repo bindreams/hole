@@ -96,13 +96,13 @@ impl Drop for EndedFlag {
 /// lives: the guard's `Drop` is the moment the task is gone.
 fn endless_chain(guard: impl Send + 'static, cancel: CancellationToken) -> crate::proxy::plugin::PluginChain {
     let stop = cancel.clone();
-    let handle = tokio::spawn(async move {
+    let task = async move {
         let _guard = guard;
         stop.cancelled().await;
         garter::Result::Ok(())
-    });
+    };
     crate::proxy::plugin::PluginChain::over_task_for_test(
-        handle,
+        task,
         cancel,
         crate::proxy::config::BundledPlugin::for_test("v2ray-plugin", std::env::temp_dir().join("ex-ray")),
     )

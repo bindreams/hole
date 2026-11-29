@@ -176,13 +176,21 @@ async fn run_inner(
     let proxy = std::sync::Arc::new(tokio::sync::Mutex::new(pm));
     let proxy_shutdown = std::sync::Arc::clone(&proxy);
 
+    // Root cancellation token for this process, created BEFORE the bind (the session supervisor starts there) and
+    // before reconciliation, and wired to the signal source below.
+    #[allow(clippy::disallowed_methods)]
+    // Process entry point — the root every bridge cancel scope descends from.
+    // See clippy.toml's CancellationToken::new sanctioned-sites list.
+    let shutdown = CancellationToken::new();
+
     // Bind BEFORE the liveness acquire and BEFORE recovery. If a second
     // bridge instance tries to run, the bind() fails and we exit without
     // touching any routing state or contending on the liveness lock —
     // matching crate::liveness's documented invariant (BridgeLiveness::acquire's
     // doc: "a second real bridge instance never reaches this call — the IPC
     // socket bind already refuses it first").
-    let server = crate::ipc::IpcServer::bind_with_log_dir(socket_path, proxy, version, log_dir.to_path_buf())?;
+    let server =
+        crate::ipc::IpcServer::bind_with_log_dir(socket_path, proxy, version, log_dir.to_path_buf(), &shutdown)?;
 
     // Held for this bridge's entire run, from just after the socket bind to
     // process exit — see crate::liveness's module doc. Blocks (in
@@ -213,15 +221,10 @@ async fn run_inner(
         tracing::warn!(error = &e as &dyn std::error::Error, "recover_dns_config task panicked");
     }
 
-    // Root cancellation token for this process, created BEFORE reconciliation
-    // and wired to the signal source immediately: `shutdown_signal()`
+    // Wire the root token to the signal source before reconciliation: `shutdown_signal()`
     // registers its handlers eagerly, so installing the bridge here (rather
     // than at the serve loop below) is also what closes the boot window in
     // which a SIGTERM had nothing to reach.
-    #[allow(clippy::disallowed_methods)]
-    // Process entry point — the root every bridge cancel scope descends from.
-    // See clippy.toml's CancellationToken::new sanctioned-sites list.
-    let shutdown = CancellationToken::new();
     {
         // `shutdown_signal()` is called HERE, on the current task, not inside
         // the `async move` below. Its handler registration
@@ -298,7 +301,7 @@ async fn run_inner(
         tracing::warn!(error = &e as &dyn std::error::Error, "marker sweep task panicked");
     }
 
-    if let Err(e) = server.run_until(shutdown.cancelled()).await {
+    if let Err(e) = server.run().await {
         tracing::error!(error = &e as &dyn std::error::Error, "IPC server error");
     }
 

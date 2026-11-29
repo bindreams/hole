@@ -50,7 +50,7 @@ file: layers.svg
 ## What one connect holds
 
 A start builds a `Session` ({src}`crates/bridge/src/session.rs`). Every acquisition is recorded in it the moment it
-exists, so a failure anywhere in the start, a stop and a health-check give-up all end in the same `Session::teardown`.
+exists, so a failure anywhere in the start, a stop and the supervisor's give-up all end in the same `Session::teardown`.
 The field order of `Session` is the release order.
 
 1. `dns`: the resolver steering, undone first so queries still in flight leave by the restored path.

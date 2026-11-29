@@ -17,7 +17,6 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tun_engine::gateway::{GatewayInfo, NextHop};
 use tun_engine::routing::failclosed::{lockdown_state, CoverKind, CoverLock, InstallStamp};
@@ -41,9 +40,8 @@ pub(crate) struct MockProxyState {
     /// `RunningProxy::stop` counts the call and then reports an error.
     pub(crate) fail_stop: AtomicBool,
     fail_start: AtomicBool,
-    /// If true, `MockRunning::is_alive` returns false — used to simulate
-    /// a crashed ss task for `check_health_detects_crashed_task`.
-    crashed: AtomicBool,
+    /// The end notice of the running handle issued last: [`MockProxyState::crash`] drops it.
+    running_notice: std::sync::Mutex<Option<RunningNotice>>,
     /// Last shadowsocks Config passed to `start` — lets tests assert
     /// which local instances a start produced (e.g. the pure-VPN
     /// internal ephemeral SOCKS5 instance).
@@ -73,7 +71,16 @@ pub(crate) struct MockProxy {
     start_hook: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
+/// A running handle's end notice, shared by the handle and the state so either may end it.
+type RunningNotice = Arc<std::sync::Mutex<Option<crate::ended::EndNotice>>>;
+
 impl MockProxyState {
+    /// The proxy task of the running handle issued last ends on its own, as a crashed shadowsocks task does.
+    pub(crate) fn crash(&self) {
+        let notice = self.running_notice.lock().unwrap().clone();
+        notice.expect("crash: no proxy was started").lock().unwrap().take();
+    }
+
     /// Record "proxy" in `log` whenever a running handle is dropped.
     pub(crate) fn log_drops_to(&self, log: crate::test_support::EventLog) {
         *self.drop_log.lock().unwrap() = Some(log);
@@ -140,36 +147,31 @@ impl Proxy for MockProxy {
         // creates a new FlowStat).
         self.state.bytes_in.store(0, Ordering::SeqCst);
         self.state.bytes_out.store(0, Ordering::SeqCst);
-        // Spawn a long-sleeping task to simulate a running proxy so the
-        // returned handle reports `is_alive()` realistically.
-        let handle = tokio::spawn(async {
-            tokio::time::sleep(Duration::from_secs(3600)).await;
-            Ok(())
-        });
+        let (notice, ended) = crate::ended::notice();
+        let notice: RunningNotice = Arc::new(std::sync::Mutex::new(Some(notice)));
+        *self.state.running_notice.lock().unwrap() = Some(Arc::clone(&notice));
         Ok(MockRunning {
             state: Arc::clone(&self.state),
-            handle: Some(handle),
+            notice,
+            ended,
         })
     }
 }
 
 pub(crate) struct MockRunning {
     state: Arc<MockProxyState>,
-    handle: Option<JoinHandle<io::Result<()>>>,
+    /// Its task "runs" while this holds the notice.
+    notice: RunningNotice,
+    ended: crate::ended::Ended,
 }
 
 impl RunningProxy for MockRunning {
-    fn is_alive(&self) -> bool {
-        if self.state.crashed.load(Ordering::SeqCst) {
-            return false;
-        }
-        self.handle.as_ref().is_some_and(|h| !h.is_finished())
+    fn ended(&self) -> crate::ended::Ended {
+        self.ended.clone()
     }
 
-    async fn stop(mut self) -> Result<(), ProxyError> {
-        if let Some(h) = self.handle.take() {
-            h.abort();
-        }
+    async fn stop(self) -> Result<(), ProxyError> {
+        self.notice.lock().unwrap().take();
         self.state.stop_calls.fetch_add(1, Ordering::SeqCst);
         if self.state.fail_stop.load(Ordering::SeqCst) {
             return Err(ProxyError::Runtime(io::Error::other("mock stop failure")));
@@ -190,11 +192,8 @@ impl Drop for MockRunning {
         if let Some(log) = self.state.drop_log.lock().unwrap().as_ref() {
             log.lock().unwrap().push("proxy");
         }
-        // Mirror `ShadowsocksRunning::drop` best-effort abort. Without this,
-        // the 3600s sleeper leaks for the remainder of the test process.
-        if let Some(h) = self.handle.take() {
-            h.abort();
-        }
+        // Mirror `ShadowsocksRunning::drop`: the task ends with the handle.
+        self.notice.lock().unwrap().take();
     }
 }
 
@@ -1662,10 +1661,8 @@ fn check_health_detects_crashed_task() {
         pm.start(&test_config()).await.unwrap();
         assert_eq!(pm.state(), ProxyState::Running);
 
-        // Simulate a crashed ss task by flipping the shared state's
-        // `crashed` flag. The running `MockRunning` reads this from its
-        // cloned `Arc<MockProxyState>` via `is_alive()`.
-        state.crashed.store(true, Ordering::SeqCst);
+        // Simulate a crashed ss task: the running `MockRunning`'s task ends.
+        state.crash();
 
         let event = pm.check_health().expect("crashed task must report GaveUp");
         pm.stop_with(event).await.unwrap();
@@ -1696,7 +1693,7 @@ fn an_unexpected_death_moves_the_target_off() {
         )
         .unwrap();
 
-        proxy_state.crashed.store(true, Ordering::SeqCst);
+        proxy_state.crash();
         let event = pm.check_health().expect("crashed task must report GaveUp");
         pm.stop_with(event).await.unwrap();
 
@@ -1725,7 +1722,7 @@ fn an_unexpected_death_releases_the_cover_after_the_session() {
         pm.start(&test_config()).await.unwrap();
 
         st.events.lock().unwrap().clear();
-        proxy_state.crashed.store(true, Ordering::SeqCst);
+        proxy_state.crash();
         let event = pm.check_health().expect("crashed task must report GaveUp");
         pm.stop_with(event).await.unwrap();
 
@@ -1764,7 +1761,7 @@ fn an_unexpected_death_restores_dns() {
         pm.start(&config).await.unwrap();
         assert_eq!(dns_state.calls().len(), 1, "Dns::apply must be called exactly once");
 
-        proxy_state.crashed.store(true, Ordering::SeqCst);
+        proxy_state.crash();
         let event = pm.check_health().expect("crashed task must report GaveUp");
         pm.stop_with(event).await.unwrap();
 
@@ -1785,7 +1782,7 @@ fn check_health_sets_path_free_death_reason() {
         let (mut pm, _dir) = new_manager(proxy);
         pm.start(&test_config()).await.unwrap();
 
-        state.crashed.store(true, Ordering::SeqCst);
+        state.crash();
         let event = pm.check_health().expect("crashed task must report GaveUp");
         pm.stop_with(event).await.unwrap();
 
@@ -1832,12 +1829,11 @@ fn restart_clears_prior_death_reason() {
         let (mut pm, _dir) = new_manager(proxy);
         pm.start(&test_config()).await.unwrap();
 
-        state.crashed.store(true, Ordering::SeqCst);
+        state.crash();
         let event = pm.check_health().expect("crashed task must report GaveUp");
         pm.stop_with(event).await.unwrap();
         assert_eq!(pm.death_reason(), Some(DEATH_REASON));
 
-        state.crashed.store(false, Ordering::SeqCst);
         pm.start(&test_config()).await.unwrap();
         assert_eq!(pm.death_reason(), None, "a successful restart clears the death reason");
     });
@@ -1852,13 +1848,12 @@ fn stop_clears_death_reason() {
         let (mut pm, _dir) = new_manager(proxy);
         pm.start(&test_config()).await.unwrap();
 
-        state.crashed.store(true, Ordering::SeqCst);
+        state.crash();
         let event = pm.check_health().expect("crashed task must report GaveUp");
         pm.stop_with(event).await.unwrap();
         assert_eq!(pm.death_reason(), Some(DEATH_REASON));
 
         // A fresh start then a clean stop must leave no death reason behind.
-        state.crashed.store(false, Ordering::SeqCst);
         pm.start(&test_config()).await.unwrap();
         pm.stop().await.unwrap();
         assert_eq!(pm.death_reason(), None);
@@ -1879,13 +1874,10 @@ fn check_health_clears_active_config_so_reload_restarts() {
         assert_eq!(state.start_calls.load(Ordering::SeqCst), 1);
 
         // Simulate crash.
-        state.crashed.store(true, Ordering::SeqCst);
+        state.crash();
         let event = pm.check_health().expect("crashed task must report GaveUp");
         pm.stop_with(event).await.unwrap();
         assert_eq!(pm.state(), ProxyState::Stopped);
-
-        // Un-crash so the next start succeeds.
-        state.crashed.store(false, Ordering::SeqCst);
 
         // Reload must detect that we're not running and do a full start.
         pm.reload(&test_config()).await.unwrap();
@@ -1903,8 +1895,7 @@ fn check_health_does_not_mark_healthy_task_as_crashed() {
         pm.start(&test_config()).await.unwrap();
         assert_eq!(pm.state(), ProxyState::Running);
 
-        // The mock's start spawns a 3600s sleep task — still healthy
-        // after a short delay. check_health must NOT flip to Stopped.
+        // The mock's proxy runs until crashed or stopped. check_health must NOT flip to Stopped.
         assert_eq!(pm.check_health(), None);
         assert_eq!(pm.state(), ProxyState::Running);
 
@@ -1916,7 +1907,7 @@ fn check_health_does_not_mark_healthy_task_as_crashed() {
 
 /// A chain whose task the test ends on demand (a plugin dying). `done` fires
 /// from inside the task just before it returns; on this current-thread runtime
-/// `is_finished()` is then already true.
+/// the chain's end has then already happened.
 fn controllable_chain() -> (
     crate::proxy::plugin::PluginChain,
     oneshot::Sender<()>,
@@ -1924,13 +1915,13 @@ fn controllable_chain() -> (
 ) {
     let (release_tx, release_rx) = oneshot::channel::<()>();
     let (done_tx, done_rx) = oneshot::channel::<()>();
-    let handle = tokio::spawn(async move {
+    let task = async move {
         let _ = release_rx.await;
         let _ = done_tx.send(());
         Ok(())
-    });
+    };
     let chain = crate::proxy::plugin::PluginChain::over_task_for_test(
-        handle,
+        task,
         CancellationToken::new(),
         crate::proxy::BundledPlugin::for_test("v2ray-plugin", std::env::temp_dir().join("ex-ray")),
     );
@@ -7174,7 +7165,7 @@ fn an_unexpected_session_death_retires_the_claim_too() {
         .unwrap();
 
         st.events.lock().unwrap().clear();
-        proxy_state.crashed.store(true, Ordering::SeqCst);
+        proxy_state.crash();
         let event = pm.check_health().expect("crashed task must report GaveUp");
         pm.stop_with(event).await.unwrap();
 
@@ -7247,7 +7238,7 @@ fn a_crashed_session_whose_release_does_not_confirm_keeps_the_claim() {
 
         st.fail_release.store(true, Ordering::SeqCst);
         st.fail_lockdown_disengage_on_drop.store(true, Ordering::SeqCst);
-        proxy_state.crashed.store(true, Ordering::SeqCst);
+        proxy_state.crash();
         let event = pm.check_health().expect("crashed task must report GaveUp");
         pm.stop_with(event).await.unwrap();
 

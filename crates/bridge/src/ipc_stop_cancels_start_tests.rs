@@ -7,7 +7,10 @@ use super::*;
 use crate::proxy_manager::proxy_manager_tests::{
     test_config, MockProxy as PmProxy, MockProxyState, MockRouting as PmRouting, MockRoutingState,
 };
+use crate::supervisor::supervise;
+use crate::supervisor::supervisor_tests::until_the_restart_loops;
 use crate::target::SessionEvent;
+use crate::test_support::manual_task::ManualTask;
 use crate::test_support::mock_tunnel::{DeviceFate, MockTunnel, MockTunnelState};
 use crate::test_support::target_records;
 use tun_engine::routing::CoverPresence;
@@ -68,17 +71,6 @@ fn current_thread_rt() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
-/// `stop`'s output, if it finishes before the tunnel sees two more opens: a start that opens another device after the
-/// stop began went on after it. The count is taken as the stop begins; the start runs on until the test is polled.
-async fn before_two_more_opens<T>(tunnel: &MockTunnelState, stop: impl std::future::Future<Output = T>) -> T {
-    let opens = tunnel.opens() + 2;
-    tokio::select! {
-        biased;
-        out = stop => out,
-        () = tunnel.opens_reach(opens) => panic!("the stop waited behind a start that kept losing its device"),
-    }
-}
-
 /// A Disconnect during a Connect whose every device is lost: the Disconnect returns, the session is stopped, and the
 /// block is lifted (the target is now `Off`).
 #[skuld::test]
@@ -93,7 +85,10 @@ fn a_disconnect_ends_a_connect_that_keeps_losing_its_device() {
         ));
         h.tunnel.opens_reach(3).await;
 
-        let stopped = before_two_more_opens(&h.tunnel, handle_stop(axum::extract::State(Arc::clone(&state)))).await;
+        let stopped = h
+            .tunnel
+            .before_two_more_opens(handle_stop(axum::extract::State(Arc::clone(&state))))
+            .await;
 
         assert!(stopped.is_ok(), "the Disconnect must succeed");
         let started = start.await.unwrap();
@@ -111,23 +106,73 @@ fn a_disconnect_ends_a_connect_that_keeps_losing_its_device() {
     });
 }
 
-/// A Disconnect during a session restart whose every new device is lost (the status poll found the device gone).
+/// A Disconnect during the supervisor's restart of a session whose every new device is lost.
 #[skuld::test]
 fn a_disconnect_ends_a_session_restart_that_keeps_losing_its_device() {
     current_thread_rt().block_on(async {
         let h = harness(MockTunnel::with_fates([DeviceFate::Works]).then_every(DeviceFate::EngineEnded));
         let state = h.ipc_state();
         h.proxy.lock().await.start(&test_config()).await.unwrap();
+        #[allow(clippy::disallowed_methods)] // the test's stand-in for an entry point's root token
+        let root = CancellationToken::new();
+        let watches = h.proxy.lock().await.session_watches();
+        let mut supervisor = ManualTask::new(supervise(Arc::clone(&h.proxy), watches, root.clone()));
+        assert!(supervisor.poll().is_pending(), "HARNESS: the supervisor waits");
         h.tunnel.end_engine(0).await;
-        let status = tokio::spawn(handle_status(axum::extract::State(Arc::clone(&state))));
-        h.tunnel.opens_reach(3).await;
+        until_the_restart_loops(&mut supervisor, &h.proxy, &h.tunnel).await;
 
-        let stopped = before_two_more_opens(&h.tunnel, handle_stop(axum::extract::State(Arc::clone(&state)))).await;
+        let stopped = supervisor
+            .run_until(
+                h.tunnel
+                    .before_two_more_opens(handle_stop(axum::extract::State(Arc::clone(&state)))),
+            )
+            .await;
 
         assert!(stopped.is_ok(), "the Disconnect must succeed");
-        let Json(status) = status.await.unwrap();
-        assert_eq!(status.error, None, "a Disconnect is not a lost tunnel");
-        assert_eq!(h.proxy.lock().await.state(), ProxyState::Stopped);
+        let pm = h.proxy.lock().await;
+        assert_eq!(pm.state(), ProxyState::Stopped);
+        assert_eq!(pm.death_reason(), None, "a Disconnect is not a lost tunnel");
+        drop(pm);
+        assert_eq!(target::load(h.dir.path()), Target::Off);
+        assert_eq!(
+            h.presence(),
+            CoverPresence::Absent,
+            "the Disconnect must lift the block"
+        );
+        root.cancel();
+        assert!(supervisor.poll().is_ready());
+    });
+}
+
+/// A Disconnect whose request goes away (the app quits, the request times out) once it has cancelled a Connect that
+/// keeps losing its device: the Connect kept its block for this stop to settle, and the stop still runs and lifts it.
+#[skuld::test]
+fn a_disconnect_whose_request_goes_away_still_lifts_the_block() {
+    current_thread_rt().block_on(async {
+        let h = harness(MockTunnel::new().then_every(DeviceFate::EngineEnded));
+        let state = h.ipc_state();
+        let start = tokio::spawn(handle_start(
+            axum::extract::State(Arc::clone(&state)),
+            axum::http::HeaderMap::new(),
+            Json(test_config()),
+        ));
+        h.tunnel.opens_reach(3).await;
+
+        // The request cancels the Connect and waits for the lock, which the Connect holds until it has ended.
+        let mut stop = ManualTask::new(handle_stop(axum::extract::State(Arc::clone(&state))));
+        assert!(stop.poll().is_pending());
+        let started = start.await.unwrap();
+        assert!(
+            matches!(started, Err(StartHandlerError::Failed(StartError::Cancelled))),
+            "HARNESS: the Disconnect cancelled the Connect, got {started:?}"
+        );
+        drop(stop);
+
+        // Taken after whatever already waited for the lock (it is FIFO).
+        let pm = h.proxy.lock().await;
+        assert_eq!(pm.state(), ProxyState::Stopped);
+        drop(pm);
+        assert_eq!(target::load(h.dir.path()), Target::Off, "the Disconnect ran");
         assert_eq!(
             h.presence(),
             CoverPresence::Absent,
@@ -145,13 +190,17 @@ fn a_service_stop_ends_a_connect_that_keeps_losing_its_device() {
         let h = harness(MockTunnel::new().then_every(DeviceFate::EngineEnded));
         let slot = h.proxy.lock().await.start_cancel_handle();
         let path = test_socket_path("stop-ends-lost-start");
-        let server = IpcServer::bind(&path, Arc::clone(&h.proxy), "test").unwrap();
         #[allow(clippy::disallowed_methods)] // the test's stand-in for an entry point's root token
         let shutdown = CancellationToken::new();
-        let run = tokio::spawn({
-            let shutdown = shutdown.clone();
-            async move { server.run_until(shutdown.cancelled()).await }
-        });
+        let server = IpcServer::bind_with_log_dir(
+            &path,
+            Arc::clone(&h.proxy),
+            "test",
+            h.dir.path().to_path_buf(),
+            &shutdown,
+        )
+        .unwrap();
+        let run = tokio::spawn(server.run());
         let mut client = TestClient::connect(&path).await;
         let start = tokio::spawn(async move { consume(post_start(&mut client, &test_config(), "a").await).await });
         h.tunnel.opens_reach(3).await;

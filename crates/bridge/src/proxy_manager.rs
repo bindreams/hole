@@ -55,7 +55,8 @@ use crate::reconciler::{teardown_cover_disposition, transient_cover_disposition,
 use crate::service_stop::StopPhase;
 use crate::session::Session;
 use crate::start_cancel::{CancelSource, StartSlot};
-use crate::target::{self, target_after, SessionEvent};
+use crate::supervisor::{SessionId, SessionWatch, SessionWatches};
+use crate::target::{self, target_after, SessionEvent, Target};
 
 use crate::dns::self_test::{
     build_local_dns, implicates_plugin_transport, report_plugin_output, run_forwarder_self_test, self_test_error_for,
@@ -297,6 +298,10 @@ pub struct ProxyManager<P: Proxy = ShadowsocksProxy, R: Routing = SystemRouting,
     unblock_generation: Arc<std::sync::atomic::AtomicU64>,
     /// Where a start registers its token and a stop cancels it; see [`Self::start_cancel_handle`].
     start_cancel: StartSlot,
+    /// The session committed last; a session in `posture` is this one.
+    committed: SessionId,
+    /// The watch of the session committed last, for the supervisor; see [`Self::session_watches`].
+    watches: tokio::sync::watch::Sender<Option<SessionWatch>>,
     /// How the server hostname resolves; a test can inject a DoH querier.
     bootstrap: crate::dns::bootstrap::BootstrapResolver,
     /// Where bundled plugins resolve; a test can stage an install directory.
@@ -457,6 +462,8 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             adopted_standing_cover: false,
             unblock_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             start_cancel: StartSlot::default(),
+            committed: SessionId(0),
+            watches: tokio::sync::watch::channel(None).0,
             bootstrap: Default::default(),
             plugin_source: Default::default(),
             #[cfg(test)]
@@ -520,6 +527,11 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
     /// or a stop reaches the start that holds the proxy lock without taking it.
     pub(crate) fn start_cancel_handle(&self) -> StartSlot {
         self.start_cancel.clone()
+    }
+
+    /// The watches of the sessions this manager commits, for [`crate::supervisor::supervise`].
+    pub(crate) fn session_watches(&self) -> SessionWatches {
+        self.watches.subscribe()
     }
 
     pub fn state(&self) -> ProxyState {
@@ -1106,7 +1118,14 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             }
         }
 
-        // A start whose device was lost runs again, with no cap: each run is a whole start, and `cancel` ends it.
+        // A start whose device was lost runs again, with no cap: each run is a whole start, and `cancel` ends it. A lost
+        // run's block is settled against the target this start moves toward, not the record, which the caller writes
+        // only once the start has ended.
+        let toward = Target::Connected {
+            config: Box::new(config.clone()),
+        };
+        // A lost run installed a block and kept it: this start, not that run, decides its fate once it ends.
+        let mut kept_block = false;
         let result: Result<RunningState<P, R, D>, ProxyError> = loop {
             debug!("awaiting start_inner");
             let outcome = Self::start_inner(
@@ -1126,13 +1145,22 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             match outcome {
                 StartInnerOutcome::Started(state) => break Ok(*state),
                 StartInnerOutcome::Cancelled { standing_cover } => {
-                    self.settle_cancelled_start_cover(slot.cancel_source(), standing_cover);
+                    self.settle_cancelled_start_cover(slot.cancel_source(), standing_cover, kept_block);
                     break Err(ProxyError::Cancelled);
                 }
-                StartInnerOutcome::Failed(e) => break Err(e),
+                StartInnerOutcome::Failed(e) => {
+                    // A failed start leaves no block it installed (T6), a lost run's included.
+                    if kept_block {
+                        self.release_kept_block();
+                    }
+                    break Err(e);
+                }
                 StartInnerOutcome::TunnelLost { standing_cover } => {
                     warn!("the TUN device was lost during the start; starting again");
-                    self.settle_standing_cover(SessionEvent::TunnelLost, standing_cover);
+                    let installed = standing_cover.is_some();
+                    let disposition =
+                        self.settle_cover_with(SessionEvent::TunnelLost, standing_cover, |_| toward.clone());
+                    kept_block |= installed && disposition.keeps_the_cover();
                 }
             }
         };
@@ -1150,7 +1178,15 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
                 self.ipv6_bypass_available = state.ipv6_bypass_available;
                 let udp_proxy_available = self.udp_proxy_available;
                 let ipv6_bypass_available = self.ipv6_bypass_available;
+                self.committed = SessionId(self.committed.0 + 1);
+                let watch = SessionWatch {
+                    id: self.committed,
+                    proxy: state.session.proxy.ended(),
+                    chain: state.session.plugin_chain().map(|c| c.ended()),
+                    engine: state.session.dispatcher.as_ref().map(|d| d.ended()),
+                };
                 self.posture.commit_session(state);
+                self.watches.send_replace(Some(watch));
                 self.active_config = Some(config.clone());
                 self.last_error = None;
                 let diag = ProxyStartedDiag {
@@ -1452,17 +1488,31 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         }
     }
 
-    /// A cancelled start's standing cover, by who cancelled it: released for the user's Cancel, as a failed start's
-    /// is; kept for a stop, whose own event then settles it ([`Self::stop_with_progress`]).
-    fn settle_cancelled_start_cover(&self, source: CancelSource, cover: Option<R::Cover>) {
+    /// A cancelled start's standing cover, and the block a lost run of it kept (`kept_block`), by who cancelled it:
+    /// released for the user's Cancel, as a failed start's is; kept for a stop, whose own event then settles it
+    /// ([`Self::stop_with_progress`]).
+    fn settle_cancelled_start_cover(&mut self, source: CancelSource, cover: Option<R::Cover>, kept_block: bool) {
         match source.standing_cover() {
-            CoverDisposition::ReleaseNow => Self::release_failed_start_cover(&self.routing, cover),
+            CoverDisposition::ReleaseNow => {
+                Self::release_failed_start_cover(&self.routing, cover);
+                if kept_block {
+                    self.release_kept_block();
+                }
+            }
             CoverDisposition::KeepEngaged => {
                 if let Some(cover) = cover {
                     cover.disarm();
                 }
             }
         }
+    }
+
+    /// Release the block a lost run of this start installed and kept. Its guard is disarmed, so the release is the
+    /// confirmable sweep a teardown's release uses.
+    fn release_kept_block(&mut self) {
+        let routing = Arc::clone(&self.routing);
+        let lock = routing.lock_covers();
+        self.apply_cover_disposition(&lock, CoverDisposition::ReleaseNow, None);
     }
 
     /// A failed start's standing cover is released, never kept: one section under the cover lock, like every other
@@ -2063,18 +2113,30 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         }
     }
 
-    /// Settle the standing cover guard extracted from a torn-down `RunningState`: one section under the cover lock
-    /// that reads the presence, the intent and the target, decides with `cover_step` and acts, so an Unblock cannot
-    /// land between the decision and the act. The target is read from the record, not carried from
-    /// `persist_session_event`: the teardown's phases awaited since it wrote it.
+    /// Settle the standing cover guard extracted from a torn-down `RunningState` against the target record. The
+    /// target is read from the record, not carried from `persist_session_event`: the teardown's phases awaited since
+    /// it wrote it.
     fn settle_standing_cover(&mut self, event: SessionEvent, cover: Option<R::Cover>) {
+        self.settle_cover_with(event, cover, target::load);
+    }
+
+    /// One section under the cover lock that reads the presence, the intent and the target (`target`, handed the
+    /// state directory), decides with `cover_step` and acts, so an Unblock cannot land between the decision and the
+    /// act. Returns what it decided.
+    fn settle_cover_with(
+        &mut self,
+        event: SessionEvent,
+        cover: Option<R::Cover>,
+        target: impl FnOnce(&std::path::Path) -> Target,
+    ) -> CoverDisposition {
         let routing = Arc::clone(&self.routing);
         let lock = routing.lock_covers();
         let presence = routing.lockdown_cover_presence();
         let intent = self.effective_lockdown_intent();
-        let target = target::load(self.routing.state_dir());
+        let target = target(self.routing.state_dir());
         let disposition = teardown_cover_disposition(event, intent, presence, &target);
         self.apply_cover_disposition(&lock, disposition, cover);
+        disposition
     }
 
     /// Act on a `cover_step` decision against the standing cover guard, under the cover lock.
@@ -2189,26 +2251,19 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         }
     }
 
-    /// Sync health check: detects a proxy task or plugin chain that exited on
-    /// its own (e.g. shadowsocks panic, upstream connection failure, or a
-    /// plugin process dying mid-session). Both report the same
-    /// [`DEATH_REASON`]. Performs no teardown itself — it only records the
-    /// failure and reports it as a [`SessionEvent::GaveUp`] for the caller to
-    /// feed into [`Self::stop_with`], so the give-up path and the cover
-    /// decision it drives share the one teardown implementation instead of a
-    /// hand-copy. A lost TUN device ([`tunnel_lost`]) with the proxy and plugin
-    /// alive is a [`SessionEvent::TunnelLost`] instead, and records no death.
+    /// What ended the running session, if anything did: a proxy task or plugin chain that exited on its own (a
+    /// shadowsocks panic, an upstream failure, a plugin process dying mid-session) is a [`SessionEvent::GaveUp`],
+    /// and records [`DEATH_REASON`]; a lost TUN device ([`tunnel_lost`]) with the proxy and plugin alive is a
+    /// [`SessionEvent::TunnelLost`], and records no death. Performs no teardown: [`Self::settle_death`] feeds the
+    /// event to [`Self::stop_with`], so a death and the cover decision it drives share the one teardown.
     ///
-    /// **Error-discard note**: this function cannot await the dead
-    /// handle, so the underlying task's `io::Result` is discarded.
-    /// Callers that need the task's error must use `stop_with().await`
-    /// instead. Not made async because every caller would then have to
-    /// be made async too.
-    pub fn check_health(&mut self) -> Option<SessionEvent> {
+    /// Reads each part's end ([`crate::ended::Ended`]), the signal the supervisor awaits, so the supervisor never
+    /// wakes for a death this reads as healthy.
+    pub(crate) fn check_health(&mut self) -> Option<SessionEvent> {
         let state = self.posture.session()?;
-        if !state.session.proxy.is_alive() {
+        if state.session.proxy.ended().has_ended() {
             error!("proxy task exited unexpectedly");
-        } else if state.session.plugin_chain().is_some_and(|c| !c.is_alive()) {
+        } else if state.session.plugin_chain().is_some_and(|c| c.ended().has_ended()) {
             error!("plugin chain exited unexpectedly");
         } else if state
             .session
@@ -2227,33 +2282,47 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         Some(SessionEvent::GaveUp)
     }
 
-    /// Run [`Self::check_health`] and act on its finding: tear the session down with the event it reports, and
-    /// start it again when the event says so ([`SessionEvent::restarts_session`]), as `reload`'s slow path does. A
-    /// restart that fails leaves the session stopped with [`TUNNEL_LOST_REASON`].
-    pub async fn settle_health(&mut self) {
-        let Some(event) = self.check_health() else {
+    /// Act on the death of session `id`, which the supervisor saw end ([`crate::supervisor::supervise`]). Nothing
+    /// when `id` is not the running session: it was stopped or replaced, and its end is that stop's. Otherwise the
+    /// session is torn down with the event [`Self::check_health`] reads, and started again when the event says so
+    /// ([`SessionEvent::restarts_session`]), with `restart` as the start's token. A restart that fails gives the
+    /// target up ([`SessionEvent::GaveUp`]) and reports [`TUNNEL_LOST_REASON`].
+    pub(crate) async fn settle_death(&mut self, id: SessionId, restart: CancellationToken) {
+        if self.posture.session().is_none() || self.committed != id {
             return;
-        };
-        let config = self.active_config.clone();
+        }
+        let event = self
+            .check_health()
+            .expect("a part of session `id` ended, and check_health reads the same ends");
+        let config = self
+            .active_config
+            .clone()
+            .expect("a running session has the config it started with");
         if let Err(e) = self.stop_with(event).await {
             error!(
                 error = &e as &dyn std::error::Error,
-                "error tearing down proxy after a failed health check"
+                "error tearing down proxy after the session died"
             );
         }
         if !event.restarts_session() {
             return;
         }
-        let config = config.expect("a running session has the config it started with");
-        match self.start(&config).await {
+        match self.start_cancellable(&config, Coverage::Uncovered, restart).await {
             Ok(()) => {}
             // A stop ended the restart; the stop says why the session is down.
             Err(ProxyError::Cancelled) => {}
             Err(e) => {
                 warn!(
                     error = &e as &dyn std::error::Error,
-                    "could not restart the session after its TUN device was lost"
+                    "could not restart the session after its TUN device was lost; giving up"
                 );
+                let gave_up = self.stop_with(SessionEvent::GaveUp).await;
+                if let Err(e) = gave_up {
+                    error!(
+                        error = &e as &dyn std::error::Error,
+                        "error settling the session that could not be restarted"
+                    );
+                }
                 self.death_reason = Some(TUNNEL_LOST_REASON);
             }
         }

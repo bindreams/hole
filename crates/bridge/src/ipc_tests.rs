@@ -13,7 +13,6 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
 use tun_engine::gateway::{GatewayInfo, NextHop};
 use tun_engine::routing::failclosed::{lockdown_state, CoverLock};
 use tun_engine::routing::{
@@ -60,9 +59,12 @@ struct MockProxy {
     fail_message: String,
     /// `RunningProxy::stop` fails with a cause only `source()` carries.
     fail_stop: Arc<AtomicBool>,
-    /// `RunningProxy::is_alive` reports a dead session.
-    crashed: Arc<AtomicBool>,
+    /// The end notice of the running handle: taking it ends the proxy task, as a crash does.
+    running_notice: RunningNotice,
 }
+
+/// See [`MockProxy::running_notice`]. One handle runs at a time, so the proxy and its handle share one slot.
+type RunningNotice = Arc<std::sync::Mutex<Option<crate::ended::EndNotice>>>;
 
 impl MockProxy {
     fn new() -> Self {
@@ -75,7 +77,7 @@ impl MockProxy {
             start_entered: std::sync::Mutex::new(None),
             fail_message: "mock failure".to_string(),
             fail_stop: Arc::new(AtomicBool::new(false)),
-            crashed: Arc::new(AtomicBool::new(false)),
+            running_notice: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -140,34 +142,30 @@ impl Proxy for MockProxy {
         // creates a new FlowStat).
         self.traffic.bytes_in.store(0, Ordering::SeqCst);
         self.traffic.bytes_out.store(0, Ordering::SeqCst);
-        let handle = tokio::spawn(async {
-            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
-            Ok(())
-        });
+        let (notice, ended) = crate::ended::notice();
+        *self.running_notice.lock().unwrap() = Some(notice);
         Ok(MockRunning {
-            handle: Some(handle),
+            notice: Arc::clone(&self.running_notice),
+            ended,
             traffic: Arc::clone(&self.traffic),
             fail_stop: Arc::clone(&self.fail_stop),
-            crashed: Arc::clone(&self.crashed),
         })
     }
 }
 
 struct MockRunning {
-    handle: Option<JoinHandle<io::Result<()>>>,
+    notice: RunningNotice,
+    ended: crate::ended::Ended,
     traffic: Arc<MockTraffic>,
     fail_stop: Arc<AtomicBool>,
-    crashed: Arc<AtomicBool>,
 }
 
 impl RunningProxy for MockRunning {
-    fn is_alive(&self) -> bool {
-        !self.crashed.load(Ordering::SeqCst) && self.handle.as_ref().is_some_and(|h| !h.is_finished())
+    fn ended(&self) -> crate::ended::Ended {
+        self.ended.clone()
     }
-    async fn stop(mut self) -> Result<(), ProxyError> {
-        if let Some(h) = self.handle.take() {
-            h.abort();
-        }
+    async fn stop(self) -> Result<(), ProxyError> {
+        self.notice.lock().unwrap().take();
         if self.fail_stop.load(Ordering::SeqCst) {
             return Err(ProxyError::Runtime(crate::test_support::io_error_hiding(
                 crate::test_support::MOCK_ROOT_CAUSE,
@@ -185,9 +183,7 @@ impl RunningProxy for MockRunning {
 
 impl Drop for MockRunning {
     fn drop(&mut self) {
-        if let Some(h) = self.handle.take() {
-            h.abort();
-        }
+        self.notice.lock().unwrap().take();
     }
 }
 
@@ -759,21 +755,16 @@ fn run_until_returns_only_after_every_connection_has_released_the_proxy() {
         let path = test_socket_path("run-until");
         let proxy = mock_proxy();
         let observer = Arc::clone(&proxy);
-        let server = IpcServer::bind(&path, proxy, "test").unwrap();
-        let (stop_tx, stop_rx) = oneshot::channel::<()>();
-        let run = tokio::spawn(async move {
-            server
-                .run_until(async {
-                    let _ = stop_rx.await;
-                })
-                .await
-        });
+        let shutdown = root_token();
+        let server =
+            IpcServer::bind_with_log_dir(&path, proxy, "test", tempfile::tempdir().unwrap().keep(), &shutdown).unwrap();
+        let run = tokio::spawn(server.run());
 
         // A live keep-alive connection: its handler task exists when the stop lands.
         let mut client = TestClient::connect(&path).await;
         get_status(&mut client).await;
 
-        stop_tx.send(()).unwrap();
+        shutdown.cancel();
         run.await.unwrap().unwrap();
         assert_eq!(
             Arc::strong_count(&observer),
@@ -781,6 +772,37 @@ fn run_until_returns_only_after_every_connection_has_released_the_proxy() {
             "a connection task or the server still holds the proxy"
         );
         drop(client);
+    });
+}
+
+/// The server returns only once the bridge's own tasks (a stop a request started, the supervisor) have ended, so a
+/// stop begun before the exit runs to its end before the entry point's teardown.
+#[skuld::test]
+fn run_returns_only_after_the_bridges_own_tasks_end() {
+    rt().block_on(async {
+        let path = test_socket_path("run-waits-owned");
+        let shutdown = root_token();
+        let server = IpcServer::bind_with_log_dir(
+            &path,
+            mock_proxy(),
+            "test",
+            tempfile::tempdir().unwrap().keep(),
+            &shutdown,
+        )
+        .unwrap();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        server.owned.spawn(async move {
+            let _ = release_rx.await;
+        });
+        shutdown.cancel();
+
+        let mut run = crate::test_support::manual_task::ManualTask::new(server.run());
+        assert!(
+            run.poll().is_pending(),
+            "the server returned while a task of the bridge's own still ran"
+        );
+        release_tx.send(()).unwrap();
+        run.into_future().await.unwrap();
     });
 }
 
@@ -1265,7 +1287,7 @@ fn update_apply_lockdown_off_without_consent_is_refused() {
     rt().block_on(async {
         let path = test_socket_path("update-apply-no-consent");
         let log_dir = tempfile::tempdir().unwrap().keep();
-        let server = IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone()).unwrap();
+        let server = IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone(), &root_token()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -1303,7 +1325,7 @@ fn update_apply_with_existing_marker_is_409() {
             None,
         )
         .unwrap();
-        let server = IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone()).unwrap();
+        let server = IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone(), &root_token()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -1361,7 +1383,7 @@ fn update_apply_unverifiable_payload_is_422_and_clears_the_marker() {
         #[cfg(not(target_os = "macos"))]
         let app_dest: Option<String> = None;
 
-        let server = IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone()).unwrap();
+        let server = IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone(), &root_token()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -1415,7 +1437,7 @@ fn update_apply_staging_io_failure_clears_the_marker() {
         let app_dest_dir = tempfile::tempdir().unwrap();
         let app_dest = Some(make_valid_app_dest(app_dest_dir.path()).to_string_lossy().into_owned());
 
-        let server = IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone()).unwrap();
+        let server = IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone(), &root_token()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -1469,7 +1491,7 @@ fn update_apply_spoofed_app_dest_is_400_no_marker() {
         )
         .unwrap();
 
-        let server = IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone()).unwrap();
+        let server = IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone(), &root_token()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -2470,30 +2492,29 @@ async fn a_failed_network_probe_logs_the_cause() {
 // it belongs in bridge.log. The causes below are carried by `source()` only, so a
 // site that logs only the error's `Display` loses them.
 
-/// A started session whose stop can be made to fail, or whose liveness can be
-/// made to report dead.
+/// A started session whose stop can be made to fail, or whose proxy can be made to die (take the notice).
 async fn started_proxy() -> (
     Arc<Mutex<ProxyManager<MockProxy, MockRouting>>>,
     Arc<AtomicBool>,
-    Arc<AtomicBool>,
+    RunningNotice,
 ) {
     let state_dir = tempfile::tempdir().unwrap().keep();
     let routing = MockRouting::new(state_dir);
     let mock = MockProxy::new();
     let fail_stop = Arc::clone(&mock.fail_stop);
-    let crashed = Arc::clone(&mock.crashed);
+    let crash = Arc::clone(&mock.running_notice);
     let proxy = Arc::new(Mutex::new(ProxyManager::new(
         mock,
         routing,
         crate::test_support::mock_tunnel::MockTunnel::new(),
     )));
     proxy.lock().await.start(&sample_config()).await.expect("mock start");
-    (proxy, fail_stop, crashed)
+    (proxy, fail_stop, crash)
 }
 
 #[skuld::test]
 async fn a_failed_stop_logs_the_cause() {
-    let (proxy, fail_stop, _crashed) = started_proxy().await;
+    let (proxy, fail_stop, _crash) = started_proxy().await;
     fail_stop.store(true, Ordering::SeqCst);
     let (subscriber, writer) = redacting_capture();
     let result = {
@@ -2535,42 +2556,21 @@ async fn a_failed_reload_logs_the_cause() {
     );
 }
 
-/// The poll that notices a dead session also tears it down; a failed teardown
-/// is logged where the poll runs, `status` and `metrics` alike.
+/// A status or metrics poll only reads: a dead session is the supervisor's to tear down, not a poll's.
 #[skuld::test]
-async fn a_failed_teardown_after_a_dead_session_logs_the_cause_on_status() {
-    let (proxy, fail_stop, crashed) = started_proxy().await;
-    fail_stop.store(true, Ordering::SeqCst);
-    crashed.store(true, Ordering::SeqCst);
-    let (subscriber, writer) = redacting_capture();
-    {
-        let _g = garter::tracing_test::set_default_in_current_thread(subscriber);
-        let _ = super::handle_status(axum::extract::State(ipc_state(proxy))).await;
-    }
+async fn status_and_metrics_polls_tear_down_nothing() {
+    let (proxy, _fail_stop, crash) = started_proxy().await;
+    crash.lock().unwrap().take();
+    let state = ipc_state(Arc::clone(&proxy));
 
-    let log = writer.snapshot();
-    assert!(
-        log.contains(crate::test_support::MOCK_ROOT_CAUSE),
-        "bridge.log must name the cause: {log}"
-    );
-}
+    let Json(status) = super::handle_status(axum::extract::State(Arc::clone(&state))).await;
+    let _ = super::handle_metrics(axum::extract::State(state)).await;
 
-#[skuld::test]
-async fn a_failed_teardown_after_a_dead_session_logs_the_cause_on_metrics() {
-    let (proxy, fail_stop, crashed) = started_proxy().await;
-    fail_stop.store(true, Ordering::SeqCst);
-    crashed.store(true, Ordering::SeqCst);
-    let (subscriber, writer) = redacting_capture();
-    {
-        let _g = garter::tracing_test::set_default_in_current_thread(subscriber);
-        let _ = super::handle_metrics(axum::extract::State(ipc_state(proxy))).await;
-    }
-
-    let log = writer.snapshot();
-    assert!(
-        log.contains(crate::test_support::MOCK_ROOT_CAUSE),
-        "bridge.log must name the cause: {log}"
-    );
+    assert!(status.running, "the poll reports the session as it stands");
+    assert_eq!(status.error, None);
+    let mut pm = proxy.lock().await;
+    assert_eq!(pm.state(), ProxyState::Running, "no poll tore it down");
+    pm.stop().await.unwrap();
 }
 
 /// A manager whose routing's intent file cannot be written: a directory occupies the file's name, a real OS failure
@@ -3240,7 +3240,11 @@ fn every_bind_sets_the_access_list_the_account_database_gives() {
     let path = test_socket_path("access-list");
 
     for bind in ["first", "second"] {
-        let server = IpcServer::bind(&path, mock_proxy(), "test").unwrap();
+        // A bind spawns the supervisor, so it runs inside a runtime, as every entry point's does.
+        let runtime = rt();
+        let server = runtime
+            .block_on(async { IpcServer::bind(&path, mock_proxy(), "test") })
+            .unwrap();
 
         let sddl = dacl_sddl(&path);
         assert_eq!(
@@ -3491,6 +3495,12 @@ fn redacting_capture() -> (
         .with_max_level(tracing::Level::DEBUG)
         .finish();
     (subscriber, writer)
+}
+
+/// A test's stand-in for an entry point's root token.
+fn root_token() -> CancellationToken {
+    #[allow(clippy::disallowed_methods)]
+    CancellationToken::new()
 }
 
 fn ipc_state(proxy: Arc<Mutex<ProxyManager<MockProxy, MockRouting>>>) -> Arc<IpcState<MockProxy, MockRouting>> {

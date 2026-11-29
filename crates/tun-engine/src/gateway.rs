@@ -248,7 +248,7 @@ fn reject_macos_on_link(info: GatewayInfo) -> Result<GatewayInfo, GatewayError> 
 pub fn interface_index_by_name(name: &str) -> std::io::Result<u32> {
     use windows::core::HSTRING;
     use windows::Win32::Foundation::NO_ERROR;
-    use windows::Win32::NetworkManagement::IpHelper::{ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToIndex};
+    use windows::Win32::NetworkManagement::IpHelper::ConvertInterfaceAliasToLuid;
     use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 
     let alias = HSTRING::from(name);
@@ -259,6 +259,17 @@ pub fn interface_index_by_name(name: &str) -> std::io::Result<u32> {
             "ConvertInterfaceAliasToLuid: error {err:?}"
         )));
     }
+    interface_index_by_luid(unsafe { luid.Value })
+}
+
+/// Resolve an interface's OS index from its LUID, the concrete OS object a [`crate::TunIdentity`] names.
+#[cfg(target_os = "windows")]
+fn interface_index_by_luid(luid: u64) -> std::io::Result<u32> {
+    use windows::Win32::Foundation::NO_ERROR;
+    use windows::Win32::NetworkManagement::IpHelper::ConvertInterfaceLuidToIndex;
+    use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+
+    let luid = NET_LUID_LH { Value: luid };
     let mut index = 0u32;
     let err = unsafe { ConvertInterfaceLuidToIndex(&luid, &mut index) };
     if err != NO_ERROR {
@@ -287,10 +298,23 @@ pub fn interface_index_by_name(name: &str) -> std::io::Result<u32> {
     Ok(idx)
 }
 
-/// Whether the OS still has an interface named `name`. The bridge's lost-device rule: Windows stops resolving a
-/// deleted adapter's alias at once, even while this process holds the adapter open.
+/// Whether the OS still has an interface named `name`. The bridge's lost-device rule while a start holds the
+/// device: Windows stops resolving a deleted adapter's alias at once, even while this process holds the adapter open.
 pub fn interface_resolves(name: &str) -> bool {
     interface_index_by_name(name).is_ok()
+}
+
+/// Whether the OS still has the interface `identity` names: on Windows its LUID, the concrete object, so another
+/// adapter that takes the alias does not answer for it.
+#[cfg(target_os = "windows")]
+pub fn identity_resolves(identity: &crate::TunIdentity) -> bool {
+    interface_index_by_luid(identity.luid()).is_ok()
+}
+
+/// Whether the OS still has the interface `identity` names: on macOS, which has no LUID, its `utunN` name.
+#[cfg(target_os = "macos")]
+pub fn identity_resolves(identity: &crate::TunIdentity) -> bool {
+    interface_resolves(identity.alias())
 }
 
 // IPv6 availability probes ============================================================================================

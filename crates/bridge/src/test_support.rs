@@ -25,6 +25,7 @@ pub(crate) mod doh_stub;
 pub(crate) mod http_connect_client;
 pub(crate) mod http_target;
 pub(crate) mod log_capture;
+pub(crate) mod manual_task;
 pub(crate) mod mock_dns;
 pub(crate) mod mock_tunnel;
 pub(crate) mod net_discovery;

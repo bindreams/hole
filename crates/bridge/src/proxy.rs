@@ -82,8 +82,8 @@ pub trait Proxy: Send + Sync {
 /// docs/contributing/architecture/proxy-shutdown.md for why the production
 /// implementation also joins a dedicated runtime.
 pub trait RunningProxy: Send + Sync {
-    /// Cheap, synchronous check: is the underlying task still running?
-    fn is_alive(&self) -> bool;
+    /// The end of the underlying task: read it to ask whether the proxy still runs, await it to learn when it stops.
+    fn ended(&self) -> crate::ended::Ended;
 
     /// Cheap, synchronous snapshot of cumulative tunnel-traffic totals
     /// since this proxy started.

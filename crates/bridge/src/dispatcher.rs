@@ -111,8 +111,9 @@ pub trait Tunnel: Send + Sync {
     /// [`DispatcherStartError::DeviceLost`] when the adapter was deleted while the open held it.
     fn open<'a>(&'a self, spec: TunnelSpec, cancel: &'a CancellationToken) -> OpenFuture<'a>;
 
-    /// Whether the OS still has an interface by `identity`'s name. `false` once the device is deleted; `true` says
-    /// nothing about whether the device still works, which [`Dispatcher::is_running`] answers.
+    /// Whether the OS still has the interface `identity` names: on Windows its LUID, never the alias, which another
+    /// adapter can take. `false` once the device is deleted; `true` says nothing about whether the device still
+    /// works, which [`Dispatcher::is_running`] answers.
     fn device_present(&self, identity: &TunIdentity) -> bool;
 }
 
@@ -126,7 +127,7 @@ impl Tunnel for SystemTunnel {
     }
 
     fn device_present(&self, identity: &TunIdentity) -> bool {
-        tun_engine::gateway::interface_resolves(identity.alias())
+        tun_engine::gateway::identity_resolves(identity)
     }
 }
 
@@ -158,6 +159,8 @@ pub struct Dispatcher {
     /// drain the task rather than detaching it.
     driver_handle: Option<JoinHandle<()>>,
     driver_abort: AbortHandle,
+    /// The end of the engine task.
+    ended: crate::ended::Ended,
     /// Panics in debug builds if dropped without an awaited `shutdown()`.
     /// See `SystemDnsApplied` for the same discipline.
     bomb: drop_bomb::DebugDropBomb,
@@ -219,13 +222,15 @@ impl Dispatcher {
         #[allow(clippy::disallowed_methods)]
         // Dispatcher owns its own subsystem cancel scope (tied to its lifecycle, not the start-cancel). See clippy.toml CancellationToken::new rule.
         let subsystem_cancel = CancellationToken::new();
-        let driver_handle = tokio::spawn(driver(subsystem_cancel.clone()));
+        let (driver, ended) = crate::ended::watched(driver(subsystem_cancel.clone()));
+        let driver_handle = tokio::spawn(driver);
         let driver_abort = driver_handle.abort_handle();
         Self {
             router,
             cancel: subsystem_cancel,
             driver_handle: Some(driver_handle),
             driver_abort,
+            ended,
             bomb: drop_bomb::DebugDropBomb::new(
                 "Dispatcher dropped without shutdown().await — the wintun adapter handle may leak",
             ),
@@ -234,10 +239,15 @@ impl Dispatcher {
         }
     }
 
-    /// Whether the engine task is still running. It ends on its own when the device fails under it (a read error,
-    /// a closed device), and after [`Self::shutdown`].
+    /// The end of the engine task. It ends on its own when the device fails under it (a read error, a closed
+    /// device), and after [`Self::shutdown`].
+    pub(crate) fn ended(&self) -> crate::ended::Ended {
+        self.ended.clone()
+    }
+
+    /// Whether the engine task is still running: [`Self::ended`], read now.
     pub fn is_running(&self) -> bool {
-        self.driver_handle.as_ref().is_some_and(|h| !h.is_finished())
+        !self.ended.has_ended()
     }
 
     /// What the OS TUN interface ended up holding for [`TUN_SUBNET6`]; `None`

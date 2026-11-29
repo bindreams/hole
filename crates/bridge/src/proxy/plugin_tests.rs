@@ -149,12 +149,8 @@ fn cancelled_is_not_a_bind_race() {
 #[skuld::test]
 async fn dropping_a_chain_task_cancels_its_token_and_aborts_its_task() {
     let cancel = CancellationToken::new();
-    let handle = tokio::spawn(std::future::pending::<garter::Result<()>>());
-    let abort = handle.abort_handle();
-    let task = ChainTask {
-        handle,
-        cancel: cancel.clone(),
-    };
+    let task = ChainTask::spawn(std::future::pending::<garter::Result<()>>(), cancel.clone());
+    let abort = task.handle.abort_handle();
     assert!(!cancel.is_cancelled(), "the token starts unsignalled");
     assert!(!abort.is_finished(), "the task starts running");
 
@@ -179,15 +175,18 @@ const PLUGINS_GRACE: Duration = Duration::from_secs(12);
 
 /// A chain task that, once `cancel` fires, takes [`PLUGINS_GRACE`] to stop, as garter's runner does while it drains
 /// its plugins. `gone` is set when the task's future is dropped: by an abort, or by running to its end.
-fn draining_task(cancel: &CancellationToken, gone: &Arc<AtomicBool>) -> tokio::task::JoinHandle<garter::Result<()>> {
+fn draining_task(
+    cancel: &CancellationToken,
+    gone: &Arc<AtomicBool>,
+) -> impl std::future::Future<Output = garter::Result<()>> + Send + 'static {
     let cancel = cancel.clone();
     let flag = DropFlag(Arc::clone(gone));
-    tokio::spawn(async move {
+    async move {
         let _flag = flag;
         cancel.cancelled().await;
         tokio::time::sleep(PLUGINS_GRACE).await;
         Ok(())
-    })
+    }
 }
 
 #[skuld::test]
@@ -226,10 +225,7 @@ async fn readiness_outcome(
     let chain_cancel = CancellationToken::new();
     let start_cancel = CancellationToken::new();
     let gone = Arc::new(AtomicBool::new(false));
-    let task = ChainTask {
-        handle: draining_task(&chain_cancel, &gone),
-        cancel: chain_cancel,
-    };
+    let task = ChainTask::spawn(draining_task(&chain_cancel, &gone), chain_cancel);
     let (tx, rx) = oneshot::channel();
     let _held_open = settle(tx, &start_cancel);
 

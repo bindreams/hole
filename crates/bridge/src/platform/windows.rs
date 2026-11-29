@@ -239,6 +239,13 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
         let start_cancel = pm.start_cancel_handle();
         let proxy = std::sync::Arc::new(tokio::sync::Mutex::new(pm));
         let proxy_shutdown = std::sync::Arc::clone(&proxy);
+        // Root cancellation token for the SCM service, created before the bind (the session supervisor starts
+        // there), and fed by the same `shutdown_rx` oneshot the control handler signals; the startup forwards
+        // the Stop to it before reconciling, so an SCM Stop arriving mid-boot abandons the auto-connect rather
+        // than racing it.
+        #[allow(clippy::disallowed_methods)]
+        // Service entry point — see clippy.toml's CancellationToken::new list.
+        let shutdown = tokio_util::sync::CancellationToken::new();
 
         let socket_path = SOCKET_PATH_OVERRIDE
             .get()
@@ -253,7 +260,8 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
         // command cannot wedge the runtime while the IPC socket is bound but
         // not yet serving.
         let version = VERSION_OVERRIDE.get().cloned().unwrap_or_else(|| "unknown".to_string());
-        let server = crate::ipc::IpcServer::bind_with_log_dir(&socket_path, proxy, &version, log_dir.clone())?;
+        let server =
+            crate::ipc::IpcServer::bind_with_log_dir(&socket_path, proxy, &version, log_dir.clone(), &shutdown)?;
 
         // Held for this bridge's entire run — see crate::liveness's module
         // doc and foreground.rs's identical acquisition.
@@ -274,13 +282,6 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
             })
         })?;
         info!("Windows service started");
-        // Root cancellation token for the SCM service, fed by the same
-        // `shutdown_rx` oneshot the control handler signals; the startup forwards
-        // the Stop to it before reconciling, so an SCM Stop arriving mid-boot
-        // abandons the auto-connect rather than racing it.
-        #[allow(clippy::disallowed_methods)]
-        // Service entry point — see clippy.toml's CancellationToken::new list.
-        let shutdown = tokio_util::sync::CancellationToken::new();
         registration::run_startup_steps(&mut ServiceStartup {
             log_dir: log_dir.clone(),
             proxy: std::sync::Arc::clone(&proxy_shutdown),
@@ -319,7 +320,7 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
 
         // Returns once the connection tasks are gone, so the proxy manager's
         // last handle is the one dropped in `DropResources`.
-        if let Err(e) = server.run_until(shutdown.cancelled()).await {
+        if let Err(e) = server.run().await {
             error!(error = &e as &dyn std::error::Error, "IPC server error");
         }
         info!("shutdown signal received");

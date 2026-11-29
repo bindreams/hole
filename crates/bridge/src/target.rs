@@ -569,8 +569,8 @@ pub enum SessionEvent {
     /// target moves because the user asked, never because teardown
     /// succeeded or failed).
     UserStopped,
-    /// The system gave up on the target: an unexpected session death
-    /// observed by a health check.
+    /// The system gave up on the target: a session died and was not, or could not be, restarted (its proxy or
+    /// plugin died, or its restart after a lost TUN device failed).
     GaveUp,
     /// An update cutover: the new bridge process is expected to adopt this
     /// same target immediately, so it must survive across the restart.
@@ -614,15 +614,20 @@ impl SessionEvent {
     }
 
     /// Whether the session this event tore down starts again at once
-    /// (`ProxyManager::settle_health`).
+    /// (`ProxyManager::settle_death`).
     pub fn restarts_session(self) -> bool {
         match self {
             SessionEvent::TunnelLost => true,
-            SessionEvent::UserStopped
-            | SessionEvent::GaveUp
-            | SessionEvent::CutoverRestart
-            | SessionEvent::Blipped
-            | SessionEvent::ProcessExiting => false,
+            // The user asked for the session to end.
+            SessionEvent::UserStopped => false,
+            // The session is given up on, not restarted.
+            SessionEvent::GaveUp => false,
+            // The next bridge starts it.
+            SessionEvent::CutoverRestart => false,
+            // The caller that blipped it starts it (`reload`'s slow path).
+            SessionEvent::Blipped => false,
+            // The bridge is exiting.
+            SessionEvent::ProcessExiting => false,
         }
     }
 }

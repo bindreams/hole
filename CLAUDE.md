@@ -43,6 +43,9 @@ holds it. Product and install: [README.md](README.md). Everything else: [docs/in
 - **Cooperative cancellation.** A cancel travels by token, not by dropping a future; no fresh
   `CancellationToken::new()` in `crates/bridge/src/` (clippy-enforced). →
   [cancellation](docs/contributing/architecture/cancellation.md#one-cancel-mechanism-tokens)
+- **Session supervisor.** A session's death is awaited, never polled: one bridge task restarts a session whose TUN
+  device was lost and gives the target up when the proxy or plugin dies. →
+  [cancellation](docs/contributing/architecture/cancellation.md#the-supervisor-restarts-a-lost-session)
 - **Native-crash observability.** The `tombstone` crate writes a crash marker that the next start sweeps. →
   [native crashes](docs/contributing/architecture/native-crashes.md)
 - **Route ownership.** Teardown and recovery delete only the routes `bridge-routes.json` records as installed; a

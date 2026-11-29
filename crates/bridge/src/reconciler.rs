@@ -181,6 +181,16 @@ pub enum CoverDisposition {
     KeepEngaged,
 }
 
+impl CoverDisposition {
+    /// Whether a cover settled this way is still in force afterwards.
+    pub fn keeps_the_cover(self) -> bool {
+        match self {
+            CoverDisposition::ReleaseNow => false,
+            CoverDisposition::KeepEngaged => true,
+        }
+    }
+}
+
 /// Decide a torn-down session's cover fate from the CAUSE of the teardown.
 ///
 /// Exhaustive over [`SessionEvent`] with no wildcard, so a new variant cannot

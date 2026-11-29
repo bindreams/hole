@@ -473,6 +473,12 @@ pub fn run(
         let start_cancel = pm.start_cancel_handle();
         let proxy = std::sync::Arc::new(tokio::sync::Mutex::new(pm));
         let proxy_shutdown = std::sync::Arc::clone(&proxy);
+        // Root cancellation token for the launchd service, created before the bind (the session supervisor starts
+        // there) and wired below to the same SIGINT/SIGTERM source the IPC server serves until. Created before
+        // reconciliation so a stop arriving mid-boot abandons the auto-connect rather than racing it.
+        #[allow(clippy::disallowed_methods)]
+        // Service entry point — see clippy.toml's CancellationToken::new list.
+        let shutdown = tokio_util::sync::CancellationToken::new();
 
         // Bind BEFORE the liveness acquire and BEFORE recovery — a second
         // instance's bind() fails before it can touch routing state or
@@ -480,7 +486,8 @@ pub fn run(
         // invariant. Recovery that runs external commands is offloaded via
         // spawn_blocking so a hung command cannot wedge the runtime while the IPC
         // socket is bound but not yet serving.
-        let server = crate::ipc::IpcServer::bind_with_log_dir(socket_path, proxy, version, log_dir.to_path_buf())?;
+        let server =
+            crate::ipc::IpcServer::bind_with_log_dir(socket_path, proxy, version, log_dir.to_path_buf(), &shutdown)?;
 
         // Held for this bridge's entire run — see crate::liveness's module
         // doc and foreground.rs's identical acquisition.
@@ -505,13 +512,6 @@ pub fn run(
         {
             tracing::warn!(error = &e as &dyn std::error::Error, "recover_dns_config task panicked");
         }
-        // Root cancellation token for the launchd service, wired to the same
-        // SIGINT/SIGTERM source the IPC server's `run_until` waits on below. Created
-        // before reconciliation so a stop arriving mid-boot abandons the
-        // auto-connect rather than racing it.
-        #[allow(clippy::disallowed_methods)]
-        // Service entry point — see clippy.toml's CancellationToken::new list.
-        let shutdown = tokio_util::sync::CancellationToken::new();
         {
             // Called on the current task, not inside the spawn: registration is
             // eager in `shutdown_signal()` itself, and `tokio::spawn` only
@@ -543,7 +543,7 @@ pub fn run(
         // launchd stops the daemon with SIGTERM; awaiting only ctrl_c (SIGINT)
         // here would skip the pm.stop() teardown below and leak routes/DNS.
         // `shutdown_signal()` handles SIGINT *and* SIGTERM (foreground.rs).
-        if let Err(e) = server.run_until(shutdown.cancelled()).await {
+        if let Err(e) = server.run().await {
             tracing::error!(error = &e as &dyn std::error::Error, "IPC server error");
         }
 

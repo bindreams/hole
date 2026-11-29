@@ -52,7 +52,19 @@ being dropped with a connection.
 
 The start reads who cancelled it from the slot. After the user's Cancel it releases the lockdown block it installed, as
 a failed start does. After a stop it keeps the block, and the stop settles it by its own event once it holds the lock
-([kill switch](kill-switch.md#transitions), T8 and T10).
+([kill switch](kill-switch.md#transitions), T8 and T10). So a stop, once begun, must run to its end: a Disconnect runs
+on a task of the bridge's own (`IpcState::owned`), which the request only awaits, and a request that goes away does
+not drop it. The server waits for those tasks before it returns.
+
+## The supervisor restarts a lost session
+
+A death is not polled for. Each part of a session (the proxy, the plugin chain, the engine) reports the end of its task
+as an `Ended` ({src}`crates/bridge/src/ended.rs`), and a committed session publishes them. One supervisor task
+({src}`crates/bridge/src/supervisor.rs`), started where the IPC server binds, awaits them without the proxy lock, then
+takes the lock and hands the death to `ProxyManager::settle_death`. That does nothing for a session that is no longer
+the running one, gives the target up for a dead proxy or plugin, and starts a session whose TUN device was lost again.
+The restart runs with a child of the process's root token, so it holds the start slot like any start, and a stop or the
+process's exit cancels it there.
 
 ## A start's token does not outlive the start
 
@@ -68,8 +80,8 @@ before the teardown's reap, and a Cancel never waits for garter's own drain. Plu
 task drops the plugin's child handle, which is `kill_on_drop` and contained, so the plugin's whole process tree is
 killed. The reap (below) is the backstop that kills by recorded identity.
 
-Afterwards the chain ends only through `PluginChain::end`, or when a plugin exits on its own, which
-`ProxyManager::check_health` reads as a death. A garter `ChainRunner` given a `cancel_token` installs no signal handler of
+Afterwards the chain ends only through `PluginChain::end`, or when a plugin exits on its own, which the supervisor
+reads as a death. A garter `ChainRunner` given a `cancel_token` installs no signal handler of
 its own, so SIGTERM or Ctrl+C reaches the chain only through the bridge's own shutdown, never as an apparent plugin
 death.
 
@@ -83,7 +95,7 @@ check, in the middle of a spawn ([#1311](https://github.com/bindreams/hole/issue
 ## Every exit of a start ends in one teardown
 
 `ProxyManager` builds a `Session` ({src}`crates/bridge/src/session.rs`) that owns each resource from the moment it is
-acquired. A failed start, a stop and a health-check give-up all run `Session::teardown`, in the release order the
+acquired. A failed start, a stop and the supervisor's give-up all run `Session::teardown`, in the release order the
 [overview](overview.md#what-one-connect-holds) lists. The standing [kill-switch cover](kill-switch.md) is the one
 resource it does not release: it hands the cover back for the caller to settle.
 

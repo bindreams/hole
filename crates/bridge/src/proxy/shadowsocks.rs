@@ -144,7 +144,7 @@ impl Proxy for ShadowsocksProxy {
         let (tx, rx) = tokio::sync::oneshot::channel::<io::Result<Arc<FlowStat>>>();
 
         debug!("spawning shadowsocks server.run() task");
-        let handle = runtime.handle().spawn(async move {
+        let (task, ended) = crate::ended::watched(async move {
             // First log inside the spawned task: a gap between the
             // "spawning" and "entered" timestamps in the bridge log
             // means the hole-ss runtime is starved.
@@ -186,6 +186,7 @@ impl Proxy for ShadowsocksProxy {
             }
             result
         });
+        let handle = runtime.handle().spawn(task);
 
         let flow_stat = match rx.await {
             Ok(Ok(flow_stat)) => flow_stat,
@@ -207,6 +208,7 @@ impl Proxy for ShadowsocksProxy {
 
         Ok(ShadowsocksRunning {
             handle: Some(handle),
+            ended,
             flow_stat,
             runtime,
         })
@@ -229,6 +231,8 @@ impl Proxy for ShadowsocksProxy {
 ///   `tokio::select!` in `start_cancellable`).
 pub struct ShadowsocksRunning {
     handle: Option<JoinHandle<io::Result<()>>>,
+    /// The end of the task `handle` runs.
+    ended: crate::ended::Ended,
     /// Shared with every local instance inside the running `Server` —
     /// SOCKS5/HTTP listeners and UDP associations all increment it.
     flow_stat: Arc<FlowStat>,
@@ -237,19 +241,16 @@ pub struct ShadowsocksRunning {
 
 #[cfg(test)]
 impl ShadowsocksRunning {
-    /// Test-only constructor: build a fresh `SsRuntime` and hand its
-    /// `Handle` to `spawn`, so the Drop/stop contract can be exercised
-    /// without binding real shadowsocks listeners. Production code never
-    /// reaches `ShadowsocksRunning` except through
-    /// [`ShadowsocksProxy::start`].
-    pub(crate) fn from_task<F>(spawn: F) -> Self
-    where
-        F: FnOnce(&tokio::runtime::Handle) -> JoinHandle<io::Result<()>>,
-    {
+    /// Test-only constructor: run `task` on a fresh `SsRuntime`, so the Drop/stop contract can be exercised
+    /// without binding real shadowsocks listeners. Production code never reaches `ShadowsocksRunning` except
+    /// through [`ShadowsocksProxy::start`].
+    pub(crate) fn from_task(task: impl std::future::Future<Output = io::Result<()>> + Send + 'static) -> Self {
         let runtime = SsRuntime::new().expect("build SsRuntime for test");
-        let handle = spawn(runtime.handle());
+        let (task, ended) = crate::ended::watched(task);
+        let handle = runtime.handle().spawn(task);
         Self {
             handle: Some(handle),
+            ended,
             flow_stat: Arc::new(FlowStat::new()),
             runtime,
         }
@@ -257,8 +258,8 @@ impl ShadowsocksRunning {
 }
 
 impl RunningProxy for ShadowsocksRunning {
-    fn is_alive(&self) -> bool {
-        self.handle.as_ref().is_some_and(|h| !h.is_finished())
+    fn ended(&self) -> crate::ended::Ended {
+        self.ended.clone()
     }
 
     fn traffic_totals(&self) -> TrafficTotals {

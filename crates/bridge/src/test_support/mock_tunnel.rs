@@ -123,6 +123,18 @@ impl MockTunnelState {
             .expect("the sender lives in this state");
     }
 
+    /// `stop`'s output, if it finishes before this tunnel sees two more opens: a start that opens another device
+    /// after the stop began went on after it. The count is taken as the stop begins; the start runs on until the
+    /// test is polled.
+    pub(crate) async fn before_two_more_opens<T>(&self, stop: impl Future<Output = T>) -> T {
+        let opens = self.opens() + 2;
+        tokio::select! {
+            biased;
+            out = stop => out,
+            () = self.opens_reach(opens) => panic!("the stop waited behind a start that kept losing its device"),
+        }
+    }
+
     /// End the engine of open `index` (0-based) and return once it has ended. On a current-thread runtime its
     /// dispatcher's `is_running` reads `false` from then on.
     pub(crate) async fn end_engine(&self, index: usize) {
