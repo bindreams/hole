@@ -60,14 +60,6 @@ DNS_SERVERS = ("1.1.1.1", "1.0.0.1")
 SPLIT_ROUTES = frozenset({"0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"})
 # The IPv4 default route, as a `Route` destination.
 DEFAULT_ROUTE = "0.0.0.0/0"
-# The installed bridge's record of the routes it installed (`tun_engine::routing::state::STATE_FILE_NAME`), in the
-# service's state directory (`hole_bridge::cutover::service_state_dir`). A full tunnel's start writes it, and a stop that
-# confirmed every route gone removes it.
-ROUTE_RECORD = (
-    Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "hole" / "state" / "bridge-routes.json"
-    if sys.platform == "win32"
-    else Path("/var/db/hole/state/bridge-routes.json")
-)
 
 # Turns on the far side's line for each relay it opens: a TCP connection at `debug` (`tcprelay`), a UDP datagram at
 # `trace` (`udprelay`, which `ss_plugin_server` routes into `tracing` down to that level).
@@ -524,6 +516,15 @@ class MachineView(Protocol):
         """Entered before a start or a stop, so that no change the command makes is missed."""
         ...
 
+    def route_record_present(self) -> bool:
+        """Whether the installed bridge's record of the routes it installed is there now.
+
+        The record is `tun_engine::routing::state::STATE_FILE_NAME` in the service's state directory
+        (`hole_bridge::cutover::service_state_dir`). A full tunnel's start writes it, and a stop that confirmed every
+        route gone removes it. Raises `MachineReadError` when its presence cannot be told.
+        """
+        ...
+
     def run_curl(self, *args: str) -> subprocess.CompletedProcess[str]:
         """Run the system's `curl` as the person whose journey this is."""
         ...
@@ -858,9 +859,9 @@ def stop_problems(hole: InstalledHole, machine: MachineView, before: Snapshot) -
     resolver still being restored (`lookup_problems`).
     """
     problems: list[str] = []
-    recorded = attempt(problems, "the reading of the route record before the stop", ROUTE_RECORD.exists)
+    recorded = attempt(problems, "the reading of the route record before the stop", machine.route_record_present)
     if recorded is False:
-        problems.append(f"no route record at {ROUTE_RECORD} while the tunnel is up, so its removal cannot be seen")
+        problems.append("no route record while the tunnel is up, so its removal cannot be seen")
     with watching(machine, problems) as watch:
         stopped = attempt(problems, "`hole proxy stop`", lambda: hole.run("proxy", "stop"))
         if stopped is not None and stopped.returncode != 0:
@@ -873,10 +874,10 @@ def stop_problems(hole: InstalledHole, machine: MachineView, before: Snapshot) -
             lambda: watch.settle(machine.snapshot, lambda snapshot: snapshot == before),
         )
     # The bridge removes the record before it answers the stop.
-    if recorded and attempt(problems, "the reading of the route record after the stop", ROUTE_RECORD.exists):
+    if recorded and attempt(problems, "the reading of the route record after the stop", machine.route_record_present):
         problems.append(
-            f"the route record {ROUTE_RECORD} is still there after the stop: the next start's recovery replays deletes"
-            " of routes that are gone"
+            "the route record is still there after the stop: the next start's recovery replays deletes of routes that"
+            " are gone"
         )
     if settled is None:
         return problems

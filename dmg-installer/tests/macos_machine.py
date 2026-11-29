@@ -53,6 +53,9 @@ _ROUTE_CHANGES = frozenset({_RTM_ADD, _RTM_DELETE, _RTM_CHANGE, _RTM_IFINFO, _RT
 # What a full tunnel is asked to reach from outside the machine; a route lookup for it says which way it would leave.
 _PROBE_ADDRESS = "1.1.1.1"
 
+# The installed bridge's route record. Its directory is root's alone, so only root can tell whether it is there.
+_ROUTE_RECORD = "/var/db/hole/state/bridge-routes.json"
+
 T = TypeVar("T")
 
 Read = Callable[..., str]
@@ -337,6 +340,13 @@ class MacMachine:
             yield watch
         finally:
             watch.close()
+
+    def route_record_present(self) -> bool:
+        check = sudo("sh", "-c", 'if [ -e "$1" ]; then echo present; else echo absent; fi', "sh", _ROUTE_RECORD)
+        answer = check.stdout.strip()
+        if check.returncode != 0 or answer not in ("present", "absent"):
+            raise MachineReadError(f"whether {_ROUTE_RECORD} is there could not be read as root:\n{describe(check)}")
+        return answer == "present"
 
     def run_curl(self, *args: str) -> subprocess.CompletedProcess[str]:
         return subprocess.run(["curl", *args], capture_output=True, text=True, encoding="utf-8", errors="replace")

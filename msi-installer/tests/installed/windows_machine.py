@@ -103,6 +103,10 @@ class _IpChangeWatch:
         )
 
 
+# The installed bridge's route record, in the service's state directory.
+_ROUTE_RECORD = Path(os.environ.get("ProgramData", r"C:\ProgramData")) / "hole" / "state" / "bridge-routes.json"
+
+
 @dataclass(frozen=True)
 class WindowsMachine:
     person: UnelevatedMember
@@ -183,6 +187,15 @@ class WindowsMachine:
             yield watch
         finally:
             watch.close()
+
+    def route_record_present(self) -> bool:
+        try:
+            _ROUTE_RECORD.stat()
+        except FileNotFoundError:
+            return False
+        except OSError as e:
+            raise MachineReadError(f"{_ROUTE_RECORD} could not be read: {type(e).__name__}: {e}") from e
+        return True
 
     def run_curl(self, *args: str) -> subprocess.CompletedProcess[str]:
         command = [str(CURL), *args]
