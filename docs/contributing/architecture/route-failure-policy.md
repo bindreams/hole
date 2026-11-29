@@ -62,16 +62,29 @@ Each platform reads "disabled" its own way, in its `host_ipv6`:
   interface but loopback has an IPv6 IP interface (`GetIpInterfaceTable`), which shows the value is in effect. The value
   takes effect, and is undone, only at a restart, so no interface gains IPv6 during the session. On such a host
   `hole-tun` gets no IPv6 interface either and the `::/1` add is refused, so without this rule no start could succeed.
-  A host where IPv6 was only unbound from its adapters reads as enabled: an adapter added or rebound later gets IPv6.
   A value or a table that cannot be read counts as IPv6 enabled.
+
+  Two more readings keep the IPv6 splits fatal but name the cause when an IPv6 split is refused, so the start fails
+  with an error that says what to change (`RouteId::add_failure`):
+
+  - `NativeOff`: the value has the native bit without the tunnel bit (`0x10`), whatever the table says. `hole-tun` is
+    a native interface and gets no IPv6, while a tunnel interface (6to4 on a public IPv4 address, IP-HTTPS) can carry
+    IPv6 out during the session. Such a host cannot connect: this is a stated limit, and the error names the value
+    and the remedy (`0xFF`, or no value, then a restart).
+  - `RestartPending`: the table shows no interface but loopback, yet the value does not turn IPv6 off. The value
+    changed since Windows started (for example `0xFF` deleted without a restart), and the error asks for a restart.
+    A host where IPv6 was only unbound from its adapters reads this way too, and its IPv6 split adds succeed.
+
+  An uplink that reaches IPv6 now reads as `Routed` under either: the value is not in effect yet.
+
 - **macOS** ({src}`crates/tun-engine/src/gateway/macos.rs`): the host cannot open an IPv6 socket. An interface list
   with no IPv6 address does not count, since a network service's IPv6 can be turned back on without a restart.
 
 ## A failed install
 
 A partial route set is a real state. When `setup_routes` reports a failure (a fatal command that did not confirm, or a
-record write before a command), `SystemRouting::install_with` does four things and nothing else; its doc comment is the
-source of truth.
+record write before a command), or the write that corrects the record after the last command fails,
+`SystemRouting::install_with` does four things and nothing else; its doc comment is the source of truth.
 
 1. It issues no further setup commands.
 1. It deletes the split routes that the per-command checkpointing confirmed installed, never the planned set. The bypass
@@ -81,8 +94,9 @@ source of truth.
    the bypass's guard. A command whose fate is unknown stays recorded for the next start to retry. That includes a
    command that could not be spawned, even though it certainly did not run: see
    [checkpointing](route-ownership.md#checkpointing).
-1. It returns `Err(InstallFailure)`, carrying `RoutingError::RouteSetup` and the bypass's guard if the bypass went in. No
-   split guard is built, so no caller can report the tunnel up.
+1. It returns `Err(InstallFailure)`, carrying the error and the bypass's guard if the bypass went in. No split guard is
+   built, so no caller can report the tunnel up. The error is `RoutingError::RouteSetup`, or for a refused IPv6 split
+   on a Windows host whose `DisabledComponents` explains it, `Ipv6NativeOff` or `Ipv6RestartPending`.
 
 A fatal command that ran but did not confirm is the same failure: a partial tunnel is worse than no tunnel, since the
 user believes traffic is captured when some of it is not. A common cause is another process holding a conflicting
