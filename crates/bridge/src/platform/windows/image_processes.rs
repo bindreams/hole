@@ -131,25 +131,25 @@ pub fn end_processes_running(image: &Path) -> Result<EndReport, EndProcessesErro
     end_processes_using(image, names, leftovers)
 }
 
-/// [`end_processes_running`] once the leftovers beside `image` are listed. One deleted since is no failure: it has no
-/// alias to read ([`ImageNames::with_aliases_of`]), and the Restart Manager takes a missing file and names no process
-/// using it. Any other failure to ask about a leftover is reported after the pass ([`Unfinished`]).
-fn end_processes_using(
+/// [`end_processes_running`] once the leftovers beside `image` are listed.
+fn end_processes_using(image: &Path, names: ImageNames, leftovers: Leftovers) -> Result<EndReport, EndProcessesError> {
+    let session = RmSession::start().map_err(EndProcessesError::Session)?;
+    end_processes_asking(session, image, names, leftovers)
+}
+
+/// [`end_processes_using`] in `session`, which has been asked about no file yet. A leftover deleted since it was
+/// listed is no failure: it has no alias to read ([`ImageNames::with_aliases_of`]), and the Restart Manager takes a
+/// missing file and names no process using it. Any other failure to ask about a leftover is reported after the pass
+/// ([`Unfinished`]).
+fn end_processes_asking<S: FileSession>(
+    session: S,
     image: &Path,
     names: ImageNames,
     mut leftovers: Leftovers,
 ) -> Result<EndReport, EndProcessesError> {
     let names = names.with_aliases_of(&mut leftovers);
-    let session = RmSession::start().map_err(EndProcessesError::Session)?;
     session.register(image).map_err(EndProcessesError::Session)?;
-    for leftover in &leftovers.paths {
-        if let Err(error) = session.register(leftover) {
-            leftovers.failures.push(LeftoverFailure::Register {
-                file: leftover.file_name().unwrap_or_default().to_os_string(),
-                error,
-            });
-        }
-    }
+    session.register_leftovers(&mut leftovers);
     end_processes_listed_by(
         &mut ImageUsers {
             listing: session,
@@ -161,7 +161,7 @@ fn end_processes_using(
 }
 
 /// [`end_processes_running`] of the processes `users` lists, reporting `leftovers` after it.
-fn end_processes_listed_by<L: FileUsers>(
+fn end_processes_listed_by<L: FileSession>(
     users: &mut ImageUsers<L>,
     leftovers: Vec<LeftoverFailure>,
 ) -> Result<EndReport, EndProcessesError> {
@@ -237,9 +237,26 @@ fn image_path(process: &OwnedHandle) -> io::Result<PathBuf> {
 
 // The Restart Manager =================================================================================================
 
-/// The processes using the registered files now: the Restart Manager's answer.
-trait FileUsers {
+/// A Restart Manager session: the files it is asked about, and the processes using them.
+trait FileSession {
+    /// Asks the session about `file`.
+    fn register(&self, file: &Path) -> io::Result<()>;
+
+    /// The processes using the files asked about, now.
     fn users(&self) -> io::Result<Vec<RM_PROCESS_INFO>>;
+
+    /// Asks the session about each of `leftovers`. One it cannot be asked about is a failure `leftovers` carries,
+    /// and the rest are still asked about.
+    fn register_leftovers(&self, leftovers: &mut Leftovers) {
+        for leftover in &leftovers.paths {
+            if let Err(error) = self.register(leftover) {
+                leftovers.failures.push(LeftoverFailure::Register {
+                    file: leftover.file_name().unwrap_or_default().to_os_string(),
+                    error,
+                });
+            }
+        }
+    }
 }
 
 /// A Restart Manager session, ended when dropped.
@@ -254,8 +271,9 @@ impl RmSession {
         rm_result(Win32Call::RmStartSession, code)?;
         Ok(Self(handle))
     }
+}
 
-    /// Asks the session about `file`.
+impl FileSession for RmSession {
     fn register(&self, file: &Path) -> io::Result<()> {
         let wide: Vec<u16> = file.as_os_str().encode_wide().chain([0]).collect();
         let names = [PCWSTR(wide.as_ptr())];
@@ -263,9 +281,7 @@ impl RmSession {
         let code = unsafe { RmRegisterResources(self.0, Some(&names), None, None) };
         rm_result(Win32Call::RmRegisterResources, code)
     }
-}
 
-impl FileUsers for RmSession {
     fn users(&self) -> io::Result<Vec<RM_PROCESS_INFO>> {
         let mut users: Vec<RM_PROCESS_INFO> = Vec::new();
         loop {
@@ -313,7 +329,7 @@ struct ImageUsers<L> {
     services: Vec<u32>,
 }
 
-impl<L: FileUsers> ProcessEnumerator for ImageUsers<L> {
+impl<L: FileSession> ProcessEnumerator for ImageUsers<L> {
     type Process = OwnedHandle;
 
     fn list(&mut self) -> io::Result<Vec<ListedProcess>> {
@@ -360,7 +376,7 @@ struct ImageSurvivors<'a, L> {
     undetermined: Vec<Undetermined>,
 }
 
-impl<L: FileUsers> Survivors for ImageSurvivors<'_, L> {
+impl<L: FileSession> Survivors for ImageSurvivors<'_, L> {
     fn hold_scanned(&mut self) -> io::Result<ScanFinding> {
         let scanned = self.processes.hold_scanned_by(self.users)?;
         self.undetermined = scanned.undetermined;

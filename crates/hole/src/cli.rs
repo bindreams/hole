@@ -595,11 +595,7 @@ fn handle_end_processes() -> i32 {
     let report = match hole_bridge::platform::os::end_processes_running(&exe) {
         Ok(report) => report,
         Err(e) => {
-            cli_log!(
-                error,
-                "could not end the processes running this executable: {e}{}",
-                elevation_hint()
-            );
+            cli_log!(error, "{}{}", end_processes_failure(&e), elevation_hint());
             return 1;
         }
     };
@@ -616,6 +612,23 @@ fn handle_end_processes() -> i32 {
         "{exited}; process ids of the services using it, not ended: {services}"
     );
     0
+}
+
+/// The line `hole end-processes` logs when it fails with `e`.
+#[cfg(target_os = "windows")]
+fn end_processes_failure(e: &hole_bridge::platform::os::EndProcessesError) -> String {
+    use hole_bridge::platform::os::EndProcessesError;
+    match e {
+        EndProcessesError::Names(_) => format!("could not end the processes running this executable: {e}"),
+        EndProcessesError::Session(_) => format!("could not end the processes running this executable: {e}"),
+        EndProcessesError::Scan { .. } => format!("could not end the processes running this executable: {e}"),
+        // The pass went on past the process it could not end.
+        EndProcessesError::Exit { .. } => format!("could not end every process running this executable: {e}"),
+        // The pass ended every process it could tell.
+        EndProcessesError::Unfinished(_) => {
+            format!("ended what it could of the processes running this executable; {e}")
+        }
+    }
 }
 
 fn handle_upgrade(yes: bool) -> i32 {

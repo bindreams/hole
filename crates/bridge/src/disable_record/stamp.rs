@@ -62,7 +62,8 @@ pub(crate) unsafe fn creation_time_of(process: HANDLE) -> io::Result<u64> {
 }
 
 /// Whether `process` has exited: a zero-timeout wait, which reads the process
-/// object's signalled state and waits for nothing.
+/// object's signalled state and waits for nothing. A failure is not logged
+/// here: the caller knows which process it read.
 pub(crate) fn has_exited(process: &OwnedHandle) -> io::Result<bool> {
     let handle = HANDLE(process.as_raw_handle());
     // SAFETY: `handle` is the live handle `process` owns.
@@ -72,7 +73,9 @@ pub(crate) fn has_exited(process: &OwnedHandle) -> io::Result<bool> {
     } else if waited == WAIT_TIMEOUT {
         Ok(false)
     } else {
-        Err(Win32Call::WaitForSingleObject.failed_with(&io::Error::last_os_error()))
+        Err(Win32Call::WaitForSingleObject
+            .failed_with_windows(&windows::core::Error::from_thread())
+            .into_io_unlogged())
     }
 }
 

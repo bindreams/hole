@@ -1659,3 +1659,21 @@ fn grant_access_exits_1_when_the_refresh_failed_and_the_send_failed() {
         "{result:?}"
     );
 }
+
+/// A pass that failed only on leftovers ended every process it could tell, and its line says so; one that failed
+/// before it ended any does not.
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn end_processes_says_it_ended_what_it_could_when_only_a_leftover_failed() {
+    use hole_bridge::platform::os::{EndProcessesError, LeftoverFailure, Unfinished};
+    let leftover_only = EndProcessesError::Unfinished(Unfinished {
+        unprobed: Vec::new(),
+        leftovers: vec![LeftoverFailure::List(std::io::Error::other("refused"))],
+    });
+    let names = EndProcessesError::Names(std::io::Error::other("refused"));
+
+    let line = end_processes_failure(&leftover_only);
+    assert!(line.starts_with("ended what it could"), "{line}");
+    let line = end_processes_failure(&names);
+    assert!(line.starts_with("could not end"), "{line}");
+}

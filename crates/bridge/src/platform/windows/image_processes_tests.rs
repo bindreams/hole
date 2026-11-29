@@ -1,5 +1,7 @@
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::io;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use windows::Win32::Foundation::FILETIME;
 use windows::Win32::System::RestartManager::{
@@ -9,8 +11,8 @@ use windows::Win32::System::RestartManager::{
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE};
 
 use super::{
-    end_processes_listed_by, is_ended, EndProcessesError, FileUsers, ImageNames, ImageUsers, LeftoverFailure,
-    Leftovers, Unfinished,
+    end_processes_asking, end_processes_listed_by, is_ended, EndProcessesError, FileSession, ImageNames, ImageUsers,
+    LeftoverFailure, Leftovers, Unfinished,
 };
 use crate::disable_record::Stamp;
 use crate::platform::os::process_access::RETIREMENT_HOLD_ACCESS;
@@ -42,7 +44,11 @@ fn a_service_is_the_only_kind_left_running() {
 /// their image has its name.
 struct Listed(Vec<RM_PROCESS_INFO>);
 
-impl FileUsers for Listed {
+impl FileSession for Listed {
+    fn register(&self, _: &Path) -> io::Result<()> {
+        Ok(())
+    }
+
     fn users(&self) -> io::Result<Vec<RM_PROCESS_INFO>> {
         Ok(self.0.clone())
     }
@@ -51,7 +57,11 @@ impl FileUsers for Listed {
 /// The Restart Manager's answer, stated once: the listing after it fails.
 struct ListedOnce(Cell<Option<Vec<RM_PROCESS_INFO>>>);
 
-impl FileUsers for ListedOnce {
+impl FileSession for ListedOnce {
+    fn register(&self, _: &Path) -> io::Result<()> {
+        Ok(())
+    }
+
     fn users(&self) -> io::Result<Vec<RM_PROCESS_INFO>> {
         self.0.take().ok_or_else(|| {
             Win32CallError {
@@ -68,7 +78,7 @@ fn listed(children: &[&EchoChild]) -> ImageUsers<Listed> {
     users_from(Listed(entries(children)))
 }
 
-fn users_from<L: FileUsers>(listing: L) -> ImageUsers<L> {
+fn users_from<L: FileSession>(listing: L) -> ImageUsers<L> {
     ImageUsers {
         listing,
         names: ImageNames::of(&std::env::current_exe().expect("current_exe")).expect("the test binary's names"),
@@ -243,6 +253,120 @@ fn a_leftover_whose_alias_cannot_be_read_is_reported_after_the_image_s_processes
                     assert_eq!(file, "parked.exe.old-0.0.1");
                     let typed = win32_call_error(error).expect("the failure is typed");
                     assert_eq!((typed.call, typed.code), (Win32Call::GetShortPathName, 5), "{error}");
+                }
+                other => panic!("the leftover's failure is not the one reported: {other:?}"),
+            }
+        }
+        other => panic!("the leftover's failure was not reported after the pass: {other:?}"),
+    }
+}
+
+/// A folder of leftovers that cannot be listed does not keep the pass from ending the processes running the image:
+/// the failure is reported once they are ended.
+#[skuld::test]
+fn a_folder_that_cannot_be_listed_is_reported_after_the_image_s_processes_are_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("parked.exe");
+    std::fs::copy(std::env::current_exe().expect("current_exe"), &image).unwrap();
+    let mut running = EchoChild::spawn_from(&image);
+    let locked = dir.path().join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    let _denied = util::dir::testing::Denied::listing(&locked);
+
+    let names = ImageNames::of(&image).expect("the image's names");
+    let leftovers = names.leftovers_beside(&locked.join("parked.exe"));
+
+    let got = super::end_processes_using(&image, names, leftovers);
+
+    assert!(
+        !running.release_and_wait().success(),
+        "the process running the image was not ended: {got:?}"
+    );
+    match got {
+        Err(EndProcessesError::Unfinished(Unfinished { unprobed, leftovers })) => {
+            assert_eq!(unprobed, []);
+            match &leftovers[..] {
+                [LeftoverFailure::List(error)] => assert_eq!(error.raw_os_error(), Some(5), "{error}"),
+                other => panic!("the listing's failure is not the one reported: {other:?}"),
+            }
+        }
+        other => panic!("the listing's failure was not reported after the pass: {other:?}"),
+    }
+}
+
+/// The Restart Manager's answer, stated: it cannot be asked about `refused`, and `listed` use the files it was asked
+/// about. `asked` is every file it was asked about, in order.
+struct RefusesOne {
+    refused: PathBuf,
+    listed: Listed,
+    asked: Rc<RefCell<Vec<PathBuf>>>,
+}
+
+impl FileSession for RefusesOne {
+    fn register(&self, file: &Path) -> io::Result<()> {
+        self.asked.borrow_mut().push(file.to_path_buf());
+        if file != self.refused {
+            return Ok(());
+        }
+        Err(Win32CallError {
+            call: Win32Call::RmRegisterResources,
+            code: 87,
+        }
+        .into_io())
+    }
+
+    fn users(&self) -> io::Result<Vec<RM_PROCESS_INFO>> {
+        self.listed.users()
+    }
+}
+
+/// A leftover the Restart Manager cannot be asked about does not keep the pass from asking about the others or from
+/// ending the processes running the image: the failure is reported once they are ended.
+#[skuld::test]
+fn a_leftover_the_restart_manager_cannot_be_asked_about_is_reported_after_the_image_s_processes_are_ended() {
+    let mut running = EchoChild::spawn();
+    let image = std::env::current_exe().expect("current_exe");
+    let dir = tempfile::tempdir().unwrap();
+    let refused = dir.path().join("refused.exe.old-0.0.1");
+    let after = dir.path().join("after.exe.old-0.0.2");
+    let asked = Rc::new(RefCell::new(Vec::new()));
+    let session = RefusesOne {
+        refused: refused.clone(),
+        listed: Listed(entries(&[&running])),
+        asked: Rc::clone(&asked),
+    };
+
+    let got = end_processes_asking(
+        session,
+        &image,
+        ImageNames::of(&image).expect("the image's names"),
+        Leftovers {
+            paths: vec![refused.clone(), after.clone()],
+            failures: Vec::new(),
+        },
+    );
+
+    assert!(
+        !running.release_and_wait().success(),
+        "the process running the image was not ended: {got:?}"
+    );
+    assert_eq!(
+        *asked.borrow(),
+        [image, refused, after],
+        "the session was not asked about the image and every leftover"
+    );
+    match got {
+        Err(EndProcessesError::Unfinished(Unfinished { unprobed, leftovers })) => {
+            assert_eq!(unprobed, []);
+            match &leftovers[..] {
+                [LeftoverFailure::Register { file, error }] => {
+                    assert_eq!(file, "refused.exe.old-0.0.1");
+                    let typed = win32_call_error(error).expect("the failure is typed");
+                    assert_eq!(
+                        (typed.call, typed.code),
+                        (Win32Call::RmRegisterResources, 87),
+                        "{error}"
+                    );
                 }
                 other => panic!("the leftover's failure is not the one reported: {other:?}"),
             }

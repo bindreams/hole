@@ -42,8 +42,8 @@ pub(crate) struct ImageNames {
     leftover_aliases: Vec<OsString>,
 }
 
-/// The leftovers beside an image, and each failure to tell or ask about one. None of these fails a pass: only the
-/// image's own names may, and the pass reports these once it has ended what it could.
+/// The leftovers beside an image, and each failure to tell or ask about one. None of these stops a pass before it ends
+/// a process: the pass reports them, and fails, once it has ended what it could.
 #[must_use]
 #[derive(Debug, Default)]
 pub(crate) struct Leftovers {
