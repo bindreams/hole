@@ -158,7 +158,14 @@ impl EchoChild {
     /// debugger attached to the child holds it there by not continuing its exit-process event.
     pub fn terminate_and_hold_exit(&mut self) -> ExitHold {
         let hold = ExitHold::attach(self.pid());
-        self.child.kill().expect("terminate the echo child");
+        if let Err(e) = self.child.kill() {
+            // The hold's thread waits for an exit event, which only the child's exit sends: closing the control
+            // socket ends the child, and so the thread, before the hold's drop joins it.
+            self.writer = None;
+            self.reader = None;
+            drop(hold);
+            panic!("terminate the echo child: {e}");
+        }
         hold.exiting.recv().expect("the debugger saw the child's exit begin");
         hold
     }
