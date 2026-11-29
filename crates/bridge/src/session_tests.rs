@@ -56,7 +56,9 @@ async fn running_proxy(proxy: &MockProxy) -> MockRunning {
     proxy.start(config).await.unwrap()
 }
 
-fn installed_routes(routing: &MockRouting) -> <MockRouting as Routing>::Installed {
+fn installed_routes(
+    routing: &MockRouting,
+) -> tun_engine::routing::InstalledRoutes<<MockRouting as Routing>::Splits, <MockRouting as Routing>::Bypass> {
     let gateway = routing.default_gateway(SERVER_IP).unwrap();
     routing.install(&tun(), SERVER_IP, &gateway).unwrap()
 }
@@ -174,13 +176,14 @@ fn teardown_runs_each_phase_once_in_release_order() {
             EndedFlag(Arc::clone(&chain_ended)),
             CancellationToken::new(),
         ));
-        session.routes = Some(installed_routes(&m.routing));
+        session.hold_routes(installed_routes(&m.routing));
         session.hold_standing_cover(Some(standing_cover(&m.routing)));
         session.proxy = Some(running_proxy(&m.proxy).await);
         let proxy_state = m.proxy.state_handle();
 
-        // (phase, DNS restored, device closed, plugin chain gone, proxy stops, route teardowns) at the moment the
-        // phase is entered.
+        // (phase, DNS restored, device closed, plugin chain gone, proxy stops, split teardowns, bypass deleted) at
+        // the moment the phase is entered.
+        let bypass_deleted = || m.routing_state.events.lock().unwrap().contains(&"bypass");
         let mut seen = Vec::new();
         let torn = session
             .teardown(&mut |phase| {
@@ -191,27 +194,30 @@ fn teardown_runs_each_phase_once_in_release_order() {
                     chain_ended.load(Ordering::SeqCst),
                     proxy_state.stop_calls.load(Ordering::SeqCst),
                     m.routing_state.teardown_calls.load(Ordering::SeqCst),
+                    bypass_deleted(),
                 ));
             })
             .await;
 
-        // The routes are deleted while the device that carries them is still open: a delete that names a closed
-        // device fails, and the route record keeps the route (bindreams/hole#1413). The chain ends inside
-        // `ReapPlugins`.
+        // The splits are deleted while the device that carries them is still open: a delete that names a closed
+        // device fails, and the route record keeps the route (bindreams/hole#1413). The bypass is deleted only once
+        // the proxy has stopped: a split left in the table without it would carry the proxy's own connections to
+        // the server back into the TUN. The chain ends inside `ReapPlugins`.
         assert_eq!(
             seen,
             vec![
-                (StopPhase::RestoreDns, false, false, false, 0, 0),
-                (StopPhase::TearDownRoutes, true, false, false, 0, 0),
-                (StopPhase::StopEngine, true, false, false, 0, 1),
-                (StopPhase::ReapPlugins, true, true, false, 0, 1),
-                (StopPhase::StopProxy, true, true, true, 0, 1),
+                (StopPhase::RestoreDns, false, false, false, 0, 0, false),
+                (StopPhase::TearDownSplits, true, false, false, 0, 0, false),
+                (StopPhase::StopEngine, true, false, false, 0, 1, false),
+                (StopPhase::ReapPlugins, true, true, false, 0, 1, false),
+                (StopPhase::StopProxy, true, true, true, 0, 1, false),
+                (StopPhase::TearDownBypass, true, true, true, 1, 1, false),
             ]
         );
         assert!(torn.proxy.is_ok());
         assert_eq!(
             *m.routing_state.events.lock().unwrap(),
-            ["engage ends", "routes"],
+            ["engage ends", "routes", "bypass"],
             "teardown hands the cover back instead of deciding its fate"
         );
         assert!(torn.standing_cover.is_some());
@@ -219,7 +225,7 @@ fn teardown_runs_each_phase_once_in_release_order() {
         drop(torn);
         assert_eq!(
             *m.routing_state.events.lock().unwrap(),
-            ["engage ends", "routes", "lockdown"]
+            ["engage ends", "routes", "bypass", "lockdown"]
         );
     });
 }
@@ -258,18 +264,19 @@ async fn session_logging_releases(m: &Mocks) -> (TestSession, Pin<Box<dyn Future
     session.expect_plugins(m.dir.path().to_path_buf());
     session.hold_plugin_chain(endless_chain((), chain_cancel));
     session.proxy = Some(running_proxy(&m.proxy).await);
-    session.routes = Some(installed_routes(&m.routing));
+    session.hold_routes(installed_routes(&m.routing));
     session.hold_standing_cover(Some(standing_cover(&m.routing)));
     (session, chain_watch)
 }
 
-const RELEASE_ORDER: [&str; 7] = [
+const RELEASE_ORDER: [&str; 8] = [
     "engage ends",
     "dns",
     "routes",
     "dispatcher",
     "plugins",
     "proxy",
+    "bypass",
     "lockdown",
 ];
 
@@ -347,7 +354,7 @@ fn a_proxy_that_fails_to_stop_does_not_stop_the_later_phases() {
         let proxy_state = m.proxy.state_handle();
         proxy_state.fail_stop.store(true, Ordering::SeqCst);
         let mut session = TestSession::empty();
-        session.routes = Some(installed_routes(&m.routing));
+        session.hold_routes(installed_routes(&m.routing));
         session.hold_standing_cover(Some(standing_cover(&m.routing)));
         session.proxy = Some(running_proxy(&m.proxy).await);
 
@@ -357,8 +364,8 @@ fn a_proxy_that_fails_to_stop_does_not_stop_the_later_phases() {
         assert_eq!(proxy_state.stop_calls.load(Ordering::SeqCst), 1);
         assert_eq!(
             *m.routing_state.events.lock().unwrap(),
-            ["engage ends", "routes"],
-            "routes are still torn down and the cover is still handed back"
+            ["engage ends", "routes", "bypass"],
+            "the bypass is still deleted and the cover is still handed back"
         );
         assert!(torn.standing_cover.is_some());
     });

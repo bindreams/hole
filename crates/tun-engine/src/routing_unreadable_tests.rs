@@ -125,7 +125,7 @@ fn install_over(dir: &Path) -> (Option<String>, bool) {
     );
     match result {
         Ok(routes) => {
-            // `SystemRoutes::drop` runs real route commands.
+            // The guards' drops run real route commands.
             std::mem::forget(routes);
             (None, ran.get())
         }
@@ -573,29 +573,32 @@ fn a_checkpoint_that_could_not_be_written_reaches_the_toast_without_a_path() {
 // cannot be read now, so the site says so at ERROR and names the path; `Gone`
 // is silent.
 
-fn routes_over(record_file: state::RouteFile, installed: Vec<RouteId>) -> SystemRoutes {
-    SystemRoutes {
-        tun_name: "hole-tun".into(),
-        server_ip: server(),
-        interface_name: "en0".into(),
-        original_gateway: "192.168.1.1".parse().unwrap(),
-        route_form: state::RouteForm::Via,
-        record_file: Arc::new(record_file),
-        owner: None,
-        installed,
-        stale: Vec::new(),
-    }
+fn routes_over(
+    record_file: state::RouteFile,
+    installed: Vec<RouteId>,
+) -> InstalledRoutes<SystemSplitRoutes, SystemServerBypass> {
+    InstalledRoutes::over(
+        Arc::new(record_file),
+        None,
+        state::RouteState {
+            original_gateway: Some("192.168.1.1".parse().unwrap()),
+            installed,
+            ..persisted_with_no_routes()
+        },
+    )
 }
 
-/// Tears `routes` down with a runner that confirms every delete and notes it.
-/// Returns the deletes it issued.
-fn tear_down(mut routes: SystemRoutes) -> Vec<String> {
+/// Tears `routes` down, splits then bypass, with a runner that confirms every
+/// delete and notes it. Returns the deletes it issued.
+fn tear_down(mut routes: InstalledRoutes<SystemSplitRoutes, SystemServerBypass>) -> Vec<String> {
     let commands = RefCell::new(Vec::new());
-    routes.teardown_with(|tool, args, _| {
+    let runner = |tool, args: &[String], _| {
         commands.borrow_mut().push(argv_of(tool, args).join(" "));
         Ok(())
-    });
-    // `SystemRoutes::drop` runs real route commands.
+    };
+    routes.splits.teardown_with(runner);
+    routes.bypass.teardown_with(runner);
+    // The guards' drops run real route commands.
     std::mem::forget(routes);
     commands.into_inner()
 }

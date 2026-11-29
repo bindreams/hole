@@ -52,18 +52,19 @@ fn all_lists_every_phase_in_teardown_order() {
             StopPhase::AcquireProxy => 1,
             StopPhase::PersistTarget => 2,
             StopPhase::RestoreDns => 3,
-            StopPhase::TearDownRoutes => 4,
+            StopPhase::TearDownSplits => 4,
             StopPhase::StopEngine => 5,
             StopPhase::ReapPlugins => 6,
             StopPhase::StopProxy => 7,
-            StopPhase::SettleCover => 8,
-            StopPhase::CloseEtw => 9,
-            StopPhase::DropResources => 10,
-            StopPhase::ShutdownRuntime => 11,
+            StopPhase::TearDownBypass => 8,
+            StopPhase::SettleCover => 9,
+            StopPhase::CloseEtw => 10,
+            StopPhase::DropResources => 11,
+            StopPhase::ShutdownRuntime => 12,
         }
     }
     let positions: Vec<usize> = StopPhase::ALL.iter().map(|p| position(*p)).collect();
-    assert_eq!(positions, (0..12).collect::<Vec<_>>());
+    assert_eq!(positions, (0..13).collect::<Vec<_>>());
 }
 
 #[skuld::test]

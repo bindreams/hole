@@ -16,7 +16,9 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tun_engine::gateway::{GatewayInfo, NextHop};
 use tun_engine::routing::failclosed::{lockdown_state, CoverLock};
-use tun_engine::routing::{self as routing, state as route_state, RoutedFamilies, RoutesInstalled, Routing};
+use tun_engine::routing::{
+    self as routing, state as route_state, InstalledRoutes, RoutedFamilies, RoutesInstalled, Routing,
+};
 use tun_engine::{RoutingError, TunIdentity};
 
 // MockProxy ===========================================================================================================
@@ -263,9 +265,15 @@ impl MockRouting {
 }
 
 impl Routing for MockRouting {
-    type Installed = MockRoutes;
+    type Splits = MockRoutes;
+    type Bypass = ();
 
-    fn install(&self, tun: &TunIdentity, server_ip: IpAddr, gateway: &GatewayInfo) -> Result<MockRoutes, RoutingError> {
+    fn install(
+        &self,
+        tun: &TunIdentity,
+        server_ip: IpAddr,
+        gateway: &GatewayInfo,
+    ) -> Result<InstalledRoutes<MockRoutes, ()>, RoutingError> {
         let interface_name = gateway.interface_name.as_str();
         // Match SystemRouting ordering: write the state file BEFORE
         // any mutation, so tests that assert on `bridge-routes.json`
@@ -284,8 +292,11 @@ impl Routing for MockRouting {
         };
         route_state::write(&route_state::file(&self.state_dir), &persisted, None)
             .map_err(|e| RoutingError::RouteSetup(format!("mock persist failed: {e}")))?;
-        Ok(MockRoutes {
-            state_dir: self.state_dir.clone(),
+        Ok(InstalledRoutes {
+            splits: MockRoutes {
+                state_dir: self.state_dir.clone(),
+            },
+            bypass: (),
         })
     }
 

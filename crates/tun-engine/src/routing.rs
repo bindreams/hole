@@ -7,7 +7,7 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use tracing::{debug, error, info, warn};
@@ -70,21 +70,22 @@ fn union_ids(a: &[RouteId], b: &[RouteId]) -> Vec<RouteId> {
     v
 }
 
-/// The routes an install for `server_ip` attempts, in command order. The
-/// server bypass is omitted for a loopback server — see
-/// [`build_setup_commands`].
+/// The routes an install for `server_ip` attempts, in command order: the
+/// server bypass, then the splits. The bypass is omitted for a loopback
+/// server — see [`build_setup_commands`].
 pub fn planned_routes(server_ip: IpAddr) -> Vec<RouteId> {
-    let mut ids = SPLIT_ROUTES.to_vec();
+    let mut ids = Vec::new();
     if !server_ip.to_canonical().is_loopback() {
         ids.push(RouteId::ServerBypass);
     }
+    ids.extend(SPLIT_ROUTES);
     ids
 }
 
 /// The [`state::RouteForm`] this install's own IPv4 bypass takes, from the
 /// [`NextHop`] [`gateway::upstream_route`]/[`get_default_gateway_info`]
 /// resolved for it — the fact `install`'s own persisted record and
-/// `SystemRoutes`' teardown command builder both need to reconstruct the
+/// the bypass guard's teardown command builder both need to reconstruct the
 /// matching delete.
 fn route_form_of(gateway: &GatewayInfo) -> state::RouteForm {
     match gateway.next_hop {
@@ -151,20 +152,24 @@ impl RouteCommand {
 
 /// Build the shell commands to set up split routing.
 ///
-/// Creates four or five routes:
-/// 1. `0.0.0.0/1` via TUN — captures first half of IPv4 space
-/// 2. `128.0.0.0/1` via TUN — captures second half of IPv4 space
-/// 3. `::/1` via TUN — captures first half of IPv6 space
-/// 4. `8000::/1` via TUN — captures second half of IPv6 space
-/// 5. Server bypass — `<server_ip>` via `gateway.next_hop`'s gateway (IPv4
+/// Creates four or five routes, in this order:
+/// 1. Server bypass — `<server_ip>` via `gateway.next_hop`'s gateway (IPv4
 ///    server, [`NextHop::Via`]), the interface (IPv4 server, on-link —
 ///    [`NextHop::OnLink`], Windows only), or `gateway.interface_name` (IPv6
 ///    server)
+/// 2. `0.0.0.0/1` via TUN — captures first half of IPv4 space
+/// 3. `128.0.0.0/1` via TUN — captures second half of IPv4 space
+/// 4. `::/1` via TUN — captures first half of IPv6 space
+/// 5. `8000::/1` via TUN — captures second half of IPv6 space
 ///
-/// Routes 3 and 4 are non-fatal when `tun_ipv6_available` is false — see
+/// The bypass is first because the proxy already runs: a split added before
+/// it would capture the proxy's own connections to the server. Being fatal,
+/// a bypass that fails stops the install before any split is added.
+///
+/// Routes 4 and 5 are non-fatal when `tun_ipv6_available` is false — see
 /// [`SetupCommand`].
 ///
-/// The server bypass (#5) is omitted when `server_ip` is loopback (checked in
+/// The server bypass (#1) is omitted when `server_ip` is loopback (checked in
 /// canonical form, so an IPv4-mapped `::ffff:127.0.0.1` counts too): a loopback
 /// destination is reached via the kernel's on-link `127.0.0.0/8` route, which is
 /// more specific than the `/1` splits, so it needs no bypass — and a `/32` (or
@@ -641,9 +646,10 @@ fn run_teardown_commands<R>(
     }
 }
 
-/// Execute route teardown commands for the routes `installed` records via
-/// `runner` (production: [`exec_one::<BestEffortPhase>`]), checkpointing the
-/// persisted record after every command through `checkpoint`. Idempotent —
+/// Roll back the routes `installed` records via `runner` (production:
+/// [`exec_one::<BestEffortPhase>`]), checkpointing the persisted record after
+/// every command through `checkpoint`. Install's rollback is the one caller; a
+/// stop deletes through the guards instead. Idempotent —
 /// safe to call even if those routes are already gone. `original_gateway`
 /// scopes the Windows IPv4 bypass delete to the gateway it was installed
 /// under (`None` for a record migrated from schema 1/2, which never
@@ -652,9 +658,9 @@ fn run_teardown_commands<R>(
 /// decides whether to clear or keep the state file from that.
 ///
 /// The bypass delete runs only once no split is still recorded, and is
-/// otherwise kept recorded: the proxy still runs during teardown, and a split
-/// left without the bypass would route its connections to the server back
-/// into the TUN.
+/// otherwise kept recorded for the next start: the proxy still runs during a
+/// rollback, and a split left without the bypass would route its connections
+/// to the server back into the TUN.
 #[allow(clippy::too_many_arguments)] // private test/production seam — bundling into a struct adds more noise than the warning
 pub(crate) fn teardown_routes<R>(
     tun_name: &str,
@@ -1562,31 +1568,35 @@ pub trait CoverGuard {
 ///
 /// **All production I/O that mutates or queries the host's routing tables
 /// MUST route through this trait.** Helper types whose `Drop` impls tear
-/// down routes must do so through the associated [`Installed`](Self::Installed)
-/// type's Drop, not by calling [`teardown_routes`] directly. The only
-/// legitimate call sites of the free functions are inside this module:
-/// [`SystemRouting::install`] and [`SystemRoutes::drop`] for the
-/// install/teardown path, and [`recover_routes`] / [`recover_routes_with`]
+/// down routes must do so through the associated [`Splits`](Self::Splits) and
+/// [`Bypass`](Self::Bypass) guards' Drop, not by calling the free teardown
+/// functions directly. The only legitimate call sites of the free functions
+/// are inside this module: [`SystemRouting::install`] and the guards' Drop for
+/// the install/teardown path, and [`recover_routes`] / [`recover_routes_with`]
 /// for crash recovery.
 ///
 /// The motivation is test isolation. Consumers (e.g. `hole_bridge::ProxyManager`)
 /// are generic over `R: Routing` so unit tests can substitute a mock whose
-/// `Installed` type counts teardown invocations. A helper that bypasses the
+/// guards count teardown invocations. A helper that bypasses the
 /// trait cannot be intercepted by the mock and will exercise real production
 /// code from unit tests.
 pub trait Routing: Send + Sync {
-    /// RAII guard returned by [`install`](Self::install). Dropping this
-    /// value tears down the routes and clears the crash-recovery state
-    /// file. The real implementation ([`SystemRoutes`]) calls
-    /// [`teardown_routes`]; a mock implementation increments a counter.
-    /// No production code outside `SystemRoutes` calls the free teardown
-    /// function. [`RoutesInstalled`] exposes which address families the
+    /// RAII guard of the split routes [`install`](Self::install) added. Dropping
+    /// it deletes them. [`RoutesInstalled`] exposes which address families the
     /// install actually routed — see that trait's own doc.
-    type Installed: Send + RoutesInstalled;
+    type Splits: Send + RoutesInstalled;
 
-    /// Install the split routes for the given TUN device and upstream
-    /// gateway. On success, returns an RAII guard whose Drop tears down
-    /// the routes and clears the recovery state file. On failure, the
+    /// RAII guard of the server bypass [`install`](Self::install) added.
+    /// Dropping it deletes the bypass, whatever became of the splits, and the
+    /// guard dropped last clears the crash-recovery state file.
+    type Bypass: Send;
+
+    /// Install the server bypass, then the split routes, for the given TUN
+    /// device and upstream gateway: the bypass is in the table before any
+    /// split can capture the proxy's own connections to the server, and a
+    /// bypass that fails to go in fails the install before any split is
+    /// added. On success, returns one guard per route kind
+    /// ([`InstalledRoutes`]). On failure, the
     /// implementation must leave the host in the pre-install state
     /// (no stale state file, no partially-installed routes) — unless it
     /// could not run the rollback commands at all, in which case it keeps a
@@ -1609,7 +1619,7 @@ pub trait Routing: Send + Sync {
         tun: &crate::device::TunIdentity,
         server_ip: IpAddr,
         gateway: &GatewayInfo,
-    ) -> Result<Self::Installed, RoutingError>;
+    ) -> Result<InstalledRoutes<Self::Splits, Self::Bypass>, RoutingError>;
 
     /// Returns the upstream route to `dest` that the *next* call to
     /// [`install`](Self::install), passed the same `server_ip`, will bypass the
@@ -1858,7 +1868,8 @@ fn routing_gateway(result: Result<GatewayInfo, GatewayError>) -> Result<GatewayI
 }
 
 impl Routing for SystemRouting {
-    type Installed = SystemRoutes;
+    type Splits = SystemSplitRoutes;
+    type Bypass = SystemServerBypass;
     type Cover = failclosed::Cover;
 
     fn install(
@@ -1866,7 +1877,7 @@ impl Routing for SystemRouting {
         tun: &crate::device::TunIdentity,
         server_ip: IpAddr,
         gateway: &GatewayInfo,
-    ) -> Result<Self::Installed, RoutingError> {
+    ) -> Result<InstalledRoutes<Self::Splits, Self::Bypass>, RoutingError> {
         #[allow(clippy::disallowed_methods)] // we ARE the Routing impl
         self.install_with(
             tun.alias(),
@@ -1969,7 +1980,7 @@ impl SystemRouting {
     ///    for the next start's crash recovery to retry, as
     ///    docs/contributing/architecture/route-failure-policy.md describes;
     /// 4. returns `Err(RoutingError::RouteSetup)`, or `StateUnreadable` over an
-    ///    unreadable record. No [`SystemRoutes`] guard is constructed, so no
+    ///    unreadable record. No route guard is constructed, so no
     ///    caller can report the tunnel up.
     fn install_with<Rs, Rt>(
         &self,
@@ -1978,7 +1989,7 @@ impl SystemRouting {
         gateway: &GatewayInfo,
         setup_runner: Rs,
         teardown_runner: Rt,
-    ) -> Result<SystemRoutes, RoutingError>
+    ) -> Result<InstalledRoutes<SystemSplitRoutes, SystemServerBypass>, RoutingError>
     where
         Rs: Fn(SystemTool, &[String], FatalPhase) -> Result<(), CommandFailure>,
         Rt: Fn(SystemTool, &[String], BestEffortPhase) -> Result<(), CommandFailure> + Copy,
@@ -2072,18 +2083,13 @@ impl SystemRouting {
         // command's post-run checkpoint above kept it current — so there is
         // no separate narrowing write. `persisted.stale` carries forward
         // whatever the pre-install sweep still could not confirm gone —
-        // handed to `SystemRoutes` so ITS Drop keeps preserving it too.
-        Ok(SystemRoutes {
-            tun_name: tun_name.to_owned(),
-            server_ip,
-            interface_name: interface_name.to_owned(),
-            original_gateway: gateway.gateway_ip,
-            route_form: route_form_of(gateway),
-            record_file: Arc::clone(&self.record_file),
-            owner: self.owner,
-            installed,
-            stale: persisted.stale,
-        })
+        // handed to the guards' shared record so their drops keep preserving it too.
+        persisted.installed = installed;
+        Ok(InstalledRoutes::over(
+            Arc::clone(&self.record_file),
+            self.owner,
+            persisted,
+        ))
     }
 }
 
@@ -2101,8 +2107,8 @@ pub struct RoutedFamilies {
     pub v6: bool,
 }
 
-/// Ground truth for which address families a [`Routing::Installed`] guard
-/// actually routed into the TUN — implemented by every `Routing::Installed`
+/// Ground truth for which address families a [`Routing::Splits`] guard
+/// actually routed into the TUN — implemented by every `Routing::Splits`
 /// type so `Dns::apply`'s address-family filter can read it directly rather than
 /// re-deriving it. See [`RoutedFamilies`]'s own doc for the anti-derivation
 /// rule this exists to satisfy.
@@ -2110,35 +2116,115 @@ pub trait RoutesInstalled {
     fn routed_families(&self) -> RoutedFamilies;
 }
 
-/// RAII guard returned by [`SystemRouting::install`]. Dropping this value
-/// tears down the installed routes and clears the crash-recovery state
-/// file. Teardown routes through the `Routing` trait, never a raw
-/// free-function `netsh` call.
-pub struct SystemRoutes {
-    tun_name: String,
-    server_ip: IpAddr,
-    interface_name: String,
-    /// The gateway this session's own routes were installed under — scopes
-    /// the Windows IPv4 bypass delete.
-    original_gateway: IpAddr,
-    /// The IPv4 bypass route's form — see [`state::RouteForm`].
-    route_form: state::RouteForm,
-    /// The same file object `install` used, so teardown reaches the record the
-    /// way install did.
-    record_file: Arc<state::RouteFile>,
-    /// Forwarded to every checkpoint in `Drop` — same uid/gid-chown contract
-    /// as `SystemRouting.owner`.
-    owner: Option<(u32, u32)>,
-    /// The routes `install` got into the table — the only ones Drop may delete.
-    installed: Vec<RouteId>,
-    /// Groups carried forward from an earlier `install` in this process,
-    /// still not confirmed gone as of this install — preserved (never
-    /// cleared or overwritten) by every checkpoint Drop performs below, so a
-    /// leak from an earlier session survives this session's own teardown.
-    stale: Vec<state::StaleRecord>,
+/// What a successful [`Routing::install`] hands back: one guard per release step. A stop releases `splits` while the
+/// TUN that carries them is open and `bypass` after the proxy has stopped, so the proxy's connections to the server
+/// never meet a split route without the bypass (docs/contributing/architecture/route-ownership.md).
+pub struct InstalledRoutes<S, B> {
+    pub splits: S,
+    pub bypass: B,
 }
 
-impl RoutesInstalled for SystemRoutes {
+impl InstalledRoutes<SystemSplitRoutes, SystemServerBypass> {
+    /// The guards of the routes `state.installed` names, sharing `state` as their record in `file`.
+    fn over(file: Arc<state::RouteFile>, owner: Option<(u32, u32)>, state: state::RouteState) -> Self {
+        let splits = SystemSplitRoutes {
+            tun_name: state.tun_name.clone(),
+            installed: state.installed.clone(),
+            record: Arc::new(Mutex::new(SessionRecord { file, owner, state })),
+        };
+        let bypass = SystemServerBypass {
+            record: Arc::clone(&splits.record),
+        };
+        Self { splits, bypass }
+    }
+}
+
+/// The route record of one install, which both of its guards narrow. Each guard deletes only its own routes and
+/// checkpoints the whole record, and whichever empties it removes the file.
+struct SessionRecord {
+    file: Arc<state::RouteFile>,
+    /// Forwarded to every checkpoint, the same uid/gid-chown contract as `SystemRouting.owner`.
+    owner: Option<(u32, u32)>,
+    /// `installed` names the routes of both guards still believed in the table; `stale` holds groups carried
+    /// forward from an earlier `install` in this process, which no checkpoint here clears.
+    state: state::RouteState,
+}
+
+impl SessionRecord {
+    /// Deletes those of `cmds` the record still names through `runner`, checkpointing after each, and removes the
+    /// file once the record names nothing. Logs what keeps it.
+    fn release<R>(&mut self, guard: &str, cmds: Vec<RouteCommand>, runner: R)
+    where
+        R: Fn(SystemTool, &[String], BestEffortPhase) -> Result<(), CommandFailure>,
+    {
+        let cmds: Vec<RouteCommand> = cmds
+            .into_iter()
+            .filter(|c| self.state.installed.contains(&c.id))
+            .collect();
+        if cmds.is_empty() {
+            return;
+        }
+        let mut still_installed = self.state.installed.clone();
+        run_teardown_commands(&cmds, BestEffortPhase::Teardown, &mut still_installed, runner, |ids| {
+            self.state.installed = ids.to_vec();
+            if let Err(e) = state::write(&self.file, &self.state, self.owner) {
+                warn!(error = &e as &dyn std::error::Error, "failed to checkpoint route-state during teardown — recorded routes may be stale if this process now crashes");
+            }
+        });
+        let own_remaining: Vec<RouteId> = cmds
+            .iter()
+            .map(|c| c.id)
+            .filter(|id| self.state.installed.contains(id))
+            .collect();
+        if self.state.installed.is_empty() && self.state.stale.is_empty() {
+            match state::remove(&self.file) {
+                Ok(state::Cleared::Gone) => {}
+                Ok(state::Cleared::Kept) => {
+                    error!(
+                        path = %self.file.path().display(),
+                        "routes torn down, but the route record cannot be read; left in place"
+                    );
+                }
+                Err(e) => {
+                    warn!(
+                        error = &e as &dyn std::error::Error,
+                        guard, "state-file clear failed in route teardown"
+                    )
+                }
+            }
+        } else if !own_remaining.is_empty() || self.state.installed.is_empty() {
+            warn!(
+                guard,
+                remaining = ?own_remaining,
+                stale = ?self.state.stale,
+                "keeping route-state for the next start's recovery — some teardown commands did not confirm their route is gone"
+            );
+        }
+    }
+}
+
+/// Locks `record`. A guard that panicked mid-release left it checkpointed after its last command, so the state is
+/// still the one on disk.
+fn lock_record(record: &Mutex<SessionRecord>) -> std::sync::MutexGuard<'_, SessionRecord> {
+    record.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The split-route guard of [`SystemRouting::install`]. Dropping it deletes the four splits, not the server bypass
+/// (see [`SystemServerBypass`]).
+pub struct SystemSplitRoutes {
+    record: Arc<Mutex<SessionRecord>>,
+    tun_name: String,
+    /// The routes `install` got into the table: [`RoutesInstalled::routed_families`] reads it.
+    installed: Vec<RouteId>,
+}
+
+/// The server-bypass guard of [`SystemRouting::install`]. Dropping it deletes the bypass; for a loopback server,
+/// which gets none, it deletes nothing.
+pub struct SystemServerBypass {
+    record: Arc<Mutex<SessionRecord>>,
+}
+
+impl RoutesInstalled for SystemSplitRoutes {
     /// `v4`/`v6` are each true iff BOTH halves of that family's split pair
     /// (`SplitV4Low`+`SplitV4High` / `SplitV6Low`+`SplitV6High`) are present
     /// in `installed` — a single confirmed half routes nothing (the other
@@ -2152,88 +2238,45 @@ impl RoutesInstalled for SystemRoutes {
     }
 }
 
-impl SystemRoutes {
-    /// Deletes the routes this guard installed through `runner` and settles
-    /// the record, but not the adapter (see [`Drop`]).
+impl SystemSplitRoutes {
+    /// Deletes the split routes through `runner` and settles the record.
     fn teardown_with<R>(&mut self, runner: R)
     where
         R: Fn(SystemTool, &[String], BestEffortPhase) -> Result<(), CommandFailure>,
     {
-        let mut persisted = state::RouteState {
-            tun_name: self.tun_name.clone(),
-            server_ip: self.server_ip,
-            interface_name: self.interface_name.clone(),
-            original_gateway: Some(self.original_gateway),
-            route_form: self.route_form,
-            installed: self.installed.clone(),
-            stale: self.stale.clone(),
-        };
-        #[allow(clippy::disallowed_methods)] // SystemRoutes IS Routing::Installed
-        let remaining = teardown_routes(
-            &self.tun_name,
-            self.server_ip,
-            &self.interface_name,
-            Some(self.original_gateway),
-            self.route_form,
-            &self.installed,
-            runner,
-            |ids| {
-                persisted.installed = ids.to_vec();
-                if let Err(e) = state::write(&self.record_file, &persisted, self.owner) {
-                    warn!(error = &e as &dyn std::error::Error, "failed to checkpoint route-state during teardown — recorded routes may be stale if this process now crashes");
-                }
-            },
-        );
-        // Clear the state file only once nothing remains unaccounted for —
-        // this session's own remainder AND any `stale` groups carried
-        // forward from an earlier session (untouched above, so still
-        // whatever `install` handed this guard). The checkpoint above
-        // already persisted `remaining` after every command, so a non-empty
-        // remainder is already recorded — the next start's `recover_routes`
-        // will retry exactly those ids.
-        if remaining.is_empty() && self.stale.is_empty() {
-            match state::remove(&self.record_file) {
-                Ok(state::Cleared::Gone) => {}
-                Ok(state::Cleared::Kept) => {
-                    error!(
-                        path = %self.record_file.path().display(),
-                        "routes torn down, but the route record cannot be read; left in place"
-                    );
-                }
-                Err(e) => {
-                    warn!(
-                        error = &e as &dyn std::error::Error,
-                        "state-file clear failed in SystemRoutes::drop"
-                    )
-                }
-            }
-        } else {
-            warn!(
-                remaining = ?remaining,
-                stale = ?self.stale,
-                "keeping route-state for the next start's recovery — some teardown commands did not confirm their route is gone"
-            );
-        }
+        lock_record(&self.record).release("splits", platform_split_teardown_commands(&self.tun_name), runner);
     }
 }
 
-impl Drop for SystemRoutes {
-    fn drop(&mut self) {
-        // Unconditional entry log so a reader can confirm this Drop
-        // actually ran on Stop (teardown-skipped diagnosis).
-        info!(
-            tun = %self.tun_name,
-            server_ip = %self.server_ip,
-            iface = %self.interface_name,
-            installed = ?self.installed,
-            "SystemRoutes::drop entered — tearing down routes"
-        );
-        self.teardown_with(exec_one::<BestEffortPhase>);
-        // Note: WFP/NDIS post-teardown snapshots live in bridge's Stop
-        // path, not here — tun-engine can't depend on the bridge's
-        // diagnostics module.
+impl SystemServerBypass {
+    /// Deletes the server bypass through `runner` and settles the record.
+    fn teardown_with<R>(&mut self, runner: R)
+    where
+        R: Fn(SystemTool, &[String], BestEffortPhase) -> Result<(), CommandFailure>,
+    {
+        let mut record = lock_record(&self.record);
+        let s = &record.state;
+        let cmds = platform_bypass_teardown_command(s.server_ip, &s.interface_name, s.original_gateway, s.route_form)
+            .into_iter()
+            .collect();
+        record.release("bypass", cmds, runner);
+    }
+}
 
-        info!("SystemRoutes::drop completed");
+impl Drop for SystemSplitRoutes {
+    fn drop(&mut self) {
+        // Unconditional entry log so a reader can confirm this Drop ran on Stop.
+        info!(tun = %self.tun_name, installed = ?self.installed, "SystemSplitRoutes::drop entered — deleting the split routes");
+        self.teardown_with(exec_one::<BestEffortPhase>);
+        info!("SystemSplitRoutes::drop completed");
+    }
+}
+
+impl Drop for SystemServerBypass {
+    fn drop(&mut self) {
+        info!("SystemServerBypass::drop entered — deleting the server bypass");
+        self.teardown_with(exec_one::<BestEffortPhase>);
+        info!("SystemServerBypass::drop completed");
     }
 }
 
@@ -2309,9 +2352,9 @@ fn platform_setup_commands(
         },
     ];
 
-    // Bypass: server IP via original gateway/interface. Skipped for loopback —
-    // see `build_setup_commands` (loopback is on-link, a gateway bypass would
-    // hijack it).
+    // Bypass: server IP via original gateway/interface, ahead of the splits —
+    // see `build_setup_commands`. Skipped for loopback (on-link, a gateway
+    // bypass would hijack it).
     if !server_ip.to_canonical().is_loopback() {
         let (tool, args) = match (server_ip, gateway.next_hop) {
             // On-link has no gateway to name, so the route names the interface; only
@@ -2352,7 +2395,7 @@ fn platform_setup_commands(
                 ],
             ),
         };
-        cmds.push(SetupCommand::fatal(RouteId::ServerBypass, tool, args));
+        cmds.insert(0, SetupCommand::fatal(RouteId::ServerBypass, tool, args));
     }
 
     cmds
@@ -2550,9 +2593,9 @@ fn platform_setup_commands(
         },
     ];
 
-    // Bypass: server IP via original gateway/interface. Skipped for loopback —
-    // see `build_setup_commands` (loopback is on-link, a gateway bypass would
-    // hijack it).
+    // Bypass: server IP via original gateway/interface, ahead of the splits —
+    // see `build_setup_commands`. Skipped for loopback (on-link, a gateway
+    // bypass would hijack it).
     if !server_ip.to_canonical().is_loopback() {
         let original_gateway = gateway.gateway_ip;
         let args = match server_ip {
@@ -2573,7 +2616,7 @@ fn platform_setup_commands(
                 gateway.interface_name.clone(),
             ],
         };
-        cmds.push(SetupCommand::fatal(RouteId::ServerBypass, SystemTool::Route, args));
+        cmds.insert(0, SetupCommand::fatal(RouteId::ServerBypass, SystemTool::Route, args));
     }
 
     cmds

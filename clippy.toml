@@ -17,7 +17,7 @@ reason = "Route setup must go through `Routing::install`, so unit tests mock it 
 
 [[disallowed-methods]]
 path = "tun_engine::routing::teardown_routes"
-reason = "Route teardown must go through `Routing::Installed`'s Drop, so unit tests mock it instead of shelling out to real `netsh` (see the Bridge trait-contract enforcement comment above and docs/contributing/architecture/test-isolation.md). Only `SystemRoutes::drop` in tun-engine and `recover_routes` may call this."
+reason = "Route teardown must go through the `Routing::Splits` and `Routing::Bypass` guards' Drop, so unit tests mock it instead of shelling out to real `netsh` (see the Bridge trait-contract enforcement comment above and docs/contributing/architecture/test-isolation.md). Only install's rollback in tun-engine may call this."
 
 # System tools — spawn by absolute path --------------------------------------------------------------------------------
 #

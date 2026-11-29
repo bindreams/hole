@@ -22,10 +22,11 @@ identifies the step that is stuck.
 | `AcquireProxy`    | Wait for the proxy-manager lock                                                                                                          |
 | `PersistTarget`   | Record the session event in the target file                                                                                              |
 | `RestoreDns`      | Restore the operating system's DNS configuration                                                                                         |
-| `TearDownRoutes`  | Delete the installed routes, while the TUN device is still open                                                                          |
+| `TearDownSplits`  | Delete the split routes, while the TUN device is still open                                                                              |
 | `StopEngine`      | Shut down the TUN dispatcher: close the device, cancel the connection handlers                                                           |
 | `ReapPlugins`     | Reap the plugin processes                                                                                                                |
 | `StopProxy`       | Stop the Shadowsocks task                                                                                                                |
+| `TearDownBypass`  | Delete the server bypass route, now that the proxy dials the server no more                                                              |
 | `SettleCover`     | Release the covers (the transient cover of a pending start, or the standing one), and take the post-teardown firewall and NDIS snapshots |
 | `CloseEtw`        | Close the ETW consumer                                                                                                                   |
 | `DropResources`   | Drop the liveness lock, the shutdown token and the proxy manager                                                                         |

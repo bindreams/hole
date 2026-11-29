@@ -51,16 +51,20 @@ file: layers.svg
 
 A start builds a `Session` ({src}`crates/bridge/src/session.rs`). Every acquisition is recorded in it the moment it
 exists, so a failure anywhere in the start, a stop and a health-check give-up all end in the same `Session::teardown`.
-The field order of `Session` is the release order. The routes go before the TUN device that carries them, because
-closing the device removes its routes and a later delete of them fails.
+The field order of `Session` is the release order.
 
 1. `dns`: the resolver steering, undone first so queries still in flight leave by the restored path.
-1. `routes`: removed by RAII, while the TUN device they name is still open. A connection that uses the TUN's address
-   cannot then leave by another interface: Windows sends strong-host by default, and macOS limits the route lookup to
-   the interface that owns the source address, finds no route there, and fails the send.
+1. `splits`: the split routes, removed by RAII while the TUN device they name is still open. On Windows closing the
+   device removes its routes, and a later delete of them fails; on macOS a later delete names no interface and could
+   remove another owner's route to the same prefix. A connection that uses the TUN's address cannot then leave by
+   another interface: Windows sends strong-host by default, and macOS limits the route lookup to the interface that owns
+   the source address, finds no route there, and fails the send.
 1. `dispatcher`: closes the TUN device and cancels the connection handlers.
 1. `plugins`: the plugin chain, then a reap of the plugin processes by their recorded identity.
 1. `proxy`: the Shadowsocks client, stopped with `stop().await`.
+1. `bypass`: the server's host route, removed once the proxy dials the server no more, so a split that outlived its
+   delete cannot carry the proxy's connections back into the TUN ([route
+   ownership](route-ownership.md#the-bypass-goes-in-first-and-comes-out-last)).
 1. `lockdown`: the [standing kill-switch cover](kill-switch.md). `Session::teardown` does not release it: it hands the
    cover back still in force, after the routes are gone, and the caller releases it or lets go of it, so the cover's
    persistent filters can outlive the routes.
@@ -82,8 +86,8 @@ them:
 The reason is test isolation: a unit test that reached the real `netsh`, `route` or `pfctl` would change the machine it
 runs on, so tests substitute a mock. [The seams](test-isolation.md) is the full contract and says what keeps it closed.
 
-Resource guards are RAII: a `Routing::Installed` removes its routes on drop and a `Routing::Cover` removes its block on
-drop, with the one exception that a cover can be *disarmed*, which leaves the block in force while the process lets go
+Resource guards are RAII: a `Routing::Splits` or `Routing::Bypass` removes its routes on drop and a `Routing::Cover`
+removes its block on drop, with the one exception that a cover can be *disarmed*, which leaves the block in force while the process lets go
 of it (see [the kill switch](kill-switch.md)).
 
 Cancellation is cooperative; see [cancellation and teardown](cancellation.md).

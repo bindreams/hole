@@ -883,7 +883,7 @@ pub fn init_dual(
     // the file.
     //
     // The FILE appender is `lossy(false)`: the proxy-stop teardown burst
-    // (SystemRoutes::drop sequence: route commands, state-file clear) must
+    // (the route guards' drops: route commands, state-file clear) must
     // never be silently truncated, or `bridge.log`
     // loses the diagnostic for a teardown that broke the user's network.
     // Trade-off: a wedged disk (full filesystem, OneDrive sync stall, AV scan)

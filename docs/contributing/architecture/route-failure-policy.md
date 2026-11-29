@@ -69,7 +69,7 @@ things and nothing else; its doc comment is the source of truth.
 1. It clears the persisted record only once nothing is left unconfirmed. A command whose fate is unknown stays recorded for
    the next start to retry. That includes a command that could not be spawned, even though it certainly did not run: see
    [checkpointing](route-ownership.md#checkpointing).
-1. It returns `Err(RoutingError::RouteSetup)`. No `SystemRoutes` guard is built, so no caller can report the tunnel up.
+1. It returns `Err(RoutingError::RouteSetup)`. No route guard is built, so no caller can report the tunnel up.
 
 A command that ran but did not confirm is the same failure. If `setup_routes` finishes without error but fewer routes are
 confirmed than `planned_routes(server_ip)` lists, `install_with` rolls back and returns `Err` too. A partial tunnel is

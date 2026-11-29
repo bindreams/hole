@@ -19,10 +19,11 @@ loopback server has no bypass, and `planned_routes` leaves it out.
 
 A delete command could in principle say "delete this route only if it is mine". No macOS command can, and a Windows
 delete can only narrow itself (see the tabs), so *provenance*, the record of what this run installed, is the handle the
-code relies on. It also outlives the interface: the device of a crashed run is gone. A stop releases the routes before
-the {term}`TUN` device that carries them (see [what one connect holds](overview.md#what-one-connect-holds)), because
-closing the device removes its routes with it and a delete that names the closed device fails, which leaves the route
-recorded.
+code relies on. It also outlives the interface: the device of a crashed run is gone. A stop deletes the split routes
+before it closes the {term}`TUN` device that carries them (see [what one connect holds](overview.md#what-one-connect-holds)).
+On Windows closing the device removes its routes with it, so a later delete that names the closed device fails and the
+route stays recorded. On macOS a split delete names no interface, so one issued after the utun closed could remove
+another owner's route to the same prefix.
 
 ````{tab-set}
 ---
@@ -62,6 +63,19 @@ oracle below use fixed `route(8)` output as their fixture.
 ```
 ````
 
+## The bypass goes in first and comes out last
+
+The proxy already runs when the routes go in, and still runs while the splits come out. A split in the table without the
+bypass would capture the proxy's own connections to the server and send them back into the TUN. So `install` adds the
+bypass first, and a bypass that fails to go in fails the install before any split is added. A successful install returns
+one guard per kind (`InstalledRoutes`): the splits' guard, dropped while the TUN is still open, and the bypass's, dropped
+after the proxy has stopped. The stop always attempts the bypass delete then, whatever became of the splits. Both guards
+narrow one record, and the one that empties it removes the file.
+
+The rollback of a failed install runs while the proxy still runs, so it deletes the bypass only once no split is still
+recorded, and otherwise keeps it recorded for the next start. Crash recovery and the sweep before an install run with no
+proxy of the recorded session, and delete the bypass after the splits regardless.
+
 ## The record
 
 `bridge-routes.json` is a {src}`RouteState <crates/tun-engine/src/routing/state.rs>` in a `VersionedFile` of role
@@ -86,10 +100,8 @@ in a crash, `installed` names at most one route more than the table confirms: th
 that fails stops the install before the command runs, since a mutation Hole could not record is not run. Teardown and
 recovery have no pre-write: they rewrite the record after each command, narrowing it. A route is dropped from the record
 only once its delete is confirmed gone ([what counts as gone](#what-counts-as-gone)); one that is not confirmed, or whose
-command fails to spawn, stays recorded so the next start retries it, and nothing after it is skipped except the server
-bypass. A stop's teardown deletes the bypass only once no split is still recorded, and otherwise keeps it recorded: the
-proxy still runs, and a split left without the bypass would carry the proxy's connections to the server back into the
-TUN.
+command fails to spawn, stays recorded so the next start retries it, and nothing after it is skipped, except the bypass
+delete of a rollback ([the bypass goes in first and comes out last](#the-bypass-goes-in-first-and-comes-out-last)).
 
 A setup command that fails to spawn is the one case where the record is left naming a route Hole never installed. The
 pre-command write has already named the id, and `setup_routes` corrects the record after a failed command only when the
