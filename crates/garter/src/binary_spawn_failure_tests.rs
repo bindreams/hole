@@ -147,6 +147,7 @@ fn may_have_started_from(fate: ChildFate, wrapper_elevated: bool, cause: std::io
         fate,
         wrapper_elevated,
         source: Box::new(Error::Io(cause)),
+        unreaped: None,
     }
 }
 

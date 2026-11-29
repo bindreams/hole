@@ -1,7 +1,5 @@
 use super::*;
 
-use cosca::identity::Resolved;
-
 #[skuld::test]
 fn the_death_watch_returns_when_a_live_predecessor_exits() {
     // Waiting on an external process's exit is the sanctioned timing exception.
@@ -14,33 +12,58 @@ fn the_death_watch_returns_when_a_live_predecessor_exits() {
 
     // The precondition the whole pid-reuse duty rests on, asserted rather than
     // assumed: a child that died early would otherwise steer this into the
-    // vacuous `Gone` arm.
-    let Resolved::Found(predecessor) = cosca::Process::from_pid(pid) else {
+    // vacuous `Ok(None)` arm.
+    let Ok(Some(predecessor)) = cosca::Process::open_pid(pid) else {
         panic!("the predecessor must be alive when its identity is read");
     };
     child.release();
 
     let mut out = Vec::new();
-    handshake_then_wait(pid, Resolved::Found(predecessor), &mut out).expect("the death watch must return Ok");
+    handshake_then_wait(pid, Ok(Some(predecessor)), &mut out).expect("the death watch must return Ok");
     assert_eq!(out, b"READY\n");
 }
 
 #[skuld::test]
 fn a_gone_predecessor_still_completes_the_handshake() {
     let mut out = Vec::new();
-    handshake_then_wait(4242, Resolved::Gone, &mut out).expect("a gone predecessor is nothing to wait for");
+    handshake_then_wait(4242, Ok(None), &mut out).expect("a gone predecessor is nothing to wait for");
     assert_eq!(out, b"READY\n");
 }
 
 #[skuld::test]
 fn an_unassessable_predecessor_still_completes_the_handshake() {
-    // Treating this as an error would never print READY, so the predecessor's
-    // `read_line` would never return and the handoff would break. Treating it
-    // as `Found` is not even expressible — `Unknown` carries no `Process`.
+    // Reported and treated as nothing to wait for, not returned as an error.
+    let unassessable = cosca::error::Error::Unassessable {
+        detail: "access denied".into(),
+        source: None,
+    };
     let mut out = Vec::new();
-    handshake_then_wait(4242, Resolved::Unknown, &mut out)
+    handshake_then_wait(4242, Err(unassessable), &mut out)
         .expect("an unassessable predecessor must not fail the handoff");
     assert_eq!(out, b"READY\n");
+}
+
+#[skuld::test]
+fn an_open_that_failed_otherwise_is_returned_after_the_handshake() {
+    let unsupported = cosca::error::Error::Unsupported {
+        op: "open".into(),
+        platform: "test",
+        detail: "no mechanism".into(),
+    };
+    let mut out = Vec::new();
+    let error = handshake_then_wait(4242, Err(unsupported), &mut out)
+        .expect_err("an open that failed for another reason than an unassessable process is an error");
+    assert!(
+        matches!(
+            error.get_ref().and_then(|e| e.downcast_ref::<cosca::error::Error>()),
+            Some(cosca::error::Error::Unsupported { .. })
+        ),
+        "the open's own error is returned: {error:?}"
+    );
+    assert_eq!(
+        out, b"READY\n",
+        "READY is printed first, so the predecessor's handoff completes"
+    );
 }
 
 // Successor handoff: a relaunch reproduces the predecessor's window state using

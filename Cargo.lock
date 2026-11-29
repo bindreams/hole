@@ -1235,10 +1235,11 @@ dependencies = [
 
 [[package]]
 name = "cosca"
-version = "0.6.0"
+version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ba63ea6bb20dd28d6337e203f75fee133435ee858e7822f19496fce57e6a44e"
+checksum = "ad6e5e034d75a52394c10d83ed4a7266e5fa03a0111ab1d3f3f5893a914b8e2b"
 dependencies = [
+ "backon",
  "event-listener",
  "exacl",
  "getrandom 0.4.2",

@@ -554,7 +554,7 @@ pub(crate) async fn wait_and_kill_leftovers(
     what: &str,
 ) -> Result<std::process::ExitStatus, cosca::error::Error> {
     debug_assert_root_unreaped(child, what);
-    match cosca::tokio::Process::from_id(child.id()).wait().await {
+    match watch_unreaped_root(child, (), async |root| root.wait().await).await {
         Ok(()) => kill_tree_reporting(child, what),
         Err(e) => {
             let tree = if cfg!(windows) {
@@ -571,9 +571,43 @@ pub(crate) async fn wait_and_kill_leftovers(
 /// A root that was reaped has a pgid that may name another group, so a tree kill through it is unsafe.
 fn debug_assert_root_unreaped(child: &Child, what: &str) {
     debug_assert!(
-        child.id().exists() != cosca::identity::Existence::Gone,
+        child
+            .id()
+            .is_none_or(|id| id.exists() != cosca::identity::Existence::Gone),
         "{what}: the root was already reaped; its pgid may name an unrelated group"
     );
+}
+
+/// `watch` run on `child`'s root without reaping it. Opened by identity where the child has one; a child whose
+/// identity the OS did not report is opened by pid, which cannot be recycled while the root is unreaped. The root must
+/// be unreaped: one already gone breaks that contract, is reported, and answers `gone`.
+/// `crates/garter/src/binary.rs` holds a copy of this helper; keep the two identical except the report line, which
+/// here is `enote!` because dev-console has no tracing subscriber.
+async fn watch_unreaped_root<T>(
+    child: &cosca::tokio::Child,
+    gone: T,
+    watch: impl AsyncFnOnce(cosca::tokio::Process) -> Result<T, cosca::error::Error>,
+) -> Result<T, cosca::error::Error> {
+    let root = match child.id() {
+        Some(id) => cosca::tokio::Process::open(id)?,
+        None => cosca::tokio::Process::open_pid(child.pid())?,
+    };
+    match root {
+        Some(root) => watch(root).await,
+        None => {
+            debug_assert!(false, "the unreaped root, pid {}, is gone", child.pid());
+            enote!(
+                "{YELLOW}the unreaped root, pid {}, is gone; treating it as exited{RESET}",
+                child.pid()
+            );
+            Ok(gone)
+        }
+    }
+}
+
+/// Whether `child`'s root exits within `timeout`, read without reaping it.
+async fn root_exited_within(child: &Child, timeout: Duration) -> Result<bool, cosca::error::Error> {
+    watch_unreaped_root(child, true, async |root| root.wait_timeout(timeout).await).await
 }
 
 /// Signal-only, so the caller's wait is what reaps. A refusal is reported
@@ -593,8 +627,7 @@ fn kill_tree_reporting(child: &mut Child, what: &str) {
 /// been waited on (see [`wait_and_kill_leftovers`]; asserted in debug builds).
 pub(crate) async fn teardown_grouped(child: &mut Child, role: ChildRole) {
     debug_assert_root_unreaped(child, &format!("{role:?}"));
-    let root = cosca::tokio::Process::from_id(child.id());
-    let exited = match root.wait_timeout(Duration::ZERO).await {
+    let exited = match root_exited_within(child, Duration::ZERO).await {
         Ok(exited) => exited,
         Err(e) => {
             enote!("{YELLOW}{role:?} exit could not be watched ({e}){RESET}");
@@ -613,7 +646,7 @@ pub(crate) async fn teardown_grouped(child: &mut Child, role: ChildRole) {
             enote!("{YELLOW}{role:?} did not receive the cooperative signal: {e}{RESET}");
         }
         // Class-2 bound: out-of-process exit that may never come.
-        match root.wait_timeout(GRACE_TIMEOUT).await {
+        match root_exited_within(child, GRACE_TIMEOUT).await {
             Ok(true) => {}
             Ok(false) => {
                 debug_assert_eq!(grace_timeout_action(role, Os::host()), GraceTimeoutAction::HardKill)

@@ -115,6 +115,7 @@ pub(crate) fn spawn_failure_text(error: &cosca::error::Error) -> String {
             fate,
             wrapper_elevated: false,
             source,
+            ..
         } => match fate {
             ChildFate::Reaped | ChildFate::Killed | ChildFate::Gone => source.to_string(),
             ChildFate::Running { id: None } if exec_refused_the_program(source) => source.to_string(),
@@ -332,7 +333,7 @@ impl ChainPlugin for BinaryPlugin {
         })?;
 
         if let Some(sink) = &self.pid_sink {
-            sink(child.id().pid());
+            sink(child.pid());
         }
 
         let stderr = child.stderr().expect("stderr was piped");
@@ -942,19 +943,43 @@ pub(crate) async fn root_exit_watch_within(
     }
 }
 
+/// `watch` run on `child`'s root without reaping it. Opened by identity where the child has one; a child whose
+/// identity the OS did not report is opened by pid, which cannot be recycled while the root is unreaped. The root must
+/// be unreaped: one already gone breaks that contract, is reported, and answers `gone`.
+/// `crates/dev-console/src/supervise.rs` holds a copy of this helper; keep the two identical except the report line,
+/// which there is `enote!` because dev-console has no tracing subscriber.
+async fn watch_unreaped_root<T>(
+    child: &cosca::tokio::Child,
+    gone: T,
+    watch: impl AsyncFnOnce(cosca::tokio::Process) -> Result<T, cosca::error::Error>,
+) -> Result<T, cosca::error::Error> {
+    let root = match child.id() {
+        Some(id) => cosca::tokio::Process::open(id)?,
+        None => cosca::tokio::Process::open_pid(child.pid())?,
+    };
+    match root {
+        Some(root) => watch(root).await,
+        None => {
+            debug_assert!(false, "the unreaped root, pid {}, is gone", child.pid());
+            tracing::warn!(pid = child.pid(), "the unreaped root is gone; treating it as exited");
+            Ok(gone)
+        }
+    }
+}
+
 impl PluginTree for cosca::tokio::Child {
     fn containment(&self) -> Containment {
         cosca::tokio::Child::containment(self)
     }
 
     async fn wait_root_exit(&self) -> Result<(), cosca::error::Error> {
-        let pidfd_watch = cosca::tokio::Process::from_id(self.id()).wait().await;
-        root_exit_watch(self.id().pid(), pidfd_watch).await
+        let pidfd_watch = watch_unreaped_root(self, (), async |root| root.wait().await).await;
+        root_exit_watch(self.pid(), pidfd_watch).await
     }
 
     async fn wait_root_exit_within(&self, grace: std::time::Duration) -> Result<bool, cosca::error::Error> {
-        let pidfd_watch = cosca::tokio::Process::from_id(self.id()).wait_timeout(grace).await;
-        root_exit_watch_within(self.id().pid(), grace, pidfd_watch).await
+        let pidfd_watch = watch_unreaped_root(self, true, async |root| root.wait_timeout(grace).await).await;
+        root_exit_watch_within(self.pid(), grace, pidfd_watch).await
     }
 
     fn terminate(&self) -> Result<(), cosca::error::Error> {
@@ -995,7 +1020,14 @@ impl PluginTree for cosca::tokio::Child {
     /// the reap is therefore not retried by the drop.
     fn disarm(&mut self) {
         if kill_tree_addresses_a_releasable_id(self.containment()) {
-            self.detach();
+            // cosca's detach fails only for a Job Object, and no containment on this branch is one.
+            if let Err(e) = self.detach() {
+                debug_assert!(false, "a non-job disarm cannot fail: {e}");
+                tracing::warn!(
+                    error = &e as &dyn std::error::Error,
+                    "the plugin's tree could not be detached"
+                );
+            }
         }
     }
 }

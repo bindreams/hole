@@ -84,6 +84,7 @@ trybuild = { workspace = true }
 hole-test-observability = { path = "../test-observability" }
 log = "0.4"
 tokio = { version = "1", features = ["test-util"] }
-garter = { path = "../garter" }
+# `test_utils::WaitableWriter`: the update marker tests capture log output with it.
+garter = { path = "../garter", features = ["test-utils"] }
 # `withdrawals` tests: sign list fixtures with a key pair generated per test.
 minisign = "0.10"

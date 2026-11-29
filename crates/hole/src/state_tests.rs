@@ -18,7 +18,7 @@ fn marker_naming(driver: cosca::identity::ProcessIdRecord) -> MarkerInfo {
 // CutoverDecision =====================================================================================================
 
 fn present() -> Marker {
-    Marker::Present(sample_marker())
+    Marker::Present(cosca::identity::ProcessId::current())
 }
 
 #[skuld::test]
@@ -494,7 +494,7 @@ fn test_link(socket_path: PathBuf, self_heal: SelfHealHook) -> BridgeLink {
 
 /// A driver-liveness stub reporting a fixed `Liveness` regardless of the marker.
 fn liveness_stub(a: cosca::identity::Liveness) -> DriverLiveness {
-    std::sync::Arc::new(move |_m: &MarkerInfo| a)
+    std::sync::Arc::new(move |_id| a)
 }
 
 /// A `BridgeLink` with an explicit service-log dir AND a stubbed driver liveness.
@@ -858,6 +858,44 @@ async fn update_failed_clears_when_marker_gone() {
         link.cell().snapshot().error.is_none(),
         "resolved cutover retracts the failure"
     );
+}
+
+/// A wedged cutover (bridge unreachable) under a marker whose driver record cosca refuses, read through the production
+/// driver liveness: a driver nothing can assess would hold the mask for good, so the failure must surface instead.
+async fn assert_wedge_surfaces_failure(case: &str, dir: &std::path::Path) {
+    let link = super::BridgeLink::with_service_log_dir_and_liveness(
+        "/nonexistent/socket".into(),
+        dir.to_path_buf(),
+        noop_hook(),
+        super::production_driver_liveness(),
+    );
+    link.cell().commit(true);
+    let _ = link.send(BridgeRequest::Status).await;
+    let s = link.cell().snapshot();
+    assert!(
+        !s.running && s.error.as_deref() == Some(super::UPDATE_FAILED),
+        "{case}: a wedged cutover whose driver this build cannot read must report the failed update; got {s:?}"
+    );
+}
+
+// The previous release stamps its driver at an identity-record version this build refuses.
+#[skuld::test]
+async fn wedge_with_a_driver_record_of_another_version_surfaces_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let previous = r#"{"version":3,"driver":{"v":1,"platform":"windows","pid":4242,"token":"133700000000000000"}}"#;
+    std::fs::write(dir.path().join(hole_common::update_marker::MARKER_FILE), previous).unwrap();
+    assert_wedge_surfaces_failure("record v1", dir.path()).await;
+}
+
+#[skuld::test]
+async fn wedge_with_a_driver_record_whose_pid_names_no_process_surfaces_failure() {
+    let mut driver = cosca::identity::ProcessId::current()
+        .to_record()
+        .expect("persist this process's identity");
+    driver.pid = 0;
+    let dir = tempfile::tempdir().unwrap();
+    hole_common::update_marker::claim(dir.path(), &marker_naming(driver), None).unwrap();
+    assert_wedge_surfaces_failure("pid 0", dir.path()).await;
 }
 
 // reload_if_running Status leg also surfaces the wedge.
@@ -1280,35 +1318,18 @@ async fn a_swept_marker_retracts_the_failed_update() {
     );
 }
 
-// The driver-liveness resolver's refusals =============================================================================
-
-#[cfg(target_os = "windows")]
-#[skuld::test]
-fn a_driver_record_from_a_foreign_platform_is_unassessed() {
-    // Restorable-looking, but refused by `ProcessId::try_from` — so the probe
-    // has nothing to assess. A fallback to the record's bare pid would answer
-    // Alive or Dead; the resolver answers `Unknown`.
-    let mut driver = cosca::identity::ProcessId::current()
-        .to_record()
-        .expect("persist this process's identity");
-    driver.platform = cosca::identity::Platform::Other("plan9".into());
-
-    assert_eq!(
-        (super::production_driver_liveness())(&marker_naming(driver)),
-        cosca::identity::Liveness::Unknown
-    );
-}
+// The driver-liveness resolver ========================================================================================
 
 #[cfg(not(target_os = "windows"))]
 #[skuld::test]
 fn off_windows_the_driver_is_always_unassessed() {
-    // The fixture genuinely restores and names a certainly-alive process, which
+    // The identity names a certainly-alive process, which
     // is what makes this falsifiable: drop the `cfg` and the resolver answers
     // Alive. The cfg must stay — on macOS the cutover driver IS the bridge
     // process, which SIGTERMs itself, so a working probe would raise
     // UPDATE_FAILED on every healthy update.
     assert_eq!(
-        (super::production_driver_liveness())(&sample_marker()),
+        (super::production_driver_liveness())(cosca::identity::ProcessId::current()),
         cosca::identity::Liveness::Unknown
     );
 }

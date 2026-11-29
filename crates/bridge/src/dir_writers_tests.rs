@@ -161,16 +161,12 @@ const SOCKET_NAME: &str = "hole-bridge.sock";
 const CRASH_PID: u32 = 4242;
 const CRASH_MARKER_NAME: &str = "crash-bridge-4242.marker";
 
+/// Of this host, so `update_marker::read` restores its driver and answers `Present`.
 fn marker_info() -> MarkerInfo {
     MarkerInfo {
-        driver: cosca::identity::ProcessIdRecord {
-            version: cosca::identity::RECORD_VERSION,
-            platform: cosca::identity::Platform::Windows,
-            pid: 4242,
-            token: 133_700_000_000_000_000,
-            boot_id: None,
-            pid_ns: None,
-        },
+        driver: cosca::identity::ProcessId::current()
+            .to_record()
+            .expect("persist this process's identity"),
     }
 }
 
@@ -182,6 +178,7 @@ fn plugin_record() -> cosca::identity::ProcessIdRecord {
         token: 1,
         boot_id: None,
         pid_ns: None,
+        token_kind: None,
     }
 }
 

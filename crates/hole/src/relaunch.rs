@@ -89,7 +89,7 @@ pub fn await_predecessor() -> std::io::Result<()> {
     };
     // edition 2021: env mutation is still safe-callable.
     std::env::remove_var(AWAIT_ENV);
-    let predecessor = cosca::Process::from_pid(pid);
+    let predecessor = cosca::Process::open_pid(pid);
     handshake_then_wait(pid, predecessor, &mut std::io::stdout())
 }
 
@@ -97,26 +97,25 @@ pub fn await_predecessor() -> std::io::Result<()> {
 /// is an INPUT, so there is no way to reach the `READY` print without having
 /// resolved first — the pid-reuse ordering guard is structural.
 ///
-/// An unassessable predecessor proceeds rather than failing: an `Err` here
-/// returns before `READY` is printed, so the predecessor's `read_line` reports a
-/// broken handshake while the successor launches anyway. Proceeding keeps both
-/// processes agreed on the handover, with the single-instance forward-and-exit
-/// as the fallback.
+/// `READY` is always written first. An unassessable predecessor is reported and
+/// treated as nothing to wait for. Any other error (the open, the wait, or the
+/// handshake write) is returned, for the caller to report before it launches anyway.
 fn handshake_then_wait<W: std::io::Write>(
     pid: cosca::identity::RawPid,
-    predecessor: cosca::identity::Resolved<cosca::Process>,
+    predecessor: Result<Option<cosca::Process>, cosca::error::Error>,
     out: &mut W,
 ) -> std::io::Result<()> {
     writeln!(out, "{READY}")?;
     out.flush()?;
     match predecessor {
-        cosca::identity::Resolved::Found(p) => p.wait().map_err(std::io::Error::other),
-        cosca::identity::Resolved::Gone => Ok(()),
-        cosca::identity::Resolved::Unknown => {
+        Ok(Some(p)) => p.wait().map_err(std::io::Error::other),
+        Ok(None) => Ok(()),
+        Err(cosca::error::Error::Unassessable { .. }) => {
             // No subscriber exists yet, and stdout carries the handshake.
             eprintln!("hole: predecessor pid {pid} could not be assessed; proceeding");
             Ok(())
         }
+        Err(e) => Err(std::io::Error::other(e)),
     }
 }
 

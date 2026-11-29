@@ -21,6 +21,7 @@
 
 use crate::plugin_state::{self, PluginState};
 use cosca::identity::{ProcessId, Resolved};
+use hole_common::identity_record::RecordVerdict;
 use std::path::Path;
 use util::versioned_file::Loaded;
 
@@ -64,7 +65,8 @@ pub(crate) fn reap_loaded(loaded: Loaded<PluginState>, state_dir: &Path) {
         loaded,
         state_dir,
         |record| ProcessId::try_from(record),
-        |id| cosca::Process::from_id(id).kill(),
+        // `None`: no process has the identity any more, so it is gone.
+        |id| cosca::Process::open(id)?.map_or(Ok(()), |process| process.kill()),
     );
 }
 
@@ -120,20 +122,19 @@ pub(crate) fn reap_loaded_with(
     let mut accounted = Vec::new();
     let mut all_accounted = true;
     for record in &state.plugins {
-        let id = match restore(record) {
-            Err(e) if settles_the_record(&e) => {
-                // Accounted: a foreign-platform / foreign-boot-session record can
-                // never name a killable process on this host, so keeping the file
-                // for it would litter forever.
+        let id = match RecordVerdict::of(restore(record)) {
+            RecordVerdict::Valid(id) => id,
+            RecordVerdict::Refused(e) => {
+                // Accounted: no attempt here restores the record, so keeping the file for it would litter forever.
                 tracing::error!(
                     pid = record.pid,
                     error = &e as &dyn std::error::Error,
-                    "recorded plugin identity cannot be restored on this host; nothing here can name it"
+                    "recorded plugin identity is a record this build cannot read (an earlier release's format, another platform or boot, or an invalid pid); it is dropped without a kill"
                 );
                 accounted.push(record.clone());
                 continue;
             }
-            Err(e) => {
+            RecordVerdict::Transient(e) => {
                 // Unaccounted: the refusal is about THIS HOST, not the record, so
                 // the record may still name a live plugin holding a server
                 // connection and a local port.
@@ -145,14 +146,23 @@ pub(crate) fn reap_loaded_with(
                 );
                 continue;
             }
-            Ok(id) => id,
+            RecordVerdict::Unrecognised(e) => {
+                // Unaccounted: nothing says the record names nothing, so it may name a live plugin.
+                all_accounted = false;
+                tracing::warn!(
+                    pid = record.pid,
+                    error = &e as &dyn std::error::Error,
+                    "recorded plugin identity failed to restore with an error this build does not classify; keeping the file"
+                );
+                continue;
+            }
         };
 
-        // Diagnostic only. `Process::kill` answers `Ok` for a killed process,
-        // for a recycled pid it deliberately spared, and for one already gone,
-        // so the return value alone collapses three outcomes into one. A race
-        // between this read and the kill can mislabel a log line and can never
-        // misroute a kill — the kill is cosca's own identity-checked call.
+        // Diagnostic only. `kill` answers `Ok` for a killed process, for a
+        // recycled pid it spared, and for one already gone, so its return
+        // value alone collapses three outcomes into one. A race between this
+        // read and the kill can mislabel a log line and can never misroute a
+        // kill — the kill is cosca's own identity-checked call.
         let observation = observe(id);
         match kill(id) {
             Ok(()) => {
@@ -192,34 +202,6 @@ pub(crate) fn reap_loaded_with(
             file = plugin_state::STATE_FILE_NAME,
             "keeping the unaccounted records in the plugin state file for the next start"
         );
-    }
-}
-
-/// Whether a failed restore SETTLES the record: the refusal is about the
-/// record's own contents, so no later start on this host could restore it and
-/// keeping the file for it would litter forever.
-///
-/// `ScopeUnreadable` is the one record error that is not about the contents —
-/// this host's boot session momentarily could not be read, raised before the
-/// record is validated at all — so an otherwise perfectly restorable record
-/// lands here. It, and any error that is not a record error, leave the record
-/// unsettled. Both `Error` and `RecordErrorKind` are `#[non_exhaustive]`; a kind
-/// cosca adds later reads as unsettled, which keeps the file rather than
-/// forgetting a live plugin.
-fn settles_the_record(e: &cosca::error::Error) -> bool {
-    use cosca::error::RecordErrorKind as K;
-    match e {
-        cosca::error::Error::IdentityRecord { kind, .. } => matches!(
-            kind,
-            K::UnknownVersion
-                | K::ForeignPlatform
-                | K::InvalidPid
-                | K::ForeignBootSession
-                | K::MissingBootSession
-                | K::ForeignPidNamespace
-                | K::MissingPidNamespace
-        ),
-        _ => false,
     }
 }
 

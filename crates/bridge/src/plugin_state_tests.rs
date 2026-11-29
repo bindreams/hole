@@ -15,6 +15,7 @@ fn synthetic(pid: u32, token: u64) -> ProcessIdRecord {
         token,
         boot_id: None,
         pid_ns: None,
+        token_kind: None,
     }
 }
 
@@ -155,6 +156,7 @@ fn wire_form_pins_the_token_as_a_decimal_string() {
             token: 133_700_000_000_000_000,
             boot_id: None,
             pid_ns: None,
+            token_kind: None,
         },
         None,
     )

@@ -91,7 +91,7 @@ pub fn spawn_actor(
         // never ran.
         let mut child = windows::spawn_suspended_child(&staged, target_version)?;
         let pid = child.id();
-        let record = windows::record_spawned_driver(log_dir, cosca::Process::from_pid(pid));
+        let record = windows::record_spawned_driver(log_dir, cosca::identity::ProcessId::of(pid));
         windows::record_resume_or_kill(&mut child, record, || windows::resume_main_thread(pid))?;
         // Dropping `child` closes our handle without killing the now-running process.
         Ok(())
@@ -150,12 +150,12 @@ mod windows {
     /// verify.
     pub(super) fn record_spawned_driver(
         log_dir: &std::path::Path,
-        child: cosca::identity::Resolved<cosca::Process>,
+        child: cosca::identity::Resolved<cosca::identity::ProcessId>,
     ) -> std::io::Result<()> {
         let cosca::identity::Resolved::Found(child) = child else {
             return Err(std::io::Error::other("could not resolve the cutover child's identity"));
         };
-        let record = child.id().to_record().map_err(std::io::Error::other)?;
+        let record = child.to_record().map_err(std::io::Error::other)?;
         hole_common::update_marker::stamp_driver(log_dir, &record)
     }
 

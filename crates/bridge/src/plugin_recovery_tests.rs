@@ -48,6 +48,38 @@ fn the_reap_kills_the_recorded_process() {
     );
 }
 
+/// A plugin the stop has just ended is still exiting when the reap runs, and Windows refuses `TerminateProcess` on a
+/// process that is already exiting. The reap accounts for it as for one it killed.
+#[cfg(windows)]
+#[skuld::test]
+fn the_reap_accounts_for_a_plugin_whose_exit_has_begun() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = EchoChild::spawn();
+    plugin_state::append_record(dir.path(), child.record(), None).unwrap();
+    let hold = child.terminate_and_hold_exit();
+    assert!(
+        !child.is_signalled(),
+        "precondition: the child's exit has not completed"
+    );
+
+    let log = captured(|| reap_recorded_plugins(dir.path()));
+    drop(hold);
+
+    assert!(
+        log.contains("observation=\"match\""),
+        "precondition: the reap found the exiting process as itself; got:\n{log}"
+    );
+    assert!(
+        !state_file_exists(dir.path()),
+        "the record of a plugin whose exit has begun must be removed; got:\n{log}"
+    );
+    assert!(
+        !log.contains("WARN"),
+        "accounting for an exiting plugin is not a failure; got:\n{log}"
+    );
+    child.release_and_wait();
+}
+
 #[skuld::test]
 fn the_reap_spares_a_recycled_pid() {
     // A genuinely recycled pid is "same pid, different start token", and the
@@ -88,13 +120,43 @@ fn an_unrestorable_record_is_not_killed() {
 
     assert!(
         child.echoes(),
-        "a record that does not restore names no killable process: the child stopped answering"
+        "a record this build cannot read is not killed: the child stopped answering"
     );
     let pid = child.pid();
     assert!(
         log.contains("plan9") && log.contains(&pid.to_string()),
         "the rejected record must be reported for pid {pid}; got:\n{log}"
     );
+}
+
+#[skuld::test]
+fn a_record_from_the_previous_release_is_dropped_without_a_kill() {
+    // 0.6.0, 0.7.0 and 0.7.1 write the same schema-2 file with cosca's identity record at version 1, which this build
+    // cannot read.
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = EchoChild::spawn();
+    let live = child.record();
+    let previous = format!(
+        r#"{{"version":2,"plugins":[{{"v":1,"platform":"{}","pid":{},"token":"{}"}}]}}"#,
+        live.platform.as_str(),
+        live.pid,
+        live.token
+    );
+    std::fs::write(dir.path().join(plugin_state::STATE_FILE_NAME), previous).unwrap();
+    let loaded = recorded(dir.path());
+    assert!(
+        matches!(loaded.as_slice(), [r] if r.version == 1 && r.pid == live.pid && r.token == live.token),
+        "precondition: the file loads as current with the live child's version-1 record; got {loaded:?}"
+    );
+
+    let log = captured(|| reap_recorded_plugins(dir.path()));
+
+    assert!(child.echoes(), "a record this build cannot read is not killed");
+    assert!(
+        !state_file_exists(dir.path()),
+        "a record this build cannot read is dropped; got:\n{log}"
+    );
+    child.release_and_wait();
 }
 
 // Dispositions: only a reap that accounted for every record may delete the file =======================================
@@ -226,17 +288,30 @@ fn a_failed_kill_keeps_the_file() {
 }
 
 #[skuld::test]
-fn an_unreadable_boot_session_keeps_the_file_where_a_foreign_record_clears_it() {
+fn a_transient_or_unrecognised_restore_keeps_the_file_where_a_refused_one_clears_it() {
     // `ScopeUnreadable` is the one record error that is not about the record's
     // contents: this host's own boot session could not be read, and cosca raises
     // it BEFORE validating the record, so a perfectly restorable record lands
     // here. Folding it in with the permanently-foreign kinds deletes the file and
-    // leaks a live plugin untraceably. Only Linux can raise it for real, so the
-    // restore is injected; the foreign-platform kind is the control.
-    for (kind, keep) in [
-        (cosca::error::RecordErrorKind::ScopeUnreadable, true),
-        (cosca::error::RecordErrorKind::ForeignPlatform, false),
-    ] {
+    // leaks a live plugin untraceably. An error this build does not classify says
+    // nothing about the record either. Only Linux can raise the first for real and
+    // no cosca restore raises the second, so the restore is injected; the
+    // foreign-platform kind is the control.
+    type MakeError = fn() -> cosca::error::Error;
+    let cases: [(&str, MakeError, bool); 3] = [
+        (
+            "ScopeUnreadable",
+            || record_error(cosca::error::RecordErrorKind::ScopeUnreadable),
+            true,
+        ),
+        ("not a record error", unassessable, true),
+        (
+            "ForeignPlatform",
+            || record_error(cosca::error::RecordErrorKind::ForeignPlatform),
+            false,
+        ),
+    ];
+    for (case, error, keep) in cases {
         let dir = tempfile::tempdir().unwrap();
         let record = seed_state_file(dir.path());
         let state = plugin_state::PluginState { plugins: vec![record] };
@@ -244,14 +319,14 @@ fn an_unreadable_boot_session_keeps_the_file_where_a_foreign_record_clears_it() 
         reap_loaded_with(
             Loaded::Current { value: state, found: 2 },
             dir.path(),
-            |_| Err(record_error(kind)),
+            |_| Err(error()),
             |_| panic!("a record that did not restore must never reach the kill"),
         );
 
         assert_eq!(
             state_file_exists(dir.path()),
             keep,
-            "{kind:?} must {} the state file",
+            "{case} must {} the state file",
             if keep { "keep" } else { "clear" }
         );
     }
@@ -311,6 +386,7 @@ fn synthetic_record(pid: u32) -> cosca::identity::ProcessIdRecord {
         token: u64::from(pid),
         boot_id: None,
         pid_ns: None,
+        token_kind: None,
     }
 }
 

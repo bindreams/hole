@@ -48,11 +48,13 @@ same time. The checkpointing that keeps the record accurate, and what recovery d
 
 ### Plugins
 
-The reap removes a record only for a plugin it accounted for: killed, provably gone, or provably unrestorable on this host
-(a record from another platform or another boot). A record it cannot judge keeps the file, and so do a file that is
-unreadable, from a newer release or corrupt: forgetting a record could leave a plugin running that holds a server
-connection and a local port. A file at an obsolete schema is discarded, which accepts a one-time orphan leak. The same
-reap runs at bridge start, in session teardown, and in the test harness's teardown.
+The reap removes a record only for a plugin it accounted for: killed, provably gone, or a record this build cannot read
+(an earlier release's format, another platform or boot, or an invalid pid), which is dropped without a kill. A record it
+cannot judge keeps the file, and so do a file that is unreadable, from a newer release or corrupt: forgetting a record
+could leave a plugin running that holds a server connection and a local port. A file at an obsolete schema is discarded,
+which accepts a one-time orphan leak. The same reap runs at bridge start, in session teardown, and in the test harness's
+teardown. After updating from 0.6.0, 0.7.0 or 0.7.1 on macOS, a plugin left running by a crashed bridge of that release
+keeps running until the Mac restarts.
 
 ### DNS
 

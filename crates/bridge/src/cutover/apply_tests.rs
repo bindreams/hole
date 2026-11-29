@@ -95,19 +95,12 @@ fn record_spawned_driver_stamps_a_resolved_child() {
     hole_common::update_marker::claim(dir.path(), &sample_marker(), None).unwrap();
     let me = cosca::identity::ProcessId::current();
 
-    windows::record_spawned_driver(
-        dir.path(),
-        cosca::identity::Resolved::Found(cosca::Process::from_id(me)),
-    )
-    .unwrap();
+    windows::record_spawned_driver(dir.path(), cosca::identity::Resolved::Found(me)).unwrap();
 
     let hole_common::update_marker::Marker::Present(got) = hole_common::update_marker::read(dir.path()) else {
         panic!("the stamped marker must be readable");
     };
-    assert_eq!(
-        cosca::identity::ProcessId::try_from(&got.driver).expect("the stamped driver must restore"),
-        me
-    );
+    assert_eq!(got, me);
 }
 
 #[cfg(target_os = "windows")]
@@ -129,7 +122,7 @@ fn record_spawned_driver_refuses_when_the_marker_is_unreadable() {
     // the INITIATOR — the state that reports a failed update on a successful one.
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join(hole_common::update_marker::MARKER_FILE), b"not json").unwrap();
-    let me = cosca::Process::from_id(cosca::identity::ProcessId::current());
+    let me = cosca::identity::ProcessId::current();
 
     assert!(windows::record_spawned_driver(dir.path(), cosca::identity::Resolved::Found(me)).is_err());
 }
