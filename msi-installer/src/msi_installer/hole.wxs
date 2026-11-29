@@ -402,7 +402,9 @@
            would skip re-engagement and run uncovered.
 
            The app is ended after the release, so a release that aborts the
-           uninstall leaves it running.
+           uninstall leaves it running. EndProcesses has no rollback partner:
+           a rollback after it does not restart the app; the person starts it
+           again.
 
            PATH goes last so an aborted release (Return="check") leaves the
            entry intact — PathRemove is deferred with no rollback partner, so

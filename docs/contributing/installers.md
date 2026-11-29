@@ -23,9 +23,12 @@ With Hole running, Windows Installer's uninstall dialog lists the app and the `H
 closes both. If the person declines, or Restart Manager is off, Hole's own actions end both before `RemoveFiles`:
 `BridgeUninstall` (`hole bridge uninstall`) stops the service, and `EndProcesses` (`hole end-processes`, as LocalSystem)
 ends every other process running the installed `hole.exe`, the app of each signed-in user included, elevated or not.
-Restart Manager names the processes using the file, and one is ended if its own image is named `hole.exe`, so a process
-that only holds the file open is left alone. A Hole started while its uninstall runs, or started under another file name,
-is not ended. An upgrade skips `EndProcesses`: the running app relaunches itself on the new version.
+Restart Manager names the processes using the file or a `hole.exe.old-<version>` an in-place update left beside it, and
+one is ended if its own image has one of those names, so a process that only holds the file open is left alone. A process
+Restart Manager names that cannot be opened is left running, and `EndProcesses` logs it and fails; the uninstall goes on.
+A Hole started while its uninstall runs, or started under another file name, is not ended. `EndProcesses` has no
+rollback partner: an uninstall that rolls back after it does not restart the app, and the person starts it again. An
+upgrade skips `EndProcesses`: the running app relaunches itself on the new version.
 
 ### The install, E2E and uninstall run
 
