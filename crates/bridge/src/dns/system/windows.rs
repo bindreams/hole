@@ -41,12 +41,12 @@ use std::io;
 use std::net::IpAddr;
 use std::time::Instant;
 
-use windows::core::{GUID, PCWSTR, PWSTR};
+use windows::core::{GUID, PWSTR};
 use windows::Win32::Foundation::{ERROR_SUCCESS, WIN32_ERROR};
 use windows::Win32::NetworkManagement::IpHelper::{
-    ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToGuid, FreeInterfaceDnsSettings, GetInterfaceDnsSettings,
-    SetInterfaceDnsSettings, DNS_INTERFACE_SETTINGS, DNS_INTERFACE_SETTINGS3, DNS_INTERFACE_SETTINGS_VERSION1,
-    DNS_SETTING_IPV6, DNS_SETTING_NAMESERVER,
+    ConvertInterfaceLuidToGuid, FreeInterfaceDnsSettings, GetInterfaceDnsSettings, SetInterfaceDnsSettings,
+    DNS_INTERFACE_SETTINGS, DNS_INTERFACE_SETTINGS3, DNS_INTERFACE_SETTINGS_VERSION1, DNS_SETTING_IPV6,
+    DNS_SETTING_NAMESERVER,
 };
 use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 
@@ -266,28 +266,9 @@ impl DnsConfiner for RealDnsConfiner {
 /// "wintun" to its GUID. Returns `Ok(None)` when the alias does not match
 /// any adapter — every other failure is `Err`.
 fn alias_to_guid(alias: &str) -> io::Result<Option<GUID>> {
-    let wide: Vec<u16> = alias.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut luid = NET_LUID_LH::default();
-    // SAFETY: `wide` is a NUL-terminated UTF-16 buffer; `luid` is an owned
-    // `NET_LUID_LH` whose address is valid for the call.
-    let rc: WIN32_ERROR = unsafe { ConvertInterfaceAliasToLuid(PCWSTR(wide.as_ptr()), &mut luid) };
-    if rc != ERROR_SUCCESS {
-        // ERROR_INVALID_PARAMETER (87) is what `ConvertInterfaceAliasToLuid`
-        // returns when the alias doesn't match an installed adapter — map
-        // that to `Ok(None)` so a missing alias is skipped silently rather
-        // than erroring.
-        if rc.0 == 87 {
-            return Ok(None);
-        }
-        return Err(io::Error::from_raw_os_error(rc.0 as i32));
-    }
-    let mut guid = GUID::zeroed();
-    // SAFETY: `luid` and `guid` are owned values whose addresses are valid.
-    let rc: WIN32_ERROR = unsafe { ConvertInterfaceLuidToGuid(&luid, &mut guid) };
-    if rc != ERROR_SUCCESS {
-        return Err(io::Error::from_raw_os_error(rc.0 as i32));
-    }
-    Ok(Some(guid))
+    tun_engine::device::identity::alias_luid(alias)?
+        .map(luid_to_guid)
+        .transpose()
 }
 
 /// Resolve a raw interface LUID directly to its GUID — no name lookup, no

@@ -246,21 +246,18 @@ fn reject_macos_on_link(info: GatewayInfo) -> Result<GatewayInfo, GatewayError> 
 /// the OS-name-table oracle for a `Dispatcher`'s `TunIdentity::alias`.
 #[cfg(target_os = "windows")]
 pub fn interface_index_by_name(name: &str) -> std::io::Result<u32> {
-    use windows::core::HSTRING;
     use windows::Win32::Foundation::NO_ERROR;
-    use windows::Win32::NetworkManagement::IpHelper::{ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToIndex};
+    use windows::Win32::NetworkManagement::IpHelper::ConvertInterfaceLuidToIndex;
     use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 
-    let alias = HSTRING::from(name);
-    let mut luid = NET_LUID_LH::default();
-    let err = unsafe { ConvertInterfaceAliasToLuid(&alias, &mut luid) };
-    if err != NO_ERROR {
-        return Err(std::io::Error::other(format!(
-            "ConvertInterfaceAliasToLuid: error {err:?}"
-        )));
-    }
+    let Some(luid) = crate::device::identity::alias_luid(name)? else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("no interface is named '{name}'"),
+        ));
+    };
     let mut index = 0u32;
-    let err = unsafe { ConvertInterfaceLuidToIndex(&luid, &mut index) };
+    let err = unsafe { ConvertInterfaceLuidToIndex(&NET_LUID_LH { Value: luid }, &mut index) };
     if err != NO_ERROR {
         return Err(std::io::Error::other(format!(
             "ConvertInterfaceLuidToIndex: error {err:?}"
