@@ -33,7 +33,8 @@ pub enum Marker {
     Absent,
     /// A marker file EXISTS but its driver cannot be identified — a regular file
     /// that could not be opened, an unparseable body, or a version this build
-    /// does not know. A cutover claim either way.
+    /// does not know, of the marker or of its driver's identity record. A
+    /// cutover claim either way.
     Unreadable,
     /// Whether a marker exists could not be established: the directory did not
     /// open, the name holds something that is not a regular file, or the name
@@ -152,6 +153,15 @@ pub fn read(log_dir: &Path) -> Marker {
 fn marker_of(loaded: Loaded<MarkerInfo>) -> Marker {
     match loaded {
         Loaded::Absent => Marker::Absent,
+        // A driver record of another version than cosca restores names nothing this build can assess, as a marker of
+        // another version does: the previous release stamps one.
+        Loaded::Current { value, .. } if value.driver.version != cosca::identity::RECORD_VERSION => {
+            tracing::warn!(
+                record_version = value.driver.version,
+                "the update marker's driver is an identity record of a version this build does not read"
+            );
+            Marker::Unreadable
+        }
         Loaded::Current { value, .. } => Marker::Present(value),
         Loaded::Obsolete { .. } => Marker::Unreadable,
         Loaded::Newer { .. } => Marker::Unreadable,

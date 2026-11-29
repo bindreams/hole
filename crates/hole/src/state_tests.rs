@@ -860,6 +860,28 @@ async fn update_failed_clears_when_marker_gone() {
     );
 }
 
+// The previous release stamps its driver at an identity-record version this build refuses. A driver nothing can
+// assess holds the mask for good in a wedge, so the marker must surface the failure instead.
+#[skuld::test]
+async fn wedge_with_a_driver_record_of_another_version_surfaces_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let previous = r#"{"version":3,"driver":{"v":1,"platform":"windows","pid":4242,"token":"133700000000000000"}}"#;
+    std::fs::write(dir.path().join(hole_common::update_marker::MARKER_FILE), previous).unwrap();
+    let link = super::BridgeLink::with_service_log_dir_and_liveness(
+        "/nonexistent/socket".into(),
+        dir.path().to_path_buf(),
+        noop_hook(),
+        super::production_driver_liveness(),
+    );
+    link.cell().commit(true);
+    let _ = link.send(BridgeRequest::Status).await;
+    let s = link.cell().snapshot();
+    assert!(
+        !s.running && s.error.as_deref() == Some(super::UPDATE_FAILED),
+        "a wedged cutover whose driver this build cannot read must report the failed update; got {s:?}"
+    );
+}
+
 // reload_if_running Status leg also surfaces the wedge.
 #[skuld::test]
 async fn wedge_via_reload_surfaces_failure() {

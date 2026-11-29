@@ -275,12 +275,24 @@ fn a_regular_marker_file_that_cannot_be_read_is_an_unreadable_claim() {
 }
 
 #[skuld::test]
-fn a_marker_written_by_the_previous_release_reads_present() {
+fn a_marker_written_by_the_previous_release_reads_unreadable() {
+    // The previous release frames the marker as this one does but stamps its driver at identity-record version 1,
+    // which this build cannot restore: a cutover claim whose driver cannot be identified.
     let dir = tempfile::tempdir().unwrap();
     let previous = r#"{"version":3,"driver":{"v":1,"platform":"windows","pid":4242,"token":"133700000000000000"}}"#;
     std::fs::write(dir.path().join(MARKER_FILE), previous).unwrap();
 
-    assert_eq!(present(dir.path()), info(4242));
+    assert!(matches!(read(dir.path()), Marker::Unreadable), "{:?}", read(dir.path()));
+    assert!(is_present(dir.path()), "it is still a cutover claim");
+}
+
+#[skuld::test]
+fn a_driver_record_of_a_newer_version_reads_unreadable() {
+    let dir = tempfile::tempdir().unwrap();
+    let newer = r#"{"version":3,"driver":{"v":99,"platform":"windows","pid":4242,"token":"133700000000000000"}}"#;
+    std::fs::write(dir.path().join(MARKER_FILE), newer).unwrap();
+
+    assert!(matches!(read(dir.path()), Marker::Unreadable), "{:?}", read(dir.path()));
 }
 
 #[cfg(unix)]
@@ -318,8 +330,9 @@ fn stamp_driver_replaces_the_driver_and_leaves_a_readable_marker() {
 
 #[skuld::test]
 fn wire_form_v3() {
-    // This file crosses a privilege boundary and a version boundary; its keys are a contract with the previous
-    // release, which declares `deny_unknown_fields`: exactly `version` and `driver`.
+    // Pins the bytes this release writes. This file crosses a privilege boundary and a version boundary; its keys are
+    // a contract with the previous release, which declares `deny_unknown_fields`: exactly `version` and `driver`. The
+    // driver is cosca's identity record at the version this build restores (2 since cosca 0.7).
     let dir = tempfile::tempdir().unwrap();
     claim(dir.path(), &info(4242), None).unwrap();
 
@@ -330,7 +343,7 @@ fn wire_form_v3() {
         on_disk,
         serde_json::json!({
             "version": 3,
-            "driver": {"v": 1, "platform": "windows", "pid": 4242, "token": "133700000000000000"},
+            "driver": {"v": 2, "platform": "windows", "pid": 4242, "token": "133700000000000000"},
         })
     );
 }
