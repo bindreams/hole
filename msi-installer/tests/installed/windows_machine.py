@@ -180,6 +180,21 @@ class WindowsMachine:
             raw=f"$ network-state.ps1 -What snapshot\n{text}",
         )
 
+    def persistent_routes(self) -> tuple[Route, ...]:
+        """The routes of the persistent store: what Windows adds back to an adapter of the same name when one comes
+        back. The snapshot reads the active store only."""
+        text = self._state("persistent-routes")
+        try:
+            routes = json.loads(text)
+        except json.JSONDecodeError as e:
+            raise MachineReadError(f"network-state.ps1 -What persistent-routes printed no JSON ({e}):\n{text}") from e
+        return tuple(
+            sorted(
+                Route(route["destination"], route["gateway"], route["interface"], f"metric {route['metric']}")
+                for route in routes
+            )
+        )
+
     @contextmanager
     def watch_changes(self) -> Iterator[ChangeWatch]:
         watch = _IpChangeWatch()
