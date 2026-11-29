@@ -24,13 +24,14 @@ pub(crate) enum RoutePresence {
     RoutePresent,
 }
 
-/// Whether a table read confirms the route is gone. A read that failed confirms nothing.
-pub(crate) fn confirms_gone(lookup: &io::Result<RoutePresence>) -> bool {
-    match lookup {
-        Ok(RoutePresence::InterfaceAbsent) => true,
-        Ok(RoutePresence::RouteAbsent) => true,
-        Ok(RoutePresence::RoutePresent) => false,
-        Err(_) => false,
+impl RoutePresence {
+    /// Whether the table, holding this for a route, confirms the route is gone.
+    pub(crate) fn confirms_gone(self) -> bool {
+        match self {
+            RoutePresence::InterfaceAbsent => true,
+            RoutePresence::RouteAbsent => true,
+            RoutePresence::RoutePresent => false,
+        }
     }
 }
 
@@ -44,20 +45,26 @@ pub(crate) fn confirmed_absent(
     if output.status.success() {
         return true;
     }
-    let answer = lookup(target);
-    let gone = confirms_gone(&answer);
-    match &answer {
-        Ok(presence) if gone => info!(
-            ?presence,
-            "the route table no longer holds the route a failed delete names"
-        ),
-        Ok(_) => {}
-        Err(e) => warn!(
-            error = e as &dyn std::error::Error,
-            "the route table could not be read; the route stays recorded"
-        ),
+    match lookup(target) {
+        Ok(presence) => {
+            let gone = presence.confirms_gone();
+            if gone {
+                info!(
+                    ?presence,
+                    "the route table no longer holds the route a failed delete names"
+                );
+            }
+            gone
+        }
+        // A read that failed confirms nothing.
+        Err(e) => {
+            warn!(
+                error = &e as &dyn std::error::Error,
+                "the route table could not be read; the route stays recorded"
+            );
+            false
+        }
     }
-    gone
 }
 
 /// Read the active route table for `target`: whether its interface exists, and whether it holds a route to its

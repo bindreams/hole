@@ -28,13 +28,12 @@ fn exited_with(code: i32) -> Output {
 #[skuld::test]
 fn confirms_gone_answers_per_presence() {
     let cases = [
-        (Ok(RoutePresence::InterfaceAbsent), true),
-        (Ok(RoutePresence::RouteAbsent), true),
-        (Ok(RoutePresence::RoutePresent), false),
-        (Err(io::Error::from_raw_os_error(5)), false),
+        (RoutePresence::InterfaceAbsent, true),
+        (RoutePresence::RouteAbsent, true),
+        (RoutePresence::RoutePresent, false),
     ];
-    for (lookup, gone) in cases {
-        assert_eq!(confirms_gone(&lookup), gone, "for {lookup:?}");
+    for (presence, gone) in cases {
+        assert_eq!(presence.confirms_gone(), gone, "for {presence:?}");
     }
 }
 
