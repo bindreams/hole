@@ -19,7 +19,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use tracing::{info, warn};
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, TerminateProcess, WaitForSingleObject, INFINITE,
+    GetCurrentProcessId, OpenProcess, TerminateProcess, WaitForSingleObject, INFINITE, PROCESS_ACCESS_RIGHTS,
 };
 
 use crate::disable_record::{creation_time_of, has_exited, Stamp};
@@ -37,22 +37,31 @@ use super::service_sid::ServiceSid;
 /// valid, one that may not be valid, and one found by scanning the host each
 /// mean is one table, `Basis::verdict`.
 pub(super) fn open_process(pid: u32, service: &ServiceSid, basis: Basis) -> io::Result<Opened<OwnedHandle>> {
-    open_process_where(pid, basis, |_| Ok(true), |process| service.is_in_token_of(process))
+    open_process_where(
+        pid,
+        basis,
+        RETIREMENT_HOLD_ACCESS,
+        |_| Ok(true),
+        |process| service.is_in_token_of(process),
+    )
 }
 
 /// [`open_process`] for the process a listing named: the id held by a process
 /// with another creation time is the OS's reuse of it, and the listed process
 /// is gone ([`Opened::NoSuchProcess`]) whatever the stranger's token carries.
 pub(super) fn open_listed_process(listed: ListedProcess, service: &ServiceSid) -> io::Result<Opened<OwnedHandle>> {
-    open_listed_process_where(listed, Basis::Scanned, |process| service.is_in_token_of(process))
+    open_listed_process_where(listed, Basis::Scanned, RETIREMENT_HOLD_ACCESS, |process| {
+        service.is_in_token_of(process)
+    })
 }
 
-/// [`open_listed_process`] that keeps the process if `is_member` reads it as
-/// one of those wanted, in place of the service SID in its token, and
-/// resolves a failure by `basis`, the listing's.
+/// [`open_listed_process`] with `access`, that keeps the process if
+/// `is_member` reads it as one of those wanted, in place of the service SID in
+/// its token, and resolves a failure by `basis`, the listing's.
 pub(super) fn open_listed_process_where(
     listed: ListedProcess,
     basis: Basis,
+    access: PROCESS_ACCESS_RIGHTS,
     is_member: impl FnOnce(&OwnedHandle) -> io::Result<bool>,
 ) -> io::Result<Opened<OwnedHandle>> {
     let is_the_listed_one = |process: &OwnedHandle| {
@@ -61,20 +70,21 @@ pub(super) fn open_listed_process_where(
             .map_err(|error| Win32Call::GetProcessTimes.failed_with(&error))?;
         Ok(created == listed.created)
     };
-    open_process_where(listed.pid, basis, is_the_listed_one, is_member)
+    open_process_where(listed.pid, basis, access, is_the_listed_one, is_member)
 }
 
-/// Opens process `pid` and keeps it only if `is_the_one` says it is the one
-/// wanted, read first, and `is_member` then reads it as one of those wanted. A
-/// failed read is resolved by `basis` like a failed open.
+/// Opens process `pid` with `access` and keeps it only if `is_the_one` says it
+/// is the one wanted, read first, and `is_member` then reads it as one of those
+/// wanted. A failed read is resolved by `basis` like a failed open.
 fn open_process_where(
     pid: u32,
     basis: Basis,
+    access: PROCESS_ACCESS_RIGHTS,
     is_the_one: impl FnOnce(&OwnedHandle) -> io::Result<bool>,
     is_member: impl FnOnce(&OwnedHandle) -> io::Result<bool>,
 ) -> io::Result<Opened<OwnedHandle>> {
     // SAFETY: plain FFI call; no pointer is passed.
-    match unsafe { OpenProcess(RETIREMENT_HOLD_ACCESS, false, pid) } {
+    match unsafe { OpenProcess(access, false, pid) } {
         Ok(handle) => {
             // SAFETY: `OpenProcess` returned a new handle this value now owns.
             let process = unsafe { OwnedHandle::from_raw_handle(handle.0) };

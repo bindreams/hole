@@ -144,8 +144,11 @@ windows-registry = "0.6"
 windows = { version = "0.62", features = [
     "Wdk_Foundation",
     "Wdk_System_SystemInformation",
+    # NtQueryInformationProcess(ProcessImageFileMapping), for whether a process runs the image the uninstall removes
+    # (`platform::os::end_processes_running`).
+    "Wdk_System_Threading",
     "Win32_Foundation",
-    # CompareStringOrdinal, for the image name of a process the uninstall ends (`platform::os::end_processes_running`).
+    # CompareStringOrdinal, for the leftovers of the image an update renamed aside (`platform::os::end_processes_running`).
     "Win32_Globalization",
     "Win32_NetworkManagement_IpHelper",
     # NetLocalGroupGetMembers, for the members of the `hole` group (`group::member_sids`).

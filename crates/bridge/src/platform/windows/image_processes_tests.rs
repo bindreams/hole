@@ -11,11 +11,12 @@ use windows::Win32::System::RestartManager::{
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE};
 
 use super::{
-    end_processes_asking, end_processes_listed_by, is_ended, EndProcessesError, FileSession, ImageNames, ImageUsers,
-    LeftoverFailure, Leftovers, Unfinished,
+    end_processes_asking, end_processes_listed_by, is_ended, open_file, runs, EndProcessesError, FileSession,
+    ImageUsers, LeftoverFailure, Leftovers, Unfinished,
 };
 use crate::disable_record::Stamp;
-use crate::platform::os::process_access::RETIREMENT_HOLD_ACCESS;
+use crate::platform::os::leftovers::leftovers_beside;
+use crate::platform::os::process_access::IMAGE_HOLD_ACCESS;
 use crate::service_scm::call_error::{win32_call_error, Win32Call, Win32CallError};
 use crate::service_scm::scan::Undetermined;
 use crate::test_support::dacl::set_process_dacl;
@@ -40,8 +41,8 @@ fn a_service_is_the_only_kind_left_running() {
 
 // The pass over real processes ========================================================================================
 
-/// The Restart Manager's answer, stated: these processes use the image. The echo children run this test binary, so
-/// their image has its name.
+/// The Restart Manager's answer, stated: these processes use the image. The echo children run this test binary, which
+/// is the image.
 struct Listed(Vec<RM_PROCESS_INFO>);
 
 impl FileSession for Listed {
@@ -81,7 +82,7 @@ fn listed(children: &[&EchoChild]) -> ImageUsers<Listed> {
 fn users_from<L: FileSession>(listing: L) -> ImageUsers<L> {
     ImageUsers {
         listing,
-        names: ImageNames::of(&std::env::current_exe().expect("current_exe")).expect("the test binary's names"),
+        files: vec![open_file(&std::env::current_exe().expect("current_exe")).expect("open the test binary")],
         services: Vec::new(),
     }
 }
@@ -109,9 +110,10 @@ fn entries(children: &[&EchoChild]) -> Vec<RM_PROCESS_INFO> {
         .collect()
 }
 
-/// `SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION` for everyone: what the scan opens a process with, and not the
-/// right to end it.
-const OPEN_BUT_NOT_END: &str = "D:(A;;0x101000;;;WD)";
+/// `SYNCHRONIZE | PROCESS_QUERY_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION` for everyone: what the scan opens a
+/// process with, and not the right to end it.
+const OPEN_BUT_NOT_END: &str = "D:(A;;0x101400;;;WD)";
+
 /// No access for anyone but the owner's own `READ_CONTROL | WRITE_DAC`.
 const NO_ACCESS: &str = "D:";
 
@@ -123,7 +125,7 @@ fn a_listed_process_that_cannot_be_opened_fails_the_pass_after_the_others_are_en
     let mut running = EchoChild::spawn();
     set_process_dacl(&refused, NO_ACCESS);
     // SAFETY: plain FFI call.
-    let opened = unsafe { OpenProcess(RETIREMENT_HOLD_ACCESS, false, refused.pid()) };
+    let opened = unsafe { OpenProcess(IMAGE_HOLD_ACCESS, false, refused.pid()) };
     assert!(
         opened.is_err(),
         "precondition: this caller can still open the refused child"
@@ -198,11 +200,8 @@ fn a_leftover_deleted_before_it_is_asked_about_is_skipped() {
     std::fs::write(&image, b"image").unwrap();
     let gone = crate::cutover::os::windows::old_name(&image, "0.0.1");
 
-    let names = ImageNames::of(&image).expect("the image's names");
-
     let got = super::end_processes_using(
         &image,
-        names,
         Leftovers {
             paths: vec![gone],
             failures: Vec::new(),
@@ -215,28 +214,29 @@ fn a_leftover_deleted_before_it_is_asked_about_is_skipped() {
     );
 }
 
-/// A leftover whose alias cannot be read, though it exists, does not keep the pass from ending the processes running
-/// the image: the failure is reported once they are ended.
+/// A leftover that cannot be opened, though it exists, does not keep the pass from ending the processes running the
+/// image: the failure is reported once they are ended.
 #[skuld::test]
-fn a_leftover_whose_alias_cannot_be_read_is_reported_after_the_image_s_processes_are_ended() {
+fn a_leftover_that_cannot_be_opened_is_reported_after_the_image_s_processes_are_ended() {
+    use std::os::windows::fs::OpenOptionsExt;
+
     let dir = tempfile::tempdir().unwrap();
     let image = dir.path().join("parked.exe");
     std::fs::copy(std::env::current_exe().expect("current_exe"), &image).unwrap();
     let mut running = EchoChild::spawn_from(&image);
-    let locked = dir.path().join("locked");
-    std::fs::create_dir(&locked).unwrap();
-    let unreadable = locked.join("parked.exe.old-0.0.1");
-    std::fs::write(&unreadable, b"leftover").unwrap();
-    // A folder nobody may list: the alias read of a file in it is refused (`ERROR_ACCESS_DENIED`), not "not found".
-    let _denied = util::dir::testing::Denied::listing(&locked);
-
-    let names = ImageNames::of(&image).expect("the image's names");
+    let unopenable = dir.path().join("parked.exe.old-0.0.1");
+    // Shared with no other open: the pass's open of it is refused (`ERROR_SHARING_VIOLATION`).
+    let _exclusive = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .open(&unopenable)
+        .unwrap();
 
     let got = super::end_processes_using(
         &image,
-        names,
         Leftovers {
-            paths: vec![unreadable],
+            paths: vec![unopenable],
             failures: Vec::new(),
         },
     );
@@ -249,10 +249,9 @@ fn a_leftover_whose_alias_cannot_be_read_is_reported_after_the_image_s_processes
         Err(EndProcessesError::Unfinished(Unfinished { unprobed, leftovers })) => {
             assert_eq!(unprobed, []);
             match &leftovers[..] {
-                [LeftoverFailure::Alias { file, error }] => {
+                [LeftoverFailure::Open { file, error }] => {
                     assert_eq!(file, "parked.exe.old-0.0.1");
-                    let typed = win32_call_error(error).expect("the failure is typed");
-                    assert_eq!((typed.call, typed.code), (Win32Call::GetShortPathName, 5), "{error}");
+                    assert_eq!(error.raw_os_error(), Some(32), "{error}");
                 }
                 other => panic!("the leftover's failure is not the one reported: {other:?}"),
             }
@@ -272,11 +271,9 @@ fn a_folder_that_cannot_be_listed_is_reported_after_the_image_s_processes_are_en
     let locked = dir.path().join("locked");
     std::fs::create_dir(&locked).unwrap();
     let _denied = util::dir::testing::Denied::listing(&locked);
+    let leftovers = leftovers_beside(&locked.join("parked.exe"));
 
-    let names = ImageNames::of(&image).expect("the image's names");
-    let leftovers = names.leftovers_beside(&locked.join("parked.exe"));
-
-    let got = super::end_processes_using(&image, names, leftovers);
+    let got = super::end_processes_using(&image, leftovers);
 
     assert!(
         !running.release_and_wait().success(),
@@ -329,6 +326,9 @@ fn a_leftover_the_restart_manager_cannot_be_asked_about_is_reported_after_the_im
     let dir = tempfile::tempdir().unwrap();
     let refused = dir.path().join("refused.exe.old-0.0.1");
     let after = dir.path().join("after.exe.old-0.0.2");
+    for leftover in [&refused, &after] {
+        std::fs::write(leftover, b"leftover").unwrap();
+    }
     let asked = Rc::new(RefCell::new(Vec::new()));
     let session = RefusesOne {
         refused: refused.clone(),
@@ -339,7 +339,6 @@ fn a_leftover_the_restart_manager_cannot_be_asked_about_is_reported_after_the_im
     let got = end_processes_asking(
         session,
         &image,
-        ImageNames::of(&image).expect("the image's names"),
         Leftovers {
             paths: vec![refused.clone(), after.clone()],
             failures: Vec::new(),
@@ -406,6 +405,40 @@ fn a_pass_that_cannot_end_one_process_and_cannot_tell_another_reports_both() {
     );
     assert!(cannot_tell.release_and_wait().success());
     assert!(cannot_end.release_and_wait().success());
+}
+
+/// Which file a process runs is asked of the process: one opened with too little to answer is not taken for one that
+/// runs another file.
+#[skuld::test]
+fn a_process_that_cannot_be_asked_which_file_it_runs_is_not_told() {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+
+    let mut child = EchoChild::spawn();
+    let image = open_file(&std::env::current_exe().expect("current_exe")).expect("open the test binary");
+    let other = tempfile::NamedTempFile::new().unwrap();
+    let other = open_file(other.path()).expect("open another file");
+    let process = |access| {
+        // SAFETY: plain FFI call.
+        let handle = unsafe { OpenProcess(access, false, child.pid()) }.expect("open the child");
+        // SAFETY: `OpenProcess` returned a new handle this value now owns.
+        unsafe { OwnedHandle::from_raw_handle(handle.0) }
+    };
+    let held = process(IMAGE_HOLD_ACCESS);
+    let limited = process(windows::Win32::System::Threading::PROCESS_QUERY_LIMITED_INFORMATION);
+
+    assert!(
+        runs(&held, &image).expect("ask"),
+        "the child does not run the test binary"
+    );
+    assert!(!runs(&held, &other).expect("ask"), "the child runs a file it never ran");
+    let error = runs(&limited, &image).expect_err("a handle without the query right is refused");
+    let typed = win32_call_error(&error).expect("the failure is typed");
+    assert_eq!(
+        (typed.call, typed.code),
+        (Win32Call::NtQueryInformationProcess, 5),
+        "{error}"
+    );
+    assert!(child.release_and_wait().success());
 }
 
 /// A scan that fails after one that could not tell a process still reports that process.

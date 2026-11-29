@@ -33,9 +33,7 @@ pub enum Win32Call {
     SetEntriesInAcl,
     SetSecurityInfo,
     SetTokenInformation,
-    QueryFullProcessImageName,
-    GetShortPathName,
-    GetLongPathName,
+    NtQueryInformationProcess,
     RmStartSession,
     RmRegisterResources,
     RmGetList,
@@ -69,9 +67,7 @@ impl Win32Call {
             Win32Call::SetEntriesInAcl => "SetEntriesInAcl",
             Win32Call::SetSecurityInfo => "SetSecurityInfo",
             Win32Call::SetTokenInformation => "SetTokenInformation",
-            Win32Call::QueryFullProcessImageName => "QueryFullProcessImageName",
-            Win32Call::GetShortPathName => "GetShortPathName",
-            Win32Call::GetLongPathName => "GetLongPathName",
+            Win32Call::NtQueryInformationProcess => "NtQueryInformationProcess",
             Win32Call::RmStartSession => "RmStartSession",
             Win32Call::RmRegisterResources => "RmRegisterResources",
             Win32Call::RmGetList => "RmGetList",
@@ -80,7 +76,7 @@ impl Win32Call {
 
     /// Whether a failure of this call is the refusal to open a process, or to
     /// read what proves it is one of those wanted (its token, creation time or
-    /// image path). That belongs to no step of a retirement: the step that was
+    /// image file). That belongs to no step of a retirement: the step that was
     /// running only needed the process held.
     pub fn is_opening_a_process(self) -> bool {
         match self {
@@ -109,9 +105,7 @@ impl Win32Call {
             Win32Call::SetEntriesInAcl => false,
             Win32Call::SetSecurityInfo => false,
             Win32Call::SetTokenInformation => false,
-            Win32Call::QueryFullProcessImageName => true,
-            Win32Call::GetShortPathName => false,
-            Win32Call::GetLongPathName => false,
+            Win32Call::NtQueryInformationProcess => true,
             Win32Call::RmStartSession => false,
             Win32Call::RmRegisterResources => false,
             Win32Call::RmGetList => false,

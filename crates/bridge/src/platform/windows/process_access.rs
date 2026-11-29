@@ -46,7 +46,8 @@ use windows::Win32::Security::{
     TOKEN_DEFAULT_DACL, TOKEN_QUERY,
 };
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    GetCurrentProcess, PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 
 use crate::service_scm::call_error::{Win32Call, Win32CallError};
@@ -55,6 +56,11 @@ use crate::service_scm::call_error::{Win32Call, Win32CallError};
 /// to read its creation time and token.
 pub const RETIREMENT_HOLD_ACCESS: PROCESS_ACCESS_RIGHTS =
     PROCESS_ACCESS_RIGHTS(PROCESS_SYNCHRONIZE.0 | PROCESS_QUERY_LIMITED_INFORMATION.0);
+
+/// What the uninstall's pass over an image opens a process with to hold it: to wait for its exit, to read its creation
+/// time, and to ask which file it runs (`ProcessImageFileMapping` refuses `PROCESS_QUERY_LIMITED_INFORMATION`).
+pub const IMAGE_HOLD_ACCESS: PROCESS_ACCESS_RIGHTS =
+    PROCESS_ACCESS_RIGHTS(PROCESS_SYNCHRONIZE.0 | PROCESS_QUERY_INFORMATION.0);
 
 /// What the retirement opens a process with to end it.
 pub const RETIREMENT_TERMINATE_ACCESS: PROCESS_ACCESS_RIGHTS = PROCESS_TERMINATE;

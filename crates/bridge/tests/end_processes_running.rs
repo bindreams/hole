@@ -198,15 +198,20 @@ mod windows {
         );
     }
 
+    /// The Restart Manager lists every process that holds the image open; one that runs another file is left running,
+    /// whatever that file is named.
     #[skuld::test]
     fn a_process_that_does_not_run_the_image_is_left_running() {
         let dir = tempfile::tempdir().unwrap();
         let image = idle_copy(&dir.path().join("installed"), "parked.exe");
-        // The same name, another file: a build of the same program elsewhere.
-        let namesake = start(&idle_copy(&dir.path().join("elsewhere"), "parked.exe"), None);
         // Holds the image open without running it, as Explorer reading its icon does.
         let holder = start(
             &idle_copy(&dir.path().join("elsewhere"), "holder.exe"),
+            Some(std::fs::File::open(&image).unwrap()),
+        );
+        // The same name, another file, and holding the image open: a build of the same program elsewhere reading it.
+        let namesake = start(
+            &idle_copy(&dir.path().join("namesake"), "parked.exe"),
             Some(std::fs::File::open(&image).unwrap()),
         );
         let running = start(&image, None);
@@ -216,9 +221,39 @@ mod windows {
         assert!(exited(&running), "the process running the image is still alive");
         assert!(
             !exited(&namesake),
-            "a process running another file of the same name was ended"
+            "a process of the same name that holds the image open and runs another file was ended"
         );
         assert!(!exited(&holder), "a process that only holds the image open was ended");
+    }
+
+    /// A process runs the image's file whichever of its names it was started by.
+    #[skuld::test]
+    fn a_process_started_through_a_hard_link_to_the_image_is_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = idle_copy(dir.path(), "parked.exe");
+        let link = dir.path().join("linked.exe");
+        std::fs::hard_link(&image, &link).unwrap();
+        let running = start(&link, None);
+
+        end_processes_running(&image).expect("end the processes running the image");
+
+        assert!(
+            exited(&running),
+            "the process started through a hard link to the image is still alive"
+        );
+    }
+
+    /// A folder named like a leftover is not one: nothing runs a folder.
+    #[skuld::test]
+    fn a_folder_named_like_a_leftover_does_not_fail_the_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = idle_copy(dir.path(), "parked.exe");
+        std::fs::create_dir(dir.path().join("parked.exe.old-folder")).unwrap();
+        let running = start(&image, None);
+
+        end_processes_running(&image).expect("end the processes running the image");
+
+        assert!(exited(&running), "the process running the image is still alive");
     }
 
     #[skuld::test]

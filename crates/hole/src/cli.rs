@@ -619,7 +619,7 @@ fn handle_end_processes() -> i32 {
 fn end_processes_failure(e: &hole_bridge::platform::os::EndProcessesError) -> String {
     use hole_bridge::platform::os::EndProcessesError;
     match e {
-        EndProcessesError::Names(_) => format!("could not end the processes running this executable: {e}"),
+        EndProcessesError::Image(_) => format!("could not end the processes running this executable: {e}"),
         EndProcessesError::Session(_) => format!("could not end the processes running this executable: {e}"),
         EndProcessesError::Scan { .. } => format!("could not end the processes running this executable: {e}"),
         // The pass went on past the process it could not end.

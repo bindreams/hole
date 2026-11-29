@@ -69,9 +69,7 @@ fn each_call_has_its_win32_name() {
         (Win32Call::SetEntriesInAcl, "SetEntriesInAcl"),
         (Win32Call::SetSecurityInfo, "SetSecurityInfo"),
         (Win32Call::SetTokenInformation, "SetTokenInformation"),
-        (Win32Call::QueryFullProcessImageName, "QueryFullProcessImageName"),
-        (Win32Call::GetShortPathName, "GetShortPathName"),
-        (Win32Call::GetLongPathName, "GetLongPathName"),
+        (Win32Call::NtQueryInformationProcess, "NtQueryInformationProcess"),
         (Win32Call::RmStartSession, "RmStartSession"),
         (Win32Call::RmRegisterResources, "RmRegisterResources"),
         (Win32Call::RmGetList, "RmGetList"),
@@ -195,9 +193,9 @@ fn a_failure_without_a_win32_code_still_names_its_call() {
     assert!(message.contains("no code"), "{message}");
 }
 
-/// Written from the calls themselves: opening a process, and opening and
-/// reading its token to prove whose it is, are the two reads of the process
-/// itself. Resolving the service's SID reads no process.
+/// Written from the calls themselves: opening a process, and reading its token,
+/// creation time or image file to prove whose it is, read the process itself.
+/// Resolving the service's SID reads no process.
 #[skuld::test]
 fn only_opening_and_identifying_the_process_is_opening_a_process() {
     let others = [
@@ -217,14 +215,12 @@ fn only_opening_and_identifying_the_process_is_opening_a_process() {
         Win32Call::CreateService,
         Win32Call::StartServiceCtrlDispatcher,
         Win32Call::LookupAccountName,
-        Win32Call::GetShortPathName,
-        Win32Call::GetLongPathName,
         Win32Call::RmStartSession,
         Win32Call::RmRegisterResources,
         Win32Call::RmGetList,
     ];
     assert!(Win32Call::OpenProcess.is_opening_a_process());
-    assert!(Win32Call::QueryFullProcessImageName.is_opening_a_process());
+    assert!(Win32Call::NtQueryInformationProcess.is_opening_a_process());
     assert!(Win32Call::OpenProcessToken.is_opening_a_process());
     assert!(Win32Call::GetTokenInformation.is_opening_a_process());
     assert!(Win32Call::GetProcessTimes.is_opening_a_process());

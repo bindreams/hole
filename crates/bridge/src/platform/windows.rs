@@ -1,6 +1,6 @@
 // Windows: service management via windows-service crate.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -37,12 +37,12 @@ use repair_session::{RepairSession, ENABLE_ACCESS, READ_ACCESS, REPAIR_ACCESS};
 #[path = "windows/status_session.rs"]
 mod status_session;
 use status_session::StatusSession;
-#[path = "windows/image_names.rs"]
-mod image_names;
 #[path = "windows/image_processes.rs"]
 mod image_processes;
-pub use image_names::LeftoverFailure;
+#[path = "windows/leftovers.rs"]
+mod leftovers;
 pub use image_processes::{end_processes_running, EndProcessesError, EndReport, Unfinished};
+pub use leftovers::LeftoverFailure;
 #[path = "windows/process_access.rs"]
 pub mod process_access;
 #[path = "windows/registration.rs"]
@@ -488,7 +488,7 @@ fn sweep_marker_then_ready_with<S: FnOnce(), R: FnOnce() -> std::io::Result<()>>
     report_running()
 }
 
-/// The live binary whose rename-away leftovers the sweep removes, by its long name.
+/// The live binary whose rename-away leftovers the sweep removes.
 const LIVE_BINARY: &str = "hole.exe";
 
 /// Sweep `hole.exe.old-*` leftovers from the install dir. The cutover swap renames
@@ -498,7 +498,7 @@ const LIVE_BINARY: &str = "hole.exe";
 /// later start. No delete cap — the set is bounded by the number of past updates.
 pub(crate) fn sweep_old_binaries(install_dir: &Path) {
     let live = install_dir.join(LIVE_BINARY);
-    let old = image_names::ImageNames::by_long_name(OsStr::new(LIVE_BINARY)).leftovers_beside(&live);
+    let old = leftovers::leftovers_beside(&live);
     for failure in &old.failures {
         tracing::warn!(error = failure as &dyn std::error::Error, dir = %install_dir.display(), "old-binary sweep: skipped what could not be read");
     }

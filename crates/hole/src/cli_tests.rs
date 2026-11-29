@@ -1670,7 +1670,7 @@ fn end_processes_says_it_ended_what_it_could_when_only_a_leftover_failed() {
         unprobed: Vec::new(),
         leftovers: vec![LeftoverFailure::List(std::io::Error::other("refused"))],
     });
-    let names = EndProcessesError::Names(std::io::Error::other("refused"));
+    let names = EndProcessesError::Image(std::io::Error::other("refused"));
 
     let line = end_processes_failure(&leftover_only);
     assert!(line.starts_with("ended what it could"), "{line}");
