@@ -6,8 +6,10 @@
 The four bars: connect and disconnect five times per plugin, reboot connected and disconnected, routing rules, and
 uninstall. Each check prints `PASS <id> <evidence>` or `FAIL <id> <evidence>`; the run ends with a tally and exits 1
 on any FAIL. The person-facing steps go through the dashboard's own page, reached over WebView2's DevTools port
-(guest/Demo.psm1). The install runs `msiexec /qn` from an elevated shell; the uninstall goes through Settings
-(guest/settings-uninstall.ps1), or `msiexec /x /qb` when Settings cannot be driven.
+(guest/Demo.psm1). The install opens the MSI from Explorer at the signed-in user's own level and clicks through its
+wizard (`--install wizard`, the default), or runs `msiexec /qn` from an elevated shell (`--install quiet`). The
+wizard needs the recipe's `set: { uac: auto-approve }`: UAC's own prompt takes no input from the user's desktop, so
+nothing here can click it, on the secure desktop or off it. The uninstall goes through Settings (guest/settings-uninstall.ps1), or `msiexec /x /qb` when Settings cannot be driven.
 
 A run needs a fresh guest: `--fresh` removes the instance and creates it again from the recipe, a few minutes when the
 image is cached. Logs of the run, Hole's own logs among them, land in `--out`.
@@ -71,14 +73,15 @@ class Run:
     def copy(self, source: Path, guest_path: str) -> None:
         self.devvm_run("cp", str(source), f"{self.vm}:{guest_path}")
 
-    def step(self, name: str, *args: str) -> None:
-        """Run one guest step, streaming its lines, and record its checks."""
+    def step(self, name: str, *args: str, elevated: bool = True) -> None:
+        """Run one guest step, streaming its lines, and record its checks. Not elevated, it runs at the signed-in
+        user's own level in their session."""
         self.say(f"== {name} {' '.join(args)}")
         command = [
             *self.devvm,
             "ssh",
             self.vm,
-            "--elevated",
+            *(["--elevated"] if elevated else []),
             "--",
             "pwsh",
             "-NoProfile",
@@ -198,11 +201,17 @@ def main() -> int:
     parser.add_argument("--bars", default=",".join(BARS), help=f"comma-separated subset of {','.join(BARS)}")
     parser.add_argument("--cycles", type=int, default=5)
     parser.add_argument(
+        "--install",
+        choices=("wizard", "quiet"),
+        default="wizard",
+        help="wizard: open the MSI from Explorer as the user and click through it; quiet: elevated msiexec /qn",
+    )
+    parser.add_argument(
         "--msi-property",
         action="append",
         default=[],
         metavar="NAME=VALUE",
-        help="a property for the install's msiexec, e.g. SUPPRESS_LAUNCH=1 (the app is then started at the user's own level)",
+        help="a property for a quiet install's msiexec, e.g. SUPPRESS_LAUNCH=1 (the app is then started at the user's own level)",
     )
     parser.add_argument("--out", type=Path, default=Path(".tmp/demo") / datetime.now().strftime("%Y%m%d-%H%M%S"))
     args = parser.parse_args()
@@ -210,6 +219,8 @@ def main() -> int:
     bars = [b for b in args.bars.split(",") if b]
     if unknown := set(bars) - set(BARS):
         parser.error(f"unknown bar(s): {', '.join(sorted(unknown))}")
+    if args.msi_property and args.install != "quiet":
+        parser.error("--msi-property needs --install quiet: a person opening the MSI passes no properties")
     configs = load_configs(args.configs)
     ips = server_ips(args.server_ssh)
     redactions = {name: "<server>" for name in config_names(configs)} | {ip: "<server-ip>" for ip in ips}
@@ -236,14 +247,17 @@ def main() -> int:
         "-Command",
         f"New-Item -ItemType Directory -Force {GUEST_DIR}/configs | Out-Null",
     )
-    for name in ("Demo.psm1", "steps.ps1", "settings-uninstall.ps1"):
+    for name in ("Demo.psm1", "Uia.psm1", "steps.ps1", "settings-uninstall.ps1"):
         run.copy(HERE / "guest" / name, f"{GUEST_DIR}/{name}")
     run.copy(args.msi, f"{GUEST_DIR}/hole.msi")
     for plugin, path in configs.items():
         run.copy(path, f"{GUEST_DIR}/configs/postern-{plugin}.json")
 
     run.step("baseline", "-ServerIps", ",".join(ips))
-    run.step("install", *(["-MsiProperties", ",".join(args.msi_property)] if args.msi_property else []))
+    if args.install == "wizard":
+        run.step("install-wizard", elevated=False)
+    properties = ["-MsiProperties", ",".join(args.msi_property)] if args.msi_property else []
+    run.step("install", "-InstallMode", args.install, *properties)
     if "connect" in bars:
         for plugin in configs:
             run.step("connect", "-Plugin", plugin, "-Cycles", str(args.cycles))

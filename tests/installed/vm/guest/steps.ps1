@@ -1,16 +1,20 @@
-# One step of the release demonstration, run elevated in the guest by tests/installed/vm/demo.py.
+# One step of the release demonstration, run in the guest by tests/installed/vm/demo.py: elevated, except
+# `install-wizard`, which runs at the signed-in user's own level in their session.
 # Check ids follow azhukova/1405's journeys.yaml where a journey row exists (connect-full-tunnel,
 # disconnect-and-load-directly, uninstall-and-load-directly); the rest are named for the bar.
 param(
-    [Parameter(Mandatory)][ValidateSet('baseline', 'install', 'connect', 'reboot-prepare', 'reboot-check', 'routing', 'uninstall', 'collect-logs')][string]$Step,
+    [Parameter(Mandatory)][ValidateSet('baseline', 'install-wizard', 'install', 'connect', 'reboot-prepare', 'reboot-check', 'routing', 'uninstall', 'collect-logs')][string]$Step,
     [string]$Plugin = '',
     [int]$Cycles = 5,
     [ValidateSet('', 'connected', 'disconnected')][string]$Expect = '',
     [string[]]$ServerIps = @(),
-    # Extra msiexec properties for the install, comma-separated (`NAME=VALUE,NAME=VALUE`).
+    # How the package was installed: `wizard` (install-wizard ran before), or `quiet` (`install` runs msiexec /qn).
+    [ValidateSet('wizard', 'quiet')][string]$InstallMode = 'wizard',
+    # Extra msiexec properties for a quiet install, comma-separated (`NAME=VALUE,NAME=VALUE`).
     [string]$MsiProperties = ''
 )
 Import-Module (Join-Path $PSScriptRoot 'Demo.psm1') -Force
+Import-Module (Join-Path $PSScriptRoot 'Uia.psm1') -Force
 $ErrorActionPreference = 'Stop'
 
 # Machine state, compared before the install and after the uninstall ===================================================
@@ -88,27 +92,99 @@ function Step-Baseline {
     # One comma-separated argument: `pwsh -File` passes an array parameter as a single string.
     Set-DemoState server_ips @($ServerIps -join ',' -split ',' | Where-Object { $_ })
     Set-DevToolsPort
+    # Windows Installer writes a verbose log of every install and uninstall to the %TEMP% of whoever runs it, wizard
+    # and Settings included (collected by Step-CollectLogs).
+    $installer = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\Installer'
+    New-Item -Force $installer | Out-Null
+    Set-ItemProperty $installer -Name Logging -Value 'voicewarmupx'
     $snapshot = Get-MachineSnapshot
     Set-DemoState baseline $snapshot
     Write-Info "baseline: $(($snapshot.Keys | ForEach-Object { "$_=$(@($snapshot[$_]).Count)" }) -join ' ')"
     Write-Check 'setup.direct-before-install' $true "exit=$(Format-Address $vm)"
 }
 
-function Step-Install {
+# Open the MSI the way a person does: Explorer opens it, as on a double-click, and the wizard is clicked through with
+# the mouse, taking every default. UAC's prompt takes no input from the user's desktop, on the secure desktop or off it,
+# so the step passes it only when the guest's policy (printed) elevates an administrator without one.
+function Step-InstallWizard {
     $msi = Join-Path $Root 'hole.msi'
-    $log = Join-Path $Root 'install.log'
+    $uac = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System'
+    $silent = if ($uac.ConsentPromptBehaviorAdmin -eq 0) { ': an administrator elevates without a prompt' } else { '' }
+    Write-Info "UAC policy: EnableLUA=$($uac.EnableLUA) ConsentPromptBehaviorAdmin=$($uac.ConsentPromptBehaviorAdmin) PromptOnSecureDesktop=$($uac.PromptOnSecureDesktop)$silent"
+    Write-Info "the wizard's driver: $(whoami) at $(Get-IntegrityLevel $PID) in session $((Get-Process -Id $PID).SessionId)"
     $clock = [Diagnostics.Stopwatch]::StartNew()
-    $properties = @($MsiProperties -split ',' | Where-Object { $_ })
-    $p = Start-Process msiexec.exe -ArgumentList (@('/i', "`"$msi`"", '/qn', '/l*v', "`"$log`"") + $properties) -Wait -PassThru
-    Write-Check 'install.msiexec' ($p.ExitCode -eq 0) "msiexec /i /qn $($properties -join ' ') exit $($p.ExitCode) after $([Math]::Round($clock.Elapsed.TotalSeconds))s"
+    Start-Process explorer.exe -ArgumentList "`"$msi`""
+    $client = $null
+    while (-not $client -and $clock.Elapsed.TotalSeconds -lt $UiBound) {
+        $client = Get-CimInstance Win32_Process -Filter "Name='msiexec.exe'" | Where-Object { $_.CommandLine -like "*$msi*" } | Select-Object -First 1
+        if (-not $client) { Start-Sleep -Milliseconds 300 }
+    }
+    if (-not $client) { Write-Check 'install.wizard-opens' $false "no msiexec for $msi within $UiBound s"; return }
+    $process = Get-Process -Id $client.ProcessId
+    [void]$process.Handle # held, so the exit code can be read once it has exited
+    $parent = Get-CimInstance Win32_Process -Filter "ProcessId=$($client.ParentProcessId)"
+    Write-Check 'install.wizard-opens' $true "msiexec pid $($client.ProcessId) integrity $(Get-IntegrityLevel $client.ProcessId), parent $(if ($parent) { $parent.Name } else { 'exited' }): $($client.CommandLine)"
+
+    $last = ''
+    $page = ''
+    $changed = $clock.Elapsed.TotalSeconds
+    $failed = $null
+    $consent = @()
+    while (-not $process.HasExited) {
+        foreach ($c in Get-CimInstance Win32_Process -Filter "Name='consent.exe'") {
+            if ($consent -notcontains $c.ProcessId) { $consent += $c.ProcessId; Write-Info "UAC's consent.exe ran: pid $($c.ProcessId) in session $($c.SessionId), $([Math]::Round($clock.Elapsed.TotalSeconds))s in" }
+        }
+        $window = Get-ProcessWindows @($client.ProcessId) | Where-Object { $_.Current.Name -eq 'Hole Setup' } | Select-Object -First 1
+        # A page being replaced can vanish under the walk; the next round reads the new one.
+        $controls = if ($window) { @(try { Get-WindowControls $window } catch { }) } else { @() }
+        $signature = ($controls | ForEach-Object { "$($_.Class):$($_.Name):$($_.Enabled)" }) -join '|'
+        if (-not $controls -or $signature -eq $last) {
+            if ($clock.Elapsed.TotalSeconds - $changed -gt $InstallBound) { Write-Check 'install.wizard' $false "the wizard stayed on one page for $InstallBound s: '$page'"; return }
+            Start-Sleep -Milliseconds 300
+            continue
+        }
+        $last = $signature
+        $changed = $clock.Elapsed.TotalSeconds
+        $page = ($controls | Where-Object { $_.Class -eq 'Static' -and $_.Name -and $_.Name -notlike 'WixUI_*' } | ForEach-Object Name) -join ' / '
+        if ($page -match 'ended prematurely|interrupted') { $failed = $page }
+        $accept = $controls | Where-Object { $_.Class -eq 'Button' -and $_.Name -eq 'I accept the terms in the License Agreement' }
+        $press = if ($accept -and -not [DemoWin]::IsChecked([IntPtr]$accept.Element.Current.NativeWindowHandle)) { $accept } else {
+            foreach ($name in 'Install', 'Finish', 'Next') { $controls | Where-Object { $_.Class -eq 'Button' -and $_.Name -eq $name -and $_.Enabled } | Select-Object -First 1 }
+        }
+        $press = @($press)[0]
+        # The progress page changes its text as it goes, with nothing to click.
+        if (-not $press) { continue }
+        Write-Info "page '$page': clicking '$($press.Name)', $([Math]::Round($clock.Elapsed.TotalSeconds))s in"
+        Push-Control $window $press
+    }
+    Write-Check 'install.wizard' ($process.ExitCode -eq 0 -and -not $failed) "msiexec exit $($process.ExitCode) after $([Math]::Round($clock.Elapsed.TotalSeconds))s$(if ($failed) { "; the wizard ended on '$failed'" }); consent.exe runs: $($consent.Count)"
+}
+
+function Step-Install {
+    if ($InstallMode -eq 'quiet') {
+        $msi = Join-Path $Root 'hole.msi'
+        $log = Join-Path $Root 'install.log'
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $properties = @($MsiProperties -split ',' | Where-Object { $_ })
+        $p = Start-Process msiexec.exe -ArgumentList (@('/i', "`"$msi`"", '/qn', '/l*v', "`"$log`"") + $properties) -Wait -PassThru
+        Write-Check 'install.msiexec' ($p.ExitCode -eq 0) "msiexec /i /qn $($properties -join ' ') exit $($p.ExitCode) after $([Math]::Round($clock.Elapsed.TotalSeconds))s"
+    }
     $service = Get-Service HoleBridge -ErrorAction SilentlyContinue
     Write-Check 'install.service-running' ($service -and $service.Status -eq 'Running') "HoleBridge: $(if ($service) { "$($service.Status), $($service.StartType)" } else { 'absent' })"
     $version = (& $HoleExe version 2>&1 | Select-Object -First 1)
     Write-Info "installed: $version"
+    # The app the installer's LaunchApp started, looked at before anything here could start one.
+    if ($MsiProperties -notmatch '(^|,)SUPPRESS_LAUNCH=') {
+        $deadline = (Get-Date).AddSeconds($UiBound)
+        while (-not (Get-AppProcesses) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 300 }
+        $launched = @(Get-AppProcesses)
+        Write-Check 'install.launch-app' ($launched.Count -gt 0) $(if ($launched) { "LaunchApp started $($launched.Count) app process(es)" } else { "no app process within $UiBound s of the install" })
+        foreach ($app in $launched) { Write-Info "LaunchApp's $(Format-AppProcess $app)" }
+    }
 
     $target = Wait-Dashboard
     Write-Check 'install.dashboard-opens' ([bool]$target) $(if ($target) { 'the dashboard page answered after the app was started' } else { "no dashboard page within $UiBound s" })
-    foreach ($app in Get-AppProcesses) { Write-Info "app pid $($app.ProcessId) parent $($app.ParentProcessId) integrity $(Get-IntegrityLevel $app.ProcessId): $($app.CommandLine)" }
+    foreach ($app in Get-AppProcesses) { Write-Info (Format-AppProcess $app) }
     if (-not $target) { return }
     $marks = Get-LogMarks
     $paths = @(Get-ChildItem (Join-Path $Root 'configs') -Filter *.json | ForEach-Object FullName)
@@ -216,7 +292,7 @@ function Step-RebootPrepare {
     $autostart = Invoke-HoleCommand get_autostart
     Write-Check "reboot-$Expect.settings" ($autostart -eq $true) "start on login=$autostart, on startup=$($config.on_startup)"
     Write-Info "autostart entries: $((Get-RunEntries | Where-Object { $_ -match 'hole' }) -join '; ')"
-    foreach ($app in Get-AppProcesses) { Write-Info "app pid $($app.ProcessId) parent $($app.ParentProcessId) integrity $(Get-IntegrityLevel $app.ProcessId): $($app.CommandLine)" }
+    foreach ($app in Get-AppProcesses) { Write-Info (Format-AppProcess $app) }
     Select-Server $(if ($Plugin) { $Plugin } else { 'galoshes' })
     Set-Connection $(if ($Expect -eq 'connected') { 'Connected' } else { 'Disconnected' })
     Write-Info "before reboot: status '$(Get-StatusWord)', exit=$(Get-ExitLabel)"
@@ -233,7 +309,7 @@ function Step-RebootCheck {
     $deadline = (Get-Date).AddSeconds($UiBound)
     while (-not (Get-AppProcesses) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 500 }
     $apps = Get-AppProcesses
-    foreach ($app in $apps) { Write-Info "app pid $($app.ProcessId) parent $($app.ParentProcessId) integrity $(Get-IntegrityLevel $app.ProcessId): $($app.CommandLine)" }
+    foreach ($app in $apps) { Write-Info (Format-AppProcess $app) }
     Write-Check "$id.app-started-on-login" ($apps.Count -gt 0) $(if ($apps) { "hole.exe pid $($apps[0].ProcessId): $($apps[0].CommandLine)" } else { "no app process within $UiBound s of the check starting" })
     $exit = Get-ExitLabel
     $wantExit = if ($Expect -eq 'connected') { 'server' } else { 'vm' }
@@ -415,7 +491,10 @@ function Step-Uninstall {
 function Step-CollectLogs {
     $dest = Join-Path $Root "collected\$Plugin"
     New-Item -ItemType Directory -Force $dest | Out-Null
-    $sources = @('C:\ProgramData\hole\logs', (Split-Path (Get-GuiLog)), (Join-Path $Root 'install.log'), (Join-Path $Root 'uninstall.log'), (Join-Path $Root 'settings-uninstall.log'))
+    $user = Get-DemoUser
+    # Windows Installer's own logs (the Logging policy Step-Baseline sets), by the user's processes and by the service.
+    $installerLogs = @("C:\Users\$($user.Name)\AppData\Local\Temp", 'C:\Windows\Temp' | ForEach-Object { Get-ChildItem $_ -Filter 'MSI*.LOG' -File -ErrorAction SilentlyContinue | ForEach-Object FullName })
+    $sources = @('C:\ProgramData\hole\logs', (Split-Path (Get-GuiLog)), (Join-Path $Root 'install.log'), (Join-Path $Root 'uninstall.log'), (Join-Path $Root 'settings-uninstall.log')) + $installerLogs
     foreach ($s in $sources | Where-Object { Test-Path $_ }) {
         $name = ($s -replace '[:\\]+', '_').Trim('_')
         Copy-Item -Recurse -Force $s (Join-Path $dest $name)
@@ -423,38 +502,9 @@ function Step-CollectLogs {
     Write-Info "collected logs: $((Get-ChildItem -Recurse -File $dest | ForEach-Object Name) -join ', ')"
 }
 
-Add-Type -TypeDefinition @'
-using System;
-using System.Runtime.InteropServices;
-using System.Text;
-public static class DemoWin {
-  delegate bool Proc(IntPtr h, IntPtr l);
-  [DllImport("user32.dll")] static extern bool EnumWindows(Proc p, IntPtr l);
-  [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, Proc p, IntPtr l);
-  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
-  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
-  [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr SendMessageW(IntPtr h, uint msg, IntPtr w, StringBuilder l);
-  [DllImport("user32.dll")] static extern IntPtr SendMessageW(IntPtr h, uint msg, IntPtr w, IntPtr l);
-  static string Text(IntPtr h) { var b = new StringBuilder(1024); SendMessageW(h, 0x000D, (IntPtr)b.Capacity, b); return b.ToString().Replace("&", ""); }
-  // Clicks the control named `label` in a visible window of the processes; returns the window's title, or null.
-  public static string ClickIn(uint[] pids, string label) {
-    string done = null;
-    EnumWindows((h, l) => {
-      uint pid; GetWindowThreadProcessId(h, out pid);
-      if (Array.IndexOf(pids, pid) < 0 || !IsWindowVisible(h)) return true;
-      string title = Text(h);
-      EnumChildWindows(h, (c, l2) => {
-        if (done != null) return false;
-        if (Text(c) == label) { SendMessageW(c, 0x00F5, IntPtr.Zero, IntPtr.Zero); done = title; return false; }
-        return true; }, IntPtr.Zero);
-      return done == null; }, IntPtr.Zero);
-    return done;
-  }
-}
-'@
-
 switch ($Step) {
     'baseline' { Step-Baseline }
+    'install-wizard' { Step-InstallWizard }
     'install' { Step-Install }
     'connect' { Step-Connect }
     'reboot-prepare' { Step-RebootPrepare }

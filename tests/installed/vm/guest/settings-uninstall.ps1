@@ -8,36 +8,7 @@ $ErrorActionPreference = 'Stop'
 $CloseApps = 'Automatically close applications and attempt to restart them after setup is complete.'
 function Say($line) { Add-Content -LiteralPath $Log -Value $line }
 try {
-    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
-    Add-Type -TypeDefinition @'
-    using System;
-    using System.Runtime.InteropServices;
-    using System.Text;
-    public static class DemoWin {
-      delegate bool Proc(IntPtr h, IntPtr l);
-      [DllImport("user32.dll")] static extern bool EnumWindows(Proc p, IntPtr l);
-      [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, Proc p, IntPtr l);
-      [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
-      [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
-      [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr SendMessageW(IntPtr h, uint msg, IntPtr w, StringBuilder l);
-      [DllImport("user32.dll")] static extern IntPtr SendMessageW(IntPtr h, uint msg, IntPtr w, IntPtr l);
-      static string Text(IntPtr h) { var b = new StringBuilder(1024); SendMessageW(h, 0x000D, (IntPtr)b.Capacity, b); return b.ToString().Replace("&", ""); }
-      // Clicks the control named `label` in a visible window of the processes; returns the window's title, or null.
-      public static string ClickIn(uint[] pids, string label) {
-        string done = null;
-        EnumWindows((h, l) => {
-          uint pid; GetWindowThreadProcessId(h, out pid);
-          if (Array.IndexOf(pids, pid) < 0 || !IsWindowVisible(h)) return true;
-          string title = Text(h);
-          EnumChildWindows(h, (c, l2) => {
-            if (done != null) return false;
-            if (Text(c) == label) { SendMessageW(c, 0x00F5, IntPtr.Zero, IntPtr.Zero); done = title; return false; }
-            return true; }, IntPtr.Zero);
-          return done == null; }, IntPtr.Zero);
-        return done;
-      }
-    }
-'@
+    Import-Module (Join-Path $PSScriptRoot 'Uia.psm1') -Force
     $AE = [System.Windows.Automation.AutomationElement]
     $Scope = [System.Windows.Automation.TreeScope]
     $root = $AE::RootElement

@@ -16,6 +16,8 @@ $script:DevToolsPort = 9222
 $script:TransitionBound = 90
 $script:UiBound = 60
 $script:CurlBound = 20
+# A wizard page that does not change for this long: an install's progress page is the slowest.
+$script:InstallBound = 900
 
 # Output ===============================================================================================================
 
@@ -187,6 +189,13 @@ public static class DemoToken {
 # The app processes in the user's session (not the service's).
 function Get-AppProcesses { @(Get-CimInstance Win32_Process -Filter "Name='hole.exe'" | Where-Object { $_.SessionId -ne 0 }) }
 
+# An app process, its token's integrity level and its parent: who started it, at which level.
+function Format-AppProcess($App) {
+    $parent = Get-CimInstance Win32_Process -Filter "ProcessId=$($App.ParentProcessId)"
+    $by = if ($parent) { "$($parent.Name) pid $($parent.ProcessId) integrity $(Get-IntegrityLevel $parent.ProcessId) session $($parent.SessionId) ($($parent.CommandLine))" } else { "pid $($App.ParentProcessId), exited" }
+    "app pid $($App.ProcessId) integrity $(Get-IntegrityLevel $App.ProcessId), parent $by`: $($App.CommandLine)"
+}
+
 # The dashboard, through DevTools ==============================================================================================
 
 function Set-DevToolsPort {
@@ -350,4 +359,4 @@ function Switch-Power {
     return [pscustomobject]@{ Word = "timed out (still '$(Get-StatusWord)')"; Seconds = [Math]::Round($clock.Elapsed.TotalSeconds, 1) }
 }
 
-Export-ModuleMember -Function * -Variable Root, HoleExe, BridgeLog, TransitionBound, UiBound
+Export-ModuleMember -Function * -Variable Root, HoleExe, BridgeLog, TransitionBound, UiBound, InstallBound
