@@ -6,8 +6,9 @@
 // - `P: Proxy`     — the proxy backend (production: `ShadowsocksProxy`).
 // - `R: Routing`   — the OS routing provider (production: `SystemRouting`).
 //
-// Both traits return RAII associated types on success (`P::Running` /
-// `R::Installed`) whose Drop impls clean up their respective side effects.
+// Both traits return RAII associated types on success (`P::Running`;
+// `R::Splits` and `R::Bypass`) whose Drop impls clean up their respective
+// side effects. A failed install can hand back the `R::Bypass` guard too.
 // `start_inner` builds a `Session` (see session.rs) that owns every resource
 // from the moment it is acquired. Every exit ends in `Session::teardown`: a
 // failed start runs it before returning the error, `stop` runs it on the
@@ -1814,11 +1815,9 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             return Err(ProxyError::Cancelled);
         }
         // Install the routes — NOW traffic starts flowing to the TUN.
-        let routes = session
-            .routes
-            .insert(routing.install(&tun_identity, server_ip, &gw_info)?);
-        // The families `routes` itself confirmed landed; see `RoutesInstalled::routed_families`.
-        let routed = routes.routed_families();
+        let splits = session.hold_routes(routing.install(&tun_identity, server_ip, &gw_info))?;
+        // The families `splits` itself confirmed landed; see `RoutesInstalled::routed_families`.
+        let routed = splits.routed_families();
         info!(
             ?tun_ipv6,
             ipv6_upstream = gw_info.ipv6_available,
@@ -1937,7 +1936,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
                 // related references remain in either layer. Cheap and
                 // log-visible on user machines so bug reports carry the verdict
                 // without needing debug mode. Bridge owns the diagnostics
-                // module; tun-engine's SystemRoutes::drop can't call these.
+                // module; tun-engine's route guards can't call these.
                 #[cfg(target_os = "windows")]
                 {
                     crate::diagnostics::wfp::log_snapshot("post-teardown");

@@ -82,7 +82,7 @@ mod windows_impl {
 
     impl Drop for AdapterGuard {
         fn drop(&mut self) {
-            tun_engine::adapter_cleanup::remove_adapter(TEST_ADAPTER);
+            tun_engine::test_utils::adapter_cleanup::remove_adapter(TEST_ADAPTER);
         }
     }
 
@@ -270,7 +270,7 @@ mod windows_impl {
     fn gateway_global_net_state_best_route_sees_a_wintun_adapter() {
         // A previously crashed run could have left the adapter behind; removing
         // it first makes this idempotent rather than order-dependent.
-        tun_engine::adapter_cleanup::remove_adapter(TEST_ADAPTER);
+        tun_engine::test_utils::adapter_cleanup::remove_adapter(TEST_ADAPTER);
 
         // `Device::build` does NOT pre-load wintun.dll — production calls this
         // separately, and the `tun` crate's bare `LoadLibraryExW("wintun.dll")`

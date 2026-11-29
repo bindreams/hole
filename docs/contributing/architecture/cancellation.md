@@ -84,8 +84,9 @@ resource it does not release: it hands the cover back for the caller to settle.
 fields in the release order, so a drop releases them in that order, but it awaits nothing: a DNS guard or dispatcher
 dropped without `shutdown()` is the case rule 2 above describes, the plugin chain is aborted without a join and no reap
 runs (so a plugin it recorded may outlive it), and `proxy.stop()` is not awaited (the running proxy's own `Drop` closes
-its sockets; see [the proxy shutdown contract](proxy-shutdown.md)). Route teardown has no awaited form: the routes guard
-runs the route commands synchronously when it is dropped, on whichever thread drops it.
+its sockets; see [the proxy shutdown contract](proxy-shutdown.md)). Route teardown has no awaited form: the split and
+bypass guards each run their route commands synchronously when dropped, on whichever thread drops them, in [the
+overview's release order](overview.md#what-one-connect-holds).
 
 ## The engine driver's join has no bound
 

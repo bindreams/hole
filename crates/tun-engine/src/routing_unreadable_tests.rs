@@ -6,6 +6,7 @@
 //! loader returns.
 
 use std::cell::{Cell, RefCell};
+use std::mem::ManuallyDrop;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -125,11 +126,15 @@ fn install_over(dir: &Path) -> (Option<String>, bool) {
     );
     match result {
         Ok(routes) => {
-            // `SystemRoutes::drop` runs real route commands.
+            // The guards' drops run real route commands.
             std::mem::forget(routes);
             (None, ran.get())
         }
-        Err(e) => (Some(e.to_string()), ran.get()),
+        Err(e) => {
+            // A bypass guard's drop would run a real route command too.
+            std::mem::forget(e.bypass);
+            (Some(e.error.to_string()), ran.get())
+        }
     }
 }
 
@@ -175,7 +180,8 @@ fn install_sweeps_a_leftover_record_that_has_an_unknown_field() {
     let swept = RefCell::new(Vec::new());
     let routing = SystemRouting::new(dir.path().to_path_buf(), None);
 
-    let result = routing.install_with(
+    // Disarmed: the guards' drops run real route commands.
+    let result = ManuallyDrop::new(routing.install_with(
         "hole-tun",
         server(),
         &gateway(),
@@ -184,7 +190,7 @@ fn install_sweeps_a_leftover_record_that_has_an_unknown_field() {
             swept.borrow_mut().push(argv.join(" "));
             Ok(())
         },
-    );
+    ));
 
     assert!(result.is_err(), "the setup runner fails on purpose");
     assert!(
@@ -450,8 +456,16 @@ fn a_checkpoint_refused_mid_install_fails_the_install_as_state_unreadable() {
     );
 
     match result {
-        Err(RoutingError::StateUnreadable { path: named }) => assert_eq!(named, path),
-        Err(other) => panic!("expected StateUnreadable, got: {other}"),
+        Err(InstallFailure {
+            error: RoutingError::StateUnreadable { path: named },
+            bypass: None,
+        }) => assert_eq!(named, path),
+        Err(other) => {
+            let error = other.error;
+            // A bypass guard's drop would run a real route command.
+            let held_bypass = other.bypass.map(std::mem::forget).is_some();
+            panic!("expected StateUnreadable with no bypass, got: {error:?}, holding a bypass: {held_bypass}");
+        }
         Ok(routes) => {
             std::mem::forget(routes);
             panic!("an install whose record turned unreadable must fail");
@@ -471,9 +485,6 @@ fn teardown_over_a_record_whose_read_fails_leaves_it_and_names_it() {
     let logs = logs_of(|| {
         // The delete is not confirmed, so the route would stay recorded.
         routing.rollback_and_record(
-            "hole-tun",
-            server(),
-            "en0",
             &[RouteId::SplitV4Low],
             persisted,
             vec![RouteId::ServerBypass],
@@ -573,30 +584,34 @@ fn a_checkpoint_that_could_not_be_written_reaches_the_toast_without_a_path() {
 // cannot be read now, so the site says so at ERROR and names the path; `Gone`
 // is silent.
 
-fn routes_over(record_file: state::RouteFile, installed: Vec<RouteId>) -> SystemRoutes {
-    SystemRoutes {
-        tun_name: "hole-tun".into(),
-        server_ip: server(),
-        interface_name: "en0".into(),
-        original_gateway: "192.168.1.1".parse().unwrap(),
-        route_form: state::RouteForm::Via,
-        record_file: Arc::new(record_file),
-        owner: None,
-        installed,
-        stale: Vec::new(),
-    }
+/// The guards come back disarmed: their drops run real route commands.
+fn routes_over(
+    record_file: state::RouteFile,
+    installed: Vec<RouteId>,
+) -> ManuallyDrop<InstalledRoutes<SystemSplitRoutes, SystemServerBypass>> {
+    ManuallyDrop::new(InstalledRoutes::over(
+        Arc::new(record_file),
+        None,
+        state::RouteState {
+            original_gateway: Some("192.168.1.1".parse().unwrap()),
+            installed,
+            ..persisted_with_no_routes()
+        },
+    ))
 }
 
-/// Tears `routes` down with a runner that confirms every delete and notes it.
-/// Returns the deletes it issued.
-fn tear_down(mut routes: SystemRoutes) -> Vec<String> {
+/// Tears `routes` down, splits then bypass, with a runner that confirms every
+/// delete and notes it. Returns the deletes it issued.
+fn tear_down(mut routes: ManuallyDrop<InstalledRoutes<SystemSplitRoutes, SystemServerBypass>>) -> Vec<String> {
     let commands = RefCell::new(Vec::new());
-    routes.teardown_with(|tool, args, _| {
+    let runner = |tool, args: &[String], _| {
         commands.borrow_mut().push(argv_of(tool, args).join(" "));
         Ok(())
-    });
-    // `SystemRoutes::drop` runs real route commands.
-    std::mem::forget(routes);
+    };
+    routes.splits.teardown_with(runner);
+    if let Some(bypass) = routes.bypass.as_mut() {
+        bypass.teardown_with(runner);
+    }
     commands.into_inner()
 }
 
@@ -672,9 +687,6 @@ fn teardown_with_no_record_is_silent() {
 /// A rollback that confirmed every delete: nothing is left to record.
 fn roll_back_everything(routing: &SystemRouting) {
     routing.rollback_and_record(
-        "hole-tun",
-        server(),
-        "en0",
         &[RouteId::SplitV4Low],
         state::RouteState {
             original_gateway: Some("192.168.1.1".parse().unwrap()),

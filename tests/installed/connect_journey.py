@@ -516,6 +516,15 @@ class MachineView(Protocol):
         """Entered before a start or a stop, so that no change the command makes is missed."""
         ...
 
+    def route_record_present(self) -> bool:
+        """Whether the installed bridge's record of the routes it installed is there now.
+
+        The record is `tun_engine::routing::state::STATE_FILE_NAME` in the service's state directory
+        (`hole_bridge::cutover::service_state_dir`). A full tunnel's start writes it, and a stop that confirmed every
+        route gone removes it. Raises `MachineReadError` when its presence cannot be told.
+        """
+        ...
+
     def run_curl(self, *args: str) -> subprocess.CompletedProcess[str]:
         """Run the system's `curl` as the person whose journey this is."""
         ...
@@ -842,14 +851,17 @@ def run_check(problems: list[str], what: str, check: Callable[[], list[str]]) ->
 
 
 def stop_problems(hole: InstalledHole, machine: MachineView, before: Snapshot) -> list[str]:
-    """Stop the proxy; the machine's interfaces, routes, addresses and DNS servers must then be those of `before`, and
-    the person's lookups must work.
+    """Stop the proxy; the machine's interfaces, routes, addresses and DNS servers must then be those of `before`, the
+    bridge's route record must be gone, and the person's lookups must work.
 
     A step that fails does not end the others: a failed stop is when the machine is most likely to be left changed.
     The lookup is made once the machine is as it was, so that what it finds is the system's resolver and not a
     resolver still being restored (`lookup_problems`).
     """
     problems: list[str] = []
+    recorded = attempt(problems, "the reading of the route record before the stop", machine.route_record_present)
+    if recorded is False:
+        problems.append("no route record while the tunnel is up, so its removal cannot be seen")
     with watching(machine, problems) as watch:
         stopped = attempt(problems, "`hole proxy stop`", lambda: hole.run("proxy", "stop"))
         if stopped is not None and stopped.returncode != 0:
@@ -860,6 +872,12 @@ def stop_problems(hole: InstalledHole, machine: MachineView, before: Snapshot) -
             problems,
             "the reading of the machine after the stop",
             lambda: watch.settle(machine.snapshot, lambda snapshot: snapshot == before),
+        )
+    # The bridge removes the record before it answers the stop.
+    if recorded and attempt(problems, "the reading of the route record after the stop", machine.route_record_present):
+        problems.append(
+            "the route record is still there after the stop: the next start's recovery replays deletes of routes that"
+            " are gone"
         )
     if settled is None:
         return problems

@@ -14,7 +14,14 @@ fn sample_ipv4() -> RouteState {
         interface_name: "en0".into(),
         original_gateway: Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1))),
         route_form: RouteForm::Via,
-        installed: planned_routes(server_ip),
+        // The order v0.6.0 installed and recorded them in, which the golden files below hold.
+        installed: vec![
+            RouteId::SplitV4Low,
+            RouteId::SplitV4High,
+            RouteId::SplitV6Low,
+            RouteId::SplitV6High,
+            RouteId::ServerBypass,
+        ],
         stale: Vec::new(),
     }
 }

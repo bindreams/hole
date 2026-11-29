@@ -26,8 +26,7 @@
 //!    MTU and address.
 //! 2. The OS routing packets *into* that adapter.
 //! 3. The OS *accepting* packets written out of it.
-//! 4. Adapter-handle lifetime, including the wintun drain on teardown and
-//!    `adapter_cleanup`'s sweep.
+//! 4. Adapter-handle lifetime, including the wintun drain on teardown.
 //! 5. Real egress from a consumer's proxy and bypass mechanisms.
 
 pub mod flow;

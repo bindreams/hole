@@ -8,7 +8,8 @@
 use std::path::PathBuf;
 
 use tracing::{debug, warn};
-use tun_engine::routing::Routing;
+use tun_engine::routing::{InstallResult, Routing};
+use tun_engine::RoutingError;
 
 use crate::dns::system::{Dns, DnsApplied};
 use crate::proxy::plugin::PluginChain;
@@ -31,18 +32,25 @@ pub(crate) struct Plugins {
 /// The fields are declared in release order, which is the order of [`Session::teardown`] and of `Drop`:
 /// 1. `dns`: restores OS DNS while routes, dispatcher and proxy are still live, so in-flight OS queries egress the
 ///    restored path.
-/// 2. `dispatcher`: closes the TUN and cancels the handlers.
-/// 3. `plugins`: the chain is ended first, so it starts no further plugin, and the reap then kills by recorded
+/// 2. `splits`: the split routes' RAII teardown, while the TUN they name is still open. On Windows closing the TUN
+///    removes its routes with it, so a later delete fails and the route record keeps them; on macOS a delete after
+///    the utun closed names no interface and could remove another owner's route to the same prefix. A flow bound to
+///    the TUN's address cannot leak out another interface meanwhile: Windows sends strong-host by default, and macOS
+///    scopes the route lookup to the source's interface and fails the send.
+/// 3. `dispatcher`: closes the TUN and cancels the handlers.
+/// 4. `plugins`: the chain is ended first, so it starts no further plugin, and the reap then kills by recorded
 ///    identity.
-/// 4. `proxy`: stopped with `stop().await`.
-/// 5. `routes`: RAII teardown.
-/// 6. `lockdown`: the standing cover, last, so its persistent filters outlive the routes. Its fate is the caller's.
+/// 5. `proxy`: stopped with `stop().await`.
+/// 6. `bypass`: the server bypass route, once the proxy dials the server no more. A split that outlived its delete
+///    would otherwise carry the proxy's connections to the server back into the TUN.
+/// 7. `lockdown`: the standing cover, last, so its persistent filters outlive the routes. Its fate is the caller's.
 pub(crate) struct Session<R: Routing, D: Dns, Px> {
     pub(crate) dns: Option<D::Applied>,
+    pub(crate) splits: Option<R::Splits>,
     pub(crate) dispatcher: Option<crate::dispatcher::Dispatcher>,
     pub(crate) plugins: Option<Plugins>,
     pub(crate) proxy: Px,
-    pub(crate) routes: Option<R::Installed>,
+    pub(crate) bypass: Option<R::Bypass>,
     /// The standing lockdown cover, engaged only when intent is on. Whether a cover is engaged is a measured OS
     /// fact (`ProxyManager::cover_presence`); no site may derive it from this field. Written only by
     /// [`Self::hold_standing_cover`], read only by [`Self::teardown`].
@@ -63,10 +71,11 @@ impl<R: Routing, D: Dns, Px> Session<R, D, Option<Px>> {
     pub(crate) fn empty() -> Self {
         Self {
             dns: None,
+            splits: None,
             dispatcher: None,
             plugins: None,
             proxy: None,
-            routes: None,
+            bypass: None,
             lockdown: None,
         }
     }
@@ -99,6 +108,25 @@ impl<R: Routing, D: Dns, Px> Session<R, D, Px> {
         self.plugins.as_ref()?.chain.as_ref()
     }
 
+    /// Take ownership of the route guards of one install, whether it succeeded or not: a failed install hands back
+    /// the bypass if it went in, and the teardown releases it after the proxy, as a stop does. Returns the split
+    /// guard, which knows the routed families, or the install's error.
+    pub(crate) fn hold_routes(
+        &mut self,
+        install: InstallResult<R::Splits, R::Bypass>,
+    ) -> Result<&R::Splits, RoutingError> {
+        match install {
+            Ok(routes) => {
+                self.bypass = routes.bypass;
+                Ok(self.splits.insert(routes.splits))
+            }
+            Err(failure) => {
+                self.bypass = failure.bypass;
+                Err(failure.error)
+            }
+        }
+    }
+
     /// Take ownership of the standing cover (`None` when intent is off).
     pub(crate) fn hold_standing_cover(&mut self, cover: Option<R::Cover>) {
         self.lockdown = cover;
@@ -114,18 +142,20 @@ impl<R: Routing, D: Dns, Px> Session<R, D, Px> {
     fn map_proxy<Py>(self, f: impl FnOnce(Px) -> Py) -> Session<R, D, Py> {
         let Self {
             dns,
+            splits,
             dispatcher,
             plugins,
             proxy,
-            routes,
+            bypass,
             lockdown,
         } = self;
         Session {
             dns,
+            splits,
             dispatcher,
             plugins,
             proxy: f(proxy),
-            routes,
+            bypass,
             lockdown,
         }
     }
@@ -141,6 +171,14 @@ impl<R: Routing, D: Dns, Px: RunningProxy> Session<R, D, Option<Px>> {
         run_phase(on_phase, StopPhase::RestoreDns, self.dns.take(), |mut d| async move {
             d.shutdown().await
         })
+        .await;
+
+        run_phase(
+            on_phase,
+            StopPhase::TearDownSplits,
+            self.splits.take(),
+            |splits| async move { drop(splits) },
+        )
         .await;
 
         let engine_exit = run_phase(
@@ -184,9 +222,9 @@ impl<R: Routing, D: Dns, Px: RunningProxy> Session<R, D, Option<Px>> {
 
         run_phase(
             on_phase,
-            StopPhase::TearDownRoutes,
-            self.routes.take(),
-            |routes| async move { drop(routes) },
+            StopPhase::TearDownBypass,
+            self.bypass.take(),
+            |bypass| async move { drop(bypass) },
         )
         .await;
 

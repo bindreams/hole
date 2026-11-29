@@ -21,7 +21,10 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tun_engine::gateway::{GatewayInfo, NextHop};
 use tun_engine::routing::failclosed::{lockdown_state, CoverKind, CoverLock, InstallStamp};
-use tun_engine::routing::{self, state as route_state, RouteId, RoutedFamilies, RoutesInstalled, Routing};
+use tun_engine::routing::{
+    self, state as route_state, InstallFailure, InstallResult, InstalledRoutes, RouteId, RoutedFamilies,
+    RoutesInstalled, Routing,
+};
 use tun_engine::{RoutingError, TunIdentity};
 
 // MockProxy ===========================================================================================================
@@ -254,7 +257,8 @@ pub(crate) struct MockRoutingState {
     /// the caller holds: a test parks the install here to put another party's release behind it.
     on_install: std::sync::Mutex<Option<(u32, InstallHook)>>,
     /// What happened, in order: an install's "engage begins" (the park hook) and "engage ends", a sweep's "release"
-    /// (or "release failed"), a route teardown's "routes", and a standing guard's drop that deleted, "lockdown".
+    /// (or "release failed"), a split-route teardown's "routes", a server-bypass teardown's "bypass", and a
+    /// standing guard's drop that deleted, "lockdown".
     pub(crate) events: crate::test_support::EventLog,
     /// `install` excludes any [`RouteId`] in this set from the persisted
     /// `installed` list — simulates a route whose `add` failed (e.g. another
@@ -392,7 +396,7 @@ impl MockRouting {
     /// `install` succeeds but excludes `ids` from the persisted/returned
     /// `installed` set — simulating a partial route failure (e.g. another
     /// VPN already holding one of the split prefixes).
-    fn failing_routes(state_dir: PathBuf, ids: impl IntoIterator<Item = RouteId>) -> Self {
+    pub(crate) fn failing_routes(state_dir: PathBuf, ids: impl IntoIterator<Item = RouteId>) -> Self {
         let m = Self::new(state_dir);
         m.state.fail_routes_for.lock().unwrap().extend(ids);
         m
@@ -404,9 +408,15 @@ impl MockRouting {
 }
 
 impl Routing for MockRouting {
-    type Installed = MockRoutes;
+    type Splits = MockRoutes;
+    type Bypass = MockBypass;
 
-    fn install(&self, tun: &TunIdentity, server_ip: IpAddr, gateway: &GatewayInfo) -> Result<MockRoutes, RoutingError> {
+    fn install(
+        &self,
+        tun: &TunIdentity,
+        server_ip: IpAddr,
+        gateway: &GatewayInfo,
+    ) -> InstallResult<MockRoutes, MockBypass> {
         let tun_name = tun.alias();
         let interface_name = gateway.interface_name.as_str();
         self.state.install_calls.fetch_add(1, Ordering::SeqCst);
@@ -449,7 +459,7 @@ impl Routing for MockRouting {
             // Defensive: match `SystemRouting::install`'s error path —
             // clear the stale file we just wrote.
             let _ = route_state::remove(&route_state::file(&self.state_dir));
-            return Err(RoutingError::RouteSetup("mock install failure".into()));
+            return Err(RoutingError::RouteSetup("mock install failure".into()).into());
         }
 
         // Mirror the real install's all-or-nothing contract for the IPv4 splits and the server bypass.
@@ -461,23 +471,47 @@ impl Routing for MockRouting {
             .iter()
             .any(|id| !installed.contains(id) && !matches!(id, RouteId::SplitV6Low | RouteId::SplitV6High));
         if missing_fatal {
-            // Roll back (clear the file we just wrote) and fail closed.
-            // Unlike `rollback_and_record`, this unconditionally clears
-            // rather than consulting `persisted.stale` — stale-group
-            // interaction with fail-closed rollback is untested at this
-            // layer and is covered only by routing_tests.rs.
-            let _ = route_state::remove(&route_state::file(&self.state_dir));
-            return Err(RoutingError::RouteSetup(format!(
-                "route install incomplete: {}/{} routes confirmed",
-                installed.len(),
-                planned.len()
-            )));
+            // Fail closed as `rollback_and_record` does: the splits are rolled back, and a bypass that went in is
+            // handed back with the error, its guard owning a record that names only it. Unlike
+            // `rollback_and_record`, every split delete confirms and `persisted.stale` is never consulted:
+            // stale-group interaction with the rollback is covered only by routing_tests.rs.
+            let file = route_state::file(&self.state_dir);
+            let holds_bypass = installed.contains(&RouteId::ServerBypass);
+            if holds_bypass {
+                let record = route_state::RouteState {
+                    installed: vec![RouteId::ServerBypass],
+                    ..persisted
+                };
+                route_state::write(&file, &record, None)
+                    .map_err(|e| RoutingError::RouteSetup(format!("mock persist failed: {e}")))?;
+            } else {
+                let _ = route_state::remove(&file);
+            }
+            let bypass = holds_bypass.then(|| MockBypass {
+                state: Arc::clone(&self.state),
+                state_dir: self.state_dir.clone(),
+            });
+            return Err(InstallFailure {
+                error: RoutingError::RouteSetup(format!(
+                    "route install incomplete: {}/{} routes confirmed",
+                    installed.len(),
+                    planned.len()
+                )),
+                bypass,
+            });
         }
 
-        Ok(MockRoutes {
+        // A guard whatever the server: which servers get no bypass is `SystemRouting`'s rule, not this mock's.
+        let bypass = Some(MockBypass {
             state: Arc::clone(&self.state),
             state_dir: self.state_dir.clone(),
-            installed,
+        });
+        Ok(InstalledRoutes {
+            splits: MockRoutes {
+                state: Arc::clone(&self.state),
+                installed,
+            },
+            bypass,
         })
     }
 
@@ -599,8 +633,7 @@ impl Routing for MockRouting {
 
 pub(crate) struct MockRoutes {
     state: Arc<MockRoutingState>,
-    state_dir: PathBuf,
-    /// The routes `install` actually recorded — mirrors `SystemRoutes.installed`.
+    /// The routes `install` actually recorded — mirrors `SystemSplitRoutes.installed`.
     installed: Vec<RouteId>,
 }
 
@@ -609,12 +642,25 @@ impl Drop for MockRoutes {
         self.state.teardown_calls.fetch_add(1, Ordering::SeqCst);
         self.state.events.lock().unwrap().push("routes");
         *self.state.last_teardown_installed.lock().unwrap() = Some(self.installed.clone());
+    }
+}
+
+/// The server-bypass guard: logs "bypass" to `events` when dropped and, released last as in production, removes the
+/// route record.
+pub(crate) struct MockBypass {
+    state: Arc<MockRoutingState>,
+    state_dir: PathBuf,
+}
+
+impl Drop for MockBypass {
+    fn drop(&mut self) {
+        self.state.events.lock().unwrap().push("bypass");
         let _ = route_state::remove(&route_state::file(&self.state_dir));
     }
 }
 
 impl RoutesInstalled for MockRoutes {
-    // Mirrors `SystemRoutes::routed_families`, reading the same `installed: Vec<RouteId>` shape
+    // Mirrors `SystemSplitRoutes::routed_families`, reading the same `installed: Vec<RouteId>` shape
     // `MockRouting::install` populates above (narrowed by `fail_routes_for`).
     fn routed_families(&self) -> RoutedFamilies {
         RoutedFamilies {
@@ -1448,7 +1494,7 @@ fn a_failed_start_stops_exactly_what_it_started() {
             let acquired = Acquired {
                 proxy: true,
                 routes: true,
-                events: &["routes"],
+                events: &["routes", "bypass"],
             };
             assert_failed_start_released("standing cover fails", &mut pm, &watched, &acquired).await;
         }
@@ -1470,7 +1516,7 @@ fn a_failed_start_stops_exactly_what_it_started() {
             let acquired = Acquired {
                 proxy: true,
                 routes: true,
-                events: &["routes"],
+                events: &["routes", "bypass"],
             };
             assert_failed_start_released("dns.apply cancelled", &mut pm, &watched, &acquired).await;
         }
@@ -1492,7 +1538,7 @@ fn a_failed_start_stops_exactly_what_it_started() {
             let acquired = Acquired {
                 proxy: true,
                 routes: true,
-                events: &["routes"],
+                events: &["routes", "bypass"],
             };
             assert_failed_start_released("dns.apply fails", &mut pm, &watched, &acquired).await;
         }
@@ -1519,7 +1565,7 @@ fn a_failed_start_releases_routes_before_the_standing_cover() {
 
         assert_eq!(
             *watched.routing.events.lock().unwrap(),
-            ["engage ends", "routes", "lockdown"],
+            ["engage ends", "routes", "bypass", "lockdown"],
             "the cover engaged, then routes were released before the cover"
         );
     });
@@ -1671,7 +1717,7 @@ fn an_unexpected_death_releases_the_cover_after_the_session() {
 
         assert_eq!(
             *st.events.lock().unwrap(),
-            ["routes", "release"],
+            ["routes", "bypass", "release"],
             "the standing cover's persistent filters must outlive the routes they cover, even on a crash"
         );
     });
@@ -2067,8 +2113,8 @@ fn sample_traffic_resets_on_restart() {
 // Routing mock isolation ==============================================================================================
 
 /// A stop runs the mock routing's teardown, not a real routing subprocess. The teardown RAII guard
-/// is the `Routing::Installed` associated type, so `MockRoutes::drop` (not
-/// `routing::teardown_routes`) runs on stop. If a bypass were reintroduced, `teardown_calls` would
+/// is the `Routing::Splits` associated type, so `MockRoutes::drop` (not
+/// `SystemSplitRoutes::drop`) runs on stop. If teardown skipped the trait, `teardown_calls` would
 /// stay at 0 after a clean start then stop.
 #[skuld::test]
 fn stop_runs_mock_teardown_not_real_netsh() {
@@ -2376,7 +2422,7 @@ fn lockdown_engage_failure_tears_down_routes_only() {
 
         assert_eq!(
             *st.events.lock().unwrap(),
-            ["routes"],
+            ["routes", "bypass"],
             "engage failure tears down routes only; no cover was created"
         );
         assert_eq!(st.lockdown_disengage_calls.load(Ordering::SeqCst), 0);
@@ -2399,7 +2445,7 @@ fn user_stop_tears_down_routes_before_releasing_the_lockdown_cover() {
 
         assert_eq!(
             *st.events.lock().unwrap(),
-            ["routes", "release"],
+            ["routes", "bypass", "release"],
             "the standing cover's persistent filters must outlive the routes they cover"
         );
     });
@@ -2462,8 +2508,9 @@ fn a_full_session_stop_enters_each_phase_before_the_work_it_names() {
             vec![
                 (StopPhase::PersistTarget, false, 0, 0),
                 (StopPhase::RestoreDns, false, 0, 0),
-                (StopPhase::StopProxy, true, 0, 0),
-                (StopPhase::TearDownRoutes, true, 1, 0),
+                (StopPhase::TearDownSplits, true, 0, 0),
+                (StopPhase::StopProxy, true, 0, 1),
+                (StopPhase::TearDownBypass, true, 1, 1),
                 (StopPhase::SettleCover, true, 1, 1),
             ]
         );
@@ -2846,7 +2893,34 @@ fn partial_route_failure_fails_closed_and_clears_state() {
         );
         assert!(
             routing_state.last_teardown_installed.lock().unwrap().is_none(),
-            "no guard was ever handed out, so MockRoutes::drop must never have run"
+            "no split guard was ever handed out, so MockRoutes::drop must never have run"
+        );
+    });
+}
+
+/// A failed install whose bypass went in hands its guard back; the start keeps it until the proxy has stopped, so the
+/// proxy's connections to the server never lose the bypass while it runs.
+#[skuld::test]
+fn a_failed_install_s_bypass_outlives_the_proxy_of_the_start() {
+    rt().block_on(async {
+        let proxy = MockProxy::new();
+        let dir = tempfile::tempdir().unwrap();
+        let routing = MockRouting::failing_routes(dir.path().to_path_buf(), [RouteId::SplitV4High]);
+        // The proxy's drop, at the end of its `stop()`, logs "proxy" beside the bypass guard's "bypass".
+        let events = Arc::clone(&routing.state().events);
+        proxy.state_handle().log_drops_to(Arc::clone(&events));
+
+        let (mut pm, _dir) = new_manager_with_routing(proxy, routing, dir);
+        // A non-loopback server, so the bypass is planned and goes in before the failing split.
+        let mut config = test_config();
+        config.server.server = "9.9.9.9".into();
+
+        let err = pm.start(&config).await.unwrap_err();
+        assert!(err.to_string().contains("route install incomplete"), "got: {err}");
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["proxy", "bypass"],
+            "the bypass is released once, after the proxy has stopped"
         );
     });
 }
@@ -7051,7 +7125,7 @@ fn an_unexpected_session_death_retires_the_claim_too() {
         );
         assert_eq!(
             *st.events.lock().unwrap(),
-            ["routes", "release"],
+            ["routes", "bypass", "release"],
             "the standing cover must be released after the session it covered, not before"
         );
     });

@@ -19,8 +19,13 @@ loopback server has no bypass, and `planned_routes` leaves it out.
 
 A delete command could in principle say "delete this route only if it is mine". No macOS command can, and a Windows
 delete can only narrow itself (see the tabs), so *provenance*, the record of what this run installed, is the handle the
-code relies on. It also outlives the interface: the {term}`TUN` device is closed before the routes are dropped (see [what one connect
-holds](overview.md#what-one-connect-holds)), and the device of a crashed run is gone.
+code relies on. It also outlives the interface: the device of a crashed run is gone.
+
+A stop deletes the split routes
+before it closes the {term}`TUN` device that carries them (see [what one connect holds](overview.md#what-one-connect-holds)).
+On Windows closing the device removes its routes with it, so a later delete that names the closed device fails and the
+route stays recorded. On macOS a split delete names no interface, so one issued after the utun closed could remove
+another owner's route to the same prefix.
 
 ````{tab-set}
 ---
@@ -59,6 +64,22 @@ These are conclusions from reading source. Nothing in the tree measures them on 
 oracle below use fixed `route(8)` output as their fixture.
 ```
 ````
+
+## The bypass goes in first and comes out last
+
+The proxy already runs when the routes go in, and still runs while the splits come out. A split in the table without the
+bypass would capture the proxy's own connections to the server and send them back into the TUN. So `install` adds the
+bypass first, and a bypass that fails to go in fails the install before any split is added. A successful install returns
+one guard per kind (`InstalledRoutes`): the splits' guard, dropped while the TUN is still open, and the bypass's, dropped
+after the proxy has stopped. The stop always attempts the bypass delete then, whatever became of the splits. Both guards
+narrow one record, and the one that empties it removes the file.
+
+The rollback of a failed install also runs while the proxy still runs. It deletes the splits that went in, never the
+bypass, and hands the bypass's guard back with the error (`InstallFailure`). The session holds it like a stop's, and its
+teardown releases it after the proxy has stopped. Crash recovery and the sweep before an install run with no proxy of
+the recorded session, and delete its bypass after its splits regardless. The sweep runs while the new session's proxy
+does, but a split still recorded from an earlier session carries no traffic: that session's stop closed its TUN, which
+removed the split.
 
 ## The record
 

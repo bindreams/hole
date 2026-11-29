@@ -20,8 +20,8 @@ state outside the seam (see [what the seam does not cover](#what-the-seam-does-n
 - `Proxy::start` returns a single-use `RunningProxy` handle. Starting a shadowsocks server, and stopping it, go
   through it.
 - `Routing` owns route installation, the question "which gateway reaches this address" (`default_gateway`,
-  `default_route`) and the kill-switch covers ([the kill switch](kill-switch.md)). `Routing::install` returns an
-  `Installed` guard that removes the routes when dropped.
+  `default_route`) and the kill-switch covers ([the kill switch](kill-switch.md)). `Routing::install` returns a
+  `Splits` guard and a `Bypass` guard, each removing its routes when dropped.
 - `Dns` owns pointing the operating system's resolvers at the {term}`TUN` device. `Dns::apply` returns an `Applied` guard.
 
 `ProxyManager` is generic over all three, and `ProxyManager::new_with_dns` is the constructor a test uses to hand it
@@ -30,20 +30,19 @@ all three mocks. A mock keeps its state in an `Arc` that the test clones out bef
 ## Cleanup goes through the trait too
 
 A type whose `Drop` undoes an operating-system change must reach that change through the trait's guard, not by calling
-the underlying function. The real `Installed` guard (`SystemRoutes`) is where route teardown happens, so a mock's guard
-can count its drops, and a test can assert that a failed start released everything. A helper that bypassed the guard
-would run the real teardown from a unit test, where no mock can see it.
+the underlying function. The real guards (`SystemSplitRoutes`, `SystemServerBypass`) are where route teardown happens,
+so a mock's guard can count its drops, and a test can assert that a failed start released everything. A helper that
+bypassed the guard would run the real teardown from a unit test, where no mock can see it.
 
 ## What enforces it
 
 {src}`clippy.toml` lists the free functions behind each seam as disallowed methods, so a call from anywhere else fails
 the lint:
 
-- `setup_routes` and `teardown_routes` in `tun_engine::routing`. `SystemRouting::install` is the one caller of
-  `setup_routes`. `teardown_routes` has two callers, both inside `SystemRouting`'s guard: `SystemRoutes::teardown_with`
-  (what `SystemRoutes::drop` runs) and `SystemRouting::rollback_and_record`, the rollback of a failed install. Crash
+- `setup_routes` in `tun_engine::routing`. `SystemRouting::install` is its one caller. Routes are deleted by the guards'
+  drops and by the rollback of a failed install, which shares the guards' release; neither is a free function. Crash
   recovery of routes is a different path: `recover_routes` is a free function that the bridge calls directly and not
-  through the trait, and it does not call `teardown_routes`.
+  through the trait.
 - The Win32 DNS calls `SetInterfaceDnsSettings`, `GetInterfaceDnsSettings` and `DnsFlushResolverCache`, banned by their
   `windows` crate paths. Only the `Win32Real` backend in {src}`crates/bridge/src/dns/system/windows.rs` calls them.
   `DnsFlushResolverCache` is the exception to the guarantee: `windows-rs` does not expose it, so `Win32Real` declares it

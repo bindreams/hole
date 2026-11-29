@@ -20,17 +20,17 @@
 //! ## Test-isolation contract
 //!
 //! Production I/O that mutates the host's routing tables MUST go through
-//! the [`routing::Routing`] trait. The free functions `setup_routes` and
-//! `teardown_routes` are lint-disallowed outside the crate's own internals
-//! (see workspace `clippy.toml`).
+//! the [`routing::Routing`] trait. The free function `setup_routes` is
+//! lint-disallowed outside the crate's own internals (see workspace
+//! `clippy.toml`).
 //!
 //! ## Route-command failure policy
 //!
 //! Install is fatal ([`routing::setup_routes`] returns `Err` on the first
 //! command that does not exit zero and is marked fatal — see
 //! [`routing::SetupCommand`]); teardown and crash recovery are best-effort
-//! (`routing::teardown_routes` returns the ids still believed installed and has
-//! no error channel at all). See the "Execution" section of [`routing`] and
+//! (a delete that does not confirm keeps its route recorded, and there is no
+//! error channel at all). See the "Execution" section of [`routing`] and
 //! `docs/contributing/architecture/route-failure-policy.md`.
 //! Reporting routes that were never installed is a leak; stopping cleanup at
 //! the first failure strands routes.
@@ -65,7 +65,6 @@ pub(crate) const TUN: skuld::Label;
 #[skuld::label]
 pub(crate) const GLOBAL_NET_STATE: skuld::Label;
 
-pub mod adapter_cleanup;
 pub mod device;
 pub mod dns_confine;
 pub mod dns_steer;
@@ -90,4 +89,7 @@ pub use engine::{
 };
 pub use error::{DeviceError, EngineError, RouteCommandError, RoutingError};
 pub use gateway::{get_default_gateway_info, GatewayInfo};
-pub use routing::{CoverPresence, RoutedFamilies, RoutesInstalled, Routing, SystemRoutes, SystemRouting};
+pub use routing::{
+    CoverPresence, InstalledRoutes, RoutedFamilies, RoutesInstalled, Routing, SystemRouting, SystemServerBypass,
+    SystemSplitRoutes,
+};

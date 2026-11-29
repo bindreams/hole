@@ -15,10 +15,6 @@ reason = "Must call sender.ready().await before send_request() (tower::Service c
 path = "tun_engine::routing::setup_routes"
 reason = "Route setup must go through `Routing::install`, so unit tests mock it instead of shelling out to real `netsh` (see the Bridge trait-contract enforcement comment above and docs/contributing/architecture/test-isolation.md). Only `SystemRouting::install` in tun-engine may call this."
 
-[[disallowed-methods]]
-path = "tun_engine::routing::teardown_routes"
-reason = "Route teardown must go through `Routing::Installed`'s Drop, so unit tests mock it instead of shelling out to real `netsh` (see the Bridge trait-contract enforcement comment above and docs/contributing/architecture/test-isolation.md). Only `SystemRoutes::drop` in tun-engine and `recover_routes` may call this."
-
 # System tools — spawn by absolute path --------------------------------------------------------------------------------
 #
 # The bridge runs as root/SYSTEM. A program named without a directory is

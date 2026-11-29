@@ -7,7 +7,7 @@
 //! handling without touching configd or a real `SCDynamicStore` session.
 //!
 //! `RoutedFamilies` is constructed directly by every test here rather than
-//! derived from a `Routing::Installed` guard. That the value reflects only the
+//! derived from a `Routing::Splits` guard. That the value reflects only the
 //! splits that landed is asserted where it is produced, in tun-engine, by
 //! `routed_families_reports_only_the_splits_that_landed`.
 
