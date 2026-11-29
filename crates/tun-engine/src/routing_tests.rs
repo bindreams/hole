@@ -94,6 +94,14 @@ fn argv_of(tool: SystemTool, args: &[String]) -> Vec<String> {
         .collect()
 }
 
+/// A delete runner that answers by program and arguments, for tests that state each command's outcome by its argv.
+pub(super) fn by_argv<F>(answer: F) -> impl Fn(&RouteCommand, BestEffortPhase) -> Result<(), CommandFailure> + Copy
+where
+    F: Fn(SystemTool, &[String], BestEffortPhase) -> Result<(), CommandFailure> + Copy,
+{
+    move |cmd: &RouteCommand, phase| answer(cmd.tool, &cmd.args, phase)
+}
+
 fn argvs(cmds: &[SetupCommand]) -> Vec<Vec<String>> {
     cmds.iter().map(|c| argv_of(c.tool, &c.args)).collect()
 }
@@ -120,9 +128,9 @@ fn guard_deletes(record: RouteState) -> (Vec<Issued>, Vec<Issued>) {
     let mut routes = ManuallyDrop::new(InstalledRoutes::over(Arc::new(state::file(tmp.path())), None, record));
     fn issue(
         seen: &RefCell<Vec<Issued>>,
-    ) -> impl Fn(SystemTool, &[String], BestEffortPhase) -> Result<(), CommandFailure> + '_ {
-        move |tool, args, _| {
-            seen.borrow_mut().push((tool, args.to_vec()));
+    ) -> impl Fn(&RouteCommand, BestEffortPhase) -> Result<(), CommandFailure> + '_ {
+        move |cmd, _| {
+            seen.borrow_mut().push((cmd.tool, cmd.args.clone()));
             Ok(())
         }
     }
@@ -307,21 +315,6 @@ fn macos_route_confirmed_absent_false_on_a_real_delete_failure() {
         "route: writing to routing socket: entry in use\n",
     );
     assert!(!macos_route_confirmed_absent(&out));
-}
-
-/// Windows has no text oracle — `route_confirmed_absent`'s non-macOS arm
-/// must key on exit status alone, not unconditionally return `true`. A
-/// route delete that genuinely failed (e.g. "requires elevation", measured
-/// as exit 1 with no distinguishing text) must NOT be treated as gone.
-#[cfg(not(target_os = "macos"))]
-#[skuld::test]
-fn route_confirmed_absent_keys_on_exit_status_when_not_macos() {
-    assert!(route_confirmed_absent(&output_with(true, "", "")));
-    assert!(!route_confirmed_absent(&output_with(
-        false,
-        "",
-        "The requested operation requires elevation.\n"
-    )));
 }
 
 // Setup tests — IPv4 server ===========================================================================================
@@ -732,10 +725,9 @@ fn always_exits(code: i32) -> Vec<String> {
     vec!["exit".into(), code.to_string()]
 }
 
-/// Real [`run_command`] driven by a shell that only sets an exit code, so no
-/// `route`/`netsh` runs.
+/// A shell that only sets the exit code `always_exits` put in `args`, so no `route`/`netsh` runs, and its argv text.
 #[allow(clippy::disallowed_methods)] // a shell that only sets an exit code is not an OS route tool
-fn exits_with_its_code<P: Phase>(_tool: SystemTool, args: &[String], phase: P) -> Result<(), CommandFailure> {
+fn exit_command(args: &[String]) -> (Command, String) {
     let [verb, code] = args else {
         panic!("exits_with_its_code runs the arguments `always_exits` builds (`exit <code>`), got {args:?}");
     };
@@ -749,7 +741,31 @@ fn exits_with_its_code<P: Phase>(_tool: SystemTool, args: &[String], phase: P) -
         c.args(["-c", &format!("exit {code}")]);
         c
     };
-    run_command(command, format!("exit {code}"), phase)
+    (command, format!("exit {code}"))
+}
+
+/// Real [`run_command`] over [`exit_command`], judged by production's install oracle.
+fn exits_with_its_code(_tool: SystemTool, args: &[String], phase: FatalPhase) -> Result<(), CommandFailure> {
+    let (command, text) = exit_command(args);
+    run_command(command, text, phase, route_command_installed)
+}
+
+/// Real [`run_command`] over [`exit_command`] for a delete. The exit code alone stands for the oracle here (a delete
+/// is gone when it exited 0): the oracle's table read has its own tests in `route_table_tests.rs`.
+fn delete_exits_with_its_code(cmd: &RouteCommand, phase: BestEffortPhase) -> Result<(), CommandFailure> {
+    let (command, text) = exit_command(&cmd.args);
+    run_command(command, text, phase, |output| output.status.success())
+}
+
+/// A delete of `id` running `tool args`. The target is a placeholder: the runners these tests hand it to never read
+/// the route table.
+fn teardown_command(id: RouteId, tool: SystemTool, args: Vec<String>) -> RouteCommand {
+    RouteCommand {
+        id,
+        tool,
+        args,
+        target: RouteTarget::new("hole-tun", SPLIT_DESTINATIONS[0].1),
+    }
 }
 
 /// What production's [`exec_one`] spawns and logs for a tool and its arguments:
@@ -783,13 +799,7 @@ fn fatal_exits(code: i32) -> SetupCommand {
 fn a_failed_setup_command_is_an_error() {
     let mut installed = Vec::new();
     assert!(
-        run_setup_commands(
-            &[fatal_exits(3)],
-            &mut installed,
-            exits_with_its_code::<FatalPhase>,
-            |_| Ok(())
-        )
-        .is_err(),
+        run_setup_commands(&[fatal_exits(3)], &mut installed, exits_with_its_code, |_| Ok(())).is_err(),
         "a non-zero exit during route setup must surface as an error — returning Ok \
          reports split routes that were never installed, and traffic egresses outside \
          the tunnel while the UI says it is protected"
@@ -799,13 +809,7 @@ fn a_failed_setup_command_is_an_error() {
 #[skuld::test]
 fn a_successful_setup_command_is_ok() {
     let mut installed = Vec::new();
-    assert!(run_setup_commands(
-        &[fatal_exits(0)],
-        &mut installed,
-        exits_with_its_code::<FatalPhase>,
-        |_| Ok(())
-    )
-    .is_ok());
+    assert!(run_setup_commands(&[fatal_exits(0)], &mut installed, exits_with_its_code, |_| Ok(())).is_ok());
 }
 
 #[skuld::test]
@@ -814,7 +818,7 @@ fn setup_error_carries_the_exit_code_and_position() {
     let err = run_setup_commands(
         &[fatal_exits(0), fatal_exits(3)],
         &mut installed,
-        exits_with_its_code::<FatalPhase>,
+        exits_with_its_code,
         |_| Ok(()),
     )
     .unwrap_err();
@@ -837,9 +841,7 @@ fn a_non_fatal_failure_does_not_mask_a_later_fatal_one() {
         fatal_exits(7),
     ];
     let mut installed = Vec::new();
-    let err = command_failure(
-        run_setup_commands(&cmds, &mut installed, exits_with_its_code::<FatalPhase>, |_| Ok(())).unwrap_err(),
-    );
+    let err = command_failure(run_setup_commands(&cmds, &mut installed, exits_with_its_code, |_| Ok(())).unwrap_err());
     assert_eq!(err.index, 1);
     assert!(err.to_string().contains("exited with code 7"), "got {err}");
 }
@@ -868,9 +870,9 @@ type Captured = Vec<(BestEffortPhase, Vec<String>)>;
 
 fn capturing_runner(
     log: &RefCell<Captured>,
-) -> impl Fn(SystemTool, &[String], BestEffortPhase) -> Result<(), CommandFailure> + '_ {
-    |tool, args: &[String], phase: BestEffortPhase| {
-        log.borrow_mut().push((phase, argv_of(tool, args)));
+) -> impl Fn(&RouteCommand, BestEffortPhase) -> Result<(), CommandFailure> + '_ {
+    |cmd: &RouteCommand, phase: BestEffortPhase| {
+        log.borrow_mut().push((phase, argv_of(cmd.tool, &cmd.args)));
         Ok(())
     }
 }
@@ -888,15 +890,15 @@ fn a_failed_cleanup_command_is_reported_but_not_returned() {
     // No error channel at all: `run_teardown_commands` narrows `still_installed`
     // instead, and a failed command simply stays in it.
     let cmds = vec![
-        RouteCommand::new(RouteId::SplitV4Low, SystemTool::Route, always_exits(3)),
-        RouteCommand::new(RouteId::SplitV4High, SystemTool::Route, always_exits(0)),
+        teardown_command(RouteId::SplitV4Low, SystemTool::Route, always_exits(3)),
+        teardown_command(RouteId::SplitV4High, SystemTool::Route, always_exits(0)),
     ];
     let mut still_installed = vec![RouteId::SplitV4Low, RouteId::SplitV4High];
     run_teardown_commands(
         &cmds,
         BestEffortPhase::Teardown,
         &mut still_installed,
-        exits_with_its_code::<BestEffortPhase>,
+        delete_exits_with_its_code,
         |_| {},
     );
     assert_eq!(
@@ -911,10 +913,10 @@ fn a_failed_cleanup_command_is_reported_but_not_returned() {
 fn recording_exec<'a>(
     seen: &'a RefCell<Vec<String>>,
     fail_at: &'a [usize],
-) -> impl Fn(SystemTool, &[String], BestEffortPhase) -> Result<(), CommandFailure> + 'a {
-    move |tool, args: &[String], _phase: BestEffortPhase| {
+) -> impl Fn(&RouteCommand, BestEffortPhase) -> Result<(), CommandFailure> + 'a {
+    move |cmd: &RouteCommand, _phase: BestEffortPhase| {
         let index = seen.borrow().len();
-        seen.borrow_mut().push(argv_of(tool, args).join(" "));
+        seen.borrow_mut().push(argv_of(cmd.tool, &cmd.args).join(" "));
         if fail_at.contains(&index) {
             return Err(CommandFailure::Exit(1));
         }
@@ -933,7 +935,7 @@ fn numbered_teardown_commands(count: usize) -> Vec<RouteCommand> {
         RouteId::ServerBypass,
     ];
     (0..count)
-        .map(|i| RouteCommand::new(IDS[i % IDS.len()], SystemTool::Route, vec![format!("cmd{i}")]))
+        .map(|i| teardown_command(IDS[i % IDS.len()], SystemTool::Route, vec![format!("cmd{i}")]))
         .collect()
 }
 
@@ -967,10 +969,10 @@ fn cleanup_survives_a_spawn_failure_and_keeps_going() {
         &cmds,
         BestEffortPhase::RecoverSplit,
         &mut still_installed,
-        |tool, args, _| {
+        by_argv(|tool, args, _| {
             seen.borrow_mut().push(argv_of(tool, args).join(" "));
             Err(CommandFailure::Spawn(std::io::Error::other("no such program")))
-        },
+        }),
         |_| {},
     );
 
@@ -1035,7 +1037,7 @@ fn a_bypass_that_fails_to_go_in_hands_back_nothing() {
         ipv4_server(),
         &ipv4_gw(),
         |_, _, _| Err(CommandFailure::Exit(1)),
-        |_, _, _| Ok(()),
+        by_argv(|_, _, _| Ok(())),
     ));
 
     let failure = result
@@ -1071,10 +1073,10 @@ fn install_rolls_back_and_clears_state_when_a_setup_command_fails() {
                 Err(CommandFailure::Exit(1))
             }
         },
-        |_, argv, _| {
+        by_argv(|_, argv, _| {
             torn_down.borrow_mut().push(argv.to_vec());
             Ok(())
-        },
+        }),
     ));
 
     assert!(result.is_err());
@@ -1105,7 +1107,7 @@ fn install_persists_state_before_the_setup_phase_runs() {
             state_seen.set(tmp.path().join(STATE_FILE_NAME).exists());
             Err(CommandFailure::Exit(1))
         },
-        |_, _, _| Ok(()),
+        by_argv(|_, _, _| Ok(())),
     ));
 
     assert!(
@@ -1126,7 +1128,7 @@ fn install_returns_a_guard_when_every_setup_command_succeeds() {
         ipv4_server(),
         &ipv4_gw(),
         |_, _, _| Ok(()),
-        |_, _, _| unreachable!("a successful install must not roll back"),
+        by_argv(|_, _, _| unreachable!("a successful install must not roll back")),
     ));
     result.as_ref().expect("install must succeed when the setup phase does");
 
@@ -1146,7 +1148,7 @@ fn a_loopback_install_hands_back_no_bypass_guard() {
             ip.parse().unwrap(),
             &ipv4_gw(),
             |_, _, _| Ok(()),
-            |_, _, _| unreachable!("a successful install must not roll back"),
+            by_argv(|_, _, _| unreachable!("a successful install must not roll back")),
         ));
         let routes = result
             .as_ref()
@@ -1359,9 +1361,11 @@ fn recover_keeps_state_file_when_every_command_fails_to_spawn() {
     };
     save_record(tmp.path(), &persisted_state, None).unwrap();
 
-    let failing = |_, _cmd: &[String], _phase: BestEffortPhase| -> Result<(), CommandFailure> {
-        Err(CommandFailure::Spawn(std::io::Error::other("simulated runner failure")))
-    };
+    let failing = by_argv(
+        |_, _cmd: &[String], _phase: BestEffortPhase| -> Result<(), CommandFailure> {
+            Err(CommandFailure::Spawn(std::io::Error::other("simulated runner failure")))
+        },
+    );
     recover_routes_with(
         tmp.path(),
         None,
@@ -1395,13 +1399,15 @@ fn recover_narrows_the_state_file_to_the_command_that_failed_to_spawn() {
     };
     save_record(tmp.path(), &persisted_state, None).unwrap();
 
-    let failing_one = |_, cmd: &[String], _phase: BestEffortPhase| -> Result<(), CommandFailure> {
-        if cmd.iter().any(|a| a == "::/1") {
-            Err(CommandFailure::Spawn(std::io::Error::other("simulated runner failure")))
-        } else {
-            Ok(())
-        }
-    };
+    let failing_one = by_argv(
+        |_, cmd: &[String], _phase: BestEffortPhase| -> Result<(), CommandFailure> {
+            if cmd.iter().any(|a| a == "::/1") {
+                Err(CommandFailure::Spawn(std::io::Error::other("simulated runner failure")))
+            } else {
+                Ok(())
+            }
+        },
+    );
     recover_routes_with(
         tmp.path(),
         None,
@@ -1563,7 +1569,7 @@ fn recover_orders_lockdown_before_transient_sweep_and_passes_adopting() {
         dir.path(),
         None,
         Some("hole-tun"),
-        |_, _cmd, _phase| Ok(()),
+        by_argv(|_, _cmd, _phase| Ok(())),
         |_lock, adopting| {
             order.borrow_mut().push("sweep_cover");
             *adopting_seen.borrow_mut() = Some(adopting);
@@ -1744,7 +1750,7 @@ fn recover_passes_adopting_only_on_adopt() {
             dir.path(),
             None,
             Some("hole-tun"),
-            |_, _c, _p| Ok(()),
+            by_argv(|_, _c, _p| Ok(())),
             |_d, adopting| *adopting_seen.borrow_mut() = Some(adopting),
             || intent,
             || presence,
@@ -1818,7 +1824,7 @@ fn recover_over(dir: &Path, presence: CoverPresence) -> (Recovery, Option<CoverR
         dir,
         None,
         Some("hole-tun"),
-        |_, _c, _p| Ok(()),
+        by_argv(|_, _c, _p| Ok(())),
         |_d, _a| {},
         || failclosed::lockdown_state::load_intent(dir),
         || presence,
@@ -1859,7 +1865,7 @@ fn recover_records_the_intent_before_acting_on_it() {
         dir.path(),
         None,
         Some("hole-tun"),
-        |_, _c, _p| Ok(()),
+        by_argv(|_, _c, _p| Ok(())),
         |_d, _a| {},
         || failclosed::lockdown_state::load_intent(dir.path()),
         || Live,
@@ -1897,13 +1903,13 @@ fn recovery_does_not_adopt_over_an_off_that_lands_during_route_recovery() {
         dir.path(),
         None,
         Some("hole-tun"),
-        |_, _c, _p| {
+        by_argv(|_, _c, _p| {
             if !landed.replace(true) {
                 let lock = failclosed::CoverLock::acquire(dir.path());
                 failclosed::lockdown_state::set_enabled(&lock, false, None).unwrap();
             }
             Ok(())
-        },
+        }),
         |_lock, _adopting| {},
         || failclosed::lockdown_state::load_intent(dir.path()),
         || Live,
@@ -1951,7 +1957,7 @@ fn a_promotion_the_file_declines_is_warned_and_skipped() {
             dir.path(),
             None,
             Some("hole-tun"),
-            |_, _c, _p| Ok(()),
+            by_argv(|_, _c, _p| Ok(())),
             |_lock, adopting| steps.borrow_mut().push(Step::Sweep { adopting }),
             || Intent::Unset,
             || Live,
@@ -1999,13 +2005,13 @@ fn recovery_does_not_sweep_a_cover_armed_during_route_recovery() {
         dir.path(),
         None,
         Some("hole-tun"),
-        |_, _c, _p| {
+        by_argv(|_, _c, _p| {
             if !landed.replace(true) {
                 let lock = failclosed::CoverLock::acquire(dir.path());
                 failclosed::lockdown_state::set_enabled(&lock, true, None).unwrap();
             }
             Ok(())
-        },
+        }),
         |_lock, _adopting| {},
         || failclosed::lockdown_state::load_intent(dir.path()),
         || Live,
@@ -2107,7 +2113,7 @@ fn recover_prefers_its_own_route_state_tun_name_over_the_fallback() {
         dir.path(),
         None,
         Some("hole-tun-fallback"),
-        |_, _c, _p| Ok(()),
+        by_argv(|_, _c, _p| Ok(())),
         |_d, _a| {},
         || Intent::On,
         || Live,
@@ -2134,7 +2140,7 @@ fn recover_falls_back_to_the_given_tun_name_when_no_route_state_exists() {
         dir.path(),
         None,
         Some("hole-tun-fallback"),
-        |_, _c, _p| Ok(()),
+        by_argv(|_, _c, _p| Ok(())),
         |_d, _a| {},
         || Intent::On,
         || Live,
@@ -2157,7 +2163,7 @@ fn recover_returns_its_decision() {
             dir.path(),
             None,
             Some("hole-tun"),
-            |_, _c, _p| Ok(()),
+            by_argv(|_, _c, _p| Ok(())),
             |_d, _a| {},
             || intent,
             || presence,
@@ -2482,13 +2488,15 @@ fn recover_keeps_the_file_when_only_the_stale_group_fails_to_confirm_gone() {
     // The primary record's own command confirms gone; the stale group's
     // does not.
     let stale_attempted = std::cell::Cell::new(false);
-    let runner = |_, argv: &[String], _phase: BestEffortPhase| -> Result<(), CommandFailure> {
-        if argv.iter().any(|a| a == "9.9.9.9") {
-            stale_attempted.set(true);
-            return Err(CommandFailure::Exit(1));
-        }
-        Ok(())
-    };
+    let runner = by_argv(
+        |_, argv: &[String], _phase: BestEffortPhase| -> Result<(), CommandFailure> {
+            if argv.iter().any(|a| a == "9.9.9.9") {
+                stale_attempted.set(true);
+                return Err(CommandFailure::Exit(1));
+            }
+            Ok(())
+        },
+    );
     recover_routes_with(
         tmp.path(),
         None,
@@ -2689,13 +2697,13 @@ fn run_teardown_commands_keeps_an_id_whose_delete_fails_to_spawn() {
         &cmds,
         BestEffortPhase::Teardown,
         &mut still_installed,
-        |_, argv, _phase| {
+        by_argv(|_, argv, _phase| {
             if argv.iter().any(|a| a == "::/1") {
                 Err(CommandFailure::Spawn(std::io::Error::other("simulated spawn failure")))
             } else {
                 Ok(())
             }
-        },
+        }),
         |_ids| {},
     );
     assert_eq!(
@@ -2716,13 +2724,13 @@ fn run_teardown_commands_keeps_an_id_the_runner_says_is_not_confirmed_gone() {
         &cmds,
         BestEffortPhase::Teardown,
         &mut still_installed,
-        |_, argv, _phase| {
+        by_argv(|_, argv, _phase| {
             if argv.iter().any(|a| a == "0.0.0.0/1") {
                 Err(CommandFailure::Exit(1))
             } else {
                 Ok(())
             }
-        },
+        }),
         |_ids| {},
     );
     assert_eq!(
@@ -2741,7 +2749,7 @@ fn run_teardown_commands_checkpoints_after_every_command() {
         &cmds,
         BestEffortPhase::Teardown,
         &mut still_installed,
-        |_, _argv, _phase| Ok(()),
+        by_argv(|_, _argv, _phase| Ok(())),
         |ids| checkpoints.borrow_mut().push(ids.to_vec()),
     );
     let checkpoints = checkpoints.into_inner();
@@ -2780,7 +2788,7 @@ fn install_adds_the_server_bypass_before_any_split() {
             issued.borrow_mut().push(argv.to_vec());
             Ok(())
         },
-        |_, _, _| unreachable!("a successful install must not roll back"),
+        by_argv(|_, _, _| unreachable!("a successful install must not roll back")),
     ));
     result.as_ref().expect("install succeeds when every command does");
 
@@ -2815,7 +2823,7 @@ fn a_bypass_that_fails_to_go_in_fails_the_install_before_any_split() {
                 Ok(())
             }
         },
-        |_, argv, _| panic!("nothing went in, so nothing is rolled back: {argv:?}"),
+        by_argv(|_, argv, _| panic!("nothing went in, so nothing is rolled back: {argv:?}")),
     ));
 
     assert!(result.is_err(), "a failed bypass add fails the install");
@@ -2837,7 +2845,7 @@ fn installed_guards(dir: &Path) -> ManuallyDrop<InstalledRoutes<SystemSplitRoute
         ipv4_server(),
         &ipv4_gw(),
         |_, _, _| Ok(()),
-        |_, _, _| unreachable!("a successful install must not roll back"),
+        by_argv(|_, _, _| unreachable!("a successful install must not roll back")),
     );
     match result {
         Ok(routes) => ManuallyDrop::new(routes),
@@ -2855,22 +2863,22 @@ fn a_stop_whose_split_deletes_all_fail_still_deletes_the_bypass() {
     let mut routes = installed_guards(tmp.path());
     let bypass_deletes = Cell::new(0);
 
-    routes.splits.teardown_with(|_, argv, _| {
+    routes.splits.teardown_with(by_argv(|_, argv, _| {
         assert!(!names_the_server(argv), "the split guard deletes no bypass: {argv:?}");
         Err(CommandFailure::Exit(1))
-    });
+    }));
     routes
         .bypass
         .as_mut()
         .expect(SERVER_GETS_A_BYPASS)
-        .teardown_with(|_, argv, _| {
+        .teardown_with(by_argv(|_, argv, _| {
             assert!(
                 names_the_server(argv),
                 "the bypass guard deletes only the bypass: {argv:?}"
             );
             bypass_deletes.set(bypass_deletes.get() + 1);
             Ok(())
-        });
+        }));
 
     assert_eq!(bypass_deletes.get(), 1, "the bypass delete is attempted once");
     assert_eq!(
@@ -2885,7 +2893,7 @@ fn the_record_names_the_bypass_until_its_own_guard_deletes_it() {
     let tmp = tempfile::tempdir().unwrap();
     let mut routes = installed_guards(tmp.path());
 
-    routes.splits.teardown_with(|_, _, _| Ok(()));
+    routes.splits.teardown_with(by_argv(|_, _, _| Ok(())));
     assert_eq!(
         load_record(tmp.path()).map(|r| r.installed),
         Some(vec![RouteId::ServerBypass]),
@@ -2895,7 +2903,7 @@ fn the_record_names_the_bypass_until_its_own_guard_deletes_it() {
         .bypass
         .as_mut()
         .expect(SERVER_GETS_A_BYPASS)
-        .teardown_with(|_, _, _| Ok(()));
+        .teardown_with(by_argv(|_, _, _| Ok(())));
 
     assert!(!tmp.path().join(STATE_FILE_NAME).exists(), "nothing is left recorded");
 }
@@ -2920,10 +2928,10 @@ fn install_failing_at_split(
                 Ok(())
             }
         },
-        |_, argv, _| {
+        by_argv(|_, argv, _| {
             deleted.borrow_mut().push(argv.to_vec());
             rollback(argv)
-        },
+        }),
     );
     match result {
         Err(failure) => ManuallyDrop::new(failure),
@@ -2960,10 +2968,10 @@ fn a_failed_install_deletes_no_bypass_and_hands_its_guard_back() {
         Some(vec![RouteId::ServerBypass]),
         "the record names the bypass until its guard deletes it"
     );
-    bypass.teardown_with(|_, argv, _| {
+    bypass.teardown_with(by_argv(|_, argv, _| {
         assert!(names_the_server(argv), "the guard deletes only the bypass: {argv:?}");
         Ok(())
-    });
+    }));
     assert!(!tmp.path().join(STATE_FILE_NAME).exists(), "nothing is left recorded");
 }
 
@@ -2988,10 +2996,10 @@ fn a_failed_install_with_only_its_bypass_in_hands_that_guard_back() {
         Some(vec![RouteId::ServerBypass]),
         "the record names the bypass until its guard deletes it"
     );
-    bypass.teardown_with(|_, argv, _| {
+    bypass.teardown_with(by_argv(|_, argv, _| {
         assert!(names_the_server(argv), "the guard deletes only the bypass: {argv:?}");
         Ok(())
-    });
+    }));
     assert!(!tmp.path().join(STATE_FILE_NAME).exists(), "nothing is left recorded");
 }
 
@@ -3007,11 +3015,11 @@ fn a_failed_install_whose_split_delete_fails_still_releases_the_bypass_through_i
         .as_mut()
         .expect("a failed install whose bypass went in hands its guard back, whatever became of the splits");
     let bypass_deletes = Cell::new(0);
-    bypass.teardown_with(|_, argv, _| {
+    bypass.teardown_with(by_argv(|_, argv, _| {
         assert!(names_the_server(argv), "the guard deletes only the bypass: {argv:?}");
         bypass_deletes.set(bypass_deletes.get() + 1);
         Ok(())
-    });
+    }));
 
     assert_eq!(bypass_deletes.get(), 1, "the bypass delete is attempted once");
     assert_eq!(
@@ -3128,7 +3136,7 @@ fn install_rollback_clears_the_file_when_a_checkpoint_write_failure_leaves_nothi
         "an id whose checkpoint write never durably landed must not be classified uncertain: {uncertain:?}"
     );
 
-    routing.rollback_and_record(&confirmed, persisted, uncertain, exec_one::<BestEffortPhase>);
+    routing.rollback_and_record(&confirmed, persisted, uncertain, exec_teardown);
 
     assert!(
         matches!(state::read(&state::file(tmp.path())), state::Found::Nothing),
@@ -3257,9 +3265,12 @@ fn install_sweep_carries_forward_a_still_unconfirmed_leftover_instead_of_losing_
 
     // The sweep's delete fails the same way it did before — never confirmed
     // gone — the exact scenario the sweep exists for.
-    sweep_leftover_before_install(&state::file(tmp.path()), None, &mut persisted, |_, _argv, _phase| {
-        Err(CommandFailure::Exit(1))
-    })
+    sweep_leftover_before_install(
+        &state::file(tmp.path()),
+        None,
+        &mut persisted,
+        by_argv(|_, _argv, _phase| Err(CommandFailure::Exit(1))),
+    )
     .unwrap();
 
     let expected_stale = vec![state::StaleRecord {
@@ -3320,7 +3331,7 @@ fn install_sweep_drops_a_fully_confirmed_leftover() {
         &state::file(tmp.path()),
         None,
         &mut persisted,
-        |_, _argv, _phase| Ok(()),
+        by_argv(|_, _argv, _phase| Ok(())),
     )
     .unwrap();
 
@@ -3372,15 +3383,20 @@ fn install_sweep_also_retries_debt_carried_by_an_earlier_sweep() {
     };
 
     let attempted: RefCell<Vec<String>> = RefCell::new(Vec::new());
-    sweep_leftover_before_install(&state::file(tmp.path()), None, &mut persisted, |_, argv, _phase| {
-        if argv.iter().any(|a| a == "9.9.9.9") {
-            attempted.borrow_mut().push("9.9.9.9".into());
-        }
-        if argv.iter().any(|a| a == "5.5.5.5") {
-            attempted.borrow_mut().push("5.5.5.5".into());
-        }
-        Err(CommandFailure::Exit(1)) // nothing confirms gone — both groups must still be attempted
-    })
+    sweep_leftover_before_install(
+        &state::file(tmp.path()),
+        None,
+        &mut persisted,
+        by_argv(|_, argv, _phase| {
+            if argv.iter().any(|a| a == "9.9.9.9") {
+                attempted.borrow_mut().push("9.9.9.9".into());
+            }
+            if argv.iter().any(|a| a == "5.5.5.5") {
+                attempted.borrow_mut().push("5.5.5.5".into());
+            }
+            Err(CommandFailure::Exit(1)) // nothing confirms gone — both groups must still be attempted
+        }),
+    )
     .unwrap();
 
     // Both the immediately-prior session's own record AND the older debt it
@@ -3509,9 +3525,12 @@ fn install_sweep_merges_a_new_leftover_into_an_existing_stale_group_of_the_same_
     };
 
     // Never confirms gone — both records must fold into ONE retried entry.
-    sweep_leftover_before_install(&state::file(tmp.path()), None, &mut persisted, |_, _argv, _phase| {
-        Err(CommandFailure::Exit(1))
-    })
+    sweep_leftover_before_install(
+        &state::file(tmp.path()),
+        None,
+        &mut persisted,
+        by_argv(|_, _argv, _phase| Err(CommandFailure::Exit(1))),
+    )
     .unwrap();
 
     assert_eq!(
@@ -3794,20 +3813,22 @@ fn rollback_never_erases_extra_unconfirmed_mid_loop() {
     save_record(tmp.path(), &persisted, None).unwrap();
 
     let checked_mid_loop = std::cell::Cell::new(false);
-    let runner = |_, argv: &[String], _phase: BestEffortPhase| -> Result<(), CommandFailure> {
-        assert!(
-            !names_the_server(argv),
-            "an id of unknown fate is never deleted: {argv:?}"
-        );
-        let on_disk = load_record(tmp.path()).expect("record must exist mid-rollback");
-        assert!(
-            on_disk.installed.contains(&RouteId::ServerBypass),
-            "extra_unconfirmed must never be absent from the on-disk record mid-rollback: {:?}",
-            on_disk.installed
-        );
-        checked_mid_loop.set(true);
-        Ok(())
-    };
+    let runner = by_argv(
+        |_, argv: &[String], _phase: BestEffortPhase| -> Result<(), CommandFailure> {
+            assert!(
+                !names_the_server(argv),
+                "an id of unknown fate is never deleted: {argv:?}"
+            );
+            let on_disk = load_record(tmp.path()).expect("record must exist mid-rollback");
+            assert!(
+                on_disk.installed.contains(&RouteId::ServerBypass),
+                "extra_unconfirmed must never be absent from the on-disk record mid-rollback: {:?}",
+                on_disk.installed
+            );
+            checked_mid_loop.set(true);
+            Ok(())
+        },
+    );
 
     routing.rollback_and_record(&confirmed, persisted, extra_unconfirmed, runner);
 
@@ -3848,10 +3869,15 @@ fn a_stale_server_bypass_is_not_what_the_lookup_returns() {
     save_record(tmp.path(), &leftover, None).unwrap();
 
     let calls = std::cell::RefCell::new(Vec::new());
-    clear_stale_server_bypass(&state::file(tmp.path()), None, ipv4_server(), |_, argv, _phase| {
-        calls.borrow_mut().push(argv.to_vec());
-        Ok(())
-    });
+    clear_stale_server_bypass(
+        &state::file(tmp.path()),
+        None,
+        ipv4_server(),
+        by_argv(|_, argv, _phase| {
+            calls.borrow_mut().push(argv.to_vec());
+            Ok(())
+        }),
+    );
 
     assert_eq!(
         calls.borrow().len(),
@@ -3887,10 +3913,15 @@ fn a_stale_bypass_to_a_different_server_is_left_alone() {
 
     let calls = std::cell::RefCell::new(Vec::new());
     // Query for a DIFFERENT destination than the leftover's own server_ip.
-    clear_stale_server_bypass(&state::file(tmp.path()), None, ipv4_server(), |_, argv, _phase| {
-        calls.borrow_mut().push(argv.to_vec());
-        Ok(())
-    });
+    clear_stale_server_bypass(
+        &state::file(tmp.path()),
+        None,
+        ipv4_server(),
+        by_argv(|_, argv, _phase| {
+            calls.borrow_mut().push(argv.to_vec());
+            Ok(())
+        }),
+    );
 
     assert!(
         calls.borrow().is_empty(),
@@ -3924,7 +3955,12 @@ fn a_stale_server_bypass_inside_the_carried_forward_group_is_also_cleared() {
     };
     save_record(tmp.path(), &leftover, None).unwrap();
 
-    clear_stale_server_bypass(&state::file(tmp.path()), None, ipv4_server(), |_, _argv, _phase| Ok(()));
+    clear_stale_server_bypass(
+        &state::file(tmp.path()),
+        None,
+        ipv4_server(),
+        by_argv(|_, _argv, _phase| Ok(())),
+    );
 
     let on_disk = load_record(tmp.path()).unwrap();
     assert!(
@@ -3940,9 +3976,15 @@ fn a_stale_server_bypass_inside_the_carried_forward_group_is_also_cleared() {
 #[skuld::test]
 fn an_unresolvable_tool_is_a_spawn_failure_in_every_phase() {
     let unresolvable = || Err(std::io::Error::other("no system directory"));
-    let fatal = run_built(unresolvable(), "route add".into(), FatalPhase::Setup);
+    let never_judged = |_: &std::process::Output| -> bool { panic!("a command that never spawned is not judged") };
+    let fatal = run_built(unresolvable(), "route add".into(), FatalPhase::Setup, never_judged);
     assert!(matches!(fatal, Err(CommandFailure::Spawn(_))), "{fatal:?}");
-    let best_effort = run_built(unresolvable(), "route delete".into(), BestEffortPhase::Teardown);
+    let best_effort = run_built(
+        unresolvable(),
+        "route delete".into(),
+        BestEffortPhase::Teardown,
+        never_judged,
+    );
     assert!(matches!(best_effort, Err(CommandFailure::Spawn(_))), "{best_effort:?}");
 }
 

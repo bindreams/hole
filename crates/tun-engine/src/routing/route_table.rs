@@ -1,0 +1,110 @@
+//! Whether a route a failed delete names is still in the active route table (Windows).
+//!
+//! `netsh ... delete route` exits 1 whether the route is still there or long gone: the adapter was deleted, a crash
+//! left it as a phantom, or a new adapter took its name. Only the text differs, and it is not read. So a delete that
+//! does not exit 0 is judged by the table, by the route's interface LUID and destination prefix.
+
+use std::io;
+use std::net::IpAddr;
+use std::process::Output;
+
+use smoltcp::wire::IpCidr;
+use tracing::{info, warn};
+
+use super::RouteTarget;
+
+/// What the active route table holds for one [`RouteTarget`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RoutePresence {
+    /// No adapter has the target's alias, so no route can sit on it.
+    InterfaceAbsent,
+    /// The adapter exists and holds no route to the target's prefix.
+    RouteAbsent,
+    /// The adapter holds a route to the target's prefix.
+    RoutePresent,
+}
+
+/// Whether a table read confirms the route is gone. A read that failed confirms nothing.
+pub(crate) fn confirms_gone(lookup: &io::Result<RoutePresence>) -> bool {
+    match lookup {
+        Ok(RoutePresence::InterfaceAbsent) => true,
+        Ok(RoutePresence::RouteAbsent) => true,
+        Ok(RoutePresence::RoutePresent) => false,
+        Err(_) => false,
+    }
+}
+
+/// Whether the delete of `target` that ended with `output` leaves the route gone: exit 0, or else what `lookup` reads
+/// from the table. Production passes [`lookup_route`].
+pub(crate) fn confirmed_absent(
+    output: &Output,
+    target: &RouteTarget,
+    lookup: impl FnOnce(&RouteTarget) -> io::Result<RoutePresence>,
+) -> bool {
+    if output.status.success() {
+        return true;
+    }
+    let answer = lookup(target);
+    let gone = confirms_gone(&answer);
+    match &answer {
+        Ok(presence) if gone => info!(
+            ?presence,
+            "the route table no longer holds the route a failed delete names"
+        ),
+        Ok(_) => {}
+        Err(e) => warn!(
+            error = e as &dyn std::error::Error,
+            "the route table could not be read; the route stays recorded"
+        ),
+    }
+    gone
+}
+
+/// Read the active route table for `target`: whether its interface exists, and whether it holds a route to its
+/// prefix.
+pub(crate) fn lookup_route(target: &RouteTarget) -> io::Result<RoutePresence> {
+    use windows::Win32::Foundation::{ERROR_NOT_FOUND, NO_ERROR};
+    use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIpForwardTable2, MIB_IPFORWARD_TABLE2};
+    use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+
+    let Some(luid) = crate::device::identity::alias_luid(&target.interface)? else {
+        return Ok(RoutePresence::InterfaceAbsent);
+    };
+    let family = match target.destination {
+        IpCidr::Ipv4(_) => AF_INET,
+        IpCidr::Ipv6(_) => AF_INET6,
+    };
+    let destination = IpAddr::from(target.destination.address());
+    let prefix_len = target.destination.prefix_len();
+
+    let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
+    // SAFETY: `table` is an owned out-param; on success it points at a table this block frees.
+    let status = unsafe { GetIpForwardTable2(family, &mut table) };
+    match status {
+        NO_ERROR => {}
+        // Documented: the family has no route at all.
+        ERROR_NOT_FOUND => return Ok(RoutePresence::RouteAbsent),
+        other => return Err(io::Error::from_raw_os_error(other.0 as i32)),
+    }
+    // SAFETY: on `NO_ERROR` the table is non-null and `Table` is a flexible array of `NumEntries` rows, read before it
+    // is freed. `InterfaceLuid` is a union whose `.Value` is its u64 representation.
+    let present = unsafe {
+        let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
+        let present = rows.iter().any(|row| {
+            row.InterfaceLuid.Value == luid
+                && row.DestinationPrefix.PrefixLength == prefix_len
+                && crate::gateway::from_sockaddr_inet(&row.DestinationPrefix.Prefix) == destination
+        });
+        FreeMibTable(table.cast());
+        present
+    };
+    Ok(if present {
+        RoutePresence::RoutePresent
+    } else {
+        RoutePresence::RouteAbsent
+    })
+}
+
+#[cfg(test)]
+#[path = "route_table_tests.rs"]
+mod route_table_tests;

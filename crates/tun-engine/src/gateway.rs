@@ -20,6 +20,8 @@ pub use error::GatewayError;
 /// path does not have `default-net`'s interface-type blind spot.
 #[cfg(target_os = "windows")]
 pub use platform::best_route;
+#[cfg(target_os = "windows")]
+pub(crate) use platform::from_sockaddr_inet;
 
 use std::net::IpAddr;
 
