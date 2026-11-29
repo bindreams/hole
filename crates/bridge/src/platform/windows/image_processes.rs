@@ -8,11 +8,15 @@
 //! The Restart Manager names the processes using the file (`RmGetList`), by the file and not by a spelling of its
 //! path. It also names processes that only hold the file open (Explorer reading its icon, a scanner), so one is ended
 //! only if the file is its image ([`runs`]): asked of the file itself, so the name, 8.3 alias or hard link it was
-//! started by makes no difference. A service is never ended ([`is_ended`]).
+//! started by makes no difference. A service is never ended, and the kernel's System process is passed over
+//! ([`FileUser::fate`]).
 //!
 //! An in-place update renames the running image aside ([`old_name`]) and moves the new one onto its path; an app
 //! started before it runs on from the old file. So the files asked about are the image and every such leftover beside
-//! it ([`leftovers_beside`]), named from the image file's long name however the image's path spells it.
+//! it ([`leftovers_in`]), named from the image file's long name however the image's path spells it.
+//!
+//! A custom install folder can be one a user may change, so the image and its leftovers are opened, and the leftovers
+//! listed, through one handle on the image's folder ([`ReadDir`]), never by path.
 //!
 //! A protected process is never Hole's, so one that may not be asked which file it runs is passed over.
 //!
@@ -21,18 +25,17 @@
 use std::ffi::OsString;
 use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
+
+use util::dir::ReadDir;
 
 use windows::core::{PCWSTR, PWSTR};
 use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessImageFileMapping};
 use windows::Win32::Foundation::{
     RtlNtStatusToDosError, ERROR_MORE_DATA, ERROR_SUCCESS, HANDLE, STATUS_SUCCESS, STATUS_UNSUCCESSFUL, WIN32_ERROR,
 };
-use windows::Win32::Storage::FileSystem::{
-    GetFinalPathNameByHandleW, FILE_EXECUTE, FILE_NAME_NORMALIZED, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-};
+use windows::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED};
 use windows::Win32::System::RestartManager::{
     self as rm, RmEndSession, RmGetList, RmRegisterResources, RmStartSession, CCH_RM_SESSION_KEY, RM_APP_TYPE,
     RM_PROCESS_INFO,
@@ -42,7 +45,7 @@ use windows::Win32::System::Threading::{
     PROCESS_PROTECTION_LEVEL_INFORMATION, PROTECTION_LEVEL_NONE,
 };
 
-use super::leftovers::{leftovers_beside, LeftoverFailure, Leftovers};
+use super::leftovers::{leftovers_in, LeftoverFailure, Leftovers};
 use super::process_access::{IMAGE_HOLD_ACCESS, IMAGE_QUERY_ACCESS};
 use super::service_processes::{open_listed_process_where, HeldProcesses, Membership};
 use crate::disable_record::has_exited;
@@ -139,38 +142,55 @@ fn described(processes: &[Undetermined]) -> String {
 pub struct EndReport {
     /// How many processes running the image have exited, ended here or on their own.
     pub exited: usize,
-    /// The ids of the services the last listing named as using the image, which are left running ([`is_ended`]).
+    /// The ids of the services the last listing named as using the image, which are left running ([`FileUser::fate`]).
     pub services_left: Vec<u32>,
 }
 
 /// Ends every process running `image`, or an image an update renamed aside from it, other than the calling one, and
 /// returns once each has exited and a scan of its own finds none left ([`wait_out_survivors_with`]).
 pub fn end_processes_running(image: &Path) -> Result<EndReport, EndProcessesError> {
-    let file = open_file(image).map_err(EndProcessesError::Image)?;
+    let (folder, file) = open_image(image).map_err(EndProcessesError::Image)?;
     // `image` may name the file by its 8.3 alias; an update names its leftovers from the file's long name.
-    let named = own_path(image, &file).map_err(EndProcessesError::Image)?;
-    end_processes_using(image, file, leftovers_beside(&named))
+    let named = long_name(&file).map_err(EndProcessesError::Image)?;
+    let leftovers = leftovers_in(&folder, &named);
+    end_processes_using(image, &folder, file, leftovers)
 }
 
-/// [`end_processes_running`] once `image` is opened as `image_file` and the leftovers beside it are listed.
+/// The folder of `image`, and the image opened through it ([`ReadDir::open_for_execute`]).
+fn open_image(image: &Path) -> io::Result<(ReadDir, OwnedHandle)> {
+    let (Some(folder), Some(name)) = (image.parent(), image.file_name()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the image path names no file in a folder",
+        ));
+    };
+    let folder = ReadDir::open(folder)?;
+    let file = folder.open_for_execute(name)?;
+    Ok((folder, file.into()))
+}
+
+/// [`end_processes_running`] once `image` is opened as `image_file` through `folder`, its folder, and the leftovers in
+/// it are listed.
 fn end_processes_using(
     image: &Path,
+    folder: &ReadDir,
     image_file: OwnedHandle,
     leftovers: Leftovers,
 ) -> Result<EndReport, EndProcessesError> {
     let session = RmSession::start().map_err(EndProcessesError::Session)?;
-    end_processes_asking(session, image, image_file, leftovers)
+    end_processes_asking(session, image, folder, image_file, leftovers)
 }
 
 /// [`end_processes_using`] in `session`, which has been asked about no file yet.
 fn end_processes_asking<S: FileSession>(
     session: S,
     image: &Path,
+    folder: &ReadDir,
     image_file: OwnedHandle,
     leftovers: Leftovers,
 ) -> Result<EndReport, EndProcessesError> {
     session.register(image).map_err(EndProcessesError::Session)?;
-    let (mut files, failures) = ask_about_leftovers(&session, leftovers);
+    let (mut files, failures) = ask_about_leftovers(&session, image, folder, leftovers);
     files.insert(0, image_file);
     end_processes_listed_by(
         &mut ImageUsers {
@@ -182,23 +202,28 @@ fn end_processes_asking<S: FileSession>(
     )
 }
 
-/// Opens each of `leftovers` and asks `session` about it: the files a process may run, with every failure to tell or
-/// ask about one. A leftover deleted since it was listed is no failure: nothing runs it. One that cannot be opened is
-/// not asked about; one the session cannot be asked about may still be what a process listed for another file runs.
-fn ask_about_leftovers<S: FileSession>(session: &S, leftovers: Leftovers) -> (Vec<OwnedHandle>, Vec<LeftoverFailure>) {
-    let Leftovers { paths, mut failures } = leftovers;
+/// Opens each of `leftovers` through `folder`, the folder of `image`, and asks `session` about it by its path beside
+/// `image`: the files a process may run, with every failure to tell or ask about one. A leftover deleted since it was
+/// listed is no failure: nothing runs it. One that cannot be opened is not asked about; one the session cannot be asked
+/// about may still be what a process listed for another file runs.
+fn ask_about_leftovers<S: FileSession>(
+    session: &S,
+    image: &Path,
+    folder: &ReadDir,
+    leftovers: Leftovers,
+) -> (Vec<OwnedHandle>, Vec<LeftoverFailure>) {
+    let Leftovers { names, mut failures } = leftovers;
     let mut files = Vec::new();
-    for leftover in paths {
-        let file = leftover.file_name().unwrap_or_default().to_os_string();
-        match open_file(&leftover) {
-            Ok(opened) => files.push(opened),
+    for file in names {
+        match folder.open_for_execute(&file) {
+            Ok(opened) => files.push(opened.into()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => {
                 failures.push(LeftoverFailure::Open { file, error });
                 continue;
             }
         }
-        if let Err(error) = session.register(&leftover) {
+        if let Err(error) = session.register(&image.with_file_name(&file)) {
             failures.push(LeftoverFailure::Register { file, error });
         }
     }
@@ -240,37 +265,63 @@ enum WaitFailure {
     Wait(io::Error),
 }
 
-/// Whether a process the Restart Manager lists as `kind` is ended when it runs one of the files.
-fn is_ended(kind: RM_APP_TYPE) -> bool {
-    match kind {
-        // The bridge is `hole bridge uninstall`'s to stop. A retirement that fails leaves the install's
-        // restart-on-failure in place, which the SCM fires on a process ended here: whether the bridge then runs again
-        // would be a race between that restart, a second later, and `RemoveFiles`.
-        rm::RmService => false,
-        rm::RmMainWindow => true,
-        rm::RmOtherWindow => true,
-        rm::RmConsole => true,
-        rm::RmExplorer => true,
-        rm::RmCritical => true,
-        rm::RmUnknownApp => true,
-        // A kind newer than these bindings: a process all the same.
-        _ => true,
+/// The id Windows gives the kernel's System process, always: "The PID for System process is always 4"
+/// (<https://learn.microsoft.com/en-us/archive/blogs/yongrhee/how-to-troubleshoot-high-cpu-in-the-system-process>).
+const SYSTEM_PROCESS_ID: u32 = 4;
+
+/// A process the Restart Manager lists as using one of the files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileUser {
+    /// The kernel's System process ([`SYSTEM_PROCESS_ID`]), listed for a file the kernel or a driver holds, as one
+    /// being copied or renamed.
+    System,
+    /// Any other process, of the kind the Restart Manager gives it.
+    Process(RM_APP_TYPE),
+}
+
+/// What the pass does with a [`FileUser`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fate {
+    /// End it, if it runs one of the files.
+    End,
+    /// Leave it running and name it in the report ([`EndReport::services_left`]).
+    LeaveRunning,
+    /// Leave it out: it is never Hole's.
+    PassOver,
+}
+
+impl FileUser {
+    fn of(user: &RM_PROCESS_INFO) -> FileUser {
+        match user.Process.dwProcessId {
+            SYSTEM_PROCESS_ID => FileUser::System,
+            _ => FileUser::Process(user.ApplicationType),
+        }
+    }
+
+    fn fate(self) -> Fate {
+        match self {
+            // It runs no image, and no caller but the kernel may open it.
+            FileUser::System => Fate::PassOver,
+            // The bridge is `hole bridge uninstall`'s to stop. A retirement that fails leaves the install's
+            // restart-on-failure in place, which the SCM fires on a process ended here: whether the bridge then runs
+            // again would be a race between that restart, a second later, and `RemoveFiles`.
+            FileUser::Process(rm::RmService) => Fate::LeaveRunning,
+            FileUser::Process(rm::RmMainWindow) => Fate::End,
+            FileUser::Process(rm::RmOtherWindow) => Fate::End,
+            FileUser::Process(rm::RmConsole) => Fate::End,
+            FileUser::Process(rm::RmExplorer) => Fate::End,
+            FileUser::Process(rm::RmCritical) => Fate::End,
+            FileUser::Process(rm::RmUnknownApp) => Fate::End,
+            // A kind newer than these bindings: a process all the same.
+            FileUser::Process(_) => Fate::End,
+        }
     }
 }
 
 // The process's image =================================================================================================
 
-/// `path`, opened to ask whether a process runs it ([`runs`]), sharing it with every other open.
-fn open_file(path: &Path) -> io::Result<OwnedHandle> {
-    let file = std::fs::OpenOptions::new()
-        .access_mode(FILE_EXECUTE.0)
-        .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0)
-        .open(path)?;
-    Ok(file.into())
-}
-
-/// `image`, opened as `file`, with the file's long name in place of whatever name `image` gives it.
-fn own_path(image: &Path, file: &OwnedHandle) -> io::Result<PathBuf> {
+/// The long name of `file`, whatever name it was opened by.
+fn long_name(file: &OwnedHandle) -> io::Result<OsString> {
     let mut buffer = vec![0u16; 260];
     loop {
         // SAFETY: `file` is a live handle and `buffer` is writable for its length.
@@ -288,11 +339,11 @@ fn own_path(image: &Path, file: &OwnedHandle) -> io::Result<PathBuf> {
         let name = path
             .file_name()
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "the image's final path names no file"))?;
-        return Ok(image.with_file_name(name));
+        return Ok(name.to_os_string());
     }
 }
 
-/// Whether `process`, opened with [`IMAGE_QUERY_ACCESS`], runs `file`, opened by [`open_file`]: whether `file` is the
+/// Whether `process`, opened with [`IMAGE_QUERY_ACCESS`], runs `file`, opened by [`ReadDir::open_for_execute`]: whether `file` is the
 /// file its image was mapped from, however either was named. That holds through a hard link and after the file was
 /// renamed. A process that has exited runs none: the class answers it `STATUS_UNSUCCESSFUL` for its own image too
 /// (measured on Windows 11 26100).
@@ -464,9 +515,9 @@ fn rm_result(call: Win32Call, code: WIN32_ERROR) -> io::Result<()> {
 /// The processes using the image, for the scan: those `listing` names, held if they run one of `files`.
 struct ImageUsers<L> {
     listing: L,
-    /// The image and its leftovers ([`open_file`]).
+    /// The image and its leftovers ([`ReadDir::open_for_execute`]).
     files: Vec<OwnedHandle>,
-    /// The services the last listing named ([`is_ended`]).
+    /// The services the last listing named ([`FileUser::fate`]).
     services: Vec<u32>,
 }
 
@@ -474,22 +525,21 @@ impl<L: FileSession> ProcessEnumerator for ImageUsers<L> {
     type Process = OwnedHandle;
 
     fn list(&mut self) -> io::Result<Vec<ListedProcess>> {
-        let (ended, services): (Vec<_>, Vec<_>) = self
-            .listing
-            .users()?
-            .into_iter()
-            .partition(|user| is_ended(user.ApplicationType));
-        self.services = services.iter().map(|service| service.Process.dwProcessId).collect();
-        Ok(ended
-            .into_iter()
-            .map(|user| {
-                let started = user.Process.ProcessStartTime;
-                ListedProcess {
-                    pid: user.Process.dwProcessId,
-                    created: (u64::from(started.dwHighDateTime) << 32) | u64::from(started.dwLowDateTime),
-                }
-            })
-            .collect())
+        let (mut ended, mut services) = (Vec::new(), Vec::new());
+        for user in self.listing.users()? {
+            let started = user.Process.ProcessStartTime;
+            let listed = ListedProcess {
+                pid: user.Process.dwProcessId,
+                created: (u64::from(started.dwHighDateTime) << 32) | u64::from(started.dwLowDateTime),
+            };
+            match FileUser::of(&user).fate() {
+                Fate::End => ended.push(listed),
+                Fate::LeaveRunning => services.push(listed.pid),
+                Fate::PassOver => {}
+            }
+        }
+        self.services = services;
+        Ok(ended)
     }
 
     fn this_process(&self) -> u32 {

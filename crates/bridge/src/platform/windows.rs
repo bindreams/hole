@@ -497,12 +497,18 @@ const LIVE_BINARY: &str = "hole.exe";
 /// removes the survivors. A still-mapped file's delete fails and is left for a
 /// later start. No delete cap — the set is bounded by the number of past updates.
 pub(crate) fn sweep_old_binaries(install_dir: &Path) {
-    let live = install_dir.join(LIVE_BINARY);
-    let old = leftovers::leftovers_beside(&live);
+    let old = match util::dir::ReadDir::open(install_dir) {
+        Ok(folder) => leftovers::leftovers_in(&folder, std::ffi::OsStr::new(LIVE_BINARY)),
+        Err(error) => leftovers::Leftovers {
+            names: Vec::new(),
+            failures: vec![leftovers::LeftoverFailure::List(error)],
+        },
+    };
     for failure in &old.failures {
         tracing::warn!(error = failure as &dyn std::error::Error, dir = %install_dir.display(), "old-binary sweep: skipped what could not be read");
     }
-    for path in old.paths {
+    for name in old.names {
+        let path = install_dir.join(name);
         if let Err(e) = std::fs::remove_file(&path) {
             // Still mapped by a live process — expected; a later start retries.
             tracing::debug!(error = &e as &dyn std::error::Error, file = ?path.file_name(), "old-binary sweep: still mapped, deferring");

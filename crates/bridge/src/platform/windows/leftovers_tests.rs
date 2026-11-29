@@ -1,18 +1,16 @@
-use std::ffi::OsStr;
-use std::path::Path;
+use std::ffi::{OsStr, OsString};
+use std::io;
 
-use super::{leftovers_among, leftovers_beside, Entry, LeftoverFailure};
+use util::dir::{EntryKind, ReadDir};
 
-fn file(path: &Path) -> std::io::Result<Entry> {
-    Ok(Entry {
-        path: path.to_path_buf(),
-        is_file: true,
-    })
+use super::{leftovers_among, leftovers_in, LeftoverFailure};
+
+fn file(_: &OsStr) -> io::Result<Option<EntryKind>> {
+    Ok(Some(EntryKind::File))
 }
 
 #[skuld::test]
 fn a_leftover_is_a_file_named_by_the_image_s_name_and_the_infix_ignoring_case() {
-    let dir = Path::new(r"C:\Program Files\hole\bin");
     let table = [
         ("hole.exe.old-0.7.1", true),
         ("HOLE.EXE.OLD-0.6.0", true),
@@ -26,8 +24,8 @@ fn a_leftover_is_a_file_named_by_the_image_s_name_and_the_infix_ignoring_case() 
         ("hole.ex", false),
     ];
     for (name, leftover) in table {
-        let got = leftovers_among(OsStr::new("hole.exe"), [file(&dir.join(name))]);
-        assert_eq!(got.paths == [dir.join(name)], leftover, "{name:?}");
+        let got = leftovers_among(OsStr::new("hole.exe"), [OsString::from(name)], file);
+        assert_eq!(got.names == [name], leftover, "{name:?}");
         assert!(got.failures.is_empty(), "{name:?}: {:?}", got.failures);
     }
 }
@@ -35,19 +33,16 @@ fn a_leftover_is_a_file_named_by_the_image_s_name_and_the_infix_ignoring_case() 
 /// A folder entry that cannot be read is carried as a failure: the leftovers after it are still found.
 #[skuld::test]
 fn an_unreadable_entry_does_not_hide_the_leftovers_after_it() {
-    let dir = Path::new(r"C:\Program Files\hole\bin");
-    let entries = [
-        file(&dir.join("hole.exe.old-0.6.0")),
-        Err(std::io::Error::from_raw_os_error(5)),
-        file(&dir.join("HOLE.EXE.OLD-0.7.1")),
-    ];
+    let names = ["hole.exe.old-0.6.0", "hole.exe.old-unreadable", "HOLE.EXE.OLD-0.7.1"].map(OsString::from);
 
-    let got = leftovers_among(OsStr::new("hole.exe"), entries);
+    let got = leftovers_among(OsStr::new("hole.exe"), names, |name| {
+        match name == "hole.exe.old-unreadable" {
+            true => Err(io::Error::from_raw_os_error(5)),
+            false => file(name),
+        }
+    });
 
-    assert_eq!(
-        got.paths,
-        [dir.join("hole.exe.old-0.6.0"), dir.join("HOLE.EXE.OLD-0.7.1")]
-    );
+    assert_eq!(got.names, ["hole.exe.old-0.6.0", "HOLE.EXE.OLD-0.7.1"]);
     assert!(
         matches!(got.failures[..], [LeftoverFailure::Entry(ref error)] if error.raw_os_error() == Some(5)),
         "{:?}",
@@ -55,18 +50,21 @@ fn an_unreadable_entry_does_not_hide_the_leftovers_after_it() {
     );
 }
 
-/// Only a regular file is a leftover: a folder named like one is skipped, and is no failure.
+/// Only a regular file is a leftover: a folder or a link named like one is skipped, and is no failure.
 #[skuld::test]
-fn a_folder_named_like_a_leftover_is_none() {
+fn a_folder_or_a_link_named_like_a_leftover_is_none() {
     let dir = tempfile::tempdir().unwrap();
-    let image = dir.path().join("parked.exe");
-    std::fs::write(&image, b"image").unwrap();
-    let leftover = dir.path().join("parked.exe.old-0.0.1");
-    std::fs::write(&leftover, b"leftover").unwrap();
+    std::fs::write(dir.path().join("parked.exe"), b"image").unwrap();
+    std::fs::write(dir.path().join("parked.exe.old-0.0.1"), b"leftover").unwrap();
     std::fs::create_dir(dir.path().join("parked.exe.old-folder")).unwrap();
+    std::os::windows::fs::symlink_file(
+        dir.path().join("parked.exe.old-0.0.1"),
+        dir.path().join("parked.exe.old-link"),
+    )
+    .unwrap();
 
-    let got = leftovers_beside(&image);
+    let got = leftovers_in(&ReadDir::open(dir.path()).unwrap(), OsStr::new("parked.exe"));
 
-    assert_eq!(got.paths, [leftover]);
+    assert_eq!(got.names, ["parked.exe.old-0.0.1"]);
     assert!(got.failures.is_empty(), "{:?}", got.failures);
 }

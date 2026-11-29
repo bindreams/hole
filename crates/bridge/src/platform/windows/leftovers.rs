@@ -9,17 +9,17 @@
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::windows::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
 
+use util::dir::{EntryKind, ReadDir};
 use windows::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
 
 use crate::cutover::os::windows::LEFTOVER_INFIX;
 
-/// The leftovers beside an image, and each failure to tell or ask about one.
+/// The leftovers beside an image, by name in its folder, and each failure to tell or ask about one.
 #[must_use]
 #[derive(Debug, Default)]
 pub(crate) struct Leftovers {
-    pub(crate) paths: Vec<PathBuf>,
+    pub(crate) names: Vec<OsString>,
     pub(crate) failures: Vec<LeftoverFailure>,
 }
 
@@ -36,59 +36,39 @@ pub enum LeftoverFailure {
     Register { file: OsString, error: io::Error },
 }
 
-/// A folder entry, as far as telling a leftover goes.
-#[derive(Debug)]
-struct Entry {
-    path: PathBuf,
-    is_file: bool,
-}
-
-/// The leftovers of `image` beside it. A folder that cannot be listed, or an entry of it that cannot be read, is a
-/// failure the value carries; the entries after it are still read.
-pub(crate) fn leftovers_beside(image: &Path) -> Leftovers {
-    let Some(name) = image.file_name() else {
-        return Leftovers {
-            paths: Vec::new(),
-            failures: vec![LeftoverFailure::List(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the image path names no file",
-            ))],
-        };
-    };
-    let listed = image
-        .parent()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the image path names no folder"))
-        .and_then(std::fs::read_dir);
-    match listed {
-        Ok(entries) => leftovers_among(
-            name,
-            entries.map(|entry| {
-                let entry = entry?;
-                Ok(Entry {
-                    path: entry.path(),
-                    is_file: entry.file_type()?.is_file(),
-                })
-            }),
-        ),
+/// The leftovers of the image named `image` in `folder`, the folder it is in, listed through the handle. A folder
+/// that cannot be listed, or an entry of it that cannot be read, is a failure the value carries; the entries after it
+/// are still read.
+pub(crate) fn leftovers_in(folder: &ReadDir, image: &OsStr) -> Leftovers {
+    match folder.names() {
+        Ok(names) => leftovers_among(image, names, |name| folder.kind_of(name)),
         Err(error) => Leftovers {
-            paths: Vec::new(),
+            names: Vec::new(),
             failures: vec![LeftoverFailure::List(error)],
         },
     }
 }
 
-/// The leftovers of the image named `image` among `entries`, a folder's listing.
-fn leftovers_among(image: &OsStr, entries: impl IntoIterator<Item = io::Result<Entry>>) -> Leftovers {
+/// The leftovers of the image named `image` among `names`, a folder's listing, where `kind_of` says what a name is now.
+fn leftovers_among(
+    image: &OsStr,
+    names: impl IntoIterator<Item = OsString>,
+    kind_of: impl Fn(&OsStr) -> io::Result<Option<EntryKind>>,
+) -> Leftovers {
     let prefix: Vec<u16> = image.encode_wide().chain(LEFTOVER_INFIX.encode_utf16()).collect();
     let mut leftovers = Leftovers::default();
-    for entry in entries {
-        match entry {
-            Ok(Entry { path, is_file }) => {
-                let named = path.file_name().is_some_and(|name| starts_with(name, &prefix));
-                if named && is_file {
-                    leftovers.paths.push(path);
-                }
-            }
+    for name in names {
+        if !starts_with(&name, &prefix) {
+            continue;
+        }
+        match kind_of(&name) {
+            Ok(Some(EntryKind::File)) => leftovers.names.push(name),
+            // An update renames a regular file aside, never a link to one.
+            Ok(Some(EntryKind::Symlink)) => {}
+            Ok(Some(EntryKind::Directory)) => {}
+            Ok(Some(EntryKind::Other)) => {}
+            // Removed since the listing: nothing runs it.
+            Ok(None) => {}
             Err(error) => leftovers.failures.push(LeftoverFailure::Entry(error)),
         }
     }
