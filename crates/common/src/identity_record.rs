@@ -12,8 +12,9 @@ pub enum RecordVerdict {
     /// This host's own boot session could not be read (`ScopeUnreadable`), raised before the record is validated, so a
     /// restorable record lands here and a later attempt may restore it.
     Transient(Error),
-    /// Refused for the record's own contents: a record this build cannot read (an earlier release's format, or another
-    /// platform or boot). No attempt on this host restores it, though it may still name a live process.
+    /// Refused for the record's own contents: a record this build cannot read (an earlier release's format, another
+    /// platform or boot, or an invalid pid). No attempt on this host restores it, though it may still name a live
+    /// process.
     Refused(Error),
     /// An error this build does not classify: one that is not a record error, or a record kind a later cosca adds
     /// (`Error` and `RecordErrorKind` are `#[non_exhaustive]`). Whether the record names anything is unknown.

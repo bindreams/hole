@@ -581,7 +581,8 @@ fn debug_assert_root_unreaped(child: &Child, what: &str) {
 /// `watch` run on `child`'s root without reaping it. Opened by identity where the child has one; a child whose
 /// identity the OS did not report is opened by pid, which cannot be recycled while the root is unreaped. The root must
 /// be unreaped: one already gone breaks that contract, is reported, and answers `gone`.
-/// `crates/garter/src/binary.rs` holds a copy of this helper; keep the two identical.
+/// `crates/garter/src/binary.rs` holds a copy of this helper; keep the two identical except the report line, which
+/// here is `enote!` because dev-console has no tracing subscriber.
 async fn watch_unreaped_root<T>(
     child: &cosca::tokio::Child,
     gone: T,

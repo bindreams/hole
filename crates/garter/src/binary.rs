@@ -946,7 +946,8 @@ pub(crate) async fn root_exit_watch_within(
 /// `watch` run on `child`'s root without reaping it. Opened by identity where the child has one; a child whose
 /// identity the OS did not report is opened by pid, which cannot be recycled while the root is unreaped. The root must
 /// be unreaped: one already gone breaks that contract, is reported, and answers `gone`.
-/// `crates/dev-console/src/supervise.rs` holds a copy of this helper; keep the two identical.
+/// `crates/dev-console/src/supervise.rs` holds a copy of this helper; keep the two identical except the report line,
+/// which there is `enote!` because dev-console has no tracing subscriber.
 async fn watch_unreaped_root<T>(
     child: &cosca::tokio::Child,
     gone: T,
@@ -1019,9 +1020,9 @@ impl PluginTree for cosca::tokio::Child {
     /// the reap is therefore not retried by the drop.
     fn disarm(&mut self) {
         if kill_tree_addresses_a_releasable_id(self.containment()) {
-            // Only a job's detach can fail, and this branch never holds a job: its kill is not a `killpg`.
+            // cosca's detach fails only for a Job Object, and no containment on this branch is one.
             if let Err(e) = self.detach() {
-                debug_assert!(false, "a process group's disarm cannot fail: {e}");
+                debug_assert!(false, "a non-job disarm cannot fail: {e}");
                 tracing::warn!(
                     error = &e as &dyn std::error::Error,
                     "the plugin's tree could not be detached"

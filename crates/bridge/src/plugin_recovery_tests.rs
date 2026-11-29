@@ -131,7 +131,8 @@ fn an_unrestorable_record_is_not_killed() {
 
 #[skuld::test]
 fn a_record_from_the_previous_release_is_dropped_without_a_kill() {
-    // 0.7.1 writes the same schema-2 file with cosca's identity record at version 1, which this build cannot read.
+    // 0.6.0, 0.7.0 and 0.7.1 write the same schema-2 file with cosca's identity record at version 1, which this build
+    // cannot read.
     let dir = tempfile::tempdir().unwrap();
     let mut child = EchoChild::spawn();
     let live = child.record();

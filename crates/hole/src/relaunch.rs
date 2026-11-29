@@ -98,8 +98,8 @@ pub fn await_predecessor() -> std::io::Result<()> {
 /// resolved first — the pid-reuse ordering guard is structural.
 ///
 /// `READY` is always written first. An unassessable predecessor is reported and
-/// treated as nothing to wait for. Any other failed open is returned, for the
-/// caller to report before it launches anyway.
+/// treated as nothing to wait for. Any other error (the open, the wait, or the
+/// handshake write) is returned, for the caller to report before it launches anyway.
 fn handshake_then_wait<W: std::io::Write>(
     pid: cosca::identity::RawPid,
     predecessor: Result<Option<cosca::Process>, cosca::error::Error>,

@@ -129,7 +129,7 @@ pub(crate) fn reap_loaded_with(
                 tracing::error!(
                     pid = record.pid,
                     error = &e as &dyn std::error::Error,
-                    "recorded plugin identity is a record this build cannot read (an earlier release's format, or another platform or boot); it is dropped without a kill"
+                    "recorded plugin identity is a record this build cannot read (an earlier release's format, another platform or boot, or an invalid pid); it is dropped without a kill"
                 );
                 accounted.push(record.clone());
                 continue;
