@@ -155,7 +155,10 @@ def test_uninstall_leaves_no_hole_process_running(
         match launch:
             case Launch.INSTALLER:
                 bridge = service_pid()
-                dashboards = [Dashboard(p.pid, p.created) for p in running_hole_processes() if p.pid != bridge]
+                listed = [p for p in running_hole_processes() if p.pid != bridge]
+                unread = [str(p) for p in listed if p.created is None]
+                assert not unread, f"the creation time of a dashboard could not be read: {unread}"
+                dashboards = [Dashboard(p.pid, p.created) for p in listed if p.created is not None]
                 assert dashboards, "the installer's LaunchApp left no dashboard running"
                 assert all(d.is_elevated() for d in dashboards), "the dashboard LaunchApp opened is not elevated"
             case Launch.BY_HAND:

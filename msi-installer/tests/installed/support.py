@@ -458,25 +458,30 @@ def require_windows_elevated() -> None:
 @dataclass(frozen=True)
 class RunningHole:
     """A running `hole.exe`: its id, its creation time as a `FILETIME` (100 ns ticks since 1601, UTC), which tells it
-    from a later process given the same id, and its image path."""
+    from a later process given the same id (`None` where it cannot be read), and its image path."""
 
     pid: int
-    created: int
+    created: int | None
     path: str
 
     def __str__(self) -> str:
-        return f"{self.path} (pid {self.pid})"
+        created = "" if self.created is not None else ", creation time unreadable"
+        return f"{self.path} (pid {self.pid}{created})"
 
 
 def running_hole_processes() -> list[RunningHole]:
     """Every running `hole.exe`, its image path read the way `kill-hole-processes.ps1` reads it. One that exits while
-    it is listed is not listed."""
+    it is listed is not listed; one whose creation time cannot be read is listed without it."""
+    # PowerShell reads a property it may not read as `$null`; `HasExited` says whether the process is gone.
     listing = (
         f". {_ps_quote(str(IMAGE_PATH))}; "
         "Get-Process hole -ErrorAction SilentlyContinue | ForEach-Object { "
-        "try { $created = $_.StartTime.ToFileTimeUtc() } catch { return }; "
+        "$started = $_.StartTime; "
+        "if ($null -ne $started) { $created = [string]$started.ToFileTimeUtc() } "
+        "elseif ($_.HasExited -eq $true) { return } "
+        "else { $created = '' }; "
         "$path = Get-ProcessImagePath $_; if (-not $path) { $path = '(path unreadable)' }; "
-        "[string]$_.Id + [char]9 + [string]$created + [char]9 + $path }; exit 0"
+        "[string]$_.Id + [char]9 + $created + [char]9 + $path }; exit 0"
     )
     out = subprocess.run(
         ["pwsh", "-NoProfile", "-Command", listing],
@@ -485,7 +490,7 @@ def running_hole_processes() -> list[RunningHole]:
         check=True,
     ).stdout
     return [
-        RunningHole(int(pid), int(created), path)
+        RunningHole(int(pid), int(created) if created else None, path)
         for pid, created, path in (line.split("\t", 2) for line in out.splitlines())
     ]
 
