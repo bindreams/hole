@@ -252,8 +252,6 @@ fn reject_macos_on_link(info: GatewayInfo) -> Result<GatewayInfo, GatewayError> 
 
 /// Resolve an interface's OS index from its route-command name (Windows:
 /// friendly name/alias, e.g. `hole-tun`; macOS: BSD name, e.g. `utun7`).
-/// Shared by upstream-gateway lookup and [`tun_ipv6_available`], which needs
-/// the TUN's own index rather than the upstream one.
 ///
 /// `pub` because `crates/bridge/src/dispatcher_privileged_tests.rs` uses it as
 /// the OS-name-table oracle for a `Dispatcher`'s `TunIdentity::alias`.
@@ -267,9 +265,8 @@ pub fn interface_index_by_name(name: &str) -> std::io::Result<u32> {
 }
 
 /// Resolve an interface's OS index from its route-command name (Windows:
-/// friendly name/alias; macOS: BSD name, e.g. `utun7`). Shared by
-/// upstream-gateway lookup and [`tun_ipv6_available`], which needs the TUN's
-/// own index rather than the upstream one.
+/// friendly name/alias; macOS: BSD name, e.g. `utun7`). Used by the
+/// upstream-gateway lookup.
 ///
 /// `pub` because `crates/bridge/src/dispatcher_privileged_tests.rs` uses it as
 /// the OS-name-table oracle for a `Dispatcher`'s `TunIdentity::alias`.
@@ -301,14 +298,6 @@ fn bound_ipv6_socket(interface_index: u32) -> Option<socket2::Socket> {
     Some(socket)
 }
 
-/// Whether `interface_index` has an IPv6 binding, with no attempt to reach
-/// anywhere. Used where the question is "can a route command targeting this
-/// specific interface succeed", not "can this interface reach the internet"
-/// — see [`tun_ipv6_available`].
-fn probe_ipv6_bound(interface_index: u32) -> bool {
-    bound_ipv6_socket(interface_index).is_some()
-}
-
 /// Whether `interface_index` can reach a real IPv6 destination. Used for the
 /// upstream gateway, where "bound but no route to the internet" is a
 /// legitimate state — see [`GatewayInfo::ipv6_available`]'s doc.
@@ -326,21 +315,6 @@ fn probe_ipv6(interface_index: u32) -> bool {
     socket
         .connect(&socket2::SockAddr::from(std::net::SocketAddr::V6(target)))
         .is_ok()
-}
-
-/// Whether the TUN device named `tun_name` has an IPv6 binding. Meant to be
-/// probed AFTER the OS creates the adapter, so it reflects the interface the
-/// IPv6 split-route commands (`SetupCommand`) actually target, unlike
-/// [`GatewayInfo::ipv6_available`], which measures the upstream interface the
-/// commands do NOT name. `false` on any resolution failure (including the
-/// adapter not existing yet). `SetupCommand::fatal` reads it to decide whether
-/// the route runner stops at a failure of an IPv6 split command; it never
-/// decides whether the command is issued.
-pub fn tun_ipv6_available(tun_name: &str) -> bool {
-    match interface_index_by_name(tun_name) {
-        Ok(index) => probe_ipv6_bound(index),
-        Err(_) => false,
-    }
 }
 
 #[cfg(test)]

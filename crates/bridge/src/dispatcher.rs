@@ -253,9 +253,9 @@ impl Dispatcher {
     }
 
     /// What the OS TUN interface ended up holding for [`TUN_SUBNET6`]; `None`
-    /// when no IPv6 address was requested. Reported in the start log only. The
-    /// probe of the TUN's own name decides whether a failed IPv6 split stops the
-    /// start.
+    /// when no IPv6 address was requested. Reported in the start log only:
+    /// whether a failed IPv6 split stops the start is the uplink's IPv6
+    /// reachability (`RouteId::add_is_fatal`).
     pub fn ipv6_assigned(&self) -> Option<Assigned> {
         self.ipv6_assigned
     }

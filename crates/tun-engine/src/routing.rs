@@ -20,7 +20,7 @@ use util::system_tool::SystemTool;
 use util::versioned_file::StoreError;
 
 use crate::error::{CheckpointFailure, CommandFailure, RouteCommandError, RoutingError, SetupFailure};
-use crate::gateway::{self, get_default_gateway_info, tun_ipv6_available, GatewayError, GatewayInfo, NextHop};
+use crate::gateway::{self, get_default_gateway_info, GatewayError, GatewayInfo, NextHop};
 
 /// Total number of route and cover operations this process has issued to the OS (a `route(8)` or `pfctl` spawn on
 /// macOS, an IP Helper route call on Windows), incremented once per operation. Exposed so tests can assert that a
@@ -55,15 +55,15 @@ pub enum RouteId {
 }
 
 impl RouteId {
-    /// Whether a failed add of this route stops the install. `tun_has_ipv6` is whether the TUN has an IPv6 binding
-    /// ([`tun_ipv6_available`]): without one an IPv6 add on the TUN can fail (`DisabledComponents`, or an EDR policy
-    /// that unbinds IPv6 from new adapters), and the start goes on without IPv6.
-    pub fn add_is_fatal(self, tun_has_ipv6: bool) -> bool {
+    /// Whether a failed add of this route stops the install. `uplink_has_ipv6` is whether the uplink reaches IPv6
+    /// ([`GatewayInfo::ipv6_available`]): if it does, IPv6 that no split captures leaves outside the tunnel, so the
+    /// start fails closed. Without it there is no IPv6 to leak, and the start goes on without IPv6.
+    pub fn add_is_fatal(self, uplink_has_ipv6: bool) -> bool {
         match self {
             RouteId::SplitV4Low => true,
             RouteId::SplitV4High => true,
-            RouteId::SplitV6Low => tun_has_ipv6,
-            RouteId::SplitV6High => tun_has_ipv6,
+            RouteId::SplitV6Low => uplink_has_ipv6,
+            RouteId::SplitV6High => uplink_has_ipv6,
             RouteId::ServerBypass => true,
         }
     }
@@ -156,12 +156,12 @@ impl AddRouteOutcome {
 }
 
 impl SetupCommand {
-    /// The add of route `id`, fatal as [`RouteId::add_is_fatal`] says for a TUN with or without IPv6.
-    fn new(id: RouteId, op: RouteOp, tun_has_ipv6: bool) -> Self {
+    /// The add of route `id`, fatal as [`RouteId::add_is_fatal`] says for an uplink with or without IPv6.
+    fn new(id: RouteId, op: RouteOp, uplink_has_ipv6: bool) -> Self {
         Self {
             id,
             op,
-            fatal: id.add_is_fatal(tun_has_ipv6),
+            fatal: id.add_is_fatal(uplink_has_ipv6),
         }
     }
 }
@@ -221,8 +221,8 @@ const SPLIT_DESTINATIONS: [(RouteId, IpCidr); 4] = [
 /// it would capture the proxy's own connections to the server. Being fatal,
 /// a bypass that fails stops the install before any split is added.
 ///
-/// Routes 4 and 5 are non-fatal when `tun_ipv6_available` is false — see
-/// [`SetupCommand`].
+/// Routes 4 and 5 are non-fatal when `gateway.ipv6_available` is false — see
+/// [`RouteId::add_is_fatal`].
 ///
 /// The server bypass (#1) is omitted when `server_ip` is loopback (checked in
 /// canonical form, so an IPv4-mapped `::ffff:127.0.0.1` counts too): a loopback
@@ -238,9 +238,8 @@ pub fn build_setup_commands(
     tun: &crate::device::TunIdentity,
     server_ip: IpAddr,
     gateway: &GatewayInfo,
-    tun_ipv6_available: bool,
 ) -> Vec<SetupCommand> {
-    let cmds = platform_setup_commands(tun, server_ip, gateway, tun_ipv6_available);
+    let cmds = platform_setup_commands(tun, server_ip, gateway);
     debug_assert_eq!(
         cmds.iter().map(|c| c.id).collect::<Vec<_>>(),
         planned_routes(server_ip),
@@ -590,16 +589,12 @@ pub(crate) fn setup_routes<R>(
 where
     R: Fn(&RouteOp, FatalPhase) -> Result<AddRouteOutcome, CommandFailure>,
 {
-    let ipv6 = tun_ipv6_available(tun.alias());
-    let commands = build_setup_commands(tun, server_ip, gateway, ipv6);
+    let commands = build_setup_commands(tun, server_ip, gateway);
     run_setup_commands(&commands, installed, uncertain, runner, checkpoint)
 }
 
 /// The command-list-driven half of [`setup_routes`], split out so tests can
-/// script an arbitrary [`SetupCommand`] list with a scripted per-command outcome without
-/// going through [`tun_ipv6_available`]'s real OS probe — which, against a
-/// TUN name no test process ever creates, always reads "unavailable" and
-/// would make the IPv6 splits silently non-fatal for every test.
+/// script an arbitrary [`SetupCommand`] list with a scripted per-command outcome.
 fn run_setup_commands<R>(
     commands: &[SetupCommand],
     installed: &mut Vec<RouteId>,
@@ -1588,9 +1583,8 @@ pub trait Routing: Send + Sync {
     ///
     /// Takes the whole [`GatewayInfo`] that [`default_gateway`](Self::default_gateway)
     /// returned (not destructured fields): its gateway and interface build the
-    /// server bypass route, and its interface LUID goes into the record. IPv6 split-route fatality is decided
-    /// separately, from the TUN's own IPv6 binding, not from anything on this
-    /// struct — see [`SetupCommand`].
+    /// server bypass route, and its interface LUID goes into the record. Whether a failed IPv6 split stops the
+    /// install is decided from its `ipv6_available`: see [`RouteId::add_is_fatal`].
     ///
     /// Takes the whole [`TunIdentity`](crate::device::TunIdentity) (not a
     /// bare name) so the alias and LUID reaching the route table and its
@@ -1990,10 +1984,23 @@ impl SystemRouting {
         // Every fatal route is in the table, added or already there (`present`, which carries traffic like one this
         // install added). A route of unknown fate stays recorded, so the stop deletes it, but routes nothing.
         let routed = union_ids(&installed, &present);
-        // The record on disk names this, plus any id whose narrowing write failed; the guards' release corrects it.
+        // `persisted.installed` names what the file names: a failed narrowing write after the last command left it
+        // naming a route that is not this install's. Write once more, so a crash from here on recovers only this
+        // install's routes; if that write fails too, the guards' release corrects the file.
         // `persisted.stale` carries forward whatever the pre-install sweep still could not confirm gone, handed to the
         // guards' shared record so their drops keep preserving it too.
-        persisted.installed = union_ids(&installed, &uncertain);
+        let recorded = union_ids(&installed, &uncertain);
+        let names_recorded =
+            persisted.installed.len() == recorded.len() && recorded.iter().all(|id| persisted.installed.contains(id));
+        if !names_recorded {
+            if let Err(e) = checkpoint_installed(&mut persisted, &self.record_file, self.owner, &recorded) {
+                warn!(
+                    error = &e as &dyn std::error::Error,
+                    "failed to correct the route record at the end of the install"
+                );
+            }
+        }
+        persisted.installed = recorded;
         Ok(InstalledRoutes::over(
             Arc::clone(&self.record_file),
             self.owner,
@@ -2318,11 +2325,11 @@ fn platform_setup_commands(
     tun: &crate::device::TunIdentity,
     server_ip: IpAddr,
     gateway: &GatewayInfo,
-    tun_ipv6_available: bool,
 ) -> Vec<SetupCommand> {
+    let ipv6 = gateway.ipv6_available;
     let mut cmds: Vec<SetupCommand> = split_ops(tun.luid())
         .into_iter()
-        .map(|(id, op)| SetupCommand::new(id, op, tun_ipv6_available))
+        .map(|(id, op)| SetupCommand::new(id, op, ipv6))
         .collect();
     // Ahead of the splits — see `build_setup_commands`. The same value its delete is built from.
     let bypass = bypass_op(
@@ -2332,7 +2339,7 @@ fn platform_setup_commands(
         route_form_of(gateway),
     );
     if let Some(op) = bypass {
-        cmds.insert(0, SetupCommand::new(RouteId::ServerBypass, op, tun_ipv6_available));
+        cmds.insert(0, SetupCommand::new(RouteId::ServerBypass, op, ipv6));
     }
     cmds
 }
@@ -2373,7 +2380,6 @@ fn platform_setup_commands(
     tun: &crate::device::TunIdentity,
     server_ip: IpAddr,
     gateway: &GatewayInfo,
-    tun_ipv6_available: bool,
 ) -> Vec<SetupCommand> {
     // macOS has no interface-scoped IPv4 bypass form (unlike the Windows arm
     // above): `gateway.gateway_ip`, read below, is meaningless for
@@ -2388,7 +2394,7 @@ fn platform_setup_commands(
         "on-link must never reach macOS's setup commands — reject_macos_on_link should have refused it upstream"
     );
     let tun_name = tun.alias();
-    let ipv6 = tun_ipv6_available;
+    let ipv6 = gateway.ipv6_available;
     let mut cmds = vec![
         // IPv4 low half: 0.0.0.0/1 via TUN
         SetupCommand::new(
