@@ -245,7 +245,10 @@ pub const DEATH_REASON: &str = "proxy task exited unexpectedly";
 pub const TUNNEL_LOST_REASON: &str = "the tunnel device was lost and the connection could not be restored";
 
 /// Whether `dispatcher`'s device is lost: its engine ended without a stop, or the OS no longer has its interface.
-/// The second covers a device deleted under an engine whose read has not failed.
+/// Nothing waits on the interface: a deletion under a running session ends the engine's read at once (measured on
+/// Windows: the blocked read returned `ERROR_HANDLE_EOF` while `pnputil /remove-device` ran, 5 of 5), and the
+/// supervisor awaits that end. The interface is read only where the session is already held: at the end of a start,
+/// and in [`ProxyManager::check_health`].
 fn tunnel_lost(tunnel: &dyn Tunnel, dispatcher: &Dispatcher) -> bool {
     !dispatcher.is_running() || !tunnel.device_present(dispatcher.identity())
 }
@@ -892,7 +895,18 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             "ProxyManager::start_cancellable entered"
         );
         if self.posture.session().is_some() {
-            return Err(ProxyError::AlreadyRunning);
+            // A session whose part has ended is dead even before the supervisor takes the lock to settle it: this
+            // start settles it the same way and takes its place.
+            let Some(event) = self.check_health() else {
+                return Err(ProxyError::AlreadyRunning);
+            };
+            let settled = self.stop_with(event).await;
+            if let Err(e) = settled {
+                error!(
+                    error = &e as &dyn std::error::Error,
+                    "error tearing down proxy after the session died"
+                );
+            }
         }
         // From here until this start returns, a stop reaches it through the slot; a stop already waiting cancels it now.
         let slot = self.start_cancel.clone();

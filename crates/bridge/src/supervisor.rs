@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use tokio::sync::{watch, Mutex};
 use tokio_util::sync::CancellationToken;
+use tracing::error;
 use tun_engine::routing::Routing;
 
 use crate::dns::system::Dns;
@@ -51,15 +52,16 @@ pub(crate) type SessionWatches = watch::Receiver<Option<SessionWatch>>;
 /// child of `root`, so it holds the start slot like any start and a stop cancels it there.
 ///
 /// Holds no proxy lock while it waits. The loop's only exits are `root` and the manager's end, so a session committed
-/// at any time is watched.
+/// at any time is watched. Each settle runs as a task of its own, awaited to its end: one that panics is logged, and
+/// the supervisor goes on.
 pub(crate) async fn supervise<P, R, D>(
     proxy: Arc<Mutex<ProxyManager<P, R, D>>>,
     mut watches: SessionWatches,
     root: CancellationToken,
 ) where
-    P: Proxy,
-    R: Routing,
-    D: Dns,
+    P: Proxy + 'static,
+    R: Routing + 'static,
+    D: Dns + 'static,
 {
     let mut settled: Option<SessionId> = None;
     loop {
@@ -78,12 +80,22 @@ pub(crate) async fn supervise<P, R, D>(
             () = next.any_ended() => {}
         }
         settled = Some(next.id);
+        // Taken here, not in the task, so the settle holds the manager before anything that asks for it later.
         let mut pm = tokio::select! {
             biased;
             () = root.cancelled() => return,
-            pm = proxy.lock() => pm,
+            pm = Arc::clone(&proxy).lock_owned() => pm,
         };
-        pm.settle_death(next.id, root.child_token()).await;
+        let restart = root.child_token();
+        let settle = tokio::spawn(async move { pm.settle_death(next.id, restart).await });
+        if let Err(e) = settle.await {
+            let what = if e.is_panic() {
+                "settling a session's death panicked"
+            } else {
+                "settling a session's death was cancelled"
+            };
+            error!(error = &e as &dyn std::error::Error, "{what}");
+        }
     }
 }
 

@@ -18,6 +18,7 @@ use crate::proxy_manager::proxy_manager_tests::{
 };
 use crate::proxy_manager::{ProxyState, DEATH_REASON, TUNNEL_LOST_REASON};
 use crate::target::{self, SessionEvent, Target};
+use crate::test_support::current_thread_rt;
 use crate::test_support::manual_task::ManualTask;
 use crate::test_support::mock_tunnel::{DeviceFate, MockTunnel, MockTunnelState};
 use crate::test_support::target_records;
@@ -35,10 +36,13 @@ struct Harness {
 
 /// Lockdown on and the target `Connected`, as a Connect leaves them.
 fn harness(tunnel: MockTunnel) -> Harness {
+    harness_with(tunnel, MockProxy::new())
+}
+
+fn harness_with(tunnel: MockTunnel, proxy: MockProxy) -> Harness {
     let dir = tempfile::tempdir().unwrap();
     let routing = MockRouting::new(dir.path().to_path_buf());
     lockdown_state::set_enabled(&CoverLock::acquire(dir.path()), true, None).unwrap();
-    let proxy = MockProxy::new();
     Harness {
         tunnel: tunnel.state_handle(),
         routing: routing.state(),
@@ -76,17 +80,21 @@ impl Harness {
     }
 }
 
+/// A log of what the current thread traces from here on, while the guard lives.
+fn capture_log() -> (garter::test_utils::WaitableWriter, tracing::subscriber::DefaultGuard) {
+    let writer = garter::test_utils::WaitableWriter::new();
+    let sink = writer.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(move || sink.clone())
+        .with_ansi(false)
+        .finish();
+    (writer, garter::tracing_test::set_default_in_current_thread(subscriber))
+}
+
 fn connected() -> Target {
     Target::Connected {
         config: Box::new(test_config()),
     }
-}
-
-fn current_thread_rt() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
 }
 
 /// The death woke `supervisor`: drive it through its settle and return the lock taken after it. The supervisor is
@@ -172,8 +180,8 @@ fn a_restarted_session_is_watched() {
     });
 }
 
-/// The adapter is deleted under a running session. The engine's read fails at once (measured under a deletion,
-/// `B2-delete-report.md`), and the supervisor restarts the session.
+/// The adapter is deleted under a running session. The deletion's one signal is the engine's end (its read fails at
+/// once, as measured on Windows), and the supervisor restarts the session.
 #[skuld::test]
 fn a_device_deleted_under_a_running_session_restarts_it() {
     current_thread_rt().block_on(async {
@@ -181,8 +189,7 @@ fn a_device_deleted_under_a_running_session_restarts_it() {
         h.connect().await;
         let mut supervisor = h.supervisor();
 
-        h.tunnel.delete_device(0);
-        h.tunnel.end_engine(0).await;
+        h.tunnel.delete_device(0).await;
         let pm = after_the_settle(&mut supervisor, &h.proxy).await;
 
         assert_eq!(h.tunnel.opens(), 2);
@@ -282,7 +289,20 @@ fn an_exit_ends_a_restart_that_keeps_losing_its_device() {
         until_the_restart_loops(&mut supervisor, &h.proxy, &h.tunnel).await;
 
         slot.exit(&h.root);
-        h.tunnel.before_two_more_opens(supervisor.into_future()).await;
+        let opens = h.tunnel.opens() + 2;
+        let ended = supervisor
+            .finish_or(async {
+                tokio::select! {
+                    biased;
+                    () = h.tunnel.opens_reach(opens) => panic!("the exit did not end the restart"),
+                    _ = h.proxy.lock() => {}
+                }
+            })
+            .await;
+        assert!(
+            ended.is_ok(),
+            "the supervisor must return once the exit has ended its restart"
+        );
 
         let mut pm = h.proxy.lock().await;
         assert_eq!(pm.state(), ProxyState::Stopped);
@@ -351,13 +371,7 @@ fn a_failed_teardown_after_a_death_logs_the_cause() {
         let h = harness(MockTunnel::new());
         h.connect().await;
         h.proxy_state.fail_stop.store(true, Ordering::SeqCst);
-        let writer = garter::test_utils::WaitableWriter::new();
-        let sink = writer.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(move || sink.clone())
-            .with_ansi(false)
-            .finish();
-        let _g = garter::tracing_test::set_default_in_current_thread(subscriber);
+        let (writer, _g) = capture_log();
         let mut supervisor = h.supervisor();
 
         h.proxy_state.crash();
@@ -365,10 +379,120 @@ fn a_failed_teardown_after_a_death_logs_the_cause() {
 
         let log = writer.snapshot();
         assert!(
-            log.contains("error tearing down proxy after the session died") && log.contains("mock stop failure"),
+            log.contains("error tearing down proxy after the session died")
+                && log.contains(crate::test_support::MOCK_ROOT_CAUSE),
             "bridge.log must name the cause: {log}"
         );
         h.root.cancel();
         assert!(supervisor.poll().is_ready());
+    });
+}
+
+/// A settle that panics (here the restart's proxy start) is logged, and the supervisor goes on supervising: the next
+/// session's death is settled too.
+#[skuld::test]
+fn a_settle_that_panics_is_logged_and_a_later_death_is_still_settled() {
+    current_thread_rt().block_on(async {
+        let starts = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let counted = Arc::clone(&starts);
+        // The second start is the first death's restart.
+        let proxy = MockProxy::new().with_start_hook(move || {
+            if counted.fetch_add(1, Ordering::SeqCst) == 1 {
+                panic!("HARNESS: the restart's proxy start panics");
+            }
+        });
+        let h = harness_with(MockTunnel::new(), proxy);
+        h.connect().await;
+        let (writer, _g) = capture_log();
+        let mut supervisor = h.supervisor();
+
+        h.tunnel.end_engine(0).await;
+        drop(after_the_settle(&mut supervisor, &h.proxy).await);
+        assert_eq!(
+            starts.load(Ordering::SeqCst),
+            2,
+            "HARNESS: the restart ran and panicked"
+        );
+        let log = writer.snapshot();
+        assert!(
+            log.contains("settling a session's death panicked"),
+            "bridge.log must record the panic: {log}"
+        );
+
+        h.connect().await;
+        let last = h.tunnel.opens() - 1;
+        h.tunnel.end_engine(last).await;
+        let pm = after_the_settle(&mut supervisor, &h.proxy).await;
+
+        assert_eq!(pm.state(), ProxyState::Running, "the later death was settled");
+        assert_eq!(h.tunnel.opens(), last + 2, "the later session was restarted");
+        drop(pm);
+        h.finish(supervisor).await;
+    });
+}
+
+/// A Connect that takes the manager after the engine ended and before the supervisor does: it starts a new session
+/// instead of answering "already running" for the dead one, the block stays, and the supervisor then leaves the new
+/// session alone.
+#[skuld::test]
+fn a_start_before_the_supervisor_settles_a_lost_tunnel_starts_a_new_session() {
+    current_thread_rt().block_on(async {
+        let h = harness(MockTunnel::new());
+        h.connect().await;
+        let mut supervisor = h.supervisor();
+        h.tunnel.end_engine(0).await;
+
+        let started = h.proxy.lock().await.start(&test_config()).await;
+
+        assert!(
+            started.is_ok(),
+            "the start must replace the dead session, got {started:?}"
+        );
+        assert_eq!(h.tunnel.opens(), 2, "the start ran over a new device");
+        assert_eq!(
+            h.proxy_state.stop_calls.load(Ordering::SeqCst),
+            1,
+            "the dead session was torn down"
+        );
+        assert_eq!(
+            h.routing.release_all_calls.load(Ordering::SeqCst),
+            0,
+            "the start must not open the host"
+        );
+        let pm = after_the_settle(&mut supervisor, &h.proxy).await;
+        assert_eq!(pm.state(), ProxyState::Running);
+        assert_eq!(h.tunnel.opens(), 2, "the supervisor leaves the new session alone");
+        assert_eq!(h.presence(), CoverPresence::Live);
+        drop(pm);
+        h.finish(supervisor).await;
+    });
+}
+
+/// The same for a dead proxy: the Connect starts a new session, and the death's reason does not outlive it.
+#[skuld::test]
+fn a_start_before_the_supervisor_settles_a_dead_proxy_starts_a_new_session() {
+    current_thread_rt().block_on(async {
+        let h = harness(MockTunnel::new());
+        h.connect().await;
+        let mut supervisor = h.supervisor();
+        h.proxy_state.crash();
+
+        let started = h.proxy.lock().await.start(&test_config()).await;
+
+        assert!(
+            started.is_ok(),
+            "the start must replace the dead session, got {started:?}"
+        );
+        assert_eq!(h.proxy_state.start_calls.load(Ordering::SeqCst), 2);
+        let pm = after_the_settle(&mut supervisor, &h.proxy).await;
+        assert_eq!(pm.state(), ProxyState::Running);
+        assert_eq!(pm.death_reason(), None);
+        assert_eq!(
+            h.proxy_state.start_calls.load(Ordering::SeqCst),
+            2,
+            "the supervisor leaves the new session alone"
+        );
+        drop(pm);
+        h.finish(supervisor).await;
     });
 }

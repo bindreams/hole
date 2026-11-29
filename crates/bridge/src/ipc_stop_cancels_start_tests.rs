@@ -10,6 +10,7 @@ use crate::proxy_manager::proxy_manager_tests::{
 use crate::supervisor::supervise;
 use crate::supervisor::supervisor_tests::until_the_restart_loops;
 use crate::target::SessionEvent;
+use crate::test_support::current_thread_rt;
 use crate::test_support::manual_task::ManualTask;
 use crate::test_support::mock_tunnel::{DeviceFate, MockTunnel, MockTunnelState};
 use crate::test_support::target_records;
@@ -62,13 +63,6 @@ impl Harness {
     fn presence(&self) -> CoverPresence {
         *self.routing.cover_presence.lock().unwrap()
     }
-}
-
-fn current_thread_rt() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap()
 }
 
 /// A Disconnect during a Connect whose every device is lost: the Disconnect returns, the session is stopped, and the
@@ -161,7 +155,12 @@ fn a_disconnect_whose_request_goes_away_still_lifts_the_block() {
         // The request cancels the Connect and waits for the lock, which the Connect holds until it has ended.
         let mut stop = ManualTask::new(handle_stop(axum::extract::State(Arc::clone(&state))));
         assert!(stop.poll().is_pending());
-        let started = start.await.unwrap();
+        let opens = h.tunnel.opens() + 2;
+        let started = tokio::select! {
+            biased;
+            started = start => started.unwrap(),
+            () = h.tunnel.opens_reach(opens) => panic!("the Disconnect did not end the Connect"),
+        };
         assert!(
             matches!(started, Err(StartHandlerError::Failed(StartError::Cancelled))),
             "HARNESS: the Disconnect cancelled the Connect, got {started:?}"
@@ -182,8 +181,9 @@ fn a_disconnect_whose_request_goes_away_still_lifts_the_block() {
 }
 
 /// The service stopping (or a cutover) during such a Connect: the server stops only after the start has ended through
-/// its own teardown, not by being dropped with its connection, and the block stays for the next bridge. The server
-/// stops either way (it aborts its connections), so this test needs no bound on the opens.
+/// its own teardown, not by being dropped with its connection, and the block stays for the next bridge. The server is
+/// driven beside an idle connection: it must have returned by the time that connection is closed, and a start the
+/// exit did not end opens more devices.
 #[skuld::test]
 fn a_service_stop_ends_a_connect_that_keeps_losing_its_device() {
     current_thread_rt().block_on(async {
@@ -200,13 +200,28 @@ fn a_service_stop_ends_a_connect_that_keeps_losing_its_device() {
             &shutdown,
         )
         .unwrap();
-        let run = tokio::spawn(server.run());
+        let mut run = ManualTask::new(server.run());
+        let mut idle = run.run_until(TestClient::connect(&path)).await;
+        run.run_until(get_status(&mut idle)).await;
         let mut client = TestClient::connect(&path).await;
         let start = tokio::spawn(async move { consume(post_start(&mut client, &test_config(), "a").await).await });
-        h.tunnel.opens_reach(3).await;
+        run.run_until(h.tunnel.opens_reach(3)).await;
 
         slot.exit(&shutdown);
-        run.await.unwrap().unwrap();
+        let opens = h.tunnel.opens() + 2;
+        let ran = run
+            .finish_or(async {
+                tokio::select! {
+                    biased;
+                    () = h.tunnel.opens_reach(opens) => panic!("the exit did not end the Connect"),
+                    _ = &mut idle._conn => {}
+                }
+            })
+            .await;
+        assert!(
+            matches!(ran, Ok(Ok(()))),
+            "the server must return once it has closed its connections, got {ran:?}"
+        );
         start.abort();
 
         assert_eq!(

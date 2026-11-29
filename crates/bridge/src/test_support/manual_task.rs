@@ -55,6 +55,20 @@ impl<F: Future> ManualTask<F> {
         .await
     }
 
+    /// Drive the future, polled first, beside `until` until one of them is ready: `Ok` with the future's output, or
+    /// `Err` with `until`'s while the future still waits. A test whose future must end makes `until` the event after
+    /// which it should have, so a future that never ends fails by assertion. Not to be polled again after `Ok`.
+    pub(crate) async fn finish_or<T>(&mut self, until: impl Future<Output = T>) -> Result<F::Output, T> {
+        let mut until = std::pin::pin!(until);
+        std::future::poll_fn(|cx| {
+            if let Poll::Ready(out) = self.future.as_mut().poll(cx) {
+                return Poll::Ready(Ok(out));
+            }
+            until.as_mut().poll(cx).map(Err)
+        })
+        .await
+    }
+
     /// The future, for the test to await from here on.
     pub(crate) fn into_future(self) -> Pin<Box<F>> {
         self.future

@@ -147,9 +147,12 @@ impl MockTunnelState {
         let _ = ended.expect("this engine was not ended before").await;
     }
 
-    /// Delete the device of open `index` (0-based): its interface stops resolving, and its engine runs on.
-    pub(crate) fn delete_device(&self, index: usize) {
+    /// Delete the device of open `index` (0-based) under its running engine, and return once the engine has ended:
+    /// its interface stops resolving and the engine's read fails, as measured on Windows (the read returned
+    /// `ERROR_HANDLE_EOF` while `pnputil /remove-device` ran, 5 of 5).
+    pub(crate) async fn delete_device(&self, index: usize) {
         self.opened.lock().unwrap()[index].present = false;
+        self.end_engine(index).await;
     }
 }
 

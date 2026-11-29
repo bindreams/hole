@@ -751,21 +751,27 @@ fn run_until_returns_only_after_every_connection_has_released_the_proxy() {
     // The service drops the proxy manager as the last handle in a teardown
     // phase of its own. That only holds if no connection task still holds a
     // router clone when the server stops.
-    rt().block_on(async {
+    crate::test_support::current_thread_rt().block_on(async {
         let path = test_socket_path("run-until");
         let proxy = mock_proxy();
         let observer = Arc::clone(&proxy);
         let shutdown = root_token();
         let server =
             IpcServer::bind_with_log_dir(&path, proxy, "test", tempfile::tempdir().unwrap().keep(), &shutdown).unwrap();
-        let run = tokio::spawn(server.run());
+        let mut run = crate::test_support::manual_task::ManualTask::new(server.run());
 
         // A live keep-alive connection: its handler task exists when the stop lands.
-        let mut client = TestClient::connect(&path).await;
-        get_status(&mut client).await;
+        let mut client = run.run_until(TestClient::connect(&path)).await;
+        run.run_until(get_status(&mut client)).await;
 
         shutdown.cancel();
-        run.await.unwrap().unwrap();
+        // The server closes the connection as it stops; by then nothing else is left for it to wait for. On a
+        // current-thread runtime the server is woken and polled before the client's read sees the close.
+        let ran = run.finish_or(&mut client._conn).await;
+        assert!(
+            matches!(ran, Ok(Ok(()))),
+            "the server must return once it has closed its connections, got {ran:?}"
+        );
         assert_eq!(
             Arc::strong_count(&observer),
             1,
@@ -779,7 +785,7 @@ fn run_until_returns_only_after_every_connection_has_released_the_proxy() {
 /// stop begun before the exit runs to its end before the entry point's teardown.
 #[skuld::test]
 fn run_returns_only_after_the_bridges_own_tasks_end() {
-    rt().block_on(async {
+    crate::test_support::current_thread_rt().block_on(async {
         let path = test_socket_path("run-waits-owned");
         let shutdown = root_token();
         let server = IpcServer::bind_with_log_dir(
@@ -791,8 +797,10 @@ fn run_returns_only_after_the_bridges_own_tasks_end() {
         )
         .unwrap();
         let (release_tx, release_rx) = oneshot::channel::<()>();
+        let (ended_tx, ended_rx) = oneshot::channel::<()>();
         server.owned.spawn(async move {
             let _ = release_rx.await;
+            drop(ended_tx);
         });
         shutdown.cancel();
 
@@ -802,7 +810,12 @@ fn run_returns_only_after_the_bridges_own_tasks_end() {
             "the server returned while a task of the bridge's own still ran"
         );
         release_tx.send(()).unwrap();
-        run.into_future().await.unwrap();
+        // On a current-thread runtime the task is gone from the bridge's tasks before the server is polled again.
+        let ran = run.finish_or(ended_rx).await;
+        assert!(
+            matches!(ran, Ok(Ok(()))),
+            "the server must return once the bridge's own tasks have ended, got {ran:?}"
+        );
     });
 }
 
@@ -3833,31 +3846,27 @@ fn the_unblock_and_the_start_persist_run_under_the_cover_lock() {
 }
 // Status probe placement ==============================================================================================
 
-/// `handle_status` must not reach cover presence through `pm.cover_presence()`
-/// while holding `state.proxy.lock()`. On macOS that probe forks
-/// `pfctl -s labels`, and the GUI polls status periodically for the life of the
-/// app, so every poll would run a subprocess inside the same critical section
-/// `handle_start` and `stop_with` need.
-///
-/// Asserted structurally rather than by racing two tasks: the runtime version
-/// can only conclude "still serialised" by waiting, and the only way to bound
-/// that wait is a timeout, which this project forbids for synchronisation.
-/// `IpcState` already carries the same `Arc<R>`, so the invariant is simply that this file never takes the manager's route.
+/// A status reply reads the session and the cover from one state: no session change (a stop, a death the supervisor
+/// settles, a start) lands between the two reads, so a reply never pairs a running session with a cover its stop has
+/// since released, or the reverse. The probe is held back on the mock's answer; the manager must stay held meanwhile.
 #[skuld::test]
-fn status_reads_presence_off_the_routing_handle_not_the_proxy_manager() {
-    let ipc_rs = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("src")
-        .join("ipc.rs");
-    let text = std::fs::read_to_string(&ipc_rs).expect("failed to read ipc.rs");
-    // A literal `.` before the name, so `routing.lockdown_cover_presence()`
-    // — the sanctioned route — does not match.
-    let pattern = regex::Regex::new(r"\.cover_presence\s*\(").unwrap();
-    let sites = crate::reconciler::reconciler_tests::call_sites_by_function(&text, &pattern);
-    assert!(
-        sites.is_empty(),
-        "ipc.rs reaches cover presence through the ProxyManager, which means the OS probe runs \
-         inside the proxy lock: {sites:?}. Read it from `state.routing` instead."
-    );
+fn status_reads_the_session_and_the_cover_under_one_hold_of_the_manager() {
+    rt().block_on(async {
+        let proxy = mock_proxy_with_cover_presence(tun_engine::routing::CoverPresence::Live);
+        proxy.lock().await.start(&sample_config()).await.expect("mock start");
+        let state = ipc_state(Arc::clone(&proxy));
+        let probe = state.routing.cover_presence.lock().unwrap();
+        let mut status =
+            crate::test_support::manual_task::ManualTask::new(handle_status(axum::extract::State(Arc::clone(&state))));
+        assert!(status.poll().is_pending(), "HARNESS: the status waits on its probe");
+
+        let held = proxy.try_lock().is_err();
+        drop(probe);
+        assert!(held, "no session change may land while the status reads the cover");
+        let Json(reply) = status.into_future().await;
+        assert!(reply.running);
+        assert_eq!(reply.cover_presence, hole_common::protocol::CoverPresence::Live);
+    });
 }
 
 #[path = "ipc_stop_cancels_start_tests.rs"]

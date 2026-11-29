@@ -37,7 +37,8 @@ pub(crate) struct MockProxyState {
     pub(crate) start_calls: AtomicU32,
     /// Completed `RunningProxy::stop` calls.
     pub(crate) stop_calls: AtomicU32,
-    /// `RunningProxy::stop` counts the call and then reports an error.
+    /// `RunningProxy::stop` counts the call and then reports an error whose cause only `source()` carries
+    /// ([`crate::test_support::MOCK_ROOT_CAUSE`]).
     pub(crate) fail_stop: AtomicBool,
     fail_start: AtomicBool,
     /// The end notice of the running handle issued last: [`MockProxyState::crash`] drops it.
@@ -174,7 +175,9 @@ impl RunningProxy for MockRunning {
         self.notice.lock().unwrap().take();
         self.state.stop_calls.fetch_add(1, Ordering::SeqCst);
         if self.state.fail_stop.load(Ordering::SeqCst) {
-            return Err(ProxyError::Runtime(io::Error::other("mock stop failure")));
+            return Err(ProxyError::Runtime(crate::test_support::io_error_hiding(
+                crate::test_support::MOCK_ROOT_CAUSE,
+            )));
         }
         Ok(())
     }

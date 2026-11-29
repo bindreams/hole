@@ -90,3 +90,12 @@ pub(crate) fn mock_gateway_failure() -> tun_engine::RoutingError {
 pub(crate) fn rt() -> tokio::runtime::Runtime {
     tokio::runtime::Runtime::new().unwrap()
 }
+
+/// A current-thread runtime: a spawned task runs only while the test's future waits, so a test can order what the
+/// tasks do against its own polls.
+pub(crate) fn current_thread_rt() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}

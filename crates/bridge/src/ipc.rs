@@ -402,38 +402,30 @@ fn build_router<P: Proxy + 'static, R: Routing + 'static>(state: Arc<IpcState<P,
 async fn handle_status<P: Proxy + 'static, R: Routing + 'static>(
     State(state): State<Arc<IpcState<P, R>>>,
 ) -> Json<StatusResponse> {
-    // The manager's fields are copied out and the guard is DROPPED at the end
-    // of this block — deliberately, not incidentally. Reading presence through
-    // `pm` would run an OS probe (a `pfctl -s labels` fork on macOS) inside
-    // this critical section, on a path the GUI polls repeatedly for the life of
-    // the app, contending with `handle_start`/`stop_with` for the same lock.
-    // Returning the guard from the block instead of its values would keep the
-    // lock held and silently undo this.
-    let snapshot = {
-        let pm = state.proxy.lock().await;
-        StatusResponse {
-            running: pm.state() == ProxyState::Running,
-            uptime_secs: pm.uptime_secs(),
-            // Death reason only (path-free) — NOT `last_error`, which can
-            // carry a filesystem path/hostname from a failed start and must never
-            // reach the GUI toast. The rich detail stays in `last_error` for
-            // diagnostics (bridge="error") and the click-path start-error surface.
-            // Redacted at the boundary alongside `StartError::Failed`, so "no
-            // outgoing error string carries the server address" holds for the
-            // whole response surface rather than for one variant.
-            error: pm.death_reason().map(|s| util::redact::redact_str(s).into_owned()),
-            invalid_filters: pm.invalid_filters(),
-            udp_proxy_available: pm.udp_proxy_available(),
-            ipv6_bypass_available: pm.ipv6_bypass_available(),
-            lockdown_enabled: pm.lockdown_enabled(),
-            // Filled in below, once the lock is released.
-            cover_presence: hole_common::protocol::CoverPresence::Absent,
-            blocked_until_connected: pm.blocked_until_connected(),
-        }
+    // The cover is probed while the manager is still held, so the reply describes one state: a stop or a settle
+    // that lands between the two reads would pair a running session with a cover it has since released. The probe
+    // runs in `spawn_blocking` (it forks `pfctl -s labels` on macOS and opens the WFP engine on Windows); a start or
+    // stop waits for it.
+    let pm = state.proxy.lock().await;
+    let snapshot = StatusResponse {
+        running: pm.state() == ProxyState::Running,
+        uptime_secs: pm.uptime_secs(),
+        // Death reason only (path-free) — NOT `last_error`, which can
+        // carry a filesystem path/hostname from a failed start and must never
+        // reach the GUI toast. The rich detail stays in `last_error` for
+        // diagnostics (bridge="error") and the click-path start-error surface.
+        // Redacted at the boundary alongside `StartError::Failed`, so "no
+        // outgoing error string carries the server address" holds for the
+        // whole response surface rather than for one variant.
+        error: pm.death_reason().map(|s| util::redact::redact_str(s).into_owned()),
+        invalid_filters: pm.invalid_filters(),
+        udp_proxy_available: pm.udp_proxy_available(),
+        ipv6_bypass_available: pm.ipv6_bypass_available(),
+        lockdown_enabled: pm.lockdown_enabled(),
+        // Filled in below, from the probe.
+        cover_presence: hole_common::protocol::CoverPresence::Absent,
+        blocked_until_connected: pm.blocked_until_connected(),
     };
-    // In `spawn_blocking`: the probe blocks (it forks `pfctl -s labels` on macOS; it opens the WFP engine on
-    // Windows), and status takes no `state.proxy`, so polls (from the tray and the dashboard) can overlap.
-    // Inline, each would block a runtime worker.
     let routing = Arc::clone(&state.routing);
     let presence = tokio::task::spawn_blocking(move || routing.lockdown_cover_presence())
         .await
@@ -446,6 +438,7 @@ async fn handle_status<P: Proxy + 'static, R: Routing + 'static>(
             // like `absent`: a probe that did not complete knows nothing.
             CoverPresence::Unreachable
         });
+    drop(pm);
     Json(StatusResponse {
         cover_presence: wire_cover_presence(presence),
         ..snapshot
@@ -1272,8 +1265,12 @@ async fn handle_stop<P: Proxy + 'static, R: Routing + 'static>(
             error!(error = &e as &dyn std::error::Error, "proxy stop failed");
             e.to_string()
         }
-        Err(e) => {
+        Err(e) if e.is_panic() => {
             error!(error = &e as &dyn std::error::Error, "the stop task panicked");
+            "the stop did not complete".to_string()
+        }
+        Err(e) => {
+            error!(error = &e as &dyn std::error::Error, "the stop task was cancelled");
             "the stop did not complete".to_string()
         }
     };

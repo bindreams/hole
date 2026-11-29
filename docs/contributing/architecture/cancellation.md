@@ -64,7 +64,9 @@ as an `Ended` ({src}`crates/bridge/src/ended.rs`), and a committed session publi
 takes the lock and hands the death to `ProxyManager::settle_death`. That does nothing for a session that is no longer
 the running one, gives the target up for a dead proxy or plugin, and starts a session whose TUN device was lost again.
 The restart runs with a child of the process's root token, so it holds the start slot like any start, and a stop or the
-process's exit cancels it there.
+process's exit cancels it there. Each settle runs as a task of its own, which the supervisor awaits: a settle that
+panics is logged, and the supervisor goes on watching. A start that takes the lock between a death and the supervisor
+does not answer "already running": it reads the same ends, settles the dead session the same way, and takes its place.
 
 ## A start's token does not outlive the start
 
