@@ -279,7 +279,7 @@ impl Routing for MockRouting {
             server_ip,
             interface_name: interface_name.to_owned(),
             interface_luid: gateway.interface_luid,
-            original_gateway: Some(gateway.gateway_ip),
+            original_gateway: gateway.gateway_ip,
             route_form: match gateway.next_hop {
                 NextHop::Via(_) => route_state::RouteForm::Via,
                 NextHop::OnLink => route_state::RouteForm::OnLink,

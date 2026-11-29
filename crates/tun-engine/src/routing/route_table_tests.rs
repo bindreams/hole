@@ -1,141 +1,123 @@
-use std::cell::Cell;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::process::Command;
 
-use smoltcp::wire::{IpAddress, IpCidr};
+use windows::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS, NO_ERROR,
+};
+use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6, MIB_IPPROTO_NETMGMT};
 
 use super::*;
+use crate::gateway::from_sockaddr_inet;
 
-fn target(luid: u64, address: IpAddr, prefix_len: u8) -> RouteTarget {
-    RouteTarget::new(luid, IpCidr::new(IpAddress::from(address), prefix_len))
-}
-
-/// The LUID wintun adapters get, as measured for `hole-tun`.
-const TUN_LUID: u64 = 0x0035_0080_0000_0000;
-/// IfType 0 is reserved: no interface has a LUID of that type.
-const NO_SUCH_LUID: u64 = 0x0000_0000_0000_0001;
-
-fn split_target() -> RouteTarget {
-    target(TUN_LUID, IpAddr::V4(Ipv4Addr::UNSPECIFIED), 1)
-}
-
-/// The process result of a real command that only sets its exit code.
-#[allow(clippy::disallowed_methods)] // a shell that only sets an exit code is not an OS route tool
-fn exited_with(code: i32) -> Output {
-    Command::new("cmd")
-        .args(["/c", &format!("exit {code}")])
-        .output()
-        .expect("HARNESS: spawn cmd")
-}
-
-// The decision ========================================================================================================
-
-#[skuld::test]
-fn confirms_gone_answers_per_presence() {
-    let cases = [
-        (RoutePresence::InterfaceAbsent, true),
-        (RoutePresence::RouteAbsent, true),
-        (RoutePresence::RoutePresent, false),
-    ];
-    for (presence, gone) in cases {
-        assert_eq!(presence.confirms_gone(), gone, "for {presence:?}");
+fn op(luid: u64, destination: &str, next_hop: Option<&str>) -> RouteOp {
+    RouteOp {
+        luid,
+        destination: destination.parse().expect("literal"),
+        next_hop: next_hop.map(|hop| hop.parse().expect("literal")),
     }
 }
 
-// The oracle ==========================================================================================================
+// The row =============================================================================================================
 
-/// A delete that exits 1 is judged by what the table says about the route it names, and only by that.
+/// The row names the route by the op's LUID, prefix and next hop, an on-link route by the unspecified address of its
+/// own family.
 #[skuld::test]
-fn a_failed_delete_is_gone_exactly_when_the_table_says_so() {
-    let failed = exited_with(1);
+fn the_row_names_the_route_by_its_luid_prefix_and_next_hop() {
     let cases = [
-        (RoutePresence::InterfaceAbsent, true),
-        (RoutePresence::RouteAbsent, true),
-        (RoutePresence::RoutePresent, false),
+        (
+            op(10, "0.0.0.0/1", None),
+            AF_INET,
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            1,
+            IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        ),
+        (
+            op(6, "1.2.3.4/32", Some("192.168.1.1")),
+            AF_INET,
+            "1.2.3.4".parse().unwrap(),
+            32,
+            "192.168.1.1".parse().unwrap(),
+        ),
+        (
+            op(10, "8000::/1", None),
+            AF_INET6,
+            "8000::".parse().unwrap(),
+            1,
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        ),
+        (
+            op(6, "2001:db8::1/128", None),
+            AF_INET6,
+            "2001:db8::1".parse().unwrap(),
+            128,
+            IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        ),
     ];
-    for (presence, gone) in cases {
-        let asked = Cell::new(0);
-        let judged = confirmed_absent(&failed, &split_target(), |t| {
-            asked.set(asked.get() + 1);
-            assert_eq!(
-                t,
-                &split_target(),
-                "the table is asked about the route the delete named"
-            );
-            Ok(presence)
-        });
-        assert_eq!(
-            judged, gone,
-            "a failed delete whose route the table reports {presence:?}"
-        );
-        assert_eq!(asked.get(), 1, "the table is read once per failed delete");
+    for (op, family, prefix, prefix_len, next_hop) in cases {
+        let row = row(&op);
+        // SAFETY: `NET_LUID_LH` is a union whose `.Value` is its u64 representation, and `si_family` is readable
+        // from every variant of `SOCKADDR_INET`.
+        let (luid, prefix_family, hop_family) = unsafe {
+            (
+                row.InterfaceLuid.Value,
+                row.DestinationPrefix.Prefix.si_family,
+                row.NextHop.si_family,
+            )
+        };
+        assert_eq!(luid, op.luid, "{op:?}: the interface");
+        assert_eq!(prefix_family, family, "{op:?}: the prefix's family");
+        assert_eq!(from_sockaddr_inet(&row.DestinationPrefix.Prefix), prefix, "{op:?}");
+        assert_eq!(row.DestinationPrefix.PrefixLength, prefix_len, "{op:?}");
+        assert_eq!(hop_family, family, "{op:?}: the next hop's family is the route's");
+        assert_eq!(from_sockaddr_inet(&row.NextHop), next_hop, "{op:?}: the next hop");
     }
 }
 
+/// What a route has besides its key: a static route, not advertised, with a legal metric, valid forever.
 #[skuld::test]
-fn a_failed_delete_stays_recorded_when_the_table_cannot_be_read() {
-    let judged = confirmed_absent(&exited_with(1), &split_target(), |_| {
-        Err(io::Error::from_raw_os_error(5))
-    });
-    assert!(!judged, "an unreadable table confirms nothing");
+fn the_row_is_a_static_route_that_is_not_advertised() {
+    let row = row(&op(10, "0.0.0.0/1", None));
+    assert_eq!(row.Protocol, MIB_IPPROTO_NETMGMT);
+    assert!(!row.Publish, "a client's route is not advertised");
+    assert_eq!(row.Metric, METRIC);
+    assert_eq!(row.ValidLifetime, u32::MAX, "valid forever");
+    assert_eq!(row.InterfaceIndex, 0, "the interface is named by its LUID alone");
 }
 
+// The deletion ========================================================================================================
+
 #[skuld::test]
-fn a_delete_that_exits_zero_is_gone_without_a_table_read() {
-    let judged = confirmed_absent(&exited_with(0), &split_target(), |_| {
-        panic!("a delete that exited 0 removed its route; the table is not asked")
-    });
-    assert!(judged);
-}
-
-// The real table ======================================================================================================
-
-/// The loopback adapter's routes are in every Windows table, so the read is checked against them without adding a
-/// route: unprivileged, on every Windows run. Its LUID comes from the OS, not from a literal.
-#[skuld::test]
-fn lookup_route_reads_the_loopback_routes() {
-    let loopback = crate::gateway::best_route(IpAddr::V4(Ipv4Addr::LOCALHOST))
-        .expect("HARNESS: route lookup for 127.0.0.1")
-        .expect("HARNESS: a route to 127.0.0.1")
-        .interface_luid;
-
+fn a_deletion_is_judged_by_its_status() {
     let cases = [
+        (NO_ERROR, Deletion::Deleted, Ok(())),
+        (ERROR_NOT_FOUND, Deletion::NotFound, Ok(())),
         (
-            target(loopback, IpAddr::V4(Ipv4Addr::LOCALHOST), 32),
-            RoutePresence::RoutePresent,
+            ERROR_ACCESS_DENIED,
+            Deletion::Failed(ERROR_ACCESS_DENIED),
+            Err(ERROR_ACCESS_DENIED),
         ),
         (
-            target(loopback, IpAddr::V6(Ipv6Addr::LOCALHOST), 128),
-            RoutePresence::RoutePresent,
-        ),
-        // The same address under another prefix length is another route.
-        (
-            target(loopback, IpAddr::V4(Ipv4Addr::LOCALHOST), 31),
-            RoutePresence::RouteAbsent,
-        ),
-        // RFC 5737 TEST-NET-1: never routed.
-        (
-            target(loopback, IpAddr::V4(Ipv4Addr::new(192, 0, 2, 0)), 24),
-            RoutePresence::RouteAbsent,
-        ),
-        (
-            target(
-                loopback,
-                IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0x1416, 0, 0, 0, 0, 0)),
-                48,
-            ),
-            RoutePresence::RouteAbsent,
-        ),
-        (
-            target(NO_SUCH_LUID, IpAddr::V4(Ipv4Addr::LOCALHOST), 32),
-            RoutePresence::InterfaceAbsent,
+            ERROR_INVALID_PARAMETER,
+            Deletion::Failed(ERROR_INVALID_PARAMETER),
+            Err(ERROR_INVALID_PARAMETER),
         ),
     ];
-    for (t, expected) in cases {
-        let answer = lookup_route(&t);
-        assert!(
-            matches!(answer, Ok(p) if p == expected),
-            "{t:?}: expected {expected:?}, got {answer:?}"
-        );
+    for (status, deletion, confirmed) in cases {
+        assert_eq!(Deletion::of(status), deletion, "status {}", status.0);
+        assert_eq!(deletion.confirmed(), confirmed, "{deletion:?}");
+    }
+}
+
+// The addition ========================================================================================================
+
+#[skuld::test]
+fn an_addition_is_judged_by_its_status() {
+    let cases = [
+        (NO_ERROR, Ok(AddRouteOutcome::Added)),
+        (ERROR_OBJECT_ALREADY_EXISTS, Ok(AddRouteOutcome::Present)),
+        (ERROR_NOT_FOUND, Err(ERROR_NOT_FOUND)),
+        (ERROR_ACCESS_DENIED, Err(ERROR_ACCESS_DENIED)),
+    ];
+    for (status, outcome) in cases {
+        assert_eq!(addition(status), outcome, "status {}", status.0);
     }
 }

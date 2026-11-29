@@ -149,10 +149,9 @@ fn gateway_global_net_state_best_route_agrees_with_find_netroute() {
     );
 }
 
-/// The alias is not cosmetic: it is the adapter token in `netsh interface ip
-/// add route`, the alias the system-DNS capture keys on, and the value crash
-/// recovery replays out of `bridge-routes.json`. A silent change there breaks
-/// three subsystems at once.
+/// The alias is not cosmetic: the system-DNS capture keys on it, and
+/// `bridge-routes.json` names the uplink by it. A silent change there breaks
+/// both at once.
 ///
 /// `gateway_global_net_state_` prefix + `GLOBAL_NET_STATE`: reads the REAL
 /// host routing table, same race as

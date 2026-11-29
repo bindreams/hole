@@ -446,7 +446,7 @@ impl Routing for MockRouting {
             server_ip,
             interface_name: interface_name.to_owned(),
             interface_luid: gateway.interface_luid,
-            original_gateway: Some(gateway.gateway_ip),
+            original_gateway: gateway.gateway_ip,
             route_form: match gateway.next_hop {
                 NextHop::Via(_) => route_state::RouteForm::Via,
                 NextHop::OnLink => route_state::RouteForm::OnLink,
@@ -2116,12 +2116,12 @@ fn sample_traffic_resets_on_restart() {
 
 // Routing mock isolation ==============================================================================================
 
-/// A stop runs the mock routing's teardown, not a real routing subprocess. The teardown RAII guard
+/// A stop runs the mock routing's teardown, not a real route delete. The teardown RAII guard
 /// is the `Routing::Splits` associated type, so `MockRoutes::drop` (not
 /// `SystemSplitRoutes::drop`) runs on stop. If teardown skipped the trait, `teardown_calls` would
 /// stay at 0 after a clean start then stop.
 #[skuld::test]
-fn stop_runs_mock_teardown_not_real_netsh() {
+fn stop_runs_mock_teardown_not_a_real_route_delete() {
     rt().block_on(async {
         let proxy = MockProxy::new();
         let dir = tempfile::tempdir().unwrap();
@@ -2144,10 +2144,10 @@ fn stop_runs_mock_teardown_not_real_netsh() {
 /// Runtime belt-and-suspenders for the compile-time `disallowed_methods`
 /// clippy lint. Runs serial so the global counter is exclusively owned
 /// during this test. Asserts absolute zero because any nonzero value
-/// proves a proxy_manager test path spawned a real routing subprocess.
+/// proves a proxy_manager test path issued a real route operation.
 #[skuld::test(serial)]
-fn proxy_manager_tests_never_spawn_routing_subprocess() {
-    routing::ROUTING_SUBPROCESS_SPAWN_COUNT.store(0, Ordering::SeqCst);
+fn proxy_manager_tests_never_issue_a_route_operation() {
+    routing::ROUTE_OPERATION_COUNT.store(0, Ordering::SeqCst);
 
     rt().block_on(async {
         let (mut pm, _dir) = new_manager(MockProxy::new());
@@ -2157,9 +2157,9 @@ fn proxy_manager_tests_never_spawn_routing_subprocess() {
         }
     });
 
-    let count = routing::ROUTING_SUBPROCESS_SPAWN_COUNT.load(Ordering::SeqCst);
-    eprintln!("proxy_manager start/stop cycles spawned {count} routing subprocesses");
-    assert_eq!(count, 0, "proxy_manager tests must not spawn routing subprocesses");
+    let count = routing::ROUTE_OPERATION_COUNT.load(Ordering::SeqCst);
+    eprintln!("proxy_manager start/stop cycles issued {count} route operations");
+    assert_eq!(count, 0, "proxy_manager tests must not issue route operations");
 }
 
 /// The fail-closed cover path must also never spawn a real routing subprocess
@@ -2168,7 +2168,7 @@ fn proxy_manager_tests_never_spawn_routing_subprocess() {
 /// engage/disengage counts.
 #[skuld::test(serial)]
 fn mock_cover_engage_disengage_never_spawns() {
-    routing::ROUTING_SUBPROCESS_SPAWN_COUNT.store(0, Ordering::SeqCst);
+    routing::ROUTE_OPERATION_COUNT.store(0, Ordering::SeqCst);
 
     let dir = tempfile::tempdir().unwrap();
     let routing = MockRouting::new(dir.path().to_path_buf());
@@ -2180,7 +2180,7 @@ fn mock_cover_engage_disengage_never_spawns() {
         drop(cover);
     }
 
-    assert_eq!(routing::ROUTING_SUBPROCESS_SPAWN_COUNT.load(Ordering::SeqCst), 0);
+    assert_eq!(routing::ROUTE_OPERATION_COUNT.load(Ordering::SeqCst), 0);
     assert_eq!(st.cover_engage_calls.load(Ordering::SeqCst), 10);
     assert_eq!(st.cover_disengage_calls.load(Ordering::SeqCst), 10);
 }

@@ -119,15 +119,17 @@ impl From<SetupFailure> for RoutingError {
     }
 }
 
-/// A route command that did not succeed: the spawn failed, or the child exited
-/// non-zero. Only the FATAL (install) phase produces one — best-effort cleanup
-/// has no error channel at all. See `routing`'s "Execution" section.
+/// A route command that did not succeed: the spawn failed, the child exited
+/// non-zero, or the OS refused the call. Only the FATAL (install) phase
+/// produces one — best-effort cleanup has no error channel at all. See
+/// `routing`'s "Execution" section.
 ///
-/// `Display` is PII-free by construction — program name (`netsh` / `route`),
-/// position within the phase, exit code. A [`RoutingError::RouteSetup`] built
-/// from this reaches a GUI toast verbatim (`StartError::Failed`), so the argv
-/// (which carries the server IP and the upstream interface name) and the
-/// child's stdout/stderr are logged at `warn` by the runner instead.
+/// `Display` is PII-free by construction — program name (`route` / `IP
+/// Helper`), position within the phase, exit code or OS status. A
+/// [`RoutingError::RouteSetup`] built from this reaches a GUI toast verbatim
+/// (`StartError::Failed`), so the route (which carries the server IP and the
+/// upstream interface) and the child's stdout/stderr are logged at `warn` by
+/// the runner instead.
 #[derive(Debug, Error)]
 #[error("`{program}` (command {} of {total}) {failure}", .index + 1)]
 pub struct RouteCommandError {
@@ -143,10 +145,33 @@ pub struct RouteCommandError {
 /// child terminated by a signal (`ExitStatus::code() == None`).
 #[derive(Debug, Error)]
 pub(crate) enum CommandFailure {
+    /// macOS: `route(8)` could not be started.
+    #[cfg(any(target_os = "macos", test))]
     #[error("failed to start: {0}")]
     Spawn(std::io::Error),
+    /// macOS: `route(8)` ran and did not confirm.
+    #[cfg(any(target_os = "macos", test))]
     #[error("exited with code {0}")]
     Exit(i32),
+    /// Windows: IP Helper refused the call, with this status.
+    #[cfg(target_os = "windows")]
+    #[error("was refused: {0}")]
+    Refused(std::io::Error),
+}
+
+impl CommandFailure {
+    /// Whether the OS answered, so a failed add's fate is known: the route did not go in. A command that never ran
+    /// leaves it unknown.
+    pub(crate) fn answered(&self) -> bool {
+        match self {
+            #[cfg(any(target_os = "macos", test))]
+            CommandFailure::Spawn(_) => false,
+            #[cfg(any(target_os = "macos", test))]
+            CommandFailure::Exit(_) => true,
+            #[cfg(target_os = "windows")]
+            CommandFailure::Refused(_) => true,
+        }
+    }
 }
 
 /// Errors surfaced by the `device` module: TUN lifecycle and platform

@@ -59,9 +59,8 @@ pub struct RouteState {
     /// The upstream interface's LUID: the server bypass's interface.
     pub interface_luid: u64,
     /// The gateway `install` bypassed the tunnel through when this record's
-    /// own routes went in; the unspecified address for an on-link bypass. Every
-    /// record this release writes has `Some`.
-    pub original_gateway: Option<IpAddr>,
+    /// own routes went in; the unspecified address for an on-link bypass.
+    pub original_gateway: IpAddr,
     /// The form `original_gateway`'s bypass route was installed in — see
     /// [`RouteForm`].
     pub route_form: RouteForm,
@@ -89,7 +88,7 @@ pub struct StaleRecord {
     pub server_ip: IpAddr,
     pub interface_name: String,
     pub interface_luid: u64,
-    pub original_gateway: Option<IpAddr>,
+    pub original_gateway: IpAddr,
     pub route_form: RouteForm,
     pub installed: Vec<RouteId>,
 }
@@ -116,16 +115,17 @@ util::assert_contiguous!(RouteState);
 
 /// Reduce a list of route-provenance groups to canonical form:
 ///
-/// - groups sharing an identity (every field but `installed`: the tuple that
-///   determines the teardown commands a group emits) merge into one whose
-///   `installed` is the union;
+/// - groups sharing an identity (every field but `installed`) merge into one
+///   whose `installed` is the union. The identity holds what determines the
+///   deletes a group emits: the TUN's and the uplink's LUIDs on Windows, the
+///   server, the gateway and the bypass form;
 /// - each surviving group's `installed` is sanitized against
 ///   `planned_routes(server_ip)`, since an id with no possible teardown command
 ///   can never drain and would pin the group non-empty forever;
 /// - a group left with an empty `installed` is dropped.
 ///
-/// Two groups with the same identity would otherwise emit byte-identical
-/// teardown commands: the second is either never confirmed (permanently stuck
+/// Two groups with the same identity would otherwise emit identical
+/// deletes: the second is either never confirmed (permanently stuck
 /// bookkeeping) or, on macOS's unscoped split-route deletes, removes whatever a
 /// third party claimed after the first delete freed the prefix. The sole shared
 /// entry point for every path that folds a group into a persisted

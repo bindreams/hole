@@ -126,7 +126,7 @@ fn interface_alias(luid: &NET_LUID_LH, interface_index: u32) -> Result<String, G
 
 // SOCKADDR_INET conversion ============================================================================================
 
-fn to_sockaddr_inet(addr: IpAddr) -> SOCKADDR_INET {
+pub(crate) fn to_sockaddr_inet(addr: IpAddr) -> SOCKADDR_INET {
     let mut sa = SOCKADDR_INET::default();
     match addr {
         IpAddr::V4(v4) => {

@@ -41,7 +41,7 @@ pub(crate) fn recover_bridge_routes(state_dir: &Path, owner: Option<(u32, u32)>)
 /// test inject the verdict, which the real one only reaches with elevation),
 /// then record on `proxy` whether this run adopted a live standing cover.
 ///
-/// Offloaded to a blocking thread so a hung `netsh`/`route`/`pfctl` cannot
+/// Offloaded to a blocking thread so a hung route command or `pfctl` cannot
 /// wedge the runtime while the IPC socket is bound but not yet serving. A
 /// panicked task is logged and leaves the claim false — the conservative
 /// direction for the connect path, and the intent file still carries the tray's

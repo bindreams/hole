@@ -248,7 +248,7 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
         // on the liveness lock, matching crate::liveness's documented invariant
         // (BridgeLiveness::acquire's doc: "a second real bridge instance never
         // reaches this call — the IPC socket bind already refuses it first").
-        // Route recovery is offloaded via spawn_blocking so a hung netsh/route
+        // Route recovery is offloaded via spawn_blocking so a hung route
         // command cannot wedge the runtime while the IPC socket is bound but
         // not yet serving.
         let version = VERSION_OVERRIDE.get().cloned().unwrap_or_else(|| "unknown".to_string());

@@ -280,7 +280,7 @@ async fn run_inner(
     // Native-crash observability: report + delete any
     // crash marker a previously-crashed bridge left in log_dir. Offloaded to
     // a blocking thread to match the sibling recover_* calls (it is pure file
-    // I/O — no netsh/route hazard — but spawn_blocking keeps the pattern
+    // I/O — no route-command hazard — but spawn_blocking keeps the pattern
     // uniform and off the runtime worker). The marker is written next to
     // bridge.log, NOT in state_dir.
     let log_dir_sweep = log_dir.to_path_buf();

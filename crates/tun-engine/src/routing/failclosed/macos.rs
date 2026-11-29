@@ -50,7 +50,7 @@
 //!
 //! # Caveats
 //!
-//! pf has no programmatic API: `pfctl` text I/O is the interface, as `netsh` and `route` are on Windows.
+//! pf has no programmatic API: `pfctl` text I/O is the interface, as `route` text is for macOS routes.
 //!
 //! - The transient restore reloads `/etc/pf.conf`; the lockdown restore reloads the captured snapshot. Neither can
 //!   recover prior `set` options (pf exposes no dump of them), so both restore under pf defaults.

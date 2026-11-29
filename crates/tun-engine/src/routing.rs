@@ -7,6 +7,7 @@ pub mod state;
 
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+#[cfg(any(target_os = "macos", test))]
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,16 +15,17 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use smoltcp::wire::{IpAddress, IpCidr};
 use tracing::{debug, error, info, warn};
+#[cfg(any(target_os = "macos", test))]
 use util::system_tool::SystemTool;
 use util::versioned_file::StoreError;
 
 use crate::error::{CheckpointFailure, CommandFailure, RouteCommandError, RoutingError, SetupFailure};
 use crate::gateway::{self, get_default_gateway_info, tun_ipv6_available, GatewayError, GatewayInfo, NextHop};
 
-/// Total number of routing subprocess spawns this process has performed,
-/// incremented once per command executed. Exposed so `diagnostics` handlers and
-/// tests can assert the no-routing-subprocess invariant.
-pub static ROUTING_SUBPROCESS_SPAWN_COUNT: AtomicU32 = AtomicU32::new(0);
+/// Total number of route and cover operations this process has issued to the OS (a `route(8)` or `pfctl` spawn on
+/// macOS, an IP Helper route call on Windows), incremented once per operation. Exposed so tests can assert that a
+/// path issues none.
+pub static ROUTE_OPERATION_COUNT: AtomicU32 = AtomicU32::new(0);
 
 // Route identity ======================================================================================================
 
@@ -33,8 +35,9 @@ pub static ROUTING_SUBPROCESS_SPAWN_COUNT: AtomicU32 = AtomicU32::new(0);
 /// split routes and the bypass alike: no delete-side qualifier can express
 /// "only if it is ours" there (see
 /// docs/contributing/architecture/route-ownership.md). On Windows every delete
-/// names its interface, by the LUID the record keeps, and the gateway-form
-/// bypass delete is scoped by its gateway. Provenance is also the only handle that outlives the
+/// names the route as the table keys it: the interface by the LUID the record
+/// keeps, the prefix, and the next hop, which scopes the gateway-form bypass
+/// delete to its own entry. Provenance is also the only handle that outlives the
 /// interface a crashed or stopped run's utun took with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -105,9 +108,9 @@ fn route_form_of(gateway: &GatewayInfo) -> state::RouteForm {
 ///
 /// Fatality is per command. The IPv4 splits and the server bypass are always
 /// fatal. The two IPv6 splits are fatal only when the TUN interface they target
-/// has an IPv6 binding ([`tun_ipv6_available`]): where it does not,
-/// `netsh interface ipv6 add route` / `route add -inet6` on the TUN can fail
-/// (`DisabledComponents`, or an EDR policy that unbinds IPv6 from new adapters).
+/// has an IPv6 binding ([`tun_ipv6_available`]): where it does not, an IPv6
+/// route add on the TUN can fail (`DisabledComponents`, or an EDR policy that
+/// unbinds IPv6 from new adapters).
 ///
 /// A non-fatal command is still issued. When it fails the runner logs it and
 /// continues, but the route is not recorded as installed, so
@@ -116,23 +119,38 @@ fn route_form_of(gateway: &GatewayInfo) -> state::RouteForm {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetupCommand {
     pub id: RouteId,
-    /// The program, as a typed absolute path: a bare name is not expressible.
-    pub tool: SystemTool,
-    /// Arguments after the program.
-    pub args: Vec<String>,
-    /// `false` means a non-zero exit is logged and the phase continues.
+    /// The route to add, as the platform issues it.
+    pub op: RouteOp,
+    /// `false` means a failure is logged and the phase continues.
     pub fatal: bool,
+}
+
+/// How an add the OS accepted went: the route is in the table either way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AddRouteOutcome {
+    /// This install put the route in: it is recorded, and its guard deletes it.
+    Added,
+    /// An identical route (the same interface, prefix and next hop) was already there. The install uses it, does
+    /// not record it, and the stop leaves it.
+    #[cfg(any(target_os = "windows", test))]
+    Present,
+}
+
+impl AddRouteOutcome {
+    /// Whether the record names the route, so that this run deletes it.
+    fn recorded(self) -> bool {
+        match self {
+            AddRouteOutcome::Added => true,
+            #[cfg(any(target_os = "windows", test))]
+            AddRouteOutcome::Present => false,
+        }
+    }
 }
 
 impl SetupCommand {
     /// A command whose failure aborts the install.
-    fn fatal(id: RouteId, tool: SystemTool, args: Vec<String>) -> Self {
-        Self {
-            id,
-            tool,
-            args,
-            fatal: true,
-        }
+    fn fatal(id: RouteId, op: RouteOp) -> Self {
+        Self { id, op, fatal: true }
     }
 }
 
@@ -141,57 +159,12 @@ impl SetupCommand {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteCommand {
     pub id: RouteId,
-    /// The program, as a typed absolute path: a bare name is not expressible.
-    pub tool: SystemTool,
-    /// Arguments after the program.
-    pub args: Vec<RouteArg>,
-    /// The route the command deletes, built from the same value as `args`.
-    pub target: RouteTarget,
-}
-
-/// One argument of a [`RouteCommand`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RouteArg {
-    Text(String),
-    /// The index the target's interface has when the command runs. Only a Windows delete names an interface, and it
-    /// names it so: `netsh` takes an index, and the LUID the index is read from outlives a rename of the adapter.
-    InterfaceIndex,
-}
-
-impl RouteCommand {
-    /// The arguments, naming the target's interface by `interface_index`.
-    pub fn args_naming(&self, interface_index: u32) -> Vec<String> {
-        self.args
-            .iter()
-            .map(|arg| match arg {
-                RouteArg::Text(text) => text.clone(),
-                RouteArg::InterfaceIndex => interface_index.to_string(),
-            })
-            .collect()
-    }
-}
-
-/// The route a teardown command deletes, as the route table keys it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RouteTarget {
-    /// The LUID of the interface the route is on. Zero on macOS, which has no LUID: its oracle reads `route(8)`'s
-    /// text, not the table.
-    pub luid: u64,
-    pub destination: IpCidr,
-}
-
-impl RouteTarget {
-    fn new(luid: u64, destination: IpCidr) -> Self {
-        Self { luid, destination }
-    }
-
-    /// The host route to `ip`.
-    fn host(luid: u64, ip: IpAddr) -> Self {
-        Self::new(luid, host_prefix(ip))
-    }
+    /// The route to delete, as the platform issues it.
+    pub op: RouteOp,
 }
 
 /// The host route's destination for `ip`: `/32`, or `/128` for an IPv6 address.
+#[cfg(target_os = "windows")]
 fn host_prefix(ip: IpAddr) -> IpCidr {
     let prefix_len = match ip {
         IpAddr::V4(_) => 32,
@@ -220,13 +193,13 @@ const SPLIT_DESTINATIONS: [(RouteId, IpCidr); 4] = [
     ),
 ];
 
-/// Build the shell commands to set up split routing.
+/// Build the commands that set up split routing.
 ///
 /// Creates four or five routes, in this order:
 /// 1. Server bypass — `<server_ip>` via `gateway.next_hop`'s gateway (IPv4
 ///    server, [`NextHop::Via`]), on the interface alone (IPv4 server, on-link —
 ///    [`NextHop::OnLink`], Windows only), or on the interface (IPv6 server).
-///    Windows names the interface by `gateway.interface_index`, macOS by
+///    Windows names the interface by `gateway.interface_luid`, macOS by
 ///    `gateway.interface_name`
 /// 2. `0.0.0.0/1` via TUN — captures first half of IPv4 space
 /// 3. `128.0.0.0/1` via TUN — captures second half of IPv4 space
@@ -251,12 +224,12 @@ const SPLIT_DESTINATIONS: [(RouteId, IpCidr); 4] = [
 /// bypass route is interface-based because reliable IPv6 gateway detection is
 /// not available on all platforms.
 pub fn build_setup_commands(
-    tun_name: &str,
+    tun: &crate::device::TunIdentity,
     server_ip: IpAddr,
     gateway: &GatewayInfo,
     tun_ipv6_available: bool,
 ) -> Vec<SetupCommand> {
-    let cmds = platform_setup_commands(tun_name, server_ip, gateway, tun_ipv6_available);
+    let cmds = platform_setup_commands(tun, server_ip, gateway, tun_ipv6_available);
     debug_assert_eq!(
         cmds.iter().map(|c| c.id).collect::<Vec<_>>(),
         planned_routes(server_ip),
@@ -309,9 +282,9 @@ pub(crate) enum FatalPhase {
 ///
 /// **Teardown** is here — not just crash recovery — because setup is NOT
 /// transactional: when a setup command fails midway, the defensive teardown
-/// call may be asked to delete routes that were never installed (empirically
-/// `netsh interface ip delete route 0.0.0.0/1 <adapter>` exits non-zero when
-/// the route is absent, and the bare `route delete <ip>` does the same).
+/// call may be asked to delete routes that were never installed, and a delete
+/// of an absent route fails (`route delete` prints "not in table", IP Helper
+/// answers `ERROR_NOT_FOUND`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BestEffortPhase {
     Teardown,
@@ -358,9 +331,8 @@ const _: () = assert!(<BestEffortPhase as Phase>::BEST_EFFORT);
 
 // Success oracle ======================================================================================================
 //
-// route(8) exits 0 unconditionally even on a routing-socket failure; the
-// only reliable signal is the stderr text `rtmsg()` prints. Windows' `netsh` exits non-zero on failure, so
-// no parsing is needed there; a delete that fails is judged by the route table instead (`route_table`).
+// route(8) exits 0 unconditionally even on a routing-socket failure; the only reliable signal is the stderr text
+// `rtmsg()` prints. Windows runs no process: IP Helper returns a typed status (`route_table`).
 
 /// True if macOS `route(8)`'s own text confirms the mutation went through —
 /// used by [`exec_one`] to decide whether a route actually went into the
@@ -400,85 +372,78 @@ pub(crate) fn macos_route_confirmed_absent(output: &std::process::Output) -> boo
     stderr.contains("writing to routing socket: not in table")
 }
 
-#[cfg(target_os = "macos")]
-fn route_command_installed(output: &std::process::Output) -> bool {
-    macos_route_command_succeeded(output)
-}
-#[cfg(not(target_os = "macos"))]
-fn route_command_installed(output: &std::process::Output) -> bool {
-    output.status.success()
-}
-
-/// Whether a delete of `target` that ended with `output` leaves the route gone. macOS reads route(8)'s text and needs
-/// no table read: its failure text already says "not in table".
-#[cfg(target_os = "macos")]
-fn route_confirmed_absent(output: &std::process::Output, _target: &RouteTarget) -> bool {
-    macos_route_confirmed_absent(output)
-}
-/// Windows has no text-based oracle: `netsh` gives no signal
-/// beyond the exit code, and a non-zero exit does not say whether the route is
-/// still there (`netsh ... delete route` exits 1 for an absent route, an absent
-/// interface and a denied delete alike). Exit 0 confirms; otherwise the active
-/// route table is read for `target` (see `route_table`).
-#[cfg(target_os = "windows")]
-fn route_confirmed_absent(output: &std::process::Output, target: &RouteTarget) -> bool {
-    route_table::confirmed_absent(output, target, route_table::lookup_route)
-}
-
-/// The one site that logs a route command's argv.
+/// The one site that logs a route command.
 ///
-/// Deliberately **not** hand-redacted: the argv carries the server IP and the
+/// Deliberately **not** hand-redacted: the command carries the server IP and the
 /// redacting log sink covers it, along with every other producer this crate
-/// does not author. Separate from the runner so tests can drive the real log
-/// site without spawning a subprocess.
+/// does not author. Separate from the runners so tests can drive the real log
+/// site without issuing a route command.
 pub(crate) fn log_route_command(phase: &str, cmd: &str) {
     info!(phase, cmd, "running route command");
 }
 
-/// Spawn one install command, log it, and report whether the route is now
-/// CONFIRMED in the table (see the Success-oracle section above). The setup
-/// runner.
-fn exec_one(tool: SystemTool, args: &[String], phase: FatalPhase) -> Result<(), CommandFailure> {
-    let (built, cmd) = route_command(tool, args);
-    run_built(built, cmd, phase, route_command_installed)
+/// Spawn one `route(8)` add, log it, and report whether the route is now CONFIRMED in the table (see the
+/// Success-oracle section above). The setup runner.
+#[cfg(target_os = "macos")]
+fn exec_one(op: &RouteOp, phase: FatalPhase) -> Result<AddRouteOutcome, CommandFailure> {
+    let (built, cmd) = route_command(SystemTool::Route, &op.args);
+    run_built(built, cmd, phase, macos_route_command_succeeded).map(|()| AddRouteOutcome::Added)
 }
 
-/// Spawn one delete, log it, and report whether its route is now CONFIRMED
-/// gone (see the Success-oracle section above). The teardown and recovery
-/// runner. A macOS delete names no interface.
+/// Spawn one `route(8)` delete, log it, and report whether its route is now CONFIRMED gone (see the Success-oracle
+/// section above). The teardown and recovery runner. A macOS delete names no interface.
 #[cfg(target_os = "macos")]
 fn exec_teardown(cmd: &RouteCommand, phase: BestEffortPhase) -> Result<(), CommandFailure> {
-    let args: Vec<String> = cmd
-        .args
-        .iter()
-        .map(|arg| match arg {
-            RouteArg::Text(text) => text.clone(),
-            RouteArg::InterfaceIndex => unreachable!("no macOS delete names an interface: {cmd:?}"),
-        })
-        .collect();
-    let (built, text) = route_command(cmd.tool, &args);
-    run_built(built, text, phase, |output| route_confirmed_absent(output, &cmd.target))
+    let (built, text) = route_command(SystemTool::Route, &cmd.op.args);
+    run_built(built, text, phase, macos_route_confirmed_absent)
 }
 
-/// Spawn one delete, naming its interface by the index the target's LUID has now, log it, and report whether its
-/// route is now CONFIRMED gone (see the Success-oracle section above). The teardown and recovery runner. An interface
-/// no longer there took its routes with it, so nothing is spawned for it.
+/// Add one route through IP Helper, log it, and report whether it is in the table, added or already there
+/// (`route_table::addition`). The setup runner.
+#[cfg(target_os = "windows")]
+fn exec_one(op: &RouteOp, phase: FatalPhase) -> Result<AddRouteOutcome, CommandFailure> {
+    let cmd = op.to_string();
+    ROUTE_OPERATION_COUNT.fetch_add(1, Ordering::SeqCst);
+    log_route_command(phase.name(), &cmd);
+    match route_table::addition(route_table::create(op)) {
+        Ok(outcome) => {
+            debug!(phase = phase.name(), cmd, ?outcome, "route command confirmed");
+            Ok(outcome)
+        }
+        Err(status) => {
+            // The full route lands here because the returned error's `Display` is deliberately PII-free.
+            warn!(
+                phase = phase.name(),
+                cmd,
+                status = status.0,
+                "route command not confirmed — investigate (setup phase only)"
+            );
+            Err(refused(status))
+        }
+    }
+}
+
+/// Delete one route through IP Helper, log it, and report whether it is now CONFIRMED gone: deleted, or not there
+/// to delete (`route_table::Deletion`). The teardown and recovery runner.
 #[cfg(target_os = "windows")]
 fn exec_teardown(cmd: &RouteCommand, phase: BestEffortPhase) -> Result<(), CommandFailure> {
-    let index = match crate::device::identity::luid_index(cmd.target.luid) {
-        Ok(Some(index)) => index,
-        Ok(None) => {
-            info!(phase = phase.name(), id = ?cmd.id, "the route's interface is gone, and the route with it");
-            return Ok(());
-        }
-        Err(e) => return Err(spawn_failed(phase.name(), &format!("{cmd:?}"), e)),
-    };
-    let (built, text) = route_command(cmd.tool, &cmd.args_naming(index));
-    run_built(built, text, phase, |output| route_confirmed_absent(output, &cmd.target))
+    let text = cmd.op.to_string();
+    ROUTE_OPERATION_COUNT.fetch_add(1, Ordering::SeqCst);
+    log_route_command(phase.name(), &text);
+    let deletion = route_table::Deletion::of(route_table::delete(&cmd.op));
+    debug!(phase = phase.name(), cmd = text, ?deletion, "route delete answered");
+    deletion.confirmed().map_err(refused)
+}
+
+/// A route call IP Helper refused, as the failure the runners report.
+#[cfg(target_os = "windows")]
+fn refused(status: windows::Win32::Foundation::WIN32_ERROR) -> CommandFailure {
+    CommandFailure::Refused(std::io::Error::from_raw_os_error(status.0 as i32))
 }
 
 /// The `Command` for `tool args…` (or why it cannot be built) and its argv text
 /// for logs.
+#[cfg(any(target_os = "macos", test))]
 fn route_command(tool: SystemTool, args: &[String]) -> (std::io::Result<Command>, String) {
     let built = tool.command().map(|mut command| {
         command.args(args);
@@ -489,6 +454,7 @@ fn route_command(tool: SystemTool, args: &[String]) -> (std::io::Result<Command>
 
 /// [`run_command`] for a command whose tool path may be unavailable; that is a
 /// spawn failure, not a panic.
+#[cfg(any(target_os = "macos", test))]
 fn run_built<P: Phase>(
     built: std::io::Result<Command>,
     cmd: String,
@@ -502,6 +468,7 @@ fn run_built<P: Phase>(
 }
 
 /// Log a route command that never ran and wrap the cause.
+#[cfg(any(target_os = "macos", test))]
 fn spawn_failed(phase_name: &str, cmd: &str, e: std::io::Error) -> CommandFailure {
     warn!(
         phase = phase_name,
@@ -512,11 +479,12 @@ fn spawn_failed(phase_name: &str, cmd: &str, e: std::io::Error) -> CommandFailur
     CommandFailure::Spawn(e)
 }
 
-/// The spawn-and-judge half of [`exec_one`] and [`exec_teardown`], split out so tests can drive the
+/// The spawn-and-judge half of the macOS [`exec_one`] and [`exec_teardown`], split out so tests can drive the
 /// real exit-code handling with a harmless command (a shell that only sets an
-/// exit code) instead of a `route`/`netsh` that would touch the host table.
+/// exit code) instead of a `route` that would touch the host table.
 /// `cmd` is the argv text for logs; `confirmed` is the phase's oracle over the
 /// process result.
+#[cfg(any(target_os = "macos", test))]
 fn run_command<P: Phase>(
     mut command: Command,
     cmd: String,
@@ -524,7 +492,7 @@ fn run_command<P: Phase>(
     confirmed: impl FnOnce(&std::process::Output) -> bool,
 ) -> Result<(), CommandFailure> {
     let phase_name = phase.name();
-    ROUTING_SUBPROCESS_SPAWN_COUNT.fetch_add(1, Ordering::SeqCst);
+    ROUTE_OPERATION_COUNT.fetch_add(1, Ordering::SeqCst);
     log_route_command(phase_name, &cmd);
 
     let output = match command.output() {
@@ -538,9 +506,7 @@ fn run_command<P: Phase>(
     if confirmed(&output) {
         // Success log at debug level. Kept out of info to avoid drowning the
         // per-run log in route noise, but visible when an investigation turns
-        // on hole_bridge=debug. stdout/stderr included because netsh sometimes
-        // prints a non-empty stdout on success (e.g. "Ok.") that is still
-        // worth having in the trace.
+        // on hole_bridge=debug.
         debug!(phase = phase_name, cmd, exit_code,
                stdout = %stdout.trim(), stderr = %stderr.trim(),
                "route command confirmed");
@@ -582,6 +548,9 @@ fn run_command<P: Phase>(
 /// first FATAL command whose runner call does not confirm; a non-fatal one is
 /// popped from `installed` and skipped (see [`SetupCommand`]).
 ///
+/// A route the runner finds already in the table ([`AddRouteOutcome::Present`]) is popped from `installed` and the
+/// record narrowed: it is not this run's to delete. The ids of such routes are returned, for the completeness check.
+///
 /// A pre-command checkpoint failure aborts immediately, because a mutation that
 /// could not be recorded first must not run. It propagates as
 /// [`SetupFailure::Checkpoint`], not as a failure of the command, and the id is
@@ -598,24 +567,23 @@ fn run_command<P: Phase>(
 /// from just before it is deliberately left naming the speculative id, for
 /// `install_with` to treat as uncertain.
 pub(crate) fn setup_routes<R>(
-    tun_name: &str,
+    tun: &crate::device::TunIdentity,
     server_ip: IpAddr,
     gateway: &GatewayInfo,
     installed: &mut Vec<RouteId>,
     runner: R,
     checkpoint: impl FnMut(&[RouteId]) -> Result<(), CheckpointFailure>,
-) -> Result<(), SetupFailure>
+) -> Result<Vec<RouteId>, SetupFailure>
 where
-    R: Fn(SystemTool, &[String], FatalPhase) -> Result<(), CommandFailure>,
+    R: Fn(&RouteOp, FatalPhase) -> Result<AddRouteOutcome, CommandFailure>,
 {
-    let ipv6 = tun_ipv6_available(tun_name);
-    let commands = build_setup_commands(tun_name, server_ip, gateway, ipv6);
+    let ipv6 = tun_ipv6_available(tun.alias());
+    let commands = build_setup_commands(tun, server_ip, gateway, ipv6);
     run_setup_commands(&commands, installed, runner, checkpoint)
 }
 
 /// The command-list-driven half of [`setup_routes`], split out so tests can
-/// script an arbitrary [`SetupCommand`] list (real subprocess argv that never
-/// touches the routing table, or a scripted per-command outcome) without
+/// script an arbitrary [`SetupCommand`] list with a scripted per-command outcome without
 /// going through [`tun_ipv6_available`]'s real OS probe — which, against a
 /// TUN name no test process ever creates, always reads "unavailable" and
 /// would make the IPv6 splits silently non-fatal for every test.
@@ -624,56 +592,65 @@ fn run_setup_commands<R>(
     installed: &mut Vec<RouteId>,
     runner: R,
     mut checkpoint: impl FnMut(&[RouteId]) -> Result<(), CheckpointFailure>,
-) -> Result<(), SetupFailure>
+) -> Result<Vec<RouteId>, SetupFailure>
 where
-    R: Fn(SystemTool, &[String], FatalPhase) -> Result<(), CommandFailure>,
+    R: Fn(&RouteOp, FatalPhase) -> Result<AddRouteOutcome, CommandFailure>,
 {
     let total = commands.len();
+    let mut present = Vec::new();
     for (index, cmd) in commands.iter().enumerate() {
         installed.push(cmd.id);
         if let Err(e) = checkpoint(installed) {
             installed.pop();
             return Err(SetupFailure::Checkpoint(e));
         }
-        if let Err(failure) = runner(cmd.tool, &cmd.args, FatalPhase::Setup) {
-            installed.pop();
-            if !cmd.fatal {
-                // The runner already logged the exit code and child output.
-                warn!(
-                    cmd = cmd.tool.display_with(&cmd.args),
-                    "route command failed but is not fatal on this host — continuing"
-                );
+        let failure = match runner(&cmd.op, FatalPhase::Setup) {
+            Ok(outcome) => {
+                if !outcome.recorded() {
+                    installed.pop();
+                    present.push(cmd.id);
+                    info!(id = ?cmd.id, cmd = %cmd.op, "route already in the table: used, not recorded, left at the stop");
+                }
                 if let Err(e) = checkpoint(installed) {
-                    warn!(error = &e as &dyn std::error::Error, id = ?cmd.id, "failed to checkpoint route-state after non-fatal setup command");
+                    warn!(error = &e as &dyn std::error::Error, id = ?cmd.id, "failed to checkpoint route-state after install command");
                 }
                 continue;
             }
-            // The phase aborts either way, but the checkpoint narrowing
-            // differs by *why* the command failed. `CommandFailure::Exit`
-            // means it genuinely spawned and the OS gave a confident
-            // negative — narrow the checkpoint like any other
-            // confirmed-not-installed route, so `install`'s `uncertain` calc
-            // does not also treat it as fate-unknown. `CommandFailure::Spawn`
-            // means the command never ran at all — its fate is genuinely
-            // unknown, so the pre-command checkpoint's speculative superset
-            // is deliberately left uncorrected (see this function's doc).
-            if !matches!(failure, CommandFailure::Spawn(_)) {
-                if let Err(e) = checkpoint(installed) {
-                    warn!(error = &e as &dyn std::error::Error, id = ?cmd.id, "failed to checkpoint route-state after fatal setup command");
-                }
+            Err(failure) => failure,
+        };
+        installed.pop();
+        if !cmd.fatal {
+            // The runner already logged what the OS answered.
+            warn!(
+                cmd = %cmd.op,
+                "route command failed but is not fatal on this host — continuing"
+            );
+            if let Err(e) = checkpoint(installed) {
+                warn!(error = &e as &dyn std::error::Error, id = ?cmd.id, "failed to checkpoint route-state after non-fatal setup command");
             }
-            return Err(SetupFailure::Command(RouteCommandError {
-                program: cmd.tool.name().to_string(),
-                index,
-                total,
-                failure,
-            }));
+            continue;
         }
-        if let Err(e) = checkpoint(installed) {
-            warn!(error = &e as &dyn std::error::Error, id = ?cmd.id, "failed to checkpoint route-state after install command");
+        // The phase aborts either way, but the checkpoint narrowing
+        // differs by *why* the command failed. A failure the OS answered
+        // is a confident negative — narrow the checkpoint like any other
+        // confirmed-not-installed route, so `install`'s `uncertain` calc
+        // does not also treat it as fate-unknown. A command that never ran
+        // leaves its fate unknown, so the pre-command checkpoint's
+        // speculative superset is deliberately left uncorrected (see this
+        // function's doc).
+        if failure.answered() {
+            if let Err(e) = checkpoint(installed) {
+                warn!(error = &e as &dyn std::error::Error, id = ?cmd.id, "failed to checkpoint route-state after fatal setup command");
+            }
         }
+        return Err(SetupFailure::Command(RouteCommandError {
+            program: ROUTE_PROGRAM.to_string(),
+            index,
+            total,
+            failure,
+        }));
     }
-    Ok(())
+    Ok(present)
 }
 
 /// Run one teardown/recovery command via `runner` (production:
@@ -709,7 +686,7 @@ where
 /// narrowed value after every command. Best-effort: every command in `cmds`
 /// is attempted regardless of an earlier one's outcome — there is no error
 /// channel to abort through. An empty `cmds` is a plain no-op: `runner` is
-/// never called with a synthetic empty argv.
+/// never called.
 fn run_teardown_commands<R>(
     cmds: &[RouteCommand],
     phase: BestEffortPhase,
@@ -732,17 +709,18 @@ type GroupCommands = fn(&state::StaleRecord) -> Vec<RouteCommand>;
 
 /// Tear down every route-provenance group in `groups`, already reduced to
 /// canonical form by [`state::coalesce`], running every group's split deletes
-/// before any group's bypass delete. Each distinct [`RouteCommand`] (its argv and
-/// the route it targets) runs at most once, and its confirmation narrows every
-/// group whose own command for that id is the same one: distinct groups can
-/// name the identical delete (the splits depend on the TUN alone, and a bypass
-/// on macOS names only the server), and issuing it twice would re-delete
-/// whatever claimed the freed prefix in between. A group is narrowed only by a
-/// confirmation judged against its own route.
+/// before any group's bypass delete. Each distinct [`RouteCommand`] runs at
+/// most once, and its confirmation narrows every group whose own command for
+/// that id is the same one: distinct groups can name the identical delete (the
+/// splits depend on the TUN alone, and a bypass on macOS names only the
+/// server), and issuing it twice would re-delete whatever claimed the freed
+/// prefix in between. A group is narrowed only by a confirmation judged against
+/// its own route.
 /// `checkpoint` receives the full narrowed group list after every command.
 /// Shared by [`recover_routes_with`] (primary record + `stale`) and
-/// [`sweep_leftover_before_install`] (`stale` alone), the only places either
-/// path spawns a teardown command.
+/// [`sweep_leftover_before_install`] (`stale` alone). Those two and
+/// [`clear_stale_server_bypass`], which deletes one recorded bypass, are the
+/// only places a recorded route is deleted outside its own session's guards.
 fn recover_groups<R>(
     mut groups: Vec<state::StaleRecord>,
     runner: &R,
@@ -947,7 +925,7 @@ where
 fn run_stale_bypass_delete<R>(
     dest: IpAddr,
     interface_luid: u64,
-    original_gateway: Option<IpAddr>,
+    original_gateway: IpAddr,
     route_form: state::RouteForm,
     installed: &mut Vec<RouteId>,
     runner: &R,
@@ -1043,7 +1021,7 @@ fn checkpoint_failure(e: StoreError, record: &Path) -> CheckpointFailure {
 
 /// Run a single command, feeding `stdin` if present and returning the full
 /// `Output` so callers can parse stdout/stderr. Increments
-/// [`ROUTING_SUBPROCESS_SPAWN_COUNT`] (the no-spawn invariant covers cover
+/// [`ROUTE_OPERATION_COUNT`] (the count covers cover
 /// engage too). Used by the macOS pf cover; not for route commands.
 #[cfg(target_os = "macos")]
 pub(crate) fn run_capturing<P: Phase>(
@@ -1054,7 +1032,7 @@ pub(crate) fn run_capturing<P: Phase>(
 ) -> std::io::Result<std::process::Output> {
     use std::io::Write;
     use std::process::Stdio;
-    ROUTING_SUBPROCESS_SPAWN_COUNT.fetch_add(1, Ordering::SeqCst);
+    ROUTE_OPERATION_COUNT.fetch_add(1, Ordering::SeqCst);
     info!(
         phase = phase.name(),
         cmd = tool.display_with(args),
@@ -1276,7 +1254,7 @@ pub fn decide_cover_recovery(intent: failclosed::lockdown_state::Intent, presenc
 /// Test seam for [`recover_routes`]: accepts an injected per-command route
 /// runner, an injected transient-cover sweep, and the standing-lockdown
 /// reconciliation inputs (intent + presence probe + recover action) so unit
-/// tests can assert behavior without shelling out to `netsh`/`route` or
+/// tests can assert behavior without issuing a route command or
 /// touching the host firewall. Production passes [`exec_teardown`],
 /// [`failclosed::recover_cover`], a read of the classified lockdown intent,
 /// [`failclosed::lockdown_cover_presence`], and [`failclosed::recover_lockdown`].
@@ -1325,7 +1303,7 @@ where
     // State-file-driven recovery (not unconditional split-route teardown)
     // is required so concurrent bridge subprocesses don't rip routes out
     // from under each other: a SOCKS5-only bridge unconditionally issuing
-    // `netsh delete route ... hole-tun` on startup would tear down the
+    // a delete of the splits on startup would tear down the
     // routes of a concurrent TUN bridge mid-flight.
     let record_file = state::file(state_dir);
     let route_state = match state::read(&record_file) {
@@ -1410,8 +1388,8 @@ where
 
         // `recover_groups` runs every group's split deletes before any
         // group's bypass delete, deduping a split command that two distinct
-        // groups would otherwise both emit (splits are keyed on `tun_name`
-        // alone) — see `recover_groups`'s own doc.
+        // groups would otherwise both emit (a split delete names the TUN alone:
+        // its LUID on Windows, nothing on macOS) — see `recover_groups`'s own doc.
         let final_groups = recover_groups(canonical, &runner, |groups| {
             let (primary, stale): (Vec<_>, Vec<_>) = groups.iter().cloned().partition(is_primary);
             persisted.installed = primary.into_iter().next().map(|g| g.installed).unwrap_or_default();
@@ -1637,7 +1615,7 @@ pub trait Routing: Send + Sync {
     /// Not a pure query in [`SystemRouting`]: it first best-effort deletes a
     /// leftover `ServerBypass` route to `dest` from a prior run if the persisted
     /// state still names one (see `clear_stale_server_bypass`), which can spawn a
-    /// real `route`/`netsh` delete and rewrite the route record before it
+    /// real route delete and rewrite the route record before it
     /// returns. Mocks are pure.
     fn default_gateway(&self, dest: IpAddr) -> Result<GatewayInfo, RoutingError>;
 
@@ -1751,7 +1729,7 @@ pub trait Routing: Send + Sync {
 // System (production) routing =========================================================================================
 
 /// Production implementation of [`Routing`]. Calls `setup_routes` and hands
-/// out the route guards (which shell out to `netsh`/`route`), and owns the
+/// out the route guards (which delete through `route(8)` or IP Helper), and owns the
 /// `state_dir` where `bridge-routes.json` lives for crash recovery.
 pub struct SystemRouting {
     state_dir: PathBuf,
@@ -1958,7 +1936,7 @@ impl SystemRouting {
         teardown_runner: Rt,
     ) -> InstallResult<SystemSplitRoutes, SystemServerBypass>
     where
-        Rs: Fn(SystemTool, &[String], FatalPhase) -> Result<(), CommandFailure>,
+        Rs: Fn(&RouteOp, FatalPhase) -> Result<AddRouteOutcome, CommandFailure>,
         Rt: Fn(&RouteCommand, BestEffortPhase) -> Result<(), CommandFailure> + Copy,
     {
         let tun_name = tun.alias();
@@ -1976,7 +1954,7 @@ impl SystemRouting {
             server_ip,
             interface_name: gateway.interface_name.clone(),
             interface_luid: gateway.interface_luid,
-            original_gateway: Some(gateway.gateway_ip),
+            original_gateway: gateway.gateway_ip,
             route_form: route_form_of(gateway),
             installed: Vec::new(),
             stale: Vec::new(),
@@ -1992,7 +1970,7 @@ impl SystemRouting {
 
         let mut installed = Vec::new();
         #[allow(clippy::disallowed_methods)] // install_with IS SystemRouting::install's implementation
-        let setup_result = setup_routes(tun_name, server_ip, gateway, &mut installed, setup_runner, |ids| {
+        let setup_result = setup_routes(tun, server_ip, gateway, &mut installed, setup_runner, |ids| {
             checkpoint_installed(&mut persisted, &self.record_file, self.owner, ids)
         });
         // Whatever the last checkpoint durably wrote (see
@@ -2008,30 +1986,38 @@ impl SystemRouting {
             .filter(|id| !installed.contains(id))
             .collect();
 
-        if let Err(e) = setup_result {
-            let bypass = self.rollback_and_record(&installed, persisted, uncertain, teardown_runner);
-            return Err(InstallFailure {
-                error: e.into(),
-                bypass,
-            });
-        }
+        let present = match setup_result {
+            Ok(present) => present,
+            Err(e) => {
+                let bypass = self.rollback_and_record(&installed, persisted, uncertain, teardown_runner);
+                return Err(InstallFailure {
+                    error: e.into(),
+                    bypass,
+                });
+            }
+        };
 
         // A route whose command ran but did not confirm going in (e.g.
         // another process holds that prefix) is popped from `installed` by
-        // `setup_routes`, so setup_result can be `Ok` with `installed` a
-        // strict subset of what was planned. A degraded tunnel is worse than
+        // `setup_routes`, so setup_result can be `Ok` with a planned route in
+        // neither `installed` nor `present`. A degraded tunnel is worse than
         // no tunnel: the user believes traffic is captured when some of it is
         // not. Roll back and fail closed rather than return a partial connect
-        // as success.
+        // as success. A route already in the table (`present`) carries traffic
+        // like one this install added.
         let planned = planned_routes(server_ip);
-        if installed.len() != planned.len() {
-            let missing: Vec<RouteId> = planned.iter().copied().filter(|id| !installed.contains(id)).collect();
+        let missing: Vec<RouteId> = planned
+            .iter()
+            .copied()
+            .filter(|id| !installed.contains(id) && !present.contains(id))
+            .collect();
+        if !missing.is_empty() {
             warn!(missing = ?missing, "route install incomplete — rolling back and failing closed");
             let bypass = self.rollback_and_record(&installed, persisted, uncertain, teardown_runner);
             return Err(InstallFailure {
                 error: RoutingError::RouteSetup(format!(
                     "route install incomplete: {}/{} routes confirmed (another process may hold a conflicting route): missing {missing:?}",
-                    installed.len(),
+                    planned.len() - missing.len(),
                     planned.len()
                 )),
                 bypass,
@@ -2048,6 +2034,7 @@ impl SystemRouting {
             Arc::clone(&self.record_file),
             self.owner,
             persisted,
+            &present,
         ))
     }
 }
@@ -2110,13 +2097,20 @@ impl<B> std::fmt::Debug for InstallFailure<B> {
 
 impl InstalledRoutes<SystemSplitRoutes, SystemServerBypass> {
     /// The guards of the routes `state.installed` names, sharing `state` as their record in `file`. No bypass guard
-    /// when it names no bypass (a loopback server gets none).
-    fn over(file: Arc<state::RouteFile>, owner: Option<(u32, u32)>, state: state::RouteState) -> Self {
+    /// when it names no bypass (a loopback server gets none, and a bypass already in the table is not this run's).
+    /// `present` names the routes that were already in the table: they carry traffic, so the splits among them count
+    /// as routed.
+    fn over(
+        file: Arc<state::RouteFile>,
+        owner: Option<(u32, u32)>,
+        state: state::RouteState,
+        present: &[RouteId],
+    ) -> Self {
         let holds_bypass = state.installed.contains(&RouteId::ServerBypass);
         let splits = SystemSplitRoutes {
             tun_name: state.tun_name.clone(),
             tun_luid: state.tun_luid,
-            installed: state.installed.clone(),
+            routed: union_ids(&state.installed, present),
             record: Arc::new(Mutex::new(SessionRecord { file, owner, state })),
         };
         let bypass = holds_bypass.then(|| SystemServerBypass {
@@ -2208,8 +2202,9 @@ pub struct SystemSplitRoutes {
     record: Arc<Mutex<SessionRecord>>,
     tun_name: String,
     tun_luid: u64,
-    /// The routes `install` got into the table: [`RoutesInstalled::routed_families`] reads it.
-    installed: Vec<RouteId>,
+    /// The routes in the table when `install` returned, added or already there: [`RoutesInstalled::routed_families`]
+    /// reads it.
+    routed: Vec<RouteId>,
 }
 
 /// The server-bypass guard of [`SystemRouting::install`]. Dropping it deletes the bypass.
@@ -2220,13 +2215,13 @@ pub struct SystemServerBypass {
 impl RoutesInstalled for SystemSplitRoutes {
     /// `v4`/`v6` are each true iff BOTH halves of that family's split pair
     /// (`SplitV4Low`+`SplitV4High` / `SplitV6Low`+`SplitV6High`) are present
-    /// in `installed` — a single confirmed half routes nothing (the other
+    /// in `routed` — a single confirmed half routes nothing (the other
     /// half of the address space still exits the tunnel), so it must not
     /// read as "family routed".
     fn routed_families(&self) -> RoutedFamilies {
         RoutedFamilies {
-            v4: self.installed.contains(&RouteId::SplitV4Low) && self.installed.contains(&RouteId::SplitV4High),
-            v6: self.installed.contains(&RouteId::SplitV6Low) && self.installed.contains(&RouteId::SplitV6High),
+            v4: self.routed.contains(&RouteId::SplitV4Low) && self.routed.contains(&RouteId::SplitV4High),
+            v6: self.routed.contains(&RouteId::SplitV6Low) && self.routed.contains(&RouteId::SplitV6High),
         }
     }
 }
@@ -2259,7 +2254,7 @@ impl SystemServerBypass {
 impl Drop for SystemSplitRoutes {
     fn drop(&mut self) {
         // Unconditional entry log so a reader can confirm this Drop ran on Stop.
-        info!(tun = %self.tun_name, installed = ?self.installed, "SystemSplitRoutes::drop entered — deleting the split routes");
+        info!(tun = %self.tun_name, routed = ?self.routed, "SystemSplitRoutes::drop entered — deleting the split routes it recorded");
         self.teardown_with(exec_teardown);
         info!("SystemSplitRoutes::drop completed");
     }
@@ -2275,169 +2270,154 @@ impl Drop for SystemServerBypass {
 
 // Platform-specific command builders ==================================================================================
 //
-// Each platform contributes three builders: the setup commands, the four
-// split-route deletes, and the optional server-bypass delete. Teardown is
-// built from the same tagged commands as setup so the two can never drift
-// apart on which route is which.
+// Each platform contributes its route operation type and three builders: the setup commands, the four split-route
+// deletes, and the optional server-bypass delete. Teardown is built from the same values as setup so the two can never
+// drift apart on which route is which.
+
+/// One route as IP Helper keys it, for an add or a delete: the interface by LUID, the destination prefix, and the
+/// next hop, `None` for an on-link route. No index and no name: either can name another interface once the adapter
+/// that had it is gone or renamed.
+#[cfg(target_os = "windows")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteOp {
+    pub luid: u64,
+    pub destination: IpCidr,
+    pub next_hop: Option<IpAddr>,
+}
 
 #[cfg(target_os = "windows")]
+impl std::fmt::Display for RouteOp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} on interface {:#x}", self.destination, self.luid)?;
+        match self.next_hop {
+            Some(hop) => write!(f, " via {hop}"),
+            None => write!(f, " on-link"),
+        }
+    }
+}
+
+/// The arguments of one `route(8)` command, after the program.
+#[cfg(target_os = "macos")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteOp {
+    pub args: Vec<String>,
+}
+
+#[cfg(target_os = "macos")]
+impl std::fmt::Display for RouteOp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&SystemTool::Route.display_with(&self.args))
+    }
+}
+
+/// What a route command is called in a failure a person reads: the tool macOS runs, the API Windows calls.
+#[cfg(target_os = "macos")]
+const ROUTE_PROGRAM: &str = "route";
+#[cfg(target_os = "windows")]
+const ROUTE_PROGRAM: &str = "IP Helper";
+
+/// The four split routes on the TUN whose LUID is `tun_luid`, on-link, in [`SPLIT_ROUTES`] order.
+#[cfg(target_os = "windows")]
+fn split_ops(tun_luid: u64) -> [(RouteId, RouteOp); 4] {
+    SPLIT_DESTINATIONS.map(|(id, destination)| {
+        (
+            id,
+            RouteOp {
+                luid: tun_luid,
+                destination,
+                next_hop: None,
+            },
+        )
+    })
+}
+
+/// The server bypass, for its add and its delete alike: on the uplink whose LUID is `interface_luid`, through
+/// `gateway` for an IPv4 [`state::RouteForm::Via`], on-link otherwise. `None` for a loopback server, which gets no
+/// bypass.
+#[cfg(target_os = "windows")]
+fn bypass_op(server_ip: IpAddr, interface_luid: u64, gateway: IpAddr, route_form: state::RouteForm) -> Option<RouteOp> {
+    if server_ip.to_canonical().is_loopback() {
+        return None;
+    }
+    let next_hop = match (server_ip, route_form) {
+        (IpAddr::V4(_), state::RouteForm::Via) => Some(gateway),
+        (IpAddr::V4(_), state::RouteForm::OnLink) => None,
+        (IpAddr::V6(_), _) => None,
+    };
+    Some(RouteOp {
+        luid: interface_luid,
+        destination: host_prefix(server_ip),
+        next_hop,
+    })
+}
+
+/// Every Windows route goes into the active store only: IP Helper has no persistent store, where a route would
+/// outlive a crash on the adapter the crash left as a phantom and come back with the next adapter of that name.
+#[cfg(target_os = "windows")]
 fn platform_setup_commands(
-    tun_name: &str,
+    tun: &crate::device::TunIdentity,
     server_ip: IpAddr,
     gateway: &GatewayInfo,
     tun_ipv6_available: bool,
 ) -> Vec<SetupCommand> {
-    let ipv6 = tun_ipv6_available;
-    // Every netsh add is `store=active`. netsh defaults to `persistent`, and a persistent route outlives a crash on
-    // the adapter the crash left as a phantom, then comes back with the next adapter of that name.
-    let mut cmds = vec![
-        // IPv4 low half: 0.0.0.0/1 via TUN
-        SetupCommand::fatal(
-            RouteId::SplitV4Low,
-            SystemTool::Netsh,
-            vec![
-                "interface".into(),
-                "ip".into(),
-                "add".into(),
-                "route".into(),
-                "0.0.0.0/1".into(),
-                tun_name.into(),
-                "store=active".into(),
-            ],
-        ),
-        // IPv4 high half: 128.0.0.0/1 via TUN
-        SetupCommand::fatal(
-            RouteId::SplitV4High,
-            SystemTool::Netsh,
-            vec![
-                "interface".into(),
-                "ip".into(),
-                "add".into(),
-                "route".into(),
-                "128.0.0.0/1".into(),
-                tun_name.into(),
-                "store=active".into(),
-            ],
-        ),
-        // IPv6 low half: ::/1 via TUN
-        SetupCommand {
-            id: RouteId::SplitV6Low,
-            tool: SystemTool::Netsh,
-            args: vec![
-                "interface".into(),
-                "ipv6".into(),
-                "add".into(),
-                "route".into(),
-                "::/1".into(),
-                tun_name.into(),
-                "store=active".into(),
-            ],
-            fatal: ipv6,
-        },
-        // IPv6 high half: 8000::/1 via TUN
-        SetupCommand {
-            id: RouteId::SplitV6High,
-            tool: SystemTool::Netsh,
-            args: vec![
-                "interface".into(),
-                "ipv6".into(),
-                "add".into(),
-                "route".into(),
-                "8000::/1".into(),
-                tun_name.into(),
-                "store=active".into(),
-            ],
-            fatal: ipv6,
-        },
-    ];
-
-    // Bypass: server IP via original gateway/interface, ahead of the splits —
-    // see `build_setup_commands`. Skipped for loopback (on-link, a gateway
-    // bypass would hijack it). Every form names the uplink by its index, the
-    // interface whose LUID the record keeps, so the add, the record, the delete
-    // and the table read all name one interface.
-    if !server_ip.to_canonical().is_loopback() {
-        let (family, nexthop) = match (server_ip, gateway.next_hop) {
-            (IpAddr::V4(_), NextHop::OnLink) => ("ip", None),
-            (IpAddr::V4(_), NextHop::Via(via)) => ("ip", Some(via)),
-            (IpAddr::V6(_), _) => ("ipv6", None),
-        };
-        let mut args = vec![
-            "interface".into(),
-            family.into(),
-            "add".into(),
-            "route".into(),
-            host_prefix(server_ip).to_string(),
-            gateway.interface_index.to_string(),
-        ];
-        args.extend(nexthop.map(|via| format!("nexthop={via}")));
-        args.push("store=active".into());
-        cmds.insert(0, SetupCommand::fatal(RouteId::ServerBypass, SystemTool::Netsh, args));
+    let mut cmds: Vec<SetupCommand> = split_ops(tun.luid())
+        .into_iter()
+        .map(|(id, op)| SetupCommand {
+            id,
+            op,
+            fatal: match id {
+                RouteId::SplitV6Low | RouteId::SplitV6High => tun_ipv6_available,
+                RouteId::SplitV4Low | RouteId::SplitV4High | RouteId::ServerBypass => true,
+            },
+        })
+        .collect();
+    // Ahead of the splits — see `build_setup_commands`. The same value its delete is built from.
+    let bypass = bypass_op(
+        server_ip,
+        gateway.interface_luid,
+        gateway.gateway_ip,
+        route_form_of(gateway),
+    );
+    if let Some(op) = bypass {
+        cmds.insert(0, SetupCommand::fatal(RouteId::ServerBypass, op));
     }
-
     cmds
 }
 
 #[cfg(target_os = "windows")]
 fn platform_split_teardown_commands(tun_luid: u64) -> Vec<RouteCommand> {
-    SPLIT_DESTINATIONS
-        .iter()
-        .map(|&(id, destination)| netsh_delete(id, RouteTarget::new(tun_luid, destination), None))
+    split_ops(tun_luid)
+        .into_iter()
+        .map(|(id, op)| RouteCommand { id, op })
         .collect()
 }
 
-/// `netsh interface ip|ipv6 delete route <prefix> <interface index> [nexthop=<gateway>]`, the prefix and the
-/// interface read from `target`.
-#[cfg(target_os = "windows")]
-fn netsh_delete(id: RouteId, target: RouteTarget, nexthop: Option<IpAddr>) -> RouteCommand {
-    let family = match target.destination {
-        IpCidr::Ipv4(_) => "ip",
-        IpCidr::Ipv6(_) => "ipv6",
-    };
-    let mut args: Vec<RouteArg> = ["interface", family, "delete", "route"]
-        .map(|arg| RouteArg::Text(arg.into()))
-        .into();
-    args.push(RouteArg::Text(target.destination.to_string()));
-    args.push(RouteArg::InterfaceIndex);
-    args.extend(nexthop.map(|gateway| RouteArg::Text(format!("nexthop={gateway}"))));
-    RouteCommand {
-        id,
-        tool: SystemTool::Netsh,
-        args,
-        target,
-    }
-}
-
-/// The delete of the server bypass `platform_setup_commands` adds: on the
-/// interface whose LUID is `interface_luid`, and for [`state::RouteForm::Via`]
-/// through `original_gateway`, which scopes the delete to the entry with that
-/// next hop.
+/// The delete of the server bypass `platform_setup_commands` adds, built by the same [`bypass_op`]: for
+/// [`state::RouteForm::Via`] through `original_gateway`, which scopes the delete to the entry with that next hop.
 #[cfg(target_os = "windows")]
 fn platform_bypass_teardown_command(
     server_ip: IpAddr,
     interface_luid: u64,
-    original_gateway: Option<IpAddr>,
+    original_gateway: IpAddr,
     route_form: state::RouteForm,
 ) -> Option<RouteCommand> {
-    // No bypass was installed for a loopback server, so none to delete.
-    if server_ip.to_canonical().is_loopback() {
-        return None;
+    bypass_op(server_ip, interface_luid, original_gateway, route_form).map(|op| RouteCommand {
+        id: RouteId::ServerBypass,
+        op,
+    })
+}
+
+/// The `route(8)` arguments of one add or delete.
+#[cfg(target_os = "macos")]
+fn route_args(args: &[&str]) -> RouteOp {
+    RouteOp {
+        args: args.iter().map(|arg| (*arg).to_owned()).collect(),
     }
-    let nexthop = match (server_ip, route_form) {
-        (IpAddr::V4(_), state::RouteForm::OnLink) => None,
-        (IpAddr::V4(_), state::RouteForm::Via) => original_gateway,
-        (IpAddr::V6(_), _) => None,
-    };
-    Some(netsh_delete(
-        RouteId::ServerBypass,
-        RouteTarget::host(interface_luid, server_ip),
-        nexthop,
-    ))
 }
 
 #[cfg(target_os = "macos")]
 fn platform_setup_commands(
-    tun_name: &str,
+    tun: &crate::device::TunIdentity,
     server_ip: IpAddr,
     gateway: &GatewayInfo,
     tun_ipv6_available: bool,
@@ -2454,60 +2434,29 @@ fn platform_setup_commands(
         !matches!(gateway.next_hop, NextHop::OnLink),
         "on-link must never reach macOS's setup commands — reject_macos_on_link should have refused it upstream"
     );
+    let tun_name = tun.alias();
     let ipv6 = tun_ipv6_available;
     let mut cmds = vec![
         // IPv4 low half: 0.0.0.0/1 via TUN
         SetupCommand::fatal(
             RouteId::SplitV4Low,
-            SystemTool::Route,
-            vec![
-                "-n".into(),
-                "add".into(),
-                "-net".into(),
-                "0.0.0.0/1".into(),
-                "-interface".into(),
-                tun_name.into(),
-            ],
+            route_args(&["-n", "add", "-net", "0.0.0.0/1", "-interface", tun_name]),
         ),
         // IPv4 high half: 128.0.0.0/1 via TUN
         SetupCommand::fatal(
             RouteId::SplitV4High,
-            SystemTool::Route,
-            vec![
-                "-n".into(),
-                "add".into(),
-                "-net".into(),
-                "128.0.0.0/1".into(),
-                "-interface".into(),
-                tun_name.into(),
-            ],
+            route_args(&["-n", "add", "-net", "128.0.0.0/1", "-interface", tun_name]),
         ),
         // IPv6 low half: ::/1 via TUN
         SetupCommand {
             id: RouteId::SplitV6Low,
-            tool: SystemTool::Route,
-            args: vec![
-                "-n".into(),
-                "add".into(),
-                "-inet6".into(),
-                "::/1".into(),
-                "-interface".into(),
-                tun_name.into(),
-            ],
+            op: route_args(&["-n", "add", "-inet6", "::/1", "-interface", tun_name]),
             fatal: ipv6,
         },
         // IPv6 high half: 8000::/1 via TUN
         SetupCommand {
             id: RouteId::SplitV6High,
-            tool: SystemTool::Route,
-            args: vec![
-                "-n".into(),
-                "add".into(),
-                "-inet6".into(),
-                "8000::/1".into(),
-                "-interface".into(),
-                tun_name.into(),
-            ],
+            op: route_args(&["-n", "add", "-inet6", "8000::/1", "-interface", tun_name]),
             fatal: ipv6,
         },
     ];
@@ -2516,26 +2465,21 @@ fn platform_setup_commands(
     // see `build_setup_commands`. Skipped for loopback (on-link, a gateway
     // bypass would hijack it).
     if !server_ip.to_canonical().is_loopback() {
-        let original_gateway = gateway.gateway_ip;
-        let args = match server_ip {
-            IpAddr::V4(_) => vec![
-                "-n".into(),
-                "add".into(),
-                "-host".into(),
-                format!("{server_ip}"),
-                format!("{original_gateway}"),
-            ],
-            IpAddr::V6(_) => vec![
-                "-n".into(),
-                "add".into(),
-                "-inet6".into(),
-                "-host".into(),
-                format!("{server_ip}"),
-                "-interface".into(),
-                gateway.interface_name.clone(),
-            ],
+        let server = server_ip.to_string();
+        let original_gateway = gateway.gateway_ip.to_string();
+        let op = match server_ip {
+            IpAddr::V4(_) => route_args(&["-n", "add", "-host", &server, &original_gateway]),
+            IpAddr::V6(_) => route_args(&[
+                "-n",
+                "add",
+                "-inet6",
+                "-host",
+                &server,
+                "-interface",
+                &gateway.interface_name,
+            ]),
         };
-        cmds.insert(0, SetupCommand::fatal(RouteId::ServerBypass, SystemTool::Route, args));
+        cmds.insert(0, SetupCommand::fatal(RouteId::ServerBypass, op));
     }
 
     cmds
@@ -2543,9 +2487,10 @@ fn platform_setup_commands(
 
 /// The macOS delete argvs name no interface, unlike their `add` counterparts:
 /// `-interface`/`-ifscope` are settled-and-rejected qualifiers (see
-/// [`RouteId`]'s doc for why). Selectivity comes from [`RouteId`] provenance instead.
+/// [`RouteId`]'s doc for why). Selectivity comes from [`RouteId`] provenance instead. `_tun_luid` is zero on macOS;
+/// the parameter keeps one signature with the Windows arm.
 #[cfg(target_os = "macos")]
-fn platform_split_teardown_commands(tun_luid: u64) -> Vec<RouteCommand> {
+fn platform_split_teardown_commands(_tun_luid: u64) -> Vec<RouteCommand> {
     SPLIT_DESTINATIONS
         .iter()
         .map(|&(id, destination)| {
@@ -2555,11 +2500,7 @@ fn platform_split_teardown_commands(tun_luid: u64) -> Vec<RouteCommand> {
             };
             RouteCommand {
                 id,
-                tool: SystemTool::Route,
-                args: ["-n", "delete", family, &destination.to_string()]
-                    .map(|arg| RouteArg::Text(arg.into()))
-                    .into(),
-                target: RouteTarget::new(tun_luid, destination),
+                op: route_args(&["-n", "delete", family, &destination.to_string()]),
             }
         })
         .collect()
@@ -2569,13 +2510,12 @@ fn platform_split_teardown_commands(tun_luid: u64) -> Vec<RouteCommand> {
 /// Wi-Fi-to-Ethernet switch between connect and stop) does not stop it. `original_gateway` is likewise unused:
 /// macOS `route delete` never reads the gateway, so it cannot scope anything here. `route_form` is always
 /// [`state::RouteForm::Via`] here: macOS has no interface-scoped IPv4 bypass form, so `reject_macos_on_link` refuses
-/// on-link before `install` is ever reached. `interface_luid` (zero) only fills the [`RouteTarget`]. The parameters
-/// keep one signature with the Windows arm above.
+/// on-link before `install` is ever reached. The parameters keep one signature with the Windows arm above.
 #[cfg(target_os = "macos")]
 fn platform_bypass_teardown_command(
     server_ip: IpAddr,
-    interface_luid: u64,
-    _original_gateway: Option<IpAddr>,
+    _interface_luid: u64,
+    _original_gateway: IpAddr,
     _route_form: state::RouteForm,
 ) -> Option<RouteCommand> {
     // No bypass was installed for a loopback server, so none to delete.
@@ -2583,15 +2523,13 @@ fn platform_bypass_teardown_command(
         return None;
     }
     let server = server_ip.to_string();
-    let args: &[&str] = match server_ip {
-        IpAddr::V4(_) => &["-n", "delete", "-host", &server],
-        IpAddr::V6(_) => &["-n", "delete", "-inet6", "-host", &server],
+    let op = match server_ip {
+        IpAddr::V4(_) => route_args(&["-n", "delete", "-host", &server]),
+        IpAddr::V6(_) => route_args(&["-n", "delete", "-inet6", "-host", &server]),
     };
     Some(RouteCommand {
         id: RouteId::ServerBypass,
-        tool: SystemTool::Route,
-        args: args.iter().map(|arg| RouteArg::Text((*arg).into())).collect(),
-        target: RouteTarget::host(interface_luid, server_ip),
+        op,
     })
 }
 

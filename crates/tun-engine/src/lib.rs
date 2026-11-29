@@ -27,7 +27,7 @@
 //! ## Route-command failure policy
 //!
 //! Install is fatal ([`routing::setup_routes`] returns `Err` on the first
-//! command that does not exit zero and is marked fatal — see
+//! command that does not confirm and is marked fatal — see
 //! [`routing::SetupCommand`]); teardown and crash recovery are best-effort
 //! (a delete that does not confirm keeps its route recorded, and there is no
 //! error channel at all). See the "Execution" section of [`routing`] and

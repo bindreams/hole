@@ -14,7 +14,7 @@ fn sample_ipv4() -> RouteState {
         server_ip,
         interface_name: "en0".into(),
         interface_luid: 0x0006_0080_0000_0000,
-        original_gateway: Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1))),
+        original_gateway: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1)),
         route_form: RouteForm::Via,
         // The order an install adds and records them in, which the golden file below holds.
         installed: vec![
@@ -36,7 +36,7 @@ fn sample_ipv6() -> RouteState {
         server_ip,
         interface_name: "Wi-Fi".into(),
         interface_luid: 0x0047_0080_0000_0000,
-        original_gateway: None,
+        original_gateway: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
         route_form: RouteForm::Via,
         installed: vec![RouteId::SplitV6Low],
         stale: Vec::new(),
@@ -53,7 +53,7 @@ fn sample_ipv4_with_stale() -> RouteState {
             server_ip: stale_server_ip,
             interface_name: "en1".into(),
             interface_luid: 0x0006_0080_0000_0001,
-            original_gateway: Some(IpAddr::V4(Ipv4Addr::new(9, 9, 9, 1))),
+            original_gateway: IpAddr::V4(Ipv4Addr::new(9, 9, 9, 1)),
             route_form: RouteForm::Via,
             installed: vec![RouteId::ServerBypass],
         }],
@@ -455,7 +455,7 @@ fn group(server_ip: IpAddr, installed: Vec<RouteId>) -> StaleRecord {
         server_ip,
         interface_name: "en0".into(),
         interface_luid: 0x0006_0080_0000_0000,
-        original_gateway: Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))),
+        original_gateway: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
         route_form: RouteForm::Via,
         installed,
     }

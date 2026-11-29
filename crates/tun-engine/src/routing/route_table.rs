@@ -1,124 +1,110 @@
-//! Whether a route a failed delete names is still in the active route table (Windows).
+//! Windows route adds and deletes, through IP Helper.
 //!
-//! `netsh ... delete route` exits 1 whether the route is still there or long gone: the adapter was deleted, or a crash
-//! or a restart left it as a phantom. Only the text differs, and it is not read. So a delete that does not exit 0 is
-//! judged by the table, by the route's interface LUID and destination prefix.
+//! A route is named as the table keys it: the interface by LUID, the destination prefix and the next hop. A LUID
+//! outlives a rename of the adapter and is never handed to another interface, where an alias or an index can be. No
+//! process runs: `CreateIpForwardEntry2` and `DeleteIpForwardEntry2` return a typed status, and a delete's status alone
+//! says whether the route is gone.
 
-use std::io;
-use std::net::IpAddr;
-use std::process::Output;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use smoltcp::wire::IpCidr;
-use tracing::{info, warn};
+use windows::Win32::Foundation::{ERROR_NOT_FOUND, ERROR_OBJECT_ALREADY_EXISTS, NO_ERROR, WIN32_ERROR};
+use windows::Win32::NetworkManagement::IpHelper::{
+    CreateIpForwardEntry2, DeleteIpForwardEntry2, InitializeIpForwardEntry, MIB_IPFORWARD_ROW2,
+};
+use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+use windows::Win32::Networking::WinSock::MIB_IPPROTO_NETMGMT;
 
-use super::RouteTarget;
+use super::{AddRouteOutcome, RouteOp};
+use crate::gateway::to_sockaddr_inet;
 
-/// What the active route table holds for one [`RouteTarget`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RoutePresence {
-    /// The interface is gone: no interface has the target's LUID, so no route can sit on it.
-    InterfaceAbsent,
-    /// The adapter exists and holds no route to the target's prefix.
-    RouteAbsent,
-    /// The adapter holds a route to the target's prefix.
-    RoutePresent,
-}
+/// The route metric offset of every route Hole adds: `New-NetRoute`'s documented default. It ranks only routes to
+/// the same prefix.
+const METRIC: u32 = 256;
 
-impl RoutePresence {
-    /// Whether the table, holding this for a route, confirms the route is gone.
-    pub(crate) fn confirms_gone(self) -> bool {
-        match self {
-            RoutePresence::InterfaceAbsent => true,
-            RoutePresence::RouteAbsent => true,
-            RoutePresence::RoutePresent => false,
-        }
-    }
-}
-
-/// Whether the delete of `target` that ended with `output` leaves the route gone: exit 0, or else what `lookup` reads
-/// from the table. Production passes [`lookup_route`].
-pub(crate) fn confirmed_absent(
-    output: &Output,
-    target: &RouteTarget,
-    lookup: impl FnOnce(&RouteTarget) -> io::Result<RoutePresence>,
-) -> bool {
-    if output.status.success() {
-        return true;
-    }
-    match lookup(target) {
-        Ok(presence) => {
-            let gone = presence.confirms_gone();
-            if gone {
-                info!(
-                    ?presence,
-                    "the route table no longer holds the route a failed delete names"
-                );
-            }
-            gone
-        }
-        // A read that failed confirms nothing.
-        Err(e) => {
-            warn!(
-                error = &e as &dyn std::error::Error,
-                "the route table could not be read; the route stays recorded"
-            );
-            false
-        }
-    }
-}
-
-/// Read the active route table for `target`: whether its interface exists, and whether it holds a route to its
-/// prefix. Both are keyed on the LUID, which outlives a rename of the adapter.
-pub(crate) fn lookup_route(target: &RouteTarget) -> io::Result<RoutePresence> {
-    use windows::Win32::Foundation::{ERROR_NOT_FOUND, NO_ERROR};
-    use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIpForwardTable2, MIB_IPFORWARD_TABLE2};
-    use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
-
-    if crate::device::identity::luid_index(target.luid)?.is_none() {
-        return Ok(RoutePresence::InterfaceAbsent);
-    }
-    let luid = target.luid;
-    let family = match target.destination {
-        IpCidr::Ipv4(_) => AF_INET,
-        IpCidr::Ipv6(_) => AF_INET6,
+/// The row IP Helper adds or deletes for `op`. An on-link route's next hop is the unspecified address of the
+/// destination's family, as IP Helper keys it.
+pub(super) fn row(op: &RouteOp) -> MIB_IPFORWARD_ROW2 {
+    let mut row = MIB_IPFORWARD_ROW2::default();
+    // SAFETY: `row` is an owned, writable MIB_IPFORWARD_ROW2.
+    unsafe { InitializeIpForwardEntry(&mut row) };
+    let destination = IpAddr::from(op.destination.address());
+    let on_link = match destination {
+        IpAddr::V4(_) => IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        IpAddr::V6(_) => IpAddr::V6(Ipv6Addr::UNSPECIFIED),
     };
-    let destination = IpAddr::from(target.destination.address());
-    let prefix_len = target.destination.prefix_len();
+    row.InterfaceLuid = NET_LUID_LH { Value: op.luid };
+    row.DestinationPrefix.Prefix = to_sockaddr_inet(destination);
+    row.DestinationPrefix.PrefixLength = op.destination.prefix_len();
+    row.NextHop = to_sockaddr_inet(op.next_hop.unwrap_or(on_link));
+    row.Metric = METRIC;
+    row.Protocol = MIB_IPPROTO_NETMGMT;
+    // `InitializeIpForwardEntry` sets it; a client's route is not advertised.
+    row.Publish = false;
+    row
+}
 
-    let mut table: *mut MIB_IPFORWARD_TABLE2 = std::ptr::null_mut();
-    // SAFETY: `table` is an owned out-param; on success it points at a table this block frees.
-    let status = unsafe { GetIpForwardTable2(family, &mut table) };
+/// Add `op`'s route to the active table. Nothing goes to the persistent store: the route is gone at the latest with
+/// the next boot or with its interface.
+pub(super) fn create(op: &RouteOp) -> WIN32_ERROR {
+    let row = row(op);
+    // SAFETY: `row` is fully initialized by `row` and outlives the call.
+    unsafe { CreateIpForwardEntry2(&row) }
+}
+
+/// What `CreateIpForwardEntry2`'s status says about the route it was asked to add: in the table, added or already
+/// there with the same interface, prefix and next hop, else the status of the refused add.
+pub(super) fn addition(status: WIN32_ERROR) -> Result<AddRouteOutcome, WIN32_ERROR> {
     match status {
-        NO_ERROR => {}
-        // Documented: the family has no route at all.
-        ERROR_NOT_FOUND => return Ok(RoutePresence::RouteAbsent),
-        other => return Err(io::Error::from_raw_os_error(other.0 as i32)),
+        NO_ERROR => Ok(AddRouteOutcome::Added),
+        ERROR_OBJECT_ALREADY_EXISTS => Ok(AddRouteOutcome::Present),
+        other => Err(other),
     }
-    // SAFETY: on `NO_ERROR` the table is non-null and `Table` is a flexible array of `NumEntries` rows, read before it
-    // is freed. `InterfaceLuid` is a union whose `.Value` is its u64 representation.
-    let present = unsafe {
-        let rows = std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize);
-        let present = rows.iter().any(|row| {
-            row.InterfaceLuid.Value == luid
-                && row.DestinationPrefix.PrefixLength == prefix_len
-                && crate::gateway::from_sockaddr_inet(&row.DestinationPrefix.Prefix) == destination
-        });
-        FreeMibTable(table.cast());
-        present
-    };
-    Ok(if present {
-        RoutePresence::RoutePresent
-    } else {
-        RoutePresence::RouteAbsent
-    })
+}
+
+/// Delete `op`'s route: the entry on its interface with its prefix and next hop.
+pub(super) fn delete(op: &RouteOp) -> WIN32_ERROR {
+    let row = row(op);
+    // SAFETY: as in `create`.
+    unsafe { DeleteIpForwardEntry2(&row) }
+}
+
+/// What `DeleteIpForwardEntry2`'s status says about the route it was asked to delete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Deletion {
+    /// The route was there and is gone.
+    Deleted,
+    /// No entry with that prefix and next hop is on the interface, or no interface has the LUID (documented; a route
+    /// a crash's phantom or a deleted adapter took with it).
+    NotFound,
+    /// The delete was refused, and the route may still be there.
+    Failed(WIN32_ERROR),
+}
+
+impl Deletion {
+    pub(super) fn of(status: WIN32_ERROR) -> Self {
+        match status {
+            NO_ERROR => Deletion::Deleted,
+            ERROR_NOT_FOUND => Deletion::NotFound,
+            other => Deletion::Failed(other),
+        }
+    }
+
+    /// `Ok` when the route is confirmed gone, else the status of the refused delete.
+    pub(super) fn confirmed(self) -> Result<(), WIN32_ERROR> {
+        match self {
+            Deletion::Deleted => Ok(()),
+            Deletion::NotFound => Ok(()),
+            Deletion::Failed(status) => Err(status),
+        }
+    }
 }
 
 #[cfg(test)]
 #[path = "route_table_tests.rs"]
 mod route_table_tests;
 
-// Privileged-lane proof of the table read against routes added on a real wintun adapter. Gated to the elevated `tun`
-// lane by the crate-root `TUN` label.
+// Privileged-lane proof of the adds and deletes on a real wintun adapter. Gated to the elevated `tun` lane by the
+// crate-root `TUN` label.
 #[cfg(test)]
 #[path = "route_table_privileged_tests.rs"]
 mod route_table_privileged_tests;
