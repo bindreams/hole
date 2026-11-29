@@ -16,7 +16,7 @@
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
-use tracing::{info, warn};
+use tracing::info;
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, TerminateProcess, WaitForSingleObject, INFINITE,
@@ -229,13 +229,8 @@ fn terminate_each<'a, P: 'a>(
         match has_exited(process) {
             Ok(true) => continue,
             Ok(false) => {}
-            Err(error) => {
-                warn!(
-                    pid,
-                    error = &error as &dyn std::error::Error,
-                    "whether a process has exited could not be read: ending it"
-                );
-            }
+            // The read's failure is logged as its call's; the process is ended all the same.
+            Err(_) => {}
         }
         info!(pid, "terminating a process that nothing has proven was told to stop");
         if let Err(error) = terminate(pid, process) {
@@ -288,9 +283,10 @@ impl HeldProcesses {
     /// wanted by the probe that held it (the service's token, or what a
     /// [`hold_scanned_by`](Self::hold_scanned_by) enumerator reads), and the held
     /// handle keeps its id from being reused, so the id names the same process at
-    /// the second open. One that cannot be read or ended does not spare the
-    /// rest: each failure is logged as its call's ([`Win32CallError::into_io`]),
-    /// and the first is returned once every orphan was tried.
+    /// the second open. One whose exit cannot be read is ended all the same, and
+    /// one that cannot be ended does not spare the rest: each failure is logged
+    /// as its call's ([`Win32CallError::into_io`]), and the first failed end is
+    /// returned once every orphan was tried.
     fn terminate_live(&self) -> io::Result<()> {
         terminate_each(self.holds.orphans(), has_exited, terminate)
     }
