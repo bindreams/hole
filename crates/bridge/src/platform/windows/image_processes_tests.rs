@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::io;
 
 use windows::Win32::Foundation::FILETIME;
@@ -10,7 +11,7 @@ use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE};
 use super::{end_processes_listed_by, is_ended, EndProcessesError, FileUsers, ImageNames, ImageUsers};
 use crate::disable_record::Stamp;
 use crate::platform::os::process_access::RETIREMENT_HOLD_ACCESS;
-use crate::service_scm::call_error::{win32_call_error, Win32Call};
+use crate::service_scm::call_error::{win32_call_error, Win32Call, Win32CallError};
 use crate::service_scm::scan::Undetermined;
 use crate::test_support::dacl::set_process_dacl;
 use crate::test_support::reap_child::EchoChild;
@@ -44,9 +45,37 @@ impl FileUsers for Listed {
     }
 }
 
+/// The Restart Manager's answer, stated once: the listing after it fails.
+struct ListedOnce(Cell<Option<Vec<RM_PROCESS_INFO>>>);
+
+impl FileUsers for ListedOnce {
+    fn users(&self) -> io::Result<Vec<RM_PROCESS_INFO>> {
+        self.0.take().ok_or_else(|| {
+            Win32CallError {
+                call: Win32Call::RmGetList,
+                code: 5,
+            }
+            .into_io()
+        })
+    }
+}
+
 /// `children`, listed as the Restart Manager lists a console process using the image.
 fn listed(children: &[&EchoChild]) -> ImageUsers<Listed> {
-    let entries = children
+    users_from(Listed(entries(children)))
+}
+
+fn users_from<L: FileUsers>(listing: L) -> ImageUsers<L> {
+    ImageUsers {
+        listing,
+        names: ImageNames::of(&std::env::current_exe().expect("current_exe")).expect("the test binary's names"),
+        services: Vec::new(),
+    }
+}
+
+/// `children` as the Restart Manager lists a console process using the image.
+fn entries(children: &[&EchoChild]) -> Vec<RM_PROCESS_INFO> {
+    children
         .iter()
         .map(|child| {
             let stamp = Stamp::of_listed_process(child.pid())
@@ -64,12 +93,7 @@ fn listed(children: &[&EchoChild]) -> ImageUsers<Listed> {
                 ..Default::default()
             }
         })
-        .collect();
-    ImageUsers {
-        listing: Listed(entries),
-        names: ImageNames::of(&std::env::current_exe().expect("current_exe")).expect("the test binary's names"),
-        services: Vec::new(),
-    }
+        .collect()
 }
 
 /// `SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION` for everyone: what the scan opens a process with, and not the
@@ -132,9 +156,9 @@ fn a_process_that_cannot_be_ended_is_reported_after_every_other_is_ended() {
     let got = end_processes_listed_by(&mut listed(&[&refused, &running]));
 
     match got {
-        Err(EndProcessesError::Exit { source, unprobed }) => {
-            let typed = win32_call_error(&source).expect("the failure is typed");
-            assert_eq!((typed.call, typed.code), (Win32Call::OpenProcess, 5), "{source}");
+        Err(EndProcessesError::Exit { error, unprobed }) => {
+            let typed = win32_call_error(&error).expect("the failure is typed");
+            assert_eq!((typed.call, typed.code), (Win32Call::OpenProcess, 5), "{error}");
             assert_eq!(unprobed, [], "every process was told");
         }
         other => panic!("the pass did not fail on the process it could not end: {other:?}"),
@@ -180,9 +204,9 @@ fn a_pass_that_cannot_end_one_process_and_cannot_tell_another_reports_both() {
     let got = end_processes_listed_by(&mut listed(&[&cannot_end, &cannot_tell, &running]));
 
     match got {
-        Err(EndProcessesError::Exit { source, unprobed }) => {
-            let typed = win32_call_error(&source).expect("the failure is typed");
-            assert_eq!((typed.call, typed.code), (Win32Call::OpenProcess, 5), "{source}");
+        Err(EndProcessesError::Exit { error, unprobed }) => {
+            let typed = win32_call_error(&error).expect("the failure is typed");
+            assert_eq!((typed.call, typed.code), (Win32Call::OpenProcess, 5), "{error}");
             assert_eq!(
                 unprobed,
                 [Undetermined {
@@ -199,4 +223,56 @@ fn a_pass_that_cannot_end_one_process_and_cannot_tell_another_reports_both() {
     );
     assert!(cannot_tell.release_and_wait().success());
     assert!(cannot_end.release_and_wait().success());
+}
+
+/// A scan that fails after one that could not tell a process still reports that process.
+#[skuld::test]
+fn a_failed_scan_reports_the_processes_the_scan_before_it_could_not_tell() {
+    let mut cannot_tell = EchoChild::spawn();
+    let mut running = EchoChild::spawn();
+    set_process_dacl(&cannot_tell, NO_ACCESS);
+
+    let got = end_processes_listed_by(&mut users_from(ListedOnce(Cell::new(Some(entries(&[
+        &cannot_tell,
+        &running,
+    ]))))));
+
+    match got {
+        Err(EndProcessesError::Scan { error, unprobed }) => {
+            let typed = win32_call_error(&error).expect("the failure is typed");
+            assert_eq!((typed.call, typed.code), (Win32Call::RmGetList, 5), "{error}");
+            assert_eq!(
+                unprobed,
+                [Undetermined {
+                    pid: cannot_tell.pid(),
+                    code: Some(5)
+                }],
+                "the process the pass could not tell is not reported"
+            );
+        }
+        other => panic!("the pass did not fail on the failed scan: {other:?}"),
+    }
+    assert!(
+        !running.release_and_wait().success(),
+        "the process the pass could end was not ended"
+    );
+    assert!(cannot_tell.release_and_wait().success());
+}
+
+/// A failure is printed once: as the message's cause or as the error's source, not both.
+#[skuld::test]
+fn a_failure_to_end_a_process_is_printed_once() {
+    let error = EndProcessesError::Exit {
+        error: io::Error::other("the cause"),
+        unprobed: Vec::new(),
+    };
+
+    let mut printed = error.to_string();
+    let mut source = std::error::Error::source(&error);
+    while let Some(cause) = source {
+        printed.push_str(&format!("; {cause}"));
+        source = cause.source();
+    }
+
+    assert_eq!(printed.matches("the cause").count(), 1, "{printed}");
 }

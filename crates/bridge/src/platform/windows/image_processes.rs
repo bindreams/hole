@@ -44,17 +44,21 @@ use crate::service_scm::settle::ExitWait;
 pub enum EndProcessesError {
     #[error("the images an update renamed aside could not be listed: {0}")]
     OldImages(io::Error),
-    #[error("the image's names could not be read: {0}")]
+    #[error("the names of the image or of its leftovers could not be read: {0}")]
     Names(io::Error),
     #[error("the Restart Manager could not be asked which processes use the image: {0}")]
     Session(io::Error),
-    #[error("the processes running the image could not be found: {0}")]
-    Scan(io::Error),
+    /// A scan failed; `unprobed` are those the scan before it could not tell, as in [`Unprobed`](Self::Unprobed).
+    #[error("the processes running the image could not be found: {error}{}", also_unprobed(.unprobed))]
+    Scan {
+        error: io::Error,
+        unprobed: Vec<Undetermined>,
+    },
     /// A process could not be ended; `unprobed` are those the last scan could not tell, as in
     /// [`Unprobed`](Self::Unprobed).
-    #[error("a process running the image could not be ended: {source}{}", also_unprobed(.unprobed))]
+    #[error("a process running the image could not be ended: {error}{}", also_unprobed(.unprobed))]
     Exit {
-        source: io::Error,
+        error: io::Error,
         unprobed: Vec<Undetermined>,
     },
     /// The pass ended every process it could tell, and these are left: the Restart Manager lists each as using the
@@ -101,13 +105,15 @@ pub fn end_processes_running(image: &Path) -> Result<EndReport, EndProcessesErro
     end_processes_using(image, names, leftovers)
 }
 
-/// [`end_processes_running`] once the leftovers beside `image` are listed. One deleted since is no failure: the
-/// Restart Manager takes a missing file and names no process using it.
+/// [`end_processes_running`] once the leftovers beside `image` are listed. One deleted since is no failure: it has no
+/// alias to read ([`ImageNames::with_aliases_of`]), and the Restart Manager takes a missing file and names no process
+/// using it.
 fn end_processes_using(
     image: &Path,
     names: ImageNames,
     leftovers: Vec<PathBuf>,
 ) -> Result<EndReport, EndProcessesError> {
+    let names = names.with_aliases_of(&leftovers).map_err(EndProcessesError::Names)?;
     let mut images = vec![image.to_path_buf()];
     images.extend(leftovers);
     let session = RmSession::start().map_err(EndProcessesError::Session)?;
@@ -130,8 +136,8 @@ fn end_processes_listed_by<L: FileUsers>(users: &mut ImageUsers<L>) -> Result<En
     // What the last scan could not tell is left, whether the wait ended or failed after it.
     let unprobed = std::mem::take(&mut survivors.undetermined);
     match waited {
-        Err(WaitFailure::Scan(error)) => Err(EndProcessesError::Scan(error)),
-        Err(WaitFailure::Exit(source)) => Err(EndProcessesError::Exit { source, unprobed }),
+        Err(WaitFailure::Scan(error)) => Err(EndProcessesError::Scan { error, unprobed }),
+        Err(WaitFailure::Exit(error)) => Err(EndProcessesError::Exit { error, unprobed }),
         Ok(()) if !unprobed.is_empty() => Err(EndProcessesError::Unprobed(unprobed)),
         Ok(()) => Ok(EndReport {
             exited: survivors.processes.held(),

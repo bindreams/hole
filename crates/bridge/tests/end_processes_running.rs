@@ -138,6 +138,30 @@ mod windows {
         );
     }
 
+    /// A process started by the image's 8.3 alias reports the leftover's own alias once an update renames the image
+    /// aside.
+    #[skuld::test(labels = [EIGHT_DOT_THREE_NAMES])]
+    fn a_process_started_by_the_alias_of_an_image_an_update_renamed_aside_is_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = idle_copy(dir.path(), "parked image.exe");
+        let before_the_update = start(&short_spelling(&image), None);
+        let leftover = old_name(&image, "0.0.1");
+        std::fs::rename(&image, &leftover).unwrap();
+        idle_copy(dir.path(), "parked image.exe");
+        assert_eq!(
+            reported_image(&before_the_update).file_name(),
+            short_spelling(&leftover).file_name(),
+            "precondition: the process reports the leftover's alias"
+        );
+
+        end_processes_running(&image).expect("end the processes running the image");
+
+        assert!(
+            exited(&before_the_update),
+            "the process started by the alias of the image renamed aside is still alive"
+        );
+    }
+
     /// `current_exe` may spell the image by its 8.3 alias; a process started by the long path is ended all the same.
     #[skuld::test(labels = [EIGHT_DOT_THREE_NAMES])]
     fn an_image_named_by_its_8dot3_alias_ends_a_process_started_by_its_long_path() {

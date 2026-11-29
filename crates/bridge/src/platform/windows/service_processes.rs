@@ -16,7 +16,7 @@
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
-use tracing::info;
+use tracing::{info, warn};
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, TerminateProcess, WaitForSingleObject, INFINITE,
@@ -218,7 +218,7 @@ fn terminated_or_gone<P>(
 }
 
 /// [`HeldProcesses::terminate_live`] of `orphans`, with the reads and the ends it makes. A process whose exit cannot
-/// be read is ended all the same, and the failed read is reported.
+/// be read is ended all the same; the failure reported is the first end that failed.
 fn terminate_each<'a, P: 'a>(
     orphans: impl IntoIterator<Item = (u32, &'a P)>,
     has_exited: impl Fn(&P) -> io::Result<bool>,
@@ -230,7 +230,11 @@ fn terminate_each<'a, P: 'a>(
             Ok(true) => continue,
             Ok(false) => {}
             Err(error) => {
-                first_failure.get_or_insert(error);
+                warn!(
+                    pid,
+                    error = &error as &dyn std::error::Error,
+                    "whether a process has exited could not be read: ending it"
+                );
             }
         }
         info!(pid, "terminating a process that nothing has proven was told to stop");

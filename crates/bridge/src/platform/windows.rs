@@ -1,6 +1,6 @@
 // Windows: service management via windows-service crate.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -487,7 +487,7 @@ fn sweep_marker_then_ready_with<S: FnOnce(), R: FnOnce() -> std::io::Result<()>>
     report_running()
 }
 
-/// The live binary whose rename-away leftovers the sweep removes.
+/// The live binary whose rename-away leftovers the sweep removes, by its long name.
 const LIVE_BINARY: &str = "hole.exe";
 
 /// Sweep `hole.exe.old-*` leftovers from the install dir. The cutover swap renames
@@ -497,7 +497,7 @@ const LIVE_BINARY: &str = "hole.exe";
 /// later start. No delete cap — the set is bounded by the number of past updates.
 pub(crate) fn sweep_old_binaries(install_dir: &Path) {
     let live = install_dir.join(LIVE_BINARY);
-    let old = match image_names::ImageNames::of(&live).and_then(|names| names.leftovers_beside(&live)) {
+    let old = match image_names::ImageNames::by_long_name(OsStr::new(LIVE_BINARY)).leftovers_beside(&live) {
         Ok(old) => old,
         Err(e) => {
             tracing::warn!(error = &e as &dyn std::error::Error, dir = %install_dir.display(), "old-binary sweep: the leftovers could not be listed");

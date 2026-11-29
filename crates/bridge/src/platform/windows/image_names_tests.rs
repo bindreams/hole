@@ -7,6 +7,7 @@ fn hole() -> ImageNames {
     ImageNames {
         long: OsString::from("hole.exe"),
         short: OsString::from("HOLE~1.EXE"),
+        leftover_aliases: vec![OsString::from("HOLEEX~1.1"), OsString::from("HOLEEX~2.OLD")],
     }
 }
 
@@ -21,6 +22,9 @@ fn a_name_is_the_image_or_a_leftover_by_the_long_name_ignoring_case() {
         ("hole.exe.old-0.7.1", Some(Leftover)),
         ("HOLE.EXE.OLD-0.6.0", Some(Leftover)),
         ("hole.exe.old-", Some(Leftover)),
+        ("HOLEEX~1.1", Some(Leftover)),
+        ("holeex~2.old", Some(Leftover)),
+        ("HOLEEX~3.OLD", None),
         // The alias names the image only: an update's rename gives a leftover the long name.
         ("HOLE~1.EXE.old-0.7.1", None),
         ("hole.exe.old", None),

@@ -408,8 +408,8 @@ fn a_process_that_had_exited_is_ended_and_the_failure_is_debug_logged() {
     assert!(log.contains("TerminateProcess failed"), "{log}");
 }
 
-/// A process whose exit cannot be read does not keep the others from being ended, and is still ended itself; the
-/// failure is returned once all were tried.
+/// A process whose exit cannot be read does not keep the others from being ended, and is still ended itself: once it
+/// is, the failed read is no failure.
 #[skuld::test]
 fn a_process_whose_exit_cannot_be_read_does_not_spare_the_others() {
     let ended = std::cell::RefCell::new(Vec::new());
@@ -428,9 +428,33 @@ fn a_process_whose_exit_cannot_be_read_does_not_spare_the_others() {
     );
 
     assert_eq!(*ended.borrow(), [1, 2, 3]);
-    let error = got.expect_err("the failed read is reported");
+    got.expect("every process was ended");
+}
+
+/// A process whose exit cannot be read does not hide a later process that could not be ended.
+#[skuld::test]
+fn a_failed_end_after_a_failed_exit_read_is_reported() {
+    let processes = [1u32, 2];
+
+    let got = super::terminate_each(
+        processes.iter().map(|pid| (*pid, pid)),
+        |pid| match pid {
+            1 => read_failed(Win32Call::WaitForSingleObject, 6),
+            _ => Ok(false),
+        },
+        |pid, _| match pid {
+            2 => Err(Win32CallError {
+                call: Win32Call::TerminateProcess,
+                code: 5,
+            }
+            .into_io()),
+            _ => Ok(()),
+        },
+    );
+
+    let error = got.expect_err("the failed end is reported");
     let typed = win32_call_error(&error).expect("the failure is typed");
-    assert_eq!((typed.call, typed.code), (Win32Call::WaitForSingleObject, 6));
+    assert_eq!((typed.call, typed.code), (Win32Call::TerminateProcess, 5));
 }
 
 /// An attempt to end a process that failed, on a process whose exit cannot then be read, reports the failed attempt.

@@ -118,6 +118,16 @@ fn sweep_old_binaries_removes_old_suffixed_and_spares_live() {
     sweep_old_binaries(dir.path()); // idempotent on a clean dir
 }
 
+/// The leftovers are swept by their names alone: the live binary need not be there.
+#[skuld::test]
+fn sweep_old_binaries_removes_old_suffixed_without_a_live_binary() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("hole.exe.old-0.2.1");
+    std::fs::write(&old, b"x").unwrap();
+    sweep_old_binaries(dir.path());
+    assert!(!old.exists(), "rename-away leftover must be swept");
+}
+
 /// A log dir whose marker path can be neither opened nor probed: `*` is not a
 /// legal Windows path character, so both calls fail ERROR_INVALID_NAME rather
 /// than ERROR_FILE_NOT_FOUND. No ACL surgery, so it is deterministic and not
