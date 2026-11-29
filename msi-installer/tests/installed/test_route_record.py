@@ -3,8 +3,9 @@
 
 Two ways the adapter goes while a full tunnel is up, each followed by the person's stop:
 
-- Windows restarts the adapter (`pnputil /restart-device`, as another tool or the system does). The adapter is
-  deleted, and its routes with it; the stop's deletes then name an interface that no longer exists.
+- Windows restarts the adapter (`pnputil /restart-device`, as another tool or the system does). The device becomes a
+  phantom with no IP interface, its routes gone with it; the bridge's engine, reading an error from it, then closes
+  it and the adapter is deleted. The stop's deletes then name an interface that no longer exists.
 - The bridge crashes (`taskkill /F` of the service's process). The adapter is left as a phantom whose name still
   resolves; the service manager restarts the bridge, which recovers the crashed run's routes and reconnects before it
   serves a request (`hole_bridge::boot`).
@@ -20,6 +21,7 @@ that leaves the machine changed cannot change what `test_full_tunnel.py` meets.
 
 import json
 import subprocess
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -27,7 +29,6 @@ import pytest
 from connect_journey import (
     SPLIT_ROUTES,
     MachineReadError,
-    MachineView,
     Snapshot,
     SsServer,
     fail_unless_started,
@@ -87,7 +88,7 @@ def persistent_problems(machine: WindowsMachine, tunnel: str, when: str) -> list
     return [f"the persistent route store holds the tunnel's routes {when}: {ours}"] if ours else []
 
 
-def run_case(member: UnelevatedMember, scratch: Path, kill_the_adapter: Callable[[MachineView, str], None]) -> None:
+def run_case(member: UnelevatedMember, scratch: Path, kill_the_adapter: Callable[[WindowsMachine, str], None]) -> None:
     """Start a full tunnel, check the persistent store, `kill_the_adapter(machine, tunnel)`, stop, and check what
     remains."""
     machine = WindowsMachine(member)
@@ -110,19 +111,29 @@ def run_case(member: UnelevatedMember, scratch: Path, kill_the_adapter: Callable
         pytest.fail(member.report(f"{member.phase}:\n{numbered}", started), pytrace=False)
 
 
-def restart_the_adapter(machine: MachineView, tunnel: str) -> None:
-    """Restart the tunnel's adapter as Windows does, and return once its interface is gone from the machine."""
-    problems: list[str] = []
-    with watching(machine, problems) as watch:
-        restarted = subprocess.run(
-            ["pnputil", "/restart-device", ADAPTER_INSTANCE], capture_output=True, text=True, errors="replace"
-        )
-        assert restarted.returncode == 0, f"pnputil /restart-device exited {restarted.returncode}: {restarted.stdout}"
-        settled = watch.settle(machine.snapshot, lambda snapshot: tunnel not in snapshot.interfaces)
-    assert not problems and not settled.unsettled, f"{tunnel} did not go: {[*problems, settled.unsettled]}"
+# How often the wait for the adapter's deletion reads the alias again.
+_ALIAS_REREAD_SECONDS = 0.1
 
 
-def crash_the_bridge(machine: MachineView, tunnel: str) -> None:
+def restart_the_adapter(machine: WindowsMachine, tunnel: str) -> None:
+    """Restart the tunnel's adapter as Windows does, and return once the adapter is deleted.
+
+    Measured on Windows 11 (#1416), four runs: the restart leaves the device a phantom (`CM_PROB_PHANTOM`) with no IP
+    interface, so it is already gone from a snapshot, while its alias, LUID and index still resolve. Within a second
+    the bridge's engine, reading an error from the device, closes it, the adapter is deleted and the alias stops
+    resolving. Nothing creates it again. IP Helper's notices come with the phantom, none with the deletion, so the wait
+    reads the alias again with no cap, as `wait_until_service_restarted` does: an adapter that is never deleted is the
+    CI step's bound to end.
+    """
+    restarted = subprocess.run(
+        ["pnputil", "/restart-device", ADAPTER_INSTANCE], capture_output=True, text=True, errors="replace"
+    )
+    assert restarted.returncode == 0, f"pnputil /restart-device exited {restarted.returncode}: {restarted.stdout}"
+    while machine.interface_named(tunnel):
+        time.sleep(_ALIAS_REREAD_SECONDS)
+
+
+def crash_the_bridge(machine: WindowsMachine, tunnel: str) -> None:
     """Kill the service's process, and return once the service manager has it running again."""
     _, pid = service_process()
     assert pid != 0, "the HoleBridge service has no process while the tunnel is up"
