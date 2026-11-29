@@ -108,3 +108,9 @@ pub(crate) fn lookup_route(target: &RouteTarget) -> io::Result<RoutePresence> {
 #[cfg(test)]
 #[path = "route_table_tests.rs"]
 mod route_table_tests;
+
+// Privileged-lane proof of the table read against routes added on a real wintun adapter. Gated to the elevated `tun`
+// lane by the crate-root `TUN` label.
+#[cfg(test)]
+#[path = "route_table_privileged_tests.rs"]
+mod route_table_privileged_tests;
