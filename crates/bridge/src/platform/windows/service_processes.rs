@@ -17,13 +17,16 @@ use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
 use tracing::{info, warn};
-use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Wdk::System::Threading::NtTerminateProcess;
+use windows::Win32::Foundation::{
+    RtlNtStatusToDosError, HANDLE, NTSTATUS, STATUS_PROCESS_IS_TERMINATING, STATUS_SUCCESS, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, TerminateProcess, WaitForSingleObject, INFINITE, PROCESS_ACCESS_RIGHTS,
+    GetCurrentProcessId, OpenProcess, WaitForSingleObject, INFINITE, PROCESS_ACCESS_RIGHTS,
 };
 
 use crate::disable_record::{creation_time_of, has_exited, Stamp};
-use crate::service_scm::call_error::{win32_code_of_hresult, Win32Call, Win32CallError, ERROR_ACCESS_DENIED};
+use crate::service_scm::call_error::{win32_code_of_hresult, Win32Call, Win32CallError};
 use crate::service_scm::hold::{Basis, Look, Opened, ProcessHolds, ProcessSource, Refusal, Scanned};
 use crate::service_scm::scan::{scan, ListedProcess, ProcessEnumerator, ScanFinding, ScanResult};
 use crate::service_scm::settle::{ExitWait, SCM_REQUERY_MILLIS};
@@ -194,33 +197,71 @@ pub fn scan_service_processes(service: &ServiceSid) -> io::Result<ScanResult<Own
     scan(&mut HostProcesses { service }, &[])
 }
 
-/// Opens process `pid` to end it and ends it, each failure named for its call.
-fn end_process(pid: u32) -> Result<(), Win32CallError> {
+/// Why ending a process failed, by the call that failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EndFailure {
+    /// `OpenProcess` for the terminate right failed with this Win32 code.
+    Open(u32),
+    /// `NtTerminateProcess` answered this status.
+    Terminate(NTSTATUS),
+}
+
+impl EndFailure {
+    /// Whether the process is already going away, so its exit is waited on like an ended one's. The kernel answers an
+    /// end of a process whose end has begun, or that has exited, with `STATUS_PROCESS_IS_TERMINATING` (measured on
+    /// Windows 11 26100); `TerminateProcess` folds that and a real denial into one `ERROR_ACCESS_DENIED`.
+    fn is_going_away(self) -> bool {
+        match self {
+            EndFailure::Open(_) => false,
+            EndFailure::Terminate(STATUS_PROCESS_IS_TERMINATING) => true,
+            EndFailure::Terminate(_) => false,
+        }
+    }
+
+    /// The failure as its call's typed failure, with the Win32 code a status maps to.
+    fn into_typed(self) -> Win32CallError {
+        match self {
+            EndFailure::Open(code) => Win32CallError {
+                call: Win32Call::OpenProcess,
+                code,
+            },
+            EndFailure::Terminate(status) => Win32CallError {
+                call: Win32Call::NtTerminateProcess,
+                // SAFETY: plain FFI call.
+                code: unsafe { RtlNtStatusToDosError(status) },
+            },
+        }
+    }
+}
+
+/// Opens process `pid` to end it and ends it.
+fn end_process(pid: u32) -> Result<(), EndFailure> {
     // The held handle has no terminate right; asking for it there would turn a refusal into "not the service's".
     // SAFETY: plain FFI call; no pointer is passed.
     let handle = unsafe { OpenProcess(RETIREMENT_TERMINATE_ACCESS, false, pid) }
-        .map_err(|e| Win32Call::OpenProcess.failed_with_windows(&e))?;
+        .map_err(|e| EndFailure::Open(win32_code_of_hresult(e.code().0)))?;
     // SAFETY: `OpenProcess` returned a new handle this value now owns.
     let handle = unsafe { OwnedHandle::from_raw_handle(handle.0) };
     // SAFETY: `handle` is the live handle just opened with the terminate right.
-    unsafe { TerminateProcess(HANDLE(handle.as_raw_handle()), 1) }
-        .map_err(|e| Win32Call::TerminateProcess.failed_with_windows(&e))
+    match unsafe { NtTerminateProcess(Some(HANDLE(handle.as_raw_handle())), NTSTATUS(1)) } {
+        STATUS_SUCCESS => Ok(()),
+        status => Err(EndFailure::Terminate(status)),
+    }
 }
 
 /// `ended`, the outcome of ending process `pid`, held as `process`: whether the
 /// process refused its end. One that had exited by then did not, nor did one
-/// already going away: `TerminateProcess` on a handle that holds the right
-/// answers a process whose end has begun with `ERROR_ACCESS_DENIED`, before its
-/// handle is signalled. Where the exit cannot be read, the failed end is the
-/// refusal.
+/// already going away ([`EndFailure::is_going_away`]). Where the exit cannot be
+/// read, the failed end is the refusal.
 fn terminated_or_gone<P>(
     pid: u32,
     process: &P,
-    ended: Result<(), Win32CallError>,
+    ended: Result<(), EndFailure>,
     has_exited: impl FnOnce(&P) -> io::Result<bool>,
 ) -> io::Result<()> {
-    let Err(error) = ended else { return Ok(()) };
-    if (error.call, error.code) == (Win32Call::TerminateProcess, ERROR_ACCESS_DENIED) {
+    let Err(failure) = ended else { return Ok(()) };
+    let error = failure.into_typed();
+    if failure.is_going_away() {
         info!(
             pid,
             error = &error as &dyn std::error::Error,
@@ -254,7 +295,7 @@ fn terminated_or_gone<P>(
 fn terminate_each<'a, P: 'a>(
     orphans: impl IntoIterator<Item = (u32, &'a P)>,
     has_exited: impl Fn(&P) -> io::Result<bool>,
-    end: impl Fn(u32) -> Result<(), Win32CallError>,
+    end: impl Fn(u32) -> Result<(), EndFailure>,
 ) -> Vec<Refusal> {
     let mut refusals = Vec::new();
     for (pid, process) in orphans {
@@ -346,9 +387,9 @@ impl HeldProcesses {
         self.wait_on_each(wait.requery_millis())
     }
 
-    /// The processes the waits could not end, taken once the wait is over.
+    /// The processes the waits could not end that have not exited since, taken once the wait is over.
     pub(super) fn take_refusals(&mut self) -> Vec<Refusal> {
-        self.holds.take_refusals()
+        self.holds.take_refusals(has_exited)
     }
 
     /// Waits on each held process in turn, for `millis` each, or until it exits

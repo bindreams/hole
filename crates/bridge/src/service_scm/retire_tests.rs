@@ -1316,7 +1316,9 @@ impl Survivors for ModelSurvivors {
     }
 
     fn take_refusals(&mut self) -> Vec<Refusal> {
-        self.0.holds.take_refusals()
+        use crate::service_scm::scan::ProcessEnumerator as _;
+        let mut host = self.0.world.host();
+        self.0.holds.take_refusals(|process| host.has_exited(process))
     }
 }
 

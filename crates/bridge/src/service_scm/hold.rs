@@ -422,12 +422,24 @@ impl<P> ProcessHolds<P> {
         self.refused.push((held, error));
     }
 
-    /// The refusals so far, taken once the wait is over.
-    pub fn take_refusals(&mut self) -> Vec<Refusal> {
-        std::mem::take(&mut self.refused)
-            .into_iter()
-            .map(|(held, error)| Refusal { pid: held.pid, error })
-            .collect()
+    /// The refusals so far, taken once the wait is over: those of the processes
+    /// that have not exited since, by `has_exited` on each. One whose exit
+    /// cannot be read may still run, and is kept.
+    pub fn take_refusals(&mut self, mut has_exited: impl FnMut(&P) -> io::Result<bool>) -> Vec<Refusal> {
+        let mut refusals = Vec::new();
+        for (held, error) in std::mem::take(&mut self.refused) {
+            match has_exited(&held.process) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(read) => warn!(
+                    pid = held.pid,
+                    error = &read as &dyn std::error::Error,
+                    "whether a process that refused its end has exited could not be read"
+                ),
+            }
+            refusals.push(Refusal { pid: held.pid, error });
+        }
+        refusals
     }
 
     fn has_refused(&self, pid: u32) -> bool {

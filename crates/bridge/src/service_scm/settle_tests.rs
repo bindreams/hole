@@ -1053,6 +1053,34 @@ fn a_settle_error_gives_back_the_error_it_carries() {
     }
 }
 
+/// A stop wait that some processes outlived gives back its own message, and the typed failure of the first refusal
+/// stays reachable through it.
+#[skuld::test]
+fn an_unended_stop_wait_gives_back_its_message_and_its_refusals() {
+    let error = SettleError::Unended(Refusals(vec![Refusal {
+        pid: 7,
+        error: Win32CallError {
+            call: Win32Call::OpenProcess,
+            code: 5,
+        }
+        .into_io(),
+    }]))
+    .into_io();
+
+    let printed = error.to_string();
+    assert!(
+        printed.contains("processes of the service could not be ended") && printed.contains('7'),
+        "{printed}"
+    );
+    match error.get_ref().and_then(|inner| inner.downcast_ref::<SettleError>()) {
+        Some(SettleError::Unended(Refusals(refusals))) => {
+            let typed = crate::service_scm::call_error::win32_call_error(&refusals[0].error).expect("typed");
+            assert_eq!((typed.call, typed.code), (Win32Call::OpenProcess, 5));
+        }
+        other => panic!("the refusals are not reachable: {other:?}"),
+    }
+}
+
 // The loop on a model host ============================================================================================
 
 use crate::service_scm::world_tests::{Act, StoppedService, When, World};
@@ -1088,7 +1116,9 @@ impl StopActor for ModelStop {
     }
 
     fn take_refusals(&mut self) -> Vec<Refusal> {
-        self.0.holds.take_refusals()
+        use crate::service_scm::scan::ProcessEnumerator as _;
+        let mut host = self.0.world.host();
+        self.0.holds.take_refusals(|process| host.has_exited(process))
     }
 }
 

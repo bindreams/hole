@@ -162,8 +162,8 @@ pub enum ExitWait {
     /// the service is Disabled, so nothing starts another). One whose exit
     /// cannot be read is ended all the same, and one already going away is
     /// waited on like one that was ended. One that refuses its end is waited on
-    /// no more, spares no other, and is reported once the wait is over
-    /// ([`ProcessHolds::take_refusals`](super::hold::ProcessHolds::take_refusals)).
+    /// no more, spares no other, and is reported once the wait is over if it
+    /// still runs then ([`ProcessHolds::take_refusals`](super::hold::ProcessHolds::take_refusals)).
     /// The service's own process, named in a state whose id is valid, is waited
     /// on with no bound, as before STOPPED. Then every held process is waited
     /// on, with no wake: STOPPED is the state, and only an exit is left to wait
@@ -227,8 +227,8 @@ pub trait StopActor {
     /// the calling one, and hold them. Says what the scan itself found: only
     /// [`ScanFinding::Nothing`] lets the wait end.
     fn hold_scanned(&mut self) -> io::Result<ScanFinding>;
-    /// The processes the waits could not end ([`ExitWait::TerminateOrphansThenWait`]),
-    /// taken once the stop wait is over.
+    /// The processes the waits could not end ([`ExitWait::TerminateOrphansThenWait`])
+    /// that still run, taken once the stop wait is over.
     fn take_refusals(&mut self) -> Vec<Refusal>;
 }
 
@@ -262,7 +262,8 @@ pub enum SettleError {
 
 impl SettleError {
     /// The error the act failed with, for a caller that does not tell the
-    /// steps apart.
+    /// steps apart. The refusals have no one error: they are the error, which
+    /// keeps each refusal's own reachable.
     pub fn into_io(self) -> io::Error {
         match self {
             SettleError::Observe(error) => error,
@@ -271,7 +272,7 @@ impl SettleError {
             SettleError::AwaitChange(error) => error,
             SettleError::Scan(error) => error,
             SettleError::AwaitExit(error) => error,
-            SettleError::Unended(refusals) => io::Error::other(refusals),
+            unended @ SettleError::Unended(_) => io::Error::other(unended),
         }
     }
 }
@@ -296,7 +297,8 @@ impl SettleError {
 /// look reads.
 ///
 /// An orphan that refuses its end does not stop the wait: the rest is waited
-/// out as above, and the refusals then fail it ([`SettleError::Unended`]).
+/// out as above, and the refusals of those still running then fail it
+/// ([`SettleError::Unended`]).
 pub fn settle_stopped<A: StopActor>(actor: &mut A) -> Result<(), SettleError> {
     settle_until_stopped(actor)?;
     let refusals = actor.take_refusals();

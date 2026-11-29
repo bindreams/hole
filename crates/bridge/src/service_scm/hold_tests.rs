@@ -1279,7 +1279,7 @@ fn a_process_that_refused_its_end_is_neither_waited_on_nor_held_again() {
         [8],
         "the refused process is held again"
     );
-    let refusals = holds.take_refusals();
+    let refusals = holds.take_refusals(|_| Ok(false));
     assert_eq!(refusals.iter().map(|refusal| refusal.pid).collect::<Vec<_>>(), [7]);
     assert_eq!(refusals[0].error.to_string(), "refused");
 }
@@ -1295,4 +1295,27 @@ fn a_scan_beside_a_refused_process_still_finds_the_others() {
 
     assert_eq!(scanned.finding, ScanFinding::Alive);
     assert_eq!(holds.orphans().map(|(pid, _)| pid).collect::<Vec<_>>(), [9]);
+}
+
+/// A process that refused its end and has exited by the time the wait is over is no refusal: nothing of it is left.
+/// One whose exit cannot be read may still run, and is reported.
+#[skuld::test]
+fn a_refused_process_that_has_since_exited_is_not_reported() {
+    let mut holds = ProcessHolds::default();
+    for pid in [7, 8, 9] {
+        holds.adopt(pid, pid);
+        holds.refuse(pid, io::Error::other("refused"));
+    }
+
+    let refusals = holds.take_refusals(|process| match process {
+        7 => Ok(true),
+        8 => Ok(false),
+        _ => Err(io::Error::other("no state")),
+    });
+
+    assert_eq!(
+        refusals.iter().map(|refusal| refusal.pid).collect::<Vec<_>>(),
+        [8, 9],
+        "the refusals reported"
+    );
 }

@@ -602,6 +602,62 @@ fn a_process_that_cannot_be_ended_does_not_keep_the_pass_from_scanning_again() {
     );
 }
 
+/// The Restart Manager's answer, stated: `listing` uses the image. The process in `exits` then exits on its own before
+/// the next listing, which names nothing.
+struct ExitsBeforeTheNextListing {
+    listing: Cell<Option<Vec<RM_PROCESS_INFO>>>,
+    exits: RefCell<Option<EchoChild>>,
+}
+
+impl FileSession for ExitsBeforeTheNextListing {
+    fn register(&self, _: &Path) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn users(&self) -> io::Result<Vec<RM_PROCESS_INFO>> {
+        if let Some(listing) = self.listing.take() {
+            return Ok(listing);
+        }
+        if let Some(mut child) = self.exits.borrow_mut().take() {
+            assert!(child.release_and_wait().success(), "the refused process was ended");
+        }
+        Ok(Vec::new())
+    }
+}
+
+/// A process that refused its end and then exited on its own before the pass is over is no refusal: nothing of it is
+/// left, and the pass succeeds.
+#[skuld::test]
+fn a_process_that_refused_its_end_and_then_exited_is_not_reported() {
+    let refused = EchoChild::spawn();
+    let mut running = EchoChild::spawn();
+    set_process_dacl(&refused, OPEN_BUT_NOT_END);
+    let refused_pid = refused.pid();
+    let session = ExitsBeforeTheNextListing {
+        listing: Cell::new(Some(entries(&[&refused, &running]))),
+        exits: RefCell::new(Some(refused)),
+    };
+
+    let got = util::dir::testing::as_unprivileged_thread(move || {
+        // SAFETY: plain FFI call.
+        let opened = unsafe { OpenProcess(PROCESS_TERMINATE, false, refused_pid) };
+        assert!(
+            opened.is_err(),
+            "precondition: this caller can still end the refused child"
+        );
+        end_processes_listed_by(&mut users_from(session), Vec::new())
+    });
+
+    assert!(
+        matches!(got, Ok(super::EndReport { exited: 1, .. })),
+        "a refused process that had exited by the end of the pass was reported: {got:?}"
+    );
+    assert!(
+        !running.release_and_wait().success(),
+        "the process beside it was not ended"
+    );
+}
+
 /// A scan that fails after one that could not tell a process still reports that process.
 #[skuld::test]
 fn a_failed_scan_reports_the_processes_the_scan_before_it_could_not_tell() {
