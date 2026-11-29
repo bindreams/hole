@@ -35,7 +35,9 @@ use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessImageFil
 use windows::Win32::Foundation::{
     RtlNtStatusToDosError, ERROR_MORE_DATA, ERROR_SUCCESS, HANDLE, STATUS_SUCCESS, STATUS_UNSUCCESSFUL, WIN32_ERROR,
 };
-use windows::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED};
+use windows::Win32::Storage::FileSystem::{
+    GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED, GETFINALPATHNAMEBYHANDLE_FLAGS, VOLUME_NAME_NONE,
+};
 use windows::Win32::System::RestartManager::{
     self as rm, RmEndSession, RmGetList, RmRegisterResources, RmStartSession, CCH_RM_SESSION_KEY, RM_APP_TYPE,
     RM_PROCESS_INFO,
@@ -140,7 +142,8 @@ fn described(processes: &[Undetermined]) -> String {
 /// What [`end_processes_running`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EndReport {
-    /// How many processes running the image have exited, ended here or on their own.
+    /// How many processes running the image the pass held and waited out, ended here or exited on their own first. One
+    /// that refused its end is not counted, even once it has exited.
     pub exited: usize,
     /// The ids of the services the last listing named as using the image, which are left running ([`FileUser::fate`]).
     pub services_left: Vec<u32>,
@@ -334,8 +337,14 @@ fn long_name(file: &OwnedHandle) -> io::Result<OsString> {
     let mut buffer = vec![0u16; 260];
     loop {
         // SAFETY: `file` is a live handle and `buffer` is writable for its length.
-        let len = unsafe { GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut buffer, FILE_NAME_NORMALIZED) }
-            as usize;
+        // Only the last component is used, so no volume name is asked for: a volume with no drive letter has none.
+        let len = unsafe {
+            GetFinalPathNameByHandleW(
+                HANDLE(file.as_raw_handle()),
+                &mut buffer,
+                GETFINALPATHNAMEBYHANDLE_FLAGS(FILE_NAME_NORMALIZED.0 | VOLUME_NAME_NONE.0),
+            )
+        } as usize;
         if len == 0 {
             return Err(io::Error::last_os_error());
         }
@@ -400,7 +409,7 @@ fn membership_of(pid: u32, process: &OwnedHandle, files: &[OwnedHandle]) -> io::
         Ok(handle) => unsafe { OwnedHandle::from_raw_handle(handle.0) },
         Err(e) => {
             let refused = Win32Call::OpenProcess.failed_with_windows(&e).into_io_unlogged();
-            return membership_when_refused(refused, is_protected(process));
+            return membership_when_refused(pid, refused, is_protected(process));
         }
     };
     if runs_any(&query, files)? {
@@ -412,14 +421,15 @@ fn membership_of(pid: u32, process: &OwnedHandle, files: &[OwnedHandle]) -> io::
     Ok(Membership::NotWanted)
 }
 
-/// What a held process is when it may not be asked which file it runs (`refused`), by `protected`, whether it is
+/// What held process `pid` is when it may not be asked which file it runs (`refused`), by `protected`, whether it is
 /// protected. No Hole process is, so a protected one runs another file; any other is not told.
-fn membership_when_refused(refused: io::Error, protected: io::Result<bool>) -> io::Result<Membership> {
+fn membership_when_refused(pid: u32, refused: io::Error, protected: io::Result<bool>) -> io::Result<Membership> {
     match protected {
         Ok(true) => Ok(Membership::NotWanted),
         Ok(false) => Err(refused),
         Err(read) => {
             tracing::warn!(
+                pid,
                 error = &read as &dyn std::error::Error,
                 "whether a process that may not be asked which file it runs is protected could not be read"
             );

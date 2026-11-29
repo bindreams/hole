@@ -128,6 +128,41 @@ fn sweep_old_binaries_removes_old_suffixed_without_a_live_binary() {
     assert!(!old.exists(), "rename-away leftover must be swept");
 }
 
+/// A leftover is removed by the name the listing gave, which a path does not keep: Win32 strips a trailing dot.
+#[skuld::test]
+fn sweep_old_binaries_removes_a_leftover_by_the_name_the_folder_lists() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = std::path::PathBuf::from(format!(r"\\?\{}\hole.exe.old-0.0.1.", dir.path().display()));
+    std::fs::write(&old, b"x").unwrap();
+    sweep_old_binaries(dir.path());
+    assert!(!old.exists(), "rename-away leftover must be swept");
+}
+
+/// The sweep removes in the folder it opened, and leaves a folder put at its path since.
+#[skuld::test]
+fn the_sweep_removes_in_the_folder_it_opened_and_not_in_one_put_at_its_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let install = tmp.path().join("install");
+    std::fs::create_dir(&install).unwrap();
+    std::fs::write(install.join("hole.exe.old-0.0.1"), b"ours").unwrap();
+    let folder = util::dir::Dir::open(&install, false, None).unwrap();
+    let moved = tmp.path().join("moved");
+    std::fs::rename(&install, &moved).unwrap();
+    std::fs::create_dir(&install).unwrap();
+    std::fs::write(install.join("hole.exe.old-0.0.1"), b"theirs").unwrap();
+
+    sweep_old_binaries_in(&folder);
+
+    assert!(
+        !moved.join("hole.exe.old-0.0.1").exists(),
+        "the leftover in the opened folder must be swept"
+    );
+    assert!(
+        install.join("hole.exe.old-0.0.1").exists(),
+        "the file in the folder now at the path must be left"
+    );
+}
+
 /// A log dir whose marker path can be neither opened nor probed: `*` is not a
 /// legal Windows path character, so both calls fail ERROR_INVALID_NAME rather
 /// than ERROR_FILE_NOT_FOUND. No ACL surgery, so it is deterministic and not

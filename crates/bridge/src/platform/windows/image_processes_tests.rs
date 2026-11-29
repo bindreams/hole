@@ -896,10 +896,10 @@ fn a_process_that_may_not_be_asked_is_told_only_by_its_protection() {
         .into_io_unlogged()
     };
 
-    let got = membership_when_refused(refused(), Ok(true));
+    let got = membership_when_refused(1234, refused(), Ok(true));
     assert!(matches!(got, Ok(Membership::NotWanted)), "a protected process: {got:?}");
     for protected in [Ok(false), Err(io::Error::other("no protection level"))] {
-        let error = membership_when_refused(refused(), protected).expect_err("a process that is not told");
+        let error = membership_when_refused(1234, refused(), protected).expect_err("a process that is not told");
         let typed = win32_call_error(&error).expect("the refusal is typed");
         assert_eq!((typed.call, typed.code), (Win32Call::OpenProcess, 5), "{error}");
     }

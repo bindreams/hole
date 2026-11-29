@@ -497,21 +497,34 @@ const LIVE_BINARY: &str = "hole.exe";
 /// removes the survivors. A still-mapped file's delete fails and is left for a
 /// later start. No delete cap — the set is bounded by the number of past updates.
 pub(crate) fn sweep_old_binaries(install_dir: &Path) {
-    let old = match util::dir::ReadDir::open(install_dir) {
-        Ok(folder) => leftovers::leftovers_in(&folder, std::ffi::OsStr::new(LIVE_BINARY)),
+    match util::dir::Dir::open(install_dir, false, None) {
+        Ok(folder) => sweep_old_binaries_in(&folder),
+        Err(error) => {
+            tracing::warn!(error = &error as &dyn std::error::Error, dir = %install_dir.display(), "old-binary sweep: the install dir could not be opened")
+        }
+    }
+}
+
+/// [`sweep_old_binaries`] in `folder`, listed and removed from through its handle: a custom install folder can be one
+/// a user may change.
+fn sweep_old_binaries_in(folder: &util::dir::Dir) {
+    let old = match folder.reader() {
+        Ok(reader) => leftovers::leftovers_in(&reader, std::ffi::OsStr::new(LIVE_BINARY)),
         Err(error) => leftovers::Leftovers {
             names: Vec::new(),
             failures: vec![leftovers::LeftoverFailure::List(error)],
         },
     };
     for failure in &old.failures {
-        tracing::warn!(error = failure as &dyn std::error::Error, dir = %install_dir.display(), "old-binary sweep: skipped what could not be read");
+        tracing::warn!(
+            error = failure as &dyn std::error::Error,
+            "old-binary sweep: skipped what could not be read"
+        );
     }
     for name in old.names {
-        let path = install_dir.join(name);
-        if let Err(e) = std::fs::remove_file(&path) {
+        if let Err(e) = folder.unlink(&name) {
             // Still mapped by a live process — expected; a later start retries.
-            tracing::debug!(error = &e as &dyn std::error::Error, file = ?path.file_name(), "old-binary sweep: still mapped, deferring");
+            tracing::debug!(error = &e as &dyn std::error::Error, file = ?name, "old-binary sweep: still mapped, deferring");
         }
     }
 }

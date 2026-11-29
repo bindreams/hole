@@ -23,8 +23,9 @@ use windows::Wdk::Storage::FileSystem::{
     NTCREATEFILE_CREATE_OPTIONS,
 };
 use windows::Win32::Foundation::{
-    LocalFree, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, ERROR_NO_MORE_FILES,
-    ERROR_SUCCESS, HANDLE, HLOCAL, NTSTATUS, OBJECT_ATTRIBUTE_FLAGS, OBJ_CASE_INSENSITIVE, UNICODE_STRING,
+    LocalFree, ERROR_FILE_NOT_FOUND, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
+    ERROR_NO_MORE_FILES, ERROR_SUCCESS, HANDLE, HLOCAL, NTSTATUS, OBJECT_ATTRIBUTE_FLAGS, OBJ_CASE_INSENSITIVE,
+    UNICODE_STRING,
 };
 use windows::Win32::Security::Authorization::{GetSecurityInfo, SetSecurityInfo, SE_FILE_OBJECT};
 use windows::Win32::Security::{
@@ -758,24 +759,35 @@ pub(super) fn names(dir: &File) -> io::Result<Vec<OsString>> {
         FILE_OPEN,
         options(&[FILE_DIRECTORY_FILE, FILE_OPEN_FOR_BACKUP_INTENT]),
     )?;
-    // `u64`s keep the entries, whose fields are at most 8-byte aligned, aligned.
-    let mut buffer = vec![0u64; 8 * 1024];
-    let mut names = Vec::new();
-    loop {
+    names_listed_by(|buffer| {
         // SAFETY: `listing` is an open directory with the list right, synchronous; `buffer` is writable for its size.
-        let listed = unsafe {
+        unsafe {
             GetFileInformationByHandleEx(
                 HANDLE(listing.as_raw_handle()),
                 FileFullDirectoryInfo,
                 buffer.as_mut_ptr().cast(),
-                (buffer.len() * size_of::<u64>()) as u32,
+                size_of_val(buffer) as u32,
             )
-        };
-        match listed {
+        }
+    })
+}
+
+/// The names `query` lists: each call that succeeds has filled the buffer with a chain of the next `FILE_FULL_DIR_INFO`
+/// entries of one listing.
+fn names_listed_by(mut query: impl FnMut(&mut [u64]) -> windows::core::Result<()>) -> io::Result<Vec<OsString>> {
+    // `u64`s keep the entries, whose fields are at most 8-byte aligned, aligned.
+    let mut buffer = vec![0u64; 8 * 1024];
+    let mut names = Vec::new();
+    let mut first = true;
+    loop {
+        match query(&mut buffer) {
             Ok(()) => {}
             Err(err) if err.code() == ERROR_NO_MORE_FILES.to_hresult() => return Ok(names),
+            // A folder with no entries at all, not even `.` and `..` (a volume root): the first query finds no file.
+            Err(err) if first && err.code() == ERROR_FILE_NOT_FOUND.to_hresult() => return Ok(names),
             Err(err) => return Err(err.into()),
         }
+        first = false;
         let mut offset = 0usize;
         loop {
             // SAFETY: the call wrote a chain of entries from the start of `buffer`; `offset` is the start of one of
