@@ -3786,6 +3786,68 @@ fn recover_groups_issues_one_bypass_delete_for_two_unmerged_groups() {
     );
 }
 
+/// Two crashed sessions to one server through one gateway, each on its own uplink: on Windows each bypass is its own
+/// route, so each group is deleted and judged against its own interface. A confirmation against one never narrows the
+/// other.
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn recovery_narrows_a_group_only_by_a_delete_of_its_own_route() {
+    let tmp = tempfile::tempdir().unwrap();
+    // Recovery takes the carried-forward group first, so the delete that confirms is the first one issued.
+    let on_en0 = state::StaleRecord {
+        tun_name: "hole-tun".into(),
+        server_ip: ipv4_server(),
+        interface_name: "en0".into(),
+        original_gateway: Some(ipv4_gateway()),
+        route_form: state::RouteForm::Via,
+        installed: vec![RouteId::ServerBypass],
+    };
+    save_record(
+        tmp.path(),
+        &RouteState {
+            interface_name: "en1".into(),
+            stale: vec![on_en0],
+            ..session_state(vec![RouteId::ServerBypass])
+        },
+        None,
+    )
+    .unwrap();
+
+    // The delete on en0 confirms; the one on en1 exits 1 and the table still holds its route.
+    let asked: RefCell<Vec<RouteTarget>> = RefCell::new(Vec::new());
+    recover_routes_with(
+        tmp.path(),
+        None,
+        Some("hole-tun"),
+        |cmd: &RouteCommand, _| {
+            asked.borrow_mut().push(cmd.target.clone());
+            match cmd.target.interface.as_str() {
+                "en0" => Ok(()),
+                _ => Err(CommandFailure::Exit(1)),
+            }
+        },
+        |_, _| {},
+        || failclosed::lockdown_state::Intent::Off,
+        || CoverPresence::Absent,
+        |_lock, _, _| {},
+    );
+
+    let asked: Vec<String> = asked.into_inner().into_iter().map(|t| t.interface).collect();
+    assert_eq!(
+        asked,
+        ["en0", "en1"],
+        "each group's bypass is deleted against its own interface"
+    );
+    let left = load_record(tmp.path()).expect("en1's unconfirmed bypass keeps the record");
+    assert_eq!(left.interface_name, "en1");
+    assert_eq!(
+        left.installed,
+        [RouteId::ServerBypass],
+        "en1's route is still in the table"
+    );
+    assert_eq!(left.stale, [], "en0's delete confirmed");
+}
+
 /// `extra_unconfirmed` — ids whose install outcome is genuinely unknown —
 /// must never be absent from the on-disk record at any point during
 /// rollback, not just at the end. Uses two `confirmed` ids so there is a

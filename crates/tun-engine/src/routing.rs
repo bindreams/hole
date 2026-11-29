@@ -149,15 +149,6 @@ pub struct RouteCommand {
     pub target: RouteTarget,
 }
 
-impl RouteCommand {
-    /// Whether `other` runs the same program with the same arguments. Recovery keys "one command, issued once" on
-    /// this: two groups can name one argv with different targets (the Windows gateway-scoped bypass delete names no
-    /// interface).
-    fn same_argv(&self, other: &RouteCommand) -> bool {
-        self.tool == other.tool && self.args == other.args
-    }
-}
-
 /// The route a teardown command deletes, as the route table keys it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteTarget {
@@ -684,15 +675,18 @@ fn run_teardown_commands<R>(
     }
 }
 
+/// The deletes one recovery phase builds for a group.
+type GroupCommands = fn(&state::StaleRecord) -> Vec<RouteCommand>;
+
 /// Tear down every route-provenance group in `groups`, already reduced to
 /// canonical form by [`state::coalesce`], running every group's split deletes
-/// before any group's bypass delete. Each distinct split argv runs at most once
-/// and its confirmation narrows every group that named it: a split delete's argv
-/// depends on `tun_name` alone, so distinct groups can name the identical
-/// command, and issuing it twice would re-delete whatever claimed the freed
-/// prefix in between. The bypass loop does the same: the macOS bypass delete
-/// embeds only `server_ip` and the Windows one is silent on `tun_name`, so two
-/// crashed sessions to one server produce the identical bypass argv.
+/// before any group's bypass delete. Each distinct [`RouteCommand`] (its argv and
+/// the route it targets) runs at most once, and its confirmation narrows every
+/// group whose own command for that id is the same one: distinct groups can
+/// name the identical delete (the splits depend on the TUN alone, and a bypass
+/// on macOS names only the server), and issuing it twice would re-delete
+/// whatever claimed the freed prefix in between. A group is narrowed only by a
+/// confirmation judged against its own route.
 /// `checkpoint` receives the full narrowed group list after every command.
 /// Shared by [`recover_routes_with`] (primary record + `stale`) and
 /// [`sweep_leftover_before_install`] (`stale` alone), the only places either
@@ -705,70 +699,36 @@ fn recover_groups<R>(
 where
     R: Fn(&RouteCommand, BestEffortPhase) -> Result<(), CommandFailure>,
 {
-    let mut issued_split: Vec<RouteCommand> = Vec::new();
-    for i in 0..groups.len() {
-        let cmds: Vec<RouteCommand> = platform_split_teardown_commands(&groups[i].tun_name)
-            .into_iter()
-            .filter(|c| groups[i].installed.contains(&c.id) && !issued_split.iter().any(|issued| issued.same_argv(c)))
-            .collect();
-        for cmd in cmds {
-            issued_split.push(cmd.clone());
-            if run_teardown_command(&cmd, BestEffortPhase::RecoverSplit, runner) {
-                // The command's argv is keyed on tun_name alone, so narrow
-                // every group whose own split command for this id would be
-                // the identical argv — not just group `i`.
-                for g in &mut groups {
-                    if g.installed.contains(&cmd.id) {
-                        let same_route = platform_split_teardown_commands(&g.tun_name)
-                            .into_iter()
-                            .any(|c| c.same_argv(&cmd));
-                        if same_route {
+    let phases: [(BestEffortPhase, GroupCommands); 2] = [
+        (BestEffortPhase::RecoverSplit, |g| {
+            platform_split_teardown_commands(&g.tun_name)
+        }),
+        (BestEffortPhase::RecoverBypass, |g| {
+            platform_bypass_teardown_command(g.server_ip, &g.interface_name, g.original_gateway, g.route_form)
+                .into_iter()
+                .collect()
+        }),
+    ];
+    for (phase, commands_of) in phases {
+        let mut issued: Vec<RouteCommand> = Vec::new();
+        for i in 0..groups.len() {
+            let cmds: Vec<RouteCommand> = commands_of(&groups[i])
+                .into_iter()
+                .filter(|c| groups[i].installed.contains(&c.id) && !issued.contains(c))
+                .collect();
+            for cmd in cmds {
+                issued.push(cmd.clone());
+                if run_teardown_command(&cmd, phase, runner) {
+                    for g in &mut groups {
+                        if g.installed.contains(&cmd.id) && commands_of(g).contains(&cmd) {
                             g.installed.retain(|id| *id != cmd.id);
                         }
                     }
                 }
+                checkpoint(&groups);
             }
-            checkpoint(&groups);
         }
     }
-
-    let mut issued_bypass: Vec<RouteCommand> = Vec::new();
-    for i in 0..groups.len() {
-        let cmds: Vec<RouteCommand> = platform_bypass_teardown_command(
-            groups[i].server_ip,
-            &groups[i].interface_name,
-            groups[i].original_gateway,
-            groups[i].route_form,
-        )
-        .into_iter()
-        .filter(|c| groups[i].installed.contains(&c.id) && !issued_bypass.iter().any(|issued| issued.same_argv(c)))
-        .collect();
-        for cmd in cmds {
-            issued_bypass.push(cmd.clone());
-            if run_teardown_command(&cmd, BestEffortPhase::RecoverBypass, runner) {
-                // The command's argv is keyed on server_ip (plus, on
-                // Windows, interface_name/gateway/route_form) alone — never
-                // tun_name — so narrow every group whose own bypass command
-                // would be the identical argv, not just group `i`.
-                for g in &mut groups {
-                    if g.installed.contains(&cmd.id) {
-                        let same_route = platform_bypass_teardown_command(
-                            g.server_ip,
-                            &g.interface_name,
-                            g.original_gateway,
-                            g.route_form,
-                        )
-                        .is_some_and(|c| c.same_argv(&cmd));
-                        if same_route {
-                            g.installed.retain(|id| *id != cmd.id);
-                        }
-                    }
-                }
-            }
-            checkpoint(&groups);
-        }
-    }
-
     groups
 }
 
