@@ -74,8 +74,10 @@ narrow one record, and the one that empties it removes the file.
 
 The rollback of a failed install also runs while the proxy still runs. It deletes the splits that went in, never the
 bypass, and hands the bypass's guard back with the error (`InstallFailure`). The session holds it like a stop's, and its
-teardown releases it after the proxy has stopped. Crash recovery and the sweep before an install delete a recorded
-group's bypass after its splits.
+teardown releases it after the proxy has stopped. Crash recovery and the sweep before an install run with no proxy of
+the recorded session, and delete its bypass after its splits regardless. The sweep runs while the new session's proxy
+does, but a split still recorded from an earlier session carries no traffic: that session's stop closed its TUN, which
+removed the split.
 
 ## The record
 

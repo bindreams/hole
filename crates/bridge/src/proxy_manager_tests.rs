@@ -472,16 +472,25 @@ impl Routing for MockRouting {
             .any(|id| !installed.contains(id) && !matches!(id, RouteId::SplitV6Low | RouteId::SplitV6High));
         if missing_fatal {
             // Fail closed as `rollback_and_record` does: the splits are rolled back, and a bypass that went in is
-            // handed back with the error, its guard owning the record. Unlike `rollback_and_record`, the record is
-            // otherwise cleared unconditionally, never consulting `persisted.stale`: stale-group interaction with the
-            // rollback is covered only by routing_tests.rs.
-            let bypass = installed.contains(&RouteId::ServerBypass).then(|| MockBypass {
+            // handed back with the error, its guard owning a record that names only it. Unlike
+            // `rollback_and_record`, every split delete confirms and `persisted.stale` is never consulted:
+            // stale-group interaction with the rollback is covered only by routing_tests.rs.
+            let file = route_state::file(&self.state_dir);
+            let holds_bypass = installed.contains(&RouteId::ServerBypass);
+            if holds_bypass {
+                let record = route_state::RouteState {
+                    installed: vec![RouteId::ServerBypass],
+                    ..persisted
+                };
+                route_state::write(&file, &record, None)
+                    .map_err(|e| RoutingError::RouteSetup(format!("mock persist failed: {e}")))?;
+            } else {
+                let _ = route_state::remove(&file);
+            }
+            let bypass = holds_bypass.then(|| MockBypass {
                 state: Arc::clone(&self.state),
                 state_dir: self.state_dir.clone(),
             });
-            if bypass.is_none() {
-                let _ = route_state::remove(&route_state::file(&self.state_dir));
-            }
             return Err(InstallFailure {
                 error: RoutingError::RouteSetup(format!(
                     "route install incomplete: {}/{} routes confirmed",

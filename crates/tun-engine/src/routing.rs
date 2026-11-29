@@ -194,12 +194,6 @@ pub fn build_setup_commands(
     cmds
 }
 
-/// The four split-route deletes for `tun_name`. Crash recovery runs them
-/// separately from the bypass so the two get distinct phase tags.
-pub(crate) fn build_split_route_teardown_commands(tun_name: &str) -> Vec<RouteCommand> {
-    platform_split_teardown_commands(tun_name)
-}
-
 // Execution ===========================================================================================================
 //
 // Two phase families with different failure semantics: FATAL (setup, macOS
@@ -648,7 +642,7 @@ where
 {
     let mut issued_split: Vec<(SystemTool, Vec<String>)> = Vec::new();
     for i in 0..groups.len() {
-        let cmds: Vec<RouteCommand> = build_split_route_teardown_commands(&groups[i].tun_name)
+        let cmds: Vec<RouteCommand> = platform_split_teardown_commands(&groups[i].tun_name)
             .into_iter()
             .filter(|c| {
                 groups[i].installed.contains(&c.id) && !issued_split.iter().any(|(t, a)| *t == c.tool && *a == c.args)
@@ -662,7 +656,7 @@ where
                 // the identical argv — not just group `i`.
                 for g in &mut groups {
                     if g.installed.contains(&cmd.id) {
-                        let same_route = build_split_route_teardown_commands(&g.tun_name)
+                        let same_route = platform_split_teardown_commands(&g.tun_name)
                             .into_iter()
                             .any(|c| c == cmd);
                         if same_route {
@@ -728,6 +722,10 @@ where
 /// [`state::coalesce`] before anything is swept, so a leftover sharing
 /// identity with an already-carried-forward group merges into it instead of
 /// growing the list, and an unplannable-only group never reaches the runner.
+///
+/// The new session's proxy already runs, yet a group's bypass is deleted after its splits even when a split delete
+/// did not confirm. That harms nothing: a leftover group belongs to an earlier session in this process whose stop
+/// closed its TUN, and closing the device removed its splits, so one still recorded carries no traffic.
 ///
 /// Fails with [`RoutingError::StateUnreadable`], before anything is swept or
 /// written, over a record that cannot be read: an install over it would leave
@@ -812,6 +810,10 @@ where
 /// deletion. Checks both the primary record and every carried-forward
 /// `stale` group, since either can hold a `ServerBypass` a prior sweep could
 /// not confirm gone.
+///
+/// It runs after the new session's plugin chain has started and ignores the
+/// group's splits: a recorded group's TUN has closed, which removed them (see
+/// [`sweep_leftover_before_install`]).
 fn clear_stale_server_bypass<R>(record_file: &state::RouteFile, owner: Option<(u32, u32)>, dest: IpAddr, runner: R)
 where
     R: Fn(SystemTool, &[String], BestEffortPhase) -> Result<(), CommandFailure>,
@@ -1722,7 +1724,10 @@ impl SystemRouting {
             warn!(error = &e as &dyn std::error::Error, "failed to checkpoint route-state before install rollback — recorded routes may be stale if this process now crashes");
         }
 
-        let splits = platform_split_teardown_commands(&persisted.tun_name)
+        if !extra_unconfirmed.is_empty() {
+            warn!(uncertain = ?extra_unconfirmed, "install outcome unknown; left recorded for the next start's recovery");
+        }
+        let splits: Vec<RouteCommand> = platform_split_teardown_commands(&persisted.tun_name)
             .into_iter()
             .filter(|c| confirmed.contains(&c.id))
             .collect();
@@ -1731,36 +1736,16 @@ impl SystemRouting {
             owner: self.owner,
             state: persisted,
         };
+        let no_split = splits.is_empty();
         record.release("rollback", splits, runner);
         if confirmed.contains(&RouteId::ServerBypass) {
             return Some(SystemServerBypass {
                 record: Arc::new(Mutex::new(record)),
             });
         }
-
-        // Clearing needs BOTH this attempt's own remainder AND any carried-forward `stale` groups (leftovers from an
-        // earlier `install` in this process) drained: clearing while `stale` is non-empty would destroy the only
-        // record of that separate leak.
-        let state = &record.state;
-        if state.installed.is_empty() && state.stale.is_empty() {
-            match state::remove(&self.record_file) {
-                Ok(state::Cleared::Gone) => {}
-                Ok(state::Cleared::Kept) => {
-                    error!(
-                        path = %self.record_file.path().display(),
-                        "install rolled back, but the route record cannot be read; left in place"
-                    );
-                }
-                Err(e) => {
-                    warn!(error = &e as &dyn std::error::Error, "failed to clear route-state after rollback — a stale record will trigger a redundant idempotent teardown next start");
-                }
-            }
-        } else {
-            warn!(
-                remaining = ?state.installed,
-                stale = ?state.stale,
-                "routes may be leaked; left recorded for the next start's recovery"
-            );
+        // `release` settles the record only when it had a split to delete.
+        if no_split {
+            record.settle("rollback", &[]);
         }
         None
     }
@@ -2075,8 +2060,8 @@ struct SessionRecord {
 }
 
 impl SessionRecord {
-    /// Deletes those of `cmds` the record still names through `runner`, checkpointing after each, and removes the
-    /// file once the record names nothing. Logs what keeps it.
+    /// Deletes those of `cmds` the record still names through `runner`, checkpointing after each, then
+    /// [settles](Self::settle) the record. With none of `cmds` recorded, it touches nothing, not even the file.
     fn release<R>(&mut self, guard: &str, cmds: Vec<RouteCommand>, runner: R)
     where
         R: Fn(SystemTool, &[String], BestEffortPhase) -> Result<(), CommandFailure>,
@@ -2100,6 +2085,12 @@ impl SessionRecord {
             .map(|c| c.id)
             .filter(|id| self.state.installed.contains(id))
             .collect();
+        self.settle(guard, &own_remaining);
+    }
+
+    /// Removes the file if the record names nothing; otherwise logs what keeps it, when that is `own_remaining` (the
+    /// routes of `guard` still recorded) or only `stale`. Routes of another guard are left for it to log.
+    fn settle(&self, guard: &str, own_remaining: &[RouteId]) {
         if self.state.installed.is_empty() && self.state.stale.is_empty() {
             match state::remove(&self.file) {
                 Ok(state::Cleared::Gone) => {}
