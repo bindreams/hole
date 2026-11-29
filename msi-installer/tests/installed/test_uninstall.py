@@ -17,16 +17,20 @@ import pytest
 from member import ADMINISTRATORS_SID
 from support import (
     BIN_DIR,
+    CLI_LOG,
     HOLE_CLI_TIMEOUT_SECONDS,
     RUN_AT_MEDIUM,
     SCRIPTS,
     RestartManager,
+    assert_custom_action_ran,
     install_run,
     kill_installed_hole_processes,
     log_dir,
+    log_gained,
     run_ps,
     running_hole_processes,
     service_pid,
+    take_log_baseline,
     uninstall_msi,
 )
 from support import gsudo_environment, msi_path  # noqa: F401 (fixtures)
@@ -35,14 +39,35 @@ pytestmark = pytest.mark.system_wide
 
 START_DETACHED = SCRIPTS / "start-detached.ps1"
 
+# What `hole end-processes` logs when it ends every process it should (`handle_end_processes`, crates/hole/src/cli.rs),
+# and what each of its failure lines starts with (`end_processes_failure`).
+END_PROCESSES_DONE = "process ids of the services using it, not ended:"
+END_PROCESSES_FAILED = (
+    "could not end the processes running this executable",
+    "ended what it could of the processes running this executable",
+    "could not wait for the processes running this executable",
+)
+
+
+def _creation_time(handle) -> int:
+    """The creation time of the process `handle` is open on, as a `FILETIME`: exact, where pywin32 rounds it."""
+    import ctypes  # Windows only
+    from ctypes import wintypes
+
+    times = [wintypes.FILETIME() for _ in range(4)]
+    if not ctypes.windll.kernel32.GetProcessTimes(wintypes.HANDLE(int(handle)), *map(ctypes.byref, times)):
+        raise ctypes.WinError()
+    return (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+
 
 class Dashboard:
     """A dashboard process, held open by this test from before the uninstall to after it.
 
-    The handle reads the process's own token and exit, and keeps its id from naming another process meanwhile.
+    The handle reads the process's own token and exit, and keeps its id from naming another process meanwhile. It is
+    opened by the id a listing gave, and is the dashboard only if its creation time is the one listed with that id.
     """
 
-    def __init__(self, pid: int):
+    def __init__(self, pid: int, created: int):
         import pywintypes  # Windows only
         import win32api
         import win32con
@@ -54,6 +79,11 @@ class Dashboard:
             )
         except pywintypes.error as e:
             raise AssertionError(f"the dashboard (pid {pid}) could not be opened: it is not running") from e
+        opened = _creation_time(self._handle)
+        assert opened == created, (
+            f"pid {pid} is another process than the dashboard listed with it (created {opened}, not {created}):"
+            " the dashboard exited before it was opened"
+        )
 
     def is_elevated(self) -> bool:
         """Whether its token has Administrators enabled."""
@@ -84,8 +114,8 @@ class Launch(Enum):
     BY_HAND = "by-hand"
 
 
-def start_dashboard_by_hand(environment: dict[str, str], scratch: Path) -> int:
-    """Open the installed dashboard as the signed-in person does, not elevated; return its process id."""
+def start_dashboard_by_hand(environment: dict[str, str], scratch: Path) -> Dashboard:
+    """Open the installed dashboard as the signed-in person does, not elevated."""
     result = scratch / "start-detached.json"
     code = run_ps(
         RUN_AT_MEDIUM,
@@ -99,7 +129,8 @@ def start_dashboard_by_hand(environment: dict[str, str], scratch: Path) -> int:
         phase="starting the dashboard in the de-elevated child",
     )
     assert result.is_file(), f"the de-elevated child recorded no start (the launcher exited {code}): see above"
-    return json.loads(result.read_text(encoding="utf-8"))["pid"]
+    record = json.loads(result.read_text(encoding="utf-8"))
+    return Dashboard(record["pid"], record["created"])
 
 
 @pytest.mark.parametrize("restart_manager", list(RestartManager), ids=lambda rm: f"restart-manager-{rm.value}")
@@ -124,9 +155,8 @@ def test_uninstall_leaves_no_hole_process_running(
         match launch:
             case Launch.INSTALLER:
                 bridge = service_pid()
-                dashboards = [Dashboard(p.pid) for p in running_hole_processes() if p.pid != bridge]
+                dashboards = [Dashboard(p.pid, p.created) for p in running_hole_processes() if p.pid != bridge]
                 assert dashboards, "the installer's LaunchApp left no dashboard running"
-                # The runner's shell is elevated, and so is what LaunchApp starts: this case is the elevated dashboard.
                 assert all(d.is_elevated() for d in dashboards), "the dashboard LaunchApp opened is not elevated"
             case Launch.BY_HAND:
                 kill_installed_hole_processes()
@@ -134,7 +164,7 @@ def test_uninstall_leaves_no_hole_process_running(
                 scratch = log_dir() / "uninstall" / re.sub(r"[^\w.-]+", "_", request.node.name)
                 shutil.rmtree(scratch, ignore_errors=True)
                 scratch.mkdir(parents=True)
-                dashboards = [Dashboard(start_dashboard_by_hand(gsudo_environment, scratch))]
+                dashboards = [start_dashboard_by_hand(gsudo_environment, scratch)]
                 assert not dashboards[0].is_elevated(), "the dashboard opened by hand is elevated"
         running = running_hole_processes()
         print(
@@ -142,10 +172,18 @@ def test_uninstall_leaves_no_hole_process_running(
         )
 
         check = restart_manager.checked_uninstall(uninstall_log, tests_passed=True)
+        cli_log = take_log_baseline(CLI_LOG)
         started = datetime.now(timezone.utc)
         uninstall_msi(product_code, uninstall_log, restart_manager.properties)
         if check is not None:
             check()
+
+        # `EndProcesses` is `Return="ignore"`: only its log says whether it ended what it should.
+        assert_custom_action_ran(uninstall_log, "EndProcesses")
+        gained = log_gained(cli_log)
+        assert END_PROCESSES_DONE in gained, f"`hole end-processes` logged no success to {CLI_LOG}:\n{gained}"
+        failed = [line for line in gained.splitlines() if any(failure in line for failure in END_PROCESSES_FAILED)]
+        assert not failed, f"`hole end-processes` logged a failure to {CLI_LOG}: {failed}"
 
         survivors = running_hole_processes()
         assert not survivors, f"Hole processes outlived the uninstall: {[str(p) for p in survivors]}"

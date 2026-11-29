@@ -205,10 +205,6 @@ targets:
     # auditing and checks that the bridge starts no PowerShell, `pnputil` or `netsh wfp`
     # from a service start through a stop of a full tunnel and of a SOCKS-only proxy.
     #
-    # The uninstall case (test_uninstall.py) installs four times, leaves the dashboard
-    # open (the installer's, or one opened by hand through gsudo), uninstalls with
-    # Restart Manager off and on, and checks no hole.exe is left.
-    #
     # Run in this order: each file installs for itself, and the upgrade refuses a
     # machine with Hole on it (see test_upgrade.py).
     #

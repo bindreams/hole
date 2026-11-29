@@ -457,9 +457,11 @@ def require_windows_elevated() -> None:
 
 @dataclass(frozen=True)
 class RunningHole:
-    """A running `hole.exe`."""
+    """A running `hole.exe`: its id, its creation time as a `FILETIME` (100 ns ticks since 1601, UTC), which tells it
+    from a later process given the same id, and its image path."""
 
     pid: int
+    created: int
     path: str
 
     def __str__(self) -> str:
@@ -467,11 +469,14 @@ class RunningHole:
 
 
 def running_hole_processes() -> list[RunningHole]:
-    """Every running `hole.exe`, its image path read the way `kill-hole-processes.ps1` reads it."""
+    """Every running `hole.exe`, its image path read the way `kill-hole-processes.ps1` reads it. One that exits while
+    it is listed is not listed."""
     listing = (
         f". {_ps_quote(str(IMAGE_PATH))}; "
         "Get-Process hole -ErrorAction SilentlyContinue | ForEach-Object { "
-        "$path = Get-ProcessImagePath $_; if (-not $path) { $path = '(path unreadable)' }; [string]$_.Id + [char]9 + $path }; exit 0"
+        "try { $created = $_.StartTime.ToFileTimeUtc() } catch { return }; "
+        "$path = Get-ProcessImagePath $_; if (-not $path) { $path = '(path unreadable)' }; "
+        "[string]$_.Id + [char]9 + [string]$created + [char]9 + $path }; exit 0"
     )
     out = subprocess.run(
         ["pwsh", "-NoProfile", "-Command", listing],
@@ -479,7 +484,10 @@ def running_hole_processes() -> list[RunningHole]:
         text=True,
         check=True,
     ).stdout
-    return [RunningHole(int(pid), path) for pid, path in (line.split("\t", 1) for line in out.splitlines())]
+    return [
+        RunningHole(int(pid), int(created), path)
+        for pid, created, path in (line.split("\t", 2) for line in out.splitlines())
+    ]
 
 
 def running_hole_exe_paths() -> list[str]:

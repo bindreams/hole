@@ -800,6 +800,18 @@ fn resolve_cli_log_dir_falls_back_to_default_for_uninstall_and_release_covers_wi
     assert_eq!(resolve_cli_log_dir(&release), default);
 }
 
+/// The MSI's `EndProcesses` runs `hole end-processes --log-dir <dir>` as LocalSystem: its log lands in `<dir>`, not in
+/// the system account's own folder.
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn end_processes_logs_to_the_log_dir_it_is_given() {
+    let custom = "/tmp/hole msi logs";
+    let cli = Cli::try_parse_from(["hole", "end-processes", "--log-dir", custom]).expect("parse end-processes");
+    let command = cli.command.expect("a command");
+
+    assert_eq!(resolve_cli_log_dir(&command), Some(std::path::PathBuf::from(custom)));
+}
+
 // `bridge cutover` / `bridge unlock` parsing ==========================================================================
 
 #[skuld::test]
@@ -1660,21 +1672,46 @@ fn grant_access_exits_1_when_the_refresh_failed_and_the_send_failed() {
     );
 }
 
-/// A pass that failed only on leftovers ended every process it could tell, and its line says so; one that failed
-/// before it ended any does not.
+/// Each failure's line says how far the pass got: a pass that went on to the end ended what it could, one that failed
+/// before it ended any could not end them, and one whose wait failed after it ended them says so.
 #[cfg(target_os = "windows")]
 #[skuld::test]
-fn end_processes_says_it_ended_what_it_could_when_only_a_leftover_failed() {
+fn end_processes_says_how_far_the_pass_got() {
     use hole_bridge::platform::os::{EndProcessesError, LeftoverFailure, Unfinished};
-    let leftover_only = EndProcessesError::Unfinished(Unfinished {
-        unprobed: Vec::new(),
-        refused: Vec::new(),
-        leftovers: vec![LeftoverFailure::List(std::io::Error::other("refused"))],
-    });
-    let names = EndProcessesError::Image(std::io::Error::other("refused"));
-
-    let line = end_processes_failure(&leftover_only);
-    assert!(line.starts_with("ended what it could"), "{line}");
-    let line = end_processes_failure(&names);
-    assert!(line.starts_with("could not end"), "{line}");
+    let failed = || std::io::Error::other("refused");
+    let table = [
+        (
+            EndProcessesError::Unfinished(Unfinished {
+                leftovers: vec![LeftoverFailure::List(failed())],
+                ..Unfinished::default()
+            }),
+            "ended what it could of the processes running this executable; ",
+        ),
+        (
+            EndProcessesError::Image(failed()),
+            "could not end the processes running this executable: ",
+        ),
+        (
+            EndProcessesError::Session(failed()),
+            "could not end the processes running this executable: ",
+        ),
+        (
+            EndProcessesError::Scan {
+                error: failed(),
+                left: Unfinished::default(),
+            },
+            "could not end the processes running this executable: ",
+        ),
+        (
+            EndProcessesError::Wait {
+                error: failed(),
+                left: Unfinished::default(),
+            },
+            "could not wait for the processes running this executable to exit: ",
+        ),
+    ];
+    for (error, prefix) in table {
+        let line = end_processes_failure(&error);
+        assert!(line.starts_with(prefix), "{error:?}: {line}");
+    }
 }

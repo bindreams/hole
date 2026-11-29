@@ -612,8 +612,7 @@ def test_an_upgrade_leaves_the_app_running(package: ET.Element) -> None:
     entries = {c.get("Action", ""): c for c in _get_custom_entries(package)}
     end = entries.get("EndProcesses")
     assert end is not None, "EndProcesses must be sequenced"
-    condition = end.get("Condition", "")
-    assert 'REMOVE="ALL"' in condition and "NOT UPGRADINGPRODUCTCODE" in condition, condition
+    assert end.get("Condition") == 'REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE', end.get("Condition")
 
 
 def test_bridge_uninstall_has_a_rollback_partner(package: ET.Element) -> None:

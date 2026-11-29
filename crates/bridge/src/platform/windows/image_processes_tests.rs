@@ -132,6 +132,55 @@ fn entries(children: &[&EchoChild]) -> Vec<RM_PROCESS_INFO> {
         .collect()
 }
 
+/// A pass over processes it can tell and end counts every one that exited.
+#[skuld::test]
+fn a_pass_counts_every_process_it_ended() {
+    let mut first = EchoChild::spawn();
+    let mut second = EchoChild::spawn();
+
+    let got = end_processes_listed_by(&mut users_from(Listed(entries(&[&first, &second]))), Vec::new());
+
+    assert!(
+        matches!(
+            got,
+            Ok(super::EndReport {
+                exited: 2,
+                ref services_left,
+            }) if services_left.is_empty()
+        ),
+        "{got:?}"
+    );
+    assert!(!second.release_and_wait().success());
+    assert!(!first.release_and_wait().success());
+}
+
+/// A service the Restart Manager lists as using the image is left running, and the report names it; the other
+/// processes are ended.
+#[skuld::test]
+fn a_service_using_the_image_is_left_running_and_named() {
+    let mut service = EchoChild::spawn();
+    let mut running = EchoChild::spawn();
+    let service_exit = exit_of(&service);
+    let mut listing = entries(&[&service, &running]);
+    listing[0].ApplicationType = RmService;
+
+    let got = end_processes_listed_by(&mut users_from(Listed(listing)), Vec::new());
+
+    assert!(
+        !has_exited(&service_exit).expect("state read"),
+        "the service was ended: {got:?}"
+    );
+    match got {
+        Ok(report) => assert_eq!(report.services_left, [service.pid()], "{report:?}"),
+        other => panic!("the pass failed: {other:?}"),
+    }
+    assert!(
+        !running.release_and_wait().success(),
+        "the process beside the service was not ended"
+    );
+    assert!(service.release_and_wait().success(), "the service was ended");
+}
+
 // A process's access list binds only a caller without privileges: an elevated runner's debug privilege opens the
 // process whatever the list says, and its backup privilege lists a folder that denies it. So each pass over such a
 // process or folder runs on `util::dir::testing::as_unprivileged_thread`.

@@ -150,8 +150,8 @@ written during the run or recorded that it lost some.
 
 Four more installs each uninstall with the dashboard open ({src}`msi-installer/tests/installed/test_uninstall.py`): the
 one `LaunchApp` opened, or one the installing user opened by hand, not elevated, through `gsudo`; each with Restart
-Manager off and on. A case fails if any `hole.exe` runs after the uninstall. The other modules kill the app after their
-install, so their uninstalls do not see it.
+Manager off and on. A case fails if any `hole.exe` runs after the uninstall, or if `EndProcesses` did not run or did not
+log that it ended every process it should.
 
 ```{warning}
 This installs Hole system-wide on the machine you run it on. Use a throwaway machine or virtual machine, not the one you
