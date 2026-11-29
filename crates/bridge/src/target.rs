@@ -569,8 +569,8 @@ pub enum SessionEvent {
     /// target moves because the user asked, never because teardown
     /// succeeded or failed).
     UserStopped,
-    /// The system gave up on the target: an unexpected session death
-    /// observed by a health check.
+    /// The system gave up on the target: a session died and was not, or could not be, restarted (its proxy or
+    /// plugin died, or its restart after a lost TUN device failed).
     GaveUp,
     /// An update cutover: the new bridge process is expected to adopt this
     /// same target immediately, so it must survive across the restart.
@@ -583,6 +583,10 @@ pub enum SessionEvent {
     /// asked for reconnect-on-boot never authorised a disconnect just
     /// because the machine is rebooting.
     ProcessExiting,
+    /// The session's TUN device was lost under it (the OS restarted or deleted
+    /// the adapter) while the proxy and plugin still ran. The session is torn
+    /// down and started again, so the target stays.
+    TunnelLost,
 }
 
 impl SessionEvent {
@@ -604,6 +608,26 @@ impl SessionEvent {
             | SessionEvent::CutoverRestart
             | SessionEvent::Blipped
             | SessionEvent::ProcessExiting => false,
+            // The session is about to start again; a restart that fails records its own reason.
+            SessionEvent::TunnelLost => false,
+        }
+    }
+
+    /// Whether the session this event tore down starts again at once
+    /// (`ProxyManager::settle_death`).
+    pub fn restarts_session(self) -> bool {
+        match self {
+            SessionEvent::TunnelLost => true,
+            // The user asked for the session to end.
+            SessionEvent::UserStopped => false,
+            // The session is given up on, not restarted.
+            SessionEvent::GaveUp => false,
+            // The next bridge starts it.
+            SessionEvent::CutoverRestart => false,
+            // The caller that blipped it starts it (`reload`'s slow path).
+            SessionEvent::Blipped => false,
+            // The bridge is exiting.
+            SessionEvent::ProcessExiting => false,
         }
     }
 }
@@ -631,6 +655,7 @@ pub fn target_after(current: Target, ev: SessionEvent) -> Target {
         (current, SessionEvent::CutoverRestart) => current,
         (current, SessionEvent::Blipped) => current,
         (current, SessionEvent::ProcessExiting) => current,
+        (current, SessionEvent::TunnelLost) => current,
     }
 }
 

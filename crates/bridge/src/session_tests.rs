@@ -96,13 +96,13 @@ impl Drop for EndedFlag {
 /// lives: the guard's `Drop` is the moment the task is gone.
 fn endless_chain(guard: impl Send + 'static, cancel: CancellationToken) -> crate::proxy::plugin::PluginChain {
     let stop = cancel.clone();
-    let handle = tokio::spawn(async move {
+    let task = async move {
         let _guard = guard;
         stop.cancelled().await;
         garter::Result::Ok(())
-    });
+    };
     crate::proxy::plugin::PluginChain::over_task_for_test(
-        handle,
+        task,
         cancel,
         crate::proxy::config::BundledPlugin::for_test("v2ray-plugin", std::env::temp_dir().join("ex-ray")),
     )
@@ -163,15 +163,13 @@ fn teardown_runs_each_phase_once_in_release_order() {
         let device_closed = Arc::new(AtomicBool::new(false));
         let mut session = TestSession::empty();
         session.dns = Some(applied_dns(&m.dns).await);
-        session.dispatcher = Some(crate::dispatcher::dispatcher_tests::build_dispatcher_over_cancel(
-            |cancel| {
-                let closed = EndedFlag(Arc::clone(&device_closed));
-                async move {
-                    let _closed = closed;
-                    cancel.cancelled().await;
-                }
-            },
-        ));
+        session.dispatcher = Some(crate::test_support::mock_tunnel::dispatcher_over(|cancel| {
+            let closed = EndedFlag(Arc::clone(&device_closed));
+            async move {
+                let _closed = closed;
+                cancel.cancelled().await;
+            }
+        }));
         session.expect_plugins(m.dir.path().to_path_buf());
         session.hold_plugin_chain(endless_chain(
             EndedFlag(Arc::clone(&chain_ended)),
@@ -284,15 +282,13 @@ async fn session_logging_releases(m: &Mocks) -> (TestSession, Pin<Box<dyn Future
     let mut session = TestSession::empty();
     session.dns = Some(applied_dns(&m.dns).await);
     // Dropping the dispatcher cancels its driver and waits for it, so the driver's own drop is the dispatcher's.
-    session.dispatcher = Some(crate::dispatcher::dispatcher_tests::build_dispatcher_over_cancel(
-        |cancel| {
-            let logged = LoggedDrop(Arc::clone(&log), "dispatcher");
-            async move {
-                let _logged = logged;
-                cancel.cancelled().await;
-            }
-        },
-    ));
+    session.dispatcher = Some(crate::test_support::mock_tunnel::dispatcher_over(|cancel| {
+        let logged = LoggedDrop(Arc::clone(&log), "dispatcher");
+        async move {
+            let _logged = logged;
+            cancel.cancelled().await;
+        }
+    }));
     session.expect_plugins(m.dir.path().to_path_buf());
     session.hold_plugin_chain(endless_chain((), chain_cancel));
     session.proxy = Some(running_proxy(&m.proxy).await);

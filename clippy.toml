@@ -4,8 +4,8 @@ reason = "Must call sender.ready().await before send_request() (tower::Service c
 
 # Bridge trait-contract enforcement ------------------------------------------------------------------------------------
 #
-# The `Proxy` and `Routing` traits are the only sanctioned entry points
-# for spawning tunnels and mutating host routing tables. Direct calls to
+# The `Proxy`, `Routing` and `Tunnel` traits are the only sanctioned entry points
+# for spawning tunnels, mutating host routing tables and opening TUN devices. Direct calls to
 # the underlying free functions / constructors bypass mock-based test
 # isolation (unit tests would shell out to real `netsh`, corrupting
 # loopback state on Windows CI runners). Legitimate callers
@@ -14,6 +14,10 @@ reason = "Must call sender.ready().await before send_request() (tower::Service c
 [[disallowed-methods]]
 path = "tun_engine::routing::setup_routes"
 reason = "Route setup must go through `Routing::install`, so unit tests mock it instead of shelling out to real `netsh` (see the Bridge trait-contract enforcement comment above and docs/contributing/architecture/test-isolation.md). Only `SystemRouting::install` in tun-engine may call this."
+
+[[disallowed-methods]]
+path = "hole_bridge::dispatcher::Dispatcher::new"
+reason = "A TUN device must be opened through `Tunnel::open`, so unit tests hand `ProxyManager` a `MockTunnel` instead of creating a real adapter (docs/contributing/architecture/test-isolation.md). Only `SystemTunnel::open` may call this."
 
 # System tools — spawn by absolute path --------------------------------------------------------------------------------
 #

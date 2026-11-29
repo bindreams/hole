@@ -276,7 +276,11 @@ fn a_persisted_connected_target_reconciles_at_startup_with_no_gui() {
 
         let routing = MockRouting::new(dir.path().to_path_buf());
         let state = routing.state();
-        let pm = ProxyManager::new(MockProxy::new(), routing);
+        let pm = ProxyManager::new(
+            MockProxy::new(),
+            routing,
+            crate::test_support::mock_tunnel::MockTunnel::new(),
+        );
         let proxy = Arc::new(Mutex::new(pm));
 
         reconcile_once(&proxy, &never_cancelled()).await;
@@ -308,7 +312,11 @@ fn a_persisted_off_target_starts_nothing() {
 
         let routing = MockRouting::new(dir.path().to_path_buf());
         let state = routing.state();
-        let pm = ProxyManager::new(MockProxy::new(), routing);
+        let pm = ProxyManager::new(
+            MockProxy::new(),
+            routing,
+            crate::test_support::mock_tunnel::MockTunnel::new(),
+        );
         let proxy = Arc::new(Mutex::new(pm));
 
         reconcile_once(&proxy, &never_cancelled()).await;
@@ -345,7 +353,11 @@ fn startup_recovery_runs_before_reconciliation() {
         let routing = MockRouting::new(dir.path().to_path_buf());
         let state = routing.state();
         *state.cover_presence.lock().unwrap() = CoverPresence::Recorded;
-        let pm = ProxyManager::new(MockProxy::new(), routing);
+        let pm = ProxyManager::new(
+            MockProxy::new(),
+            routing,
+            crate::test_support::mock_tunnel::MockTunnel::new(),
+        );
         let proxy = Arc::new(Mutex::new(pm));
 
         // The exact call `route_recovery::recover_and_record` makes on its
@@ -391,7 +403,11 @@ fn reconcile_once_honours_a_do_not_connect_startup_preference() {
         .unwrap();
 
         let routing = MockRouting::new(dir.path().to_path_buf());
-        let pm = ProxyManager::new(MockProxy::new(), routing);
+        let pm = ProxyManager::new(
+            MockProxy::new(),
+            routing,
+            crate::test_support::mock_tunnel::MockTunnel::new(),
+        );
         let proxy = Arc::new(Mutex::new(pm));
 
         reconcile_once(&proxy, &never_cancelled()).await;
@@ -428,7 +444,11 @@ fn reconcile_once_honours_an_always_connect_startup_preference_with_a_candidate(
         .unwrap();
 
         let routing = MockRouting::new(dir.path().to_path_buf());
-        let pm = ProxyManager::new(MockProxy::new(), routing);
+        let pm = ProxyManager::new(
+            MockProxy::new(),
+            routing,
+            crate::test_support::mock_tunnel::MockTunnel::new(),
+        );
         let proxy = Arc::new(Mutex::new(pm));
 
         reconcile_once(&proxy, &never_cancelled()).await;
@@ -680,7 +700,11 @@ fn a_cancelled_boot_reconcile_abandons_the_start() {
         target_records::save(dir.path(), &connectable(), None).unwrap();
 
         let routing = MockRouting::new(dir.path().to_path_buf());
-        let pm = ProxyManager::new(MockProxy::new(), routing);
+        let pm = ProxyManager::new(
+            MockProxy::new(),
+            routing,
+            crate::test_support::mock_tunnel::MockTunnel::new(),
+        );
         let proxy = Arc::new(Mutex::new(pm));
 
         // Shutdown arrived before reconciliation reached the start — the
@@ -753,9 +777,21 @@ fn teardown_disposition_is_exhaustive_over_events() {
         // target with the intent on is held, not released.
         (SessionEvent::GaveUp, CoverPresence::Live, &connected, D::KeepEngaged),
         (SessionEvent::Blipped, CoverPresence::Live, &connected, D::KeepEngaged),
+        (
+            SessionEvent::TunnelLost,
+            CoverPresence::Live,
+            &connected,
+            D::KeepEngaged,
+        ),
         // ...and the same events release once the target no longer authorises it.
         (SessionEvent::GaveUp, CoverPresence::Live, &Target::Off, D::ReleaseNow),
         (SessionEvent::Blipped, CoverPresence::Live, &Target::Off, D::ReleaseNow),
+        (
+            SessionEvent::TunnelLost,
+            CoverPresence::Live,
+            &Target::Off,
+            D::ReleaseNow,
+        ),
     ];
     for (event, presence, target, expected) in table {
         assert_eq!(
@@ -775,6 +811,7 @@ fn teardown_disposition_is_exhaustive_over_events() {
         SessionEvent::ProcessExiting,
         SessionEvent::GaveUp,
         SessionEvent::Blipped,
+        SessionEvent::TunnelLost,
     ] {
         assert_eq!(
             teardown_cover_disposition(event, Intent::Off, CoverPresence::Live, &connected),
@@ -1084,7 +1121,11 @@ fn a_failed_boot_connect_leaves_the_host_reachable() {
 
         let routing = MockRouting::new(dir.path().to_path_buf());
         let state = routing.state();
-        let pm = ProxyManager::new(MockProxy::failing_start(), routing);
+        let pm = ProxyManager::new(
+            MockProxy::failing_start(),
+            routing,
+            crate::test_support::mock_tunnel::MockTunnel::new(),
+        );
         let proxy = Arc::new(Mutex::new(pm));
 
         reconcile_once(&proxy, &never_cancelled()).await;
@@ -1109,7 +1150,11 @@ async fn a_failed_boot_connect_logs_the_cause_chain() {
     let dir = tempfile::tempdir().unwrap();
     target_records::save(dir.path(), &connectable(), None).unwrap();
     let routing = MockRouting::failing_gateway(dir.path().to_path_buf());
-    let pm = ProxyManager::new(MockProxy::new(), routing);
+    let pm = ProxyManager::new(
+        MockProxy::new(),
+        routing,
+        crate::test_support::mock_tunnel::MockTunnel::new(),
+    );
     let proxy = Arc::new(Mutex::new(pm));
 
     let writer = garter::test_utils::WaitableWriter::new();

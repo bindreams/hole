@@ -5,11 +5,9 @@ use hole_common::protocol::{StatusResponse, ROUTE_STATUS};
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
-use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use tokio::io::AsyncBufReadExt as _;
-use tokio::task::JoinHandle;
 use tun_engine::gateway::{GatewayInfo, NextHop};
 use tun_engine::routing::{InstallResult, InstalledRoutes, RoutedFamilies, RoutesInstalled, Routing};
 use tun_engine::{RoutingError, TunIdentity};
@@ -95,36 +93,26 @@ struct StubProxy;
 impl Proxy for StubProxy {
     type Running = StubRunning;
     async fn start(&self, _config: shadowsocks_service::config::Config) -> Result<StubRunning, ProxyError> {
-        Ok(StubRunning {
-            handle: Some(tokio::spawn(async { std::future::pending::<io::Result<()>>().await })),
-        })
+        let (notice, ended) = crate::ended::notice();
+        Ok(StubRunning { _notice: notice, ended })
     }
 }
 
+/// Runs until stopped or dropped: the notice goes with it.
 struct StubRunning {
-    handle: Option<JoinHandle<io::Result<()>>>,
+    _notice: crate::ended::EndNotice,
+    ended: crate::ended::Ended,
 }
 
 impl RunningProxy for StubRunning {
-    fn is_alive(&self) -> bool {
-        self.handle.as_ref().is_some_and(|h| !h.is_finished())
+    fn ended(&self) -> crate::ended::Ended {
+        self.ended.clone()
     }
-    async fn stop(mut self) -> Result<(), ProxyError> {
-        if let Some(h) = self.handle.take() {
-            h.abort();
-        }
+    async fn stop(self) -> Result<(), ProxyError> {
         Ok(())
     }
     fn traffic_totals(&self) -> TrafficTotals {
         TrafficTotals::default()
-    }
-}
-
-impl Drop for StubRunning {
-    fn drop(&mut self) {
-        if let Some(h) = self.handle.take() {
-            h.abort();
-        }
     }
 }
 
@@ -254,6 +242,7 @@ fn foreground_run_accepts_ipc_and_shuts_down() {
             let proxy = std::sync::Arc::new(tokio::sync::Mutex::new(ProxyManager::new(
                 StubProxy,
                 StubRouting::new(state_dir),
+                crate::test_support::mock_tunnel::MockTunnel::new(),
             )));
             let proxy_shutdown = std::sync::Arc::clone(&proxy);
 

@@ -7,6 +7,7 @@ pub mod dispatcher;
 pub mod dns;
 pub mod dns_state;
 pub mod drop_sink;
+pub mod ended;
 pub mod endpoint;
 pub mod filter;
 pub mod foreground;
@@ -34,6 +35,8 @@ pub mod service_start;
 pub mod service_stop;
 pub(crate) mod session;
 pub mod socket;
+pub(crate) mod start_cancel;
+pub(crate) mod supervisor;
 pub mod target;
 
 // Cross-cutting test helpers. Deviates from the sibling `foo_tests.rs`

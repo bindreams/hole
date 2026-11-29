@@ -3,6 +3,7 @@
 
 use std::cell::Cell;
 
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER};
 use windows::Win32::Networking::WinSock::IpDadStateInvalid;
 
 use super::*;
@@ -47,8 +48,11 @@ fn classify_create_tolerates_absent_stack_and_existing_address() {
         classify_create(ERROR_NOT_SUPPORTED),
         CreateVerdict::StackAbsent
     ));
-    match classify_create(ERROR_NOT_FOUND) {
-        CreateVerdict::Failed(code) => assert_eq!(code, ERROR_NOT_FOUND),
+    for code in [ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND] {
+        assert_eq!(classify_create(code), CreateVerdict::InterfaceGone(code));
+    }
+    match classify_create(ERROR_INVALID_PARAMETER) {
+        CreateVerdict::Failed(code) => assert_eq!(code, ERROR_INVALID_PARAMETER),
         other => panic!("an unrecognised code must be fatal and carry itself, got {other:?}"),
     }
 }
@@ -96,11 +100,11 @@ fn an_unsupported_create_reports_the_stack_absent() {
 /// here". That separation is what the wait exists for.
 #[skuld::test]
 fn a_failed_create_is_fatal() {
-    match assign_with(42, test_cidr(), || Appearance::Appeared, |_row| ERROR_NOT_FOUND).unwrap_err() {
+    match assign_with(42, test_cidr(), || Appearance::Appeared, |_row| ERROR_INVALID_PARAMETER).unwrap_err() {
         DeviceError::Ipv6Assign { index, message } => {
             assert_eq!(index, 42);
             assert!(
-                message.contains(&ERROR_NOT_FOUND.0.to_string()),
+                message.contains(&ERROR_INVALID_PARAMETER.0.to_string()),
                 "the Win32 code survives into the message: {message}"
             );
         }
@@ -147,4 +151,28 @@ fn an_appeared_interface_creates_the_address_once() {
     assert_eq!(verdict, Assigned::Address);
     assert_eq!(calls.get(), 1);
     assert_eq!(dad.get(), IpDadStatePreferred, "the address is never tentative");
+}
+
+/// A create on an interface the adapter's deletion took away is the device's loss, not the step's failure: the build
+/// held the adapter, so nothing but its deletion makes the interface go.
+#[skuld::test]
+fn a_create_on_a_deleted_interface_is_the_device_lost() {
+    for code in [ERROR_FILE_NOT_FOUND, ERROR_NOT_FOUND] {
+        let err = assign_with(42, test_cidr(), || Appearance::Appeared, |_row| code).unwrap_err();
+        let DeviceError::Lost(inner) = &err else {
+            panic!("{code:?}: expected Lost, got {err:?}");
+        };
+        assert!(
+            matches!(**inner, DeviceError::Ipv6Assign { index: 42, .. }),
+            "{code:?}: got {inner:?}"
+        );
+    }
+}
+
+/// The LUID of an index no interface has: Windows answers `ERROR_FILE_NOT_FOUND`, as B2 measured for a deleted
+/// adapter's index (5 of 5), so the conversion reads as the device's loss.
+#[skuld::test]
+fn the_luid_of_an_index_no_interface_has_is_the_device_lost() {
+    let err = luid_for(u32::MAX).unwrap_err();
+    assert!(matches!(err, DeviceError::Lost(_)), "got {err:?}");
 }

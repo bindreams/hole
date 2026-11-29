@@ -172,6 +172,13 @@ pub enum DeviceError {
     /// reserved sentinel — when no interface index could be derived at all.
     #[error("IPv6 address assignment failed on interface {index}: {message}")]
     Ipv6Assign { index: u32, message: String },
+    /// The created device's OS interface index could not be read, or is not a real one.
+    #[error("the TUN's interface index could not be read: {message}")]
+    InterfaceIndex { message: String },
+    /// A step after the device was created answered that its interface is gone: the adapter was deleted while the
+    /// build held it. Holds the step's own error.
+    #[error("the TUN device was deleted while it was being set up: {0}")]
+    Lost(#[source] Box<DeviceError>),
 }
 
 /// Errors surfaced by the `engine` module.

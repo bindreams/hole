@@ -181,6 +181,16 @@ pub enum CoverDisposition {
     KeepEngaged,
 }
 
+impl CoverDisposition {
+    /// Whether a cover settled this way is still in force afterwards.
+    pub fn keeps_the_cover(self) -> bool {
+        match self {
+            CoverDisposition::ReleaseNow => false,
+            CoverDisposition::KeepEngaged => true,
+        }
+    }
+}
+
 /// Decide a torn-down session's cover fate from the CAUSE of the teardown.
 ///
 /// Exhaustive over [`SessionEvent`] with no wildcard, so a new variant cannot
@@ -215,6 +225,12 @@ pub fn teardown_cover_disposition(
                 CoverStep::Hold | CoverStep::Engage => CoverDisposition::KeepEngaged,
             }
         }
+        // The session restarts toward the unchanged target, so its lockdown block stays across the gap when
+        // `cover_step` holds it.
+        SessionEvent::TunnelLost => match cover_step(intent, presence, target) {
+            CoverStep::Release => CoverDisposition::ReleaseNow,
+            CoverStep::Hold | CoverStep::Engage => CoverDisposition::KeepEngaged,
+        },
     }
 }
 
@@ -243,6 +259,9 @@ pub fn transient_cover_disposition(event: SessionEvent) -> CoverDisposition {
         SessionEvent::CutoverRestart => CoverDisposition::KeepEngaged,
         SessionEvent::Blipped => CoverDisposition::KeepEngaged,
         SessionEvent::UserStopped | SessionEvent::GaveUp | SessionEvent::ProcessExiting => CoverDisposition::ReleaseNow,
+        // Raised only over a running session, so no transient cover is held when it arrives; were one held, a
+        // restart follows at once, as for `Blipped`.
+        SessionEvent::TunnelLost => CoverDisposition::KeepEngaged,
     }
 }
 

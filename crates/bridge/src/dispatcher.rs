@@ -6,7 +6,9 @@
 //! just hands it a prepared Device + Router and drives the engine's run
 //! loop on a background task.
 
+use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -45,11 +47,82 @@ pub enum DriverExit {
 /// of a flattened `io::Error` whose type information is already gone.
 #[derive(Debug, thiserror::Error)]
 pub enum DispatcherStartError {
+    /// Never [`DeviceError::Lost`](tun_engine::DeviceError::Lost): the `From` impl makes that one
+    /// [`DeviceLost`](Self::DeviceLost).
     #[error("{0}")]
-    Device(#[from] tun_engine::DeviceError),
+    Device(tun_engine::DeviceError),
+    /// The adapter was deleted while the open held it: a step answered that its interface is gone. Holds the step's
+    /// own error. The start runs again.
+    #[error("the TUN device was deleted while it was being set up: {0}")]
+    DeviceLost(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("{0}")]
     Io(#[from] std::io::Error),
 }
+
+impl From<tun_engine::DeviceError> for DispatcherStartError {
+    fn from(e: tun_engine::DeviceError) -> Self {
+        match e {
+            tun_engine::DeviceError::Lost(step) => Self::DeviceLost(step),
+            e => Self::Device(e),
+        }
+    }
+}
+
+// Tunnel ==============================================================================================================
+
+/// What a start hands [`Tunnel::open`]: the inputs the engine's router is built from.
+pub struct TunnelSpec {
+    /// SS SOCKS5 listen port on 127.0.0.1.
+    pub local_port: u16,
+    /// Upstream interface index for bypass sockets.
+    pub iface_index: u32,
+    /// Whether the upstream has IPv6.
+    pub ipv6_available: bool,
+    /// Human-readable plugin identifier, for diagnostic logs.
+    pub plugin_name: Option<String>,
+    /// Whether the plugin carries UDP. When `false`, the router drops UDP flows whose rule resolved to `Proxy`
+    /// instead of falling back to the clear-text bypass (privacy invariant).
+    pub plugin_supports_udp: bool,
+    pub rules: RuleSet,
+    /// The in-tunnel DNS interceptor, `Some` whenever DNS is enabled: the router diverts UDP/53 flows to it.
+    pub local_dns_endpoint: Option<LocalDnsEndpoint>,
+}
+
+impl TunnelSpec {
+    pub(crate) fn into_router(self) -> Arc<HoleRouter> {
+        let proxy_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), self.local_port);
+        Arc::new(HoleRouter::with_local_dns(
+            Socks5Endpoint::new(proxy_addr, self.plugin_name, self.plugin_supports_udp),
+            InterfaceEndpoint::new(self.iface_index, self.ipv6_available),
+            LoggingDropSink::new(),
+            self.local_dns_endpoint,
+            self.rules,
+        ))
+    }
+}
+
+/// What [`Tunnel::open`] returns.
+pub type OpenFuture<'a> = Pin<Box<dyn Future<Output = Result<Option<Dispatcher>, DispatcherStartError>> + Send + 'a>>;
+
+/// The TUN device and the engine over it: the seam beside `Proxy`, `Routing` and `Dns`
+/// (docs/contributing/architecture/test-isolation.md).
+pub trait Tunnel: Send + Sync {
+    /// Open a device and start its engine. `Ok(None)` when `cancel` fired while the device was being built;
+    /// [`DispatcherStartError::DeviceLost`] when the adapter was deleted while the open held it.
+    fn open<'a>(&'a self, spec: TunnelSpec, cancel: &'a CancellationToken) -> OpenFuture<'a>;
+}
+
+/// The production [`Tunnel`]: a real device through [`Dispatcher::new`].
+pub struct SystemTunnel;
+
+impl Tunnel for SystemTunnel {
+    fn open<'a>(&'a self, spec: TunnelSpec, cancel: &'a CancellationToken) -> OpenFuture<'a> {
+        #[allow(clippy::disallowed_methods)] // the one sanctioned caller; see clippy.toml
+        Box::pin(Dispatcher::new(spec, cancel))
+    }
+}
+
+// Dispatcher ==========================================================================================================
 
 /// Awaits `handle` in place and classifies how the driver task ended. No
 /// bound: `Driver::run` observes its cancellation token at every await
@@ -77,6 +150,8 @@ pub struct Dispatcher {
     /// drain the task rather than detaching it.
     driver_handle: Option<JoinHandle<()>>,
     driver_abort: AbortHandle,
+    /// The end of the engine task.
+    ended: crate::ended::Ended,
     /// Panics in debug builds if dropped without an awaited `shutdown()`.
     /// See `SystemDnsApplied` for the same discipline.
     bomb: drop_bomb::DebugDropBomb,
@@ -89,115 +164,19 @@ pub struct Dispatcher {
 }
 
 impl Dispatcher {
-    /// Create and start the dispatcher.
+    /// Create and start the dispatcher over a new TUN device.
     ///
-    /// - `local_port`: SS SOCKS5 listen port on 127.0.0.1.
-    /// - `iface_index`: upstream interface index for bypass sockets.
-    /// - `ipv6_available`: whether the upstream has IPv6.
-    /// - `plugin_name`: optional human-readable plugin identifier, for
-    ///   diagnostic logs. Kept adjacent to `plugin_supports_udp` — both
-    ///   describe the plugin.
-    /// - `plugin_supports_udp`: whether the configured plugin can carry
-    ///   UDP through the SS tunnel. When `false`, the router's cascade
-    ///   drops UDP flows whose rule resolved to `Proxy` instead of
-    ///   falling back to the clear-text bypass (privacy invariant).
-    /// - `rules`: compiled filter rules.
-    /// - `local_dns_endpoint`: optional in-tunnel DNS interceptor. When
-    ///   `Some`, the router diverts UDP/53 flows to it. Callers pass
-    ///   `Some` whenever DNS is enabled (and not SocksOnly mode).
-    /// - `cancel`: the start's cancel token. `Ok(None)` means it fired while
-    ///   the device was being built; the half-built device is dropped on the
-    ///   blocking thread that owns it, releasing the adapter.
-    // Every parameter is an independent start-time input; bundling them into a
-    // struct adds more noise than the warning.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn new(
-        local_port: u16,
-        iface_index: u32,
-        ipv6_available: bool,
-        plugin_name: Option<String>,
-        plugin_supports_udp: bool,
-        rules: RuleSet,
-        local_dns_endpoint: Option<LocalDnsEndpoint>,
-        cancel: &CancellationToken,
-    ) -> Result<Option<Self>, DispatcherStartError> {
-        // Open the TUN device.
-        let v4_cidr = TUN_SUBNET
-            .parse()
-            .expect("TUN_SUBNET is a hard-coded valid CIDR string");
-        let v6_cidr: smoltcp::wire::Ipv6Cidr = TUN_SUBNET6
-            .parse()
-            .expect("TUN_SUBNET6 is a hard-coded valid CIDR string");
-
-        let built = build_or_cancel(cancel, move || {
-            Device::build(|c: &mut MutDeviceConfig| {
-                // On macOS the `tun` crate rejects any `Requested` name that
-                // doesn't already have the kernel's own `utunN` shape, so asking
-                // for the fixed `WINDOWS_TUN_ALIAS` there fails before Full mode
-                // can start. `KernelAssigned` instead asks the driver for the
-                // next free `utunN` and reads the real name back via
-                // `Device::identity` (docs/contributing/architecture/tun-device.md).
-                #[cfg(target_os = "macos")]
-                {
-                    c.tun_name = TunName::KernelAssigned;
-                }
-                #[cfg(target_os = "windows")]
-                {
-                    c.tun_name = WINDOWS_TUN_ALIAS.into();
-                }
-                c.mtu = 1400;
-                c.ipv4 = Some(v4_cidr);
-                c.ipv6 = Some(v6_cidr);
-            })
-        })
-        .await;
+    /// `cancel` is the start's cancel token. `Ok(None)` means it fired while the device was being built; the
+    /// half-built device is dropped on the blocking thread that owns it, releasing the adapter.
+    pub async fn new(spec: TunnelSpec, cancel: &CancellationToken) -> Result<Option<Self>, DispatcherStartError> {
+        let built = build_or_cancel(cancel, || Device::build(configure_tunnel_device)).await;
         let Some(device) = built else {
             return Ok(None);
         };
         let device = device?;
 
-        // Give hole-tun the lowest possible interface metric so Windows
-        // prefers whatever resolver Hole advertises over the physical
-        // adapter's (the confining half is `tun_engine::dns_confine`).
-        // IPv4 absence is fatal: a v4 row must exist for an adapter that was
-        // just created. IPv6 absence is logged and accepted: the expected cause
-        // is the device's `Ipv6StackAbsent` verdict (see `tun_engine::net::metric`'s
-        // module doc); the other is a row that vanished after the address was
-        // assigned. The logged verdict tells them apart.
         #[cfg(target_os = "windows")]
-        {
-            use tun_engine::net::metric::{set_interface_metric, Family, MetricOutcome, TUNNEL_INTERFACE_METRIC};
-            let luid = device.identity().luid();
-            match set_interface_metric(luid, TUNNEL_INTERFACE_METRIC, Family::V4) {
-                Ok(MetricOutcome::Applied) => {}
-                Ok(MetricOutcome::NoInterfaceRow) => {
-                    return Err(
-                        std::io::Error::other("hole-tun has no IPv4 interface row immediately after creation").into(),
-                    );
-                }
-                Err(e) => {
-                    return Err(
-                        std::io::Error::other(format!("failed to set hole-tun's IPv4 interface metric: {e}")).into(),
-                    );
-                }
-            }
-            match set_interface_metric(luid, TUNNEL_INTERFACE_METRIC, Family::V6) {
-                Ok(MetricOutcome::Applied) => {}
-                Ok(MetricOutcome::NoInterfaceRow) => {
-                    // `Ipv6StackAbsent` (contested in bindreams/hole#1301) or a row
-                    // that vanished after assignment.
-                    warn!(
-                        verdict = ?device.ipv6_assigned(),
-                        "hole-tun has no IPv6 interface row; IPv6 metric not set"
-                    );
-                }
-                Err(e) => {
-                    return Err(
-                        std::io::Error::other(format!("failed to set hole-tun's IPv6 interface metric: {e}")).into(),
-                    );
-                }
-            }
-        }
+        set_tunnel_metric(&device)?;
 
         // Read BEFORE `Engine::build`: that consumes the device through
         // `Device::into_inner`, which returns only the `AsyncDevice` and the
@@ -207,18 +186,9 @@ impl Dispatcher {
         // Captured BEFORE `Engine::build` consumes `device` below.
         let identity = device.identity().clone();
 
-        // Build the two endpoints, the drop sink, and the HoleRouter.
-        let proxy_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), local_port);
-        let proxy = Socks5Endpoint::new(proxy_addr, plugin_name, plugin_supports_udp);
-        let bypass = InterfaceEndpoint::new(iface_index, ipv6_available);
-        let drops = LoggingDropSink::new();
-        let router = Arc::new(HoleRouter::with_local_dns(
-            proxy,
-            bypass,
-            drops,
-            local_dns_endpoint,
-            rules,
-        ));
+        let local_port = spec.local_port;
+        let iface_index = spec.iface_index;
+        let router = spec.into_router();
 
         // Build the engine. DNS queries traverse the tunnel like any other
         // traffic (no DnsInterceptor), and names are recovered from TLS/HTTP
@@ -227,29 +197,48 @@ impl Dispatcher {
         let engine = Engine::build(device, router_for_engine, |_c| {})
             .map_err(|e| std::io::Error::other(format!("failed to build engine: {e}")))?;
 
-        // Cancellation token drives shutdown.
+        let dispatcher = Self::spawn(router, identity, ipv6_assigned, |cancel| engine.run(cancel));
+        debug!("Dispatcher started (local_port={local_port}, iface_index={iface_index})");
+        Ok(Some(dispatcher))
+    }
+
+    /// Run `driver` as this dispatcher's engine task, handed the dispatcher's own cancel token. [`Self::new`] runs
+    /// the engine through it.
+    pub(crate) fn spawn<F: Future<Output = ()> + Send + 'static>(
+        router: Arc<HoleRouter>,
+        identity: TunIdentity,
+        ipv6_assigned: Option<Assigned>,
+        driver: impl FnOnce(CancellationToken) -> F,
+    ) -> Self {
         #[allow(clippy::disallowed_methods)]
         // Dispatcher owns its own subsystem cancel scope (tied to its lifecycle, not the start-cancel). See clippy.toml CancellationToken::new rule.
         let subsystem_cancel = CancellationToken::new();
-        let cancel_for_driver = subsystem_cancel.clone();
-        let driver_handle = tokio::spawn(async move {
-            engine.run(cancel_for_driver).await;
-        });
+        let (driver, ended) = crate::ended::watched(driver(subsystem_cancel.clone()));
+        let driver_handle = tokio::spawn(driver);
         let driver_abort = driver_handle.abort_handle();
-
-        debug!("Dispatcher started (local_port={local_port}, iface_index={iface_index})");
-
-        Ok(Some(Self {
+        Self {
             router,
             cancel: subsystem_cancel,
             driver_handle: Some(driver_handle),
             driver_abort,
+            ended,
             bomb: drop_bomb::DebugDropBomb::new(
                 "Dispatcher dropped without shutdown().await — the wintun adapter handle may leak",
             ),
             ipv6_assigned,
             identity,
-        }))
+        }
+    }
+
+    /// The end of the engine task. It ends on its own when the device fails under it (a read error, a closed
+    /// device), and after [`Self::shutdown`].
+    pub(crate) fn ended(&self) -> crate::ended::Ended {
+        self.ended.clone()
+    }
+
+    /// Whether the engine task is still running: [`Self::ended`], read now.
+    pub fn is_running(&self) -> bool {
+        !self.ended.has_ended()
     }
 
     /// What the OS TUN interface ended up holding for [`TUN_SUBNET6`]; `None`
@@ -316,6 +305,90 @@ impl Dispatcher {
         self.bomb.defuse();
         debug!("Dispatcher shutdown complete");
         exit
+    }
+}
+
+/// The TUN device every start opens.
+fn configure_tunnel_device(c: &mut MutDeviceConfig) {
+    // On macOS the `tun` crate rejects any `Requested` name that
+    // doesn't already have the kernel's own `utunN` shape, so asking
+    // for the fixed `WINDOWS_TUN_ALIAS` there fails before Full mode
+    // can start. `KernelAssigned` instead asks the driver for the
+    // next free `utunN` and reads the real name back via
+    // `Device::identity` (docs/contributing/architecture/tun-device.md).
+    #[cfg(target_os = "macos")]
+    {
+        c.tun_name = TunName::KernelAssigned;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        c.tun_name = WINDOWS_TUN_ALIAS.into();
+    }
+    c.mtu = 1400;
+    c.ipv4 = Some(
+        TUN_SUBNET
+            .parse()
+            .expect("TUN_SUBNET is a hard-coded valid CIDR string"),
+    );
+    c.ipv6 = Some(
+        TUN_SUBNET6
+            .parse()
+            .expect("TUN_SUBNET6 is a hard-coded valid CIDR string"),
+    );
+}
+
+/// Give hole-tun the lowest possible interface metric so Windows prefers whatever resolver Hole advertises over the
+/// physical adapter's (the confining half is `tun_engine::dns_confine`). Each family's answer goes through
+/// [`metric_step`] while `device` is still held.
+#[cfg(target_os = "windows")]
+fn set_tunnel_metric(device: &Device) -> Result<(), DispatcherStartError> {
+    use tun_engine::net::metric::{set_interface_metric, Family, TUNNEL_INTERFACE_METRIC};
+    let luid = device.identity().luid();
+    for family in [Family::V4, Family::V6] {
+        let outcome = set_interface_metric(luid, TUNNEL_INTERFACE_METRIC, family);
+        metric_step(family, outcome, device.ipv6_assigned())?;
+    }
+    Ok(())
+}
+
+/// What one family's metric `outcome` means for the start. A missing row is the step's own answer that the adapter is
+/// gone, [`DispatcherStartError::DeviceLost`], for IPv4 always: a v4 row exists on any adapter just created. For IPv6
+/// the build's recorded `verdict` decides: over an assigned address the row existed, so it was deleted; with
+/// `Ipv6StackAbsent` the adapter never had one (see `tun_engine::net::metric`'s module doc), which is logged and
+/// accepted. A failed call is the start's failure.
+#[cfg(target_os = "windows")]
+fn metric_step(
+    family: tun_engine::net::metric::Family,
+    outcome: std::io::Result<tun_engine::net::metric::MetricOutcome>,
+    verdict: Option<Assigned>,
+) -> Result<(), DispatcherStartError> {
+    use tun_engine::net::metric::{Family, MetricOutcome};
+    let lost = |row: &str| -> Result<(), DispatcherStartError> {
+        Err(DispatcherStartError::DeviceLost(Box::new(std::io::Error::other(
+            row.to_owned(),
+        ))))
+    };
+    match (family, outcome) {
+        (_, Ok(MetricOutcome::Applied)) => Ok(()),
+        (Family::V4, Ok(MetricOutcome::NoInterfaceRow)) => lost("hole-tun has no IPv4 interface row"),
+        (Family::V6, Ok(MetricOutcome::NoInterfaceRow)) => match verdict {
+            Some(Assigned::Address) => lost("hole-tun has no IPv6 interface row over its assigned address"),
+            Some(Assigned::Ipv6StackAbsent) => {
+                warn!(?verdict, "hole-tun has no IPv6 interface row; IPv6 metric not set");
+                Ok(())
+            }
+            // No address was asked for, so the build recorded nothing to read the row against.
+            None => {
+                warn!("hole-tun has no IPv6 interface row and no IPv6 address was requested; IPv6 metric not set");
+                Ok(())
+            }
+        },
+        (Family::V4, Err(e)) => {
+            Err(std::io::Error::other(format!("failed to set hole-tun's IPv4 interface metric: {e}")).into())
+        }
+        (Family::V6, Err(e)) => {
+            Err(std::io::Error::other(format!("failed to set hole-tun's IPv6 interface metric: {e}")).into())
+        }
     }
 }
 
@@ -397,7 +470,7 @@ impl Drop for Dispatcher {
 
 #[cfg(test)]
 #[path = "dispatcher_tests.rs"]
-pub(crate) mod dispatcher_tests;
+mod dispatcher_tests;
 
 #[cfg(test)]
 #[path = "dispatcher_privileged_tests.rs"]

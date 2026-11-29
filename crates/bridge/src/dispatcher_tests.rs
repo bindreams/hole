@@ -1,48 +1,16 @@
 #![allow(clippy::disallowed_methods)] // fixtures build their own root CancellationToken; see clippy.toml
 
-use std::future::Future;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use tokio::sync::oneshot;
 
 use super::*;
-use crate::drop_sink::LoggingDropSink;
-use crate::endpoint::{InterfaceEndpoint, Socks5Endpoint};
-use crate::filter::rules::RuleSet;
-use crate::hole_router::HoleRouter;
+use crate::test_support::mock_tunnel::dispatcher_over;
 
 /// Builds a `Dispatcher` without a TUN device, backed by a stand-in
 /// "driver" task whose body the caller controls.
 fn build_dispatcher(driver_body: impl Future<Output = ()> + Send + 'static) -> Dispatcher {
-    build_dispatcher_over_cancel(|_| driver_body)
-}
-
-/// [`build_dispatcher`] whose driver body receives the dispatcher's own cancel token, so a body can end exactly when
-/// the dispatcher is told to stop.
-pub(crate) fn build_dispatcher_over_cancel<F: Future<Output = ()> + Send + 'static>(
-    driver_body: impl FnOnce(CancellationToken) -> F,
-) -> Dispatcher {
-    let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1080);
-    let router = Arc::new(HoleRouter::new(
-        Socks5Endpoint::new(addr, None, false),
-        InterfaceEndpoint::new(0, false),
-        LoggingDropSink::new(),
-        RuleSet::default(),
-    ));
-    let cancel = CancellationToken::new();
-    let driver_handle = tokio::spawn(driver_body(cancel.clone()));
-    let driver_abort = driver_handle.abort_handle();
-
-    Dispatcher {
-        router,
-        cancel,
-        driver_handle: Some(driver_handle),
-        driver_abort,
-        bomb: drop_bomb::DebugDropBomb::new("Dispatcher dropped without shutdown().await"),
-        ipv6_assigned: None,
-        identity: tun_engine::TunIdentity::synthetic(0xFEED, "dispatcher-tests-tun"),
-    }
+    dispatcher_over(|_| driver_body)
 }
 
 // drain ===============================================================================================================
@@ -177,4 +145,69 @@ async fn cancel_during_phase_5_preempts_the_device_build() {
 
     // Let the detached blocking thread finish so the runtime can shut down.
     release_tx.send(()).expect("the parked build is still receiving");
+}
+
+// metric_step =========================================================================================================
+
+/// What one family's metric call means for the start, for each answer the OS can give and each verdict the build can
+/// record. A missing row is read off the step's own answer: CI found the IPv4 row gone right after a deletion while the
+/// adapter's alias and LUID still resolved, so no lookup afterwards can tell.
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn metric_step_decides_the_start_from_the_step_and_the_builds_verdict() {
+    use tun_engine::net::metric::{Family, MetricOutcome};
+
+    #[derive(Debug, PartialEq)]
+    enum Expect {
+        Continues,
+        Fails,
+        DeviceLost,
+    }
+    use Assigned::{Address, Ipv6StackAbsent};
+    let failed = || Err(std::io::Error::from_raw_os_error(1168));
+    let rows: [(Family, std::io::Result<MetricOutcome>, Option<Assigned>, Expect); 11] = [
+        (Family::V4, Ok(MetricOutcome::Applied), Some(Address), Expect::Continues),
+        (
+            Family::V4,
+            Ok(MetricOutcome::NoInterfaceRow),
+            Some(Address),
+            Expect::DeviceLost,
+        ),
+        (
+            Family::V4,
+            Ok(MetricOutcome::NoInterfaceRow),
+            Some(Ipv6StackAbsent),
+            Expect::DeviceLost,
+        ),
+        (Family::V4, failed(), Some(Address), Expect::Fails),
+        (Family::V6, Ok(MetricOutcome::Applied), Some(Address), Expect::Continues),
+        // The row existed when the address went in: a deleted adapter, and the start must not go on over it.
+        (
+            Family::V6,
+            Ok(MetricOutcome::NoInterfaceRow),
+            Some(Address),
+            Expect::DeviceLost,
+        ),
+        // A host without an IPv6 stack: logged, and the start goes on.
+        (
+            Family::V6,
+            Ok(MetricOutcome::NoInterfaceRow),
+            Some(Ipv6StackAbsent),
+            Expect::Continues,
+        ),
+        (Family::V6, Ok(MetricOutcome::NoInterfaceRow), None, Expect::Continues),
+        (Family::V6, failed(), Some(Address), Expect::Fails),
+        (Family::V6, failed(), Some(Ipv6StackAbsent), Expect::Fails),
+        (Family::V4, Ok(MetricOutcome::Applied), None, Expect::Continues),
+    ];
+    for (family, outcome, verdict, expect) in rows {
+        let row = format!("{family:?} {outcome:?} {verdict:?}");
+        let got = match metric_step(family, outcome, verdict) {
+            Ok(()) => Expect::Continues,
+            Err(DispatcherStartError::DeviceLost(_)) => Expect::DeviceLost,
+            Err(DispatcherStartError::Io(_)) => Expect::Fails,
+            Err(other) => panic!("{row}: a metric step returns no {other:?}"),
+        };
+        assert_eq!(got, expect, "{row}");
+    }
 }

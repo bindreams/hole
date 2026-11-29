@@ -38,6 +38,7 @@ use windows::Win32::Networking::WinSock::{
 };
 
 use super::Assigned;
+use crate::device::names_a_deleted_interface;
 use crate::error::DeviceError;
 
 #[cfg(test)]
@@ -67,6 +68,8 @@ pub(super) enum Appearance {
 pub(super) enum CreateVerdict {
     Created,
     StackAbsent,
+    /// The interface the row names is gone: the adapter was deleted while the build held it.
+    InterfaceGone(WIN32_ERROR),
     Failed(WIN32_ERROR),
 }
 
@@ -102,6 +105,11 @@ where
     match classify_create(create_addr(&unicast_row(if_index, cidr))) {
         CreateVerdict::Created => Ok(Assigned::Address),
         CreateVerdict::StackAbsent => Ok(Assigned::Ipv6StackAbsent),
+        CreateVerdict::InterfaceGone(code) => Err(DeviceError::Lost(Box::new(assign_error(
+            if_index,
+            "CreateUnicastIpAddressEntry",
+            code,
+        )))),
         CreateVerdict::Failed(code) => Err(assign_error(if_index, "CreateUnicastIpAddressEntry", code)),
     }
 }
@@ -117,8 +125,16 @@ fn luid_for(if_index: u32) -> Result<u64, DeviceError> {
     let mut luid = NET_LUID_LH::default();
     // SAFETY: `luid` is a live out-parameter for the duration of the call.
     let status = unsafe { ConvertInterfaceIndexToLuid(if_index, &mut luid) };
-    if status != NO_ERROR {
-        return Err(assign_error(if_index, "ConvertInterfaceIndexToLuid", status));
+    match status {
+        NO_ERROR => {}
+        code if names_a_deleted_interface(code) => {
+            return Err(DeviceError::Lost(Box::new(assign_error(
+                if_index,
+                "ConvertInterfaceIndexToLuid",
+                code,
+            ))));
+        }
+        code => return Err(assign_error(if_index, "ConvertInterfaceIndexToLuid", code)),
     }
     // SAFETY: `NET_LUID_LH` is a union of two same-sized POD views of one u64.
     Ok(unsafe { luid.Value })
@@ -155,6 +171,7 @@ fn classify_create(status: WIN32_ERROR) -> CreateVerdict {
         // Microsoft's code for "no IPv6 stack on the local computer and an
         // IPv6 address was specified".
         ERROR_NOT_SUPPORTED => CreateVerdict::StackAbsent,
+        other if names_a_deleted_interface(other) => CreateVerdict::InterfaceGone(other),
         other => CreateVerdict::Failed(other),
     }
 }

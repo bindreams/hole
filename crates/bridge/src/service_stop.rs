@@ -44,8 +44,9 @@ use tun_engine::routing::Routing;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum StopPhase {
     /// The Stop (or Shutdown) control has arrived; the main task has not yet
-    /// left whatever it was awaiting, shut the IPC server's connection tasks
-    /// down, and probed the update marker. Reported from the control handler.
+    /// left whatever it was awaiting, waited for the start in flight to end,
+    /// shut the IPC server's connection tasks down, and probed the update
+    /// marker. Reported from the control handler.
     StopRequested,
     /// Wait for the proxy-manager lock.
     AcquireProxy,
@@ -119,7 +120,8 @@ impl StopPhase {
     pub const fn wait_hint(self) -> Duration {
         match self {
             // A startup recovery step that shells out (`netsh`, `route`) can
-            // hold the main task for seconds; so can joining connection tasks.
+            // hold the main task for seconds; so can the teardown of a start in
+            // flight, and joining connection tasks.
             StopPhase::StopRequested => Duration::from_secs(10),
             // Normally immediate: the IPC connection tasks, the lock's holders,
             // are aborted and joined before this phase. The long hint is headroom

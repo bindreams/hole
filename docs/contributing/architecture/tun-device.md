@@ -120,7 +120,8 @@ On Windows, the IPv6 wait expiring (see [above](#windows-wait-for-the-ipv6-half-
 IP Helper failure, in the registration, the existence query, the LUID lookup or the create, is
 `DeviceError::Ipv6Assign` and fails the start. On macOS every `ifconfig` failure is `Ipv6StackAbsent`. On both
 platforms, before any assignment, a device whose interface index is unavailable or not positive also fails the start with
-`DeviceError::Ipv6Assign`.
+`DeviceError::InterfaceIndex`. Either failure on an adapter that was deleted meanwhile is not fatal: the start runs again
+([below](#a-device-deleted-while-it-is-set-up)).
 
 `Device::build` logs a warning for `Ipv6StackAbsent` and records it; `Dispatcher::ipv6_assigned()` exposes it, and
 `ProxyManager::bring_up_tunnel` logs it with the routes it installed.
@@ -142,6 +143,27 @@ whole host is blocked by [the cover](kill-switch.md) during this phase, so a Can
 the window. Nothing is cancelled by dropping a future: when the cancel wins, the blocking task runs to completion and drops
 its own `Device` on its own thread, which releases the adapter.
 
+### A device deleted while it is set up
+
+Windows can delete Hole's adapter after `Device::build` has created it and before `Dispatcher::new` returns; wintun's
+orphan sweep does. The open still holds the adapter, and the next step answers that its interface is gone. These
+answers are read as the device's loss:
+
+| Step                     | The answer                                                                                                                 |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------------- |
+| The interface-index read | `ERROR_FILE_NOT_FOUND` (measured) or `ERROR_NOT_FOUND` from the LUID-to-index conversion                                   |
+| The IPv6 assignment      | `ERROR_FILE_NOT_FOUND` (measured) or `ERROR_NOT_FOUND` from `ConvertInterfaceIndexToLuid` or `CreateUnicastIpAddressEntry` |
+| The IPv4 metric          | no interface row                                                                                                           |
+| The IPv6 metric          | no interface row, over an address the assignment put in (`Assigned::Address`)                                              |
+
+Each step reads its answer where its result is produced: `DeviceError::Lost` from
+`Device::build`, `DispatcherStartError::DeviceLost` from `Dispatcher::new`. The start then runs again over a new device.
+Any other failure is the start's failure. No lookup of the interface afterwards decides it: right after a deletion, CI
+found the IPv4 row gone while the adapter's alias still resolved, and its LUID resolved too.
+
+The deletion also ends the engine's read (`ERROR_HANDLE_EOF`, at every step and under a running session), so a deletion
+the open did not see ends the engine, and the start or the supervisor reads that end as the device's loss.
+
 ## The interface metric (Windows)
 
 `Dispatcher::new` gives `hole-tun` the lowest interface metric (`TUNNEL_INTERFACE_METRIC`) with `set_interface_metric`
@@ -151,8 +173,9 @@ Hole never surfaces, so the IPv6 metric would land or vanish from run to run wit
 the absence as `MetricOutcome::NoInterfaceRow`, which the caller logs at `warn`. That removes the silent part of the
 failure. The row's presence is ordered by `Device::build`: it waits for the IPv6 half (see
 [above](#windows-wait-for-the-ipv6-half-then-assign)) before `Dispatcher::new` sets the metric, so a
-`NoInterfaceRow` for IPv6 follows from `Assigned::Ipv6StackAbsent`, whose expiry-as-absence is contested in
-bindreams/hole#1301. No test asserts the row is present.
+`NoInterfaceRow` for IPv6 follows from the build's recorded verdict: with `Assigned::Ipv6StackAbsent`, whose
+expiry-as-absence is contested in bindreams/hole#1301, the interface never had an IPv6 half; with `Assigned::Address` it
+had one, and the adapter was deleted ([above](#a-device-deleted-while-it-is-set-up)). No test asserts the row is present.
 
 ## Related pages
 

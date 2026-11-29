@@ -13,7 +13,6 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
 use tun_engine::gateway::{GatewayInfo, NextHop};
 use tun_engine::routing::failclosed::{lockdown_state, CoverLock};
 use tun_engine::routing::{
@@ -60,9 +59,12 @@ struct MockProxy {
     fail_message: String,
     /// `RunningProxy::stop` fails with a cause only `source()` carries.
     fail_stop: Arc<AtomicBool>,
-    /// `RunningProxy::is_alive` reports a dead session.
-    crashed: Arc<AtomicBool>,
+    /// The end notice of the running handle: taking it ends the proxy task, as a crash does.
+    running_notice: RunningNotice,
 }
+
+/// See [`MockProxy::running_notice`]. One handle runs at a time, so the proxy and its handle share one slot.
+type RunningNotice = Arc<std::sync::Mutex<Option<crate::ended::EndNotice>>>;
 
 impl MockProxy {
     fn new() -> Self {
@@ -75,7 +77,7 @@ impl MockProxy {
             start_entered: std::sync::Mutex::new(None),
             fail_message: "mock failure".to_string(),
             fail_stop: Arc::new(AtomicBool::new(false)),
-            crashed: Arc::new(AtomicBool::new(false)),
+            running_notice: Arc::new(std::sync::Mutex::new(None)),
         }
     }
 
@@ -140,34 +142,30 @@ impl Proxy for MockProxy {
         // creates a new FlowStat).
         self.traffic.bytes_in.store(0, Ordering::SeqCst);
         self.traffic.bytes_out.store(0, Ordering::SeqCst);
-        let handle = tokio::spawn(async {
-            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
-            Ok(())
-        });
+        let (notice, ended) = crate::ended::notice();
+        *self.running_notice.lock().unwrap() = Some(notice);
         Ok(MockRunning {
-            handle: Some(handle),
+            notice: Arc::clone(&self.running_notice),
+            ended,
             traffic: Arc::clone(&self.traffic),
             fail_stop: Arc::clone(&self.fail_stop),
-            crashed: Arc::clone(&self.crashed),
         })
     }
 }
 
 struct MockRunning {
-    handle: Option<JoinHandle<io::Result<()>>>,
+    notice: RunningNotice,
+    ended: crate::ended::Ended,
     traffic: Arc<MockTraffic>,
     fail_stop: Arc<AtomicBool>,
-    crashed: Arc<AtomicBool>,
 }
 
 impl RunningProxy for MockRunning {
-    fn is_alive(&self) -> bool {
-        !self.crashed.load(Ordering::SeqCst) && self.handle.as_ref().is_some_and(|h| !h.is_finished())
+    fn ended(&self) -> crate::ended::Ended {
+        self.ended.clone()
     }
-    async fn stop(mut self) -> Result<(), ProxyError> {
-        if let Some(h) = self.handle.take() {
-            h.abort();
-        }
+    async fn stop(self) -> Result<(), ProxyError> {
+        self.notice.lock().unwrap().take();
         if self.fail_stop.load(Ordering::SeqCst) {
             return Err(ProxyError::Runtime(crate::test_support::io_error_hiding(
                 crate::test_support::MOCK_ROOT_CAUSE,
@@ -185,9 +183,7 @@ impl RunningProxy for MockRunning {
 
 impl Drop for MockRunning {
     fn drop(&mut self) {
-        if let Some(h) = self.handle.take() {
-            h.abort();
-        }
+        self.notice.lock().unwrap().take();
     }
 }
 
@@ -424,6 +420,7 @@ fn mock_proxy_in(state_dir: PathBuf) -> Arc<Mutex<ProxyManager<MockProxy, MockRo
     Arc::new(Mutex::new(ProxyManager::new(
         MockProxy::new(),
         MockRouting::new(state_dir),
+        crate::test_support::mock_tunnel::MockTunnel::new(),
     )))
 }
 
@@ -435,7 +432,11 @@ fn mock_proxy_with_cover_presence(
 ) -> Arc<Mutex<ProxyManager<MockProxy, MockRouting>>> {
     let state_dir = tempfile::tempdir().unwrap().keep();
     let routing = MockRouting::new(state_dir).with_cover_presence(presence);
-    let pm = ProxyManager::new(MockProxy::new(), routing);
+    let pm = ProxyManager::new(
+        MockProxy::new(),
+        routing,
+        crate::test_support::mock_tunnel::MockTunnel::new(),
+    );
     Arc::new(Mutex::new(pm))
 }
 
@@ -455,7 +456,11 @@ fn mock_proxy_with_release_state() -> (
     let routing = MockRouting::new(state_dir.clone()).with_cover_presence(tun_engine::routing::CoverPresence::Live);
     let release_all_calls = Arc::clone(&routing.release_all_calls);
     let fail_release = Arc::clone(&routing.fail_release);
-    let pm = ProxyManager::new(MockProxy::new(), routing);
+    let pm = ProxyManager::new(
+        MockProxy::new(),
+        routing,
+        crate::test_support::mock_tunnel::MockTunnel::new(),
+    );
     (Arc::new(Mutex::new(pm)), release_all_calls, fail_release, state_dir)
 }
 
@@ -466,19 +471,34 @@ fn mock_proxy_with_traffic() -> (Arc<Mutex<ProxyManager<MockProxy, MockRouting>>
     let routing = MockRouting::new(state_dir);
     let mock = MockProxy::new();
     let traffic = Arc::clone(&mock.traffic);
-    (Arc::new(Mutex::new(ProxyManager::new(mock, routing))), traffic)
+    (
+        Arc::new(Mutex::new(ProxyManager::new(
+            mock,
+            routing,
+            crate::test_support::mock_tunnel::MockTunnel::new(),
+        ))),
+        traffic,
+    )
 }
 
 fn failing_proxy() -> Arc<Mutex<ProxyManager<MockProxy, MockRouting>>> {
     let state_dir = tempfile::tempdir().unwrap().keep();
     let routing = MockRouting::new(state_dir);
-    Arc::new(Mutex::new(ProxyManager::new(MockProxy::failing(), routing)))
+    Arc::new(Mutex::new(ProxyManager::new(
+        MockProxy::failing(),
+        routing,
+        crate::test_support::mock_tunnel::MockTunnel::new(),
+    )))
 }
 
 fn gateway_failing_proxy() -> Arc<Mutex<ProxyManager<MockProxy, MockRouting>>> {
     let state_dir = tempfile::tempdir().unwrap().keep();
     let routing = MockRouting::failing_gateway(state_dir);
-    Arc::new(Mutex::new(ProxyManager::new(MockProxy::new(), routing)))
+    Arc::new(Mutex::new(ProxyManager::new(
+        MockProxy::new(),
+        routing,
+        crate::test_support::mock_tunnel::MockTunnel::new(),
+    )))
 }
 
 /// Only the SERVER-SCOPED `default_gateway` fails; `default_route`
@@ -486,7 +506,11 @@ fn gateway_failing_proxy() -> Arc<Mutex<ProxyManager<MockProxy, MockRouting>>> {
 fn server_gateway_failing_proxy() -> Arc<Mutex<ProxyManager<MockProxy, MockRouting>>> {
     let state_dir = tempfile::tempdir().unwrap().keep();
     let routing = MockRouting::failing_server_gateway_only(state_dir);
-    Arc::new(Mutex::new(ProxyManager::new(MockProxy::new(), routing)))
+    Arc::new(Mutex::new(ProxyManager::new(
+        MockProxy::new(),
+        routing,
+        crate::test_support::mock_tunnel::MockTunnel::new(),
+    )))
 }
 
 fn gated_proxy(
@@ -496,7 +520,11 @@ fn gated_proxy(
     let state_dir = tempfile::tempdir().unwrap().keep();
     let routing = MockRouting::new(state_dir);
     let mock = MockProxy::gated(gate).with_entered_signal(entered);
-    Arc::new(Mutex::new(ProxyManager::new(mock, routing)))
+    Arc::new(Mutex::new(ProxyManager::new(
+        mock,
+        routing,
+        crate::test_support::mock_tunnel::MockTunnel::new(),
+    )))
 }
 
 fn sample_config() -> ProxyConfig {
@@ -723,32 +751,71 @@ fn run_until_returns_only_after_every_connection_has_released_the_proxy() {
     // The service drops the proxy manager as the last handle in a teardown
     // phase of its own. That only holds if no connection task still holds a
     // router clone when the server stops.
-    rt().block_on(async {
+    crate::test_support::current_thread_rt().block_on(async {
         let path = test_socket_path("run-until");
         let proxy = mock_proxy();
         let observer = Arc::clone(&proxy);
-        let server = IpcServer::bind(&path, proxy, "test").unwrap();
-        let (stop_tx, stop_rx) = oneshot::channel::<()>();
-        let run = tokio::spawn(async move {
-            server
-                .run_until(async {
-                    let _ = stop_rx.await;
-                })
-                .await
-        });
+        let shutdown = root_token();
+        let server =
+            IpcServer::bind_with_log_dir(&path, proxy, "test", tempfile::tempdir().unwrap().keep(), &shutdown).unwrap();
+        let mut run = crate::test_support::manual_task::ManualTask::new(server.run());
 
         // A live keep-alive connection: its handler task exists when the stop lands.
-        let mut client = TestClient::connect(&path).await;
-        get_status(&mut client).await;
+        let mut client = run.run_until(TestClient::connect(&path)).await;
+        run.run_until(get_status(&mut client)).await;
 
-        stop_tx.send(()).unwrap();
-        run.await.unwrap().unwrap();
+        shutdown.cancel();
+        // The server closes the connection as it stops; by then nothing else is left for it to wait for. On a
+        // current-thread runtime the server is woken and polled before the client's read sees the close.
+        let ran = run.finish_or(&mut client._conn).await;
+        assert!(
+            matches!(ran, Ok(Ok(()))),
+            "the server must return once it has closed its connections, got {ran:?}"
+        );
         assert_eq!(
             Arc::strong_count(&observer),
             1,
             "a connection task or the server still holds the proxy"
         );
         drop(client);
+    });
+}
+
+/// The server returns only once the bridge's own tasks (a stop a request started, the supervisor) have ended, so a
+/// stop begun before the exit runs to its end before the entry point's teardown.
+#[skuld::test]
+fn run_returns_only_after_the_bridges_own_tasks_end() {
+    crate::test_support::current_thread_rt().block_on(async {
+        let path = test_socket_path("run-waits-owned");
+        let shutdown = root_token();
+        let server = IpcServer::bind_with_log_dir(
+            &path,
+            mock_proxy(),
+            "test",
+            tempfile::tempdir().unwrap().keep(),
+            &shutdown,
+        )
+        .unwrap();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let (ended_tx, ended_rx) = oneshot::channel::<()>();
+        server.owned.spawn(async move {
+            let _ = release_rx.await;
+            drop(ended_tx);
+        });
+        shutdown.cancel();
+
+        let mut run = crate::test_support::manual_task::ManualTask::new(server.run());
+        assert!(
+            run.poll().is_pending(),
+            "the server returned while a task of the bridge's own still ran"
+        );
+        release_tx.send(()).unwrap();
+        // On a current-thread runtime the task is gone from the bridge's tasks before the server is polled again.
+        let ran = run.finish_or(ended_rx).await;
+        assert!(
+            matches!(ran, Ok(Ok(()))),
+            "the server must return once the bridge's own tasks have ended, got {ran:?}"
+        );
     });
 }
 
@@ -1104,7 +1171,11 @@ fn lockdown_off_releases_covers_through_the_same_path() {
 
 /// The IPC state over `routing`: handlers read the state dir from it.
 fn ipc_state_over(routing: MockRouting) -> Arc<IpcState<MockProxy, MockRouting>> {
-    ipc_state(Arc::new(Mutex::new(ProxyManager::new(MockProxy::new(), routing))))
+    ipc_state(Arc::new(Mutex::new(ProxyManager::new(
+        MockProxy::new(),
+        routing,
+        crate::test_support::mock_tunnel::MockTunnel::new(),
+    ))))
 }
 
 #[skuld::test]
@@ -1229,7 +1300,7 @@ fn update_apply_lockdown_off_without_consent_is_refused() {
     rt().block_on(async {
         let path = test_socket_path("update-apply-no-consent");
         let log_dir = tempfile::tempdir().unwrap().keep();
-        let server = IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone()).unwrap();
+        let server = IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone(), &root_token()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -1267,7 +1338,7 @@ fn update_apply_with_existing_marker_is_409() {
             None,
         )
         .unwrap();
-        let server = IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone()).unwrap();
+        let server = IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone(), &root_token()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -1325,7 +1396,7 @@ fn update_apply_unverifiable_payload_is_422_and_clears_the_marker() {
         #[cfg(not(target_os = "macos"))]
         let app_dest: Option<String> = None;
 
-        let server = IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone()).unwrap();
+        let server = IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone(), &root_token()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -1379,7 +1450,7 @@ fn update_apply_staging_io_failure_clears_the_marker() {
         let app_dest_dir = tempfile::tempdir().unwrap();
         let app_dest = Some(make_valid_app_dest(app_dest_dir.path()).to_string_lossy().into_owned());
 
-        let server = IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone()).unwrap();
+        let server = IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone(), &root_token()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -1433,7 +1504,7 @@ fn update_apply_spoofed_app_dest_is_400_no_marker() {
         )
         .unwrap();
 
-        let server = IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone()).unwrap();
+        let server = IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone(), &root_token()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -1704,6 +1775,7 @@ fn ipc_state_with_persist_gate(
     let proxy = Arc::new(Mutex::new(ProxyManager::new(
         MockProxy::new(),
         MockRouting::new(dir.clone()),
+        crate::test_support::mock_tunnel::MockTunnel::new(),
     )));
     let gate = Arc::new(tokio::sync::Notify::new());
     let (entered_tx, entered_rx) = oneshot::channel();
@@ -1796,6 +1868,8 @@ async fn a_second_start_cannot_begin_while_the_first_is_still_persisting() {
 
     persist_gate.notify_one();
     let _ = start_a.await.expect("A task panicked").expect("A's start must succeed");
+    // The session holds a dispatcher, which a test stops rather than drops (its `DebugDropBomb`).
+    state.proxy.lock().await.stop().await.unwrap();
 }
 
 #[skuld::test]
@@ -1863,7 +1937,11 @@ fn ipc_state_with_dir(dir: PathBuf) -> Arc<IpcState<MockProxy, MockRouting>> {
 /// test that needs its `start` calls to behave differently across a
 /// start/reload sequence (e.g. succeed then fail).
 fn ipc_state_with_dir_and_proxy(dir: PathBuf, proxy: MockProxy) -> Arc<IpcState<MockProxy, MockRouting>> {
-    ipc_state(Arc::new(Mutex::new(ProxyManager::new(proxy, MockRouting::new(dir)))))
+    ipc_state(Arc::new(Mutex::new(ProxyManager::new(
+        proxy,
+        MockRouting::new(dir),
+        crate::test_support::mock_tunnel::MockTunnel::new(),
+    ))))
 }
 
 #[skuld::test]
@@ -1903,6 +1981,8 @@ async fn reload_persists_the_new_config_on_the_hot_swap_path() {
         ),
         other => panic!("expected Target::Connected after a successful reload, got {other:?}"),
     }
+    // The session holds a dispatcher, which a test stops rather than drops (its `DebugDropBomb`).
+    state.proxy.lock().await.stop().await.unwrap();
 }
 
 #[skuld::test]
@@ -1939,6 +2019,8 @@ async fn reload_persists_the_new_config_on_the_stop_start_path() {
         ),
         other => panic!("expected Target::Connected after a successful reload, got {other:?}"),
     }
+    // The session holds a dispatcher, which a test stops rather than drops (its `DebugDropBomb`).
+    state.proxy.lock().await.stop().await.unwrap();
 }
 
 #[skuld::test]
@@ -2423,26 +2505,29 @@ async fn a_failed_network_probe_logs_the_cause() {
 // it belongs in bridge.log. The causes below are carried by `source()` only, so a
 // site that logs only the error's `Display` loses them.
 
-/// A started session whose stop can be made to fail, or whose liveness can be
-/// made to report dead.
+/// A started session whose stop can be made to fail, or whose proxy can be made to die (take the notice).
 async fn started_proxy() -> (
     Arc<Mutex<ProxyManager<MockProxy, MockRouting>>>,
     Arc<AtomicBool>,
-    Arc<AtomicBool>,
+    RunningNotice,
 ) {
     let state_dir = tempfile::tempdir().unwrap().keep();
     let routing = MockRouting::new(state_dir);
     let mock = MockProxy::new();
     let fail_stop = Arc::clone(&mock.fail_stop);
-    let crashed = Arc::clone(&mock.crashed);
-    let proxy = Arc::new(Mutex::new(ProxyManager::new(mock, routing)));
+    let crash = Arc::clone(&mock.running_notice);
+    let proxy = Arc::new(Mutex::new(ProxyManager::new(
+        mock,
+        routing,
+        crate::test_support::mock_tunnel::MockTunnel::new(),
+    )));
     proxy.lock().await.start(&sample_config()).await.expect("mock start");
-    (proxy, fail_stop, crashed)
+    (proxy, fail_stop, crash)
 }
 
 #[skuld::test]
 async fn a_failed_stop_logs_the_cause() {
-    let (proxy, fail_stop, _crashed) = started_proxy().await;
+    let (proxy, fail_stop, _crash) = started_proxy().await;
     fail_stop.store(true, Ordering::SeqCst);
     let (subscriber, writer) = redacting_capture();
     let result = {
@@ -2484,42 +2569,21 @@ async fn a_failed_reload_logs_the_cause() {
     );
 }
 
-/// The poll that notices a dead session also tears it down; a failed teardown
-/// is logged where the poll runs, `status` and `metrics` alike.
+/// A status or metrics poll only reads: a dead session is the supervisor's to tear down, not a poll's.
 #[skuld::test]
-async fn a_failed_teardown_after_a_dead_session_logs_the_cause_on_status() {
-    let (proxy, fail_stop, crashed) = started_proxy().await;
-    fail_stop.store(true, Ordering::SeqCst);
-    crashed.store(true, Ordering::SeqCst);
-    let (subscriber, writer) = redacting_capture();
-    {
-        let _g = garter::tracing_test::set_default_in_current_thread(subscriber);
-        let _ = super::handle_status(axum::extract::State(ipc_state(proxy))).await;
-    }
+async fn status_and_metrics_polls_tear_down_nothing() {
+    let (proxy, _fail_stop, crash) = started_proxy().await;
+    crash.lock().unwrap().take();
+    let state = ipc_state(Arc::clone(&proxy));
 
-    let log = writer.snapshot();
-    assert!(
-        log.contains(crate::test_support::MOCK_ROOT_CAUSE),
-        "bridge.log must name the cause: {log}"
-    );
-}
+    let Json(status) = super::handle_status(axum::extract::State(Arc::clone(&state))).await;
+    let _ = super::handle_metrics(axum::extract::State(state)).await;
 
-#[skuld::test]
-async fn a_failed_teardown_after_a_dead_session_logs_the_cause_on_metrics() {
-    let (proxy, fail_stop, crashed) = started_proxy().await;
-    fail_stop.store(true, Ordering::SeqCst);
-    crashed.store(true, Ordering::SeqCst);
-    let (subscriber, writer) = redacting_capture();
-    {
-        let _g = garter::tracing_test::set_default_in_current_thread(subscriber);
-        let _ = super::handle_metrics(axum::extract::State(ipc_state(proxy))).await;
-    }
-
-    let log = writer.snapshot();
-    assert!(
-        log.contains(crate::test_support::MOCK_ROOT_CAUSE),
-        "bridge.log must name the cause: {log}"
-    );
+    assert!(status.running, "the poll reports the session as it stands");
+    assert_eq!(status.error, None);
+    let mut pm = proxy.lock().await;
+    assert_eq!(pm.state(), ProxyState::Running, "no poll tore it down");
+    pm.stop().await.unwrap();
 }
 
 /// A manager whose routing's intent file cannot be written: a directory occupies the file's name, a real OS failure
@@ -3189,7 +3253,11 @@ fn every_bind_sets_the_access_list_the_account_database_gives() {
     let path = test_socket_path("access-list");
 
     for bind in ["first", "second"] {
-        let server = IpcServer::bind(&path, mock_proxy(), "test").unwrap();
+        // A bind spawns the supervisor, so it runs inside a runtime, as every entry point's does.
+        let runtime = rt();
+        let server = runtime
+            .block_on(async { IpcServer::bind(&path, mock_proxy(), "test") })
+            .unwrap();
 
         let sddl = dacl_sddl(&path);
         assert_eq!(
@@ -3442,6 +3510,12 @@ fn redacting_capture() -> (
     (subscriber, writer)
 }
 
+/// A test's stand-in for an entry point's root token.
+fn root_token() -> CancellationToken {
+    #[allow(clippy::disallowed_methods)]
+    CancellationToken::new()
+}
+
 fn ipc_state(proxy: Arc<Mutex<ProxyManager<MockProxy, MockRouting>>>) -> Arc<IpcState<MockProxy, MockRouting>> {
     let log_dir = tempfile::tempdir().unwrap().keep();
     Arc::new(IpcState::new(proxy, "test", log_dir, PathBuf::new()))
@@ -3464,10 +3538,11 @@ fn emit_third_party_line(addr: &str) {
 async fn start_request_arms_redaction_before_it_logs() {
     let (subscriber, writer) = redacting_capture();
     let token = hole_common::logging::redact_arm::token_for(REDACT_ENTRY_ID);
+    let state = ipc_state(mock_proxy());
     {
         let _g = garter::tracing_test::set_default_in_current_thread(subscriber);
         let _ = super::handle_start(
-            axum::extract::State(ipc_state(mock_proxy())),
+            axum::extract::State(state.clone()),
             axum::http::HeaderMap::new(),
             Json(redaction_config()),
         )
@@ -3487,6 +3562,8 @@ async fn start_request_arms_redaction_before_it_logs() {
     );
     assert!(!log.contains(REDACT_ADDR), "the address reached the log: {log}");
     assert!(log.contains(&token), "the token is missing from the log: {log}");
+    // The session holds a dispatcher, which a test stops rather than drops (its `DebugDropBomb`).
+    state.proxy.lock().await.stop().await.unwrap();
 }
 
 /// The `/v1/test-server` handler is its own route with its own arming call: it
@@ -3567,6 +3644,7 @@ async fn an_outgoing_error_carrying_the_address_is_redacted() {
     let proxy = Arc::new(Mutex::new(ProxyManager::new(
         MockProxy::failing_with(&format!("creating connection to {REDACT_ADDR}:443 failed")),
         MockRouting::new(tempfile::tempdir().unwrap().keep()),
+        crate::test_support::mock_tunnel::MockTunnel::new(),
     )));
 
     let result = super::handle_start(
@@ -3694,6 +3772,8 @@ async fn an_unblock_during_the_post_start_persist_is_not_reverted() {
         StartupBehavior::AlwaysConnect,
         "the on_startup push is a preference and stands whatever the unblock did"
     );
+    // The session holds a dispatcher, which a test stops rather than drops (its `DebugDropBomb`).
+    state.proxy.lock().await.stop().await.unwrap();
 }
 
 /// An unblock that could not record `Off` has not unblocked anything a start should yield to: the counter a start
@@ -3766,29 +3846,28 @@ fn the_unblock_and_the_start_persist_run_under_the_cover_lock() {
 }
 // Status probe placement ==============================================================================================
 
-/// `handle_status` must not reach cover presence through `pm.cover_presence()`
-/// while holding `state.proxy.lock()`. On macOS that probe forks
-/// `pfctl -s labels`, and the GUI polls status periodically for the life of the
-/// app, so every poll would run a subprocess inside the same critical section
-/// `handle_start` and `stop_with` need.
-///
-/// Asserted structurally rather than by racing two tasks: the runtime version
-/// can only conclude "still serialised" by waiting, and the only way to bound
-/// that wait is a timeout, which this project forbids for synchronisation.
-/// `IpcState` already carries the same `Arc<R>`, so the invariant is simply that this file never takes the manager's route.
+/// A status reply reads the session and the cover from one state: no session change (a stop, a death the supervisor
+/// settles, a start) lands between the two reads, so a reply never pairs a running session with a cover its stop has
+/// since released, or the reverse. The probe is held back on the mock's answer; the manager must stay held meanwhile.
 #[skuld::test]
-fn status_reads_presence_off_the_routing_handle_not_the_proxy_manager() {
-    let ipc_rs = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("src")
-        .join("ipc.rs");
-    let text = std::fs::read_to_string(&ipc_rs).expect("failed to read ipc.rs");
-    // A literal `.` before the name, so `routing.lockdown_cover_presence()`
-    // — the sanctioned route — does not match.
-    let pattern = regex::Regex::new(r"\.cover_presence\s*\(").unwrap();
-    let sites = crate::reconciler::reconciler_tests::call_sites_by_function(&text, &pattern);
-    assert!(
-        sites.is_empty(),
-        "ipc.rs reaches cover presence through the ProxyManager, which means the OS probe runs \
-         inside the proxy lock: {sites:?}. Read it from `state.routing` instead."
-    );
+fn status_reads_the_session_and_the_cover_under_one_hold_of_the_manager() {
+    rt().block_on(async {
+        let proxy = mock_proxy_with_cover_presence(tun_engine::routing::CoverPresence::Live);
+        proxy.lock().await.start(&sample_config()).await.expect("mock start");
+        let state = ipc_state(Arc::clone(&proxy));
+        let probe = state.routing.cover_presence.lock().unwrap();
+        let mut status =
+            crate::test_support::manual_task::ManualTask::new(handle_status(axum::extract::State(Arc::clone(&state))));
+        assert!(status.poll().is_pending(), "HARNESS: the status waits on its probe");
+
+        let held = proxy.try_lock().is_err();
+        drop(probe);
+        assert!(held, "no session change may land while the status reads the cover");
+        let Json(reply) = status.into_future().await;
+        assert!(reply.running);
+        assert_eq!(reply.cover_presence, hole_common::protocol::CoverPresence::Live);
+    });
 }
+
+#[path = "ipc_stop_cancels_start_tests.rs"]
+mod stop_cancels_start;

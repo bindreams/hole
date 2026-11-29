@@ -25,7 +25,9 @@ pub(crate) mod doh_stub;
 pub(crate) mod http_connect_client;
 pub(crate) mod http_target;
 pub(crate) mod log_capture;
+pub(crate) mod manual_task;
 pub(crate) mod mock_dns;
+pub(crate) mod mock_tunnel;
 pub(crate) mod net_discovery;
 pub(crate) mod plugin_install;
 pub(crate) mod port_alloc;
@@ -87,4 +89,13 @@ pub(crate) fn mock_gateway_failure() -> tun_engine::RoutingError {
 /// Lives at the module root because it's useful to every test file.
 pub(crate) fn rt() -> tokio::runtime::Runtime {
     tokio::runtime::Runtime::new().unwrap()
+}
+
+/// A current-thread runtime: a spawned task runs only while the test's future waits, so a test can order what the
+/// tasks do against its own polls.
+pub(crate) fn current_thread_rt() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
 }

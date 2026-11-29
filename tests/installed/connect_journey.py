@@ -896,7 +896,12 @@ def stop_problems(hole: InstalledHole, machine: MachineView, before: Snapshot) -
 
 
 def full_tunnel_journey(
-    hole: InstalledHole, server: SsServer, plugin: str | None, machine: MachineView, tmp_path: Path
+    hole: InstalledHole,
+    server: SsServer,
+    plugin: str | None,
+    machine: MachineView,
+    tmp_path: Path,
+    disturb: Callable[[], list[str]] | None = None,
 ) -> None:
     """Start the proxy as a person does, a full tunnel, fetch pages from outside the machine, and stop it.
 
@@ -911,6 +916,9 @@ def full_tunnel_journey(
 
     For a server that is not on loopback it also checks the route that keeps the product's connection to the server out
     of the tunnel (`bypass_problems`). On loopback the product installs none, and the journey does not see that route.
+
+    With `disturb`, once the tunnel is up the journey runs it (it returns its own problems) and waits for the tunnel's
+    device and routes again before the pages: what a person meets after the system disturbed a running tunnel.
 
     The checks add to one list of problems as they are found; a check that cannot be made is a problem in it
     (`attempt`), and the stop and the report, which carries the installed bridge's log, run whatever the checks did.
@@ -939,6 +947,20 @@ def full_tunnel_journey(
             show_machine("while the tunnel is up", settled.reading)
             if settled.unsettled:
                 problems.append(settled.unsettled)
+        if disturb is not None:
+            with watching(machine, problems) as watch:
+                run_check(problems, "the disturbance", disturb)
+                settled = attempt(
+                    problems,
+                    "the reading of the machine after the disturbance",
+                    lambda: watch.settle(
+                        machine.snapshot, lambda snapshot: not tunnel_problems(before, snapshot, address)
+                    ),
+                )
+            if settled is not None:
+                show_machine("after the disturbance", settled.reading)
+                if settled.unsettled:
+                    problems.append(settled.unsettled)
         run_check(
             problems,
             "the page by address",

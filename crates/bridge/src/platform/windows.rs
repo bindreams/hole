@@ -229,15 +229,23 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
             .unwrap_or_else(hole_common::paths::default_state_dir);
         let log_dir = LOG_DIR_OVERRIDE.get().cloned().unwrap_or_else(service_log_dir);
 
-        let proxy = std::sync::Arc::new(tokio::sync::Mutex::new(
-            crate::proxy_manager::ProxyManager::new(
-                crate::proxy::ShadowsocksProxy::new(),
-                // No owner: the service daemon runs as SYSTEM and its dirs are SYSTEM-owned by design.
-                tun_engine::routing::SystemRouting::new(state_dir.clone(), None),
-            )
-            .with_plugin_source(service_plugin_source()),
-        ));
+        let pm = crate::proxy_manager::ProxyManager::new(
+            crate::proxy::ShadowsocksProxy::new(),
+            // No owner: the service daemon runs as SYSTEM and its dirs are SYSTEM-owned by design.
+            tun_engine::routing::SystemRouting::new(state_dir.clone(), None),
+            crate::dispatcher::SystemTunnel,
+        )
+        .with_plugin_source(service_plugin_source());
+        let start_cancel = pm.start_cancel_handle();
+        let proxy = std::sync::Arc::new(tokio::sync::Mutex::new(pm));
         let proxy_shutdown = std::sync::Arc::clone(&proxy);
+        // Root cancellation token for the SCM service, created before the bind (the session supervisor starts
+        // there), and fed by the same `shutdown_rx` oneshot the control handler signals; the startup forwards
+        // the Stop to it before reconciling, so an SCM Stop arriving mid-boot abandons the auto-connect rather
+        // than racing it.
+        #[allow(clippy::disallowed_methods)]
+        // Service entry point — see clippy.toml's CancellationToken::new list.
+        let shutdown = tokio_util::sync::CancellationToken::new();
 
         let socket_path = SOCKET_PATH_OVERRIDE
             .get()
@@ -252,7 +260,8 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
         // command cannot wedge the runtime while the IPC socket is bound but
         // not yet serving.
         let version = VERSION_OVERRIDE.get().cloned().unwrap_or_else(|| "unknown".to_string());
-        let server = crate::ipc::IpcServer::bind_with_log_dir(&socket_path, proxy, &version, log_dir.clone())?;
+        let server =
+            crate::ipc::IpcServer::bind_with_log_dir(&socket_path, proxy, &version, log_dir.clone(), &shutdown)?;
 
         // Held for this bridge's entire run — see crate::liveness's module
         // doc and foreground.rs's identical acquisition.
@@ -273,17 +282,11 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
             })
         })?;
         info!("Windows service started");
-        // Root cancellation token for the SCM service, fed by the same
-        // `shutdown_rx` oneshot the control handler signals; the startup forwards
-        // the Stop to it before reconciling, so an SCM Stop arriving mid-boot
-        // abandons the auto-connect rather than racing it.
-        #[allow(clippy::disallowed_methods)]
-        // Service entry point — see clippy.toml's CancellationToken::new list.
-        let shutdown = tokio_util::sync::CancellationToken::new();
         registration::run_startup_steps(&mut ServiceStartup {
             log_dir: log_dir.clone(),
             proxy: std::sync::Arc::clone(&proxy_shutdown),
             shutdown: shutdown.clone(),
+            start_cancel,
             stop_progress: std::sync::Arc::clone(&stop_progress),
             shutdown_rx: Some(shutdown_rx),
         })
@@ -317,7 +320,7 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
 
         // Returns once the connection tasks are gone, so the proxy manager's
         // last handle is the one dropped in `DropResources`.
-        if let Err(e) = server.run_until(shutdown.cancelled()).await {
+        if let Err(e) = server.run().await {
             error!(error = &e as &dyn std::error::Error, "IPC server error");
         }
         info!("shutdown signal received");
@@ -360,6 +363,8 @@ struct ServiceStartup<F> {
     log_dir: PathBuf,
     proxy: std::sync::Arc<tokio::sync::Mutex<crate::proxy_manager::ProxyManager>>,
     shutdown: tokio_util::sync::CancellationToken,
+    /// The manager's start slot: the Stop reaches a start in flight through it before it cancels `shutdown`.
+    start_cancel: crate::start_cancel::StartSlot,
     stop_progress: std::sync::Arc<StopProgress<F>>,
     /// Taken by [`forward_shutdown`](registration::StartupSteps::forward_shutdown),
     /// which runs once.
@@ -394,9 +399,10 @@ where
             .take()
             .expect("the startup forwards the Stop once, so the receiver is still here");
         let shutdown = self.shutdown.clone();
+        let start_cancel = self.start_cancel.clone();
         let stop_progress = std::sync::Arc::clone(&self.stop_progress);
         tokio::spawn(async move {
-            service_stop::forward_stop(&stop_progress, shutdown_rx, || shutdown.cancel()).await;
+            service_stop::forward_stop(&stop_progress, shutdown_rx, || start_cancel.exit(&shutdown)).await;
         });
     }
 

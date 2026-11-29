@@ -61,7 +61,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tracing = "0.1"
 thiserror = "2"
-tokio-util = "0.7"
+tokio-util = { version = "0.7", features = ["rt"] }
 # Runtime-checked async-cleanup discipline: SystemDnsApplied and other async-
 # cleanup guards own a `DebugDropBomb` defused by `shutdown().await`. Drop
 # panics in debug builds if the bomb is armed, catching missed-shutdown bugs
