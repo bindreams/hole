@@ -48,6 +48,38 @@ fn the_reap_kills_the_recorded_process() {
     );
 }
 
+/// A plugin the stop has just ended is still exiting when the reap runs, and Windows refuses `TerminateProcess` on a
+/// process until its exit completes. The reap accounts for it as for one it killed.
+#[cfg(windows)]
+#[skuld::test]
+fn the_reap_accounts_for_a_plugin_whose_exit_has_begun() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = EchoChild::spawn();
+    plugin_state::append_record(dir.path(), child.record(), None).unwrap();
+    let hold = child.terminate_and_hold_exit();
+    assert!(
+        !child.is_signalled(),
+        "precondition: the child's exit has not completed"
+    );
+
+    let log = captured(|| reap_recorded_plugins(dir.path()));
+    drop(hold);
+
+    assert!(
+        log.contains("observation=\"match\""),
+        "precondition: the reap found the exiting process as itself; got:\n{log}"
+    );
+    assert!(
+        !state_file_exists(dir.path()),
+        "the record of a plugin whose exit has begun must be removed; got:\n{log}"
+    );
+    assert!(
+        !log.contains("WARN"),
+        "accounting for an exiting plugin is not a failure; got:\n{log}"
+    );
+    child.release_and_wait();
+}
+
 #[skuld::test]
 fn the_reap_spares_a_recycled_pid() {
     // A genuinely recycled pid is "same pid, different start token", and the

@@ -151,6 +151,119 @@ impl EchoChild {
     }
 }
 
+#[cfg(windows)]
+impl EchoChild {
+    /// Terminate the child and return while its exit is under way but not complete: the process still exists as
+    /// itself and is not signalled, which is the state a plugin the stop just ended is in when the reap runs. A
+    /// debugger attached to the child holds it there by not continuing its exit-process event.
+    pub fn terminate_and_hold_exit(&mut self) -> ExitHold {
+        let hold = ExitHold::attach(self.pid());
+        self.child.kill().expect("terminate the echo child");
+        hold.exiting.recv().expect("the debugger saw the child's exit begin");
+        hold
+    }
+
+    /// Whether the child's process object is signalled, i.e. its exit has completed.
+    pub fn is_signalled(&self) -> bool {
+        use std::os::windows::io::AsRawHandle as _;
+        use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+        // SAFETY: the handle is the live child handle `self` owns; a zero timeout only polls.
+        let waited =
+            unsafe { windows::Win32::System::Threading::WaitForSingleObject(HANDLE(self.child.as_raw_handle()), 0) };
+        waited == WAIT_OBJECT_0
+    }
+}
+
+/// A debugger thread holding a terminated child before its exit completes; dropping it lets the exit finish.
+#[cfg(windows)]
+pub struct ExitHold {
+    exiting: std::sync::mpsc::Receiver<()>,
+    release: Option<std::sync::mpsc::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(windows)]
+impl ExitHold {
+    /// Attach as the debugger of `pid` and return once the attach is complete. The debug API delivers a process's
+    /// events only to the thread that attached, so that thread pumps them for the life of the hold.
+    fn attach(pid: u32) -> ExitHold {
+        use std::sync::mpsc;
+        use windows::Win32::Foundation::{CloseHandle, DBG_CONTINUE, DBG_EXCEPTION_NOT_HANDLED};
+        use windows::Win32::System::Diagnostics::Debug::{
+            ContinueDebugEvent, DebugActiveProcess, DebugActiveProcessStop, DebugSetProcessKillOnExit,
+            WaitForDebugEvent, CREATE_PROCESS_DEBUG_EVENT, DEBUG_EVENT, EXCEPTION_DEBUG_EVENT,
+            EXIT_PROCESS_DEBUG_EVENT, LOAD_DLL_DEBUG_EVENT,
+        };
+        use windows::Win32::System::Threading::INFINITE;
+
+        let (attached_tx, attached) = mpsc::channel();
+        let (exiting_tx, exiting) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            // SAFETY: plain Win32 debug calls on a child of this process; every handle an event lends is closed.
+            unsafe {
+                DebugActiveProcess(pid).expect("attach as the echo child's debugger");
+                // A test that panics mid-hold detaches its child instead of killing it.
+                DebugSetProcessKillOnExit(false).expect("detach, not kill, if the debugger thread ends");
+                let mut attached_tx = Some(attached_tx);
+                loop {
+                    let mut event = DEBUG_EVENT::default();
+                    WaitForDebugEvent(&mut event, INFINITE).expect("wait for the echo child's debug event");
+                    let mut status = DBG_CONTINUE;
+                    match event.dwDebugEventCode {
+                        CREATE_PROCESS_DEBUG_EVENT => {
+                            let _ = CloseHandle(event.u.CreateProcessInfo.hFile);
+                        }
+                        LOAD_DLL_DEBUG_EVENT => {
+                            let _ = CloseHandle(event.u.LoadDll.hFile);
+                        }
+                        // The first exception is the breakpoint an attach raises; it ends the attach.
+                        EXCEPTION_DEBUG_EVENT => match attached_tx.take() {
+                            Some(tx) => {
+                                ContinueDebugEvent(event.dwProcessId, event.dwThreadId, DBG_CONTINUE)
+                                    .expect("continue the attach breakpoint");
+                                tx.send(()).expect("announce the attach");
+                                continue;
+                            }
+                            None => status = DBG_EXCEPTION_NOT_HANDLED,
+                        },
+                        EXIT_PROCESS_DEBUG_EVENT => {
+                            exiting_tx.send(()).expect("announce the exit");
+                            // A dropped sender also releases, so a panicking test does not leave the child held.
+                            let _ = released.recv();
+                            ContinueDebugEvent(event.dwProcessId, event.dwThreadId, DBG_CONTINUE)
+                                .expect("continue the exit-process event");
+                            let _ = DebugActiveProcessStop(pid);
+                            return;
+                        }
+                        _ => {}
+                    }
+                    ContinueDebugEvent(event.dwProcessId, event.dwThreadId, status).expect("continue a debug event");
+                }
+            }
+        });
+        attached.recv().expect("the debugger attached to the echo child");
+        ExitHold {
+            exiting,
+            release: Some(release),
+            thread: Some(thread),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ExitHold {
+    fn drop(&mut self) {
+        drop(self.release.take());
+        if let Some(thread) = self.thread.take() {
+            let joined = thread.join();
+            if !std::thread::panicking() {
+                joined.expect("the debugger thread ended cleanly");
+            }
+        }
+    }
+}
+
 /// The child's process handle, for reading or changing its security.
 #[cfg(windows)]
 impl std::os::windows::io::AsRawHandle for EchoChild {
