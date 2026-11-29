@@ -109,11 +109,17 @@ recovery have no pre-write: they rewrite the record after each command, narrowin
 only once its delete is confirmed gone ([what counts as gone](#what-counts-as-gone)); one that is not confirmed, or whose
 command fails to spawn, stays recorded so the next start retries it, and nothing after it is skipped.
 
-A setup command that fails to spawn is the one case where the record is left naming a route Hole never installed. The
-pre-command write has already named the id, and `setup_routes` corrects the record after a failed command only when the
-OS answered (`CommandFailure::answered`: `route` exited non-zero, or IP Helper refused the add); on
-`CommandFailure::Spawn` it leaves the id, and `install_with`
-keeps it recorded as `uncertain` after the rollback. The next recovery then deletes it like any other recorded route. On
+A crash between a command's pre-command write and the write that narrows the record after it leaves the id recorded,
+including when the add found the route already in the table (`AddRouteOutcome::Present`). The next recovery deletes it,
+and with it an identical route Hole did not add ([#1437](https://github.com/bindreams/hole/issues/1437)). A narrowing
+write that fails without a crash leaves the same id on disk until a later write lands. The install knows the route is
+not its own, so neither the rollback's record nor the guards' writes name it.
+
+A setup command that fails to spawn is the one case where a rollback leaves the record naming a route Hole may never
+have installed. The pre-command write has already named the id, and `setup_routes` corrects the record after a failed
+command only when the OS answered (`CommandFailure::answered`: `route` exited non-zero, or IP Helper refused the add);
+on `CommandFailure::Spawn` it leaves the id, and `SetupFailure::uncertain` hands it to `install_with`, which keeps it
+recorded after the rollback. The next recovery then deletes it like any other recorded route. On
 macOS the split and bypass deletes are unscoped, so if another VPN holds that prefix by then, the delete takes its route
 down. A spawn failure means the `route` binary could not be started at all. Windows starts no process for a route, so
 the case is macOS's alone.

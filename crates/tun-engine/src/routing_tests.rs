@@ -875,6 +875,7 @@ fn setup_error_does_not_leak_the_command_arguments() {
     let cmds = build_setup_commands(&tun("hole-tun"), ipv4_server(), &ipv4_gw(), true);
     let err = RouteCommandError {
         program: ROUTE_PROGRAM.to_string(),
+        id: RouteId::ServerBypass,
         index: 0,
         total: cmds.len(),
         failure: CommandFailure::Exit(1),
@@ -1275,6 +1276,79 @@ fn a_route_neither_added_nor_present_still_fails_the_install() {
     assert!(
         failure.bypass.is_none(),
         "the bypass was already there, so no guard for it comes back"
+    );
+}
+
+/// The write that drops a route already in the table from the record fails, and the install then fails: the
+/// rollback's record does not name that route, so no later recovery deletes it.
+#[skuld::test]
+fn a_rollback_does_not_record_a_route_already_in_the_table_whose_narrowing_write_failed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let routing = SystemRouting::new(dir.to_path_buf(), None);
+    // Disarmed: the bypass guard's drop issues a REAL route command.
+    let result = ManuallyDrop::new(routing.install_with(
+        &tun("hole-tun"),
+        ipv4_server(),
+        &ipv4_gw(),
+        |op: &RouteOp, _| {
+            if words(op).iter().any(|a| a == "128.0.0.0/1") {
+                // Fails the narrowing write after this add, and the next add's record write, which ends the install.
+                block_next_save(dir);
+                Ok(AddRouteOutcome::Present)
+            } else {
+                Ok(AddRouteOutcome::Added)
+            }
+        },
+        by_words(move |_, _| {
+            // The rollback's delete of the low split; the record's writes land again from here.
+            let blocked = dir.join(STATE_FILE_NAME);
+            if blocked.is_dir() {
+                std::fs::remove_dir(&blocked).unwrap();
+            }
+            Ok(())
+        }),
+    ));
+    let failure = result
+        .as_ref()
+        .err()
+        .expect("a record write that fails before an add fails the install");
+    assert!(failure.bypass.is_some(), "the bypass went in, so its guard comes back");
+    assert_eq!(
+        load_record(dir)
+            .expect("the bypass is still recorded, for its guard")
+            .installed,
+        [RouteId::ServerBypass],
+        "the route already in the table is not this install's, failed write or not"
+    );
+}
+
+/// An add that never ran leaves its route's fate unknown, so the rollback keeps it recorded for recovery.
+#[skuld::test]
+fn a_rollback_keeps_recorded_the_route_whose_add_never_ran() {
+    let tmp = tempfile::tempdir().unwrap();
+    let routing = SystemRouting::new(tmp.path().to_path_buf(), None);
+    // Disarmed: the bypass guard's drop issues a REAL route command.
+    let result = ManuallyDrop::new(routing.install_with(
+        &tun("hole-tun"),
+        ipv4_server(),
+        &ipv4_gw(),
+        |op: &RouteOp, _| {
+            if words(op).iter().any(|a| a == "128.0.0.0/1") {
+                Err(CommandFailure::Spawn(std::io::Error::other("simulated spawn failure")))
+            } else {
+                Ok(AddRouteOutcome::Added)
+            }
+        },
+        by_words(|_, _| Ok(())),
+    ));
+    assert!(result.is_err(), "a fatal add that never ran fails the install");
+    assert_eq!(
+        load_record(tmp.path())
+            .expect("the bypass and the unknown split stay recorded")
+            .installed,
+        [RouteId::ServerBypass, RouteId::SplitV4High],
+        "the rollback deletes the low split and keeps the split whose add never ran"
     );
 }
 
@@ -3207,10 +3281,8 @@ fn a_failed_install_whose_split_delete_fails_still_releases_the_bypass_through_i
 //
 // A pre-command checkpoint write that fails (ENOSPC, a transient AV/
 // MoveFileEx denial, ...) must not leave `persisted.installed` naming the
-// id it failed to durably record — `install`'s `uncertain` set is derived
-// by diffing `persisted.installed` against the runtime accumulator, so a
-// write that never landed must not read as "durably recorded, fate
-// unknown."
+// id it failed to durably record: a write that never landed must not read
+// as "durably recorded, fate unknown."
 
 /// Forces the NEXT `state::save` against `state_dir` to fail deterministically
 /// on every platform by occupying the destination filename with a directory:
@@ -3264,8 +3336,8 @@ fn checkpoint_installed_rolls_back_in_memory_on_save_failure() {
 
 /// The end-to-end form of the test above: drives the real
 /// `SystemRouting::rollback_and_record` (the same call `install` makes on a
-/// `setup_routes` error) with the `uncertain` set `install` would have
-/// derived, and observes the FILE it leaves behind — not just an in-memory
+/// `setup_routes` error) with the `uncertain` set the failure hands
+/// `install`, and observes the FILE it leaves behind — not just an in-memory
 /// struct. `confirmed` is empty throughout, so `rollback_and_record` issues no
 /// commands and never reaches the real subprocess runner it is handed: safe
 /// to call for real here.
@@ -3292,22 +3364,17 @@ fn install_rollback_clears_the_file_when_a_checkpoint_write_failure_leaves_nothi
     // directory.
     let state_file_path = tmp.path().join(STATE_FILE_NAME);
     std::fs::create_dir(&state_file_path).unwrap();
-    let write_result = checkpoint_installed(&mut persisted, &state::file(tmp.path()), None, &[RouteId::SplitV4Low]);
-    assert!(
-        write_result.is_err(),
-        "the write must fail while a directory occupies its destination"
-    );
+    let write_failure = checkpoint_installed(&mut persisted, &state::file(tmp.path()), None, &[RouteId::SplitV4Low])
+        .expect_err("the write must fail while a directory occupies its destination");
     std::fs::remove_dir(&state_file_path).unwrap();
 
     // The command this checkpoint would have gated never spawns, so
     // `setup_routes`'s own accumulator (mirrored here by `confirmed`, since
     // it's what `install` would pass to `rollback_and_record`) stays empty.
     let confirmed: Vec<RouteId> = Vec::new();
-    let uncertain: Vec<RouteId> = persisted
-        .installed
-        .iter()
-        .copied()
-        .filter(|id| !confirmed.contains(id))
+    let uncertain: Vec<RouteId> = SetupFailure::Checkpoint(write_failure)
+        .uncertain()
+        .into_iter()
         .collect();
     assert!(
         uncertain.is_empty(),

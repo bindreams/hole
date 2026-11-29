@@ -550,6 +550,7 @@ fn run_command<P: Phase>(
 ///
 /// A route the runner finds already in the table ([`AddRouteOutcome::Present`]) is popped from `installed` and the
 /// record narrowed: it is not this run's to delete. The ids of such routes are returned, for the completeness check.
+/// Until a narrowing write lands, the record may name a route the install knows is not its own.
 ///
 /// A pre-command checkpoint failure aborts immediately, because a mutation that
 /// could not be recorded first must not run. It propagates as
@@ -561,11 +562,11 @@ fn run_command<P: Phase>(
 ///
 /// On a runner `Err` for a FATAL command, the in-flight command's id is popped
 /// back out of `installed` before the error propagates, so the caller does not
-/// roll back a route that never confirmed. After [`CommandFailure::Exit`] the
+/// roll back a route that never confirmed. After a failure the OS answered, the
 /// record is narrowed like any confirmed-absent route. After
 /// [`CommandFailure::Spawn`] the command's fate is unknown, so the checkpoint
-/// from just before it is deliberately left naming the speculative id, for
-/// `install_with` to treat as uncertain.
+/// from just before it is deliberately left naming the speculative id, which
+/// [`SetupFailure::uncertain`] hands `install_with`.
 pub(crate) fn setup_routes<R>(
     tun: &crate::device::TunIdentity,
     server_ip: IpAddr,
@@ -633,8 +634,7 @@ where
         // The phase aborts either way, but the checkpoint narrowing
         // differs by *why* the command failed. A failure the OS answered
         // is a confident negative — narrow the checkpoint like any other
-        // confirmed-not-installed route, so `install`'s `uncertain` calc
-        // does not also treat it as fate-unknown. A command that never ran
+        // confirmed-not-installed route. A command that never ran
         // leaves its fate unknown, so the pre-command checkpoint's
         // speculative superset is deliberately left uncorrected (see this
         // function's doc).
@@ -645,6 +645,7 @@ where
         }
         return Err(SetupFailure::Command(RouteCommandError {
             program: ROUTE_PROGRAM.to_string(),
+            id: cmd.id,
             index,
             total,
             failure,
@@ -948,13 +949,7 @@ where
 }
 
 /// Advance `persisted.installed` on disk, rolling the in-memory value back
-/// to what it was if the write fails. `install`'s `uncertain` set is derived
-/// by diffing `persisted.installed` against the runtime accumulator
-/// `setup_routes` maintains — an id whose checkpoint write never durably
-/// landed must not linger in `persisted.installed`, or a write that never
-/// happened reads as "durably recorded, fate unknown" instead of "never
-/// happened" (see `setup_routes`'s own doc on pre-command checkpoint
-/// failure).
+/// to what it was if the write fails, so it names what the file names.
 ///
 /// A record that became unreadable since the sweep read it is refused, not
 /// replaced. The failure `setup_routes` sees carries no path (it reaches a
@@ -1973,22 +1968,12 @@ impl SystemRouting {
         let setup_result = setup_routes(tun, server_ip, gateway, &mut installed, setup_runner, |ids| {
             checkpoint_installed(&mut persisted, &self.record_file, self.owner, ids)
         });
-        // Whatever the last checkpoint durably wrote (see
-        // `checkpoint_installed`) but `installed` no longer names (popped
-        // after a runner failure — see `setup_routes`'s doc): an id whose
-        // fate is genuinely unknown, not merely "not installed". Must stay
-        // recorded even though it's not safe to attempt deleting (see
-        // `rollback_and_record`).
-        let uncertain: Vec<RouteId> = persisted
-            .installed
-            .iter()
-            .copied()
-            .filter(|id| !installed.contains(id))
-            .collect();
-
         let present = match setup_result {
             Ok(present) => present,
             Err(e) => {
+                // Only the failure knows a route whose fate is unknown. The record can name more (a narrowing write
+                // that failed), but those routes are known not to be this install's.
+                let uncertain = e.uncertain().into_iter().collect();
                 let bypass = self.rollback_and_record(&installed, persisted, uncertain, teardown_runner);
                 return Err(InstallFailure {
                     error: e.into(),
@@ -2013,7 +1998,7 @@ impl SystemRouting {
             .collect();
         if !missing.is_empty() {
             warn!(missing = ?missing, "route install incomplete — rolling back and failing closed");
-            let bypass = self.rollback_and_record(&installed, persisted, uncertain, teardown_runner);
+            let bypass = self.rollback_and_record(&installed, persisted, Vec::new(), teardown_runner);
             return Err(InstallFailure {
                 error: RoutingError::RouteSetup(format!(
                     "route install incomplete: {}/{} routes confirmed (another process may hold a conflicting route): missing {missing:?}",
@@ -2024,11 +2009,9 @@ impl SystemRouting {
             });
         }
 
-        // `persisted.installed` already equals `installed` here — every
-        // command's post-run checkpoint above kept it current — so there is
-        // no separate narrowing write. `persisted.stale` carries forward
-        // whatever the pre-install sweep still could not confirm gone —
-        // handed to the guards' shared record so their drops keep preserving it too.
+        // The record on disk names `installed`, plus any id whose narrowing write failed; the guards' writes correct
+        // it. `persisted.stale` carries forward whatever the pre-install sweep still could not confirm gone, handed
+        // to the guards' shared record so their drops keep preserving it too.
         persisted.installed = installed;
         Ok(InstalledRoutes::over(
             Arc::clone(&self.record_file),

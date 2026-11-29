@@ -5,6 +5,7 @@ use std::path::PathBuf;
 use thiserror::Error;
 
 use crate::gateway::GatewayError;
+use crate::routing::RouteId;
 
 /// Errors surfaced by the `routing` module: gateway discovery and route
 /// table manipulation.
@@ -107,6 +108,17 @@ pub(crate) enum SetupFailure {
     Checkpoint(#[source] CheckpointFailure),
 }
 
+impl SetupFailure {
+    /// The route whose add may or may not have gone in: the in-flight command of a failure the OS did not answer. The
+    /// record names it (its pre-command write landed), so it stays recorded for recovery.
+    pub(crate) fn uncertain(&self) -> Option<RouteId> {
+        match self {
+            SetupFailure::Command(e) => (!e.failure.answered()).then_some(e.id),
+            SetupFailure::Checkpoint(_) => None,
+        }
+    }
+}
+
 impl From<SetupFailure> for RoutingError {
     fn from(failure: SetupFailure) -> Self {
         match failure {
@@ -134,6 +146,8 @@ impl From<SetupFailure> for RoutingError {
 #[error("`{program}` (command {} of {total}) {failure}", .index + 1)]
 pub struct RouteCommandError {
     pub(crate) program: String,
+    /// The route the command adds. Not in `Display`.
+    pub(crate) id: RouteId,
     /// Zero-based position in the phase's command list; `Display` shows it
     /// one-based.
     pub(crate) index: usize,
