@@ -6,6 +6,7 @@
 //! loader returns.
 
 use std::cell::{Cell, RefCell};
+use std::mem::ManuallyDrop;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -458,7 +459,12 @@ fn a_checkpoint_refused_mid_install_fails_the_install_as_state_unreadable() {
             error: RoutingError::StateUnreadable { path: named },
             bypass: None,
         }) => assert_eq!(named, path),
-        Err(other) => panic!("expected StateUnreadable with no bypass, got: {other:?}"),
+        Err(other) => {
+            let error = other.error;
+            // A bypass guard's drop would run a real route command.
+            let held_bypass = other.bypass.map(std::mem::forget).is_some();
+            panic!("expected StateUnreadable with no bypass, got: {error:?}, holding a bypass: {held_bypass}");
+        }
         Ok(routes) => {
             std::mem::forget(routes);
             panic!("an install whose record turned unreadable must fail");
@@ -577,11 +583,12 @@ fn a_checkpoint_that_could_not_be_written_reaches_the_toast_without_a_path() {
 // cannot be read now, so the site says so at ERROR and names the path; `Gone`
 // is silent.
 
+/// The guards come back disarmed: their drops run real route commands.
 fn routes_over(
     record_file: state::RouteFile,
     installed: Vec<RouteId>,
-) -> InstalledRoutes<SystemSplitRoutes, SystemServerBypass> {
-    InstalledRoutes::over(
+) -> ManuallyDrop<InstalledRoutes<SystemSplitRoutes, SystemServerBypass>> {
+    ManuallyDrop::new(InstalledRoutes::over(
         Arc::new(record_file),
         None,
         state::RouteState {
@@ -589,12 +596,12 @@ fn routes_over(
             installed,
             ..persisted_with_no_routes()
         },
-    )
+    ))
 }
 
 /// Tears `routes` down, splits then bypass, with a runner that confirms every
 /// delete and notes it. Returns the deletes it issued.
-fn tear_down(mut routes: InstalledRoutes<SystemSplitRoutes, SystemServerBypass>) -> Vec<String> {
+fn tear_down(mut routes: ManuallyDrop<InstalledRoutes<SystemSplitRoutes, SystemServerBypass>>) -> Vec<String> {
     let commands = RefCell::new(Vec::new());
     let runner = |tool, args: &[String], _| {
         commands.borrow_mut().push(argv_of(tool, args).join(" "));
@@ -602,8 +609,6 @@ fn tear_down(mut routes: InstalledRoutes<SystemSplitRoutes, SystemServerBypass>)
     };
     routes.splits.teardown_with(runner);
     routes.bypass.teardown_with(runner);
-    // The guards' drops run real route commands.
-    std::mem::forget(routes);
     commands.into_inner()
 }
 
