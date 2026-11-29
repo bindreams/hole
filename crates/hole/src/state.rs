@@ -130,7 +130,7 @@ fn production_driver_liveness() -> DriverLiveness {
     {
         std::sync::Arc::new(|m: &hole_common::update_marker::MarkerInfo| {
             match cosca::identity::ProcessId::try_from(&m.driver) {
-                Ok(id) => cosca::Process::from_id(id).is_alive(),
+                Ok(id) => id.is_alive(),
                 // A refusal, not a magic value: an identity that cannot be
                 // restored here names nothing to assess.
                 Err(e) => {

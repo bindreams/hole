@@ -89,7 +89,11 @@ pub fn await_predecessor() -> std::io::Result<()> {
     };
     // edition 2021: env mutation is still safe-callable.
     std::env::remove_var(AWAIT_ENV);
-    let predecessor = cosca::Process::from_pid(pid);
+    let predecessor = match cosca::Process::open_pid(pid) {
+        Ok(Some(p)) => cosca::identity::Resolved::Found(p),
+        Ok(None) => cosca::identity::Resolved::Gone,
+        Err(_) => cosca::identity::Resolved::Unknown,
+    };
     handshake_then_wait(pid, predecessor, &mut std::io::stdout())
 }
 

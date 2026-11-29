@@ -64,7 +64,8 @@ pub(crate) fn reap_loaded(loaded: Loaded<PluginState>, state_dir: &Path) {
         loaded,
         state_dir,
         |record| ProcessId::try_from(record),
-        |id| cosca::Process::from_id(id).kill(),
+        // `None`: no process has the identity any more, so it is gone.
+        |id| cosca::Process::open(id)?.map_or(Ok(()), |process| process.kill()),
     );
 }
 

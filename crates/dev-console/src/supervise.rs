@@ -554,7 +554,12 @@ pub(crate) async fn wait_and_kill_leftovers(
     what: &str,
 ) -> Result<std::process::ExitStatus, cosca::error::Error> {
     debug_assert_root_unreaped(child, what);
-    match cosca::tokio::Process::from_id(child.id()).wait().await {
+    let watched = match cosca::tokio::Process::open_pid(child.pid()) {
+        Ok(Some(root)) => root.wait().await,
+        Ok(None) => Ok(()),
+        Err(e) => Err(e),
+    };
+    match watched {
         Ok(()) => kill_tree_reporting(child, what),
         Err(e) => {
             let tree = if cfg!(windows) {
@@ -571,9 +576,20 @@ pub(crate) async fn wait_and_kill_leftovers(
 /// A root that was reaped has a pgid that may name another group, so a tree kill through it is unsafe.
 fn debug_assert_root_unreaped(child: &Child, what: &str) {
     debug_assert!(
-        child.id().exists() != cosca::identity::Existence::Gone,
+        child
+            .id()
+            .is_none_or(|id| id.exists() != cosca::identity::Existence::Gone),
         "{what}: the root was already reaped; its pgid may name an unrelated group"
     );
+}
+
+/// Whether `child`'s root exits within `timeout`, read without reaping it. Opened by pid, which an unreaped root keeps
+/// its own; `None` from the open is a root already gone.
+async fn root_exited_within(child: &Child, timeout: Duration) -> Result<bool, cosca::error::Error> {
+    match cosca::tokio::Process::open_pid(child.pid())? {
+        Some(root) => root.wait_timeout(timeout).await,
+        None => Ok(true),
+    }
 }
 
 /// Signal-only, so the caller's wait is what reaps. A refusal is reported
@@ -593,8 +609,7 @@ fn kill_tree_reporting(child: &mut Child, what: &str) {
 /// been waited on (see [`wait_and_kill_leftovers`]; asserted in debug builds).
 pub(crate) async fn teardown_grouped(child: &mut Child, role: ChildRole) {
     debug_assert_root_unreaped(child, &format!("{role:?}"));
-    let root = cosca::tokio::Process::from_id(child.id());
-    let exited = match root.wait_timeout(Duration::ZERO).await {
+    let exited = match root_exited_within(child, Duration::ZERO).await {
         Ok(exited) => exited,
         Err(e) => {
             enote!("{YELLOW}{role:?} exit could not be watched ({e}){RESET}");
@@ -613,7 +628,7 @@ pub(crate) async fn teardown_grouped(child: &mut Child, role: ChildRole) {
             enote!("{YELLOW}{role:?} did not receive the cooperative signal: {e}{RESET}");
         }
         // Class-2 bound: out-of-process exit that may never come.
-        match root.wait_timeout(GRACE_TIMEOUT).await {
+        match root_exited_within(child, GRACE_TIMEOUT).await {
             Ok(true) => {}
             Ok(false) => {
                 debug_assert_eq!(grace_timeout_action(role, Os::host()), GraceTimeoutAction::HardKill)

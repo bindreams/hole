@@ -13,6 +13,7 @@ fn info(pid: u32) -> MarkerInfo {
             token: 133_700_000_000_000_000,
             boot_id: None,
             pid_ns: None,
+            token_kind: None,
         },
     }
 }

@@ -170,6 +170,7 @@ fn marker_info() -> MarkerInfo {
             token: 133_700_000_000_000_000,
             boot_id: None,
             pid_ns: None,
+            token_kind: None,
         },
     }
 }
@@ -182,6 +183,7 @@ fn plugin_record() -> cosca::identity::ProcessIdRecord {
         token: 1,
         boot_id: None,
         pid_ns: None,
+        token_kind: None,
     }
 }
 

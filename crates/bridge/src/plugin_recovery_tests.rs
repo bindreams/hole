@@ -343,6 +343,7 @@ fn synthetic_record(pid: u32) -> cosca::identity::ProcessIdRecord {
         token: u64::from(pid),
         boot_id: None,
         pid_ns: None,
+        token_kind: None,
     }
 }
 

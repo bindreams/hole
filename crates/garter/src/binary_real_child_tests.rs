@@ -82,10 +82,10 @@ impl PluginTree for WaitidRoot {
         PluginTree::containment(&self.0)
     }
     async fn wait_root_exit(&self) -> Result<(), cosca::error::Error> {
-        crate::binary::root_exit_watch(self.0.id().pid(), Err(unwatchable())).await
+        crate::binary::root_exit_watch(self.0.pid(), Err(unwatchable())).await
     }
     async fn wait_root_exit_within(&self, grace: Duration) -> Result<bool, cosca::error::Error> {
-        crate::binary::root_exit_watch_within(self.0.id().pid(), grace, Err(unwatchable())).await
+        crate::binary::root_exit_watch_within(self.0.pid(), grace, Err(unwatchable())).await
     }
     fn terminate(&self) -> Result<(), cosca::error::Error> {
         PluginTree::terminate(&self.0)

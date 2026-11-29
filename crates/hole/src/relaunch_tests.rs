@@ -15,7 +15,7 @@ fn the_death_watch_returns_when_a_live_predecessor_exits() {
     // The precondition the whole pid-reuse duty rests on, asserted rather than
     // assumed: a child that died early would otherwise steer this into the
     // vacuous `Gone` arm.
-    let Resolved::Found(predecessor) = cosca::Process::from_pid(pid) else {
+    let Ok(Some(predecessor)) = cosca::Process::open_pid(pid) else {
         panic!("the predecessor must be alive when its identity is read");
     };
     child.release();

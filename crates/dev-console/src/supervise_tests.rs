@@ -184,7 +184,12 @@ async fn teardown_kills_a_member_the_root_left_behind() {
     let (mut child, conn) = spawn_term_ignoring_tree("spawn-term-ignoring-grandchild-and-exit").await;
     // Non-reaping, so the root stays unreaped: the state the supervisor's
     // steady-state watch leaves it in.
-    cosca::tokio::Process::from_id(child.id()).wait().await.unwrap();
+    cosca::tokio::Process::open_pid(child.pid())
+        .unwrap()
+        .expect("an unreaped root opens")
+        .wait()
+        .await
+        .unwrap();
 
     teardown_grouped(&mut child, ChildRole::Vite).await;
 
