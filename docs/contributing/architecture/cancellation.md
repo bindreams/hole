@@ -38,7 +38,8 @@ A phase follows three rules:
 1. **A `select!` arm must not drop work that is mid-cleanup.** Restructure so the cleanup is awaited after the `select!`
    returns.
 
-Some phases cannot be interrupted from outside. The route commands (`route`, `netsh`, `pfctl`, the [system tools](system-tools.md) the bridge runs) are subprocesses, so a
+Some phases cannot be interrupted from outside. The route commands (`route` and `pfctl` subprocesses on macOS, IP Helper
+calls on Windows) and the other [system tools](system-tools.md) the bridge runs block until they return, so a
 cancel is seen at the phase boundary. Building the {term}`TUN` device is one: it waits for the operating system and runs on a blocking
 thread raced against the token ([the TUN device](tun-device.md#the-build-is-cooperative)).
 

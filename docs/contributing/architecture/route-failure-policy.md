@@ -1,7 +1,7 @@
 # Route commands and what failing means
 
-The {term}`bridge` points the machine's routes at the {term}`TUN` device by running the platform's `route` and `netsh`
-tools. Whether a failed command stops what is running is a security decision, and the code makes it by type. Which
+The {term}`bridge` points the machine's routes at the {term}`TUN` device: on macOS by running `route`, on Windows through
+IP Helper's route functions. Whether a failed command stops what is running is a security decision, and the code makes it by type. Which
 routes Hole may delete is a separate question, answered in [route ownership](route-ownership.md).
 
 ## Two runners
@@ -18,7 +18,7 @@ Every route command runs in a *phase*, and a phase belongs to one of two familie
 
 Install is not transactional: a command can fail halfway through the set. That is why *teardown* is best-effort too, and
 not only crash recovery. The defensive teardown after a failed install may be asked to delete a route that never went in,
-and the platform tools exit non-zero for that.
+and the platform refuses that: `route` prints "not in table", IP Helper answers `ERROR_NOT_FOUND`.
 
 ## The pairing is a type
 
@@ -36,8 +36,8 @@ That is the second half of the guarantee: the cleanup path has no way to stop ea
 ## What confirmed means
 
 The runner reports a command as confirmed when the route's state is now what the phase wanted: *it went in* for the fatal
-phase, *it is gone* for every best-effort phase. The two questions are separate functions (`route_command_installed` and
-`route_confirmed_absent`), and they read different evidence per platform. The evidence, and why a best-effort delete that
+phase, *it is gone* for every best-effort phase. The two questions are separate runners (`exec_one` and `exec_teardown`),
+and they read different evidence per platform. The evidence, and why a best-effort delete that
 fails stays recorded, is under [what counts as gone](route-ownership.md#what-counts-as-gone).
 
 ## Fatality is per command
@@ -75,23 +75,29 @@ things and nothing else; its doc comment is the source of truth.
 1. It returns `Err(InstallFailure)`, carrying `RoutingError::RouteSetup` and the bypass's guard if the bypass went in. No
    split guard is built, so no caller can report the tunnel up.
 
-A command that ran but did not confirm is the same failure. If `setup_routes` finishes without error but fewer routes are
-confirmed than `planned_routes(server_ip)` lists, `install_with` rolls back and returns `Err` too. A partial tunnel is
-worse than no tunnel: the user believes traffic is captured when some of it is not. The error text names the suspected
-cause, another process holding a conflicting route. A route whose command ran and did not confirm is not left in the record,
-and Hole's stop leaves it alone; the exception is a command that could not be spawned.
+A command that ran but did not confirm is the same failure. If `setup_routes` finishes without error but a route
+`planned_routes(server_ip)` lists is neither added nor already in the table, `install_with` rolls back and returns `Err`
+too. A partial tunnel is worse than no tunnel: the user believes traffic is captured when some of it is not. The error
+text names the suspected cause, another process holding a conflicting route: one on the same prefix that is not
+identical, which an add on Windows does not report as already there. A route whose command ran and did not confirm is
+not left in the record, and Hole's stop leaves it alone; the exception is a command that could not be spawned.
 
 ## The accepted trade
 
-A false start failure is preferred to a silent leak. Nothing in the tree measures whether a healthy install can legitimately
-exit non-zero, for example over a route that is already there, and no test runs `setup_routes` against a real elevated
-`netsh` or `route` under that condition. Install therefore treats every unconfirmed command as a failure. Do not add
-tolerance for an "already exists" exit code to make a start succeed: a stranded route is better surfaced than routed around.
+A false start failure is preferred to a silent leak, so install treats every unconfirmed command as a failure, with one
+reading of the OS's answer. On Windows `CreateIpForwardEntry2` answers `ERROR_OBJECT_ALREADY_EXISTS` only for a route
+with the same interface, prefix and next hop as the one asked for: the route is in the table and carries the traffic
+it was meant to (`AddRouteOutcome::Present`). The install counts it toward completeness and does not record it, so the
+stop leaves it to whoever put it there. `route_table_privileged_tests.rs` checks both halves in the elevated lane: an
+identical route is answered "already exists", and one through another next hop goes in beside it. Every other answer,
+and on macOS every `route add` that does not confirm, fails the install: a stranded route is better surfaced than
+routed around.
 
 ## Error text
 
-`RouteCommandError`'s `Display` carries the program name and the command's position in the phase, then either the exit
-code or, when the program could not start, the OS error text. It never holds the argv, so it does not hold the server
-address or an interface name. It reaches a toast through `StartError::Failed`, and `redact_outgoing` in the bridge's IPC
-layer runs the message through the server-address redactor on the way out. The full argv and the child's output go to
-`bridge.log` from the runner (`run_command`).
+`RouteCommandError`'s `Display` carries the program name (`route`, or `IP Helper`) and the command's position in the
+phase, then the exit code, the OS error text of a program that could not start, or the text of IP Helper's status. It
+never holds the route, so it does not hold the server address or an interface. It reaches a toast through
+`StartError::Failed`, and `redact_outgoing` in the bridge's IPC layer runs the message through the server-address
+redactor on the way out. The full command and the child's output go to `bridge.log` from the runner (`run_command` on
+macOS, `exec_one` on Windows).

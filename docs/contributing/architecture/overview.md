@@ -82,7 +82,7 @@ them:
 | `Routing` | {src}`crates/tun-engine/src/routing.rs` | The route table and the kill-switch covers                                  |
 | `Dns`     | {src}`crates/bridge/src/dns/system.rs`  | Pointing the operating system's resolvers at the TUN device, and undoing it |
 
-The reason is test isolation: a unit test that reached the real `netsh`, `route` or `pfctl` would change the machine it
+The reason is test isolation: a unit test that reached the real `route`, `pfctl` or IP Helper would change the machine it
 runs on, so tests substitute a mock. [The seams](test-isolation.md) is the full contract and says what keeps it closed.
 
 Resource guards are RAII: a `Routing::Splits` or `Routing::Bypass` removes its routes on drop and a `Routing::Cover`

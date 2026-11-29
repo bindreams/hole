@@ -3,7 +3,7 @@
 Everything in the {term}`bridge` that changes the machine goes through one of three traits, so a unit test can swap the
 real operating system for a mock. The [architecture overview](overview.md#the-trait-seams) names the traits.
 
-A unit test that reached the real `netsh`, `route` or `pfctl` would change the routes of the machine it runs on, and on a
+A unit test that reached the real `route`, `pfctl` or IP Helper would change the routes of the machine it runs on, and on a
 shared CI runner that machine is every other job's machine too. The rule is therefore absolute for what changes the
 machine: **production I/O that changes the host's network state goes through the seam, including the cleanup in a
 `Drop`.** Reads are held to it only where they decide something. The Windows WFP and NDIS diagnostic snapshots read host
@@ -54,8 +54,8 @@ the lint:
   takes an `#[allow]` with its reason.
 
 A legitimate caller takes a per-site `#[allow(clippy::disallowed_methods)]` with a comment. The test
-`proxy_manager_tests_never_spawn_routing_subprocess` is the runtime half: it asserts that start and stop cycles spawn no
-routing subprocess, so a path that bypassed the `Routing` trait shows up there too.
+`proxy_manager_tests_never_issue_a_route_operation` is the runtime half: it asserts that start and stop cycles issue no
+route operation (`ROUTE_OPERATION_COUNT`), so a path that bypassed the `Routing` trait shows up there too.
 
 ## What the seam does not cover
 

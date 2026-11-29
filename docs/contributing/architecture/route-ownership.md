@@ -9,7 +9,9 @@ means](route-failure-policy.md).
 
 Teardown and recovery delete **only** the routes in the `installed` list of `bridge-routes.json`. A route whose install
 failed is not recorded once the install knows it failed, so it is never deleted: it belongs to whoever holds it now. The one
-exception is a setup command that could not be spawned ([checkpointing](#checkpointing)).
+exception is a setup command that could not be spawned ([checkpointing](#checkpointing)). A route already in the table when
+the install adds it is used, not recorded, and stays after the stop
+([the accepted trade](route-failure-policy.md#the-accepted-trade)).
 
 The routes are the five values of `RouteId` ({src}`crates/tun-engine/src/routing.rs`): the four split routes (`0.0.0.0/1`,
 `128.0.0.0/1`, `::/1`, `8000::/1`) and the server bypass, which keeps traffic to the proxy server out of the tunnel. A
@@ -23,8 +25,8 @@ code relies on. It also outlives the interface: the device of a crashed run is g
 
 A stop deletes the split routes
 before it closes the {term}`TUN` device that carries them (see [what one connect holds](overview.md#what-one-connect-holds)).
-On Windows closing the device removes its routes with it, so a later delete that names the closed device fails, and only
-a read of the route table can tell the route is gone ([what counts as gone](#what-counts-as-gone)). On macOS a split delete names no interface, so one issued after the utun closed could remove
+On Windows closing the device removes its routes with it, so a later delete of one is answered "not found", which counts
+as gone ([what counts as gone](#what-counts-as-gone)). On macOS a split delete names no interface, so one issued after the utun closed could remove
 another owner's route to the same prefix.
 
 ````{tab-set}
@@ -34,14 +36,16 @@ sync-group: os
 ```{tab-item} Windows
 :sync: windows
 
-Every delete names an interface, by the index its LUID has when the delete runs: the splits
-`netsh interface ip delete route 0.0.0.0/1 <tun index>` (and the `ipv6` form for the other two), the bypass
-`netsh interface ip delete route <server>/32 <uplink index> nexthop=<gateway>`. The record keeps each interface's LUID
-(`tun_luid`, `interface_luid`), which outlives a rename of the adapter, where an alias does not: after a rename the old
-alias can name another interface, or none. A delete matches an entry on that interface only, and the `nexthop` scopes
-the bypass delete to the entry through that gateway, so a takeover VPN's route to the same destination is not matched.
-That scoping is from `netsh`'s syntax, and a delete by index and by next hop was measured in a Windows 11 VM for
-[#1416](https://github.com/bindreams/hole/issues/1416); nothing in the tree measures a takeover.
+Every delete names the route as IP Helper keys it (`DeleteIpForwardEntry2`): the interface by its LUID, the
+destination prefix and the next hop. The splits are on-link on the TUN, the bypass is on the uplink through the gateway.
+The record keeps each interface's LUID (`tun_luid`, `interface_luid`). A LUID outlives a rename of the adapter, where
+an alias does not: after a rename the old alias can name another interface, or none. No delete names an index, which
+[Microsoft documents](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/ns-netioapi-mib_ipforward_row2) as
+able to change when an adapter is disabled and enabled. A delete matches only the entry on that interface with that next
+hop ([Microsoft's documentation](https://learn.microsoft.com/en-us/windows/win32/api/netioapi/nf-netioapi-deleteipforwardentry2)),
+so a takeover VPN's route to the same destination through another gateway is not matched.
+`route_table_privileged_tests.rs` checks that a delete through another next hop leaves the route; nothing in the tree
+measures a takeover.
 ```
 ```{tab-item} macOS
 :sync: macos
@@ -107,10 +111,12 @@ command fails to spawn, stays recorded so the next start retries it, and nothing
 
 A setup command that fails to spawn is the one case where the record is left naming a route Hole never installed. The
 pre-command write has already named the id, and `setup_routes` corrects the record after a failed command only when the
-program ran and exited non-zero (`CommandFailure::Exit`); on `CommandFailure::Spawn` it leaves the id, and `install_with`
+OS answered (`CommandFailure::answered`: `route` exited non-zero, or IP Helper refused the add); on
+`CommandFailure::Spawn` it leaves the id, and `install_with`
 keeps it recorded as `uncertain` after the rollback. The next recovery then deletes it like any other recorded route. On
 macOS the split and bypass deletes are unscoped, so if another VPN holds that prefix by then, the delete takes its route
-down. A spawn failure means the `route` or `netsh` binary could not be started at all.
+down. A spawn failure means the `route` binary could not be started at all. Windows starts no process for a route, so
+the case is macOS's alone.
 
 "Next start" means the next `install`, not only the next process. `recover_routes` runs once per bridge process, but one
 process can install several times (a reconnect, a server switch), so `install` itself sweeps a record a previous install
@@ -128,18 +134,18 @@ leaves it as it is and deletes no route, because what it names cannot be told ap
 drain and would keep `stale` non-empty for ever; an empty survivor is dropped.
 
 Without that, a reconnect to the same server, which shares `tun_name` and often `server_ip` with a carried-forward
-group, would issue a byte-identical delete twice. On Windows the first delete removes the route and the second exits
-non-zero, which costs a read of the route table ([what counts as gone](#what-counts-as-gone)). On macOS the split deletes are unscoped, so the second one removes whatever a third party claimed
+group, would issue the same delete twice. On Windows the first delete removes the route and the second is answered "not
+found" ([what counts as gone](#what-counts-as-gone)). On macOS the split deletes are unscoped, so the second one removes whatever a third party claimed
 after the first freed the prefix, which is the harm route ownership exists to prevent. `recover_groups` also runs every
 group's split deletes before any bypass delete, and issues each distinct command once across all groups: a split delete
 depends on the TUN alone, and a macOS bypass delete on the server alone, so two groups can produce the same command. A
-command is its argv and the route it deletes, and a confirmation narrows only the groups whose own command it is: on
+command is the route operation it issues, and a confirmation narrows only the groups whose own command it is: on
 Windows two sessions to one server on different uplinks have two bypasses, each deleted and judged on its own.
 
 ## What counts as gone
 
-An add is judged by its process result (`exec_one`): the fatal phase asks whether the add worked. A delete is judged by
-its exit code, then on Windows by the table read when the code is non-zero (`exec_teardown`): every best-effort phase
+An add is judged by what the OS answers (`exec_one`): the fatal phase asks whether the add worked. A delete is judged by
+`route`'s exit code and text on macOS and by IP Helper's status on Windows (`exec_teardown`): every best-effort phase
 asks whether the route is gone.
 
 - **macOS** `route(8)` is read as exiting 0 whenever it gets as far as the routing socket, so a zero exit is no evidence
@@ -149,34 +155,30 @@ asks whether the route is gone.
   other failure text keeps the route recorded. Parsing a tool's diagnostics is fragile. Like the reading of `route(8)`
   above, the oracle rests on source reading, not on a measurement in the tree.
 
-- **Windows** `netsh` exits non-zero on a failed add, so the exit code is enough there. For a delete it is
-  not: `netsh ... delete route` exits 1 for a route that is still there, one that is already gone, and one whose
-  interface no longer exists, and only its text differs (measured on Windows 11 in
-  [#1416](https://github.com/bindreams/hole/issues/1416)). Before the delete runs, the LUID the record keeps is turned
-  into the interface's index; when no interface has that LUID, the interface is gone and its routes with it, and no
-  delete runs. Exit 0 confirms. Otherwise `route_table::lookup_route` reads the active route table through IP Helper
-  (`GetIpForwardTable2`), by the interface's LUID and the destination prefix:
+- **Windows** Hole adds and deletes routes through IP Helper and runs no process. An add is confirmed when
+  `CreateIpForwardEntry2` returns `NO_ERROR`, or `ERROR_OBJECT_ALREADY_EXISTS` for a route that was already there
+  ([the rule](#the-rule)). A delete is judged by the status `DeleteIpForwardEntry2` returns
+  (`route_table::Deletion`):
 
-  | The table says                                                                                           | The route                      |
-  | -------------------------------------------------------------------------------------------------------- | ------------------------------ |
-  | no interface has that LUID: the interface is gone                                                        | is gone, and leaves the record |
-  | the interface has no route to that prefix: a phantom adapter a crash or a restart left, or a new adapter | is gone, and leaves the record |
-  | the interface has a route to that prefix                                                                 | stays recorded                 |
-  | the read failed                                                                                          | stays recorded                 |
+  | The delete's status                                                                                                                                      | The route                      |
+  | -------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------ |
+  | `NO_ERROR`: deleted                                                                                                                                      | is gone, and leaves the record |
+  | `ERROR_NOT_FOUND`: no entry with that prefix and next hop is on the interface, or no interface has the LUID (a phantom or deleted adapter took it along) | is gone, and leaves the record |
+  | any other status, such as `ERROR_ACCESS_DENIED`                                                                                                          | stays recorded                 |
 
-  Every `netsh` add is `store=active`. netsh defaults to the persistent store, whose routes outlive a crash on the phantom
-  adapter and come back with the next adapter of the same name. `route_table_privileged_tests.rs` checks the read and the
-  delete by index against routes it adds on a wintun adapter, and `msi-installer/tests/installed/test_route_record.py`
-  checks the installed product after an adapter restart and after a bridge crash. A restart (`pnputil /restart-device`)
-  leaves the adapter a phantom with no IP interface; the bridge's engine, reading an error from it, then closes it, and
-  the adapter is deleted within a second.
+  Microsoft documents `ERROR_NOT_FOUND` for an interface the call cannot find. That it is also the answer for a route
+  that is not there, and for the LUID of a deleted adapter, is checked by `route_table_privileged_tests.rs` in the
+  elevated lane. The same test checks that an added route goes to the active store and not to the persistent one: a
+  persistent route outlives a crash on the phantom adapter and comes back with the next adapter of the same name.
+  `msi-installer/tests/installed/test_route_record.py` checks the installed product after an adapter restart and after
+  a bridge crash. A restart (`pnputil /restart-device`) leaves the adapter a phantom with no IP interface; the bridge's
+  engine, reading an error from it, then closes it, and the adapter is deleted within a second.
 
 ## The on-link bypass
 
 When the route to the server has no gateway (`NextHop::OnLink`), Windows has no address to scope the delete by, so the
-bypass is added and deleted with `netsh interface ip ... route <server>/32 <uplink index>` and no `nexthop`, as the IPv6
-bypass always is.
-`route_form` says which argv to rebuild. macOS has no interface-scoped IPv4 bypass form, so `reject_macos_on_link`
+bypass is added and deleted on-link, on the uplink's LUID with no next hop, as the IPv6 bypass always is.
+`route_form` says which form to rebuild. macOS has no interface-scoped IPv4 bypass form, so `reject_macos_on_link`
 refuses an on-link default route there before `install` is reached.
 
 ## What is not covered
