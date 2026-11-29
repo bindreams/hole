@@ -47,8 +47,8 @@ fn gateway_global_net_state_a_wintun_adapter_with_ipv6_is_an_ipv6_interface_of_t
         "the adapter {luid:#x} must be listed among the host's IPv6 interfaces: {luids:x?}"
     );
     assert_eq!(
-        host_ipv6_from(Ok(vec![luid])),
+        host_ipv6_from(Ok(vec![luid]), Ok(0xFF)),
         HostIpv6::Enabled,
-        "a wintun adapter is not loopback"
+        "a wintun adapter is not loopback, whatever DisabledComponents says"
     );
 }

@@ -2,9 +2,13 @@
 use super::*;
 use crate::GLOBAL_NET_STATE;
 use std::net::{IpAddr, Ipv4Addr};
+use windows::core::HSTRING;
 use windows::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_HOST_UNREACHABLE, ERROR_INVALID_NETNAME, ERROR_INVALID_PARAMETER,
-    ERROR_NETWORK_UNREACHABLE, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_FOUND, ERROR_NOT_SUPPORTED,
+    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_HOST_UNREACHABLE, ERROR_INVALID_NETNAME, ERROR_INVALID_PARAMETER,
+    ERROR_NETWORK_UNREACHABLE, ERROR_NOT_ENOUGH_MEMORY, ERROR_NOT_FOUND, ERROR_NOT_SUPPORTED, ERROR_UNSUPPORTED_TYPE,
+};
+use windows::Win32::System::Registry::{
+    RegDeleteTreeW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_DWORD, REG_SZ, REG_VALUE_TYPE,
 };
 
 // Oracle ==============================================================================================================
@@ -190,43 +194,157 @@ const LOOPBACK: u32 = 24;
 const ETHERNET: u32 = 6;
 const WINTUN: u32 = 53;
 
-/// `DisabledComponents=0xFF`, measured in a VM: the loopback interface is the host's only IPv6 IP interface.
+/// `DisabledComponents` values, from Microsoft's "Configure IPv6 for advanced users" (KB 929852).
+const DISABLE_ALL: u32 = 0xFF;
+const DISABLE_NATIVE_AND_TUNNEL: u32 = 0x11;
+const DISABLE_NATIVE: u32 = 0x10;
+const DISABLE_TUNNEL: u32 = 0x01;
+const PREFER_IPV4: u32 = 0x20;
+/// No `DisabledComponents` value: Windows's default, IPv6 on.
+const ABSENT: Result<u32, WIN32_ERROR> = Err(ERROR_FILE_NOT_FOUND);
+
+/// `DisabledComponents=0xFF` after a restart, measured in a VM: loopback is the host's only IPv6 IP interface.
 #[skuld::test]
-fn a_host_whose_only_ipv6_interface_is_loopback_reads_disabled() {
-    assert_eq!(host_ipv6_from(Ok(vec![luid(LOOPBACK, 0)])), HostIpv6::Disabled);
+fn a_host_with_ipv6_disabled_reads_disabled() {
+    for value in [DISABLE_ALL, DISABLE_NATIVE_AND_TUNNEL, u32::MAX] {
+        for table in [
+            Ok(vec![luid(LOOPBACK, 0)]),
+            Ok(Vec::new()),
+            Err(ERROR_NOT_FOUND),
+            Err(ERROR_NOT_SUPPORTED),
+        ] {
+            assert_eq!(
+                host_ipv6_from(table.clone(), Ok(value)),
+                HostIpv6::Disabled,
+                "DisabledComponents {value:#x}, table {table:?}"
+            );
+        }
+    }
 }
 
-/// Any interface but loopback holding IPv6, the uplink or not, routed or not, means IPv6 can leave this host.
+/// IPv6 unbound from every adapter, or turned off for only some interface kinds: an adapter added or rebound during
+/// the session gains IPv6, so the table's loopback-only answer is not enough.
 #[skuld::test]
-fn a_host_with_any_other_ipv6_interface_reads_enabled() {
-    for other in [luid(ETHERNET, 1), luid(WINTUN, 3)] {
+fn a_host_whose_ipv6_is_not_disabled_in_the_registry_reads_enabled() {
+    for value in [
+        ABSENT,
+        Ok(0),
+        Ok(DISABLE_NATIVE),
+        Ok(DISABLE_TUNNEL),
+        Ok(PREFER_IPV4),
+        Ok(0xEE),
+    ] {
         assert_eq!(
-            host_ipv6_from(Ok(vec![luid(LOOPBACK, 0), other])),
+            host_ipv6_from(Ok(vec![luid(LOOPBACK, 0)]), value),
             HostIpv6::Enabled,
-            "LUID {other:#x}"
-        );
-        assert_eq!(
-            host_ipv6_from(Ok(vec![other])),
-            HostIpv6::Enabled,
-            "LUID {other:#x} alone"
+            "DisabledComponents {value:x?}"
         );
     }
 }
 
-/// Microsoft's answers for "no IPv6 IP interface" (`ERROR_NOT_FOUND`) and "no IPv6 stack" (`ERROR_NOT_SUPPORTED`).
+/// A `DisabledComponents` that could not be read, or is not a DWORD, is no proof that IPv6 is off.
 #[skuld::test]
-fn a_host_with_no_ipv6_interface_or_stack_reads_disabled() {
-    assert_eq!(host_ipv6_from(Ok(Vec::new())), HostIpv6::Disabled);
-    assert_eq!(host_ipv6_from(Err(ERROR_NOT_FOUND)), HostIpv6::Disabled);
-    assert_eq!(host_ipv6_from(Err(ERROR_NOT_SUPPORTED)), HostIpv6::Disabled);
+fn a_failed_registry_read_reads_enabled() {
+    for status in [ERROR_ACCESS_DENIED, ERROR_UNSUPPORTED_TYPE] {
+        assert_eq!(
+            host_ipv6_from(Ok(vec![luid(LOOPBACK, 0)]), Err(status)),
+            HostIpv6::Enabled,
+            "{status:?}"
+        );
+    }
+}
+
+/// Any interface but loopback holding IPv6, the uplink or not, routed or not, means IPv6 can leave this host. With
+/// `DisabledComponents` set, that is a host not restarted since.
+#[skuld::test]
+fn a_host_with_any_other_ipv6_interface_reads_enabled() {
+    for other in [luid(ETHERNET, 1), luid(WINTUN, 3)] {
+        for value in [ABSENT, Ok(DISABLE_ALL)] {
+            assert_eq!(
+                host_ipv6_from(Ok(vec![luid(LOOPBACK, 0), other]), value),
+                HostIpv6::Enabled,
+                "LUID {other:#x}, DisabledComponents {value:x?}"
+            );
+            assert_eq!(
+                host_ipv6_from(Ok(vec![other]), value),
+                HostIpv6::Enabled,
+                "LUID {other:#x} alone, DisabledComponents {value:x?}"
+            );
+        }
+    }
 }
 
 /// A table that could not be read is no proof that IPv6 is off: the read fails closed.
 #[skuld::test]
 fn a_failed_table_read_reads_enabled() {
     for status in [ERROR_NOT_ENOUGH_MEMORY, ERROR_INVALID_PARAMETER] {
-        assert_eq!(host_ipv6_from(Err(status)), HostIpv6::Enabled, "{status:?}");
+        assert_eq!(
+            host_ipv6_from(Err(status), Ok(DISABLE_ALL)),
+            HostIpv6::Enabled,
+            "{status:?}"
+        );
     }
+}
+
+/// A scratch key under `HKCU\Software`, deleted with everything in it when dropped.
+struct ScratchKey(String);
+impl ScratchKey {
+    fn new() -> Self {
+        Self(format!(
+            r"Software\hole-tests\tun-engine-gateway-{}",
+            std::process::id()
+        ))
+    }
+    fn set(&self, name: &str, kind: REG_VALUE_TYPE, data: &[u8]) {
+        // SAFETY: `data` is live for `data.len()` bytes.
+        let status = unsafe {
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                &HSTRING::from(&self.0),
+                &HSTRING::from(name),
+                kind.0,
+                Some(data.as_ptr().cast()),
+                data.len() as u32,
+            )
+        };
+        assert_eq!(status, NO_ERROR, "HARNESS: RegSetKeyValueW {name}");
+    }
+}
+impl Drop for ScratchKey {
+    fn drop(&mut self) {
+        // SAFETY: a predefined root key and a live wide string.
+        let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &HSTRING::from(&self.0)) };
+        assert!(
+            status == NO_ERROR || status == ERROR_FILE_NOT_FOUND || std::thread::panicking(),
+            "HARNESS: RegDeleteTreeW: {status:?}"
+        );
+    }
+}
+
+/// The registry read through which `DisabledComponents` is read, on a key this test owns.
+#[skuld::test]
+fn a_registry_dword_reads_as_its_number_and_anything_else_as_an_error() {
+    let key = ScratchKey::new();
+    assert_eq!(
+        registry_dword(HKEY_CURRENT_USER, &key.0, "V"),
+        Err(ERROR_FILE_NOT_FOUND),
+        "no key"
+    );
+    key.set("Other", REG_DWORD, &1u32.to_le_bytes());
+    assert_eq!(
+        registry_dword(HKEY_CURRENT_USER, &key.0, "V"),
+        Err(ERROR_FILE_NOT_FOUND),
+        "no value"
+    );
+    key.set("V", REG_DWORD, &0xFFu32.to_le_bytes());
+    assert_eq!(registry_dword(HKEY_CURRENT_USER, &key.0, "V"), Ok(0xFF));
+    let text: Vec<u8> = "255\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+    key.set("V", REG_SZ, &text);
+    assert_eq!(
+        registry_dword(HKEY_CURRENT_USER, &key.0, "V"),
+        Err(ERROR_UNSUPPORTED_TYPE),
+        "a string"
+    );
 }
 
 /// The interface index of every IPv6 IP interface `Get-NetIPInterface` lists, the cmdlet over the same OS table.

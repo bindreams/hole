@@ -17,8 +17,10 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
+use ::windows::core::HSTRING;
 use ::windows::Win32::Foundation::{
-    ERROR_HOST_UNREACHABLE, ERROR_NETWORK_UNREACHABLE, ERROR_NOT_FOUND, ERROR_NOT_SUPPORTED, NO_ERROR, WIN32_ERROR,
+    ERROR_FILE_NOT_FOUND, ERROR_HOST_UNREACHABLE, ERROR_NETWORK_UNREACHABLE, ERROR_NOT_FOUND, ERROR_NOT_SUPPORTED,
+    NO_ERROR, WIN32_ERROR,
 };
 use ::windows::Win32::NetworkManagement::IpHelper::{
     ConvertInterfaceLuidToAlias, FreeMibTable, GetBestRoute2, GetIpInterfaceTable, IF_TYPE_SOFTWARE_LOOPBACK,
@@ -26,6 +28,7 @@ use ::windows::Win32::NetworkManagement::IpHelper::{
 };
 use ::windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use ::windows::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC, SOCKADDR_INET};
+use ::windows::Win32::System::Registry::{RegGetValueW, HKEY, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD};
 use tracing::{debug, warn};
 
 use super::{GatewayError, HostIpv6, RouteHop};
@@ -129,10 +132,43 @@ fn interface_alias(luid: &NET_LUID_LH, interface_index: u32) -> Result<String, G
 
 // Host IPv6 ===========================================================================================================
 
-/// IPv6 is [`HostIpv6::Disabled`] when no interface but loopback has an IPv6 IP interface. That is what
-/// `DisabledComponents=0xFF` leaves, and undoing it takes a restart, so no interface gains IPv6 during the session.
+/// IPv6 is [`HostIpv6::Disabled`] when `DisabledComponents` turns it off on native and tunnel interfaces and no
+/// interface but loopback has an IPv6 IP interface. The value takes effect, and is undone, only at a restart, so such a
+/// host gains no IPv6 interface during the session; the table shows that the value is in effect.
 pub(crate) fn host_ipv6() -> HostIpv6 {
-    host_ipv6_from(ipv6_interface_luids())
+    host_ipv6_from(ipv6_interface_luids(), disabled_components())
+}
+
+/// `DisabledComponents`, the documented switch for IPv6 on Windows.
+fn disabled_components() -> Result<u32, WIN32_ERROR> {
+    registry_dword(
+        HKEY_LOCAL_MACHINE,
+        r"SYSTEM\CurrentControlSet\Services\Tcpip6\Parameters",
+        "DisabledComponents",
+    )
+}
+
+/// The `REG_DWORD` value `name` of `root\subkey`. `ERROR_FILE_NOT_FOUND` when the key or the value is absent,
+/// `ERROR_UNSUPPORTED_TYPE` when the value is not a `REG_DWORD`.
+pub(crate) fn registry_dword(root: HKEY, subkey: &str, name: &str) -> Result<u32, WIN32_ERROR> {
+    let mut value = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    // SAFETY: `value` and `size` are live out-parameters, and `size` is `value`'s size.
+    let status = unsafe {
+        RegGetValueW(
+            root,
+            &HSTRING::from(subkey),
+            &HSTRING::from(name),
+            RRF_RT_REG_DWORD,
+            None,
+            Some((&raw mut value).cast()),
+            Some(&mut size),
+        )
+    };
+    if status != NO_ERROR {
+        return Err(status);
+    }
+    Ok(value)
 }
 
 /// The LUID of every interface in `GetIpInterfaceTable(AF_INET6)`, or the status it failed with.
@@ -153,10 +189,30 @@ pub(crate) fn ipv6_interface_luids() -> Result<Vec<u64>, WIN32_ERROR> {
     }
 }
 
-/// Classify a read of the IPv6 interface table. A read that failed for any reason but Microsoft's "no IPv6 interface"
-/// (`ERROR_NOT_FOUND`) or "no IPv6 stack" (`ERROR_NOT_SUPPORTED`) is [`HostIpv6::Enabled`]: it fails closed.
-pub(crate) fn host_ipv6_from(read: Result<Vec<u64>, WIN32_ERROR>) -> HostIpv6 {
-    match read {
+/// `DisabledComponents` bits that turn IPv6 off on tunnel (0x01) and native (0x10) interfaces, per Microsoft's
+/// "Configure IPv6 for advanced users".
+const DISABLED_TUNNEL_AND_NATIVE: u32 = 0x11;
+
+/// Classify a read of `DisabledComponents` and of the IPv6 interface table. A read of either that failed for an
+/// undocumented reason is [`HostIpv6::Enabled`]: it fails closed. For the table, Microsoft documents
+/// `ERROR_NOT_FOUND` ("no IPv6 interface") and `ERROR_NOT_SUPPORTED` ("no IPv6 stack").
+pub(crate) fn host_ipv6_from(
+    table: Result<Vec<u64>, WIN32_ERROR>,
+    disabled_components: Result<u32, WIN32_ERROR>,
+) -> HostIpv6 {
+    match disabled_components {
+        Ok(value) if value & DISABLED_TUNNEL_AND_NATIVE == DISABLED_TUNNEL_AND_NATIVE => {}
+        Ok(_) => return HostIpv6::Enabled,
+        Err(ERROR_FILE_NOT_FOUND) => return HostIpv6::Enabled,
+        Err(status) => {
+            warn!(
+                status = status.0,
+                "DisabledComponents unreadable; IPv6 counts as enabled"
+            );
+            return HostIpv6::Enabled;
+        }
+    }
+    match table {
         Ok(luids) if luids.iter().any(|&luid| !is_loopback(luid)) => HostIpv6::Enabled,
         Ok(_) => HostIpv6::Disabled,
         Err(ERROR_NOT_FOUND) => HostIpv6::Disabled,
