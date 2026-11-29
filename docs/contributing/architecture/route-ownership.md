@@ -19,7 +19,9 @@ loopback server has no bypass, and `planned_routes` leaves it out.
 
 A delete command could in principle say "delete this route only if it is mine". No macOS command can, and a Windows
 delete can only narrow itself (see the tabs), so *provenance*, the record of what this run installed, is the handle the
-code relies on. It also outlives the interface: the device of a crashed run is gone. A stop deletes the split routes
+code relies on. It also outlives the interface: the device of a crashed run is gone.
+
+A stop deletes the split routes
 before it closes the {term}`TUN` device that carries them (see [what one connect holds](overview.md#what-one-connect-holds)).
 On Windows closing the device removes its routes with it, so a later delete that names the closed device fails and the
 route stays recorded. On macOS a split delete names no interface, so one issued after the utun closed could remove

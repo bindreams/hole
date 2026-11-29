@@ -180,7 +180,8 @@ fn install_sweeps_a_leftover_record_that_has_an_unknown_field() {
     let swept = RefCell::new(Vec::new());
     let routing = SystemRouting::new(dir.path().to_path_buf(), None);
 
-    let result = routing.install_with(
+    // Disarmed: the guards' drops run real route commands.
+    let result = ManuallyDrop::new(routing.install_with(
         "hole-tun",
         server(),
         &gateway(),
@@ -189,7 +190,7 @@ fn install_sweeps_a_leftover_record_that_has_an_unknown_field() {
             swept.borrow_mut().push(argv.join(" "));
             Ok(())
         },
-    );
+    ));
 
     assert!(result.is_err(), "the setup runner fails on purpose");
     assert!(
@@ -608,7 +609,9 @@ fn tear_down(mut routes: ManuallyDrop<InstalledRoutes<SystemSplitRoutes, SystemS
         Ok(())
     };
     routes.splits.teardown_with(runner);
-    routes.bypass.teardown_with(runner);
+    if let Some(bypass) = routes.bypass.as_mut() {
+        bypass.teardown_with(runner);
+    }
     commands.into_inner()
 }
 

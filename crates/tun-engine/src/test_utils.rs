@@ -1,5 +1,5 @@
 //! Harness shared by the privileged (elevated) test lanes of this crate and
-//! of `hole-bridge`: rendering a shelled-out command's failure, owning a
+//! of `hole-bridge`: removing a test's own wintun adapter, rendering a shelled-out command's failure, owning a
 //! probe route for exactly as long as a test needs it, classifying what a
 //! probe's result says about the network stack, the escape from a
 //! fail-closed cover a killed test would otherwise strand on the host, and
@@ -15,11 +15,13 @@
 //! (a Windows-only tool), `cover` (it reads the Windows/macOS firewall
 //! back, and `routing::failclosed` has no other target) and `dns_notify`
 //! (a macOS-only libSystem API) are the exceptions, gated at the `mod`
-//! declaration instead.
+//! declaration instead. `adapter_cleanup` gates its own `remove_adapter` per
+//! platform: wintun adapters are Windows-only, so it is a no-op on macOS.
 //!
 //! Off unless the `test-utils` feature is on (this crate's own tests turn it
 //! on through `cfg(test)`), so no production binary links it.
 
+pub mod adapter_cleanup;
 pub mod command;
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 pub mod cover;

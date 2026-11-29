@@ -147,7 +147,7 @@ impl Routing for StubRouting {
             splits: StubRoutes {
                 _state_dir: self.state_dir.clone(),
             },
-            bypass: (),
+            bypass: Some(()),
         })
     }
     fn default_gateway(&self, _dest: IpAddr) -> Result<GatewayInfo, RoutingError> {

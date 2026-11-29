@@ -18,9 +18,8 @@
 //! Isolation is `serial = TUN` plus `.config/nextest.toml`'s `global_net_state`
 //! group, which serializes it across test binaries: the test reads the host's whole AF_INET6 unicast address table, so
 //! a concurrent test's TUN would perturb it and be perturbed by it. The device NAME buys none
-//! of that: it is `ipv6t-hole` rather than anything under `hole-tun` only
-//! because `adapter_cleanup::remove_adapter` sweeps `<name>*`, so the test's own
-//! cleanup would delete a bridge's `hole-tun` running on the box.
+//! of that: it is `ipv6t-hole` so that neither the device nor `remove_adapter`'s `<name>*`
+//! sweep can collide with a bridge's `hole-tun` on the box.
 //!
 //! COUPLED NAMES: the test name below contains the substring
 //! `tun_device_ipv6_`, which `.config/nextest.toml`'s `global_net_state` filter
@@ -69,7 +68,7 @@ const TEST_NEIGHBOUR: Ipv6Addr = Ipv6Addr::new(0xfda6, 0x578a, 0x3ba8, 0, 0, 0, 
 struct RemoveAdapter;
 impl Drop for RemoveAdapter {
     fn drop(&mut self) {
-        crate::adapter_cleanup::remove_adapter(DEVICE_NAME);
+        crate::test_utils::adapter_cleanup::remove_adapter(DEVICE_NAME);
     }
 }
 

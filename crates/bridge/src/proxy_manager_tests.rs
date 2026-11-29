@@ -501,15 +501,17 @@ impl Routing for MockRouting {
             });
         }
 
+        // A guard whatever the server: which servers get no bypass is `SystemRouting`'s rule, not this mock's.
+        let bypass = Some(MockBypass {
+            state: Arc::clone(&self.state),
+            state_dir: self.state_dir.clone(),
+        });
         Ok(InstalledRoutes {
             splits: MockRoutes {
                 state: Arc::clone(&self.state),
                 installed,
             },
-            bypass: MockBypass {
-                state: Arc::clone(&self.state),
-                state_dir: self.state_dir.clone(),
-            },
+            bypass,
         })
     }
 
@@ -2112,7 +2114,7 @@ fn sample_traffic_resets_on_restart() {
 
 /// A stop runs the mock routing's teardown, not a real routing subprocess. The teardown RAII guard
 /// is the `Routing::Splits` associated type, so `MockRoutes::drop` (not
-/// `SystemSplitRoutes::drop`) runs on stop. If a bypass were reintroduced, `teardown_calls` would
+/// `SystemSplitRoutes::drop`) runs on stop. If teardown skipped the trait, `teardown_calls` would
 /// stay at 0 after a clean start then stop.
 #[skuld::test]
 fn stop_runs_mock_teardown_not_real_netsh() {
@@ -2891,7 +2893,34 @@ fn partial_route_failure_fails_closed_and_clears_state() {
         );
         assert!(
             routing_state.last_teardown_installed.lock().unwrap().is_none(),
-            "no guard was ever handed out, so MockRoutes::drop must never have run"
+            "no split guard was ever handed out, so MockRoutes::drop must never have run"
+        );
+    });
+}
+
+/// A failed install whose bypass went in hands its guard back; the start keeps it until the proxy has stopped, so the
+/// proxy's connections to the server never lose the bypass while it runs.
+#[skuld::test]
+fn a_failed_install_s_bypass_outlives_the_proxy_of_the_start() {
+    rt().block_on(async {
+        let proxy = MockProxy::new();
+        let dir = tempfile::tempdir().unwrap();
+        let routing = MockRouting::failing_routes(dir.path().to_path_buf(), [RouteId::SplitV4High]);
+        // The proxy's drop, at the end of its `stop()`, logs "proxy" beside the bypass guard's "bypass".
+        let events = Arc::clone(&routing.state().events);
+        proxy.state_handle().log_drops_to(Arc::clone(&events));
+
+        let (mut pm, _dir) = new_manager_with_routing(proxy, routing, dir);
+        // A non-loopback server, so the bypass is planned and goes in before the failing split.
+        let mut config = test_config();
+        config.server.server = "9.9.9.9".into();
+
+        let err = pm.start(&config).await.unwrap_err();
+        assert!(err.to_string().contains("route install incomplete"), "got: {err}");
+        assert_eq!(
+            *events.lock().unwrap(),
+            ["proxy", "bypass"],
+            "the bypass is released once, after the proxy has stopped"
         );
     });
 }

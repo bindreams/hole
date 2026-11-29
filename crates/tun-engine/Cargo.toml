@@ -19,8 +19,8 @@ workspace = true
 [features]
 # Exposes the `sim` module — in-memory doubles for engine-owned types
 # that have no constructor outside this crate — and the `test_utils` module,
-# the harness the privileged (elevated) test lanes share: shelled-out command
-# diagnostics, a probe route owned by an RAII guard, the escape from a
+# the harness the privileged (elevated) test lanes share: removal of a test's
+# own wintun adapter, shelled-out command diagnostics, a probe route owned by an RAII guard, the escape from a
 # fail-closed cover, and (Windows only) the pktmon wire-capture oracle for an
 # unconnected UDP `send_to`. Off by default — enabled by this crate's own
 # tests via `cfg(test)` and by downstream crates that need to drive the

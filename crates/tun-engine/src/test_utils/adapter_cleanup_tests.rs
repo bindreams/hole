@@ -33,8 +33,7 @@ fn remove_adapter_runs_for_a_name_containing_a_space() {
 /// The `debug_assert!` in `remove_adapter` is a provenance canary, not the
 /// charset filter `remove_adapter_runs_for_a_name_containing_a_space` above
 /// proves must NOT exist: no shared prefix or charset holds across every
-/// legitimate caller (the privileged tests' `"ipv6t-hole"`, `"metrict-hole"`
-/// and `"hole-test-gw"` fixtures), so the assert
+/// legitimate caller, so the assert
 /// checks the one thing that IS true of all of them and whose violation is
 /// actually dangerous: the name is non-empty. An empty name would turn the
 /// cleanup glob into `'*'` and delete every adapter on the machine. Debug-only

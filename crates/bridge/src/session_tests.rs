@@ -201,7 +201,7 @@ fn teardown_runs_each_phase_once_in_release_order() {
             .await;
 
         // The splits are deleted while the device that carries them is still open: a delete that names a closed
-        // device fails, and the route record keeps the route (bindreams/hole#1413). The bypass is deleted only once
+        // device fails, and the route record keeps the route. The bypass is deleted only once
         // the proxy has stopped: a split left in the table without it would carry the proxy's own connections to
         // the server back into the TUN. The chain ends inside `ReapPlugins`.
         assert_eq!(

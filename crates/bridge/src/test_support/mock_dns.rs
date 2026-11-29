@@ -21,7 +21,7 @@ pub(crate) struct DnsApplyCall {
     pub(crate) server_ip: IpAddr,
     /// What `RoutesInstalled::routed_families` reported for the install this
     /// apply followed — recorded so a test can prove the value actually
-    /// travels from the routes guard to `Dns::apply`, rather than both ends
+    /// travels from the split-route guard to `Dns::apply`, rather than both ends
     /// being correct in isolation.
     pub(crate) routed: RoutedFamilies,
 }

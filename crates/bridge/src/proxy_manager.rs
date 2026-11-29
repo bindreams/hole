@@ -6,8 +6,9 @@
 // - `P: Proxy`     — the proxy backend (production: `ShadowsocksProxy`).
 // - `R: Routing`   — the OS routing provider (production: `SystemRouting`).
 //
-// Both traits return RAII associated types on success (`P::Running` /
-// `R::Installed`) whose Drop impls clean up their respective side effects.
+// Both traits return RAII associated types on success (`P::Running`;
+// `R::Splits` and `R::Bypass`) whose Drop impls clean up their respective
+// side effects. A failed install can hand back the `R::Bypass` guard too.
 // `start_inner` builds a `Session` (see session.rs) that owns every resource
 // from the moment it is acquired. Every exit ends in `Session::teardown`: a
 // failed start runs it before returning the error, `stop` runs it on the

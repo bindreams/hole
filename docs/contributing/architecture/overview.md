@@ -54,11 +54,10 @@ exists, so a failure anywhere in the start, a stop and a health-check give-up al
 The field order of `Session` is the release order.
 
 1. `dns`: the resolver steering, undone first so queries still in flight leave by the restored path.
-1. `splits`: the split routes, removed by RAII while the TUN device they name is still open. On Windows closing the
-   device removes its routes, and a later delete of them fails; on macOS a later delete names no interface and could
-   remove another owner's route to the same prefix. A connection that uses the TUN's address cannot then leave by
-   another interface: Windows sends strong-host by default, and macOS limits the route lookup to the interface that owns
-   the source address, finds no route there, and fails the send.
+1. `splits`: the split routes, removed by RAII while the TUN device they name is still open ([route
+   ownership](route-ownership.md#why-only-the-record-can-say-ours)). A connection that uses the TUN's address cannot
+   then leave by another interface: Windows sends strong-host by default, and macOS limits the route lookup to the
+   interface that owns the source address, finds no route there, and fails the send.
 1. `dispatcher`: closes the TUN device and cancels the connection handlers.
 1. `plugins`: the plugin chain, then a reap of the plugin processes by their recorded identity.
 1. `proxy`: the Shadowsocks client, stopped with `stop().await`.

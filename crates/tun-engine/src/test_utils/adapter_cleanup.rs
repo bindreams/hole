@@ -1,11 +1,11 @@
 //! Removal of a test's own wintun adapter, for the privileged tests that create one and must not leave it behind
 //! when they fail.
 //!
-//! Test-only (`test-utils`): production closes its adapter through wintun's own `Drop` when the engine's driver
-//! ends, and a name glob here could match an adapter another process owns (bindreams/hole#1314).
+//! Production does not use it: it closes its adapter through wintun's own `Drop` when the engine's driver ends, and a
+//! name glob here could match an adapter another process owns.
 //!
-//! Idempotent: no-op if the adapter is already gone. Requires admin privileges. It starts a PowerShell. On macOS the
-//! utun adapter is released when its file descriptor closes, so this is a no-op there.
+//! Idempotent: no-op if the adapter is already gone. Requires admin privileges. On macOS the utun adapter is released
+//! when its file descriptor closes, so this is a no-op there.
 
 /// Build the PowerShell script [`remove_adapter`] executes. Extracted so the
 /// escaping is unit-testable without spawning PowerShell or touching a real
@@ -17,7 +17,7 @@
 /// `'` is the one character still given meaning (everything else, including
 /// a space or a newline, is literal content): it must be doubled (`''`) to
 /// escape it, or it would terminate the string early and let the remainder
-/// be evaluated as PowerShell. A space is passed straight through.
+/// be evaluated as PowerShell.
 #[cfg(any(target_os = "windows", test))]
 fn build_remove_adapter_script(tun_name: &str) -> String {
     let escaped = tun_name.replace('\'', "''");

@@ -1489,11 +1489,9 @@ pub trait CoverGuard {
 /// **All production I/O that mutates or queries the host's routing tables
 /// MUST route through this trait.** Helper types whose `Drop` impls tear
 /// down routes must do so through the associated [`Splits`](Self::Splits) and
-/// [`Bypass`](Self::Bypass) guards' Drop, not by calling the free teardown
-/// functions directly. The only legitimate call sites of the free functions
-/// are inside this module: [`SystemRouting::install`] and the guards' Drop for
-/// the install/teardown path, and [`recover_routes`] / [`recover_routes_with`]
-/// for crash recovery.
+/// [`Bypass`](Self::Bypass) guards' Drop. `setup_routes` is called only by
+/// [`SystemRouting::install`]; crash recovery is [`recover_routes`] /
+/// [`recover_routes_with`].
 ///
 /// The motivation is test isolation. Consumers (e.g. `hole_bridge::ProxyManager`)
 /// are generic over `R: Routing` so unit tests can substitute a mock whose
@@ -1507,18 +1505,18 @@ pub trait Routing: Send + Sync {
     type Splits: Send + RoutesInstalled;
 
     /// RAII guard of the server bypass [`install`](Self::install) added, handed
-    /// back by a failed install too ([`InstallFailure`]). Dropping it deletes
-    /// the bypass, whatever became of the splits. Both guards narrow one
-    /// crash-recovery record, and the one whose release empties it removes the
-    /// file.
+    /// back by a failed install too ([`InstallFailure`]); none for a loopback
+    /// server, which gets no bypass. Dropping it deletes the bypass, whatever
+    /// became of the splits. Both guards narrow one crash-recovery record, and
+    /// the one whose release empties it removes the file.
     type Bypass: Send;
 
     /// Install the server bypass, then the split routes, for the given TUN
     /// device and upstream gateway: the bypass is in the table before any
     /// split can capture the proxy's own connections to the server, and a
     /// bypass that fails to go in fails the install before any split is
-    /// added. On success, returns one guard per route kind
-    /// ([`InstalledRoutes`]). On failure, the implementation deletes the
+    /// added. On success, returns one guard per route kind it added
+    /// ([`InstalledRoutes`]): a loopback server gets no bypass. On failure, the implementation deletes the
     /// splits it added and hands back the bypass guard, if the bypass went
     /// in, inside the [`InstallFailure`]: the caller's proxy still runs, so
     /// the bypass is released after it stops, as a stop releases it. A route
@@ -1999,12 +1997,11 @@ pub trait RoutesInstalled {
     fn routed_families(&self) -> RoutedFamilies;
 }
 
-/// What a successful [`Routing::install`] hands back: one guard per release step. A stop releases `splits` while the
-/// TUN that carries them is open and `bypass` after the proxy has stopped, so the proxy's connections to the server
-/// never meet a split route without the bypass (docs/contributing/architecture/route-ownership.md).
+/// What a successful [`Routing::install`] hands back: one guard per release step; `bypass` is `None` for a loopback
+/// server, which gets no bypass. Release order: docs/contributing/architecture/route-ownership.md.
 pub struct InstalledRoutes<S, B> {
     pub splits: S,
-    pub bypass: B,
+    pub bypass: Option<B>,
 }
 
 /// What [`Routing::install`] answers.
@@ -2034,16 +2031,18 @@ impl<B> std::fmt::Debug for InstallFailure<B> {
 }
 
 impl InstalledRoutes<SystemSplitRoutes, SystemServerBypass> {
-    /// The guards of the routes `state.installed` names, sharing `state` as their record in `file`.
+    /// The guards of the routes `state.installed` names, sharing `state` as their record in `file`. No bypass guard
+    /// when it names no bypass (a loopback server gets none).
     fn over(file: Arc<state::RouteFile>, owner: Option<(u32, u32)>, state: state::RouteState) -> Self {
+        let holds_bypass = state.installed.contains(&RouteId::ServerBypass);
         let splits = SystemSplitRoutes {
             tun_name: state.tun_name.clone(),
             installed: state.installed.clone(),
             record: Arc::new(Mutex::new(SessionRecord { file, owner, state })),
         };
-        let bypass = SystemServerBypass {
+        let bypass = holds_bypass.then(|| SystemServerBypass {
             record: Arc::clone(&splits.record),
-        };
+        });
         Self { splits, bypass }
     }
 }
@@ -2133,8 +2132,7 @@ pub struct SystemSplitRoutes {
     installed: Vec<RouteId>,
 }
 
-/// The server-bypass guard of [`SystemRouting::install`]. Dropping it deletes the bypass; for a loopback server,
-/// which gets none, it deletes nothing.
+/// The server-bypass guard of [`SystemRouting::install`]. Dropping it deletes the bypass.
 pub struct SystemServerBypass {
     record: Arc<Mutex<SessionRecord>>,
 }

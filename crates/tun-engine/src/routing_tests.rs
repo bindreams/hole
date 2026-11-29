@@ -128,7 +128,9 @@ fn guard_deletes(record: RouteState) -> (Vec<Issued>, Vec<Issued>) {
     }
     let (splits, bypass) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
     routes.splits.teardown_with(issue(&splits));
-    routes.bypass.teardown_with(issue(&bypass));
+    if let Some(guard) = routes.bypass.as_mut() {
+        guard.teardown_with(issue(&bypass));
+    }
     (splits.into_inner(), bypass.into_inner())
 }
 
@@ -1056,7 +1058,8 @@ fn install_rolls_back_and_clears_state_when_a_setup_command_fails() {
     // first split confirms installed and the second fails: a genuine partial
     // install, so the rollback has something real to tear down.
     let calls = std::cell::Cell::new(0u32);
-    let result = routing.install_with(
+    // Disarmed: the guards' drops issue REAL netsh/route commands.
+    let result = ManuallyDrop::new(routing.install_with(
         "hole-tun",
         "127.0.0.1".parse().unwrap(),
         &ipv4_gw(),
@@ -1072,7 +1075,7 @@ fn install_rolls_back_and_clears_state_when_a_setup_command_fails() {
             torn_down.borrow_mut().push(argv.to_vec());
             Ok(())
         },
-    );
+    ));
 
     assert!(result.is_err());
     assert!(
@@ -1093,7 +1096,8 @@ fn install_persists_state_before_the_setup_phase_runs() {
     let routing = SystemRouting::new(tmp.path().to_path_buf(), None);
     let state_seen = std::cell::Cell::new(false);
 
-    let _ = routing.install_with(
+    // Disarmed: the guards' drops issue REAL netsh/route commands.
+    let _result = ManuallyDrop::new(routing.install_with(
         "hole-tun",
         ipv4_server(),
         &ipv4_gw(),
@@ -1102,7 +1106,7 @@ fn install_persists_state_before_the_setup_phase_runs() {
             Err(CommandFailure::Exit(1))
         },
         |_, _, _| Ok(()),
-    );
+    ));
 
     assert!(
         state_seen.get(),
@@ -1127,6 +1131,31 @@ fn install_returns_a_guard_when_every_setup_command_succeeds() {
     result.as_ref().expect("install must succeed when the setup phase does");
 
     assert!(tmp.path().join(STATE_FILE_NAME).exists());
+}
+
+/// A loopback server gets no bypass, so its install hands back no bypass guard, whose drop would log a delete that
+/// never happens and give a stop a release step with nothing to release.
+#[skuld::test]
+fn a_loopback_install_hands_back_no_bypass_guard() {
+    for ip in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let routing = SystemRouting::new(tmp.path().to_path_buf(), None);
+        // Disarmed: the guards' drops issue REAL netsh/route commands.
+        let result = ManuallyDrop::new(routing.install_with(
+            "hole-tun",
+            ip.parse().unwrap(),
+            &ipv4_gw(),
+            |_, _, _| Ok(()),
+            |_, _, _| unreachable!("a successful install must not roll back"),
+        ));
+        let routes = result
+            .as_ref()
+            .unwrap_or_else(|failure| panic!("loopback {ip}: install succeeds when every command does: {failure:?}"));
+        assert!(
+            routes.bypass.is_none(),
+            "loopback {ip}: no bypass went in, so no bypass guard comes back"
+        );
+    }
 }
 
 // `SystemSplitRoutes::routed_families` ================================================================================
@@ -2792,11 +2821,13 @@ fn a_bypass_that_fails_to_go_in_fails_the_install_before_any_split() {
     assert!(result.is_err(), "a failed bypass add fails the install");
     let issued = issued.into_inner();
     assert!(
-        issued.iter().all(|argv| names_the_server(argv)),
-        "no split is added after the bypass failed: {issued:?}"
+        issued.len() == 1 && names_the_server(&issued[0]),
+        "the bypass add is the only command, so no split is added after it failed: {issued:?}"
     );
     assert!(!tmp.path().join(STATE_FILE_NAME).exists(), "nothing is left recorded");
 }
+
+const SERVER_GETS_A_BYPASS: &str = "a non-loopback server's install hands back a bypass guard";
 
 /// Installs through `install_with` with every command confirmed. The guards come back disarmed: their drops issue
 /// REAL netsh/route commands.
@@ -2828,14 +2859,18 @@ fn a_stop_whose_split_deletes_all_fail_still_deletes_the_bypass() {
         assert!(!names_the_server(argv), "the split guard deletes no bypass: {argv:?}");
         Err(CommandFailure::Exit(1))
     });
-    routes.bypass.teardown_with(|_, argv, _| {
-        assert!(
-            names_the_server(argv),
-            "the bypass guard deletes only the bypass: {argv:?}"
-        );
-        bypass_deletes.set(bypass_deletes.get() + 1);
-        Ok(())
-    });
+    routes
+        .bypass
+        .as_mut()
+        .expect(SERVER_GETS_A_BYPASS)
+        .teardown_with(|_, argv, _| {
+            assert!(
+                names_the_server(argv),
+                "the bypass guard deletes only the bypass: {argv:?}"
+            );
+            bypass_deletes.set(bypass_deletes.get() + 1);
+            Ok(())
+        });
 
     assert_eq!(bypass_deletes.get(), 1, "the bypass delete is attempted once");
     assert_eq!(
@@ -2856,16 +2891,21 @@ fn the_record_names_the_bypass_until_its_own_guard_deletes_it() {
         Some(vec![RouteId::ServerBypass]),
         "after the splits, the record still names the bypass"
     );
-    routes.bypass.teardown_with(|_, _, _| Ok(()));
+    routes
+        .bypass
+        .as_mut()
+        .expect(SERVER_GETS_A_BYPASS)
+        .teardown_with(|_, _, _| Ok(()));
 
     assert!(!tmp.path().join(STATE_FILE_NAME).exists(), "nothing is left recorded");
 }
 
-/// An install whose `128.0.0.0/1` add fails, after the bypass and `0.0.0.0/1` went in. `rollback` answers the
-/// rollback's deletes; every argv it is handed is noted in `deleted`. The failure comes back disarmed: its bypass
-/// guard's drop issues a REAL route command.
-fn install_failing_at_the_second_split(
+/// An install whose add of the split to `prefix` fails, after the bypass and the splits before it went in. `rollback`
+/// answers the rollback's deletes; every argv it is handed is noted in `deleted`. The failure comes back disarmed: its
+/// bypass guard's drop issues a REAL route command.
+fn install_failing_at_split(
     dir: &Path,
+    prefix: &str,
     deleted: &RefCell<Vec<Vec<String>>>,
     rollback: impl Fn(&[String]) -> Result<(), CommandFailure> + Copy,
 ) -> ManuallyDrop<InstallFailure<SystemServerBypass>> {
@@ -2874,7 +2914,7 @@ fn install_failing_at_the_second_split(
         ipv4_server(),
         &ipv4_gw(),
         |_, argv, _| {
-            if argv.iter().any(|a| a == "128.0.0.0/1") {
+            if argv.iter().any(|a| a == prefix) {
                 Err(CommandFailure::Exit(1))
             } else {
                 Ok(())
@@ -2900,7 +2940,7 @@ fn a_failed_install_deletes_no_bypass_and_hands_its_guard_back() {
     let tmp = tempfile::tempdir().unwrap();
     let deleted = RefCell::new(Vec::new());
 
-    let mut failure = install_failing_at_the_second_split(tmp.path(), &deleted, |_| Ok(()));
+    let mut failure = install_failing_at_split(tmp.path(), "128.0.0.0/1", &deleted, |_| Ok(()));
 
     let deleted = deleted.into_inner();
     assert!(
@@ -2928,11 +2968,39 @@ fn a_failed_install_deletes_no_bypass_and_hands_its_guard_back() {
 }
 
 #[skuld::test]
+fn a_failed_install_with_only_its_bypass_in_hands_that_guard_back() {
+    let tmp = tempfile::tempdir().unwrap();
+    let deleted = RefCell::new(Vec::new());
+
+    let mut failure = install_failing_at_split(tmp.path(), "0.0.0.0/1", &deleted, |_| Ok(()));
+
+    let deleted = deleted.into_inner();
+    assert!(
+        deleted.is_empty(),
+        "no split went in, so nothing is rolled back: {deleted:?}"
+    );
+    let bypass = failure
+        .bypass
+        .as_mut()
+        .expect("a failed install whose bypass went in hands its guard back");
+    assert_eq!(
+        load_record(tmp.path()).map(|r| r.installed),
+        Some(vec![RouteId::ServerBypass]),
+        "the record names the bypass until its guard deletes it"
+    );
+    bypass.teardown_with(|_, argv, _| {
+        assert!(names_the_server(argv), "the guard deletes only the bypass: {argv:?}");
+        Ok(())
+    });
+    assert!(!tmp.path().join(STATE_FILE_NAME).exists(), "nothing is left recorded");
+}
+
+#[skuld::test]
 fn a_failed_install_whose_split_delete_fails_still_releases_the_bypass_through_its_guard() {
     let tmp = tempfile::tempdir().unwrap();
     let deleted = RefCell::new(Vec::new());
 
-    let mut failure = install_failing_at_the_second_split(tmp.path(), &deleted, |_| Err(CommandFailure::Exit(1)));
+    let mut failure = install_failing_at_split(tmp.path(), "128.0.0.0/1", &deleted, |_| Err(CommandFailure::Exit(1)));
 
     let bypass = failure
         .bypass
@@ -3015,8 +3083,8 @@ fn checkpoint_installed_rolls_back_in_memory_on_save_failure() {
 /// `setup_routes` error) with the `uncertain` set `install` would have
 /// derived, and observes the FILE it leaves behind — not just an in-memory
 /// struct. `confirmed` is empty throughout, so `rollback_and_record` issues no
-/// commands and never reaches the real subprocess runner it is handed, which
-/// shows the empty case never reaches it: safe to call for real here.
+/// commands and never reaches the real subprocess runner it is handed: safe
+/// to call for real here.
 #[skuld::test]
 fn install_rollback_clears_the_file_when_a_checkpoint_write_failure_leaves_nothing_confirmed_or_uncertain() {
     let tmp = tempfile::tempdir().unwrap();

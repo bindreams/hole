@@ -11,7 +11,7 @@
 //! in `device_tests.rs`), so there is nothing to probe elsewhere.
 //!
 //! Needs no adapter-cleanup guard, unlike the Windows wintun privileged tests:
-//! `crate::adapter_cleanup::remove_adapter` is a documented no-op on macOS —
+//! `crate::test_utils::adapter_cleanup::remove_adapter` is a documented no-op on macOS —
 //! the kernel tears the `utun` down when the owning FD closes, which
 //! `AsyncDevice`'s own `Drop` does unconditionally, including on an unwind
 //! from a failed assertion below.

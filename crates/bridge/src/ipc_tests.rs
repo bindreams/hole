@@ -291,7 +291,7 @@ impl Routing for MockRouting {
             splits: MockRoutes {
                 state_dir: self.state_dir.clone(),
             },
-            bypass: (),
+            bypass: Some(()),
         })
     }
 

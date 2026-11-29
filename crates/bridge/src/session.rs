@@ -34,17 +34,15 @@ pub(crate) struct Plugins {
 ///    restored path.
 /// 2. `splits`: the split routes' RAII teardown, while the TUN they name is still open. On Windows closing the TUN
 ///    removes its routes with it, so a later delete fails and the route record keeps them; on macOS a delete after
-///    the utun closed names no interface and could remove another owner's route to the same prefix. A flow whose
-///    source is the TUN's address cannot leave by another interface once the splits are gone: Windows sends
-///    strong-host by default, and XNU scopes the route lookup to the interface that owns the source address
-///    (`in_selectsrcif`, `in6_selectroute`), finds none there, and fails the send with `EHOSTUNREACH`.
+///    the utun closed names no interface and could remove another owner's route to the same prefix. A flow bound to
+///    the TUN's address cannot leak out another interface meanwhile: Windows sends strong-host by default, and macOS
+///    scopes the route lookup to the source's interface and fails the send.
 /// 3. `dispatcher`: closes the TUN and cancels the handlers.
 /// 4. `plugins`: the chain is ended first, so it starts no further plugin, and the reap then kills by recorded
 ///    identity.
 /// 5. `proxy`: stopped with `stop().await`.
 /// 6. `bypass`: the server bypass route, once the proxy dials the server no more. A split that outlived its delete
-///    would otherwise carry the proxy's connections to the server back into the TUN. `install` added it before the
-///    splits for the same reason, and a failed install hands it back for this release.
+///    would otherwise carry the proxy's connections to the server back into the TUN.
 /// 7. `lockdown`: the standing cover, last, so its persistent filters outlive the routes. Its fate is the caller's.
 pub(crate) struct Session<R: Routing, D: Dns, Px> {
     pub(crate) dns: Option<D::Applied>,
@@ -119,7 +117,7 @@ impl<R: Routing, D: Dns, Px> Session<R, D, Px> {
     ) -> Result<&R::Splits, RoutingError> {
         match install {
             Ok(routes) => {
-                self.bypass = Some(routes.bypass);
+                self.bypass = routes.bypass;
                 Ok(self.splits.insert(routes.splits))
             }
             Err(failure) => {

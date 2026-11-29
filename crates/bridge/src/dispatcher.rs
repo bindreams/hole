@@ -386,12 +386,9 @@ impl Drop for Dispatcher {
             }
             _ => {
                 // Current-thread runtime (skuld tests) or no runtime —
-                // `block_in_place` would panic. Abort: the runtime that owns
-                // the task drops its future, and with it the device that
-                // holds the adapter. A current-thread runtime this thread
-                // drives does so when it next polls the task or is dropped,
-                // never before this returns; with no runtime on this thread,
-                // the owning runtime's workers may do so before it returns.
+                // `block_in_place` would panic. Abort: the owning runtime drops
+                // the task's future, and with it the device that holds the
+                // adapter, possibly only after this returns.
                 self.driver_abort.abort();
             }
         }

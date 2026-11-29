@@ -65,8 +65,6 @@ pub(crate) const TUN: skuld::Label;
 #[skuld::label]
 pub(crate) const GLOBAL_NET_STATE: skuld::Label;
 
-#[cfg(any(test, feature = "test-utils"))]
-pub mod adapter_cleanup;
 pub mod device;
 pub mod dns_confine;
 pub mod dns_steer;
