@@ -21,8 +21,10 @@ from support import (
     install_run,
     log_dir,
     missing_canonical_files,
+    read_autostart_entry,
     take_log_baseline,
     wait_until_service_running,
+    write_autostart_entry,
 )
 from support import msi_path, service_registered  # noqa: F401 (fixtures)
 from windows_installer import installed_hole_product_codes, msi_product_code, set_msi_property
@@ -58,10 +60,19 @@ def previous_hole(msi_path: Path, request: pytest.FixtureRequest) -> Iterator[st
 
 
 def test_upgrade_over_a_running_bridge(msi_path: Path, previous_hole: str):
-    """The old product's `BridgeUninstall` stops the running service; the new one is registered and RUNNING after."""
+    """The old product's `BridgeUninstall` stops the running service; the new one is registered and RUNNING after.
+
+    The person's Start at Login entry, in the form the dashboard writes it, is as it was.
+    """
+    import winreg  # Windows only
+
     log = log_dir() / "msi-upgrade-install.log"
     cli_log_baseline = take_log_baseline(CLI_LOG)
+    write_autostart_entry(winreg.HKEY_CURRENT_USER)
+    autostart = read_autostart_entry(winreg.HKEY_CURRENT_USER)
     install_msi(msi_path, log, RestartManager.OFF)
+
+    assert read_autostart_entry(winreg.HKEY_CURRENT_USER) == autostart, "the upgrade changed the Start at Login entry"
 
     assert installed_hole_product_codes() == [msi_product_code(msi_path)], "the upgrade must leave only the new product"
     assert service_registered(), f"{SERVICE} service not registered after the upgrade"

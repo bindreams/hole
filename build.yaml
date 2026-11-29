@@ -205,6 +205,9 @@ targets:
     # auditing and checks that the bridge starts no PowerShell, `pnputil` or `netsh wfp`
     # from a service start through a stop of a full tunnel and of a SOCKS-only proxy.
     #
+    # The start-on-login case (test_uninstall.py) turns the setting on from the
+    # dashboard (gsudo), and adds a local account that it deletes again.
+    #
     # Run in this order: each file installs for itself, and the upgrade refuses a
     # machine with Hole on it (see test_upgrade.py).
     #

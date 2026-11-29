@@ -711,7 +711,7 @@ jobs:
       # user without elevation across two service restarts, uninstall; then install, start a full tunnel
       # as that user and fetch pages from outside the machine, uninstall; then install, check that a service start and
       # a stop make the person wait on no PowerShell, `pnputil` or `netsh wfp`, uninstall; then four installs, each
-      # uninstalled with the dashboard open; then the upgrade) is the
+      # uninstalled with the dashboard open, and one with Start at Login on; then the upgrade) is the
       # msi-installer harness (`msi-installer/tests/installed/`). It drives the INSTALLED binary
       # through WebDriver, a SOCKS proxy over loopback and, for the full-tunnel case, the runner's own
       # routes and DNS, so it runs before the TUN lane.

@@ -32,6 +32,15 @@ An upgrade skips `EndProcesses`: the running app relaunches itself on the new ve
 `EndProcesses` does not restart the app. A Hole whose MSI is 0.7.1 or earlier, updated in-app since, still uninstalls with
 that MSI, which has no `EndProcesses` action.
 
+### The start-on-login entries
+
+The app turns Start at Login on by writing the value `Hole` under `SOFTWARE\Microsoft\Windows\CurrentVersion\Run` and
+`SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run`, in HKLM when it runs elevated and in the
+person's own hive otherwise. Turning it off deletes only the first. The `RemoveAutostart` action (`hole remove-autostart`,
+as LocalSystem, after `EndProcesses`) deletes both values from HKLM and from every hive loaded under `HKEY_USERS`, which
+holds the hive of each signed-in account. An upgrade skips it, so the setting survives. An uninstall that rolls back after
+it, because the person cancelled it or a later step failed, leaves Hole installed with Start at Login off.
+
 ### The install, E2E and uninstall run
 
 CI's installer lane installs the MSI, drives the installed app through WebDriver, uninstalls it and checks nothing is
@@ -151,6 +160,11 @@ Four more installs each uninstall with the dashboard open ({src}`msi-installer/t
 one `LaunchApp` opened, or one the installing user opened by hand, not elevated, through `gsudo`; each with Restart
 Manager off and on. A case fails if the product is still installed or any `hole.exe` runs after the uninstall, or if
 `EndProcesses` did not run or did not log that it ended every process it should.
+
+One more install in that file turns Start at Login on from the dashboard, not elevated, through `gsudo`. It then writes
+the entries the dashboard cannot be made to write here: an elevated app's in HKLM, and the one a second account keeps
+after turning the setting off, in the loaded hive of a local account the case creates and deletes. It uninstalls and fails
+if any `Hole` value is left in HKLM or under `HKEY_USERS`. The upgrade case checks that the person's entry is unchanged.
 
 ```{warning}
 This installs Hole system-wide on the machine you run it on. Use a throwaway machine or virtual machine, not the one you

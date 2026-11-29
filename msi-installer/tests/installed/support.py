@@ -54,6 +54,8 @@ LOG_DIR_ENV = "MSI_TEST_LOG_DIR"
 
 # `sc query` on an unregistered service.
 _ERROR_SERVICE_DOES_NOT_EXIST = 1060
+# `RegEnumKeyEx` past the last subkey.
+_ERROR_NO_MORE_ITEMS = 259
 
 # The pause between two reads of a service that is still starting or stopping.
 _SERVICE_REREAD_SECONDS = 0.25
@@ -317,8 +319,89 @@ def machine_path_has_bin_dir() -> bool:
     return str(BIN_DIR).casefold() in machine_path().casefold()
 
 
+# Where the app registers itself to start at sign-in (`tauri-plugin-autostart`), under HKLM or a user's hive, and the
+# value's name: the product name.
+RUN_KEY = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
+STARTUP_APPROVED_RUN_KEY = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
+AUTOSTART_NAME = "Hole"
+
+
+def loaded_user_hives() -> list[str]:
+    """The subkeys of `HKEY_USERS`: every hive loaded now (each signed-in account's, `.DEFAULT`, service accounts)."""
+    import winreg  # Windows only
+
+    names = []
+    while True:
+        try:
+            names.append(winreg.EnumKey(winreg.HKEY_USERS, len(names)))
+        except OSError as e:
+            if e.winerror == _ERROR_NO_MORE_ITEMS:
+                return names
+            raise
+
+
+def autostart_entries() -> list[str]:
+    """Every start-on-login value named `AUTOSTART_NAME` in HKLM or in a hive loaded under `HKEY_USERS`, by path."""
+    import winreg  # Windows only
+
+    roots = [("HKLM", winreg.HKEY_LOCAL_MACHINE, "")]
+    roots += [(rf"HKU\{hive}", winreg.HKEY_USERS, hive + "\\") for hive in loaded_user_hives()]
+    found = []
+    for label, root, prefix in roots:
+        for path in (RUN_KEY, STARTUP_APPROVED_RUN_KEY):
+            try:
+                with winreg.OpenKey(root, prefix + path) as key:
+                    winreg.QueryValueEx(key, AUTOSTART_NAME)
+            except FileNotFoundError:
+                continue
+            found.append(rf"{label}\{path}\{AUTOSTART_NAME}")
+    return found
+
+
+# What `auto-launch` 0.6 (`src/windows.rs`, under `tauri-plugin-autostart`) writes on enable: the program with Hole's
+# argument, unquoted, and "enabled" with no timestamp. A test that writes an entry for an account it cannot drive writes
+# these; `test_uninstall_deletes_every_start_on_login_entry` checks them against what the dashboard writes.
+AUTOSTART_RUN_VALUE = f"{BIN_DIR / 'hole.exe'} --no-show-dashboard"
+STARTUP_APPROVED_ENABLED = bytes([2] + [0] * 11)
+
+
+@dataclass(frozen=True)
+class AutostartEntry:
+    """The two values of one root, each as `(data, type)`, `None` where absent."""
+
+    run: tuple[object, int] | None
+    startup_approved: tuple[object, int] | None
+
+
+def read_autostart_entry(root: int, prefix: str = "") -> AutostartEntry:
+    """The values under `root` (a `winreg.HKEY_*`) below `prefix`: a loaded hive's name and a backslash, or nothing."""
+    import winreg  # Windows only
+
+    def value(path: str) -> tuple[object, int] | None:
+        try:
+            with winreg.OpenKey(root, prefix + path) as key:
+                return winreg.QueryValueEx(key, AUTOSTART_NAME)
+        except FileNotFoundError:
+            return None
+
+    return AutostartEntry(value(RUN_KEY), value(STARTUP_APPROVED_RUN_KEY))
+
+
+def write_autostart_entry(root: int, prefix: str = "", *, turned_off: bool = False) -> None:
+    """Write the entry an enable leaves under `root`, below `prefix`; with `turned_off`, what a disable then leaves
+    (`auto-launch` deletes only the `Run` value)."""
+    import winreg  # Windows only
+
+    if not turned_off:
+        with winreg.CreateKeyEx(root, prefix + RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, AUTOSTART_NAME, 0, winreg.REG_SZ, AUTOSTART_RUN_VALUE)
+    with winreg.CreateKeyEx(root, prefix + STARTUP_APPROVED_RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+        winreg.SetValueEx(key, AUTOSTART_NAME, 0, winreg.REG_BINARY, STARTUP_APPROVED_ENABLED)
+
+
 def leftover_traces() -> list[str]:
-    """What an MSI uninstall removes besides the product's registration: the service, the install dir, the PATH entry."""
+    """What an MSI uninstall removes besides the product's registration: the service, the install dir, the PATH entry,
+    and the start-on-login entry of every account whose hive is loaded."""
     traces = []
     if service_registered():
         traces.append(f"the {SERVICE} service is registered")
@@ -326,6 +409,7 @@ def leftover_traces() -> list[str]:
         traces.append(f"{INSTALL_DIR} exists")
     if machine_path_has_bin_dir():
         traces.append(f"{BIN_DIR} is in the Machine PATH")
+    traces += [f"{entry} is set" for entry in autostart_entries()]
     return traces
 
 

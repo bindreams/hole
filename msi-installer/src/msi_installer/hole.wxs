@@ -349,6 +349,21 @@
       Impersonate="no"
       Return="ignore" />
 
+    <!-- Delete the start-on-login entry (`Run` and `StartupApproved\Run`, value
+         Hole) from HKLM, where an elevated app writes it, and from every user
+         hive loaded under HKEY_USERS: each signed-in account's own. After
+         EndProcesses, so an app it ends cannot write one again. Not on an
+         upgrade, which keeps the person's setting. Return="ignore": a leftover entry names a hole.exe that is
+         gone, which is untidy, not a lockout. It has no rollback partner, so an
+         uninstall that rolls back after it leaves Start at Login off. -->
+    <CustomAction
+      Id="RemoveAutostart"
+      FileRef="hole.exe"
+      ExeCommand="remove-autostart --log-dir &quot;[CommonAppDataFolder]hole\logs&quot;"
+      Execute="deferred"
+      Impersonate="no"
+      Return="ignore" />
+
     <!-- Undo the teardown above if the uninstall rolls back. BridgeRelease is
          Return="check", so the action immediately after BridgeUninstall can
          abort the whole transaction; without this, the product is still
@@ -403,7 +418,8 @@
 
            The app is ended after the release, so a release that aborts the
            uninstall leaves it running. EndProcesses has no rollback partner:
-           a rollback after it does not restart the app.
+           a rollback after it does not restart the app. The start-on-login
+           entries are deleted next, so an app it ended cannot write one again.
 
            PATH goes last so an aborted release (Return="check") leaves the
            entry intact — PathRemove is deferred with no rollback partner, so
@@ -414,7 +430,9 @@
         Condition="REMOVE=&quot;ALL&quot;" />
       <Custom Action="BridgeRelease" Before="EndProcesses"
         Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND NOT (LEAVE_NETWORK_BLOCKED=&quot;1&quot;)" />
-      <Custom Action="EndProcesses" Before="PathRemove"
+      <Custom Action="EndProcesses" Before="RemoveAutostart"
+        Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="RemoveAutostart" Before="PathRemove"
         Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
       <Custom Action="PathRemove" Before="RemoveFiles"
         Condition="REMOVE=&quot;ALL&quot;" />
