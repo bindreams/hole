@@ -20,7 +20,7 @@ use util::system_tool::SystemTool;
 use util::versioned_file::StoreError;
 
 use crate::error::{CheckpointFailure, CommandFailure, RouteCommandError, RoutingError, SetupFailure};
-use crate::gateway::{self, get_default_gateway_info, GatewayError, GatewayInfo, NextHop};
+use crate::gateway::{self, get_default_gateway_info, GatewayError, GatewayInfo, Ipv6Uplink, NextHop};
 
 /// Total number of route and cover operations this process has issued to the OS (a `route(8)` or `pfctl` spawn on
 /// macOS, an IP Helper route call on Windows), incremented once per operation. Exposed so tests can assert that a
@@ -55,16 +55,21 @@ pub enum RouteId {
 }
 
 impl RouteId {
-    /// Whether a failed add of this route stops the install. `uplink_has_ipv6` is whether the uplink reaches IPv6
-    /// ([`GatewayInfo::ipv6_available`]): if it does, IPv6 that no split captures leaves outside the tunnel, so the
-    /// start fails closed. Without it there is no IPv6 to leak, and the start goes on without IPv6.
-    pub fn add_is_fatal(self, uplink_has_ipv6: bool) -> bool {
-        match self {
-            RouteId::SplitV4Low => true,
-            RouteId::SplitV4High => true,
-            RouteId::SplitV6Low => uplink_has_ipv6,
-            RouteId::SplitV6High => uplink_has_ipv6,
-            RouteId::ServerBypass => true,
+    /// Whether a failed add of this route stops the install, for an uplink whose IPv6 probe found `uplink`. An IPv6
+    /// split is fatal wherever IPv6 can leave through the uplink during the session, now or once a route appears:
+    /// IPv6 that no split captures leaves outside the tunnel, so the start fails closed. Only a host with no IPv6
+    /// stack starts without the IPv6 splits.
+    pub fn add_is_fatal(self, uplink: Ipv6Uplink) -> bool {
+        match (self, uplink) {
+            (RouteId::SplitV4Low, _) => true,
+            (RouteId::SplitV4High, _) => true,
+            (RouteId::SplitV6Low, Ipv6Uplink::StackUnavailable) => false,
+            (RouteId::SplitV6Low, Ipv6Uplink::NoRouteNow) => true,
+            (RouteId::SplitV6Low, Ipv6Uplink::Routed) => true,
+            (RouteId::SplitV6High, Ipv6Uplink::StackUnavailable) => false,
+            (RouteId::SplitV6High, Ipv6Uplink::NoRouteNow) => true,
+            (RouteId::SplitV6High, Ipv6Uplink::Routed) => true,
+            (RouteId::ServerBypass, _) => true,
         }
     }
 }
@@ -156,12 +161,12 @@ impl AddRouteOutcome {
 }
 
 impl SetupCommand {
-    /// The add of route `id`, fatal as [`RouteId::add_is_fatal`] says for an uplink with or without IPv6.
-    fn new(id: RouteId, op: RouteOp, uplink_has_ipv6: bool) -> Self {
+    /// The add of route `id`, fatal as [`RouteId::add_is_fatal`] says for `uplink`.
+    fn new(id: RouteId, op: RouteOp, uplink: Ipv6Uplink) -> Self {
         Self {
             id,
             op,
-            fatal: id.add_is_fatal(uplink_has_ipv6),
+            fatal: id.add_is_fatal(uplink),
         }
     }
 }
@@ -221,7 +226,7 @@ const SPLIT_DESTINATIONS: [(RouteId, IpCidr); 4] = [
 /// it would capture the proxy's own connections to the server. Being fatal,
 /// a bypass that fails stops the install before any split is added.
 ///
-/// Routes 4 and 5 are non-fatal when `gateway.ipv6_available` is false — see
+/// Routes 4 and 5 are non-fatal only on a host with no IPv6 stack (`gateway.ipv6`) — see
 /// [`RouteId::add_is_fatal`].
 ///
 /// The server bypass (#1) is omitted when `server_ip` is loopback (checked in
@@ -1584,7 +1589,7 @@ pub trait Routing: Send + Sync {
     /// Takes the whole [`GatewayInfo`] that [`default_gateway`](Self::default_gateway)
     /// returned (not destructured fields): its gateway and interface build the
     /// server bypass route, and its interface LUID goes into the record. Whether a failed IPv6 split stops the
-    /// install is decided from its `ipv6_available`: see [`RouteId::add_is_fatal`].
+    /// install is decided from its `ipv6`: see [`RouteId::add_is_fatal`].
     ///
     /// Takes the whole [`TunIdentity`](crate::device::TunIdentity) (not a
     /// bare name) so the alias and LUID reaching the route table and its
@@ -2326,7 +2331,7 @@ fn platform_setup_commands(
     server_ip: IpAddr,
     gateway: &GatewayInfo,
 ) -> Vec<SetupCommand> {
-    let ipv6 = gateway.ipv6_available;
+    let ipv6 = gateway.ipv6;
     let mut cmds: Vec<SetupCommand> = split_ops(tun.luid())
         .into_iter()
         .map(|(id, op)| SetupCommand::new(id, op, ipv6))
@@ -2394,7 +2399,7 @@ fn platform_setup_commands(
         "on-link must never reach macOS's setup commands — reject_macos_on_link should have refused it upstream"
     );
     let tun_name = tun.alias();
-    let ipv6 = gateway.ipv6_available;
+    let ipv6 = gateway.ipv6;
     let mut cmds = vec![
         // IPv4 low half: 0.0.0.0/1 via TUN
         SetupCommand::new(

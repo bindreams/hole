@@ -19,7 +19,7 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tun_engine::gateway::{GatewayInfo, NextHop};
+use tun_engine::gateway::{GatewayInfo, Ipv6Uplink, NextHop};
 use tun_engine::routing::failclosed::{lockdown_state, CoverKind, CoverLock, InstallStamp};
 use tun_engine::routing::{
     self, state as route_state, InstallFailure, InstallResult, InstalledRoutes, RouteId, RoutedFamilies,
@@ -356,9 +356,9 @@ pub(crate) struct MockRouting {
     /// [`Self::with_gateway_interface_name`] to stand in for a foreign VPN
     /// adapter (`dns_apply_targets_only_the_hole_tun`).
     gateway_interface_name: String,
-    /// `GatewayInfo::ipv6_available` returned by `default_gateway` and `default_route`: whether the uplink reaches
-    /// IPv6. Default `false`; [`Self::with_uplink_ipv6`] sets it.
-    uplink_ipv6: bool,
+    /// `GatewayInfo::ipv6` returned by `default_gateway` and `default_route`. Default `NoRouteNow`, an IPv4-only
+    /// uplink on a host with IPv6; [`Self::with_uplink_ipv6`] sets it.
+    uplink_ipv6: Ipv6Uplink,
 }
 
 impl MockRouting {
@@ -368,7 +368,7 @@ impl MockRouting {
             state_dir,
             gateway: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
             gateway_interface_name: "MockEthernet".into(),
-            uplink_ipv6: false,
+            uplink_ipv6: Ipv6Uplink::NoRouteNow,
         }
     }
 
@@ -377,8 +377,8 @@ impl MockRouting {
         self
     }
 
-    fn with_uplink_ipv6(mut self) -> Self {
-        self.uplink_ipv6 = true;
+    fn with_uplink_ipv6(mut self, uplink: Ipv6Uplink) -> Self {
+        self.uplink_ipv6 = uplink;
         self
     }
 
@@ -475,7 +475,7 @@ impl Routing for MockRouting {
         // non-fatal one narrows `installed`, the shape `routed_families` reports.
         let missing_fatal = planned
             .iter()
-            .position(|id| !installed.contains(id) && id.add_is_fatal(gateway.ipv6_available));
+            .position(|id| !installed.contains(id) && id.add_is_fatal(gateway.ipv6));
         if let Some(index) = missing_fatal {
             // Fail closed as `rollback_and_record` does: the splits are rolled back, and a bypass that went in is
             // handed back with the error, its guard owning a record that names only it. Unlike
@@ -532,7 +532,7 @@ impl Routing for MockRouting {
             interface_name: self.gateway_interface_name.clone(),
             interface_index: 1,
             interface_luid: 0,
-            ipv6_available: self.uplink_ipv6,
+            ipv6: self.uplink_ipv6,
         })
     }
 
@@ -546,7 +546,7 @@ impl Routing for MockRouting {
             interface_name: self.gateway_interface_name.clone(),
             interface_index: 1,
             interface_luid: 0,
-            ipv6_available: self.uplink_ipv6,
+            ipv6: self.uplink_ipv6,
         })
     }
 
@@ -2904,21 +2904,23 @@ fn partial_route_failure_fails_closed_and_clears_state() {
     });
 }
 
-/// The uplink `default_gateway` reports reaches IPv6, so the IPv6 splits the install could not add fail the start:
-/// IPv6 no split captures would leave outside the tunnel.
+/// The host `default_gateway` reports has IPv6, reached through the uplink now or not yet, so the IPv6 splits the
+/// install could not add fail the start: IPv6 no split captures would leave outside the tunnel.
 #[skuld::test]
-fn a_start_whose_uplink_has_ipv6_fails_closed_when_the_ipv6_splits_fail() {
-    rt().block_on(async {
-        let dir = tempfile::tempdir().unwrap();
-        let routing =
-            MockRouting::failing_routes(dir.path().to_path_buf(), [RouteId::SplitV6Low, RouteId::SplitV6High])
-                .with_uplink_ipv6();
-        let (mut pm, _dir) = new_manager_with_routing(MockProxy::new(), routing, dir);
+fn a_start_on_a_host_with_ipv6_fails_closed_when_the_ipv6_splits_fail() {
+    for uplink in [Ipv6Uplink::Routed, Ipv6Uplink::NoRouteNow] {
+        rt().block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let routing =
+                MockRouting::failing_routes(dir.path().to_path_buf(), [RouteId::SplitV6Low, RouteId::SplitV6High])
+                    .with_uplink_ipv6(uplink);
+            let (mut pm, _dir) = new_manager_with_routing(MockProxy::new(), routing, dir);
 
-        let err = pm.start(&test_config()).await.unwrap_err();
-        assert!(matches!(err, ProxyError::RouteSetup(_)), "got: {err}");
-        assert_eq!(pm.state(), ProxyState::Stopped);
-    });
+            let err = pm.start(&test_config()).await.expect_err(&format!("{uplink:?}"));
+            assert!(matches!(err, ProxyError::RouteSetup(_)), "{uplink:?}, got: {err}");
+            assert_eq!(pm.state(), ProxyState::Stopped);
+        });
+    }
 }
 
 /// A failed install whose bypass went in hands its guard back; the start keeps it until the proxy has stopped, so the
@@ -7378,7 +7380,7 @@ fn proxy_start_diag_carries_no_address() {
 /// `routed_families` by `routed_families_reports_only_the_splits_that_landed`
 /// in tun-engine, `apply`'s use of the value by the per-platform DNS tests —
 /// but nothing proved the wire between them. A start whose IPv6 splits fail
-/// is the shape an uplink with no IPv6 produces (those commands are not
+/// is the shape a host with no IPv6 stack produces (those commands are not
 /// fatal there, see `RouteId::add_is_fatal`), so the value arriving as
 /// `{v4: true, v6: false}` is the whole claim.
 #[skuld::test]
@@ -7392,7 +7394,8 @@ fn the_installed_routed_families_reach_dns_apply() {
 
         let dir = tempfile::tempdir().unwrap();
         let routing =
-            MockRouting::failing_routes(dir.path().to_path_buf(), [RouteId::SplitV6Low, RouteId::SplitV6High]);
+            MockRouting::failing_routes(dir.path().to_path_buf(), [RouteId::SplitV6Low, RouteId::SplitV6High])
+                .with_uplink_ipv6(Ipv6Uplink::StackUnavailable);
         let (mut pm, _dir) = new_manager_with_dns(MockProxy::new(), routing, dns, dir);
 
         let mut config = test_config();

@@ -47,31 +47,36 @@ fn ipv6_gateway() -> IpAddr {
     "fe80::1".parse().unwrap()
 }
 
-fn gateway_info(gateway_ip: IpAddr, interface_name: &str, ipv6_available: bool) -> GatewayInfo {
+fn gateway_info(gateway_ip: IpAddr, interface_name: &str, ipv6: Ipv6Uplink) -> GatewayInfo {
     GatewayInfo {
         gateway_ip,
         next_hop: gateway::NextHop::Via(gateway_ip),
         interface_name: interface_name.into(),
         interface_luid: luid_of(interface_name),
         interface_index: index_of(interface_name),
-        ipv6_available,
+        ipv6,
     }
 }
 
 /// The ordinary upstream: IPv4 gateway, `en0`, IPv6 reachable — so every setup
 /// command is fatal.
 fn ipv4_gw() -> GatewayInfo {
-    gateway_info(ipv4_gateway(), "en0", true)
+    gateway_info(ipv4_gateway(), "en0", Ipv6Uplink::Routed)
 }
 
-/// An uplink with no IPv6 route: IPv4 gateway, `en0`. Its IPv6 splits are not fatal.
-fn ipv4_only_gw() -> GatewayInfo {
-    gateway_info(ipv4_gateway(), "en0", false)
+/// An uplink on a host with no IPv6 stack: IPv4 gateway, `en0`. Its IPv6 splits are not fatal.
+fn no_ipv6_stack_gw() -> GatewayInfo {
+    gateway_info(ipv4_gateway(), "en0", Ipv6Uplink::StackUnavailable)
+}
+
+/// An uplink with no IPv6 route yet, on a host whose IPv6 stack works: IPv4 gateway, `en0`.
+fn no_ipv6_route_gw() -> GatewayInfo {
+    gateway_info(ipv4_gateway(), "en0", Ipv6Uplink::NoRouteNow)
 }
 
 /// The route to an IPv6 server: through an IPv6 router on `en0`, as `upstream_route` resolves it for that server.
 fn ipv6_gw() -> GatewayInfo {
-    gateway_info(ipv6_gateway(), "en0", true)
+    gateway_info(ipv6_gateway(), "en0", Ipv6Uplink::Routed)
 }
 
 /// An on-link upstream: no gateway, `en0`, IPv6 reachable. `gateway_ip` stays
@@ -89,7 +94,7 @@ fn on_link_gw() -> GatewayInfo {
         interface_name: "en0".into(),
         interface_luid: luid_of("en0"),
         interface_index: index_of("en0"),
-        ipv6_available: true,
+        ipv6: Ipv6Uplink::Routed,
     }
 }
 
@@ -290,7 +295,7 @@ fn names_host(argv: &[String], ip: &str) -> bool {
 fn route_commands_name_no_program_among_their_arguments() {
     let mut seen: Vec<RouteOp> = Vec::new();
     for server in [ipv4_server(), ipv6_server()] {
-        for gateway in [ipv4_gw(), ipv4_only_gw()] {
+        for gateway in [ipv4_gw(), no_ipv6_stack_gw()] {
             seen.extend(
                 build_setup_commands(&tun("utun7"), server, &gateway)
                     .into_iter()
@@ -444,7 +449,7 @@ fn setup_includes_server_bypass_route() {
 #[skuld::test]
 fn setup_bypass_uses_original_gateway() {
     let server_ip: IpAddr = "5.6.7.8".parse().unwrap();
-    let gateway = gateway_info("10.0.0.1".parse().unwrap(), "en0", true);
+    let gateway = gateway_info("10.0.0.1".parse().unwrap(), "en0", Ipv6Uplink::Routed);
     let joined = setup_cmds_joined(server_ip, &gateway);
     assert!(
         joined.contains("10.0.0.1"),
@@ -686,7 +691,7 @@ fn split_teardown_includes_ipv6_high_half() {
 #[cfg(target_os = "macos")]
 #[skuld::test]
 fn a_macos_ipv6_bypass_names_the_uplink_whole() {
-    let gateway = gateway_info(ipv4_gateway(), "Wi-Fi Direct", true);
+    let gateway = gateway_info(ipv4_gateway(), "Wi-Fi Direct", Ipv6Uplink::Routed);
     let cmds = setup_argv("utun7", ipv6_server(), &gateway);
     assert!(
         cmds[0]
@@ -707,14 +712,27 @@ fn a_macos_ipv6_bypass_names_the_uplink_whole() {
 // Per-command fatality — see `SetupCommand`'s doc for the contract these pin. =========================================
 
 #[skuld::test]
-fn ipv6_splits_are_not_fatal_when_the_uplink_has_no_ipv6() {
-    let cmds = build_setup_commands(&tun("hole-tun"), ipv4_server(), &ipv4_only_gw());
+fn ipv6_splits_are_not_fatal_on_a_host_with_no_ipv6_stack() {
+    let cmds = build_setup_commands(&tun("hole-tun"), ipv4_server(), &no_ipv6_stack_gw());
     let v6: Vec<_> = cmds.iter().filter(|c| is_ipv6_split(c)).collect();
     assert_eq!(v6.len(), 2, "expected the ::/1 and 8000::/1 adds, got {v6:?}");
     for cmd in v6 {
         assert!(
             !cmd.fatal,
-            "an IPv6 split must not abort on an uplink with no IPv6: {cmd:?}"
+            "an IPv6 split must not abort on a host with no IPv6 stack: {cmd:?}"
+        );
+    }
+}
+
+/// An IPv6 route can appear during the session (a router advertisement): without the IPv6 splits, IPv6 would then
+/// leave outside the tunnel.
+#[skuld::test]
+fn every_setup_command_is_fatal_when_the_uplink_has_no_ipv6_route_yet() {
+    let cmds = build_setup_commands(&tun("hole-tun"), ipv4_server(), &no_ipv6_route_gw());
+    for cmd in &cmds {
+        assert!(
+            cmd.fatal,
+            "every command is fatal on a host whose IPv6 stack works: {cmd:?}"
         );
     }
 }
@@ -727,10 +745,10 @@ fn every_setup_command_is_fatal_when_the_uplink_has_ipv6() {
     }
 }
 
-/// The IPv4 splits and the server bypass carry the whole tunnel; an uplink without IPv6 does not downgrade them.
+/// The IPv4 splits and the server bypass carry the whole tunnel; a host without an IPv6 stack does not downgrade them.
 #[skuld::test]
-fn ipv4_splits_and_bypass_stay_fatal_without_uplink_ipv6() {
-    let cmds = build_setup_commands(&tun("hole-tun"), ipv4_server(), &ipv4_only_gw());
+fn ipv4_splits_and_bypass_stay_fatal_without_an_ipv6_stack() {
+    let cmds = build_setup_commands(&tun("hole-tun"), ipv4_server(), &no_ipv6_stack_gw());
     let non_v6: Vec<_> = cmds.iter().filter(|c| !is_ipv6_split(c)).collect();
     assert_eq!(non_v6.len(), 3, "expected 2 IPv4 splits + bypass, got {non_v6:?}");
     for cmd in non_v6 {
@@ -754,7 +772,7 @@ fn fail_ipv6_splits(
 
 #[skuld::test]
 fn a_host_without_ipv6_installs_even_when_both_ipv6_adds_fail() {
-    let cmds = build_setup_commands(&tun("hole-tun"), ipv4_server(), &ipv4_only_gw());
+    let cmds = build_setup_commands(&tun("hole-tun"), ipv4_server(), &no_ipv6_stack_gw());
     let seen: RefCell<Vec<String>> = RefCell::new(Vec::new());
     let mut installed = Vec::new();
     let result = run_setup_commands(&cmds, &mut installed, &mut Vec::new(), fail_ipv6_splits(&seen), |_| {
@@ -773,45 +791,50 @@ fn a_host_without_ipv6_installs_even_when_both_ipv6_adds_fail() {
     );
 }
 
-/// The uplink reaches IPv6, so an IPv6 split that does not go in would let IPv6 leave outside the tunnel: the start
-/// fails closed, whatever the TUN's own IPv6 binding.
+/// On a host whose IPv6 stack works, an IPv6 split that does not go in would let IPv6 leave outside the tunnel, now
+/// (the uplink reaches IPv6) or once a route appears (it does not yet): the start fails closed, whatever the TUN's own
+/// IPv6 binding.
 #[skuld::test]
-fn an_install_whose_uplink_has_ipv6_fails_closed_when_an_ipv6_add_fails() {
-    let tmp = tempfile::tempdir().unwrap();
-    let routing = SystemRouting::new(tmp.path().to_path_buf(), None);
-    let seen = RefCell::new(Vec::new());
-    // Disarmed: the bypass guard's drop issues a REAL route command.
-    let result = ManuallyDrop::new(routing.install_with(
-        &tun("utun7"),
-        ipv4_server(),
-        &ipv4_gw(),
-        fail_ipv6_splits(&seen),
-        by_words(|_, _| Ok(())),
-    ));
-    let failure = result
-        .as_ref()
-        .err()
-        .expect("an IPv6 split that did not go in on an uplink with IPv6 fails the start");
-    assert!(matches!(failure.error, RoutingError::RouteSetup(_)), "{failure:?}");
-    assert_eq!(
-        seen.borrow().len(),
-        4,
-        "no add after the failed ::/1: {:?}",
-        seen.borrow()
-    );
-    assert_eq!(
-        load_record(tmp.path())
-            .expect("the bypass stays recorded, for its guard")
-            .installed,
-        [RouteId::ServerBypass],
-        "the rollback deletes the IPv4 splits"
-    );
+fn an_install_on_a_host_with_ipv6_fails_closed_when_an_ipv6_add_fails() {
+    for gateway in [ipv4_gw(), no_ipv6_route_gw()] {
+        let tmp = tempfile::tempdir().unwrap();
+        let routing = SystemRouting::new(tmp.path().to_path_buf(), None);
+        let seen = RefCell::new(Vec::new());
+        // Disarmed: the bypass guard's drop issues a REAL route command.
+        let result = ManuallyDrop::new(routing.install_with(
+            &tun("utun7"),
+            ipv4_server(),
+            &gateway,
+            fail_ipv6_splits(&seen),
+            by_words(|_, _| Ok(())),
+        ));
+        let failure = result.as_ref().err().unwrap_or_else(|| {
+            panic!(
+                "an IPv6 split that did not go in fails the start on an uplink with {:?}",
+                gateway.ipv6
+            )
+        });
+        assert!(matches!(failure.error, RoutingError::RouteSetup(_)), "{failure:?}");
+        assert_eq!(
+            seen.borrow().len(),
+            4,
+            "no add after the failed ::/1: {:?}",
+            seen.borrow()
+        );
+        assert_eq!(
+            load_record(tmp.path())
+                .expect("the bypass stays recorded, for its guard")
+                .installed,
+            [RouteId::ServerBypass],
+            "the rollback deletes the IPv4 splits"
+        );
+    }
 }
 
-/// The start on an uplink with no IPv6 goes on when both IPv6 adds fail: the IPv4 splits and the bypass carry the
+/// The start on a host with no IPv6 stack goes on when both IPv6 adds fail: the IPv4 splits and the bypass carry the
 /// tunnel, and IPv6 reads as not routed.
 #[skuld::test]
-fn an_install_whose_uplink_has_no_ipv6_succeeds_when_both_ipv6_adds_fail() {
+fn an_install_on_a_host_with_no_ipv6_stack_succeeds_when_both_ipv6_adds_fail() {
     let tmp = tempfile::tempdir().unwrap();
     let routing = SystemRouting::new(tmp.path().to_path_buf(), None);
     let seen = RefCell::new(Vec::new());
@@ -819,12 +842,12 @@ fn an_install_whose_uplink_has_no_ipv6_succeeds_when_both_ipv6_adds_fail() {
     let result = ManuallyDrop::new(routing.install_with(
         &tun("utun7"),
         ipv4_server(),
-        &ipv4_only_gw(),
+        &no_ipv6_stack_gw(),
         fail_ipv6_splits(&seen),
         by_words(|_, _| Ok(())),
     ));
     let routes = result.as_ref().unwrap_or_else(|failure| {
-        panic!("a failed IPv6 add on an uplink without IPv6 must not fail the start: {failure:?}")
+        panic!("a failed IPv6 add on a host with no IPv6 stack must not fail the start: {failure:?}")
     });
     assert_eq!(routes.splits.routed_families(), RoutedFamilies { v4: true, v6: false });
     assert!(routes.bypass.is_some(), "the bypass went in, so its guard comes back");
@@ -836,11 +859,11 @@ fn an_install_whose_uplink_has_no_ipv6_succeeds_when_both_ipv6_adds_fail() {
     );
 }
 
-/// An IPv6 add that never ran, on an uplink without IPv6, leaves its route's fate unknown: the phase goes on, and every
+/// An IPv6 add that never ran, on a host with no IPv6 stack, leaves its route's fate unknown: the phase goes on, and every
 /// later record write still names it.
 #[skuld::test]
 fn a_non_fatal_add_that_never_ran_stays_in_every_later_record_write() {
-    let cmds = build_setup_commands(&tun("utun7"), ipv4_server(), &ipv4_only_gw());
+    let cmds = build_setup_commands(&tun("utun7"), ipv4_server(), &no_ipv6_stack_gw());
     let (mut installed, mut uncertain) = (Vec::new(), Vec::new());
     let checkpoints: RefCell<Vec<Vec<RouteId>>> = RefCell::new(Vec::new());
     let result = run_setup_commands(
@@ -892,7 +915,7 @@ fn a_rollback_keeps_recorded_a_non_fatal_add_that_never_ran() {
     let result = ManuallyDrop::new(routing.install_with(
         &tun("utun7"),
         ipv4_server(),
-        &ipv4_only_gw(),
+        &no_ipv6_stack_gw(),
         |op: &RouteOp, _| {
             if words(op).iter().any(|a| a == "::/1") {
                 // Fails the next add's record write, which ends the install.
@@ -934,7 +957,7 @@ fn a_complete_install_keeps_recorded_a_non_fatal_add_that_never_ran() {
     let result = ManuallyDrop::new(routing.install_with(
         &tun("utun7"),
         ipv4_server(),
-        &ipv4_only_gw(),
+        &no_ipv6_stack_gw(),
         |op: &RouteOp, _| {
             if words(op).iter().any(|a| a == "::/1") {
                 Err(CommandFailure::Spawn(std::io::Error::other("simulated spawn failure")))
@@ -3167,8 +3190,8 @@ fn the_record_keeps_the_luid_of_each_routes_interface() {
 fn setup_routes_pops_a_route_the_runner_reports_not_installed() {
     // A FATAL command reported not-installed aborts the phase (see
     // `a_host_with_ipv6_aborts_when_an_ipv6_add_fails`) — only a NON-fatal one
-    // (an IPv6 split on an uplink with no IPv6) pops and continues.
-    let cmds = build_setup_commands(&tun("utun7"), ipv4_server(), &ipv4_only_gw());
+    // (an IPv6 split on a host with no IPv6 stack) pops and continues.
+    let cmds = build_setup_commands(&tun("utun7"), ipv4_server(), &no_ipv6_stack_gw());
     let mut installed = Vec::new();
     let result = run_setup_commands(
         &cmds,

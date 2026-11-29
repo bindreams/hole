@@ -307,7 +307,7 @@ impl Routing for MockRouting {
             interface_name: "MockEthernet".into(),
             interface_index: 1,
             interface_luid: 0,
-            ipv6_available: false,
+            ipv6: tun_engine::Ipv6Uplink::NoRouteNow,
         })
     }
 
@@ -326,7 +326,7 @@ impl Routing for MockRouting {
             interface_name: "MockEthernet".into(),
             interface_index: 1,
             interface_luid: 0,
-            ipv6_available: false,
+            ipv6: tun_engine::Ipv6Uplink::NoRouteNow,
         })
     }
 

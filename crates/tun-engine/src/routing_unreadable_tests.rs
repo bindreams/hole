@@ -30,7 +30,7 @@ fn gateway() -> GatewayInfo {
         interface_name: "en0".into(),
         interface_luid: luid_of("en0"),
         interface_index: index_of("en0"),
-        ipv6_available: true,
+        ipv6: gateway::Ipv6Uplink::Routed,
     }
 }
 

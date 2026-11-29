@@ -1639,7 +1639,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         let (local_dns_endpoint, forwarder) = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(ProxyError::Cancelled),
-            r = build_local_dns(&config.dns, socks5_port, gw_info.ipv6_available, cancel.clone()) => r?,
+            r = build_local_dns(&config.dns, socks5_port, gw_info.ipv6.reaches_now(), cancel.clone()) => r?,
         };
 
         // Phase 4: blocking forwarder self-test gate. Runs synchronously
@@ -1767,7 +1767,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             session.dispatcher = match crate::dispatcher::Dispatcher::new(
                 socks5_port,
                 gw_info.interface_index,
-                gw_info.ipv6_available,
+                gw_info.ipv6.reaches_now(),
                 plugin.as_ref().map(|p| p.descriptor().name.to_string()),
                 udp_proxy_available,
                 ruleset,
@@ -1803,7 +1803,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         let tun_identity = tun_engine::TunIdentity::synthetic(0xFEED, WINDOWS_TUN_ALIAS);
 
         // The TUN's IPv6 verdict, read from the dispatcher because `Engine::build` has consumed the
-        // device. Logged only: whether a failed IPv6 split stops the start is the uplink's IPv6 reachability
+        // device. Logged only: whether a failed IPv6 split stops the start is decided from the uplink's IPv6
         // (`RouteId::add_is_fatal`).
         let tun_ipv6 = session.dispatcher.as_ref().and_then(|d| d.ipv6_assigned());
 
@@ -1819,7 +1819,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         let routed = splits.routed_families();
         info!(
             ?tun_ipv6,
-            ipv6_upstream = gw_info.ipv6_available,
+            ipv6_upstream = ?gw_info.ipv6,
             "TUN routes installed"
         );
 
@@ -1871,7 +1871,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
 
         Ok(RunMeta {
             udp_proxy_available,
-            ipv6_bypass_available: gw_info.ipv6_available,
+            ipv6_bypass_available: gw_info.ipv6.reaches_now(),
         })
     }
 

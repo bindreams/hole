@@ -157,7 +157,7 @@ impl Routing for StubRouting {
             interface_name: "StubIf".into(),
             interface_index: 1,
             interface_luid: 0,
-            ipv6_available: false,
+            ipv6: tun_engine::Ipv6Uplink::NoRouteNow,
         })
     }
     fn default_route(&self) -> Result<GatewayInfo, RoutingError> {
@@ -167,7 +167,7 @@ impl Routing for StubRouting {
             interface_name: "StubIf".into(),
             interface_index: 1,
             interface_luid: 0,
-            ipv6_available: false,
+            ipv6: tun_engine::Ipv6Uplink::NoRouteNow,
         })
     }
     fn install_failclosed_cover(
