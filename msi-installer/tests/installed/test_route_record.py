@@ -130,6 +130,7 @@ def restart_the_adapter(machine: WindowsMachine, tunnel: str) -> None:
     )
     assert restarted.returncode == 0, f"pnputil /restart-device exited {restarted.returncode}: {restarted.stdout}"
     while machine.interface_named(tunnel):
+        # Paced re-check (testing.md class 3): no notice marks the deletion, and the alias is re-read with no cap.
         time.sleep(_ALIAS_REREAD_SECONDS)
 
 
