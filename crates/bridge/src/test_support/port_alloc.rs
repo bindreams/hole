@@ -273,15 +273,6 @@ fn capture_windows_tcp_state(port: u16) {
         Err(e) => eprintln!("[wait_for_port] netsh show interfaces spawn failed: {e}"),
     }
 
-    // WFP state for this failure is captured by the bridge itself via
-    // `crate::diagnostics::wfp::log_snapshot("startup")` and
-    // `log_snapshot("post-teardown")` — emitted through the same tracing
-    // subscriber as the rest of the bridge log, so it reaches users via
-    // `hole bridge log` and CI via the panic-hook's bridge-log tail
-    // dump. Keeping the diagnostic in the bridge (which runs elevated)
-    // also avoids the `show filters` admin-elevation requirement for
-    // the test process. See crates/bridge/src/diagnostics/wfp.rs.
-    //
     // A test-process TCP control-loopback probe was removed once it had
     // shown loopback can break machine-wide; the failure capture stays
     // focused on cheap evidence we don't already have.

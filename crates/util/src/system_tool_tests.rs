@@ -24,7 +24,6 @@ fn expected_path(tool: SystemTool) -> &'static str {
         SystemTool::Route => "route.exe",
         SystemTool::Netsh => "netsh.exe",
         SystemTool::Net => "net.exe",
-        SystemTool::Pnputil => "pnputil.exe",
     };
 }
 

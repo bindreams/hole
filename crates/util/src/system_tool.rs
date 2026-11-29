@@ -101,7 +101,6 @@ mod tools {
         Route,
         Netsh,
         Net,
-        Pnputil,
     }
 
     impl SystemTool {
@@ -112,7 +111,6 @@ mod tools {
                 Self::Route => system32.join("route.exe"),
                 Self::Netsh => system32.join("netsh.exe"),
                 Self::Net => system32.join("net.exe"),
-                Self::Pnputil => system32.join("pnputil.exe"),
             })
         }
 
@@ -122,7 +120,6 @@ mod tools {
                 Self::Route => "route",
                 Self::Netsh => "netsh",
                 Self::Net => "net",
-                Self::Pnputil => "pnputil",
             }
         }
     }

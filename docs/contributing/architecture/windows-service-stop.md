@@ -16,21 +16,21 @@ counting from 1 because checkpoint 0 means "no pending operation".
 A phase is entered when the previous one has finished, and names the work *about to run*, so a checkpoint that stops moving
 identifies the step that is stuck.
 
-| Phase             | The work it announces                                                                                                                    |
-| ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------- |
-| `StopRequested`   | The Stop (or Shutdown) control arrived                                                                                                   |
-| `AcquireProxy`    | Wait for the proxy-manager lock                                                                                                          |
-| `PersistTarget`   | Record the session event in the target file                                                                                              |
-| `RestoreDns`      | Restore the operating system's DNS configuration                                                                                         |
-| `TearDownSplits`  | Delete the split routes, while the TUN device is still open                                                                              |
-| `StopEngine`      | Shut down the TUN dispatcher: close the device, cancel the connection handlers                                                           |
-| `ReapPlugins`     | Reap the plugin processes                                                                                                                |
-| `StopProxy`       | Stop the Shadowsocks task                                                                                                                |
-| `TearDownBypass`  | Delete the server bypass route, now that the proxy dials the server no more                                                              |
-| `SettleCover`     | Release the covers (the transient cover of a pending start, or the standing one), and take the post-teardown firewall and NDIS snapshots |
-| `CloseEtw`        | Close the ETW consumer                                                                                                                   |
-| `DropResources`   | Drop the liveness lock, the shutdown token and the proxy manager                                                                         |
-| `ShutdownRuntime` | Shut down the tokio runtime, which joins outstanding blocking tasks                                                                      |
+| Phase             | The work it announces                                                            |
+| ----------------- | -------------------------------------------------------------------------------- |
+| `StopRequested`   | The Stop (or Shutdown) control arrived                                           |
+| `AcquireProxy`    | Wait for the proxy-manager lock                                                  |
+| `PersistTarget`   | Record the session event in the target file                                      |
+| `RestoreDns`      | Restore the operating system's DNS configuration                                 |
+| `TearDownSplits`  | Delete the split routes, while the TUN device is still open                      |
+| `StopEngine`      | Shut down the TUN dispatcher: close the device, cancel the connection handlers   |
+| `ReapPlugins`     | Reap the plugin processes                                                        |
+| `StopProxy`       | Stop the Shadowsocks task                                                        |
+| `TearDownBypass`  | Delete the server bypass route, now that the proxy dials the server no more      |
+| `SettleCover`     | Release the covers (the transient cover of a pending start, or the standing one) |
+| `CloseEtw`        | Close the ETW consumer                                                           |
+| `DropResources`   | Drop the liveness lock, the shutdown token and the proxy manager                 |
+| `ShutdownRuntime` | Shut down the tokio runtime, which joins outstanding blocking tasks              |
 
 The proxy-side phases are entered by `ProxyManager::stop_with_progress`, each just before the work it names, and only when
 that work exists in the session: a SOCKS-only start has no TUN engine, a start with no plugin has no plugin chain, and a

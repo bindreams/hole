@@ -6,8 +6,7 @@ real operating system for a mock. The [architecture overview](overview.md#the-tr
 A unit test that reached the real `netsh`, `route` or `pfctl` would change the routes of the machine it runs on, and on a
 shared CI runner that machine is every other job's machine too. The rule is therefore absolute for what changes the
 machine: **production I/O that changes the host's network state goes through the seam, including the cleanup in a
-`Drop`.** Reads are held to it only where they decide something. The Windows WFP and NDIS diagnostic snapshots read host
-state outside the seam (see [what the seam does not cover](#what-the-seam-does-not-cover)).
+`Drop`.** Reads are held to it only where they decide something.
 
 ## The three traits
 
@@ -56,14 +55,6 @@ the lint:
 A legitimate caller takes a per-site `#[allow(clippy::disallowed_methods)]` with a comment. The test
 `proxy_manager_tests_never_spawn_routing_subprocess` is the runtime half: it asserts that start and stop cycles spawn no
 routing subprocess, so a path that bypassed the `Routing` trait shows up there too.
-
-## What the seam does not cover
-
-- **Diagnostics reads on Windows.** `ProxyManager`'s stop path calls the WFP and NDIS post-teardown snapshots
-  (`diagnostics::wfp::log_snapshot`, `diagnostics::ndis::log_snapshot`), and the bridge's foreground startup calls the
-  same two, outside any trait. They run `netsh` and `pnputil` through `SystemTool`, so the lint is satisfied, but they read
-  the real host. A `ProxyManager` test on Windows that stops a session with every trait mocked still runs them.
-  They change nothing ([#1307](https://github.com/bindreams/hole/issues/1307)).
 
 ## `Dns` has two layers
 

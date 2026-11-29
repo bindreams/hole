@@ -64,8 +64,7 @@ pub enum StopPhase {
     /// Delete the server bypass route, now that the proxy dials the server no more.
     TearDownBypass,
     /// Release the covers: the transient cover of a pending start, or the
-    /// standing lockdown cover. A session stop also takes the post-teardown
-    /// WFP/NDIS snapshots.
+    /// standing lockdown cover.
     SettleCover,
     /// Close the ETW consumer.
     CloseEtw,
