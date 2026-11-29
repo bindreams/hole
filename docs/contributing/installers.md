@@ -130,13 +130,14 @@ The machine must bind IPv6 on the tunnel's adapter: where it does not, the produ
 and the case fails on its route check.
 
 The last install before the upgrade checks what the person waits on
-({src}`msi-installer/tests/installed/test_bridge_children.py`): the `HoleBridge` service starts no `powershell.exe` and
-no `pnputil.exe` from its start until it answers the user's first request, nor from the user's `hole proxy stop` until
-the answer, for a full tunnel and for a SOCKS-only proxy. The module turns on process-creation auditing and reads the
-service's child processes from the Security log (event 4688); the machine's audit policy is put back afterwards. Each
-window ends with a process the test starts once the bridge has answered, and the read waits, for at most 2 minutes, until
-the log holds it. The full-tunnel stop must show the bridge's own route deletes, so a read that sees none of the
-bridge's children fails instead of passing.
+({src}`msi-installer/tests/installed/test_bridge_children.py`): the installed `hole.exe` starts no `powershell.exe` and
+no `pnputil.exe` from a `HoleBridge` service start, through the user's first request, to the user's `hole proxy stop` of
+a full tunnel and then of a SOCKS-only proxy. The module turns on process-creation auditing and reads, once at the end,
+every process `hole.exe` created from the Security log (event 4688); the machine's audit policy is put back afterwards.
+The run ends with a process the test starts under a name unique to the run, and the read waits, for at most 2 minutes,
+until the log holds it. That bound assumes the log records the processes created before it no later than it, which
+Windows does not document. The full-tunnel stop must show the bridge's own route commands, so a read that sees none of
+the bridge's children fails instead of passing.
 
 ```{warning}
 This installs Hole system-wide on the machine you run it on. Use a throwaway machine or virtual machine, not the one you

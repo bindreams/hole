@@ -730,7 +730,7 @@ jobs:
       # up to far more than the step's 75: the full-tunnel module alone is 49 min (per case the
       # version check, start, two curls and stop, 2 min each, and 1 min of waits, three cases; the lookup after the
       # stop, 2 min in each, and the UDP probe, 2 min in two; and 6 min of msiexec), the connect module 21, the
-      # bridge-children module 28 (eight commands, three Security-log waits, 6 min of msiexec). A run in which many
+      # bridge-children module 20 (six commands, one Security-log wait, 6 min of msiexec). A run in which many
       # phases reach their bound is cut by the step, and `installer-cleanup` then uninstalls. The 75 also covers the
       # unbounded phases (tool provisioning, the build, process listing, those cases' own server, the
       # full-tunnel case's reads of the machine's network).

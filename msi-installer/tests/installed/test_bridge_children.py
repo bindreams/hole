@@ -1,15 +1,19 @@
-"""A person's wait on the installed bridge runs no PowerShell and no `pnputil`.
+"""A person's waits on the installed bridge run no PowerShell and no `pnputil`.
 
-Two waits: a Disconnect (`hole proxy stop` as the installing user, not elevated, as the dashboard sends it), from the
-request until the bridge answers; and a service start (every install, boot and update), from the start until the
-bridge answers its first request. Each of those programs costs the person seconds of a cold start, and the snapshots
-that once ran them made a Disconnect take 7 to 17 seconds and left the bridge unanswering for up to 20 seconds after
-each start (bindreams/hole#1387).
+The waits: a service start (every install, boot and update), until the bridge answers its first request; and a
+Disconnect (`hole proxy stop` as the installing user, not elevated, as the dashboard sends it) of a full-tunnel and of a
+socks-only proxy, until the bridge answers. Each of those programs costs the person seconds of a cold start, and the
+snapshots that once ran them made a Disconnect take 7 to 17 seconds and left the bridge unanswering for up to 20
+seconds after each start (bindreams/hole#1387).
 
-The processes are read from Windows' Security log: the module turns on process-creation auditing (event 4688) and puts
-the machine's audit policy back afterwards. A window ends with a process of the test's own, started once the bridge
-has answered: the read waits until the log holds it, so every process the bridge started before that is in the log
-too. The full-tunnel stop shows that the read sees the bridge's children at all: its route deletes are among them.
+The bridge has no reason to start either program at any time, so the test reads once, over the whole run from the
+service start to the last stop, every process the installed `hole.exe` created. The processes are read from Windows'
+Security log: the module turns on process-creation auditing (event 4688) and puts the machine's audit policy back
+afterwards. The creator is matched by its image path, which a reused pid cannot fake. The run ends with a process of the
+test's own under a name unique to the run, and the read waits until the log holds it. That bounds the read only if the
+log records every process created before the end process no later than the end process itself. Windows documents no
+order for these records: this is assumed, unmeasured. The route commands of the full-tunnel stop show that the read
+sees the bridge's children at all.
 
 The far side is the `ss_plugin_server` example with no plugin, as in `test_full_tunnel.py`: it needs the example built
 (`cargo build -p plugin-e2e --example ss_plugin_server`). No page is fetched.
@@ -17,10 +21,11 @@ The far side is the `ss_plugin_server` example with no plugin, as in `test_full_
 
 import json
 import os
-import re
+import shutil
 import subprocess
 import tempfile
 import time
+import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -29,7 +34,7 @@ import pytest
 from connect_journey import SOCKS_PORT, fail_unless_started, report_teardown_failure, run_far_side, server_entry
 from member import UnelevatedMember, assert_only_the_bridges_grant_admits
 from member import member  # noqa: F401 (fixture)
-from support import SERVICE, restart_service
+from support import BIN_DIR, SERVICE, restart_service
 from support import gsudo_environment, installed_hole, msi_path  # noqa: F401 (fixtures)
 from windows_machine import WindowsMachine
 
@@ -38,7 +43,9 @@ pytestmark = pytest.mark.system_wide
 # This module's install and uninstall logs (`installed_hole`).
 MSIEXEC_LOG_STEM = "msi-bridge-children"
 
-# Image names, compared case-insensitively, that no wait may contain.
+# Both the bridge and the `hole` CLI: neither starts the programs below.
+HOLE_EXE = BIN_DIR / "hole.exe"
+# Image names, compared case-insensitively, that the bridge may never start.
 FORBIDDEN = ("powershell.exe", "pnputil.exe")
 # What the bridge runs to delete a split route on Windows.
 ROUTE_COMMANDS = ("netsh.exe", "route.exe")
@@ -60,7 +67,8 @@ class Created:
 
     record: int
     pid: int
-    creator: int
+    # The creator's image path: `Path` compares it case-insensitively on Windows.
+    creator: Path
     image: str
 
     @property
@@ -81,7 +89,7 @@ $rows = foreach ($e in $events) {
     $data = @{}
     foreach ($d in ([xml]$e.ToXml()).Event.EventData.Data) { if ($d.Name) { $data[$d.Name] = $d.'#text' } }
     [pscustomobject]@{
-        record = $e.RecordId; pid = $data.NewProcessId; creator = $data.ProcessId; image = $data.NewProcessName
+        record = $e.RecordId; pid = $data.NewProcessId; creator = $data.ParentProcessName; image = $data.NewProcessName
     }
 }
 ConvertTo-Json -InputObject @($rows) -Compress
@@ -119,26 +127,29 @@ def newest_record() -> int:
 
 def created_after(record: int) -> list[Created]:
     rows = json.loads(_pwsh(_READ_CREATED, {"HOLE_AFTER": str(record)}) or "[]")
-    # The two process ids are hexadecimal (`0x1a2c`).
-    return [Created(int(r["record"]), int(r["pid"], 16), int(r["creator"], 16), r["image"]) for r in rows]
+    # The process id is hexadecimal (`0x1a2c`).
+    return [Created(int(r["record"]), int(r["pid"], 16), Path(r["creator"]), r["image"]) for r in rows]
 
 
 def created_until_now(after: int) -> list[Created]:
     """Every process created since record `after` and before a process this test starts now, oldest first.
 
-    Fails when the log has not recorded that process within `AUDIT_RECORD_SECONDS`.
+    That process is a copy of `cmd.exe` under a name unique to this call, so no other record carries its name. Fails
+    when the log has not recorded it within `AUDIT_RECORD_SECONDS`.
     """
-    marker = subprocess.Popen(["cmd.exe", "/d", "/c", "exit 0"])
-    marker.wait()
+    with tempfile.TemporaryDirectory() as folder:
+        end = Path(folder) / f"hole-bridge-children-end-{uuid.uuid4().hex}.exe"
+        shutil.copyfile(Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe", end)
+        subprocess.run([str(end), "/d", "/c", "exit 0"], check=True)
     deadline = time.monotonic() + AUDIT_RECORD_SECONDS
     while True:
         created = created_after(after)
-        mark = next((c for c in created if c.pid == marker.pid and c.creator == os.getpid()), None)
+        mark = next((c for c in created if c.name == end.name.casefold()), None)
         if mark is not None:
             return sorted((c for c in created if c.record < mark.record), key=lambda c: c.record)
         assert time.monotonic() < deadline, (
-            f"the Security log did not record this test's own process (pid {marker.pid}) within "
-            f"{AUDIT_RECORD_SECONDS}s: process-creation auditing is not on"
+            f"the Security log did not record this test's own process ({end.name}) within {AUDIT_RECORD_SECONDS}s: "
+            "process-creation auditing is not on"
         )
         time.sleep(_AUDIT_REREAD_SECONDS)
 
@@ -158,53 +169,18 @@ def process_auditing(installed_hole: Path) -> Iterator[None]:
             subprocess.run(["auditpol", "/restore", f"/file:{backup}"], check=True, capture_output=True)
 
 
-# The bridge ===========================================================================================================
+# The waits ============================================================================================================
 
 
-def bridge_pid() -> int:
-    result = subprocess.run(["sc.exe", "queryex", SERVICE], capture_output=True, text=True, errors="replace")
-    match = re.search(r"PID\s*:\s*(\d+)", result.stdout)
-    assert result.returncode == 0 and match is not None and int(match[1]) != 0, (
-        f"`sc queryex {SERVICE}` names no running process (exit {result.returncode}):\n{result.stdout}"
-    )
-    return int(match[1])
-
-
-def children(created: list[Created], pid: int) -> list[Created]:
-    return [c for c in created if c.creator == pid]
-
-
-def show(when: str, started: list[Created]) -> None:
-    lines = [f"  {c.image} (pid {c.pid})" for c in started] or ["  (none)"]
-    print("\n".join([f"=== processes the bridge started {when} ===", *lines]), flush=True)
-
-
-def assert_none_forbidden(when: str, started: list[Created]) -> None:
-    forbidden = [c.image for c in started if c.name in FORBIDDEN]
-    assert not forbidden, f"the bridge started {', '.join(forbidden)} {when}: the person waited on it"
-
-
-# The cases ============================================================================================================
-
-
-def test_a_service_start_answers_before_any_snapshot(member: UnelevatedMember):
-    assert_only_the_bridges_grant_admits(member.recorded("version"))
-    after = newest_record()
+def answer_after_a_service_start(member: UnelevatedMember) -> None:
     restart_service()
-    pid = bridge_pid()
     member.phase = f"after a restart of the {SERVICE} service"
     # A stop with no proxy running is answered and changes nothing: the bridge's first answer after its start.
     answered = member.run("proxy", "stop")
     assert answered.returncode == 0, member.report("the restarted bridge did not answer", answered)
-    when = "between its start and its first answer"
-    started = children(created_until_now(after), pid)
-    show(when, started)
-    assert_none_forbidden(when, started)
 
 
-@pytest.mark.parametrize("tunnel_mode", ["full", "socks-only"])
-def test_a_disconnect_answers_before_any_snapshot(member: UnelevatedMember, tunnel_mode: str):
-    assert_only_the_bridges_grant_admits(member.recorded("version"))
+def disconnect(member: UnelevatedMember, tunnel_mode: str) -> None:
     machine = WindowsMachine(member)
     member.phase = f"in a {tunnel_mode} proxy"
     config = member.scratch / "server.json"
@@ -223,23 +199,33 @@ def test_a_disconnect_answers_before_any_snapshot(member: UnelevatedMember, tunn
                 str(SOCKS_PORT),
             )
             fail_unless_started(member, started, f"a {tunnel_mode} proxy")
-            pid = bridge_pid()
-            after = newest_record()
             stopped = member.run("proxy", "stop")
             assert stopped.returncode == 0, member.report("hole proxy stop failed", stopped)
             stopped_ok = True
         finally:
             if not stopped_ok:
-                # So no case leaves a proxy for the next one to find.
+                # So no wait leaves a proxy for the next one to find.
                 again = member.run("proxy", "stop")
                 if again.returncode != 0:
                     report_teardown_failure(member.report("hole proxy stop failed", again), primary_ok=False)
-    when = f"during the stop of a {tunnel_mode} proxy"
-    started_during = children(created_until_now(after), pid)
-    show(when, started_during)
-    if tunnel_mode == "full":
-        assert any(c.name in ROUTE_COMMANDS for c in started_during), (
-            "the read saw none of the bridge's route deletes during the full-tunnel stop, so it would not see a "
-            "PowerShell either"
-        )
-    assert_none_forbidden(when, started_during)
+
+
+# The case =============================================================================================================
+
+
+def test_the_bridge_starts_no_powershell_or_pnputil_from_its_start_to_its_last_stop(member: UnelevatedMember):
+    assert_only_the_bridges_grant_admits(member.recorded("version"))
+    after = newest_record()
+    answer_after_a_service_start(member)
+    for tunnel_mode in ("full", "socks-only"):
+        disconnect(member, tunnel_mode)
+    started = [c for c in created_until_now(after) if c.creator == HOLE_EXE]
+    lines = [f"  {c.image} (pid {c.pid})" for c in started] or ["  (none)"]
+    print("\n".join([f"=== processes {HOLE_EXE} started ===", *lines]), flush=True)
+    # Today the route commands are the bridge's only children in this run. bindreams/hole#1430 replaces them with API
+    # calls; this then needs another child the bridge is known to start.
+    assert any(c.name in ROUTE_COMMANDS for c in started), (
+        "the read saw none of the bridge's route commands, so it would not see a PowerShell either"
+    )
+    forbidden = [c.image for c in started if c.name in FORBIDDEN]
+    assert not forbidden, f"the bridge started {', '.join(forbidden)}: the person waited on it"
