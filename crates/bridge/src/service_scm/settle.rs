@@ -157,7 +157,8 @@ pub enum ExitWait {
     /// cutover child left suspended, or a process held only on an id the SCM
     /// named in a pending state, which a SID-carrying stranger may have taken)
     /// is terminated, or it would be waited on for ever while the machine-wide
-    /// lock is held; the service is Disabled, so nothing starts another. The
+    /// lock is held; the service is Disabled, so nothing starts another. Every
+    /// orphan is tried before the first that could not be ended fails the wait. The
     /// service's own process, named in a state whose id is valid, is waited on
     /// with no bound, as before STOPPED. Then every held process is waited on,
     /// with no wake: STOPPED is the state, and only an exit is left to wait for.

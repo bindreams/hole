@@ -37,6 +37,8 @@ use repair_session::{RepairSession, ENABLE_ACCESS, READ_ACCESS, REPAIR_ACCESS};
 #[path = "windows/status_session.rs"]
 mod status_session;
 use status_session::StatusSession;
+#[path = "windows/image_names.rs"]
+mod image_names;
 #[path = "windows/image_processes.rs"]
 mod image_processes;
 pub use image_processes::{end_processes_running, EndProcessesError, EndReport};
@@ -494,10 +496,11 @@ const LIVE_BINARY: &str = "hole.exe";
 /// removes the survivors. A still-mapped file's delete fails and is left for a
 /// later start. No delete cap — the set is bounded by the number of past updates.
 pub(crate) fn sweep_old_binaries(install_dir: &Path) {
-    let old = match crate::cutover::os::windows::old_images_of(&install_dir.join(LIVE_BINARY)) {
+    let live = install_dir.join(LIVE_BINARY);
+    let old = match image_names::ImageNames::of(&live).and_then(|names| names.leftovers_beside(&live)) {
         Ok(old) => old,
         Err(e) => {
-            tracing::warn!(error = &e as &dyn std::error::Error, dir = %install_dir.display(), "old-binary sweep: read_dir failed");
+            tracing::warn!(error = &e as &dyn std::error::Error, dir = %install_dir.display(), "old-binary sweep: the leftovers could not be listed");
             return;
         }
     };

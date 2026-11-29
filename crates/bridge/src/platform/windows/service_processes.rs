@@ -195,23 +195,50 @@ fn end_process(pid: u32) -> Result<(), Win32CallError> {
 }
 
 /// `ended`, the outcome of ending `process`, as an error unless it failed
-/// because the process had already exited.
+/// because the process had already exited. Where that cannot be read, the
+/// failed end is the error.
 fn terminated_or_gone<P>(
     process: &P,
     ended: Result<(), Win32CallError>,
     has_exited: impl FnOnce(&P) -> io::Result<bool>,
 ) -> io::Result<()> {
-    match ended {
-        Ok(()) => Ok(()),
-        Err(error) if has_exited(process)? => {
+    let Err(error) = ended else { return Ok(()) };
+    match has_exited(process) {
+        Ok(true) => {
             tracing::debug!(
                 error = &error as &dyn std::error::Error,
                 "a process that has exited could not be ended"
             );
             Ok(())
         }
-        Err(error) => Err(error.into_io()),
+        Ok(false) => Err(error.into_io()),
+        // The read's failure is logged as its call's; the failed end is what is reported.
+        Err(_) => Err(error.into_io()),
     }
+}
+
+/// [`HeldProcesses::terminate_live`] of `orphans`, with the reads and the ends it makes. A process whose exit cannot
+/// be read is ended all the same, and the failed read is reported.
+fn terminate_each<'a, P: 'a>(
+    orphans: impl IntoIterator<Item = (u32, &'a P)>,
+    has_exited: impl Fn(&P) -> io::Result<bool>,
+    terminate: impl Fn(u32, &P) -> io::Result<()>,
+) -> io::Result<()> {
+    let mut first_failure = None;
+    for (pid, process) in orphans {
+        match has_exited(process) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(error) => {
+                first_failure.get_or_insert(error);
+            }
+        }
+        info!(pid, "terminating a process that nothing has proven was told to stop");
+        if let Err(error) = terminate(pid, process) {
+            first_failure.get_or_insert(error);
+        }
+    }
+    first_failure.map_or(Ok(()), Err)
 }
 
 /// The processes a wait holds: those a retirement has seen its service run, or those running an image.
@@ -257,21 +284,11 @@ impl HeldProcesses {
     /// wanted by the probe that held it (the service's token, or what a
     /// [`hold_scanned_by`](Self::hold_scanned_by) enumerator reads), and the held
     /// handle keeps its id from being reused, so the id names the same process at
-    /// the second open. One that cannot be ended does not spare the rest: each
-    /// failure is logged as its call's ([`Win32CallError::into_io`]), and the
-    /// first is returned once every orphan was tried.
+    /// the second open. One that cannot be read or ended does not spare the
+    /// rest: each failure is logged as its call's ([`Win32CallError::into_io`]),
+    /// and the first is returned once every orphan was tried.
     fn terminate_live(&self) -> io::Result<()> {
-        let mut first_failure = None;
-        for (pid, process) in self.holds.orphans() {
-            if has_exited(process)? {
-                continue;
-            }
-            info!(pid, "terminating a process that nothing has proven was told to stop");
-            if let Err(error) = terminate(pid, process) {
-                first_failure.get_or_insert(error);
-            }
-        }
-        first_failure.map_or(Ok(()), Err)
+        terminate_each(self.holds.orphans(), has_exited, terminate)
     }
 
     /// Waits on every held process as `wait` says, after ending the orphans if

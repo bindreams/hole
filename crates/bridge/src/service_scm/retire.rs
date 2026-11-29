@@ -247,6 +247,8 @@ pub enum RetireError {
     Hold(io::Error),
     #[error("the service could not be deleted: {0}")]
     Delete(io::Error),
+    /// The wait on the service's processes failed. An orphan that could not be ended is one such failure, returned
+    /// once every other orphan was tried ([`ExitWait::TerminateOrphansThenWait`](super::settle::ExitWait)).
     #[error("the service's process could not be awaited: {0}")]
     Exit(io::Error),
 }

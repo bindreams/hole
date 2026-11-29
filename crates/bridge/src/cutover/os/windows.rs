@@ -49,25 +49,6 @@ pub fn old_name(installed: &Path, target_version: &str) -> PathBuf {
     installed.with_file_name(format!("{file}.old-{target_version}"))
 }
 
-/// Every rename-away leftover of `installed` beside it ([`old_name`]), whatever its version.
-pub fn old_images_of(installed: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let (Some(dir), Some(file)) = (installed.parent(), installed.file_name()) else {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "the image path names no file",
-        ));
-    };
-    let prefix = format!("{}.old-", file.to_string_lossy());
-    let mut old = Vec::new();
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        if entry.file_name().to_str().is_some_and(|name| name.starts_with(&prefix)) {
-            old.push(entry.path());
-        }
-    }
-    Ok(old)
-}
-
 /// A fully-swapped image, retained so a later failure can undo it. The `old`
 /// binary is kept (its delete is deferred to after the whole set swaps).
 struct Completed {

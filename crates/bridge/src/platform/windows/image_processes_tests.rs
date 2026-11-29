@@ -1,6 +1,4 @@
-use std::ffi::OsString;
 use std::io;
-use std::path::Path;
 
 use windows::Win32::Foundation::FILETIME;
 use windows::Win32::System::RestartManager::{
@@ -16,29 +14,6 @@ use crate::service_scm::call_error::{win32_call_error, Win32Call};
 use crate::service_scm::scan::Undetermined;
 use crate::test_support::dacl::set_process_dacl;
 use crate::test_support::reap_child::EchoChild;
-
-#[skuld::test]
-fn a_process_is_the_images_by_the_last_component_of_its_image_path() {
-    let names = ImageNames(vec![
-        OsString::from("hole.exe"),
-        OsString::from("HOLE~1.EXE"),
-        OsString::from("hole.exe.old-0.7.1"),
-    ]);
-    let table = [
-        (r"C:\Program Files\hole\bin\hole.exe", true),
-        (r"C:\PROGRA~1\hole\bin\HOLE.EXE", true),
-        (r"C:\PROGRA~1\hole\bin\HOLE~1.EXE", true),
-        (r"C:\Program Files\hole\bin\hole.exe.old-0.7.1", true),
-        (r"C:\Program Files\hole\bin\hole.exe.old-0.6.0", false),
-        (r"C:\Windows\explorer.exe", false),
-        (r"C:\Program Files\hole\bin\xhole.exe", false),
-        (r"C:\Program Files\hole\bin", false),
-        (r"C:\", false),
-    ];
-    for (image, named) in table {
-        assert_eq!(names.name_the_image(Path::new(image)), named, "{image}");
-    }
-}
 
 #[skuld::test]
 fn a_service_is_the_only_kind_left_running() {
@@ -92,7 +67,7 @@ fn listed(children: &[&EchoChild]) -> ImageUsers<Listed> {
         .collect();
     ImageUsers {
         listing: Listed(entries),
-        names: ImageNames::of(&[std::env::current_exe().expect("current_exe")]).expect("the test binary's names"),
+        names: ImageNames::of(&std::env::current_exe().expect("current_exe")).expect("the test binary's names"),
         services: Vec::new(),
     }
 }
@@ -157,9 +132,10 @@ fn a_process_that_cannot_be_ended_is_reported_after_every_other_is_ended() {
     let got = end_processes_listed_by(&mut listed(&[&refused, &running]));
 
     match got {
-        Err(EndProcessesError::Exit(error)) => {
-            let typed = win32_call_error(&error).expect("the failure is typed");
-            assert_eq!((typed.call, typed.code), (Win32Call::OpenProcess, 5), "{error}");
+        Err(EndProcessesError::Exit { source, unprobed }) => {
+            let typed = win32_call_error(&source).expect("the failure is typed");
+            assert_eq!((typed.call, typed.code), (Win32Call::OpenProcess, 5), "{source}");
+            assert_eq!(unprobed, [], "every process was told");
         }
         other => panic!("the pass did not fail on the process it could not end: {other:?}"),
     }
@@ -171,4 +147,56 @@ fn a_process_that_cannot_be_ended_is_reported_after_every_other_is_ended() {
         refused.release_and_wait().success(),
         "the process that could not be ended was ended"
     );
+}
+
+/// A leftover an update renamed aside that is deleted before the pass asks about it is no failure: the pass goes on
+/// with the image.
+#[skuld::test]
+fn a_leftover_deleted_before_it_is_asked_about_is_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("parked.exe");
+    std::fs::write(&image, b"image").unwrap();
+    let gone = crate::cutover::os::windows::old_name(&image, "0.0.1");
+
+    let names = ImageNames::of(&image).expect("the image's names");
+
+    let got = super::end_processes_using(&image, names, vec![gone]);
+
+    assert!(
+        matches!(got, Ok(super::EndReport { exited: 0, .. })),
+        "a deleted leftover failed the pass: {got:?}"
+    );
+}
+
+/// A pass with a process it cannot end and one it cannot tell reports both.
+#[skuld::test]
+fn a_pass_that_cannot_end_one_process_and_cannot_tell_another_reports_both() {
+    let mut cannot_end = EchoChild::spawn();
+    let mut cannot_tell = EchoChild::spawn();
+    let mut running = EchoChild::spawn();
+    set_process_dacl(&cannot_end, OPEN_BUT_NOT_END);
+    set_process_dacl(&cannot_tell, NO_ACCESS);
+
+    let got = end_processes_listed_by(&mut listed(&[&cannot_end, &cannot_tell, &running]));
+
+    match got {
+        Err(EndProcessesError::Exit { source, unprobed }) => {
+            let typed = win32_call_error(&source).expect("the failure is typed");
+            assert_eq!((typed.call, typed.code), (Win32Call::OpenProcess, 5), "{source}");
+            assert_eq!(
+                unprobed,
+                [Undetermined {
+                    pid: cannot_tell.pid(),
+                    code: Some(5)
+                }]
+            );
+        }
+        other => panic!("the pass did not report both processes it left: {other:?}"),
+    }
+    assert!(
+        !running.release_and_wait().success(),
+        "the process the pass could end was not ended"
+    );
+    assert!(cannot_tell.release_and_wait().success());
+    assert!(cannot_end.release_and_wait().success());
 }

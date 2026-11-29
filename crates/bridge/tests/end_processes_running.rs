@@ -4,6 +4,10 @@
 //! An integration test so Cargo builds the helper and injects `CARGO_BIN_EXE_test_idle`. The MSI's run of it, as
 //! LocalSystem over the dashboards of signed-in users, elevated or not, is the installer lane's
 //! (`msi-installer/tests/installed/test_uninstall.py`).
+//!
+//! Label `eight_dot_three_names`: the tests that start or name the image by its 8.3 alias need a temp folder on a
+//! volume that keeps 8.3 names, and fail on one that does not. Opt out there with
+//! `SKULD_LABELS='!eight_dot_three_names'`.
 
 #![allow(clippy::disallowed_methods)] // the test starts its own helper copies (attended)
 
@@ -21,8 +25,15 @@ mod windows {
 
     use hole_bridge::cutover::os::windows::old_name;
     use hole_bridge::platform::os::end_processes_running;
-    use windows::core::PCWSTR;
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::Storage::FileSystem::GetShortPathNameW;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    #[skuld::label]
+    const EIGHT_DOT_THREE_NAMES: skuld::Label;
 
     /// A copy of the idle helper at `dir/name`.
     fn idle_copy(dir: &Path, name: &str) -> PathBuf {
@@ -44,7 +55,7 @@ mod windows {
             .unwrap_or_else(|e| panic!("start {}: {e}", launch.display()))
     }
 
-    /// `path` as `GetShortPathNameW` spells it: its 8.3 aliases, where the volume keeps them.
+    /// `path` spelled by its 8.3 aliases. The volume must keep them ([`EIGHT_DOT_THREE_NAMES`]).
     fn short_spelling(path: &Path) -> PathBuf {
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
         let mut buffer = vec![0u16; 32768];
@@ -55,26 +66,48 @@ mod windows {
             "GetShortPathNameW({}) failed",
             path.display()
         );
-        PathBuf::from(OsString::from_wide(&buffer[..len]))
+        let short = PathBuf::from(OsString::from_wide(&buffer[..len]));
+        assert_ne!(
+            short.file_name(),
+            path.file_name(),
+            "the volume keeps no 8.3 alias for {}; opt out with SKULD_LABELS='!eight_dot_three_names'",
+            path.display()
+        );
+        short
+    }
+
+    /// The image path `child` reports, as the pass reads it.
+    fn reported_image(child: &cosca::Child) -> PathBuf {
+        let pid = child.id().pid();
+        // SAFETY: plain FFI call.
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.unwrap();
+        let mut buffer = vec![0u16; 32768];
+        let mut len = buffer.len() as u32;
+        // SAFETY: `process` is live with the query right; `buffer` is writable for `len` characters.
+        let read =
+            unsafe { QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32, PWSTR(buffer.as_mut_ptr()), &mut len) };
+        // SAFETY: the handle `OpenProcess` returned, closed once.
+        unsafe { CloseHandle(process) }.unwrap();
+        read.unwrap();
+        PathBuf::from(OsString::from_wide(&buffer[..len as usize]))
     }
 
     fn exited(child: &cosca::Child) -> bool {
         child.try_wait().unwrap().is_some()
     }
 
-    #[skuld::test]
+    #[skuld::test(labels = [EIGHT_DOT_THREE_NAMES])]
     fn every_process_running_the_image_is_ended_however_it_was_started() {
         let dir = tempfile::tempdir().unwrap();
         let image = idle_copy(&dir.path().join("long folder name"), "parked image.exe");
         // A process's image path keeps the 8.3 aliases it was started by. (`CreateProcess` resolves a `..`.)
         let short = short_spelling(&image);
-        assert_ne!(
-            short.file_name(),
-            image.file_name(),
-            "the volume keeps no 8.3 alias for {}: the short spelling cannot be started",
-            image.display()
-        );
         let running = [start(&image, None), start(&short, None)];
+        assert_eq!(
+            reported_image(&running[1]).file_name(),
+            short.file_name(),
+            "precondition: the process started by the alias reports it"
+        );
 
         end_processes_running(&image).expect("end the processes running the image");
 
@@ -102,6 +135,42 @@ mod windows {
         assert!(
             exited(&after_the_update),
             "the process running the new image is still alive"
+        );
+    }
+
+    /// `current_exe` may spell the image by its 8.3 alias; a process started by the long path is ended all the same.
+    #[skuld::test(labels = [EIGHT_DOT_THREE_NAMES])]
+    fn an_image_named_by_its_8dot3_alias_ends_a_process_started_by_its_long_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = idle_copy(&dir.path().join("long folder name"), "parked image.exe");
+        let short = short_spelling(&image);
+        let running = start(&image, None);
+        assert_eq!(
+            reported_image(&running).file_name(),
+            image.file_name(),
+            "precondition: the process started by the long path reports it"
+        );
+
+        end_processes_running(&short).expect("end the processes running the image");
+
+        assert!(exited(&running), "the process started by the long path is still alive");
+    }
+
+    /// File names are compared as the file system compares them: an image named in another case still finds the
+    /// leftovers an update renamed aside.
+    #[skuld::test]
+    fn an_image_named_in_another_case_finds_the_leftovers_of_an_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let image = idle_copy(dir.path(), "parked.exe");
+        let before_the_update = start(&image, None);
+        std::fs::rename(&image, old_name(&image, "0.0.1")).unwrap();
+        idle_copy(dir.path(), "parked.exe");
+
+        end_processes_running(&dir.path().join("PARKED.EXE")).expect("end the processes running the image");
+
+        assert!(
+            exited(&before_the_update),
+            "the process running the image renamed aside is still alive"
         );
     }
 

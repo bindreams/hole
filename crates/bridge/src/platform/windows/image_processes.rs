@@ -8,7 +8,7 @@
 //! The Restart Manager names the processes using the file (`RmGetList`), by the file and not by a spelling of its
 //! path: a process's image path keeps the 8.3 aliases it was started by, which no comparison of paths can match.
 //! It also names processes that only hold the file open (Explorer reading its icon, a scanner), so one is ended only
-//! if its own image has the file's name. A service is never ended ([`is_ended`]).
+//! if its own image has one of the file's names ([`ImageNames`]). A service is never ended ([`is_ended`]).
 //!
 //! An in-place update renames the running image aside ([`old_name`]) and moves the new one onto its path; an app
 //! started before it runs on from the old file, whose name its image path then shows. So the files asked about are
@@ -16,7 +16,7 @@
 //!
 //! [`old_name`]: crate::cutover::os::windows::old_name
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
@@ -24,16 +24,14 @@ use std::path::{Path, PathBuf};
 
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_SUCCESS, HANDLE, WIN32_ERROR};
-use windows::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
-use windows::Win32::Storage::FileSystem::GetShortPathNameW;
 use windows::Win32::System::RestartManager::{
     self as rm, RmEndSession, RmGetList, RmRegisterResources, RmStartSession, CCH_RM_SESSION_KEY, RM_APP_TYPE,
     RM_PROCESS_INFO,
 };
 use windows::Win32::System::Threading::{GetCurrentProcessId, QueryFullProcessImageNameW, PROCESS_NAME_WIN32};
 
+use super::image_names::ImageNames;
 use super::service_processes::{open_listed_process_where, HeldProcesses};
-use crate::cutover::os::windows::old_images_of;
 use crate::disable_record::has_exited;
 use crate::service_scm::call_error::{Win32Call, Win32CallError};
 use crate::service_scm::hold::{Basis, Opened};
@@ -52,12 +50,27 @@ pub enum EndProcessesError {
     Session(io::Error),
     #[error("the processes running the image could not be found: {0}")]
     Scan(io::Error),
-    #[error("a process running the image could not be ended: {0}")]
-    Exit(io::Error),
+    /// A process could not be ended; `unprobed` are those the last scan could not tell, as in
+    /// [`Unprobed`](Self::Unprobed).
+    #[error("a process running the image could not be ended: {source}{}", also_unprobed(.unprobed))]
+    Exit {
+        source: io::Error,
+        unprobed: Vec<Undetermined>,
+    },
     /// The pass ended every process it could tell, and these are left: the Restart Manager lists each as using the
     /// image, and it could not be opened or read.
     #[error("processes using the image could not be told from the others and may still run it: {}", described(.0))]
     Unprobed(Vec<Undetermined>),
+}
+
+fn also_unprobed(processes: &[Undetermined]) -> String {
+    if processes.is_empty() {
+        return String::new();
+    }
+    format!(
+        "; and processes using the image could not be told from the others: {}",
+        described(processes)
+    )
 }
 
 fn described(processes: &[Undetermined]) -> String {
@@ -83,9 +96,20 @@ pub struct EndReport {
 /// Ends every process running `image`, or an image an update renamed aside from it, other than the calling one, and
 /// returns once each has exited and a scan of its own finds none left ([`wait_out_survivors_with`]).
 pub fn end_processes_running(image: &Path) -> Result<EndReport, EndProcessesError> {
+    let names = ImageNames::of(image).map_err(EndProcessesError::Names)?;
+    let leftovers = names.leftovers_beside(image).map_err(EndProcessesError::OldImages)?;
+    end_processes_using(image, names, leftovers)
+}
+
+/// [`end_processes_running`] once the leftovers beside `image` are listed. One deleted since is no failure: the
+/// Restart Manager takes a missing file and names no process using it.
+fn end_processes_using(
+    image: &Path,
+    names: ImageNames,
+    leftovers: Vec<PathBuf>,
+) -> Result<EndReport, EndProcessesError> {
     let mut images = vec![image.to_path_buf()];
-    images.extend(old_images_of(image).map_err(EndProcessesError::OldImages)?);
-    let names = ImageNames::of(&images).map_err(EndProcessesError::Names)?;
+    images.extend(leftovers);
     let session = RmSession::start().map_err(EndProcessesError::Session)?;
     session.register(&images).map_err(EndProcessesError::Session)?;
     end_processes_listed_by(&mut ImageUsers {
@@ -102,15 +126,24 @@ fn end_processes_listed_by<L: FileUsers>(users: &mut ImageUsers<L>) -> Result<En
         processes: HeldProcesses::default(),
         undetermined: Vec::new(),
     };
-    wait_out_survivors_with(&mut survivors, EndProcessesError::Scan, EndProcessesError::Exit)?;
-    // The last scan ended the wait, so what it could not tell is what is left.
-    if !survivors.undetermined.is_empty() {
-        return Err(EndProcessesError::Unprobed(survivors.undetermined));
+    let waited = wait_out_survivors_with(&mut survivors, WaitFailure::Scan, WaitFailure::Exit);
+    // What the last scan could not tell is left, whether the wait ended or failed after it.
+    let unprobed = std::mem::take(&mut survivors.undetermined);
+    match waited {
+        Err(WaitFailure::Scan(error)) => Err(EndProcessesError::Scan(error)),
+        Err(WaitFailure::Exit(source)) => Err(EndProcessesError::Exit { source, unprobed }),
+        Ok(()) if !unprobed.is_empty() => Err(EndProcessesError::Unprobed(unprobed)),
+        Ok(()) => Ok(EndReport {
+            exited: survivors.processes.held(),
+            services_left: std::mem::take(&mut survivors.users.services),
+        }),
     }
-    Ok(EndReport {
-        exited: survivors.processes.held(),
-        services_left: std::mem::take(&mut survivors.users.services),
-    })
+}
+
+/// Which step of the wait failed.
+enum WaitFailure {
+    Scan(io::Error),
+    Exit(io::Error),
 }
 
 /// Whether a process the Restart Manager lists as `kind` is ended when its image has the file's name.
@@ -131,65 +164,7 @@ fn is_ended(kind: RM_APP_TYPE) -> bool {
     }
 }
 
-// The image's names ===================================================================================================
-
-/// The names a process running one of the images can show as its image's last component: each file's own name, and
-/// its 8.3 alias where the volume keeps one.
-#[derive(Debug)]
-struct ImageNames(Vec<OsString>);
-
-impl ImageNames {
-    fn of(images: &[PathBuf]) -> io::Result<Self> {
-        let name = |path: &Path| {
-            path.file_name()
-                .map(OsStr::to_os_string)
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "the image path names no file"))
-        };
-        let mut names: Vec<OsString> = Vec::new();
-        for image in images {
-            for named in [name(image)?, name(&short_path(image)?)?] {
-                if !names.iter().any(|known| same_name(known, &named)) {
-                    names.push(named);
-                }
-            }
-        }
-        Ok(Self(names))
-    }
-
-    /// Whether `process_image`, a process's image path, ends in one of these names.
-    fn name_the_image(&self, process_image: &Path) -> bool {
-        process_image
-            .file_name()
-            .is_some_and(|name| self.0.iter().any(|known| same_name(known, name)))
-    }
-}
-
-/// Whether `a` and `b` are one file name, compared as the file system compares names: ordinal, ignoring case.
-fn same_name(a: &OsStr, b: &OsStr) -> bool {
-    let (a, b): (Vec<u16>, Vec<u16>) = (a.encode_wide().collect(), b.encode_wide().collect());
-    // SAFETY: both slices are live for the call.
-    let compared = unsafe { CompareStringOrdinal(&a, &b, true) };
-    compared == CSTR_EQUAL
-}
-
-/// `path` with its 8.3 aliases, as `GetShortPathNameW` gives it.
-fn short_path(path: &Path) -> io::Result<PathBuf> {
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    let mut buffer = vec![0u16; 260];
-    loop {
-        // SAFETY: `wide` is NUL-terminated and `buffer` is writable for its length.
-        let len = unsafe { GetShortPathNameW(PCWSTR(wide.as_ptr()), Some(&mut buffer)) } as usize;
-        if len == 0 {
-            return Err(Win32Call::GetShortPathName.failed_with(&io::Error::last_os_error()));
-        }
-        // Too small: `len` is the size needed, NUL included.
-        if len >= buffer.len() {
-            buffer.resize(len, 0);
-            continue;
-        }
-        return Ok(PathBuf::from(OsString::from_wide(&buffer[..len])));
-    }
-}
+// The process's image =================================================================================================
 
 /// The path of `process`'s image, as it was started.
 fn image_path(process: &OwnedHandle) -> io::Result<PathBuf> {
@@ -286,7 +261,7 @@ fn rm_result(call: Win32Call, code: WIN32_ERROR) -> io::Result<()> {
 
 // The scan ============================================================================================================
 
-/// The processes using the image, for the scan: those `listing` names, held if their image has its name.
+/// The processes using the image, for the scan: those `listing` names, held if their image has one of its names.
 struct ImageUsers<L> {
     listing: L,
     names: ImageNames,
@@ -323,7 +298,8 @@ impl<L: FileUsers> ProcessEnumerator for ImageUsers<L> {
 
     fn open(&mut self, listed: ListedProcess) -> io::Result<Opened<OwnedHandle>> {
         open_listed_process_where(listed, Basis::FileUser, |process| {
-            Ok(self.names.name_the_image(&image_path(process)?))
+            let image = image_path(process)?;
+            Ok(image.file_name().is_some_and(|name| self.names.kind_of(name).is_some()))
         })
     }
 
