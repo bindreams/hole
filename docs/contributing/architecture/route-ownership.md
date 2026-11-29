@@ -113,8 +113,9 @@ A crash between a command's pre-command write and the write that narrows the rec
 including when the add found the route already in the table (`AddRouteOutcome::Present`). The next recovery deletes it,
 and with it an identical route Hole did not add ([#1437](https://github.com/bindreams/hole/issues/1437)). A narrowing
 write that fails without a crash leaves the same id on disk until a later write lands. The install knows the route is
-not its own, so neither the rollback's record nor the guards' writes name it, and a guard's release that deletes
-nothing still removes a record that names nothing.
+not its own, so when the record on disk does not name exactly its own routes at its end, it writes the record once more,
+and neither the rollback's record nor the guards' writes name the route. If that last write fails, the install fails
+closed: see [a failed install](route-failure-policy.md#a-failed-install).
 
 A setup command that fails to spawn is the one case where the record names a route Hole may never have installed. The
 pre-command write has already named the id, and `setup_routes` corrects the record after a failed command only when the

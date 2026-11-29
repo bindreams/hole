@@ -67,15 +67,21 @@ Each platform reads "disabled" its own way, in its `host_ipv6`:
   Two more readings keep the IPv6 splits fatal but name the cause when an IPv6 split is refused, so the start fails
   with an error that says what to change (`RouteId::add_failure`):
 
-  - `NativeOff`: the value has the native bit without the tunnel bit (`0x10`), whatever the table says. `hole-tun` is
-    a native interface and gets no IPv6, while a tunnel interface (6to4 on a public IPv4 address, IP-HTTPS) can carry
-    IPv6 out during the session. Such a host cannot connect: this is a stated limit, and the error names the value
-    and the remedy (`0xFF`, or no value, then a restart).
-  - `RestartPending`: the table shows no interface but loopback, yet the value does not turn IPv6 off. The value
-    changed since Windows started (for example `0xFF` deleted without a restart), and the error asks for a restart.
-    A host where IPv6 was only unbound from its adapters reads this way too, and its IPv6 split adds succeed.
+  - `NativeOff`: the value has the native bit without the tunnel bit (`0x10`), whatever the table says. With that
+    value in effect, `hole-tun`, a native interface, gets no IPv6, while a tunnel interface (6to4 on a public IPv4
+    address, IP-HTTPS) can carry IPv6 out during the session. Such a host cannot connect: this is a stated limit, and
+    the error names the value and the remedy (`0xFF`, or no value, then a restart). The table cannot tell this value
+    in effect from `0xFF` in effect with `0x10` written since: both show only loopback.
+  - `LoopbackOnly`: the table shows no interface but loopback, yet the value does not turn IPv6 off everywhere. The
+    value changed since Windows started (for example `0xFF` deleted without a restart), or IPv6 is unbound from every
+    adapter; the two read the same. The error names the value and asks for a restart if the value changed, and otherwise
+    for `0xFF` and a restart, or IPv6 bound to the adapter again. On a host with IPv6 unbound from its adapters, `hole-tun` still gets IPv6 and its IPv6 split
+    adds succeed.
 
-  An uplink that reaches IPv6 now reads as `Routed` under either: the value is not in effect yet.
+  The uplink's route lookup still runs under either reading, since a value written and not yet applied leaves IPv6
+  working. Under `NativeOff` its answer is kept beside the value, so a refused IPv6 split still names the setting.
+  Under `LoopbackOnly` an uplink that reaches IPv6 contradicts the table, and it reads as `Routed`. An IPv6 source
+  address that is link-local does not count as reaching IPv6.
 
 - **macOS** ({src}`crates/tun-engine/src/gateway/macos.rs`): the host cannot open an IPv6 socket. An interface list
   with no IPv6 address does not count, since a network service's IPv6 can be turned back on without a restart.
@@ -96,7 +102,7 @@ record write before a command), or the write that corrects the record after the 
    [checkpointing](route-ownership.md#checkpointing).
 1. It returns `Err(InstallFailure)`, carrying the error and the bypass's guard if the bypass went in. No split guard is
    built, so no caller can report the tunnel up. The error is `RoutingError::RouteSetup`, or for a refused IPv6 split
-   on a Windows host whose `DisabledComponents` explains it, `Ipv6NativeOff` or `Ipv6RestartPending`.
+   on a Windows host whose `DisabledComponents` explains it, `Ipv6NativeOff` or `Ipv6LoopbackOnly`.
 
 A fatal command that ran but did not confirm is the same failure: a partial tunnel is worse than no tunnel, since the
 user believes traffic is captured when some of it is not. A common cause is another process holding a conflicting
