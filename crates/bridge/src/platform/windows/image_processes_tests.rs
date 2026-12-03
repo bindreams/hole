@@ -7,8 +7,9 @@ use std::rc::Rc;
 
 use windows::Win32::Foundation::FILETIME;
 use windows::Win32::System::RestartManager::{
-    RmConsole, RmCritical, RmExplorer, RmMainWindow, RmOtherWindow, RmService, RmUnknownApp, RM_APP_TYPE,
-    RM_PROCESS_INFO, RM_UNIQUE_PROCESS,
+    RmConsole, RmCritical, RmExplorer, RmMainWindow, RmOtherWindow, RmService, RmStatusErrorOnStop, RmStatusRestarted,
+    RmStatusRunning, RmStatusShutdownMasked, RmStatusStopped, RmStatusStoppedOther, RmStatusUnknown, RmUnknownApp,
+    RM_APP_STATUS, RM_APP_TYPE, RM_PROCESS_INFO, RM_UNIQUE_PROCESS,
 };
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE};
 
@@ -67,6 +68,34 @@ fn a_service_is_known_by_its_service_name_and_left_running_and_the_system_proces
         assert_eq!(FileUser::of(&user(4)), FileUser::System, "{kind:?}");
     }
     assert_eq!(FileUser::System.fate(), Fate::PassOver);
+}
+
+/// The Restart Manager keeps a process in its listing after it has exited, marked as stopped. The status is a bit mask.
+#[skuld::test]
+fn a_listed_process_marked_as_stopped_is_gone_whatever_it_was() {
+    let stopped = |status: RM_APP_STATUS| RM_PROCESS_INFO {
+        AppStatus: status.0 as u32,
+        ..Default::default()
+    };
+    let masked = RM_APP_STATUS(RmStatusStoppedOther.0 | RmStatusShutdownMasked.0);
+    for status in [RmStatusStopped, RmStatusStoppedOther, masked] {
+        for (kind, service) in [(RmConsole, ""), (RmService, ""), (RmCritical, "WinDefend")] {
+            let mut user = named_service(stopped(status), service);
+            user.Process.dwProcessId = 1234;
+            user.ApplicationType = kind;
+            assert_eq!(FileUser::of(&user), FileUser::Stopped, "{status:?} {kind:?} {service}");
+        }
+    }
+    assert_eq!(FileUser::Stopped.fate(), Fate::Gone);
+    for status in [
+        RmStatusUnknown,
+        RmStatusRunning,
+        RmStatusRestarted,
+        RmStatusErrorOnStop,
+        RmStatusShutdownMasked,
+    ] {
+        assert_eq!(FileUser::of(&stopped(status)).fate(), Fate::End, "{status:?}");
+    }
 }
 
 // The pass over real processes ========================================================================================
@@ -152,6 +181,7 @@ fn users_from<L: FileSession>(listing: L) -> ImageUsers<L> {
                 .1,
         ],
         services: Vec::new(),
+        gone: Vec::new(),
     }
 }
 
@@ -225,6 +255,63 @@ fn a_service_using_the_image_is_left_running_and_named() {
         "the process beside the service was not ended"
     );
     assert!(service.release_and_wait().success(), "the service was ended");
+}
+
+/// The Restart Manager lists a service once for each name it runs under, and keeps listing one that has stopped: the
+/// report names each service left running once, and no stopped one.
+#[skuld::test]
+fn the_report_names_each_running_service_once_and_no_stopped_one() {
+    let mut service = EchoChild::spawn();
+    let mut stopped = EchoChild::spawn();
+    let mut listing = entries(&[&service, &service, &stopped]);
+    for (entry, name) in listing.iter_mut().zip(["First", "Second", "Stopped"]) {
+        *entry = named_service(*entry, name);
+    }
+    listing[2].AppStatus = RmStatusStoppedOther.0 as u32;
+
+    let got = end_processes_listed_by(&mut users_from(Listed::new(listing)), Vec::new());
+
+    match got {
+        Ok(report) => assert_eq!(report.services_left, [service.pid()], "{report:?}"),
+        other => panic!("the pass failed: {other:?}"),
+    }
+    assert!(stopped.release_and_wait().success());
+    assert!(service.release_and_wait().success(), "the service was ended");
+}
+
+/// The Restart Manager keeps listing a process after it has exited, marked as stopped, even one that could never be
+/// opened: it is gone. It may have started another first, so the pass scans again, and ends the process the next listing
+/// names.
+#[skuld::test]
+fn a_process_the_restart_manager_marks_as_stopped_is_gone_and_the_pass_scans_again() {
+    // `stopped` is spawned last: a child holds the control sockets of those spawned before it.
+    let mut later = EchoChild::spawn();
+    let mut stopped = EchoChild::spawn();
+    let stopped_pid = stopped.pid();
+    let running_then = entries(&[&later]);
+    let mut stopped_then = entries(&[&stopped]);
+    stopped_then[0].AppStatus = RmStatusStoppedOther.0 as u32;
+    set_process_dacl(&stopped, NO_ACCESS);
+    // Held by `stopped`'s own handle, so the id still names the exited process, and opening it is still refused.
+    assert!(stopped.release_and_wait().success());
+    let with_both = [stopped_then.clone(), running_then].concat();
+    let listings = VecDeque::from([stopped_then.clone(), with_both, stopped_then]);
+
+    let got = util::dir::testing::as_unprivileged_thread(move || {
+        // SAFETY: plain FFI call.
+        let opened = unsafe { OpenProcess(IMAGE_HOLD_ACCESS, false, stopped_pid) };
+        assert!(opened.is_err(), "precondition: this caller can open the exited process");
+        end_processes_listed_by(&mut users_from(ListedInTurn(RefCell::new(listings))), Vec::new())
+    });
+
+    match got {
+        Ok(report) => assert_eq!(report.exited, 1, "{report:?}"),
+        other => panic!("an exited process failed the pass: {other:?}"),
+    }
+    assert!(
+        !later.release_and_wait().success(),
+        "the process the next listing named was not ended"
+    );
 }
 
 /// The Restart Manager reports a service by its service name, whatever kind it gives it: Defender's `MsMpEng.exe` is

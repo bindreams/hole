@@ -203,6 +203,7 @@ fn end_processes_asking<S: FileSession>(
             listing: session,
             files,
             services: Vec::new(),
+            gone: Vec::new(),
         },
         failures,
     )
@@ -275,12 +276,17 @@ enum WaitFailure {
 /// (<https://learn.microsoft.com/en-us/archive/blogs/yongrhee/how-to-troubleshoot-high-cpu-in-the-system-process>).
 const SYSTEM_PROCESS_ID: u32 = 4;
 
+/// The bits of `RM_PROCESS_INFO::AppStatus` that mark a process as stopped.
+const STOPPED: u32 = (rm::RmStatusStopped.0 | rm::RmStatusStoppedOther.0) as u32;
+
 /// A process the Restart Manager lists as using one of the files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FileUser {
     /// The kernel's System process ([`SYSTEM_PROCESS_ID`]), listed for a file the kernel or a driver holds, as one
     /// being copied or renamed.
     System,
+    /// A process that has stopped: the Restart Manager keeps listing it as long as the session lasts, marked so.
+    Stopped,
     /// A service: one the Restart Manager gives a service name, whatever kind it gives it.
     Service,
     /// Any other process, of the kind the Restart Manager gives it.
@@ -296,12 +302,17 @@ enum Fate {
     LeaveRunning,
     /// Leave it out: it is never Hole's.
     PassOver,
+    /// Count it as gone, without opening it.
+    Gone,
 }
 
 impl FileUser {
     fn of(user: &RM_PROCESS_INFO) -> FileUser {
         if user.Process.dwProcessId == SYSTEM_PROCESS_ID {
             return FileUser::System;
+        }
+        if user.AppStatus & STOPPED != 0 {
+            return FileUser::Stopped;
         }
         // Defender's `MsMpEng.exe` is listed with its service name and the kind `RmCritical`.
         if user.strServiceShortName[0] != 0 {
@@ -314,6 +325,7 @@ impl FileUser {
         match self {
             // It runs no image, and is never Hole's.
             FileUser::System => Fate::PassOver,
+            FileUser::Stopped => Fate::Gone,
             // The bridge is `hole bridge uninstall`'s to stop. A retirement that fails leaves the install's
             // restart-on-failure in place, which the SCM fires on a process ended here: whether the bridge then runs
             // again would be a race between that restart, a second later, and `RemoveFiles`.
@@ -636,29 +648,40 @@ struct ImageUsers<L> {
     listing: L,
     /// The image and its leftovers ([`ReadDir::open_for_execute`]).
     files: Vec<OwnedHandle>,
-    /// The services the last listing named ([`FileUser::fate`]).
+    /// The services the last listing named ([`FileUser::fate`]), each once.
     services: Vec<u32>,
+    /// The processes the last listing named that were gone ([`FileUser::fate`]).
+    gone: Vec<ListedProcess>,
 }
 
 impl<L: FileSession> ProcessEnumerator for ImageUsers<L> {
     type Process = OwnedHandle;
 
     fn list(&mut self) -> io::Result<Vec<ListedProcess>> {
-        let (mut ended, mut services) = (Vec::new(), Vec::new());
-        for user in self.listing.users()? {
+        let users = self.listing.users()?;
+        let mut listing = Vec::new();
+        self.services.clear();
+        self.gone.clear();
+        for user in users {
             let started = user.Process.ProcessStartTime;
             let listed = ListedProcess {
                 pid: user.Process.dwProcessId,
                 created: (u64::from(started.dwHighDateTime) << 32) | u64::from(started.dwLowDateTime),
             };
             match FileUser::of(&user).fate() {
-                Fate::End => ended.push(listed),
-                Fate::LeaveRunning => services.push(listed.pid),
+                Fate::End => listing.push(listed),
+                // A process is listed once for each service it runs.
+                Fate::LeaveRunning if self.services.contains(&listed.pid) => {}
+                Fate::LeaveRunning => self.services.push(listed.pid),
                 Fate::PassOver => {}
+                // It may have started another, so the scan has to see it as gone.
+                Fate::Gone => {
+                    self.gone.push(listed);
+                    listing.push(listed);
+                }
             }
         }
-        self.services = services;
-        Ok(ended)
+        Ok(listing)
     }
 
     fn this_process(&self) -> u32 {
@@ -667,6 +690,9 @@ impl<L: FileSession> ProcessEnumerator for ImageUsers<L> {
     }
 
     fn open(&mut self, listed: ListedProcess) -> io::Result<Opened<OwnedHandle>> {
+        if self.gone.contains(&listed) {
+            return Ok(Opened::NoSuchProcess);
+        }
         open_listed_process_where(listed, Basis::FileUser, IMAGE_HOLD_ACCESS, |process| {
             membership_of(listed.pid, process, &self.files)
         })
