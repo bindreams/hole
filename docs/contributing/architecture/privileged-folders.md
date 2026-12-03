@@ -4,6 +4,8 @@ The {term}`bridge` runs as root or SYSTEM, yet some of what it reads and writes 
 profile: the state directory when the bridge is started by hand, the log directory, the update marker. The user owns
 every folder on such a path, so the user can replace any component of it between two calls.
 
+The Windows installer always uses `C:\Program Files\hole`, a folder users cannot add names to.
+
 ## The threat
 
 A path call (`create_dir_all`, `chown`, `rename`, `remove_file`, `File::create`) resolves the whole path again each time. A

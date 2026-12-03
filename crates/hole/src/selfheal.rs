@@ -42,8 +42,8 @@ pub fn decide<T: PartialEq>(own: &str, bridge: Option<&str>, running: T, canonic
 /// The GUI image identity captured at startup, before any update can rename
 /// it. Compared later against the file at the same path: a difference means
 /// an update swapped the binary underneath us. The path is derived from
-/// `current_exe` (not a hardcoded `Program Files` location), so a custom
-/// install directory is handled automatically.
+/// `current_exe` (not a hardcoded `Program Files` location), so a Hole in any
+/// folder is handled.
 pub struct StartupIdentity {
     pub exe: PathBuf,
     pub id: same_file::Handle,

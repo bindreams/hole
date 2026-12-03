@@ -14,6 +14,11 @@ cd msi-installer && uv run --group dev pytest -v    # checks of the WiX source a
 msiexec /i target\release\hole.msi /quiet           # install (drop /quiet for the wizard)
 ```
 
+The installer always uses `C:\Program Files\hole`. The wizard has no page for another folder, and the properties earlier
+installers took one from, `INSTALLFOLDER` and `BINDIR`, are ignored: the directories in
+{src}`msi-installer/src/msi_installer/hole.wxs` have ids with lower-case letters, which the `msiexec` command line cannot
+set. An MSI run over a Hole in another folder moves it to Program Files.
+
 `hole-msi` builds the front end first, because a release build embeds `ui/dist/` (see [Building in
 detail](build.md#the-front-end-toggle)).
 
@@ -247,6 +252,12 @@ the entries the dashboard cannot be made to write here: an elevated app's in HKL
 after turning the setting off, in the loaded hive of a local account the case creates and deletes. It uninstalls and fails
 if any `Hole` value is left in HKLM or under `HKEY_USERS`, or if `RemoveAutostart` did not log that it deleted each and
 missed none, or `RemoveAutostartAgain` that it found none. The upgrade case checks that the person's entry is unchanged.
+
+Two more installs check the install folder ({src}`msi-installer/tests/installed/test_upgrade.py`). One is given
+`INSTALLFOLDER` and `BINDIR`. The other is the published 0.7.1 MSI, which it downloads, installed to another folder and
+then upgraded with the same properties. In both, the service must run from Program Files and the other folder must not
+exist. After the upgrade, a child that is not elevated must be refused every right to change the installed files and
+their folders.
 
 ```{warning}
 This installs Hole system-wide on the machine you run it on. Use a throwaway machine or virtual machine, not the one you
