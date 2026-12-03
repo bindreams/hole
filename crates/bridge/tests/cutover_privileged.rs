@@ -1250,6 +1250,8 @@ mod left_behind {
 /// going through the code under test.
 #[cfg(target_os = "windows")]
 mod scm_probe {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+
     use hole_bridge::platform::os::SERVICE_NAME;
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{CloseHandle, HANDLE};
@@ -1257,7 +1259,9 @@ mod scm_probe {
         CloseServiceHandle, ControlService, OpenSCManagerW, OpenServiceW, QueryServiceStatus, SC_HANDLE,
         SC_MANAGER_CONNECT, SERVICE_CONTROL_STOP, SERVICE_QUERY_STATUS, SERVICE_STATUS, SERVICE_STOP,
     };
-    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    use windows::Win32::System::Threading::{
+        OpenProcess, TerminateProcess, PROCESS_ACCESS_RIGHTS, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    };
 
     struct ScHandle(SC_HANDLE);
 
@@ -1358,7 +1362,7 @@ mod scm_probe {
     /// Best-effort, for teardown, which also runs while a probe is panicking.
     /// Needs a handle with `QUERY_STATUS`.
     pub fn kill_process_of(service: &windows_service::service::Service) {
-        use windows::Win32::System::Threading::{WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE};
+        use windows::Win32::System::Threading::{WaitForSingleObject, INFINITE};
 
         let Ok(status) = service.query_status() else { return };
         let Some(pid) = status.process_id else { return };
@@ -1380,14 +1384,16 @@ mod scm_probe {
 
     /// A handle on process `pid`, taken while it is the service's, so a later
     /// [`wait_for_exit`] cannot land on a process that reused its id.
-    pub fn watch_process(pid: u32) -> std::os::windows::io::OwnedHandle {
-        use std::os::windows::io::FromRawHandle;
-        use windows::Win32::System::Threading::PROCESS_SYNCHRONIZE;
+    pub fn watch_process(pid: u32) -> OwnedHandle {
+        open_process(pid, PROCESS_SYNCHRONIZE).expect("open the service process")
+    }
 
+    /// A handle on process `pid` with `access`.
+    pub fn open_process(pid: u32, access: PROCESS_ACCESS_RIGHTS) -> windows::core::Result<OwnedHandle> {
         // SAFETY: plain FFI call.
-        let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }.expect("open the service process");
+        let process = unsafe { OpenProcess(access, false, pid) }?;
         // SAFETY: `OpenProcess` returned a new handle this value now owns.
-        unsafe { std::os::windows::io::OwnedHandle::from_raw_handle(process.0) }
+        Ok(unsafe { OwnedHandle::from_raw_handle(process.0) })
     }
 
     /// Returns once the process `process` watches has exited. Unbounded on

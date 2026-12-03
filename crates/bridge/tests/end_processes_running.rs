@@ -47,7 +47,7 @@ mod windows {
     fn end_processes(image: &Path, children: &[&cosca::Child]) {
         let failures = match end_processes_running(image, EXIT_LIMIT) {
             Ok(_) => return,
-            Err(EndProcessesError::Unfinished(failures)) => failures,
+            Err(EndProcessesError::Unfinished { failures, .. }) => failures,
             Err(error) => panic!("{error}"),
         };
         for failure in &failures {

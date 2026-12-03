@@ -23,6 +23,16 @@ pub(crate) struct Leftovers {
     pub(crate) failures: Vec<LeftoverFailure>,
 }
 
+impl Leftovers {
+    /// Those of a folder that could not be listed.
+    pub(crate) fn unlisted(error: io::Error) -> Self {
+        Leftovers {
+            names: Vec::new(),
+            failures: vec![LeftoverFailure::List(error)],
+        }
+    }
+}
+
 /// A failure to tell the leftovers of an image, or to open one.
 #[derive(Debug, thiserror::Error)]
 pub enum LeftoverFailure {
@@ -40,10 +50,7 @@ pub enum LeftoverFailure {
 pub(crate) fn leftovers_in(folder: &ReadDir, image: &OsStr) -> Leftovers {
     match folder.names() {
         Ok(names) => leftovers_among(image, names, |name| folder.kind_of(name)),
-        Err(error) => Leftovers {
-            names: Vec::new(),
-            failures: vec![LeftoverFailure::List(error)],
-        },
+        Err(error) => Leftovers::unlisted(error),
     }
 }
 

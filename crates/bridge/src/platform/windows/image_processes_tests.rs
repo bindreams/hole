@@ -7,14 +7,15 @@ use std::time::Duration;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Security::{TOKEN_ACCESS_MASK, TOKEN_QUERY};
 use windows::Win32::Storage::FileSystem::WRITE_DAC;
-use windows::Win32::System::Threading::{OpenProcess, OpenProcessToken, PROCESS_TERMINATE};
+use windows::Win32::System::Threading::{OpenProcess, OpenProcessToken, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE};
 
 use super::{
-    end_listed, image_files, EndFailure, EndProcessesError, EndReport, LeftoverFailure, ProcessFailure, EXIT_LIMIT,
-    HOLD_ACCESS, IMAGE_QUERY_ACCESS,
+    end_listed, image_files, open, unless_exiting, EndFailure, EndProcessesError, EndReport, LeftoverFailure,
+    ProcessFailure, EXIT_LIMIT, HOLD_ACCESS, IMAGE_QUERY_ACCESS,
 };
 use crate::disable_record::{ProcessListEntry, Stamp};
 use crate::test_support::dacl::{set_object_dacl, HELD_BUT_NOT_ASKED};
+use crate::test_support::log_capture::VecWriter;
 use crate::test_support::reap_child::EchoChild;
 
 /// A copy of this test binary at `folder/hole.exe`, for echo children to run.
@@ -44,7 +45,7 @@ fn pass(
 
 /// The failures `got` reports, by the id of the process, if it is one's, and by kind.
 fn failed(got: &Result<EndReport, EndProcessesError>) -> Vec<(Option<u32>, &'static str)> {
-    let Err(EndProcessesError::Unfinished(failures)) = got else {
+    let Err(EndProcessesError::Unfinished { failures, .. }) = got else {
         panic!("the pass reported no failure: {got:?}");
     };
     failures
@@ -56,6 +57,7 @@ fn failed(got: &Result<EndReport, EndProcessesError>) -> Vec<(Option<u32>, &'sta
                     ProcessFailure::End(_) => "end",
                     ProcessFailure::Wait(_) => "wait",
                     ProcessFailure::StillRunning => "still running",
+                    ProcessFailure::FirstListedAfterLimit => "first listed after the limit",
                 };
                 (Some(*pid), kind)
             }
@@ -165,7 +167,10 @@ fn a_process_first_listed_after_the_limit_is_reported_and_not_ended() {
 
     assert!(later.release_and_wait().success(), "it was ended: {got:?}");
     assert!(namesake.release_and_wait().success(), "{got:?}");
-    assert_eq!(failed(&got), [(Some(pids[1]), "still running"), (None, "not settled")]);
+    assert_eq!(
+        failed(&got),
+        [(Some(pids[1]), "first listed after the limit"), (None, "not settled")]
+    );
 }
 
 /// A program that only shares the name is not reported, but the list still showed something new.
@@ -372,27 +377,83 @@ fn a_process_that_cannot_be_opened_asked_or_ended_is_reported_and_the_others_are
             (Some(refused[2]), "end")
         ]
     );
+    let Err(EndProcessesError::Unfinished { report, .. }) = got else {
+        unreachable!("`failed` took it for one");
+    };
+    assert_eq!(
+        report,
+        EndReport {
+            exited: 1,
+            services_left: vec![],
+        }
+    );
 }
 
-/// A process that cannot be opened because it has exited is no failure.
+/// A process that has exited cannot be opened, and is no failure: its id is no process's, or that of another process,
+/// which refuses the open.
 #[skuld::test]
 fn a_listed_process_that_has_exited_is_no_failure() {
     let dir = tempfile::tempdir().unwrap();
     let image = hole_exe(dir.path());
-    let mut exited = EchoChild::spawn_from(&image);
-    set_object_dacl(&exited, NO_ACCESS);
-    let listed = listing_of(&[exited.pid()]).expect("list");
-    // Held by the child's own handle, so the id still names the exited process, and opening it is still refused.
-    assert!(exited.release_and_wait().success());
+    let mut refusing = EchoChild::spawn_from(&image);
+    set_object_dacl(&refusing, NO_ACCESS);
+    let mut given_to_another = listing_of(&[refusing.pid()]).expect("list").remove(0);
+    given_to_another.created -= 1;
+    // Ids are multiples of 4, so this one is never any process's.
+    let no_process_s = ProcessListEntry {
+        pid: 1,
+        ..given_to_another.clone()
+    };
+    let listed = [given_to_another, no_process_s];
 
     let got = util::dir::testing::as_unprivileged_thread(|| {
-        // SAFETY: plain FFI call.
-        let opened = unsafe { OpenProcess(HOLD_ACCESS, false, listed[0].pid) };
-        assert!(opened.is_err(), "precondition: the exited process refuses the open");
-        pass(&image, EXIT_LIMIT, || Ok(listed.clone()))
+        for process in &listed {
+            assert!(
+                open(process.pid, HOLD_ACCESS).is_err(),
+                "precondition: {} cannot be opened",
+                process.pid
+            );
+        }
+        pass(&image, EXIT_LIMIT, || Ok(listed.to_vec()))
     });
 
+    assert!(refusing.release_and_wait().success(), "{got:?}");
     assert_eq!(got.expect("an exited process failed the pass"), EndReport::default());
+}
+
+/// A failure stands when the check that would have explained it fails too, and that second failure is in the debug log.
+#[skuld::test]
+fn a_failure_whose_process_cannot_be_asked_whether_it_is_exiting_stands_and_the_second_one_is_logged() {
+    let mut child = EchoChild::spawn();
+    let pid = child.pid();
+    let only_waitable = open(pid, PROCESS_SYNCHRONIZE).expect("open the child");
+    let log = VecWriter::new();
+    let guard = garter::tracing_test::set_default_in_current_thread(
+        tracing_subscriber::fmt()
+            .with_writer(log.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::DEBUG)
+            .finish(),
+    );
+
+    let got = unless_exiting(pid, only_waitable, true, ProcessFailure::StillRunning);
+
+    drop(guard);
+    assert!(child.release_and_wait().success());
+    assert!(
+        matches!(got, Err(ProcessFailure::StillRunning)),
+        "not the failure given"
+    );
+    let log = log.snapshot_string();
+    let denied = io::Error::from_raw_os_error(5).to_string();
+    for part in [
+        "DEBUG",
+        "whether the process is exiting",
+        &format!("pid={pid}"),
+        &denied,
+    ] {
+        assert!(log.contains(part), "no {part:?} in: {log}");
+    }
 }
 
 /// A leftover that cannot be opened is reported once the processes running the image are ended.
@@ -409,7 +470,7 @@ fn a_leftover_that_cannot_be_opened_is_reported_and_the_image_s_processes_are_en
     let got = pass(&image, EXIT_LIMIT, || listing_of(&[pid]));
 
     assert!(!running.release_and_wait().success(), "{got:?}");
-    let Err(EndProcessesError::Unfinished(failures)) = &got else {
+    let Err(EndProcessesError::Unfinished { failures, .. }) = &got else {
         panic!("the leftover was not reported: {got:?}");
     };
     match &failures[..] {

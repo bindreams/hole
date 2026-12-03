@@ -54,9 +54,12 @@ pub enum EndProcessesError {
     /// Nothing was ended.
     #[error("the image could not be opened: {0}")]
     Image(io::Error),
-    /// The pass ended what it could. Each failure is something it could not do.
-    #[error("{}", described(.0))]
-    Unfinished(Vec<EndFailure>),
+    /// The pass ended what it could, as `report` says. Each failure is something it could not do.
+    #[error("{}", described(.failures))]
+    Unfinished {
+        report: EndReport,
+        failures: Vec<EndFailure>,
+    },
 }
 
 fn described(failures: &[EndFailure]) -> String {
@@ -88,6 +91,8 @@ pub enum ProcessFailure {
     Wait(io::Error),
     #[error("had not exited when the time limit passed")]
     StillRunning,
+    #[error("was first listed after the time limit, and was not ended")]
+    FirstListedAfterLimit,
 }
 
 /// What [`end_processes_running`] did.
@@ -102,9 +107,9 @@ pub struct EndReport {
 /// Ends every process that runs `image`, or an image an update renamed aside from it, and whose name starts with
 /// `hole.exe`, other than the calling one. Waits until each has exited and lists again, until a list shows nothing new.
 /// All waits together take `limit` at most, and a process still there then is a failure. One last list is read after
-/// that, and nothing in it is ended: each new process in it that runs one of the images, other than the service's, is a
-/// failure, and anything new in it is one ([`EndFailure::NotSettled`]). A list that cannot be read is a failure and ends
-/// the pass.
+/// that, and nothing in it is ended: each new process in it that runs one of the images is a failure, unless it is the
+/// service's or has exited by then, and anything new in it is one ([`EndFailure::NotSettled`]). A list that cannot be
+/// read is a failure and ends the pass.
 pub fn end_processes_running(image: &Path, limit: Duration) -> Result<EndReport, EndProcessesError> {
     let (files, failures) = image_files(image).map_err(EndProcessesError::Image)?;
     end_listed(&files, failures, limit, Stamp::listed_processes)
@@ -170,7 +175,7 @@ fn end_listed(
             match end_if_running(stamp, files, &service, last_list) {
                 Ok(Found::NotRunning) => {}
                 Ok(Found::Service) => {
-                    tracing::info!(pid = stamp.pid, "left a process of the service running");
+                    tracing::warn!(pid = stamp.pid, "left a process of the service running");
                     report.services_left.push(stamp.pid);
                 }
                 Ok(Found::Exiting { process, ran_image }) => exiting.push((stamp, process, ran_image)),
@@ -204,7 +209,7 @@ fn end_listed(
     if failures.is_empty() {
         Ok(report)
     } else {
-        Err(EndProcessesError::Unfinished(failures))
+        Err(EndProcessesError::Unfinished { report, failures })
     }
 }
 
@@ -235,9 +240,21 @@ fn end_if_running(
 ) -> Result<Found, ProcessFailure> {
     let process = match open(stamp.pid, HOLD_ACCESS) {
         Ok(process) => process,
-        // It has exited, so there is nothing to ask.
-        Err(_) if matches!(stamp.is_running(), Ok(false)) => return Ok(Found::NotRunning),
-        Err(error) => return Err(ProcessFailure::Ask(error)),
+        Err(error) => {
+            return match stamp.is_running() {
+                // It has exited, so there is nothing to ask.
+                Ok(false) => Ok(Found::NotRunning),
+                Ok(true) => Err(ProcessFailure::Ask(error)),
+                Err(unread) => {
+                    tracing::debug!(
+                        pid = stamp.pid,
+                        error = &unread as &dyn std::error::Error,
+                        "whether the process is running could not be read"
+                    );
+                    Err(ProcessFailure::Ask(error))
+                }
+            };
+        }
     };
     // SAFETY: `process` is a live handle with the limited query right.
     let created = unsafe { creation_time_of(HANDLE(process.as_raw_handle())) }.map_err(ProcessFailure::Ask)?;
@@ -258,29 +275,49 @@ fn end_if_running(
                 false => Found::NotRunning,
             })
         }
-        Err(_) if matches!(service.is_in_token_of(&process), Ok(true)) => return Ok(Found::Service),
-        Err(error) => return unless_exiting(process, false, ProcessFailure::Ask(error)),
+        Err(error) if matches!(service.is_in_token_of(&process), Ok(true)) => {
+            tracing::debug!(
+                pid = stamp.pid,
+                error = &error as &dyn std::error::Error,
+                "the service's process could not be asked which file it runs"
+            );
+            return Ok(Found::Service);
+        }
+        Err(error) => return unless_exiting(stamp.pid, process, false, ProcessFailure::Ask(error)),
     }
     match service.is_in_token_of(&process) {
         Ok(true) => Ok(Found::Service),
-        Err(error) => unless_exiting(process, true, ProcessFailure::Ask(error)),
-        Ok(false) if only_report => unless_exiting(process, true, ProcessFailure::StillRunning),
+        Err(error) => unless_exiting(stamp.pid, process, true, ProcessFailure::Ask(error)),
+        Ok(false) if only_report => unless_exiting(stamp.pid, process, true, ProcessFailure::FirstListedAfterLimit),
         Ok(false) => match end_process(stamp.pid).map_err(ScmCallError::into_io_unlogged) {
             Ok(()) => Ok(Found::Exiting {
                 process,
                 ran_image: true,
             }),
             // A process that is already exiting refuses to be ended.
-            Err(error) => unless_exiting(process, true, ProcessFailure::End(error)),
+            Err(error) => unless_exiting(stamp.pid, process, true, ProcessFailure::End(error)),
         },
     }
 }
 
-/// `failure`, what is wrong with `process`, unless its exit has begun, which explains the failure.
-fn unless_exiting(process: OwnedHandle, ran_image: bool, failure: ProcessFailure) -> Result<Found, ProcessFailure> {
+/// `failure`, what is wrong with `process`, whose id is `pid`, unless its exit has begun, which explains the failure.
+fn unless_exiting(
+    pid: u32,
+    process: OwnedHandle,
+    ran_image: bool,
+    failure: ProcessFailure,
+) -> Result<Found, ProcessFailure> {
     match exit_has_begun(&process) {
         Ok(true) => Ok(Found::Exiting { process, ran_image }),
-        Ok(false) | Err(_) => Err(failure),
+        Ok(false) => Err(failure),
+        Err(unread) => {
+            tracing::debug!(
+                pid,
+                error = &unread as &dyn std::error::Error,
+                "whether the process is exiting could not be read"
+            );
+            Err(failure)
+        }
     }
 }
 

@@ -592,7 +592,18 @@ fn handle_end_processes() -> i32 {
             return 1;
         }
     };
-    let report = match hole_bridge::platform::os::end_processes_running(&exe, hole_bridge::platform::os::EXIT_LIMIT) {
+    log_end_processes(hole_bridge::platform::os::end_processes_running(
+        &exe,
+        hole_bridge::platform::os::EXIT_LIMIT,
+    ))
+}
+
+/// Logs what the pass of `hole end-processes` did, and returns the exit code for it.
+#[cfg(target_os = "windows")]
+fn log_end_processes(
+    ended: Result<hole_bridge::platform::os::EndReport, hole_bridge::platform::os::EndProcessesError>,
+) -> i32 {
+    let report = match ended {
         Ok(report) => report,
         Err(e) => {
             cli_log!(error, "{}{}", end_processes_failure(&e), elevation_hint());
@@ -603,15 +614,22 @@ fn handle_end_processes() -> i32 {
         1 => "1 other process running this executable has exited".to_string(),
         n => format!("{n} other processes running this executable have exited"),
     };
-    let services = match report.services_left.as_slice() {
+    let services = services_left(&report);
+    match report.services_left.is_empty() {
+        true => cli_log!(info, "{exited}; {services}"),
+        // The uninstall should have stopped the service before this.
+        false => cli_log!(warn, "{exited}; {services}"),
+    }
+    0
+}
+
+#[cfg(target_os = "windows")]
+fn services_left(report: &hole_bridge::platform::os::EndReport) -> String {
+    let pids = match report.services_left.as_slice() {
         [] => "none".to_string(),
         pids => pids.iter().map(u32::to_string).collect::<Vec<_>>().join(", "),
     };
-    cli_log!(
-        info,
-        "{exited}; process ids of the service running it, not ended: {services}"
-    );
-    0
+    format!("process ids of the service running it, not ended: {pids}")
 }
 
 /// The line `hole end-processes` logs when it fails with `e`.
@@ -620,9 +638,10 @@ fn end_processes_failure(e: &hole_bridge::platform::os::EndProcessesError) -> St
     use hole_bridge::platform::os::EndProcessesError;
     match e {
         EndProcessesError::Image(_) => format!("could not end the processes running this executable: {e}"),
-        EndProcessesError::Unfinished(_) => {
-            format!("ended what it could of the processes running this executable; {e}")
-        }
+        EndProcessesError::Unfinished { report, .. } => format!(
+            "ended what it could of the processes running this executable; {e}; {}",
+            services_left(report)
+        ),
     }
 }
 

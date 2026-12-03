@@ -496,9 +496,8 @@ const LIVE_BINARY: &str = "hole.exe";
 /// Sweep `hole.exe.old-*` leftovers from the install dir. The cutover swap renames
 /// the live binary aside and tries a best-effort delete, which fails while an old
 /// GUI/bridge still maps the inode; the next bridge start (once nothing maps it)
-/// removes the survivors. A still-mapped file's delete fails and is left for a
-/// later start. No delete cap — the set is bounded by the number of past updates.
-/// Returns what could not be read, or the failure to open the folder.
+/// removes the survivors. No delete cap — the set is bounded by the number of
+/// past updates. Returns what could not be read, or the failure to open the folder.
 pub(crate) fn sweep_old_binaries(install_dir: &Path) -> std::io::Result<Vec<LeftoverFailure>> {
     Ok(sweep_old_binaries_in(&util::dir::Dir::open(install_dir, false, None)?))
 }
@@ -507,10 +506,7 @@ pub(crate) fn sweep_old_binaries(install_dir: &Path) -> std::io::Result<Vec<Left
 fn sweep_old_binaries_in(folder: &util::dir::Dir) -> Vec<LeftoverFailure> {
     let old = match folder.reader() {
         Ok(reader) => leftovers::leftovers_in(&reader, std::ffi::OsStr::new(LIVE_BINARY)),
-        Err(error) => leftovers::Leftovers {
-            names: Vec::new(),
-            failures: vec![leftovers::LeftoverFailure::List(error)],
-        },
+        Err(error) => leftovers::Leftovers::unlisted(error),
     };
     for name in old.names {
         if let Err(e) = folder.unlink(&name) {
