@@ -190,7 +190,7 @@ describe("autostart toggle (OS-backed, #457)", () => {
     expect(login.getAttribute("aria-checked")).toBe("true");
   });
 
-  it("applyAutostart reverts the toggle and toasts on failure", async () => {
+  it("applyAutostart turns the toggle back and toasts on failure", async () => {
     mainMock.setAutostart.mockRejectedValue("Failed to enable Start at Login. See gui.log for details.");
     const { applyAutostart } = await setup();
     const login = document.getElementById("toggle-start-on-login")!;
@@ -200,15 +200,82 @@ describe("autostart toggle (OS-backed, #457)", () => {
     expect(toastMock).toHaveBeenCalledWith(expect.stringContaining("Start at Login"), "error");
   });
 
-  it("applyAutostart reverts to the true prior state (not !target) on failure", async () => {
+  it("applyAutostart shows the OS state (not !target) on failure", async () => {
     mainMock.setAutostart.mockRejectedValue("boom");
+    mainMock.getAutostart.mockResolvedValue(true);
     const { applyAutostart } = await setup();
     const login = document.getElementById("toggle-start-on-login")!;
-    login.classList.add("on"); // prior state = on
-    login.setAttribute("aria-checked", "true");
-    await applyAutostart(true); // target == current; an assumed !target would wrongly flip to off
+    await applyAutostart(true);
     expect(login.classList.contains("on")).toBe(true);
     expect(login.getAttribute("aria-checked")).toBe("true");
+  });
+
+  it.each([
+    ["an answer", (get: PromiseWithResolvers<boolean>) => get.resolve(false)],
+    ["a failure", (get: PromiseWithResolvers<boolean>) => get.reject("registry denied")],
+  ])("%s to a read requested before the latest set is not shown", async (_kind, settle) => {
+    const { applyAutostart, syncAutostartToggle } = await setup();
+    const login = document.getElementById("toggle-start-on-login")!;
+    const get = Promise.withResolvers<boolean>();
+    mainMock.getAutostart.mockReturnValue(get.promise);
+    const sync = syncAutostartToggle();
+    await applyAutostart(true);
+    settle(get);
+    await sync;
+    expect(login.getAttribute("aria-checked")).toBe("true");
+  });
+
+  it("a read requested before the set does not undo the click while the set is in flight", async () => {
+    const { applyAutostart, syncAutostartToggle } = await setup();
+    const login = document.getElementById("toggle-start-on-login")!;
+    const [get, set] = [Promise.withResolvers<boolean>(), Promise.withResolvers<boolean>()];
+    mainMock.getAutostart.mockReturnValue(get.promise);
+    mainMock.setAutostart.mockReturnValue(set.promise);
+    const sync = syncAutostartToggle();
+    const applied = applyAutostart(true);
+    get.resolve(false);
+    await sync;
+    expect(login.getAttribute("aria-checked")).toBe("true");
+    set.resolve(true);
+    await applied;
+    expect(login.getAttribute("aria-checked")).toBe("true");
+  });
+
+  it("a failed set ends on the OS state when the read before it was not shown", async () => {
+    const { applyAutostart, syncAutostartToggle } = await setup();
+    const login = document.getElementById("toggle-start-on-login")!;
+    const get = Promise.withResolvers<boolean>();
+    mainMock.getAutostart.mockReturnValueOnce(get.promise).mockResolvedValue(true);
+    mainMock.setAutostart.mockRejectedValue("boom");
+    const sync = syncAutostartToggle();
+    await applyAutostart(false);
+    get.resolve(true);
+    await sync;
+    expect(login.getAttribute("aria-checked")).toBe("true");
+  });
+
+  it.each([
+    ["set", (mod: typeof import("./settings")) => mod.applyAutostart(false)],
+    ["read", (mod: typeof import("./settings")) => mod.syncAutostartToggle()],
+  ])("an answer to a set requested before the latest %s is not shown", async (_kind, request) => {
+    const mod = await setup();
+    const login = document.getElementById("toggle-start-on-login")!;
+    const set = Promise.withResolvers<boolean>();
+    mainMock.setAutostart.mockReturnValueOnce(set.promise);
+    const applied = mod.applyAutostart(true);
+    await request(mod); // both find the OS state off
+    set.resolve(true);
+    await applied;
+    expect(login.getAttribute("aria-checked")).toBe("false");
+  });
+
+  it("a read requested after the set is shown", async () => {
+    const { applyAutostart, syncAutostartToggle } = await setup();
+    const login = document.getElementById("toggle-start-on-login")!;
+    await applyAutostart(true);
+    mainMock.getAutostart.mockResolvedValue(false); // turned off from the tray
+    await syncAutostartToggle();
+    expect(login.getAttribute("aria-checked")).toBe("false");
   });
 
   it("syncAutostartToggle reflects the live OS state", async () => {

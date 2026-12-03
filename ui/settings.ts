@@ -171,21 +171,29 @@ function wireToggle(id: string, apply: (on: boolean) => void) {
 const AUTOSTART_TOGGLE_ID = "toggle-start-on-login";
 
 /**
+ * Number of the latest get or set request; only its answer is shown. The app
+ * handles requests in the order they are sent, so an earlier one's answer may
+ * already be out of date.
+ */
+let latestAutostartRequest = 0;
+
+/**
  * Flip the "Start Hole on login" toggle to `target` OS autostart state.
  * The OS is the single source of truth: optimistic flip, `set_autostart` through
  * the same `crate::autostart` seam the tray uses, then commit the state the
- * backend reports; on failure revert and toast the PII-free reason.
+ * backend reports; on failure toast the PII-free reason and re-read the OS state.
  */
 export async function applyAutostart(target: boolean): Promise<void> {
   const el = document.getElementById(AUTOSTART_TOGGLE_ID);
   if (!el) return;
-  const previous = el.classList.contains("on");
+  const request = ++latestAutostartRequest;
   setToggleState(el, target); // optimistic
   try {
-    setToggleState(el, await setAutostart(target));
+    const on = await setAutostart(target);
+    if (request === latestAutostartRequest) setToggleState(el, on);
   } catch (err) {
-    setToggleState(el, previous); // revert to the true prior state, not an assumed !target
     showToast(`${err}`, "error");
+    await syncAutostartToggle();
   }
 }
 
@@ -199,12 +207,14 @@ function wireAutostartToggle() {
 export async function syncAutostartToggle(): Promise<void> {
   const el = document.getElementById(AUTOSTART_TOGGLE_ID);
   if (!el) return;
+  const request = ++latestAutostartRequest;
+  let on = false;
   try {
-    setToggleState(el, await getAutostart());
+    on = await getAutostart();
   } catch (err) {
-    setToggleState(el, false);
     console.error(`getAutostart failed: ${err}`);
   }
+  if (request === latestAutostartRequest) setToggleState(el, on);
 }
 
 // Re-read live OS autostart state when the dashboard gains focus/visibility. The
