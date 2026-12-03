@@ -7,33 +7,55 @@
 //! The uninstall runs this as SYSTEM, which opens keys inside hives their users own. A user may plant a registry link
 //! at either path; following it, the pass deletes a value named `<name>` in the key the link names, and nothing else.
 
+use std::collections::BTreeMap;
+use std::io;
+
+use windows::core::Error;
 use windows::Win32::System::Registry::KEY_SET_VALUE;
 use windows_registry::{Key, LOCAL_MACHINE, USERS};
 
 use crate::disable_record::missing;
-use crate::registry_subkeys::subkey_names;
+use crate::registry_subkeys::{subkey_names, SubkeyPass};
 
 /// Where the plugin registers a program to start at sign-in, under HKLM or a user's hive.
 pub const RUN_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
 /// Where Windows keeps whether a `RUN_KEY` entry is switched on (Task Manager's Startup tab).
 pub const STARTUP_APPROVED_RUN_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 
-/// Which of the two values one root held.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What the pass did to one root.
+#[derive(Debug)]
 struct Removal {
-    pub run: bool,
-    pub startup_approved: bool,
+    /// Values deleted.
+    removed: usize,
+    /// The paths whose value may remain.
+    failed: Vec<(&'static str, Error)>,
 }
 
-/// Delete `name` under both paths of `root`. A path or value that is not there is not an error.
-fn remove_from_root(root: &Key, name: &str) -> windows::core::Result<Removal> {
-    // Both are tried before either error is returned: a key one hive locks must not keep the other value alive.
-    let run = remove_value(root, RUN_KEY, name);
-    let startup_approved = remove_value(root, STARTUP_APPROVED_RUN_KEY, name);
-    Ok(Removal {
-        run: run?,
-        startup_approved: startup_approved?,
-    })
+impl Removal {
+    /// The failed paths, as places under the root `label` names.
+    fn missed(self, label: &str) -> Vec<Missed> {
+        let missed = |(path, error)| Missed::Value {
+            key: format!(r"{label}\{path}"),
+            error,
+        };
+        self.failed.into_iter().map(missed).collect()
+    }
+}
+
+/// Delete `name` under both paths of `root`; a path that fails does not stop the other. A path or value that is not
+/// there is not a failure.
+fn remove_from_root(root: &Key, name: &str) -> Removal {
+    let mut removal = Removal {
+        removed: 0,
+        failed: Vec::new(),
+    };
+    for path in [RUN_KEY, STARTUP_APPROVED_RUN_KEY] {
+        match remove_value(root, path, name) {
+            Ok(removed) => removal.removed += usize::from(removed),
+            Err(error) => removal.failed.push((path, error)),
+        }
+    }
+    removal
 }
 
 /// Delete `name` under `root\path`; whether it was there.
@@ -50,76 +72,42 @@ fn remove_value(root: &Key, path: &str, name: &str) -> windows::core::Result<boo
     }
 }
 
-/// A registry root the plugin may have written to.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Root {
-    Machine,
-    /// A hive loaded under `HKEY_USERS`, by its subkey name.
-    User(String),
-}
-
-impl Root {
-    fn label(&self) -> String {
-        match self {
-            Root::Machine => "HKLM".to_owned(),
-            Root::User(name) => format!(r"HKU\{name}"),
-        }
-    }
-
-    fn open(&self) -> windows::core::Result<Key> {
-        match self {
-            Root::Machine => LOCAL_MACHINE.open(""),
-            Root::User(name) => USERS.open(name),
-        }
-    }
-}
-
-/// Every root: HKLM, then each hive loaded under `HKEY_USERS`, with what kept the list from being whole.
-fn roots() -> (Vec<Root>, Vec<Missed>) {
-    let mut roots = vec![Root::Machine];
-    let mut missed = Vec::new();
-    match subkey_names(USERS) {
-        Ok(pass) => {
-            pass.end.disclose(
-                "HKU",
-                "start-on-login values in a hive the pass did not read are not deleted",
-            );
-            if pass.end.lost_any() {
-                missed.push(Missed::UserListCut);
-            }
-            roots.extend(pass.names.into_iter().map(Root::User));
-        }
-        Err(error) => missed.push(Missed::UserList(error)),
-    }
-    (roots, missed)
-}
-
 /// What one pass deleted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Summary {
-    /// Roots visited.
+    /// Roots visited: HKLM and each hive.
     pub roots: usize,
     /// Values deleted, of both kinds.
     pub removed: usize,
 }
 
+impl std::fmt::Display for Summary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { roots, removed } = self;
+        write!(f, "deleted {removed} start-on-login values from {roots} registry roots")
+    }
+}
+
 /// One place a value may remain.
 #[derive(Debug)]
 pub enum Missed {
-    /// The root, or a key under it, could not be opened for writing, or the value not deleted.
-    Root { label: String, error: windows::core::Error },
-    /// `HKEY_USERS` could not be read: no user's hive was visited.
-    UserList(std::io::Error),
-    /// The pass over `HKEY_USERS` came back short (logged with its detail): a hive it did not read was not visited.
+    /// The key could not be opened for writing, or the value not deleted.
+    Value { key: String, error: Error },
+    /// The hive could not be opened.
+    Hive { hive: String, error: Error },
+    /// `HKEY_USERS` could not be read: a hive that only this reading would name was not visited.
+    UserList(io::Error),
+    /// The reading of `HKEY_USERS` was cut short (logged with its cause): a hive past that point was not visited.
     UserListCut,
 }
 
 impl std::fmt::Display for Missed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Missed::Root { label, error } => write!(f, "{label}: {error}"),
-            Missed::UserList(error) => write!(f, r"the hives under HKU could not be listed: {error}"),
-            Missed::UserListCut => f.write_str("the list of hives under HKU came back short"),
+            Missed::Value { key, error } => write!(f, "{key}: {error}"),
+            Missed::Hive { hive, error } => write!(f, "{hive}: {error}"),
+            Missed::UserList(error) => write!(f, "the hives under HKU could not be listed: {error}"),
+            Missed::UserListCut => f.write_str("the list of the hives under HKU was cut short"),
         }
     }
 }
@@ -127,17 +115,17 @@ impl std::fmt::Display for Missed {
 /// The pass did not reach every value: each [`Missed`] names where one may remain.
 #[derive(Debug)]
 pub struct RemoveError {
+    /// What was deleted all the same.
+    pub summary: Summary,
     pub missed: Vec<Missed>,
 }
 
 impl std::fmt::Display for RemoveError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("start-on-login values may remain in ")?;
+        write!(f, "{}; others may remain", self.summary)?;
         for (n, missed) in self.missed.iter().enumerate() {
-            if n > 0 {
-                f.write_str("; ")?;
-            }
-            write!(f, "{missed}")?;
+            let separator = if n == 0 { ": " } else { "; " };
+            write!(f, "{separator}{missed}")?;
         }
         Ok(())
     }
@@ -145,25 +133,57 @@ impl std::fmt::Display for RemoveError {
 
 impl std::error::Error for RemoveError {}
 
-/// Delete `name` from each of `roots`, labelled for the error. A root that fails is recorded and the pass goes on.
-/// `missed` is what an earlier step already failed to reach.
-fn remove_over(
-    roots: impl IntoIterator<Item = (String, windows::core::Result<Key>)>,
+/// Delete `name` from the root `machine` and from each hive under `users` that `list` names. `list` is asked until it
+/// names no hive the pass has not visited, so one that is loaded while the pass works is visited too. A hive whose
+/// visit failed is visited again when it is listed again.
+fn remove_under(
+    machine: &Key,
+    users: &Key,
     name: &str,
-    mut missed: Vec<Missed>,
+    mut list: impl FnMut() -> io::Result<SubkeyPass>,
 ) -> Result<Summary, RemoveError> {
-    let mut summary = Summary { roots: 0, removed: 0 };
-    for (label, root) in roots {
-        summary.roots += 1;
-        match root.and_then(|root| remove_from_root(&root, name)) {
-            Ok(removal) => summary.removed += usize::from(removal.run) + usize::from(removal.startup_approved),
-            Err(error) => missed.push(Missed::Root { label, error }),
+    let removal = remove_from_root(machine, name);
+    let mut removed = removal.removed;
+    let mut missed = removal.missed("HKLM");
+    // By hive visited: what its last visit missed.
+    let mut hives: BTreeMap<String, Vec<Missed>> = BTreeMap::new();
+    let list_missed = loop {
+        let subkeys = match list() {
+            Ok(pass) => pass.disclose(
+                "HKU",
+                "start-on-login values in a hive the pass did not read are not deleted",
+            ),
+            Err(error) => break Some(Missed::UserList(error)),
+        };
+        let mut found_another = false;
+        for hive in subkeys.names {
+            if hives.get(&hive).is_some_and(Vec::is_empty) {
+                continue;
+            }
+            let label = format!(r"HKU\{hive}");
+            let hive_missed = match users.open(&hive) {
+                Ok(root) => {
+                    let removal = remove_from_root(&root, name);
+                    removed += removal.removed;
+                    removal.missed(&label)
+                }
+                Err(error) => vec![Missed::Hive { hive: label, error }],
+            };
+            found_another |= hives.insert(hive, hive_missed).is_none();
         }
-    }
-    if missed.is_empty() {
-        Ok(summary)
-    } else {
-        Err(RemoveError { missed })
+        if !found_another {
+            break (!subkeys.whole).then_some(Missed::UserListCut);
+        }
+    };
+    let summary = Summary {
+        roots: 1 + hives.len(),
+        removed,
+    };
+    missed.extend(hives.into_values().flatten());
+    missed.extend(list_missed);
+    match missed.is_empty() {
+        true => Ok(summary),
+        false => Err(RemoveError { summary, missed }),
     }
 }
 
@@ -172,8 +192,7 @@ fn remove_over(
 ///
 /// `Err` when any root could not be cleaned or listed; every other root is still visited.
 pub fn remove_autostart_entries(name: &str) -> Result<Summary, RemoveError> {
-    let (roots, missed) = roots();
-    remove_over(roots.iter().map(|root| (root.label(), root.open())), name, missed)
+    remove_under(LOCAL_MACHINE, USERS, name, || subkey_names(USERS))
 }
 
 #[cfg(test)]

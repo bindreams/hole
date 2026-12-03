@@ -434,7 +434,9 @@ pub(crate) fn resolve_cli_log_dir(command: &Command) -> Option<std::path::PathBu
                 | BridgeAction::ReleaseCovers { log_dir: Some(d) },
         } => Some(d.clone()),
         #[cfg(target_os = "windows")]
-        Command::EndProcesses { log_dir: Some(d) } | Command::RemoveAutostart { log_dir: Some(d) } => Some(d.clone()),
+        Command::EndProcesses { log_dir: Some(d) } => Some(d.clone()),
+        #[cfg(target_os = "windows")]
+        Command::RemoveAutostart { log_dir: Some(d) } => Some(d.clone()),
         _ => Some(hole_common::logging::resolve_log_dir(None)),
     }
 }
@@ -663,12 +665,7 @@ fn end_processes_failure(e: &hole_bridge::platform::os::EndProcessesError) -> St
 fn handle_remove_autostart() -> i32 {
     match hole_bridge::platform::os::remove_autostart_entries(hole::launch::AUTOSTART_NAME) {
         Ok(summary) => {
-            cli_log!(
-                info,
-                "deleted {} start-on-login values from {} registry roots",
-                summary.removed,
-                summary.roots
-            );
+            cli_log!(info, "{summary}");
             0
         }
         Err(e) => {

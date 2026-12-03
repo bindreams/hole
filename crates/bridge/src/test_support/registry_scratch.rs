@@ -32,6 +32,13 @@ impl ScratchKey {
         (scratch, key)
     }
 
+    /// The existing key at `path` below this one, for a DACL of its own. Drop it before this one.
+    pub(crate) fn child(&self, path: &str) -> Self {
+        Self {
+            path: format!(r"{}\{path}", self.path),
+        }
+    }
+
     /// The key's path under HKCU.
     pub(crate) fn path(&self) -> &str {
         &self.path

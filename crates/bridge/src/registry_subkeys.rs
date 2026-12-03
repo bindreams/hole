@@ -1,4 +1,8 @@
-//! Every subkey name of a registry key, read so that a pass which loses one says so.
+//! Every subkey name of a registry key as of one moment, or a warning that the list is cut short.
+//!
+//! `RegEnumKeyExW` addresses subkeys by index, so a subkey deleted mid-pass
+//! shifts its successors down and carries one past the reader. [`subkey_names`]
+//! therefore keeps only a pass during which the key did not change.
 //!
 //! Written out rather than taken from `windows-registry`'s `Key::keys()`. That
 //! iterator ends on ANY non-zero `RegEnumKeyExW` status as if it were a normal
@@ -24,7 +28,7 @@ const ERROR_NO_MORE_ITEMS: u32 = 259;
 /// into "the iterator ended", behind a `debug_assert_eq!` that ships compiled
 /// out. That fold is why this module does not use it.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum EnumAnswer {
+enum EnumAnswer {
     /// A subkey name (`ERROR_SUCCESS`).
     Name(String),
     /// The name did not fit the buffer (`ERROR_MORE_DATA`). `RegEnumKeyExW`
@@ -51,75 +55,59 @@ fn enum_answer(status: u32, name: impl FnOnce() -> String, error: impl FnOnce() 
     }
 }
 
-/// How a pass over a key's subkeys ended, and therefore what its name list is
-/// worth.
-///
-/// One variant per cause. The caller says what it lost through
-/// [`EnumEnd::disclose`], the one match that chooses warn-vs-silent.
+/// How a pass over a key's subkeys ended.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum EnumEnd {
-    /// End-of-list, having yielded at least as many names as the key held when
-    /// the pass began. Nothing was lost.
+enum EnumEnd {
+    /// End-of-list.
     Exhausted,
     /// A status that was neither a name nor end-of-list. Every index from here
     /// up is unread.
     Stopped { index: u32, error: String },
-    /// End-of-list, but short. `RegEnumKeyExW` addresses subkeys by index, so a
-    /// subkey deleted mid-pass shifts its successors down and carries one of
-    /// them past the reader; the count taken before the pass is what notices.
-    /// An addition cannot lose an entry — the pass runs to end-of-list, never
-    /// to a sampled count — so a lone deletion is what lands here.
-    ///
-    /// Disclosed residual: a deletion AND an addition in the same pass net the
-    /// count back to where it started, so a skip they produce together reads
-    /// as [`EnumEnd::Exhausted`]. Closing that needs `RegNotifyChangeKeyValue`
-    /// over the pass — a change token rather than a count — and an unbounded
-    /// re-read when it signals. Not done here: it is two concurrent
-    /// mutations of one key inside one pass of an uninstall.
-    Shrank { yielded: usize, at_start: u32 },
 }
 
-impl EnumEnd {
-    /// Warn of what the pass over `key` lost, if anything: `consequence` is what
-    /// the caller misses for it. The only place that answer is chosen.
+/// The names one pass read, and how it ended. The names come out only through
+/// [`SubkeyPass::disclose`].
+#[derive(Debug, PartialEq, Eq)]
+#[must_use = "a pass may be cut short: `disclose` it"]
+pub(crate) struct SubkeyPass {
+    names: Vec<String>,
+    end: EnumEnd,
+}
+
+/// The names of a disclosed [`SubkeyPass`].
+#[derive(Debug, PartialEq, Eq)]
+#[must_use]
+pub(crate) struct Subkeys {
+    pub(crate) names: Vec<String>,
+    /// Whether the pass reached end-of-list. `false` has already been warned of.
+    pub(crate) whole: bool,
+}
+
+impl SubkeyPass {
+    /// The names the pass over `key` read, after a warning if it was cut short:
+    /// `consequence` is what the caller misses for it.
     ///
     /// `warn!`, not `debug!`: the bridge's default filter is a global `info`,
     /// and both callers run inside an uninstall.
-    pub(crate) fn disclose(&self, key: &str, consequence: &str) {
-        match self {
-            EnumEnd::Exhausted => {}
-            EnumEnd::Stopped { index, error } => tracing::warn!(
-                key,
-                index,
-                error = %error,
-                consequence,
-                "the subkeys of a registry key could not be read past this index"
-            ),
-            EnumEnd::Shrank { yielded, at_start } => tracing::warn!(
-                key,
-                yielded,
-                at_start,
-                consequence,
-                "a registry key lost subkeys while they were being read, so the pass may have skipped one"
-            ),
+    pub(crate) fn disclose(self, key: &str, consequence: &str) -> Subkeys {
+        let whole = match self.end {
+            EnumEnd::Exhausted => true,
+            EnumEnd::Stopped { index, error } => {
+                tracing::warn!(
+                    key,
+                    index,
+                    error = %error,
+                    consequence,
+                    "the subkeys of a registry key could not be read past this index"
+                );
+                false
+            }
+        };
+        Subkeys {
+            names: self.names,
+            whole,
         }
     }
-
-    /// Whether the pass may have missed a subkey.
-    pub(crate) fn lost_any(&self) -> bool {
-        match self {
-            EnumEnd::Exhausted => false,
-            EnumEnd::Stopped { .. } => true,
-            EnumEnd::Shrank { .. } => true,
-        }
-    }
-}
-
-/// The names one pass read, and how it ended.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) struct SubkeyPass {
-    pub(crate) names: Vec<String>,
-    pub(crate) end: EnumEnd,
 }
 
 /// Every subkey name a key holds, read by index from an injected reader.
@@ -127,21 +115,13 @@ pub(crate) struct SubkeyPass {
 /// `read(index, capacity)` is one `RegEnumKeyExW` call against a buffer of
 /// `capacity` UTF-16 units. Injected so the loop's policy is provable off
 /// Windows: grow on a name that does not fit, stop on a status that answers
-/// nothing, and never bound the pass by a sampled count.
+/// nothing, and run to end-of-list, never to a sampled count.
 ///
-/// `at_start` is the subkey count `RegQueryInfoKeyW` reported before the pass.
-/// It is a shortfall detector, never a bound — bounding the pass by it is how
-/// the shipped iterator loses a subkey the Profile Service adds mid-pass.
-///
-/// A pass that lost something returns what it did read, and says how it
-/// ended: a short list still reaches more than no list at all.
-pub(crate) fn enumerate_subkeys(
-    at_start: u32,
-    capacity: usize,
-    mut read: impl FnMut(u32, usize) -> EnumAnswer,
-) -> SubkeyPass {
+/// A pass that stopped keeps what it read, and says how it ended: a short list
+/// still reaches more than no list at all.
+fn enumerate_subkeys(capacity: usize, mut read: impl FnMut(u32, usize) -> EnumAnswer) -> SubkeyPass {
     let mut names = Vec::new();
-    let mut capacity = capacity.max(1);
+    let mut capacity = capacity;
     let mut index = 0u32;
     let end = loop {
         match read(index, capacity) {
@@ -152,48 +132,11 @@ pub(crate) fn enumerate_subkeys(
             // No retry budget: the only way round again is a name longer than
             // the buffer, and every turn doubles it.
             EnumAnswer::TooLong => capacity *= 2,
-            EnumAnswer::End if names.len() < at_start as usize => {
-                break EnumEnd::Shrank {
-                    yielded: names.len(),
-                    at_start,
-                };
-            }
             EnumAnswer::End => break EnumEnd::Exhausted,
             EnumAnswer::Failed(error) => break EnumEnd::Stopped { index, error },
         }
     };
     SubkeyPass { names, end }
-}
-
-/// `(subkey count, longest subkey name in UTF-16 units)` as of this call.
-#[cfg(target_os = "windows")]
-fn subkey_info(key: &windows_registry::Key) -> std::io::Result<(u32, u32)> {
-    use windows::Win32::System::Registry::{RegQueryInfoKeyW, HKEY};
-
-    let mut count = 0u32;
-    let mut max_len = 0u32;
-    // SAFETY: `key` owns a live `HKEY` for the whole call; the two out-params
-    // are uniquely borrowed for it, and every other pointer is absent.
-    let status = unsafe {
-        RegQueryInfoKeyW(
-            HKEY(key.as_raw()),
-            None,
-            None,
-            None,
-            Some(&mut count),
-            Some(&mut max_len),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        )
-    };
-    if status.0 != ERROR_SUCCESS {
-        return Err(std::io::Error::from_raw_os_error(status.0 as i32));
-    }
-    Ok((count, max_len))
 }
 
 /// One `RegEnumKeyExW` call, classified.
@@ -229,15 +172,39 @@ fn read_subkey_name(key: &windows_registry::Key, index: u32, capacity: usize) ->
     )
 }
 
-/// Every subkey name `key` holds, by the pass above against the live key. Only
-/// a failure to size `key` is an error; how the pass ended is in the result.
+/// The buffer a pass starts with, in UTF-16 units: the longest key name Windows
+/// allows (255) and its NUL.
+#[cfg(target_os = "windows")]
+const NAME_CAPACITY: usize = 256;
+
+/// Every subkey name `key` holds, as of one moment: the pass is read again,
+/// with no limit, until `key` gained and lost no subkey while it ran. `key` is
+/// open for `KEY_NOTIFY` (`KEY_READ` includes it).
+///
+/// `Err` when `key` cannot be watched; how the pass ended is in the result.
 #[cfg(target_os = "windows")]
 pub(crate) fn subkey_names(key: &windows_registry::Key) -> std::io::Result<SubkeyPass> {
-    let (at_start, max_len) = subkey_info(key)?;
-    Ok(enumerate_subkeys(at_start, max_len as usize + 1, |index, capacity| {
-        read_subkey_name(key, index, capacity)
-    }))
+    unchanged_pass(key, |index, capacity| read_subkey_name(key, index, capacity))
 }
+
+/// [`subkey_names`] over the reader it is handed.
+#[cfg(target_os = "windows")]
+fn unchanged_pass(
+    key: &windows_registry::Key,
+    mut read: impl FnMut(u32, usize) -> EnumAnswer,
+) -> std::io::Result<SubkeyPass> {
+    loop {
+        let watch = subkey_watch::SubkeyWatch::arm(key)?;
+        let pass = enumerate_subkeys(NAME_CAPACITY, &mut read);
+        if !watch.changed()? {
+            return Ok(pass);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[path = "registry_subkeys/subkey_watch.rs"]
+mod subkey_watch;
 
 #[cfg(test)]
 #[path = "registry_subkeys_tests.rs"]

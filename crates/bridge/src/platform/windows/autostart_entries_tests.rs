@@ -1,3 +1,5 @@
+//! Every root here is a scratch key: these tests delete values, and the real roots are the machine's own.
+
 use windows_registry::{Key, Type};
 
 use super::*;
@@ -9,15 +11,23 @@ const NAME: &str = "Hole";
 /// What `auto-launch` 0.6 writes to `StartupApproved\Run` on enable: "enabled", no timestamp.
 const APPROVED: [u8; 12] = [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
+/// A DACL that refuses `KEY_SET_VALUE` to everyone, administrators and SYSTEM included.
+const NO_SET_VALUE: &str = "D:(D;;0x2;;;WD)(A;;KA;;;WD)";
+/// A DACL that refuses `KEY_READ` to everyone.
+const NO_READ: &str = "D:(D;;KR;;;WD)(A;;KA;;;WD)";
+
 const AREA: &str = "autostart-entries";
 
 /// A scratch key standing in for one root (HKLM or a user's hive), with both subkeys made.
 fn root(test: &str) -> (ScratchKey, Key) {
     let (scratch, key) = ScratchKey::created(AREA, test);
-    key.create(RUN_KEY).expect("create Run");
-    key.create(STARTUP_APPROVED_RUN_KEY)
-        .expect("create StartupApproved\\Run");
+    make_keys(&key);
     (scratch, key)
+}
+
+fn make_keys(root: &Key) {
+    run(root);
+    approved(root);
 }
 
 /// Both of Hole's values under `root`, as an enable writes them.
@@ -43,24 +53,33 @@ fn has(key: &Key, name: &str) -> bool {
     key.get_type(name).is_ok()
 }
 
+/// Whether `root` holds neither of Hole's values.
+fn clean(root: &Key) -> bool {
+    !has(&root.open(RUN_KEY).expect("open Run"), NAME)
+        && !has(
+            &root.open(STARTUP_APPROVED_RUN_KEY).expect("open StartupApproved\\Run"),
+            NAME,
+        )
+}
+
 // One root ------------------------------------------------------------------------------------------------------------
+
+#[track_caller]
+fn assert_removed(removal: &Removal, removed: usize) {
+    assert_eq!(removal.removed, removed);
+    assert!(removal.failed.is_empty(), "{removal:?}");
+}
 
 #[skuld::test]
 fn deletes_both_values() {
     let (_scratch, key) = root("both");
     enable(&key);
 
-    let removal = remove_from_root(&key, NAME).expect("remove");
+    let removal = remove_from_root(&key, NAME);
 
     assert!(!has(&run(&key), NAME), "Run\\Hole is gone");
     assert!(!has(&approved(&key), NAME), "StartupApproved\\Run\\Hole is gone");
-    assert_eq!(
-        removal,
-        Removal {
-            run: true,
-            startup_approved: true
-        }
-    );
+    assert_removed(&removal, 2);
 }
 
 #[skuld::test]
@@ -74,7 +93,7 @@ fn leaves_other_programs_alone() {
         .set_bytes("OneDrive", Type::Bytes, &[3, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8])
         .expect("set");
 
-    remove_from_root(&key, NAME).expect("remove");
+    assert_removed(&remove_from_root(&key, NAME), 2);
 
     assert_eq!(
         run(&key).get_string("OneDrive").expect("still there"),
@@ -92,16 +111,10 @@ fn a_turned_off_entry_loses_its_startup_approved_value() {
     let (_scratch, key) = root("turned-off");
     approved(&key).set_bytes(NAME, Type::Bytes, &APPROVED).expect("set");
 
-    let removal = remove_from_root(&key, NAME).expect("remove");
+    let removal = remove_from_root(&key, NAME);
 
     assert!(!has(&approved(&key), NAME), "StartupApproved\\Run\\Hole is gone");
-    assert_eq!(
-        removal,
-        Removal {
-            run: false,
-            startup_approved: true
-        }
-    );
+    assert_removed(&removal, 1);
 }
 
 #[skuld::test]
@@ -109,15 +122,7 @@ fn absent_keys_are_not_an_error() {
     // A hive where nothing was ever registered: `.DEFAULT`, a service account, a `_Classes` hive.
     let (_scratch, key) = ScratchKey::created(AREA, "absent");
 
-    let removal = remove_from_root(&key, NAME).expect("nothing to delete is not a failure");
-
-    assert_eq!(
-        removal,
-        Removal {
-            run: false,
-            startup_approved: false
-        }
-    );
+    assert_removed(&remove_from_root(&key, NAME), 0);
 }
 
 #[skuld::test]
@@ -125,7 +130,7 @@ fn a_value_of_another_type_is_still_deleted() {
     let (_scratch, key) = root("other-type");
     run(&key).set_u32(NAME, 1).expect("set");
 
-    remove_from_root(&key, NAME).expect("remove");
+    assert_removed(&remove_from_root(&key, NAME), 1);
 
     assert!(
         !has(&run(&key), NAME),
@@ -135,61 +140,223 @@ fn a_value_of_another_type_is_still_deleted() {
 
 // Every root ----------------------------------------------------------------------------------------------------------
 
-#[skuld::test]
-fn the_roots_are_the_machine_and_every_loaded_hive() {
-    let sid = crate::target::current_user_sid().expect("this process's SID");
+/// The machine's root and the key the hives are under, as scratch keys.
+struct Roots {
+    machine_scratch: ScratchKey,
+    machine: Key,
+    users_scratch: ScratchKey,
+    users: Key,
+}
 
-    let (roots, missed) = roots();
+impl Roots {
+    /// Both roots empty of Hole's values.
+    fn new(test: &str) -> Self {
+        let (machine_scratch, machine) = root(&format!("{test}-machine"));
+        let (users_scratch, users) = ScratchKey::created(AREA, &format!("{test}-users"));
+        Self {
+            machine_scratch,
+            machine,
+            users_scratch,
+            users,
+        }
+    }
 
-    assert!(missed.is_empty(), "the list of loaded hives was read whole: {missed:?}");
-    for wanted in [
-        Root::Machine,
-        Root::User(sid),
-        Root::User(".DEFAULT".to_owned()),
-        Root::User("S-1-5-18".to_owned()),
-    ] {
-        assert!(roots.contains(&wanted), "{wanted:?} is among {roots:?}");
+    /// A hive with both values, as a sign-in loads it.
+    fn load(&self, hive: &str) -> Key {
+        let key = self.users.create(hive).expect("create the hive's key");
+        enable(&key);
+        key
+    }
+
+    /// What a sign-out does to the hive's key.
+    fn unload(&self, hive: &str) {
+        self.users.remove_tree(hive).expect("delete the hive's key");
+    }
+
+    /// The pass the uninstall runs, over these roots.
+    fn remove(&self) -> Result<Summary, RemoveError> {
+        self.remove_listing(|| subkey_names(&self.users))
+    }
+
+    fn remove_listing(&self, list: impl FnMut() -> io::Result<SubkeyPass>) -> Result<Summary, RemoveError> {
+        remove_under(&self.machine, &self.users, NAME, list)
     }
 }
 
-#[skuld::test]
-fn one_failed_root_does_not_stop_the_rest() {
-    // Unelevated, HKLM's Run key opens read-only: the write open is denied, as it would be for a hive whose DACL
-    // refuses SYSTEM.
-    let (_scratch, key) = root("after-a-failure");
-    enable(&key);
-
-    let result = remove_over(
-        [
-            (Root::Machine.label(), Root::Machine.open()),
-            ("scratch".to_owned(), Ok(key.open("").expect("a second handle"))),
-        ],
-        NAME,
-        Vec::new(),
-    );
-
-    let error = result.expect_err("a root that could not be cleaned fails the pass");
-    let labels: Vec<&str> = error
-        .missed
-        .iter()
-        .map(|missed| match missed {
-            Missed::Root { label, .. } => label.as_str(),
-            other => panic!("only a root failed: {other:?}"),
-        })
-        .collect();
-    assert_eq!(labels, ["HKLM"]);
-    assert!(!has(&run(&key), NAME), "the root after the failed one was cleaned");
-    assert!(!has(&approved(&key), NAME));
+/// Each missed place with its message cut at the error Windows gave, which is in the machine's language.
+fn places(error: &RemoveError) -> Vec<String> {
+    let place = |missed: &Missed| match missed {
+        Missed::Value { key, .. } => key.clone(),
+        Missed::Hive { hive, .. } => hive.clone(),
+        Missed::UserList(_) | Missed::UserListCut => missed.to_string(),
+    };
+    error.missed.iter().map(place).collect()
 }
 
 #[skuld::test]
-fn a_user_root_is_that_users_hive() {
-    // `HKU\<own SID>` and HKCU are one hive, so a key made under HKCU is seen under the root.
-    let sid = crate::target::current_user_sid().expect("this process's SID");
-    let (scratch, _key) = ScratchKey::created(AREA, "hive");
+fn the_machine_and_every_hive_are_cleaned() {
+    let roots = Roots::new("all");
+    enable(&roots.machine);
+    let (a, b) = (roots.load("S-1-5-21-1"), roots.load("S-1-5-21-2"));
 
-    let hive = Root::User(sid.clone()).open().expect("open the hive");
+    let summary = roots.remove().expect("every root was reached");
 
-    assert!(hive.open(scratch.path()).is_ok(), "the scratch key is in HKU\\{sid}");
-    assert_eq!(Root::User(sid.clone()).label(), format!(r"HKU\{sid}"));
+    assert!(clean(&roots.machine) && clean(&a) && clean(&b));
+    assert_eq!(summary, Summary { roots: 3, removed: 6 });
+}
+
+#[skuld::test]
+fn a_failed_path_stops_neither_the_other_path_nor_the_other_roots_and_is_named() {
+    let roots = Roots::new("denied");
+    enable(&roots.machine);
+    let hive = roots.load("S-1-5-21-1");
+    let denied = roots.machine_scratch.child(RUN_KEY);
+    denied.set_dacl(NO_SET_VALUE);
+
+    let error = roots.remove().expect_err("a value could not be deleted");
+
+    assert_eq!(places(&error), [format!(r"HKLM\{RUN_KEY}")]);
+    assert!(
+        !has(&roots.machine.open(STARTUP_APPROVED_RUN_KEY).expect("open"), NAME),
+        "the other path of the failed root was cleaned"
+    );
+    assert!(clean(&hive), "the root after the failed one was cleaned");
+    assert_eq!(
+        error.summary,
+        Summary { roots: 2, removed: 3 },
+        "what was deleted all the same"
+    );
+}
+
+#[skuld::test]
+fn both_failed_paths_of_a_root_are_named() {
+    let roots = Roots::new("both-denied");
+    roots.load("S-1-5-21-1");
+    let hive = roots.users_scratch.child("S-1-5-21-1");
+    let (run, approved) = (hive.child(RUN_KEY), hive.child(STARTUP_APPROVED_RUN_KEY));
+    run.set_dacl(NO_SET_VALUE);
+    approved.set_dacl(NO_SET_VALUE);
+
+    let error = roots.remove().expect_err("no value could be deleted");
+
+    assert_eq!(
+        places(&error),
+        [
+            format!(r"HKU\S-1-5-21-1\{RUN_KEY}"),
+            format!(r"HKU\S-1-5-21-1\{STARTUP_APPROVED_RUN_KEY}")
+        ]
+    );
+    assert_eq!(error.summary, Summary { roots: 2, removed: 0 });
+}
+
+#[skuld::test]
+fn a_hive_that_cannot_be_opened_is_named_and_the_next_is_cleaned() {
+    let roots = Roots::new("closed");
+    roots.load("S-1-5-21-1");
+    let open = roots.load("S-1-5-21-2");
+    let closed = roots.users_scratch.child("S-1-5-21-1");
+    closed.set_dacl(NO_READ);
+
+    let error = roots.remove().expect_err("a hive could not be opened");
+
+    assert_eq!(places(&error), [r"HKU\S-1-5-21-1"]);
+    assert!(clean(&open));
+}
+
+#[skuld::test]
+fn a_hive_loaded_while_the_pass_works_is_cleaned() {
+    let roots = Roots::new("late");
+    roots.load("S-1-5-21-1");
+    let mut listed = 0;
+
+    let summary = roots
+        .remove_listing(|| {
+            let pass = subkey_names(&roots.users);
+            listed += 1;
+            if listed == 1 {
+                roots.load("S-1-5-21-2");
+            }
+            pass
+        })
+        .expect("every root was reached");
+
+    assert!(clean(&roots.users.open("S-1-5-21-2").expect("open the hive")));
+    assert_eq!(summary, Summary { roots: 3, removed: 4 });
+}
+
+#[skuld::test]
+fn a_hive_gone_when_it_is_visited_and_back_when_it_is_listed_again_is_cleaned() {
+    let roots = Roots::new("back");
+    roots.load("S-1-5-21-1");
+    let mut listed = 0;
+
+    let summary = roots
+        .remove_listing(|| {
+            listed += 1;
+            match listed {
+                1 => {
+                    let pass = subkey_names(&roots.users);
+                    roots.unload("S-1-5-21-1");
+                    pass
+                }
+                _ => {
+                    roots.load("S-1-5-21-1");
+                    subkey_names(&roots.users)
+                }
+            }
+        })
+        .expect("every root was reached");
+
+    assert!(clean(&roots.users.open("S-1-5-21-1").expect("open the hive")));
+    assert_eq!(summary, Summary { roots: 2, removed: 2 });
+}
+
+#[skuld::test]
+fn a_list_that_cannot_be_read_is_named_and_the_machine_is_cleaned() {
+    let roots = Roots::new("unlisted");
+    enable(&roots.machine);
+
+    let error = roots
+        .remove_listing(|| Err(io::ErrorKind::PermissionDenied.into()))
+        .expect_err("the hives are unknown");
+
+    assert!(clean(&roots.machine));
+    assert!(matches!(error.missed.as_slice(), [Missed::UserList(_)]), "{error:?}");
+    assert_eq!(error.summary, Summary { roots: 1, removed: 2 });
+}
+
+#[skuld::test]
+fn a_cut_list_is_named_and_the_hives_it_holds_are_cleaned() {
+    let roots = Roots::new("cut");
+    let hive = roots.load("S-1-5-21-1");
+
+    let error = roots
+        .remove_listing(|| Ok(SubkeyPass::cut(["S-1-5-21-1"])))
+        .expect_err("a hive may be past the cut");
+
+    assert!(clean(&hive));
+    assert!(matches!(error.missed.as_slice(), [Missed::UserListCut]), "{error:?}");
+    assert_eq!(error.summary, Summary { roots: 2, removed: 2 });
+}
+
+#[skuld::test]
+fn a_failure_reads_as_one_sentence() {
+    let denied = Error::from_hresult(windows::core::HRESULT(0x8007_0005_u32 as i32));
+    let expected = format!(
+        r"deleted 3 start-on-login values from 4 registry roots; others may remain: HKLM\Run: {denied}; the hives under HKU could not be listed: no luck; the list of the hives under HKU was cut short"
+    );
+
+    let error = RemoveError {
+        summary: Summary { roots: 4, removed: 3 },
+        missed: vec![
+            Missed::Value {
+                key: r"HKLM\Run".into(),
+                error: denied,
+            },
+            Missed::UserList(io::Error::other("no luck")),
+            Missed::UserListCut,
+        ],
+    };
+
+    assert_eq!(error.to_string(), expected);
 }
