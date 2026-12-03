@@ -2,7 +2,11 @@
 //!
 //! `RegEnumKeyExW` addresses subkeys by index, so a subkey deleted mid-pass
 //! shifts its successors down and carries one past the reader. [`subkey_names`]
-//! therefore keeps only a pass during which the key did not change.
+//! therefore keeps only a pass that the next one equals, with no subkey gained
+//! while both ran. The watch on the key reports a gain. It does not report
+//! every loss: Windows signals no watch of `HKEY_USERS` when a hive is
+//! unloaded. With no gain, a pass that a loss carried past a subkey holds the
+//! lost name, which the next pass does not.
 //!
 //! Written out rather than taken from `windows-registry`'s `Key::keys()`. That
 //! iterator ends on ANY non-zero `RegEnumKeyExW` status as if it were a normal
@@ -71,7 +75,7 @@ enum EnumEnd {
 pub(crate) struct SubkeyPass {
     names: Vec<String>,
     end: EnumEnd,
-    /// Why nobody can say whether the key changed while the pass ran.
+    /// Why nobody can say whether the key gained a subkey while the pass ran.
     unwatched: Option<std::io::Error>,
 }
 
@@ -81,7 +85,7 @@ pub(crate) struct SubkeyPass {
 pub(crate) struct Subkeys {
     pub(crate) names: Vec<String>,
     /// Why names may be missing, already warned of. `None`: the pass reached
-    /// end-of-list over a key known not to have changed.
+    /// end-of-list and passed over no subkey ([`subkey_names`]).
     pub(crate) cut: Option<std::io::Error>,
 }
 
@@ -206,11 +210,12 @@ fn read_subkey_name(key: &windows_registry::Key, index: u32, capacity: usize) ->
 #[cfg(target_os = "windows")]
 const NAME_CAPACITY: usize = 256;
 
-/// Every subkey name `key` holds, as of one moment: the pass is read again,
-/// with no limit, until `key` gained and lost no subkey while it ran. `key` is
-/// open for `KEY_NOTIFY` (`KEY_READ` includes it).
+/// Every subkey name `key` holds, as of one moment: it is read again, with no
+/// limit, until two passes in a row give the same names and `key` gained no
+/// subkey while they ran. `key` is open for `KEY_NOTIFY` (`KEY_READ` includes
+/// it).
 ///
-/// A key that cannot be watched is read once, and its pass counts as cut short.
+/// The pass over a key that cannot be watched counts as cut short.
 #[cfg(target_os = "windows")]
 pub(crate) fn subkey_names(key: &windows_registry::Key) -> SubkeyPass {
     unchanged_pass(key, |index, capacity| read_subkey_name(key, index, capacity))
@@ -222,9 +227,10 @@ fn unchanged_pass(key: &windows_registry::Key, mut read: impl FnMut(u32, usize) 
     loop {
         let watch = subkey_watch::SubkeyWatch::arm(key);
         let pass = enumerate_subkeys(NAME_CAPACITY, &mut read);
+        let again = enumerate_subkeys(NAME_CAPACITY, &mut read);
         match watch.and_then(|watch| watch.changed()) {
-            Ok(true) => {}
-            Ok(false) => return pass,
+            Ok(false) if pass.names == again.names => return pass,
+            Ok(_) => {}
             Err(error) => {
                 return SubkeyPass {
                     unwatched: Some(error),

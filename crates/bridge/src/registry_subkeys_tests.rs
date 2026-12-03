@@ -293,6 +293,50 @@ fn a_subkey_lost_and_another_gained_mid_pass_hide_no_other() {
 
 #[cfg(target_os = "windows")]
 #[skuld::test]
+fn a_subkey_gained_again_before_each_of_two_equal_passes_hides_no_other() {
+    // Both passes read "a", lose it and pass over "b". Only the watch tells them from a whole list.
+    let (_scratch, key) = scratch_with_children("equal");
+    let mut left = 2;
+
+    let pass = unchanged_pass(&key, |index, capacity| {
+        let loses = index == 0 && left > 0;
+        if loses {
+            left -= 1;
+            key.create("a").expect("create");
+        }
+        let answer = read_subkey_name(&key, index, capacity);
+        if loses {
+            key.remove_tree("a").expect("delete");
+        }
+        answer
+    });
+
+    assert_eq!(names(pass), ["b", "c"]);
+}
+
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn a_subkey_lost_mid_pass_without_a_signal_hides_no_other() {
+    // Windows signals no watch of HKEY_USERS when a hive is unloaded. With "a" gone after it was read, "b" moves to the
+    // index just read. The key that is watched stays as it is.
+    let (_scratch, key) = scratch_with_children("lost-unsignalled");
+    let mut held = vec!["a", "b", "c"];
+
+    let pass = unchanged_pass(&key, |index, _capacity| {
+        let answer = match held.get(index as usize) {
+            Some(name) => EnumAnswer::Name(name.to_string()),
+            None => EnumAnswer::End,
+        };
+        held.retain(|name| *name != "a");
+        answer
+    });
+
+    assert!(pass.unwatched.is_none(), "the key is watched: {pass:?}");
+    assert_eq!(names(pass), ["b", "c"]);
+}
+
+#[cfg(target_os = "windows")]
+#[skuld::test]
 fn a_subkey_gained_behind_the_reader_is_read() {
     let (_scratch, key) = scratch_with_children("gained");
     let mut first = true;

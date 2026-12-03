@@ -36,9 +36,9 @@ fn a_lost_and_a_gained_subkey_each_change_the_key() {
     assert!(watch.changed().expect("read"), "a subkey was created");
 }
 
-/// What a pass over `HKEY_USERS` rests on: a hive that is loaded or unloaded changes it.
+/// What a pass over `HKEY_USERS` rests on: a hive that is loaded changes it. One that is unloaded does not.
 #[skuld::test(labels = [TUN], serial = TUN)]
-fn a_hive_loaded_and_a_hive_unloaded_each_change_hkey_users() {
+fn a_hive_loaded_changes_hkey_users() {
     let (scratch, key) = ScratchKey::created(AREA, "hive");
     key.create("child").expect("create");
     let folder = tempfile::tempdir().expect("a folder for the hive file");
@@ -54,12 +54,6 @@ fn a_hive_loaded_and_a_hive_unloaded_each_change_hkey_users() {
     let _unload = Unload(&hive);
     assert!(USERS.open(&name).is_ok(), "the hive is loaded");
     assert!(watch.changed().expect("read"), "a hive was loaded");
-
-    let users = users_by_own_handle();
-    let watch = clear_watch(&users);
-    reg(&["unload", &hive]);
-    assert!(USERS.open(&name).is_err(), "the hive is unloaded");
-    assert!(watch.changed().expect("read"), "a hive was unloaded");
 }
 
 /// `HKEY_USERS` by a handle nothing has watched: on one that was, Windows reports a change from before the watch, and
@@ -83,7 +77,7 @@ fn clear_watch(users: &Key) -> SubkeyWatch {
     }
 }
 
-/// Unloads the hive of a test that failed before it did.
+/// Unloads the hive when the test ends.
 struct Unload<'a>(&'a str);
 
 impl Drop for Unload<'_> {

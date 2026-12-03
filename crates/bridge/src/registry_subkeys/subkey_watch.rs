@@ -1,4 +1,4 @@
-//! Whether a registry key gained or lost a subkey since a given moment.
+//! Whether a registry key gained a subkey since a given moment.
 
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -11,6 +11,9 @@ use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows_registry::Key;
 
 /// A change notification on one key, not its subtree.
+///
+/// A gained subkey changes the key. A lost one does too, but not on
+/// `HKEY_USERS`: Windows signals the load of a hive there and not its unload.
 pub(super) struct SubkeyWatch {
     /// Signalled by Windows, and never reset, once the key changed.
     changed: OwnedHandle,
