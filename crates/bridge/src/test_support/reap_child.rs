@@ -40,10 +40,11 @@ pub fn maybe_run() {
 fn run_echo() -> ! {
     let addr = std::env::var(CONTROL_ENV).expect("control address env");
     let mut conn = TcpStream::connect(addr).expect("dial control listener");
+    // Before the readiness byte, after which a test may deny this process access to itself, and the clone needs it.
+    let mut reader = BufReader::new(conn.try_clone().expect("clone control stream"));
     conn.write_all(b"+").expect("write readiness byte");
     conn.flush().expect("flush readiness byte");
 
-    let mut reader = BufReader::new(conn.try_clone().expect("clone control stream"));
     loop {
         let mut line = String::new();
         match reader.read_line(&mut line) {
