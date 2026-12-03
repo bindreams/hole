@@ -170,7 +170,7 @@ fn terminate(pid: u32, held: &OwnedHandle) -> io::Result<()> {
 }
 
 /// Opens process `pid` to end it and ends it, each failure named for its call.
-fn end_process(pid: u32) -> Result<(), ScmCallError> {
+pub(super) fn end_process(pid: u32) -> Result<(), ScmCallError> {
     // The held handle has no terminate right; asking for it there would turn a refusal into "not the service's".
     // SAFETY: plain FFI call; no pointer is passed.
     let handle = unsafe { OpenProcess(RETIREMENT_TERMINATE_ACCESS, false, pid) }

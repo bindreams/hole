@@ -27,14 +27,14 @@ fn listing_of(pids: &[u32]) -> io::Result<Vec<ProcessListEntry>> {
     Ok(listed)
 }
 
-/// A pass over `image` and its leftovers, of the processes `list` lists.
+/// A pass over `image` and its leftovers, of the processes `list` lists, on a machine with no `HoleBridge` service.
 fn pass(
     image: &Path,
     limit: Duration,
     list: impl FnMut() -> io::Result<Vec<ProcessListEntry>>,
 ) -> Result<EndReport, EndProcessesError> {
     let (files, failures) = image_files(image).expect("open the image");
-    end_listed(&files, failures, limit, list)
+    end_listed(&files, failures, limit, list, || Ok(None))
 }
 
 /// The processes `got` reports as failures, by id and kind.
@@ -108,23 +108,105 @@ fn a_process_that_does_not_finish_exiting_is_reported_when_the_limit_passes() {
     }
 }
 
-/// A process listed only once the limit has passed is reported, and not ended: the pass returns.
+/// A wait that runs out does not end the pass: the processes of one more list are dealt with, and reported.
 #[skuld::test]
-fn a_process_first_listed_after_the_limit_is_reported() {
+fn a_process_first_listed_after_a_wait_ran_out_is_reported_too() {
     let dir = tempfile::tempdir().unwrap();
     let image = hole_exe(dir.path());
-    let mut first = EchoChild::spawn_from(&hole_exe(&dir.path().join("elsewhere")));
-    let mut later = EchoChild::spawn_from(&image);
-    let (first_pid, later_pid) = (first.pid(), later.pid());
-    let mut lists = vec![vec![first_pid, later_pid], vec![first_pid]];
+    let mut children = [EchoChild::spawn_from(&image), EchoChild::spawn_from(&image)];
+    let holds = children.each_mut().map(EchoChild::terminate_and_hold_exit);
+    let [first, later] = children.each_ref().map(EchoChild::pid);
+    let mut lists = vec![vec![first, later], vec![first]];
 
     let got = pass(&image, Duration::ZERO, || {
         listing_of(&lists.pop().expect("a list read after the last one stated"))
     });
 
-    assert_eq!(failed(&got), [(later_pid, "still running")]);
-    assert!(later.release_and_wait().success());
-    assert!(first.release_and_wait().success());
+    assert_eq!(failed(&got), [(first, "still running"), (later, "still running")]);
+    drop(holds);
+    // The later child first: a child holds the control sockets of those spawned before it.
+    for child in children.iter_mut().rev() {
+        child.release_and_wait();
+    }
+}
+
+/// A process listed only once the limit has passed is dealt with as any other, without a wait, and no list is read
+/// after that one.
+#[skuld::test]
+fn a_process_first_listed_after_the_limit_is_asked_and_ended() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = hole_exe(dir.path());
+    let mut namesake = EchoChild::spawn_from(&hole_exe(&dir.path().join("elsewhere")));
+    let mut later_namesake = EchoChild::spawn_from(&dir.path().join("elsewhere").join("hole.exe"));
+    let mut later = EchoChild::spawn_from(&image);
+    let pids = [namesake.pid(), later_namesake.pid(), later.pid()];
+    let mut lists = vec![pids.to_vec(), vec![pids[0]]];
+
+    let got = pass(&image, Duration::ZERO, || {
+        listing_of(&lists.pop().expect("a list read after the last one stated"))
+    });
+
+    assert!(!later.release_and_wait().success(), "it was not ended: {got:?}");
+    assert!(later_namesake.release_and_wait().success(), "{got:?}");
+    assert!(namesake.release_and_wait().success(), "{got:?}");
+    // Nothing waits for its exit, so it may or may not be over when it is looked at.
+    match &got {
+        Ok(report) => assert_eq!(report.exited, 1),
+        Err(_) => assert_eq!(failed(&got), [(pids[2], "still running")]),
+    }
+}
+
+/// A service process started before the service had its SID carries none. The SCM still names it.
+#[skuld::test]
+fn a_process_the_scm_names_as_the_service_s_is_left_running_and_reported() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = hole_exe(dir.path());
+    let mut service = EchoChild::spawn_from(&image);
+    let mut running = EchoChild::spawn_from(&image);
+    let (service_pid, running_pid) = (service.pid(), running.pid());
+    let (files, failures) = image_files(&image).expect("open the image");
+
+    let got = end_listed(
+        &files,
+        failures,
+        EXIT_LIMIT,
+        || listing_of(&[service_pid, running_pid]),
+        || Ok(Some(service_pid)),
+    );
+
+    assert!(
+        !running.release_and_wait().success(),
+        "the other was not ended: {got:?}"
+    );
+    assert!(service.release_and_wait().success(), "the service was ended: {got:?}");
+    assert_eq!(
+        got.expect("the pass"),
+        EndReport {
+            exited: 1,
+            services_left: vec![service_pid],
+        }
+    );
+}
+
+/// A process that may be the service's is not ended.
+#[skuld::test]
+fn a_process_is_reported_and_not_ended_if_the_scm_cannot_be_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = hole_exe(dir.path());
+    let mut running = EchoChild::spawn_from(&image);
+    let pid = running.pid();
+    let (files, failures) = image_files(&image).expect("open the image");
+
+    let got = end_listed(
+        &files,
+        failures,
+        EXIT_LIMIT,
+        || listing_of(&[pid]),
+        || Err(io::Error::other("the SCM refused")),
+    );
+
+    assert!(running.release_and_wait().success(), "it was ended: {got:?}");
+    assert_eq!(failed(&got), [(pid, "ask")]);
 }
 
 /// The system gives the id of a process that has exited to another one, which the pass must not take for it.
@@ -194,6 +276,33 @@ fn a_process_that_cannot_be_opened_asked_or_ended_is_reported_and_the_others_are
     assert_eq!(
         reported,
         [(refused[0], "ask"), (refused[1], "ask"), (refused[2], "end")]
+    );
+}
+
+/// The service's process is told from the SCM's id of it even if it does not say which file it runs.
+#[skuld::test]
+fn a_process_that_cannot_be_asked_is_left_running_if_the_scm_names_it_as_the_service_s() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = hole_exe(dir.path());
+    let mut service = EchoChild::spawn_from(&image);
+    set_process_dacl(&service, HELD_BUT_NOT_ASKED);
+    let pid = service.pid();
+    let (files, failures) = image_files(&image).expect("open the image");
+
+    let got = util::dir::testing::as_unprivileged_thread(|| {
+        // SAFETY: plain FFI call.
+        let opened = unsafe { OpenProcess(IMAGE_QUERY_ACCESS, false, pid) };
+        assert!(opened.is_err(), "precondition: the process refuses to be asked");
+        end_listed(&files, failures, EXIT_LIMIT, || listing_of(&[pid]), || Ok(Some(pid)))
+    });
+
+    assert!(service.release_and_wait().success(), "the service was ended: {got:?}");
+    assert_eq!(
+        got.expect("the pass"),
+        EndReport {
+            exited: 0,
+            services_left: vec![pid],
+        }
     );
 }
 
