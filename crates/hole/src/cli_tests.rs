@@ -1672,46 +1672,25 @@ fn grant_access_exits_1_when_the_refresh_failed_and_the_send_failed() {
     );
 }
 
-/// Each failure's line says how far the pass got: a pass that went on to the end ended what it could, one that failed
-/// before it ended any could not end them, and one whose wait failed after it ended them says so.
+/// Each failure's line says how far the pass got: one that could not open the image ended nothing.
 #[cfg(target_os = "windows")]
 #[skuld::test]
 fn end_processes_says_how_far_the_pass_got() {
-    use hole_bridge::platform::os::{EndProcessesError, LeftoverFailure, Unfinished};
-    let failed = || std::io::Error::other("refused");
-    let table = [
-        (
-            EndProcessesError::Unfinished(Unfinished {
-                leftovers: vec![LeftoverFailure::List(failed())],
-                ..Unfinished::default()
-            }),
-            "ended what it could of the processes running this executable; ",
-        ),
-        (
-            EndProcessesError::Image(failed()),
-            "could not end the processes running this executable: ",
-        ),
-        (
-            EndProcessesError::Session(failed()),
-            "could not end the processes running this executable: ",
-        ),
-        (
-            EndProcessesError::Scan {
-                error: failed(),
-                left: Unfinished::default(),
-            },
-            "could not end the processes running this executable: ",
-        ),
-        (
-            EndProcessesError::Wait {
-                error: failed(),
-                left: Unfinished::default(),
-            },
-            "could not wait for the processes running this executable to exit: ",
-        ),
-    ];
-    for (error, prefix) in table {
-        let line = end_processes_failure(&error);
-        assert!(line.starts_with(prefix), "{error:?}: {line}");
-    }
+    use hole_bridge::platform::os::{EndFailure, EndProcessesError, ProcessFailure};
+    let unfinished = EndProcessesError::Unfinished(vec![
+        EndFailure::List(std::io::Error::other("refused")),
+        EndFailure::Process {
+            pid: 1234,
+            failure: ProcessFailure::StillRunning,
+        },
+    ]);
+    assert_eq!(
+        end_processes_failure(&unfinished),
+        "ended what it could of the processes running this executable; the processes could not be listed: refused; \
+         process 1234 was still running when the time limit passed"
+    );
+    assert_eq!(
+        end_processes_failure(&EndProcessesError::Image(std::io::Error::other("refused"))),
+        "could not end the processes running this executable: the image could not be opened: refused"
+    );
 }

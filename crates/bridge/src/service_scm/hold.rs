@@ -1,5 +1,4 @@
-//! Holding processes so their exit can be awaited: those a service shows, or
-//! those a scan finds wanted.
+//! Holding the processes a service shows, so their exit can be awaited.
 //!
 //! The SCM reports a service STOPPED before its process has exited, and
 //! `dwProcessId` is 0 once it has, so a process is opened while the service
@@ -11,7 +10,7 @@ use std::io;
 
 use tracing::warn;
 
-use super::call_error::{win32_call_error, Win32Call, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER};
+use super::call_error::{scm_call_error, ScmCall, ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER};
 use super::scan::{scan, ListedProcess, ProcessEnumerator, ScanFinding, ScanResult, Undetermined};
 use super::{Observed, ReportedPid};
 
@@ -68,19 +67,14 @@ pub struct Look {
 pub enum Opened<P> {
     /// No process has that id.
     NoSuchProcess,
-    /// A live process that is not one of those wanted (for a service, its
-    /// token lacks the service SID), or the basis says a refusal to read it is
-    /// a stranger's. The source closes it before returning this, so it is never
-    /// held.
-    NotWanted,
-    /// A live process proven one of those wanted: for a service, by its token.
-    Wanted(P),
-    /// A process whose exit has begun and that can no longer be told: it may be
-    /// one of those wanted. Only a scan over a file's users
-    /// ([`Basis::FileUser`]) answers this.
-    Exiting(P),
-    /// A process of a scan that failed in a way the [`Basis::Scanned`] or
-    /// [`Basis::FileUser`] table does not decide ([`Verdict::Undetermined`]).
+    /// A live process that is not the service's: its token lacks the service
+    /// SID, or the basis says a refusal to read it is a stranger's. The source
+    /// closes it before returning this, so it is never held.
+    NotTheService,
+    /// A live process of the service, proven by its token.
+    Service(P),
+    /// A process of a host-wide scan that failed in a way the
+    /// [`Basis::Scanned`] table does not decide ([`Verdict::Undetermined`]).
     /// Never the answer for an id the SCM named.
     Undetermined { code: Option<u32> },
 }
@@ -92,10 +86,10 @@ impl<P> Opened<P> {
     pub fn of_failure(basis: Basis, error: io::Error) -> io::Result<Opened<P>> {
         match basis.verdict(ProbeFailure::of_error(&error)) {
             Verdict::Gone => Ok(Opened::NoSuchProcess),
-            Verdict::NotOurs => Ok(Opened::NotWanted),
+            Verdict::NotOurs => Ok(Opened::NotTheService),
             Verdict::Fatal => Err(error),
             Verdict::Undetermined => Ok(Opened::Undetermined {
-                code: win32_call_error(&error).map(|typed| typed.code),
+                code: scm_call_error(&error).map(|typed| typed.code),
             }),
         }
     }
@@ -107,23 +101,23 @@ impl<P> Opened<P> {
 pub enum ProbeFailure {
     /// `OpenProcess` found no process with the id.
     NoSuchProcess,
-    /// The caller may not open or read the process.
+    /// The caller may not open the process or read its token.
     AccessDenied,
     /// Any other code.
     Other,
 }
 
 impl ProbeFailure {
-    /// The kind `error` is. Only a typed [`Win32CallError`](super::call_error::Win32CallError)
+    /// The kind `error` is. Only a typed [`ScmCallError`](super::call_error::ScmCallError)
     /// carries the call, and `ERROR_INVALID_PARAMETER` is a missing process
     /// only from `OpenProcess`: from a call on a handle already open it is
     /// not.
     pub fn of_error(error: &io::Error) -> Self {
-        let Some(typed) = win32_call_error(error) else {
+        let Some(typed) = scm_call_error(error) else {
             return ProbeFailure::Other;
         };
         match (typed.call, typed.code) {
-            (Win32Call::OpenProcess, ERROR_INVALID_PARAMETER) => ProbeFailure::NoSuchProcess,
+            (ScmCall::OpenProcess, ERROR_INVALID_PARAMETER) => ProbeFailure::NoSuchProcess,
             (_, ERROR_ACCESS_DENIED) => ProbeFailure::AccessDenied,
             _ => ProbeFailure::Other,
         }
@@ -140,18 +134,15 @@ pub enum Basis {
     /// The id came from listing every process on the host: there is no prior
     /// that it is the service's.
     Scanned,
-    /// The Restart Manager named the id as a process using a file: it runs the
-    /// file or holds it open, so a refusal is not a stranger's to pass over.
-    FileUser,
 }
 
-/// What a failed probe means for the question "is this a wanted process, and
-/// is it alive".
+/// What a failed probe means for the question "is this the service's
+/// process, and is it alive".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Verdict {
     /// There is no such process.
     Gone,
-    /// There is a process and it is not a wanted one.
+    /// There is a process and it is not the service's.
     NotOurs,
     /// A process the retirement cannot let go of cannot be probed: the
     /// retirement fails.
@@ -164,7 +155,7 @@ pub enum Verdict {
 impl Basis {
     /// The one table from a failed probe to what is done about it. It is
     /// derived from the documented error kinds; the whole-host probe
-    /// (`--scan-sid`) is what confirms the service's rows.
+    /// (`--scan-sid`) is what confirms the rows.
     ///
     /// - Named, valid id (RUNNING): the SCM holds the service's process while
     ///   it reports it, so the id is not a stranger's; a process that cannot
@@ -175,8 +166,6 @@ impl Basis {
     ///   and fatal.
     /// - Scanned: a denial is a process of another principal; any other code
     ///   proves nothing either way and is reported.
-    /// - FileUser: the process uses the file, so neither a denial nor any other
-    ///   code says it does not run it; both are reported.
     ///
     /// A missing process is [`Verdict::Gone`] on every basis.
     ///
@@ -204,11 +193,6 @@ impl Basis {
                 ProbeFailure::AccessDenied => Verdict::NotOurs,
                 ProbeFailure::Other => Verdict::Undetermined,
             },
-            Basis::FileUser => match failure {
-                ProbeFailure::NoSuchProcess => Verdict::Gone,
-                ProbeFailure::AccessDenied => Verdict::Undetermined,
-                ProbeFailure::Other => Verdict::Undetermined,
-            },
         }
     }
 
@@ -220,7 +204,6 @@ impl Basis {
             Basis::Named(ReportedPid::MayBeInvalid) => false,
             Basis::Named(ReportedPid::Never) => false,
             Basis::Scanned => false,
-            Basis::FileUser => false,
         }
     }
 }
@@ -239,7 +222,7 @@ pub enum Named {
     /// A live process has the id and it is not the service's. It is not held
     /// and is never waited on; whether anything of the service is left is not
     /// known from it.
-    NotWanted,
+    NotTheService,
 }
 
 impl Named {
@@ -266,7 +249,7 @@ impl Named {
                     ProcessFate::Unheld
                 }
             }
-            Named::NotWanted => ProcessFate::Unheld,
+            Named::NotTheService => ProcessFate::Unheld,
         })
     }
 }
@@ -313,9 +296,6 @@ enum Origin {
     /// bridge left, a cutover child left suspended. The SCM never named it, so
     /// no Stop is on its way to it.
     Scanned,
-    /// A scan found it exiting and could no longer tell what it is. It needs no
-    /// end, so it is only waited on.
-    Exiting,
 }
 
 impl Origin {
@@ -338,8 +318,6 @@ impl Origin {
             Origin::Claimed => Origin::Claimed,
             Origin::Scanned if settles => Origin::Named,
             Origin::Scanned => Origin::Scanned,
-            Origin::Exiting if settles => Origin::Named,
-            Origin::Exiting => Origin::Exiting,
         }
     }
 
@@ -350,17 +328,6 @@ impl Origin {
             Origin::Named => false,
             Origin::Claimed => true,
             Origin::Scanned => true,
-            Origin::Exiting => false,
-        }
-    }
-
-    /// Whether a process held this way was proven one of those wanted.
-    fn is_proven(self) -> bool {
-        match self {
-            Origin::Named => true,
-            Origin::Claimed => true,
-            Origin::Scanned => true,
-            Origin::Exiting => false,
         }
     }
 }
@@ -373,30 +340,9 @@ struct Held<P> {
     origin: Origin,
 }
 
-/// A process a wait could not end, and why.
-#[derive(Debug, thiserror::Error)]
-#[error("{pid} ({error})")]
-pub struct Refusal {
-    pub pid: u32,
-    pub error: io::Error,
-}
-
-/// The processes a wait could not end, which it left running.
-#[derive(Debug, thiserror::Error)]
-#[error("{}", described(.0))]
-pub struct Refusals(pub Vec<Refusal>);
-
-fn described(refusals: &[Refusal]) -> String {
-    let each: Vec<String> = refusals.iter().map(ToString::to_string).collect();
-    each.join(", ")
-}
-
 /// The processes held so far.
 pub struct ProcessHolds<P> {
     held: Vec<Held<P>>,
-    /// The processes that refused their end, still held so their ids are not
-    /// reused, and neither waited on nor held again ([`refuse`](Self::refuse)).
-    refused: Vec<(Held<P>, io::Error)>,
     /// The processes the last scan found gone or exited at their probe, which
     /// the next scan does not call vanished again ([`scan`]).
     vanished: Vec<ListedProcess>,
@@ -406,21 +352,15 @@ impl<P> Default for ProcessHolds<P> {
     fn default() -> Self {
         Self {
             held: Vec::new(),
-            refused: Vec::new(),
             vanished: Vec::new(),
         }
     }
 }
 
 impl<P> ProcessHolds<P> {
-    /// The held processes, but those that refused their end.
+    /// The held processes.
     pub fn processes(&self) -> impl Iterator<Item = &P> {
         self.held.iter().map(|held| &held.process)
-    }
-
-    /// How many of the [`processes`](Self::processes) were proven wanted.
-    pub fn proven(&self) -> usize {
-        self.held.iter().filter(|held| held.origin.is_proven()).count()
     }
 
     /// The orphans, with their ids: the held processes the STOPPED wait ends,
@@ -432,51 +372,6 @@ impl<P> ProcessHolds<P> {
             .iter()
             .filter(|held| held.origin.is_terminated_at_stopped())
             .map(|held| (held.pid, &held.process))
-    }
-
-    /// Records that held process `pid` refused its end with `error`. It is
-    /// waited on no more, a scan that finds it alive finds nothing to wait for
-    /// in it, and it is reported by [`take_refusals`](Self::take_refusals).
-    pub fn refuse(&mut self, pid: u32, error: io::Error) {
-        let at = self
-            .held
-            .iter()
-            .position(|held| held.pid == pid)
-            .expect("only a held process is ended, so only a held one refuses");
-        let held = self.held.remove(at);
-        self.refused.push((held, error));
-    }
-
-    /// The refusals of the processes the last scan did not see exit, taken once
-    /// the wait is over.
-    pub fn take_refusals(&mut self) -> Vec<Refusal> {
-        std::mem::take(&mut self.refused)
-            .into_iter()
-            .map(|(held, error)| Refusal { pid: held.pid, error })
-            .collect()
-    }
-
-    /// Lets go of the refused processes that have exited, by `has_exited` on
-    /// each, and says whether there was one. One whose exit cannot be read may
-    /// still run, and is kept.
-    fn drop_exited_refusals(&mut self, mut has_exited: impl FnMut(&P) -> io::Result<bool>) -> bool {
-        let before = self.refused.len();
-        self.refused.retain(|(held, _)| match has_exited(&held.process) {
-            Ok(exited) => !exited,
-            Err(error) => {
-                warn!(
-                    pid = held.pid,
-                    error = &error as &dyn std::error::Error,
-                    "whether a process that refused its end has exited could not be read"
-                );
-                true
-            }
-        });
-        self.refused.len() < before
-    }
-
-    fn has_refused(&self, pid: u32) -> bool {
-        self.refused.iter().any(|(held, _)| held.pid == pid)
     }
 
     /// Read the service and hold the process it names.
@@ -501,7 +396,7 @@ impl<P> ProcessHolds<P> {
     /// is dropped and the second look is acted on as a first one, so a service
     /// that keeps changing is followed, one pass per real change, with no count.
     /// A process that fails the SID check is dropped the same way and reported
-    /// as [`Named::NotWanted`]; it is never held, unless the first look's id
+    /// as [`Named::NotTheService`]; it is never held, unless the first look's id
     /// may not be valid and the second names it in a state whose id is: it is
     /// then opened again under the second look's claim, the valid one, where a
     /// refusal is fatal ([`ReportedPid::rejection_stands_under`], [`Basis::verdict`]).
@@ -535,13 +430,10 @@ impl<P> ProcessHolds<P> {
                         named: Named::NoSuchProcess,
                     });
                 }
-                Opened::NotWanted => None,
-                Opened::Wanted(process) => Some(process),
+                Opened::NotTheService => None,
+                Opened::Service(process) => Some(process),
                 Opened::Undetermined { .. } => {
                     unreachable!("an id the SCM named is never undetermined: Basis::verdict gives that only to a scan")
-                }
-                Opened::Exiting(_) => {
-                    unreachable!("a process the SCM named is told by its token, which an exit does not take from it")
                 }
             };
             let again = source.read()?;
@@ -581,7 +473,7 @@ impl<P> ProcessHolds<P> {
                             "the process the SCM names does not carry the service SID: it will not be waited on"
                         );
                     }
-                    Named::NotWanted
+                    Named::NotTheService
                 }
             };
             return Ok(Hold { reading: again, named });
@@ -618,7 +510,7 @@ impl<P> ProcessHolds<P> {
             observed: reading.observed,
             fate,
             held_alive,
-            ever_held: !self.held.is_empty() || !self.refused.is_empty(),
+            ever_held: !self.held.is_empty(),
         })
     }
 
@@ -634,36 +526,27 @@ impl<P> ProcessHolds<P> {
     }
 
     /// Hold `process`, the process `pid` a scan found, unless it is held
-    /// already or refused its end; the redundant handle is dropped, and a
-    /// process the SCM named stays the service's.
+    /// already; the redundant handle is dropped, and a process the SCM named
+    /// stays the service's.
     pub fn adopt(&mut self, pid: u32, process: P) {
-        self.adopt_as(pid, process, Origin::Scanned);
-    }
-
-    fn adopt_as(&mut self, pid: u32, process: P, origin: Origin) {
-        if self.held.iter().all(|held| held.pid != pid) && !self.has_refused(pid) {
-            self.held.push(Held { pid, process, origin });
+        if self.held.iter().all(|held| held.pid != pid) {
+            self.held.push(Held {
+                pid,
+                process,
+                origin: Origin::Scanned,
+            });
         }
     }
 
-    /// Hold every live process `enumerator` finds wanted, or already exiting, so
-    /// the next [`look`](Self::look) shows it alive. Says what the scan itself found
-    /// ([`ScanFinding`]), which the holds cannot: a process that exited between
-    /// its probe and the next look is no longer held alive. A process that
-    /// refused its end is no process the scan finds alive; one seen to exit
-    /// after the listing may have started another, like a vanished one.
+    /// Hold every live process `enumerator` finds carrying the service's
+    /// token, so the next [`look`](Self::look) shows it alive. Says what the
+    /// scan itself found ([`ScanFinding`]), which the holds cannot: a process
+    /// that exited between its probe and the next look is no longer held alive.
     pub fn hold_scanned<E: ProcessEnumerator<Process = P>>(&mut self, enumerator: &mut E) -> io::Result<Scanned> {
-        self.drop_exited_refusals(|process| enumerator.has_exited(process));
-        let mut result = scan(enumerator, &self.vanished)?;
-        result.alive.retain(|(pid, _)| !self.has_refused(*pid));
-        result.exiting.retain(|(pid, _)| !self.has_refused(*pid));
-        let mut finding = result.finding();
-        if finding.ends_the_wait() && self.drop_exited_refusals(|process| enumerator.has_exited(process)) {
-            finding = ScanFinding::Vanished;
-        }
+        let result = scan(enumerator, &self.vanished)?;
+        let finding = result.finding();
         let ScanResult {
             alive,
-            exiting,
             undetermined,
             unprobeable,
             ..
@@ -671,9 +554,6 @@ impl<P> ProcessHolds<P> {
         self.vanished = unprobeable;
         for (pid, process) in alive {
             self.adopt(pid, process);
-        }
-        for (pid, process) in exiting {
-            self.adopt_as(pid, process, Origin::Exiting);
         }
         Ok(Scanned { finding, undetermined })
     }
@@ -684,8 +564,7 @@ impl<P> ProcessHolds<P> {
 pub struct Scanned {
     pub finding: ScanFinding,
     /// The processes the scan could not decide, each already warned of by the
-    /// scan. The service's wait passes over them; the uninstall's pass over an
-    /// image fails on them.
+    /// scan. No wait reads this list.
     pub undetermined: Vec<Undetermined>,
 }
 

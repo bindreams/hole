@@ -13,7 +13,7 @@ use super::repair_session::READ_ACCESS;
 use super::retire_session::read_start_type;
 use super::{open_error_is_absent, scm_failure, SERVICE_NAME};
 use crate::disable_record::{ChangeKey, ChangeMark, Changer, RecordKey};
-use crate::service_scm::call_error::Win32Call;
+use crate::service_scm::call_error::ScmCall;
 use crate::service_scm::retire::StartRead;
 use crate::service_start::StartType;
 
@@ -29,7 +29,7 @@ impl StatusSession {
     /// Opens the service for reading, or `None` when the SCM has no entry.
     pub(super) fn open() -> io::Result<Option<Self>> {
         let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
-            .map_err(|e| scm_failure(Win32Call::OpenScManager, e))?;
+            .map_err(|e| scm_failure(ScmCall::OpenScManager, e))?;
         match manager.open_service(SERVICE_NAME, READ_ACCESS) {
             Ok(service) => Ok(Some(Self {
                 service,
@@ -37,7 +37,7 @@ impl StatusSession {
                 mark: ChangeKey::service(),
             })),
             Err(e) if open_error_is_absent(&e) => Ok(None),
-            Err(e) => Err(scm_failure(Win32Call::OpenService, e)),
+            Err(e) => Err(scm_failure(ScmCall::OpenService, e)),
         }
     }
 }

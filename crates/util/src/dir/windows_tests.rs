@@ -1,5 +1,5 @@
 use super::*;
-use crate::dir::testing::{own, plant_link, user_dir, Denied, SystemScratch};
+use crate::dir::testing::{own, plant_link, user_dir, AddDenied, SystemScratch};
 use crate::dir::{Dir, ReadDir};
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::PathBuf;
@@ -234,7 +234,7 @@ fn a_folder_that_can_only_be_read_is_read_from() {
     // A machine that tightened the ACL of `%ProgramData%\hole\logs` still lets the GUI read the update marker there.
     let tmp = tempfile::tempdir().unwrap();
     std::fs::write(tmp.path().join("state.json"), b"{}").unwrap();
-    let _denied = Denied::adding(tmp.path());
+    let _denied = AddDenied::to(tmp.path());
 
     let read = ReadDir::open(tmp.path()).and_then(|dir| dir.read_vouched("state.json".as_ref()));
 

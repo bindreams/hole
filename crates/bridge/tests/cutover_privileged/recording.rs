@@ -152,10 +152,6 @@ impl<S: ServiceSession> StopActor for Recording<'_, S> {
         self.record(Event::HoldScanned);
         self.inner.hold_scanned()
     }
-
-    fn take_refusals(&mut self) -> Vec<hole_bridge::service_scm::hold::Refusal> {
-        self.inner.take_refusals()
-    }
 }
 
 impl<S: ServiceSession> StartConfig for Recording<'_, S> {
@@ -398,9 +394,5 @@ impl<W: Survivors> Survivors for RecordingSurvivors<'_, W> {
     fn await_exits(&mut self) -> std::io::Result<()> {
         (self.hook)(&SurvivorEvent::AwaitExits);
         self.inner.await_exits()
-    }
-
-    fn take_refusals(&mut self) -> Vec<hole_bridge::service_scm::hold::Refusal> {
-        self.inner.take_refusals()
     }
 }

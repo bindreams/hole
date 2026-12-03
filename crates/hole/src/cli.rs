@@ -592,7 +592,7 @@ fn handle_end_processes() -> i32 {
             return 1;
         }
     };
-    let report = match hole_bridge::platform::os::end_processes_running(&exe) {
+    let report = match hole_bridge::platform::os::end_processes_running(&exe, hole_bridge::platform::os::EXIT_LIMIT) {
         Ok(report) => report,
         Err(e) => {
             cli_log!(error, "{}{}", end_processes_failure(&e), elevation_hint());
@@ -609,7 +609,7 @@ fn handle_end_processes() -> i32 {
     };
     cli_log!(
         info,
-        "{exited}; process ids of the services using it, not ended: {services}"
+        "{exited}; process ids of the service running it, not ended: {services}"
     );
     0
 }
@@ -620,11 +620,6 @@ fn end_processes_failure(e: &hole_bridge::platform::os::EndProcessesError) -> St
     use hole_bridge::platform::os::EndProcessesError;
     match e {
         EndProcessesError::Image(_) => format!("could not end the processes running this executable: {e}"),
-        EndProcessesError::Session(_) => format!("could not end the processes running this executable: {e}"),
-        EndProcessesError::Scan { .. } => format!("could not end the processes running this executable: {e}"),
-        EndProcessesError::Wait { .. } => {
-            format!("could not wait for the processes running this executable to exit: {e}")
-        }
         EndProcessesError::Unfinished(_) => {
             format!("ended what it could of the processes running this executable; {e}")
         }

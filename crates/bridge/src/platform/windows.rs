@@ -15,7 +15,7 @@ use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
 use crate::disable_record::{DisabledBy, DisabledState};
 use crate::service_ctrl::{self, Control, ControlResult, StatusHandle};
-use crate::service_scm::call_error::{ServiceGone, Win32Call};
+use crate::service_scm::call_error::{ScmCall, ServiceGone};
 use crate::service_scm::repair;
 use crate::service_scm::retire::{retire_over, Disposition};
 use crate::service_start::{InstallStart, RepairStep};
@@ -41,7 +41,9 @@ use status_session::StatusSession;
 mod image_processes;
 #[path = "windows/leftovers.rs"]
 mod leftovers;
-pub use image_processes::{end_processes_running, EndProcessesError, EndReport, Unfinished};
+pub use image_processes::{
+    end_processes_running, EndFailure, EndProcessesError, EndReport, ProcessFailure, EXIT_LIMIT,
+};
 pub use leftovers::LeftoverFailure;
 #[path = "windows/process_access.rs"]
 pub mod process_access;
@@ -119,14 +121,14 @@ pub fn run(socket_path: &Path, state_dir: &Path, log_dir: &Path, version: &str) 
     LOG_DIR_OVERRIDE.set(log_dir.to_owned()).ok();
     VERSION_OVERRIDE.set(version.to_owned()).ok();
     service_dispatcher::start(SERVICE_NAME, ffi_service_main)
-        .map_err(|e| scm_failure(Win32Call::StartServiceCtrlDispatcher, e))
+        .map_err(|e| scm_failure(ScmCall::StartServiceCtrlDispatcher, e))
 }
 
 /// `error`, which a `windows_service` call returned, as `call`'s typed failure.
 /// `windows_service::Error::Winapi` displays only as "IO error in winapi call",
 /// keeping the OS error as its source, so a failure that reaches a log through
 /// `{e}` loses both the call and the Win32 code unless it is re-typed here.
-fn scm_failure(call: Win32Call, error: windows_service::Error) -> std::io::Error {
+fn scm_failure(call: ScmCall, error: windows_service::Error) -> std::io::Error {
     match error {
         windows_service::Error::Winapi(os) => call.failed_with(&os),
         other => std::io::Error::other(format!("{} failed: {other}", call.name())),
@@ -488,7 +490,7 @@ fn sweep_marker_then_ready_with<S: FnOnce(), R: FnOnce() -> std::io::Result<()>>
     report_running()
 }
 
-/// The live binary whose rename-away leftovers the sweep removes.
+/// The live binary: the sweep removes its rename-away leftovers, and the uninstall ends the processes named after it.
 const LIVE_BINARY: &str = "hole.exe";
 
 /// Sweep `hole.exe.old-*` leftovers from the install dir. The cutover swap renames
@@ -570,7 +572,7 @@ pub fn install_as(binary_path: &Path, start: InstallStart) -> std::io::Result<()
         None::<&str>,
         ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
     )
-    .map_err(|e| scm_failure(Win32Call::OpenScManager, e))?;
+    .map_err(|e| scm_failure(ScmCall::OpenScManager, e))?;
 
     let log_dir = service_log_dir();
     let state_dir = crate::cutover::service_state_dir();
@@ -635,7 +637,7 @@ impl registration::NewServiceSteps for NewService<'_> {
     fn create(&mut self) -> std::io::Result<Self::Service> {
         self.manager
             .create_service(self.info, ServiceAccess::CHANGE_CONFIG | ServiceAccess::START)
-            .map_err(|e| scm_failure(Win32Call::CreateService, e))
+            .map_err(|e| scm_failure(ScmCall::CreateService, e))
     }
 
     /// The registration made a key with no change mark: it is marked before any
@@ -687,7 +689,7 @@ fn apply_failure_actions(service: &windows_service::service::Service) -> std::io
     service
         .update_failure_actions(restart_failure_actions())
         .and_then(|()| service.set_failure_actions_on_non_crash_failures(true))
-        .map_err(|e| scm_failure(Win32Call::ChangeServiceConfig2, e))
+        .map_err(|e| scm_failure(ScmCall::ChangeServiceConfig2, e))
 }
 
 /// Open the installed `HoleBridge` service and apply the restart-on-failure
@@ -698,10 +700,10 @@ fn apply_failure_actions(service: &windows_service::service::Service) -> std::io
 pub fn ensure_failure_actions() -> std::io::Result<()> {
     let _held = StartTypeLock::machine_wide().acquire()?;
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
-        .map_err(|e| scm_failure(Win32Call::OpenScManager, e))?;
+        .map_err(|e| scm_failure(ScmCall::OpenScManager, e))?;
     let service = manager
         .open_service(SERVICE_NAME, FAILURE_ACTIONS_ACCESS)
-        .map_err(|e| scm_failure(Win32Call::OpenService, e))?;
+        .map_err(|e| scm_failure(ScmCall::OpenService, e))?;
     apply_failure_actions(&service)
 }
 
@@ -867,13 +869,13 @@ pub fn enable() -> std::io::Result<()> {
 /// Start the Windows Service via SCM.
 pub fn start() -> std::io::Result<()> {
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
-        .map_err(|e| scm_failure(Win32Call::OpenScManager, e))?;
+        .map_err(|e| scm_failure(ScmCall::OpenScManager, e))?;
     let service = manager
         .open_service(SERVICE_NAME, ServiceAccess::START)
-        .map_err(|e| scm_failure(Win32Call::OpenService, e))?;
+        .map_err(|e| scm_failure(ScmCall::OpenService, e))?;
     service
         .start::<&str>(&[])
-        .map_err(|e| scm_failure(Win32Call::StartService, e))?;
+        .map_err(|e| scm_failure(ScmCall::StartService, e))?;
     info!("Windows service started");
     Ok(())
 }

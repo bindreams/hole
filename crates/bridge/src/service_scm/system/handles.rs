@@ -15,10 +15,10 @@ use windows::Win32::System::Services::{
     CloseServiceHandle, OpenSCManagerW, OpenServiceW, SC_HANDLE, SC_MANAGER_CONNECT,
 };
 
-use crate::service_scm::call_error::{win32_code_of_hresult, Win32Call, Win32CallError};
+use crate::service_scm::call_error::{win32_code_of_hresult, ScmCall, ScmCallError};
 
-fn failed(call: Win32Call, e: windows::core::Error) -> io::Error {
-    Win32CallError {
+fn failed(call: ScmCall, e: windows::core::Error) -> io::Error {
+    ScmCallError {
         call,
         code: win32_code_of_hresult(e.code().0),
     }
@@ -57,13 +57,13 @@ impl Handles {
             // SAFETY: null machine and database names select the local, active
             // SCM database; no pointer is read.
             unsafe { OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT) }
-                .map_err(|e| failed(Win32Call::OpenScManager, e))?,
+                .map_err(|e| failed(ScmCall::OpenScManager, e))?,
         );
         let service = ScHandle(
             // SAFETY: `scm.0` is live (it closes only when `scm` drops, after
             // this call), and an `HSTRING` is NUL-terminated and outlives it.
             unsafe { OpenServiceW(scm.0, PCWSTR(service_name.as_ptr()), access) }
-                .map_err(|e| failed(Win32Call::OpenService, e))?,
+                .map_err(|e| failed(ScmCall::OpenService, e))?,
         );
         Ok(Self { service, _scm: scm })
     }

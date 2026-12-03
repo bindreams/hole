@@ -20,7 +20,6 @@ use std::io;
 use tracing::{info, warn};
 
 use super::call_error::{io_error_is_a_refused_process_open, service_gone, ServiceGone};
-use super::hold::{Refusal, Refusals};
 use super::scan::ScanFinding;
 use super::settle::{settle_stopped, SettleError, StopActor};
 use crate::disable_record::{ChangeMark, Changer, RecordState};
@@ -248,12 +247,8 @@ pub enum RetireError {
     Hold(io::Error),
     #[error("the service could not be deleted: {0}")]
     Delete(io::Error),
-    /// The wait on the service's processes failed.
     #[error("the service's process could not be awaited: {0}")]
     Exit(io::Error),
-    /// The wait on the service's processes is over, and these refused their end.
-    #[error("processes of the service could not be ended: {0}")]
-    Unended(Refusals),
 }
 
 impl RetireError {
@@ -279,7 +274,6 @@ impl From<SettleError> for RetireError {
             SettleError::AwaitChange(e) => RetireError::of_step(RetireError::Stop, e),
             SettleError::Scan(e) => RetireError::of_step(RetireError::Hold, e),
             SettleError::AwaitExit(e) => RetireError::of_step(RetireError::Exit, e),
-            SettleError::Unended(refusals) => RetireError::Unended(refusals),
         }
     }
 }
@@ -454,19 +448,13 @@ fn deleted<S: ServiceSession>(session: &mut S, hardening: Hardening) {
     }
 }
 
-/// What waiting out the processes a scan finds needs: those of a service the
-/// SCM has no entry for, or those running an image an uninstall removes.
+/// What waiting out the processes of a service the SCM has no entry for needs.
 pub trait Survivors {
-    /// Scan for the live processes wanted (for a service, those that carry its
-    /// token), other than the calling one, and hold them. Says what the scan
-    /// itself found.
+    /// Scan for the live processes that carry the service's token, other than
+    /// the calling one, and hold them. Says what the scan itself found.
     fn hold_scanned(&mut self) -> io::Result<ScanFinding>;
-    /// Wait until every held process has exited, after ending those a scan
-    /// found ([`ExitWait::TerminateOrphansThenWait`](super::settle::ExitWait)).
+    /// Wait until every held process has exited.
     fn await_exits(&mut self) -> io::Result<()>;
-    /// The processes [`await_exits`](Self::await_exits) could not end that the
-    /// last scan did not see exit, taken once the wait is over.
-    fn take_refusals(&mut self) -> Vec<Refusal>;
 }
 
 /// Wait out every process that carries a removed service's token.
@@ -477,32 +465,14 @@ pub trait Survivors {
 /// and loses no listed process ([`ScanFinding::Nothing`]): a process that
 /// exited, or vanished before its probe, can have started another after the
 /// listing, which the next scan finds. Every other iteration waits out the
-/// held processes (a process exit, or nothing to wait on) and scans again. A
-/// process that refuses its end does not stop the wait: the rest is waited
-/// out, and the refusals of those the last scan did not see exit then fail it
-/// ([`RetireError::Unended`]).
+/// held processes (a process exit, or nothing to wait on) and scans again.
 pub fn wait_out_survivors<W: Survivors>(survivors: &mut W) -> Result<(), RetireError> {
-    wait_out_survivors_with(survivors, RetireError::Hold, RetireError::Exit)?;
-    let refusals = survivors.take_refusals();
-    if refusals.is_empty() {
-        return Ok(());
-    }
-    Err(RetireError::Unended(Refusals(refusals)))
-}
-
-/// [`wait_out_survivors`], with a failed scan reported as `hold` and a failed
-/// wait as `exit`, and the refusals left with `survivors`.
-pub fn wait_out_survivors_with<W: Survivors, E>(
-    survivors: &mut W,
-    hold: fn(io::Error) -> E,
-    exit: fn(io::Error) -> E,
-) -> Result<(), E> {
     loop {
-        let finding = survivors.hold_scanned().map_err(hold)?;
+        let finding = survivors.hold_scanned().map_err(RetireError::Hold)?;
         if finding.ends_the_wait() {
             return Ok(());
         }
-        survivors.await_exits().map_err(exit)?;
+        survivors.await_exits().map_err(RetireError::Exit)?;
     }
 }
 

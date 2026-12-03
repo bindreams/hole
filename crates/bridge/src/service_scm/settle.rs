@@ -27,7 +27,7 @@ use std::io;
 use tracing::{info, warn};
 
 use super::call_error::service_gone;
-use super::hold::{Look, ProcessFate, Refusal, Refusals};
+use super::hold::{Look, ProcessFate};
 use super::scan::ScanFinding;
 use super::Observed;
 
@@ -153,21 +153,14 @@ pub enum ExitWait {
     /// a stale id, which only the SCM's STOPPED tells apart. The wait wakes every
     /// [`SCM_REQUERY_MILLIS`] for a fresh look at the SCM.
     OnTheirOwn,
-    /// The SCM reports STOPPED, or there is no service (the pass over an image's
-    /// processes). An orphan (for a service, a plugin left by a crashed bridge, a
+    /// The SCM reports STOPPED. An orphan (a plugin left by a crashed bridge, a
     /// cutover child left suspended, or a process held only on an id the SCM
-    /// named in a pending state, which a SID-carrying stranger may have taken;
-    /// for an image, every process running it) is terminated, or it would be
-    /// waited on for ever (for a service, while the machine-wide lock is held;
-    /// the service is Disabled, so nothing starts another). One whose exit
-    /// cannot be read is ended all the same, and one already going away is
-    /// waited on like one that was ended. One that refuses its end is waited on
-    /// no more, spares no other, and is reported once the wait is over if the
-    /// last scan did not see it exit ([`ProcessHolds::take_refusals`](super::hold::ProcessHolds::take_refusals)).
-    /// The service's own process, named in a state whose id is valid, is waited
-    /// on with no bound, as before STOPPED. Then every held process is waited
-    /// on, with no wake: STOPPED is the state, and only an exit is left to wait
-    /// for.
+    /// named in a pending state, which a SID-carrying stranger may have taken)
+    /// is terminated, or it would be waited on for ever while the machine-wide
+    /// lock is held; the service is Disabled, so nothing starts another. The
+    /// service's own process, named in a state whose id is valid, is waited on
+    /// with no bound, as before STOPPED. Then every held process is waited on,
+    /// with no wake: STOPPED is the state, and only an exit is left to wait for.
     TerminateOrphansThenWait,
 }
 
@@ -227,9 +220,6 @@ pub trait StopActor {
     /// the calling one, and hold them. Says what the scan itself found: only
     /// [`ScanFinding::Nothing`] lets the wait end.
     fn hold_scanned(&mut self) -> io::Result<ScanFinding>;
-    /// The processes the waits could not end ([`ExitWait::TerminateOrphansThenWait`])
-    /// that the last scan did not see exit, taken once the stop wait is over.
-    fn take_refusals(&mut self) -> Vec<Refusal>;
 }
 
 /// Why the stop wait failed, by the act that failed, so a caller's policy per
@@ -255,15 +245,11 @@ pub enum SettleError {
     /// The wait on a held process failed.
     #[error("a process of the service could not be awaited: {0}")]
     AwaitExit(io::Error),
-    /// The wait is over, and these processes refused their end.
-    #[error("processes of the service could not be ended: {0}")]
-    Unended(Refusals),
 }
 
 impl SettleError {
     /// The error the act failed with, for a caller that does not tell the
-    /// steps apart. The refusals have no one error: they are the error, which
-    /// keeps each refusal's own reachable.
+    /// steps apart.
     pub fn into_io(self) -> io::Error {
         match self {
             SettleError::Observe(error) => error,
@@ -272,7 +258,6 @@ impl SettleError {
             SettleError::AwaitChange(error) => error,
             SettleError::Scan(error) => error,
             SettleError::AwaitExit(error) => error,
-            unended @ SettleError::Unended(_) => io::Error::other(unended),
         }
     }
 }
@@ -295,21 +280,7 @@ impl SettleError {
 /// the SCM reports STOPPED. With no process ever shown, the wait is one such
 /// interval with nothing held, then a look; the loop ends only on a state a
 /// look reads.
-///
-/// An orphan that refuses its end does not stop the wait: the rest is waited
-/// out as above, and the refusals of those the last scan did not see exit then fail it
-/// ([`SettleError::Unended`]).
 pub fn settle_stopped<A: StopActor>(actor: &mut A) -> Result<(), SettleError> {
-    settle_until_stopped(actor)?;
-    let refusals = actor.take_refusals();
-    if refusals.is_empty() {
-        return Ok(());
-    }
-    Err(SettleError::Unended(Refusals(refusals)))
-}
-
-/// [`settle_stopped`], but for the refusals.
-fn settle_until_stopped<A: StopActor>(actor: &mut A) -> Result<(), SettleError> {
     let mut settle = Settle { actor, refused: false };
     let mut look = settle.observe()?;
     loop {

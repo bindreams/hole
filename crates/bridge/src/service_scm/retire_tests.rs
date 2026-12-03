@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 
 use super::*;
 use crate::disable_record::RecordState;
-use crate::service_scm::call_error::{Win32Call, Win32CallError};
+use crate::service_scm::call_error::{ScmCall, ScmCallError};
 use crate::service_scm::hold::{Look, ProcessFate};
 use crate::service_scm::scan::ScanFinding;
 use crate::service_scm::settle::ExitWait;
@@ -100,8 +100,8 @@ impl<'a> FakeSession<'a> {
         self.seen.push(call.clone());
         let occurrence = self.seen.iter().filter(|seen| **seen == call).count();
         if call == "observe" && self.open_refused_at_look == Some(occurrence) {
-            return Err(Win32CallError {
-                call: Win32Call::OpenProcess,
+            return Err(ScmCallError {
+                call: ScmCall::OpenProcess,
                 code: 5,
             }
             .into_io());
@@ -136,9 +136,6 @@ impl StopActor for FakeSession<'_> {
     fn hold_scanned(&mut self) -> io::Result<ScanFinding> {
         self.call("hold_scanned")?;
         Ok(ScanFinding::Nothing)
-    }
-    fn take_refusals(&mut self) -> Vec<Refusal> {
-        Vec::new()
     }
 }
 
@@ -207,8 +204,8 @@ const STOP_AND_SETTLE: [&str; 6] = [
 /// then the start type, then the record last.
 const RESTORE_AUTO: [&str; 3] = ["set_failure_actions(Restart)", "set_start_type(Auto)", "clear_record"];
 
-fn scm_error(call: Win32Call, code: u32) -> io::Error {
-    Win32CallError { call, code }.into_io()
+fn scm_error(call: ScmCall, code: u32) -> io::Error {
+    ScmCallError { call, code }.into_io()
 }
 
 // The order of a retirement ===========================================================================================
@@ -284,7 +281,7 @@ fn each_failure_before_the_delete_restores_and_returns_its_own_variant() {
                 )
                 .failing_with(
                     "arm_leaving(StopPending)",
-                    scm_error(Win32Call::NotifyServiceStatusChange, 5),
+                    scm_error(ScmCall::NotifyServiceStatusChange, 5),
                 ),
                 |e| matches!(e, RetireError::Stop(_)),
             ),
@@ -322,7 +319,7 @@ fn a_failed_delete_restores_and_is_the_delete_variant() {
 fn a_delete_that_finds_the_service_already_marked_is_a_success_and_restores_nothing() {
     let log = Log::default();
     let mut session = FakeSession::new(&log, vec![stopped(), stopped()])
-        .failing_with("delete", scm_error(Win32Call::DeleteService, 1072));
+        .failing_with("delete", scm_error(ScmCall::DeleteService, 1072));
     retire(&mut session, Disposition::Deregister).unwrap();
     let logged = logged(&log);
     assert_eq!(logged[logged.len() - 2..], ["delete", "clear_record"], "{logged:?}");
@@ -334,7 +331,7 @@ fn a_delete_that_finds_the_service_already_marked_is_a_success_and_restores_noth
 fn a_delete_that_finds_no_service_is_a_failed_delete() {
     let log = Log::default();
     let mut session = FakeSession::new(&log, vec![stopped(), stopped()])
-        .failing_with("delete", scm_error(Win32Call::DeleteService, 1060));
+        .failing_with("delete", scm_error(ScmCall::DeleteService, 1060));
     let error = retire(&mut session, Disposition::Deregister).expect_err("no service to delete");
     assert!(matches!(error, RetireError::Delete(_)), "{error}");
 }
@@ -363,18 +360,18 @@ fn a_refused_process_open_in_a_look_is_the_hold_variant() {
 #[skuld::test]
 fn a_refused_token_read_is_the_hold_variant_whichever_step_needed_the_process() {
     for call in [
-        Win32Call::OpenProcess,
-        Win32Call::OpenProcessToken,
-        Win32Call::GetTokenInformation,
+        ScmCall::OpenProcess,
+        ScmCall::OpenProcessToken,
+        ScmCall::GetTokenInformation,
     ] {
-        let refused = || Win32CallError { call, code: 5 }.into_io();
+        let refused = || ScmCallError { call, code: 5 }.into_io();
         for step in [RetireError::Observe, RetireError::Stop, RetireError::Exit] {
             let got = RetireError::of_step(step, refused());
             assert!(matches!(got, RetireError::Hold(_)), "{call:?}: {got}");
         }
     }
     assert!(!matches!(
-        RetireError::of_step(RetireError::Stop, scm_error(Win32Call::ControlService, 5)),
+        RetireError::of_step(RetireError::Stop, scm_error(ScmCall::ControlService, 5)),
         RetireError::Hold(_)
     ));
 }
@@ -626,7 +623,7 @@ fn a_deregister_clears_the_record_after_the_delete_and_after_a_delete_answering_
 
     let log = Log::default();
     let mut session =
-        FakeSession::running_then_stopped(&log).failing_with("delete", scm_error(Win32Call::DeleteService, 1072));
+        FakeSession::running_then_stopped(&log).failing_with("delete", scm_error(ScmCall::DeleteService, 1072));
     retire(&mut session, Disposition::Deregister).unwrap();
     let logged_marked = logged(&log);
     assert_eq!(
@@ -642,7 +639,7 @@ fn a_deregister_clears_the_record_after_the_delete_and_after_a_delete_answering_
 /// `ERROR_SERVICE_MARKED_FOR_DELETE` from the start-type write: someone else's
 /// delete came first.
 fn marked_at_the_start_type_write() -> io::Error {
-    scm_error(Win32Call::ChangeServiceConfig, 1072)
+    scm_error(ScmCall::ChangeServiceConfig, 1072)
 }
 
 /// Nothing was disabled, so there is nothing to put back, and the delete is
@@ -702,7 +699,7 @@ fn a_start_type_read_answered_as_marked_goes_on_to_the_stop_wait() {
     for disposition in [Disposition::StopOnly, Disposition::Deregister] {
         let log = Log::default();
         let mut session = FakeSession::running_then_stopped(&log)
-            .failing_with("start_type", scm_error(Win32Call::QueryServiceConfig, 1072));
+            .failing_with("start_type", scm_error(ScmCall::QueryServiceConfig, 1072));
         retire(&mut session, disposition).unwrap_or_else(|e| panic!("{disposition:?}: {e}"));
         let expected: Vec<&str> = ["start_type"].iter().chain(&STOP_AND_SETTLE).copied().collect();
         assert_eq!(logged(&log), expected, "{disposition:?}");
@@ -717,7 +714,7 @@ fn a_start_type_write_that_fails_otherwise_is_the_retirements_failure() {
         let log = Log::default();
         let mut session = FakeSession::running_then_stopped(&log).failing_with(
             "set_start_type(Disabled)",
-            scm_error(Win32Call::ChangeServiceConfig, code),
+            scm_error(ScmCall::ChangeServiceConfig, code),
         );
         let error = retire(&mut session, Disposition::Deregister).expect_err("the write failed");
         assert!(matches!(error, RetireError::Harden(_)), "{code}: {error}");
@@ -752,7 +749,7 @@ fn a_mark_at_the_first_arm_is_waited_out_on_the_held_process() {
             .failing_with("set_start_type(Disabled)", marked_at_the_start_type_write())
             .failing_with(
                 "arm_leaving(StartPending)",
-                scm_error(Win32Call::NotifyServiceStatusChange, 1072),
+                scm_error(ScmCall::NotifyServiceStatusChange, 1072),
             );
         retire(&mut session, disposition).unwrap_or_else(|e| panic!("{disposition:?}: {e}"));
         let expected = [
@@ -791,7 +788,7 @@ fn a_marked_service_with_nothing_to_wait_on_is_looked_at_again_until_stopped() {
             .failing_with("set_start_type(Disabled)", marked_at_the_start_type_write())
             .failing_with(
                 "arm_leaving(Running)",
-                scm_error(Win32Call::NotifyServiceStatusChange, 1072),
+                scm_error(ScmCall::NotifyServiceStatusChange, 1072),
             );
         retire(&mut session, disposition).unwrap_or_else(|e| panic!("{disposition:?}: {e}"));
         let logged = logged(&log);
@@ -819,13 +816,13 @@ fn a_failure_after_the_open_is_never_read_as_gone() {
         let cases: [(&str, FakeSession<'_>, Check); 2] = [
             (
                 "a look",
-                FakeSession::new(log, vec![]).failing_with("observe", scm_error(Win32Call::QueryServiceStatusEx, code)),
+                FakeSession::new(log, vec![]).failing_with("observe", scm_error(ScmCall::QueryServiceStatusEx, code)),
                 |e| matches!(e, RetireError::Observe(_)),
             ),
             (
                 "a Stop while still running",
                 FakeSession::new(log, vec![running(), running()])
-                    .failing_with("control_stop", scm_error(Win32Call::ControlService, code)),
+                    .failing_with("control_stop", scm_error(ScmCall::ControlService, code)),
                 |e| matches!(e, RetireError::Stop(_)),
             ),
         ];
@@ -836,7 +833,7 @@ fn a_failure_after_the_open_is_never_read_as_gone() {
     }
     let log = Log::default();
     let mut session = FakeSession::running_then_stopped(&log)
-        .failing_with("start_type", scm_error(Win32Call::QueryServiceConfig, 1060));
+        .failing_with("start_type", scm_error(ScmCall::QueryServiceConfig, 1060));
     let error = retire(&mut session, Disposition::Deregister).expect_err("1060 on the read");
     assert!(matches!(error, RetireError::Harden(_)), "{error}");
 }
@@ -871,23 +868,19 @@ fn every_settle_error_is_the_retire_error_of_its_step() {
         RetireError::from(SettleError::AwaitExit(io())),
         RetireError::Exit(_)
     ));
-    assert!(matches!(
-        RetireError::from(SettleError::Unended(Refusals(Vec::new()))),
-        RetireError::Unended(_)
-    ));
 }
 
 /// The error a caller prints names the call and the code: the step wraps it and
 /// hides neither.
 #[skuld::test]
 fn a_failed_step_reads_with_its_call_and_its_code() {
-    let message = RetireError::Delete(scm_error(Win32Call::DeleteService, 5)).to_string();
+    let message = RetireError::Delete(scm_error(ScmCall::DeleteService, 5)).to_string();
     assert!(
         message.starts_with("the service could not be deleted: DeleteService failed"),
         "{message}"
     );
     assert!(message.contains('5'), "{message}");
-    let message = RetireError::Harden(scm_error(Win32Call::ChangeServiceConfig, 5)).to_string();
+    let message = RetireError::Harden(scm_error(ScmCall::ChangeServiceConfig, 5)).to_string();
     assert!(message.contains("ChangeServiceConfig failed"), "{message}");
 }
 
@@ -901,8 +894,6 @@ struct FakeSurvivors<'a> {
     findings: VecDeque<ScanFinding>,
     scan_fails: bool,
     await_fails: bool,
-    /// The processes the waits could not end.
-    refused: Vec<u32>,
 }
 
 impl<'a> FakeSurvivors<'a> {
@@ -912,7 +903,6 @@ impl<'a> FakeSurvivors<'a> {
             findings: findings.into(),
             scan_fails: false,
             await_fails: false,
-            refused: Vec::new(),
         }
     }
 }
@@ -931,15 +921,6 @@ impl Survivors for FakeSurvivors<'_> {
             return Err(io::Error::other("await"));
         }
         Ok(())
-    }
-    fn take_refusals(&mut self) -> Vec<Refusal> {
-        std::mem::take(&mut self.refused)
-            .into_iter()
-            .map(|pid| Refusal {
-                pid,
-                error: io::Error::other("refused"),
-            })
-            .collect()
     }
 }
 
@@ -993,25 +974,6 @@ fn a_scan_failure_is_a_hold_error_and_a_wait_failure_an_exit_error() {
     survivors.await_fails = true;
     let error = wait_out_survivors(&mut survivors).expect_err("the wait failed");
     assert!(matches!(error, RetireError::Exit(_)), "{error}");
-}
-
-/// A process that refused its end does not stop the wait: the scans go on until one finds nothing else, and the
-/// refusal then fails the wait.
-#[skuld::test]
-fn a_refusal_fails_the_wait_once_a_scan_finds_nothing_else() {
-    let log = Log::default();
-    let mut survivors = FakeSurvivors::new(&log, vec![ScanFinding::Alive, ScanFinding::Nothing]);
-    survivors.refused = vec![7];
-
-    let error = wait_out_survivors(&mut survivors).expect_err("a process was left running");
-
-    match error {
-        RetireError::Unended(Refusals(refusals)) => {
-            assert_eq!(refusals.iter().map(|refusal| refusal.pid).collect::<Vec<_>>(), [7]);
-        }
-        other => panic!("the refusal did not fail the wait: {other}"),
-    }
-    assert_eq!(logged(&log), ["hold_scanned", "await_exits", "hold_scanned"]);
 }
 
 #[skuld::test]
@@ -1114,7 +1076,7 @@ impl Model {
     /// One call: counts it, applies the fault, runs `apply` and checks the
     /// invariants. `refused_when_marked` names the SCM call a mark makes the
     /// SCM answer 1072.
-    fn step(&mut self, refused_when_marked: Option<Win32Call>, apply: impl FnOnce(&mut Self)) -> io::Result<()> {
+    fn step(&mut self, refused_when_marked: Option<ScmCall>, apply: impl FnOnce(&mut Self)) -> io::Result<()> {
         self.calls += 1;
         if self.fault == Some(Fault::MarkedBefore(self.calls)) {
             self.marked = true;
@@ -1140,7 +1102,7 @@ impl StopActor for Model {
         Ok(if self.stopped { stopped() } else { running() })
     }
     fn arm_leaving(&mut self, _: Observed) -> io::Result<()> {
-        self.step(Some(Win32Call::NotifyServiceStatusChange), |_| {})
+        self.step(Some(ScmCall::NotifyServiceStatusChange), |_| {})
     }
     fn control_stop(&mut self) -> io::Result<()> {
         self.step(None, |model| model.stopped = true)
@@ -1155,9 +1117,6 @@ impl StopActor for Model {
         self.step(None, |_| {})?;
         Ok(ScanFinding::Nothing)
     }
-    fn take_refusals(&mut self) -> Vec<Refusal> {
-        Vec::new()
-    }
 }
 
 impl StartConfig for Model {
@@ -1166,7 +1125,7 @@ impl StartConfig for Model {
         Ok(self.start)
     }
     fn set_start_type(&mut self, to: StartWrite) -> io::Result<()> {
-        self.step(Some(Win32Call::ChangeServiceConfig), |model| {
+        self.step(Some(ScmCall::ChangeServiceConfig), |model| {
             model.start = match to {
                 StartWrite::Auto => StartType::Auto,
                 StartWrite::Demand => StartType::Demand,
@@ -1194,10 +1153,10 @@ impl StartConfig for Model {
 
 impl ServiceSession for Model {
     fn set_failure_actions(&mut self, _: FailureActions) -> io::Result<()> {
-        self.step(Some(Win32Call::ChangeServiceConfig2), |_| {})
+        self.step(Some(ScmCall::ChangeServiceConfig2), |_| {})
     }
     fn delete(&mut self) -> io::Result<()> {
-        self.step(Some(Win32Call::DeleteService), |model| model.marked = true)
+        self.step(Some(ScmCall::DeleteService), |model| model.marked = true)
     }
 }
 
@@ -1313,10 +1272,6 @@ impl Survivors for ModelSurvivors {
     fn await_exits(&mut self) -> io::Result<()> {
         self.0.await_exits();
         Ok(())
-    }
-
-    fn take_refusals(&mut self) -> Vec<Refusal> {
-        self.0.holds.take_refusals()
     }
 }
 

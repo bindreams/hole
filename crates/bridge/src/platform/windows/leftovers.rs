@@ -15,7 +15,7 @@ use windows::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
 
 use crate::cutover::os::windows::LEFTOVER_INFIX;
 
-/// The leftovers beside an image, by name in its folder, and each failure to tell or ask about one.
+/// The leftovers beside an image, by name in its folder, and each failure to tell one.
 #[must_use]
 #[derive(Debug, Default)]
 pub(crate) struct Leftovers {
@@ -23,7 +23,7 @@ pub(crate) struct Leftovers {
     pub(crate) failures: Vec<LeftoverFailure>,
 }
 
-/// A failure to tell the leftovers of an image, or to ask about one.
+/// A failure to tell the leftovers of an image, or to open one.
 #[derive(Debug, thiserror::Error)]
 pub enum LeftoverFailure {
     #[error("the folder of the image could not be listed: {0}")]
@@ -32,8 +32,6 @@ pub enum LeftoverFailure {
     Entry(io::Error),
     #[error("{} could not be opened: {error}", .file.to_string_lossy())]
     Open { file: OsString, error: io::Error },
-    #[error("the Restart Manager could not be asked about {}: {error}", .file.to_string_lossy())]
-    Register { file: OsString, error: io::Error },
 }
 
 /// The leftovers of the image named `image` in `folder`, the folder it is in, listed through the handle. A folder
@@ -76,7 +74,7 @@ fn leftovers_among(
 }
 
 /// Whether `name` starts with `prefix`, compared as the file system compares names: ordinal, ignoring case.
-fn starts_with(name: &OsStr, prefix: &[u16]) -> bool {
+pub(super) fn starts_with(name: &OsStr, prefix: &[u16]) -> bool {
     let name: Vec<u16> = name.encode_wide().collect();
     name.get(..prefix.len())
         // SAFETY: both slices are live for the call.

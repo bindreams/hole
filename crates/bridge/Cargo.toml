@@ -172,8 +172,6 @@ windows = { version = "0.62", features = [
     # reads any enumeration error as end-of-list.
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
-    # RmGetList, for the processes using the image the uninstall removes (`platform::os::end_processes_running`).
-    "Win32_System_RestartManager",
     "Win32_System_Services",
     "Win32_System_Threading",
     # NtQuerySystemInformation's SYSTEM_PROCESS_INFORMATION, for the process

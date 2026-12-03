@@ -28,7 +28,7 @@ use windows_service::service::{Service, ServiceAccess};
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
 use super::{scm_failure, SERVICE_NAME};
-use crate::service_scm::call_error::{Win32Call, Win32CallError};
+use crate::service_scm::call_error::{ScmCall, ScmCallError};
 
 /// Give `service` a service SID (`SERVICE_SID_TYPE_UNRESTRICTED`), which every
 /// process the SCM starts as the service carries in its token from then on.
@@ -49,7 +49,7 @@ pub fn apply_service_sid(service: &Service) -> io::Result<()> {
             Some(std::ptr::from_ref(&info).cast()),
         )
     }
-    .map_err(|e| Win32Call::ChangeServiceConfig2.failed_with_windows(&e).into_io())
+    .map_err(|e| ScmCall::ChangeServiceConfig2.failed_with_windows(&e).into_io())
 }
 
 /// What a service's current SID type calls for.
@@ -100,7 +100,7 @@ fn service_sid_type(service: &Service) -> io::Result<u32> {
             &mut needed,
         )
     }
-    .map_err(|e| Win32Call::QueryServiceConfig2.failed_with_windows(&e).into_io())?;
+    .map_err(|e| ScmCall::QueryServiceConfig2.failed_with_windows(&e).into_io())?;
     Ok(info.dwServiceSidType)
 }
 
@@ -112,10 +112,10 @@ fn service_sid_type(service: &Service) -> io::Result<u32> {
 /// the old release's code, which never set the type.
 pub fn ensure_own_service_sid() -> io::Result<SidRepairOutcome> {
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
-        .map_err(|e| scm_failure(Win32Call::OpenScManager, e))?;
+        .map_err(|e| scm_failure(ScmCall::OpenScManager, e))?;
     let service = manager
         .open_service(SERVICE_NAME, ServiceAccess::QUERY_CONFIG | ServiceAccess::CHANGE_CONFIG)
-        .map_err(|e| scm_failure(Win32Call::OpenService, e))?;
+        .map_err(|e| scm_failure(ScmCall::OpenService, e))?;
     match SidRepair::for_sid_type(service_sid_type(&service)?) {
         SidRepair::Leave => Ok(SidRepairOutcome::AlreadySet),
         SidRepair::Apply => {
@@ -173,7 +173,7 @@ impl ServiceSid {
         let sized = unsafe { LookupAccountNameW(None, &account, None, &mut sid_len, None, &mut domain_len, &mut kind) };
         match sized {
             Err(e) if e.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() => {}
-            Err(e) => return Err(Win32Call::LookupAccountName.failed_with_windows(&e).into_io()),
+            Err(e) => return Err(ScmCall::LookupAccountName.failed_with_windows(&e).into_io()),
             // A lookup that fits no bytes at all is not a SID.
             Ok(()) => return Err(io::Error::other("LookupAccountName returned an empty SID")),
         }
@@ -192,7 +192,7 @@ impl ServiceSid {
                 &mut kind,
             )
         }
-        .map_err(|e| Win32Call::LookupAccountName.failed_with_windows(&e).into_io())?;
+        .map_err(|e| ScmCall::LookupAccountName.failed_with_windows(&e).into_io())?;
         Ok(Self { sid })
     }
 
@@ -226,12 +226,12 @@ impl ServiceSid {
         let mut token = HANDLE::default();
         // SAFETY: `process` is a live handle, and `token` is an out-parameter.
         unsafe { OpenProcessToken(HANDLE(process.as_raw_handle()), TOKEN_QUERY, &mut token) }
-            .map_err(|e| Win32Call::OpenProcessToken.failed_with_windows(&e).into_io())?;
+            .map_err(|e| ScmCall::OpenProcessToken.failed_with_windows(&e).into_io())?;
         // SAFETY: `OpenProcessToken` returned a new handle this value now owns.
         let token = unsafe { OwnedHandle::from_raw_handle(token.0) };
         let token = HANDLE(token.as_raw_handle());
 
-        let buf = super::token::information(token, TokenGroups).map_err(Win32CallError::into_io)?;
+        let buf = super::token::information(token, TokenGroups).map_err(ScmCallError::into_io)?;
         // SAFETY: on success `buf` holds a `TOKEN_GROUPS` whose `GroupCount`
         // entries follow it in the same allocation, which outlives the borrow.
         let groups = unsafe {

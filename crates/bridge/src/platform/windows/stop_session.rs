@@ -16,12 +16,12 @@ use windows::Win32::System::Services::{
 use windows_service::service::{Service, ServiceAccess};
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
-use super::service_processes::{open_process, HeldProcesses};
+use super::service_processes::{open_process, ServiceProcesses};
 use super::service_sid::ServiceSid;
 use super::{scm_failure, SERVICE_NAME};
 use crate::disable_record::has_exited;
-use crate::service_scm::call_error::{win32_code_of_hresult, Win32Call, Win32CallError};
-use crate::service_scm::hold::{Basis, Look, Opened, ProcessSource, Reading, Refusal};
+use crate::service_scm::call_error::{win32_code_of_hresult, ScmCall, ScmCallError};
+use crate::service_scm::hold::{Basis, Look, Opened, ProcessSource, Reading};
 use crate::service_scm::scan::ScanFinding;
 use crate::service_scm::settle::{ExitWait, StopActor};
 use crate::service_scm::{observed_from_state, Observed, SystemScmActor};
@@ -44,7 +44,7 @@ pub struct StopSession {
     /// The SID a process of the service carries.
     sid: ServiceSid,
     /// The processes the service has shown.
-    processes: HeldProcesses,
+    processes: ServiceProcesses,
 }
 
 impl StopSession {
@@ -52,15 +52,15 @@ impl StopSession {
     /// on a call through the handle.
     pub fn open() -> io::Result<Self> {
         let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
-            .map_err(|e| scm_failure(Win32Call::OpenScManager, e))?;
+            .map_err(|e| scm_failure(ScmCall::OpenScManager, e))?;
         let service = manager
             .open_service(SERVICE_NAME, stop_access())
-            .map_err(|e| scm_failure(Win32Call::OpenService, e))?;
+            .map_err(|e| scm_failure(ScmCall::OpenService, e))?;
         Ok(Self {
             service,
             actor: SystemScmActor::open(SERVICE_NAME)?,
             sid: ServiceSid::of(SERVICE_NAME),
-            processes: HeldProcesses::default(),
+            processes: ServiceProcesses::default(),
         })
     }
 
@@ -88,7 +88,7 @@ impl StopActor for StopSession {
         self.service
             .stop()
             .map(drop)
-            .map_err(|e| scm_failure(Win32Call::ControlService, e))
+            .map_err(|e| scm_failure(ScmCall::ControlService, e))
     }
 
     fn await_callback(&mut self) -> io::Result<()> {
@@ -104,10 +104,6 @@ impl StopActor for StopSession {
     /// is never waited on.
     fn hold_scanned(&mut self) -> io::Result<ScanFinding> {
         self.processes.hold_scanned(&self.sid)
-    }
-
-    fn take_refusals(&mut self) -> Vec<Refusal> {
-        self.processes.take_refusals()
     }
 }
 
@@ -160,8 +156,8 @@ impl ServiceProbe<'_> {
             )
         };
         queried.map_err(|e| {
-            Win32CallError {
-                call: Win32Call::QueryServiceStatusEx,
+            ScmCallError {
+                call: ScmCall::QueryServiceStatusEx,
                 code: win32_code_of_hresult(e.code().0),
             }
             .into_io()

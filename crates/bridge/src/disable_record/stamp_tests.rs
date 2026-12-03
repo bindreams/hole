@@ -83,16 +83,21 @@ fn the_creation_time_a_stamp_carries_is_the_one_the_process_times_call_gives() {
 }
 
 /// The scan keys a lost process by this listing's id and creation time, so
-/// each entry's time must be its own process's.
+/// each entry's time must be its own process's. The uninstall picks processes by
+/// the name.
 #[skuld::test]
-fn the_whole_listing_gives_each_process_its_own_creation_time() {
+fn the_whole_listing_gives_each_process_its_own_creation_time_and_name() {
     let child = EchoChild::spawn();
     let listing = Stamp::listed_processes().expect("snapshot");
     for pid in [std::process::id(), child.pid()] {
         let listed = listing.iter().find(|stamp| stamp.pid == pid).expect("listed");
         assert_eq!(listed.created, creation_time_of(pid), "{pid}");
+        // The child runs this test binary too.
+        let exe = std::env::current_exe().expect("current_exe");
+        assert!(listed.name.eq_ignore_ascii_case(exe.file_name().unwrap()), "{listed:?}");
     }
-    assert!(listing.iter().any(|stamp| stamp.pid == 4), "the System process");
+    let system = listing.iter().find(|stamp| stamp.pid == 4).expect("the System process");
+    assert_eq!(system.name, "System");
 }
 
 #[skuld::test]

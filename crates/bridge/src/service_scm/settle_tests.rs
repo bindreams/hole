@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 
 use super::*;
-use crate::service_scm::call_error::{Win32Call, Win32CallError};
+use crate::service_scm::call_error::{ScmCall, ScmCallError};
 
 // The look table ======================================================================================================
 
@@ -130,8 +130,8 @@ fn what_follows_an_accepted_stop_is_told_by_the_process_fate() {
 // The loop on a recording actor =======================================================================================
 
 fn marked() -> io::Error {
-    Win32CallError {
-        call: Win32Call::NotifyServiceStatusChange,
+    ScmCallError {
+        call: ScmCall::NotifyServiceStatusChange,
         code: 1072,
     }
     .into_io()
@@ -155,8 +155,6 @@ struct Recording {
     findings: VecDeque<ScanFinding>,
     /// How each wait on the held processes was asked to go.
     exit_waits: Vec<ExitWait>,
-    /// The processes the waits could not end.
-    refused: Vec<u32>,
 }
 
 impl Recording {
@@ -194,11 +192,6 @@ impl Recording {
 
     fn scans_find(mut self, findings: Vec<ScanFinding>) -> Self {
         self.findings = findings.into();
-        self
-    }
-
-    fn refuses(mut self, pids: Vec<u32>) -> Self {
-        self.refused = pids;
         self
     }
 
@@ -243,16 +236,6 @@ impl StopActor for Recording {
         self.scan_error
             .take()
             .map_or(Ok(self.findings.pop_front().unwrap_or(ScanFinding::Nothing)), Err)
-    }
-
-    fn take_refusals(&mut self) -> Vec<Refusal> {
-        std::mem::take(&mut self.refused)
-            .into_iter()
-            .map(|pid| Refusal {
-                pid,
-                error: io::Error::other("refused"),
-            })
-            .collect()
     }
 }
 
@@ -962,9 +945,6 @@ fn a_query_that_fails_ends_the_wait() {
         fn hold_scanned(&mut self) -> io::Result<ScanFinding> {
             unreachable!()
         }
-        fn take_refusals(&mut self) -> Vec<Refusal> {
-            unreachable!()
-        }
     }
     let error = settle_stopped(&mut Failing).unwrap_err();
     assert!(
@@ -1014,28 +994,9 @@ fn each_failing_act_is_its_own_error_variant() {
         fn hold_scanned(&mut self) -> io::Result<ScanFinding> {
             Ok(ScanFinding::Nothing)
         }
-        fn take_refusals(&mut self) -> Vec<Refusal> {
-            unreachable!()
-        }
     }
     let error = settle_stopped(&mut FailsOnTheSecondLook(0)).unwrap_err();
     assert!(matches!(error, SettleError::Observe(_)), "{error:?}");
-}
-
-/// An orphan that refused its end does not stop the stop wait: it settles as before, and the refusal then fails it.
-#[skuld::test]
-fn a_refusal_fails_the_stop_wait_once_it_has_settled() {
-    let mut actor = Recording::new(vec![stopped(), stopped()]).refuses(vec![7]);
-
-    let error = settle_stopped(&mut actor).unwrap_err();
-
-    match &error {
-        SettleError::Unended(Refusals(refusals)) => {
-            assert_eq!(refusals.iter().map(|refusal| refusal.pid).collect::<Vec<_>>(), [7]);
-        }
-        other => panic!("the refusal did not fail the stop wait: {other:?}"),
-    }
-    assert_eq!(actor.log(), ["observe", "hold_scanned", "observe"]);
 }
 
 /// The cutover reads the failure as the one the SCM or the OS gave.
@@ -1050,34 +1011,6 @@ fn a_settle_error_gives_back_the_error_it_carries() {
         SettleError::AwaitExit(io::Error::from_raw_os_error(5)),
     ] {
         assert_eq!(error.into_io().raw_os_error(), Some(5));
-    }
-}
-
-/// A stop wait that some processes outlived gives back its own message, and the typed failure of the first refusal
-/// stays reachable through it.
-#[skuld::test]
-fn an_unended_stop_wait_gives_back_its_message_and_its_refusals() {
-    let error = SettleError::Unended(Refusals(vec![Refusal {
-        pid: 7,
-        error: Win32CallError {
-            call: Win32Call::OpenProcess,
-            code: 5,
-        }
-        .into_io(),
-    }]))
-    .into_io();
-
-    let printed = error.to_string();
-    assert!(
-        printed.contains("processes of the service could not be ended") && printed.contains('7'),
-        "{printed}"
-    );
-    match error.get_ref().and_then(|inner| inner.downcast_ref::<SettleError>()) {
-        Some(SettleError::Unended(Refusals(refusals))) => {
-            let typed = crate::service_scm::call_error::win32_call_error(&refusals[0].error).expect("typed");
-            assert_eq!((typed.call, typed.code), (Win32Call::OpenProcess, 5));
-        }
-        other => panic!("the refusals are not reachable: {other:?}"),
     }
 }
 
@@ -1113,10 +1046,6 @@ impl StopActor for ModelStop {
     fn hold_scanned(&mut self) -> io::Result<ScanFinding> {
         let mut host = self.0.world.host();
         self.0.holds.hold_scanned(&mut host).map(|scanned| scanned.finding)
-    }
-
-    fn take_refusals(&mut self) -> Vec<Refusal> {
-        self.0.holds.take_refusals()
     }
 }
 

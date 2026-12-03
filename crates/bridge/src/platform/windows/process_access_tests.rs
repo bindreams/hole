@@ -414,7 +414,7 @@ fn a_failed_grant_call_is_logged_once() {
     assert_eq!(log.lines().count(), 1, "{log}");
     assert!(log.contains("ERROR"), "{log}");
     assert!(log.contains("GetTokenInformation failed"), "{log}");
-    assert!(!log.contains("Win32 call failed"), "{log}");
+    assert!(!log.contains("SCM call failed"), "{log}");
 }
 
 /// When both halves of the grant fail, the error returned (and logged once, as an

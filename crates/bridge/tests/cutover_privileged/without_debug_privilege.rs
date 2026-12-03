@@ -10,23 +10,54 @@
 
 use hole_bridge::cutover::os::CutoverOs;
 use hole_bridge::platform::os::process_access::RETIREMENT_ACCESS;
+use hole_bridge::platform::os::token;
 use hole_bridge::platform::os::uninstall;
 use hole_bridge::service_scm::retire::RetireError;
 use windows::core::HRESULT;
-use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_SERVICE_NOT_ACTIVE};
-use windows::Win32::System::Threading::OpenProcess;
+use windows::Win32::Foundation::{CloseHandle, ERROR_ACCESS_DENIED, ERROR_SERVICE_NOT_ACTIVE, HANDLE};
+use windows::Win32::Security::{
+    AdjustTokenPrivileges, LookupPrivilegeValueW, TokenPrivileges, LUID_AND_ATTRIBUTES, SE_DEBUG_NAME,
+    SE_PRIVILEGE_REMOVED, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+};
+use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcess, OpenProcessToken};
 
-use super::{debug_privilege, scm_probe, ProvisionedService, WindowsCutoverOs, GLOBAL_NET_STATE, TUN};
+use super::{scm_probe, ProvisionedService, WindowsCutoverOs, GLOBAL_NET_STATE, TUN};
 
-/// Removes `SeDebugPrivilege` from this process's token. Removal is permanent for
-/// the process, so it panics outside nextest's one process per test.
+/// Removes `SeDebugPrivilege` from this process's token, and panics if the token
+/// still lists it afterwards. Removal is permanent for the process, so it panics
+/// outside nextest's one process per test.
 pub fn remove_debug_privilege() {
     assert_eq!(
         std::env::var("NEXTEST_EXECUTION_MODE").as_deref(),
         Ok("process-per-test"),
         "Removing SeDebugPrivilege changes the token for good: run this test under `cargo nextest`, which gives each test its own process"
     );
-    debug_privilege::remove();
+    let mut token = HANDLE::default();
+    // SAFETY: plain FFI calls on this process's own token, closed below.
+    unsafe {
+        OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token)
+            .expect("open this process's token");
+        let mut luid = Default::default();
+        LookupPrivilegeValueW(None, SE_DEBUG_NAME, &mut luid).expect("look up SeDebugPrivilege");
+        let removal = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: SE_PRIVILEGE_REMOVED,
+            }],
+        };
+        AdjustTokenPrivileges(token, false, Some(&removal), 0, None, None).expect("remove SeDebugPrivilege");
+
+        let buffer = token::information(token, TokenPrivileges).expect("list the token's privileges");
+        let listed = &*buffer.as_ptr().cast::<TOKEN_PRIVILEGES>();
+        let held = std::slice::from_raw_parts(listed.Privileges.as_ptr(), listed.PrivilegeCount as usize);
+        assert!(
+            held.iter()
+                .all(|p| (p.Luid.LowPart, p.Luid.HighPart) != (luid.LowPart, luid.HighPart)),
+            "SeDebugPrivilege is still in the token after its removal"
+        );
+        CloseHandle(token).expect("close the token");
+    }
 }
 
 /// A running service, with the caller's privilege gone before the uninstall.

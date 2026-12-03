@@ -22,20 +22,13 @@ detail](build.md#the-front-end-toggle)).
 With Hole running, Windows Installer's uninstall dialog lists the app and the `HoleBridge` service, and its default
 closes both. If the person declines, or Restart Manager is off, Hole's own actions end both before `RemoveFiles`:
 `BridgeUninstall` (`hole bridge uninstall`) stops the service, and `EndProcesses` (`hole end-processes`, as LocalSystem)
-ends every other process running the installed `hole.exe`, the app of each signed-in user included, elevated or not.
-Restart Manager names the processes using the file or a `hole.exe.old-<version>` an in-place update left beside it, and
-one is ended if one of those files is its image, whatever name it was started by, so a process that only holds the file
-open is left alone. So is a protected process, such as an antimalware scanner reading the file: no Hole process is
-protected. So is the kernel's System process (pid 4), which Restart Manager can name for a file being copied or renamed.
-A service is never ended, and `EndProcesses` logs its process id. It is recognised by the service name Restart Manager
-reports, whatever type it gives the process: Defender's `MsMpEng.exe` has the type of a critical process.
-A process Restart Manager names that cannot be opened or asked which file it runs, or that refuses to be ended and
-still runs once the others have exited, is left running, and `EndProcesses` logs it with its process id and fails once
-it has ended every other process, waited until each has exited and scanned again; the uninstall goes on.
-`EndProcesses` also fails that way on leftovers it cannot find, open or ask Restart Manager about.
-A Hole started while its uninstall runs is not ended. `EndProcesses` has no
-rollback partner: an uninstall that rolls back after it does not restart the app, and the person starts it again. An
-upgrade skips `EndProcesses`: the running app relaunches itself on the new version.
+ends every app and command running the installed `hole.exe`, or a `hole.exe.old-<version>` an update left beside it.
+It leaves alone another program named `hole.exe`, and names in its log each process of the service it finds. After 30
+seconds of waiting it names in its log each process still there, fails, and the uninstall goes on. A Hole started while
+its uninstall runs, or under another file name, is not ended.
+
+An upgrade skips `EndProcesses`: the running app relaunches itself on the new version. An uninstall that rolls back after
+`EndProcesses` does not restart the app.
 
 ### The install, E2E and uninstall run
 

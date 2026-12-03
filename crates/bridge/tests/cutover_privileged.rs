@@ -46,10 +46,6 @@ const GLOBAL_NET_STATE: skuld::Label;
 #[cfg(target_os = "windows")]
 #[path = "cutover_privileged/arm_probes.rs"]
 mod arm_probes;
-// Beside the helper, which removes the privilege from itself too.
-#[cfg(target_os = "windows")]
-#[path = "../src/bin/test_service/debug_privilege.rs"]
-mod debug_privilege;
 #[cfg(target_os = "windows")]
 #[path = "cutover_privileged/end_processes_proofs.rs"]
 mod end_processes_proofs;
@@ -2514,10 +2510,6 @@ impl hole_bridge::service_scm::settle::StopActor for WatchedStop<'_> {
     fn hold_scanned(&mut self) -> std::io::Result<hole_bridge::service_scm::scan::ScanFinding> {
         self.inner.hold_scanned()
     }
-
-    fn take_refusals(&mut self) -> Vec<hole_bridge::service_scm::hold::Refusal> {
-        self.inner.take_refusals()
-    }
 }
 
 /// The update cutover's stop wait returns only once a service process that
@@ -2622,13 +2614,11 @@ fn cutover_global_net_state_cutover_stop_finds_a_service_process_that_outlived_s
 
 /// A service that left behind a process of its own token which the SCM never
 /// told to stop (a plugin outliving a crashed bridge, a cutover child left
-/// suspended). `helper` starts it as a child that parks for ever. Its id is
+/// suspended). The helper starts it as a child that parks for ever. Its id is
 /// logged beside the service's own, so the checks below see both.
 #[cfg(target_os = "windows")]
-fn install_a_service_with_an_orphan(
-    helper: &std::path::Path,
-    pid_log: &std::path::Path,
-) -> (ProvisionedService, Vec<u32>) {
+fn install_a_service_with_an_orphan(pid_log: &std::path::Path) -> (ProvisionedService, Vec<u32>) {
+    let helper = std::path::Path::new(env!("CARGO_BIN_EXE_test_service"));
     let mut args = pid_log_args(pid_log);
     args.extend(["--spawn-orphan".into(), pid_log.as_os_str().to_owned()]);
     let service = ProvisionedService::install_with_args(helper, args);
@@ -2651,8 +2641,7 @@ fn uninstall_terminates_an_orphan(before_uninstall: impl FnOnce()) {
 
     let dir = tempfile::tempdir().unwrap();
     let pid_log = dir.path().join("pids.log");
-    let (_service, _pids) =
-        install_a_service_with_an_orphan(std::path::Path::new(env!("CARGO_BIN_EXE_test_service")), &pid_log);
+    let (_service, _pids) = install_a_service_with_an_orphan(&pid_log);
 
     before_uninstall();
     hole_bridge::platform::os::uninstall().expect("uninstall returns with the orphan terminated");
@@ -2675,8 +2664,7 @@ fn cutover_global_net_state_cutover_stop_terminates_a_service_process_nothing_st
 
     let dir = tempfile::tempdir().unwrap();
     let pid_log = dir.path().join("pids.log");
-    let (_service, _pids) =
-        install_a_service_with_an_orphan(std::path::Path::new(env!("CARGO_BIN_EXE_test_service")), &pid_log);
+    let (_service, _pids) = install_a_service_with_an_orphan(&pid_log);
 
     let mut session = StopSession::open().expect("open the stop session");
     settle_stopped(&mut session).expect("the stop wait returns with the orphan terminated");

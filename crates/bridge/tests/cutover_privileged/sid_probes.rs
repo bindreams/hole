@@ -158,27 +158,20 @@ impl Drop for ScheduledTask {
     }
 }
 
-/// Runs the scan as LocalSystem ([`run_helper_as_system`]).
+/// Runs the scan as LocalSystem, through a scheduled task that runs once, now.
+/// Returns when the scanner signals that it is done, which it does whichever
+/// way it ended; a task that never starts the scanner hangs here until the
+/// nextest `terminate-after` names the test.
 fn scan_as_system(service: &str, dir: &Path, tag: &str) -> Scan {
-    let out = dir.join("scan-system.txt");
-    run_helper_as_system("--scan-sid", service, &out, tag);
-    Scan::read(&out)
-}
-
-/// Runs the helper as LocalSystem in the one-shot mode `mode`, with `argument`,
-/// `out` and an event, through a scheduled task that runs once, now. Returns
-/// when the helper signals that it is done, which it does whichever way it
-/// ended; a task that never starts the helper hangs here until the nextest
-/// `terminate-after` names the test.
-pub fn run_helper_as_system(mode: &str, argument: &str, out: &Path, tag: &str) {
     use std::os::windows::process::CommandExt;
 
-    let done = NamedEvent::create(&format!("Done{tag}"));
-    let task = format!("HoleProbe{tag}{}", std::process::id());
+    let out = dir.join("scan-system.txt");
+    let done = NamedEvent::create(&format!("ScanDone{tag}"));
+    let task = format!("HoleScanProbe{tag}{}", std::process::id());
     // The command line the task runs, with each path quoted for it.
     let quote = format!("{}\"", '\u{5c}');
     let command = format!(
-        "{quote}{}{quote} {mode} {quote}{argument}{quote} {quote}{}{quote} {}",
+        "{quote}{}{quote} --scan-sid {service} {quote}{}{quote} {}",
         helper().display(),
         out.display(),
         done.name()
@@ -208,6 +201,7 @@ pub fn run_helper_as_system(mode: &str, argument: &str, out: &Path, tag: &str) {
         String::from_utf8_lossy(&run.stderr)
     );
     done.wait();
+    Scan::read(&out)
 }
 
 fn print_scan(scenario: &str, scan: &Scan) {

@@ -18,8 +18,8 @@ fn an_hresult_outside_the_win32_facility_is_kept_whole() {
 
 #[skuld::test]
 fn a_failure_reads_with_the_call_name_and_the_code() {
-    let message = Win32CallError {
-        call: Win32Call::NotifyServiceStatusChange,
+    let message = ScmCallError {
+        call: ScmCall::NotifyServiceStatusChange,
         code: 1072,
     }
     .to_string();
@@ -29,51 +29,46 @@ fn a_failure_reads_with_the_call_name_and_the_code() {
 
 #[skuld::test]
 fn a_failure_survives_the_io_error_it_travels_in() {
-    let error = Win32CallError {
-        call: Win32Call::OpenService,
+    let error = ScmCallError {
+        call: ScmCall::OpenService,
         code: 1060,
     }
     .into_io();
     let inner = error
         .get_ref()
-        .and_then(|inner| inner.downcast_ref::<Win32CallError>())
+        .and_then(|inner| inner.downcast_ref::<ScmCallError>())
         .expect("the typed failure is the io::Error's source");
-    assert_eq!((inner.call, inner.code), (Win32Call::OpenService, 1060));
+    assert_eq!((inner.call, inner.code), (ScmCall::OpenService, 1060));
 }
 
 #[skuld::test]
 fn each_call_has_its_win32_name() {
     let table = [
-        (Win32Call::OpenScManager, "OpenSCManager"),
-        (Win32Call::OpenService, "OpenService"),
-        (Win32Call::NotifyServiceStatusChange, "NotifyServiceStatusChange"),
-        (Win32Call::ControlService, "ControlService"),
-        (Win32Call::StartService, "StartService"),
-        (Win32Call::ChangeServiceConfig, "ChangeServiceConfig"),
-        (Win32Call::ChangeServiceConfig2, "ChangeServiceConfig2"),
-        (Win32Call::QueryServiceConfig, "QueryServiceConfig"),
-        (Win32Call::QueryServiceConfig2, "QueryServiceConfig2"),
-        (Win32Call::DeleteService, "DeleteService"),
-        (Win32Call::QueryServiceStatusEx, "QueryServiceStatusEx"),
-        (Win32Call::OpenProcess, "OpenProcess"),
-        (Win32Call::OpenProcessToken, "OpenProcessToken"),
-        (Win32Call::GetTokenInformation, "GetTokenInformation"),
-        (Win32Call::GetProcessTimes, "GetProcessTimes"),
-        (Win32Call::LookupAccountName, "LookupAccountName"),
-        (Win32Call::WaitForSingleObject, "WaitForSingleObject"),
-        (Win32Call::NtTerminateProcess, "NtTerminateProcess"),
-        (Win32Call::CreateService, "CreateService"),
-        (Win32Call::StartServiceCtrlDispatcher, "StartServiceCtrlDispatcher"),
-        (Win32Call::CreateWellKnownSid, "CreateWellKnownSid"),
-        (Win32Call::GetSecurityInfo, "GetSecurityInfo"),
-        (Win32Call::SetEntriesInAcl, "SetEntriesInAcl"),
-        (Win32Call::SetSecurityInfo, "SetSecurityInfo"),
-        (Win32Call::SetTokenInformation, "SetTokenInformation"),
-        (Win32Call::NtQueryInformationProcess, "NtQueryInformationProcess"),
-        (Win32Call::GetProcessInformation, "GetProcessInformation"),
-        (Win32Call::RmStartSession, "RmStartSession"),
-        (Win32Call::RmRegisterResources, "RmRegisterResources"),
-        (Win32Call::RmGetList, "RmGetList"),
+        (ScmCall::OpenScManager, "OpenSCManager"),
+        (ScmCall::OpenService, "OpenService"),
+        (ScmCall::NotifyServiceStatusChange, "NotifyServiceStatusChange"),
+        (ScmCall::ControlService, "ControlService"),
+        (ScmCall::StartService, "StartService"),
+        (ScmCall::ChangeServiceConfig, "ChangeServiceConfig"),
+        (ScmCall::ChangeServiceConfig2, "ChangeServiceConfig2"),
+        (ScmCall::QueryServiceConfig, "QueryServiceConfig"),
+        (ScmCall::QueryServiceConfig2, "QueryServiceConfig2"),
+        (ScmCall::DeleteService, "DeleteService"),
+        (ScmCall::QueryServiceStatusEx, "QueryServiceStatusEx"),
+        (ScmCall::OpenProcess, "OpenProcess"),
+        (ScmCall::OpenProcessToken, "OpenProcessToken"),
+        (ScmCall::GetTokenInformation, "GetTokenInformation"),
+        (ScmCall::GetProcessTimes, "GetProcessTimes"),
+        (ScmCall::LookupAccountName, "LookupAccountName"),
+        (ScmCall::WaitForSingleObject, "WaitForSingleObject"),
+        (ScmCall::TerminateProcess, "TerminateProcess"),
+        (ScmCall::CreateService, "CreateService"),
+        (ScmCall::StartServiceCtrlDispatcher, "StartServiceCtrlDispatcher"),
+        (ScmCall::CreateWellKnownSid, "CreateWellKnownSid"),
+        (ScmCall::GetSecurityInfo, "GetSecurityInfo"),
+        (ScmCall::SetEntriesInAcl, "SetEntriesInAcl"),
+        (ScmCall::SetSecurityInfo, "SetSecurityInfo"),
+        (ScmCall::SetTokenInformation, "SetTokenInformation"),
     ];
     for (call, name) in table {
         assert_eq!(call.name(), name);
@@ -99,24 +94,24 @@ fn only_a_service_marked_for_deletion_still_answers_through_an_open_handle() {
 #[skuld::test]
 fn a_gone_service_keeps_its_kind_in_every_shape_the_error_travels_in() {
     let bare = |code| io::Error::from_raw_os_error(code);
-    let typed = |call, code| Win32CallError { call, code }.into_io();
-    let winapi = |call: Win32Call, code| call.failed_with(&io::Error::from_raw_os_error(code));
+    let typed = |call, code| ScmCallError { call, code }.into_io();
+    let winapi = |call: ScmCall, code| call.failed_with(&io::Error::from_raw_os_error(code));
     assert_eq!(service_gone(&bare(1060)), Some(ServiceGone::DoesNotExist));
     assert_eq!(service_gone(&bare(1072)), Some(ServiceGone::MarkedForDeletion));
     assert_eq!(
-        service_gone(&typed(Win32Call::OpenService, 1060)),
+        service_gone(&typed(ScmCall::OpenService, 1060)),
         Some(ServiceGone::DoesNotExist)
     );
     assert_eq!(
-        service_gone(&typed(Win32Call::NotifyServiceStatusChange, 1072)),
+        service_gone(&typed(ScmCall::NotifyServiceStatusChange, 1072)),
         Some(ServiceGone::MarkedForDeletion)
     );
     assert_eq!(
-        service_gone(&winapi(Win32Call::ChangeServiceConfig2, 1072)),
+        service_gone(&winapi(ScmCall::ChangeServiceConfig2, 1072)),
         Some(ServiceGone::MarkedForDeletion)
     );
     assert_eq!(
-        service_gone(&winapi(Win32Call::OpenService, 1060)),
+        service_gone(&winapi(ScmCall::OpenService, 1060)),
         Some(ServiceGone::DoesNotExist)
     );
 }
@@ -128,8 +123,8 @@ fn a_failure_that_is_not_a_gone_service_has_no_kind() {
     assert_eq!(service_gone(&io::Error::other("marked for deletion")), None);
     assert_eq!(
         service_gone(
-            &Win32CallError {
-                call: Win32Call::ControlService,
+            &ScmCallError {
+                call: ScmCall::ControlService,
                 code: 1062
             }
             .into_io()
@@ -145,11 +140,11 @@ fn a_failure_that_is_not_a_gone_service_has_no_kind() {
 fn a_winapi_failure_reads_with_its_call_and_its_code() {
     // 5: access denied. 1072: marked for delete. 1722: the RPC server is unavailable.
     for (call, name, code) in [
-        (Win32Call::ChangeServiceConfig2, "ChangeServiceConfig2", 5),
-        (Win32Call::DeleteService, "DeleteService", 1072),
-        (Win32Call::QueryServiceStatusEx, "QueryServiceStatusEx", 1722),
-        (Win32Call::OpenService, "OpenService", 5),
-        (Win32Call::OpenScManager, "OpenSCManager", 5),
+        (ScmCall::ChangeServiceConfig2, "ChangeServiceConfig2", 5),
+        (ScmCall::DeleteService, "DeleteService", 1072),
+        (ScmCall::QueryServiceStatusEx, "QueryServiceStatusEx", 1722),
+        (ScmCall::OpenService, "OpenService", 5),
+        (ScmCall::OpenScManager, "OpenSCManager", 5),
     ] {
         let error = call.failed_with(&io::Error::from_raw_os_error(code));
         let message = error.to_string();
@@ -157,7 +152,7 @@ fn a_winapi_failure_reads_with_its_call_and_its_code() {
         assert!(message.contains(&code.to_string()), "{message}");
         let typed = error
             .get_ref()
-            .and_then(|inner| inner.downcast_ref::<Win32CallError>())
+            .and_then(|inner| inner.downcast_ref::<ScmCallError>())
             .expect("the failure is typed");
         assert_eq!((typed.call, typed.code), (call, code as u32));
     }
@@ -166,15 +161,15 @@ fn a_winapi_failure_reads_with_its_call_and_its_code() {
 #[skuld::test]
 fn a_winapi_failure_still_says_the_service_is_gone_when_its_code_does() {
     assert_eq!(
-        service_gone(&Win32Call::OpenService.failed_with(&io::Error::from_raw_os_error(1060))),
+        service_gone(&ScmCall::OpenService.failed_with(&io::Error::from_raw_os_error(1060))),
         Some(ServiceGone::DoesNotExist)
     );
     assert_eq!(
-        service_gone(&Win32Call::QueryServiceStatusEx.failed_with(&io::Error::from_raw_os_error(1072))),
+        service_gone(&ScmCall::QueryServiceStatusEx.failed_with(&io::Error::from_raw_os_error(1072))),
         Some(ServiceGone::MarkedForDeletion)
     );
     assert_eq!(
-        service_gone(&Win32Call::DeleteService.failed_with(&io::Error::from_raw_os_error(5))),
+        service_gone(&ScmCall::DeleteService.failed_with(&io::Error::from_raw_os_error(5))),
         None
     );
 }
@@ -187,60 +182,55 @@ fn a_delete_is_done_only_where_the_entry_is_already_marked() {
 
 #[skuld::test]
 fn a_failure_without_a_win32_code_still_names_its_call() {
-    let message = Win32Call::DeleteService
+    let message = ScmCall::DeleteService
         .failed_with(&io::Error::other("no code"))
         .to_string();
     assert!(message.contains("DeleteService"), "{message}");
     assert!(message.contains("no code"), "{message}");
 }
 
-/// Written from the calls themselves: opening a process, and reading its token,
-/// creation time or image file to prove whose it is, read the process itself.
-/// Resolving the service's SID reads no process.
+/// Written from the calls themselves: opening a process, and opening and
+/// reading its token to prove whose it is, are the two reads of the process
+/// itself. Resolving the service's SID reads no process.
 #[skuld::test]
-fn only_opening_and_identifying_the_process_is_opening_a_process() {
+fn only_opening_and_identifying_the_process_is_opening_the_service_process() {
     let others = [
-        Win32Call::OpenScManager,
-        Win32Call::OpenService,
-        Win32Call::NotifyServiceStatusChange,
-        Win32Call::ControlService,
-        Win32Call::StartService,
-        Win32Call::ChangeServiceConfig,
-        Win32Call::ChangeServiceConfig2,
-        Win32Call::QueryServiceConfig,
-        Win32Call::QueryServiceConfig2,
-        Win32Call::DeleteService,
-        Win32Call::QueryServiceStatusEx,
-        Win32Call::WaitForSingleObject,
-        Win32Call::NtTerminateProcess,
-        Win32Call::CreateService,
-        Win32Call::StartServiceCtrlDispatcher,
-        Win32Call::LookupAccountName,
-        Win32Call::RmStartSession,
-        Win32Call::RmRegisterResources,
-        Win32Call::RmGetList,
+        ScmCall::OpenScManager,
+        ScmCall::OpenService,
+        ScmCall::NotifyServiceStatusChange,
+        ScmCall::ControlService,
+        ScmCall::StartService,
+        ScmCall::ChangeServiceConfig,
+        ScmCall::ChangeServiceConfig2,
+        ScmCall::QueryServiceConfig,
+        ScmCall::QueryServiceConfig2,
+        ScmCall::DeleteService,
+        ScmCall::QueryServiceStatusEx,
+        ScmCall::WaitForSingleObject,
+        ScmCall::TerminateProcess,
+        ScmCall::CreateService,
+        ScmCall::StartServiceCtrlDispatcher,
+        ScmCall::LookupAccountName,
     ];
-    assert!(Win32Call::OpenProcess.is_opening_a_process());
-    assert!(Win32Call::NtQueryInformationProcess.is_opening_a_process());
-    assert!(Win32Call::GetProcessInformation.is_opening_a_process());
-    assert!(Win32Call::OpenProcessToken.is_opening_a_process());
-    assert!(Win32Call::GetTokenInformation.is_opening_a_process());
-    assert!(Win32Call::GetProcessTimes.is_opening_a_process());
+    assert!(ScmCall::OpenProcess.is_opening_the_service_process());
+    assert!(ScmCall::OpenProcessToken.is_opening_the_service_process());
+    assert!(ScmCall::GetTokenInformation.is_opening_the_service_process());
+    assert!(ScmCall::GetProcessTimes.is_opening_the_service_process());
     for call in others {
-        assert!(!call.is_opening_a_process(), "{call:?}");
+        assert!(!call.is_opening_the_service_process(), "{call:?}");
     }
 }
 
 #[skuld::test]
 fn a_refused_process_open_is_told_from_any_other_failure_by_its_type() {
-    let refused = Win32CallError {
-        call: Win32Call::OpenProcess,
+    let refused = ScmCallError {
+        call: ScmCall::OpenProcess,
         code: 5,
     }
     .into_io();
     assert!(io_error_is_a_refused_process_open(&refused));
-    let other = Win32CallError {
-        call: Win32Call::ControlService,
+    let other = ScmCallError {
+        call: ScmCall::ControlService,
         code: 5,
     }
     .into_io();

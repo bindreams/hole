@@ -75,7 +75,7 @@ allowed, and each carries a one-line comment naming its class:
    of a state.
 1. **Paced re-check.** The state changes without any event announcing it, and there is no handle to block on. Every
    wake-up re-reads the real state, nothing is concluded from the interval, and there is no cap. The stop wait in
-   `HeldProcesses::wait_on_each` is the example.
+   `ServiceProcesses::wait_on_each` is the example.
 
 Review enforces this; no tool does. A wait on a task the test itself spawned is not class 2, because the test controls
 both sides. {src}`.config/nextest.toml` bounds such tests from outside instead, and its comments say which.

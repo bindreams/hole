@@ -154,7 +154,7 @@ impl ProcessEnumerator for Host {
             return Ok(Opened::NoSuchProcess);
         }
         state.run(When::AfterOpen(pid));
-        Ok(Opened::Wanted(Handle(pid)))
+        Ok(Opened::Service(Handle(pid)))
     }
 
     fn has_exited(&mut self, process: &Handle) -> io::Result<bool> {

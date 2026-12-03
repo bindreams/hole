@@ -12,11 +12,10 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
-use std::panic::UnwindSafe;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use hole_bridge::platform::os::{scan_service_processes, ServiceSid};
-use hole_bridge::service_scm::call_error::{win32_code_of_hresult, Win32Call, Win32CallError};
+use hole_bridge::service_scm::call_error::{win32_code_of_hresult, ScmCall, ScmCallError};
 use hole_bridge::service_scm::hold::{Basis, ProbeFailure};
 use hole_bridge::service_scm::ReportedPid;
 use windows::core::PWSTR;
@@ -42,25 +41,19 @@ pub fn run(mut args: impl Iterator<Item = OsString>) {
     let out = PathBuf::from(args.next().expect("--scan-sid takes an output file"));
     let done = args.next().map(|name| name.into_string().expect("event name is UTF-8"));
 
-    report_to(&out, done, || measure(&service));
-}
-
-/// Writes what `measure` returns (or the panic that ended it) to `out`, then
-/// signals the event `done`.
-pub fn report_to(out: &Path, done: Option<String>, measure: impl FnOnce() -> String + UnwindSafe) {
-    let report = std::panic::catch_unwind(measure).unwrap_or_else(|panic| {
+    let report = std::panic::catch_unwind(|| measure(&service)).unwrap_or_else(|panic| {
         let cause = panic
             .downcast_ref::<String>()
             .map(String::as_str)
             .or_else(|| panic.downcast_ref::<&str>().copied())
             .unwrap_or("not a string");
-        format!("panicked: {cause}\n")
+        format!("scan panicked: {cause}\n")
     });
-    let written = std::fs::write(out, report);
+    let written = std::fs::write(&out, report);
     if let Some(done) = done {
         super::signal(&done);
     }
-    written.expect("write the report");
+    written.expect("write the scan report");
 }
 
 /// One `key: value` line per fact. `matches` is the line a test parses.
@@ -96,8 +89,8 @@ fn measure(service: &str) -> String {
             Ok(handle) => unsafe { OwnedHandle::from_raw_handle(handle.0) },
             Err(e) => {
                 let code = (e.code().0 as u32) & 0xFFFF;
-                let failed = Win32CallError {
-                    call: Win32Call::OpenProcess,
+                let failed = ScmCallError {
+                    call: ScmCall::OpenProcess,
                     code,
                 }
                 .into_io_unlogged();
@@ -163,7 +156,7 @@ fn classified(failed: &std::io::Error) -> String {
     let kind = ProbeFailure::of_error(failed);
     let code = failed
         .get_ref()
-        .and_then(|inner| inner.downcast_ref::<Win32CallError>())
+        .and_then(|inner| inner.downcast_ref::<ScmCallError>())
         .map(|typed| format!("{} win32={}", typed.call.name(), typed.code))
         .unwrap_or_default();
     format!(
@@ -223,7 +216,7 @@ fn processes() -> Vec<(u32, String)> {
 }
 
 /// The user SID of this process's token, as a string, or the step that failed.
-pub fn caller_sid() -> String {
+fn caller_sid() -> String {
     let mut token = HANDLE::default();
     // SAFETY: plain FFI call on this process's own pseudo-handle.
     if let Err(e) = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } {

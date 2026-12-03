@@ -1,11 +1,9 @@
-//! A scan for the processes a wait is for: those on the host that carry a
-//! service's token, or those using an image's file ([`ProcessEnumerator`]).
+//! A host-wide scan for the processes that carry the service's token.
 //!
 //! The SCM's state says nothing about a process once the service is STOPPED
 //! (its id is never valid), so "no process is left" is concluded from the
-//! processes themselves: every live process the enumerator lists and opens as
-//! wanted (for a service, every one whose token carries the service SID,
-//! descendants included), other than the calling one.
+//! processes themselves: every live process on the host whose token carries
+//! the service SID, descendants included, other than the calling one.
 //!
 //! The listing is a snapshot, and a process can start another after it. So a
 //! wait ends only on a scan that found nothing alive and lost no listed
@@ -15,9 +13,8 @@
 //!
 //! That rescan has to end. A listed process that is gone or exited by its probe
 //! is vanished only if the next listing no longer names it; named again and
-//! still unprobeable, it is not one the scan is for, as a denied probe is not
-//! under [`Basis::Scanned`](super::hold::Basis), and no reason for another
-//! pass. "It" is the process, not its id: the OS hands an id
+//! still unprobeable, it is not the service's, as a denied probe is not, and no
+//! reason for another pass. "It" is the process, not its id: the OS hands an id
 //! to a new process, which the listing tells by its creation time.
 
 use std::io;
@@ -45,11 +42,8 @@ pub struct Undetermined {
 
 /// What a scan found.
 pub struct ScanResult<P> {
-    /// The live processes the scan is for, each with its id.
+    /// The live processes that carry the service's token, each with its id.
     pub alive: Vec<(u32, P)>,
-    /// The processes whose exit has begun and that could not be told any more,
-    /// each with its id.
-    pub exiting: Vec<(u32, P)>,
     /// The processes the probe failed on in a way no table row decides.
     pub undetermined: Vec<Undetermined>,
     /// The processes the listing named that no process had any more at the
@@ -64,13 +58,11 @@ pub struct ScanResult<P> {
 /// What a scan leaves to do, from what it found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScanFinding {
-    /// No process the scan is for is alive, and every listed one was probed.
+    /// No process of the service is alive, and every listed one was probed.
     Nothing,
-    /// A process the scan is for is alive, or one that can no longer be told is
-    /// still exiting: wait for it, then scan again.
+    /// A process of the service is alive: wait for it, then scan again.
     Alive,
-    /// A listed process was gone by its probe, or one that refused its end
-    /// exited after the listing: scan again.
+    /// A listed process was gone by its probe: scan again.
     Vanished,
 }
 
@@ -100,7 +92,7 @@ impl<P> ScanResult<P> {
     /// What this scan leaves to do. A live process outranks a vanished one:
     /// either way the wait goes on, and the next scan sees both.
     pub fn finding(&self) -> ScanFinding {
-        if !self.alive.is_empty() || !self.exiting.is_empty() {
+        if !self.alive.is_empty() {
             ScanFinding::Alive
         } else if !self.vanished.is_empty() {
             ScanFinding::Vanished
@@ -115,18 +107,16 @@ impl<P> ScanResult<P> {
 pub trait ProcessEnumerator {
     /// An open process; closes when dropped.
     type Process;
-    /// Every process now that the scan may be for (every one on the host, or
-    /// every one using a file), every one: a listing that stops early is an
-    /// error, never a short list. No id in it may be one that never
+    /// Every process on the host now, every one: a listing that stops early
+    /// is an error, never a short list. No id in it may be one that never
     /// opens, or the scan would report it vanished forever. The creation time
     /// is the listing's own, taken with the id.
     fn list(&mut self) -> io::Result<Vec<ListedProcess>>;
     /// The id of the calling process, which a scan never waits on.
     fn this_process(&self) -> u32;
-    /// Open the process the listing named and read whether it is one the scan
-    /// is for (a service's: its token carries the service SID), resolving a
-    /// failure by the table of the basis the enumerator opens on
-    /// ([`Basis::verdict`](super::hold::Basis::verdict)). A process that holds the id with another creation time is not
+    /// Open the process the listing named and read its token for the service
+    /// SID, resolving a failure by the [`Basis::Scanned`](super::hold::Basis)
+    /// table. A process that holds the id with another creation time is not
     /// the listed one (the OS reused the id): it is [`Opened::NoSuchProcess`],
     /// whatever its token carries.
     fn open(&mut self, listed: ListedProcess) -> io::Result<Opened<Self::Process>>;
@@ -134,17 +124,15 @@ pub trait ProcessEnumerator {
     fn has_exited(&mut self, process: &Self::Process) -> io::Result<bool>;
 }
 
-/// Open every process `host` lists but the calling one and keep those the scan
-/// is for that have not exited, and those that can no longer be told but are
-/// still exiting.
+/// Open every process on the host but the calling one and keep those that
+/// carry the service's token and have not exited.
 ///
-/// A process that cannot be told is warned of and returned in `undetermined`,
-/// never an error of the scan: what it means is the caller's (the service's
-/// wait passes over it; the uninstall's pass over an image fails on it once
-/// the rest are ended). A listed id that is gone, or a wanted process that has
-/// exited, by its probe is reported in `vanished`, unless `vanished_before`
-/// (what the previous scan reported) already has that process: listed again
-/// and still unprobeable, it is not one the scan is for.
+/// A process that cannot be told is reported (warned, and returned), never
+/// fatal: an unrelated process must not fail an uninstall. A listed id that is
+/// gone, or a process of the service that has exited, by its probe is
+/// reported in `vanished`, unless `vanished_before` (what the previous scan
+/// reported) already has that process: listed again and still unprobeable, it
+/// is not the service's.
 pub fn scan<E: ProcessEnumerator>(
     host: &mut E,
     vanished_before: &[ListedProcess],
@@ -152,7 +140,6 @@ pub fn scan<E: ProcessEnumerator>(
     let this = host.this_process();
     let mut result = ScanResult {
         alive: Vec::new(),
-        exiting: Vec::new(),
         undetermined: Vec::new(),
         vanished: Vec::new(),
         unprobeable: Vec::new(),
@@ -164,20 +151,19 @@ pub fn scan<E: ProcessEnumerator>(
         }
         match host.open(listed)? {
             Opened::NoSuchProcess => result.gone_at_probe(listed, vanished_before),
-            Opened::NotWanted => {}
-            Opened::Wanted(process) => {
+            Opened::NotTheService => {}
+            Opened::Service(process) => {
                 if host.has_exited(&process)? {
                     result.gone_at_probe(listed, vanished_before);
                 } else {
                     result.alive.push((pid, process));
                 }
             }
-            Opened::Exiting(process) => result.exiting.push((pid, process)),
             Opened::Undetermined { code } => {
                 warn!(
                     pid,
                     ?code,
-                    "a listed process could not be told from those the scan is for: not waited on"
+                    "a process on the host could not be told from the service's: not waited on"
                 );
                 result.undetermined.push(Undetermined { pid, code });
             }

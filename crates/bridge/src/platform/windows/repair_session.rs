@@ -11,7 +11,7 @@ use super::retire_session::{read_start_type, write_start_type};
 use super::start_type_lock::{log_wait, Held, StartTypeLock};
 use super::{open_error_is_absent, scm_failure, SERVICE_NAME};
 use crate::disable_record::{Changer, RecordKey, RecordState};
-use crate::service_scm::call_error::Win32Call;
+use crate::service_scm::call_error::ScmCall;
 use crate::service_scm::retire::{StartConfig, StartWrite};
 use crate::service_start::StartType;
 
@@ -60,7 +60,7 @@ impl RepairSession {
     /// [`open_holding`](Self::open_holding) for the service called `name`.
     fn open_named_holding(held: Held, name: &str, access: ServiceAccess) -> io::Result<Option<Self>> {
         let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
-            .map_err(|e| scm_failure(Win32Call::OpenScManager, e))?;
+            .map_err(|e| scm_failure(ScmCall::OpenScManager, e))?;
         match manager.open_service(name, access) {
             Ok(service) => Ok(Some(Self {
                 service,
@@ -68,7 +68,7 @@ impl RepairSession {
                 _held: held,
             })),
             Err(e) if open_error_is_absent(&e) => Ok(None),
-            Err(e) => Err(scm_failure(Win32Call::OpenService, e)),
+            Err(e) => Err(scm_failure(ScmCall::OpenService, e)),
         }
     }
 
@@ -78,7 +78,7 @@ impl RepairSession {
         match self.service.start::<&str>(&[]) {
             Ok(()) => Ok(()),
             Err(e) if already_running(&e) => Ok(()),
-            Err(e) => Err(scm_failure(Win32Call::StartService, e)),
+            Err(e) => Err(scm_failure(ScmCall::StartService, e)),
         }
     }
 }

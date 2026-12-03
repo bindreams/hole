@@ -43,12 +43,11 @@ START_DETACHED = SCRIPTS / "start-detached.ps1"
 # with how many it counted, and what each of its failure lines starts with (`end_processes_failure`).
 END_PROCESSES_DONE = re.compile(
     r"(?P<exited>\d+) other process(?:es)? running this executable ha(?:s|ve) exited;"
-    r" process ids of the services using it, not ended:"
+    r" process ids of the service running it, not ended:"
 )
 END_PROCESSES_FAILED = (
     "could not end the processes running this executable",
     "ended what it could of the processes running this executable",
-    "could not wait for the processes running this executable",
 )
 
 
