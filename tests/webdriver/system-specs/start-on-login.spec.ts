@@ -6,10 +6,16 @@ import { execute, executeAsync } from "../ui-ready";
 
 const TOGGLE = "#toggle-start-on-login";
 
+/** What the bridge side of the app answered `set_autostart`: the state Windows now has, or why it failed. */
+interface Answer {
+  ok: boolean;
+  body: string;
+}
+
 declare global {
   interface Window {
-    __holeToggleWrites?: number;
-    __holeToggleSettled?: () => void;
+    __TAURI_INTERNALS__: { convertFileSrc: (path: string, protocol: string) => string };
+    __holeSetAutostart?: Promise<Answer>;
   }
 }
 
@@ -18,37 +24,32 @@ describe("Start at Login", () => {
     const toggle = await $(TOGGLE);
     expect(await toggle.getAttribute("aria-checked")).toBe("false");
 
-    // The toggle writes `aria-checked` at once on a click, then again with what `set_autostart` returned; a failure
-    // writes the old state back and shows an error toast. The dashboard also re-reads the OS state when its window
-    // gains focus, which the click can cause, and that read can land before the write. So the call has returned once
-    // `aria-checked` has been written twice and reads "true", or once an error toast is up. Counted from before the
-    // click.
-    await execute<void, [string]>(
-      browser,
-      (selector) => {
-        const el = document.querySelector(selector)!;
-        window.__holeToggleWrites = 0;
-        new MutationObserver((records) => {
-          window.__holeToggleWrites = (window.__holeToggleWrites ?? 0) + records.length;
-          const answered = window.__holeToggleWrites >= 2 && el.getAttribute("aria-checked") === "true";
-          if (answered || document.querySelector(".toast-error")) window.__holeToggleSettled?.();
-        }).observe(el, { attributes: true, attributeFilter: ["aria-checked"] });
-      },
-      TOGGLE,
-    );
+    // The toggle reads "on" from the click, before Windows was asked, so nothing on the page tells when it is done.
+    // `set_autostart` itself does: Tauri sends a command as a `fetch` to the URL `convertFileSrc` gives it.
+    await execute<void>(browser, () => {
+      const send = window.fetch;
+      const url = window.__TAURI_INTERNALS__.convertFileSrc("set_autostart", "ipc");
+      window.__holeSetAutostart = new Promise((resolve) => {
+        window.fetch = (input, init) => {
+          const response = send(input, init);
+          if (input === url) {
+            window.fetch = send;
+            resolve(
+              response.then(
+                async (r) => ({ ok: r.headers.get("Tauri-Response") === "ok", body: await r.clone().text() }),
+                (e) => ({ ok: false, body: String(e) }),
+              ),
+            );
+          }
+          return response;
+        };
+      });
+    });
     await toggle.click();
-    const settled = await executeAsync<{ checked: string | null; toast: string | null }>(browser, (done) => {
-      const report = () =>
-        done({
-          checked: document.querySelector("#toggle-start-on-login")!.getAttribute("aria-checked"),
-          toast: document.querySelector(".toast-error")?.textContent ?? null,
-        });
-      const el = document.querySelector("#toggle-start-on-login")!;
-      const answered = (window.__holeToggleWrites ?? 0) >= 2 && el.getAttribute("aria-checked") === "true";
-      if (answered || document.querySelector(".toast-error")) report();
-      else window.__holeToggleSettled = report;
+    const answer = await executeAsync<Answer>(browser, (done) => {
+      void window.__holeSetAutostart!.then(done);
     });
 
-    expect(settled).toEqual({ checked: "true", toast: null });
+    expect(answer).toEqual({ ok: true, body: "true" });
   });
 });
