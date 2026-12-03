@@ -63,6 +63,10 @@
 //! hold does, writes what it measured to `<out-file>` and signals `done-event`
 //! (when given) whichever way it ended. A test runs it as itself and as
 //! LocalSystem (a scheduled task) to measure what each caller can read.
+//!
+//! A first argument of `--end-processes` makes this run the uninstall's pass
+//! over an image's processes, without the debug privilege:
+//! `--end-processes <image> <out-file> <done-event>`.
 
 #![allow(clippy::disallowed_methods)] // test helper, never shipped
 
@@ -146,6 +150,12 @@ fn parse_args(mut raw: impl Iterator<Item = OsString>) -> Args {
 }
 
 #[cfg(target_os = "windows")]
+#[path = "test_service/debug_privilege.rs"]
+mod debug_privilege;
+#[cfg(target_os = "windows")]
+#[path = "test_service/end_processes.rs"]
+mod end_processes;
+#[cfg(target_os = "windows")]
 #[path = "test_service/scan.rs"]
 mod scan;
 
@@ -155,6 +165,11 @@ fn main() -> Result<(), windows_service::Error> {
     if raw.peek().is_some_and(|first| first == "--scan-sid") {
         raw.next();
         scan::run(raw);
+        return Ok(());
+    }
+    if raw.peek().is_some_and(|first| first == "--end-processes") {
+        raw.next();
+        end_processes::run(raw);
         return Ok(());
     }
     if raw.peek().is_some_and(|first| first == "--park-forever") {

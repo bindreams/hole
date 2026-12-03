@@ -12,7 +12,8 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
-use std::path::PathBuf;
+use std::panic::UnwindSafe;
+use std::path::{Path, PathBuf};
 
 use hole_bridge::platform::os::{scan_service_processes, ServiceSid};
 use hole_bridge::service_scm::call_error::{win32_code_of_hresult, Win32Call, Win32CallError};
@@ -41,19 +42,25 @@ pub fn run(mut args: impl Iterator<Item = OsString>) {
     let out = PathBuf::from(args.next().expect("--scan-sid takes an output file"));
     let done = args.next().map(|name| name.into_string().expect("event name is UTF-8"));
 
-    let report = std::panic::catch_unwind(|| measure(&service)).unwrap_or_else(|panic| {
+    report_to(&out, done, || measure(&service));
+}
+
+/// Writes what `measure` returns (or the panic that ended it) to `out`, then
+/// signals the event `done`.
+pub fn report_to(out: &Path, done: Option<String>, measure: impl FnOnce() -> String + UnwindSafe) {
+    let report = std::panic::catch_unwind(measure).unwrap_or_else(|panic| {
         let cause = panic
             .downcast_ref::<String>()
             .map(String::as_str)
             .or_else(|| panic.downcast_ref::<&str>().copied())
             .unwrap_or("not a string");
-        format!("scan panicked: {cause}\n")
+        format!("panicked: {cause}\n")
     });
-    let written = std::fs::write(&out, report);
+    let written = std::fs::write(out, report);
     if let Some(done) = done {
         super::signal(&done);
     }
-    written.expect("write the scan report");
+    written.expect("write the report");
 }
 
 /// One `key: value` line per fact. `matches` is the line a test parses.
@@ -216,7 +223,7 @@ fn processes() -> Vec<(u32, String)> {
 }
 
 /// The user SID of this process's token, as a string, or the step that failed.
-fn caller_sid() -> String {
+pub fn caller_sid() -> String {
     let mut token = HANDLE::default();
     // SAFETY: plain FFI call on this process's own pseudo-handle.
     if let Err(e) = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } {
