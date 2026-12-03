@@ -229,7 +229,13 @@ fn unchanged_pass(key: &windows_registry::Key, mut read: impl FnMut(u32, usize) 
         let pass = enumerate_subkeys(NAME_CAPACITY, &mut read);
         let again = enumerate_subkeys(NAME_CAPACITY, &mut read);
         match watch.and_then(|watch| watch.changed()) {
-            Ok(false) if pass.names == again.names => return pass,
+            Ok(false) if pass.names == again.names => {
+                return match pass.end {
+                    EnumEnd::Exhausted => pass,
+                    // If the second one reached the end, the list is whole.
+                    EnumEnd::Stopped { .. } => again,
+                };
+            }
             Ok(_) => {}
             Err(error) => {
                 return SubkeyPass {

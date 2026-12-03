@@ -251,7 +251,7 @@ fn end_if_running(
                 Ok(false) => Ok(Found::NotRunning),
                 Ok(true) => Err(ProcessFailure::Ask(error)),
                 Err(unread) => {
-                    tracing::debug!(
+                    tracing::info!(
                         pid = stamp.pid,
                         error = &unread as &dyn std::error::Error,
                         "whether the process is running could not be read"
@@ -270,7 +270,14 @@ fn end_if_running(
     let unread_token = match service.is_in_token_of(&process) {
         Ok(true) => return Ok(Found::Service),
         Ok(false) => None,
-        Err(error) => Some(error),
+        Err(error) => {
+            tracing::info!(
+                pid = stamp.pid,
+                error = &error as &dyn std::error::Error,
+                "whether the process is the service's could not be read"
+            );
+            Some(error)
+        }
     };
     // The handle keeps the id from being given to another process from here on.
     match runs_any(stamp.pid, files) {
@@ -320,7 +327,7 @@ fn unless_exiting(
         Ok(true) => Ok(Found::Exiting { process, ran_image }),
         Ok(false) => Err(failure),
         Err(unread) => {
-            tracing::debug!(
+            tracing::info!(
                 pid,
                 error = &unread as &dyn std::error::Error,
                 "whether the process is exiting could not be read"

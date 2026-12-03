@@ -51,9 +51,12 @@ fn a_hive_loaded_changes_hkey_users() {
     let users = users_by_own_handle();
     let watch = clear_watch(&users);
     reg(&["load", &hive, file]);
-    let _unload = Unload(&hive);
+    let unload = Unload(&hive);
     assert!(USERS.open(&name).is_ok(), "the hive is loaded");
     assert!(watch.changed().expect("read"), "a hive was loaded");
+
+    std::mem::forget(unload);
+    reg(&["unload", &hive]);
 }
 
 /// `HKEY_USERS` by a handle nothing has watched: on one that was, Windows reports a change from before the watch, and
@@ -77,7 +80,7 @@ fn clear_watch(users: &Key) -> SubkeyWatch {
     }
 }
 
-/// Unloads the hive when the test ends.
+/// Unloads the hive of a test that failed.
 struct Unload<'a>(&'a str);
 
 impl Drop for Unload<'_> {

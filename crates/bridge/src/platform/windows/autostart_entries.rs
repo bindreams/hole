@@ -71,10 +71,11 @@ impl std::fmt::Display for Summary {
 pub enum Missed {
     /// The key could not be opened for writing, or the value not deleted.
     Value { key: String, error: Error },
-    /// The hive could not be opened.
-    Hive { hive: String, error: Error },
-    /// The last list names the hive, but a visit that was to clean it found it gone.
-    GoneHive { hive: String },
+    /// The hive could not be opened. `key` is the hive, or the one path in it left to clean.
+    Hive { key: String, error: Error },
+    /// The last list names the hive, but a visit that was to clean it found it gone. `key` is as in
+    /// [`Missed::Hive`].
+    GoneHive { key: String },
     /// The list of the hives may lack some (logged with the cause): those were not visited.
     UserListCut,
 }
@@ -88,8 +89,11 @@ impl std::fmt::Display for Missed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Missed::Value { key, error } => write!(f, "{key}: {error}"),
-            Missed::Hive { hive, error } => write!(f, r"HKU\{hive}: {error}"),
-            Missed::GoneHive { hive } => write!(f, r"HKU\{hive}: listed as loaded, but not loaded when it was visited"),
+            Missed::Hive { key, error } => write!(f, "{key}: the hive could not be opened: {error}"),
+            Missed::GoneHive { key } => write!(
+                f,
+                "{key}: the hive was listed as loaded, but not loaded when it was visited"
+            ),
             Missed::UserListCut => f.write_str("the list of the hives under HKU may be incomplete"),
         }
     }
@@ -184,28 +188,24 @@ impl Hive {
 
     /// The places the visits of `hive`, which is this one, failed to clean. `listed`: whether the last list names it.
     fn missed(self, hive: &str, listed: bool) -> Vec<Missed> {
-        let mut missed = Vec::new();
-        let mut closed = None;
-        let mut absent = false;
-        for (path, standing) in PATHS.into_iter().zip(self.0) {
-            match standing {
-                Standing::Gone => absent = listed,
-                Standing::Cleaned => {}
-                Standing::Closed(error) => closed = Some(error),
-                Standing::Failed(error) => missed.push(Missed::Value {
-                    key: format!(r"HKU\{hive}\{path}"),
-                    error,
-                }),
+        let root = format!(r"HKU\{hive}");
+        match self.0 {
+            [Standing::Gone, Standing::Gone] if listed => vec![Missed::GoneHive { key: root }],
+            // The same visit left both so.
+            [Standing::Closed(error), Standing::Closed(_)] => vec![Missed::Hive { key: root, error }],
+            standings => {
+                let missed_at = |(path, standing)| {
+                    let key = format!(r"{root}\{path}");
+                    match standing {
+                        Standing::Gone => listed.then_some(Missed::GoneHive { key }),
+                        Standing::Cleaned => None,
+                        Standing::Closed(error) => Some(Missed::Hive { key, error }),
+                        Standing::Failed(error) => Some(Missed::Value { key, error }),
+                    }
+                };
+                PATHS.into_iter().zip(standings).filter_map(missed_at).collect()
             }
         }
-        let hive = hive.to_owned();
-        match closed {
-            // A hive that did not open left no path `Gone`.
-            Some(error) => missed.push(Missed::Hive { hive, error }),
-            None if absent => missed.push(Missed::GoneHive { hive }),
-            None => {}
-        }
-        missed
     }
 }
 

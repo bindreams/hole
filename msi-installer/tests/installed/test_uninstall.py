@@ -58,8 +58,9 @@ pytestmark = pytest.mark.system_wide
 
 START_DETACHED = SCRIPTS / "start-detached.ps1"
 
-# What `hole end-processes` logs when it ends every process it should (`handle_end_processes`, crates/hole/src/cli.rs),
-# with how many it counted, and what each of its failure lines starts with (`end_processes_failure`).
+# What `hole end-processes` logs when it ends every process it should (`log_end_processes` and `services_left`,
+# crates/hole/src/cli.rs), with how many it counted, and what each of its failure lines starts with
+# (`end_processes_failure`).
 END_PROCESSES_DONE = re.compile(
     r"(?P<exited>\d+) other process(?:es)? running this executable ha(?:s|ve) exited;"
     r" process ids of the service running it, not ended:"

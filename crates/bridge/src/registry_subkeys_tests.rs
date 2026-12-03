@@ -337,6 +337,27 @@ fn a_subkey_lost_mid_pass_without_a_signal_hides_no_other() {
 
 #[cfg(target_os = "windows")]
 #[skuld::test]
+fn of_two_equal_passes_the_one_that_reached_the_end_is_the_list() {
+    for stopped_read in [1, 2] {
+        let (_scratch, key) = scratch_with_children("one-stopped");
+        let mut read = 0;
+
+        let pass = unchanged_pass(&key, |index, capacity| {
+            read += usize::from(index == 0);
+            match read_subkey_name(&key, index, capacity) {
+                EnumAnswer::End if read == stopped_read => EnumAnswer::Failed(KEY_DELETED),
+                answer => answer,
+            }
+        });
+
+        let subkeys = pass.disclose("the scratch key", "");
+        assert!(subkeys.cut.is_none(), "read {stopped_read} stopped: {subkeys:?}");
+        assert_eq!(subkeys.names, ["a", "b", "c"]);
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[skuld::test]
 fn a_subkey_gained_behind_the_reader_is_read() {
     let (_scratch, key) = scratch_with_children("gained");
     let mut first = true;

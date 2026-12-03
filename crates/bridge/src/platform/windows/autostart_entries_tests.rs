@@ -223,8 +223,8 @@ fn passes(script: &[Scripted], last: &[&str]) -> Passes {
 fn reasons(missed: Vec<Missed>) -> Vec<(String, Option<Error>)> {
     let reason = |missed| match missed {
         Missed::Value { key, error } => (key, Some(error)),
-        Missed::Hive { hive, error } => (hive, Some(error)),
-        Missed::GoneHive { hive } => (hive, None),
+        Missed::Hive { key, error } => (key, Some(error)),
+        Missed::GoneHive { key } => (key, None),
         Missed::UserListCut => unreachable!("no visit gives this"),
     };
     missed.into_iter().map(reason).collect()
@@ -300,7 +300,7 @@ fn what_the_passes_visit_where_they_end_and_what_they_miss() {
         (
             &[(&["A"], &[("A", "denied")]), (&["A"], &[("A", "xg")])],
             &["A"],
-            &[("A", R, 87), ("A", H, 5)],
+            &[("A", R, 87), ("A", S, 5)],
         ),
         (
             &[(&["A"], &[("A", "cd")]), (&["A"], &[("A", "dc")]), (&["A"], &[])],
@@ -321,12 +321,12 @@ fn what_the_passes_visit_where_they_end_and_what_they_miss() {
         (
             &[(&["A"], &[("A", "cg")]), (&["A"], &[("A", "gone")])],
             &["A"],
-            &[("A", H, NONE)],
+            &[("A", S, NONE)],
         ),
         (
             &[(&["A"], &[("A", "dg")]), (&["A"], &[("A", "gone")])],
             &["A"],
-            &[("A", R, 5), ("A", H, NONE)],
+            &[("A", R, 5), ("A", S, NONE)],
         ),
         // A hive gone, then back while there is progress.
         (
@@ -373,7 +373,7 @@ fn what_the_passes_visit_where_they_end_and_what_they_miss() {
                 (&["A"], &[("A", "denied")]),
             ],
             &["A"],
-            &[("A", H, 5)],
+            &[("A", R, 5)],
         ),
         (
             &[(&["A"], &[("A", "denied")]), (&["A"], &[("A", "dd")])],
@@ -401,7 +401,7 @@ fn what_the_passes_visit_where_they_end_and_what_they_miss() {
             .iter()
             .map(|(hive, path, code)| {
                 let place = match *path {
-                    H => hive.to_string(),
+                    H => format!(r"HKU\{hive}"),
                     _ => format!(r"HKU\{hive}\{path}"),
                 };
                 (place, (*code != NONE).then(|| win32(*code)))
@@ -756,7 +756,11 @@ fn a_hive_whose_permissions_alternate_ends_the_passes_once_nothing_new_is_cleane
         .expect_err("a value could not be deleted");
 
     assert_eq!(listed, 4);
-    assert_eq!(places(&error), [r"HKU\S-1-5-21-1"]);
+    assert_eq!(
+        places(&error),
+        [format!(r"HKU\S-1-5-21-1\{RUN_KEY}")],
+        "the other path was cleaned"
+    );
     assert_eq!(error.summary, Summary { roots: 2, removed: 1 });
 }
 
@@ -884,7 +888,7 @@ fn a_cut_list_that_a_whole_one_followed_is_not_warned_of() {
 fn a_failure_reads_as_one_sentence() {
     let denied = Error::from_hresult(windows::core::HRESULT(0x8007_0005_u32 as i32));
     let expected = format!(
-        r"deleted 3 start-on-login values from 4 registry roots; others may remain: HKLM\Run: {denied}; HKU\S-1-5-21-1\Run: {denied}; HKU\S-1-5-21-2: {denied}; HKU\S-1-5-21-3: listed as loaded, but not loaded when it was visited; the list of the hives under HKU may be incomplete"
+        r"deleted 3 start-on-login values from 4 registry roots; others may remain: HKLM\Run: {denied}; HKU\S-1-5-21-1\Run: {denied}; HKU\S-1-5-21-2: the hive could not be opened: {denied}; HKU\S-1-5-21-3: the hive was listed as loaded, but not loaded when it was visited; the list of the hives under HKU may be incomplete"
     );
 
     let error = RemoveError {
@@ -899,11 +903,11 @@ fn a_failure_reads_as_one_sentence() {
                 error: denied.clone(),
             },
             Missed::Hive {
-                hive: "S-1-5-21-2".into(),
+                key: r"HKU\S-1-5-21-2".into(),
                 error: denied,
             },
             Missed::GoneHive {
-                hive: "S-1-5-21-3".into(),
+                key: r"HKU\S-1-5-21-3".into(),
             },
             Missed::UserListCut,
         ],

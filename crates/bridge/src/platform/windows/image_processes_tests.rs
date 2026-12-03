@@ -471,30 +471,42 @@ const NO_ACCESS: &str = "D:";
 /// [`HELD_BUT_NOT_ASKED`] and `PROCESS_QUERY_INFORMATION`: everything but the right to end it.
 const ASKED_BUT_NOT_ENDED: &str = "D:(A;;0x101400;;;WD)";
 
-/// A process that cannot be opened, asked or ended is reported once the others are ended.
+/// A process that cannot be opened, asked or ended is reported once the others are ended. One whose token cannot be read
+/// either is reported for the first refusal, and the second is in the log.
 #[skuld::test]
 fn a_process_that_cannot_be_opened_asked_or_ended_is_reported_and_the_others_are_ended() {
     let dir = tempfile::tempdir().unwrap();
     let image = hole_exe(dir.path());
-    let mut refusing = [NO_ACCESS, HELD_BUT_NOT_ASKED, ASKED_BUT_NOT_ENDED].map(|dacl| {
+    let mut refusing = [NO_ACCESS, HELD_BUT_NOT_ASKED, ASKED_BUT_NOT_ENDED, HELD_BUT_NOT_ASKED].map(|dacl| {
         let child = EchoChild::spawn_from(&image);
         set_object_dacl(&child, dacl);
         child
     });
+    let token = token_of(&refusing[3], TOKEN_ACCESS_MASK(WRITE_DAC.0)).expect("open the token");
+    set_object_dacl(&token, NO_ACCESS);
     let mut running = EchoChild::spawn_from(&image);
     let refused = refusing.each_ref().map(EchoChild::pid);
     let pids = [&refused[..], &[running.pid()]].concat();
 
-    let got = util::dir::testing::as_unprivileged_thread(|| {
-        for (pid, access) in refused
-            .into_iter()
-            .zip([HOLD_ACCESS, IMAGE_QUERY_ACCESS, PROCESS_TERMINATE])
+    let (got, log) = util::dir::testing::as_unprivileged_thread(|| {
+        for (pid, access) in
+            refused
+                .into_iter()
+                .zip([HOLD_ACCESS, IMAGE_QUERY_ACCESS, PROCESS_TERMINATE, IMAGE_QUERY_ACCESS])
         {
             // SAFETY: plain FFI call.
             let opened = unsafe { OpenProcess(access, false, pid) };
             assert!(opened.is_err(), "precondition: process {pid} refuses {access:?}");
         }
-        pass(&image, EXIT_LIMIT, || listing_of(&pids))
+        assert!(
+            token_of(&refusing[3], TOKEN_QUERY).is_err(),
+            "precondition: the token refuses to be read"
+        );
+        let mut got = None;
+        let log = garter::tracing_test::captured(|| {
+            got = Some(pass(&image, EXIT_LIMIT, || listing_of(&pids)));
+        });
+        (got.expect("it ran"), log)
     });
 
     assert!(
@@ -513,8 +525,18 @@ fn a_process_that_cannot_be_opened_asked_or_ended_is_reported_and_the_others_are
         [
             (Some(refused[0]), "ask"),
             (Some(refused[1]), "ask"),
-            (Some(refused[2]), "end")
+            (Some(refused[2]), "end"),
+            (Some(refused[3]), "ask")
         ]
+    );
+    let unread: Vec<_> = log
+        .lines()
+        .filter(|line| line.contains("whether the process is the service's could not be read"))
+        .collect();
+    let pid = format!("pid={}", refused[3]);
+    assert!(
+        matches!(unread[..], [line] if line.contains("INFO") && line.contains(&pid)),
+        "no one line with {pid} in: {log}"
     );
     let Err(EndProcessesError::Unfinished { report, .. }) = got else {
         unreachable!("`failed` took it for one");
@@ -560,7 +582,7 @@ fn a_listed_process_that_has_exited_is_no_failure() {
     assert_eq!(got.expect("an exited process failed the pass"), EndReport::default());
 }
 
-/// A failure stands when the check that would have explained it fails too, and that second failure is in the debug log.
+/// A failure stands when the check that would have explained it fails too, and that second failure is in the log.
 #[skuld::test]
 fn a_failure_whose_process_cannot_be_asked_whether_it_is_exiting_stands_and_the_second_one_is_logged() {
     let mut child = EchoChild::spawn();
@@ -571,7 +593,6 @@ fn a_failure_whose_process_cannot_be_asked_whether_it_is_exiting_stands_and_the_
         tracing_subscriber::fmt()
             .with_writer(log.clone())
             .with_ansi(false)
-            .with_max_level(tracing::Level::DEBUG)
             .finish(),
     );
 
@@ -585,12 +606,7 @@ fn a_failure_whose_process_cannot_be_asked_whether_it_is_exiting_stands_and_the_
     );
     let log = log.snapshot_string();
     let denied = io::Error::from_raw_os_error(5).to_string();
-    for part in [
-        "DEBUG",
-        "whether the process is exiting",
-        &format!("pid={pid}"),
-        &denied,
-    ] {
+    for part in ["INFO", "whether the process is exiting", &format!("pid={pid}"), &denied] {
         assert!(log.contains(part), "no {part:?} in: {log}");
     }
 }
