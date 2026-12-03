@@ -426,7 +426,8 @@ def test_the_install_folder_cannot_be_chosen(decompiled_tree: ET.ElementTree) ->
     assert not asks, f"pages that ask for a folder: {asks}"
 
 
-# Whether each condition of the wizard's buttons holds in a first install whose license was accepted.
+# Whether each condition of the buttons below holds: in a first install whose license was accepted, and on an installed
+# Hole.
 _FIRST_INSTALL = {
     None: True,
     "NOT Installed": True,
@@ -434,29 +435,87 @@ _FIRST_INSTALL = {
     "Installed AND PATCH": False,
     "Installed AND NOT PATCH": False,
 }
+_INSTALLED = {
+    None: True,
+    "NOT Installed": False,
+    "Installed AND PATCH": False,
+    "Installed AND NOT PATCH": True,
+}
 
 _WIZARD = ["WelcomeDlg", "LicenseAgreementDlg", "ShortcutsDlg", "VerifyReadyDlg"]
 
+# The pages Windows Installer opens itself, so no button's target names them.
+_OPENED_BY_WINDOWS_INSTALLER = [
+    "ErrorDlg",
+    "ExitDialog",
+    "FatalError",
+    "FilesInUse",
+    "MaintenanceWelcomeDlg",
+    "MsiRMFilesInUse",
+    "PrepareDlg",
+    "ProgressDlg",
+    "ResumeDlg",
+    "UserExit",
+    "WelcomeDlg",
+]
 
-def _opens_in_a_first_install(pkg: ET.Element, dialog_id: str, control_id: str) -> str | None:
-    """The dialog the button opens: of the rows whose condition holds, Windows Installer takes the last."""
-    target = None
+
+def _button_does(
+    pkg: ET.Element, holds: dict[str | None, bool], dialog_id: str, control_id: str, event: str
+) -> str | None:
+    """The value of the button's `event` (`NewDialog`: the page it opens).
+
+    Of the rows whose condition `holds`, Windows Installer takes the last.
+    """
+    value = None
     for dlg in pkg.iter(f"{{{NS['wix']}}}Dialog"):
         for ctrl in dlg.iter(f"{{{NS['wix']}}}Control"):
             if (dlg.get("Id"), ctrl.get("Id")) != (dialog_id, control_id):
                 continue
             for pub in ctrl.iter(f"{{{NS['wix']}}}Publish"):
-                if pub.get("Event") == "NewDialog" and _FIRST_INSTALL[pub.get("Condition")]:
-                    target = pub.get("Value")
-    return target
+                if pub.get("Event") == event and holds[pub.get("Condition")]:
+                    value = pub.get("Value")
+    return value
 
 
 @pytest.mark.parametrize(("page", "following"), zip(_WIZARD, _WIZARD[1:]), ids=_WIZARD[:-1])
 def test_wizard_pages_lead_to_each_other(decompiled_tree: ET.ElementTree, page: str, following: str) -> None:
     """Welcome, License, Shortcuts, Ready to install: Next goes forward and Back returns."""
     pkg = _decompiled_package(decompiled_tree)
-    assert _opens_in_a_first_install(pkg, page, "Next") == following
-    assert _opens_in_a_first_install(pkg, following, "Back") == page
+    assert _button_does(pkg, _FIRST_INSTALL, page, "Next", "NewDialog") == following
+    assert _button_does(pkg, _FIRST_INSTALL, following, "Back", "NewDialog") == page
+
+
+@pytest.mark.parametrize(
+    ("page", "button", "opens"),
+    [
+        ("MaintenanceWelcomeDlg", "Next", "MaintenanceTypeDlg"),
+        ("MaintenanceTypeDlg", "Back", "MaintenanceWelcomeDlg"),
+        ("MaintenanceTypeDlg", "RepairButton", "VerifyReadyDlg"),
+        ("MaintenanceTypeDlg", "RemoveButton", "VerifyReadyDlg"),
+        ("VerifyReadyDlg", "Back", "MaintenanceTypeDlg"),
+    ],
+)
+def test_maintenance_pages_lead_to_each_other(
+    decompiled_tree: ET.ElementTree, page: str, button: str, opens: str
+) -> None:
+    """On an installed Hole: Welcome, Repair or Remove, Ready, and back."""
+    assert _button_does(_decompiled_package(decompiled_tree), _INSTALLED, page, button, "NewDialog") == opens
+
+
+@pytest.mark.parametrize(("page", "answer"), [("ExitDialog", "Return"), ("FatalError", "Exit"), ("UserExit", "Exit")])
+def test_finish_closes_the_wizard(decompiled_tree: ET.ElementTree, page: str, answer: str) -> None:
+    """Finish on the last page (installed, failed, cancelled) ends the wizard and opens no other page."""
+    pkg = _decompiled_package(decompiled_tree)
+    for holds in (_FIRST_INSTALL, _INSTALLED):
+        assert _button_does(pkg, holds, page, "Finish", "EndDialog") == answer
+        assert _button_does(pkg, holds, page, "Finish", "NewDialog") is None
+
+
+@pytest.mark.parametrize("page", _OPENED_BY_WINDOWS_INSTALLER)
+def test_the_pages_windows_installer_opens_exist(decompiled_tree: ET.ElementTree, page: str) -> None:
+    pkg = _decompiled_package(decompiled_tree)
+    assert page in {d.get("Id") for d in pkg.iter(f"{{{NS['wix']}}}Dialog")}
 
 
 # Launch-condition tests ===============================================================================================
