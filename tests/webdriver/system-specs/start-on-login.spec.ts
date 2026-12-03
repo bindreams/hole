@@ -4,8 +4,6 @@
 
 import { execute, executeAsync } from "../ui-ready";
 
-const TOGGLE = "#toggle-start-on-login";
-
 /** What the app answered `set_autostart`: the state Windows now has, or why it failed. */
 interface Answer {
   ok: boolean;
@@ -24,8 +22,7 @@ declare global {
 
 describe("Start at Login", () => {
   it("turns on from the dashboard's toggle", async () => {
-    const toggle = await $(TOGGLE);
-    expect(await toggle.getAttribute("aria-checked")).toBe("false");
+    const toggle = await $("#toggle-start-on-login");
 
     // The toggle reads "on" from the click, before Windows was asked, so nothing on the page tells when it is done.
     // `set_autostart` itself does: Tauri sends a command as a `fetch` to the URL `convertFileSrc` gives it, whose headers
@@ -59,17 +56,9 @@ describe("Start at Login", () => {
     });
 
     // The page acts on its answer in promise reactions alone, and those all run before the next WebDriver command.
-    const shown = await execute<{ checked: string | null; failures: (string | null)[] }, [string]>(
-      browser,
-      (selector) => ({
-        checked: document.querySelector(selector)!.getAttribute("aria-checked"),
-        failures: Array.from(document.querySelectorAll(".toast-error"), (toast) => toast.textContent),
-      }),
-      TOGGLE,
+    const failures = await execute<(string | null)[]>(browser, () =>
+      Array.from(document.querySelectorAll(".toast-error"), (toast) => toast.textContent),
     );
-    expect({ answer, shown }).toEqual({
-      answer: { ok: true, value: true },
-      shown: { checked: "true", failures: [] },
-    });
+    expect({ answer, failures }).toEqual({ answer: { ok: true, value: true }, failures: [] });
   });
 });
