@@ -553,6 +553,15 @@ fn rights_for_a_variant_that_fixes_its_own_are_refused() {
     let _ = open_file_with(&dir.file, "f".as_ref(), OpenFile::Read, Some(FILE_GENERIC_WRITE.0));
 }
 
+#[skuld::test]
+#[should_panic(expected = "fixes its own rights")]
+fn rights_for_an_execute_are_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = Dir::open(tmp.path(), false, None).unwrap();
+
+    let _ = open_file_with(&dir.file, "f".as_ref(), OpenFile::Execute, Some(FILE_GENERIC_WRITE.0));
+}
+
 // A file opened to be executed ----------------------------------------------------------------------------------------
 
 #[skuld::test]

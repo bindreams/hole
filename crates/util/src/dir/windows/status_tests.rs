@@ -110,11 +110,24 @@ fn read_of_a_delete_pending_file_is_not_found_and_names_its_status() {
     assert!(!is_file_contention(&err), "{err:?}");
 }
 
-/// Only a read asks what the file holds. To every other open the name is still taken, and the OS's error says so: a
-/// lookup, an unlink, an open for existing or appending, a rename or link from the name and a create at the name all
-/// fail with the status, and none answers "nothing there".
 #[skuld::test]
-fn a_delete_pending_name_is_taken_to_everything_but_a_read() {
+fn open_for_execute_of_a_delete_pending_file_is_not_found() {
+    let dir = tempfile::tempdir().unwrap();
+    let _marked = delete_pending(&put(&dir, "pending", b"bytes"));
+
+    let err = ReadDir::open(dir.path())
+        .unwrap()
+        .open_for_execute("pending".as_ref())
+        .unwrap_err();
+
+    assert_eq!(err.kind(), io::ErrorKind::NotFound, "{err:?}");
+}
+
+/// Only a read and an execute ask about the file. To every other open the name is still taken, and the OS's error says
+/// so: a lookup, an unlink, an open for existing or appending, a rename or link from the name and a create at the name
+/// all fail with the status, and none answers "nothing there".
+#[skuld::test]
+fn a_delete_pending_name_is_taken_to_everything_but_a_read_and_an_execute() {
     use crate::dir::OpenFile;
 
     let dir = tempfile::tempdir().unwrap();

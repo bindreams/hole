@@ -630,17 +630,6 @@ struct Opening {
 /// [`open_file`] with `caller_rights`: `None` is the variant's own rights. A variant that does not take the caller's
 /// rights panics when given some, rather than opening with something the caller did not ask for.
 fn open_file_with(dir: &File, name: &OsStr, how: OpenFile, caller_rights: Option<u32>) -> io::Result<File> {
-    let own_rights = opening(how).own_rights;
-    let rights = match (how.takes_caller_rights(), caller_rights) {
-        (true, given) => given.unwrap_or(own_rights),
-        (false, None) => own_rights,
-        (false, Some(given)) => panic!("{how:?} fixes its own rights, and was given {given:#x}"),
-    };
-    open_file_as(dir, name, how, rights)
-}
-
-/// What `how` asks of the system.
-fn opening(how: OpenFile) -> Opening {
     let own_file = [
         FILE_NON_DIRECTORY_FILE,
         FILE_OPEN_FOR_BACKUP_INTENT,
@@ -648,7 +637,7 @@ fn opening(how: OpenFile) -> Opening {
     ];
     // `FILE_APPEND_DATA` without `FILE_WRITE_DATA`: every write lands at the end.
     let append = FILE_APPEND_DATA.0 | FILE_READ_ATTRIBUTES.0;
-    match how {
+    let opening = match how {
         OpenFile::CreateNew { .. } => Opening {
             own_rights: DEFAULT_RIGHTS,
             share: SHARE_NO_DELETE,
@@ -667,6 +656,12 @@ fn opening(how: OpenFile) -> Opening {
             disposition: FILE_OPEN,
             flags: options(&own_file),
         },
+        OpenFile::Execute => Opening {
+            own_rights: FILE_EXECUTE.0 | FILE_READ_ATTRIBUTES.0,
+            share: SHARE_ALL,
+            disposition: FILE_OPEN,
+            flags: options(&own_file),
+        },
         OpenFile::Append => Opening {
             own_rights: append,
             share: SHARE_ALL,
@@ -679,13 +674,12 @@ fn opening(how: OpenFile) -> Opening {
             disposition: FILE_CREATE,
             flags: options(&own_file),
         },
-    }
-}
-
-/// `how`'s open of `name` with `rights`, which must include `FILE_READ_ATTRIBUTES` where `how` looks at what it
-/// opened ([`OpenFile::refusal_of`]).
-fn open_file_as(dir: &File, name: &OsStr, how: OpenFile, rights: u32) -> io::Result<File> {
-    let opening = opening(how);
+    };
+    let rights = match (how.takes_caller_rights(), caller_rights) {
+        (true, given) => given.unwrap_or(opening.own_rights),
+        (false, None) => opening.own_rights,
+        (false, Some(given)) => panic!("{how:?} fixes its own rights, and was given {given:#x}"),
+    };
     let file = nt_open(
         Some(dir),
         &wide(name)?,
@@ -807,11 +801,6 @@ fn names_listed_by(mut query: impl FnMut(&mut [u64]) -> windows::core::Result<()
             offset += next;
         }
     }
-}
-
-/// [`OpenFile::Read`]'s open of `name`, with the right to execute the file in place of the right to read it.
-pub(super) fn open_for_execute(dir: &File, name: &OsStr) -> io::Result<File> {
-    open_file_as(dir, name, OpenFile::Read, FILE_EXECUTE.0 | FILE_READ_ATTRIBUTES.0)
 }
 
 pub(super) fn kind_of(dir: &File, name: &OsStr) -> io::Result<Option<EntryKind>> {

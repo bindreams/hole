@@ -617,7 +617,7 @@ fn read_vouched_reads_a_second_name_for_a_file_unless_the_runner_is_the_system()
 // What an open refuses to hold ----------------------------------------------------------------------------------------
 
 #[skuld::test]
-fn only_a_read_and_an_append_look_at_what_they_opened() {
+fn only_a_read_an_execute_and_an_append_look_at_what_they_opened() {
     let looked = |how: OpenFile| {
         let calls = std::cell::Cell::new(0);
         let refusal = how
@@ -631,6 +631,8 @@ fn only_a_read_and_an_append_look_at_what_they_opened() {
     };
 
     assert_eq!(looked(OpenFile::Read), 1);
+    #[cfg(windows)]
+    assert_eq!(looked(OpenFile::Execute), 1);
     assert_eq!(looked(OpenFile::Append), 1);
     assert_eq!(looked(OpenFile::Existing), 0);
     assert_eq!(looked(OpenFile::CreateNew { mode: 0o600 }), 0);
@@ -655,6 +657,8 @@ fn a_failed_look_fails_only_the_opens_that_look() {
     };
 
     passed_through(OpenFile::Read.refusal_of(failing).unwrap_err());
+    #[cfg(windows)]
+    passed_through(OpenFile::Execute.refusal_of(failing).unwrap_err());
     passed_through(OpenFile::Append.refusal_of(failing).unwrap_err());
     assert_eq!(OpenFile::Existing.refusal_of(failing).unwrap(), None);
     assert_eq!(OpenFile::CreateNew { mode: 0o600 }.refusal_of(failing).unwrap(), None);

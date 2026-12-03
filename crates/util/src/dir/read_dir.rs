@@ -60,13 +60,11 @@ impl ReadDir {
         platform::names(&self.file)
     }
 
-    /// The file `name`, opened with the right to execute it and none to change it, to ask the system whether a
-    /// process runs it. Shares everything, delete included, so the file can be renamed or removed while it is held.
-    /// Refuses and finds nothing as [`Self::read`] does.
+    /// The file `name`, opened as [`super::OpenFile::Execute`], to ask the system whether a process runs it.
     #[cfg(windows)]
     pub fn open_for_execute(&self, name: &OsStr) -> io::Result<File> {
         single_component(name)?;
-        platform::open_for_execute(&self.file, name)
+        platform::open_file(&self.file, name, super::OpenFile::Execute)
     }
 
     /// What `name` is right now, or `None` if there is nothing. A symlink is itself, not what it points at.
