@@ -13,8 +13,9 @@ use windows::Win32::System::RestartManager::{
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE};
 
 use super::{
-    end_processes_asking, end_processes_listed_by, is_protected, membership_when_refused, open_image, runs,
-    EndProcessesError, Fate, FileSession, FileUser, ImageUsers, LeftoverFailure, Leftovers, Membership, Unfinished,
+    answer_when_refused, end_processes_asking, end_processes_listed_by, is_protected, open_image, runs,
+    EndProcessesError, ExitState, Fate, FileSession, FileUser, HeldProcesses, ImageAnswer, ImageSurvivors, ImageUsers,
+    LeftoverFailure, Leftovers, Membership, ScanFinding, Survivors, Unfinished,
 };
 use crate::disable_record::{has_exited, Stamp};
 use crate::platform::os::leftovers::leftovers_in;
@@ -72,7 +73,22 @@ fn a_service_is_known_by_its_service_name_and_left_running_and_the_system_proces
 
 /// The Restart Manager's answer, stated: these processes use the image. The echo children run this test binary, which
 /// is the image.
-struct Listed(Vec<RM_PROCESS_INFO>);
+///
+/// A pass lists them three times at most: alive, then gone, then found gone already. A fourth listing is a pass that
+/// does not end.
+struct Listed {
+    users: Vec<RM_PROCESS_INFO>,
+    taken: Cell<u32>,
+}
+
+impl Listed {
+    fn new(users: Vec<RM_PROCESS_INFO>) -> Self {
+        Self {
+            users,
+            taken: Cell::new(0),
+        }
+    }
+}
 
 impl FileSession for Listed {
     fn register(&self, _: &Path) -> io::Result<()> {
@@ -80,7 +96,9 @@ impl FileSession for Listed {
     }
 
     fn users(&self) -> io::Result<Vec<RM_PROCESS_INFO>> {
-        Ok(self.0.clone())
+        self.taken.set(self.taken.get() + 1);
+        assert!(self.taken.get() <= 3, "the pass does not end");
+        Ok(self.users.clone())
     }
 }
 
@@ -103,7 +121,7 @@ impl FileSession for ListedOnce {
     }
 }
 
-/// The Restart Manager's answers, stated in turn: each listing after the last repeats it.
+/// The Restart Manager's answers, stated in turn. There is none after the last.
 struct ListedInTurn(RefCell<VecDeque<Vec<RM_PROCESS_INFO>>>);
 
 impl FileSession for ListedInTurn {
@@ -112,11 +130,8 @@ impl FileSession for ListedInTurn {
     }
 
     fn users(&self) -> io::Result<Vec<RM_PROCESS_INFO>> {
-        let mut listings = self.0.borrow_mut();
-        if listings.len() > 1 {
-            return Ok(listings.pop_front().expect("a listing"));
-        }
-        Ok(listings[0].clone())
+        let listing = self.0.borrow_mut().pop_front();
+        Ok(listing.expect("a listing taken after the last one stated"))
     }
 }
 
@@ -169,7 +184,7 @@ fn a_pass_counts_every_process_it_ended() {
     let mut first = EchoChild::spawn();
     let mut second = EchoChild::spawn();
 
-    let got = end_processes_listed_by(&mut users_from(Listed(entries(&[&first, &second]))), Vec::new());
+    let got = end_processes_listed_by(&mut users_from(Listed::new(entries(&[&first, &second]))), Vec::new());
 
     assert!(
         matches!(
@@ -195,7 +210,7 @@ fn a_service_using_the_image_is_left_running_and_named() {
     let mut listing = entries(&[&service, &running]);
     listing[0].ApplicationType = RmService;
 
-    let got = end_processes_listed_by(&mut users_from(Listed(listing)), Vec::new());
+    let got = end_processes_listed_by(&mut users_from(Listed::new(listing)), Vec::new());
 
     assert!(
         !has_exited(&service_exit).expect("state read"),
@@ -227,7 +242,7 @@ fn a_service_the_restart_manager_names_is_left_running_and_named_whatever_its_ki
         entry.ApplicationType = RmCritical;
         *entry = named_service(*entry, name);
     }
-    let (unopenable_pid, listing) = (unopenable.pid(), Listed(listing));
+    let (unopenable_pid, listing) = (unopenable.pid(), Listed::new(listing));
 
     let got = util::dir::testing::as_unprivileged_thread(move || {
         // SAFETY: plain FFI call.
@@ -282,7 +297,7 @@ fn a_listed_process_that_cannot_be_opened_fails_the_pass_after_the_others_are_en
     let mut refused = EchoChild::spawn();
     let mut running = EchoChild::spawn();
     set_process_dacl(&refused, NO_ACCESS);
-    let (refused_pid, listing) = (refused.pid(), Listed(entries(&[&refused, &running])));
+    let (refused_pid, listing) = (refused.pid(), Listed::new(entries(&[&refused, &running])));
 
     let got = util::dir::testing::as_unprivileged_thread(move || {
         // SAFETY: plain FFI call.
@@ -341,7 +356,7 @@ fn a_listing_that_names_the_system_process_leaves_the_pass_successful() {
             ..Default::default()
         });
     }
-    let listing = Listed(listing);
+    let listing = Listed::new(listing);
 
     let got = util::dir::testing::as_unprivileged_thread(move || {
         end_processes_listed_by(&mut users_from(listing), Vec::new())
@@ -371,7 +386,7 @@ fn a_process_that_cannot_be_ended_is_reported_after_every_other_is_ended() {
     let mut running = EchoChild::spawn();
     let running_exit = exit_of(&running);
     set_process_dacl(&refused, OPEN_BUT_NOT_END);
-    let (refused_pid, listing) = (refused.pid(), Listed(entries(&[&refused, &running])));
+    let (refused_pid, listing) = (refused.pid(), Listed::new(entries(&[&refused, &running])));
 
     let got = util::dir::testing::as_unprivileged_thread(move || {
         // SAFETY: plain FFI call.
@@ -584,7 +599,7 @@ fn a_leftover_the_restart_manager_cannot_be_asked_about_is_reported_after_the_im
     let asked = Rc::new(RefCell::new(Vec::new()));
     let session = RefusesOne {
         refused: refused.clone(),
-        listed: Listed(entries(&[&running])),
+        listed: Listed::new(entries(&[&running])),
         asked: Rc::clone(&asked),
     };
 
@@ -644,7 +659,7 @@ fn a_pass_that_cannot_end_one_process_and_cannot_tell_another_reports_both() {
     let mut running = EchoChild::spawn();
     set_process_dacl(&cannot_end, OPEN_BUT_NOT_END);
     set_process_dacl(&cannot_tell, NO_ACCESS);
-    let listing = Listed(entries(&[&cannot_end, &cannot_tell, &running]));
+    let listing = Listed::new(entries(&[&cannot_end, &cannot_tell, &running]));
 
     let got = util::dir::testing::as_unprivileged_thread(move || {
         end_processes_listed_by(&mut users_from(listing), Vec::new())
@@ -717,7 +732,11 @@ fn a_process_that_cannot_be_ended_does_not_keep_the_pass_from_scanning_again() {
     let mut later = EchoChild::spawn();
     let later_exit = exit_of(&later);
     set_process_dacl(&refused, OPEN_BUT_NOT_END);
-    let listings = VecDeque::from([entries(&[&refused, &first]), entries(&[&refused, &later])]);
+    let listings = VecDeque::from([
+        entries(&[&refused, &first]),
+        entries(&[&refused, &later]),
+        entries(&[&refused]),
+    ]);
 
     let got = util::dir::testing::as_unprivileged_thread(move || {
         end_processes_listed_by(&mut users_from(ListedInTurn(RefCell::new(listings))), Vec::new())
@@ -846,7 +865,7 @@ fn a_listed_process_that_has_exited_is_gone() {
     // Held, so the id names the exited process at the probe.
     let _exit = exit_of(&child);
     assert!(child.release_and_wait().success());
-    let mut users = users_from(Listed(Vec::new()));
+    let mut users = users_from(Listed::new(Vec::new()));
 
     let got = users.open(ListedProcess {
         pid: listed.dwProcessId,
@@ -867,7 +886,7 @@ fn a_listed_process_that_has_exited_makes_the_pass_scan_again() {
     // `exited` is spawned last: a child holds the control sockets of those spawned before it.
     let mut later = EchoChild::spawn();
     let mut exited = EchoChild::spawn();
-    let listings = VecDeque::from([entries(&[&exited]), entries(&[&later])]);
+    let listings = VecDeque::from([entries(&[&exited]), entries(&[&later]), Vec::new()]);
     // Held, so the id names the exited process at the probe.
     let _exited_held = exit_of(&exited);
     let later_exit = exit_of(&later);
@@ -885,6 +904,52 @@ fn a_listed_process_that_has_exited_makes_the_pass_scan_again() {
     );
 }
 
+/// The kernel stops naming the image of a process partway through its exit. So a process whose exit has begun, and that
+/// no longer answers for an image, may be one of those wanted: the pass waits until it has exited, then scans again. It
+/// does not end it, and does not count it.
+///
+/// The child is held before its exit completes. It is asked about a file it does not run, which the kernel answers as it
+/// answers for the dropped image.
+#[skuld::test]
+fn a_process_whose_exit_has_begun_is_waited_out_and_the_pass_scans_again() {
+    let mut exiting = EchoChild::spawn();
+    let listing = entries(&[&exiting]);
+    let other = tempfile::NamedTempFile::new().unwrap();
+    let mut users = ImageUsers {
+        files: vec![open_image(other.path()).expect("open another file").1],
+        ..users_from(Listed::new(listing))
+    };
+    let mut pass = ImageSurvivors {
+        users: &mut users,
+        processes: HeldProcesses::default(),
+        undetermined: Vec::new(),
+    };
+    let hold = exiting.terminate_and_hold_exit();
+    assert!(!exiting.is_signalled(), "precondition: the child has not exited yet");
+
+    let while_exiting = pass.hold_scanned().expect("scan");
+    assert_eq!(while_exiting, ScanFinding::Alive, "the pass does not wait for it");
+
+    drop(hold);
+    pass.await_exits().expect("wait");
+    assert!(
+        exiting.is_signalled(),
+        "the wait returned before the process had exited"
+    );
+    assert_eq!(
+        pass.hold_scanned().expect("scan"),
+        ScanFinding::Vanished,
+        "no scan follows its exit"
+    );
+    assert_eq!(pass.hold_scanned().expect("scan"), ScanFinding::Nothing);
+    assert!(pass.take_refusals().is_empty());
+    assert_eq!(
+        (pass.processes.held(), pass.processes.proven()),
+        (1, 0),
+        "a process that could not be told was counted"
+    );
+}
+
 /// A process the pass holds but may not ask which file it runs is not told, unless it is protected: no Hole process is,
 /// so a protected one runs another file. Where its protection cannot be read either, the refusal stands.
 #[skuld::test]
@@ -897,13 +962,61 @@ fn a_process_that_may_not_be_asked_is_told_only_by_its_protection() {
         .into_io_unlogged()
     };
 
-    let got = membership_when_refused(1234, refused(), Ok(true));
-    assert!(matches!(got, Ok(Membership::NotWanted)), "a protected process: {got:?}");
+    let got = answer_when_refused(1234, refused(), Ok(true));
+    assert!(matches!(got, ImageAnswer::Protected), "a protected process: {got:?}");
     for protected in [Ok(false), Err(io::Error::other("no protection level"))] {
-        let error = membership_when_refused(1234, refused(), protected).expect_err("a process that is not told");
-        let typed = win32_call_error(&error).expect("the refusal is typed");
-        assert_eq!((typed.call, typed.code), (Win32Call::OpenProcess, 5), "{error}");
+        match answer_when_refused(1234, refused(), protected) {
+            ImageAnswer::Unasked(error) => {
+                let typed = win32_call_error(&error).expect("the refusal is typed");
+                assert_eq!((typed.call, typed.code), (Win32Call::OpenProcess, 5), "{error}");
+            }
+            other => panic!("a process that is not told: {other:?}"),
+        }
     }
+}
+
+/// A process that no longer answers for an image, or could not be asked, is told by how far its exit has got. Only one
+/// that is still alive runs another file, or leaves the failure standing.
+#[skuld::test]
+fn a_process_that_does_not_answer_for_an_image_is_told_by_its_exit() {
+    use Membership::{Exited, Exiting, NotWanted, Wanted};
+
+    let told = |answer: fn() -> ImageAnswer| {
+        [ExitState::Alive, ExitState::Exiting, ExitState::Exited]
+            .map(|exit| answer().membership(|| Ok(exit)).map_err(|error| error.to_string()))
+    };
+    let unasked = || ImageAnswer::Unasked(io::Error::other("unasked"));
+
+    assert_eq!(told(|| ImageAnswer::Runs), [Ok(Wanted), Ok(Wanted), Ok(Wanted)]);
+    assert_eq!(
+        told(|| ImageAnswer::Protected),
+        [Ok(NotWanted), Ok(NotWanted), Ok(NotWanted)]
+    );
+    assert_eq!(told(|| ImageAnswer::RunsNone), [Ok(NotWanted), Ok(Exiting), Ok(Exited)]);
+    assert_eq!(told(unasked), [Err("unasked".into()), Ok(Exiting), Ok(Exited)]);
+
+    let unread = || Err(io::Error::other("unread"));
+    let error = ImageAnswer::RunsNone.membership(unread).expect_err("nothing tells it");
+    assert_eq!(error.to_string(), "unread");
+    let error = unasked().membership(unread).expect_err("nothing tells it");
+    assert_eq!(error.to_string(), "unasked", "the first failure is the one reported");
+}
+
+/// How far a process's exit has got is read from the process, through the hold's own handle.
+#[skuld::test]
+fn the_exit_of_a_process_is_read_as_it_goes() {
+    let mut child = EchoChild::spawn();
+    // SAFETY: plain FFI call.
+    let handle = unsafe { OpenProcess(IMAGE_HOLD_ACCESS, false, child.pid()) }.expect("open the child");
+    // SAFETY: `OpenProcess` returned a new handle this value now owns.
+    let held = unsafe { OwnedHandle::from_raw_handle(handle.0) };
+
+    assert_eq!(ExitState::of(&held).expect("state read"), ExitState::Alive);
+    let hold = child.terminate_and_hold_exit();
+    assert_eq!(ExitState::of(&held).expect("state read"), ExitState::Exiting);
+    drop(hold);
+    child.release_and_wait();
+    assert_eq!(ExitState::of(&held).expect("state read"), ExitState::Exited);
 }
 
 /// The protection of a process is read through the hold's own handle, and a process this test started has none.
@@ -930,7 +1043,7 @@ fn a_process_that_can_be_held_but_not_asked_is_not_told() {
     let mut cannot_ask = EchoChild::spawn();
     let mut running = EchoChild::spawn();
     set_process_dacl(&cannot_ask, HELD_BUT_NOT_ASKED);
-    let (cannot_ask_pid, listing) = (cannot_ask.pid(), Listed(entries(&[&cannot_ask, &running])));
+    let (cannot_ask_pid, listing) = (cannot_ask.pid(), Listed::new(entries(&[&cannot_ask, &running])));
 
     let got = util::dir::testing::as_unprivileged_thread(move || {
         // SAFETY: plain FFI calls.

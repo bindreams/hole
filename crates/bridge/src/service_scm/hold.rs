@@ -75,6 +75,10 @@ pub enum Opened<P> {
     NotWanted,
     /// A live process proven one of those wanted: for a service, by its token.
     Wanted(P),
+    /// A process whose exit has begun and that can no longer be told: it may be
+    /// one of those wanted. Only a scan over a file's users
+    /// ([`Basis::FileUser`]) answers this.
+    Exiting(P),
     /// A process of a scan that failed in a way the [`Basis::Scanned`] or
     /// [`Basis::FileUser`] table does not decide ([`Verdict::Undetermined`]).
     /// Never the answer for an id the SCM named.
@@ -309,6 +313,9 @@ enum Origin {
     /// bridge left, a cutover child left suspended. The SCM never named it, so
     /// no Stop is on its way to it.
     Scanned,
+    /// A scan found it exiting and could no longer tell what it is. It needs no
+    /// end, so it is only waited on.
+    Exiting,
 }
 
 impl Origin {
@@ -331,6 +338,8 @@ impl Origin {
             Origin::Claimed => Origin::Claimed,
             Origin::Scanned if settles => Origin::Named,
             Origin::Scanned => Origin::Scanned,
+            Origin::Exiting if settles => Origin::Named,
+            Origin::Exiting => Origin::Exiting,
         }
     }
 
@@ -341,6 +350,17 @@ impl Origin {
             Origin::Named => false,
             Origin::Claimed => true,
             Origin::Scanned => true,
+            Origin::Exiting => false,
+        }
+    }
+
+    /// Whether a process held this way was proven one of those wanted.
+    fn is_proven(self) -> bool {
+        match self {
+            Origin::Named => true,
+            Origin::Claimed => true,
+            Origin::Scanned => true,
+            Origin::Exiting => false,
         }
     }
 }
@@ -396,6 +416,11 @@ impl<P> ProcessHolds<P> {
     /// The held processes, but those that refused their end.
     pub fn processes(&self) -> impl Iterator<Item = &P> {
         self.held.iter().map(|held| &held.process)
+    }
+
+    /// How many of the [`processes`](Self::processes) were proven wanted.
+    pub fn proven(&self) -> usize {
+        self.held.iter().filter(|held| held.origin.is_proven()).count()
     }
 
     /// The orphans, with their ids: the held processes the STOPPED wait ends,
@@ -515,6 +540,9 @@ impl<P> ProcessHolds<P> {
                 Opened::Undetermined { .. } => {
                     unreachable!("an id the SCM named is never undetermined: Basis::verdict gives that only to a scan")
                 }
+                Opened::Exiting(_) => {
+                    unreachable!("a process the SCM named is told by its token, which an exit does not take from it")
+                }
             };
             let again = source.read()?;
             if again.process_to_hold() != Some(pid) {
@@ -609,17 +637,17 @@ impl<P> ProcessHolds<P> {
     /// already or refused its end; the redundant handle is dropped, and a
     /// process the SCM named stays the service's.
     pub fn adopt(&mut self, pid: u32, process: P) {
+        self.adopt_as(pid, process, Origin::Scanned);
+    }
+
+    fn adopt_as(&mut self, pid: u32, process: P, origin: Origin) {
         if self.held.iter().all(|held| held.pid != pid) && !self.has_refused(pid) {
-            self.held.push(Held {
-                pid,
-                process,
-                origin: Origin::Scanned,
-            });
+            self.held.push(Held { pid, process, origin });
         }
     }
 
-    /// Hold every live process `enumerator` finds wanted, so the next
-    /// [`look`](Self::look) shows it alive. Says what the scan itself found
+    /// Hold every live process `enumerator` finds wanted, or already exiting, so
+    /// the next [`look`](Self::look) shows it alive. Says what the scan itself found
     /// ([`ScanFinding`]), which the holds cannot: a process that exited between
     /// its probe and the next look is no longer held alive. A process that
     /// refused its end is no process the scan finds alive; one seen to exit
@@ -628,12 +656,14 @@ impl<P> ProcessHolds<P> {
         self.drop_exited_refusals(|process| enumerator.has_exited(process));
         let mut result = scan(enumerator, &self.vanished)?;
         result.alive.retain(|(pid, _)| !self.has_refused(*pid));
+        result.exiting.retain(|(pid, _)| !self.has_refused(*pid));
         let mut finding = result.finding();
         if finding.ends_the_wait() && self.drop_exited_refusals(|process| enumerator.has_exited(process)) {
             finding = ScanFinding::Vanished;
         }
         let ScanResult {
             alive,
+            exiting,
             undetermined,
             unprobeable,
             ..
@@ -641,6 +671,9 @@ impl<P> ProcessHolds<P> {
         self.vanished = unprobeable;
         for (pid, process) in alive {
             self.adopt(pid, process);
+        }
+        for (pid, process) in exiting {
+            self.adopt_as(pid, process, Origin::Exiting);
         }
         Ok(Scanned { finding, undetermined })
     }

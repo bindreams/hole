@@ -144,6 +144,9 @@ windows-registry = "0.6"
 windows = { version = "0.62", features = [
     "Wdk_Foundation",
     "Wdk_System_SystemInformation",
+    # PROCESS_EXTENDED_BASIC_INFORMATION, for whether a process is exiting (`platform::os::end_processes_running`).
+    # `Win32_System_Kernel` below gates it too.
+    "Wdk_System_SystemServices",
     # NtQueryInformationProcess(ProcessImageFileMapping), for whether a process runs the image the uninstall removes
     # (`platform::os::end_processes_running`).
     "Wdk_System_Threading",
@@ -163,6 +166,7 @@ windows = { version = "0.62", features = [
     # SIDs store ProfileImagePath unexpanded.
     "Win32_System_Environment",
     "Win32_System_JobObjects",
+    "Win32_System_Kernel",
     # RegQueryInfoKeyW/RegEnumKeyExW for `cutover::windows_profiles`: the
     # ProfileList pass is written out because `windows-registry`'s iterator
     # reads any enumeration error as end-of-list.

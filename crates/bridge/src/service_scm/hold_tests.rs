@@ -1284,6 +1284,44 @@ fn a_process_that_refused_its_end_is_neither_waited_on_nor_held_again() {
     assert_eq!(refusals[0].error.to_string(), "refused");
 }
 
+/// A process that was already exiting when a scan found it is waited on. It is not ended, and is not one of those
+/// proven wanted.
+#[skuld::test]
+fn an_exiting_process_is_held_to_be_waited_on_and_not_ended() {
+    struct OneExiting;
+
+    impl ProcessEnumerator for OneExiting {
+        type Process = u32;
+
+        fn list(&mut self) -> io::Result<Vec<ListedProcess>> {
+            Ok([7, 8].map(|pid| ListedProcess { pid, created: 0 }).into())
+        }
+
+        fn this_process(&self) -> u32 {
+            1
+        }
+
+        fn open(&mut self, listed: ListedProcess) -> io::Result<Opened<u32>> {
+            Ok(match listed.pid {
+                7 => Opened::Exiting(7),
+                pid => Opened::Wanted(pid),
+            })
+        }
+
+        fn has_exited(&mut self, _: &u32) -> io::Result<bool> {
+            Ok(false)
+        }
+    }
+    let mut holds = ProcessHolds::default();
+
+    let scanned = holds.hold_scanned(&mut OneExiting).unwrap();
+
+    assert_eq!(scanned.finding, ScanFinding::Alive);
+    assert_eq!(holds.processes().copied().collect::<Vec<_>>(), [8, 7]);
+    assert_eq!(holds.orphans().map(|(pid, _)| pid).collect::<Vec<_>>(), [8]);
+    assert_eq!(holds.proven(), 1);
+}
+
 /// A scan that finds a process besides the refused one still finds it.
 #[skuld::test]
 fn a_scan_beside_a_refused_process_still_finds_the_others() {

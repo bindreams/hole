@@ -31,9 +31,11 @@ use std::path::{Path, PathBuf};
 use util::dir::ReadDir;
 
 use windows::core::{PCWSTR, PWSTR};
-use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessImageFileMapping};
+use windows::Wdk::System::SystemServices::PROCESS_EXTENDED_BASIC_INFORMATION;
+use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation, ProcessImageFileMapping};
 use windows::Win32::Foundation::{
-    RtlNtStatusToDosError, ERROR_MORE_DATA, ERROR_SUCCESS, HANDLE, STATUS_SUCCESS, STATUS_UNSUCCESSFUL, WIN32_ERROR,
+    RtlNtStatusToDosError, ERROR_MORE_DATA, ERROR_SUCCESS, HANDLE, NTSTATUS, STATUS_SUCCESS, STATUS_UNSUCCESSFUL,
+    WIN32_ERROR,
 };
 use windows::Win32::Storage::FileSystem::{
     GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED, GETFINALPATHNAMEBYHANDLE_FLAGS, VOLUME_NAME_NONE,
@@ -142,8 +144,9 @@ fn described(processes: &[Undetermined]) -> String {
 /// What [`end_processes_running`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EndReport {
-    /// How many processes running the image the pass held and waited out, ended here or exited on their own first. One
-    /// that refused its end is not counted, even once it has exited.
+    /// How many processes running the image the pass held and waited out, ended here or exited on their own first. Two
+    /// kinds are not counted: one that refused its end, even once it has exited, and one that was already exiting when
+    /// it was asked which file it runs and could no longer say.
     pub exited: usize,
     /// The ids of the services the last listing named as using the image, which are left running ([`FileUser::fate`]).
     pub services_left: Vec<u32>,
@@ -256,7 +259,7 @@ fn end_processes_listed_by<L: FileSession>(
         Err(WaitFailure::Wait(error)) => Err(EndProcessesError::Wait { error, left }),
         Ok(()) if !left.is_empty() => Err(EndProcessesError::Unfinished(left)),
         Ok(()) => Ok(EndReport {
-            exited: survivors.processes.held(),
+            exited: survivors.processes.proven(),
             services_left: std::mem::take(&mut survivors.users.services),
         }),
     }
@@ -363,8 +366,9 @@ fn long_name(file: &OwnedHandle) -> io::Result<OsString> {
 
 /// Whether `process`, opened with [`IMAGE_QUERY_ACCESS`], runs `file`, opened by [`ReadDir::open_for_execute`]: whether `file` is the
 /// file its image was mapped from, however either was named. That holds through a hard link and after the file was
-/// renamed. A process that has exited runs none: the class answers it `STATUS_UNSUCCESSFUL` for its own image too
-/// (measured on Windows 11 26100).
+/// renamed. Partway through its exit, a process stops running any: the class then answers `STATUS_UNSUCCESSFUL` for its
+/// own image too (measured on Windows 11 26100), so a "no" is only final for a process that is still alive
+/// ([`ExitState`]).
 fn runs(process: &OwnedHandle, file: &OwnedHandle) -> io::Result<bool> {
     let mut file = HANDLE(file.as_raw_handle());
     // SAFETY: `process` is live with the query right; the buffer is the one `HANDLE` the class reads.
@@ -379,61 +383,157 @@ fn runs(process: &OwnedHandle, file: &OwnedHandle) -> io::Result<bool> {
     };
     match status {
         STATUS_SUCCESS => Ok(true),
-        // The image is another file.
         STATUS_UNSUCCESSFUL => Ok(false),
-        failed => Err(Win32CallError {
-            call: Win32Call::NtQueryInformationProcess,
-            // SAFETY: plain FFI call.
-            code: unsafe { RtlNtStatusToDosError(failed) },
-        }
-        .into_io_unlogged()),
+        failed => Err(query_failed(failed)),
     }
 }
 
-/// Whether `process` runs any of `files` ([`runs`]).
-fn runs_any(process: &OwnedHandle, files: &[OwnedHandle]) -> io::Result<bool> {
-    for file in files {
-        if runs(process, file)? {
-            return Ok(true);
+/// What a process answered when asked whether it runs one of the files.
+#[derive(Debug)]
+enum ImageAnswer {
+    /// It runs one of them.
+    Runs,
+    /// It runs none of them now ([`runs`]).
+    RunsNone,
+    /// It may not be asked, and is protected.
+    Protected,
+    /// It could not be asked.
+    Unasked(io::Error),
+}
+
+impl ImageAnswer {
+    /// What `process`, opened with [`IMAGE_QUERY_ACCESS`], answers about `files`.
+    fn of(process: &OwnedHandle, files: &[OwnedHandle]) -> ImageAnswer {
+        for file in files {
+            match runs(process, file) {
+                Ok(true) => return ImageAnswer::Runs,
+                Ok(false) => {}
+                Err(error) => return ImageAnswer::Unasked(error),
+            }
+        }
+        ImageAnswer::RunsNone
+    }
+
+    /// What the answer makes of the process, whose exit `exit` reads after the answer was given.
+    fn membership(self, exit: impl FnOnce() -> io::Result<ExitState>) -> io::Result<Membership> {
+        match self {
+            ImageAnswer::Runs => Ok(Membership::Wanted),
+            ImageAnswer::RunsNone => Ok(match exit()? {
+                // Still alive after the answer, so alive when it gave it: it runs another file.
+                ExitState::Alive => Membership::NotWanted,
+                ExitState::Exiting => Membership::Exiting,
+                ExitState::Exited => Membership::Exited,
+            }),
+            // No Hole process is protected.
+            ImageAnswer::Protected => Ok(Membership::NotWanted),
+            ImageAnswer::Unasked(error) => match exit() {
+                Ok(ExitState::Alive) => Err(error),
+                Ok(ExitState::Exiting) => Ok(Membership::Exiting),
+                Ok(ExitState::Exited) => Ok(Membership::Exited),
+                Err(read) => {
+                    tracing::warn!(
+                        error = &read as &dyn std::error::Error,
+                        "whether a process that could not be asked which file it runs is exiting could not be read"
+                    );
+                    Err(error)
+                }
+            },
         }
     }
-    Ok(false)
+}
+
+/// How far a process's exit has got.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExitState {
+    /// It has not begun.
+    Alive,
+    /// It has begun and is not complete.
+    Exiting,
+    /// It is complete.
+    Exited,
+}
+
+impl ExitState {
+    /// The state of `process`, opened with [`IMAGE_HOLD_ACCESS`].
+    fn of(process: &OwnedHandle) -> io::Result<ExitState> {
+        if !is_deleting(process)? {
+            return Ok(ExitState::Alive);
+        }
+        if has_exited(process)? {
+            return Ok(ExitState::Exited);
+        }
+        Ok(ExitState::Exiting)
+    }
+}
+
+/// `IsProcessDeleting` in the flags of `PROCESS_EXTENDED_BASIC_INFORMATION`, its third bit in `ntddk.h`.
+const IS_PROCESS_DELETING: u32 = 1 << 2;
+
+/// Whether the exit of `process`, opened with [`IMAGE_HOLD_ACCESS`], has begun. The flag is set before the process drops
+/// its image, and stays set (measured on Windows 11 26100).
+fn is_deleting(process: &OwnedHandle) -> io::Result<bool> {
+    let mut info = PROCESS_EXTENDED_BASIC_INFORMATION {
+        Size: size_of::<PROCESS_EXTENDED_BASIC_INFORMATION>(),
+        ..Default::default()
+    };
+    // SAFETY: `process` is live with the limited query right; `info` is the struct of the size passed.
+    let status = unsafe {
+        NtQueryInformationProcess(
+            HANDLE(process.as_raw_handle()),
+            ProcessBasicInformation,
+            (&raw mut info).cast(),
+            size_of::<PROCESS_EXTENDED_BASIC_INFORMATION>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    if status != STATUS_SUCCESS {
+        return Err(query_failed(status));
+    }
+    // SAFETY: the kernel wrote the flags, and every bit pattern is a `u32`.
+    Ok(unsafe { info.Anonymous.Flags } & IS_PROCESS_DELETING != 0)
+}
+
+/// The failure of an `NtQueryInformationProcess` that answered `status`.
+fn query_failed(status: NTSTATUS) -> io::Error {
+    Win32CallError {
+        call: Win32Call::NtQueryInformationProcess,
+        // SAFETY: plain FFI call.
+        code: unsafe { RtlNtStatusToDosError(status) },
+    }
+    .into_io_unlogged()
 }
 
 /// Whether `process`, held as process `pid` with [`IMAGE_HOLD_ACCESS`], runs any of `files`, asked through a second
 /// handle with [`IMAGE_QUERY_ACCESS`]; the held one keeps the id from being reused meanwhile.
 fn membership_of(pid: u32, process: &OwnedHandle, files: &[OwnedHandle]) -> io::Result<Membership> {
     // SAFETY: plain FFI call; no pointer is passed.
-    let query = match unsafe { OpenProcess(IMAGE_QUERY_ACCESS, false, pid) } {
-        // SAFETY: `OpenProcess` returned a new handle this value now owns.
-        Ok(handle) => unsafe { OwnedHandle::from_raw_handle(handle.0) },
+    let answer = match unsafe { OpenProcess(IMAGE_QUERY_ACCESS, false, pid) } {
+        Ok(handle) => {
+            // SAFETY: `OpenProcess` returned a new handle this value now owns.
+            let query = unsafe { OwnedHandle::from_raw_handle(handle.0) };
+            ImageAnswer::of(&query, files)
+        }
         Err(e) => {
             let refused = Win32Call::OpenProcess.failed_with_windows(&e).into_io_unlogged();
-            return membership_when_refused(pid, refused, is_protected(process));
+            answer_when_refused(pid, refused, is_protected(process))
         }
     };
-    if runs_any(&query, files)? {
-        return Ok(Membership::Wanted);
-    }
-    if has_exited(process)? {
-        return Ok(Membership::Exited);
-    }
-    Ok(Membership::NotWanted)
+    answer.membership(|| ExitState::of(process))
 }
 
-/// What held process `pid` is when it may not be asked which file it runs (`refused`), by `protected`, whether it is
-/// protected. No Hole process is, so a protected one runs another file; any other is not told.
-fn membership_when_refused(pid: u32, refused: io::Error, protected: io::Result<bool>) -> io::Result<Membership> {
+/// The answer of held process `pid`, which may not be asked which file it runs (`refused`), by `protected`, whether it
+/// is protected.
+fn answer_when_refused(pid: u32, refused: io::Error, protected: io::Result<bool>) -> ImageAnswer {
     match protected {
-        Ok(true) => Ok(Membership::NotWanted),
-        Ok(false) => Err(refused),
+        Ok(true) => ImageAnswer::Protected,
+        Ok(false) => ImageAnswer::Unasked(refused),
         Err(read) => {
             tracing::warn!(
                 pid,
                 error = &read as &dyn std::error::Error,
                 "whether a process that may not be asked which file it runs is protected could not be read"
             );
-            Err(refused)
+            ImageAnswer::Unasked(refused)
         }
     }
 }

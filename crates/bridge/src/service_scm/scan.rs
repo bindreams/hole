@@ -47,6 +47,9 @@ pub struct Undetermined {
 pub struct ScanResult<P> {
     /// The live processes the scan is for, each with its id.
     pub alive: Vec<(u32, P)>,
+    /// The processes whose exit has begun and that could not be told any more,
+    /// each with its id.
+    pub exiting: Vec<(u32, P)>,
     /// The processes the probe failed on in a way no table row decides.
     pub undetermined: Vec<Undetermined>,
     /// The processes the listing named that no process had any more at the
@@ -63,7 +66,8 @@ pub struct ScanResult<P> {
 pub enum ScanFinding {
     /// No process the scan is for is alive, and every listed one was probed.
     Nothing,
-    /// A process the scan is for is alive: wait for it, then scan again.
+    /// A process the scan is for is alive, or one that can no longer be told is
+    /// still exiting: wait for it, then scan again.
     Alive,
     /// A listed process was gone by its probe, or one that refused its end
     /// exited after the listing: scan again.
@@ -96,7 +100,7 @@ impl<P> ScanResult<P> {
     /// What this scan leaves to do. A live process outranks a vanished one:
     /// either way the wait goes on, and the next scan sees both.
     pub fn finding(&self) -> ScanFinding {
-        if !self.alive.is_empty() {
+        if !self.alive.is_empty() || !self.exiting.is_empty() {
             ScanFinding::Alive
         } else if !self.vanished.is_empty() {
             ScanFinding::Vanished
@@ -131,7 +135,8 @@ pub trait ProcessEnumerator {
 }
 
 /// Open every process `host` lists but the calling one and keep those the scan
-/// is for that have not exited.
+/// is for that have not exited, and those that can no longer be told but are
+/// still exiting.
 ///
 /// A process that cannot be told is warned of and returned in `undetermined`,
 /// never an error of the scan: what it means is the caller's (the service's
@@ -147,6 +152,7 @@ pub fn scan<E: ProcessEnumerator>(
     let this = host.this_process();
     let mut result = ScanResult {
         alive: Vec::new(),
+        exiting: Vec::new(),
         undetermined: Vec::new(),
         vanished: Vec::new(),
         unprobeable: Vec::new(),
@@ -166,6 +172,7 @@ pub fn scan<E: ProcessEnumerator>(
                     result.alive.push((pid, process));
                 }
             }
+            Opened::Exiting(process) => result.exiting.push((pid, process)),
             Opened::Undetermined { code } => {
                 warn!(
                     pid,

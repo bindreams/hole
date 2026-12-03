@@ -25,6 +25,7 @@ enum Process {
     Stranger,
     Service,
     ServiceExited,
+    Exiting,
     Undetermined(u32),
 }
 
@@ -105,6 +106,7 @@ impl ProcessEnumerator for Host {
             Process::Gone => Opened::NoSuchProcess,
             Process::Stranger => Opened::NotWanted,
             Process::Service | Process::ServiceExited => Opened::Wanted(handle()),
+            Process::Exiting => Opened::Exiting(handle()),
             Process::Undetermined(code) => Opened::Undetermined { code: Some(*code) },
         })
     }
@@ -116,6 +118,19 @@ impl ProcessEnumerator for Host {
 
 fn alive_pids(result: &ScanResult<Handle>) -> Vec<u32> {
     result.alive.iter().map(|(pid, _)| *pid).collect()
+}
+
+/// A process that is exiting and can no longer be told may be one of those
+/// wanted: the wait goes on, and the scan keeps it apart from those it told.
+#[skuld::test]
+fn an_exiting_process_that_cannot_be_told_keeps_the_wait_going() {
+    let mut host = Host::new(1, vec![(2, Process::Stranger), (3, Process::Exiting)]);
+
+    let found = scan(&mut host, &[]).unwrap();
+
+    assert_eq!(found.finding(), ScanFinding::Alive);
+    assert_eq!(found.exiting.iter().map(|(pid, _)| *pid).collect::<Vec<_>>(), [3]);
+    assert!(found.alive.is_empty() && found.vanished.is_empty());
 }
 
 /// The scan keeps what carries the service's token and has not exited, and

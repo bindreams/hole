@@ -41,6 +41,8 @@ pub(super) enum Membership {
     Wanted,
     /// A live process that is not.
     NotWanted,
+    /// A process whose exit has begun, which the read can no longer tell.
+    Exiting,
     /// A process that has exited, which the read could not tell: it is gone.
     Exited,
 }
@@ -145,6 +147,7 @@ fn opened_from_token_read<P>(
     let error = match read {
         Ok(Membership::Wanted) => return Ok(Opened::Wanted(process)),
         Ok(Membership::NotWanted) => return Ok(Opened::NotWanted),
+        Ok(Membership::Exiting) => return Ok(Opened::Exiting(process)),
         Ok(Membership::Exited) => return Ok(Opened::NoSuchProcess),
         Err(error) => error,
     };
@@ -381,6 +384,11 @@ impl HeldProcesses {
         self.holds.processes().count()
     }
 
+    /// How many of the held processes were proven wanted ([`ProcessHolds::proven`]).
+    pub(super) fn proven(&self) -> usize {
+        self.holds.proven()
+    }
+
     /// Terminates every held orphan that has not exited ([`ProcessHolds::orphans`]):
     /// a process only a scan found, or held only on an id the SCM named in a
     /// pending state. A process named in a valid state is not one. Each is proven
@@ -399,8 +407,9 @@ impl HeldProcesses {
     /// it says so. Without an interval ([`ExitWait::requery_millis`]) it blocks
     /// until every process has exited: an external event with no bound of its
     /// own to choose (the exit of the service's own process, which the SCM has
-    /// told to stop, or of an orphan [`terminate_live`](Self::terminate_live) just
-    /// ended or found going away). A process that refused its end is not waited
+    /// told to stop, of an orphan [`terminate_live`](Self::terminate_live) just
+    /// ended or found going away, or of a process that was already exiting when
+    /// a scan held it). A process that refused its end is not waited
     /// on. With an interval it returns once a process is still alive after it,
     /// and the caller looks at the SCM again.
     pub(super) fn await_exits(&mut self, wait: ExitWait) -> io::Result<()> {
