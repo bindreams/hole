@@ -225,7 +225,7 @@ fn emit_product_name_env() {
         .unwrap_or_else(|e| panic!("{e:#}"));
     let name = conf["productName"]
         .as_str()
-        .expect("tauri.conf.json productName must be a string");
+        .expect("productName must be a string, in tauri.conf.json or the TAURI_CONFIG merged over it");
     println!("cargo:rustc-env=HOLE_PRODUCT_NAME={name}");
 }
 
