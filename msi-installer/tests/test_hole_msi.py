@@ -403,50 +403,60 @@ def test_decompiled_has_shortcutsdlg(decompiled_tree: ET.ElementTree) -> None:
     raise AssertionError("Dialog 'ShortcutsDlg' missing from built MSI")
 
 
-# UI override-wins tests ===============================================================================================
-#
-# `wix msi decompile` lowers MSI ControlEvent rows to nested <Publish> in MSI
-# Order order (preserved as XML document order); for NewDialog the last
-# true-condition row wins, so the override must appear last.
+# Install folder and wizard tests ======================================================================================
 
 
-def _new_dialog_targets(pkg: ET.Element, dialog_id: str, control_id: str, condition: str | None = None) -> list[str]:
-    """Return Value of every NewDialog <Publish> under (dialog_id/control_id), in document order.
+def test_the_install_folder_cannot_be_chosen(decompiled_tree: ET.ElementTree) -> None:
+    """Every file installs under Program Files, in directories no command line can set, and no page asks for a folder."""
+    pkg = _decompiled_package(decompiled_tree)
+    with_files = [
+        root
+        for root in pkg.iter(f"{{{NS['wix']}}}StandardDirectory")
+        if next(root.iter(f"{{{NS['wix']}}}File"), None) is not None
+    ]
+    assert [root.get("Id") for root in with_files] == ["ProgramFiles64Folder"]
+    ids = [d.get("Id", "") for d in with_files[0].iter(f"{{{NS['wix']}}}Directory")]
+    assert ids, "the files are directly in Program Files"
+    # A directory's id is a property; one with no lower-case letter can be set on the `msiexec` command line.
+    public = [i for i in ids if i == i.upper()]
+    assert not public, f"directories a command line can move: {public}"
 
-    If `condition` is set, only rows whose Condition matches are returned.
-    """
-    targets: list[str] = []
+    dialogs = {d.get("Id") for d in pkg.iter(f"{{{NS['wix']}}}Dialog")}
+    asks = dialogs & {"InstallDirDlg", "BrowseDlg", "CustomizeDlg"}
+    assert not asks, f"pages that ask for a folder: {asks}"
+
+
+# Whether each condition of the wizard's buttons holds in a first install whose license was accepted.
+_FIRST_INSTALL = {
+    None: True,
+    "NOT Installed": True,
+    'LicenseAccepted = "1"': True,
+    "Installed AND PATCH": False,
+    "Installed AND NOT PATCH": False,
+}
+
+_WIZARD = ["WelcomeDlg", "LicenseAgreementDlg", "ShortcutsDlg", "VerifyReadyDlg"]
+
+
+def _opens_in_a_first_install(pkg: ET.Element, dialog_id: str, control_id: str) -> str | None:
+    """The dialog the button opens: of the rows whose condition holds, Windows Installer takes the last."""
+    target = None
     for dlg in pkg.iter(f"{{{NS['wix']}}}Dialog"):
-        if dlg.get("Id") != dialog_id:
-            continue
         for ctrl in dlg.iter(f"{{{NS['wix']}}}Control"):
-            if ctrl.get("Id") != control_id:
+            if (dlg.get("Id"), ctrl.get("Id")) != (dialog_id, control_id):
                 continue
             for pub in ctrl.iter(f"{{{NS['wix']}}}Publish"):
-                if pub.get("Event") != "NewDialog":
-                    continue
-                if condition is not None and pub.get("Condition") != condition:
-                    continue
-                targets.append(pub.get("Value", ""))
-    return targets
+                if pub.get("Event") == "NewDialog" and _FIRST_INSTALL[pub.get("Condition")]:
+                    target = pub.get("Value")
+    return target
 
 
-def test_installdirdlg_next_override_wins(decompiled_tree: ET.ElementTree) -> None:
-    """The last NewDialog row for (InstallDirDlg, Next) must target ShortcutsDlg.
-
-    Load-bearing: if upstream's row to VerifyReadyDlg fires last, the user
-    skips ShortcutsDlg entirely. This is the structural check that our
-    Order=5 override actually wins at MSI runtime.
-    """
+@pytest.mark.parametrize(("page", "following"), zip(_WIZARD, _WIZARD[1:]), ids=_WIZARD[:-1])
+def test_wizard_pages_lead_to_each_other(decompiled_tree: ET.ElementTree, page: str, following: str) -> None:
+    """Welcome, License, Shortcuts, Ready to install: Next goes forward and Back returns."""
     pkg = _decompiled_package(decompiled_tree)
-    targets = _new_dialog_targets(pkg, "InstallDirDlg", "Next")
-    assert targets, "No NewDialog Publish rows for (InstallDirDlg, Next) in built MSI"
-    assert targets[-1] == "ShortcutsDlg", (
-        f"Last NewDialog row for (InstallDirDlg, Next) is '{targets[-1]}', not 'ShortcutsDlg'. "
-        f"Full sequence (document order = MSI Order asc): {targets}. "
-        "MSI runtime fires rows in Order asc and the last true condition wins; "
-        "if our override doesn't appear last, ShortcutsDlg will be skipped."
-    )
+    assert _opens_in_a_first_install(pkg, page, "Next") == following
+    assert _opens_in_a_first_install(pkg, following, "Back") == page
 
 
 # Launch-condition tests ===============================================================================================
@@ -506,19 +516,4 @@ def test_decompiled_has_win10build_property(decompiled_tree: ET.ElementTree) -> 
     )
     assert search.get("Name") == "CurrentBuildNumber", (
         f"WIN10BUILD RegistrySearch must read CurrentBuildNumber, got Name='{search.get('Name')}'."
-    )
-
-
-def test_verifyreadydlg_back_override_wins(decompiled_tree: ET.ElementTree) -> None:
-    """The last (NOT Installed) NewDialog row for (VerifyReadyDlg, Back) must target ShortcutsDlg.
-
-    Load-bearing: this is what makes the Back button on VerifyReadyDlg lead
-    back to ShortcutsDlg instead of skipping it.
-    """
-    pkg = _decompiled_package(decompiled_tree)
-    targets = _new_dialog_targets(pkg, "VerifyReadyDlg", "Back", condition="NOT Installed")
-    assert targets, "No NewDialog Publish rows with Condition='NOT Installed' for (VerifyReadyDlg, Back) in built MSI"
-    assert targets[-1] == "ShortcutsDlg", (
-        f"Last NewDialog row (Condition='NOT Installed') for (VerifyReadyDlg, Back) is "
-        f"'{targets[-1]}', not 'ShortcutsDlg'. Full sequence: {targets}."
     )

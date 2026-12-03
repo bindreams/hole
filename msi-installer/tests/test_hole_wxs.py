@@ -13,9 +13,6 @@ from conftest import NS, REPO_ROOT, WXS_PATH, canonical_windows_bindir
 # Known bind path variables passed via `-bindpath` to `wix build`.
 KNOWN_BINDPATHS = {"BinDir", "IconDir", "LicenseDir"}
 
-# Namespace for the WixUI extension elements (<ui:WixUI ...>).
-UI_NS = "http://wixtoolset.org/schemas/v4/wxs/ui"
-
 # GUID tests ===========================================================================================================
 
 
@@ -845,14 +842,12 @@ def test_shortcut_components_have_distinct_registry_names(package: ET.Element) -
         names[name] = comp_id
 
 
-def test_ui_extension_referenced(package: ET.Element) -> None:
-    """WixUI_InstallDir dialog set must be activated via <ui:WixUI>."""
-    wixui = package.find(f"{{{UI_NS}}}WixUI")
-    assert wixui is not None, "<ui:WixUI> element is required to activate the dialog set"
-    assert wixui.get("Id") == "WixUI_InstallDir", f"Expected WixUI Id='WixUI_InstallDir'; got '{wixui.get('Id')}'"
-    assert wixui.get("InstallDirectory") == "INSTALLFOLDER", (
-        f"InstallDirectory must bind picker to INSTALLFOLDER; got '{wixui.get('InstallDirectory')}'"
-    )
+def test_no_directory_id_is_a_public_property(package: ET.Element) -> None:
+    """A directory's id is a property, and one with no lower-case letter can be set on the `msiexec` command line."""
+    ids = [d.get("Id", "") for d in package.iter(f"{{{NS['wix']}}}Directory")]
+    assert ids, "hole.wxs declares no <Directory>"
+    public = [i for i in ids if i == i.upper()]
+    assert not public, f"directories a command line can move: {public}"
 
 
 def test_wixui_license_rtf_bindpath(package: ET.Element) -> None:
@@ -1001,10 +996,10 @@ def test_uninstall_deletes_every_file_an_update_left(package: ET.Element) -> Non
     rows = [(r.get("Directory"), r.get("Name"), r.get("On")) for r in _wix(package, "RemoveFile")]
     assert sorted(rows, key=str) == sorted(
         [
-            *(("UPDATELEFTOVERDIR", f"{name}{infix}$(Major).*", "uninstall") for name in bundled),
-            *(("UPDATESTAGINGDIR", name, "uninstall") for name in bundled),
-            ("UPDATEPAYLOADDIR", archive, "uninstall"),
-            ("UPDATEPAYLOADDIR", f"{before}$(Major).*{after}", "uninstall"),
+            *(("UpdateLeftoverFolder", f"{name}{infix}$(Major).*", "uninstall") for name in bundled),
+            *(("UpdateStagingFolder", name, "uninstall") for name in bundled),
+            ("UpdatePayloadFolder", archive, "uninstall"),
+            ("UpdatePayloadFolder", f"{before}$(Major).*{after}", "uninstall"),
         ],
         key=str,
     )
@@ -1014,15 +1009,15 @@ def test_uninstall_deletes_every_file_an_update_left(package: ET.Element) -> Non
 
 
 def test_update_leftover_folders_are_the_ones_an_update_writes(package: ET.Element) -> None:
-    """`UPDATELEFTOVERDIR` is `BINDIR` itself (Name `.`), under a name of its own so that an upgrade can redirect it.
+    """`UpdateLeftoverFolder` is `HoleBinFolder` itself (Name `.`), under a name of its own so that an upgrade can redirect it.
     In it are the update code's two folders. Only `.update-*` names in the cutover code are cross-checked."""
-    leftovers, parent = _directory(package, "UPDATELEFTOVERDIR")
-    assert (leftovers.get("Name"), parent) == (".", "BINDIR")
+    leftovers, parent = _directory(package, "UpdateLeftoverFolder")
+    assert (leftovers.get("Name"), parent) == (".", "HoleBinFolder")
     declared = {d.get("Id"): d.get("Name") for d in leftovers.findall("wix:Directory", NS)}
-    assert set(declared) == {"UPDATESTAGINGDIR", "UPDATEPAYLOADDIR"}
+    assert set(declared) == {"UpdateStagingFolder", "UpdatePayloadFolder"}
     extract = "crates/bridge/src/cutover/extract.rs"
-    assert declared["UPDATESTAGINGDIR"] == _rust_string_constant(extract, "STAGING_NAME")
-    assert declared["UPDATEPAYLOADDIR"] == _rust_string_constant(extract, "PAYLOAD_NAME")
+    assert declared["UpdateStagingFolder"] == _rust_string_constant(extract, "STAGING_NAME")
+    assert declared["UpdatePayloadFolder"] == _rust_string_constant(extract, "PAYLOAD_NAME")
     named = re.findall(r'"(\.update-[^"]+)"', _rust_module_sources("crates/bridge/src/cutover"))
     assert set(declared.values()) == set(named)
 
@@ -1033,10 +1028,10 @@ def test_uninstall_deletes_each_folder_an_update_emptied(package: ET.Element) ->
     that the folders go."""
     rows = [(r.get("Directory"), r.get("On")) for r in _wix(package, "RemoveFolder") if r.get("Directory") is not None]
     assert sorted(rows) == sorted([
-        ("UPDATESTAGINGDIR", "uninstall"),
-        ("UPDATEPAYLOADDIR", "uninstall"),
-        ("BINDIR", "uninstall"),
-        ("INSTALLFOLDER", "uninstall"),
+        ("UpdateStagingFolder", "uninstall"),
+        ("UpdatePayloadFolder", "uninstall"),
+        ("HoleBinFolder", "uninstall"),
+        ("HoleFolder", "uninstall"),
     ]), rows
 
 
@@ -1048,7 +1043,7 @@ def test_an_upgrade_leaves_the_update_leftovers_alone(package: ET.Element) -> No
     ]
     # A folder only an administrator can make, and nothing makes.
     nowhere = "[ProgramFiles64Folder]hole\\no-update-leftovers-on-an-upgrade\\"
-    assert redirects == [("UPDATELEFTOVERDIR", nowhere, "UPGRADINGPRODUCTCODE", "execute")]
+    assert redirects == [("UpdateLeftoverFolder", nowhere, "UPGRADINGPRODUCTCODE", "execute")]
 
 
 # Sticky-preference tests ==============================================================================================
@@ -1182,82 +1177,6 @@ def test_shortcutsdlg_has_two_checkboxes(package: ET.Element) -> None:
     assert checkboxes == {"INSTALL_START_MENU": "1", "INSTALL_DESKTOP_ICON": "1"}, (
         "ShortcutsDlg must have two CheckBox controls bound to INSTALL_START_MENU "
         f"and INSTALL_DESKTOP_ICON with CheckBoxValue='1'; got {checkboxes}"
-    )
-
-
-# UI Publish navigation tests ==========================================================================================
-
-
-def _ui_publishes(package: ET.Element) -> list[ET.Element]:
-    """Publishes at top-level of <UI> (not nested under Controls)."""
-    result: list[ET.Element] = []
-    for ui in package.iter(f"{{{NS['wix']}}}UI"):
-        for child in ui:
-            if child.tag == f"{{{NS['wix']}}}Publish":
-                result.append(child)
-    return result
-
-
-def _find_publish(publishes: list[ET.Element], dialog: str, control: str, event: str, value: str) -> ET.Element | None:
-    for p in publishes:
-        if (
-            p.get("Dialog") == dialog
-            and p.get("Control") == control
-            and p.get("Event") == event
-            and p.get("Value") == value
-        ):
-            return p
-    return None
-
-
-def test_installdirdlg_next_publishes_to_shortcutsdlg(package: ET.Element) -> None:
-    """Override of upstream WixUI_InstallDir's Order=4 NewDialog→VerifyReadyDlg.
-
-    Our Order must be strictly greater than upstream's Order=4 so MSI processes
-    our row after and our NewDialog wins.
-    """
-    pub = _find_publish(_ui_publishes(package), "InstallDirDlg", "Next", "NewDialog", "ShortcutsDlg")
-    assert pub is not None, (
-        "Missing <Publish Dialog='InstallDirDlg' Control='Next' Event='NewDialog' "
-        "Value='ShortcutsDlg'> — required to inject ShortcutsDlg into the wizard"
-    )
-    order = int(pub.get("Order", "0"))
-    assert order > 4, (
-        f"InstallDirDlg.Next→ShortcutsDlg must use Order > 4 to beat upstream's "
-        f"Order=4 NewDialog→VerifyReadyDlg; got Order={order}"
-    )
-
-
-def test_shortcutsdlg_back_publishes_to_installdirdlg(package: ET.Element) -> None:
-    pub = _find_publish(_ui_publishes(package), "ShortcutsDlg", "Back", "NewDialog", "InstallDirDlg")
-    assert pub is not None, "ShortcutsDlg Back must publish NewDialog→InstallDirDlg"
-
-
-def test_shortcutsdlg_next_publishes_to_verifyreadydlg(package: ET.Element) -> None:
-    pub = _find_publish(_ui_publishes(package), "ShortcutsDlg", "Next", "NewDialog", "VerifyReadyDlg")
-    assert pub is not None, "ShortcutsDlg Next must publish NewDialog→VerifyReadyDlg"
-
-
-def test_verifyreadydlg_back_publishes_to_shortcutsdlg(package: ET.Element) -> None:
-    """Override of upstream WixUI_InstallDir's Order=1 NewDialog→InstallDirDlg (Condition='NOT Installed').
-
-    Our Order must be strictly greater than 1 to win. The condition must match
-    upstream so we only override the install path, not maintenance/patch flows.
-    """
-    pub = _find_publish(_ui_publishes(package), "VerifyReadyDlg", "Back", "NewDialog", "ShortcutsDlg")
-    assert pub is not None, (
-        "Missing <Publish Dialog='VerifyReadyDlg' Control='Back' Event='NewDialog' "
-        "Value='ShortcutsDlg'> — needed for Back-button regression"
-    )
-    order = int(pub.get("Order", "0"))
-    assert order > 1, (
-        f"VerifyReadyDlg.Back→ShortcutsDlg must use Order > 1 to beat upstream's "
-        f"Order=1 NewDialog→InstallDirDlg; got Order={order}"
-    )
-    condition = pub.get("Condition", "")
-    assert "NOT Installed" in condition, (
-        f"VerifyReadyDlg.Back→ShortcutsDlg must condition on 'NOT Installed' to avoid "
-        f"intercepting maintenance/patch flows; got Condition='{condition}'"
     )
 
 

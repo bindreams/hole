@@ -111,7 +111,7 @@ If the uninstall failed, run it again. If Hole is gone and files are left, delet
 uninstall it.
 
 The rows delete nothing on an upgrade, because the app may still be running one of the files. They delete from the folder
-`UPDATELEFTOVERDIR`, and an upgrade points that at a folder that does not exist.
+`UpdateLeftoverFolder`, and an upgrade points that at a folder that does not exist.
 
 An uninstall runs the rows of the MSI that installed Hole. An in-place update does not replace that MSI, so an uninstall
 of a Hole whose MSI is 0.7.1 or earlier still leaves these files, whatever version it was updated to.
