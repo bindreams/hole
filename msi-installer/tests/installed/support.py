@@ -51,6 +51,8 @@ BIN_DIR = INSTALL_DIR / "bin"
 # The folders an in-place update writes in, beside the installed files.
 UPDATE_STAGING = BIN_DIR / ".update-staging"
 UPDATE_PAYLOAD = BIN_DIR / ".update-payload"
+# The other folder the install-folder cases name to an installer. A fixed name, so that the cleanup knows it too.
+OTHER_DIR = Path(os.environ.get("SystemDrive", "C:") + os.sep) / "hole-install-folder-test"
 
 MSI_ENV = "MSI_UNDER_TEST"
 LOG_DIR_ENV = "MSI_TEST_LOG_DIR"
@@ -320,8 +322,9 @@ def machine_path() -> str:
         return winreg.QueryValueEx(key, "Path")[0]
 
 
-def machine_path_has_bin_dir() -> bool:
-    return str(BIN_DIR).casefold() in machine_path().casefold()
+def machine_path_has(folder: Path) -> bool:
+    """Whether the Machine PATH names `folder` or a folder in it."""
+    return str(folder).casefold() in machine_path().casefold()
 
 
 # Where the app registers itself to start at sign-in (`tauri-plugin-autostart`), under HKLM or a user's hive, and the
@@ -448,15 +451,16 @@ def plant_update_leftovers() -> list[Path]:
 
 
 def leftover_traces() -> list[str]:
-    """What an MSI uninstall removes besides the product's registration: the service, the install dir, the PATH entry,
-    and the start-on-login entry of every account whose hive is loaded."""
+    """What an MSI uninstall removes besides the product's registration: the service, the folder Hole was installed to,
+    the PATH entry, and the start-on-login entry of every account whose hive is loaded."""
     traces = []
     if service_registered():
         traces.append(f"the {SERVICE} service is registered")
-    if INSTALL_DIR.exists():
-        traces.append(f"{INSTALL_DIR} exists")
-    if machine_path_has_bin_dir():
-        traces.append(f"{BIN_DIR} is in the Machine PATH")
+    for folder in (INSTALL_DIR, OTHER_DIR):
+        if folder.exists():
+            traces.append(f"{folder} exists")
+        if machine_path_has(folder / "bin"):
+            traces.append(f"{folder / 'bin'} is in the Machine PATH")
     return traces + autostart_traces()
 
 

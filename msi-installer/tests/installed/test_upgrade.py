@@ -5,9 +5,9 @@ A separate file, run after `test_lifecycle.py`: the upgrade refuses a machine wi
 module fixture keeps Hole installed until its last test.
 """
 
+import hashlib
 import json
 import os
-import secrets
 import shutil
 import sys
 from collections.abc import Iterator
@@ -21,6 +21,7 @@ from support import (
     BRIDGE_LOG,
     CLI_LOG,
     INSTALL_DIR,
+    OTHER_DIR,
     RESTART_MANAGER_DISABLED,
     RESTART_MANAGER_PROPERTY,
     SERVICE,
@@ -32,7 +33,7 @@ from support import (
     install_run,
     log_dir,
     machine_path,
-    machine_path_has_bin_dir,
+    machine_path_has,
     missing_canonical_files,
     plant_update_leftovers,
     read_autostart_entry,
@@ -116,11 +117,14 @@ CHOOSABLE_FOLDER_RELEASE = (
 )
 CHOOSABLE_FOLDER_SHA256 = "51337a58f3f4b2fa92d288ea2e425ba71cfb3850a50fbd1c9254bc476192e0bb"
 
+# An app started from the other folder would stay running: the run's own kill does not look there.
+NO_LAUNCH = "SUPPRESS_LAUNCH=1"
+
 
 @pytest.fixture(scope="module")
 def choosable_folder_msi() -> Path:
     cached = REPO_ROOT / ".cache" / "installer-e2e" / CHOOSABLE_FOLDER_RELEASE.rsplit("/", 1)[1]
-    if not cached.is_file():
+    if not cached.is_file() or hashlib.sha256(cached.read_bytes()).hexdigest() != CHOOSABLE_FOLDER_SHA256:
         cached.parent.mkdir(parents=True, exist_ok=True)
         msi_installer._download_file(CHOOSABLE_FOLDER_RELEASE, cached, CHOOSABLE_FOLDER_SHA256, Console(stderr=True))
     return cached
@@ -128,10 +132,11 @@ def choosable_folder_msi() -> Path:
 
 @pytest.fixture
 def other_folder() -> Iterator[Path]:
-    """A folder at the root of the system drive that does not exist. What an install leaves there is removed."""
-    folder = Path(os.environ["SystemDrive"] + os.sep) / f"hole-test-{secrets.token_hex(4)}"
-    yield folder
-    shutil.rmtree(folder, ignore_errors=True)
+    """`OTHER_DIR`, which does not exist yet. What an install leaves there is removed, or the test errors."""
+    assert not OTHER_DIR.exists(), f"{OTHER_DIR} is left from an earlier run: remove it by hand"
+    yield OTHER_DIR
+    if OTHER_DIR.exists():
+        shutil.rmtree(OTHER_DIR)
 
 
 def folder_properties(folder: Path) -> tuple[str, ...]:
@@ -175,7 +180,7 @@ def test_install_ignores_the_folder_properties(msi_path: Path, other_folder: Pat
         install_log=log_dir() / f"{stem}-install.log",
         uninstall_log=log_dir() / f"{stem}-uninstall.log",
         restart_manager=RestartManager.OFF,
-        install_properties=folder_properties(other_folder),
+        install_properties=(*folder_properties(other_folder), NO_LAUNCH),
     ):
         assert service_image() == BIN_DIR / "hole.exe"
         assert not missing_canonical_files()
@@ -189,10 +194,7 @@ def test_upgrade_moves_an_install_to_program_files(
     gsudo_environment: dict[str, str],
     request: pytest.FixtureRequest,
 ):
-    """An upgrade over a Hole in another folder, given that folder again, moves Hole to Program Files.
-
-    Nothing is left in the old folder, and only an administrator can change what the service runs.
-    """
+    """An upgrade over a Hole in another folder, given that folder again, moves Hole to Program Files."""
     stem = "msi-move"
     with install_run(
         request,
@@ -201,8 +203,7 @@ def test_upgrade_moves_an_install_to_program_files(
         uninstall_log=log_dir() / f"{stem}-uninstall.log",
         restart_manager=RestartManager.OFF,
         installed_later=[msi_path],
-        # The app would run from the old folder, where the run's own kill does not look.
-        install_properties=(*folder_properties(other_folder), "SUPPRESS_LAUNCH=1"),
+        install_properties=(*folder_properties(other_folder), NO_LAUNCH),
     ):
         assert service_image() == other_folder / "bin" / "hole.exe", "the release ignored the folder it was given"
 
@@ -220,7 +221,7 @@ def test_upgrade_moves_an_install_to_program_files(
             problems.append(f"the service runs {image}, not a file of {INSTALL_DIR}")
         if other_folder.exists():
             problems.append(f"left in the old folder: {[str(p) for p in other_folder.rglob('*')]}")
-        if not machine_path_has_bin_dir() or str(other_folder).casefold() in machine_path().casefold():
+        if not machine_path_has(BIN_DIR) or machine_path_has(other_folder):
             problems.append(f"the machine PATH is {machine_path()}")
         assert not problems, "\n".join(problems)
         assert not missing_canonical_files()
