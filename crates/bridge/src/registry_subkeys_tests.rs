@@ -24,7 +24,7 @@ impl SubkeyPass {
             names: names.map(str::to_owned).to_vec(),
             end: EnumEnd::Stopped {
                 index: N as u32,
-                error: "a stated error".to_owned(),
+                status: 5, // ERROR_ACCESS_DENIED
             },
             unwatched: None,
         }
@@ -39,6 +39,9 @@ impl SubkeyPass {
         }
     }
 }
+
+/// `ERROR_KEY_DELETED`.
+const KEY_DELETED: u32 = 1018;
 
 /// A reader that answers from a scripted list, ignoring the buffer size.
 fn scripted(answers: Vec<EnumAnswer>) -> impl FnMut(u32, usize) -> EnumAnswer {
@@ -58,7 +61,7 @@ fn a_status_that_is_not_end_of_list_is_never_read_as_end_of_list() {
         6,    // ERROR_INVALID_HANDLE
         1726, // RPC_S_CALL_FAILED
     ] {
-        let answer = enum_answer(status, || "S-1-5-21-1".into(), || format!("status {status}"));
+        let answer = enum_answer(status, || "S-1-5-21-1".into());
         assert!(
             matches!(answer, EnumAnswer::TooLong | EnumAnswer::Failed(_)),
             "status {status} must not read as end-of-list: {answer:?}"
@@ -69,21 +72,12 @@ fn a_status_that_is_not_end_of_list_is_never_read_as_end_of_list() {
 #[skuld::test]
 fn each_enum_status_maps_to_its_own_cause() {
     assert_eq!(
-        enum_answer(ERROR_SUCCESS, || "S-1-5-18".into(), || "unused".into()),
+        enum_answer(ERROR_SUCCESS, || "S-1-5-18".into()),
         EnumAnswer::Name("S-1-5-18".into())
     );
-    assert_eq!(
-        enum_answer(ERROR_MORE_DATA, || unreachable!(), || "unused".into()),
-        EnumAnswer::TooLong
-    );
-    assert_eq!(
-        enum_answer(ERROR_NO_MORE_ITEMS, || unreachable!(), || "unused".into()),
-        EnumAnswer::End
-    );
-    assert_eq!(
-        enum_answer(5, || unreachable!(), || "denied".into()),
-        EnumAnswer::Failed("denied".into())
-    );
+    assert_eq!(enum_answer(ERROR_MORE_DATA, || unreachable!()), EnumAnswer::TooLong);
+    assert_eq!(enum_answer(ERROR_NO_MORE_ITEMS, || unreachable!()), EnumAnswer::End);
+    assert_eq!(enum_answer(5, || unreachable!()), EnumAnswer::Failed(5));
 }
 
 #[skuld::test]
@@ -107,7 +101,7 @@ fn a_pass_that_stops_on_an_error_keeps_what_it_read() {
         8,
         scripted(vec![
             EnumAnswer::Name("S-1-5-18".into()),
-            EnumAnswer::Failed("ERROR_KEY_DELETED".into()),
+            EnumAnswer::Failed(KEY_DELETED),
         ]),
     );
 
@@ -117,7 +111,7 @@ fn a_pass_that_stops_on_an_error_keeps_what_it_read() {
         pass.end,
         EnumEnd::Stopped {
             index: 1,
-            error: "ERROR_KEY_DELETED".into()
+            status: KEY_DELETED
         }
     );
 }
@@ -151,6 +145,11 @@ fn a_name_that_does_not_fit_is_reread_against_a_bigger_buffer() {
 
 // How a pass is disclosed ---------------------------------------------------------------------------------------------
 
+/// The status in what `subkeys` gives as its cut.
+fn raw_cut(subkeys: &Subkeys) -> Option<i32> {
+    subkeys.cut.as_ref().and_then(std::io::Error::raw_os_error)
+}
+
 fn pass(end: EnumEnd) -> SubkeyPass {
     SubkeyPass {
         names: vec!["S-1-5-18".to_owned()],
@@ -165,13 +164,8 @@ fn a_complete_pass_gives_its_names_and_says_nothing() {
 
     let subkeys = pass(EnumEnd::Exhausted).disclose("HKU", "the caller's consequence");
 
-    assert_eq!(
-        subkeys,
-        Subkeys {
-            names: vec!["S-1-5-18".to_owned()],
-            whole: true
-        }
-    );
+    assert_eq!(subkeys.names, ["S-1-5-18"]);
+    assert!(subkeys.cut.is_none(), "{subkeys:?}");
     assert!(
         !log.snapshot().contains("WARN"),
         "a pass that lost nothing must not cry wolf: {}",
@@ -185,28 +179,18 @@ fn a_stopped_pass_gives_its_names_and_warns_with_its_cause_and_the_callers_conse
 
     let subkeys = pass(EnumEnd::Stopped {
         index: 1,
-        error: "ERROR_KEY_DELETED".into(),
+        status: KEY_DELETED,
     })
     .disclose("HKU", "the caller's consequence");
 
-    assert_eq!(
-        subkeys,
-        Subkeys {
-            names: vec!["S-1-5-18".to_owned()],
-            whole: false
-        }
-    );
+    assert_eq!(subkeys.names, ["S-1-5-18"]);
+    assert_eq!(raw_cut(&subkeys), Some(KEY_DELETED as i32));
     let out = log.snapshot();
     assert!(
         out.contains("WARN"),
         "a pass that stopped early warns where an uninstall's reader sees it: {out}"
     );
-    for wanted in [
-        "ERROR_KEY_DELETED",
-        "index=1",
-        "key=\"HKU\"",
-        "the caller's consequence",
-    ] {
+    for wanted in ["os error 1018", "index=1", "key=\"HKU\"", "the caller's consequence"] {
         assert!(out.contains(wanted), "the warning carries {wanted}: {out}");
     }
 }
@@ -219,14 +203,14 @@ fn a_stopped_pass_of_an_unwatched_key_warns_of_both() {
         unwatched: Some(std::io::Error::other("no watch")),
         ..pass(EnumEnd::Stopped {
             index: 1,
-            error: "ERROR_KEY_DELETED".into(),
+            status: KEY_DELETED,
         })
     }
     .disclose("HKU", "the caller's consequence");
 
-    assert!(!subkeys.whole);
+    assert_eq!(raw_cut(&subkeys), Some(KEY_DELETED as i32), "why the reading stopped");
     let out = log.snapshot();
-    for wanted in ["ERROR_KEY_DELETED", "no watch"] {
+    for wanted in ["os error 1018", "no watch"] {
         assert!(out.contains(wanted), "a warning carries {wanted}: {out}");
     }
 }
@@ -266,7 +250,7 @@ fn the_real_pass_reads_every_subkey() {
 
     let subkeys = subkey_names(&key).disclose("the scratch key", "");
 
-    assert!(subkeys.whole);
+    assert!(subkeys.cut.is_none(), "{subkeys:?}");
     assert_eq!(subkeys.names, ["a", "b", "c"]);
 }
 
@@ -350,13 +334,8 @@ fn a_key_that_cannot_be_watched_gives_its_names_as_a_list_cut_short() {
 
     let subkeys = subkey_names(&key).disclose("HKU", "the caller's consequence");
 
-    assert_eq!(
-        subkeys,
-        Subkeys {
-            names: ["a", "b", "c"].map(str::to_owned).to_vec(),
-            whole: false
-        }
-    );
+    assert_eq!(subkeys.names, ["a", "b", "c"]);
+    assert_eq!(raw_cut(&subkeys), Some(5), "Windows' refusal: access denied");
     let out = log.snapshot();
     for wanted in ["WARN", "key=\"HKU\"", "the caller's consequence"] {
         assert!(out.contains(wanted), "the warning carries {wanted}: {out}");

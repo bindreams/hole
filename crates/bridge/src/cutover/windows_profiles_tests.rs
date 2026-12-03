@@ -115,24 +115,37 @@ fn the_real_enumeration_finds_the_service_profiles() {
     );
 }
 
-/// `key`, opened to list only: it cannot be watched, so no pass over it is whole.
+/// `key`, opened for `access` alone.
 #[cfg(target_os = "windows")]
-fn unwatched(key: &crate::test_support::registry_scratch::ScratchKey) -> windows_registry::Key {
+fn opened_for(
+    access: windows::Win32::System::Registry::REG_SAM_FLAGS,
+    key: &crate::test_support::registry_scratch::ScratchKey,
+) -> windows_registry::Key {
     windows_registry::CURRENT_USER
         .options()
-        .access(windows::Win32::System::Registry::KEY_ENUMERATE_SUB_KEYS.0)
+        .access(access.0)
         .open(key.path())
-        .expect("open to list only")
+        .expect("open the scratch key")
 }
 
 #[cfg(target_os = "windows")]
 #[skuld::test]
-fn a_list_that_is_not_whole_and_gives_no_name_is_an_error() {
+fn a_list_that_is_not_whole_and_gives_no_name_is_an_error_with_windows_reason() {
+    use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+    use windows::Win32::System::Registry::{KEY_ENUMERATE_SUB_KEYS, KEY_NOTIFY};
     let (scratch, _key) = crate::test_support::registry_scratch::ScratchKey::created("profile-list", "nothing-read");
 
-    let dirs = profile_dirs_in(&unwatched(&scratch));
+    // The first cannot be listed; the second has no subkey, and cannot be watched.
+    for access in [KEY_NOTIFY, KEY_ENUMERATE_SUB_KEYS] {
+        let error = profile_dirs_in(&opened_for(access, &scratch)).expect_err("the profiles are unknown");
 
-    assert!(dirs.is_err(), "an unknown list does not read as no profiles: {dirs:?}");
+        let reason = std::error::Error::source(&error).and_then(|reason| reason.downcast_ref::<std::io::Error>());
+        assert_eq!(
+            reason.and_then(std::io::Error::raw_os_error),
+            Some(ERROR_ACCESS_DENIED.0 as i32),
+            "{access:?}: {error:?}"
+        );
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -151,7 +164,8 @@ fn a_list_that_is_not_whole_gives_the_profiles_it_read() {
         .and_then(|profile| profile.set_string("ProfileImagePath", r"C:\hole-no-such-profile"))
         .expect("record a profile");
 
-    let dirs = profile_dirs_in(&unwatched(&scratch)).expect("a name was read");
+    let unwatched = opened_for(windows::Win32::System::Registry::KEY_ENUMERATE_SUB_KEYS, &scratch);
+    let dirs = profile_dirs_in(&unwatched).expect("a name was read");
 
     assert_eq!(dirs, [PathBuf::from(r"C:\hole-no-such-profile")]);
 }

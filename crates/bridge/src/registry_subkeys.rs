@@ -37,21 +37,20 @@ enum EnumAnswer {
     TooLong,
     /// The key holds no subkey at this index (`ERROR_NO_MORE_ITEMS`).
     End,
-    /// Any other status. Nothing is known about this index, or any after it.
-    Failed(String),
+    /// Any other status, kept here. Nothing is known about this index, or any
+    /// after it.
+    Failed(u32),
 }
 
 /// Classify one `RegEnumKeyExW` status.
 ///
-/// `name` and `error` are lazy so neither is materialised down a branch with
-/// no use for it — on the hot arm the name is a UTF-16 decode, and on every
-/// other arm there is no name to decode.
-fn enum_answer(status: u32, name: impl FnOnce() -> String, error: impl FnOnce() -> String) -> EnumAnswer {
+/// `name` is lazy: only on one arm is there a name to decode.
+fn enum_answer(status: u32, name: impl FnOnce() -> String) -> EnumAnswer {
     match status {
         ERROR_SUCCESS => EnumAnswer::Name(name()),
         ERROR_MORE_DATA => EnumAnswer::TooLong,
         ERROR_NO_MORE_ITEMS => EnumAnswer::End,
-        _ => EnumAnswer::Failed(error()),
+        _ => EnumAnswer::Failed(status),
     }
 }
 
@@ -62,7 +61,7 @@ enum EnumEnd {
     Exhausted,
     /// A status that was neither a name nor end-of-list. Every index from here
     /// up is unread.
-    Stopped { index: u32, error: String },
+    Stopped { index: u32, status: u32 },
 }
 
 /// The names one pass read, and what it may have missed. The names come out
@@ -77,25 +76,32 @@ pub(crate) struct SubkeyPass {
 }
 
 /// The names of a disclosed [`SubkeyPass`].
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 #[must_use]
 pub(crate) struct Subkeys {
     pub(crate) names: Vec<String>,
-    /// Whether the pass reached end-of-list over a key known not to have
-    /// changed. `false` has already been warned of.
-    pub(crate) whole: bool,
+    /// Why names may be missing, already warned of. `None`: the pass reached
+    /// end-of-list over a key known not to have changed.
+    pub(crate) cut: Option<std::io::Error>,
 }
 
 impl SubkeyPass {
+    /// Whether the pass reached end-of-list over a key known not to have changed.
+    #[cfg(target_os = "windows")]
+    fn is_whole(&self) -> bool {
+        self.end == EnumEnd::Exhausted && self.unwatched.is_none()
+    }
+
     /// The names the pass over `key` read, after a warning if it was cut short:
     /// `consequence` is what the caller misses for it.
     ///
     /// `warn!`, not `debug!`: the bridge's default filter is a global `info`,
     /// and both callers run inside an uninstall.
     pub(crate) fn disclose(self, key: &str, consequence: &str) -> Subkeys {
-        let ended = match self.end {
-            EnumEnd::Exhausted => true,
-            EnumEnd::Stopped { index, error } => {
+        let stopped = match self.end {
+            EnumEnd::Exhausted => None,
+            EnumEnd::Stopped { index, status } => {
+                let error = std::io::Error::from_raw_os_error(status as i32);
                 tracing::warn!(
                     key,
                     index,
@@ -103,7 +109,7 @@ impl SubkeyPass {
                     consequence,
                     "the subkeys of a registry key could not be read past this index"
                 );
-                false
+                Some(error)
             }
         };
         if let Some(error) = &self.unwatched {
@@ -116,24 +122,24 @@ impl SubkeyPass {
         }
         Subkeys {
             names: self.names,
-            whole: ended && self.unwatched.is_none(),
+            cut: stopped.or(self.unwatched),
         }
     }
 }
 
-/// Lists the subkeys of `key` until `act`, handed the names, asks for no other
-/// list, and discloses that last list. One that another list followed misses
-/// nothing, so it is not warned of.
+/// Lists the subkeys of `key` until `act`, handed the names and whether the list
+/// is whole, asks for no other list, and discloses that last list. One that
+/// another list followed misses nothing, so it is not warned of.
 #[cfg(target_os = "windows")]
 pub(crate) fn disclose_last(
     key: &str,
     consequence: &str,
     mut list: impl FnMut() -> SubkeyPass,
-    mut act: impl FnMut(&[String]) -> bool,
+    mut act: impl FnMut(&[String], bool) -> bool,
 ) -> Subkeys {
     loop {
         let pass = list();
-        if !act(&pass.names) {
+        if !act(&pass.names, pass.is_whole()) {
             return pass.disclose(key, consequence);
         }
     }
@@ -162,7 +168,7 @@ fn enumerate_subkeys(capacity: usize, mut read: impl FnMut(u32, usize) -> EnumAn
             // the buffer, and every turn doubles it.
             EnumAnswer::TooLong => capacity *= 2,
             EnumAnswer::End => break EnumEnd::Exhausted,
-            EnumAnswer::Failed(error) => break EnumEnd::Stopped { index, error },
+            EnumAnswer::Failed(status) => break EnumEnd::Stopped { index, status },
         }
     };
     SubkeyPass {
@@ -198,11 +204,7 @@ fn read_subkey_name(key: &windows_registry::Key, index: u32, capacity: usize) ->
         )
     }
     .0;
-    enum_answer(
-        status,
-        || String::from_utf16_lossy(&buf[..len as usize]),
-        || std::io::Error::from_raw_os_error(status as i32).to_string(),
-    )
+    enum_answer(status, || String::from_utf16_lossy(&buf[..len as usize]))
 }
 
 /// The buffer a pass starts with, in UTF-16 units: the longest key name Windows
