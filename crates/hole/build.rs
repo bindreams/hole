@@ -217,9 +217,12 @@ fn emit_version_env(repo_root: &Path) {
     println!("cargo:rustc-env=HOLE_VERSION={version}");
 }
 
-/// `productName` of the merged config: the name the app registers itself under at login (`launch::AUTOSTART_NAME`).
+/// `productName` of the config the app is built with, `TAURI_CONFIG` included: the name the app registers itself under
+/// at login (`launch::AUTOSTART_NAME`). A dev build that gives itself another name must not take the product's entry.
 fn emit_product_name_env() {
-    let conf = tauri_conf();
+    let tauri_config = std::env::var("TAURI_CONFIG").ok();
+    let conf = xtask_lib::tauri_config::with_env_patch(tauri_conf(), tauri_config.as_deref())
+        .unwrap_or_else(|e| panic!("{e:#}"));
     let name = conf["productName"]
         .as_str()
         .expect("tauri.conf.json productName must be a string");
