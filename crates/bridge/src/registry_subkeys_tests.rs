@@ -389,7 +389,7 @@ fn a_key_that_cannot_be_watched_gives_its_names_as_a_list_cut_short() {
     use windows::Win32::System::Registry::KEY_ENUMERATE_SUB_KEYS;
 
     // RegNotifyChangeKeyValue refuses a key that is not open for KEY_NOTIFY.
-    let (scratch, _key) = scratch_with_children("unwatched");
+    let (scratch, writable) = scratch_with_children("unwatched");
     let key = windows_registry::CURRENT_USER
         .options()
         .access(KEY_ENUMERATE_SUB_KEYS.0)
@@ -405,4 +405,23 @@ fn a_key_that_cannot_be_watched_gives_its_names_as_a_list_cut_short() {
     for wanted in ["WARN", "key=\"HKU\"", "the caller's consequence"] {
         assert!(out.contains(wanted), "the warning carries {wanted}: {out}");
     }
+
+    // Its two reads differ: each has a name the other lacks.
+    let mut first = true;
+    let subkeys = unchanged_pass(&key, |index, capacity| {
+        let answer = read_subkey_name(&key, index, capacity);
+        if answer == EnumAnswer::End && std::mem::take(&mut first) {
+            writable.remove_tree("a").expect("delete");
+            writable.create("d").expect("create");
+        }
+        answer
+    })
+    .disclose("HKU", "the caller's consequence");
+
+    assert_eq!(
+        subkeys.names,
+        ["a", "b", "c", "d"],
+        "the names of both reads, each once"
+    );
+    assert_eq!(raw_cut(&subkeys), Some(5), "Windows' refusal: access denied");
 }

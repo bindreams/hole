@@ -249,12 +249,13 @@
          Uses FileRef (Type 18) to reference hole.exe by its File ID,
          not Directory (Type 34) which fails to launch the exe.
 
-         The three `bridge` actions pass a log directory so their gui-cli.log lands
-         in the directory every principal can find (the bridge's own), not in
-         the profile of whichever account the action runs as. The path is
-         quoted: ExeCommand is appended to the quoted hole.exe path as one
-         command line, and CommonAppDataFolder can hold a space. It carries no
-         trailing backslash, which a quoted argument would escape. -->
+         The `bridge`, `end-processes` and `remove-autostart` actions pass a log
+         directory so their gui-cli.log lands in the directory every principal
+         can find (the bridge's own), not in the profile of whichever account
+         the action runs as. The path is quoted: ExeCommand is appended to the
+         quoted hole.exe path as one command line, and CommonAppDataFolder can
+         hold a space. It carries no trailing backslash, which a quoted argument
+         would escape. -->
     <CustomAction
       Id="BridgeInstall"
       FileRef="hole.exe"
@@ -296,7 +297,7 @@
          Return="ignore" — a service that will not deregister is untidy, not a
          lockout.
 
-         NOT UPGRADINGPRODUCTCODE, also uniquely: during a major upgrade's
+         NOT UPGRADINGPRODUCTCODE: during a major upgrade's
          RemoveExistingProducts the old product uninstalls with REMOVE=ALL, and
          disarming there would break the cover's whole purpose. The standing
          cover is what holds the update-cutover gap; the new bridge re-adopts

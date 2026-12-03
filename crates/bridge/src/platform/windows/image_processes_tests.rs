@@ -529,10 +529,7 @@ fn a_process_that_cannot_be_opened_asked_or_ended_is_reported_and_the_others_are
             (Some(refused[3]), "ask")
         ]
     );
-    let unread: Vec<_> = log
-        .lines()
-        .filter(|line| line.contains("whether the process is the service's could not be read"))
-        .collect();
+    let unread: Vec<_> = log.lines().filter(|line| line.contains("OpenProcessToken")).collect();
     let pid = format!("pid={}", refused[3]);
     assert!(
         matches!(unread[..], [line] if line.contains("INFO") && line.contains(&pid)),

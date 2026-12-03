@@ -267,17 +267,12 @@ fn end_if_running(
         // The listed process has exited, and its id is another's now.
         return Ok(Found::NotRunning);
     }
-    let unread_token = match service.is_in_token_of(&process) {
+    // `is_in_token_of` logs a token it cannot read, but not whose: the span adds the id.
+    let service_check = tracing::info_span!("service_check", pid = stamp.pid);
+    let unread_token = match service_check.in_scope(|| service.is_in_token_of(&process)) {
         Ok(true) => return Ok(Found::Service),
         Ok(false) => None,
-        Err(error) => {
-            tracing::info!(
-                pid = stamp.pid,
-                error = &error as &dyn std::error::Error,
-                "whether the process is the service's could not be read"
-            );
-            Some(error)
-        }
+        Err(error) => Some(error),
     };
     // The handle keeps the id from being given to another process from here on.
     match runs_any(stamp.pid, files) {

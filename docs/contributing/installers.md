@@ -39,7 +39,9 @@ The app turns Start at Login on by writing the value `Hole` under `SOFTWARE\Micr
 person's own hive otherwise. Turning it off deletes only the first. The `RemoveAutostart` action (`hole remove-autostart`,
 as LocalSystem, after `EndProcesses`) deletes both values from HKLM and from every hive loaded under `HKEY_USERS`, which
 holds the hive of each signed-in account. An upgrade skips it, so the setting survives. An uninstall that rolls back after
-it, because the person cancelled it or a later step failed, leaves Hole installed with Start at Login off.
+it, because the person cancelled it or a later step failed, leaves Hole installed with Start at Login off. A Hole whose
+MSI is 0.7.1 or earlier, updated in-app since, still uninstalls with that MSI, which has no `RemoveAutostart` action and
+leaves every entry.
 
 An account that turned Start at Login on and was signed out during the uninstall keeps its entry, naming
 `C:\Program Files\hole\bin\hole.exe` (or the folder Hole was installed to): its hive is a file in a folder that account
@@ -169,7 +171,7 @@ Manager off and on. A case fails if the product is still installed or any `hole.
 One more install in that file turns Start at Login on from the dashboard, not elevated, through `gsudo`. It then writes
 the entries the dashboard cannot be made to write here: an elevated app's in HKLM, and the one a second account keeps
 after turning the setting off, in the loaded hive of a local account the case creates and deletes. It uninstalls and fails
-if any `Hole` value is left in HKLM or under `HKEY_USERS`. The upgrade case checks that the person's entry is unchanged.
+if any `Hole` value is left in HKLM or under `HKEY_USERS`, or if `RemoveAutostart` did not log that it deleted each. The upgrade case checks that the person's entry is unchanged.
 
 ```{warning}
 This installs Hole system-wide on the machine you run it on. Use a throwaway machine or virtual machine, not the one you

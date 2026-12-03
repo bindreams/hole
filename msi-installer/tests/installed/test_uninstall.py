@@ -70,6 +70,12 @@ END_PROCESSES_FAILED = (
     "ended what it could of the processes running this executable",
 )
 
+# What `hole remove-autostart` logs, with how many values it deleted (`Summary`,
+# crates/bridge/src/platform/windows/autostart_entries.rs), and how the line goes on when it missed some (`RemoveError`).
+REMOVE_AUTOSTART_DONE = re.compile(
+    r"deleted (?P<deleted>\d+) start-on-login values from \d+ registry roots(?P<missed>; others may remain)?"
+)
+
 
 def _creation_time(handle) -> int:
     """The creation time of the process `handle` is open on, as a `FILETIME`: exact, where pywin32 rounds it."""
@@ -360,8 +366,18 @@ def test_uninstall_deletes_every_start_on_login_entry(
             rf"HKU\{other}\{approved}",
         ]), before
 
+        cli_log = take_log_baseline(CLI_LOG)
         uninstall_msi(product_code, uninstall_log, RestartManager.OFF.properties)
 
         assert other in loaded_user_hives(), "the other account's hive was unloaded during the uninstall"
         left = autostart_entries()
         assert not left, f"start-on-login entries outlived the uninstall: {left}"
+
+        # `RemoveAutostart` is `Return="ignore"`: only its log says whether it missed any.
+        assert_custom_action_ran(uninstall_log, "RemoveAutostart")
+        gained = log_gained(cli_log)
+        done = REMOVE_AUTOSTART_DONE.search(gained)
+        assert done, f"`hole remove-autostart` logged no deletion to {CLI_LOG}:\n{gained}"
+        assert not done["missed"] and int(done["deleted"]) == len(before), (
+            f"`hole remove-autostart` did not log that it deleted the {len(before)} values and missed none: {done[0]}"
+        )

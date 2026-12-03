@@ -215,7 +215,7 @@ const NAME_CAPACITY: usize = 256;
 /// subkey while they ran. `key` is open for `KEY_NOTIFY` (`KEY_READ` includes
 /// it).
 ///
-/// The pass over a key that cannot be watched counts as cut short.
+/// A key that cannot be watched gives the names of its two passes, each once, as a list cut short.
 #[cfg(target_os = "windows")]
 pub(crate) fn subkey_names(key: &windows_registry::Key) -> SubkeyPass {
     unchanged_pass(key, |index, capacity| read_subkey_name(key, index, capacity))
@@ -238,10 +238,17 @@ fn unchanged_pass(key: &windows_registry::Key, mut read: impl FnMut(u32, usize) 
             }
             Ok(_) => {}
             Err(error) => {
-                return SubkeyPass {
-                    unwatched: Some(error),
-                    ..pass
+                let mut names = Vec::new();
+                for name in pass.names.into_iter().chain(again.names) {
+                    if !names.contains(&name) {
+                        names.push(name);
+                    }
                 }
+                return SubkeyPass {
+                    names,
+                    end: pass.end,
+                    unwatched: Some(error),
+                };
             }
         }
     }
