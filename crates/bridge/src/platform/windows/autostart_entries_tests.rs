@@ -843,6 +843,22 @@ fn the_hives_of_a_key_that_cannot_be_watched_are_cleaned_and_the_list_is_named()
     assert_eq!(error.summary, Summary { roots: 2, removed: 2 });
 }
 
+/// A hive in the first of the two reads of a key that cannot be watched, gone by the second and by its visit, belongs
+/// to an account that signed out. One in the second read that is gone by its visit is a miss, as in any list.
+#[skuld::test]
+fn a_hive_only_the_first_read_of_an_unwatched_list_names_and_gone_when_it_is_visited_is_no_miss() {
+    let roots = Roots::new("unwatched-signed-out");
+
+    let error = roots
+        .remove_listing(|| SubkeyPass::unwatched(["S-1-5-21-1", "S-1-5-21-2"], ["S-1-5-21-2"]))
+        .expect_err("a hive may have been passed over");
+
+    assert_eq!(
+        places(&error),
+        [r"HKU\S-1-5-21-2".to_owned(), Missed::UserListCut.to_string()]
+    );
+}
+
 #[skuld::test]
 fn a_cut_list_is_warned_of_once() {
     let roots = Roots::new("one-warning");

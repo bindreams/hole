@@ -35,7 +35,7 @@ use super::leftovers::{leftovers_in, starts_with, LeftoverFailure, Leftovers};
 use super::service_processes::end_process;
 use super::service_sid::ServiceSid;
 use super::{LIVE_BINARY, SERVICE_NAME};
-use crate::disable_record::{creation_time_of, ProcessListEntry, Stamp};
+use crate::disable_record::{creation_time_of, has_exited, ProcessListEntry, Stamp};
 use crate::service_scm::call_error::{ScmCall, ScmCallError};
 
 /// The failure limit on all the waits of one pass together.
@@ -86,6 +86,10 @@ pub enum EndFailure {
 pub enum ProcessFailure {
     #[error("could not be asked which file it runs: {0}")]
     Ask(io::Error),
+    #[error("could not be asked when it started: {0}")]
+    AskStart(io::Error),
+    #[error("could not be asked whether it is the service's: {0}")]
+    AskService(io::Error),
     #[error("could not be asked whether it is exiting: {0}")]
     AskExiting(io::Error),
     #[error("could not be ended: {0}")]
@@ -103,7 +107,7 @@ pub enum ProcessFailure {
 pub struct EndReport {
     /// How many processes running the image have exited: ended here, or already exiting.
     pub exited: usize,
-    /// The ids of the `HoleBridge` processes found and not ended, exiting or not.
+    /// The ids of the `HoleBridge` processes found and not ended. One may be exiting, but had not exited.
     pub services_left: Vec<u32>,
 }
 
@@ -262,14 +266,14 @@ fn end_if_running(
         }
     };
     // SAFETY: `process` is a live handle with the limited query right.
-    let created = unsafe { creation_time_of(HANDLE(process.as_raw_handle())) }.map_err(ProcessFailure::Ask)?;
+    let created = unsafe { creation_time_of(HANDLE(process.as_raw_handle())) }.map_err(ProcessFailure::AskStart)?;
     if created != stamp.created {
         // The listed process has exited, and its id is another's now.
         return Ok(Found::NotRunning);
     }
-    // `is_in_token_of` logs a token it cannot read, but not whose: the span adds the id.
-    let service_check = tracing::info_span!("service_check", pid = stamp.pid);
-    let unread_token = match service_check.in_scope(|| service.is_in_token_of(&process)) {
+    let unread_token = match service.is_in_token_of(&process) {
+        // A process that has exited keeps its token.
+        Ok(true) if has_exited(&process).map_err(ProcessFailure::Wait)? => return Ok(Found::NotRunning),
         Ok(true) => return Ok(Found::Service),
         Ok(false) => None,
         Err(error) => Some(error),
@@ -279,11 +283,18 @@ fn end_if_running(
         Ok(true) => {}
         // An exiting process runs no file any more, so it may have run one of these.
         Ok(false) => return not_running_or_exiting(process),
-        Err(error) => return unless_exiting(stamp.pid, process, false, ProcessFailure::Ask(error)),
+        Err(error) => {
+            if let Some(unread) = unread_token {
+                // The failure does not carry this one, and its log line does not say whose token: the span adds the id.
+                let _ = tracing::info_span!("service_check", pid = stamp.pid).in_scope(|| unread.into_io());
+            }
+            return unless_exiting(stamp.pid, process, false, ProcessFailure::Ask(error));
+        }
     }
     // It may be the service's.
-    if let Some(error) = unread_token {
-        return unless_exiting(stamp.pid, process, true, ProcessFailure::Ask(error));
+    if let Some(unread) = unread_token {
+        let failure = ProcessFailure::AskService(unread.into_io_unlogged());
+        return unless_exiting(stamp.pid, process, true, failure);
     }
     if only_report {
         return unless_exiting(stamp.pid, process, true, ProcessFailure::FirstListedAfterLimit);

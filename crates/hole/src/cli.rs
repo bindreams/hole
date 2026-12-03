@@ -645,7 +645,7 @@ fn services_left(report: &hole_bridge::platform::os::EndReport) -> String {
         [] => "none".to_string(),
         pids => pids.iter().map(u32::to_string).collect::<Vec<_>>().join(", "),
     };
-    format!("process ids of the service running it, not ended: {pids}")
+    format!("process ids of the service, not ended: {pids}")
 }
 
 /// The line `hole end-processes` logs when it fails with `e`.

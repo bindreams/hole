@@ -239,7 +239,7 @@ impl Passes {
         true
     }
 
-    /// The places the passes failed to clean; `last` is the last list.
+    /// The places the passes failed to clean; `last` is the last read of the hives.
     fn missed(self, last: &[String]) -> Vec<Missed> {
         let hives = self.hives.into_iter();
         hives
@@ -256,7 +256,8 @@ impl Passes {
 /// `list` is asked again until it names no new hive after a pass that cleaned nothing new ([`Passes`]), so the last
 /// list is read after the last visit. A path that failed is missed unless another visit cleaned it, wherever its hive
 /// went, and so is a hive in the last list that is not cleaned. A hive that was only ever gone and is not in the last
-/// list belongs to an account that signed out.
+/// list belongs to an account that signed out. Of the two reads of a list that could not be watched, the second decides
+/// what is in it.
 fn remove_under(
     machine: &Key,
     users: &Key,
@@ -290,7 +291,7 @@ fn remove_under(
         roots: 1 + passes.hives.len(),
         removed,
     };
-    missed.extend(passes.missed(&last.names));
+    missed.extend(passes.missed(&last.last_read));
     if last.cut.is_some() {
         missed.push(Missed::UserListCut);
     }

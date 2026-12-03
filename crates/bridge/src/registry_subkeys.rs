@@ -68,12 +68,25 @@ enum EnumEnd {
     Stopped { index: u32, status: u32 },
 }
 
-/// The names one pass read, and what it may have missed. The names come out
-/// only with their disclosure: [`SubkeyPass::disclose`], [`disclose_last`].
+#[cfg(target_os = "windows")]
+impl EnumEnd {
+    /// The end of two passes together: end-of-list if either reached it.
+    fn or(self, again: EnumEnd) -> EnumEnd {
+        match self {
+            EnumEnd::Exhausted => EnumEnd::Exhausted,
+            EnumEnd::Stopped { .. } => again,
+        }
+    }
+}
+
+/// The names read from a key, and what the reading may have missed. The names
+/// come out only with their disclosure: [`SubkeyPass::disclose`], [`disclose_last`].
 #[derive(Debug)]
 #[must_use = "a pass may be cut short: `disclose` it"]
 pub(crate) struct SubkeyPass {
     names: Vec<String>,
+    /// Those of `names` that the last of the reads gave.
+    last_read: Vec<String>,
     end: EnumEnd,
     /// Why nobody can say whether the key gained a subkey while the pass ran.
     unwatched: Option<std::io::Error>,
@@ -84,13 +97,15 @@ pub(crate) struct SubkeyPass {
 #[must_use]
 pub(crate) struct Subkeys {
     pub(crate) names: Vec<String>,
+    /// Those of `names` that the last read of the key gave. Another may have been deleted before it.
+    pub(crate) last_read: Vec<String>,
     /// Why names may be missing, already warned of. `None`: the pass reached
     /// end-of-list and passed over no subkey ([`subkey_names`]).
     pub(crate) cut: Option<std::io::Error>,
 }
 
 impl SubkeyPass {
-    /// The names the pass over `key` read, after a warning if it was cut short:
+    /// The names read from `key`, after a warning if the list may be cut short:
     /// `consequence` is what the caller misses for it.
     ///
     /// `warn!`, not `debug!`: the bridge's default filter is a global `info`,
@@ -120,6 +135,7 @@ impl SubkeyPass {
         }
         Subkeys {
             names: self.names,
+            last_read: self.last_read,
             cut: stopped.or(self.unwatched),
         }
     }
@@ -170,6 +186,7 @@ fn enumerate_subkeys(capacity: usize, mut read: impl FnMut(u32, usize) -> EnumAn
         }
     };
     SubkeyPass {
+        last_read: names.clone(),
         names,
         end,
         unwatched: None,
@@ -215,7 +232,8 @@ const NAME_CAPACITY: usize = 256;
 /// subkey while they ran. `key` is open for `KEY_NOTIFY` (`KEY_READ` includes
 /// it).
 ///
-/// A key that cannot be watched gives the names of its two passes, each once, as a list cut short.
+/// A key that cannot be watched gives the names of its two passes, each once, as
+/// a list cut short. It counts as read to the end if either pass was.
 #[cfg(target_os = "windows")]
 pub(crate) fn subkey_names(key: &windows_registry::Key) -> SubkeyPass {
     unchanged_pass(key, |index, capacity| read_subkey_name(key, index, capacity))
@@ -230,23 +248,23 @@ fn unchanged_pass(key: &windows_registry::Key, mut read: impl FnMut(u32, usize) 
         let again = enumerate_subkeys(NAME_CAPACITY, &mut read);
         match watch.and_then(|watch| watch.changed()) {
             Ok(false) if pass.names == again.names => {
-                return match pass.end {
-                    EnumEnd::Exhausted => pass,
-                    // If the second one reached the end, the list is whole.
-                    EnumEnd::Stopped { .. } => again,
+                return SubkeyPass {
+                    end: pass.end.or(again.end),
+                    ..again
                 };
             }
             Ok(_) => {}
             Err(error) => {
                 let mut names = Vec::new();
-                for name in pass.names.into_iter().chain(again.names) {
-                    if !names.contains(&name) {
-                        names.push(name);
+                for name in pass.names.iter().chain(&again.names) {
+                    if !names.contains(name) {
+                        names.push(name.clone());
                     }
                 }
                 return SubkeyPass {
                     names,
-                    end: pass.end,
+                    last_read: again.names,
+                    end: pass.end.or(again.end),
                     unwatched: Some(error),
                 };
             }

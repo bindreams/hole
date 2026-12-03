@@ -22,6 +22,7 @@ impl SubkeyPass {
     pub(crate) fn cut<const N: usize>(names: [&str; N]) -> Self {
         Self {
             names: names.map(str::to_owned).to_vec(),
+            last_read: names.map(str::to_owned).to_vec(),
             end: EnumEnd::Stopped {
                 index: N as u32,
                 status: 5, // ERROR_ACCESS_DENIED
@@ -34,8 +35,18 @@ impl SubkeyPass {
     pub(crate) fn whole<const N: usize>(names: [&str; N]) -> Self {
         Self {
             names: names.map(str::to_owned).to_vec(),
+            last_read: names.map(str::to_owned).to_vec(),
             end: EnumEnd::Exhausted,
             unwatched: None,
+        }
+    }
+
+    /// The two reads of a key that cannot be watched: `names` together, `last_read` the second.
+    pub(crate) fn unwatched<const N: usize, const L: usize>(names: [&str; N], last_read: [&str; L]) -> Self {
+        Self {
+            last_read: last_read.map(str::to_owned).to_vec(),
+            unwatched: Some(std::io::Error::from_raw_os_error(5)), // ERROR_ACCESS_DENIED
+            ..Self::whole(names)
         }
     }
 }
@@ -153,6 +164,7 @@ fn raw_cut(subkeys: &Subkeys) -> Option<i32> {
 fn pass(end: EnumEnd) -> SubkeyPass {
     SubkeyPass {
         names: vec!["S-1-5-18".to_owned()],
+        last_read: vec!["S-1-5-18".to_owned()],
         end,
         unwatched: None,
     }
@@ -165,6 +177,7 @@ fn a_complete_pass_gives_its_names_and_says_nothing() {
     let subkeys = pass(EnumEnd::Exhausted).disclose("HKU", "the caller's consequence");
 
     assert_eq!(subkeys.names, ["S-1-5-18"]);
+    assert_eq!(subkeys.last_read, ["S-1-5-18"]);
     assert!(subkeys.cut.is_none(), "{subkeys:?}");
     assert!(
         !log.snapshot().contains("WARN"),
@@ -358,6 +371,42 @@ fn of_two_equal_passes_the_one_that_reached_the_end_is_the_list() {
 
 #[cfg(target_os = "windows")]
 #[skuld::test]
+fn of_the_two_passes_of_an_unwatched_key_one_that_reached_the_end_is_the_end() {
+    use windows::Win32::System::Registry::KEY_ENUMERATE_SUB_KEYS;
+
+    let (scratch, _) = scratch_with_children("unwatched-one-stopped");
+    let key = windows_registry::CURRENT_USER
+        .options()
+        .access(KEY_ENUMERATE_SUB_KEYS.0)
+        .open(scratch.path())
+        .expect("open to list only");
+    let stopped = EnumEnd::Stopped {
+        index: 3,
+        status: KEY_DELETED,
+    };
+    for (stopped_reads, end) in [
+        (vec![1], EnumEnd::Exhausted),
+        (vec![2], EnumEnd::Exhausted),
+        (vec![1, 2], stopped),
+    ] {
+        let mut read = 0;
+
+        let pass = unchanged_pass(&key, |index, capacity| {
+            read += usize::from(index == 0);
+            match read_subkey_name(&key, index, capacity) {
+                EnumAnswer::End if stopped_reads.contains(&read) => EnumAnswer::Failed(KEY_DELETED),
+                answer => answer,
+            }
+        });
+
+        assert!(pass.unwatched.is_some(), "precondition: the key cannot be watched");
+        assert_eq!(pass.end, end, "reads {stopped_reads:?} stopped");
+        assert_eq!(names(pass), ["a", "b", "c"]);
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[skuld::test]
 fn a_subkey_gained_behind_the_reader_is_read() {
     let (_scratch, key) = scratch_with_children("gained");
     let mut first = true;
@@ -423,5 +472,6 @@ fn a_key_that_cannot_be_watched_gives_its_names_as_a_list_cut_short() {
         ["a", "b", "c", "d"],
         "the names of both reads, each once"
     );
+    assert_eq!(subkeys.last_read, ["b", "c", "d"]);
     assert_eq!(raw_cut(&subkeys), Some(5), "Windows' refusal: access denied");
 }

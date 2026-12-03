@@ -221,17 +221,18 @@ impl ServiceSid {
 
     /// Whether the token of `process` carries this SID, or the error that kept
     /// it from being read. `process` must have been opened with
-    /// `PROCESS_QUERY_LIMITED_INFORMATION`.
-    pub fn is_in_token_of(&self, process: &OwnedHandle) -> io::Result<bool> {
+    /// `PROCESS_QUERY_LIMITED_INFORMATION`. The error is not logged: the caller decides
+    /// whether it is worth a line ([`ScmCallError::into_io`] logs, `into_io_unlogged` does not).
+    pub fn is_in_token_of(&self, process: &OwnedHandle) -> Result<bool, ScmCallError> {
         let mut token = HANDLE::default();
         // SAFETY: `process` is a live handle, and `token` is an out-parameter.
         unsafe { OpenProcessToken(HANDLE(process.as_raw_handle()), TOKEN_QUERY, &mut token) }
-            .map_err(|e| ScmCall::OpenProcessToken.failed_with_windows(&e).into_io())?;
+            .map_err(|e| ScmCall::OpenProcessToken.failed_with_windows(&e))?;
         // SAFETY: `OpenProcessToken` returned a new handle this value now owns.
         let token = unsafe { OwnedHandle::from_raw_handle(token.0) };
         let token = HANDLE(token.as_raw_handle());
 
-        let buf = super::token::information(token, TokenGroups).map_err(ScmCallError::into_io)?;
+        let buf = super::token::information(token, TokenGroups)?;
         // SAFETY: on success `buf` holds a `TOKEN_GROUPS` whose `GroupCount`
         // entries follow it in the same allocation, which outlives the borrow.
         let groups = unsafe {

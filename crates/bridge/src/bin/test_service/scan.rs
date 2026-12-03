@@ -102,7 +102,7 @@ fn measure(service: &str) -> String {
             }
         };
         opened += 1;
-        match sid.is_in_token_of(&process) {
+        match sid.is_in_token_of(&process).map_err(ScmCallError::into_io) {
             Ok(true) => matches.push(who),
             Ok(false) => absent += 1,
             Err(e) => {

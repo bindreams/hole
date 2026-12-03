@@ -63,7 +63,7 @@ START_DETACHED = SCRIPTS / "start-detached.ps1"
 # (`end_processes_failure`).
 END_PROCESSES_DONE = re.compile(
     r"(?P<exited>\d+) other process(?:es)? running this executable ha(?:s|ve) exited;"
-    r" process ids of the service running it, not ended:"
+    r" process ids of the service, not ended:"
 )
 END_PROCESSES_FAILED = (
     "could not end the processes running this executable",
@@ -73,7 +73,7 @@ END_PROCESSES_FAILED = (
 # What `hole remove-autostart` logs, with how many values it deleted (`Summary`,
 # crates/bridge/src/platform/windows/autostart_entries.rs), and how the line goes on when it missed some (`RemoveError`).
 REMOVE_AUTOSTART_DONE = re.compile(
-    r"deleted (?P<deleted>\d+) start-on-login values from \d+ registry roots(?P<missed>; others may remain)?"
+    r"deleted (?P<deleted>\d+) start-on-login values from \d+ registry roots(?P<missed>; others may remain.*)?"
 )
 
 

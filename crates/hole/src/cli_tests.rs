@@ -1705,8 +1705,8 @@ fn end_processes_says_how_far_a_failed_pass_got_and_which_service_processes_it_l
         (
             unfinished,
             "ended what it could of the processes running this executable; the processes could not be listed: \
-             refused; process 1234 had not exited when the time limit passed; process ids of the service running it, \
-             not ended: 77, 78",
+             refused; process 1234 had not exited when the time limit passed; process ids of the service, not ended: \
+             77, 78",
         ),
         (
             EndProcessesError::Image(refused()),
@@ -1729,15 +1729,13 @@ fn end_processes_warns_of_the_service_processes_it_left() {
             2,
             vec![],
             "INFO",
-            "2 other processes running this executable have exited; process ids of the service running it, not ended: \
-             none",
+            "2 other processes running this executable have exited; process ids of the service, not ended: none",
         ),
         (
             1,
             vec![77, 78],
             "WARN",
-            "1 other process running this executable has exited; process ids of the service running it, not ended: \
-             77, 78",
+            "1 other process running this executable has exited; process ids of the service, not ended: 77, 78",
         ),
     ] {
         let (log, code) = logged_end_processes(Ok(EndReport { exited, services_left }));

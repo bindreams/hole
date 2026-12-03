@@ -71,7 +71,7 @@ fn open_process_where(
                 Ok(false) => return Ok(Opened::NoSuchProcess),
                 Err(error) => return Opened::of_failure(basis, error),
             }
-            let read = service.is_in_token_of(&process);
+            let read = service.is_in_token_of(&process).map_err(ScmCallError::into_io);
             opened_from_token_read(process, basis, read, has_exited)
         }
         Err(e) => Opened::of_failure(
