@@ -69,14 +69,14 @@ An in-place update writes these into the `bin` folder:
 | `.update-staging`                                  | the folder they are unpacked in                    | always                                                                          |
 | `.update-payload\hole-<version>-windows-amd64.zip` | the update archive, copied, in a folder of its own | the update was cut short, or could not delete it                                |
 
-When the service starts, it deletes each `hole.exe.old-<version>` that no process runs. The renamed copies of the other
-files stay until Hole is uninstalled.
+When the service starts, it deletes each file named `hole.exe.old-` and any text, unless a process runs it. It deletes no
+renamed copy of another file.
 
-An uninstall deletes them, except in two cases described below: a file the installed MSI does not ship, and an update to
-Hole 10.0.0 or later. Windows Installer did not install these files, so `hole.wxs` lists their names in `RemoveFile` rows.
-They are deleted after `EndProcesses` has ended the processes that run them. Then `.update-staging`, `.update-payload`,
-`bin` and the install folder are deleted, each only if it is empty. A test checks that the names in `hole.wxs` match the
-ones the update code uses.
+An uninstall deletes the files in the table, except in three cases described below: a file the installed MSI does not
+ship, an update to Hole 10.0.0 or later, and a Hole whose MSI is 0.7.1 or earlier. Windows Installer did not install these
+files, so `hole.wxs` lists their names in `RemoveFile` rows. The rows run after `BridgeUninstall` and `EndProcesses`. Then
+`.update-staging`, `.update-payload`, `bin` and the install folder are deleted, each only if it is empty. A test checks
+that the names in `hole.wxs` match the ones the update code uses.
 
 These names in the `bin` folder belong to Hole. An uninstall deletes a file that has one, whoever made it. A bundled file
 is one the MSI installs into `bin`, such as `NOTICES.md`.
@@ -87,23 +87,26 @@ is one the MSI installs into `bin`, such as `NOTICES.md`.
 | `.update-staging` | `<bundled file>`                                                      |
 | `.update-payload` | `hole-<digit>.<any text>-windows-amd64.zip`                           |
 
-For example, an uninstall deletes a person's `NOTICES.md.old-0.backup` and keeps their `NOTICES.md.old-backup`. A file
-with any other name stays, and so does the folder it is in. The next update, however, deletes everything in
+For example, an uninstall deletes a person's `NOTICES.md.old-0.backup` and keeps their `NOTICES.md.old-backup`. It keeps
+a file with any other name, and the folder the file is in. The next update, however, deletes everything in
 `.update-staging` and `.update-payload`, whatever its name.
 
-A newer release can contain a file that the installed MSI does not ship. An update, successful or failed, leaves that file
-in `.update-staging` ([#1264](https://github.com/bindreams/hole/issues/1264)). An uninstall keeps the file and the folders
-it is in. They can be deleted by hand.
+The rows name the files the installed MSI ships. An uninstall keeps what an update left of any other file, and the
+folders it is in. They can be deleted by hand. There are two such files:
+
+- A file only a newer release ships. An update that unpacks it leaves it in `.update-staging`, whether the update then
+  succeeds or fails ([#1264](https://github.com/bindreams/hole/issues/1264)).
+- A file an older MSI shipped and the installed one does not. An upgrade keeps the copies of it that updates left.
 
 Windows Installer patterns cannot spell out a version. It reads `.old-*.*.*` as `.old-*`, which would also delete
 `NOTICES.md.old-backup`, so `<digit>` is exactly one digit. An uninstall therefore keeps the `<file>.old-<version>` files
 and the archive left by an update to Hole 10.0.0 or later, and the folders they are in. They can be deleted by hand.
 
-An upgrade does not delete the files an update left, because the app may still be running one. The rows delete from the folder
+The rows delete nothing on an upgrade, because the app may still be running one of the files. They delete from the folder
 `UPDATELEFTOVERDIR`, and an upgrade points that at a folder that does not exist.
 
 An uninstall runs the rows of the MSI that installed Hole. An in-place update does not replace that MSI, so an uninstall
-of a Hole installed by 0.7.1 or earlier still leaves these files, whatever version it was updated to.
+of a Hole whose MSI is 0.7.1 or earlier still leaves these files, whatever version it was updated to.
 
 ### The install, E2E and uninstall run
 

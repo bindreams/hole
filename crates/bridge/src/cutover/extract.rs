@@ -13,6 +13,9 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// Name of the directory [`private_payload_dir`] answers.
+const PAYLOAD_NAME: &str = ".update-payload";
+
 /// Per-OS base for the bridge-private payload copy that closes the verify/extract
 /// TOCTOU. The IPC re-verifies and extracts ONLY this copy, never the caller-
 /// supplied path: a hole-group member can pass a genuinely-signed payload, then
@@ -30,11 +33,11 @@ pub fn private_payload_dir(state_dir: &Path) -> io::Result<PathBuf> {
             .parent()
             .ok_or_else(|| io::Error::other("current_exe has no parent dir"))?
             .to_path_buf();
-        Ok(install_dir.join(imp_windows::PAYLOAD_NAME))
+        Ok(install_dir.join(PAYLOAD_NAME))
     }
     #[cfg(not(target_os = "windows"))]
     {
-        Ok(state_dir.join(".update-payload"))
+        Ok(state_dir.join(PAYLOAD_NAME))
     }
 }
 
@@ -129,8 +132,6 @@ mod imp_windows {
 
     use super::ExtractedImages;
 
-    /// Subdirectory of the install dir for the private payload copy.
-    pub(super) const PAYLOAD_NAME: &str = ".update-payload";
     /// Subdirectory where the unzipped payload lands.
     const STAGING_NAME: &str = ".update-staging";
     /// The binary used for the post-extract fail-closed presence check.
