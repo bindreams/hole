@@ -243,25 +243,6 @@ async fn run_inner(
     // does not close, the boot->first-connect gap).
     crate::boot::recover_then_reconcile(&proxy_shutdown, &shutdown).await;
 
-    // Capture WFP + NDIS state after recovery has had a chance to clean
-    // up. Each probe emits a one-line INFO (always) + WARN on anomaly +
-    // DEBUG detail (gated).
-    #[cfg(target_os = "windows")]
-    {
-        if let Err(e) = tokio::task::spawn_blocking(|| crate::diagnostics::wfp::log_snapshot("startup")).await {
-            tracing::warn!(
-                error = &e as &dyn std::error::Error,
-                "wfp startup snapshot task panicked"
-            );
-        }
-        if let Err(e) = tokio::task::spawn_blocking(|| crate::diagnostics::ndis::log_snapshot("startup")).await {
-            tracing::warn!(
-                error = &e as &dyn std::error::Error,
-                "ndis startup snapshot task panicked"
-            );
-        }
-    }
-
     // Start the always-on ETW consumer, held for the lifetime of the
     // foreground bridge; Drop may abandon rather than join its processing
     // thread if reclaim can't be confirmed (see `EtwGuard`'s "Drain

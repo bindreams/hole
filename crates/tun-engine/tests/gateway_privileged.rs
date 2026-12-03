@@ -75,9 +75,7 @@ mod windows_impl {
     /// is the route this lookup must find.
     const TEST_DEST: &str = "10.254.0.7";
 
-    /// Removes the adapter on the way out, including on panic — a leaked wintun
-    /// adapter is exactly the residue `diagnostics::ndis` reports as a teardown
-    /// leak, so a failing test must not manufacture one.
+    /// Removes the adapter on the way out, including on panic.
     struct AdapterGuard;
 
     impl Drop for AdapterGuard {

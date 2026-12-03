@@ -1932,17 +1932,6 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
                 self.settle_standing_cover(event, torn.standing_cover);
                 let res = torn.proxy;
 
-                // Snapshot WFP + NDIS post-teardown. Emits warn when wintun-
-                // related references remain in either layer. Cheap and
-                // log-visible on user machines so bug reports carry the verdict
-                // without needing debug mode. Bridge owns the diagnostics
-                // module; tun-engine's route guards can't call these.
-                #[cfg(target_os = "windows")]
-                {
-                    crate::diagnostics::wfp::log_snapshot("post-teardown");
-                    crate::diagnostics::ndis::log_snapshot("post-teardown");
-                }
-
                 // Clear any error from a previous failed start, except on a GaveUp teardown:
                 // `check_health` just set last_error/death_reason to explain why THIS session
                 // ended, and clearing them here would erase that explanation before the GUI/toast

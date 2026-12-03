@@ -289,21 +289,6 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
         })
         .await;
 
-        // Capture WFP + NDIS state after recovery; see
-        // `diagnostics::{wfp,ndis}`.
-        if let Err(e) = tokio::task::spawn_blocking(|| crate::diagnostics::wfp::log_snapshot("startup")).await {
-            tracing::warn!(
-                error = &e as &dyn std::error::Error,
-                "wfp startup snapshot task panicked"
-            );
-        }
-        if let Err(e) = tokio::task::spawn_blocking(|| crate::diagnostics::ndis::log_snapshot("startup")).await {
-            tracing::warn!(
-                error = &e as &dyn std::error::Error,
-                "ndis startup snapshot task panicked"
-            );
-        }
-
         // Always-on ETW consumer, held for the service's run lifetime; Drop
         // may abandon rather than join its processing thread if reclaim
         // can't be confirmed (see `EtwGuard`'s "Drain on Drop").

@@ -42,7 +42,7 @@ const TEST_SESSION_PREFIX: &str = "hole-etw-live-stats-test-";
 /// effect could not answer a second query the same way), and each success
 /// must log the message `"etw: session stats"` with `phase="live"`
 /// (quoted — `tracing-subscriber`'s default field formatter quotes bare
-/// string fields, matching `wfp::log_snapshot`'s existing convention) and
+/// string fields) and
 /// both loss counters present.
 #[cfg(target_os = "windows")]
 #[skuld::test(labels = [TUN], serial = TUN)]

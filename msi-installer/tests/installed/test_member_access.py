@@ -32,11 +32,11 @@ from support import (
     BIN_DIR,
     BRIDGE_LOG,
     BRIDGE_SOCKET,
-    HOLE_CLI_TIMEOUT_SECONDS,
     SERVICE,
     hole_command_report,
     log_gained,
     restart_service,
+    run_bounded,
     take_log_baseline,
 )
 from support import gsudo_environment, installed_hole, msi_path  # noqa: F401 (fixtures)
@@ -101,14 +101,7 @@ def test_grant_access_admits_a_user_while_the_bridge_runs(
         "show that `grant-access` is what admits them"
     )
 
-    granted = subprocess.run(
-        [str(BIN_DIR / "hole.exe"), "bridge", "grant-access"],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=HOLE_CLI_TIMEOUT_SECONDS,
-    )
+    granted = run_bounded([str(BIN_DIR / "hole.exe"), "bridge", "grant-access"], "`hole bridge grant-access`")
     assert granted.returncode == 0, hole_command_report(
         "the elevated `hole bridge grant-access` failed", granted, member.bridge_log
     )

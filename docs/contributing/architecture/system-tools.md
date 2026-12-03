@@ -14,7 +14,7 @@ A bare name run as root would run whatever a lower-privileged user put at the fr
 
 Every OS tool is a variant of `util::system_tool::SystemTool` ({src}`crates/util/src/system_tool.rs`), with one enum per
 platform: the macOS tools (`route`, `ifconfig`, `pfctl`, `networksetup` and the rest of that enum) at fixed absolute paths in
-SIP-protected locations, and the Windows tools (`route`, `netsh`, `net`, `pnputil`) under the directory `GetSystemDirectoryW`
+SIP-protected locations, and the Windows tools (`route`, `netsh`, `net`) under the directory `GetSystemDirectoryW`
 reports, never an assumed `C:\Windows`. `SystemTool::command()` is the only way to build a `Command` for one, and its program
 is always an absolute path.
 
@@ -28,12 +28,10 @@ tool started without the flag would open a visible console window.
 
 ### PowerShell
 
-A root PowerShell is deliberately not a `SystemTool` variant. Its module autoload reads `PSModulePath`, whose default begins
-with the invoking user's writable `Documents\WindowsPowerShell\Modules`, so a cmdlet resolved from there would run a planted
-module as SYSTEM or an administrator. `SystemPowershell::command(script)` is the only constructor, so a PowerShell without
-the module pin cannot be written. It sets `PSModulePath` to the system module directory in the child's environment, and
-prepends an assignment of the same value to every script. Both are needed: PowerShell rebuilds an inherited value that equals
-the machine's, with the user's directory in front, and autoload reads `$env:PSModulePath` as the script left it.
+PowerShell is not a `SystemTool`, and no production code starts it. A root PowerShell autoloads cmdlets from
+`PSModulePath`, whose default begins with the invoking user's writable `Documents\WindowsPowerShell\Modules`, so it
+would run a module planted there as SYSTEM or an administrator. With no sanctioned constructor, the process bans below
+refuse one in production code.
 
 ## What the compiler refuses
 

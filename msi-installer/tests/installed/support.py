@@ -135,40 +135,79 @@ def run_ps(
     timeout_seconds: float | None = None,
     phase: str | None = None,
 ) -> int:
-    """Run `script` as a CI `shell: pwsh` step would (`$ErrorActionPreference = 'Stop'`); return its exit code.
+    """Run `script` as a CI `shell: pwsh` step would (`$ErrorActionPreference = 'Stop'`), through `run_bounded`, with
+    its output on this process's; return its exit code.
 
-    A `None` value emits a bare `-Name` (a switch); a list emits an array. With `timeout_seconds`, a child still running
-    then has its whole process tree killed and `TimeoutError` names `phase` (default: the script).
+    A `None` value emits a bare `-Name` (a switch); a list emits an array. `phase` defaults to the script's name.
     """
     parts = ["$ErrorActionPreference = 'Stop';", f"& {_ps_quote(str(script))}"]
     for name, value in (params or {}).items():
         parts.append(f"-{name}" if value is None else f"-{name} {_ps_arg(value)}")
     parts.append("; exit $LASTEXITCODE")
+    command = ["pwsh", "-NoProfile", "-Command", " ".join(parts)]
+    return run_bounded(
+        command, phase or script.name, timeout_seconds=timeout_seconds, capture=False, env=env
+    ).returncode
+
+
+def run_bounded(
+    command: Sequence[str],
+    phase: str,
+    *,
+    timeout_seconds: float | None = HOLE_CLI_TIMEOUT_SECONDS,
+    capture: bool = True,
+    check: bool = False,
+    env: Mapping[str, str] | None = None,
+    encoding: str = "utf-8",
+) -> subprocess.CompletedProcess[str]:
+    """Run `command` from the repo root and return how it ended, with its stdout and stderr when `capture`.
+
+    Still running after `timeout_seconds` (`None`: no bound), it has its whole process tree killed and `TimeoutError`
+    names `phase`, with the output it gave. `check` fails naming `phase`, with the output, on a non-zero exit. `env`
+    is the whole environment; `None` is this process's.
+    """
+    pipe = subprocess.PIPE if capture else None
     child = subprocess.Popen(
-        ["pwsh", "-NoProfile", "-Command", " ".join(parts)],
+        command,
         cwd=REPO_ROOT,
         env=dict(env) if env is not None else None,
+        stdout=pipe,
+        stderr=pipe,
+        text=True,
+        encoding=encoding,
+        errors="replace",
     )
     try:
-        return child.wait(timeout=timeout_seconds)
+        stdout, stderr = child.communicate(timeout=timeout_seconds)
     except subprocess.TimeoutExpired:
-        outcome = _kill_process_tree(child)
-        raise TimeoutError(f"{phase or script.name} did not finish within {timeout_seconds:.0f}s; {outcome}") from None
+        failure = _kill_process_tree(child)
+        # Only once the tree is gone: a survivor holding the pipes would block the read.
+        output = _output_text(*child.communicate()) if capture and failure is None else ""
+        outcome = failure or "its process tree was killed"
+        raise TimeoutError(f"{phase} did not finish within {timeout_seconds:.0f}s; {outcome}{output}") from None
     except BaseException:
         _kill_process_tree(child)
         raise
+    result = subprocess.CompletedProcess(list(command), child.returncode, stdout, stderr)
+    if check:
+        assert result.returncode == 0, f"{phase} failed (exit {result.returncode}){_output_text(stdout, stderr)}"
+    return result
 
 
-def _kill_process_tree(child: subprocess.Popen) -> str:
+def _output_text(stdout: str | None, stderr: str | None) -> str:
+    return f"\n--- stdout ---\n{stdout or ''}\n--- stderr ---\n{stderr or ''}"
+
+
+def _kill_process_tree(child: subprocess.Popen) -> str | None:
     """Kill `child` and its descendants (the phase's gsudo, node, tauri-driver and GUI outlive pwsh alone).
 
-    Returns what happened, for an error message. If `taskkill` fails, `child` itself is still killed, so the wait
-    below cannot hang on it.
+    Returns `None` once the tree is killed, else what went wrong, for an error message. If `taskkill` fails, `child`
+    itself is still killed, so a wait on it cannot hang.
     """
     result = subprocess.run(["taskkill", "/T", "/F", "/PID", str(child.pid)], capture_output=True, text=True)
     if result.returncode == 0:
         child.wait()
-        return "its process tree was killed"
+        return None
     detail = (result.stderr or result.stdout).strip()
     outcome = f"taskkill exited {result.returncode} ({detail}); processes of the phase may still be running"
     print(outcome, file=sys.stderr)
@@ -591,26 +630,11 @@ class InstalledCli:
     def run(self, *args: str) -> subprocess.CompletedProcess[str]:
         command = [str(BIN_DIR / "hole.exe"), *args]
         try:
-            # `hole` writes UTF-8; the default decoding is the ANSI code page.
-            return subprocess.run(
-                command,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=HOLE_CLI_TIMEOUT_SECONDS,
-                env=None if self.environment is None else dict(self.environment),
-            )
-        except subprocess.TimeoutExpired as e:
+            return run_bounded(command, f"`hole {subprocess.list2cmdline(args)}`", env=self.environment)
+        except TimeoutError as e:
             # Returned as a failed command, not raised: the journey reports those, and a stop that hangs after a
             # failed start must not replace that failure.
-            return subprocess.CompletedProcess(
-                command,
-                returncode=-1,
-                stdout=e.stdout if isinstance(e.stdout, str) else "",
-                stderr=(e.stderr if isinstance(e.stderr, str) else "")
-                + f"\n(killed: no exit within {HOLE_CLI_TIMEOUT_SECONDS}s)",
-            )
+            return subprocess.CompletedProcess(command, returncode=-1, stdout="", stderr=f"(killed: {e})")
 
     def report(self, what: str, result: subprocess.CompletedProcess[str]) -> str:
         return hole_command_report(what, result, self.bridge_log)
