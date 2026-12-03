@@ -24,6 +24,7 @@ from support import (
     RestartManager,
     assert_custom_action_ran,
     install_run,
+    installed_suite_products,
     kill_installed_hole_processes,
     log_dir,
     log_gained,
@@ -182,6 +183,8 @@ def test_uninstall_leaves_no_hole_process_running(
         uninstall_msi(product_code, uninstall_log, restart_manager.properties)
         if check is not None:
             check()
+        # The teardown uninstalls whatever is left, so a failed uninstall shows only here.
+        assert not installed_suite_products((product_code,)), f"the uninstall left the product; see {uninstall_log}"
 
         # `EndProcesses` is `Return="ignore"`: only its log says whether it ended what it should.
         assert_custom_action_ran(uninstall_log, "EndProcesses")
