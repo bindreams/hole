@@ -28,8 +28,8 @@ seconds of waiting it names in its log each process still there, fails, and the 
 its uninstall runs, or under another file name, is not ended.
 
 An upgrade skips `EndProcesses`: the running app relaunches itself on the new version. An uninstall that rolls back after
-`EndProcesses` does not restart the app. A Hole updated in-app from 0.7.1 or earlier still uninstalls with its old MSI,
-which does not end the app.
+`EndProcesses` does not restart the app. A Hole whose MSI is 0.7.1 or earlier, updated in-app since, still uninstalls with
+that MSI, which has no `EndProcesses` action.
 
 ### The install, E2E and uninstall run
 
