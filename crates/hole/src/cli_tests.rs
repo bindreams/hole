@@ -1687,7 +1687,7 @@ fn end_processes_says_how_far_the_pass_got() {
     assert_eq!(
         end_processes_failure(&unfinished),
         "ended what it could of the processes running this executable; the processes could not be listed: refused; \
-         process 1234 was still running when the time limit passed"
+         process 1234 had not exited when the time limit passed"
     );
     assert_eq!(
         end_processes_failure(&EndProcessesError::Image(std::io::Error::other("refused"))),

@@ -110,9 +110,9 @@ impl StopActor for StopSession {
 /// The service as [`ProcessHolds`](crate::service_scm::hold::ProcessHolds)
 /// reads it: one query for the state and the process id, and an open by id
 /// that keeps a process only if its token carries the service SID.
-pub(super) struct ServiceProbe<'a> {
-    pub(super) service: &'a Service,
-    pub(super) sid: &'a ServiceSid,
+struct ServiceProbe<'a> {
+    service: &'a Service,
+    sid: &'a ServiceSid,
 }
 
 impl ProcessSource for ServiceProbe<'_> {

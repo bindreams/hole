@@ -9,8 +9,8 @@
 //! about are the image and every leftover beside it ([`leftovers_in`]).
 //!
 //! A process of the `HoleBridge` service is left running: stopping it is `hole bridge uninstall`'s job. If that failed, it
-//! left the service's restart on, and the SCM would start the service again. Its token says that it is the service's, or
-//! the SCM does, for one started before the service had its SID.
+//! left the service's restart on, and the SCM would start the service again. The MSI that runs this pass registered the
+//! service with its SID, so the token alone identifies it.
 //!
 //! [`old_name`]: crate::cutover::os::windows::old_name
 
@@ -29,17 +29,13 @@ use windows::Win32::System::Threading::{
     OpenProcess, WaitForSingleObject, INFINITE, PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_INFORMATION,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
 };
-use windows_service::service::ServiceAccess;
-use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
 use super::leftovers::{leftovers_in, starts_with, LeftoverFailure, Leftovers};
 use super::service_processes::end_process;
 use super::service_sid::ServiceSid;
-use super::stop_session::ServiceProbe;
-use super::{open_error_is_absent, scm_failure, LIVE_BINARY, SERVICE_NAME};
+use super::{LIVE_BINARY, SERVICE_NAME};
 use crate::disable_record::{creation_time_of, ProcessListEntry, Stamp};
 use crate::service_scm::call_error::{ScmCall, ScmCallError};
-use crate::service_scm::hold::ProcessSource;
 
 /// The failure limit on all the waits of one pass together.
 pub const EXIT_LIMIT: Duration = Duration::from_secs(30);
@@ -77,6 +73,8 @@ pub enum EndFailure {
     List(io::Error),
     #[error("process {pid} {failure}")]
     Process { pid: u32, failure: ProcessFailure },
+    #[error("the time limit passed before a list showed nothing new")]
+    NotSettled,
 }
 
 /// Why a process may still be running the image.
@@ -88,7 +86,7 @@ pub enum ProcessFailure {
     End(io::Error),
     #[error("could not be waited for: {0}")]
     Wait(io::Error),
-    #[error("was still running when the time limit passed")]
+    #[error("had not exited when the time limit passed")]
     StillRunning,
 }
 
@@ -103,11 +101,11 @@ pub struct EndReport {
 
 /// Ends every process that runs `image`, or an image an update renamed aside from it, and whose name starts with
 /// `hole.exe`, other than the calling one. Waits until each has exited and lists again, until a list shows nothing new.
-/// All waits together take `limit` at most. A process first listed after that is ended too, but not waited for. One that
-/// is still running then is a failure.
+/// All waits together take `limit` at most, and a process still there then is a failure. One last list is read after
+/// that: it ends nothing, each process in it that runs one of the images is a failure, and so is anything new in it.
 pub fn end_processes_running(image: &Path, limit: Duration) -> Result<EndReport, EndProcessesError> {
     let (files, failures) = image_files(image).map_err(EndProcessesError::Image)?;
-    end_listed(&files, failures, limit, Stamp::listed_processes, reported_service_pid)
+    end_listed(&files, failures, limit, Stamp::listed_processes)
 }
 
 /// `image` and its leftovers, opened through one handle on their folder, with each failure to tell or open a leftover.
@@ -132,22 +130,20 @@ fn image_files(image: &Path) -> io::Result<(Vec<OwnedHandle>, Vec<EndFailure>)> 
     Ok((files, failures.into_iter().map(EndFailure::Leftover).collect()))
 }
 
-/// [`end_processes_running`] of the processes `list` lists that run one of `files`, adding to `failures`. `service_pid`
-/// reads the id of the process the SCM reports for the service, `None` if it reports none.
+/// [`end_processes_running`] of the processes `list` lists that run one of `files`, adding to `failures`.
 fn end_listed(
     files: &[OwnedHandle],
     mut failures: Vec<EndFailure>,
     limit: Duration,
     mut list: impl FnMut() -> io::Result<Vec<ProcessListEntry>>,
-    service_pid: impl Fn() -> io::Result<Option<u32>>,
 ) -> Result<EndReport, EndProcessesError> {
     let deadline = Instant::now() + limit;
-    let sid = ServiceSid::of(SERVICE_NAME);
-    let is_the_service = |pid, process: &OwnedHandle| is_the_service(pid, process, &sid, &service_pid);
+    let service = ServiceSid::of(SERVICE_NAME);
     let name: Vec<u16> = LIVE_BINARY.encode_utf16().collect();
     let mut seen = vec![Stamp::current()];
     let mut report = EndReport::default();
     let mut expired = false;
+    let mut last_list = false;
     loop {
         let listed = match list() {
             Ok(listed) => listed,
@@ -165,14 +161,11 @@ fn end_listed(
         if new.is_empty() {
             break;
         }
-        let first_list = seen.len() == 1;
-        // A program that keeps starting new processes would otherwise keep the pass going for ever.
-        let last_list = !first_list && (expired || Instant::now() >= deadline);
         seen.extend(&new);
 
         let mut exiting = Vec::new();
         for stamp in new {
-            match end_if_running(stamp, files, is_the_service) {
+            match end_if_running(stamp, files, &service, last_list) {
                 Ok(Found::NotRunning) => {}
                 Ok(Found::Service) => {
                     tracing::info!(pid = stamp.pid, "left a process of the service running");
@@ -186,7 +179,8 @@ fn end_listed(
             }
         }
         for (stamp, process, ran_image) in exiting {
-            match exits_by(&process, deadline) {
+            let until = if last_list { Instant::now() } else { deadline };
+            match exits_by(&process, until) {
                 Ok(true) => report.exited += usize::from(ran_image),
                 Ok(false) => {
                     failures.push(still_running(&stamp));
@@ -199,8 +193,11 @@ fn end_listed(
             }
         }
         if last_list {
+            failures.push(EndFailure::NotSettled);
             break;
         }
+        // A program that keeps starting new processes would otherwise keep the pass going for ever.
+        last_list = expired || Instant::now() >= deadline;
     }
     if failures.is_empty() {
         Ok(report)
@@ -226,11 +223,13 @@ enum Found {
     Exiting { process: OwnedHandle, ran_image: bool },
 }
 
-/// Ends the process `stamp` if it runs one of `files` and is not the service's.
+/// Ends the process `stamp` if it runs one of `files` and is not `service`'s. With `only_report`, that is a failure
+/// instead, and nothing is ended.
 fn end_if_running(
     stamp: Stamp,
     files: &[OwnedHandle],
-    is_the_service: impl Fn(u32, &OwnedHandle) -> io::Result<bool>,
+    service: &ServiceSid,
+    only_report: bool,
 ) -> Result<Found, ProcessFailure> {
     let process = match open(stamp.pid, HOLD_ACCESS) {
         Ok(process) => process,
@@ -257,12 +256,13 @@ fn end_if_running(
                 false => Found::NotRunning,
             })
         }
-        Err(_) if matches!(is_the_service(stamp.pid, &process), Ok(true)) => return Ok(Found::Service),
+        Err(_) if matches!(service.is_in_token_of(&process), Ok(true)) => return Ok(Found::Service),
         Err(error) => return unless_exiting(process, false, ProcessFailure::Ask(error)),
     }
-    match is_the_service(stamp.pid, &process) {
+    match service.is_in_token_of(&process) {
         Ok(true) => Ok(Found::Service),
         Err(error) => unless_exiting(process, true, ProcessFailure::Ask(error)),
+        Ok(false) if only_report => Err(ProcessFailure::StillRunning),
         Ok(false) => match end_process(stamp.pid).map_err(ScmCallError::into_io_unlogged) {
             Ok(()) => Ok(Found::Exiting {
                 process,
@@ -280,38 +280,6 @@ fn unless_exiting(process: OwnedHandle, ran_image: bool, failure: ProcessFailure
         Ok(true) => Ok(Found::Exiting { process, ran_image }),
         Ok(false) | Err(_) => Err(failure),
     }
-}
-
-/// Whether `process`, whose id is `pid`, is the service's: its token carries `sid`, or `service_pid` reads its id. The
-/// handle keeps that id from being given to another process, and the caller has checked its creation time.
-fn is_the_service(
-    pid: u32,
-    process: &OwnedHandle,
-    sid: &ServiceSid,
-    service_pid: impl Fn() -> io::Result<Option<u32>>,
-) -> io::Result<bool> {
-    let carries_sid = sid.is_in_token_of(process);
-    if matches!(carries_sid, Ok(true)) || service_pid()? == Some(pid) {
-        return Ok(true);
-    }
-    carries_sid
-}
-
-/// The id of the process the SCM reports for the service, `None` if it reports none or there is no service.
-fn reported_service_pid() -> io::Result<Option<u32>> {
-    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
-        .map_err(|e| scm_failure(ScmCall::OpenScManager, e))?;
-    let service = match manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS) {
-        Ok(service) => service,
-        Err(e) if open_error_is_absent(&e) => return Ok(None),
-        Err(e) => return Err(scm_failure(ScmCall::OpenService, e)),
-    };
-    let reading = ServiceProbe {
-        service: &service,
-        sid: &ServiceSid::of(SERVICE_NAME),
-    }
-    .read()?;
-    Ok(reading.process_to_hold())
 }
 
 fn open(pid: u32, access: PROCESS_ACCESS_RIGHTS) -> io::Result<OwnedHandle> {
