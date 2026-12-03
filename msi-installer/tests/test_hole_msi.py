@@ -444,7 +444,7 @@ _INSTALLED = {
 
 _WIZARD = ["WelcomeDlg", "LicenseAgreementDlg", "ShortcutsDlg", "VerifyReadyDlg"]
 
-# The pages Windows Installer opens itself, so no button's target names them.
+# The pages Windows Installer opens itself, so no button need lead to one.
 _OPENED_BY_WINDOWS_INSTALLER = [
     "ErrorDlg",
     "ExitDialog",

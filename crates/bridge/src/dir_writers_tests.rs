@@ -1929,7 +1929,8 @@ fn by_name_calls(text: &str) -> Vec<String> {
 /// reason. A site not in it is new, and the guard reports it. "Open owner question" is a site whose folder is one a
 /// user may add names to and which waits for a decision of the owner. The others name whose folder
 /// it is: one no user can add names to (the Windows `%ProgramFiles%` folders grant `BUILTIN\Users` read and execute
-/// only; macOS's `/Library`, `/var/log` and `/var/db` are root's), the acting user's own, or a test's.
+/// only; macOS's `/Library`, `/var/log` and `/var/db` are root's), the acting user's own, a test's, or the one an install
+/// made by 0.7.1 or earlier is in.
 const BY_NAME_ALLOWED: &[(&str, &str, usize, &str)] = &[
     (
         "crates/bridge/src/cutover/extract.rs",

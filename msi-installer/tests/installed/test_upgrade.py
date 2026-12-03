@@ -132,10 +132,15 @@ def choosable_folder_msi() -> Path:
 
 @pytest.fixture
 def other_folder() -> Iterator[Path]:
-    """`OTHER_DIR`, which does not exist yet. What an install leaves there is removed, or the test errors."""
-    assert not OTHER_DIR.exists(), f"{OTHER_DIR} is left from an earlier run: remove it by hand"
+    """`OTHER_DIR`, which does not exist yet. What an uninstall leaves there is removed, or the test errors.
+
+    While a product is still installed, the folder stays, because an uninstall needs the files in it.
+    """
+    assert not OTHER_DIR.exists(), (
+        f"{OTHER_DIR} is left from an earlier run: run `cargo xtask run hole-msi-cleanup`, then remove it by hand"
+    )
     yield OTHER_DIR
-    if OTHER_DIR.exists():
+    if OTHER_DIR.exists() and not installed_hole_product_codes():
         shutil.rmtree(OTHER_DIR)
 
 

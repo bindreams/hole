@@ -25,8 +25,9 @@ const PAYLOAD_FILE: &str = "archive";
 /// overwrite it before extract opens it. Copying first to a directory the
 /// attacker cannot write makes the verified bytes the extracted bytes.
 ///
-/// Windows: the install dir (`current_exe` parent) — Program Files, writable
-/// only by admin/SYSTEM, the same root-trust anchor `extract` already relies on.
+/// Windows: the install dir (`current_exe` parent), the same root-trust anchor
+/// `extract` already relies on. The MSI's is in Program Files, writable only by
+/// admin/SYSTEM; an install made by 0.7.1 or earlier can be in another folder.
 /// macOS: the root-owned service `state_dir`.
 pub fn private_payload_dir(state_dir: &Path) -> io::Result<PathBuf> {
     #[cfg(target_os = "windows")]
@@ -153,8 +154,9 @@ mod imp_windows {
     /// Unzip the payload into a staging dir on the SAME volume as the installed
     /// binary (the swap is `std::fs::rename`, which fails cross-device).
     /// `_staging_parent` (the service state dir) is ignored on Windows: it may be
-    /// on a different volume than Program Files, so the install dir is the only
-    /// safe same-volume parent.
+    /// on a different volume than the install dir, which is the only safe
+    /// same-volume parent: it is in Program Files, or wherever an install made by
+    /// 0.7.1 or earlier is.
     pub fn extract(payload_path: &Path, _staging_parent: &Path) -> std::io::Result<ExtractedImages> {
         let install_dir = std::env::current_exe()?
             .parent()

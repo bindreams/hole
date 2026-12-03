@@ -25,6 +25,8 @@ constructors names a variant; `plugin_source_policy_lives_on_the_type_not_at_cal
 | foreground `--plugin-dir DIR`, Windows | `Explicit`        | `DIR`, read and never written                          | the administrator                     | nothing                                                                  |
 | foreground `--plugin-dir DIR`, macOS   | `ExplicitStamped` | `DIR`, read and never written                          | the administrator                     | a current layout stamp                                                   |
 
+The installer uses `C:\Program Files\hole\bin`. An install made by 0.7.1 or earlier can be in another folder.
+
 `BuildDir` and `InstallDir` look in the directory of the real executable: `beside` canonicalizes a symlinked
 registration, and requires an absolute executable path so the lookup never depends on the working directory. A missing
 binary is `BinaryMissing`, whose remedy differs per variant (`PluginSource::remedy`): reinstall, or run

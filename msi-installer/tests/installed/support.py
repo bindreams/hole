@@ -456,11 +456,11 @@ def leftover_traces() -> list[str]:
     traces = []
     if service_registered():
         traces.append(f"the {SERVICE} service is registered")
-    for folder in (INSTALL_DIR, OTHER_DIR):
+    for what, folder in (("the install folder", INSTALL_DIR), ("the install-folder cases' other folder", OTHER_DIR)):
         if folder.exists():
-            traces.append(f"{folder} exists")
+            traces.append(f"{what} {folder} exists")
         if machine_path_has(folder / "bin"):
-            traces.append(f"{folder / 'bin'} is in the Machine PATH")
+            traces.append(f"{folder / 'bin'}, in {what}, is in the Machine PATH")
     return traces + autostart_traces()
 
 
@@ -478,7 +478,7 @@ def installed_traces() -> list[str]:
 
 def assert_nothing_installed() -> None:
     traces = installed_traces()
-    assert not traces, "Hole is still installed: " + "; ".join(traces)
+    assert not traces, "Hole is not fully uninstalled: " + "; ".join(traces)
 
 
 # Install and uninstall ================================================================================================
@@ -653,8 +653,8 @@ def refuse_a_machine_with_hole() -> None:
     if running := running_hole_exe_paths():
         found.append(f"hole.exe is running: {', '.join(running)}")
     assert not found, (
-        f"Hole is already on this machine ({'; '.join(found)}), and the suite will not install over it, uninstall it or "
-        f"kill it. {removal_advice(found, 'Quit Hole and uninstall it yourself first')}"
+        f"Hole, or what it left, is already on this machine ({'; '.join(found)}). The suite will not install over it, "
+        f"uninstall it or kill it. {removal_advice(found, 'Quit Hole, uninstall it and remove what is left yourself first')}"
     )
 
 
