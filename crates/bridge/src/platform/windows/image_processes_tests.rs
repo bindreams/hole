@@ -426,9 +426,11 @@ fn a_listed_process_that_cannot_be_opened_fails_the_pass_after_the_others_are_en
 }
 
 /// The Restart Manager names the kernel's System process (pid 4) as a user of a file the kernel holds, as one being
-/// copied or renamed. The pass passes it over and ends the rest, and neither fails on it nor names it as a service left
-/// running, whether or not it may open it: run without privileges, an elevated caller may, and one that is not elevated
-/// may not, which a pass that probed it would fail on.
+/// copied or renamed. The pass passes it over: it ends the rest, does not fail, and does not report pid 4 as a service
+/// left running.
+///
+/// The test prints whether the caller may open pid 4. One that is not elevated may not, so a pass that opened pid 4 would
+/// fail here. An elevated one may, even without privileges, and then only the outcome is checked.
 #[skuld::test]
 fn a_listing_that_names_the_system_process_leaves_the_pass_successful() {
     let mut running = EchoChild::spawn();
@@ -445,19 +447,31 @@ fn a_listing_that_names_the_system_process_leaves_the_pass_successful() {
     }
     let listing = Listed::new(listing);
 
-    let got = util::dir::testing::as_unprivileged_thread(move || {
-        end_processes_listed_by(&mut users_from(listing), Vec::new())
+    let (may_open, got) = util::dir::testing::as_unprivileged_thread(move || {
+        // SAFETY: plain FFI call.
+        let opened = unsafe { OpenProcess(IMAGE_HOLD_ACCESS, false, 4) };
+        // SAFETY: `OpenProcess` returned a new handle this value now owns.
+        let opened = opened.map(|handle| unsafe { OwnedHandle::from_raw_handle(handle.0) });
+        let got = end_processes_listed_by(&mut users_from(listing), Vec::new());
+        (opened.is_ok(), got)
     });
 
+    let case = if may_open {
+        "the caller may open pid 4: only the outcome is checked"
+    } else {
+        "the caller may not open pid 4: a pass that opened it would fail"
+    };
+    eprintln!("{case}");
     match got {
         Ok(report) => assert_eq!(
             report,
             super::EndReport {
                 exited: 1,
                 services_left: Vec::new()
-            }
+            },
+            "{case}"
         ),
-        other => panic!("the System process failed the pass: {other:?}"),
+        other => panic!("the System process failed the pass ({case}): {other:?}"),
     }
     assert!(
         !running.release_and_wait().success(),
