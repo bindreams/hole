@@ -528,13 +528,21 @@ class InstallMarker:
     product_codes: tuple[str, ...]
 
 
-def install_msi(msi: Path, log: Path, restart_manager: RestartManager = RestartManager.ON) -> None:
-    """Install `msi`, logging to `log`, on the Restart Manager path `restart_manager`."""
+def install_msi(
+    msi: Path,
+    log: Path,
+    restart_manager: RestartManager = RestartManager.ON,
+    properties: Sequence[str] = (),
+) -> None:
+    """Install `msi`, logging to `log`, on the Restart Manager path `restart_manager`.
+
+    `properties` (`NAME=value`) go on the command line.
+    """
     params = {
         "Verb": "/i",
         "Package": str(msi),
         "LogPath": str(log),
-        "Properties": restart_manager.properties,
+        "Properties": (*restart_manager.properties, *properties),
         "FailOnNonZeroExit": None,
     }
     code = run_ps(INVOKE_MSIEXEC, params)
@@ -1024,10 +1032,12 @@ def install_run(
     uninstall_log: Path,
     restart_manager: RestartManager,
     installed_later: Sequence[Path] = (),
+    install_properties: Sequence[str] = (),
     the_test_uninstalls: bool = False,
 ) -> Iterator[tuple[str, ...]]:
     """Install `msi` with its bridge RUNNING and the app killed, yield the run's ProductCodes, and always uninstall.
 
+    `install_properties` (`NAME=value`) go on the install's command line.
     `installed_later` are MSIs the test installs itself: the marker names them and the teardown removes whichever is
     installed. The teardown is `finish_run` on the `restart_manager` path, which proves the final uninstall met a
     running bridge (OFF) or had Restart Manager stop it (ON).
@@ -1045,7 +1055,7 @@ def install_run(
     assert len(set(product_codes)) == len(product_codes), "two links of the package must be two products"
     mark_install_started(*product_codes)
     try:
-        install_msi(msi, install_log)
+        install_msi(msi, install_log, properties=install_properties)
         # `bridge install` does not wait for the service, and the kill below spares the bridge by the process id the
         # service reports, which is not valid while it is START_PENDING.
         wait_until_service_running()
