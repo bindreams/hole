@@ -1,15 +1,20 @@
 use std::io;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use windows::Win32::System::Threading::{OpenProcess, PROCESS_TERMINATE};
+use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Security::{TOKEN_ACCESS_MASK, TOKEN_QUERY};
+use windows::Win32::Storage::FileSystem::WRITE_DAC;
+use windows::Win32::System::Threading::{OpenProcess, OpenProcessToken, PROCESS_TERMINATE};
 
 use super::{
     end_listed, image_files, EndFailure, EndProcessesError, EndReport, LeftoverFailure, ProcessFailure, EXIT_LIMIT,
     HOLD_ACCESS, IMAGE_QUERY_ACCESS,
 };
 use crate::disable_record::{ProcessListEntry, Stamp};
-use crate::test_support::dacl::set_process_dacl;
+use crate::test_support::dacl::{set_object_dacl, HELD_BUT_NOT_ASKED};
 use crate::test_support::reap_child::EchoChild;
 
 /// A copy of this test binary at `folder/hole.exe`, for echo children to run.
@@ -184,6 +189,83 @@ fn a_namesake_first_listed_after_the_limit_fails_the_pass_and_is_not_named() {
     assert_eq!(failed(&got), [(None, "not settled")]);
 }
 
+/// The token of `process`, opened with `access`.
+fn token_of(process: &impl AsRawHandle, access: TOKEN_ACCESS_MASK) -> windows::core::Result<OwnedHandle> {
+    let mut token = HANDLE::default();
+    // SAFETY: `process` is a live handle, and `token` is an out-parameter.
+    unsafe { OpenProcessToken(HANDLE(process.as_raw_handle()), access, &mut token) }?;
+    // SAFETY: `OpenProcessToken` returned a new handle this value now owns.
+    Ok(unsafe { OwnedHandle::from_raw_handle(token.0) })
+}
+
+/// Runs `action` at the first event that says an SCM call failed.
+struct AtFailedCall<F>(Mutex<Option<F>>);
+
+impl<S: tracing::Subscriber, F: FnOnce() + Send + 'static> tracing_subscriber::Layer<S> for AtFailedCall<F> {
+    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
+        if event.metadata().target() != "hole_bridge::service_scm::call_error" {
+            return;
+        }
+        if let Some(action) = self.0.lock().unwrap().take() {
+            action();
+        }
+    }
+}
+
+/// A process whose exit had begun when the last list was read, and is over when the pass looks at it, is not reported.
+/// The exit is held until the pass has asked that process and is at the next one, whose token it cannot read; it logs
+/// that.
+#[skuld::test]
+fn a_process_that_exits_while_the_last_list_is_handled_is_not_reported() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let image = hole_exe(dir.path());
+    let mut namesake = EchoChild::spawn_from(&hole_exe(&dir.path().join("elsewhere")));
+    let mut unreadable = EchoChild::spawn_from(&image);
+    let token = token_of(&unreadable, TOKEN_ACCESS_MASK(WRITE_DAC.0)).expect("open the token");
+    set_object_dacl(&token, NO_ACCESS);
+    let mut exiting = EchoChild::spawn_from(&image);
+    let hold = exiting.terminate_and_hold_exit();
+    let pids = [&namesake, &exiting, &unreadable].map(EchoChild::pid);
+    let mut lists = vec![vec![pids[1], pids[2]], vec![pids[0]]];
+    let exited = Arc::new(Mutex::new(None));
+    let finish_exit = {
+        let exited = Arc::clone(&exited);
+        move || {
+            drop(hold);
+            exited.lock().unwrap().replace(exiting.release_and_wait());
+        }
+    };
+
+    let got = util::dir::testing::as_unprivileged_thread(|| {
+        assert!(
+            token_of(&unreadable, TOKEN_QUERY).is_err(),
+            "precondition: the token refuses to be read"
+        );
+        let (files, _) = image_files(&image).expect("open the image");
+        assert!(
+            super::runs_any(pids[1], &files).expect("ask the exiting process"),
+            "precondition: the exiting process still says that it runs the image"
+        );
+        let _guard = garter::tracing_test::set_default_in_current_thread(
+            tracing_subscriber::registry().with(AtFailedCall(Mutex::new(Some(finish_exit)))),
+        );
+        pass(&image, Duration::ZERO, || {
+            let list = lists.pop().expect("a list read after the last one stated");
+            let mut listed = listing_of(&list)?;
+            listed.sort_by_key(|process| list.iter().position(|pid| *pid == process.pid));
+            Ok(listed)
+        })
+    });
+
+    let exited = exited.lock().unwrap().take().expect("the pass logged no failed call");
+    assert!(!exited.success(), "it ended by itself");
+    assert!(unreadable.release_and_wait().success(), "it was ended: {got:?}");
+    assert!(namesake.release_and_wait().success(), "{got:?}");
+    assert_eq!(failed(&got), [(Some(pids[2]), "ask"), (None, "not settled")]);
+}
+
 /// A list with nothing new settles the pass, however late it is read.
 #[skuld::test]
 fn a_list_read_after_the_limit_that_shows_nothing_new_is_no_failure() {
@@ -243,8 +325,6 @@ fn a_process_that_was_given_a_listed_id_later_is_not_ended() {
 
 /// No access for anyone but the owner's own `READ_CONTROL | WRITE_DAC`.
 const NO_ACCESS: &str = "D:";
-/// `SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION` for everyone: enough to hold a process, and not to ask it.
-const HELD_BUT_NOT_ASKED: &str = "D:(A;;0x101000;;;WD)";
 /// [`HELD_BUT_NOT_ASKED`] and `PROCESS_QUERY_INFORMATION`: everything but the right to end it.
 const ASKED_BUT_NOT_ENDED: &str = "D:(A;;0x101400;;;WD)";
 
@@ -255,7 +335,7 @@ fn a_process_that_cannot_be_opened_asked_or_ended_is_reported_and_the_others_are
     let image = hole_exe(dir.path());
     let mut refusing = [NO_ACCESS, HELD_BUT_NOT_ASKED, ASKED_BUT_NOT_ENDED].map(|dacl| {
         let child = EchoChild::spawn_from(&image);
-        set_process_dacl(&child, dacl);
+        set_object_dacl(&child, dacl);
         child
     });
     let mut running = EchoChild::spawn_from(&image);
@@ -300,7 +380,7 @@ fn a_listed_process_that_has_exited_is_no_failure() {
     let dir = tempfile::tempdir().unwrap();
     let image = hole_exe(dir.path());
     let mut exited = EchoChild::spawn_from(&image);
-    set_process_dacl(&exited, NO_ACCESS);
+    set_object_dacl(&exited, NO_ACCESS);
     let listed = listing_of(&[exited.pid()]).expect("list");
     // Held by the child's own handle, so the id still names the exited process, and opening it is still refused.
     assert!(exited.release_and_wait().success());

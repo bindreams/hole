@@ -46,6 +46,11 @@ const GLOBAL_NET_STATE: skuld::Label;
 #[cfg(target_os = "windows")]
 #[path = "cutover_privileged/arm_probes.rs"]
 mod arm_probes;
+// `test_support` is private to the lib, so this target compiles the shared helper itself.
+#[cfg(target_os = "windows")]
+#[allow(dead_code)] // this target uses a subset of it
+#[path = "../src/test_support/dacl.rs"]
+mod dacl;
 #[cfg(target_os = "windows")]
 #[path = "cutover_privileged/end_processes_proofs.rs"]
 mod end_processes_proofs;
@@ -1713,7 +1718,7 @@ mod sid_probe {
     }
 
     /// Enables `SeDebugPrivilege` on this process's token; says what happened.
-    fn enable_se_debug() -> String {
+    pub fn enable_se_debug() -> String {
         let mut token = HANDLE::default();
         // SAFETY: plain FFI calls on this process's own token, closed below.
         unsafe {

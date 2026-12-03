@@ -42,7 +42,8 @@ mod windows {
     }
 
     /// The pass over `image`, which must not fail on any of `children`. A Hole installed on this machine runs as a user
-    /// this test may not ask about, so a failure on another process is not this test's.
+    /// this test may not ask about, so a failure on another process is not this test's, nor is a list that shows
+    /// something new after the limit.
     fn end_processes(image: &Path, children: &[&cosca::Child]) {
         let failures = match end_processes_running(image, EXIT_LIMIT) {
             Ok(_) => return,
@@ -52,6 +53,7 @@ mod windows {
         for failure in &failures {
             match failure {
                 EndFailure::Process { pid, .. } if children.iter().all(|child| child.pid() != *pid) => {}
+                EndFailure::NotSettled => {}
                 failure => panic!("{failure}"),
             }
         }

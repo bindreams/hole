@@ -102,7 +102,9 @@ pub struct EndReport {
 /// Ends every process that runs `image`, or an image an update renamed aside from it, and whose name starts with
 /// `hole.exe`, other than the calling one. Waits until each has exited and lists again, until a list shows nothing new.
 /// All waits together take `limit` at most, and a process still there then is a failure. One last list is read after
-/// that: it ends nothing, each process in it that runs one of the images is a failure, and so is anything new in it.
+/// that, and nothing in it is ended: each new process in it that runs one of the images, other than the service's, is a
+/// failure, and anything new in it is one ([`EndFailure::NotSettled`]). A list that cannot be read is a failure and ends
+/// the pass.
 pub fn end_processes_running(image: &Path, limit: Duration) -> Result<EndReport, EndProcessesError> {
     let (files, failures) = image_files(image).map_err(EndProcessesError::Image)?;
     end_listed(&files, failures, limit, Stamp::listed_processes)
@@ -224,7 +226,7 @@ enum Found {
 }
 
 /// Ends the process `stamp` if it runs one of `files` and is not `service`'s. With `only_report`, that is a failure
-/// instead, and nothing is ended.
+/// instead, unless its exit has begun, and nothing is ended.
 fn end_if_running(
     stamp: Stamp,
     files: &[OwnedHandle],
@@ -262,7 +264,7 @@ fn end_if_running(
     match service.is_in_token_of(&process) {
         Ok(true) => Ok(Found::Service),
         Err(error) => unless_exiting(process, true, ProcessFailure::Ask(error)),
-        Ok(false) if only_report => Err(ProcessFailure::StillRunning),
+        Ok(false) if only_report => unless_exiting(process, true, ProcessFailure::StillRunning),
         Ok(false) => match end_process(stamp.pid).map_err(ScmCallError::into_io_unlogged) {
             Ok(()) => Ok(Found::Exiting {
                 process,
@@ -274,7 +276,7 @@ fn end_if_running(
     }
 }
 
-/// `failure` to ask or end `process`, unless its exit has begun, which explains the failure.
+/// `failure`, what is wrong with `process`, unless its exit has begun, which explains the failure.
 fn unless_exiting(process: OwnedHandle, ran_image: bool, failure: ProcessFailure) -> Result<Found, ProcessFailure> {
     match exit_has_begun(&process) {
         Ok(true) => Ok(Found::Exiting { process, ran_image }),

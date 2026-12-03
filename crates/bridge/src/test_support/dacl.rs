@@ -1,5 +1,5 @@
-//! A file's Windows access list, read back as text, for the tests that assert who a file admits; and a process's,
-//! set from text, for the tests of a process the caller may not open or end.
+//! A file's Windows access list, read back as text, for the tests that assert who a file admits; and that of a process
+//! or its token, set from text, for the tests of a process the caller may not open, read or end.
 
 use std::os::windows::io::AsRawHandle;
 use std::path::Path;
@@ -54,8 +54,12 @@ pub(crate) fn printed_sddl(sddl: &str) -> String {
     unsafe { descriptor_sddl(psd) }
 }
 
-/// Replaces the DACL of `process`, a handle with `WRITE_DAC`, with the one in `sddl`.
-pub(crate) fn set_process_dacl(process: &impl AsRawHandle, sddl: &str) {
+/// `SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION` on a process for everyone: enough to hold it, and not to ask it
+/// which file it runs.
+pub(crate) const HELD_BUT_NOT_ASKED: &str = "D:(A;;0x101000;;;WD)";
+
+/// Replaces the DACL of `object`, a handle with `WRITE_DAC`, with the one in `sddl`.
+pub(crate) fn set_object_dacl(object: &impl AsRawHandle, sddl: &str) {
     let wide = HSTRING::from(sddl);
     let mut psd = PSECURITY_DESCRIPTOR::default();
     // SAFETY: `wide` outlives the call; `psd` is an out-param Windows fills with a LocalAlloc'd descriptor freed below.
@@ -63,8 +67,8 @@ pub(crate) fn set_process_dacl(process: &impl AsRawHandle, sddl: &str) {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(&wide, SDDL_REVISION_1, &mut psd, None)
             .expect("ConvertStringSecurityDescriptorToSecurityDescriptorW failed");
     }
-    // SAFETY: `process` is a live handle and `psd` the valid descriptor from the call above.
-    let set = unsafe { SetKernelObjectSecurity(HANDLE(process.as_raw_handle()), DACL_SECURITY_INFORMATION, psd) };
+    // SAFETY: `object` is a live handle and `psd` the valid descriptor from the call above.
+    let set = unsafe { SetKernelObjectSecurity(HANDLE(object.as_raw_handle()), DACL_SECURITY_INFORMATION, psd) };
     // SAFETY: `psd` came from LocalAlloc in the call above and nothing else frees it.
     unsafe {
         let _ = LocalFree(Some(HLOCAL(psd.0)));
