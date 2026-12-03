@@ -257,7 +257,7 @@ impl Passes {
 /// list is read after the last visit. A path that failed is missed unless another visit cleaned it, wherever its hive
 /// went, and so is a hive in the last list that is not cleaned. A hive that was only ever gone and is not in the last
 /// list belongs to an account that signed out. Of the two reads of a list that could not be watched, the second decides
-/// what is in it.
+/// what is in it if it reached the end, and both do if it did not.
 fn remove_under(
     machine: &Key,
     users: &Key,

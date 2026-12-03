@@ -8,12 +8,14 @@ use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Security::{TOKEN_ACCESS_MASK, TOKEN_QUERY};
 use windows::Win32::Storage::FileSystem::WRITE_DAC;
 use windows::Win32::System::Threading::{
-    OpenProcess, OpenProcessToken, WaitForSingleObject, INFINITE, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    OpenProcess, OpenProcessToken, WaitForSingleObject, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
 };
 
 use super::{
-    end_listed, image_files, not_running_or_exiting, open, unless_exiting, EndFailure, EndProcessesError, EndReport,
-    LeftoverFailure, ProcessFailure, ServiceSid, EXIT_LIMIT, HOLD_ACCESS, IMAGE_QUERY_ACCESS, SERVICE_NAME,
+    end_listed, image_files, not_running_or_exiting, open, service_unless_exited, unless_exiting, EndFailure,
+    EndProcessesError, EndReport, Found, LeftoverFailure, ProcessFailure, ServiceSid, EXIT_LIMIT, HOLD_ACCESS,
+    IMAGE_QUERY_ACCESS, SERVICE_NAME,
 };
 use crate::disable_record::{ProcessListEntry, Stamp};
 use crate::test_support::dacl::{set_object_dacl, HELD_BUT_NOT_ASKED};
@@ -244,6 +246,29 @@ fn a_process_of_the_service_that_has_exited_is_not_named() {
     });
 
     assert_eq!(got.expect("the pass"), EndReport::default());
+}
+
+/// A process of the service that cannot be asked whether it has exited is still named, and why it cannot is in the log.
+#[skuld::test]
+fn a_process_of_the_service_that_cannot_be_asked_whether_it_has_exited_is_named() {
+    let mut child = EchoChild::spawn();
+    let pid = child.pid();
+    let not_waitable = open(pid, PROCESS_QUERY_LIMITED_INFORMATION).expect("open the child");
+    let mut got = None;
+
+    let log = garter::tracing_test::captured(|| got = Some(service_unless_exited(pid, &not_waitable)));
+
+    assert!(child.release_and_wait().success());
+    assert!(matches!(got, Some(Found::Service)), "not named");
+    let denied = io::Error::from_raw_os_error(5).to_string();
+    for part in [
+        "INFO",
+        "whether the process of the service has exited",
+        &format!("pid={pid}"),
+        &denied,
+    ] {
+        assert!(log.contains(part), "no {part:?} in: {log}");
+    }
 }
 
 /// A process that runs the image and whose token cannot be read may be the service's. It is reported for that, in the

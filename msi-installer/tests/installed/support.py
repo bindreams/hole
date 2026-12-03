@@ -56,6 +56,8 @@ LOG_DIR_ENV = "MSI_TEST_LOG_DIR"
 _ERROR_SERVICE_DOES_NOT_EXIST = 1060
 # `RegEnumKeyEx` past the last subkey.
 _ERROR_NO_MORE_ITEMS = 259
+# A registry key deleted since it was opened. In a user's hive: the hive was unloaded (the account signed out).
+_ERROR_KEY_DELETED = 1018
 
 # The pause between two reads of a service that is still starting or stopping.
 _SERVICE_REREAD_SECONDS = 0.25
@@ -327,17 +329,43 @@ AUTOSTART_NAME = "Hole"
 
 
 def loaded_user_hives() -> list[str]:
-    """The subkeys of `HKEY_USERS`: every hive loaded now (each signed-in account's, `.DEFAULT`, service accounts)."""
+    """The subkeys of `HKEY_USERS`: every hive loaded now (each signed-in account's, `.DEFAULT`, service accounts).
+
+    `EnumKey` goes by index, so a hive unloaded during a read carries another past it: the list is read again until two
+    reads in a row are equal.
+    """
     import winreg  # Windows only
 
-    names = []
-    while True:
-        try:
-            names.append(winreg.EnumKey(winreg.HKEY_USERS, len(names)))
-        except OSError as e:
-            if e.winerror == _ERROR_NO_MORE_ITEMS:
-                return names
-            raise
+    def read() -> list[str]:
+        names = []
+        while True:
+            try:
+                names.append(winreg.EnumKey(winreg.HKEY_USERS, len(names)))
+            except OSError as e:
+                if e.winerror == _ERROR_NO_MORE_ITEMS:
+                    return names
+                raise
+
+    names = read()
+    while (again := read()) != names:
+        names = again
+    return names
+
+
+def _autostart_value(root: int, path: str) -> tuple[object, int] | None:
+    """The value named `AUTOSTART_NAME` of the key `path` under `root`, as `(data, type)`, `None` where absent. One in a
+    hive that is unloaded meanwhile is absent too."""
+    import winreg  # Windows only
+
+    try:
+        with winreg.OpenKey(root, path) as key:
+            return winreg.QueryValueEx(key, AUTOSTART_NAME)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        if e.winerror == _ERROR_KEY_DELETED:
+            return None
+        raise
 
 
 def autostart_entries() -> list[str]:
@@ -349,12 +377,8 @@ def autostart_entries() -> list[str]:
     found = []
     for label, root, prefix in roots:
         for path in (RUN_KEY, STARTUP_APPROVED_RUN_KEY):
-            try:
-                with winreg.OpenKey(root, prefix + path) as key:
-                    winreg.QueryValueEx(key, AUTOSTART_NAME)
-            except FileNotFoundError:
-                continue
-            found.append(rf"{label}\{path}\{AUTOSTART_NAME}")
+            if _autostart_value(root, prefix + path) is not None:
+                found.append(rf"{label}\{path}\{AUTOSTART_NAME}")
     return found
 
 
@@ -375,16 +399,9 @@ class AutostartEntry:
 
 def read_autostart_entry(root: int, prefix: str = "") -> AutostartEntry:
     """The values under `root` (a `winreg.HKEY_*`) below `prefix`: a loaded hive's name and a backslash, or nothing."""
-    import winreg  # Windows only
-
-    def value(path: str) -> tuple[object, int] | None:
-        try:
-            with winreg.OpenKey(root, prefix + path) as key:
-                return winreg.QueryValueEx(key, AUTOSTART_NAME)
-        except FileNotFoundError:
-            return None
-
-    return AutostartEntry(value(RUN_KEY), value(STARTUP_APPROVED_RUN_KEY))
+    return AutostartEntry(
+        _autostart_value(root, prefix + RUN_KEY), _autostart_value(root, prefix + STARTUP_APPROVED_RUN_KEY)
+    )
 
 
 def write_autostart_entry(root: int, prefix: str = "", *, turned_off: bool = False) -> None:
@@ -399,6 +416,17 @@ def write_autostart_entry(root: int, prefix: str = "", *, turned_off: bool = Fal
         winreg.SetValueEx(key, AUTOSTART_NAME, 0, winreg.REG_BINARY, STARTUP_APPROVED_ENABLED)
 
 
+def autostart_traces() -> list[str]:
+    """Each start-on-login value that is set, in HKLM or for an account whose hive is loaded."""
+    return [f"{entry} is set" for entry in autostart_entries()]
+
+
+def removal_advice(traces: Sequence[str], otherwise: str) -> str:
+    """What a message that lists `traces` tells its reader to do: `otherwise`, or, if they are start-on-login values only,
+    to delete those. With nothing else left there is no product whose uninstall would."""
+    return "delete the listed values yourself" if set(traces) <= set(autostart_traces()) else otherwise
+
+
 def leftover_traces() -> list[str]:
     """What an MSI uninstall removes besides the product's registration: the service, the install dir, the PATH entry,
     and the start-on-login entry of every account whose hive is loaded."""
@@ -409,8 +437,7 @@ def leftover_traces() -> list[str]:
         traces.append(f"{INSTALL_DIR} exists")
     if machine_path_has_bin_dir():
         traces.append(f"{BIN_DIR} is in the Machine PATH")
-    traces += [f"{entry} is set" for entry in autostart_entries()]
-    return traces
+    return traces + autostart_traces()
 
 
 def installed_traces() -> list[str]:
@@ -595,7 +622,7 @@ def refuse_a_machine_with_hole() -> None:
         found.append(f"hole.exe is running: {', '.join(running)}")
     assert not found, (
         f"Hole is already on this machine ({'; '.join(found)}). The suite will not install over it, uninstall it or "
-        "kill it: quit Hole and uninstall it yourself first"
+        f"kill it: {removal_advice(found, 'quit Hole and uninstall it yourself')} first"
     )
 
 

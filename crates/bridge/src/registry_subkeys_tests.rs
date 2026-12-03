@@ -41,7 +41,7 @@ impl SubkeyPass {
         }
     }
 
-    /// The two reads of a key that cannot be watched: `names` together, `last_read` the second.
+    /// The two reads of a key that cannot be watched, both to the end: `names` together, `last_read` the second.
     pub(crate) fn unwatched<const N: usize, const L: usize>(names: [&str; N], last_read: [&str; L]) -> Self {
         Self {
             last_read: last_read.map(str::to_owned).to_vec(),
@@ -402,6 +402,50 @@ fn of_the_two_passes_of_an_unwatched_key_one_that_reached_the_end_is_the_end() {
         assert!(pass.unwatched.is_some(), "precondition: the key cannot be watched");
         assert_eq!(pass.end, end, "reads {stopped_reads:?} stopped");
         assert_eq!(names(pass), ["a", "b", "c"]);
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn a_name_the_second_read_of_an_unwatched_key_stopped_before_is_still_in_the_last_read() {
+    use windows::Win32::System::Registry::KEY_ENUMERATE_SUB_KEYS;
+
+    let (scratch, _) = scratch_with_children("unwatched-second-stopped");
+    let key = windows_registry::CURRENT_USER
+        .options()
+        .access(KEY_ENUMERATE_SUB_KEYS.0)
+        .open(scratch.path())
+        .expect("open to list only");
+    let (end, stopped) = (|| EnumAnswer::End, || EnumAnswer::Failed(KEY_DELETED));
+    type Read = (&'static [&'static str], fn() -> EnumAnswer);
+    let rows: [(Read, Read, &[&str]); 5] = [
+        ((&["a", "b"], end), (&["b", "c"], end), &["b", "c"]),
+        ((&["a", "b"], stopped), (&["b", "c"], end), &["b", "c"]),
+        ((&["a", "b"], end), (&["c"], stopped), &["a", "b", "c"]),
+        ((&["a", "b"], stopped), (&["c"], stopped), &["a", "b", "c"]),
+        ((&["a", "b"], end), (&[], stopped), &["a", "b"]),
+    ];
+    for (first, second, last_read) in rows {
+        let mut read = 0;
+
+        let pass = unchanged_pass(&key, |index, _capacity| {
+            read += usize::from(index == 0);
+            let (names, last) = if read == 1 { first } else { second };
+            match names.get(index as usize) {
+                Some(name) => EnumAnswer::Name(name.to_string()),
+                None => last(),
+            }
+        });
+
+        assert!(pass.unwatched.is_some(), "precondition: the key cannot be watched");
+        assert_eq!(read, 2, "precondition: two reads");
+        assert_eq!(
+            pass.disclose("the scratch key", "").last_read,
+            last_read,
+            "reads {:?} and {:?}",
+            (first.0, first.1()),
+            (second.0, second.1())
+        );
     }
 }
 

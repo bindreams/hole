@@ -107,7 +107,8 @@ pub enum ProcessFailure {
 pub struct EndReport {
     /// How many processes running the image have exited: ended here, or already exiting.
     pub exited: usize,
-    /// The ids of the `HoleBridge` processes found and not ended. One may be exiting, but had not exited.
+    /// The ids of the `HoleBridge` processes found and not ended. One may be exiting, but had not exited, unless the log
+    /// says that this could not be read.
     pub services_left: Vec<u32>,
 }
 
@@ -272,9 +273,7 @@ fn end_if_running(
         return Ok(Found::NotRunning);
     }
     let unread_token = match service.is_in_token_of(&process) {
-        // A process that has exited keeps its token.
-        Ok(true) if has_exited(&process).map_err(ProcessFailure::Wait)? => return Ok(Found::NotRunning),
-        Ok(true) => return Ok(Found::Service),
+        Ok(true) => return Ok(service_unless_exited(stamp.pid, &process)),
         Ok(false) => None,
         Err(error) => Some(error),
     };
@@ -306,6 +305,23 @@ fn end_if_running(
         }),
         // A process that is already exiting refuses to be ended.
         Err(error) => unless_exiting(stamp.pid, process, true, ProcessFailure::End(error)),
+    }
+}
+
+/// What `process`, whose id is `pid` and whose token is the service's, is: a process that has exited keeps its token. One
+/// that cannot be asked whether it has exited counts as running.
+fn service_unless_exited(pid: u32, process: &OwnedHandle) -> Found {
+    match has_exited(process) {
+        Ok(true) => Found::NotRunning,
+        Ok(false) => Found::Service,
+        Err(unread) => {
+            tracing::info!(
+                pid,
+                error = &unread as &dyn std::error::Error,
+                "whether the process of the service has exited could not be read"
+            );
+            Found::Service
+        }
     }
 }
 

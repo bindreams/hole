@@ -85,7 +85,8 @@ impl EnumEnd {
 #[must_use = "a pass may be cut short: `disclose` it"]
 pub(crate) struct SubkeyPass {
     names: Vec<String>,
-    /// Those of `names` that the last of the reads gave.
+    /// Those of `names` that the last of the reads gave. All of them if it stopped before end-of-list: what it did not
+    /// give may be past where it stopped.
     last_read: Vec<String>,
     end: EnumEnd,
     /// Why nobody can say whether the key gained a subkey while the pass ran.
@@ -97,7 +98,8 @@ pub(crate) struct SubkeyPass {
 #[must_use]
 pub(crate) struct Subkeys {
     pub(crate) names: Vec<String>,
-    /// Those of `names` that the last read of the key gave. Another may have been deleted before it.
+    /// Those of `names` that the last read of the key gave, or all of them if it stopped before end-of-list. Another may
+    /// have been deleted before it.
     pub(crate) last_read: Vec<String>,
     /// Why names may be missing, already warned of. `None`: the pass reached
     /// end-of-list and passed over no subkey ([`subkey_names`]).
@@ -118,7 +120,7 @@ impl SubkeyPass {
                 tracing::warn!(
                     key,
                     index,
-                    error = %error,
+                    error = &error as &dyn std::error::Error,
                     consequence,
                     "the subkeys of a registry key could not be read past this index"
                 );
@@ -128,7 +130,7 @@ impl SubkeyPass {
         if let Some(error) = &self.unwatched {
             tracing::warn!(
                 key,
-                error = %error,
+                error = error as &dyn std::error::Error,
                 consequence,
                 "a registry key could not be watched, so a subkey may have been passed over"
             );
@@ -261,9 +263,13 @@ fn unchanged_pass(key: &windows_registry::Key, mut read: impl FnMut(u32, usize) 
                         names.push(name.clone());
                     }
                 }
+                let last_read = match again.end {
+                    EnumEnd::Exhausted => again.names,
+                    EnumEnd::Stopped { .. } => names.clone(),
+                };
                 return SubkeyPass {
                     names,
-                    last_read: again.names,
+                    last_read,
                     end: pass.end.or(again.end),
                     unwatched: Some(error),
                 };
