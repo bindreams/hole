@@ -25,7 +25,8 @@ closes both. If the person declines, or Restart Manager is off, Hole's own actio
 ends every app and command running the installed `hole.exe`, or a `hole.exe.old-<version>` an update left beside it.
 It leaves alone another program named `hole.exe`, and names in its log each process of the service it finds. After 30
 seconds of waiting it names in its log each process still there, fails, and the uninstall goes on. A Hole started while
-its uninstall runs, or under another file name, is not ended.
+its uninstall runs, or under another file name, is not ended. An uninstall started while an update is being installed can
+leave a Hole running; close it, or sign out.
 
 An upgrade skips `EndProcesses`: the running app relaunches itself on the new version. An uninstall that rolls back after
 `EndProcesses` does not restart the app. A Hole whose MSI is 0.7.1 or earlier, updated in-app since, still uninstalls with

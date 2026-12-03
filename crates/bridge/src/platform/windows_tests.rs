@@ -210,6 +210,40 @@ fn the_sweep_reports_a_leftover_it_may_not_remove_and_one_another_program_holds(
     assert!(!free.exists(), "the leftover that could be removed must be swept");
 }
 
+/// A leftover that is marked for deletion goes when its last handle closes, and one that is gone is gone: nothing is left
+/// for the sweep to report.
+#[skuld::test]
+fn a_leftover_that_is_gone_or_going_is_no_failure_to_remove_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let pending = dir.path().join("hole.exe.old-0.0.1");
+    std::fs::write(&pending, b"x").unwrap();
+    let _marked = util::dir::testing::delete_pending(&pending);
+    let folder = util::dir::Dir::open(dir.path(), false, None).unwrap();
+    for name in ["hole.exe.old-0.0.1", "hole.exe.old-absent"] {
+        let error = folder.unlink(name.as_ref()).expect_err("the precondition");
+        let code = error.kind();
+
+        let failure = removal_failure(name.into(), error);
+
+        assert!(failure.is_none(), "{name}, {code}: {failure:?}");
+    }
+}
+
+/// So is one that is marked for deletion when the folder is listed.
+#[skuld::test]
+fn the_sweep_does_not_report_a_leftover_that_is_marked_for_deletion() {
+    let dir = tempfile::tempdir().unwrap();
+    let pending = dir.path().join("hole.exe.old-0.0.1");
+    std::fs::write(&pending, b"x").unwrap();
+    let marked = util::dir::testing::delete_pending(&pending);
+
+    let swept = sweep_old_binaries(dir.path());
+
+    drop(marked);
+    assert!(!pending.exists());
+    assert_no_sweep_failure(swept);
+}
+
 /// The sweep removes in the folder it opened, and leaves a folder put at its path since.
 #[skuld::test]
 fn the_sweep_removes_in_the_folder_it_opened_and_not_in_one_put_at_its_path() {

@@ -512,23 +512,34 @@ fn sweep_old_binaries_in(folder: &util::dir::Dir) -> Vec<LeftoverFailure> {
     };
     let mut failures = old.failures;
     for file in old.names {
-        match folder.unlink(&file) {
-            Ok(()) => {}
-            // Removed since the listing.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            // Still mapped by a live process: expected, and a later start retries. The Win32 code of this status is a
-            // denied delete's too.
-            Err(error) if util::dir::nt_status(&error) == Some(STATUS_CANNOT_DELETE) => {
-                tracing::debug!(
-                    error = &error as &dyn std::error::Error,
-                    ?file,
-                    "old-binary sweep: still mapped, deferring"
-                );
-            }
-            Err(error) => failures.push(LeftoverFailure::Remove { file, error }),
+        if let Err(error) = folder.unlink(&file) {
+            failures.extend(removal_failure(file, error));
         }
     }
     failures
+}
+
+/// The failure that `error` is, the answer to the removal of the leftover `file`. None if the leftover is gone or going, or
+/// if a process still runs it: a later start sweeps it then.
+fn removal_failure(file: std::ffi::OsString, error: std::io::Error) -> Option<LeftoverFailure> {
+    if error.kind() == std::io::ErrorKind::NotFound || util::dir::is_deleted(&error) {
+        tracing::debug!(
+            error = &error as &dyn std::error::Error,
+            ?file,
+            "old-binary sweep: already gone"
+        );
+        return None;
+    }
+    // The Win32 code of this status is a denied delete's too.
+    if util::dir::nt_status(&error) == Some(STATUS_CANNOT_DELETE) {
+        tracing::debug!(
+            error = &error as &dyn std::error::Error,
+            ?file,
+            "old-binary sweep: still mapped, deferring"
+        );
+        return None;
+    }
+    Some(LeftoverFailure::Remove { file, error })
 }
 
 /// Resolve the install dir from `current_exe`, sweep its `hole.exe.old-*`

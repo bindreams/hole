@@ -157,6 +157,31 @@ pub fn held_without_sharing(path: &Path) -> std::fs::File {
         .unwrap_or_else(|err| panic!("hold {path:?} without sharing: {err}"))
 }
 
+/// Marks `path` for deletion through a handle, and returns that handle: the file stays at its name until it closes,
+/// and an open of the name answers `Access is denied`, which the Win32 code alone cannot tell from a real denial. The
+/// plain delete calls remove the name at once on current Windows, so the mark is set through the handle.
+#[cfg(windows)]
+pub fn delete_pending(path: &Path) -> std::fs::File {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::Storage::FileSystem::{
+        FileDispositionInfo, SetFileInformationByHandle, DELETE, FILE_DISPOSITION_INFO,
+    };
+    let marked = std::fs::OpenOptions::new().access_mode(DELETE.0).open(path).unwrap();
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    // SAFETY: `info` is a valid `FILE_DISPOSITION_INFO` of the size passed.
+    unsafe {
+        SetFileInformationByHandle(
+            HANDLE(marked.as_raw_handle()),
+            FileDispositionInfo,
+            (&raw const info).cast(),
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    }
+    .unwrap();
+    marked
+}
+
 /// A name nothing in a folder the system owns has, removed again when dropped: the place to look for what a
 /// walk wrongly made in that folder.
 pub struct SystemScratch {

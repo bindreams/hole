@@ -84,9 +84,9 @@ mod windows;
 #[cfg(windows)]
 use windows as platform;
 
-#[cfg(windows)]
-pub use platform::nt_status;
 pub use platform::Caller;
+#[cfg(windows)]
+pub use platform::{is_deleted, nt_status};
 pub use read_dir::ReadDir;
 
 /// Why a path was not opened as a directory.

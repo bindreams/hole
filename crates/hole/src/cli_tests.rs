@@ -1719,7 +1719,7 @@ fn end_processes_says_how_far_a_failed_pass_got_and_which_service_processes_it_l
     }
 }
 
-/// A process of the service left running means that the uninstall did not stop the service: a warning.
+/// A process of the service, which the uninstall should have stopped, is a warning.
 #[cfg(target_os = "windows")]
 #[skuld::test]
 fn end_processes_warns_of_the_service_processes_it_left() {

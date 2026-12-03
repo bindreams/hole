@@ -44,8 +44,7 @@ fn an_unreadable_entry_does_not_hide_the_leftovers_after_it() {
 
     assert_eq!(got.names, ["hole.exe.old-0.6.0", "HOLE.EXE.OLD-0.7.1"]);
     assert!(
-        matches!(got.failures[..], [LeftoverFailure::Entry { ref file, ref error }]
-            if file == "hole.exe.old-unreadable" && error.raw_os_error() == Some(5)),
+        matches!(got.failures[..], [LeftoverFailure::Entry(ref error)] if error.raw_os_error() == Some(5)),
         "{:?}",
         got.failures
     );

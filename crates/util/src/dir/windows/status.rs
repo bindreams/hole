@@ -69,6 +69,12 @@ pub fn nt_status(err: &(dyn std::error::Error + 'static)) -> Option<NTSTATUS> {
     crate::error::find::<WithNtStatus>(err).map(|with| NTSTATUS(with.status as i32))
 }
 
+/// Whether `err` says by its NTSTATUS that the file is deleted, or marked for it and gone once its last handle closes.
+/// The Win32 code of both is `ERROR_ACCESS_DENIED`, which a real denial shares.
+pub fn is_deleted(err: &(dyn std::error::Error + 'static)) -> bool {
+    matches!(nt_status(err), Some(STATUS_FILE_DELETED | STATUS_DELETE_PENDING))
+}
+
 /// A read's open that fails with `STATUS_FILE_DELETED` or `STATUS_DELETE_PENDING` is `NotFound`, naming the status.
 /// `STATUS_FILE_DELETED`: a replace or delete has already taken the file the name still leads to.
 /// `STATUS_DELETE_PENDING`: a delete waits for the last handle, and the name leads to that going-away file until then.
@@ -78,9 +84,7 @@ pub fn nt_status(err: &(dyn std::error::Error + 'static)) -> Option<NTSTATUS> {
 /// with another one, is returned as it is.
 pub(in crate::dir) fn open_error(err: io::Error) -> io::Error {
     match nt_status(&err) {
-        Some(status @ (STATUS_FILE_DELETED | STATUS_DELETE_PENDING)) => {
-            WithNtStatus::wrap(io::ErrorKind::NotFound.into(), status.0 as u32)
-        }
+        Some(status) if is_deleted(&err) => WithNtStatus::wrap(io::ErrorKind::NotFound.into(), status.0 as u32),
         Some(_) | None => err,
     }
 }

@@ -8,13 +8,13 @@
 //! has the same name is left alone. An in-place update renames the running file aside ([`old_name`]), so the files asked
 //! about are the image and every leftover beside it ([`leftovers_in`]).
 //!
-//! A process of the `HoleBridge` service is left running: stopping it is `hole bridge uninstall`'s job. If that failed, it
-//! left the service's restart on, and the SCM would start the service again. The MSI that runs this pass registered the
-//! service with its SID, so the token alone identifies it.
+//! A process of the `HoleBridge` service is found and not ended, nor waited for: stopping it is `hole bridge uninstall`'s
+//! job. If that failed, it left the service's restart on, and the SCM would start the service again. The MSI that runs this
+//! pass registered the service with its SID, so the token alone identifies it. An exiting process keeps its token (measured
+//! on Windows 11 26100).
 //!
 //! [`old_name`]: crate::cutover::os::windows::old_name
 
-use std::ffi::OsString;
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
@@ -52,7 +52,7 @@ const IMAGE_QUERY_ACCESS: PROCESS_ACCESS_RIGHTS = PROCESS_QUERY_INFORMATION;
 /// Why [`end_processes_running`] failed.
 #[derive(Debug, thiserror::Error)]
 pub enum EndProcessesError {
-    /// Before the first list: nothing was ended.
+    /// Nothing was ended.
     #[error("the image could not be opened: {0}")]
     Image(io::Error),
     /// The pass ended what it could, as `report` says. Each failure is something it could not do.
@@ -71,9 +71,6 @@ fn described(failures: &[EndFailure]) -> String {
 /// One thing a pass could not do.
 #[derive(Debug, thiserror::Error)]
 pub enum EndFailure {
-    /// After a list was read: the processes of the files opened by then are ended.
-    #[error("the image could not be opened: {0}")]
-    Image(io::Error),
     #[error("{0}")]
     Leftover(LeftoverFailure),
     #[error("the processes could not be listed: {0}")]
@@ -106,7 +103,7 @@ pub enum ProcessFailure {
 pub struct EndReport {
     /// How many processes running the image have exited: ended here, or already exiting.
     pub exited: usize,
-    /// The ids of the `HoleBridge` processes running the image, which are left running.
+    /// The ids of the `HoleBridge` processes found and not ended, exiting or not.
     pub services_left: Vec<u32>,
 }
 
@@ -117,84 +114,43 @@ pub struct EndReport {
 /// service's or has exited by then, and anything new in it is one ([`EndFailure::NotSettled`]). A list that cannot be
 /// read is a failure and ends the pass.
 pub fn end_processes_running(image: &Path, limit: Duration) -> Result<EndReport, EndProcessesError> {
-    let (files, failures) = ImageFiles::open(image).map_err(EndProcessesError::Image)?;
-    end_listed(files, failures, limit, Stamp::listed_processes)
+    let (files, failures) = image_files(image).map_err(EndProcessesError::Image)?;
+    let service = ServiceSid::of(SERVICE_NAME);
+    end_listed(&files, &service, failures, limit, Stamp::listed_processes)
 }
 
-/// An image and its leftovers, as files opened by their names in one folder.
-///
-/// An update may change what a name leads to at any time, so the names are read again for each list, and what they led to
-/// before stays open: a process may still run it.
-struct ImageFiles {
-    folder: ReadDir,
-    name: OsString,
-    opened: Vec<OwnedHandle>,
-}
-
-impl ImageFiles {
-    /// Those of `image`, with each failure to tell or open a leftover.
-    fn open(image: &Path) -> io::Result<(Self, Vec<EndFailure>)> {
-        let (Some(folder), Some(name)) = (image.parent(), image.file_name()) else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "the image path names no file in a folder",
-            ));
-        };
-        let mut files = ImageFiles {
-            folder: ReadDir::open(folder)?,
-            name: name.to_owned(),
-            opened: Vec::new(),
-        };
-        let mut failures = Vec::new();
-        files.add(&mut failures)?;
-        Ok((files, failures))
-    }
-
-    /// Opens what the names lead to now, and keeps it with the rest. No file at the image's name is no failure. A failure
-    /// to open the image is returned, once the leftovers are opened; theirs are added to `failures`, unless they are in
-    /// it already.
-    fn add(&mut self, failures: &mut Vec<EndFailure>) -> io::Result<()> {
-        // The image first: an update renames it aside, so a leftover then has the file this did not find.
-        let image = self.folder.open_for_execute(&self.name);
-        let Leftovers {
-            names,
-            failures: mut failed,
-        } = leftovers_in(&self.folder, &self.name);
-        for file in names {
-            match self.folder.open_for_execute(&file) {
-                Ok(opened) => self.opened.push(opened.into()),
-                // Deleted or renamed back since the listing.
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => failed.push(LeftoverFailure::Open { file, error }),
-            }
-        }
-        for failure in failed {
-            let known = failures
-                .iter()
-                .any(|known| matches!(known, EndFailure::Leftover(known) if failure.repeats(known)));
-            if !known {
-                failures.push(EndFailure::Leftover(failure));
-            }
-        }
-        match image {
-            Ok(opened) => self.opened.push(opened.into()),
+/// `image` and its leftovers, opened through one handle on their folder, with each failure to tell or open a leftover.
+fn image_files(image: &Path) -> io::Result<(Vec<OwnedHandle>, Vec<EndFailure>)> {
+    let (Some(folder), Some(name)) = (image.parent(), image.file_name()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the image path names no file in a folder",
+        ));
+    };
+    let folder = ReadDir::open(folder)?;
+    let mut files = vec![folder.open_for_execute(name)?.into()];
+    let Leftovers { names, mut failures } = leftovers_in(&folder, name);
+    for file in names {
+        match folder.open_for_execute(&file) {
+            Ok(opened) => files.push(opened.into()),
+            // Deleted since the listing: nothing runs it.
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+            Err(error) => failures.push(LeftoverFailure::Open { file, error }),
         }
-        Ok(())
     }
+    Ok((files, failures.into_iter().map(EndFailure::Leftover).collect()))
 }
 
-/// [`end_processes_running`] of the processes `list` lists that run one of `files`, adding to `failures`. `files` were
-/// opened before the first list is read, because an update that fails moves its new image out of the folder again.
+/// [`end_processes_running`] of the processes `list` lists that run one of `files`, where `service` is the service's SID,
+/// adding to `failures`.
 fn end_listed(
-    mut files: ImageFiles,
+    files: &[OwnedHandle],
+    service: &ServiceSid,
     mut failures: Vec<EndFailure>,
     limit: Duration,
     mut list: impl FnMut() -> io::Result<Vec<ProcessListEntry>>,
 ) -> Result<EndReport, EndProcessesError> {
     let deadline = Instant::now() + limit;
-    let service = ServiceSid::of(SERVICE_NAME);
     let name: Vec<u16> = LIVE_BINARY.encode_utf16().collect();
     let mut seen = vec![Stamp::current()];
     let mut report = EndReport::default();
@@ -219,19 +175,12 @@ fn end_listed(
         }
         seen.extend(&new);
 
-        // After the list, so that a process in it runs a file that had one of the names by now.
-        if let Err(error) = files.add(&mut failures) {
-            if !failures.iter().any(|known| matches!(known, EndFailure::Image(_))) {
-                failures.push(EndFailure::Image(error));
-            }
-        }
-
         let mut exiting = Vec::new();
         for stamp in new {
-            match end_if_running(stamp, &files.opened, &service, last_list) {
+            match end_if_running(stamp, files, service, last_list) {
                 Ok(Found::NotRunning) => {}
                 Ok(Found::Service) => {
-                    tracing::warn!(pid = stamp.pid, "left a process of the service running");
+                    tracing::warn!(pid = stamp.pid, "found a process of the service, and did not end it");
                     report.services_left.push(stamp.pid);
                 }
                 Ok(Found::Exiting { process, ran_image }) => exiting.push((stamp, process, ran_image)),
@@ -280,7 +229,7 @@ fn still_running(stamp: &Stamp) -> EndFailure {
 enum Found {
     /// It runs none of the files, or has exited.
     NotRunning,
-    /// It is the service's, and left running.
+    /// It is the service's, exiting or not, and not ended.
     Service,
     /// Its exit has begun: ended here, or already under way. `ran_image` is whether it said that it ran one of the files.
     Exiting { process: OwnedHandle, ran_image: bool },
@@ -318,57 +267,65 @@ fn end_if_running(
         // The listed process has exited, and its id is another's now.
         return Ok(Found::NotRunning);
     }
+    let unread_token = match service.is_in_token_of(&process) {
+        Ok(true) => return Ok(Found::Service),
+        Ok(false) => None,
+        Err(error) => Some(error),
+    };
     // The handle keeps the id from being given to another process from here on.
     match runs_any(stamp.pid, files) {
         Ok(true) => {}
         // An exiting process runs no file any more, so it may have run one of these.
-        Ok(false) => return unless_exiting(stamp.pid, process, false, Ok(Found::NotRunning)),
-        Err(error) if matches!(service.is_in_token_of(&process), Ok(true)) => {
-            tracing::debug!(
-                pid = stamp.pid,
-                error = &error as &dyn std::error::Error,
-                "the service's process could not be asked which file it runs"
-            );
-            return unless_exiting(stamp.pid, process, false, Ok(Found::Service));
-        }
-        Err(error) => return unless_exiting(stamp.pid, process, false, Err(ProcessFailure::Ask(error))),
+        Ok(false) => return not_running_or_exiting(process),
+        Err(error) => return unless_exiting(stamp.pid, process, false, ProcessFailure::Ask(error)),
     }
-    match service.is_in_token_of(&process) {
-        Ok(true) => unless_exiting(stamp.pid, process, true, Ok(Found::Service)),
-        Err(error) => unless_exiting(stamp.pid, process, true, Err(ProcessFailure::Ask(error))),
-        Ok(false) if only_report => {
-            unless_exiting(stamp.pid, process, true, Err(ProcessFailure::FirstListedAfterLimit))
-        }
-        Ok(false) => match end_process(stamp.pid).map_err(ScmCallError::into_io_unlogged) {
-            Ok(()) => Ok(Found::Exiting {
-                process,
-                ran_image: true,
-            }),
-            // A process that is already exiting refuses to be ended.
-            Err(error) => unless_exiting(stamp.pid, process, true, Err(ProcessFailure::End(error))),
-        },
+    // It may be the service's.
+    if let Some(error) = unread_token {
+        return unless_exiting(stamp.pid, process, true, ProcessFailure::Ask(error));
+    }
+    if only_report {
+        return unless_exiting(stamp.pid, process, true, ProcessFailure::FirstListedAfterLimit);
+    }
+    match end_process(stamp.pid).map_err(ScmCallError::into_io_unlogged) {
+        Ok(()) => Ok(Found::Exiting {
+            process,
+            ran_image: true,
+        }),
+        // A process that is already exiting refuses to be ended.
+        Err(error) => unless_exiting(stamp.pid, process, true, ProcessFailure::End(error)),
     }
 }
 
-/// `otherwise`, the answer for `process`, whose id is `pid`, unless its exit has begun. If that cannot be read, a failure
-/// stands and so does a process of the service, but one that is said to run none of the files may be exiting.
+/// What `process`, which says that it runs none of the files, is: partway through its exit it no longer says which file it
+/// ran. If it cannot be told whether its exit has begun, that is a failure.
+fn not_running_or_exiting(process: OwnedHandle) -> Result<Found, ProcessFailure> {
+    match exit_has_begun(&process) {
+        Ok(true) => Ok(Found::Exiting {
+            process,
+            ran_image: false,
+        }),
+        Ok(false) => Ok(Found::NotRunning),
+        Err(unread) => Err(ProcessFailure::AskExiting(unread)),
+    }
+}
+
+/// `failure`, what is wrong with `process`, whose id is `pid`, unless its exit has begun, which explains the failure.
 fn unless_exiting(
     pid: u32,
     process: OwnedHandle,
     ran_image: bool,
-    otherwise: Result<Found, ProcessFailure>,
+    failure: ProcessFailure,
 ) -> Result<Found, ProcessFailure> {
     match exit_has_begun(&process) {
         Ok(true) => Ok(Found::Exiting { process, ran_image }),
-        Ok(false) => otherwise,
-        Err(unread) if matches!(otherwise, Ok(Found::NotRunning)) => Err(ProcessFailure::AskExiting(unread)),
+        Ok(false) => Err(failure),
         Err(unread) => {
             tracing::debug!(
                 pid,
                 error = &unread as &dyn std::error::Error,
                 "whether the process is exiting could not be read"
             );
-            otherwise
+            Err(failure)
         }
     }
 }

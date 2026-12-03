@@ -38,29 +38,12 @@ impl Leftovers {
 pub enum LeftoverFailure {
     #[error("the folder of the image could not be listed: {0}")]
     List(io::Error),
-    #[error("{} could not be looked at: {error}", .file.to_string_lossy())]
-    Entry { file: OsString, error: io::Error },
+    #[error("an entry of the folder of the image could not be read: {0}")]
+    Entry(io::Error),
     #[error("{} could not be opened: {error}", .file.to_string_lossy())]
     Open { file: OsString, error: io::Error },
     #[error("{} could not be removed: {error}", .file.to_string_lossy())]
     Remove { file: OsString, error: io::Error },
-}
-
-impl LeftoverFailure {
-    /// Whether this is the failure `known` is, of the same file, whatever the error of each.
-    pub(super) fn repeats(&self, known: &Self) -> bool {
-        std::mem::discriminant(self) == std::mem::discriminant(known) && self.file() == known.file()
-    }
-
-    /// The file it is about: none for the folder's listing.
-    fn file(&self) -> Option<&OsStr> {
-        match self {
-            LeftoverFailure::List(_) => None,
-            LeftoverFailure::Entry { file, .. } => Some(file),
-            LeftoverFailure::Open { file, .. } => Some(file),
-            LeftoverFailure::Remove { file, .. } => Some(file),
-        }
-    }
 }
 
 /// The leftovers of the image named `image` in `folder`, the folder it is in, listed through the handle. A folder
@@ -91,9 +74,10 @@ fn leftovers_among(
             Ok(Some(EntryKind::Symlink)) => {}
             Ok(Some(EntryKind::Directory)) => {}
             Ok(Some(EntryKind::Other)) => {}
-            // Removed since the listing: nothing runs it.
+            // Removed since the listing, or marked for it: nothing runs it.
             Ok(None) => {}
-            Err(error) => leftovers.failures.push(LeftoverFailure::Entry { file: name, error }),
+            Err(error) if util::dir::is_deleted(&error) => {}
+            Err(error) => leftovers.failures.push(LeftoverFailure::Entry(error)),
         }
     }
     leftovers
