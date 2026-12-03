@@ -337,11 +337,10 @@
          user, elevated or not, and any `hole` command. Windows Installer moves
          an image in use aside and leaves its process running from a deleted
          folder; Restart Manager closes the app only when it is on and the
-         person agrees. Elevated, to reach every session. Its waits are limited
-         to 30 s in all. Return="ignore": an app left running is untidy, not a
-         lockout, so the uninstall goes on. Not on an upgrade, where
-         the app relaunches itself on the new version and LaunchApp does not
-         run to start it again. -->
+         person agrees. Elevated, to reach every session. Return="ignore": an
+         app left running is untidy, not a lockout, so the uninstall goes on.
+         Not on an upgrade, where the app relaunches itself on the new version
+         and LaunchApp does not run to start it again. -->
     <CustomAction
       Id="EndProcesses"
       FileRef="hole.exe"

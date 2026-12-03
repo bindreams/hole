@@ -204,9 +204,8 @@ def test_sequence_uninstall_order(decompiled_tree: ET.ElementTree) -> None:
     runs against a dead bridge (an out-of-process clear under a live one
     desyncs its cover posture). PathRemove trails the release because
     BridgeRelease is Return='check' and PathRemove has no rollback partner.
-    EndProcesses ends the app after the service is gone and before the files
-    go. BridgeUninstallRollback leads, because a rollback
-    action is scripted before the deferred action it undoes.
+    BridgeUninstallRollback leads, because a rollback action is scripted before
+    the deferred action it undoes.
     """
     entries = _get_decompiled_sequence_map(decompiled_tree)
 
