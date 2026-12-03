@@ -591,11 +591,7 @@ def test_bridge_release_follows_the_service_teardown(package: ET.Element) -> Non
 
 
 def test_uninstall_ends_every_process_running_hole_exe(package: ET.Element) -> None:
-    """No `hole.exe` outlives an uninstall: Windows Installer leaves a process whose image it removes running.
-
-    It runs elevated, to reach the app of every signed-in user, and after the release, so an uninstall the release
-    aborts leaves the app running. A failure to end one is untidy, not a lockout, so it never blocks the uninstall.
-    """
+    """No `hole.exe` outlives an uninstall: Windows Installer leaves a process whose image it removes running."""
     ca = _ca_map(package).get("EndProcesses")
     assert ca is not None, "EndProcesses CA must exist so the uninstall ends the app"
     assert ca.get("FileRef") == "hole.exe", "it must run the hole.exe whose processes it ends"
