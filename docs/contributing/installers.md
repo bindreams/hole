@@ -41,6 +41,11 @@ as LocalSystem, after `EndProcesses`) deletes both values from HKLM and from eve
 holds the hive of each signed-in account. An upgrade skips it, so the setting survives. An uninstall that rolls back after
 it, because the person cancelled it or a later step failed, leaves Hole installed with Start at Login off.
 
+An account that turned Start at Login on and was signed out during the uninstall keeps its entry, naming
+`C:\Program Files\hole\bin\hole.exe` (or the folder Hole was installed to): its hive is a file in a folder that account
+owns, and is not loaded. At that account's sign-in Windows then starts nothing and shows nothing. The Startup apps page
+of Task Manager lists the entry as "Program" and can switch it off.
+
 ### The install, E2E and uninstall run
 
 CI's installer lane installs the MSI, drives the installed app through WebDriver, uninstalls it and checks nothing is
