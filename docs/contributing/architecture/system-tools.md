@@ -14,9 +14,9 @@ A bare name run as root would run whatever a lower-privileged user put at the fr
 
 Every OS tool is a variant of `util::system_tool::SystemTool` ({src}`crates/util/src/system_tool.rs`), with one enum per
 platform: the macOS tools (`route`, `ifconfig`, `pfctl`, `networksetup` and the rest of that enum) at fixed absolute paths in
-SIP-protected locations, and the Windows tools (`route`, `netsh`, `net`) under the directory `GetSystemDirectoryW`
-reports, never an assumed `C:\Windows`. `SystemTool::command()` is the only way to build a `Command` for one, and its program
-is always an absolute path.
+SIP-protected locations, and the Windows tools (`route`, `netsh`, `net`, `reg`) under the directory
+`GetSystemDirectoryW` reports, never an assumed `C:\Windows`. `SystemTool::command()` is the only way to build a `Command` for
+one, and its program is always an absolute path.
 
 If the system directory cannot be read, `path()` and `command()` return the error rather than falling back to a bare name,
 and the caller carries it as its spawn error (`CommandFailure::Spawn`, or the `io::Error` it already returns). A best-effort

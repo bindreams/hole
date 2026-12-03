@@ -1,6 +1,8 @@
 //! Every root here is a scratch key: these tests delete values, and the real roots are the machine's own.
 
-use windows_registry::{Key, Type};
+use garter::tracing_test::captured;
+use windows::Win32::System::Registry::KEY_ENUMERATE_SUB_KEYS;
+use windows_registry::{Key, Type, CURRENT_USER};
 
 use super::*;
 use crate::test_support::registry_scratch::ScratchKey;
@@ -15,6 +17,9 @@ const APPROVED: [u8; 12] = [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 const NO_SET_VALUE: &str = "D:(D;;0x2;;;WD)(A;;KA;;;WD)";
 /// A DACL that refuses `KEY_READ` to everyone.
 const NO_READ: &str = "D:(D;;KR;;;WD)(A;;KA;;;WD)";
+
+/// A DACL that gives everyone every right.
+const ALL_ACCESS: &str = "D:(A;;KA;;;WD)";
 
 const AREA: &str = "autostart-entries";
 
@@ -138,6 +143,29 @@ fn a_value_of_another_type_is_still_deleted() {
     );
 }
 
+#[skuld::test]
+fn a_root_deleted_after_it_was_opened_is_missed_as_gone() {
+    let (scratch, key) = root("deleted");
+    CURRENT_USER.remove_tree(scratch.path()).expect("delete the root");
+
+    let missed = remove_from_root(&key, NAME).missed("HKU");
+
+    assert_eq!(missed.len(), 2, "{missed:?}");
+    assert!(missed.iter().all(Missed::gone), "{missed:?}");
+}
+
+#[skuld::test]
+fn a_denied_path_is_not_missed_as_gone() {
+    let (scratch, key) = root("denied-not-gone");
+    let run = scratch.child(RUN_KEY);
+    run.set_dacl(NO_SET_VALUE);
+
+    let missed = remove_from_root(&key, NAME).missed("HKU");
+
+    assert_eq!(missed.len(), 1, "{missed:?}");
+    assert!(!missed[0].gone(), "{missed:?}");
+}
+
 // Every root ----------------------------------------------------------------------------------------------------------
 
 /// The machine's root and the key the hives are under, as scratch keys.
@@ -178,7 +206,7 @@ impl Roots {
         self.remove_listing(|| subkey_names(&self.users))
     }
 
-    fn remove_listing(&self, list: impl FnMut() -> io::Result<SubkeyPass>) -> Result<Summary, RemoveError> {
+    fn remove_listing(&self, list: impl FnMut() -> SubkeyPass) -> Result<Summary, RemoveError> {
         remove_under(&self.machine, &self.users, NAME, list)
     }
 }
@@ -188,7 +216,7 @@ fn places(error: &RemoveError) -> Vec<String> {
     let place = |missed: &Missed| match missed {
         Missed::Value { key, .. } => key.clone(),
         Missed::Hive { hive, .. } => hive.clone(),
-        Missed::UserList(_) | Missed::UserListCut => missed.to_string(),
+        Missed::UserListCut => missed.to_string(),
     };
     error.missed.iter().map(place).collect()
 }
@@ -317,11 +345,11 @@ fn a_list_that_cannot_be_read_is_named_and_the_machine_is_cleaned() {
     enable(&roots.machine);
 
     let error = roots
-        .remove_listing(|| Err(io::ErrorKind::PermissionDenied.into()))
+        .remove_listing(|| SubkeyPass::cut([]))
         .expect_err("the hives are unknown");
 
     assert!(clean(&roots.machine));
-    assert!(matches!(error.missed.as_slice(), [Missed::UserList(_)]), "{error:?}");
+    assert!(matches!(error.missed.as_slice(), [Missed::UserListCut]), "{error:?}");
     assert_eq!(error.summary, Summary { roots: 1, removed: 2 });
 }
 
@@ -331,7 +359,7 @@ fn a_cut_list_is_named_and_the_hives_it_holds_are_cleaned() {
     let hive = roots.load("S-1-5-21-1");
 
     let error = roots
-        .remove_listing(|| Ok(SubkeyPass::cut(["S-1-5-21-1"])))
+        .remove_listing(|| SubkeyPass::cut(["S-1-5-21-1"]))
         .expect_err("a hive may be past the cut");
 
     assert!(clean(&hive));
@@ -340,10 +368,158 @@ fn a_cut_list_is_named_and_the_hives_it_holds_are_cleaned() {
 }
 
 #[skuld::test]
+fn a_hive_that_is_gone_when_it_is_visited_and_not_listed_again_is_no_miss() {
+    let roots = Roots::new("signed-out");
+    roots.load("S-1-5-21-1");
+    let mut listed = 0;
+
+    let summary = roots
+        .remove_listing(|| {
+            let pass = subkey_names(&roots.users);
+            listed += 1;
+            if listed == 1 {
+                roots.unload("S-1-5-21-1");
+            }
+            pass
+        })
+        .expect("the account signed out");
+
+    assert_eq!(summary, Summary { roots: 2, removed: 0 });
+}
+
+#[skuld::test]
+fn a_hive_that_failed_and_then_is_gone_when_it_is_visited_is_no_miss() {
+    let roots = Roots::new("failed-then-gone");
+    roots.load("S-1-5-21-1");
+    let closed = roots.users_scratch.child("S-1-5-21-1");
+    closed.set_dacl(NO_READ);
+    let mut listed = 0;
+
+    let summary = roots
+        .remove_listing(|| {
+            let pass = subkey_names(&roots.users);
+            listed += 1;
+            if listed == 2 {
+                closed.set_dacl(ALL_ACCESS);
+                roots.unload("S-1-5-21-1");
+            }
+            pass
+        })
+        .expect("the account signed out");
+
+    assert_eq!(listed, 3, "the second list still named the hive");
+    assert_eq!(summary, Summary { roots: 2, removed: 0 });
+}
+
+#[skuld::test]
+fn a_hive_that_failed_and_is_not_listed_again_stays_a_miss() {
+    let roots = Roots::new("failed-then-unlisted");
+    roots.load("S-1-5-21-1");
+    let closed = roots.users_scratch.child("S-1-5-21-1");
+    closed.set_dacl(NO_READ);
+    let mut listed = 0;
+
+    let error = roots
+        .remove_listing(|| {
+            listed += 1;
+            if listed == 2 {
+                closed.set_dacl(ALL_ACCESS);
+                roots.unload("S-1-5-21-1");
+            }
+            subkey_names(&roots.users)
+        })
+        .expect_err("the hive was there and could not be opened");
+
+    assert_eq!(places(&error), [r"HKU\S-1-5-21-1"]);
+}
+
+#[skuld::test]
+fn a_hive_that_is_gone_stays_a_miss_when_the_last_list_was_cut_short() {
+    let roots = Roots::new("gone-cut");
+    let mut lists = vec![SubkeyPass::cut([]), SubkeyPass::cut(["S-1-5-21-1"])];
+
+    let error = roots
+        .remove_listing(|| lists.pop().expect("a stated list"))
+        .expect_err("the hive may be past the cut");
+
+    assert_eq!(
+        places(&error),
+        [r"HKU\S-1-5-21-1".to_owned(), Missed::UserListCut.to_string()]
+    );
+    assert!(lists.is_empty(), "both lists were read");
+}
+
+#[skuld::test]
+fn a_hive_that_is_still_listed_but_not_there_is_a_miss_and_the_pass_ends() {
+    let roots = Roots::new("listed-gone");
+    let mut lists = vec![SubkeyPass::whole(["S-1-5-21-1"]), SubkeyPass::whole(["S-1-5-21-1"])];
+
+    let error = roots
+        .remove_listing(|| lists.pop().expect("the pass ends on the second list"))
+        .expect_err("a listed hive was not reached");
+
+    assert_eq!(places(&error), [r"HKU\S-1-5-21-1"]);
+    assert!(lists.is_empty(), "both lists were read");
+}
+
+#[skuld::test]
+fn the_hives_of_a_key_that_cannot_be_watched_are_cleaned_and_the_list_is_named() {
+    let roots = Roots::new("unwatched");
+    let hive = roots.load("S-1-5-21-1");
+    let unwatched = CURRENT_USER
+        .options()
+        .access(KEY_ENUMERATE_SUB_KEYS.0)
+        .open(roots.users_scratch.path())
+        .expect("open to list only");
+
+    let error = roots
+        .remove_listing(|| subkey_names(&unwatched))
+        .expect_err("a hive may have been passed over");
+
+    assert!(clean(&hive));
+    assert_eq!(places(&error), [Missed::UserListCut.to_string()]);
+    assert_eq!(error.summary, Summary { roots: 2, removed: 2 });
+}
+
+#[skuld::test]
+fn a_cut_list_is_warned_of_once() {
+    let roots = Roots::new("one-warning");
+    roots.load("S-1-5-21-1");
+    let mut listed = 0;
+
+    let log = captured(|| {
+        let _ = roots.remove_listing(|| {
+            listed += 1;
+            SubkeyPass::cut(["S-1-5-21-1"])
+        });
+    });
+
+    assert_eq!(listed, 2, "the first list names a new hive, so there is a second");
+    assert_eq!(log.matches("WARN").count(), 1, "{log}");
+}
+
+#[skuld::test]
+fn a_cut_list_that_a_whole_one_followed_is_not_warned_of() {
+    let roots = Roots::new("no-warning");
+    roots.load("S-1-5-21-1");
+    let mut lists = vec![SubkeyPass::whole(["S-1-5-21-1"]), SubkeyPass::cut(["S-1-5-21-1"])];
+
+    let log = captured(|| {
+        let summary = roots
+            .remove_listing(|| lists.pop().expect("a stated list"))
+            .expect("the last list was whole");
+        assert_eq!(summary, Summary { roots: 2, removed: 2 });
+    });
+
+    assert!(!log.contains("WARN"), "{log}");
+    assert!(lists.is_empty(), "both lists were read");
+}
+
+#[skuld::test]
 fn a_failure_reads_as_one_sentence() {
     let denied = Error::from_hresult(windows::core::HRESULT(0x8007_0005_u32 as i32));
     let expected = format!(
-        r"deleted 3 start-on-login values from 4 registry roots; others may remain: HKLM\Run: {denied}; the hives under HKU could not be listed: no luck; the list of the hives under HKU was cut short"
+        r"deleted 3 start-on-login values from 4 registry roots; others may remain: HKLM\Run: {denied}; HKU\S-1-5-21-1: {denied}; the list of the hives under HKU may be incomplete"
     );
 
     let error = RemoveError {
@@ -351,9 +527,12 @@ fn a_failure_reads_as_one_sentence() {
         missed: vec![
             Missed::Value {
                 key: r"HKLM\Run".into(),
+                error: denied.clone(),
+            },
+            Missed::Hive {
+                hive: r"HKU\S-1-5-21-1".into(),
                 error: denied,
             },
-            Missed::UserList(io::Error::other("no luck")),
             Missed::UserListCut,
         ],
     };

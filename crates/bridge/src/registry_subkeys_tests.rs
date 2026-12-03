@@ -26,6 +26,16 @@ impl SubkeyPass {
                 index: N as u32,
                 error: "a stated error".to_owned(),
             },
+            unwatched: None,
+        }
+    }
+
+    /// A pass that read `names` to the end.
+    pub(crate) fn whole<const N: usize>(names: [&str; N]) -> Self {
+        Self {
+            names: names.map(str::to_owned).to_vec(),
+            end: EnumEnd::Exhausted,
+            unwatched: None,
         }
     }
 }
@@ -145,6 +155,7 @@ fn pass(end: EnumEnd) -> SubkeyPass {
     SubkeyPass {
         names: vec!["S-1-5-18".to_owned()],
         end,
+        unwatched: None,
     }
 }
 
@@ -200,6 +211,26 @@ fn a_stopped_pass_gives_its_names_and_warns_with_its_cause_and_the_callers_conse
     }
 }
 
+#[skuld::test]
+fn a_stopped_pass_of_an_unwatched_key_warns_of_both() {
+    let (log, _g) = capture();
+
+    let subkeys = SubkeyPass {
+        unwatched: Some(std::io::Error::other("no watch")),
+        ..pass(EnumEnd::Stopped {
+            index: 1,
+            error: "ERROR_KEY_DELETED".into(),
+        })
+    }
+    .disclose("HKU", "the caller's consequence");
+
+    assert!(!subkeys.whole);
+    let out = log.snapshot();
+    for wanted in ["ERROR_KEY_DELETED", "no watch"] {
+        assert!(out.contains(wanted), "a warning carries {wanted}: {out}");
+    }
+}
+
 #[cfg(target_os = "windows")]
 #[skuld::test]
 fn the_enum_status_constants_are_the_win32_ones() {
@@ -215,8 +246,8 @@ fn the_enum_status_constants_are_the_win32_ones() {
 // The live registry ---------------------------------------------------------------------------------------------------
 
 #[cfg(target_os = "windows")]
-fn names(pass: std::io::Result<SubkeyPass>) -> Vec<String> {
-    pass.expect("watch the key").disclose("the scratch key", "").names
+fn names(pass: SubkeyPass) -> Vec<String> {
+    pass.disclose("the scratch key", "").names
 }
 
 #[cfg(target_os = "windows")]
@@ -233,8 +264,10 @@ fn scratch_with_children(test: &str) -> (crate::test_support::registry_scratch::
 fn the_real_pass_reads_every_subkey() {
     let (_scratch, key) = scratch_with_children("every");
 
-    assert_eq!(subkey_names(&key).expect("watch the key").end, EnumEnd::Exhausted);
-    assert_eq!(names(subkey_names(&key)), ["a", "b", "c"]);
+    let subkeys = subkey_names(&key).disclose("the scratch key", "");
+
+    assert!(subkeys.whole);
+    assert_eq!(subkeys.names, ["a", "b", "c"]);
 }
 
 #[cfg(target_os = "windows")]
@@ -298,5 +331,34 @@ fn the_real_pass_reads_the_hives_that_are_always_loaded() {
 
     for wanted in [".DEFAULT", "S-1-5-18"] {
         assert!(hives.iter().any(|n| n == wanted), "{wanted} is among {hives:?}");
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn a_key_that_cannot_be_watched_gives_its_names_as_a_list_cut_short() {
+    use windows::Win32::System::Registry::KEY_ENUMERATE_SUB_KEYS;
+
+    // RegNotifyChangeKeyValue refuses a key that is not open for KEY_NOTIFY.
+    let (scratch, _key) = scratch_with_children("unwatched");
+    let key = windows_registry::CURRENT_USER
+        .options()
+        .access(KEY_ENUMERATE_SUB_KEYS.0)
+        .open(scratch.path())
+        .expect("open to list only");
+    let (log, _g) = capture();
+
+    let subkeys = subkey_names(&key).disclose("HKU", "the caller's consequence");
+
+    assert_eq!(
+        subkeys,
+        Subkeys {
+            names: ["a", "b", "c"].map(str::to_owned).to_vec(),
+            whole: false
+        }
+    );
+    let out = log.snapshot();
+    for wanted in ["WARN", "key=\"HKU\"", "the caller's consequence"] {
+        assert!(out.contains(wanted), "the warning carries {wanted}: {out}");
     }
 }

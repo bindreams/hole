@@ -108,22 +108,19 @@ fn resolve_entry(raw: Result<String, String>, expand: impl FnOnce(&str) -> std::
 /// An individual entry that cannot be resolved warns and is skipped rather
 /// than propagated: one unreadable profile must not blind the probe to the
 /// rest. A pass that ends early warns the same way and keeps what it read. Only
-/// a failure to open or watch `ProfileList` itself is propagated — that is the
-/// case where the probe knows nothing at all, and the caller has to say so out
-/// loud instead of reporting an empty peer set that reads like "no other
-/// bridges".
+/// a failure to open `ProfileList` itself is propagated — that is the case where
+/// the probe knows nothing at all, and the caller has to say so out loud instead
+/// of reporting an empty peer set that reads like "no other bridges".
 #[cfg(target_os = "windows")]
 pub fn profile_dirs() -> std::io::Result<Vec<PathBuf>> {
     let list = windows_registry::LOCAL_MACHINE
         .open(PROFILE_LIST)
         .map_err(|e| std::io::Error::other(format!("could not open HKLM\\{PROFILE_LIST}: {e}")))?;
 
-    let sids = crate::registry_subkeys::subkey_names(&list)
-        .map_err(|e| std::io::Error::other(format!("could not watch HKLM\\{PROFILE_LIST}: {e}")))?
-        .disclose(
-            &format!("HKLM\\{PROFILE_LIST}"),
-            "a bridge running under an account the pass did not read would not be seen by the liveness probe",
-        );
+    let sids = crate::registry_subkeys::subkey_names(&list).disclose(
+        &format!("HKLM\\{PROFILE_LIST}"),
+        "a bridge running under an account the pass did not read would not be seen by the liveness probe",
+    );
 
     let mut dirs = Vec::new();
     for sid in sids.names {

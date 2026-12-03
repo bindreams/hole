@@ -8,14 +8,14 @@
 //! at either path; following it, the pass deletes a value named `<name>` in the key the link names, and nothing else.
 
 use std::collections::BTreeMap;
-use std::io;
 
 use windows::core::Error;
+use windows::Win32::Foundation::ERROR_KEY_DELETED;
 use windows::Win32::System::Registry::KEY_SET_VALUE;
 use windows_registry::{Key, LOCAL_MACHINE, USERS};
 
 use crate::disable_record::missing;
-use crate::registry_subkeys::{subkey_names, SubkeyPass};
+use crate::registry_subkeys::{disclose_last, subkey_names, SubkeyPass};
 
 /// Where the plugin registers a program to start at sign-in, under HKLM or a user's hive.
 pub const RUN_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
@@ -75,7 +75,7 @@ fn remove_value(root: &Key, path: &str, name: &str) -> windows::core::Result<boo
 /// What one pass deleted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Summary {
-    /// Roots visited: HKLM and each hive.
+    /// Roots visited: HKLM and each hive, one that was gone by its visit included.
     pub roots: usize,
     /// Values deleted, of both kinds.
     pub removed: usize,
@@ -95,10 +95,24 @@ pub enum Missed {
     Value { key: String, error: Error },
     /// The hive could not be opened.
     Hive { hive: String, error: Error },
-    /// `HKEY_USERS` could not be read: a hive that only this reading would name was not visited.
-    UserList(io::Error),
-    /// The reading of `HKEY_USERS` was cut short (logged with its cause): a hive past that point was not visited.
+    /// The list of the hives may lack some (logged with the cause): those were not visited.
     UserListCut,
+}
+
+impl Missed {
+    /// Whether the hive was no longer loaded when its visit failed.
+    fn gone(&self) -> bool {
+        match self {
+            Missed::Value { error, .. } => gone(error),
+            Missed::Hive { error, .. } => gone(error),
+            Missed::UserListCut => false,
+        }
+    }
+}
+
+/// Whether `error` says the key is not there, or went away after it was opened (`ERROR_KEY_DELETED`).
+fn gone(error: &Error) -> bool {
+    missing(error) || error.code() == ERROR_KEY_DELETED.to_hresult()
 }
 
 impl std::fmt::Display for Missed {
@@ -106,8 +120,7 @@ impl std::fmt::Display for Missed {
         match self {
             Missed::Value { key, error } => write!(f, "{key}: {error}"),
             Missed::Hive { hive, error } => write!(f, "{hive}: {error}"),
-            Missed::UserList(error) => write!(f, "the hives under HKU could not be listed: {error}"),
-            Missed::UserListCut => f.write_str("the list of the hives under HKU was cut short"),
+            Missed::UserListCut => f.write_str("the list of the hives under HKU may be incomplete"),
         }
     }
 }
@@ -135,33 +148,28 @@ impl std::error::Error for RemoveError {}
 
 /// Delete `name` from the root `machine` and from each hive under `users` that `list` names. `list` is asked until it
 /// names no hive the pass has not visited, so one that is loaded while the pass works is visited too. A hive whose
-/// visit failed is visited again when it is listed again.
+/// visit failed is visited again when it is listed again. One that is gone when it is visited, and that the last list
+/// no longer names, is a signed-out account's and no miss.
 fn remove_under(
     machine: &Key,
     users: &Key,
     name: &str,
-    mut list: impl FnMut() -> io::Result<SubkeyPass>,
+    list: impl FnMut() -> SubkeyPass,
 ) -> Result<Summary, RemoveError> {
     let removal = remove_from_root(machine, name);
     let mut removed = removal.removed;
     let mut missed = removal.missed("HKLM");
     // By hive visited: what its last visit missed.
     let mut hives: BTreeMap<String, Vec<Missed>> = BTreeMap::new();
-    let list_missed = loop {
-        let subkeys = match list() {
-            Ok(pass) => pass.disclose(
-                "HKU",
-                "start-on-login values in a hive the pass did not read are not deleted",
-            ),
-            Err(error) => break Some(Missed::UserList(error)),
-        };
-        let mut found_another = false;
-        for hive in subkeys.names {
-            if hives.get(&hive).is_some_and(Vec::is_empty) {
+    let visit_unvisited = |listed: &[String]| {
+        let mut list_again = false;
+        for hive in listed {
+            let before = hives.get(hive);
+            if before.is_some_and(Vec::is_empty) {
                 continue;
             }
             let label = format!(r"HKU\{hive}");
-            let hive_missed = match users.open(&hive) {
+            let hive_missed = match users.open(hive) {
                 Ok(root) => {
                     let removal = remove_from_root(&root, name);
                     removed += removal.removed;
@@ -169,28 +177,50 @@ fn remove_under(
                 }
                 Err(error) => vec![Missed::Hive { hive: label, error }],
             };
-            found_another |= hives.insert(hive, hive_missed).is_none();
+            list_again |= match before {
+                None => true,
+                // It went away after it was listed.
+                Some(before) => is_gone(&hive_missed) && !is_gone(before),
+            };
+            hives.insert(hive.clone(), hive_missed);
         }
-        if !found_another {
-            break (!subkeys.whole).then_some(Missed::UserListCut);
-        }
+        list_again
     };
+    let last = disclose_last(
+        "HKU",
+        "start-on-login values in a hive the pass did not read are not deleted",
+        list,
+        visit_unvisited,
+    );
+    if last.whole {
+        for (hive, hive_missed) in &mut hives {
+            if !last.names.contains(hive) {
+                hive_missed.retain(|missed| !missed.gone());
+            }
+        }
+    }
     let summary = Summary {
         roots: 1 + hives.len(),
         removed,
     };
     missed.extend(hives.into_values().flatten());
-    missed.extend(list_missed);
+    if !last.whole {
+        missed.push(Missed::UserListCut);
+    }
     match missed.is_empty() {
         true => Ok(summary),
         false => Err(RemoveError { summary, missed }),
     }
 }
 
+fn is_gone(hive_missed: &[Missed]) -> bool {
+    hive_missed.iter().any(Missed::gone)
+}
+
 /// Delete Hole's start-on-login values, `name` under `Run` and `StartupApproved\Run`, from HKLM and from every hive
 /// loaded under `HKEY_USERS`. An account whose hive is not loaded (signed out) is not reached.
 ///
-/// `Err` when any root could not be cleaned or listed; every other root is still visited.
+/// `Err` when a root could not be cleaned, or the list of the hives may lack some; every other root is still visited.
 pub fn remove_autostart_entries(name: &str) -> Result<Summary, RemoveError> {
     remove_under(LOCAL_MACHINE, USERS, name, || subkey_names(USERS))
 }

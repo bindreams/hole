@@ -65,13 +65,15 @@ enum EnumEnd {
     Stopped { index: u32, error: String },
 }
 
-/// The names one pass read, and how it ended. The names come out only through
-/// [`SubkeyPass::disclose`].
-#[derive(Debug, PartialEq, Eq)]
+/// The names one pass read, and what it may have missed. The names come out
+/// only with their disclosure: [`SubkeyPass::disclose`], [`disclose_last`].
+#[derive(Debug)]
 #[must_use = "a pass may be cut short: `disclose` it"]
 pub(crate) struct SubkeyPass {
     names: Vec<String>,
     end: EnumEnd,
+    /// Why nobody can say whether the key changed while the pass ran.
+    unwatched: Option<std::io::Error>,
 }
 
 /// The names of a disclosed [`SubkeyPass`].
@@ -79,7 +81,8 @@ pub(crate) struct SubkeyPass {
 #[must_use]
 pub(crate) struct Subkeys {
     pub(crate) names: Vec<String>,
-    /// Whether the pass reached end-of-list. `false` has already been warned of.
+    /// Whether the pass reached end-of-list over a key known not to have
+    /// changed. `false` has already been warned of.
     pub(crate) whole: bool,
 }
 
@@ -90,7 +93,7 @@ impl SubkeyPass {
     /// `warn!`, not `debug!`: the bridge's default filter is a global `info`,
     /// and both callers run inside an uninstall.
     pub(crate) fn disclose(self, key: &str, consequence: &str) -> Subkeys {
-        let whole = match self.end {
+        let ended = match self.end {
             EnumEnd::Exhausted => true,
             EnumEnd::Stopped { index, error } => {
                 tracing::warn!(
@@ -103,9 +106,35 @@ impl SubkeyPass {
                 false
             }
         };
+        if let Some(error) = &self.unwatched {
+            tracing::warn!(
+                key,
+                error = %error,
+                consequence,
+                "a registry key could not be watched, so a subkey may have been passed over"
+            );
+        }
         Subkeys {
             names: self.names,
-            whole,
+            whole: ended && self.unwatched.is_none(),
+        }
+    }
+}
+
+/// Lists the subkeys of `key` until `act`, handed the names, asks for no other
+/// list, and discloses that last list. One that another list followed misses
+/// nothing, so it is not warned of.
+#[cfg(target_os = "windows")]
+pub(crate) fn disclose_last(
+    key: &str,
+    consequence: &str,
+    mut list: impl FnMut() -> SubkeyPass,
+    mut act: impl FnMut(&[String]) -> bool,
+) -> Subkeys {
+    loop {
+        let pass = list();
+        if !act(&pass.names) {
+            return pass.disclose(key, consequence);
         }
     }
 }
@@ -136,7 +165,11 @@ fn enumerate_subkeys(capacity: usize, mut read: impl FnMut(u32, usize) -> EnumAn
             EnumAnswer::Failed(error) => break EnumEnd::Stopped { index, error },
         }
     };
-    SubkeyPass { names, end }
+    SubkeyPass {
+        names,
+        end,
+        unwatched: None,
+    }
 }
 
 /// One `RegEnumKeyExW` call, classified.
@@ -181,23 +214,27 @@ const NAME_CAPACITY: usize = 256;
 /// with no limit, until `key` gained and lost no subkey while it ran. `key` is
 /// open for `KEY_NOTIFY` (`KEY_READ` includes it).
 ///
-/// `Err` when `key` cannot be watched; how the pass ended is in the result.
+/// A key that cannot be watched is read once, and its pass counts as cut short.
 #[cfg(target_os = "windows")]
-pub(crate) fn subkey_names(key: &windows_registry::Key) -> std::io::Result<SubkeyPass> {
+pub(crate) fn subkey_names(key: &windows_registry::Key) -> SubkeyPass {
     unchanged_pass(key, |index, capacity| read_subkey_name(key, index, capacity))
 }
 
 /// [`subkey_names`] over the reader it is handed.
 #[cfg(target_os = "windows")]
-fn unchanged_pass(
-    key: &windows_registry::Key,
-    mut read: impl FnMut(u32, usize) -> EnumAnswer,
-) -> std::io::Result<SubkeyPass> {
+fn unchanged_pass(key: &windows_registry::Key, mut read: impl FnMut(u32, usize) -> EnumAnswer) -> SubkeyPass {
     loop {
-        let watch = subkey_watch::SubkeyWatch::arm(key)?;
+        let watch = subkey_watch::SubkeyWatch::arm(key);
         let pass = enumerate_subkeys(NAME_CAPACITY, &mut read);
-        if !watch.changed()? {
-            return Ok(pass);
+        match watch.and_then(|watch| watch.changed()) {
+            Ok(true) => {}
+            Ok(false) => return pass,
+            Err(error) => {
+                return SubkeyPass {
+                    unwatched: Some(error),
+                    ..pass
+                }
+            }
         }
     }
 }
