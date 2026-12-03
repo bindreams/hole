@@ -975,40 +975,68 @@ def _directory(package: ET.Element, directory_id: str) -> tuple[ET.Element, str]
     raise AssertionError(f"<Directory Id='{directory_id}'> is not declared")
 
 
+def _rust_sources(folder: str) -> str:
+    """The text of every Rust source under `folder`, a path from the repo root, its tests left out."""
+    sources = sorted(p for p in (REPO_ROOT / folder).rglob("*.rs") if not p.stem.endswith("_tests"))
+    assert sources, f"no Rust source in {folder}"
+    return "\n".join(p.read_text(encoding="utf-8") for p in sources)
+
+
+def _released_archive_name() -> tuple[str, str]:
+    """What the Windows update archive's name has before its version and after it, from the xtask test that pins it."""
+    text = (REPO_ROOT / "xtask/src/stage_release_tests.rs").read_text(encoding="utf-8")
+    m = re.search(r'assert_eq!\(archive\.name, "([^"]*)1\.2\.3([^"]*-windows-[^"]*)"\)', text)
+    assert m is not None, "no test pins the name of the Windows update archive"
+    return m.group(1), m.group(2)
+
+
 def test_uninstall_deletes_every_file_an_update_left(package: ET.Element) -> None:
-    """Exactly these names: what an update renames aside from each bundled file, whatever its version, and each bundled
-    file it unpacked. Anything else in the folder is the person's and stays."""
+    """Exactly these names: what an update renames aside from each bundled file, each bundled file it unpacked, and the
+    archive it copied. A version starts with a number and a dot; a person's `NOTICES.md.old-backup` does not, and
+    stays. (`*.*.*` would match it: Windows reads `.*` at the end as "or nothing".)"""
     infix = _rust_string_constant("crates/bridge/src/cutover/os/windows.rs", "LEFTOVER_INFIX")
+    before, after = _released_archive_name()
     bundled = canonical_windows_bindir()
     rows = [(r.get("Directory"), r.get("Name"), r.get("On")) for r in _wix(package, "RemoveFile")]
     assert sorted(rows, key=str) == sorted(
         [
-            *(("UPDATELEFTOVERDIR", f"{name}{infix}*", "uninstall") for name in bundled),
+            *(("UPDATELEFTOVERDIR", f"{name}{infix}$(Major).*", "uninstall") for name in bundled),
             *(("UPDATESTAGINGDIR", name, "uninstall") for name in bundled),
+            ("UPDATEPAYLOADDIR", f"{before}$(Major).*{after}", "uninstall"),
         ],
         key=str,
     )
+    source = WXS_PATH.read_text(encoding="utf-8")
+    assert '<?define Majors = "0;1;2;3;4;5;6;7;8;9"?>' in source
+    assert set(re.findall(r"<\?foreach (.*?)\?>", source)) == {"Major in $(Majors)"}
 
 
 def test_update_leftover_folders_are_the_ones_an_update_writes(package: ET.Element) -> None:
     """`UPDATELEFTOVERDIR` is `BINDIR` itself (Name `.`), under a name of its own so that an upgrade can redirect it.
-    The staging folder is in it, under the name the update gives it."""
-    staging = _rust_string_constant("crates/bridge/src/cutover/extract.rs", "STAGING_NAME")
+    In it is each folder the update code names."""
     leftovers, parent = _directory(package, "UPDATELEFTOVERDIR")
     assert (leftovers.get("Name"), parent) == (".", "BINDIR")
-    folder, parent = _directory(package, "UPDATESTAGINGDIR")
-    assert (folder.get("Name"), parent) == (staging, "UPDATELEFTOVERDIR")
+    declared = {d.get("Id"): d.get("Name") for d in leftovers.findall("wix:Directory", NS)}
+    assert set(declared) == {"UPDATESTAGINGDIR", "UPDATEPAYLOADDIR"}
+    assert declared["UPDATESTAGINGDIR"] == _rust_string_constant("crates/bridge/src/cutover/extract.rs", "STAGING_NAME")
+    assert set(declared.values()) == set(re.findall(r'"(\.update-[^"]+)"', _rust_sources("crates/bridge/src/cutover")))
 
 
-def test_uninstall_deletes_the_install_folder_after_the_staging_folder(package: ET.Element) -> None:
-    """Windows Installer removes an emptied folder along with the last file in it. These folders empty later than that,
-    when the staging folder goes, so each needs a row."""
-    removed = [(r.get("Directory"), r.get("On")) for r in _wix(package, "RemoveFolder")]
-    assert removed[:3] == [
+def test_uninstall_deletes_each_folder_after_the_files_in_it(package: ET.Element) -> None:
+    """Windows Installer deletes an emptied folder along with the last file it installed there. These folders empty later
+    than that, so each needs a row. A row deletes only an empty folder, so it comes after every file row, and after
+    the rows of the folders in it."""
+    tags = {f"{{{NS['wix']}}}{tag}": tag for tag in ("RemoveFile", "RemoveFolder")}
+    rows = [(tags[e.tag], e.get("Directory"), e.get("On")) for e in package.iter() if e.tag in tags]
+    last_file = max((i for i, row in enumerate(rows) if row[0] == "RemoveFile"), default=-1)
+    ours = [(i, row[1], row[2]) for i, row in enumerate(rows) if row[0] == "RemoveFolder" and row[1] is not None]
+    assert [(directory, on) for _, directory, on in ours] == [
         ("UPDATESTAGINGDIR", "uninstall"),
+        ("UPDATEPAYLOADDIR", "uninstall"),
         ("BINDIR", "uninstall"),
         ("INSTALLFOLDER", "uninstall"),
-    ], removed
+    ], ours
+    assert all(i > last_file for i, _, _ in ours), rows
 
 
 def test_an_upgrade_leaves_the_update_leftovers_alone(package: ET.Element) -> None:

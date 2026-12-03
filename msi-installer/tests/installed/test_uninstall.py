@@ -38,6 +38,8 @@ from support import (
     SCRIPTS,
     STARTUP_APPROVED_ENABLED,
     STARTUP_APPROVED_RUN_KEY,
+    UPDATE_PAYLOAD,
+    UPDATE_STAGING,
     AutostartEntry,
     RestartManager,
     assert_custom_action_ran,
@@ -299,28 +301,33 @@ def test_uninstall_leaves_the_files_a_person_put_there(msi_path: Path, request: 
         the_test_uninstalls=True,
     ) as (product_code,):
         plant_update_leftovers()
-        staging = BIN_DIR / ".update-staging"
+        folders = [UPDATE_STAGING, UPDATE_PAYLOAD]
         # Some are close to the names an update writes, so an uninstall that deletes too much is seen.
         persons = [
             INSTALL_DIR / "notes.txt",
             BIN_DIR / "notes.txt",
             BIN_DIR / "notes.txt.old-0.0.1",
             BIN_DIR / "hole.exe.old",
+            BIN_DIR / "NOTICES.md.old-backup",
+            BIN_DIR / "NOTICES.md.old-mine",
+            BIN_DIR / "NOTICES.md.old-2024-backup",
             BIN_DIR / "myhole.exe.old-0.0.1",
-            staging / "notes.txt",
+            UPDATE_STAGING / "notes.txt",
+            UPDATE_PAYLOAD / "notes.txt",
+            UPDATE_PAYLOAD / "hole-mine-windows-amd64.zip",
         ]
         for path in persons:
             path.write_bytes(b"a person's file")
         try:
             uninstall_msi(product_code, uninstall_log, RestartManager.OFF.properties)
 
-            expected = sorted(str(path.relative_to(INSTALL_DIR)) for path in [BIN_DIR, staging, *persons])
+            expected = sorted(str(path.relative_to(INSTALL_DIR)) for path in [BIN_DIR, *folders, *persons])
             assert install_folder_entries() == expected, install_folder_entries()
         finally:
             # The teardown checks that the install folder is gone. Anything else in it is the teardown's to report.
             for path in persons:
                 path.unlink(missing_ok=True)
-            for folder in (staging, BIN_DIR, INSTALL_DIR):
+            for folder in (*folders, BIN_DIR, INSTALL_DIR):
                 if folder.is_dir() and not any(folder.iterdir()):
                     folder.rmdir()
 

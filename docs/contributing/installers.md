@@ -60,14 +60,22 @@ entry as "Program", only switches it off.
 
 ### The files an in-place update leaves
 
-An in-place update writes two kinds of files into the `bin` folder: each old file, renamed to `<file>.old-<version>`, and
-the new files, unpacked into `.update-staging`. Some stay there: an old file that a process still runs cannot be deleted,
-and nothing deletes the `.update-staging` folder.
+An in-place update writes these into the `bin` folder:
+
+| Name                                               | What it is                                         | When it stays                                        |
+| -------------------------------------------------- | -------------------------------------------------- | ---------------------------------------------------- |
+| `<file>.old-<version>`                             | each old file, renamed                             | a process still runs it, or the update was cut short |
+| `.update-staging\<file>`                           | the new files, unpacked                            | the update failed or was cut short                   |
+| `.update-staging`                                  | the folder they are unpacked in                    | always                                               |
+| `.update-payload\hole-<version>-windows-amd64.zip` | the update archive, copied, in a folder of its own | the update was cut short, or could not delete it     |
 
 An uninstall deletes them. Windows Installer did not install these files, so `hole.wxs` lists their names in `RemoveFile`
-rows. They are deleted after `EndProcesses` has ended the processes that run them. Then `.update-staging`, `bin` and the
-install folder are deleted, each only if it is empty. A file with any other name stays. A test checks that the names in
-`hole.wxs` match the ones the update code uses.
+rows. They are deleted after `EndProcesses` has ended the processes that run them. Then `.update-staging`,
+`.update-payload`, `bin` and the install folder are deleted, each only if it is empty. A file with any other name stays.
+A test checks that the names in `hole.wxs` match the ones the update code uses.
+
+A row matches a version by its first number and dot: `NOTICES.md.old-0.*` to `NOTICES.md.old-9.*`. Windows Installer
+reads `.old-*.*.*` as `.old-*`, which would also delete a person's `NOTICES.md.old-backup`.
 
 An upgrade does not delete them, because the app may still be running one. The rows delete from the folder
 `UPDATELEFTOVERDIR`, and an upgrade points that at a folder that does not exist.
