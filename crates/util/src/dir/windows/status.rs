@@ -64,6 +64,11 @@ pub(in crate::dir) fn error_of(status: NTSTATUS) -> io::Error {
     WithNtStatus::wrap(io::Error::from_raw_os_error(code as i32), status.0 as u32)
 }
 
+/// The NTSTATUS the first error in [`crate::error::links`] of `err` names, if one does.
+pub fn nt_status(err: &(dyn std::error::Error + 'static)) -> Option<NTSTATUS> {
+    crate::error::find::<WithNtStatus>(err).map(|with| NTSTATUS(with.status as i32))
+}
+
 /// A read's open that fails with `STATUS_FILE_DELETED` or `STATUS_DELETE_PENDING` is `NotFound`, naming the status.
 /// `STATUS_FILE_DELETED`: a replace or delete has already taken the file the name still leads to.
 /// `STATUS_DELETE_PENDING`: a delete waits for the last handle, and the name leads to that going-away file until then.
@@ -72,14 +77,11 @@ pub(in crate::dir) fn error_of(status: NTSTATUS) -> io::Error {
 /// ([`crate::retry::is_file_contention`]) would take a gone file for a transient denial. An error with no status, or
 /// with another one, is returned as it is.
 pub(in crate::dir) fn open_error(err: io::Error) -> io::Error {
-    let gone = err
-        .get_ref()
-        .and_then(|inner| inner.downcast_ref::<WithNtStatus>())
-        .filter(|with| [STATUS_FILE_DELETED, STATUS_DELETE_PENDING].contains(&NTSTATUS(with.status as i32)))
-        .map(|with| with.status);
-    match gone {
-        Some(status) => WithNtStatus::wrap(io::ErrorKind::NotFound.into(), status),
-        None => err,
+    match nt_status(&err) {
+        Some(status @ (STATUS_FILE_DELETED | STATUS_DELETE_PENDING)) => {
+            WithNtStatus::wrap(io::ErrorKind::NotFound.into(), status.0 as u32)
+        }
+        Some(_) | None => err,
     }
 }
 

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 use tracing::{error, info, warn};
+use windows::Win32::Foundation::STATUS_CANNOT_DELETE;
 use windows_service::service::{
     ServiceAccess, ServiceAction, ServiceActionType, ServiceControlAccept, ServiceErrorControl, ServiceExitCode,
     ServiceFailureActions, ServiceFailureResetPeriod, ServiceInfo, ServiceStartType, ServiceState, ServiceStatus,
@@ -497,7 +498,8 @@ const LIVE_BINARY: &str = "hole.exe";
 /// the live binary aside and tries a best-effort delete, which fails while an old
 /// GUI/bridge still maps the inode; the next bridge start (once nothing maps it)
 /// removes the survivors. No delete cap — the set is bounded by the number of
-/// past updates. Returns what could not be read, or the failure to open the folder.
+/// past updates. Returns what could not be read or removed, other than a leftover a
+/// process still runs, or the failure to open the folder.
 pub(crate) fn sweep_old_binaries(install_dir: &Path) -> std::io::Result<Vec<LeftoverFailure>> {
     Ok(sweep_old_binaries_in(&util::dir::Dir::open(install_dir, false, None)?))
 }
@@ -508,13 +510,25 @@ fn sweep_old_binaries_in(folder: &util::dir::Dir) -> Vec<LeftoverFailure> {
         Ok(reader) => leftovers::leftovers_in(&reader, std::ffi::OsStr::new(LIVE_BINARY)),
         Err(error) => leftovers::Leftovers::unlisted(error),
     };
-    for name in old.names {
-        if let Err(e) = folder.unlink(&name) {
-            // Still mapped by a live process — expected; a later start retries.
-            tracing::debug!(error = &e as &dyn std::error::Error, file = ?name, "old-binary sweep: still mapped, deferring");
+    let mut failures = old.failures;
+    for file in old.names {
+        match folder.unlink(&file) {
+            Ok(()) => {}
+            // Removed since the listing.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            // Still mapped by a live process: expected, and a later start retries. The Win32 code of this status is a
+            // denied delete's too.
+            Err(error) if util::dir::nt_status(&error) == Some(STATUS_CANNOT_DELETE) => {
+                tracing::debug!(
+                    error = &error as &dyn std::error::Error,
+                    ?file,
+                    "old-binary sweep: still mapped, deferring"
+                );
+            }
+            Err(error) => failures.push(LeftoverFailure::Remove { file, error }),
         }
     }
-    old.failures
+    failures
 }
 
 /// Resolve the install dir from `current_exe`, sweep its `hole.exe.old-*`
@@ -530,7 +544,7 @@ fn sweep_old_binaries_in_install_dir() {
     match sweep_old_binaries(&install_dir) {
         Ok(failures) => {
             for failure in &failures {
-                tracing::warn!(error = failure as &dyn std::error::Error, dir = %install_dir.display(), "old-binary sweep: skipped what could not be read");
+                tracing::warn!(error = failure as &dyn std::error::Error, dir = %install_dir.display(), "old-binary sweep: skipped what could not be read or removed");
             }
         }
         Err(error) => {

@@ -50,6 +50,7 @@ use super::{EntryKind, OpenFile, Refusal};
 mod link;
 use link::{Sid, Step};
 mod status;
+pub use status::nt_status;
 pub(in crate::dir) use status::read_to_end;
 
 /// Nothing on Windows depends on who is opening.

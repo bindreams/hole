@@ -9,7 +9,7 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::IO::OVERLAPPED;
 
-use crate::dir::{Dir, ReadDir};
+use crate::dir::{nt_status, Dir, ReadDir};
 use crate::retry::is_file_contention;
 
 fn put(dir: &tempfile::TempDir, name: &str, bytes: &[u8]) -> std::path::PathBuf {
@@ -57,6 +57,18 @@ fn read_of_a_file_held_without_sharing_names_the_ntstatus_of_the_open() {
     assert_eq!(err.kind(), std::fs::read(&path).unwrap_err().kind(), "{err:?}");
     // STATUS_SHARING_VIOLATION
     assert!(err.to_string().contains("NTSTATUS 0xC0000043"), "{err}");
+}
+
+/// A caller reads the status of a failed call, even one behind another error, and none of an error that has no status.
+#[skuld::test]
+fn nt_status_is_that_of_the_failed_call() {
+    use windows::Win32::Foundation::STATUS_OBJECT_NAME_NOT_FOUND;
+    let dir = tempfile::tempdir().unwrap();
+    let err = read(&dir, "absent").unwrap_err();
+
+    assert_eq!(nt_status(&err), Some(STATUS_OBJECT_NAME_NOT_FOUND), "{err:?}");
+    assert_eq!(nt_status(&io::Error::other(err)), Some(STATUS_OBJECT_NAME_NOT_FOUND));
+    assert_eq!(nt_status(&io::Error::from_raw_os_error(5)), None);
 }
 
 /// The outer error carries no OS code of its own: the code is the source's. Every reader of a code sees through

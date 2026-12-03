@@ -305,7 +305,6 @@ fn windows_writers() -> Vec<Writer> {
         run: |dir, _| {
             // The install folder is there before the bridge runs from it.
             std::fs::create_dir_all(dir)?;
-            // The sweep does not report a delete that failed, so check that a leftover nothing runs is gone.
             let leftover = dir.join("hole.exe.old-0.0.2");
             std::fs::write(&leftover, b"leftover")?;
             let failures = crate::platform::os::sweep_old_binaries(dir)?;

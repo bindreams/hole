@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::dacl::set_object_dacl;
 
 #[skuld::test]
 fn service_name_is_hole_bridge() {
@@ -142,6 +143,71 @@ fn sweep_old_binaries_removes_a_leftover_by_the_name_the_folder_lists() {
     std::fs::write(&old, b"x").unwrap();
     assert_no_sweep_failure(sweep_old_binaries(dir.path()));
     assert!(!old.exists(), "rename-away leftover must be swept");
+}
+
+/// A leftover a process still runs stays for a later start to sweep, which is no failure.
+#[skuld::test]
+fn the_sweep_leaves_a_leftover_that_is_still_running_and_does_not_report_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("hole.exe");
+    std::fs::copy(std::env::current_exe().expect("current_exe"), &image).unwrap();
+    let mut running = crate::test_support::reap_child::EchoChild::spawn_from(&image);
+    let old = dir.path().join("hole.exe.old-0.0.1");
+    std::fs::rename(&image, &old).unwrap();
+
+    let swept = sweep_old_binaries(dir.path());
+
+    assert!(old.exists(), "a leftover that is still running was removed");
+    assert!(running.release_and_wait().success());
+    assert_no_sweep_failure(swept);
+}
+
+/// Any other leftover the sweep cannot remove is reported, and the leftovers after it are removed. A denied delete has
+/// the Win32 code of a still running file.
+#[skuld::test]
+fn the_sweep_reports_a_leftover_it_may_not_remove_and_one_another_program_holds() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use windows::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, WRITE_DAC};
+
+    let dir = tempfile::tempdir().unwrap();
+    let [denied, held, free] = ["denied", "held", "zzz"].map(|version| {
+        let old = dir.path().join(format!("hole.exe.old-{version}"));
+        std::fs::write(&old, b"x").unwrap();
+        old
+    });
+    let [denied_file, folder] = [&denied, &dir.path().to_path_buf()].map(|path| {
+        std::fs::OpenOptions::new()
+            .access_mode(WRITE_DAC.0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(path)
+            .unwrap()
+    });
+    // Everything but `DELETE` on the file, and everything but `FILE_DELETE_CHILD` on its folder.
+    set_object_dacl(&denied_file, "D:(D;;0x10000;;;WD)(A;;FA;;;WD)");
+    set_object_dacl(&folder, "D:(D;;0x40;;;WD)(A;;FA;;;WD)");
+    let _held = util::dir::testing::held_without_sharing(&held);
+
+    let swept = util::dir::testing::as_unprivileged_thread(|| sweep_old_binaries(dir.path()));
+
+    set_object_dacl(&folder, "D:(A;;FA;;;WD)");
+    set_object_dacl(&denied_file, "D:(A;;FA;;;WD)");
+    let mut failures: Vec<_> = swept
+        .expect("the install folder opens")
+        .into_iter()
+        .map(|failure| match failure {
+            LeftoverFailure::Remove { file, error } => (file, util::error::raw_os_error(&error)),
+            other => panic!("{other}"),
+        })
+        .collect();
+    failures.sort();
+    assert_eq!(
+        failures,
+        [
+            ("hole.exe.old-denied".into(), Some(5)),
+            ("hole.exe.old-held".into(), Some(32))
+        ]
+    );
+    assert!(!free.exists(), "the leftover that could be removed must be swept");
 }
 
 /// The sweep removes in the folder it opened, and leaves a folder put at its path since.

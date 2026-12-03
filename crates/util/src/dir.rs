@@ -84,6 +84,8 @@ mod windows;
 #[cfg(windows)]
 use windows as platform;
 
+#[cfg(windows)]
+pub use platform::nt_status;
 pub use platform::Caller;
 pub use read_dir::ReadDir;
 
