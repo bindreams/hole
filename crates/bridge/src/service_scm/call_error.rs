@@ -78,8 +78,8 @@ impl Win32Call {
 
     /// Whether a failure of this call is the refusal to open a process, or to
     /// read what proves it is one of those wanted (its token, creation time or
-    /// image file). That belongs to no step of a retirement: the step that was
-    /// running only needed the process held.
+    /// image file): the step that was running only needed the process held, so
+    /// the failure belongs to no step.
     pub fn is_opening_a_process(self) -> bool {
         match self {
             Win32Call::OpenProcess => true,

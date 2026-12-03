@@ -501,8 +501,7 @@ pub(crate) fn sweep_old_binaries(install_dir: &Path) -> std::io::Result<Vec<Left
     Ok(sweep_old_binaries_in(&util::dir::Dir::open(install_dir, false, None)?))
 }
 
-/// [`sweep_old_binaries`] in `folder`, listed and removed from through its handle: a custom install folder can be one
-/// a user may change.
+/// [`sweep_old_binaries`] in `folder`, listed and removed from through its one handle.
 fn sweep_old_binaries_in(folder: &util::dir::Dir) -> Vec<LeftoverFailure> {
     let old = match folder.reader() {
         Ok(reader) => leftovers::leftovers_in(&reader, std::ffi::OsStr::new(LIVE_BINARY)),
@@ -521,8 +520,7 @@ fn sweep_old_binaries_in(folder: &util::dir::Dir) -> Vec<LeftoverFailure> {
 }
 
 /// Resolve the install dir from `current_exe`, sweep its `hole.exe.old-*`
-/// leftovers and log what the sweep could not do. Thin wrapper so the
-/// dir-scanning core (`sweep_old_binaries`) stays table-testable.
+/// leftovers and log what the sweep could not do.
 fn sweep_old_binaries_in_install_dir() {
     let Some(install_dir) = std::env::current_exe()
         .ok()

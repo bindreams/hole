@@ -15,8 +15,8 @@
 //! started before it runs on from the old file. So the files asked about are the image and every such leftover beside
 //! it ([`leftovers_in`]), named from the image file's long name however the image's path spells it.
 //!
-//! A custom install folder can be one a user may change, so the image and its leftovers are opened, and the leftovers
-//! listed, through one handle on the image's folder ([`ReadDir`]), never by path.
+//! The image and its leftovers are opened, and the leftovers listed, through one handle on the image's folder
+//! ([`ReadDir`]).
 //!
 //! A protected process is never Hole's, so one that may not be asked which file it runs is passed over.
 //!

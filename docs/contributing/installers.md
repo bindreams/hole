@@ -29,10 +29,9 @@ open is left alone. So is a protected process, such as an antimalware scanner re
 protected. So is the kernel's System process (pid 4), which Restart Manager can name for a file being copied or renamed.
 A service is never ended, and `EndProcesses` logs its process id. It is recognised by the service name Restart Manager
 reports, whatever type it gives the process: Defender's `MsMpEng.exe` has the type of a critical process.
-The image and its leftovers are opened, and the leftovers listed, through one handle on the image's folder, since a
-custom install folder can be one a user may change. A process Restart Manager names that cannot be opened or asked which file it runs, or that refuses to be
-ended and still runs once the others have exited, is left running, and `EndProcesses` logs it with its process id and
-fails once it has ended every other process, waited until each has exited and scanned again; the uninstall goes on.
+A process Restart Manager names that cannot be opened or asked which file it runs, or that refuses to be ended and
+still runs once the others have exited, is left running, and `EndProcesses` logs it with its process id and fails once
+it has ended every other process, waited until each has exited and scanned again; the uninstall goes on.
 `EndProcesses` also fails that way on leftovers it cannot find, open or ask Restart Manager about.
 A Hole started while its uninstall runs is not ended. `EndProcesses` has no
 rollback partner: an uninstall that rolls back after it does not restart the app, and the person starts it again. An

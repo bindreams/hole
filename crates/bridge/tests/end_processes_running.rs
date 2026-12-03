@@ -78,7 +78,7 @@ mod windows {
 
     /// The image path `child` reports, as the pass reads it.
     fn reported_image(child: &cosca::Child) -> PathBuf {
-        let pid = child.id().pid();
+        let pid = child.pid();
         // SAFETY: plain FFI call.
         let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.unwrap();
         let mut buffer = vec![0u16; 32768];

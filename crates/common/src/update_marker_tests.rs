@@ -574,8 +574,7 @@ fn the_msi_bridge_actions_log_to_the_service_log_dir() {
         );
         found += 1;
     }
-    // install, release-covers, uninstall, end-processes, and the rollback's install.
-    assert_eq!(found, 5, "the bridge actions that carry --log-dir");
+    assert_eq!(found, 5, "the MSI actions that carry --log-dir");
 }
 
 // The log directory is the user's to swap =============================================================================
