@@ -97,9 +97,10 @@
         <Directory Id="BINDIR" Name="bin">
           <!-- BINDIR again, under a name of its own so that an upgrade can redirect it (SetDirectory below). -->
           <Directory Id="UPDATELEFTOVERDIR" Name=".">
-            <!-- Where an in-place update copies its archive. It deletes the folder, unless it is cut short. -->
+            <!-- Where an in-place update copies its archive. It deletes the folder, unless it is cut short or the delete
+                 fails. -->
             <Directory Id="UPDATEPAYLOADDIR" Name=".update-payload" />
-            <!-- Where it unpacks the archive. The folder stays, empty, after the update. -->
+            <!-- Where it unpacks the archive. The folder stays after the update. -->
             <Directory Id="UPDATESTAGINGDIR" Name=".update-staging" />
           </Directory>
         </Directory>

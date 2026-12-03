@@ -975,11 +975,12 @@ def _directory(package: ET.Element, directory_id: str) -> tuple[ET.Element, str]
     raise AssertionError(f"<Directory Id='{directory_id}'> is not declared")
 
 
-def _rust_sources(folder: str) -> str:
-    """The text of every Rust source under `folder`, a path from the repo root, its tests left out."""
-    sources = sorted(p for p in (REPO_ROOT / folder).rglob("*.rs") if not p.stem.endswith("_tests"))
-    assert sources, f"no Rust source in {folder}"
-    return "\n".join(p.read_text(encoding="utf-8") for p in sources)
+def _rust_module_sources(module: str) -> str:
+    """The text of `<module>.rs` and of every Rust source under `<module>/`, its tests left out. `module` is a path from
+    the repo root."""
+    submodules = sorted(p for p in (REPO_ROOT / module).rglob("*.rs") if not p.stem.endswith("_tests"))
+    assert submodules, f"no Rust source in {module}"
+    return "\n".join(p.read_text(encoding="utf-8") for p in (REPO_ROOT / f"{module}.rs", *submodules))
 
 
 def _released_archive_name() -> tuple[str, str]:
@@ -1013,13 +1014,17 @@ def test_uninstall_deletes_every_file_an_update_left(package: ET.Element) -> Non
 
 def test_update_leftover_folders_are_the_ones_an_update_writes(package: ET.Element) -> None:
     """`UPDATELEFTOVERDIR` is `BINDIR` itself (Name `.`), under a name of its own so that an upgrade can redirect it.
-    In it is each folder the update code names."""
+    In it are the update code's two folders. A third one in that code fails this only if its name starts with
+    `.update-`."""
     leftovers, parent = _directory(package, "UPDATELEFTOVERDIR")
     assert (leftovers.get("Name"), parent) == (".", "BINDIR")
     declared = {d.get("Id"): d.get("Name") for d in leftovers.findall("wix:Directory", NS)}
     assert set(declared) == {"UPDATESTAGINGDIR", "UPDATEPAYLOADDIR"}
-    assert declared["UPDATESTAGINGDIR"] == _rust_string_constant("crates/bridge/src/cutover/extract.rs", "STAGING_NAME")
-    assert set(declared.values()) == set(re.findall(r'"(\.update-[^"]+)"', _rust_sources("crates/bridge/src/cutover")))
+    extract = "crates/bridge/src/cutover/extract.rs"
+    assert declared["UPDATESTAGINGDIR"] == _rust_string_constant(extract, "STAGING_NAME")
+    assert declared["UPDATEPAYLOADDIR"] == _rust_string_constant(extract, "PAYLOAD_NAME")
+    named = re.findall(r'"(\.update-[^"]+)"', _rust_module_sources("crates/bridge/src/cutover"))
+    assert set(declared.values()) == set(named)
 
 
 def test_uninstall_deletes_each_folder_after_the_files_in_it(package: ET.Element) -> None:

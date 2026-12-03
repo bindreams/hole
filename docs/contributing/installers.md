@@ -62,17 +62,21 @@ entry as "Program", only switches it off.
 
 An in-place update writes these into the `bin` folder:
 
-| Name                                               | What it is                                         | When it stays                                        |
-| -------------------------------------------------- | -------------------------------------------------- | ---------------------------------------------------- |
-| `<file>.old-<version>`                             | each old file, renamed                             | a process still runs it, or the update was cut short |
-| `.update-staging\<file>`                           | the new files, unpacked                            | the update failed or was cut short                   |
-| `.update-staging`                                  | the folder they are unpacked in                    | always                                               |
-| `.update-payload\hole-<version>-windows-amd64.zip` | the update archive, copied, in a folder of its own | the update was cut short, or could not delete it     |
+| Name                                               | What it is                                         | When it stays                                                                   |
+| -------------------------------------------------- | -------------------------------------------------- | ------------------------------------------------------------------------------- |
+| `<file>.old-<version>`                             | each old file, renamed                             | a process still runs it, or the update was cut short                            |
+| `.update-staging\<file>`                           | the new files, unpacked                            | the update failed or was cut short, or the installed MSI does not ship the file |
+| `.update-staging`                                  | the folder they are unpacked in                    | always                                                                          |
+| `.update-payload\hole-<version>-windows-amd64.zip` | the update archive, copied, in a folder of its own | the update was cut short, or could not delete it                                |
 
-An uninstall deletes them. Windows Installer did not install these files, so `hole.wxs` lists their names in `RemoveFile`
-rows. They are deleted after `EndProcesses` has ended the processes that run them. Then `.update-staging`,
-`.update-payload`, `bin` and the install folder are deleted, each only if it is empty. A test checks that the names in
-`hole.wxs` match the ones the update code uses.
+When the service starts, it deletes each `hole.exe.old-<version>` that no process runs. The renamed copies of the other
+files stay until Hole is uninstalled.
+
+An uninstall deletes them, except in two cases described below: a file the installed MSI does not ship, and an update to
+Hole 10.0.0 or later. Windows Installer did not install these files, so `hole.wxs` lists their names in `RemoveFile` rows.
+They are deleted after `EndProcesses` has ended the processes that run them. Then `.update-staging`, `.update-payload`,
+`bin` and the install folder are deleted, each only if it is empty. A test checks that the names in `hole.wxs` match the
+ones the update code uses.
 
 These names in the `bin` folder belong to Hole. An uninstall deletes a file that has one, whoever made it. A bundled file
 is one the MSI installs into `bin`, such as `NOTICES.md`.
@@ -84,7 +88,12 @@ is one the MSI installs into `bin`, such as `NOTICES.md`.
 | `.update-payload` | `hole-<digit>.<any text>-windows-amd64.zip`                           |
 
 For example, an uninstall deletes a person's `NOTICES.md.old-0.backup` and keeps their `NOTICES.md.old-backup`. A file
-with any other name stays, and so does the folder it is in.
+with any other name stays, and so does the folder it is in. The next update, however, deletes everything in
+`.update-staging` and `.update-payload`, whatever its name.
+
+A newer release can contain a file that the installed MSI does not ship. An update, successful or failed, leaves that file
+in `.update-staging` ([#1264](https://github.com/bindreams/hole/issues/1264)). An uninstall keeps the file and the folders
+it is in. They can be deleted by hand.
 
 Windows Installer patterns cannot spell out a version. It reads `.old-*.*.*` as `.old-*`, which would also delete
 `NOTICES.md.old-backup`, so `<digit>` is exactly one digit. An uninstall therefore keeps the `<file>.old-<version>` files

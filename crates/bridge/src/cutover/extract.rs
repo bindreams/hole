@@ -30,7 +30,7 @@ pub fn private_payload_dir(state_dir: &Path) -> io::Result<PathBuf> {
             .parent()
             .ok_or_else(|| io::Error::other("current_exe has no parent dir"))?
             .to_path_buf();
-        Ok(install_dir.join(".update-payload"))
+        Ok(install_dir.join(imp_windows::PAYLOAD_NAME))
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -129,6 +129,8 @@ mod imp_windows {
 
     use super::ExtractedImages;
 
+    /// Subdirectory of the install dir for the private payload copy.
+    pub(super) const PAYLOAD_NAME: &str = ".update-payload";
     /// Subdirectory where the unzipped payload lands.
     const STAGING_NAME: &str = ".update-staging";
     /// The binary used for the post-extract fail-closed presence check.
