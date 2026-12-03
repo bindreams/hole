@@ -86,12 +86,6 @@ pub(crate) struct Subkeys {
 }
 
 impl SubkeyPass {
-    /// Whether the pass reached end-of-list over a key known not to have changed.
-    #[cfg(target_os = "windows")]
-    fn is_whole(&self) -> bool {
-        self.end == EnumEnd::Exhausted && self.unwatched.is_none()
-    }
-
     /// The names the pass over `key` read, after a warning if it was cut short:
     /// `consequence` is what the caller misses for it.
     ///
@@ -127,19 +121,19 @@ impl SubkeyPass {
     }
 }
 
-/// Lists the subkeys of `key` until `act`, handed the names and whether the list
-/// is whole, asks for no other list, and discloses that last list. One that
-/// another list followed misses nothing, so it is not warned of.
+/// Lists the subkeys of `key` until `act`, handed the names, asks for no other
+/// list, and discloses that last list. One that another list followed misses
+/// nothing, so it is not warned of.
 #[cfg(target_os = "windows")]
 pub(crate) fn disclose_last(
     key: &str,
     consequence: &str,
     mut list: impl FnMut() -> SubkeyPass,
-    mut act: impl FnMut(&[String], bool) -> bool,
+    mut act: impl FnMut(&[String]) -> bool,
 ) -> Subkeys {
     loop {
         let pass = list();
-        if !act(&pass.names, pass.is_whole()) {
+        if !act(&pass.names) {
             return pass.disclose(key, consequence);
         }
     }

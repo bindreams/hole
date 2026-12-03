@@ -7,7 +7,7 @@
 //! The uninstall runs this as SYSTEM, which opens keys inside hives their users own. A user may plant a registry link
 //! at either path; following it, the pass deletes a value named `<name>` in the key the link names, and nothing else.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use windows::core::{Error, Result as WindowsResult};
 use windows::Win32::Foundation::ERROR_KEY_DELETED;
@@ -71,6 +71,10 @@ impl std::fmt::Display for Summary {
 pub enum Missed {
     /// The key could not be opened for writing, or the value not deleted.
     Value { key: String, error: Error },
+    /// The hive could not be opened.
+    Hive { hive: String, error: Error },
+    /// The last list names the hive, but a visit that was to clean it found it gone.
+    GoneHive { hive: String },
     /// The list of the hives may lack some (logged with the cause): those were not visited.
     UserListCut,
 }
@@ -84,6 +88,8 @@ impl std::fmt::Display for Missed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Missed::Value { key, error } => write!(f, "{key}: {error}"),
+            Missed::Hive { hive, error } => write!(f, r"HKU\{hive}: {error}"),
+            Missed::GoneHive { hive } => write!(f, r"HKU\{hive}: listed as loaded, but not loaded when it was visited"),
             Missed::UserListCut => f.write_str("the list of the hives under HKU may be incomplete"),
         }
     }
@@ -110,98 +116,147 @@ impl std::fmt::Display for RemoveError {
 
 impl std::error::Error for RemoveError {}
 
-/// How one visit of one path of a hive ended.
-#[derive(Debug, Clone, PartialEq)]
-enum Visit {
-    /// The value is not there.
-    Cleaned,
-    /// The hive was not loaded.
+/// What one visit of a hive gave: for each of [`PATHS`] what [`remove_value`] did, or why the hive did not open.
+type Visit = WindowsResult<[WindowsResult<bool>; PATHS.len()]>;
+
+/// What the visits of a hive amount to at one of its paths.
+#[derive(Debug, Default)]
+enum Standing {
+    /// No visit cleaned the path, and none failed: each found the hive gone.
+    #[default]
     Gone,
-    /// The value may remain.
+    /// A visit found the value not there, or deleted it.
+    Cleaned,
+    /// The last visit that failed could not open the hive.
+    Closed(Error),
+    /// The last visit that failed could not clean the path.
     Failed(Error),
 }
 
-impl From<WindowsResult<bool>> for Visit {
-    fn from(removal: WindowsResult<bool>) -> Self {
-        match removal {
-            Ok(_) => Visit::Cleaned,
-            Err(error) if gone(&error) => Visit::Gone,
-            Err(error) => Visit::Failed(error),
+impl Standing {
+    fn is_cleaned(&self) -> bool {
+        matches!(self, Standing::Cleaned)
+    }
+
+    /// Whether the path was not cleaned before.
+    fn clean(&mut self) -> bool {
+        !std::mem::replace(self, Standing::Cleaned).is_cleaned()
+    }
+
+    fn fail(&mut self, failure: Standing) {
+        if !self.is_cleaned() {
+            *self = failure;
         }
     }
 }
 
-/// How one visit of a hive ended at each of [`PATHS`].
-type HiveVisit = [Visit; PATHS.len()];
-
-const CLEANED: HiveVisit = [Visit::Cleaned, Visit::Cleaned];
-
-/// One pass over the hives.
-#[derive(Debug, PartialEq)]
-struct Pass {
-    /// Whether the list of the hives was whole.
-    whole: bool,
-    /// Each listed hive and how its visit ended.
-    hives: BTreeMap<String, HiveVisit>,
-}
-
-/// The passes over the hives so far.
+/// What the visits of a hive amount to, path by path.
 #[derive(Debug, Default)]
-struct Passes {
-    /// What the visits of each hive amount to, path by path: the last one that did not find the hive gone, if any.
-    standing: BTreeMap<String, HiveVisit>,
-    last: Option<Pass>,
-}
+struct Hive([Standing; PATHS.len()]);
 
-impl Passes {
-    /// Whether `hive` holds no value any more, so it needs no visit.
-    fn cleaned(&self, hive: &str) -> bool {
-        self.standing.get(hive) == Some(&CLEANED)
+impl Hive {
+    fn is_cleaned(&self) -> bool {
+        self.0.iter().all(Standing::is_cleaned)
     }
 
-    /// Takes in one pass; whether it needs another, because it is not the same as the one before it. A list that stays
-    /// cut short, or a hive that stays failed, is the same.
-    fn step(&mut self, pass: Pass) -> bool {
-        for (hive, visit) in &pass.hives {
-            let standing = self.standing.entry(hive.clone()).or_insert([Visit::Gone, Visit::Gone]);
-            for (standing, visit) in standing.iter_mut().zip(visit) {
-                match visit {
-                    Visit::Gone => {}
-                    Visit::Cleaned => *standing = Visit::Cleaned,
-                    Visit::Failed(_) => *standing = visit.clone(),
+    /// Takes in one visit; whether it was the first to clean a path.
+    fn take(&mut self, visit: Visit) -> bool {
+        let mut progress = false;
+        match visit {
+            Ok(removals) => {
+                for (standing, removal) in self.0.iter_mut().zip(removals) {
+                    match removal {
+                        Ok(_) => progress |= standing.clean(),
+                        Err(error) if gone(&error) => {}
+                        Err(error) => standing.fail(Standing::Failed(error)),
+                    }
+                }
+            }
+            Err(error) if gone(&error) => {}
+            Err(error) => {
+                for standing in &mut self.0 {
+                    standing.fail(Standing::Closed(error.clone()));
                 }
             }
         }
-        let same = self.last.as_ref() == Some(&pass);
-        self.last = Some(pass);
-        !same
+        progress
     }
 
-    /// The places the passes failed to clean.
-    fn missed(self) -> Vec<Missed> {
+    /// The places the visits of `hive`, which is this one, failed to clean. `listed`: whether the last list names it.
+    fn missed(self, hive: &str, listed: bool) -> Vec<Missed> {
         let mut missed = Vec::new();
-        for (hive, standing) in self.standing {
-            for (path, visit) in PATHS.into_iter().zip(standing) {
-                match visit {
-                    Visit::Cleaned => {}
-                    Visit::Gone => {}
-                    Visit::Failed(error) => missed.push(Missed::Value {
-                        key: format!(r"HKU\{hive}\{path}"),
-                        error,
-                    }),
-                }
+        let mut closed = None;
+        let mut absent = false;
+        for (path, standing) in PATHS.into_iter().zip(self.0) {
+            match standing {
+                Standing::Gone => absent = listed,
+                Standing::Cleaned => {}
+                Standing::Closed(error) => closed = Some(error),
+                Standing::Failed(error) => missed.push(Missed::Value {
+                    key: format!(r"HKU\{hive}\{path}"),
+                    error,
+                }),
             }
+        }
+        let hive = hive.to_owned();
+        match closed {
+            // A hive that did not open left no path `Gone`.
+            Some(error) => missed.push(Missed::Hive { hive, error }),
+            None if absent => missed.push(Missed::GoneHive { hive }),
+            None => {}
         }
         missed
     }
 }
 
+/// The passes over the hives so far. It only grows: a hive listed or a path cleaned stays so.
+#[derive(Debug, Default)]
+struct Passes {
+    /// Every hive a list named.
+    hives: BTreeMap<String, Hive>,
+    /// Whether the previous pass listed a hive or cleaned a path for the first time.
+    progress: bool,
+}
+
+impl Passes {
+    /// Takes in the next list, and visits every hive listed so far that is not cleaned. `false`, with no visit, when
+    /// the list is the last: it names no new hive and the previous pass made no progress.
+    fn step(&mut self, list: &[String], mut visit: impl FnMut(&str) -> Visit) -> bool {
+        let known = self.hives.len();
+        for hive in list {
+            self.hives.entry(hive.clone()).or_default();
+        }
+        let grown = self.hives.len() > known;
+        if !grown && !self.progress {
+            return false;
+        }
+        self.progress = grown;
+        for (name, hive) in &mut self.hives {
+            if !hive.is_cleaned() {
+                self.progress |= hive.take(visit(name));
+            }
+        }
+        true
+    }
+
+    /// The places the passes failed to clean; `last` is the last list.
+    fn missed(self, last: &[String]) -> Vec<Missed> {
+        let hives = self.hives.into_iter();
+        hives
+            .flat_map(|(name, hive)| {
+                let listed = last.contains(&name);
+                hive.missed(&name, listed)
+            })
+            .collect()
+    }
+}
+
 /// Delete `name` from the root `machine` and from each hive under `users` that `list` names.
 ///
-/// `list` is asked, and each listed hive that is not cleaned yet is visited, until a pass is the same as the one
-/// before it ([`Passes`]), so a hive that is loaded while one pass works is visited by the next. A path that failed is
-/// missed unless a later visit cleaned it, wherever its hive went; a hive that was only ever gone belongs to an
-/// account that signed out.
+/// `list` is asked again until it names no new hive after a pass that cleaned nothing new ([`Passes`]), so the last
+/// list is read after the last visit. A path that failed is missed unless another visit cleaned it, wherever its hive
+/// went, and so is a hive in the last list that is not cleaned. A hive that was only ever gone and is not in the last
+/// list belongs to an account that signed out.
 fn remove_under(
     machine: &Key,
     users: &Key,
@@ -218,39 +273,24 @@ fn remove_under(
         }
     }
 
-    let mut visit = |hive: &str| match users.open(hive) {
-        Ok(root) => {
-            let removals = remove_from_root(&root, name);
-            removed += removed_count(&removals);
-            removals.map(Visit::from)
-        }
-        Err(error) => PATHS.map(|_| Visit::from(Err(error.clone()))),
+    let mut visit = |hive: &str| {
+        let removals = remove_from_root(&users.open(hive)?, name);
+        removed += removed_count(&removals);
+        Ok(removals)
     };
     let mut passes = Passes::default();
     let last = disclose_last(
         "HKU",
         "start-on-login values in a hive the pass did not read are not deleted",
         list,
-        |listed, whole| {
-            // A list of an unwatched key may name a hive twice.
-            let listed: BTreeSet<_> = listed.iter().collect();
-            let mut hives = BTreeMap::new();
-            for hive in listed {
-                let end = match passes.cleaned(hive) {
-                    true => CLEANED,
-                    false => visit(hive),
-                };
-                hives.insert(hive.clone(), end);
-            }
-            passes.step(Pass { whole, hives })
-        },
+        |listed| passes.step(listed, &mut visit),
     );
 
     let summary = Summary {
-        roots: 1 + passes.standing.len(),
+        roots: 1 + passes.hives.len(),
         removed,
     };
-    missed.extend(passes.missed());
+    missed.extend(passes.missed(&last.names));
     if last.cut.is_some() {
         missed.push(Missed::UserListCut);
     }
