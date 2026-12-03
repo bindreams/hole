@@ -42,8 +42,10 @@ pub fn decide<T: PartialEq>(own: &str, bridge: Option<&str>, running: T, canonic
 /// The GUI image identity captured at startup, before any update can rename
 /// it. Compared later against the file at the same path: a difference means
 /// an update swapped the binary underneath us. The path is derived from
-/// `current_exe` (not a hardcoded `Program Files` location), so a Hole in any
-/// folder is handled.
+/// `current_exe` (not a hardcoded `Program Files` location), so an update that
+/// replaces the file is noticed in any folder. One that moves Hole to another
+/// folder is not: the file at the path is then absent
+/// ([`SelfHealAction::Transient`]), so the app does not relaunch.
 pub struct StartupIdentity {
     pub exe: PathBuf,
     pub id: same_file::Handle,

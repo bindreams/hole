@@ -14,10 +14,8 @@ cd msi-installer && uv run --group dev pytest -v    # checks of the WiX source a
 msiexec /i target\release\hole.msi /quiet           # install (drop /quiet for the wizard)
 ```
 
-The installer always uses `C:\Program Files\hole`. The wizard has no page for another folder, and the properties earlier
-installers took one from, `INSTALLFOLDER` and `BINDIR`, are ignored: the directories in
-{src}`msi-installer/src/msi_installer/hole.wxs` have ids with lower-case letters, which the `msiexec` command line cannot
-set. An MSI run over a Hole in another folder moves it to Program Files.
+The installer always uses `C:\Program Files\hole`. `INSTALLFOLDER` and `BINDIR`, the properties that set the folder up to
+0.7.1, are ignored. An MSI run over a Hole in another folder moves it to Program Files.
 
 `hole-msi` builds the front end first, because a release build embeds `ui/dist/` (see [Building in
 detail](build.md#the-front-end-toggle)).
@@ -33,8 +31,8 @@ seconds of waiting it names in its log each process still there, fails, and the 
 its uninstall runs, or under another file name, is not ended. An uninstall started while an update is being installed can
 leave a Hole running; close it, or sign out.
 
-An upgrade skips `EndProcesses`: the running app relaunches itself on the new version. An uninstall that rolls back after
-`EndProcesses` does not restart the app. A Hole whose MSI is 0.7.1 or earlier, updated in-app since, still uninstalls with
+An upgrade skips `EndProcesses`: an app whose file it replaced relaunches itself on the new version. An app in a folder the
+upgrade moves Hole out of does not relaunch. An uninstall that rolls back after `EndProcesses` does not restart the app. A Hole whose MSI is 0.7.1 or earlier, updated in-app since, still uninstalls with
 that MSI, which has no `EndProcesses` action.
 
 ### The start-on-login entries
@@ -253,11 +251,10 @@ after turning the setting off, in the loaded hive of a local account the case cr
 if any `Hole` value is left in HKLM or under `HKEY_USERS`, or if `RemoveAutostart` did not log that it deleted each and
 missed none, or `RemoveAutostartAgain` that it found none. The upgrade case checks that the person's entry is unchanged.
 
-Two more installs check the install folder ({src}`msi-installer/tests/installed/test_upgrade.py`). One is given
-`INSTALLFOLDER` and `BINDIR`. The other is the published 0.7.1 MSI, which it downloads, installed to another folder and
-then upgraded with the same properties. In both, the service must run from Program Files and the other folder must not
-exist. After the upgrade, a child that is not elevated must be refused every right to change the installed files and
-their folders.
+Two more cases check the install folder ({src}`msi-installer/tests/installed/test_upgrade.py`). One installs the MSI with
+`INSTALLFOLDER` and `BINDIR` set to another folder. The other downloads the published 0.7.1 MSI, installs it to that
+folder, and upgrades it with the same properties. In both, the service must then run from Program Files, with nothing left
+in the other folder.
 
 ```{warning}
 This installs Hole system-wide on the machine you run it on. Use a throwaway machine or virtual machine, not the one you
@@ -277,14 +274,15 @@ run `cargo xtask build frontend-build` once if `hole-msi` has not left `node_mod
 it changes anything, when:
 
 - the shell is not elevated, or there is no MSI at `target\release\hole.msi` (or at the path `MSI_UNDER_TEST` names);
-- a Hole MSI product is registered, the `HoleBridge` service exists, `C:\Program Files\hole` exists (even empty), its
-  `bin` folder is in the machine `PATH`, or any `hole.exe` is running. It names what it found and kills nothing: a
-  development build shares the single-instance id and the bridge socket with the installed one, so the E2E would drive
-  the wrong process.
+- a Hole MSI product is registered, the `HoleBridge` service exists, `C:\Program Files\hole` or the install-folder cases'
+  `C:\hole-install-folder-test` exists (even empty), the `bin` folder of either is in the machine `PATH`, or any `hole.exe`
+  is running. It names what it found and kills nothing: a development build shares the single-instance id and the bridge
+  socket with the installed one, so the E2E would drive the wrong process.
 
 Before installing, it records the MSI's ProductCode in `target\.hole-installed-by-the-msi-test-harness`. The cleanup
-uninstalls, by that ProductCode, only a Hole this harness installed, and reports any other it finds. The upgrade case
-records both of its ProductCodes, so the cleanup removes whichever of the two an interrupted run left.
+uninstalls, by that ProductCode, only a Hole this harness installed, and reports any other it finds. An upgrade case
+records both of its ProductCodes, so the cleanup removes whichever of the two an interrupted run left. It fails on
+anything in the list above that the uninstall did not remove.
 
 The tools the E2E needs (`tauri-driver`, `msedgedriver`, `gsudo`) download into `.cache/installer-e2e/`; nothing is added
 to `PATH` outside the test's child processes. Each phase that starts child processes has a failure bound

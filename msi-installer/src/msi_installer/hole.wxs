@@ -390,8 +390,10 @@
          folder; Restart Manager closes the app only when it is on and the
          person agrees. Elevated, to reach every session. Return="ignore": an
          app left running is untidy, not a lockout, so the uninstall goes on.
-         Not on an upgrade, where the app relaunches itself on the new version
-         and LaunchApp does not run to start it again. -->
+         Not on an upgrade: an app whose file the upgrade replaced relaunches
+         itself on the new version, and LaunchApp does not run to start it
+         again. An app in a folder the upgrade moves Hole out of does not
+         relaunch. -->
     <CustomAction
       Id="EndProcesses"
       FileRef="hole.exe"
