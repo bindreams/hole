@@ -40,8 +40,11 @@ pytestmark = pytest.mark.system_wide
 START_DETACHED = SCRIPTS / "start-detached.ps1"
 
 # What `hole end-processes` logs when it ends every process it should (`handle_end_processes`, crates/hole/src/cli.rs),
-# and what each of its failure lines starts with (`end_processes_failure`).
-END_PROCESSES_DONE = "process ids of the services using it, not ended:"
+# with how many it counted, and what each of its failure lines starts with (`end_processes_failure`).
+END_PROCESSES_DONE = re.compile(
+    r"(?P<exited>\d+) other process(?:es)? running this executable ha(?:s|ve) exited;"
+    r" process ids of the services using it, not ended:"
+)
 END_PROCESSES_FAILED = (
     "could not end the processes running this executable",
     "ended what it could of the processes running this executable",
@@ -184,7 +187,13 @@ def test_uninstall_leaves_no_hole_process_running(
         # `EndProcesses` is `Return="ignore"`: only its log says whether it ended what it should.
         assert_custom_action_ran(uninstall_log, "EndProcesses")
         gained = log_gained(cli_log)
-        assert END_PROCESSES_DONE in gained, f"`hole end-processes` logged no success to {CLI_LOG}:\n{gained}"
+        done = END_PROCESSES_DONE.search(gained)
+        assert done, f"`hole end-processes` logged no success to {CLI_LOG}:\n{gained}"
+        # With Restart Manager on, it may close the dashboard before `EndProcesses` runs.
+        if restart_manager is RestartManager.OFF:
+            assert int(done["exited"]) >= len(dashboards), (
+                f"`hole end-processes` counted fewer exits than the {len(dashboards)} dashboards: {done[0]}"
+            )
         failed = [line for line in gained.splitlines() if any(failure in line for failure in END_PROCESSES_FAILED)]
         assert not failed, f"`hole end-processes` logged a failure to {CLI_LOG}: {failed}"
 
