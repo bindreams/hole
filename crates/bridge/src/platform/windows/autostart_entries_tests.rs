@@ -166,6 +166,118 @@ fn a_denied_path_is_not_missed_as_gone() {
     assert!(!missed[0].gone(), "{missed:?}");
 }
 
+// Visits of one hive --------------------------------------------------------------------------------------------------
+
+fn missed_value(path: &str, code: u32) -> Missed {
+    Missed::Value {
+        key: path.to_owned(),
+        error: Error::from_hresult(windows::Win32::Foundation::WIN32_ERROR(code).to_hresult()),
+    }
+}
+
+const NOT_FOUND: u32 = 2;
+const DENIED: u32 = 5;
+const KEY_DELETED: u32 = 1018;
+
+/// A visit that missed `name`, for the reason its variant stands for.
+fn gone(name: &str) -> Visit {
+    Visit::Gone(vec![missed_value(name, KEY_DELETED)])
+}
+
+fn failed(name: &str) -> Visit {
+    Visit::Failed(vec![missed_value(name, DENIED)])
+}
+
+fn names(missed: &[Missed]) -> Vec<String> {
+    let name = |missed: &Missed| match missed {
+        Missed::Value { key, .. } => key.clone(),
+        Missed::Hive { hive, .. } => hive.clone(),
+        Missed::UserListCut => unreachable!("no visit gives this"),
+    };
+    missed.iter().map(name).collect()
+}
+
+#[skuld::test]
+fn a_visit_is_gone_only_if_each_of_its_misses_is() {
+    let ends = |codes: &[u32]| match Visit::of(codes.iter().map(|code| missed_value("a", *code)).collect()) {
+        Visit::Cleaned => "cleaned",
+        Visit::Gone(_) => "gone",
+        Visit::Failed(_) => "failed",
+    };
+
+    assert_eq!(ends(&[]), "cleaned");
+    assert_eq!(ends(&[KEY_DELETED]), "gone");
+    assert_eq!(ends(&[NOT_FOUND]), "gone");
+    assert_eq!(ends(&[KEY_DELETED, KEY_DELETED]), "gone");
+    assert_eq!(ends(&[DENIED]), "failed");
+    assert_eq!(ends(&[DENIED, KEY_DELETED]), "failed");
+    assert_eq!(ends(&[KEY_DELETED, DENIED]), "failed");
+}
+
+#[skuld::test]
+fn what_the_visits_leave_missed() {
+    use Visit::Cleaned;
+    /// The visits; what is missed if the hive may be loaded; what is missed if it is known not to be.
+    type Case = (Vec<Visit>, &'static [&'static str], &'static [&'static str]);
+    let cases: Vec<Case> = vec![
+        (vec![Cleaned], &[], &[]),
+        (vec![gone("1")], &["1"], &[]),
+        (vec![failed("1")], &["1"], &["1"]),
+        (vec![gone("1"), Cleaned], &[], &[]),
+        (vec![failed("1"), Cleaned], &[], &[]),
+        (vec![gone("1"), gone("2")], &["2"], &[]),
+        (vec![failed("1"), failed("2")], &["2"], &["2"]),
+        (vec![gone("1"), failed("2")], &["2"], &["2"]),
+        (vec![failed("1"), gone("2")], &["1"], &["1"]),
+        (vec![failed("1"), gone("2"), gone("3")], &["1"], &["1"]),
+        (vec![failed("1"), gone("2"), Cleaned], &[], &[]),
+    ];
+    for (visits, loaded, not_loaded) in cases {
+        assert_eq!(
+            names(&left_missed(visits.clone(), true)),
+            loaded,
+            "may be loaded: {visits:?}"
+        );
+        assert_eq!(
+            names(&left_missed(visits.clone(), false)),
+            not_loaded,
+            "not loaded: {visits:?}"
+        );
+    }
+}
+
+#[skuld::test]
+fn which_listed_hives_are_visited() {
+    use Visit::Cleaned;
+    let visits: BTreeMap<String, Vec<Visit>> = [
+        ("cleaned", vec![Cleaned]),
+        ("gone", vec![gone("1")]),
+        ("failed", vec![failed("1")]),
+        ("gone twice", vec![gone("1"), gone("2")]),
+        ("failed twice", vec![failed("1"), failed("2")]),
+        ("cleaned last", vec![gone("1"), Cleaned]),
+    ]
+    .into_iter()
+    .map(|(hive, visits)| (hive.to_owned(), visits))
+    .collect();
+    let cases: [(&[&str], &[&str]); 9] = [
+        (&[], &[]),
+        (&["new"], &["new"]),
+        (&["cleaned"], &[]),
+        (&["cleaned last"], &[]),
+        (&["gone"], &["gone"]),
+        (&["failed"], &["failed"]),
+        // A second visit was no better: no other is made for it alone.
+        (&["gone twice", "failed twice"], &[]),
+        (&["gone twice", "new"], &["gone twice", "new"]),
+        (&["cleaned", "failed twice", "gone"], &["failed twice", "gone"]),
+    ];
+    for (listed, visited) in cases {
+        let listed: Vec<String> = listed.iter().map(|hive| hive.to_string()).collect();
+        assert_eq!(to_visit(&visits, &listed), visited, "{listed:?}");
+    }
+}
+
 // Every root ----------------------------------------------------------------------------------------------------------
 
 /// The machine's root and the key the hives are under, as scratch keys.
@@ -327,10 +439,11 @@ fn a_hive_gone_when_it_is_visited_and_back_when_it_is_listed_again_is_cleaned() 
                     roots.unload("S-1-5-21-1");
                     pass
                 }
-                _ => {
+                2 => {
                     roots.load("S-1-5-21-1");
                     subkey_names(&roots.users)
                 }
+                _ => subkey_names(&roots.users),
             }
         })
         .expect("every root was reached");
@@ -388,14 +501,14 @@ fn a_hive_that_is_gone_when_it_is_visited_and_not_listed_again_is_no_miss() {
 }
 
 #[skuld::test]
-fn a_hive_that_failed_and_then_is_gone_when_it_is_visited_is_no_miss() {
+fn a_hive_that_failed_and_then_is_gone_when_it_is_visited_stays_a_miss() {
     let roots = Roots::new("failed-then-gone");
     roots.load("S-1-5-21-1");
     let closed = roots.users_scratch.child("S-1-5-21-1");
     closed.set_dacl(NO_READ);
     let mut listed = 0;
 
-    let summary = roots
+    let error = roots
         .remove_listing(|| {
             let pass = subkey_names(&roots.users);
             listed += 1;
@@ -405,9 +518,54 @@ fn a_hive_that_failed_and_then_is_gone_when_it_is_visited_is_no_miss() {
             }
             pass
         })
+        .expect_err("the hive was there and could not be opened");
+
+    assert_eq!(places(&error), [r"HKU\S-1-5-21-1"]);
+}
+
+#[skuld::test]
+fn a_hive_that_failed_and_is_reached_when_another_is_listed_is_no_miss() {
+    let roots = Roots::new("failed-then-reached");
+    let hive = roots.load("S-1-5-21-1");
+    let closed = roots.users_scratch.child("S-1-5-21-1");
+    closed.set_dacl(NO_READ);
+    let mut listed = 0;
+
+    let summary = roots
+        .remove_listing(|| {
+            listed += 1;
+            if listed == 2 {
+                closed.set_dacl(ALL_ACCESS);
+                roots.load("S-1-5-21-2");
+            }
+            subkey_names(&roots.users)
+        })
+        .expect("every root was reached");
+
+    assert!(clean(&hive));
+    assert_eq!(summary, Summary { roots: 3, removed: 4 });
+}
+
+#[skuld::test]
+fn a_hive_that_is_gone_on_both_visits_and_not_listed_after_them_is_no_miss() {
+    let roots = Roots::new("gone-twice");
+    let mut listed = 0;
+
+    let summary = roots
+        .remove_listing(|| {
+            listed += 1;
+            if listed < 3 {
+                roots.load("S-1-5-21-1");
+            }
+            let pass = subkey_names(&roots.users);
+            if listed < 3 {
+                roots.unload("S-1-5-21-1");
+            }
+            pass
+        })
         .expect("the account signed out");
 
-    assert_eq!(listed, 3, "the second list still named the hive");
+    assert_eq!(listed, 3, "a list is read after the last visit");
     assert_eq!(summary, Summary { roots: 2, removed: 0 });
 }
 
@@ -452,14 +610,14 @@ fn a_hive_that_is_gone_stays_a_miss_when_the_last_list_was_cut_short() {
 #[skuld::test]
 fn a_hive_that_is_still_listed_but_not_there_is_a_miss_and_the_pass_ends() {
     let roots = Roots::new("listed-gone");
-    let mut lists = vec![SubkeyPass::whole(["S-1-5-21-1"]), SubkeyPass::whole(["S-1-5-21-1"])];
+    let mut lists: Vec<_> = (0..3).map(|_| SubkeyPass::whole(["S-1-5-21-1"])).collect();
 
     let error = roots
-        .remove_listing(|| lists.pop().expect("the pass ends on the second list"))
+        .remove_listing(|| lists.pop().expect("the pass ends on the third list"))
         .expect_err("a listed hive was not reached");
 
     assert_eq!(places(&error), [r"HKU\S-1-5-21-1"]);
-    assert!(lists.is_empty(), "both lists were read");
+    assert!(lists.is_empty(), "a list is read after the last visit");
 }
 
 #[skuld::test]

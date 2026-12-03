@@ -75,7 +75,7 @@ fn remove_value(root: &Key, path: &str, name: &str) -> windows::core::Result<boo
 /// What one pass deleted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Summary {
-    /// Roots visited: HKLM and each hive, one that was gone by its visit included.
+    /// Roots visited: HKLM and each hive, however its visits ended.
     pub roots: usize,
     /// Values deleted, of both kinds.
     pub removed: usize,
@@ -89,7 +89,7 @@ impl std::fmt::Display for Summary {
 }
 
 /// One place a value may remain.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum Missed {
     /// The key could not be opened for writing, or the value not deleted.
     Value { key: String, error: Error },
@@ -100,7 +100,7 @@ pub enum Missed {
 }
 
 impl Missed {
-    /// Whether the hive was no longer loaded when its visit failed.
+    /// Whether the place was no longer there when it was visited.
     fn gone(&self) -> bool {
         match self {
             Missed::Value { error, .. } => gone(error),
@@ -146,10 +146,63 @@ impl std::fmt::Display for RemoveError {
 
 impl std::error::Error for RemoveError {}
 
-/// Delete `name` from the root `machine` and from each hive under `users` that `list` names. `list` is asked until it
-/// names no hive the pass has not visited, so one that is loaded while the pass works is visited too. A hive whose
-/// visit failed is visited again when it is listed again. One that is gone when it is visited, and that the last list
-/// no longer names, is a signed-out account's and no miss.
+/// How one visit of a hive ended.
+#[derive(Debug, Clone)]
+enum Visit {
+    /// Nothing was missed.
+    Cleaned,
+    /// The hive was no longer loaded: all that was missed was gone.
+    Gone(Vec<Missed>),
+    Failed(Vec<Missed>),
+}
+
+impl Visit {
+    /// The visit that missed `missed`.
+    fn of(missed: Vec<Missed>) -> Self {
+        if missed.is_empty() {
+            Visit::Cleaned
+        } else if missed.iter().all(Missed::gone) {
+            Visit::Gone(missed)
+        } else {
+            Visit::Failed(missed)
+        }
+    }
+}
+
+/// The hives of `listed` to visit, by their visits so far: each one not cleaned yet. None once each of those was
+/// visited twice, so a hive that stays listed and cannot be cleaned does not keep the pass going.
+fn to_visit<'a>(visits: &BTreeMap<String, Vec<Visit>>, listed: &'a [String]) -> Vec<&'a str> {
+    let of = |hive: &str| visits.get(hive).map_or(&[][..], Vec::as_slice);
+    let not_cleaned = listed.iter().map(String::as_str);
+    let not_cleaned: Vec<_> = not_cleaned
+        .filter(|hive| !matches!(of(hive).last(), Some(Visit::Cleaned)))
+        .collect();
+    match not_cleaned.iter().any(|hive| of(hive).len() < 2) {
+        true => not_cleaned,
+        false => Vec::new(),
+    }
+}
+
+/// What a hive's `visits`, in order, leave missed. A failure stands until a later visit cleans the hive; a hive that
+/// was only ever gone is missed if it `may_be_loaded` now that the visits are over.
+fn left_missed(visits: Vec<Visit>, may_be_loaded: bool) -> Vec<Missed> {
+    let (mut failed, mut gone) = (Vec::new(), Vec::new());
+    for visit in visits {
+        match visit {
+            Visit::Cleaned => (failed, gone) = (Vec::new(), Vec::new()),
+            Visit::Gone(missed) => gone = missed,
+            Visit::Failed(missed) => failed = missed,
+        }
+    }
+    match failed.is_empty() && may_be_loaded {
+        true => gone,
+        false => failed,
+    }
+}
+
+/// Delete `name` from the root `machine` and from each hive under `users` that `list` names. `list` is asked after
+/// every round of visits until it names no hive [`to_visit`], so a hive that is loaded while the pass works is visited
+/// too, and the last list is of the hives as the visits left them ([`left_missed`]).
 fn remove_under(
     machine: &Key,
     users: &Key,
@@ -159,15 +212,10 @@ fn remove_under(
     let removal = remove_from_root(machine, name);
     let mut removed = removal.removed;
     let mut missed = removal.missed("HKLM");
-    // By hive visited: what its last visit missed.
-    let mut hives: BTreeMap<String, Vec<Missed>> = BTreeMap::new();
-    let visit_unvisited = |listed: &[String]| {
-        let mut list_again = false;
-        for hive in listed {
-            let before = hives.get(hive);
-            if before.is_some_and(Vec::is_empty) {
-                continue;
-            }
+    let mut visits: BTreeMap<String, Vec<Visit>> = BTreeMap::new();
+    let visit_round = |listed: &[String]| {
+        let round = to_visit(&visits, listed);
+        for hive in &round {
             let label = format!(r"HKU\{hive}");
             let hive_missed = match users.open(hive) {
                 Ok(root) => {
@@ -177,33 +225,24 @@ fn remove_under(
                 }
                 Err(error) => vec![Missed::Hive { hive: label, error }],
             };
-            list_again |= match before {
-                None => true,
-                // It went away after it was listed.
-                Some(before) => is_gone(&hive_missed) && !is_gone(before),
-            };
-            hives.insert(hive.clone(), hive_missed);
+            visits.entry(hive.to_string()).or_default().push(Visit::of(hive_missed));
         }
-        list_again
+        !round.is_empty()
     };
     let last = disclose_last(
         "HKU",
         "start-on-login values in a hive the pass did not read are not deleted",
         list,
-        visit_unvisited,
+        visit_round,
     );
-    if last.whole {
-        for (hive, hive_missed) in &mut hives {
-            if !last.names.contains(hive) {
-                hive_missed.retain(|missed| !missed.gone());
-            }
-        }
-    }
     let summary = Summary {
-        roots: 1 + hives.len(),
+        roots: 1 + visits.len(),
         removed,
     };
-    missed.extend(hives.into_values().flatten());
+    for (hive, visits) in visits {
+        let may_be_loaded = !last.whole || last.names.contains(&hive);
+        missed.extend(left_missed(visits, may_be_loaded));
+    }
     if !last.whole {
         missed.push(Missed::UserListCut);
     }
@@ -211,10 +250,6 @@ fn remove_under(
         true => Ok(summary),
         false => Err(RemoveError { summary, missed }),
     }
-}
-
-fn is_gone(hive_missed: &[Missed]) -> bool {
-    hive_missed.iter().any(Missed::gone)
 }
 
 /// Delete Hole's start-on-login values, `name` under `Run` and `StartupApproved\Run`, from HKLM and from every hive

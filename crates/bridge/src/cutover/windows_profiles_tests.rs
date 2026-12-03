@@ -115,6 +115,47 @@ fn the_real_enumeration_finds_the_service_profiles() {
     );
 }
 
+/// `key`, opened to list only: it cannot be watched, so no pass over it is whole.
+#[cfg(target_os = "windows")]
+fn unwatched(key: &crate::test_support::registry_scratch::ScratchKey) -> windows_registry::Key {
+    windows_registry::CURRENT_USER
+        .options()
+        .access(windows::Win32::System::Registry::KEY_ENUMERATE_SUB_KEYS.0)
+        .open(key.path())
+        .expect("open to list only")
+}
+
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn a_list_that_is_not_whole_and_gives_no_name_is_an_error() {
+    let (scratch, _key) = crate::test_support::registry_scratch::ScratchKey::created("profile-list", "nothing-read");
+
+    let dirs = profile_dirs_in(&unwatched(&scratch));
+
+    assert!(dirs.is_err(), "an unknown list does not read as no profiles: {dirs:?}");
+}
+
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn a_whole_list_of_no_profile_is_no_error() {
+    let (_scratch, key) = crate::test_support::registry_scratch::ScratchKey::created("profile-list", "empty");
+
+    assert_eq!(profile_dirs_in(&key).expect("a whole list"), Vec::<PathBuf>::new());
+}
+
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn a_list_that_is_not_whole_gives_the_profiles_it_read() {
+    let (scratch, key) = crate::test_support::registry_scratch::ScratchKey::created("profile-list", "some-read");
+    key.create("S-1-5-21-1")
+        .and_then(|profile| profile.set_string("ProfileImagePath", r"C:\hole-no-such-profile"))
+        .expect("record a profile");
+
+    let dirs = profile_dirs_in(&unwatched(&scratch)).expect("a name was read");
+
+    assert_eq!(dirs, [PathBuf::from(r"C:\hole-no-such-profile")]);
+}
+
 #[cfg(target_os = "windows")]
 #[skuld::test]
 fn the_real_expander_resolves_the_system_profile() {
