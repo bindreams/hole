@@ -198,18 +198,27 @@ def test_sequence_install_order(decompiled_tree: ET.ElementTree) -> None:
 
 
 def test_sequence_uninstall_order(decompiled_tree: ET.ElementTree) -> None:
-    """Uninstall CAs: rollback < BridgeUninstall < BridgeRelease < EndProcesses < PathRemove < RemoveFiles.
+    """Uninstall CAs: rollback < BridgeUninstall < BridgeRelease < EndProcesses < RemoveAutostart
+    < PathRemove < RemoveFiles.
 
     The service is deregistered before the covers are released, so the release
     runs against a dead bridge (an out-of-process clear under a live one
     desyncs its cover posture). PathRemove trails the release because
     BridgeRelease is Return='check' and PathRemove has no rollback partner.
-    BridgeUninstallRollback leads, because a rollback action is scripted before
-    the deferred action it undoes.
+    RemoveAutostart follows EndProcesses, so an app that one ends cannot write
+    a start-on-login entry again. BridgeUninstallRollback leads, because a
+    rollback action is scripted before the deferred action it undoes.
     """
     entries = _get_decompiled_sequence_map(decompiled_tree)
 
-    chain = ["BridgeUninstallRollback", "BridgeUninstall", "BridgeRelease", "EndProcesses", "PathRemove"]
+    chain = [
+        "BridgeUninstallRollback",
+        "BridgeUninstall",
+        "BridgeRelease",
+        "EndProcesses",
+        "RemoveAutostart",
+        "PathRemove",
+    ]
     for action in chain:
         assert action in entries, f"{action} not found in InstallExecuteSequence"
 
