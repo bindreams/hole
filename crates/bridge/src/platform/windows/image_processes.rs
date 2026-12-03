@@ -82,7 +82,7 @@ pub enum EndProcessesError {
 pub struct Unfinished {
     /// The processes the Restart Manager lists as using the image that could not be opened or read.
     pub unprobed: Vec<Undetermined>,
-    /// The processes running the image that refused their end and still ran once the pass was over.
+    /// The processes running the image that refused their end and that the last scan did not see exit.
     pub refused: Vec<Refusal>,
     /// Each failure to tell the image's leftovers or ask about one.
     pub leftovers: Vec<LeftoverFailure>,
@@ -244,8 +244,8 @@ fn end_processes_listed_by<L: FileSession>(
         undetermined: Vec::new(),
     };
     let waited = wait_out_survivors_with(&mut survivors, WaitFailure::Scan, WaitFailure::Wait);
-    // What the last scan could not tell, and every refusal of a process still running, is left, whether the wait ended
-    // or failed after it.
+    // What the last scan could not tell, and each refusal of a process it did not see exit, is left, whether the wait
+    // ended or failed after it.
     let left = Unfinished {
         unprobed: std::mem::take(&mut survivors.undetermined),
         refused: survivors.take_refusals(),

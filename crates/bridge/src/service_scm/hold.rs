@@ -422,24 +422,32 @@ impl<P> ProcessHolds<P> {
         self.refused.push((held, error));
     }
 
-    /// The refusals so far, taken once the wait is over: those of the processes
-    /// that have not exited since, by `has_exited` on each. One whose exit
-    /// cannot be read may still run, and is kept.
-    pub fn take_refusals(&mut self, mut has_exited: impl FnMut(&P) -> io::Result<bool>) -> Vec<Refusal> {
-        let mut refusals = Vec::new();
-        for (held, error) in std::mem::take(&mut self.refused) {
-            match has_exited(&held.process) {
-                Ok(true) => continue,
-                Ok(false) => {}
-                Err(read) => warn!(
+    /// The refusals of the processes the last scan did not see exit, taken once
+    /// the wait is over.
+    pub fn take_refusals(&mut self) -> Vec<Refusal> {
+        std::mem::take(&mut self.refused)
+            .into_iter()
+            .map(|(held, error)| Refusal { pid: held.pid, error })
+            .collect()
+    }
+
+    /// Lets go of the refused processes that have exited, by `has_exited` on
+    /// each, and says whether there was one. One whose exit cannot be read may
+    /// still run, and is kept.
+    fn drop_exited_refusals(&mut self, mut has_exited: impl FnMut(&P) -> io::Result<bool>) -> bool {
+        let before = self.refused.len();
+        self.refused.retain(|(held, _)| match has_exited(&held.process) {
+            Ok(exited) => !exited,
+            Err(error) => {
+                warn!(
                     pid = held.pid,
-                    error = &read as &dyn std::error::Error,
+                    error = &error as &dyn std::error::Error,
                     "whether a process that refused its end has exited could not be read"
-                ),
+                );
+                true
             }
-            refusals.push(Refusal { pid: held.pid, error });
-        }
-        refusals
+        });
+        self.refused.len() < before
     }
 
     fn has_refused(&self, pid: u32) -> bool {
@@ -614,11 +622,16 @@ impl<P> ProcessHolds<P> {
     /// [`look`](Self::look) shows it alive. Says what the scan itself found
     /// ([`ScanFinding`]), which the holds cannot: a process that exited between
     /// its probe and the next look is no longer held alive. A process that
-    /// refused its end is no process the scan finds alive.
+    /// refused its end is no process the scan finds alive; one seen to exit
+    /// after the listing may have started another, like a vanished one.
     pub fn hold_scanned<E: ProcessEnumerator<Process = P>>(&mut self, enumerator: &mut E) -> io::Result<Scanned> {
+        self.drop_exited_refusals(|process| enumerator.has_exited(process));
         let mut result = scan(enumerator, &self.vanished)?;
         result.alive.retain(|(pid, _)| !self.has_refused(*pid));
-        let finding = result.finding();
+        let mut finding = result.finding();
+        if finding.ends_the_wait() && self.drop_exited_refusals(|process| enumerator.has_exited(process)) {
+            finding = ScanFinding::Vanished;
+        }
         let ScanResult {
             alive,
             undetermined,

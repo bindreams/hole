@@ -464,8 +464,8 @@ pub trait Survivors {
     /// Wait until every held process has exited, after ending those a scan
     /// found ([`ExitWait::TerminateOrphansThenWait`](super::settle::ExitWait)).
     fn await_exits(&mut self) -> io::Result<()>;
-    /// The processes [`await_exits`](Self::await_exits) could not end that
-    /// still run, taken once the wait is over.
+    /// The processes [`await_exits`](Self::await_exits) could not end that the
+    /// last scan did not see exit, taken once the wait is over.
     fn take_refusals(&mut self) -> Vec<Refusal>;
 }
 
@@ -479,7 +479,7 @@ pub trait Survivors {
 /// listing, which the next scan finds. Every other iteration waits out the
 /// held processes (a process exit, or nothing to wait on) and scans again. A
 /// process that refuses its end does not stop the wait: the rest is waited
-/// out, and the refusals of those still running then fail it
+/// out, and the refusals of those the last scan did not see exit then fail it
 /// ([`RetireError::Unended`]).
 pub fn wait_out_survivors<W: Survivors>(survivors: &mut W) -> Result<(), RetireError> {
     wait_out_survivors_with(survivors, RetireError::Hold, RetireError::Exit)?;

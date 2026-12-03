@@ -410,9 +410,9 @@ impl HeldProcesses {
         self.wait_on_each(wait.requery_millis())
     }
 
-    /// The processes the waits could not end that have not exited since, taken once the wait is over.
+    /// The processes the waits could not end that the last scan did not see exit, taken once the wait is over.
     pub(super) fn take_refusals(&mut self) -> Vec<Refusal> {
-        self.holds.take_refusals(has_exited)
+        self.holds.take_refusals()
     }
 
     /// Waits on each held process in turn, for `millis` each, or until it exits

@@ -65,7 +65,8 @@ pub enum ScanFinding {
     Nothing,
     /// A process the scan is for is alive: wait for it, then scan again.
     Alive,
-    /// A listed process was gone by its probe: scan again.
+    /// A listed process was gone by its probe, or one that refused its end
+    /// exited after the listing: scan again.
     Vanished,
 }
 

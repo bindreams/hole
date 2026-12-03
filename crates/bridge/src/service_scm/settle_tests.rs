@@ -1116,9 +1116,7 @@ impl StopActor for ModelStop {
     }
 
     fn take_refusals(&mut self) -> Vec<Refusal> {
-        use crate::service_scm::scan::ProcessEnumerator as _;
-        let mut host = self.0.world.host();
-        self.0.holds.take_refusals(|process| host.has_exited(process))
+        self.0.holds.take_refusals()
     }
 }
 

@@ -1279,7 +1279,7 @@ fn a_process_that_refused_its_end_is_neither_waited_on_nor_held_again() {
         [8],
         "the refused process is held again"
     );
-    let refusals = holds.take_refusals(|_| Ok(false));
+    let refusals = holds.take_refusals();
     assert_eq!(refusals.iter().map(|refusal| refusal.pid).collect::<Vec<_>>(), [7]);
     assert_eq!(refusals[0].error.to_string(), "refused");
 }
@@ -1297,25 +1297,95 @@ fn a_scan_beside_a_refused_process_still_finds_the_others() {
     assert_eq!(holds.orphans().map(|(pid, _)| pid).collect::<Vec<_>>(), [9]);
 }
 
-/// A process that refused its end and has exited by the time the wait is over is no refusal: nothing of it is left.
-/// One whose exit cannot be read may still run, and is reported.
-#[skuld::test]
-fn a_refused_process_that_has_since_exited_is_not_reported() {
-    let mut holds = ProcessHolds::default();
-    for pid in [7, 8, 9] {
-        holds.adopt(pid, pid);
-        holds.refuse(pid, io::Error::other("refused"));
+/// A host where one process, [`REFUSED`], refused its end, and what each read of its exit answers, in order.
+struct RefusedExits {
+    listings: VecDeque<Vec<u32>>,
+    exits: VecDeque<io::Result<bool>>,
+}
+
+/// The process that refused its end.
+const REFUSED: u32 = 7;
+
+impl ProcessEnumerator for RefusedExits {
+    type Process = u32;
+
+    fn list(&mut self) -> io::Result<Vec<ListedProcess>> {
+        let listing = self.listings.pop_front().expect("a listing for this scan");
+        Ok(listing
+            .into_iter()
+            .map(|pid| ListedProcess { pid, created: 0 })
+            .collect())
     }
 
-    let refusals = holds.take_refusals(|process| match process {
-        7 => Ok(true),
-        8 => Ok(false),
-        _ => Err(io::Error::other("no state")),
-    });
+    fn this_process(&self) -> u32 {
+        1
+    }
 
-    assert_eq!(
-        refusals.iter().map(|refusal| refusal.pid).collect::<Vec<_>>(),
-        [8, 9],
-        "the refusals reported"
-    );
+    fn open(&mut self, listed: ListedProcess) -> io::Result<Opened<u32>> {
+        Ok(Opened::Wanted(listed.pid))
+    }
+
+    fn has_exited(&mut self, process: &u32) -> io::Result<bool> {
+        assert_eq!(*process, REFUSED, "only the refused process's exit is read");
+        self.exits.pop_front().expect("an answer for this read of the exit")
+    }
+}
+
+/// The findings of a scan per listing, the processes whose refusals are left, and how many of `exits` were never read.
+fn scans_of_a_refused_process(
+    listings: &[&[u32]],
+    exits: Vec<io::Result<bool>>,
+) -> (Vec<ScanFinding>, Vec<u32>, usize) {
+    let mut host = RefusedExits {
+        listings: listings.iter().map(|listing| listing.to_vec()).collect(),
+        exits: exits.into(),
+    };
+    let mut holds = ProcessHolds::default();
+    holds.adopt(REFUSED, REFUSED);
+    holds.refuse(REFUSED, io::Error::other("refused"));
+
+    let findings = listings
+        .iter()
+        .map(|_| holds.hold_scanned(&mut host).expect("the scan").finding)
+        .collect();
+
+    let refused = holds.take_refusals().iter().map(|refusal| refusal.pid).collect();
+    (findings, refused, host.exits.len())
+}
+
+/// A refused process may start another between the last listing and its exit: the wait ends only on a scan listed after
+/// that exit.
+#[skuld::test]
+fn a_refused_process_that_exits_after_the_listing_makes_the_wait_scan_again() {
+    // Alive before the listing, alive at its probe, exited once the scan is over.
+    let got = scans_of_a_refused_process(&[&[REFUSED], &[]], vec![Ok(false), Ok(false), Ok(true)]);
+
+    assert_eq!(got, (vec![ScanFinding::Vanished, ScanFinding::Nothing], vec![], 0));
+}
+
+/// The listing is after the exit of a refused process that had exited before it: the scan shows what that process left,
+/// and nothing of it is left to report.
+#[skuld::test]
+fn a_refused_process_that_exits_before_the_listing_is_not_reported_and_needs_no_other_scan() {
+    let got = scans_of_a_refused_process(&[&[]], vec![Ok(true)]);
+
+    assert_eq!(got, (vec![ScanFinding::Nothing], vec![], 0));
+}
+
+/// A refused process that still runs, or whose exit cannot be read, does not keep the wait going, and is reported.
+#[skuld::test]
+fn a_refused_process_that_is_not_seen_to_exit_is_reported() {
+    let unread = || Err(io::Error::other("no state"));
+    // Not listed the second time: the Restart Manager names a process by the file it uses.
+    for exits in [
+        vec![Ok(false), Ok(false), Ok(false), Ok(false), Ok(false)],
+        vec![unread(), Ok(false), unread(), unread(), unread()],
+    ] {
+        let got = scans_of_a_refused_process(&[&[REFUSED], &[]], exits);
+
+        assert_eq!(
+            got,
+            (vec![ScanFinding::Nothing, ScanFinding::Nothing], vec![REFUSED], 0)
+        );
+    }
 }

@@ -742,11 +742,12 @@ fn a_process_that_cannot_be_ended_does_not_keep_the_pass_from_scanning_again() {
     );
 }
 
-/// The Restart Manager's answer, stated: `listing` uses the image. The process in `exits` then exits on its own before
-/// the next listing, which names nothing.
+/// The Restart Manager's answers, stated: `listing` uses the image. The process in `exits` then exits on its own as the
+/// next listing is taken, which names nothing; nor does the one after it, the last.
 struct ExitsBeforeTheNextListing {
     listing: Cell<Option<Vec<RM_PROCESS_INFO>>>,
     exits: RefCell<Option<EchoChild>>,
+    last: Cell<Option<Vec<RM_PROCESS_INFO>>>,
 }
 
 impl FileSession for ExitsBeforeTheNextListing {
@@ -760,8 +761,9 @@ impl FileSession for ExitsBeforeTheNextListing {
         }
         if let Some(mut child) = self.exits.borrow_mut().take() {
             assert!(child.release_and_wait().success(), "the refused process was ended");
+            return Ok(Vec::new());
         }
-        Ok(Vec::new())
+        Ok(self.last.take().expect("a listing taken after the last one stated"))
     }
 }
 
@@ -776,6 +778,7 @@ fn a_process_that_refused_its_end_and_then_exited_is_not_reported() {
     let session = ExitsBeforeTheNextListing {
         listing: Cell::new(Some(entries(&[&refused, &running]))),
         exits: RefCell::new(Some(refused)),
+        last: Cell::new(Some(Vec::new())),
     };
 
     let got = util::dir::testing::as_unprivileged_thread(move || {
