@@ -21,6 +21,7 @@ from support import (
     install_run,
     log_dir,
     missing_canonical_files,
+    plant_update_leftovers,
     read_autostart_entry,
     take_log_baseline,
     wait_until_service_running,
@@ -62,17 +63,23 @@ def previous_hole(msi_path: Path, request: pytest.FixtureRequest) -> Iterator[st
 def test_upgrade_over_a_running_bridge(msi_path: Path, previous_hole: str):
     """The old product's `BridgeUninstall` stops the running service; the new one is registered and RUNNING after.
 
-    The person's Start at Login entry, in the form the dashboard writes it, is as it was.
+    The person's Start at Login entry, in the form the dashboard writes it, is as it was. The files in-place updates
+    left are still there, for the teardown's uninstall to delete, except those of `hole.exe`: the new service deletes
+    them when it starts.
     """
     import winreg  # Windows only
 
     log = log_dir() / "msi-upgrade-install.log"
+    kept = [path for path in plant_update_leftovers() if not path.name.startswith("hole.exe.old-")]
     cli_log_baseline = take_log_baseline(CLI_LOG)
     write_autostart_entry(winreg.HKEY_CURRENT_USER)
     autostart = read_autostart_entry(winreg.HKEY_CURRENT_USER)
     install_msi(msi_path, log, RestartManager.OFF)
 
     assert read_autostart_entry(winreg.HKEY_CURRENT_USER) == autostart, "the upgrade changed the Start at Login entry"
+
+    gone = [str(path) for path in kept if not path.exists()]
+    assert not gone, f"the upgrade deleted files an update left: {gone}"
 
     assert installed_hole_product_codes() == [msi_product_code(msi_path)], "the upgrade must leave only the new product"
     assert service_registered(), f"{SERVICE} service not registered after the upgrade"

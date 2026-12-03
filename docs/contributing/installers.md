@@ -58,6 +58,23 @@ value `Hole` under both keys of `HKEY_CURRENT_USER`. The log names an entry that
 account's, and an administrator deletes it under the same keys there. The Startup apps page of Task Manager, which lists the
 entry as "Program", only switches it off.
 
+### The files an in-place update leaves
+
+An in-place update writes two kinds of files into the `bin` folder: each old file, renamed to `<file>.old-<version>`, and
+the new files, unpacked into `.update-staging`. Some stay there: an old file that a process still runs cannot be deleted,
+and nothing deletes the `.update-staging` folder.
+
+An uninstall deletes them. Windows Installer did not install these files, so `hole.wxs` lists their names in `RemoveFile`
+rows. They are deleted after `EndProcesses` has ended the processes that run them. Then `.update-staging`, `bin` and the
+install folder are deleted, each only if it is empty. A file with any other name stays. A test checks that the names in
+`hole.wxs` match the ones the update code uses.
+
+An upgrade does not delete them, because the app may still be running one. The rows delete from the folder
+`UPDATELEFTOVERDIR`, and an upgrade points that at a folder that does not exist.
+
+An uninstall runs the rows of the MSI that installed Hole. An in-place update does not replace that MSI, so an uninstall
+of a Hole installed by 0.7.1 or earlier still leaves these files, whatever version it was updated to.
+
 ### The install, E2E and uninstall run
 
 CI's installer lane installs the MSI, drives the installed app through WebDriver, uninstalls it and checks nothing is
@@ -177,6 +194,12 @@ Four more installs each uninstall with the dashboard open ({src}`msi-installer/t
 one `LaunchApp` opened, or one the installing user opened by hand, not elevated, through `gsudo`; each with Restart
 Manager off and on. A case fails if the product is still installed or any `hole.exe` runs after the uninstall, or if
 `EndProcesses` did not run or did not log that it ended every process it should.
+
+Two more installs in that file add the files that in-place updates leave. In the first, the open dashboard runs a renamed
+`hole.exe`, as after a real update, and the case fails if the install folder is still there after the uninstall. In the
+second, the folder also holds a person's own files, and the case fails unless exactly those are left. The upgrade case
+adds the same leftovers. It fails if the upgrade deletes any of them, except those of `hole.exe`, which the new service
+deletes when it starts.
 
 One more install in that file turns Start at Login on from the dashboard, not elevated, through `gsudo`. It then writes
 the entries the dashboard cannot be made to write here: an elevated app's in HKLM, and the one a second account keeps

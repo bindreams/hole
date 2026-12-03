@@ -429,6 +429,20 @@ def removal_advice(traces: Sequence[str], otherwise: str) -> str:
     return otherwise
 
 
+def plant_update_leftovers() -> list[Path]:
+    """Add to the install folder what in-place updates leave there when they could delete nothing, and return every file:
+    each bundled file renamed aside by two updates, and each one unpacked and not installed.
+    """
+    staging = BIN_DIR / ".update-staging"
+    staging.mkdir()
+    planted = []
+    for name in sorted(canonical_windows_bindir()):
+        planted += [BIN_DIR / f"{name}.old-0.0.1", BIN_DIR / f"{name}.old-0.0.2", staging / name]
+    for path in planted:
+        path.write_bytes(b"what an update left")
+    return planted
+
+
 def leftover_traces() -> list[str]:
     """What an MSI uninstall removes besides the product's registration: the service, the install dir, the PATH entry,
     and the start-on-login entry of every account whose hive is loaded."""

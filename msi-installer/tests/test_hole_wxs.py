@@ -8,7 +8,7 @@ import xml.etree.ElementTree as ET
 
 import pytest
 
-from conftest import NS, WXS_PATH, canonical_windows_bindir
+from conftest import NS, REPO_ROOT, WXS_PATH, canonical_windows_bindir
 
 # Known bind path variables passed via `-bindpath` to `wix build`.
 KNOWN_BINDPATHS = {"BinDir", "IconDir", "LicenseDir"}
@@ -946,6 +946,80 @@ def test_galoshes_component_exists(package: ET.Element) -> None:
     )
     assert file_elem is not None, "Galoshes component must contain <File Id='galoshes.exe'>"
     assert "!(bindpath.BinDir)" in file_elem.get("Source", "")
+
+
+# Update leftover tests ================================================================================================
+#
+# An in-place update renames every bundled file aside and unpacks its payload into a folder beside them
+# (crates/bridge/src/cutover/). Windows Installer installed none of it, so only RemoveFile rows take it away.
+
+
+def _rust_string_constant(source: str, name: str) -> str:
+    """The value of the first `const <name>: &str = "...";` in `source`, a path from the repo root."""
+    text = (REPO_ROOT / source).read_text(encoding="utf-8")
+    m = re.search(rf'const {name}: &str = "([^"]+)";', text)
+    assert m is not None, f"no string constant {name} in {source}"
+    return m.group(1)
+
+
+def _wix(package: ET.Element, tag: str) -> list[ET.Element]:
+    return list(package.iter(f"{{{NS['wix']}}}{tag}"))
+
+
+def _directory(package: ET.Element, directory_id: str) -> tuple[ET.Element, str]:
+    """The `<Directory>` with this Id, and the Id of the folder it is declared in."""
+    for parent in (*_wix(package, "Directory"), *_wix(package, "StandardDirectory")):
+        for child in parent.findall("wix:Directory", NS):
+            if child.get("Id") == directory_id:
+                return child, parent.get("Id", "")
+    raise AssertionError(f"<Directory Id='{directory_id}'> is not declared")
+
+
+def test_uninstall_deletes_every_file_an_update_left(package: ET.Element) -> None:
+    """Exactly these names: what an update renames aside from each bundled file, whatever its version, and each bundled
+    file it unpacked. Anything else in the folder is the person's and stays."""
+    infix = _rust_string_constant("crates/bridge/src/cutover/os/windows.rs", "LEFTOVER_INFIX")
+    bundled = canonical_windows_bindir()
+    rows = [(r.get("Directory"), r.get("Name"), r.get("On")) for r in _wix(package, "RemoveFile")]
+    assert sorted(rows, key=str) == sorted(
+        [
+            *(("UPDATELEFTOVERDIR", f"{name}{infix}*", "uninstall") for name in bundled),
+            *(("UPDATESTAGINGDIR", name, "uninstall") for name in bundled),
+        ],
+        key=str,
+    )
+
+
+def test_update_leftover_folders_are_the_ones_an_update_writes(package: ET.Element) -> None:
+    """`UPDATELEFTOVERDIR` is `BINDIR` itself (Name `.`), under a name of its own so that an upgrade can redirect it.
+    The staging folder is in it, under the name the update gives it."""
+    staging = _rust_string_constant("crates/bridge/src/cutover/extract.rs", "STAGING_NAME")
+    leftovers, parent = _directory(package, "UPDATELEFTOVERDIR")
+    assert (leftovers.get("Name"), parent) == (".", "BINDIR")
+    folder, parent = _directory(package, "UPDATESTAGINGDIR")
+    assert (folder.get("Name"), parent) == (staging, "UPDATELEFTOVERDIR")
+
+
+def test_uninstall_deletes_the_install_folder_after_the_staging_folder(package: ET.Element) -> None:
+    """Windows Installer removes an emptied folder along with the last file in it. These folders empty later than that,
+    when the staging folder goes, so each needs a row."""
+    removed = [(r.get("Directory"), r.get("On")) for r in _wix(package, "RemoveFolder")]
+    assert removed[:3] == [
+        ("UPDATESTAGINGDIR", "uninstall"),
+        ("BINDIR", "uninstall"),
+        ("INSTALLFOLDER", "uninstall"),
+    ], removed
+
+
+def test_an_upgrade_leaves_the_update_leftovers_alone(package: ET.Element) -> None:
+    """An app started before an update still runs a leftover. An uninstall ends it first; an upgrade must not, so it
+    must not delete its image either."""
+    redirects = [
+        (s.get("Id"), s.get("Value"), s.get("Condition"), s.get("Sequence")) for s in _wix(package, "SetDirectory")
+    ]
+    # A folder only an administrator can make, and nothing makes.
+    nowhere = "[ProgramFiles64Folder]hole\\no-update-leftovers-on-an-upgrade\\"
+    assert redirects == [("UPDATELEFTOVERDIR", nowhere, "UPGRADINGPRODUCTCODE", "execute")]
 
 
 # Sticky-preference tests ==============================================================================================
