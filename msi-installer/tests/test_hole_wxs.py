@@ -585,8 +585,30 @@ def test_bridge_release_follows_the_service_teardown(package: ET.Element) -> Non
     """
     entries = {c.get("Action", ""): c for c in _get_custom_entries(package)}
     assert entries["BridgeUninstall"].get("Before") == "BridgeRelease"
-    assert entries["BridgeRelease"].get("Before") == "PathRemove"
+    assert entries["BridgeRelease"].get("Before") == "EndProcesses"
+    assert entries["EndProcesses"].get("Before") == "PathRemove"
     assert entries["PathRemove"].get("Before") == "RemoveFiles"
+
+
+def test_uninstall_ends_every_process_running_hole_exe(package: ET.Element) -> None:
+    """No `hole.exe` outlives an uninstall: Windows Installer leaves a process whose image it removes running."""
+    ca = _ca_map(package).get("EndProcesses")
+    assert ca is not None, "EndProcesses CA must exist so the uninstall ends the app"
+    assert ca.get("FileRef") == "hole.exe", "it must run the hole.exe whose processes it ends"
+    assert ca.get("ExeCommand", "").startswith("end-processes "), ca.get("ExeCommand")
+    assert ca.get("ExeCommand", "").endswith(r' --log-dir "[CommonAppDataFolder]hole\logs"'), ca.get("ExeCommand")
+    assert ca.get("Execute") == "deferred"
+    assert ca.get("Impersonate") == "no", "ending another user's or an elevated app needs LocalSystem"
+    assert ca.get("Return") == "ignore"
+
+
+def test_an_upgrade_leaves_the_app_running(package: ET.Element) -> None:
+    """The old product's removal inside an upgrade must not end the app: it relaunches itself on the new version
+    (`selfheal`), and `LaunchApp` does not run on an upgrade to start another."""
+    entries = {c.get("Action", ""): c for c in _get_custom_entries(package)}
+    end = entries.get("EndProcesses")
+    assert end is not None, "EndProcesses must be sequenced"
+    assert end.get("Condition") == 'REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE', end.get("Condition")
 
 
 def test_bridge_uninstall_has_a_rollback_partner(package: ET.Element) -> None:

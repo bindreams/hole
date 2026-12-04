@@ -144,7 +144,15 @@ windows-registry = "0.6"
 windows = { version = "0.62", features = [
     "Wdk_Foundation",
     "Wdk_System_SystemInformation",
+    # PROCESS_EXTENDED_BASIC_INFORMATION, for whether a process is exiting (`platform::os::end_processes_running`).
+    # `Win32_System_Kernel` below gates it too.
+    "Wdk_System_SystemServices",
+    # NtQueryInformationProcess(ProcessImageFileMapping), for whether a process runs the image the uninstall removes
+    # (`platform::os::end_processes_running`).
+    "Wdk_System_Threading",
     "Win32_Foundation",
+    # CompareStringOrdinal, for the leftovers of the image an update renamed aside (`platform::os::end_processes_running`).
+    "Win32_Globalization",
     "Win32_NetworkManagement_IpHelper",
     # NetLocalGroupGetMembers, for the members of the `hole` group (`group::member_sids`).
     "Win32_NetworkManagement_NetManagement",
@@ -158,6 +166,7 @@ windows = { version = "0.62", features = [
     # SIDs store ProfileImagePath unexpanded.
     "Win32_System_Environment",
     "Win32_System_JobObjects",
+    "Win32_System_Kernel",
     # RegQueryInfoKeyW/RegEnumKeyExW for `cutover::windows_profiles`: the
     # ProfileList pass is written out because `windows-registry`'s iterator
     # reads any enumeration error as end-of-list.
@@ -234,6 +243,13 @@ walkdir = "2"
 [[test]]
 name = "plugin_chain"
 path = "tests/plugin_chain.rs"
+harness = false
+
+# What the MSI's uninstall ends: real processes of the `test_idle` helper, started
+# by the test (`CARGO_BIN_EXE_test_idle`). Unprivileged.
+[[test]]
+name = "end_processes_running"
+path = "tests/end_processes_running.rs"
 harness = false
 
 # Privileged-lane cutover proofs (real rename/SCM/renamex_np FFI). A skuld

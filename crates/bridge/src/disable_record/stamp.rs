@@ -16,13 +16,15 @@
 //! service and its record" in
 //! `docs/contributing/architecture/kill-switch-uninstall.md`.
 
+use std::ffi::OsString;
 use std::io;
+use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
 use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SYSTEM_INFORMATION_CLASS};
 use windows::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, HANDLE, STATUS_INFO_LENGTH_MISMATCH, WAIT_OBJECT_0,
-    WAIT_TIMEOUT,
+    ERROR_ACCESS_DENIED, ERROR_INVALID_PARAMETER, FILETIME, HANDLE, STATUS_INFO_LENGTH_MISMATCH, UNICODE_STRING,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentProcessId, GetProcessTimes, OpenProcess, WaitForSingleObject,
@@ -145,22 +147,19 @@ impl Stamp {
     }
 
     /// Every live process in the list (one with a thread left; an exited one
-    /// that a handle keeps is not), with the creation time it was listed with.
-    /// One read, so each id and its time belong to one snapshot.
-    pub fn listed_processes() -> io::Result<Vec<Self>> {
+    /// that a handle keeps is not), with the creation time and the name it was
+    /// listed with. One read, so each id, time and name belong to one snapshot.
+    pub fn listed_processes() -> io::Result<Vec<ProcessListEntry>> {
         let list = process_list()?;
-        let mut stamps = Vec::new();
+        let mut listed = Vec::new();
         let mut offset = 0usize;
         loop {
             let entry = list.entry_at(offset)?;
             if entry.threads > 0 {
-                stamps.push(Self {
-                    pid: entry.pid,
-                    created: entry.created,
-                });
+                listed.push(entry.process);
             }
             if entry.next == 0 {
-                return Ok(stamps);
+                return Ok(listed);
             }
             offset += entry.next;
         }
@@ -169,7 +168,30 @@ impl Stamp {
     /// The stamp of the live process `pid`, if the process list has it. The
     /// list needs no access to the process, so this works for any process.
     pub fn of_listed_process(pid: u32) -> io::Result<Option<Self>> {
-        Ok(Self::listed_processes()?.into_iter().find(|stamp| stamp.pid == pid))
+        Ok(Self::listed_processes()?
+            .iter()
+            .find(|listed| listed.pid == pid)
+            .map(ProcessListEntry::stamp))
+    }
+}
+
+/// A process in the system process list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessListEntry {
+    pub(crate) pid: u32,
+    /// The creation `FILETIME`, 100 ns ticks since 1601.
+    pub(crate) created: u64,
+    /// The file name the process was started by, with no folder. It stays when
+    /// the file is renamed later.
+    pub(crate) name: OsString,
+}
+
+impl ProcessListEntry {
+    pub(crate) fn stamp(&self) -> Stamp {
+        Stamp {
+            pid: self.pid,
+            created: self.created,
+        }
     }
 }
 
@@ -178,8 +200,7 @@ struct Entry {
     /// Bytes from this entry to the next; 0 for the last.
     next: usize,
     threads: u32,
-    pid: u32,
-    created: u64,
+    process: ProcessListEntry,
 }
 
 /// The raw bytes of `SystemProcessInformation`.
@@ -205,9 +226,29 @@ impl ProcessList {
         Ok(Entry {
             next: info.NextEntryOffset as usize,
             threads: info.NumberOfThreads,
-            pid: info.UniqueProcessId.0 as usize as u32,
-            created,
+            process: ProcessListEntry {
+                pid: info.UniqueProcessId.0 as usize as u32,
+                created,
+                name: self.text(info.ImageName)?,
+            },
         })
+    }
+
+    /// The text of `string`, which points into this list, or at nothing when empty.
+    fn text(&self, string: UNICODE_STRING) -> io::Result<OsString> {
+        if string.Length == 0 {
+            return Ok(OsString::new());
+        }
+        let units: Vec<u16> = (string.Buffer.0 as usize)
+            .checked_sub(self.0.as_ptr() as usize)
+            .and_then(|start| self.0.get(start..start.checked_add(string.Length.into())?))
+            .ok_or_else(|| io::Error::other("the process list names a process outside itself"))?
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|unit| u16::from_le_bytes(*unit))
+            .collect();
+        Ok(OsString::from_wide(&units))
     }
 }
 

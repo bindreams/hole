@@ -54,11 +54,17 @@ impl ReadDir {
     }
 
     /// Every name in the directory, in no particular order, without `.` and `..`. Read through the open handle, so
-    /// no path is resolved again; a name added or removed while it runs may or may not be listed. Unix only: the one
-    /// caller is the macOS plugin-folder repair.
-    #[cfg(unix)]
+    /// no path is resolved again; a name added or removed while it runs may or may not be listed. Windows lists
+    /// through a handle opened again from this one with the right to list, which the walk does not ask for.
     pub fn names(&self) -> io::Result<Vec<std::ffi::OsString>> {
         platform::names(&self.file)
+    }
+
+    /// The file `name`, opened as [`super::OpenFile::Execute`], to ask the system whether a process runs it.
+    #[cfg(windows)]
+    pub fn open_for_execute(&self, name: &OsStr) -> io::Result<File> {
+        single_component(name)?;
+        platform::open_file(&self.file, name, super::OpenFile::Execute)
     }
 
     /// What `name` is right now, or `None` if there is nothing. A symlink is itself, not what it points at.

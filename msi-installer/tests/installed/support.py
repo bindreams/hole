@@ -257,6 +257,18 @@ def service_state() -> str | None:
     return _SERVICE_STATES.get(int(match[1]), f"UNKNOWN ({match[1]})")
 
 
+def service_pid() -> int | None:
+    """The id of the `HoleBridge` service's process, `None` when the service is not registered or has no process."""
+    result = subprocess.run(["sc.exe", "queryex", SERVICE], capture_output=True, text=True, errors="replace")
+    if result.returncode == _ERROR_SERVICE_DOES_NOT_EXIST:
+        return None
+    match = re.search(r"PID\s*:\s*(\d+)", result.stdout)
+    assert result.returncode == 0 and match, (
+        f"`sc queryex {SERVICE}` exited {result.returncode}: {result.stdout.strip()!r}"
+    )
+    return int(match[1]) or None
+
+
 def wait_until_service_running() -> None:
     """Return once the service is RUNNING; fail naming the state when it settles on anything else.
 
@@ -443,12 +455,33 @@ def require_windows_elevated() -> None:
     )
 
 
-def running_hole_exe_paths() -> list[str]:
-    """The image path of every running `hole.exe`, read the way `kill-hole-processes.ps1` reads it."""
+@dataclass(frozen=True)
+class RunningHole:
+    """A running `hole.exe`: its id, its creation time as a `FILETIME` (100 ns ticks since 1601, UTC), which tells it
+    from a later process given the same id (`None` where it cannot be read), and its image path."""
+
+    pid: int
+    created: int | None
+    path: str
+
+    def __str__(self) -> str:
+        created = "" if self.created is not None else ", creation time unreadable"
+        return f"{self.path} (pid {self.pid}{created})"
+
+
+def running_hole_processes() -> list[RunningHole]:
+    """Every running `hole.exe`, its image path read the way `kill-hole-processes.ps1` reads it. One that exits while
+    it is listed is not listed; one whose creation time cannot be read is listed without it."""
+    # PowerShell reads a property it may not read as `$null`; `HasExited` says whether the process is gone.
     listing = (
         f". {_ps_quote(str(IMAGE_PATH))}; "
         "Get-Process hole -ErrorAction SilentlyContinue | ForEach-Object { "
-        "$path = Get-ProcessImagePath $_; if ($path) { $path } else { '(path unreadable)' } }; exit 0"
+        "$started = $_.StartTime; "
+        "if ($null -ne $started) { $created = [string]$started.ToFileTimeUtc() } "
+        "elseif ($_.HasExited -eq $true) { return } "
+        "else { $created = '' }; "
+        "$path = Get-ProcessImagePath $_; if (-not $path) { $path = '(path unreadable)' }; "
+        "[string]$_.Id + [char]9 + $created + [char]9 + $path }; exit 0"
     )
     out = subprocess.run(
         ["pwsh", "-NoProfile", "-Command", listing],
@@ -456,7 +489,15 @@ def running_hole_exe_paths() -> list[str]:
         text=True,
         check=True,
     ).stdout
-    return out.splitlines()
+    return [
+        RunningHole(int(pid), int(created) if created else None, path)
+        for pid, created, path in (line.split("\t", 2) for line in out.splitlines())
+    ]
+
+
+def running_hole_exe_paths() -> list[str]:
+    """The image path of every running `hole.exe`."""
+    return [process.path for process in running_hole_processes()]
 
 
 def refuse_a_machine_with_hole() -> None:
@@ -852,12 +893,16 @@ def install_run(
     uninstall_log: Path,
     restart_manager: RestartManager,
     installed_later: Sequence[Path] = (),
+    the_test_uninstalls: bool = False,
 ) -> Iterator[tuple[str, ...]]:
     """Install `msi` with its bridge RUNNING and the app killed, yield the run's ProductCodes, and always uninstall.
 
     `installed_later` are MSIs the test installs itself: the marker names them and the teardown removes whichever is
     installed. The teardown is `finish_run` on the `restart_manager` path, which proves the final uninstall met a
     running bridge (OFF) or had Restart Manager stop it (ON).
+
+    With `the_test_uninstalls`, the app `LaunchApp` started is left running and the test uninstalls with it open; the
+    teardown then only removes what the test left, and proves nothing of its own.
     """
     require_windows_elevated()
     refuse_a_machine_with_hole()
@@ -873,8 +918,9 @@ def install_run(
         # `bridge install` does not wait for the service, and the kill below spares the bridge by the process id the
         # service reports, which is not valid while it is START_PENDING.
         wait_until_service_running()
-        # The MSI's `LaunchApp` starts the GUI.
-        kill_installed_hole_processes()
+        if not the_test_uninstalls:
+            # The MSI's `LaunchApp` starts the GUI.
+            kill_installed_hole_processes()
         install_completed = True
         yield product_codes
     except Exception as e:
@@ -883,7 +929,7 @@ def install_run(
     finally:
         check = (
             restart_manager.checked_uninstall(uninstall_log, tests_passed=request.session.testsfailed == failed_before)
-            if install_completed and failure is None
+            if install_completed and failure is None and not the_test_uninstalls
             else None
         )
         finish_run(

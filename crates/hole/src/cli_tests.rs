@@ -800,6 +800,18 @@ fn resolve_cli_log_dir_falls_back_to_default_for_uninstall_and_release_covers_wi
     assert_eq!(resolve_cli_log_dir(&release), default);
 }
 
+/// The MSI's `EndProcesses` runs `hole end-processes --log-dir <dir>` as LocalSystem: its log lands in `<dir>`, not in
+/// the system account's own folder.
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn end_processes_logs_to_the_log_dir_it_is_given() {
+    let custom = "/tmp/hole msi logs";
+    let cli = Cli::try_parse_from(["hole", "end-processes", "--log-dir", custom]).expect("parse end-processes");
+    let command = cli.command.expect("a command");
+
+    assert_eq!(resolve_cli_log_dir(&command), Some(std::path::PathBuf::from(custom)));
+}
+
 // `bridge cutover` / `bridge unlock` parsing ==========================================================================
 
 #[skuld::test]
@@ -1658,4 +1670,81 @@ fn grant_access_exits_1_when_the_refresh_failed_and_the_send_failed() {
         matches!(result, Ok(crate::elevation::ElevatedOutcome::BridgeError { .. })),
         "{result:?}"
     );
+}
+
+/// What `hole end-processes` logs and exits with when its pass ends as `ended`.
+#[cfg(target_os = "windows")]
+fn logged_end_processes(
+    ended: Result<hole_bridge::platform::os::EndReport, hole_bridge::platform::os::EndProcessesError>,
+) -> (String, i32) {
+    let mut code = None;
+    let log = garter::tracing_test::captured(|| code = Some(log_end_processes(ended)));
+    (log, code.expect("it ran"))
+}
+
+/// The failure line says how far the pass got, and one that got to the processes names those of the service it left.
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn end_processes_says_how_far_a_failed_pass_got_and_which_service_processes_it_left() {
+    use hole_bridge::platform::os::{EndFailure, EndProcessesError, EndReport, ProcessFailure};
+    let refused = || std::io::Error::other("refused");
+    let unfinished = EndProcessesError::Unfinished {
+        report: EndReport {
+            exited: 1,
+            services_left: vec![77, 78],
+        },
+        failures: vec![
+            EndFailure::List(refused()),
+            EndFailure::Process {
+                pid: 1234,
+                failure: ProcessFailure::StillRunning,
+            },
+        ],
+    };
+    for (failed, line) in [
+        (
+            unfinished,
+            "ended what it could of the processes running this executable; the processes could not be listed: \
+             refused; process 1234 had not exited when the time limit passed; process ids of the service running it, \
+             not ended: 77, 78",
+        ),
+        (
+            EndProcessesError::Image(refused()),
+            "could not end the processes running this executable: the image could not be opened: refused",
+        ),
+    ] {
+        let (log, code) = logged_end_processes(Err(failed));
+        assert!(log.contains("ERROR") && log.contains(line), "no {line:?} in: {log}");
+        assert_eq!(code, 1, "{log}");
+    }
+}
+
+/// A process of the service, which the uninstall should have stopped, is a warning.
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn end_processes_warns_of_the_service_processes_it_left() {
+    use hole_bridge::platform::os::EndReport;
+    for (exited, services_left, level, line) in [
+        (
+            2,
+            vec![],
+            "INFO",
+            "2 other processes running this executable have exited; process ids of the service running it, not ended: \
+             none",
+        ),
+        (
+            1,
+            vec![77, 78],
+            "WARN",
+            "1 other process running this executable has exited; process ids of the service running it, not ended: \
+             77, 78",
+        ),
+    ] {
+        let (log, code) = logged_end_processes(Ok(EndReport { exited, services_left }));
+        assert!(
+            log.contains(level) && log.contains(line),
+            "no {level} {line:?} in: {log}"
+        );
+        assert_eq!(code, 0, "{log}");
+    }
 }

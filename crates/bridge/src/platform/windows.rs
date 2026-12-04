@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 use tracing::{error, info, warn};
+use windows::Win32::Foundation::STATUS_CANNOT_DELETE;
 use windows_service::service::{
     ServiceAccess, ServiceAction, ServiceActionType, ServiceControlAccept, ServiceErrorControl, ServiceExitCode,
     ServiceFailureActions, ServiceFailureResetPeriod, ServiceInfo, ServiceStartType, ServiceState, ServiceStatus,
@@ -37,6 +38,14 @@ use repair_session::{RepairSession, ENABLE_ACCESS, READ_ACCESS, REPAIR_ACCESS};
 #[path = "windows/status_session.rs"]
 mod status_session;
 use status_session::StatusSession;
+#[path = "windows/image_processes.rs"]
+mod image_processes;
+#[path = "windows/leftovers.rs"]
+mod leftovers;
+pub use image_processes::{
+    end_processes_running, EndFailure, EndProcessesError, EndReport, ProcessFailure, EXIT_LIMIT,
+};
+pub use leftovers::LeftoverFailure;
 #[path = "windows/process_access.rs"]
 pub mod process_access;
 #[path = "windows/registration.rs"]
@@ -482,46 +491,76 @@ fn sweep_marker_then_ready_with<S: FnOnce(), R: FnOnce() -> std::io::Result<()>>
     report_running()
 }
 
-/// Prefix of a rename-away leftover from a cutover swap (`<file>.old-<ver>`); see
-/// `cutover::os::windows::old_name`.
-const OLD_BINARY_PREFIX: &str = "hole.exe.old-";
+/// The live binary: the sweep removes its rename-away leftovers, and the uninstall ends the processes named after it.
+const LIVE_BINARY: &str = "hole.exe";
 
 /// Sweep `hole.exe.old-*` leftovers from the install dir. The cutover swap renames
 /// the live binary aside and tries a best-effort delete, which fails while an old
 /// GUI/bridge still maps the inode; the next bridge start (once nothing maps it)
-/// removes the survivors. A still-mapped file's delete fails and is left for a
-/// later start. No delete cap — the set is bounded by the number of past updates.
-pub(crate) fn sweep_old_binaries(install_dir: &Path) {
-    let entries = match std::fs::read_dir(install_dir) {
-        Ok(e) => e,
-        Err(e) => {
-            tracing::warn!(error = &e as &dyn std::error::Error, dir = %install_dir.display(), "old-binary sweep: read_dir failed");
-            return;
-        }
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let Some(name) = name.to_str() else { continue };
-        if !name.starts_with(OLD_BINARY_PREFIX) {
-            continue;
-        }
-        if let Err(e) = std::fs::remove_file(entry.path()) {
-            // Still mapped by a live process — expected; a later start retries.
-            tracing::debug!(error = &e as &dyn std::error::Error, file = %name, "old-binary sweep: still mapped, deferring");
-        }
-    }
+/// removes the survivors. No delete cap — the set is bounded by the number of
+/// past updates. Returns what could not be read or removed, other than a leftover a
+/// process still runs, or the failure to open the folder.
+pub(crate) fn sweep_old_binaries(install_dir: &Path) -> std::io::Result<Vec<LeftoverFailure>> {
+    Ok(sweep_old_binaries_in(&util::dir::Dir::open(install_dir, false, None)?))
 }
 
-/// Resolve the install dir from `current_exe` and sweep its `hole.exe.old-*`
-/// leftovers. Thin wrapper so the dir-scanning core (`sweep_old_binaries`) stays
-/// table-testable.
+/// [`sweep_old_binaries`] in `folder`, listed and removed from through its one handle.
+fn sweep_old_binaries_in(folder: &util::dir::Dir) -> Vec<LeftoverFailure> {
+    let old = match folder.reader() {
+        Ok(reader) => leftovers::leftovers_in(&reader, std::ffi::OsStr::new(LIVE_BINARY)),
+        Err(error) => leftovers::Leftovers::unlisted(error),
+    };
+    let mut failures = old.failures;
+    for file in old.names {
+        if let Err(error) = folder.unlink(&file) {
+            failures.extend(removal_failure(file, error));
+        }
+    }
+    failures
+}
+
+/// The failure that `error` is, the answer to the removal of the leftover `file`. None if the leftover is gone or going, or
+/// if a process still runs it: a later start sweeps it then.
+fn removal_failure(file: std::ffi::OsString, error: std::io::Error) -> Option<LeftoverFailure> {
+    if error.kind() == std::io::ErrorKind::NotFound || util::dir::is_deleted(&error) {
+        tracing::debug!(
+            error = &error as &dyn std::error::Error,
+            ?file,
+            "old-binary sweep: already gone"
+        );
+        return None;
+    }
+    // The Win32 code of this status is a denied delete's too.
+    if util::dir::nt_status(&error) == Some(STATUS_CANNOT_DELETE) {
+        tracing::debug!(
+            error = &error as &dyn std::error::Error,
+            ?file,
+            "old-binary sweep: still mapped, deferring"
+        );
+        return None;
+    }
+    Some(LeftoverFailure::Remove { file, error })
+}
+
+/// Resolve the install dir from `current_exe`, sweep its `hole.exe.old-*`
+/// leftovers and log what the sweep could not do.
 fn sweep_old_binaries_in_install_dir() {
-    match std::env::current_exe()
+    let Some(install_dir) = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf))
-    {
-        Some(install_dir) => sweep_old_binaries(&install_dir),
-        None => tracing::warn!("old-binary sweep: could not resolve install dir from current_exe"),
+    else {
+        tracing::warn!("old-binary sweep: could not resolve install dir from current_exe");
+        return;
+    };
+    match sweep_old_binaries(&install_dir) {
+        Ok(failures) => {
+            for failure in &failures {
+                tracing::warn!(error = failure as &dyn std::error::Error, dir = %install_dir.display(), "old-binary sweep: skipped what could not be read or removed");
+            }
+        }
+        Err(error) => {
+            tracing::warn!(error = &error as &dyn std::error::Error, dir = %install_dir.display(), "old-binary sweep: the install dir could not be opened")
+        }
     }
 }
 

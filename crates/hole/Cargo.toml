@@ -115,7 +115,7 @@ libsearch-guard = { workspace = true }
 axum = { version = "0.8", default-features = false, features = ["json"] }
 tower = { version = "0.5", features = ["util"] }
 tracing-subscriber = { version = "0.3", features = ["fmt"] }
-garter = { path = "../garter" }
+garter = { path = "../garter", features = ["test-utils"] }
 filetime = "0.2"
 # `the_gui_no_longer_decides` (tray_tests.rs) walks `src/` on every platform
 # clippy-hole covers, not just macOS — the runtime use above is macOS-only.

@@ -7,7 +7,8 @@
 //! - A hard link, a symlink or a FIFO planted at a name the writer acts on is never written through, and the file it
 //!   leads to is left as it was (content, mode, owner). The writer also answers the name: it takes it over or removes
 //!   it, or refuses it with a typed refusal ([`AtAPlantedName`]); one that fails for another reason, or succeeds and
-//!   leaves the name alone, fails the test.
+//!   leaves the name alone, fails the test. A writer that acts only on files may leave a link at the name
+//!   ([`AtAPlantedName::RemovesOnlyAFile`]).
 //! - A second run in the same layout succeeds, with or without a link the user owns on the path: the folders the
 //!   first run made must pass the walk of the second.
 //!
@@ -53,6 +54,9 @@ enum AtAPlantedName {
     ClaimedElsewhere,
     /// Writes under another name and leaves the planted one as it was.
     WritesElsewhere,
+    /// Removes a regular file at the name, a hard link included, and may leave anything else there: the sweep of an
+    /// update's leftovers, which are files.
+    RemovesOnlyAFile,
 }
 
 impl AtAPlantedName {
@@ -81,6 +85,10 @@ impl AtAPlantedName {
             AtAPlantedName::ClaimedElsewhere => Err("succeeded at a name somebody else holds".to_owned()),
             AtAPlantedName::WritesElsewhere if after.holds_another_name => Ok(()),
             AtAPlantedName::WritesElsewhere => Err("succeeded, and wrote nothing under another name".to_owned()),
+            AtAPlantedName::RemovesOnlyAFile if after.name_leads_to_the_victim && !after.name_is_a_link => {
+                Err("succeeded, and left the file planted at the name".to_owned())
+            }
+            AtAPlantedName::RemovesOnlyAFile => Ok(()),
         }
     }
 }
@@ -136,6 +144,8 @@ struct Afterwards {
     holds_another_name: bool,
     /// The victim is a file of the owner the writer was given: a hard link to it is the owner's own file.
     victim_is_the_owners: bool,
+    /// The name is there and is not a regular file, as a planted symlink or FIFO is not.
+    name_is_a_link: bool,
 }
 
 struct Writer {
@@ -278,6 +288,44 @@ fn macos_writers() -> Vec<Writer> {
         sources: &["crates/tun-engine/src/routing/failclosed/pf_record.rs"],
         names: &[],
         at_a_planted_name: AtAPlantedName::Replaces,
+        runs_here: false,
+        run: |_, _| unreachable!("a row of another platform is not run"),
+    }]
+}
+
+/// The Windows rows. Another platform lists their sources and runs none of them.
+#[cfg(windows)]
+fn windows_writers() -> Vec<Writer> {
+    vec![Writer {
+        name: "the old binaries beside the bridge, swept",
+        sources: &["crates/bridge/src/platform/windows.rs"],
+        names: &["hole.exe.old-0.0.1"],
+        at_a_planted_name: AtAPlantedName::RemovesOnlyAFile,
+        runs_here: true,
+        run: |dir, _| {
+            // The install folder is there before the bridge runs from it.
+            std::fs::create_dir_all(dir)?;
+            let leftover = dir.join("hole.exe.old-0.0.2");
+            std::fs::write(&leftover, b"leftover")?;
+            let failures = crate::platform::os::sweep_old_binaries(dir)?;
+            if !failures.is_empty() {
+                return Err(io::Error::other(format!("{failures:?}")));
+            }
+            if leftover.exists() {
+                return Err(io::Error::other("the sweep left a leftover that nothing runs"));
+            }
+            Ok(())
+        },
+    }]
+}
+
+#[cfg(not(windows))]
+fn windows_writers() -> Vec<Writer> {
+    vec![Writer {
+        name: "the old binaries beside the bridge, swept (Windows)",
+        sources: &["crates/bridge/src/platform/windows.rs"],
+        names: &[],
+        at_a_planted_name: AtAPlantedName::RemovesOnlyAFile,
         runs_here: false,
         run: |_, _| unreachable!("a row of another platform is not run"),
     }]
@@ -586,6 +634,7 @@ fn writers() -> Vec<Writer> {
     ];
     rows.extend(macos_writers());
     rows.extend(plugin_folder_writers());
+    rows.extend(windows_writers());
     rows
 }
 
@@ -723,6 +772,7 @@ fn no_writer_changes_the_file_a_planted_name_leads_to() {
                         .any(|entry| entry.unwrap().file_name() != name),
                     // The runner made the victim; the owner is the runner's unless the runner is the system.
                     victim_is_the_owners: !util::dir::testing::runner_is_the_system(),
+                    name_is_a_link: std::fs::symlink_metadata(dir.join(name)).is_ok_and(|meta| !meta.is_file()),
                 };
                 let verdict = writer.at_a_planted_name.accepts(&result, &after);
                 if let Err(why) = verdict {
@@ -2036,12 +2086,6 @@ const BY_NAME_ALLOWED: &[(&str, &str, usize, &str)] = &[
         "std::fs::create_dir_all",
         2,
         "open owner question: install() makes the log and state folders under %ProgramData%\\hole, which users can add names to (the DACL follow-up)",
-    ),
-    (
-        "crates/bridge/src/platform/windows.rs",
-        "std::fs::remove_file",
-        1,
-        "the Windows install folder under %ProgramFiles%, which users cannot add names to (the sweep of hole.exe.old-* beside the running binary)",
     ),
     (
         "crates/bridge/src/test_support/dist_harness.rs",

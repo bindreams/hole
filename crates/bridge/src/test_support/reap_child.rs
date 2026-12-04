@@ -40,10 +40,11 @@ pub fn maybe_run() {
 fn run_echo() -> ! {
     let addr = std::env::var(CONTROL_ENV).expect("control address env");
     let mut conn = TcpStream::connect(addr).expect("dial control listener");
+    // Before the readiness byte, after which a test may deny this process access to itself, and the clone needs it.
+    let mut reader = BufReader::new(conn.try_clone().expect("clone control stream"));
     conn.write_all(b"+").expect("write readiness byte");
     conn.flush().expect("flush readiness byte");
 
-    let mut reader = BufReader::new(conn.try_clone().expect("clone control stream"));
     loop {
         let mut line = String::new();
         match reader.read_line(&mut line) {
@@ -72,10 +73,14 @@ impl EchoChild {
     /// sleep. The `accept`/`read` are unbounded because the child either
     /// dials or dies.
     pub fn spawn() -> EchoChild {
+        EchoChild::spawn_from(&std::env::current_exe().expect("current_exe"))
+    }
+
+    /// [`spawn`](Self::spawn) from `exe`, a copy of this test binary.
+    pub fn spawn_from(exe: &std::path::Path) -> EchoChild {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind control listener");
         let addr = listener.local_addr().expect("control listener address");
 
-        let exe = std::env::current_exe().expect("current_exe");
         let child = std::process::Command::new(exe)
             .env(MODE_ENV, "echo")
             .env(CONTROL_ENV, addr.to_string())

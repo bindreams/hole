@@ -552,3 +552,140 @@ fn rights_for_a_variant_that_fixes_its_own_are_refused() {
 
     let _ = open_file_with(&dir.file, "f".as_ref(), OpenFile::Read, Some(FILE_GENERIC_WRITE.0));
 }
+
+#[skuld::test]
+#[should_panic(expected = "fixes its own rights")]
+fn rights_for_an_execute_are_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = Dir::open(tmp.path(), false, None).unwrap();
+
+    let _ = open_file_with(&dir.file, "f".as_ref(), OpenFile::Execute, Some(FILE_GENERIC_WRITE.0));
+}
+
+// A file opened to be executed ----------------------------------------------------------------------------------------
+
+#[skuld::test]
+fn a_file_opened_for_execute_holds_the_execute_right_and_no_right_to_change_it() {
+    use windows::Win32::Storage::FileSystem::{FILE_APPEND_DATA, FILE_EXECUTE, FILE_WRITE_DATA};
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("image.exe"), b"image").unwrap();
+    let dir = ReadDir::open(tmp.path()).unwrap();
+
+    let file = dir.open_for_execute("image.exe".as_ref()).unwrap();
+
+    let granted = granted_access(&file);
+    assert_eq!(granted & FILE_EXECUTE.0, FILE_EXECUTE.0, "{granted:#x}");
+    assert_eq!(
+        granted & (FILE_WRITE_DATA.0 | FILE_APPEND_DATA.0 | DELETE.0),
+        0,
+        "{granted:#x}"
+    );
+}
+
+#[skuld::test]
+fn a_file_opened_for_execute_can_be_renamed_and_removed_while_it_is_held() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("image.exe"), b"image").unwrap();
+    let dir = ReadDir::open(tmp.path()).unwrap();
+    let _held = dir.open_for_execute("image.exe".as_ref()).unwrap();
+
+    std::fs::rename(tmp.path().join("image.exe"), tmp.path().join("moved.exe")).unwrap();
+    std::fs::remove_file(tmp.path().join("moved.exe")).unwrap();
+}
+
+#[skuld::test]
+fn open_for_execute_refuses_a_link_and_a_folder_and_finds_nothing_at_a_free_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("target.exe"), b"theirs").unwrap();
+    std::os::windows::fs::symlink_file(tmp.path().join("target.exe"), tmp.path().join("link.exe")).unwrap();
+    std::fs::create_dir(tmp.path().join("folder.exe")).unwrap();
+    let dir = ReadDir::open(tmp.path()).unwrap();
+
+    let link = dir.open_for_execute("link.exe".as_ref()).unwrap_err();
+    assert_eq!(Refusal::from_error(&link), Some(&Refusal::Symlink), "{link:?}");
+    assert!(dir.open_for_execute("folder.exe".as_ref()).is_err());
+    let absent = dir.open_for_execute("absent.exe".as_ref()).unwrap_err();
+    assert_eq!(absent.kind(), io::ErrorKind::NotFound, "{absent:?}");
+    let nested = dir.open_for_execute(r"a\b.exe".as_ref()).unwrap_err();
+    assert_eq!(nested.kind(), io::ErrorKind::InvalidInput, "{nested:?}");
+}
+
+// A listing -----------------------------------------------------------------------------------------------------------
+
+/// Writes one `FILE_FULL_DIR_INFO` entry named `name`, the last of its chain, at the start of `buffer`.
+fn one_entry(buffer: &mut [u64], name: &str) {
+    let wide: Vec<u16> = name.encode_utf16().collect();
+    assert!(size_of_val(buffer) >= size_of::<FILE_FULL_DIR_INFO>() + 2 * wide.len());
+    // SAFETY: `buffer` is 8-byte aligned and large enough for the entry and its name, checked above.
+    unsafe {
+        let entry = buffer.as_mut_ptr().cast::<FILE_FULL_DIR_INFO>();
+        entry.write(FILE_FULL_DIR_INFO {
+            FileNameLength: (2 * wide.len()) as u32,
+            ..Default::default()
+        });
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), (&raw mut (*entry).FileName).cast::<u16>(), wide.len());
+    }
+}
+
+fn win32(code: windows::Win32::Foundation::WIN32_ERROR) -> windows::core::Error {
+    windows::core::Error::from_hresult(code.to_hresult())
+}
+
+/// A folder with no entries, not even `.` and `..` (a volume root), answers its first query "no such file"
+/// (`STATUS_NO_SUCH_FILE`, NtQueryDirectoryFile): that is an empty folder.
+#[skuld::test]
+fn a_listing_whose_first_query_finds_no_file_is_empty() {
+    use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+
+    let names = names_listed_by(|_| Err(win32(ERROR_FILE_NOT_FOUND))).unwrap();
+
+    assert!(names.is_empty(), "{names:?}");
+}
+
+#[skuld::test]
+fn a_listing_that_finds_no_file_after_its_first_query_fails() {
+    use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+    let mut queries = 0;
+
+    let got = names_listed_by(|buffer| {
+        queries += 1;
+        match queries {
+            1 => {
+                one_entry(buffer, "a");
+                Ok(())
+            }
+            _ => Err(win32(ERROR_FILE_NOT_FOUND)),
+        }
+    });
+
+    let err = got.unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(ERROR_FILE_NOT_FOUND.to_hresult().0), "{err:?}");
+}
+
+#[skuld::test]
+fn a_listing_refused_at_its_first_query_fails() {
+    use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+
+    let err = names_listed_by(|_| Err(win32(ERROR_ACCESS_DENIED))).unwrap_err();
+
+    assert_eq!(err.raw_os_error(), Some(ERROR_ACCESS_DENIED.to_hresult().0), "{err:?}");
+}
+
+#[skuld::test]
+fn a_listing_ends_at_no_more_files_with_the_names_before_it() {
+    let mut queries = 0;
+
+    let names = names_listed_by(|buffer| {
+        queries += 1;
+        match queries {
+            1 => {
+                one_entry(buffer, "a");
+                Ok(())
+            }
+            _ => Err(win32(ERROR_NO_MORE_FILES)),
+        }
+    })
+    .unwrap();
+
+    assert_eq!(names, [OsString::from("a")]);
+}

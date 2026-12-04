@@ -333,6 +333,22 @@
       Impersonate="no"
       Return="ignore" />
 
+    <!-- End every other process running hole.exe: the app of each signed-in
+         user, elevated or not, and any `hole` command. Windows Installer moves
+         an image in use aside and leaves its process running from a deleted
+         folder; Restart Manager closes the app only when it is on and the
+         person agrees. Elevated, to reach every session. Return="ignore": an
+         app left running is untidy, not a lockout, so the uninstall goes on.
+         Not on an upgrade, where the app relaunches itself on the new version
+         and LaunchApp does not run to start it again. -->
+    <CustomAction
+      Id="EndProcesses"
+      FileRef="hole.exe"
+      ExeCommand="end-processes --log-dir &quot;[CommonAppDataFolder]hole\logs&quot;"
+      Execute="deferred"
+      Impersonate="no"
+      Return="ignore" />
+
     <!-- Undo the teardown above if the uninstall rolls back. BridgeRelease is
          Return="check", so the action immediately after BridgeUninstall can
          abort the whole transaction; without this, the product is still
@@ -375,15 +391,19 @@
       <Custom Action="PathAdd" After="BridgeInstall"
         Condition="NOT Installed AND NOT REMOVE" />
 
-      <!-- Pre-uninstall: deregister the service, release the covers, then
-           strip PATH. Each uninstall CA must be transitively anchored Before
-           RemoveFiles via explicit Before attributes, so ordering is fully
-           determined.
+      <!-- Pre-uninstall: deregister the service, release the covers, end
+           the app, then strip PATH. Each uninstall CA must be transitively
+           anchored Before RemoveFiles via explicit Before attributes, so
+           ordering is fully determined.
 
            The service goes first so the release runs against a DEAD bridge:
            clearing a cover out of process under a live one leaves its posture
            claiming a cover that no longer exists, and the next covered start
            would skip re-engagement and run uncovered.
+
+           The app is ended after the release, so a release that aborts the
+           uninstall leaves it running. EndProcesses has no rollback partner:
+           a rollback after it does not restart the app.
 
            PATH goes last so an aborted release (Return="check") leaves the
            entry intact — PathRemove is deferred with no rollback partner, so
@@ -392,8 +412,10 @@
         Condition="REMOVE=&quot;ALL&quot;" />
       <Custom Action="BridgeUninstall" Before="BridgeRelease"
         Condition="REMOVE=&quot;ALL&quot;" />
-      <Custom Action="BridgeRelease" Before="PathRemove"
+      <Custom Action="BridgeRelease" Before="EndProcesses"
         Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND NOT (LEAVE_NETWORK_BLOCKED=&quot;1&quot;)" />
+      <Custom Action="EndProcesses" Before="PathRemove"
+        Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
       <Custom Action="PathRemove" Before="RemoveFiles"
         Condition="REMOVE=&quot;ALL&quot;" />
 

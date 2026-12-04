@@ -32,6 +32,9 @@ pub struct WindowsCutoverOs {
     pub target_version: String,
 }
 
+/// What follows the file name in a rename-away name ([`old_name`]), before the version.
+pub const LEFTOVER_INFIX: &str = ".old-";
+
 /// Rename-away name for the live binary: `<file>.old-<ver>`. The live image keeps
 /// this inode (held `FILE_SHARE_DELETE`), so the canonical path is freed for the
 /// new bytes; the next bridge start sweeps `*.old-*` once no process maps it.
@@ -46,7 +49,7 @@ pub fn old_name(installed: &Path, target_version: &str) -> PathBuf {
         .file_name()
         .map(|f| f.to_string_lossy().into_owned())
         .unwrap_or_default();
-    installed.with_file_name(format!("{file}.old-{target_version}"))
+    installed.with_file_name(format!("{file}{LEFTOVER_INFIX}{target_version}"))
 }
 
 /// A fully-swapped image, retained so a later failure can undo it. The `old`

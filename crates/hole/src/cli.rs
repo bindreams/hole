@@ -61,6 +61,16 @@ pub(crate) enum Command {
         #[command(subcommand)]
         action: PathAction,
     },
+    /// Internal (the MSI's uninstall): end every other process running this
+    /// executable, so none outlives the files it runs from.
+    #[cfg(target_os = "windows")]
+    #[command(hide = true)]
+    EndProcesses {
+        /// Override the log directory (the MSI passes the one directory every
+        /// principal can read).
+        #[arg(long)]
+        log_dir: Option<std::path::PathBuf>,
+    },
 }
 
 /// Proxy lifecycle subcommands. Thin wrappers over `BridgeRequest::Start` /
@@ -413,6 +423,8 @@ pub(crate) fn resolve_cli_log_dir(command: &Command) -> Option<std::path::PathBu
                 | BridgeAction::Uninstall { log_dir: Some(d), .. }
                 | BridgeAction::ReleaseCovers { log_dir: Some(d) },
         } => Some(d.clone()),
+        #[cfg(target_os = "windows")]
+        Command::EndProcesses { log_dir: Some(d) } => Some(d.clone()),
         _ => Some(hole_common::logging::resolve_log_dir(None)),
     }
 }
@@ -561,10 +573,76 @@ pub(crate) fn dispatch(command: Command) -> ! {
             Command::Bridge { action } => handle_bridge(action),
             Command::Proxy { action } => handle_proxy(action),
             Command::Path { action } => handle_path(action),
+            #[cfg(target_os = "windows")]
+            Command::EndProcesses {
+                log_dir: _, // consumed by `resolve_cli_log_dir` already
+            } => handle_end_processes(),
         }
     };
 
     std::process::exit(code)
+}
+
+#[cfg(target_os = "windows")]
+fn handle_end_processes() -> i32 {
+    let exe = match std::env::current_exe() {
+        Ok(exe) => exe,
+        Err(e) => {
+            cli_log!(error, "could not find this executable: {e}");
+            return 1;
+        }
+    };
+    log_end_processes(hole_bridge::platform::os::end_processes_running(
+        &exe,
+        hole_bridge::platform::os::EXIT_LIMIT,
+    ))
+}
+
+/// Logs what the pass of `hole end-processes` did, and returns the exit code for it.
+#[cfg(target_os = "windows")]
+fn log_end_processes(
+    ended: Result<hole_bridge::platform::os::EndReport, hole_bridge::platform::os::EndProcessesError>,
+) -> i32 {
+    let report = match ended {
+        Ok(report) => report,
+        Err(e) => {
+            cli_log!(error, "{}{}", end_processes_failure(&e), elevation_hint());
+            return 1;
+        }
+    };
+    let exited = match report.exited {
+        1 => "1 other process running this executable has exited".to_string(),
+        n => format!("{n} other processes running this executable have exited"),
+    };
+    let services = services_left(&report);
+    match report.services_left.is_empty() {
+        true => cli_log!(info, "{exited}; {services}"),
+        // The uninstall should have stopped the service before this.
+        false => cli_log!(warn, "{exited}; {services}"),
+    }
+    0
+}
+
+#[cfg(target_os = "windows")]
+fn services_left(report: &hole_bridge::platform::os::EndReport) -> String {
+    let pids = match report.services_left.as_slice() {
+        [] => "none".to_string(),
+        pids => pids.iter().map(u32::to_string).collect::<Vec<_>>().join(", "),
+    };
+    format!("process ids of the service running it, not ended: {pids}")
+}
+
+/// The line `hole end-processes` logs when it fails with `e`.
+#[cfg(target_os = "windows")]
+fn end_processes_failure(e: &hole_bridge::platform::os::EndProcessesError) -> String {
+    use hole_bridge::platform::os::EndProcessesError;
+    match e {
+        EndProcessesError::Image(_) => format!("could not end the processes running this executable: {e}"),
+        EndProcessesError::Unfinished { report, .. } => format!(
+            "ended what it could of the processes running this executable; {e}; {}",
+            services_left(report)
+        ),
+    }
 }
 
 fn handle_upgrade(yes: bool) -> i32 {

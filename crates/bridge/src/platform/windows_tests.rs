@@ -1,4 +1,5 @@
 use super::*;
+use crate::test_support::dacl::set_object_dacl;
 
 #[skuld::test]
 fn service_name_is_hole_bridge() {
@@ -100,6 +101,12 @@ fn restart_failure_actions_configures_restart_on_failure() {
     assert!(matches!(fa.reset_period, ServiceFailureResetPeriod::After(d) if !d.is_zero()));
 }
 
+/// The sweep opened and listed its folder.
+fn assert_no_sweep_failure(swept: std::io::Result<Vec<LeftoverFailure>>) {
+    let failures = swept.expect("the install folder opens");
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
 #[skuld::test]
 fn sweep_old_binaries_removes_old_suffixed_and_spares_live() {
     let dir = tempfile::tempdir().unwrap();
@@ -110,12 +117,157 @@ fn sweep_old_binaries_removes_old_suffixed_and_spares_live() {
     for p in [&old1, &old2, &live, &other] {
         std::fs::write(p, b"x").unwrap();
     }
-    sweep_old_binaries(dir.path());
+    assert_no_sweep_failure(sweep_old_binaries(dir.path()));
     assert!(!old1.exists(), "rename-away leftover must be swept");
     assert!(!old2.exists(), "rename-away leftover must be swept");
     assert!(live.exists(), "the live binary must be spared");
     assert!(other.exists(), "unrelated files must be spared");
-    sweep_old_binaries(dir.path()); // idempotent on a clean dir
+    assert_no_sweep_failure(sweep_old_binaries(dir.path())); // idempotent on a clean dir
+}
+
+/// The leftovers are swept by their names alone: the live binary need not be there.
+#[skuld::test]
+fn sweep_old_binaries_removes_old_suffixed_without_a_live_binary() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = dir.path().join("hole.exe.old-0.2.1");
+    std::fs::write(&old, b"x").unwrap();
+    assert_no_sweep_failure(sweep_old_binaries(dir.path()));
+    assert!(!old.exists(), "rename-away leftover must be swept");
+}
+
+/// A leftover is removed by the name the listing gave, which a path does not keep: Win32 strips a trailing dot.
+#[skuld::test]
+fn sweep_old_binaries_removes_a_leftover_by_the_name_the_folder_lists() {
+    let dir = tempfile::tempdir().unwrap();
+    let old = std::path::PathBuf::from(format!(r"\\?\{}\hole.exe.old-0.0.1.", dir.path().display()));
+    std::fs::write(&old, b"x").unwrap();
+    assert_no_sweep_failure(sweep_old_binaries(dir.path()));
+    assert!(!old.exists(), "rename-away leftover must be swept");
+}
+
+/// A leftover a process still runs stays for a later start to sweep, which is no failure.
+#[skuld::test]
+fn the_sweep_leaves_a_leftover_that_is_still_running_and_does_not_report_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("hole.exe");
+    std::fs::copy(std::env::current_exe().expect("current_exe"), &image).unwrap();
+    let mut running = crate::test_support::reap_child::EchoChild::spawn_from(&image);
+    let old = dir.path().join("hole.exe.old-0.0.1");
+    std::fs::rename(&image, &old).unwrap();
+
+    let swept = sweep_old_binaries(dir.path());
+
+    assert!(old.exists(), "a leftover that is still running was removed");
+    assert!(running.release_and_wait().success());
+    assert_no_sweep_failure(swept);
+}
+
+/// Any other leftover the sweep cannot remove is reported, and the leftovers after it are removed. A denied delete has
+/// the Win32 code of a still running file.
+#[skuld::test]
+fn the_sweep_reports_a_leftover_it_may_not_remove_and_one_another_program_holds() {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    use windows::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, WRITE_DAC};
+
+    let dir = tempfile::tempdir().unwrap();
+    let [denied, held, free] = ["denied", "held", "zzz"].map(|version| {
+        let old = dir.path().join(format!("hole.exe.old-{version}"));
+        std::fs::write(&old, b"x").unwrap();
+        old
+    });
+    let [denied_file, folder] = [&denied, &dir.path().to_path_buf()].map(|path| {
+        std::fs::OpenOptions::new()
+            .access_mode(WRITE_DAC.0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+            .open(path)
+            .unwrap()
+    });
+    // Everything but `DELETE` on the file, and everything but `FILE_DELETE_CHILD` on its folder.
+    set_object_dacl(&denied_file, "D:(D;;0x10000;;;WD)(A;;FA;;;WD)");
+    set_object_dacl(&folder, "D:(D;;0x40;;;WD)(A;;FA;;;WD)");
+    let _held = util::dir::testing::held_without_sharing(&held);
+
+    let swept = util::dir::testing::as_unprivileged_thread(|| sweep_old_binaries(dir.path()));
+
+    set_object_dacl(&folder, "D:(A;;FA;;;WD)");
+    set_object_dacl(&denied_file, "D:(A;;FA;;;WD)");
+    let mut failures: Vec<_> = swept
+        .expect("the install folder opens")
+        .into_iter()
+        .map(|failure| match failure {
+            LeftoverFailure::Remove { file, error } => (file, util::error::raw_os_error(&error)),
+            other => panic!("{other}"),
+        })
+        .collect();
+    failures.sort();
+    assert_eq!(
+        failures,
+        [
+            ("hole.exe.old-denied".into(), Some(5)),
+            ("hole.exe.old-held".into(), Some(32))
+        ]
+    );
+    assert!(!free.exists(), "the leftover that could be removed must be swept");
+}
+
+/// A leftover that is marked for deletion goes when its last handle closes, and one that is gone is gone: nothing is left
+/// for the sweep to report.
+#[skuld::test]
+fn a_leftover_that_is_gone_or_going_is_no_failure_to_remove_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let pending = dir.path().join("hole.exe.old-0.0.1");
+    std::fs::write(&pending, b"x").unwrap();
+    let _marked = util::dir::testing::delete_pending(&pending);
+    let folder = util::dir::Dir::open(dir.path(), false, None).unwrap();
+    for name in ["hole.exe.old-0.0.1", "hole.exe.old-absent"] {
+        let error = folder.unlink(name.as_ref()).expect_err("the precondition");
+        let code = error.kind();
+
+        let failure = removal_failure(name.into(), error);
+
+        assert!(failure.is_none(), "{name}, {code}: {failure:?}");
+    }
+}
+
+/// So is one that is marked for deletion when the folder is listed.
+#[skuld::test]
+fn the_sweep_does_not_report_a_leftover_that_is_marked_for_deletion() {
+    let dir = tempfile::tempdir().unwrap();
+    let pending = dir.path().join("hole.exe.old-0.0.1");
+    std::fs::write(&pending, b"x").unwrap();
+    let marked = util::dir::testing::delete_pending(&pending);
+
+    let swept = sweep_old_binaries(dir.path());
+
+    drop(marked);
+    assert!(!pending.exists());
+    assert_no_sweep_failure(swept);
+}
+
+/// The sweep removes in the folder it opened, and leaves a folder put at its path since.
+#[skuld::test]
+fn the_sweep_removes_in_the_folder_it_opened_and_not_in_one_put_at_its_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let install = tmp.path().join("install");
+    std::fs::create_dir(&install).unwrap();
+    std::fs::write(install.join("hole.exe.old-0.0.1"), b"ours").unwrap();
+    let folder = util::dir::Dir::open(&install, false, None).unwrap();
+    let moved = tmp.path().join("moved");
+    std::fs::rename(&install, &moved).unwrap();
+    std::fs::create_dir(&install).unwrap();
+    std::fs::write(install.join("hole.exe.old-0.0.1"), b"theirs").unwrap();
+
+    let failures = sweep_old_binaries_in(&folder);
+
+    assert!(failures.is_empty(), "{failures:?}");
+    assert!(
+        !moved.join("hole.exe.old-0.0.1").exists(),
+        "the leftover in the opened folder must be swept"
+    );
+    assert!(
+        install.join("hole.exe.old-0.0.1").exists(),
+        "the file in the folder now at the path must be left"
+    );
 }
 
 /// A log dir whose marker path can be neither opened nor probed: `*` is not a
