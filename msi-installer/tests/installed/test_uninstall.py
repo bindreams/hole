@@ -373,11 +373,13 @@ def test_uninstall_deletes_every_start_on_login_entry(
         left = autostart_entries()
         assert not left, f"start-on-login entries outlived the uninstall: {left}"
 
-        # `RemoveAutostart` is `Return="ignore"`: only its log says whether it missed any.
+        # Both runs are `Return="ignore"`: only their log says whether they missed any.
         assert_custom_action_ran(uninstall_log, "RemoveAutostart")
+        assert_custom_action_ran(uninstall_log, "RemoveAutostartAgain")
         gained = log_gained(cli_log)
-        done = REMOVE_AUTOSTART_DONE.search(gained)
-        assert done, f"`hole remove-autostart` logged no deletion to {CLI_LOG}:\n{gained}"
-        assert not done["missed"] and int(done["deleted"]) == len(before), (
-            f"`hole remove-autostart` did not log that it deleted the {len(before)} values and missed none: {done[0]}"
+        runs = list(REMOVE_AUTOSTART_DONE.finditer(gained))
+        assert len(runs) == 2, f"`hole remove-autostart` did not log two runs to {CLI_LOG}:\n{gained}"
+        assert not any(run["missed"] for run in runs) and sum(int(run["deleted"]) for run in runs) == len(before), (
+            f"`hole remove-autostart` did not log that it deleted the {len(before)} values and missed none: "
+            f"{[run[0] for run in runs]}"
         )
