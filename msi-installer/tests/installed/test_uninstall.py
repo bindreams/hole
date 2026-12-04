@@ -377,7 +377,8 @@ def test_uninstall_deletes_every_start_on_login_entry(
         assert_custom_action_ran(uninstall_log, "RemoveAutostart")
         assert_custom_action_ran(uninstall_log, "RemoveAutostartAgain")
         gained = log_gained(cli_log)
-        runs = list(REMOVE_AUTOSTART_DONE.finditer(gained))
+        # Each run logs once as `hole::cli` and again as the relay of its stderr.
+        runs = list(re.finditer(r"hole::cli: " + REMOVE_AUTOSTART_DONE.pattern, gained))
         assert len(runs) == 2, f"`hole remove-autostart` did not log two runs to {CLI_LOG}:\n{gained}"
         # Nothing writes an entry back here, so the first run deletes them all and the second finds none.
         assert not any(run["missed"] for run in runs) and [int(run["deleted"]) for run in runs] == [len(before), 0], (
