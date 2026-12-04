@@ -72,7 +72,8 @@ pub(crate) enum Command {
         log_dir: Option<std::path::PathBuf>,
     },
     /// Internal (the MSI's uninstall): delete the start-on-login entries in HKLM
-    /// and in every user hive loaded under HKEY_USERS.
+    /// and in the user hives loaded under HKEY_USERS. It may miss one that is
+    /// loaded or unloaded meanwhile.
     #[cfg(target_os = "windows")]
     #[command(hide = true)]
     RemoveAutostart {

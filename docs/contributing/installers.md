@@ -43,15 +43,16 @@ it, because the person cancelled it or a later step failed, leaves Hole installe
 MSI is 0.7.1 or earlier, updated in-app since, still uninstalls with that MSI, which has no `RemoveAutostart` action and
 leaves every entry.
 
-An account that is signed out when `RemoveAutostart` runs keeps its entry: its hive is a file in a folder that account
-owns, and is not loaded. If an account signs in or out, or a task run as it loads or unloads its hive, while the action
-runs, an entry may remain, its own or another account's. The action names each place it knows it missed in
+An account whose hive is not loaded when `RemoveAutostart` runs keeps its entry. That is a signed-out account that no task
+runs as: its hive is a file in a folder that account owns. If a hive is loaded or unloaded while the action runs, because an
+account signs in or out or a task runs as it, an entry may remain, its own or another account's. The action names each place it knows it missed in
 `C:\ProgramData\hole\logs\gui-cli.log`, and the uninstall still succeeds.
 
 An entry that remains names `C:\Program Files\hole\bin\hole.exe` (or the folder Hole was installed to). At that account's
-sign-in Windows then starts nothing and shows nothing. To get rid of the entry, sign in as that account and delete the
-value `Hole` under both keys of `HKEY_CURRENT_USER`, or switch the entry off on the Startup apps page of Task Manager,
-which lists it as "Program".
+sign-in Windows then starts nothing and shows nothing. To remove the entry, sign in as that account and delete the
+value `Hole` under both keys of `HKEY_CURRENT_USER`. The log names an entry that remains in HKLM as `HKLM`: it is every
+account's, and an administrator deletes it under the same keys there. The Startup apps page of Task Manager, which lists the
+entry as "Program", only switches it off.
 
 ### The install, E2E and uninstall run
 

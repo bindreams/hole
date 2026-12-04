@@ -351,13 +351,14 @@
       Return="ignore" />
 
     <!-- Delete the start-on-login entry (`Run` and `StartupApproved\Run`, value
-         Hole) from HKLM, where an elevated app writes it, and from every user
-         hive loaded under HKEY_USERS: each signed-in account's own. After
+         Hole) from HKLM, where an elevated app writes it, and from the user
+         hives loaded under HKEY_USERS: each signed-in account's own. After
          EndProcesses, so an app it ends cannot write one again. Not on an
          upgrade, which keeps the person's setting. Return="ignore": a leftover
          entry names a hole.exe that is gone, which is untidy, not a lockout. An
          account signed out during the uninstall keeps its entry: its hive is
-         not loaded (docs/contributing/installers.md). It has no rollback
+         not loaded. A hive loaded or unloaded meanwhile may be missed too
+         (docs/contributing/installers.md). It has no rollback
          partner, so an uninstall that rolls back after it leaves Start at Login
          off. -->
     <CustomAction
