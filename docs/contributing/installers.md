@@ -54,8 +54,10 @@ action and keep running; quit it, and remove the entry as below.
 
 An entry that remains names `C:\Program Files\hole\bin\hole.exe` (or the folder Hole was installed to). Once that file is
 gone, Windows starts nothing and shows nothing at that account's sign-in. To remove the entry, sign in as that account and
-delete the value `Hole` under both keys of `HKEY_CURRENT_USER`. An entry the log names under `HKU\<SID>` can also be
-deleted there by an administrator; the log names only hives that were loaded. The log names an entry in HKLM as `HKLM`:
+delete the value `Hole` under both keys of `HKEY_CURRENT_USER`. While that account is signed in, an administrator can
+also delete an entry the log names under `HKU\<SID>` there. The log names only hives that were loaded; if it says the
+list of the hives may be incomplete, a signed-in account it does not name may keep its entry too. The log names an entry
+in HKLM as `HKLM`:
 it is every account's, and an administrator deletes it under the same keys there. The Startup apps page of Task Manager,
 which lists the entry as "Program", only switches it off.
 
