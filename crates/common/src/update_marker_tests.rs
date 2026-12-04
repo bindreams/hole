@@ -574,7 +574,7 @@ fn the_msi_bridge_actions_log_to_the_service_log_dir() {
         );
         found += 1;
     }
-    assert_eq!(found, 6, "the MSI actions that carry --log-dir");
+    assert_eq!(found, 7, "the MSI actions that carry --log-dir");
 }
 
 // The log directory is the user's to swap =============================================================================
