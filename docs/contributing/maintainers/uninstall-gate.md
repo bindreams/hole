@@ -11,8 +11,9 @@ Filtering Engine through `hole.exe`, so it fails when either is out of reach, fo
 1. **The Base Filtering Engine service is not running.** Check with `sc query BFE`, start it and retry.
 1. **`hole.exe` was quarantined by antivirus**, so the custom action could not launch it. Restore it and retry.
 1. **An in-place update was cut off** after it renamed `hole.exe`
-   ([#1265](https://github.com/bindreams/hole/issues/1265)). As administrator, rename `hole.exe.old-<version>` in the `bin`
-   folder back to `hole.exe` and retry.
+   ([#1265](https://github.com/bindreams/hole/issues/1265)). The old `hole.exe` is now named `hole.exe.old-<version>`, where
+   `<version>` is the version the update was installing. As administrator, rename the one with the highest version in the
+   `bin` folder back to `hole.exe`, and retry.
 
 ## Forcing the uninstall
 
