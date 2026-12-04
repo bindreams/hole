@@ -3,7 +3,7 @@
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
-use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
+use windows::Win32::Foundation::{HANDLE, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::System::Registry::{
     RegNotifyChangeKeyValue, HKEY, REG_NOTIFY_CHANGE_NAME, REG_NOTIFY_THREAD_AGNOSTIC,
 };
@@ -49,7 +49,9 @@ impl SubkeyWatch {
         match unsafe { WaitForSingleObject(HANDLE(self.changed.as_raw_handle()), 0) } {
             WAIT_OBJECT_0 => Ok(true),
             WAIT_TIMEOUT => Ok(false),
-            _ => Err(io::Error::last_os_error()),
+            WAIT_FAILED => Err(io::Error::last_os_error()),
+            // WAIT_ABANDONED is for a mutex; an event has no other answer.
+            other => unreachable!("WaitForSingleObject on an event returned {other:?}"),
         }
     }
 }

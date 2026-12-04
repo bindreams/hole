@@ -136,8 +136,7 @@ fn a_pass_that_stops_on_an_error_keeps_what_it_read() {
 #[skuld::test]
 fn a_name_that_does_not_fit_is_reread_against_a_bigger_buffer() {
     // `RegEnumKeyExW` leaves the required size undefined on ERROR_MORE_DATA,
-    // so the only way forward is a larger buffer against the SAME index —
-    // never a skip, which is what the shipped iterator does with it.
+    // so the only way forward is a larger buffer against the SAME index.
     let mut seen: Vec<(u32, usize)> = Vec::new();
 
     let pass = enumerate_subkeys(4, |index, capacity| {

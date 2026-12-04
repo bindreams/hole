@@ -220,11 +220,11 @@ struct Passes {
 }
 
 impl Passes {
-    /// Takes in the next list, and visits every hive listed so far that is not cleaned. `false`, with no visit, when the
-    /// list is the last: it names no newly loaded hive to clean, and the previous pass made no progress. A hive is newly
-    /// loaded if no list named it before, or if the last read has it and `listed`, as the list before left it, lacked it. So one that stays
-    /// listed and keeps failing ends the passes. One that unloads and loads again between the reads of two lists counts as
-    /// having stayed listed.
+    /// Takes in the next list, and visits every hive listed so far that is not cleaned. `false`, with no visit, when
+    /// the list is the last: it names no newly loaded hive to clean, and the previous pass made no progress. A hive is
+    /// newly loaded if no list named it before, or if the last read has it and the previous `listed` lacked it. So one
+    /// that stays listed and keeps failing ends the passes. One that unloads and loads again between the reads of two
+    /// lists counts as having stayed listed.
     fn step(&mut self, list: List, mut visit: impl FnMut(&str) -> Visit) -> bool {
         let before = std::mem::take(&mut self.listed);
         let mut loaded = false;

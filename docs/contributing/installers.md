@@ -36,17 +36,19 @@ that MSI, which has no `EndProcesses` action.
 
 The app turns Start at Login on by writing the value `Hole` under `SOFTWARE\Microsoft\Windows\CurrentVersion\Run` and
 `SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run`, in HKLM when it runs elevated and in the
-person's own hive otherwise. Turning it off deletes only the first. The `RemoveAutostart` action (`hole remove-autostart`,
-as LocalSystem, after `EndProcesses`) deletes both values from HKLM and from the hives loaded under `HKEY_USERS`, which
-holds the hive of each signed-in account. An upgrade skips it, so the setting survives. An uninstall that rolls back after
-it, because the person cancelled it or a later step failed, leaves Hole installed with Start at Login off. A Hole whose
-MSI is 0.7.1 or earlier, updated in-app since, still uninstalls with that MSI, which has no `RemoveAutostart` action and
-leaves every entry.
+person's own hive otherwise. Turning it off deletes only the first. The `RemoveAutostart` action
+(`hole remove-autostart`, as LocalSystem) deletes both values from HKLM and from the hives loaded under `HKEY_USERS`, which
+holds the hive of each signed-in account. It runs before `EndProcesses`, so an account that signs in meanwhile finds no
+entry to start Hole from, and again after it as `RemoveAutostartAgain`: an app that `EndProcesses` ends may have read
+its entry and written it back. An upgrade skips both, so the setting survives. An uninstall that rolls back after the
+first, because the person cancelled it or a later step failed, leaves Hole installed with Start at Login off. A Hole
+whose MSI is 0.7.1 or earlier, updated in-app since, still uninstalls with that MSI, which has no `RemoveAutostart`
+action and leaves every entry.
 
-An account whose hive is not loaded when `RemoveAutostart` runs keeps its entry. That is a signed-out account that no task
-runs as: its hive is a file in a folder that account owns. If a hive is loaded or unloaded while the action runs, because an
-account signs in or out or a task runs as it, an entry may remain, its own or another account's. The action names each place it knows it missed in
-`C:\ProgramData\hole\logs\gui-cli.log`, and the uninstall still succeeds.
+An account whose hive is not loaded when both actions run keeps its entry. That is a signed-out account that no task runs
+as: its hive is a file in a folder that account owns. If a hive is loaded or unloaded while either runs, because an
+account signs in or out or a task runs as it, an entry may remain, its own or another account's. Each names every place
+it knows it missed in `C:\ProgramData\hole\logs\gui-cli.log`, and the uninstall still succeeds.
 
 An entry that remains names `C:\Program Files\hole\bin\hole.exe` (or the folder Hole was installed to). At that account's
 sign-in Windows then starts nothing and shows nothing. To remove the entry, sign in as that account and delete the

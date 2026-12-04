@@ -21,8 +21,7 @@
 //! a single exhaustive match ([`ProfileEntry::into_dir`]), and a pass over
 //! `ProfileList` that is cut short warns (`crate::registry_subkeys`). An
 //! enumeration that yields no peer reads as "no other bridges", so no entry may
-//! leave the peer set down a branch that says nothing: nothing here shrinks the
-//! peer set quietly.
+//! leave the peer set down a branch that says nothing.
 
 use std::path::PathBuf;
 
@@ -109,9 +108,8 @@ fn resolve_entry(raw: Result<String, String>, expand: impl FnOnce(&str) -> std::
 /// than propagated: one unreadable profile must not blind the probe to the
 /// rest. A pass that is not whole warns the same way and keeps what it read. Two
 /// failures are propagated: `ProfileList` cannot be opened, or a pass that is not
-/// whole read no name. There the probe knows nothing at all, and the caller has to
-/// say so out loud instead of reporting an empty peer set that reads like "no
-/// other bridges".
+/// whole read no name. There the probe knows nothing, and an empty peer set would
+/// read as "no other bridges".
 #[cfg(target_os = "windows")]
 pub fn profile_dirs() -> std::io::Result<Vec<PathBuf>> {
     let list = windows_registry::LOCAL_MACHINE

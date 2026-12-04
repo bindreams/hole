@@ -352,17 +352,27 @@
 
     <!-- Delete the start-on-login entry (`Run` and `StartupApproved\Run`, value
          Hole) from HKLM, where an elevated app writes it, and from the user
-         hives loaded under HKEY_USERS: each signed-in account's own. After
-         EndProcesses, so an app it ends cannot write one again. Not on an
-         upgrade, which keeps the person's setting. Return="ignore": a leftover
-         entry names a hole.exe that is gone, which is untidy, not a lockout. An
-         account signed out during the uninstall keeps its entry: its hive is
-         not loaded. A hive loaded or unloaded meanwhile may be missed too
-         (docs/contributing/installers.md). It has no rollback
-         partner, so an uninstall that rolls back after it leaves Start at Login
-         off. -->
+         hives loaded under HKEY_USERS: each signed-in account's own. Runs twice:
+         before EndProcesses, so an account signing in meanwhile finds no entry
+         to start the app from, and after it, because an app it ends may have
+         read the entry and written it back. Not on an upgrade, which keeps the
+         person's setting.
+         Return="ignore": a leftover entry names a hole.exe that is gone, which
+         is untidy, not a lockout. Which hives it cannot reach:
+         docs/contributing/installers.md. It has no rollback partner, so an
+         uninstall that rolls back after it leaves Start at Login off. -->
     <CustomAction
       Id="RemoveAutostart"
+      FileRef="hole.exe"
+      ExeCommand="remove-autostart --log-dir &quot;[CommonAppDataFolder]hole\logs&quot;"
+      Execute="deferred"
+      Impersonate="no"
+      Return="ignore" />
+
+    <!-- RemoveAutostart's second run: an action is sequenced once, so it needs
+         its own id. -->
+    <CustomAction
+      Id="RemoveAutostartAgain"
       FileRef="hole.exe"
       ExeCommand="remove-autostart --log-dir &quot;[CommonAppDataFolder]hole\logs&quot;"
       Execute="deferred"
@@ -423,7 +433,8 @@
 
            The app is ended after the release, so a release that aborts the
            uninstall leaves it running. EndProcesses has no rollback partner:
-           a rollback after it does not restart the app.
+           a rollback after it does not restart the app. RemoveAutostart runs
+           on both sides of it.
 
            PATH goes last so an aborted release (Return="check") leaves the
            entry intact — PathRemove is deferred with no rollback partner, so
@@ -432,11 +443,13 @@
         Condition="REMOVE=&quot;ALL&quot;" />
       <Custom Action="BridgeUninstall" Before="BridgeRelease"
         Condition="REMOVE=&quot;ALL&quot;" />
-      <Custom Action="BridgeRelease" Before="EndProcesses"
+      <Custom Action="BridgeRelease" Before="RemoveAutostart"
         Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE AND NOT (LEAVE_NETWORK_BLOCKED=&quot;1&quot;)" />
-      <Custom Action="EndProcesses" Before="RemoveAutostart"
+      <Custom Action="RemoveAutostart" Before="EndProcesses"
         Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
-      <Custom Action="RemoveAutostart" Before="PathRemove"
+      <Custom Action="EndProcesses" Before="RemoveAutostartAgain"
+        Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+      <Custom Action="RemoveAutostartAgain" Before="PathRemove"
         Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
       <Custom Action="PathRemove" Before="RemoveFiles"
         Condition="REMOVE=&quot;ALL&quot;" />
