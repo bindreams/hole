@@ -28,17 +28,17 @@ def test_cleanup_leaves_nothing_installed():
     if not (traces := installed_traces()):
         marker_path().unlink(missing_ok=True)
         return
-    found = f"Hole is installed ({'; '.join(traces)})"
+    found = f"Hole is on this machine ({'; '.join(traces)})"
     marker = read_marker()
     assert marker is not None, (
-        f"{found} but the suite did not install it: {removal_advice(traces, 'not uninstalling it')}"
+        f"{found}, but the suite did not install it. {removal_advice(traces, 'It is not uninstalled')}"
     )
     installed = installed_hole_product_codes()
     if not installed:
         leftovers = leftover_traces()
         assert not leftovers, (
             f"the suite's uninstall of {', '.join(marker.product_codes)} left: {'; '.join(leftovers)}. "
-            f"They cannot be removed without the product: {removal_advice(leftovers, 'remove them by hand')}"
+            f"{removal_advice(leftovers, 'They cannot be removed without the product: remove them by hand')}"
         )
     if strangers := [code for code in installed if code not in marker.product_codes]:
         pytest.fail(

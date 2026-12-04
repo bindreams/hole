@@ -28,9 +28,7 @@ const ERROR_NO_MORE_ITEMS: u32 = 259;
 /// What one `RegEnumKeyExW` call answered, keyed on the CAUSE it reported.
 ///
 /// Three statuses mean three different things and the fourth arm means the
-/// call said nothing at all; `windows-registry`'s `KeyIterator` folds all four
-/// into "the iterator ended", behind a `debug_assert_eq!` that ships compiled
-/// out. That fold is why this module does not use it.
+/// call said nothing at all.
 #[derive(Debug, PartialEq, Eq)]
 enum EnumAnswer {
     /// A subkey name (`ERROR_SUCCESS`).
@@ -60,12 +58,56 @@ fn enum_answer(status: u32, name: impl FnOnce() -> String) -> EnumAnswer {
 
 /// How a pass over a key's subkeys ended.
 #[derive(Debug, PartialEq, Eq)]
-enum EnumEnd {
+pub(crate) enum EnumEnd {
     /// End-of-list.
     Exhausted,
     /// A status that was neither a name nor end-of-list. Every index from here
     /// up is unread.
     Stopped { index: u32, status: u32 },
+}
+
+/// Why a list of subkey names may lack some.
+#[derive(Debug, thiserror::Error)]
+pub enum ListCut {
+    /// The reading ended with an error. Every index from this one up is unread.
+    #[error("it could not be read from index {index} on")]
+    Stopped {
+        index: u32,
+        #[source]
+        error: std::io::Error,
+    },
+    /// The key could not be watched, so a subkey may have been passed over.
+    #[error("the key could not be watched")]
+    Unwatched(#[source] std::io::Error),
+    /// Both of the above.
+    #[error("the key could not be watched ({unwatched}), and it could not be read from index {index} on")]
+    StoppedUnwatched {
+        unwatched: std::io::Error,
+        index: u32,
+        #[source]
+        error: std::io::Error,
+    },
+}
+
+impl ListCut {
+    /// Why the list of a pass that ended as `end` may lack names, if it may. `unwatched` is why the key could not be
+    /// watched, if it could not.
+    fn of(end: EnumEnd, unwatched: Option<std::io::Error>) -> Option<Self> {
+        let error = |status| std::io::Error::from_raw_os_error(status as i32);
+        match (end, unwatched) {
+            (EnumEnd::Exhausted, None) => None,
+            (EnumEnd::Exhausted, Some(unwatched)) => Some(ListCut::Unwatched(unwatched)),
+            (EnumEnd::Stopped { index, status }, None) => Some(ListCut::Stopped {
+                index,
+                error: error(status),
+            }),
+            (EnumEnd::Stopped { index, status }, Some(unwatched)) => Some(ListCut::StoppedUnwatched {
+                unwatched,
+                index,
+                error: error(status),
+            }),
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -98,12 +140,9 @@ pub(crate) struct SubkeyPass {
 #[must_use]
 pub(crate) struct Subkeys {
     pub(crate) names: Vec<String>,
-    /// Those of `names` that the last read of the key gave, or all of them if it stopped before end-of-list. Another may
-    /// have been deleted before it.
-    pub(crate) last_read: Vec<String>,
     /// Why names may be missing, already warned of. `None`: the pass reached
     /// end-of-list and passed over no subkey ([`subkey_names`]).
-    pub(crate) cut: Option<std::io::Error>,
+    pub(crate) cut: Option<ListCut>,
 }
 
 impl SubkeyPass {
@@ -113,49 +152,48 @@ impl SubkeyPass {
     /// `warn!`, not `debug!`: the bridge's default filter is a global `info`,
     /// and both callers run inside an uninstall.
     pub(crate) fn disclose(self, key: &str, consequence: &str) -> Subkeys {
-        let stopped = match self.end {
-            EnumEnd::Exhausted => None,
-            EnumEnd::Stopped { index, status } => {
-                let error = std::io::Error::from_raw_os_error(status as i32);
-                tracing::warn!(
-                    key,
-                    index,
-                    error = &error as &dyn std::error::Error,
-                    consequence,
-                    "the subkeys of a registry key could not be read past this index"
-                );
-                Some(error)
-            }
-        };
-        if let Some(error) = &self.unwatched {
+        let cut = ListCut::of(self.end, self.unwatched);
+        if let Some(cut) = &cut {
             tracing::warn!(
                 key,
-                error = error as &dyn std::error::Error,
+                error = cut as &dyn std::error::Error,
                 consequence,
-                "a registry key could not be watched, so a subkey may have been passed over"
+                "the list of a registry key's subkeys may be incomplete"
             );
         }
-        Subkeys {
-            names: self.names,
-            last_read: self.last_read,
-            cut: stopped.or(self.unwatched),
-        }
+        Subkeys { names: self.names, cut }
     }
 }
 
-/// Lists the subkeys of `key` until `act`, handed the names, asks for no other
-/// list, and discloses that last list. One that another list followed misses
+/// A list that may not be the last one, so it is not disclosed yet. The fields
+/// are those of its [`SubkeyPass`].
+#[cfg(target_os = "windows")]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct List<'a> {
+    pub(crate) names: &'a [String],
+    pub(crate) last_read: &'a [String],
+    pub(crate) end: &'a EnumEnd,
+}
+
+/// Lists the subkeys of `key` until `act`, handed the list, asks for no other
+/// one, and discloses that last list. One that another list followed misses
 /// nothing, so it is not warned of.
 #[cfg(target_os = "windows")]
 pub(crate) fn disclose_last(
     key: &str,
     consequence: &str,
     mut list: impl FnMut() -> SubkeyPass,
-    mut act: impl FnMut(&[String]) -> bool,
+    mut act: impl FnMut(List) -> bool,
 ) -> Subkeys {
     loop {
         let pass = list();
-        if !act(&pass.names) {
+        let SubkeyPass {
+            names,
+            last_read,
+            end,
+            unwatched: _,
+        } = &pass;
+        if !act(List { names, last_read, end }) {
             return pass.disclose(key, consequence);
         }
     }

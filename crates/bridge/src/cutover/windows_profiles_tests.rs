@@ -139,9 +139,8 @@ fn a_list_that_is_not_whole_and_gives_no_name_is_an_error_with_windows_reason() 
     for access in [KEY_NOTIFY, KEY_ENUMERATE_SUB_KEYS] {
         let error = profile_dirs_in(&opened_for(access, &scratch)).expect_err("the profiles are unknown");
 
-        let reason = std::error::Error::source(&error).and_then(|reason| reason.downcast_ref::<std::io::Error>());
         assert_eq!(
-            reason.and_then(std::io::Error::raw_os_error),
+            util::error::raw_os_error(&error),
             Some(ERROR_ACCESS_DENIED.0 as i32),
             "{access:?}: {error:?}"
         );

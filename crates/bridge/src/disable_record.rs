@@ -31,8 +31,6 @@
 #[path = "disable_record/record_key.rs"]
 mod record_key;
 #[cfg(windows)]
-pub(crate) use record_key::missing;
-#[cfg(windows)]
 pub use record_key::RecordKey;
 #[cfg(windows)]
 #[path = "disable_record/change_mark.rs"]

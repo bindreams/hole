@@ -107,8 +107,7 @@ pub enum ProcessFailure {
 pub struct EndReport {
     /// How many processes running the image have exited: ended here, or already exiting.
     pub exited: usize,
-    /// The ids of the `HoleBridge` processes found and not ended. One may be exiting, but had not exited, unless the log
-    /// says that this could not be read.
+    /// The ids of the `HoleBridge` processes found running and not ended.
     pub services_left: Vec<u32>,
 }
 
@@ -234,7 +233,8 @@ fn still_running(stamp: &Stamp) -> EndFailure {
 enum Found {
     /// It runs none of the files, or has exited.
     NotRunning,
-    /// It is the service's, exiting or not, and not ended.
+    /// It is the service's, and is not ended. It has not exited, though it may be exiting, or cannot be asked whether it
+    /// has.
     Service,
     /// Its exit has begun: ended here, or already under way. `ran_image` is whether it said that it ran one of the files.
     Exiting { process: OwnedHandle, ran_image: bool },
@@ -281,12 +281,10 @@ fn end_if_running(
     match runs_any(stamp.pid, files) {
         Ok(true) => {}
         // An exiting process runs no file any more, so it may have run one of these.
-        Ok(false) => return not_running_or_exiting(process),
+        Ok(false) => return not_running_or_exiting(stamp.pid, process, unread_token),
         Err(error) => {
-            if let Some(unread) = unread_token {
-                // The failure does not carry this one, and its log line does not say whose token: the span adds the id.
-                let _ = tracing::info_span!("service_check", pid = stamp.pid).in_scope(|| unread.into_io());
-            }
+            // The failure does not carry this one.
+            log_unread_token(stamp.pid, unread_token);
             return unless_exiting(stamp.pid, process, false, ProcessFailure::Ask(error));
         }
     }
@@ -315,7 +313,7 @@ fn service_unless_exited(pid: u32, process: &OwnedHandle) -> Found {
         Ok(true) => Found::NotRunning,
         Ok(false) => Found::Service,
         Err(unread) => {
-            tracing::info!(
+            tracing::warn!(
                 pid,
                 error = &unread as &dyn std::error::Error,
                 "whether the process of the service has exited could not be read"
@@ -325,16 +323,36 @@ fn service_unless_exited(pid: u32, process: &OwnedHandle) -> Found {
     }
 }
 
-/// What `process`, which says that it runs none of the files, is: partway through its exit it no longer says which file it
-/// ran. If it cannot be told whether its exit has begun, that is a failure.
-fn not_running_or_exiting(process: OwnedHandle) -> Result<Found, ProcessFailure> {
+/// Logs why the token of process `pid` could not be read, if it could not. The line does not say whose token: the span
+/// adds the id.
+fn log_unread_token(pid: u32, unread: Option<ScmCallError>) {
+    if let Some(unread) = unread {
+        let _ = tracing::info_span!("service_check", pid).in_scope(|| unread.into_io());
+    }
+}
+
+/// What `process`, whose id is `pid` and which says that it runs none of the files, is: partway through its exit it no
+/// longer says which file it ran. If it cannot be told whether its exit has begun, that is a failure. `unread_token`: why
+/// its token could not be read, if it could not.
+fn not_running_or_exiting(
+    pid: u32,
+    process: OwnedHandle,
+    unread_token: Option<ScmCallError>,
+) -> Result<Found, ProcessFailure> {
     match exit_has_begun(&process) {
-        Ok(true) => Ok(Found::Exiting {
-            process,
-            ran_image: false,
-        }),
+        Ok(true) => {
+            log_unread_token(pid, unread_token);
+            Ok(Found::Exiting {
+                process,
+                ran_image: false,
+            })
+        }
+        // A program that only shares the name: its token does not matter, and it would be logged at each uninstall.
         Ok(false) => Ok(Found::NotRunning),
-        Err(unread) => Err(ProcessFailure::AskExiting(unread)),
+        Err(unread) => {
+            log_unread_token(pid, unread_token);
+            Err(ProcessFailure::AskExiting(unread))
+        }
     }
 }
 

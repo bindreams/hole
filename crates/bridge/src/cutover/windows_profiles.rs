@@ -125,7 +125,7 @@ pub fn profile_dirs() -> std::io::Result<Vec<PathBuf>> {
 #[cfg(target_os = "windows")]
 #[derive(Debug, thiserror::Error)]
 #[error("could not read any subkey of HKLM\\{PROFILE_LIST}")]
-struct NoProfileRead(#[source] std::io::Error);
+struct NoProfileRead(#[source] crate::registry_subkeys::ListCut);
 
 /// [`profile_dirs`] over the open `ProfileList`.
 #[cfg(target_os = "windows")]
@@ -134,8 +134,8 @@ fn profile_dirs_in(list: &windows_registry::Key) -> std::io::Result<Vec<PathBuf>
         &format!("HKLM\\{PROFILE_LIST}"),
         "a bridge running under an account the pass did not read would not be seen by the liveness probe",
     );
-    if let (Some(error), true) = (sids.cut, sids.names.is_empty()) {
-        return Err(std::io::Error::other(NoProfileRead(error)));
+    if let (Some(cut), true) = (sids.cut, sids.names.is_empty()) {
+        return Err(std::io::Error::other(NoProfileRead(cut)));
     }
 
     let mut dirs = Vec::new();

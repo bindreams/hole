@@ -3,11 +3,17 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use windows::Win32::Foundation::{LocalFree, HLOCAL};
+use windows::core::{HSTRING, PCWSTR};
+use windows::Wdk::System::Registry::NtDeleteKey;
+use windows::Win32::Foundation::{LocalFree, HANDLE, HLOCAL};
 use windows::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
 use windows::Win32::Security::{DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
-use windows::Win32::System::Registry::{RegSetKeySecurity, HKEY};
-use windows_registry::{Key, CURRENT_USER};
+use windows::Win32::Storage::FileSystem::DELETE;
+use windows::Win32::System::Registry::{
+    RegCreateKeyExW, RegOpenKeyExW, RegSetKeySecurity, HKEY, HKEY_CURRENT_USER, KEY_CREATE_LINK, KEY_QUERY_VALUE,
+    KEY_SET_VALUE, REG_LINK, REG_OPTION_CREATE_LINK, REG_OPTION_OPEN_LINK, REG_SAM_FLAGS,
+};
+use windows_registry::{Key, Type, CURRENT_USER};
 
 /// `WRITE_DAC`, the right to replace a key's DACL.
 const WRITE_DAC: u32 = 0x0004_0000;
@@ -37,6 +43,39 @@ impl ScratchKey {
         Self {
             path: format!(r"{}\{path}", self.path),
         }
+    }
+
+    /// A registry link at `path` below this key, whose parent exists, to the key `target`. Drop it before this one.
+    pub(crate) fn link(&self, path: &str, target: &ScratchKey) -> ScratchLink {
+        let link = ScratchLink {
+            path: format!(r"{}\{path}", self.path),
+        };
+        let sid = crate::target::current_user_sid().expect("this account's SID");
+        let mut key = HKEY::default();
+        // SAFETY: the path is NUL-terminated, and it and `key` outlive the call.
+        let status = unsafe {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                &HSTRING::from(&link.path),
+                None,
+                PCWSTR::null(),
+                REG_OPTION_CREATE_LINK,
+                KEY_CREATE_LINK | KEY_SET_VALUE,
+                None,
+                &mut key,
+                None,
+            )
+        };
+        assert!(status.is_ok(), "create the link: {status:?}");
+        // SAFETY: the handle was opened above and nothing else owns it.
+        let key = unsafe { Key::from_raw(key.0) };
+        let target: Vec<u8> = format!(r"\REGISTRY\USER\{sid}\{}", target.path)
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        key.set_bytes("SymbolicLinkValue", Type::Other(REG_LINK.0), &target)
+            .expect("set the link's target");
+        link
     }
 
     /// The key's path under HKCU.
@@ -74,6 +113,44 @@ impl ScratchKey {
         // SAFETY: allocated by the conversion, which asks for `LocalFree`.
         let _ = unsafe { LocalFree(Some(HLOCAL(descriptor.0))) };
         assert_eq!(status.0, 0, "RegSetKeySecurity");
+    }
+}
+
+/// A registry link, deleted when dropped. The calls that delete a key follow it.
+pub(crate) struct ScratchLink {
+    path: String,
+}
+
+impl ScratchLink {
+    pub(crate) fn exists(&self) -> bool {
+        self.open(KEY_QUERY_VALUE)
+            .is_some_and(|key| key.get_type("SymbolicLinkValue").is_ok())
+    }
+
+    /// The link itself, opened with `access`, if it is there.
+    fn open(&self, access: REG_SAM_FLAGS) -> Option<Key> {
+        let mut key = HKEY::default();
+        // SAFETY: the path is NUL-terminated, and it and `key` outlive the call.
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                &HSTRING::from(&self.path),
+                Some(REG_OPTION_OPEN_LINK.0),
+                access,
+                &mut key,
+            )
+        };
+        // SAFETY: the handle was opened above and nothing else owns it.
+        status.is_ok().then(|| unsafe { Key::from_raw(key.0) })
+    }
+}
+
+impl Drop for ScratchLink {
+    fn drop(&mut self) {
+        if let Some(key) = self.open(REG_SAM_FLAGS(DELETE.0)) {
+            // SAFETY: `key` owns a live handle opened with DELETE.
+            let _ = unsafe { NtDeleteKey(HANDLE(key.as_raw())) };
+        }
     }
 }
 

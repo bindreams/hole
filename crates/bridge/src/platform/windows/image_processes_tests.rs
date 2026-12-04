@@ -18,6 +18,7 @@ use super::{
     IMAGE_QUERY_ACCESS, SERVICE_NAME,
 };
 use crate::disable_record::{ProcessListEntry, Stamp};
+use crate::service_scm::call_error::{ScmCall, ScmCallError};
 use crate::test_support::dacl::{set_object_dacl, HELD_BUT_NOT_ASKED};
 use crate::test_support::log_capture::VecWriter;
 use crate::test_support::reap_child::EchoChild;
@@ -51,9 +52,25 @@ fn pass(
 
 /// [`pass`] over the processes `pids`, and its log.
 fn logged_pass(image: &Path, pids: &[u32]) -> (Result<EndReport, EndProcessesError>, String) {
+    logged_pass_until(image, EXIT_LIMIT, pids)
+}
+
+/// [`logged_pass`] with `limit`.
+fn logged_pass_until(image: &Path, limit: Duration, pids: &[u32]) -> (Result<EndReport, EndProcessesError>, String) {
     let mut got = None;
-    let log = garter::tracing_test::captured(|| got = Some(pass(image, EXIT_LIMIT, || listing_of(pids))));
+    let log = garter::tracing_test::captured(|| got = Some(pass(image, limit, || listing_of(pids))));
     (got.expect("it ran"), log)
+}
+
+/// `log` has one line for a token that cannot be read, and it names process `pid`.
+#[track_caller]
+fn assert_one_unread_token(log: &str, pid: u32) {
+    let unread: Vec<_> = log.lines().filter(|line| line.contains("OpenProcessToken")).collect();
+    let pid = format!("pid={pid}");
+    assert!(
+        matches!(unread[..], [line] if line.contains("INFO") && line.contains(&pid)),
+        "no one line with {pid} in: {log}"
+    );
 }
 
 /// The failures `got` reports, by the id of the process, if it is one's, and by kind.
@@ -248,7 +265,7 @@ fn a_process_of_the_service_that_has_exited_is_not_named() {
     assert_eq!(got.expect("the pass"), EndReport::default());
 }
 
-/// A process of the service that cannot be asked whether it has exited is still named, and why it cannot is in the log.
+/// A process of the service that cannot be asked whether it has exited is still named, and why it cannot is a warning.
 #[skuld::test]
 fn a_process_of_the_service_that_cannot_be_asked_whether_it_has_exited_is_named() {
     let mut child = EchoChild::spawn();
@@ -262,7 +279,7 @@ fn a_process_of_the_service_that_cannot_be_asked_whether_it_has_exited_is_named(
     assert!(matches!(got, Some(Found::Service)), "not named");
     let denied = io::Error::from_raw_os_error(5).to_string();
     for part in [
-        "INFO",
+        "WARN",
         "whether the process of the service has exited",
         &format!("pid={pid}"),
         &denied,
@@ -322,6 +339,33 @@ fn a_namesake_whose_token_cannot_be_read_is_left_alone_and_not_reported() {
     assert!(namesake.release_and_wait().success(), "it was ended: {got:?}");
     assert_eq!(got.expect("the pass"), EndReport::default());
     assert!(!log.contains("OpenProcessToken"), "{log}");
+}
+
+/// One that is exiting may no longer say which file it ran, so it may be the service's: why its token cannot be read is
+/// logged, once.
+#[skuld::test]
+fn an_exiting_process_that_runs_none_of_the_files_and_whose_token_cannot_be_read_is_logged_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = hole_exe(dir.path());
+    let mut exiting = EchoChild::spawn_from(&hole_exe(&dir.path().join("elsewhere")));
+    let token = token_of(&exiting, TOKEN_ACCESS_MASK(WRITE_DAC.0)).expect("open the token");
+    set_object_dacl(&token, NO_ACCESS);
+    let hold = exiting.terminate_and_hold_exit();
+    let pid = exiting.pid();
+
+    let (got, log) = util::dir::testing::as_unprivileged_thread(|| {
+        assert!(
+            token_of(&exiting, TOKEN_QUERY).is_err(),
+            "precondition: the token refuses to be read"
+        );
+        logged_pass_until(&image, Duration::ZERO, &[pid])
+    });
+
+    assert!(!exiting.is_signalled(), "the child exited while held: {got:?}");
+    drop(hold);
+    exiting.release_and_wait();
+    assert_eq!(failed(&got), [(Some(pid), "still running")]);
+    assert_one_unread_token(&log, pid);
 }
 
 /// A process that does not finish exiting is reported when the limit passes, and the pass returns. That holds for one
@@ -615,12 +659,7 @@ fn a_process_that_cannot_be_opened_asked_or_ended_is_reported_and_the_others_are
             (Some(refused[3]), "ask")
         ]
     );
-    let unread: Vec<_> = log.lines().filter(|line| line.contains("OpenProcessToken")).collect();
-    let pid = format!("pid={}", refused[3]);
-    assert!(
-        matches!(unread[..], [line] if line.contains("INFO") && line.contains(&pid)),
-        "no one line with {pid} in: {log}"
-    );
+    assert_one_unread_token(&log, refused[3]);
     let Err(EndProcessesError::Unfinished { report, .. }) = got else {
         unreachable!("`failed` took it for one");
     };
@@ -695,15 +734,26 @@ fn a_failure_whose_process_cannot_be_asked_whether_it_is_exiting_stands_and_the_
 }
 
 /// A process that says it runs none of the files may only have stopped saying so in its exit. If that cannot be told, it
-/// is a failure, and not one to ask which file it runs.
+/// is a failure, and not one to ask which file it runs. A token that cannot be read either is logged, once.
 #[skuld::test]
 fn a_process_that_cannot_be_asked_whether_it_is_exiting_is_not_taken_for_one_that_runs_none_of_the_files() {
     let mut child = EchoChild::spawn();
-    let only_waitable = open(child.pid(), PROCESS_SYNCHRONIZE).expect("open the child");
+    let pid = child.pid();
+    let only_waitable = open(pid, PROCESS_SYNCHRONIZE).expect("open the child");
 
-    let got = not_running_or_exiting(only_waitable);
+    let mut got = None;
+    let unread_token = ScmCallError {
+        call: ScmCall::OpenProcessToken,
+        code: 5,
+    };
+
+    let log = garter::tracing_test::captured(|| {
+        got = Some(not_running_or_exiting(pid, only_waitable, Some(unread_token)));
+    });
 
     assert!(child.release_and_wait().success());
+    assert_one_unread_token(&log, pid);
+    let got = got.expect("it ran");
     let denied = io::Error::from_raw_os_error(5);
     assert_eq!(
         got.err().expect("a failure").to_string(),

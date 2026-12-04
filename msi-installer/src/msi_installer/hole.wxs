@@ -422,8 +422,7 @@
 
            The app is ended after the release, so a release that aborts the
            uninstall leaves it running. EndProcesses has no rollback partner:
-           a rollback after it does not restart the app. The start-on-login
-           entries are deleted next, so an app it ended cannot write one again.
+           a rollback after it does not restart the app.
 
            PATH goes last so an aborted release (Return="check") leaves the
            entry intact — PathRemove is deferred with no rollback partner, so

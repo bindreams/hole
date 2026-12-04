@@ -1,5 +1,3 @@
-use windows::core::{Error, HRESULT};
-use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_KEY_DELETED, ERROR_PATH_NOT_FOUND};
 use windows_registry::{Type, CURRENT_USER};
 
 use super::*;
@@ -139,22 +137,6 @@ fn a_key_that_cannot_be_read_reads_present() {
         Some(Changer::NotRunning),
         "cannot be shown to run"
     );
-}
-
-#[skuld::test]
-fn only_a_not_found_answer_means_the_record_is_not_there() {
-    let answer = |code: u32| missing(&Error::from_hresult(HRESULT::from_win32(code)));
-    assert!(answer(ERROR_FILE_NOT_FOUND.0));
-    // Anything else leaves the value's existence unknown.
-    for code in [
-        ERROR_ACCESS_DENIED.0,
-        ERROR_PATH_NOT_FOUND.0,
-        ERROR_KEY_DELETED.0,
-        0x57,
-        1450,
-    ] {
-        assert!(!answer(code), "{code}");
-    }
 }
 
 #[skuld::test]

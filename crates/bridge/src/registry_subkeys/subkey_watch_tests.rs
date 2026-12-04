@@ -36,7 +36,8 @@ fn a_lost_and_a_gained_subkey_each_change_the_key() {
     assert!(watch.changed().expect("read"), "a subkey was created");
 }
 
-/// What a pass over `HKEY_USERS` rests on: a hive that is loaded changes it. One that is unloaded does not.
+/// What a pass over `HKEY_USERS` rests on: a hive that is loaded changes it. The pass does not rest on whether an unload
+/// changes it: unsignalled, the second read shows it, and signalled, it costs one more read.
 #[skuld::test(labels = [TUN], serial = TUN)]
 fn a_hive_loaded_changes_hkey_users() {
     let (scratch, key) = ScratchKey::created(AREA, "hive");

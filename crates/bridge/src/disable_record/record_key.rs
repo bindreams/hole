@@ -9,13 +9,13 @@ use std::io;
 
 use tracing::warn;
 use windows::core::Error;
-use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows::Win32::System::Registry::{KEY_QUERY_VALUE, KEY_SET_VALUE};
 use windows_registry::{Key, LOCAL_MACHINE};
 
 use crate::disable_record::stamp::Stamp;
 use crate::disable_record::{Changer, RecordState};
 use crate::platform::os::SERVICE_NAME;
+use crate::registry_error::missing;
 use crate::service_scm::call_error::win32_code_of_hresult;
 
 /// The value's name. Its presence is the fact; the writer stores its
@@ -133,12 +133,6 @@ impl RecordKey {
     fn open(&self, access: u32) -> Result<Key, Error> {
         self.root.options().access(access).open(&self.path)
     }
-}
-
-/// Whether `error` says the key or value is not there (`ERROR_FILE_NOT_FOUND`,
-/// what `RegOpenKeyEx` and `RegQueryValueEx` answer for either).
-pub(crate) fn missing(error: &Error) -> bool {
-    win32_code_of_hresult(error.code().0) == ERROR_FILE_NOT_FOUND.0
 }
 
 /// `error` as the `io::Error` of its Win32 code, so that `kind()` is right.

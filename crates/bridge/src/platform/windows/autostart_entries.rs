@@ -7,15 +7,15 @@
 //! The uninstall runs this as SYSTEM, which opens keys inside hives their users own. A user may plant a registry link
 //! at either path; following it, the pass deletes a value named `<name>` in the key the link names, and nothing else.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use windows::core::{Error, Result as WindowsResult};
-use windows::Win32::Foundation::ERROR_KEY_DELETED;
 use windows::Win32::System::Registry::KEY_SET_VALUE;
 use windows_registry::{Key, LOCAL_MACHINE, USERS};
 
-use crate::disable_record::missing;
-use crate::registry_subkeys::{disclose_last, subkey_names, SubkeyPass};
+use crate::registry_error::{gone, missing};
+pub use crate::registry_subkeys::ListCut;
+use crate::registry_subkeys::{disclose_last, subkey_names, EnumEnd, List, SubkeyPass};
 
 /// Where the plugin registers a program to start at sign-in, under HKLM or a user's hive.
 pub const RUN_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
@@ -31,7 +31,6 @@ fn remove_from_root(root: &Key, name: &str) -> [WindowsResult<bool>; PATHS.len()
     PATHS.map(|path| remove_value(root, path, name))
 }
 
-/// The number of values `removals` deleted.
 fn removed_count(removals: &[WindowsResult<bool>]) -> usize {
     removals.iter().filter(|removal| matches!(removal, Ok(true))).count()
 }
@@ -53,7 +52,7 @@ fn remove_value(root: &Key, path: &str, name: &str) -> WindowsResult<bool> {
 /// What one pass deleted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Summary {
-    /// Roots visited: HKLM and each hive, however its visits ended.
+    /// HKLM plus every hive any list named, however its visits ended.
     pub roots: usize,
     /// Values deleted, of both kinds.
     pub removed: usize,
@@ -67,22 +66,16 @@ impl std::fmt::Display for Summary {
 }
 
 /// One place a value may remain.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum Missed {
     /// The key could not be opened for writing, or the value not deleted.
     Value { key: String, error: Error },
     /// The hive could not be opened. `key` is the hive, or the one path in it left to clean.
     Hive { key: String, error: Error },
-    /// The last list names the hive, but a visit that was to clean it found it gone. `key` is as in
-    /// [`Missed::Hive`].
+    /// The hive may still be loaded, but a visit that was to clean it found it gone. `key` is as in [`Missed::Hive`].
     GoneHive { key: String },
-    /// The list of the hives may lack some (logged with the cause): those were not visited.
-    UserListCut,
-}
-
-/// Whether `error` says the key is not there, or went away after it was opened (`ERROR_KEY_DELETED`).
-fn gone(error: &Error) -> bool {
-    missing(error) || error.code() == ERROR_KEY_DELETED.to_hresult()
+    /// The list of the hives may lack some: those were not visited.
+    UserListCut(ListCut),
 }
 
 impl std::fmt::Display for Missed {
@@ -94,7 +87,10 @@ impl std::fmt::Display for Missed {
                 f,
                 "{key}: the hive was listed as loaded, but not loaded when it was visited"
             ),
-            Missed::UserListCut => f.write_str("the list of the hives under HKU may be incomplete"),
+            Missed::UserListCut(cut) => {
+                f.write_str("the list of the hives under HKU may be incomplete")?;
+                util::error::chain(cut).try_for_each(|cause| write!(f, ": {cause}"))
+            }
         }
     }
 }
@@ -186,12 +182,12 @@ impl Hive {
         progress
     }
 
-    /// The places the visits of `hive`, which is this one, failed to clean. `listed`: whether the last list names it.
+    /// The places the visits of `hive`, which is this one, failed to clean. `listed`: whether it may still be loaded.
     fn missed(self, hive: &str, listed: bool) -> Vec<Missed> {
         let root = format!(r"HKU\{hive}");
         match self.0 {
             [Standing::Gone, Standing::Gone] if listed => vec![Missed::GoneHive { key: root }],
-            // The same visit left both so.
+            // One failed open closes both paths: report the hive once.
             [Standing::Closed(error), Standing::Closed(_)] => vec![Missed::Hive { key: root, error }],
             standings => {
                 let missed_at = |(path, standing)| {
@@ -209,28 +205,45 @@ impl Hive {
     }
 }
 
-/// The passes over the hives so far. It only grows: a hive listed or a path cleaned stays so.
+/// The passes over the hives so far.
 #[derive(Debug, Default)]
 struct Passes {
     /// Every hive a list named.
     hives: BTreeMap<String, Hive>,
-    /// Whether the previous pass listed a hive or cleaned a path for the first time.
+    /// The hives in the last list. If that stopped early, those in the list before it too: it may have stopped before them.
+    listed: BTreeSet<String>,
+    /// Whether the last list stopped early.
+    stopped: bool,
+    /// Whether the previous pass had a newly loaded hive to clean, or was the first to clean a path.
     progress: bool,
 }
 
 impl Passes {
-    /// Takes in the next list, and visits every hive listed so far that is not cleaned. `false`, with no visit, when
-    /// the list is the last: it names no new hive and the previous pass made no progress.
-    fn step(&mut self, list: &[String], mut visit: impl FnMut(&str) -> Visit) -> bool {
-        let known = self.hives.len();
-        for hive in list {
-            self.hives.entry(hive.clone()).or_default();
+    /// Takes in the next list, and visits every hive listed so far that is not cleaned. `false`, with no visit, when the
+    /// list is the last: it names no newly loaded hive to clean, and the previous pass made no progress. A hive is newly
+    /// loaded if no list named it before, or if the last read has it and that of the list before lacked it. So one that
+    /// stays listed and keeps failing ends the passes.
+    fn step(&mut self, list: List, mut visit: impl FnMut(&str) -> Visit) -> bool {
+        let before = std::mem::take(&mut self.listed);
+        let mut loaded = false;
+        for name in list.names {
+            let listed_now = list.last_read.contains(name) && !before.contains(name);
+            let new = !self.hives.contains_key(name);
+            let hive = self.hives.entry(name.clone()).or_default();
+            loaded |= new || (listed_now && !hive.is_cleaned());
         }
-        let grown = self.hives.len() > known;
-        if !grown && !self.progress {
+        self.listed.extend(list.last_read.iter().cloned());
+        self.stopped = match list.end {
+            EnumEnd::Exhausted => false,
+            EnumEnd::Stopped { .. } => {
+                self.listed.extend(before);
+                true
+            }
+        };
+        if !loaded && !self.progress {
             return false;
         }
-        self.progress = grown;
+        self.progress = loaded;
         for (name, hive) in &mut self.hives {
             if !hive.is_cleaned() {
                 self.progress |= hive.take(visit(name));
@@ -239,12 +252,13 @@ impl Passes {
         true
     }
 
-    /// The places the passes failed to clean; `last` is the last read of the hives.
-    fn missed(self, last: &[String]) -> Vec<Missed> {
+    /// The places the passes failed to clean. If the last list stopped early, every hive that any list named may still be
+    /// loaded.
+    fn missed(self) -> Vec<Missed> {
         let hives = self.hives.into_iter();
         hives
             .flat_map(|(name, hive)| {
-                let listed = last.contains(&name);
+                let listed = self.stopped || self.listed.contains(&name);
                 hive.missed(&name, listed)
             })
             .collect()
@@ -253,11 +267,10 @@ impl Passes {
 
 /// Delete `name` from the root `machine` and from each hive under `users` that `list` names.
 ///
-/// `list` is asked again until it names no new hive after a pass that cleaned nothing new ([`Passes`]), so the last
-/// list is read after the last visit. A path that failed is missed unless another visit cleaned it, wherever its hive
-/// went, and so is a hive in the last list that is not cleaned. A hive that was only ever gone and is not in the last
-/// list belongs to an account that signed out. Of the two reads of a list that could not be watched, the second decides
-/// what is in it if it reached the end, and both do if it did not.
+/// `list` is asked again until it names no newly loaded hive to clean after a pass that cleaned nothing new
+/// ([`Passes`]), so the last list is read after the last visit. A path that failed is missed unless another visit cleaned
+/// it, wherever its hive went, and so is a hive in the last list that is not cleaned. A hive that was only ever gone and
+/// is not in the last list belongs to an account that signed out, unless that list stopped early.
 fn remove_under(
     machine: &Key,
     users: &Key,
@@ -284,17 +297,15 @@ fn remove_under(
         "HKU",
         "start-on-login values in a hive the pass did not read are not deleted",
         list,
-        |listed| passes.step(listed, &mut visit),
+        |list| passes.step(list, &mut visit),
     );
 
     let summary = Summary {
         roots: 1 + passes.hives.len(),
         removed,
     };
-    missed.extend(passes.missed(&last.last_read));
-    if last.cut.is_some() {
-        missed.push(Missed::UserListCut);
-    }
+    missed.extend(passes.missed());
+    missed.extend(last.cut.map(Missed::UserListCut));
     match missed.is_empty() {
         true => Ok(summary),
         false => Err(RemoveError { summary, missed }),

@@ -422,9 +422,11 @@ def autostart_traces() -> list[str]:
 
 
 def removal_advice(traces: Sequence[str], otherwise: str) -> str:
-    """What a message that lists `traces` tells its reader to do: `otherwise`, or, if they are start-on-login values only,
-    to delete those. With nothing else left there is no product whose uninstall would."""
-    return "delete the listed values yourself" if set(traces) <= set(autostart_traces()) else otherwise
+    """The sentence after a list of `traces` that says what to do about them: `otherwise`, or, if they are start-on-login
+    values only, to delete those. With nothing else left there is no product whose uninstall would."""
+    if set(traces) <= set(autostart_traces()):
+        return "Only start-on-login values are left, which no uninstall will delete now: delete them yourself"
+    return otherwise
 
 
 def leftover_traces() -> list[str]:
@@ -621,8 +623,8 @@ def refuse_a_machine_with_hole() -> None:
     if running := running_hole_exe_paths():
         found.append(f"hole.exe is running: {', '.join(running)}")
     assert not found, (
-        f"Hole is already on this machine ({'; '.join(found)}). The suite will not install over it, uninstall it or "
-        f"kill it: {removal_advice(found, 'quit Hole and uninstall it yourself')} first"
+        f"Hole is already on this machine ({'; '.join(found)}), and the suite will not install over it, uninstall it or "
+        f"kill it. {removal_advice(found, 'Quit Hole and uninstall it yourself first')}"
     )
 
 

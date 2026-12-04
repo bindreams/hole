@@ -41,12 +41,19 @@ impl SubkeyPass {
         }
     }
 
+    /// This pass, over a key that Windows refused to watch with `code`.
+    pub(crate) fn not_watched(self, code: i32) -> Self {
+        Self {
+            unwatched: Some(std::io::Error::from_raw_os_error(code)),
+            ..self
+        }
+    }
+
     /// The two reads of a key that cannot be watched, both to the end: `names` together, `last_read` the second.
     pub(crate) fn unwatched<const N: usize, const L: usize>(names: [&str; N], last_read: [&str; L]) -> Self {
         Self {
             last_read: last_read.map(str::to_owned).to_vec(),
-            unwatched: Some(std::io::Error::from_raw_os_error(5)), // ERROR_ACCESS_DENIED
-            ..Self::whole(names)
+            ..Self::whole(names).not_watched(5) // ERROR_ACCESS_DENIED
         }
     }
 }
@@ -62,9 +69,7 @@ fn scripted(answers: Vec<EnumAnswer>) -> impl FnMut(u32, usize) -> EnumAnswer {
 
 #[skuld::test]
 fn a_status_that_is_not_end_of_list_is_never_read_as_end_of_list() {
-    // The `windows-registry` `KeyIterator` defect this enumeration replaces:
-    // any non-zero `RegEnumKeyExW` status ends its iteration as if it were a
-    // normal end-of-list, behind a `debug_assert_eq!` that ships compiled out.
+    // `KeyIterator` reads any non-zero status as end-of-list.
     for status in [
         234,  // ERROR_MORE_DATA — a name longer than the sampled maximum
         1018, // ERROR_KEY_DELETED
@@ -103,6 +108,7 @@ fn a_complete_pass_keeps_every_name_and_lost_nothing() {
     );
 
     assert_eq!(pass.names, vec!["S-1-5-18".to_owned(), "S-1-5-19".to_owned()]);
+    assert_eq!(pass.last_read, pass.names);
     assert_eq!(pass.end, EnumEnd::Exhausted);
 }
 
@@ -156,11 +162,6 @@ fn a_name_that_does_not_fit_is_reread_against_a_bigger_buffer() {
 
 // How a pass is disclosed ---------------------------------------------------------------------------------------------
 
-/// The status in what `subkeys` gives as its cut.
-fn raw_cut(subkeys: &Subkeys) -> Option<i32> {
-    subkeys.cut.as_ref().and_then(std::io::Error::raw_os_error)
-}
-
 fn pass(end: EnumEnd) -> SubkeyPass {
     SubkeyPass {
         names: vec!["S-1-5-18".to_owned()],
@@ -177,7 +178,6 @@ fn a_complete_pass_gives_its_names_and_says_nothing() {
     let subkeys = pass(EnumEnd::Exhausted).disclose("HKU", "the caller's consequence");
 
     assert_eq!(subkeys.names, ["S-1-5-18"]);
-    assert_eq!(subkeys.last_read, ["S-1-5-18"]);
     assert!(subkeys.cut.is_none(), "{subkeys:?}");
     assert!(
         !log.snapshot().contains("WARN"),
@@ -197,13 +197,17 @@ fn a_stopped_pass_gives_its_names_and_warns_with_its_cause_and_the_callers_conse
     .disclose("HKU", "the caller's consequence");
 
     assert_eq!(subkeys.names, ["S-1-5-18"]);
-    assert_eq!(raw_cut(&subkeys), Some(KEY_DELETED as i32));
+    assert!(
+        matches!(&subkeys.cut, Some(ListCut::Stopped { index: 1, error })
+            if error.raw_os_error() == Some(KEY_DELETED as i32)),
+        "{subkeys:?}"
+    );
     let out = log.snapshot();
     assert!(
         out.contains("WARN"),
         "a pass that stopped early warns where an uninstall's reader sees it: {out}"
     );
-    for wanted in ["os error 1018", "index=1", "key=\"HKU\"", "the caller's consequence"] {
+    for wanted in ["os error 1018", "index 1", "key=\"HKU\"", "the caller's consequence"] {
         assert!(out.contains(wanted), "the warning carries {wanted}: {out}");
     }
 }
@@ -221,7 +225,11 @@ fn a_stopped_pass_of_an_unwatched_key_warns_of_both() {
     }
     .disclose("HKU", "the caller's consequence");
 
-    assert_eq!(raw_cut(&subkeys), Some(KEY_DELETED as i32), "why the reading stopped");
+    assert!(
+        matches!(&subkeys.cut, Some(ListCut::StoppedUnwatched { unwatched, index: 1, error })
+            if error.raw_os_error() == Some(KEY_DELETED as i32) && unwatched.to_string() == "no watch"),
+        "{subkeys:?}"
+    );
     let out = log.snapshot();
     for wanted in ["os error 1018", "no watch"] {
         assert!(out.contains(wanted), "a warning carries {wanted}: {out}");
@@ -231,8 +239,6 @@ fn a_stopped_pass_of_an_unwatched_key_warns_of_both() {
 #[cfg(target_os = "windows")]
 #[skuld::test]
 fn the_enum_status_constants_are_the_win32_ones() {
-    // The classification above is spelled in numbers so it compiles off
-    // Windows. This is what keeps those numbers honest.
     use windows::Win32::Foundation;
 
     assert_eq!(ERROR_SUCCESS, Foundation::ERROR_SUCCESS.0);
@@ -440,7 +446,7 @@ fn a_name_the_second_read_of_an_unwatched_key_stopped_before_is_still_in_the_las
         assert!(pass.unwatched.is_some(), "precondition: the key cannot be watched");
         assert_eq!(read, 2, "precondition: two reads");
         assert_eq!(
-            pass.disclose("the scratch key", "").last_read,
+            pass.last_read,
             last_read,
             "reads {:?} and {:?}",
             (first.0, first.1()),
@@ -493,7 +499,10 @@ fn a_key_that_cannot_be_watched_gives_its_names_as_a_list_cut_short() {
     let subkeys = subkey_names(&key).disclose("HKU", "the caller's consequence");
 
     assert_eq!(subkeys.names, ["a", "b", "c"]);
-    assert_eq!(raw_cut(&subkeys), Some(5), "Windows' refusal: access denied");
+    assert!(
+        matches!(&subkeys.cut, Some(ListCut::Unwatched(error)) if error.raw_os_error() == Some(5)),
+        "Windows' refusal, access denied: {subkeys:?}"
+    );
     let out = log.snapshot();
     for wanted in ["WARN", "key=\"HKU\"", "the caller's consequence"] {
         assert!(out.contains(wanted), "the warning carries {wanted}: {out}");
@@ -501,21 +510,24 @@ fn a_key_that_cannot_be_watched_gives_its_names_as_a_list_cut_short() {
 
     // Its two reads differ: each has a name the other lacks.
     let mut first = true;
-    let subkeys = unchanged_pass(&key, |index, capacity| {
+    let pass = unchanged_pass(&key, |index, capacity| {
         let answer = read_subkey_name(&key, index, capacity);
         if answer == EnumAnswer::End && std::mem::take(&mut first) {
             writable.remove_tree("a").expect("delete");
             writable.create("d").expect("create");
         }
         answer
-    })
-    .disclose("HKU", "the caller's consequence");
+    });
+    assert_eq!(pass.last_read, ["b", "c", "d"]);
+    let subkeys = pass.disclose("HKU", "the caller's consequence");
 
     assert_eq!(
         subkeys.names,
         ["a", "b", "c", "d"],
         "the names of both reads, each once"
     );
-    assert_eq!(subkeys.last_read, ["b", "c", "d"]);
-    assert_eq!(raw_cut(&subkeys), Some(5), "Windows' refusal: access denied");
+    assert!(
+        matches!(&subkeys.cut, Some(ListCut::Unwatched(error)) if error.raw_os_error() == Some(5)),
+        "Windows' refusal, access denied: {subkeys:?}"
+    );
 }
