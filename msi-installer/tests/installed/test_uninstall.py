@@ -379,7 +379,8 @@ def test_uninstall_deletes_every_start_on_login_entry(
         gained = log_gained(cli_log)
         runs = list(REMOVE_AUTOSTART_DONE.finditer(gained))
         assert len(runs) == 2, f"`hole remove-autostart` did not log two runs to {CLI_LOG}:\n{gained}"
-        assert not any(run["missed"] for run in runs) and sum(int(run["deleted"]) for run in runs) == len(before), (
-            f"`hole remove-autostart` did not log that it deleted the {len(before)} values and missed none: "
-            f"{[run[0] for run in runs]}"
+        # Nothing writes an entry back here, so the first run deletes them all and the second finds none.
+        assert not any(run["missed"] for run in runs) and [int(run["deleted"]) for run in runs] == [len(before), 0], (
+            f"`hole remove-autostart` did not log that its first run deleted the {len(before)} values, its second none, "
+            f"and neither missed any: {[run[0] for run in runs]}"
         )

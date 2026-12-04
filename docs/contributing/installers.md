@@ -46,11 +46,12 @@ whose MSI is 0.7.1 or earlier, updated in-app since, still uninstalls with that 
 action and leaves every entry.
 
 An account whose hive is loaded during neither action keeps its entry. That is a signed-out account that no task runs
-as: its hive is a file in a folder that account owns. If a hive is loaded or unloaded while either runs, because an
+as: its hive is a file in a folder that account owns. If a hive is loaded or unloaded while either runs or between them, because an
 account signs in or out or a task runs as it, an entry may remain, its own or another account's. Each names every place
 it knows it missed in `C:\ProgramData\hole\logs\gui-cli.log`, and the uninstall still succeeds. An app that
 `EndProcesses` does not end, such as one started while the uninstall runs, may write its entry again after the second
-action and keep running; quit it, and remove the entry as below.
+action and keep running; quit it, and remove the entry as below. Until the machine restarts, that entry still starts
+the `hole.exe` the uninstall could not delete while it ran.
 
 An entry that remains names `C:\Program Files\hole\bin\hole.exe` (or the folder Hole was installed to). At that account's
 sign-in Windows then starts nothing and shows nothing. To remove the entry, sign in as that account and delete the
