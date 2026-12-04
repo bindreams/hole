@@ -210,7 +210,8 @@ impl Hive {
 struct Passes {
     /// Every hive a list named.
     hives: BTreeMap<String, Hive>,
-    /// The hives in the last list. If that stopped early, those in the list before it too: it may have stopped before them.
+    /// The hives in the last read of the last list. If that list stopped early, also those in this set before it: the list
+    /// may have stopped before them.
     listed: BTreeSet<String>,
     /// Whether the last list stopped early.
     stopped: bool,
@@ -221,8 +222,9 @@ struct Passes {
 impl Passes {
     /// Takes in the next list, and visits every hive listed so far that is not cleaned. `false`, with no visit, when the
     /// list is the last: it names no newly loaded hive to clean, and the previous pass made no progress. A hive is newly
-    /// loaded if no list named it before, or if the last read has it and that of the list before lacked it. So one that
-    /// stays listed and keeps failing ends the passes.
+    /// loaded if no list named it before, or if the last read has it and the list before lacked it. So one that stays
+    /// listed and keeps failing ends the passes. One that unloads and loads again between the reads of two lists counts as
+    /// having stayed listed.
     fn step(&mut self, list: List, mut visit: impl FnMut(&str) -> Visit) -> bool {
         let before = std::mem::take(&mut self.listed);
         let mut loaded = false;
@@ -270,7 +272,7 @@ impl Passes {
 /// `list` is asked again until it names no newly loaded hive to clean after a pass that cleaned nothing new
 /// ([`Passes`]), so the last list is read after the last visit. A path that failed is missed unless another visit cleaned
 /// it, wherever its hive went, and so is a hive in the last list that is not cleaned. A hive that was only ever gone and
-/// is not in the last list belongs to an account that signed out, unless that list stopped early.
+/// is not in the last list is taken for that of an account that signed out, unless that list stopped early.
 fn remove_under(
     machine: &Key,
     users: &Key,
@@ -313,9 +315,10 @@ fn remove_under(
 }
 
 /// Delete Hole's start-on-login values, `name` under `Run` and `StartupApproved\Run`, from HKLM and from every hive
-/// loaded under `HKEY_USERS`. An account whose hive is not loaded (signed out) is not reached.
+/// its lists of `HKEY_USERS` name. An account whose hive is not loaded (signed out) is not reached, and a hive that loads
+/// or unloads meanwhile may not be.
 ///
-/// `Err` when a root could not be cleaned, or the list of the hives may lack some; every other root is still visited.
+/// `Err` names each place the pass knows it missed; every other root is still visited.
 pub fn remove_autostart_entries(name: &str) -> Result<Summary, RemoveError> {
     remove_under(LOCAL_MACHINE, USERS, name, || subkey_names(USERS))
 }

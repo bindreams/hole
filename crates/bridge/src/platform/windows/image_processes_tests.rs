@@ -341,31 +341,40 @@ fn a_namesake_whose_token_cannot_be_read_is_left_alone_and_not_reported() {
     assert!(!log.contains("OpenProcessToken"), "{log}");
 }
 
-/// One that is exiting may no longer say which file it ran, so it may be the service's: why its token cannot be read is
-/// logged, once.
+/// An exiting process whose token cannot be read may be the service's, whichever file it says it runs: why the token cannot
+/// be read is logged, once.
 #[skuld::test]
-fn an_exiting_process_that_runs_none_of_the_files_and_whose_token_cannot_be_read_is_logged_once() {
+fn an_exiting_process_whose_token_cannot_be_read_is_logged_once() {
     let dir = tempfile::tempdir().unwrap();
     let image = hole_exe(dir.path());
-    let mut exiting = EchoChild::spawn_from(&hole_exe(&dir.path().join("elsewhere")));
-    let token = token_of(&exiting, TOKEN_ACCESS_MASK(WRITE_DAC.0)).expect("open the token");
-    set_object_dacl(&token, NO_ACCESS);
-    let hold = exiting.terminate_and_hold_exit();
-    let pid = exiting.pid();
+    let other = hole_exe(&dir.path().join("elsewhere"));
+    for runs in [&other, &image] {
+        let mut exiting = EchoChild::spawn_from(runs);
+        let token = token_of(&exiting, TOKEN_ACCESS_MASK(WRITE_DAC.0)).expect("open the token");
+        set_object_dacl(&token, NO_ACCESS);
+        let hold = exiting.terminate_and_hold_exit();
+        let pid = exiting.pid();
 
-    let (got, log) = util::dir::testing::as_unprivileged_thread(|| {
-        assert!(
-            token_of(&exiting, TOKEN_QUERY).is_err(),
-            "precondition: the token refuses to be read"
-        );
-        logged_pass_until(&image, Duration::ZERO, &[pid])
-    });
+        let (got, log) = util::dir::testing::as_unprivileged_thread(|| {
+            assert!(
+                token_of(&exiting, TOKEN_QUERY).is_err(),
+                "precondition: the token refuses to be read"
+            );
+            let (files, _) = image_files(&image).expect("open the image");
+            assert_eq!(
+                super::runs_any(pid, &files).expect("ask the exiting process"),
+                runs == &image,
+                "precondition"
+            );
+            logged_pass_until(&image, Duration::ZERO, &[pid])
+        });
 
-    assert!(!exiting.is_signalled(), "the child exited while held: {got:?}");
-    drop(hold);
-    exiting.release_and_wait();
-    assert_eq!(failed(&got), [(Some(pid), "still running")]);
-    assert_one_unread_token(&log, pid);
+        assert!(!exiting.is_signalled(), "the child exited while held: {got:?}");
+        drop(hold);
+        exiting.release_and_wait();
+        assert_eq!(failed(&got), [(Some(pid), "still running")], "{}", runs.display());
+        assert_one_unread_token(&log, pid);
+    }
 }
 
 /// A process that does not finish exiting is reported when the limit passes, and the pass returns. That holds for one

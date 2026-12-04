@@ -107,7 +107,8 @@ pub enum ProcessFailure {
 pub struct EndReport {
     /// How many processes running the image have exited: ended here, or already exiting.
     pub exited: usize,
-    /// The ids of the `HoleBridge` processes found running and not ended.
+    /// The ids of the `HoleBridge` processes found and not ended. One may be exiting, but had not exited, unless the log
+    /// says that this could not be read.
     pub services_left: Vec<u32>,
 }
 
@@ -291,7 +292,10 @@ fn end_if_running(
     // It may be the service's.
     if let Some(unread) = unread_token {
         let failure = ProcessFailure::AskService(unread.into_io_unlogged());
-        return unless_exiting(stamp.pid, process, true, failure);
+        let exiting = unless_exiting(stamp.pid, process, true, failure)?;
+        // No failure carries it.
+        log_unread_token(stamp.pid, unread_token);
+        return Ok(exiting);
     }
     if only_report {
         return unless_exiting(stamp.pid, process, true, ProcessFailure::FirstListedAfterLimit);
