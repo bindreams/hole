@@ -97,10 +97,11 @@ mod tools {
     use std::sync::OnceLock;
 
     system_tools! {
-        "An OS tool the Windows bridge spawns, under the system directory.",
+        "An OS tool the Windows bridge or a test of it spawns, under the system directory.",
         Route,
         Netsh,
         Net,
+        Reg,
     }
 
     impl SystemTool {
@@ -111,6 +112,7 @@ mod tools {
                 Self::Route => system32.join("route.exe"),
                 Self::Netsh => system32.join("netsh.exe"),
                 Self::Net => system32.join("net.exe"),
+                Self::Reg => system32.join("reg.exe"),
             })
         }
 
@@ -120,6 +122,7 @@ mod tools {
                 Self::Route => "route",
                 Self::Netsh => "netsh",
                 Self::Net => "net",
+                Self::Reg => "reg",
             }
         }
     }

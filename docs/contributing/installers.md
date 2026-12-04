@@ -32,6 +32,32 @@ An upgrade skips `EndProcesses`: the running app relaunches itself on the new ve
 `EndProcesses` does not restart the app. A Hole whose MSI is 0.7.1 or earlier, updated in-app since, still uninstalls with
 that MSI, which has no `EndProcesses` action.
 
+### The start-on-login entries
+
+The app turns Start at Login on by writing the value `Hole` under `SOFTWARE\Microsoft\Windows\CurrentVersion\Run` and
+`SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run`, in HKLM when it runs elevated and in the
+person's own hive otherwise. Turning it off deletes only the first. The `RemoveAutostart` action
+(`hole remove-autostart`, as LocalSystem) deletes both values from HKLM and from the hives loaded under `HKEY_USERS`, which
+holds the hive of each signed-in account. It runs before `EndProcesses`, so an account that signs in meanwhile finds no
+entry to start Hole from, and again after it as `RemoveAutostartAgain`: an app that `EndProcesses` ends may have read
+its entry and written it back. An upgrade skips both, so the setting survives. An uninstall that rolls back after the
+first, because the person cancelled it or a later step failed, leaves Hole installed with Start at Login off. A Hole
+whose MSI is 0.7.1 or earlier, updated in-app since, still uninstalls with that MSI, which has no `RemoveAutostart`
+action and leaves every entry.
+
+An account whose hive is loaded during neither action keeps its entry. That is a signed-out account that no task runs
+as: its hive is a file in a folder that account owns. If a hive is loaded or unloaded while either runs or between them, because an
+account signs in or out or a task runs as it, an entry may remain, its own or another account's. Each names every place
+it knows it missed in `C:\ProgramData\hole\logs\gui-cli.log`, and the uninstall still succeeds. An app that
+`EndProcesses` does not end, such as one started while the uninstall runs, may write its entry again after the second
+action and keep running; quit it, and remove the entry as below.
+
+An entry that remains names `C:\Program Files\hole\bin\hole.exe` (or the folder Hole was installed to). Once that file is
+gone, Windows starts nothing and shows nothing at that account's sign-in. To remove the entry, sign in as that account and delete the
+value `Hole` under both keys of `HKEY_CURRENT_USER`. The log names an entry that remains in HKLM as `HKLM`: it is every
+account's, and an administrator deletes it under the same keys there. The Startup apps page of Task Manager, which lists the
+entry as "Program", only switches it off.
+
 ### The install, E2E and uninstall run
 
 CI's installer lane installs the MSI, drives the installed app through WebDriver, uninstalls it and checks nothing is
@@ -151,6 +177,12 @@ Four more installs each uninstall with the dashboard open ({src}`msi-installer/t
 one `LaunchApp` opened, or one the installing user opened by hand, not elevated, through `gsudo`; each with Restart
 Manager off and on. A case fails if the product is still installed or any `hole.exe` runs after the uninstall, or if
 `EndProcesses` did not run or did not log that it ended every process it should.
+
+One more install in that file turns Start at Login on from the dashboard, not elevated, through `gsudo`. It then writes
+the entries the dashboard cannot be made to write here: an elevated app's in HKLM, and the one a second account keeps
+after turning the setting off, in the loaded hive of a local account the case creates and deletes. It uninstalls and fails
+if any `Hole` value is left in HKLM or under `HKEY_USERS`, or if `RemoveAutostart` did not log that it deleted each and
+missed none, or `RemoveAutostartAgain` that it found none. The upgrade case checks that the person's entry is unchanged.
 
 ```{warning}
 This installs Hole system-wide on the machine you run it on. Use a throwaway machine or virtual machine, not the one you

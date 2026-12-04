@@ -141,10 +141,13 @@ fn launch_gui(show_dashboard: bool) {
                 );
             }
         }))
-        .plugin(tauri_plugin_autostart::init(
-            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-            Some(vec![hole::launch::NO_SHOW_DASHBOARD]),
-        ))
+        // On macOS the builder's default launcher is a LaunchAgent.
+        .plugin(
+            tauri_plugin_autostart::Builder::new()
+                .app_name(hole::launch::AUTOSTART_NAME)
+                .args([hole::launch::NO_SHOW_DASHBOARD])
+                .build(),
+        )
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         // `.skip_logger()` is critical: `tracing-subscriber 0.3`'s default
@@ -213,7 +216,7 @@ fn launch_gui(show_dashboard: bool) {
             // arguments and would open a window at login. Best-effort: never
             // block startup. The detail may embed a filesystem path, so it stays
             // in gui.log rather than a toast.
-            match hole::autostart_registration::migrate(&app.package_info().name, hole::launch::NO_SHOW_DASHBOARD) {
+            match hole::autostart_registration::migrate(hole::launch::AUTOSTART_NAME, hole::launch::NO_SHOW_DASHBOARD) {
                 Ok(outcome) => tracing::debug!(?outcome, "autostart argument migration"),
                 Err(e) => tracing::warn!(
                     error = &e as &dyn std::error::Error,

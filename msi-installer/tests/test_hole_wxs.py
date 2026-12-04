@@ -6,6 +6,8 @@ Parse the WiX source (hole.wxs) and verify structural correctness without buildi
 import re
 import xml.etree.ElementTree as ET
 
+import pytest
+
 from conftest import NS, WXS_PATH, canonical_windows_bindir
 
 # Known bind path variables passed via `-bindpath` to `wix build`.
@@ -585,8 +587,10 @@ def test_bridge_release_follows_the_service_teardown(package: ET.Element) -> Non
     """
     entries = {c.get("Action", ""): c for c in _get_custom_entries(package)}
     assert entries["BridgeUninstall"].get("Before") == "BridgeRelease"
-    assert entries["BridgeRelease"].get("Before") == "EndProcesses"
-    assert entries["EndProcesses"].get("Before") == "PathRemove"
+    assert entries["BridgeRelease"].get("Before") == "RemoveAutostart"
+    assert entries["RemoveAutostart"].get("Before") == "EndProcesses"
+    assert entries["EndProcesses"].get("Before") == "RemoveAutostartAgain"
+    assert entries["RemoveAutostartAgain"].get("Before") == "PathRemove"
     assert entries["PathRemove"].get("Before") == "RemoveFiles"
 
 
@@ -609,6 +613,37 @@ def test_an_upgrade_leaves_the_app_running(package: ET.Element) -> None:
     end = entries.get("EndProcesses")
     assert end is not None, "EndProcesses must be sequenced"
     assert end.get("Condition") == 'REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE', end.get("Condition")
+
+
+# The same deletion before `EndProcesses`, so a sign-in finds no entry to start an app from, and after it, for an entry
+# an app it ended wrote back.
+_REMOVE_AUTOSTART_CAS = ["RemoveAutostart", "RemoveAutostartAgain"]
+
+
+@pytest.mark.parametrize("action", _REMOVE_AUTOSTART_CAS)
+def test_uninstall_deletes_every_start_on_login_entry(package: ET.Element, action: str) -> None:
+    """No account keeps a start-on-login entry naming the deleted `hole.exe`.
+
+    The app writes them at run time, in HKLM or in each person's own hive, so only LocalSystem reaches them all. A value
+    left behind is untidy, not a lockout.
+    """
+    ca = _ca_map(package).get(action)
+    assert ca is not None, f"{action} CA must exist so the uninstall deletes the start-on-login entries"
+    assert ca.get("FileRef") == "hole.exe"
+    assert ca.get("ExeCommand", "").startswith("remove-autostart "), ca.get("ExeCommand")
+    assert ca.get("ExeCommand", "").endswith(r' --log-dir "[CommonAppDataFolder]hole\logs"'), ca.get("ExeCommand")
+    assert ca.get("Execute") == "deferred"
+    assert ca.get("Impersonate") == "no", "another account's hive and HKLM need LocalSystem"
+    assert ca.get("Return") == "ignore"
+
+
+@pytest.mark.parametrize("action", _REMOVE_AUTOSTART_CAS)
+def test_an_upgrade_keeps_the_start_on_login_setting(package: ET.Element, action: str) -> None:
+    """The old product's removal inside an upgrade must leave the person's Start at Login setting as it was."""
+    entries = {c.get("Action", ""): c for c in _get_custom_entries(package)}
+    remove = entries.get(action)
+    assert remove is not None, f"{action} must be sequenced"
+    assert remove.get("Condition") == 'REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE', remove.get("Condition")
 
 
 def test_bridge_uninstall_has_a_rollback_partner(package: ET.Element) -> None:

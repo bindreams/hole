@@ -35,7 +35,7 @@ use super::leftovers::{leftovers_in, starts_with, LeftoverFailure, Leftovers};
 use super::service_processes::end_process;
 use super::service_sid::ServiceSid;
 use super::{LIVE_BINARY, SERVICE_NAME};
-use crate::disable_record::{creation_time_of, ProcessListEntry, Stamp};
+use crate::disable_record::{creation_time_of, has_exited, ProcessListEntry, Stamp};
 use crate::service_scm::call_error::{ScmCall, ScmCallError};
 
 /// The failure limit on all the waits of one pass together.
@@ -86,6 +86,10 @@ pub enum EndFailure {
 pub enum ProcessFailure {
     #[error("could not be asked which file it runs: {0}")]
     Ask(io::Error),
+    #[error("could not be asked when it started: {0}")]
+    AskStart(io::Error),
+    #[error("could not be asked whether it is the service's: {0}")]
+    AskService(io::Error),
     #[error("could not be asked whether it is exiting: {0}")]
     AskExiting(io::Error),
     #[error("could not be ended: {0}")]
@@ -103,7 +107,8 @@ pub enum ProcessFailure {
 pub struct EndReport {
     /// How many processes running the image have exited: ended here, or already exiting.
     pub exited: usize,
-    /// The ids of the `HoleBridge` processes found and not ended, exiting or not.
+    /// The ids of the `HoleBridge` processes found and not ended. One may be exiting, but had not exited, unless the log
+    /// says that this could not be read.
     pub services_left: Vec<u32>,
 }
 
@@ -229,7 +234,8 @@ fn still_running(stamp: &Stamp) -> EndFailure {
 enum Found {
     /// It runs none of the files, or has exited.
     NotRunning,
-    /// It is the service's, exiting or not, and not ended.
+    /// It is the service's, and is not ended. It has not exited, though it may be exiting, or cannot be asked whether it
+    /// has.
     Service,
     /// Its exit has begun: ended here, or already under way. `ran_image` is whether it said that it ran one of the files.
     Exiting { process: OwnedHandle, ran_image: bool },
@@ -251,7 +257,7 @@ fn end_if_running(
                 Ok(false) => Ok(Found::NotRunning),
                 Ok(true) => Err(ProcessFailure::Ask(error)),
                 Err(unread) => {
-                    tracing::debug!(
+                    tracing::info!(
                         pid = stamp.pid,
                         error = &unread as &dyn std::error::Error,
                         "whether the process is running could not be read"
@@ -262,13 +268,13 @@ fn end_if_running(
         }
     };
     // SAFETY: `process` is a live handle with the limited query right.
-    let created = unsafe { creation_time_of(HANDLE(process.as_raw_handle())) }.map_err(ProcessFailure::Ask)?;
+    let created = unsafe { creation_time_of(HANDLE(process.as_raw_handle())) }.map_err(ProcessFailure::AskStart)?;
     if created != stamp.created {
         // The listed process has exited, and its id is another's now.
         return Ok(Found::NotRunning);
     }
     let unread_token = match service.is_in_token_of(&process) {
-        Ok(true) => return Ok(Found::Service),
+        Ok(true) => return Ok(service_unless_exited(stamp.pid, &process)),
         Ok(false) => None,
         Err(error) => Some(error),
     };
@@ -276,12 +282,20 @@ fn end_if_running(
     match runs_any(stamp.pid, files) {
         Ok(true) => {}
         // An exiting process runs no file any more, so it may have run one of these.
-        Ok(false) => return not_running_or_exiting(process),
-        Err(error) => return unless_exiting(stamp.pid, process, false, ProcessFailure::Ask(error)),
+        Ok(false) => return not_running_or_exiting(stamp.pid, process, unread_token),
+        Err(error) => {
+            // The failure does not carry this one.
+            log_unread_token(stamp.pid, unread_token);
+            return unless_exiting(stamp.pid, process, false, ProcessFailure::Ask(error));
+        }
     }
     // It may be the service's.
-    if let Some(error) = unread_token {
-        return unless_exiting(stamp.pid, process, true, ProcessFailure::Ask(error));
+    if let Some(unread) = unread_token {
+        let failure = ProcessFailure::AskService(unread.into_io_unlogged());
+        let exiting = unless_exiting(stamp.pid, process, true, failure)?;
+        // No failure carries it.
+        log_unread_token(stamp.pid, unread_token);
+        return Ok(exiting);
     }
     if only_report {
         return unless_exiting(stamp.pid, process, true, ProcessFailure::FirstListedAfterLimit);
@@ -296,16 +310,53 @@ fn end_if_running(
     }
 }
 
-/// What `process`, which says that it runs none of the files, is: partway through its exit it no longer says which file it
-/// ran. If it cannot be told whether its exit has begun, that is a failure.
-fn not_running_or_exiting(process: OwnedHandle) -> Result<Found, ProcessFailure> {
+/// What `process`, whose id is `pid` and whose token is the service's, is: a process that has exited keeps its token. One
+/// that cannot be asked whether it has exited counts as running.
+fn service_unless_exited(pid: u32, process: &OwnedHandle) -> Found {
+    match has_exited(process) {
+        Ok(true) => Found::NotRunning,
+        Ok(false) => Found::Service,
+        Err(unread) => {
+            tracing::warn!(
+                pid,
+                error = &unread as &dyn std::error::Error,
+                "whether the process of the service has exited could not be read"
+            );
+            Found::Service
+        }
+    }
+}
+
+/// Logs why the token of process `pid` could not be read, if it could not. The line does not say whose token: the span
+/// adds the id.
+fn log_unread_token(pid: u32, unread: Option<ScmCallError>) {
+    if let Some(unread) = unread {
+        let _ = tracing::info_span!("service_check", pid).in_scope(|| unread.into_io());
+    }
+}
+
+/// What `process`, whose id is `pid` and which says that it runs none of the files, is: partway through its exit it no
+/// longer says which file it ran. If it cannot be told whether its exit has begun, that is a failure. `unread_token`: why
+/// its token could not be read, if it could not.
+fn not_running_or_exiting(
+    pid: u32,
+    process: OwnedHandle,
+    unread_token: Option<ScmCallError>,
+) -> Result<Found, ProcessFailure> {
     match exit_has_begun(&process) {
-        Ok(true) => Ok(Found::Exiting {
-            process,
-            ran_image: false,
-        }),
+        Ok(true) => {
+            log_unread_token(pid, unread_token);
+            Ok(Found::Exiting {
+                process,
+                ran_image: false,
+            })
+        }
+        // A program that only shares the name: its token does not matter, and it would be logged at each uninstall.
         Ok(false) => Ok(Found::NotRunning),
-        Err(unread) => Err(ProcessFailure::AskExiting(unread)),
+        Err(unread) => {
+            log_unread_token(pid, unread_token);
+            Err(ProcessFailure::AskExiting(unread))
+        }
     }
 }
 
@@ -320,7 +371,7 @@ fn unless_exiting(
         Ok(true) => Ok(Found::Exiting { process, ran_image }),
         Ok(false) => Err(failure),
         Err(unread) => {
-            tracing::debug!(
+            tracing::info!(
                 pid,
                 error = &unread as &dyn std::error::Error,
                 "whether the process is exiting could not be read"

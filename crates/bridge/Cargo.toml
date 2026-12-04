@@ -130,7 +130,12 @@ tar = "0.4"
 # `NotifyChangeEventLog`, for the restart probe's wait on the SCM's log entry;
 # tests only, so the production `windows` feature set stays as it is.
 # The debug API holds a reap test's child partway through its exit (`reap_child::ExitHold`).
-windows = { version = "0.62", features = ["Win32_System_EventLog", "Win32_System_Diagnostics_Debug"] }
+# `NtDeleteKey`, which alone deletes a registry link (`registry_scratch::ScratchLink`).
+windows = { version = "0.62", features = [
+    "Wdk_System_Registry",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_EventLog",
+] }
 # The SCM log entries the restart probe reads, as `wevtutil /f:xml` renders them.
 roxmltree = "0.21"
 
@@ -167,9 +172,9 @@ windows = { version = "0.62", features = [
     "Win32_System_Environment",
     "Win32_System_JobObjects",
     "Win32_System_Kernel",
-    # RegQueryInfoKeyW/RegEnumKeyExW for `cutover::windows_profiles`: the
-    # ProfileList pass is written out because `windows-registry`'s iterator
-    # reads any enumeration error as end-of-list.
+    # RegEnumKeyExW for `registry_subkeys`: the pass is written out because
+    # `windows-registry`'s iterator reads any enumeration error as end-of-list.
+    # RegNotifyChangeKeyValue says whether the key changed while it ran.
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
     "Win32_System_Services",

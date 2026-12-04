@@ -7,6 +7,8 @@ use path_clean::PathClean;
 use serde_json::Value;
 use tauri_utils::config::{Config, FrontendDist};
 
+use crate::tauri_config::with_env_patch;
+
 /// The `frontendDist` directory a build must embed but cannot find, if any.
 ///
 /// Tauri embeds the frontend unless the build is a dev build (`dev`) with a
@@ -25,15 +27,12 @@ use tauri_utils::config::{Config, FrontendDist};
 /// with the configured path, as tauri asks it.
 pub fn missing_frontend_dist(
     dev: bool,
-    mut base: Value,
+    base: Value,
     tauri_config: Option<&str>,
     config_dir: &Path,
     exists: impl Fn(&Path) -> bool,
 ) -> anyhow::Result<Option<PathBuf>> {
-    if let Some(patch) = tauri_config {
-        let patch: Value = serde_json::from_str(patch).context("TAURI_CONFIG is not valid JSON")?;
-        json_patch::merge(&mut base, &patch);
-    }
+    let base = with_env_patch(base, tauri_config)?;
     let config: Config = serde_json::from_value(base).context("the merged Tauri config is invalid")?;
     if dev && config.build.dev_url.is_some() {
         return Ok(None);

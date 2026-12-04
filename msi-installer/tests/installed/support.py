@@ -54,6 +54,10 @@ LOG_DIR_ENV = "MSI_TEST_LOG_DIR"
 
 # `sc query` on an unregistered service.
 _ERROR_SERVICE_DOES_NOT_EXIST = 1060
+# `RegEnumKeyEx` past the last subkey.
+_ERROR_NO_MORE_ITEMS = 259
+# A registry key deleted since it was opened. In a user's hive: the hive was unloaded (the account signed out).
+_ERROR_KEY_DELETED = 1018
 
 # The pause between two reads of a service that is still starting or stopping.
 _SERVICE_REREAD_SECONDS = 0.25
@@ -317,8 +321,117 @@ def machine_path_has_bin_dir() -> bool:
     return str(BIN_DIR).casefold() in machine_path().casefold()
 
 
+# Where the app registers itself to start at sign-in (`tauri-plugin-autostart`), under HKLM or a user's hive, and the
+# value's name: the product name.
+RUN_KEY = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run"
+STARTUP_APPROVED_RUN_KEY = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
+AUTOSTART_NAME = "Hole"
+
+
+def loaded_user_hives() -> list[str]:
+    """The subkeys of `HKEY_USERS`: every hive loaded now (each signed-in account's, `.DEFAULT`, service accounts).
+
+    `EnumKey` goes by index, so a hive unloaded during a read carries another past it: the list is read again until two
+    reads in a row are equal.
+    """
+    import winreg  # Windows only
+
+    def read() -> list[str]:
+        names = []
+        while True:
+            try:
+                names.append(winreg.EnumKey(winreg.HKEY_USERS, len(names)))
+            except OSError as e:
+                if e.winerror == _ERROR_NO_MORE_ITEMS:
+                    return names
+                raise
+
+    names = read()
+    while (again := read()) != names:
+        names = again
+    return names
+
+
+def _autostart_value(root: int, path: str) -> tuple[object, int] | None:
+    """The value named `AUTOSTART_NAME` of the key `path` under `root`, as `(data, type)`, `None` where absent. One in a
+    hive that is unloaded meanwhile is absent too."""
+    import winreg  # Windows only
+
+    try:
+        with winreg.OpenKey(root, path) as key:
+            return winreg.QueryValueEx(key, AUTOSTART_NAME)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        if e.winerror == _ERROR_KEY_DELETED:
+            return None
+        raise
+
+
+def autostart_entries() -> list[str]:
+    """Every start-on-login value named `AUTOSTART_NAME` in HKLM or in a hive loaded under `HKEY_USERS`, by path."""
+    import winreg  # Windows only
+
+    roots = [("HKLM", winreg.HKEY_LOCAL_MACHINE, "")]
+    roots += [(rf"HKU\{hive}", winreg.HKEY_USERS, hive + "\\") for hive in loaded_user_hives()]
+    found = []
+    for label, root, prefix in roots:
+        for path in (RUN_KEY, STARTUP_APPROVED_RUN_KEY):
+            if _autostart_value(root, prefix + path) is not None:
+                found.append(rf"{label}\{path}\{AUTOSTART_NAME}")
+    return found
+
+
+# What `auto-launch` 0.6 (`src/windows.rs`, under `tauri-plugin-autostart`) writes on enable: the program with Hole's
+# argument, unquoted, and "enabled" with no timestamp. A test that writes an entry for an account it cannot drive writes
+# these; `test_uninstall_deletes_every_start_on_login_entry` checks them against what the dashboard writes.
+AUTOSTART_RUN_VALUE = f"{BIN_DIR / 'hole.exe'} --no-show-dashboard"
+STARTUP_APPROVED_ENABLED = bytes([2] + [0] * 11)
+
+
+@dataclass(frozen=True)
+class AutostartEntry:
+    """The two values of one root, each as `(data, type)`, `None` where absent."""
+
+    run: tuple[object, int] | None
+    startup_approved: tuple[object, int] | None
+
+
+def read_autostart_entry(root: int, prefix: str = "") -> AutostartEntry:
+    """The values under `root` (a `winreg.HKEY_*`) below `prefix`: a loaded hive's name and a backslash, or nothing."""
+    return AutostartEntry(
+        _autostart_value(root, prefix + RUN_KEY), _autostart_value(root, prefix + STARTUP_APPROVED_RUN_KEY)
+    )
+
+
+def write_autostart_entry(root: int, prefix: str = "", *, turned_off: bool = False) -> None:
+    """Write the entry an enable leaves under `root`, below `prefix`; with `turned_off`, what a disable then leaves
+    (`auto-launch` deletes only the `Run` value)."""
+    import winreg  # Windows only
+
+    if not turned_off:
+        with winreg.CreateKeyEx(root, prefix + RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+            winreg.SetValueEx(key, AUTOSTART_NAME, 0, winreg.REG_SZ, AUTOSTART_RUN_VALUE)
+    with winreg.CreateKeyEx(root, prefix + STARTUP_APPROVED_RUN_KEY, 0, winreg.KEY_SET_VALUE) as key:
+        winreg.SetValueEx(key, AUTOSTART_NAME, 0, winreg.REG_BINARY, STARTUP_APPROVED_ENABLED)
+
+
+def autostart_traces() -> list[str]:
+    """Each start-on-login value that is set, in HKLM or for an account whose hive is loaded."""
+    return [f"{entry} is set" for entry in autostart_entries()]
+
+
+def removal_advice(traces: Sequence[str], otherwise: str) -> str:
+    """The sentence after a list of `traces` that says what to do about them: `otherwise`, or, if they are start-on-login
+    values only, to delete those. With nothing else left there is no product whose uninstall would."""
+    if set(traces) <= set(autostart_traces()):
+        return "Only start-on-login values are left, which no uninstall will delete now: delete them yourself"
+    return otherwise
+
+
 def leftover_traces() -> list[str]:
-    """What an MSI uninstall removes besides the product's registration: the service, the install dir, the PATH entry."""
+    """What an MSI uninstall removes besides the product's registration: the service, the install dir, the PATH entry,
+    and the start-on-login entry of every account whose hive is loaded."""
     traces = []
     if service_registered():
         traces.append(f"the {SERVICE} service is registered")
@@ -326,7 +439,7 @@ def leftover_traces() -> list[str]:
         traces.append(f"{INSTALL_DIR} exists")
     if machine_path_has_bin_dir():
         traces.append(f"{BIN_DIR} is in the Machine PATH")
-    return traces
+    return traces + autostart_traces()
 
 
 def installed_traces() -> list[str]:
@@ -510,8 +623,8 @@ def refuse_a_machine_with_hole() -> None:
     if running := running_hole_exe_paths():
         found.append(f"hole.exe is running: {', '.join(running)}")
     assert not found, (
-        f"Hole is already on this machine ({'; '.join(found)}). The suite will not install over it, uninstall it or "
-        "kill it: quit Hole and uninstall it yourself first"
+        f"Hole is already on this machine ({'; '.join(found)}), and the suite will not install over it, uninstall it or "
+        f"kill it. {removal_advice(found, 'Quit Hole and uninstall it yourself first')}"
     )
 
 

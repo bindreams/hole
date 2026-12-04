@@ -12,3 +12,13 @@ pub fn merged_tauri_config(triple: &str, config_dir: &Path) -> Result<(serde_jso
     tauri_utils::config::parse::read_from(target, config_dir)
         .with_context(|| format!("failed to read the Tauri config for {triple}"))
 }
+
+/// `base` with `tauri_config`, the `TAURI_CONFIG` environment variable (a JSON merge patch), merged over it: the config
+/// the app is built with.
+pub fn with_env_patch(mut base: serde_json::Value, tauri_config: Option<&str>) -> Result<serde_json::Value> {
+    if let Some(patch) = tauri_config {
+        let patch: serde_json::Value = serde_json::from_str(patch).context("TAURI_CONFIG is not valid JSON")?;
+        json_patch::merge(&mut base, &patch);
+    }
+    Ok(base)
+}

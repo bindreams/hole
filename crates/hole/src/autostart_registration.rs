@@ -92,10 +92,10 @@ pub fn classify<T: PartialEq>(before: Option<&T>, after: &T) -> Outcome {
 /// the registered program and the enabled state.
 #[cfg(target_os = "windows")]
 pub fn migrate(app_name: &str, flag: &str) -> std::io::Result<Outcome> {
+    use hole_bridge::platform::os::RUN_KEY;
     use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE};
     use winreg::RegKey;
 
-    const RUN_KEY: &str = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Run";
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let run = match hkcu.open_subkey_with_flags(RUN_KEY, KEY_READ | KEY_SET_VALUE) {
         Ok(run) => run,

@@ -30,10 +30,11 @@ use tracing::warn;
 use windows::Win32::System::Registry::{KEY_QUERY_VALUE, KEY_SET_VALUE};
 use windows_registry::{Key, LOCAL_MACHINE};
 
-use super::record_key::{io_error, missing};
+use super::record_key::io_error;
 use crate::disable_record::stamp::Stamp;
 use crate::disable_record::{ChangeMark, Changer};
 use crate::platform::os::SERVICE_NAME;
+use crate::registry_error::missing;
 
 /// The value's name.
 const VALUE: &str = "HoleChangeMark";

@@ -105,7 +105,9 @@ fn a_process_whose_token_the_handle_cannot_open_is_not_readable() {
         .expect("open this process for synchronization only");
     // SAFETY: `OpenProcess` returned a new handle this value now owns.
     let process = unsafe { OwnedHandle::from_raw_handle(handle.0) };
-    let read = ServiceSid::everyone().is_in_token_of(&process);
+    let read = ServiceSid::everyone()
+        .is_in_token_of(&process)
+        .map_err(ScmCallError::into_io);
     assert!(read.is_err(), "the token cannot be read through this handle: {read:?}");
     let for_a_scan = opened_from_token_read(process, Basis::Scanned, read, has_exited);
     assert!(matches!(for_a_scan, Ok(Opened::NotTheService)));

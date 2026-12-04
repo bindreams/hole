@@ -23,6 +23,10 @@ pub mod proxy;
 pub mod proxy_manager;
 pub mod reachability;
 pub mod reconciler;
+#[cfg(target_os = "windows")]
+mod registry_error;
+#[cfg(any(target_os = "windows", test))]
+mod registry_subkeys;
 pub mod route_recovery;
 pub mod server_test;
 pub mod service_ctrl;

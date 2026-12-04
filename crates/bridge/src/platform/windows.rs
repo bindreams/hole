@@ -38,6 +38,11 @@ use repair_session::{RepairSession, ENABLE_ACCESS, READ_ACCESS, REPAIR_ACCESS};
 #[path = "windows/status_session.rs"]
 mod status_session;
 use status_session::StatusSession;
+#[path = "windows/autostart_entries.rs"]
+mod autostart_entries;
+pub use autostart_entries::{
+    remove_autostart_entries, ListCut, Missed, RemoveError, Summary, RUN_KEY, STARTUP_APPROVED_RUN_KEY,
+};
 #[path = "windows/image_processes.rs"]
 mod image_processes;
 #[path = "windows/leftovers.rs"]
