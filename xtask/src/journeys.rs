@@ -2,9 +2,9 @@
 //! (`tests/installed/journeys.yaml`) against the tests the installed lanes' result files show as passed.
 //!
 //! The table names the journeys. A test joins one with a `journey` marker (`tests/installed/journey_marker.py`), which
-//! writes the journey's id and how the test differs from it into the lane's JUnit file when the test passes. So a
-//! platform's cells are built from its run: [`marks`] reads them, [`cells`] groups them by journey, [`gaps`] lists what
-//! the run did not prove, and [`RunKind::fails`] decides which gaps stop the step.
+//! writes the journey's id and how the test differs from it into the lane's JUnit file when the test passes.
+//! [`marks`] reads a run's JUnit files, [`cells`] groups the marks by journey, [`gaps`] lists what the run did not
+//! prove, and [`RunKind::fails`] decides which gaps stop the step.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -64,8 +64,7 @@ struct RawJourney {
 }
 
 /// The reader's policy: a key written twice anywhere in the file is an error, and so are the YAML features the table
-/// has no use for (a custom tag, a merge key). The core tags (`!!str` and the like) pass; a repeated key is refused on
-/// every path.
+/// has no use for (a custom tag, a merge key). The core tags (`!!str` and the like) pass.
 fn reader_config() -> noyalib::ParserConfig {
     noyalib::ParserConfig::new()
         .duplicate_key_policy(noyalib::DuplicateKeyPolicy::Error)

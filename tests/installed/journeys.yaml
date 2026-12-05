@@ -1,9 +1,7 @@
 # The things a person does with the installed product that a `hole` release must have a test for.
 # docs/contributing/installers.md says how to change it.
 #
-# A test joins a journey with `@pytest.mark.journey("<id>", differs="...")` (journey_marker.py). After the installed
-# lanes ran, `cargo xtask verify-journeys` lists each journey with the tests that passed it on that platform; a draft
-# release of `hole` fails on a journey no test passed there.
+# A test joins a journey with `@pytest.mark.journey("<id>", differs="...")` (journey_marker.py).
 
 # How each platform's lane installs the product, where that is not how a person does.
 installs:

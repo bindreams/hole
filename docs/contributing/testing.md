@@ -224,5 +224,4 @@ the proxy and bypass paths. Those tests are the `*_privileged_tests.rs` files an
 
 The **installed lane** runs the product a user installs (the MSI on Windows, the app's bridge on macOS), connecting both
 SOCKS-only and with a full tunnel. It runs against the files a release would publish. [The installers page](installers.md#the-install-e2e-and-uninstall-run)
-describes the cases and links the journey table, which lists the journeys a `hole` release must have a test for; a test joins
-one with a `journey` marker.
+describes the cases and the journey table a `hole` release is checked against.

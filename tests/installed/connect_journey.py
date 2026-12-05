@@ -106,8 +106,7 @@ def _bundled_plugins() -> list[tuple[str, str]]:
     return [(plugin["name"], plugin["binary"]) for plugin in json.loads(out.stdout)]
 
 
-# (plugin named in the server entry, or None for plain Shadowsocks; the `ss_plugin_server` argument that serves it,
-# which is the plugin's binary)
+# (plugin named in the server entry, or None for plain Shadowsocks; the `ss_plugin_server` argument that serves it)
 SERVERS: list[tuple[str | None, str]] = [*_bundled_plugins(), (None, "none")]
 SERVER_IDS = [plugin or "no-plugin" for plugin, _ in SERVERS]
 
