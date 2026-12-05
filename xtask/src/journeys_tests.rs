@@ -127,9 +127,10 @@ fn a_merge_key_is_refused() {
     Journeys::load(&text, &SHIPPED).expect_err("a merge key must be refused");
 }
 
+/// On a row's mapping, where nothing but the reader's policy refuses it.
 #[skuld::test]
 fn a_custom_tag_is_refused() {
-    let text = table("  - id: install\n    does: !custom Install\n");
+    let text = table("  - !custom\n    id: install\n    does: Install\n");
     Journeys::load(&text, &SHIPPED).expect_err("a custom tag must be refused");
 }
 
