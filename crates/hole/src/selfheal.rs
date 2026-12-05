@@ -44,9 +44,8 @@ pub fn decide<T: PartialEq>(own: &str, bridge: Option<&str>, running: T, canonic
 /// an update swapped the binary underneath us. The path is derived from
 /// `current_exe` (not a hardcoded `Program Files` location), so an update that
 /// replaces the file is noticed in any folder. One that moves Hole to another
-/// folder is not handled: the file at the path stays absent, `decide` returns
-/// [`SelfHealAction::Transient`] while it is, and the old app runs on against
-/// the new bridge until it is quit.
+/// folder is not handled: while the file at the path is absent, `decide`
+/// returns [`SelfHealAction::Transient`].
 pub struct StartupIdentity {
     pub exe: PathBuf,
     pub id: same_file::Handle,

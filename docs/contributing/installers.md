@@ -32,8 +32,8 @@ seconds of waiting it names in its log each process still there, fails, and the 
 its uninstall runs, or under another file name, is not ended. An uninstall started while an update is being installed can
 leave a Hole running; close it, or sign out.
 
-An upgrade skips `EndProcesses`: an app whose file it replaced relaunches itself on the new version. An app in a folder
-the upgrade moves Hole out of is neither ended nor relaunched, and runs the old version until it is quit. An uninstall
+An upgrade skips `EndProcesses`: an app whose file it replaced relaunches itself on the new version. This installer does not
+end or relaunch an app in a folder the upgrade moves Hole out of; Restart Manager may close it. An uninstall
 that rolls back after `EndProcesses` does not restart the app. A Hole whose MSI is 0.7.1 or earlier, updated in-app
 since, still uninstalls with that MSI, which has no `EndProcesses` action.
 

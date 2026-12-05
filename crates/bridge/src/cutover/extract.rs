@@ -154,8 +154,8 @@ mod imp_windows {
     /// Unzip the payload into a staging dir on the SAME volume as the installed
     /// binary (the swap is `std::fs::rename`, which fails cross-device).
     /// `_staging_parent` (the service state dir) is ignored on Windows: it may be
-    /// on a different volume than the install dir, which is the only safe
-    /// same-volume parent.
+    /// on a different volume than the install dir, the only same-volume parent
+    /// that is safe when the install dir is under Program Files.
     pub fn extract(payload_path: &Path, _staging_parent: &Path) -> std::io::Result<ExtractedImages> {
         let install_dir = std::env::current_exe()?
             .parent()
