@@ -426,8 +426,8 @@ def test_the_install_folder_cannot_be_chosen(decompiled_tree: ET.ElementTree) ->
     assert not asks, f"pages that ask for a folder: {asks}"
 
 
-# Whether each condition of the buttons below holds: in a first install whose license was accepted, and on an installed
-# Hole.
+# Whether each condition of the buttons below holds: in a first install whose license was accepted, in one whose license
+# was not, on an installed Hole, and in a patch of an installed Hole.
 _FIRST_INSTALL = {
     None: True,
     "NOT Installed": True,
@@ -435,12 +435,14 @@ _FIRST_INSTALL = {
     "Installed AND PATCH": False,
     "Installed AND NOT PATCH": False,
 }
+_LICENSE_NOT_ACCEPTED = {**_FIRST_INSTALL, 'LicenseAccepted = "1"': False}
 _INSTALLED = {
     None: True,
     "NOT Installed": False,
     "Installed AND PATCH": False,
     "Installed AND NOT PATCH": True,
 }
+_PATCH = {**_INSTALLED, "Installed AND PATCH": True, "Installed AND NOT PATCH": False}
 
 _WIZARD = ["WelcomeDlg", "LicenseAgreementDlg", "ShortcutsDlg", "VerifyReadyDlg"]
 
@@ -486,6 +488,19 @@ def test_wizard_pages_lead_to_each_other(decompiled_tree: ET.ElementTree, page: 
     assert _button_does(pkg, _FIRST_INSTALL, following, "Back", "NewDialog") == page
 
 
+def test_the_license_must_be_accepted(decompiled_tree: ET.ElementTree) -> None:
+    """Next on the license page opens nothing until the license is accepted."""
+    pkg = _decompiled_package(decompiled_tree)
+    assert _button_does(pkg, _LICENSE_NOT_ACCEPTED, "LicenseAgreementDlg", "Next", "NewDialog") is None
+
+
+def test_a_patch_skips_to_ready(decompiled_tree: ET.ElementTree) -> None:
+    """In a patch, Next on the welcome page opens Ready to install, and Back there returns to the welcome page."""
+    pkg = _decompiled_package(decompiled_tree)
+    assert _button_does(pkg, _PATCH, "WelcomeDlg", "Next", "NewDialog") == "VerifyReadyDlg"
+    assert _button_does(pkg, _PATCH, "VerifyReadyDlg", "Back", "NewDialog") == "WelcomeDlg"
+
+
 @pytest.mark.parametrize(
     ("page", "button", "opens"),
     [
@@ -516,6 +531,43 @@ def test_finish_closes_the_wizard(decompiled_tree: ET.ElementTree, page: str, an
 def test_the_pages_windows_installer_opens_exist(decompiled_tree: ET.ElementTree, page: str) -> None:
     pkg = _decompiled_package(decompiled_tree)
     assert page in {d.get("Id") for d in pkg.iter(f"{{{NS['wix']}}}Dialog")}
+
+
+# The first page of a run with its window (a double-click, or Repair or Remove in Apps & Features), under the condition
+# WiX's own dialogs give it, and the page the run ends on, by how it ended.
+_FIRST_PAGES = {
+    "WelcomeDlg": "NOT Installed OR PATCH",
+    "MaintenanceWelcomeDlg": "Installed AND NOT RESUME AND NOT Preselected AND NOT PATCH",
+    "ResumeDlg": "Installed AND (RESUME OR Preselected)",
+}
+_LAST_PAGES = {"ExitDialog": "success", "FatalError": "error", "UserExit": "cancel"}
+
+
+def _shown_pages(pkg: ET.Element) -> dict[str, ET.Element]:
+    """The pages `InstallUISequence`, the sequence of a run with its window, shows, by id."""
+    sequence = pkg.find("wix:InstallUISequence", NS)
+    assert sequence is not None, "the MSI has no InstallUISequence"
+    return {show.get("Dialog"): show for show in sequence.findall("wix:Show", NS)}
+
+
+@pytest.mark.parametrize(("page", "condition"), _FIRST_PAGES.items(), ids=_FIRST_PAGES)
+def test_a_run_with_its_window_opens_its_first_page(decompiled_tree: ET.ElementTree, page: str, condition: str) -> None:
+    """The page is shown under `condition`, before the progress page, which is shown before the install runs."""
+    shown = _shown_pages(_decompiled_package(decompiled_tree))
+    assert page in shown, f"{page} is not shown: {sorted(shown)}"
+    assert shown[page].get("Condition") == condition
+    chain = [page]
+    while chain[-1] != "ProgressDlg":
+        following = shown[chain[-1]].get("Before")
+        assert following in shown and following not in chain, f"{page} is not shown before ProgressDlg: {chain}"
+        chain.append(following)
+    assert shown["ProgressDlg"].get("Before") == "ExecuteAction"
+
+
+@pytest.mark.parametrize(("page", "end"), _LAST_PAGES.items(), ids=_LAST_PAGES)
+def test_a_run_with_its_window_ends_on_its_last_page(decompiled_tree: ET.ElementTree, page: str, end: str) -> None:
+    shown = _shown_pages(_decompiled_package(decompiled_tree))
+    assert page in shown and shown[page].get("OnExit") == end
 
 
 # Launch-condition tests ===============================================================================================
