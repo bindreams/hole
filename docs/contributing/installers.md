@@ -383,8 +383,9 @@ have built the app and `cargo build -p plugin-e2e --example ss_plugin_server` to
 {src}`tests/installed/journeys.yaml` lists the journeys a `hole` release must have a test for: things a person does with
 the installed product, each an `id` and what the person `does`. Its `installs` entry for each platform a release ships
 for says how that platform's lane installs the product where a person would not, and names the issue that tracks it.
-The table's reader refuses a repeated key or id, a merge key, a custom tag, an unknown key, an empty `id` or `does`, and
-an `installs` that does not name exactly those platforms; a table it refuses fails the collection of both lanes.
+The table's reader refuses a repeated key or id, a merge key, a custom tag, an unknown key, an empty `id` or `does`, an
+`id` with spaces around it, and an `installs` that does not name exactly those platforms; a table it refuses fails the
+collection of both lanes.
 
 A test joins a journey with a marker, once for each journey it runs:
 

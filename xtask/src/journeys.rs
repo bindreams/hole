@@ -88,6 +88,7 @@ impl Journeys {
         for (n, row) in (1..).zip(raw.journeys) {
             let id = row.id;
             ensure!(!id.trim().is_empty(), "journey {n}: `id` is empty");
+            ensure!(id.trim() == id, "journey `{id}`: the id has spaces around it");
             ensure!(ids.insert(id.clone()), "journey `{id}`: the id is used twice");
             ensure!(!row.does.trim().is_empty(), "journey `{id}`: `does` is empty");
             journeys.push(id);
