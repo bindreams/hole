@@ -1,0 +1,39 @@
+# The things a person does with the installed product that a `hole` release must have a test for.
+# docs/contributing/installers.md says how to change it.
+#
+# A test joins a journey with `@pytest.mark.journey("<id>", differs="...")` (journey_marker.py). After the installed
+# lanes ran, `cargo xtask verify-journeys` lists each journey with the tests that passed it on that platform; a draft
+# release of `hole` fails on a journey no test passed there.
+
+# How each platform's lane installs the product, where that is not how a person does.
+installs:
+  windows/amd64: With `msiexec` and a quiet UI from an elevated shell, not by double-click (bindreams/hole#1403)
+  darwin/amd64: The app copied from the DMG to a temporary folder and the helper installed with `sudo`, not by dragging the app to Applications (bindreams/hole#1404)
+  darwin/arm64: The app copied from the DMG to a temporary folder and the helper installed with `sudo`, not by dragging the app to Applications (bindreams/hole#1404)
+
+journeys:
+  - id: install
+    does: Install the released file the way its page says
+
+  - id: connect-full-tunnel
+    does: Press Connect with the default settings and load a page by name, without a plugin and through each bundled one
+
+  # The full-tunnel tests stop the tunnel and compare the machine's routes and DNS with those before it, but load no
+  # page afterwards.
+  - id: disconnect-and-load-directly
+    does: Disconnect, and load a page directly
+
+  - id: connect-after-service-restart
+    does: Connect again after the service restarts
+
+  - id: second-account-admitted
+    does: A second account is admitted and connects
+
+  - id: update-from-last-release
+    does: Update from the last published release, then connect
+
+  - id: lift-lockdown
+    does: Lift a Lockdown block with the commands the troubleshooting page gives
+
+  - id: uninstall-and-load-directly
+    does: Uninstall, and load a page directly

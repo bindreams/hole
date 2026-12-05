@@ -109,6 +109,9 @@ to do when it fails.
 [Ship blockers and stated limits](ship-blockers.md) lists conditions under which a `hole` release must not go out, and
 shortfalls that ship on purpose. Read it before running a `hole` draft.
 
+A draft of `hole` fails while a journey in {src}`tests/installed/journeys.yaml` has no test that passed on one of the
+platforms it ships for; [the installers page](../installers.md#the-journey-table) describes the table.
+
 The release's milestone has no open issues: a ship blocker is an open issue in it. List the open milestones with their
 counts:
 

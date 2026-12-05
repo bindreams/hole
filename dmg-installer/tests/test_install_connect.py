@@ -178,6 +178,10 @@ def test_installed_bridge_connects(
     connect_and_fetch(bridge, ss_server, plugin, target, tmp_path)
 
 
+@pytest.mark.journey(
+    "connect-full-tunnel",
+    differs="Starts the tunnel with `hole proxy start` as root, not with the Connect button (bindreams/hole#1384)",
+)
 @pytest.mark.parametrize(("plugin", "kind"), SERVERS, ids=SERVER_IDS)
 def test_installed_bridge_carries_a_full_tunnel(bridge: Bridge, plugin: str | None, kind: str, tmp_path: Path) -> None:
     """The default of `hole proxy start`: every route in the tunnel, DNS pointed at Hole, pages from outside the machine.

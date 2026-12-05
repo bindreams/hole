@@ -11,6 +11,9 @@ import pytest
 
 import dmg_installer
 
+# The `journey` marker (`tests/installed/journey_marker.py`, on `pythonpath`).
+pytest_plugins = ["journey_marker"]
+
 REPO_ROOT = dmg_installer._find_repo_root()
 
 # A com.apple.quarantine xattr value matching the shape Brave writes for a

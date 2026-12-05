@@ -22,15 +22,24 @@ from support import e2e_environment, msi_path, service_registered  # noqa: F401 
 
 pytestmark = pytest.mark.system_wide
 
+INSTALL = pytest.mark.journey(
+    "install",
+    differs="Checks the installed files, the service and the machine PATH, not what the installer shows "
+    "(bindreams/hole#1403)",
+)
 
+
+@INSTALL
 def test_installed_files_match_canonical_bindir(installed_hole: Path):
     assert not missing_canonical_files(), "files the installer must install are missing"
 
 
+@INSTALL
 def test_bridge_service_registered(installed_hole: Path):
     assert service_registered(), "HoleBridge service not registered"
 
 
+@INSTALL
 def test_machine_path_has_bin_dir(installed_hole: Path):
     assert machine_path_has(BIN_DIR), f"{BIN_DIR} not in the Machine PATH"
 
