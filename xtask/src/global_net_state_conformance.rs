@@ -354,24 +354,56 @@ pub(crate) fn verify_with(
 
 // junit_executed_tests ================================================================================================
 
-/// Per `<testsuite>`'s testcases' `classname` — nextest emits the same
-/// `binary_id` shape here as `cargo nextest list --message-format json`'s
-/// map key (e.g. `hole-bridge::cutover_leak_privileged`), confirmed against
-/// nextest-runner's own JUnit writer — the set of `name`s that appear as
-/// EXECUTED: present in the report and carrying no `<skipped>` child. A
-/// `<failure>` child still counts as executed; only `<skipped>` does not.
-///
-/// Two producers feed this. On the nextest version pinned by this repo, a test
-/// that did not run is simply ABSENT from the report rather than present with
-/// a `<skipped>` child — confirmed for both filter exclusion and fail-fast
-/// cancellation, so absence is the signal [`set_missing`] keys on, and the
-/// `<skipped>` branch below never fires for it. pytest, which the installed
-/// lanes' `verify-journeys` reads, does write `<skipped>` for a skipped case,
-/// and that branch is what makes such a case count as not run.
-pub(crate) fn junit_executed_tests(xml: &str) -> Result<BTreeMap<String, BTreeSet<String>>> {
+/// How a JUnit `<testcase>` ended, from its children.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    /// No `<failure>`, `<error>` or `<skipped>` child.
+    Passed,
+    /// A `<failure>` child.
+    Failed,
+    /// An `<error>` child: pytest writes one for a setup or teardown that raised, beside a passed call.
+    Errored,
+    /// A `<skipped>` child, whatever else it has.
+    Skipped,
+}
+
+impl Outcome {
+    /// Whether the test ran at all.
+    pub(crate) fn ran(self) -> bool {
+        match self {
+            Self::Passed => true,
+            Self::Failed => true,
+            Self::Errored => true,
+            Self::Skipped => false,
+        }
+    }
+
+    /// Whether the test ran and every phase of it passed.
+    pub(crate) fn passed(self) -> bool {
+        match self {
+            Self::Passed => true,
+            Self::Failed => false,
+            Self::Errored => false,
+            Self::Skipped => false,
+        }
+    }
+}
+
+/// One `<testcase>` of a JUnit report.
+#[derive(Debug)]
+pub(crate) struct TestCase {
+    pub(crate) classname: String,
+    pub(crate) name: String,
+    pub(crate) outcome: Outcome,
+    /// Its `<properties>`, `(name, value)` in the file's order.
+    pub(crate) properties: Vec<(String, String)>,
+}
+
+/// Every `<testcase>` of the JUnit report `xml`, in the file's order.
+pub(crate) fn junit_testcases(xml: &str) -> Result<Vec<TestCase>> {
     let doc = Document::parse(xml).context("parsing JUnit XML report")?;
 
-    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut out = Vec::new();
     for node in doc.descendants().filter(|n| n.has_tag_name("testcase")) {
         let classname = node
             .attribute("classname")
@@ -379,11 +411,60 @@ pub(crate) fn junit_executed_tests(xml: &str) -> Result<BTreeMap<String, BTreeSe
         let name = node
             .attribute("name")
             .context("JUnit report has a <testcase> with no name attribute")?;
-        let skipped = node.children().any(|c| c.is_element() && c.has_tag_name("skipped"));
-        if skipped {
-            continue;
+        let has = |tag: &str| node.children().any(|c| c.is_element() && c.has_tag_name(tag));
+        let outcome = if has("skipped") {
+            Outcome::Skipped
+        } else if has("error") {
+            Outcome::Errored
+        } else if has("failure") {
+            Outcome::Failed
+        } else {
+            Outcome::Passed
+        };
+        let mut properties = Vec::new();
+        for property in node
+            .children()
+            .filter(|c| c.has_tag_name("properties"))
+            .flat_map(|p| p.children().filter(|c| c.has_tag_name("property")))
+        {
+            let key = property
+                .attribute("name")
+                .with_context(|| format!("JUnit report has a <property> with no name in {classname}::{name}"))?;
+            let value = property
+                .attribute("value")
+                .with_context(|| format!("JUnit report has a <property> with no value in {classname}::{name}"))?;
+            properties.push((key.to_owned(), value.to_owned()));
         }
-        out.entry(classname.to_string()).or_default().insert(name.to_string());
+        out.push(TestCase {
+            classname: classname.to_owned(),
+            name: name.to_owned(),
+            outcome,
+            properties,
+        });
+    }
+    Ok(out)
+}
+
+/// Per `<testsuite>`'s testcases' `classname` — nextest emits the same
+/// `binary_id` shape here as `cargo nextest list --message-format json`'s
+/// map key (e.g. `hole-bridge::cutover_leak_privileged`), confirmed against
+/// nextest-runner's own JUnit writer — the set of `name`s that appear as
+/// EXECUTED: present in the report and carrying no `<skipped>` child. A
+/// `<failure>` child still counts as executed; only `<skipped>` does not. On
+/// the nextest version pinned by this repo, a test that did not run is simply
+/// ABSENT from the report rather than present with a `<skipped>` child —
+/// confirmed for both filter exclusion and fail-fast cancellation, so absence
+/// is the signal [`set_missing`] actually keys on. [`Outcome::Skipped`] is
+/// not reachable from nextest today; it is kept forward-defensive against
+/// a JUnit producer that does emit them, not attributed to any nextest
+/// config key — `[profile.default.junit].report-skipped` is not one; nextest
+/// rejects it as an unrecognized key.
+pub(crate) fn junit_executed_tests(xml: &str) -> Result<BTreeMap<String, BTreeSet<String>>> {
+    let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for case in junit_testcases(xml)? {
+        if case.outcome.ran() {
+            out.entry(case.classname).or_default().insert(case.name);
+        }
     }
     Ok(out)
 }
@@ -423,19 +504,6 @@ pub(crate) fn merge_executed(reports: &[BTreeMap<String, BTreeSet<String>>]) -> 
         }
     }
     out
-}
-
-/// What every JUnit file in `paths` shows as executed, merged ([`junit_executed_tests`], [`merge_executed`]). An error
-/// names the file it came from.
-pub(crate) fn read_executed(paths: &[PathBuf]) -> Result<BTreeMap<String, BTreeSet<String>>> {
-    let mut reports = Vec::new();
-    for path in paths {
-        let xml =
-            std::fs::read_to_string(path).with_context(|| format!("reading JUnit report at {}", path.display()))?;
-        reports
-            .push(junit_executed_tests(&xml).with_context(|| format!("reading JUnit report at {}", path.display()))?);
-    }
-    Ok(merge_executed(&reports))
 }
 
 // Recorded expectation ================================================================================================
@@ -507,8 +575,14 @@ pub fn verify_executed(repo_root: &Path, expected_path: &Path, junit_paths: &[Pa
          actually ran, which defeats it as surely as a real execution gap would (bindreams/hole#999)"
     );
 
-    let junit_abs: Vec<PathBuf> = junit_paths.iter().map(|path| absolutize(repo_root, path)).collect();
-    let executed = read_executed(&junit_abs)?;
+    let mut reports = Vec::new();
+    for junit_path in junit_paths {
+        let junit_abs = absolutize(repo_root, junit_path);
+        let junit_xml = std::fs::read_to_string(&junit_abs)
+            .with_context(|| format!("reading JUnit report at {}", junit_abs.display()))?;
+        reports.push(junit_executed_tests(&junit_xml)?);
+    }
+    let executed = merge_executed(&reports);
 
     let missing = set_missing(&expectation.tests, &executed);
     if missing.is_empty() {

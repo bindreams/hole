@@ -211,11 +211,11 @@ targets:
     # The install-folder cases (test_upgrade.py) download the published 0.7.1 MSI
     # and de-elevate with the same gsudo.
     #
-    # Run in this order: each file installs for itself, and the upgrade refuses a
-    # machine with Hole on it (see test_upgrade.py).
+    # pytest runs the folder's files in name order, so test_upgrade.py runs last: each
+    # file installs for itself, and the upgrade refuses a machine with Hole on it (see
+    # test_upgrade.py). `-m system_wide` leaves out test_cleanup.py (`cleanup`).
     #
-    # The JUnit file in target/journeys/ is what `cargo xtask verify-journeys` checks
-    # tests/installed/journeys.yaml against: a test file not named here has no result.
+    # `cargo xtask verify-journeys` reads the JUnit file in target/journeys/.
     #
     # No `depends`: `frontend-build` would `npm ci` and rebuild ui/dist, which
     # CI's `hole-build` has already compiled in. The E2E needs the `node_modules`
@@ -226,7 +226,7 @@ targets:
       - uv lock --check --offline --directory msi-installer
       - .github/scripts/retry.sh uv sync --directory msi-installer --group dev
       - uv run --directory msi-installer --group dev provision-e2e-tools
-    run: uv run --directory msi-installer --group dev pytest -v -s -m system_wide --junitxml=../target/journeys/hole-msi-install-tests.xml tests/installed/test_lifecycle.py tests/installed/test_cli_output.py tests/installed/test_connect.py tests/installed/test_member_access.py tests/installed/test_full_tunnel.py tests/installed/test_bridge_children.py tests/installed/test_uninstall.py tests/installed/test_upgrade.py
+    run: uv run --directory msi-installer --group dev pytest -v -s -m system_wide --junitxml=../target/journeys/hole-msi-install-tests.xml tests/installed
 
   hole-msi-cleanup:
     # Uninstalls what an interrupted `hole-msi-install-tests` left (a step timeout
@@ -248,8 +248,7 @@ targets:
     # flaky bundle_dmg.sh/hdiutil pipeline twice.
     #
     # `-s`: each full-tunnel case prints the machine's raw state into the log, passing or failing.
-    # The JUnit file in target/journeys/ is what `cargo xtask verify-journeys` checks
-    # tests/installed/journeys.yaml against.
+    # `cargo xtask verify-journeys` reads the JUnit file in target/journeys/.
     platforms: [darwin/amd64, darwin/arm64]
     run: uv run --directory dmg-installer pytest -v -s -m install_e2e --junitxml=../target/journeys/hole-dmg-install-e2e.xml
 

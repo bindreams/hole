@@ -1,11 +1,12 @@
-//! `cargo xtask verify-journeys`: the table of what a person does with the installed product
-//! (`tests/installed/journeys.yaml`) against the cases the installed lanes' result files show as run.
+//! `cargo xtask verify-journeys`: the journeys a person takes with the installed product
+//! (`tests/installed/journeys.yaml`) against the tests the installed lanes' result files show as passed.
 //!
-//! A row is a journey a `hole` release must have a test for, with one cell per platform the release ships for.
-//! [`Journeys::load`] validates the file once; [`gaps`] lists what a platform's run did not prove; [`RunKind::fails`]
-//! decides which gaps stop the step.
+//! The table names the journeys. A test joins one with a `journey` marker (`tests/installed/journey_marker.py`), which
+//! writes the journey's id and how the test differs from it into the lane's JUnit file when the test passes. So a
+//! platform's cells are built from its run: [`marks`] reads them, [`cells`] groups them by journey, [`gaps`] lists what
+//! the run did not prove, and [`RunKind::fails`] decides which gaps stop the step.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use anyhow::{bail, ensure, Context, Result};
@@ -13,81 +14,36 @@ use indexmap::IndexMap;
 use serde::Deserialize;
 use xtask_lib::version::{display_version, parse_release_tag, Group};
 
-use crate::global_net_state_conformance::{absolutize, read_executed};
+use crate::global_net_state_conformance::{absolutize, junit_testcases};
 use crate::manifest::Platform;
 use crate::stage_release::shipped;
 
 /// The table, relative to the repo root.
 const TABLE: &str = "tests/installed/journeys.yaml";
 
+/// The JUnit property the `journey` marker writes, one per journey a passed test ran.
+const PROPERTY: &str = "journey";
+
 // Loaded table ========================================================================================================
 
-/// The loaded table. Every journey has a cell for exactly the platforms a `hole` release ships for.
+/// The loaded table. `installs` has an entry for exactly the platforms a `hole` release ships for.
 #[derive(Debug)]
 pub(crate) struct Journeys {
-    journeys: Vec<Journey>,
+    installs: IndexMap<Platform, String>,
+    journeys: Vec<String>,
 }
 
-#[derive(Debug)]
-struct Journey {
-    id: String,
-    cells: IndexMap<Platform, Cell>,
-}
-
-#[derive(Debug)]
-enum Cell {
-    /// No test runs the journey on this platform.
-    None,
-    /// The tests that run the journey on this platform. Never empty.
-    Cases(Vec<Case>),
-}
-
-/// A test as a pytest JUnit file names it.
-#[derive(Debug)]
-struct Case {
-    classname: String,
-    name: String,
-}
-
-/// A cell this platform's run did not prove.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Gap {
-    /// The cell names a case that the lanes did not run, or skipped.
-    NotRun { journey: String, case: String },
-    /// No test runs the journey on this platform.
-    Empty { journey: String },
-}
-
-/// What `ran` holds: each JUnit `classname` with the `name`s that ran (`junit_executed_tests`).
-pub(crate) fn gaps(table: &Journeys, platform: Platform, ran: &BTreeMap<String, BTreeSet<String>>) -> Vec<Gap> {
-    let mut out = Vec::new();
-    for journey in &table.journeys {
-        let cell = journey
-            .cells
-            .get(&platform)
-            .expect("`Journeys::load` gave every journey a cell for every shipped platform, and `verify` checks the platform is one");
-        match cell {
-            Cell::None => out.push(Gap::Empty {
-                journey: journey.id.clone(),
-            }),
-            Cell::Cases(cases) => {
-                for case in cases {
-                    if !ran.get(&case.classname).is_some_and(|names| names.contains(&case.name)) {
-                        out.push(Gap::NotRun {
-                            journey: journey.id.clone(),
-                            case: case.to_string(),
-                        });
-                    }
-                }
-            }
-        }
+impl Journeys {
+    /// The journeys' ids, in the table's order.
+    pub(crate) fn ids(&self) -> impl Iterator<Item = &str> {
+        self.journeys.iter().map(String::as_str)
     }
-    out
-}
 
-impl std::fmt::Display for Case {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}::{}", self.classname, self.name)
+    /// How `platform`'s lane installs the product, where that is not how a person does.
+    pub(crate) fn installs(&self, platform: Platform) -> &str {
+        self.installs
+            .get(&platform)
+            .expect("`Journeys::load` gave `installs` every shipped platform, and `verify` checks the platform is one")
     }
 }
 
@@ -105,14 +61,6 @@ struct RawTable {
 struct RawJourney {
     id: String,
     does: String,
-    cells: IndexMap<String, noyalib::Value>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RawCases {
-    cases: Vec<String>,
-    differs: Option<String>,
 }
 
 /// The reader's policy: a key written twice anywhere in the file is an error, and so are the YAML features the table
@@ -130,6 +78,11 @@ impl Journeys {
     pub(crate) fn load(text: &str, shipped: &[Platform]) -> Result<Self> {
         let raw: RawTable = noyalib::from_str_with_config(text, &reader_config()).context("parsing the table")?;
         check_platforms("`installs`", raw.installs.keys(), shipped)?;
+        let installs = raw
+            .installs
+            .into_iter()
+            .map(|(platform, text)| (platform.parse().expect("checked by `check_platforms`"), text))
+            .collect();
 
         let mut ids = BTreeSet::new();
         let mut journeys = Vec::new();
@@ -137,20 +90,9 @@ impl Journeys {
             let id = row.id;
             ensure!(ids.insert(id.clone()), "journey `{id}`: the id is used twice");
             ensure!(!row.does.trim().is_empty(), "journey `{id}`: `does` is empty");
-            check_platforms(&format!("journey `{id}`"), row.cells.keys(), shipped)?;
-
-            let mut cells = IndexMap::new();
-            for (platform, value) in row.cells {
-                let context = format!("journey `{id}`, platform {platform}");
-                let cell = parse_cell(value).with_context(|| context)?;
-                cells.insert(
-                    platform.parse::<Platform>().expect("checked by `check_platforms`"),
-                    cell,
-                );
-            }
-            journeys.push(Journey { id, cells });
+            journeys.push(id);
         }
-        Ok(Self { journeys })
+        Ok(Self { installs, journeys })
     }
 }
 
@@ -174,49 +116,108 @@ fn check_platforms<'a>(what: &str, keys: impl Iterator<Item = &'a String>, shipp
     Ok(())
 }
 
-fn parse_cell(value: noyalib::Value) -> Result<Cell> {
-    if value.as_str() == Some("none") {
-        return Ok(Cell::None);
-    }
-    let raw: RawCases =
-        noyalib::from_value(&value).context("the cell is neither `none` nor a mapping of `cases` and `differs`")?;
-    ensure!(
-        !raw.cases.is_empty(),
-        "`cases` is empty: write `none` for a journey no test runs"
-    );
-    ensure!(
-        raw.differs.is_some(),
-        "no `differs`: write how the test differs from the person's journey, or an empty string when nothing does"
-    );
-    let cases = raw
-        .cases
-        .iter()
-        .map(|text| {
-            let (classname, name) = text
-                .split_once("::")
-                .with_context(|| format!("case {text:?} is not `classname::name`"))?;
-            ensure!(
-                !classname.is_empty() && !name.is_empty(),
-                "case {text:?} is not `classname::name`"
-            );
-            Ok(Case {
-                classname: classname.to_owned(),
-                name: name.to_owned(),
-            })
-        })
-        .collect::<Result<_>>()?;
-    Ok(Cell::Cases(cases))
-}
-
 fn join(platforms: &[Platform]) -> String {
     platforms.iter().map(Platform::to_string).collect::<Vec<_>>().join(", ")
+}
+
+// Reading a run =======================================================================================================
+
+/// One journey a passed test ran, as the `journey` marker wrote it into a JUnit file.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Mark {
+    /// The test, `<classname>::<name>`.
+    pub(crate) test: String,
+    pub(crate) journey: String,
+    /// How the test differs from the person's journey; empty when nothing does.
+    pub(crate) differs: String,
+}
+
+/// The value of a `journey` property.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawMark {
+    id: String,
+    differs: String,
+}
+
+/// The marks of the tests that passed in the JUnit file `xml`. A test that failed, errored or was skipped gives none,
+/// whatever properties it carries.
+pub(crate) fn marks(xml: &str) -> Result<Vec<Mark>> {
+    let mut out = Vec::new();
+    for case in junit_testcases(xml)? {
+        if !case.outcome.passed() {
+            continue;
+        }
+        let test = format!("{}::{}", case.classname, case.name);
+        for (name, value) in &case.properties {
+            if name != PROPERTY {
+                continue;
+            }
+            let raw: RawMark = serde_json::from_str(value).with_context(|| {
+                format!("{test}: the `{PROPERTY}` property {value:?} is not {{\"id\": ..., \"differs\": ...}}")
+            })?;
+            out.push(Mark {
+                test: test.clone(),
+                journey: raw.id,
+                differs: raw.differs,
+            });
+        }
+    }
+    Ok(out)
+}
+
+// Cells and gaps ======================================================================================================
+
+/// A journey on this run's platform, with the marks of the tests that passed it.
+#[derive(Debug)]
+pub(crate) struct Cell<'a> {
+    pub(crate) journey: &'a str,
+    pub(crate) marks: Vec<&'a Mark>,
+}
+
+/// One cell per journey of `table`, in its order.
+pub(crate) fn cells<'a>(table: &'a Journeys, marks: &'a [Mark]) -> Vec<Cell<'a>> {
+    table
+        .ids()
+        .map(|journey| Cell {
+            journey,
+            marks: marks.iter().filter(|mark| mark.journey == journey).collect(),
+        })
+        .collect()
+}
+
+/// What this platform's run did not prove.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Gap {
+    /// No test that passed runs the journey on this platform.
+    Empty { journey: String },
+    /// A test names a journey the table does not hold.
+    Unknown { journey: String, test: String },
+}
+
+/// The journeys of `table` no mark proves, then the marks that name a journey it does not hold.
+pub(crate) fn gaps(table: &Journeys, marks: &[Mark]) -> Vec<Gap> {
+    let empty = cells(table, marks)
+        .into_iter()
+        .filter(|cell| cell.marks.is_empty())
+        .map(|cell| Gap::Empty {
+            journey: cell.journey.to_owned(),
+        });
+    let unknown = marks
+        .iter()
+        .filter(|mark| !table.ids().any(|id| id == mark.journey))
+        .map(|mark| Gap::Unknown {
+            journey: mark.journey.clone(),
+            test: mark.test.clone(),
+        });
+    empty.chain(unknown).collect()
 }
 
 // The kind of run =====================================================================================================
 
 /// What the step is checking for.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum RunKind {
+pub(crate) enum RunKind {
     /// A pull request, a push to `main`, a release of another track.
     Ordinary,
     /// A release of `hole`.
@@ -224,7 +225,7 @@ enum RunKind {
 }
 
 impl RunKind {
-    fn of(tag: Option<&str>) -> Result<Self> {
+    pub(crate) fn of(tag: Option<&str>) -> Result<Self> {
         let Some(tag) = tag else { return Ok(Self::Ordinary) };
         let (group, _) = parse_release_tag(tag)?;
         Ok(match group {
@@ -238,23 +239,48 @@ impl RunKind {
     /// What this kind of run does with a gap, for the first line of the command's output.
     fn describe(self) -> &'static str {
         match self {
-            Self::Ordinary => "a case that did not run fails the step, an empty cell is printed",
-            Self::HoleRelease => "a case that did not run and an empty cell both fail the step",
+            Self::Ordinary => {
+                "a test naming a journey the table does not hold fails the step, a journey with no test does not"
+            }
+            Self::HoleRelease => {
+                "a test naming a journey the table does not hold and a journey with no test both fail the step"
+            }
         }
     }
 
     /// Which gaps stop the step in this kind of run.
-    fn fails(self, gap: &Gap) -> bool {
+    pub(crate) fn fails(self, gap: &Gap) -> bool {
         match (self, gap) {
-            (Self::Ordinary, Gap::NotRun { .. }) => true,
             (Self::Ordinary, Gap::Empty { .. }) => false,
-            (Self::HoleRelease, Gap::NotRun { .. }) => true,
+            (Self::Ordinary, Gap::Unknown { .. }) => true,
             (Self::HoleRelease, Gap::Empty { .. }) => true,
+            (Self::HoleRelease, Gap::Unknown { .. }) => true,
         }
     }
 }
 
-// The command =========================================================================================================
+// The commands ========================================================================================================
+
+/// The table, loaded against the platforms a `hole` release ships for, and those platforms.
+fn load_table(repo_root: &Path) -> Result<(Journeys, Vec<Platform>)> {
+    let manifest = crate::load_manifest_at(repo_root)?;
+    let platforms = shipped(Group::Hole, &display_version(repo_root, Group::Hole), &manifest)?
+        .into_iter()
+        .map(|p| format!("{}/{}", p.os, p.arch).parse::<Platform>())
+        .collect::<Result<Vec<_>>>()?;
+    let table_path = repo_root.join(TABLE);
+    let text = std::fs::read_to_string(&table_path).with_context(|| format!("reading {}", table_path.display()))?;
+    let table = Journeys::load(&text, &platforms).with_context(|| format!("loading {TABLE}"))?;
+    Ok((table, platforms))
+}
+
+/// Run `cargo xtask journey-ids`: print the table's journey ids as a JSON array, for the `journey` marker's check.
+pub fn print_ids(repo_root: &Path) -> Result<()> {
+    let (table, _) = load_table(repo_root)?;
+    let ids: Vec<&str> = table.ids().collect();
+    println!("{}", serde_json::to_string(&ids).expect("a list of strings serializes"));
+    Ok(())
+}
 
 /// Run `cargo xtask verify-journeys`. `results` is the folder of the lanes' JUnit files, relative to `repo_root`
 /// unless absolute; `tag` is the release being cut, if any.
@@ -267,46 +293,40 @@ pub fn verify(repo_root: &Path, results: &Path, tag: Option<&str>) -> Result<()>
     );
 
     let platform = Platform::host().context("unknown host platform")?;
-    let manifest = crate::load_manifest_at(repo_root)?;
-    let platforms = shipped(Group::Hole, &display_version(repo_root, Group::Hole), &manifest)?
-        .into_iter()
-        .map(|p| format!("{}/{}", p.os, p.arch).parse::<Platform>())
-        .collect::<Result<Vec<_>>>()?;
+    let (table, platforms) = load_table(repo_root)?;
     ensure!(
         platforms.contains(&platform),
         "this run is on {platform}, which no `hole` release ships for ({}): run the step on one of them",
         join(&platforms)
     );
 
-    let table_path = repo_root.join(TABLE);
-    let text = std::fs::read_to_string(&table_path).with_context(|| format!("reading {}", table_path.display()))?;
-    let table = Journeys::load(&text, &platforms).with_context(|| format!("loading {TABLE}"))?;
-
-    let ran = read_results(&absolutize(repo_root, results))?;
-    let all = gaps(&table, platform, &ran);
-
-    for gap in &all {
-        match gap {
-            Gap::Empty { journey } => println!("  empty:   {journey}: no test runs it on {platform}"),
-            Gap::NotRun { journey, case } => {
-                println!("  not run: {journey}: {case}");
-                let (classname, _) = case.split_once("::").expect("a case is `classname::name`");
-                match ran.get(classname) {
-                    Some(names) => println!(
-                        "           the result files hold, for {classname}: {}",
-                        names.iter().map(String::as_str).collect::<Vec<_>>().join(", ")
-                    ),
-                    None => println!("           the result files hold no case of {classname}"),
-                }
-            }
+    let found = read_results(&absolutize(repo_root, results))?;
+    println!(
+        "xtask: verify-journeys: {platform} installs: {}",
+        table.installs(platform)
+    );
+    for cell in cells(&table, &found) {
+        if cell.marks.is_empty() {
+            println!("  {}: none", cell.journey);
+            continue;
+        }
+        println!("  {}:", cell.journey);
+        for mark in cell.marks {
+            let differs = if mark.differs.is_empty() {
+                "nothing"
+            } else {
+                &mark.differs
+            };
+            println!("    {}; differs: {differs}", mark.test);
         }
     }
 
+    let all = gaps(&table, &found);
     let failing: Vec<&Gap> = all.iter().filter(|gap| kind.fails(gap)).collect();
     if failing.is_empty() {
         let empty = all.iter().filter(|gap| matches!(gap, Gap::Empty { .. })).count();
         println!(
-            "xtask: verify-journeys: every case the table names for {platform} ran; {empty} of {} journeys have no test here",
+            "xtask: verify-journeys: {empty} of {} journeys have no test on {platform}",
             table.journeys.len()
         );
         return Ok(());
@@ -319,16 +339,16 @@ pub fn verify(repo_root: &Path, results: &Path, tag: Option<&str>) -> Result<()>
     for gap in failing {
         match gap {
             Gap::Empty { journey } => message.push_str(&format!("  journey `{journey}` has no test on {platform}\n")),
-            Gap::NotRun { journey, case } => {
-                message.push_str(&format!("  journey `{journey}` on {platform}: {case} did not run\n"))
-            }
+            Gap::Unknown { journey, test } => message.push_str(&format!(
+                "  {test} names journey `{journey}`, which the table does not hold\n"
+            )),
         }
     }
     bail!("{message}")
 }
 
-/// What every JUnit file in `folder` shows as run. A folder with no such file proves nothing, so it is an error.
-fn read_results(folder: &Path) -> Result<BTreeMap<String, BTreeSet<String>>> {
+/// The marks in every JUnit file in `folder`. A folder with no such file proves nothing, so it is an error.
+fn read_results(folder: &Path) -> Result<Vec<Mark>> {
     let mut files = Vec::new();
     for entry in
         std::fs::read_dir(folder).with_context(|| format!("reading the results folder {}", folder.display()))?
@@ -344,5 +364,15 @@ fn read_results(folder: &Path) -> Result<BTreeMap<String, BTreeSet<String>>> {
         "no JUnit file (*.xml) in {}: the installed lanes write theirs there",
         folder.display()
     );
-    read_executed(&files)
+    let mut out = Vec::new();
+    for path in files {
+        let xml =
+            std::fs::read_to_string(&path).with_context(|| format!("reading JUnit report at {}", path.display()))?;
+        out.extend(marks(&xml).with_context(|| format!("reading JUnit report at {}", path.display()))?);
+    }
+    Ok(out)
 }
+
+#[cfg(test)]
+#[path = "journeys_tests.rs"]
+mod journeys_tests;

@@ -83,6 +83,10 @@ def show_ack_waits(member: UnelevatedMember) -> None:
     print("\n".join([f"=== yamux: {ACK_WAIT} ===", f"{len(waiting)} line(s)", *ends]), flush=True)
 
 
+@pytest.mark.journey(
+    "connect-full-tunnel",
+    differs="Starts the tunnel with `hole proxy start`, not with the Connect button (bindreams/hole#1384)",
+)
 @pytest.mark.parametrize(("plugin", "kind"), SERVERS, ids=SERVER_IDS)
 def test_installed_full_tunnel_carries_a_page(member: UnelevatedMember, plugin: str | None, kind: str):
     assert_only_the_bridges_grant_admits(member.recorded("version"))

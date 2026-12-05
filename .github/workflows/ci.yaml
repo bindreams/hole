@@ -799,9 +799,10 @@ jobs:
           retention-days: 14
 
       # Journeys ========================================================================================================
-      # The installed lanes' JUnit files against tests/installed/journeys.yaml: every case the table names for this
-      # platform ran. In a release of `hole`, a journey with no test on this platform fails too, and `release-upload`
-      # below does not run after a failed step. The release tag is passed as the release steps pass it.
+      # The installed lanes' JUnit files against tests/installed/journeys.yaml: prints each journey with the tests that
+      # passed it on this platform, and fails on a test naming a journey the table does not hold. In a release of
+      # `hole`, a journey with no test on this platform fails too, and `release-upload` below does not run after a
+      # failed step. The release tag is passed as the release steps pass it.
       - id: journeys
         name: Check that every journey's test ran
         if: ${{ !cancelled() && (steps.installer-tests.outcome == 'success' || steps.dmg-install-e2e.outcome == 'success') }}

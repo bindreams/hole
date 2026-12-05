@@ -12,6 +12,9 @@ from rich.console import Console
 
 import msi_installer
 
+# The `journey` marker (`tests/installed/journey_marker.py`, on `pythonpath`).
+pytest_plugins = ["journey_marker"]
+
 NS = {"wix": "http://wixtoolset.org/schemas/v4/wxs"}
 WXS_PATH = msi_installer.WXS_PATH
 REPO_ROOT = msi_installer._find_repo_root()

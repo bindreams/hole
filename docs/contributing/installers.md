@@ -127,7 +127,7 @@ of a Hole whose MSI is 0.7.1 or earlier still leaves these files, whatever versi
 ### The install, E2E and uninstall run
 
 CI's installer lane installs the MSI, drives the installed app through WebDriver, uninstalls it and checks nothing is
-left; the [journey table](#the-journey-table) says which of its cases prove which journey. It also upgrades over a
+left; the [journey table](#the-journey-table) says how its tests join the journeys a release needs. It also upgrades over a
 second MSI linked from the same staged files. Both uninstall paths meet a running `HoleBridge` service, so the
 harness passes `MSIRESTARTMANAGERCONTROL=Disable` (under `/quiet`, Restart Manager would otherwise stop the service
 first); for the upgrade's nested removal it writes the property into the second MSI itself,
@@ -161,7 +161,7 @@ pytest's own temporary folder, so its files are in `member\<test name>\` under t
 the child's own connect to the bridge's socket went: `hole` can exit before its own error text reaches a pipe.
 
 Another install starts a full tunnel, the default of `hole proxy start`, as that same user
-({src}`msi-installer/tests/installed/test_full_tunnel.py`), once for a server behind each bundled plugin and once for a
+({src}`msi-installer/tests/installed/test_full_tunnel.py`), once for a server behind each plugin `cargo xtask bundled-plugins` lists and once for a
 server with no plugin. The server runs on the test machine, so it dials out of the machine's default interface instead of
 the routing table, which the tunnel now owns, and its sockets are bound to that interface's own IPv4 address. While the
 module runs, the `HoleBridge` service's `Environment` value holds `RUST_LOG=info,yamux=debug` and the service is
@@ -376,20 +376,33 @@ if it added it. That route also changes what the product's own interface-bound s
 ([#1414](https://github.com/bindreams/hole/issues/1414)); a macOS journey of a Bypass rule must run without it.
 It is meant for CI: it needs passwordless `sudo`, refuses to run over an existing install, and expects `hole-dmg` to
 have built the app and `cargo build -p plugin-e2e --example ss_plugin_server` to have built the test's server. The
-[journey table](#the-journey-table) says which journeys this lane proves.
+[journey table](#the-journey-table) says how its tests join the journeys a release needs.
 
 ## The journey table
 
-{src}`tests/installed/journeys.yaml` lists the cases behind each journey, not every case of the installed lanes. A row is
-something a person does with the installed product that a `hole` release must have a test for. It has one cell for each
-platform a release ships for (Windows amd64, macOS amd64 and arm64): the test cases that run it there, or `none`. Each
-case is written as the lane's JUnit file names it, `<classname>::<name>`.
+{src}`tests/installed/journeys.yaml` lists the journeys a `hole` release must have a test for: things a person does with
+the installed product, each an `id` and what the person `does`. Its `installs` entry for each platform a release ships
+for (Windows amd64, macOS amd64 and arm64) says how that platform's lane installs the product where a person would not,
+and names the issue that tracks it.
 
-`cargo xtask verify-journeys` runs in CI after the installed lanes, reads the JUnit files they write into
-`target/journeys/`, and fails when a case a cell names did not run. In a draft release of `hole` it also fails on a
-`none` cell, so the leg uploads nothing until the cell has a test.
+A test joins a journey with a marker, once for each journey it runs:
 
-To add a journey, add a row with a cell for every platform. To fill a `none` cell, write the test, name it in the cell,
-and for a Windows test file add the file to the lane's command line in {src}`build.yaml`. The `installs` entry of each
-platform and the `differs` text of each cell say how the test differs from what a person does, and name the issue that
-tracks it.
+```python
+@pytest.mark.journey("connect-full-tunnel", differs="Starts the tunnel with `hole proxy start`, not with the Connect button (bindreams/hole#1384)")
+def test_installed_full_tunnel_carries_a_page(...): ...
+```
+
+`differs` says how the test differs from what the person does beyond the install, and names the issue that tracks it;
+`differs=""` when nothing does. Both lanes load the marker from {src}`tests/installed/journey_marker.py`, which fails the
+run at collection, before anything is installed, on a marker whose id the table does not hold or that has no `differs`.
+When a marked test passes, the marker writes the journey's id and `differs` into the lane's JUnit file in
+`target/journeys/`.
+
+`cargo xtask verify-journeys` runs in CI after the installed lanes and reads those files. It prints each journey with the
+tests that passed it on that platform and their `differs` texts, or `none`, and fails when a test names a journey the
+table does not hold. In a draft release of `hole` it also fails on a journey that no test passed on that platform, so
+the leg uploads nothing until the journey has a test there.
+
+To add a journey, add its `id` and `does` to the table. To give a journey a test on a platform, mark the test. Both lanes
+run every file of their folder that carries the lane's marker (`system_wide` on Windows, `install_e2e` on macOS), so a
+new test file needs no other change.
