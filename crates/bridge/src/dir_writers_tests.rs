@@ -1929,7 +1929,8 @@ fn by_name_calls(text: &str) -> Vec<String> {
 /// reason. A site not in it is new, and the guard reports it. "Open owner question" is a site whose folder is one a
 /// user may add names to and which waits for a decision of the owner. The others name whose folder
 /// it is: one no user can add names to (the Windows `%ProgramFiles%` folders grant `BUILTIN\Users` read and execute
-/// only; macOS's `/Library`, `/var/log` and `/var/db` are root's), the acting user's own, or a test's.
+/// only; macOS's `/Library`, `/var/log` and `/var/db` are root's), the acting user's own, a test's, or the one an install
+/// made by 0.7.1 or earlier is in.
 const BY_NAME_ALLOWED: &[(&str, &str, usize, &str)] = &[
     (
         "crates/bridge/src/cutover/extract.rs",
@@ -2007,37 +2008,37 @@ const BY_NAME_ALLOWED: &[(&str, &str, usize, &str)] = &[
         "crates/bridge/src/cutover/extract.rs",
         "std::fs::copy",
         2,
-        "open owner question: the macOS update cutover stages and extracts by path in the state dir; on Windows, the Windows install folder under %ProgramFiles%, which users cannot add names to",
+        "open owner question: the macOS update cutover stages and extracts by path in the state dir; on Windows, the install folder: %ProgramFiles%\\hole, which users cannot add names to, or wherever 0.7.1 or earlier installed it",
     ),
     (
         "crates/bridge/src/cutover/extract.rs",
         "std::fs::create_dir_all",
         3,
-        "open owner question: the macOS update cutover stages and extracts by path in the state dir; on Windows, the Windows install folder under %ProgramFiles%, which users cannot add names to",
+        "open owner question: the macOS update cutover stages and extracts by path in the state dir; on Windows, the install folder: %ProgramFiles%\\hole, which users cannot add names to, or wherever 0.7.1 or earlier installed it",
     ),
     (
         "crates/bridge/src/cutover/extract.rs",
         "std::fs::remove_dir_all",
         3,
-        "open owner question: the macOS update cutover stages and extracts by path in the state dir; on Windows, the Windows install folder under %ProgramFiles%, which users cannot add names to",
+        "open owner question: the macOS update cutover stages and extracts by path in the state dir; on Windows, the install folder: %ProgramFiles%\\hole, which users cannot add names to, or wherever 0.7.1 or earlier installed it",
     ),
     (
         "crates/bridge/src/cutover/os/windows.rs",
         "std::fs::remove_file",
         1,
-        "the Windows install folder under %ProgramFiles%, which users cannot add names to (the swap of the installed binaries)",
+        "the install folder: %ProgramFiles%\\hole, which users cannot add names to, or wherever 0.7.1 or earlier installed it (the swap of the installed binaries)",
     ),
     (
         "crates/bridge/src/cutover/os/windows.rs",
         "std::fs::rename",
         5,
-        "the Windows install folder under %ProgramFiles%, which users cannot add names to (the swap of the installed binaries)",
+        "the install folder: %ProgramFiles%\\hole, which users cannot add names to, or wherever 0.7.1 or earlier installed it (the swap of the installed binaries)",
     ),
     (
         "crates/bridge/src/ipc.rs",
         "std::fs::remove_dir_all",
         7,
-        "open owner question: the macOS update cutover stages and extracts by path in the state dir (the private payload dir); on Windows, the Windows install folder under %ProgramFiles%, which users cannot add names to",
+        "open owner question: the macOS update cutover stages and extracts by path in the state dir (the private payload dir); on Windows, the install folder: %ProgramFiles%\\hole, which users cannot add names to, or wherever 0.7.1 or earlier installed it",
     ),
     (
         "crates/bridge/src/platform/macos.rs",

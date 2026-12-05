@@ -51,6 +51,8 @@ BIN_DIR = INSTALL_DIR / "bin"
 # The folders an in-place update writes in, beside the installed files.
 UPDATE_STAGING = BIN_DIR / ".update-staging"
 UPDATE_PAYLOAD = BIN_DIR / ".update-payload"
+# The other folder the install-folder cases name to an installer. A fixed name, so that the cleanup knows it too.
+OTHER_DIR = Path(os.environ.get("SystemDrive", "C:") + os.sep) / "hole-install-folder-test"
 
 MSI_ENV = "MSI_UNDER_TEST"
 LOG_DIR_ENV = "MSI_TEST_LOG_DIR"
@@ -320,8 +322,9 @@ def machine_path() -> str:
         return winreg.QueryValueEx(key, "Path")[0]
 
 
-def machine_path_has_bin_dir() -> bool:
-    return str(BIN_DIR).casefold() in machine_path().casefold()
+def machine_path_has(folder: Path) -> bool:
+    """Whether the Machine PATH names `folder` or a folder in it."""
+    return str(folder).casefold() in machine_path().casefold()
 
 
 # Where the app registers itself to start at sign-in (`tauri-plugin-autostart`), under HKLM or a user's hive, and the
@@ -448,15 +451,16 @@ def plant_update_leftovers() -> list[Path]:
 
 
 def leftover_traces() -> list[str]:
-    """What an MSI uninstall removes besides the product's registration: the service, the install dir, the PATH entry,
-    and the start-on-login entry of every account whose hive is loaded."""
+    """What an MSI uninstall removes besides the product's registration: the service, the folder Hole was installed to,
+    the PATH entry, and the start-on-login entry of every account whose hive is loaded."""
     traces = []
     if service_registered():
         traces.append(f"the {SERVICE} service is registered")
-    if INSTALL_DIR.exists():
-        traces.append(f"{INSTALL_DIR} exists")
-    if machine_path_has_bin_dir():
-        traces.append(f"{BIN_DIR} is in the Machine PATH")
+    for what, folder in (("the install folder", INSTALL_DIR), ("the install-folder cases' other folder", OTHER_DIR)):
+        if folder.exists():
+            traces.append(f"{what} {folder} exists")
+        if machine_path_has(folder / "bin"):
+            traces.append(f"{folder / 'bin'}, in {what}, is in the Machine PATH")
     return traces + autostart_traces()
 
 
@@ -474,7 +478,7 @@ def installed_traces() -> list[str]:
 
 def assert_nothing_installed() -> None:
     traces = installed_traces()
-    assert not traces, "Hole is still installed: " + "; ".join(traces)
+    assert not traces, "Hole is not fully uninstalled: " + "; ".join(traces)
 
 
 # Install and uninstall ================================================================================================
@@ -528,13 +532,21 @@ class InstallMarker:
     product_codes: tuple[str, ...]
 
 
-def install_msi(msi: Path, log: Path, restart_manager: RestartManager = RestartManager.ON) -> None:
-    """Install `msi`, logging to `log`, on the Restart Manager path `restart_manager`."""
+def install_msi(
+    msi: Path,
+    log: Path,
+    restart_manager: RestartManager = RestartManager.ON,
+    properties: Sequence[str] = (),
+) -> None:
+    """Install `msi`, logging to `log`, on the Restart Manager path `restart_manager`.
+
+    `properties` (`NAME=value`) go on the command line.
+    """
     params = {
         "Verb": "/i",
         "Package": str(msi),
         "LogPath": str(log),
-        "Properties": restart_manager.properties,
+        "Properties": (*restart_manager.properties, *properties),
         "FailOnNonZeroExit": None,
     }
     code = run_ps(INVOKE_MSIEXEC, params)
@@ -641,8 +653,8 @@ def refuse_a_machine_with_hole() -> None:
     if running := running_hole_exe_paths():
         found.append(f"hole.exe is running: {', '.join(running)}")
     assert not found, (
-        f"Hole is already on this machine ({'; '.join(found)}), and the suite will not install over it, uninstall it or "
-        f"kill it. {removal_advice(found, 'Quit Hole and uninstall it yourself first')}"
+        f"Hole, or what it left, is already on this machine ({'; '.join(found)}). The suite will not install over it, "
+        f"uninstall it or kill it. {removal_advice(found, 'Quit Hole, uninstall it and remove what is left yourself first')}"
     )
 
 
@@ -1024,10 +1036,12 @@ def install_run(
     uninstall_log: Path,
     restart_manager: RestartManager,
     installed_later: Sequence[Path] = (),
+    install_properties: Sequence[str] = (),
     the_test_uninstalls: bool = False,
 ) -> Iterator[tuple[str, ...]]:
     """Install `msi` with its bridge RUNNING and the app killed, yield the run's ProductCodes, and always uninstall.
 
+    `install_properties` (`NAME=value`) go on the install's command line.
     `installed_later` are MSIs the test installs itself: the marker names them and the teardown removes whichever is
     installed. The teardown is `finish_run` on the `restart_manager` path, which proves the final uninstall met a
     running bridge (OFF) or had Restart Manager stop it (ON).
@@ -1045,7 +1059,7 @@ def install_run(
     assert len(set(product_codes)) == len(product_codes), "two links of the package must be two products"
     mark_install_started(*product_codes)
     try:
-        install_msi(msi, install_log)
+        install_msi(msi, install_log, properties=install_properties)
         # `bridge install` does not wait for the service, and the kill below spares the bridge by the process id the
         # service reports, which is not valid while it is START_PENDING.
         wait_until_service_running()

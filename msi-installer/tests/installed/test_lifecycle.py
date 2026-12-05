@@ -14,7 +14,7 @@ from support import (
     RUN_AT_MEDIUM,
     VERIFY_GSUDO,
     installed_hole,
-    machine_path_has_bin_dir,
+    machine_path_has,
     missing_canonical_files,
     run_ps,
 )
@@ -32,7 +32,7 @@ def test_bridge_service_registered(installed_hole: Path):
 
 
 def test_machine_path_has_bin_dir(installed_hole: Path):
-    assert machine_path_has_bin_dir(), f"{BIN_DIR} not in the Machine PATH"
+    assert machine_path_has(BIN_DIR), f"{BIN_DIR} not in the Machine PATH"
 
 
 @pytest.fixture(scope="module")

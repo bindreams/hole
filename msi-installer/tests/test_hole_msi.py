@@ -403,50 +403,171 @@ def test_decompiled_has_shortcutsdlg(decompiled_tree: ET.ElementTree) -> None:
     raise AssertionError("Dialog 'ShortcutsDlg' missing from built MSI")
 
 
-# UI override-wins tests ===============================================================================================
-#
-# `wix msi decompile` lowers MSI ControlEvent rows to nested <Publish> in MSI
-# Order order (preserved as XML document order); for NewDialog the last
-# true-condition row wins, so the override must appear last.
+# Install folder and wizard tests ======================================================================================
 
 
-def _new_dialog_targets(pkg: ET.Element, dialog_id: str, control_id: str, condition: str | None = None) -> list[str]:
-    """Return Value of every NewDialog <Publish> under (dialog_id/control_id), in document order.
+def test_the_install_folder_cannot_be_chosen(decompiled_tree: ET.ElementTree) -> None:
+    """Every file installs under Program Files, in directories no command line can set, and no page asks for a folder."""
+    pkg = _decompiled_package(decompiled_tree)
+    with_files = [
+        root
+        for root in pkg.iter(f"{{{NS['wix']}}}StandardDirectory")
+        if next(root.iter(f"{{{NS['wix']}}}File"), None) is not None
+    ]
+    assert [root.get("Id") for root in with_files] == ["ProgramFiles64Folder"]
+    ids = [d.get("Id", "") for d in with_files[0].iter(f"{{{NS['wix']}}}Directory")]
+    assert ids, "the files are directly in Program Files"
+    # Ids with no lower-case letter are public properties.
+    public = [i for i in ids if i == i.upper()]
+    assert not public, f"directories a command line can move: {public}"
 
-    If `condition` is set, only rows whose Condition matches are returned.
+    dialogs = {d.get("Id") for d in pkg.iter(f"{{{NS['wix']}}}Dialog")}
+    asks = dialogs & {"InstallDirDlg", "BrowseDlg", "CustomizeDlg"}
+    assert not asks, f"pages that ask for a folder: {asks}"
+
+
+# Whether each condition of the buttons below holds: in a first install whose license was accepted, in one whose license
+# was not, on an installed Hole, and in a patch of an installed Hole.
+_FIRST_INSTALL = {
+    None: True,
+    "NOT Installed": True,
+    'LicenseAccepted = "1"': True,
+    "Installed AND PATCH": False,
+    "Installed AND NOT PATCH": False,
+}
+_LICENSE_NOT_ACCEPTED = {**_FIRST_INSTALL, 'LicenseAccepted = "1"': False}
+_INSTALLED = {
+    None: True,
+    "NOT Installed": False,
+    "Installed AND PATCH": False,
+    "Installed AND NOT PATCH": True,
+}
+_PATCH = {**_INSTALLED, "Installed AND PATCH": True, "Installed AND NOT PATCH": False}
+
+_WIZARD = ["WelcomeDlg", "LicenseAgreementDlg", "ShortcutsDlg", "VerifyReadyDlg"]
+
+# The pages Windows Installer opens itself, so no button need lead to one.
+_OPENED_BY_WINDOWS_INSTALLER = [
+    "ErrorDlg",
+    "ExitDialog",
+    "FatalError",
+    "FilesInUse",
+    "MaintenanceWelcomeDlg",
+    "MsiRMFilesInUse",
+    "PrepareDlg",
+    "ProgressDlg",
+    "ResumeDlg",
+    "UserExit",
+    "WelcomeDlg",
+]
+
+
+def _button_does(
+    pkg: ET.Element, holds: dict[str | None, bool], dialog_id: str, control_id: str, event: str
+) -> str | None:
+    """The value of the button's `event` (`NewDialog`: the page it opens).
+
+    Of the rows whose condition `holds`, Windows Installer takes the last.
     """
-    targets: list[str] = []
+    value = None
     for dlg in pkg.iter(f"{{{NS['wix']}}}Dialog"):
-        if dlg.get("Id") != dialog_id:
-            continue
         for ctrl in dlg.iter(f"{{{NS['wix']}}}Control"):
-            if ctrl.get("Id") != control_id:
+            if (dlg.get("Id"), ctrl.get("Id")) != (dialog_id, control_id):
                 continue
             for pub in ctrl.iter(f"{{{NS['wix']}}}Publish"):
-                if pub.get("Event") != "NewDialog":
-                    continue
-                if condition is not None and pub.get("Condition") != condition:
-                    continue
-                targets.append(pub.get("Value", ""))
-    return targets
+                if pub.get("Event") == event and holds[pub.get("Condition")]:
+                    value = pub.get("Value")
+    return value
 
 
-def test_installdirdlg_next_override_wins(decompiled_tree: ET.ElementTree) -> None:
-    """The last NewDialog row for (InstallDirDlg, Next) must target ShortcutsDlg.
-
-    Load-bearing: if upstream's row to VerifyReadyDlg fires last, the user
-    skips ShortcutsDlg entirely. This is the structural check that our
-    Order=5 override actually wins at MSI runtime.
-    """
+@pytest.mark.parametrize(("page", "following"), zip(_WIZARD, _WIZARD[1:]), ids=_WIZARD[:-1])
+def test_wizard_pages_lead_to_each_other(decompiled_tree: ET.ElementTree, page: str, following: str) -> None:
+    """Welcome, License, Shortcuts, Ready to install: Next goes forward and Back returns."""
     pkg = _decompiled_package(decompiled_tree)
-    targets = _new_dialog_targets(pkg, "InstallDirDlg", "Next")
-    assert targets, "No NewDialog Publish rows for (InstallDirDlg, Next) in built MSI"
-    assert targets[-1] == "ShortcutsDlg", (
-        f"Last NewDialog row for (InstallDirDlg, Next) is '{targets[-1]}', not 'ShortcutsDlg'. "
-        f"Full sequence (document order = MSI Order asc): {targets}. "
-        "MSI runtime fires rows in Order asc and the last true condition wins; "
-        "if our override doesn't appear last, ShortcutsDlg will be skipped."
-    )
+    assert _button_does(pkg, _FIRST_INSTALL, page, "Next", "NewDialog") == following
+    assert _button_does(pkg, _FIRST_INSTALL, following, "Back", "NewDialog") == page
+
+
+def test_the_license_must_be_accepted(decompiled_tree: ET.ElementTree) -> None:
+    """Next on the license page opens nothing until the license is accepted."""
+    pkg = _decompiled_package(decompiled_tree)
+    assert _button_does(pkg, _LICENSE_NOT_ACCEPTED, "LicenseAgreementDlg", "Next", "NewDialog") is None
+
+
+def test_a_patch_skips_to_ready(decompiled_tree: ET.ElementTree) -> None:
+    """In a patch, Next on the welcome page opens Ready to install, and Back there returns to the welcome page."""
+    pkg = _decompiled_package(decompiled_tree)
+    assert _button_does(pkg, _PATCH, "WelcomeDlg", "Next", "NewDialog") == "VerifyReadyDlg"
+    assert _button_does(pkg, _PATCH, "VerifyReadyDlg", "Back", "NewDialog") == "WelcomeDlg"
+
+
+@pytest.mark.parametrize(
+    ("page", "button", "opens"),
+    [
+        ("MaintenanceWelcomeDlg", "Next", "MaintenanceTypeDlg"),
+        ("MaintenanceTypeDlg", "Back", "MaintenanceWelcomeDlg"),
+        ("MaintenanceTypeDlg", "RepairButton", "VerifyReadyDlg"),
+        ("MaintenanceTypeDlg", "RemoveButton", "VerifyReadyDlg"),
+        ("VerifyReadyDlg", "Back", "MaintenanceTypeDlg"),
+    ],
+)
+def test_maintenance_pages_lead_to_each_other(
+    decompiled_tree: ET.ElementTree, page: str, button: str, opens: str
+) -> None:
+    """On an installed Hole: Welcome, Repair or Remove, Ready, and back."""
+    assert _button_does(_decompiled_package(decompiled_tree), _INSTALLED, page, button, "NewDialog") == opens
+
+
+@pytest.mark.parametrize(("page", "answer"), [("ExitDialog", "Return"), ("FatalError", "Exit"), ("UserExit", "Exit")])
+def test_finish_closes_the_wizard(decompiled_tree: ET.ElementTree, page: str, answer: str) -> None:
+    """Finish on the last page (installed, failed, cancelled) ends the wizard and opens no other page."""
+    pkg = _decompiled_package(decompiled_tree)
+    for holds in (_FIRST_INSTALL, _INSTALLED):
+        assert _button_does(pkg, holds, page, "Finish", "EndDialog") == answer
+        assert _button_does(pkg, holds, page, "Finish", "NewDialog") is None
+
+
+@pytest.mark.parametrize("page", _OPENED_BY_WINDOWS_INSTALLER)
+def test_the_pages_windows_installer_opens_exist(decompiled_tree: ET.ElementTree, page: str) -> None:
+    pkg = _decompiled_package(decompiled_tree)
+    assert page in {d.get("Id") for d in pkg.iter(f"{{{NS['wix']}}}Dialog")}
+
+
+# The first page of a run with its window (a double-click, or Repair or Remove in Apps & Features), under the condition
+# WiX's own dialogs give it, and the page the run ends on, by how it ended.
+_FIRST_PAGES = {
+    "WelcomeDlg": "NOT Installed OR PATCH",
+    "MaintenanceWelcomeDlg": "Installed AND NOT RESUME AND NOT Preselected AND NOT PATCH",
+    "ResumeDlg": "Installed AND (RESUME OR Preselected)",
+}
+_LAST_PAGES = {"ExitDialog": "success", "FatalError": "error", "UserExit": "cancel"}
+
+
+def _shown_pages(pkg: ET.Element) -> dict[str, ET.Element]:
+    """The pages `InstallUISequence`, the sequence of a run with its window, shows, by id."""
+    sequence = pkg.find("wix:InstallUISequence", NS)
+    assert sequence is not None, "the MSI has no InstallUISequence"
+    return {show.get("Dialog"): show for show in sequence.findall("wix:Show", NS)}
+
+
+@pytest.mark.parametrize(("page", "condition"), _FIRST_PAGES.items(), ids=_FIRST_PAGES)
+def test_a_run_with_its_window_opens_its_first_page(decompiled_tree: ET.ElementTree, page: str, condition: str) -> None:
+    """The page is shown under `condition`, before the progress page, which is shown before the install runs."""
+    shown = _shown_pages(_decompiled_package(decompiled_tree))
+    assert page in shown, f"{page} is not shown: {sorted(shown)}"
+    assert shown[page].get("Condition") == condition
+    chain = [page]
+    while chain[-1] != "ProgressDlg":
+        following = shown[chain[-1]].get("Before")
+        assert following in shown and following not in chain, f"{page} is not shown before ProgressDlg: {chain}"
+        chain.append(following)
+    assert shown["ProgressDlg"].get("Before") == "ExecuteAction"
+
+
+@pytest.mark.parametrize(("page", "end"), _LAST_PAGES.items(), ids=_LAST_PAGES)
+def test_a_run_with_its_window_ends_on_its_last_page(decompiled_tree: ET.ElementTree, page: str, end: str) -> None:
+    shown = _shown_pages(_decompiled_package(decompiled_tree))
+    assert page in shown and shown[page].get("OnExit") == end
 
 
 # Launch-condition tests ===============================================================================================
@@ -506,19 +627,4 @@ def test_decompiled_has_win10build_property(decompiled_tree: ET.ElementTree) -> 
     )
     assert search.get("Name") == "CurrentBuildNumber", (
         f"WIN10BUILD RegistrySearch must read CurrentBuildNumber, got Name='{search.get('Name')}'."
-    )
-
-
-def test_verifyreadydlg_back_override_wins(decompiled_tree: ET.ElementTree) -> None:
-    """The last (NOT Installed) NewDialog row for (VerifyReadyDlg, Back) must target ShortcutsDlg.
-
-    Load-bearing: this is what makes the Back button on VerifyReadyDlg lead
-    back to ShortcutsDlg instead of skipping it.
-    """
-    pkg = _decompiled_package(decompiled_tree)
-    targets = _new_dialog_targets(pkg, "VerifyReadyDlg", "Back", condition="NOT Installed")
-    assert targets, "No NewDialog Publish rows with Condition='NOT Installed' for (VerifyReadyDlg, Back) in built MSI"
-    assert targets[-1] == "ShortcutsDlg", (
-        f"Last NewDialog row (Condition='NOT Installed') for (VerifyReadyDlg, Back) is "
-        f"'{targets[-1]}', not 'ShortcutsDlg'. Full sequence: {targets}."
     )
