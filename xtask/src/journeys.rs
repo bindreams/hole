@@ -265,10 +265,10 @@ impl RunKind {
 /// The table, loaded against the platforms a `hole` release ships for, and those platforms.
 fn load_table(repo_root: &Path) -> Result<(Journeys, Vec<Platform>)> {
     let manifest = crate::load_manifest_at(repo_root)?;
-    let platforms = shipped(Group::Hole, &display_version(repo_root, Group::Hole), &manifest)?
+    let platforms: Vec<Platform> = shipped(Group::Hole, &display_version(repo_root, Group::Hole), &manifest)?
         .into_iter()
-        .map(|p| format!("{}/{}", p.os, p.arch).parse::<Platform>())
-        .collect::<Result<Vec<_>>>()?;
+        .map(|assets| assets.platform)
+        .collect();
     let table_path = repo_root.join(TABLE);
     let text = std::fs::read_to_string(&table_path).with_context(|| format!("reading {}", table_path.display()))?;
     let table = Journeys::load(&text, &platforms).with_context(|| format!("loading {TABLE}"))?;
