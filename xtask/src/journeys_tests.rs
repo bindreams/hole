@@ -85,6 +85,17 @@ fn an_empty_does_is_refused() {
 }
 
 #[skuld::test]
+fn an_empty_id_is_refused() {
+    for id in ["''", "' '"] {
+        let text = table(&format!(
+            "  - id: install\n    does: Install\n  - id: {id}\n    does: Lift\n"
+        ));
+        let err = load_err(&text);
+        assert!(err.contains("journey 2") && err.contains("`id` is empty"), "{err}");
+    }
+}
+
+#[skuld::test]
 fn an_id_used_twice_is_refused() {
     let text = table(
         "  - id: install

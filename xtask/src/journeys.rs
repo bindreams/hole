@@ -86,8 +86,9 @@ impl Journeys {
 
         let mut ids = BTreeSet::new();
         let mut journeys = Vec::new();
-        for row in raw.journeys {
+        for (n, row) in (1..).zip(raw.journeys) {
             let id = row.id;
+            ensure!(!id.trim().is_empty(), "journey {n}: `id` is empty");
             ensure!(ids.insert(id.clone()), "journey `{id}`: the id is used twice");
             ensure!(!row.does.trim().is_empty(), "journey `{id}`: `does` is empty");
             journeys.push(id);
