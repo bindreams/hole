@@ -14,7 +14,7 @@ use indexmap::IndexMap;
 use serde::Deserialize;
 use xtask_lib::version::{display_version, parse_release_tag, Group};
 
-use crate::global_net_state_conformance::{absolutize, junit_testcases};
+use crate::junit::{absolutize, junit_testcases};
 use crate::manifest::Platform;
 use crate::stage_release::shipped;
 

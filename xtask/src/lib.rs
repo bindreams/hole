@@ -36,6 +36,7 @@ pub mod global_net_state_conformance;
 pub mod golangci_lint;
 pub mod interrupt;
 pub mod journeys;
+mod junit;
 pub mod manifest;
 pub mod notices;
 pub mod orchestrate;
