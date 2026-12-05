@@ -434,11 +434,12 @@ def removal_advice(traces: Sequence[str], otherwise: str) -> str:
 
 def plant_update_leftovers() -> list[Path]:
     """Add to the install folder what in-place updates leave there when they could delete nothing, and return every file:
-    each bundled file renamed aside by two updates, each one unpacked and not installed, and the archive they came in.
+    each bundled file renamed aside by two updates, each one unpacked and not installed, and the archive they came in, under the
+    name the bridge gives it and the one Hole 0.7.1 or earlier gave it.
     """
     UPDATE_STAGING.mkdir()
     UPDATE_PAYLOAD.mkdir()
-    planted = [UPDATE_PAYLOAD / "hole-0.10.2-windows-amd64.zip"]
+    planted = [UPDATE_PAYLOAD / "archive", UPDATE_PAYLOAD / "hole-0.10.2-windows-amd64.zip"]
     for name in sorted(canonical_windows_bindir()):
         planted += [BIN_DIR / f"{name}.old-0.0.1", BIN_DIR / f"{name}.old-1.10.0", UPDATE_STAGING / name]
     for path in planted:

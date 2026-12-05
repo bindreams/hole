@@ -97,8 +97,7 @@
         <Directory Id="BINDIR" Name="bin">
           <!-- BINDIR again, under a name of its own so that an upgrade can redirect it (SetDirectory below). -->
           <Directory Id="UPDATELEFTOVERDIR" Name=".">
-            <!-- Where an in-place update copies its archive. It deletes the folder, unless it is cut short or the delete
-                 fails. -->
+            <!-- Where an in-place update copies its archive. Usually deleted by the update. -->
             <Directory Id="UPDATEPAYLOADDIR" Name=".update-payload" />
             <!-- Where it unpacks the archive. The folder stays after the update. -->
             <Directory Id="UPDATESTAGINGDIR" Name=".update-staging" />
@@ -108,8 +107,7 @@
     </StandardDirectory>
 
     <!-- An in-place update leaves files Windows Installer did not install: each bundled file renamed aside
-         (`<file>.old-<version>`), unpacked ones it did not move in, and the archive they came in. On an uninstall the
-         RemoveFile rows in the components below delete them.
+         (`<file>.old-<version>`), unpacked ones it did not move in, and the archive they came in.
 
          An upgrade must not delete them: an app started before an update still runs one, and an upgrade does not end
          it (EndProcesses). So on an upgrade the rows are pointed at a folder that does not exist.
@@ -236,12 +234,14 @@
         <RemoveFile Id="NOTICES.md.old$(Major)" Directory="UPDATELEFTOVERDIR" Name="NOTICES.md.old-$(Major).*" On="uninstall" />
         <?endforeach?>
         <RemoveFile Id="NOTICES.md.staged" Directory="UPDATESTAGINGDIR" Name="NOTICES.md" On="uninstall" />
+        <RemoveFile Id="update.archive" Directory="UPDATEPAYLOADDIR" Name="archive" On="uninstall" />
+        <!-- A copy left by Hole 0.7.1 or earlier has the name of the downloaded archive. -->
         <?foreach Major in $(Majors)?>
         <RemoveFile Id="update.zip$(Major)" Directory="UPDATEPAYLOADDIR" Name="hole-$(Major).*-windows-amd64.zip" On="uninstall" />
         <?endforeach?>
-        <!-- Windows Installer deletes a folder with the last file it installed there. The update's folders go later than
-             that, so the folders they were in go by rows of their own. After every RemoveFile row: the component of the
-             last bundled file holds them. -->
+        <!-- Windows Installer removes a folder only with the last file it installed there; these folders empty later, so
+             each gets its own row. A row removes only an empty folder; the installed uninstall test checks that these
+             go. -->
         <RemoveFolder Id="RemoveFolder1.staging" Directory="UPDATESTAGINGDIR" On="uninstall" />
         <RemoveFolder Id="RemoveFolder2.payload" Directory="UPDATEPAYLOADDIR" On="uninstall" />
         <RemoveFolder Id="RemoveFolder3.bin" Directory="BINDIR" On="uninstall" />

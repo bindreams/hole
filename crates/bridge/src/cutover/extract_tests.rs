@@ -106,6 +106,18 @@ fn stage_payload_copy_is_stable_against_source_mutation() {
     );
 }
 
+#[skuld::test]
+fn stage_payload_names_the_copy_itself() {
+    // The uninstall deletes the copy by this name; the caller's file name is the caller's choice.
+    let src_dir = tempfile::tempdir().unwrap();
+    let src = src_dir.path().join("renamed download.bin");
+    std::fs::write(&src, b"good").unwrap();
+
+    let private_dir = tempfile::tempdir().unwrap();
+    let copy = stage_payload(&src, private_dir.path()).unwrap();
+    assert_eq!(copy, private_dir.path().join(PAYLOAD_FILE));
+}
+
 #[cfg(unix)]
 #[skuld::test]
 fn stage_payload_private_dir_is_owner_only() {

@@ -13,8 +13,11 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-/// Name of the directory [`private_payload_dir`] answers.
+/// Directory name of the private payload copy (see [`private_payload_dir`]).
 const PAYLOAD_NAME: &str = ".update-payload";
+
+/// File name of the private payload copy. The Windows uninstall deletes it by this name.
+const PAYLOAD_FILE: &str = "archive";
 
 /// Per-OS base for the bridge-private payload copy that closes the verify/extract
 /// TOCTOU. The IPC re-verifies and extracts ONLY this copy, never the caller-
@@ -56,10 +59,7 @@ pub fn stage_payload(payload_path: &Path, private_dir: &Path) -> io::Result<Path
         std::fs::set_permissions(private_dir, std::fs::Permissions::from_mode(0o700))?;
     }
 
-    let name = payload_path
-        .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "payload path has no file name"))?;
-    let copy = private_dir.join(name);
+    let copy = private_dir.join(PAYLOAD_FILE);
     std::fs::copy(payload_path, &copy)?;
     Ok(copy)
 }

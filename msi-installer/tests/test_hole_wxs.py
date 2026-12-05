@@ -950,8 +950,7 @@ def test_galoshes_component_exists(package: ET.Element) -> None:
 
 # Update leftover tests ================================================================================================
 #
-# An in-place update renames every bundled file aside and unpacks its payload into a folder beside them
-# (crates/bridge/src/cutover/). Windows Installer installed none of it, so only RemoveFile rows take it away.
+# Windows Installer did not install what an in-place update leaves, so only RemoveFile rows remove it.
 
 
 def _rust_string_constant(source: str, name: str) -> str:
@@ -993,16 +992,18 @@ def _released_archive_name() -> tuple[str, str]:
 
 def test_uninstall_deletes_every_file_an_update_left(package: ET.Element) -> None:
     """Exactly these names: what an update renames aside from each bundled file, each bundled file it unpacked, and the
-    archive it copied. A version starts with a number and a dot; a person's `NOTICES.md.old-backup` does not, and
-    stays. (`*.*.*` would match it: Windows reads `.*` at the end as "or nothing".)"""
+    archive it copied, under the bridge's name or, from Hole 0.7.1 or earlier, the download's. A version starts with a
+    number and a dot; a person's `NOTICES.md.old-backup` does not, and stays."""
     infix = _rust_string_constant("crates/bridge/src/cutover/os/windows.rs", "LEFTOVER_INFIX")
     before, after = _released_archive_name()
+    archive = _rust_string_constant("crates/bridge/src/cutover/extract.rs", "PAYLOAD_FILE")
     bundled = canonical_windows_bindir()
     rows = [(r.get("Directory"), r.get("Name"), r.get("On")) for r in _wix(package, "RemoveFile")]
     assert sorted(rows, key=str) == sorted(
         [
             *(("UPDATELEFTOVERDIR", f"{name}{infix}$(Major).*", "uninstall") for name in bundled),
             *(("UPDATESTAGINGDIR", name, "uninstall") for name in bundled),
+            ("UPDATEPAYLOADDIR", archive, "uninstall"),
             ("UPDATEPAYLOADDIR", f"{before}$(Major).*{after}", "uninstall"),
         ],
         key=str,
@@ -1014,8 +1015,7 @@ def test_uninstall_deletes_every_file_an_update_left(package: ET.Element) -> Non
 
 def test_update_leftover_folders_are_the_ones_an_update_writes(package: ET.Element) -> None:
     """`UPDATELEFTOVERDIR` is `BINDIR` itself (Name `.`), under a name of its own so that an upgrade can redirect it.
-    In it are the update code's two folders. A third one in that code fails this only if its name starts with
-    `.update-`."""
+    In it are the update code's two folders. Only `.update-*` names in the cutover code are cross-checked."""
     leftovers, parent = _directory(package, "UPDATELEFTOVERDIR")
     assert (leftovers.get("Name"), parent) == (".", "BINDIR")
     declared = {d.get("Id"): d.get("Name") for d in leftovers.findall("wix:Directory", NS)}
@@ -1027,21 +1027,17 @@ def test_update_leftover_folders_are_the_ones_an_update_writes(package: ET.Eleme
     assert set(declared.values()) == set(named)
 
 
-def test_uninstall_deletes_each_folder_after_the_files_in_it(package: ET.Element) -> None:
+def test_uninstall_deletes_each_folder_an_update_emptied(package: ET.Element) -> None:
     """Windows Installer deletes an emptied folder along with the last file it installed there. These folders empty later
-    than that, so each needs a row. A row deletes only an empty folder, so it comes after every file row, and after
-    the rows of the folders in it."""
-    tags = {f"{{{NS['wix']}}}{tag}": tag for tag in ("RemoveFile", "RemoveFolder")}
-    rows = [(tags[e.tag], e.get("Directory"), e.get("On")) for e in package.iter() if e.tag in tags]
-    last_file = max((i for i, row in enumerate(rows) if row[0] == "RemoveFile"), default=-1)
-    ours = [(i, row[1], row[2]) for i, row in enumerate(rows) if row[0] == "RemoveFolder" and row[1] is not None]
-    assert [(directory, on) for _, directory, on in ours] == [
+    than that, so each needs a row. When Windows Installer runs the rows is its own; the installed uninstall test checks
+    that the folders go."""
+    rows = [(r.get("Directory"), r.get("On")) for r in _wix(package, "RemoveFolder") if r.get("Directory") is not None]
+    assert sorted(rows) == sorted([
         ("UPDATESTAGINGDIR", "uninstall"),
         ("UPDATEPAYLOADDIR", "uninstall"),
         ("BINDIR", "uninstall"),
         ("INSTALLFOLDER", "uninstall"),
-    ], ours
-    assert all(i > last_file for i, _, _ in ours), rows
+    ]), rows
 
 
 def test_an_upgrade_leaves_the_update_leftovers_alone(package: ET.Element) -> None:

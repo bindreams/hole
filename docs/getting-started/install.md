@@ -151,3 +151,7 @@ Hole checks GitHub for a new version when it starts and then once a day. When on
 an **Install Update** item, and **Help** → **Check for Updates...** in the dashboard checks on demand. Installing an
 update restarts the VPN. With the {term}`kill switch` off, your traffic briefly goes out unencrypted during the restart,
 so Hole asks you to confirm first. From a terminal, [`hole upgrade`](../reference/cli.md) does the same.
+
+On Windows, let an update finish before you uninstall Hole. An uninstall after an in-app update may keep some files the
+update left, and the install folder they are in. Once the uninstall has
+finished, you can delete that folder by hand.
