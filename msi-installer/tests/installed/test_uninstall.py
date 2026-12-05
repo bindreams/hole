@@ -315,6 +315,7 @@ def test_uninstall_leaves_the_files_a_person_put_there(msi_path: Path, request: 
             UPDATE_STAGING / "notes.txt",
             UPDATE_PAYLOAD / "notes.txt",
             UPDATE_PAYLOAD / "hole-mine-windows-amd64.zip",
+            UPDATE_PAYLOAD / "archive.zip",
         ]
         for path in persons:
             path.write_bytes(b"a person's file")

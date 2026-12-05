@@ -65,12 +65,12 @@ which lists the entry as "Program", only switches it off.
 
 An in-place update writes these into the `bin` folder:
 
-| Name                                               | What it is                                         | When it stays                                                                   |
-| -------------------------------------------------- | -------------------------------------------------- | ------------------------------------------------------------------------------- |
-| `<file>.old-<version>`                             | each old file, renamed                             | a process still runs it, or the update was cut short                            |
-| `.update-staging\<file>`                           | the new files, unpacked                            | the update failed or was cut short, or the installed MSI does not ship the file |
-| `.update-staging`                                  | the folder they are unpacked in                    | always                                                                          |
-| `.update-payload\hole-<version>-windows-amd64.zip` | the update archive, copied, in a folder of its own | the update was cut short, or could not delete it                                |
+| Name                      | What it is                                                                               | When it stays                                                                   |
+| ------------------------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| `<file>.old-<version>`    | each old file, renamed                                                                   | a process still runs it, or the update was cut short                            |
+| `.update-staging\<file>`  | the new files, unpacked                                                                  | the update failed or was cut short, or the installed MSI does not ship the file |
+| `.update-staging`         | the folder they are unpacked in                                                          | always                                                                          |
+| `.update-payload\archive` | the update archive, copied, in a folder of its own (Hole 0.7.1 or earlier kept its name) | the update was cut short, or could not delete it                                |
 
 When the service starts, it deletes each file named `hole.exe.old-` and any text, unless a process runs it. It deletes no
 renamed copy of another file.
