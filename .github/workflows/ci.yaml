@@ -804,7 +804,7 @@ jobs:
       # `hole`, a journey with no test on this platform fails too, and `release-upload` below does not run after a
       # failed step. The release tag is passed as the release steps pass it.
       - id: journeys
-        name: Check that every journey's test ran
+        name: List each journey's tests; a hole release fails on a journey with none
         if: ${{ !cancelled() && (steps.installer-tests.outcome == 'success' || steps.dmg-install-e2e.outcome == 'success') }}
         timeout-minutes: 5
         shell: bash
