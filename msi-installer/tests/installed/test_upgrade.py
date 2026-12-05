@@ -10,6 +10,7 @@ import json
 import os
 import shutil
 import sys
+import xml.etree.ElementTree as ET
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -47,7 +48,7 @@ from support import gsudo_environment, msi_path, service_registered  # noqa: F40
 from windows_installer import installed_hole_product_codes, msi_product_code, set_msi_property
 
 import msi_installer
-from conftest import REPO_ROOT
+from conftest import NS, REPO_ROOT, WXS_PATH, find_package
 
 pytestmark = pytest.mark.system_wide
 
@@ -149,6 +150,23 @@ def folder_properties(folder: Path) -> tuple[str, ...]:
     return f"INSTALLFOLDER={folder}{os.sep}", f"BINDIR={folder / 'bin'}{os.sep}"
 
 
+def directory_properties(folder: Path) -> tuple[str, ...]:
+    """Each directory of this installer's install folder, by its id and by its id in capitals, set to its place in
+    `folder`."""
+    program_files = next(
+        d
+        for d in find_package(ET.parse(WXS_PATH).getroot()).iter(f"{{{NS['wix']}}}StandardDirectory")
+        if d.get("Id") == "ProgramFiles64Folder"
+    )
+    places = {}
+    below = [(child, folder) for child in program_files.findall("wix:Directory", NS)]
+    while below:
+        directory, place = below.pop()
+        places[directory.attrib["Id"]] = place
+        below += [(child, place / child.attrib["Name"]) for child in directory.findall("wix:Directory", NS)]
+    return tuple(f"{name}={place}{os.sep}" for i, place in places.items() for name in (i, i.upper()))
+
+
 def service_image() -> Path:
     """The file the running `HoleBridge` service was started from."""
     wait_until_service_running()
@@ -177,7 +195,8 @@ def rights_of_the_unelevated_person(paths: list[Path], environment: dict[str, st
 
 
 def test_install_ignores_the_folder_properties(msi_path: Path, other_folder: Path, request: pytest.FixtureRequest):
-    """An install given the properties earlier installers took a folder from installs to Program Files."""
+    """An install given another folder, by the names earlier installers took it from and by this installer's own
+    directory ids, installs to Program Files."""
     stem = "msi-install-folder"
     with install_run(
         request,
@@ -185,7 +204,7 @@ def test_install_ignores_the_folder_properties(msi_path: Path, other_folder: Pat
         install_log=log_dir() / f"{stem}-install.log",
         uninstall_log=log_dir() / f"{stem}-uninstall.log",
         restart_manager=RestartManager.OFF,
-        install_properties=(*folder_properties(other_folder), NO_LAUNCH),
+        install_properties=(*folder_properties(other_folder), *directory_properties(other_folder), NO_LAUNCH),
     ):
         assert service_image() == BIN_DIR / "hole.exe"
         assert not missing_canonical_files()
@@ -213,7 +232,10 @@ def test_upgrade_moves_an_install_to_program_files(
         assert service_image() == other_folder / "bin" / "hole.exe", "the release ignored the folder it was given"
 
         install_msi(
-            msi_path, log_dir() / f"{stem}-install.log", RestartManager.OFF, properties=folder_properties(other_folder)
+            msi_path,
+            log_dir() / f"{stem}-install.log",
+            RestartManager.OFF,
+            properties=(*folder_properties(other_folder), *directory_properties(other_folder)),
         )
 
         new_code = msi_product_code(msi_path)
