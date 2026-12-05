@@ -84,27 +84,37 @@ fn an_empty_does_is_refused() {
     );
 }
 
+/// One form for an id, so no two ids that read the same load as two journeys.
 #[skuld::test]
-fn an_empty_id_is_refused() {
-    for id in ["''", "' '"] {
-        let text = table(&format!(
-            "  - id: install\n    does: Install\n  - id: {id}\n    does: Lift\n"
-        ));
-        let err = load_err(&text);
-        assert!(err.contains("journey 2") && err.contains("`id` is empty"), "{err}");
-    }
-}
-
-/// Else `install` and `"install "` load as two journeys.
-#[skuld::test]
-fn an_id_with_spaces_around_it_is_refused() {
-    for id in ["'install '", "' install'"] {
+fn an_id_that_is_not_lowercase_letters_digits_and_hyphens_is_refused() {
+    // Double-quoted YAML, so the escapes reach the reader as a tab and a zero-width space.
+    for id in [
+        "''",
+        "' '",
+        "'install '",
+        "' install'",
+        "\"install\\t\"",
+        "\"install\\u200b\"",
+        "Install",
+        "'lift lockdown'",
+    ] {
         let text = table(&format!(
             "  - id: install\n    does: Install\n  - id: {id}\n    does: Again\n"
         ));
         let err = load_err(&text);
-        assert!(err.contains("spaces around it"), "{err}");
+        assert!(
+            err.contains("journey 2") && err.contains("lowercase letters, digits and hyphens"),
+            "{id}: {err}"
+        );
     }
+}
+
+#[skuld::test]
+fn a_blank_installs_text_is_refused() {
+    let text =
+        format!("installs:\n  windows/amd64: ' '\n  darwin/amd64: Copied\n  darwin/arm64: Copied\njourneys:\n{TWO}");
+    let err = load_err(&text);
+    assert!(err.contains("windows/amd64") && err.contains("empty"), "{err}");
 }
 
 #[skuld::test]

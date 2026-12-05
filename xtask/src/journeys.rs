@@ -77,6 +77,9 @@ impl Journeys {
     pub(crate) fn load(text: &str, shipped: &[Platform]) -> Result<Self> {
         let raw: RawTable = noyalib::from_str_with_config(text, &reader_config()).context("parsing the table")?;
         check_platforms("`installs`", raw.installs.keys(), shipped)?;
+        for (platform, text) in &raw.installs {
+            ensure!(!text.trim().is_empty(), "`installs` of {platform} is empty");
+        }
         let installs = raw
             .installs
             .into_iter()
@@ -87,8 +90,14 @@ impl Journeys {
         let mut journeys = Vec::new();
         for (n, row) in (1..).zip(raw.journeys) {
             let id = row.id;
-            ensure!(!id.trim().is_empty(), "journey {n}: `id` is empty");
-            ensure!(id.trim() == id, "journey `{id}`: the id has spaces around it");
+            let slug = !id.is_empty()
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+            ensure!(
+                slug,
+                "journey {n}: the id {id:?} is not lowercase letters, digits and hyphens"
+            );
             ensure!(ids.insert(id.clone()), "journey `{id}`: the id is used twice");
             ensure!(!row.does.trim().is_empty(), "journey `{id}`: `does` is empty");
             journeys.push(id);
