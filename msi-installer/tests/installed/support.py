@@ -48,6 +48,9 @@ HOLE_CLI_TIMEOUT_SECONDS = 2 * 60
 SERVICE = "HoleBridge"
 INSTALL_DIR = Path(os.environ.get("ProgramW6432", r"C:\Program Files")) / "hole"
 BIN_DIR = INSTALL_DIR / "bin"
+# The folders an in-place update writes in, beside the installed files.
+UPDATE_STAGING = BIN_DIR / ".update-staging"
+UPDATE_PAYLOAD = BIN_DIR / ".update-payload"
 
 MSI_ENV = "MSI_UNDER_TEST"
 LOG_DIR_ENV = "MSI_TEST_LOG_DIR"
@@ -427,6 +430,21 @@ def removal_advice(traces: Sequence[str], otherwise: str) -> str:
     if set(traces) <= set(autostart_traces()):
         return "Only start-on-login values are left, which no uninstall will delete now: delete them yourself"
     return otherwise
+
+
+def plant_update_leftovers() -> list[Path]:
+    """Add to the install folder what in-place updates leave there when they could delete nothing, and return every file:
+    each bundled file renamed aside by two updates, each one unpacked and not installed, and the archive they came in, under the
+    name the bridge gives it and the one Hole 0.7.1 or earlier gave it.
+    """
+    UPDATE_STAGING.mkdir()
+    UPDATE_PAYLOAD.mkdir()
+    planted = [UPDATE_PAYLOAD / "archive", UPDATE_PAYLOAD / "hole-0.10.2-windows-amd64.zip"]
+    for name in sorted(canonical_windows_bindir()):
+        planted += [BIN_DIR / f"{name}.old-0.0.1", BIN_DIR / f"{name}.old-1.10.0", UPDATE_STAGING / name]
+    for path in planted:
+        path.write_bytes(b"what an update left")
+    return planted
 
 
 def leftover_traces() -> list[str]:

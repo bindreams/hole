@@ -1,9 +1,12 @@
-"""An uninstall leaves no Hole process running and no account's start-on-login entry.
+"""An uninstall leaves no Hole process running, no file an update left, and no account's start-on-login entry.
 
 The process cases install for themselves, leave the dashboard running, uninstall, and read the process list. The
 dashboard is the one the installer's `LaunchApp` opened (elevated here: the runner's shell is), or one a person opened by
 hand, not elevated. The uninstall is `/quiet` with Restart Manager off, as the other modules' teardowns run it, or on,
 the shipped default.
+
+The update-leftover cases install, add the files in-place updates leave beside the installed ones, uninstall, and
+read what is left of the install folder.
 
 The start-on-login case turns the setting on from the dashboard, as a person does, writes the entries of the accounts
 it cannot drive, uninstalls, and reads every root.
@@ -29,11 +32,14 @@ from support import (
     DASHBOARD_E2E_TIMEOUT_SECONDS,
     E2E_MEDIUM,
     HOLE_CLI_TIMEOUT_SECONDS,
+    INSTALL_DIR,
     RUN_AT_MEDIUM,
     RUN_KEY,
     SCRIPTS,
     STARTUP_APPROVED_ENABLED,
     STARTUP_APPROVED_RUN_KEY,
+    UPDATE_PAYLOAD,
+    UPDATE_STAGING,
     AutostartEntry,
     RestartManager,
     assert_custom_action_ran,
@@ -44,6 +50,7 @@ from support import (
     loaded_user_hives,
     log_dir,
     log_gained,
+    plant_update_leftovers,
     read_autostart_entry,
     run_ps,
     running_hole_processes,
@@ -142,6 +149,17 @@ class Launch(Enum):
     BY_HAND = "by-hand"
 
 
+def dashboards_of_the_installer() -> list[Dashboard]:
+    """The dashboards `LaunchApp` started."""
+    bridge = service_pid()
+    listed = [p for p in running_hole_processes() if p.pid != bridge]
+    unread = [str(p) for p in listed if p.created is None]
+    assert not unread, f"the creation time of a dashboard could not be read: {unread}"
+    dashboards = [Dashboard(p.pid, p.created) for p in listed if p.created is not None]
+    assert dashboards, "the installer's LaunchApp left no dashboard running"
+    return dashboards
+
+
 def start_dashboard_by_hand(environment: dict[str, str], scratch: Path) -> Dashboard:
     """Open the installed dashboard as the signed-in person does, not elevated."""
     result = scratch / "start-detached.json"
@@ -182,12 +200,7 @@ def test_uninstall_leaves_no_hole_process_running(
     ) as (product_code,):
         match launch:
             case Launch.INSTALLER:
-                bridge = service_pid()
-                listed = [p for p in running_hole_processes() if p.pid != bridge]
-                unread = [str(p) for p in listed if p.created is None]
-                assert not unread, f"the creation time of a dashboard could not be read: {unread}"
-                dashboards = [Dashboard(p.pid, p.created) for p in listed if p.created is not None]
-                assert dashboards, "the installer's LaunchApp left no dashboard running"
+                dashboards = dashboards_of_the_installer()
                 assert all(d.is_elevated() for d in dashboards), "the dashboard LaunchApp opened is not elevated"
             case Launch.BY_HAND:
                 kill_installed_hole_processes()
@@ -232,6 +245,92 @@ def test_uninstall_leaves_no_hole_process_running(
             assert exited is not None and exited >= started, (
                 f"the dashboard (pid {dashboard.pid}) exited at {exited}, before the uninstall began at {started}"
             )
+
+
+# Update leftovers =====================================================================================================
+
+
+def install_folder_entries() -> list[str]:
+    """Every file and folder in the install folder, by its path from there. Empty when there is no such folder."""
+    return sorted(str(path.relative_to(INSTALL_DIR)) for path in INSTALL_DIR.rglob("*"))
+
+
+def test_uninstall_leaves_no_file_an_update_left(msi_path: Path, request: pytest.FixtureRequest):
+    """Nothing is left in the install folder, nor the folder itself, however many updates came before.
+
+    One leftover is the image of the dashboard `LaunchApp` started, as after a real update: `hole.exe` is renamed aside
+    under that dashboard, and a copy takes its place.
+    """
+    stem = "msi-uninstall-update-leftovers"
+    uninstall_log = log_dir() / f"{stem}-uninstall.log"
+    with install_run(
+        request,
+        msi_path,
+        install_log=log_dir() / f"{stem}-install.log",
+        uninstall_log=log_dir() / f"{stem}-cleanup.log",
+        restart_manager=RestartManager.OFF,
+        the_test_uninstalls=True,
+    ) as (product_code,):
+        dashboards = dashboards_of_the_installer()
+        planted = plant_update_leftovers()
+        in_use = BIN_DIR / "hole.exe.old-0.0.3"
+        (BIN_DIR / "hole.exe").rename(in_use)
+        shutil.copy2(in_use, BIN_DIR / "hole.exe")
+        print(f"the install folder before the uninstall: {install_folder_entries()}")
+        assert all(path.exists() for path in [*planted, in_use]), install_folder_entries()
+        assert all(dashboard.exited_at() is None for dashboard in dashboards), "a dashboard exited before the uninstall"
+        # The image of a running process cannot be deleted: the dashboard runs this leftover.
+        with pytest.raises(PermissionError):
+            in_use.unlink()
+
+        uninstall_msi(product_code, uninstall_log, RestartManager.OFF.properties)
+
+        assert not INSTALL_DIR.exists(), f"the uninstall left {INSTALL_DIR}: {install_folder_entries()}"
+
+
+def test_uninstall_leaves_the_files_a_person_put_there(msi_path: Path, request: pytest.FixtureRequest):
+    """What an update did not write stays, beside leftovers that go."""
+    stem = "msi-uninstall-person-files"
+    uninstall_log = log_dir() / f"{stem}-uninstall.log"
+    with install_run(
+        request,
+        msi_path,
+        install_log=log_dir() / f"{stem}-install.log",
+        uninstall_log=log_dir() / f"{stem}-cleanup.log",
+        restart_manager=RestartManager.OFF,
+        the_test_uninstalls=True,
+    ) as (product_code,):
+        plant_update_leftovers()
+        folders = [UPDATE_STAGING, UPDATE_PAYLOAD]
+        # Some are close to the names an update writes, so an uninstall that deletes too much is seen.
+        persons = [
+            INSTALL_DIR / "notes.txt",
+            BIN_DIR / "notes.txt",
+            BIN_DIR / "notes.txt.old-0.0.1",
+            BIN_DIR / "hole.exe.old",
+            BIN_DIR / "NOTICES.md.old-backup",
+            BIN_DIR / "NOTICES.md.old-mine",
+            BIN_DIR / "NOTICES.md.old-2024-backup",
+            BIN_DIR / "myhole.exe.old-0.0.1",
+            UPDATE_STAGING / "notes.txt",
+            UPDATE_PAYLOAD / "notes.txt",
+            UPDATE_PAYLOAD / "hole-mine-windows-amd64.zip",
+            UPDATE_PAYLOAD / "archive.zip",
+        ]
+        for path in persons:
+            path.write_bytes(b"a person's file")
+        try:
+            uninstall_msi(product_code, uninstall_log, RestartManager.OFF.properties)
+
+            expected = sorted(str(path.relative_to(INSTALL_DIR)) for path in [BIN_DIR, *folders, *persons])
+            assert install_folder_entries() == expected, install_folder_entries()
+        finally:
+            # The teardown checks that the install folder is gone. Anything else in it is the teardown's to report.
+            for path in persons:
+                path.unlink(missing_ok=True)
+            for folder in (*folders, BIN_DIR, INSTALL_DIR):
+                if folder.is_dir() and not any(folder.iterdir()):
+                    folder.rmdir()
 
 
 # Start at Login =======================================================================================================

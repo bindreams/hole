@@ -94,9 +94,30 @@
     <!-- Installation directory structure -->
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="hole">
-        <Directory Id="BINDIR" Name="bin" />
+        <Directory Id="BINDIR" Name="bin">
+          <!-- BINDIR again, under a name of its own so that an upgrade can redirect it (SetDirectory below). -->
+          <Directory Id="UPDATELEFTOVERDIR" Name=".">
+            <!-- Where an in-place update copies its archive. Usually deleted by the update. -->
+            <Directory Id="UPDATEPAYLOADDIR" Name=".update-payload" />
+            <!-- Where it unpacks the archive. The folder stays after the update. -->
+            <Directory Id="UPDATESTAGINGDIR" Name=".update-staging" />
+          </Directory>
+        </Directory>
       </Directory>
     </StandardDirectory>
+
+    <!-- An in-place update leaves files Windows Installer did not install: each bundled file renamed aside
+         (`<file>.old-<version>`), unpacked ones it did not move in, and the archive they came in.
+
+         An upgrade must not delete them: an app started before an update still runs one, and an upgrade does not end
+         it (EndProcesses). So on an upgrade the rows are pointed at a folder that does not exist.
+
+         A person's file there stays, so a row names only what an update writes. A name with a version is matched by
+         the version's first number and dot. `.old-*.*.*` would not do: Windows Installer reads it as `.old-*`, so it
+         deletes a person's `NOTICES.md.old-backup`. -->
+    <?define Majors = "0;1;2;3;4;5;6;7;8;9"?>
+    <SetDirectory Id="UPDATELEFTOVERDIR" Value="[ProgramFiles64Folder]hole\no-update-leftovers-on-an-upgrade\"
+                  Condition="UPGRADINGPRODUCTCODE" Sequence="execute" />
 
     <!-- Start Menu shortcut directory -->
     <StandardDirectory Id="ProgramMenuFolder">
@@ -161,6 +182,10 @@
     <ComponentGroup Id="BinaryComponents" Directory="BINDIR">
       <Component Id="HoleExe" Guid="A1B2C3D4-E5F6-7890-ABCD-EF1234567890">
         <File Id="hole.exe" Source="!(bindpath.BinDir)\hole.exe" KeyPath="yes" />
+        <?foreach Major in $(Majors)?>
+        <RemoveFile Id="hole.exe.old$(Major)" Directory="UPDATELEFTOVERDIR" Name="hole.exe.old-$(Major).*" On="uninstall" />
+        <?endforeach?>
+        <RemoveFile Id="hole.exe.staged" Directory="UPDATESTAGINGDIR" Name="hole.exe" On="uninstall" />
       </Component>
       <!-- hole.pdb — debug symbols for symbolicated panic backtraces.
            Staged by xtask::bindir alongside hole.exe, with the workspace
@@ -168,20 +193,36 @@
            carries line tables + names. -->
       <Component Id="HolePdb" Guid="1A2B3C4D-5E6F-7A8B-9C0D-1E2F3A4B5C6D">
         <File Id="hole.pdb" Source="!(bindpath.BinDir)\hole.pdb" KeyPath="yes" />
+        <?foreach Major in $(Majors)?>
+        <RemoveFile Id="hole.pdb.old$(Major)" Directory="UPDATELEFTOVERDIR" Name="hole.pdb.old-$(Major).*" On="uninstall" />
+        <?endforeach?>
+        <RemoveFile Id="hole.pdb.staged" Directory="UPDATESTAGINGDIR" Name="hole.pdb" On="uninstall" />
       </Component>
       <!-- ex-ray.exe — first-party SIP003u plugin. A component's GUID must
            change whenever its KeyPath file changes. -->
       <Component Id="ExRay" Guid="7E1F2A3B-4C5D-4E6F-8A9B-0C1D2E3F4A5B">
         <File Id="ex_ray.exe" Source="!(bindpath.BinDir)\ex-ray.exe" KeyPath="yes" />
+        <?foreach Major in $(Majors)?>
+        <RemoveFile Id="ex_ray.exe.old$(Major)" Directory="UPDATELEFTOVERDIR" Name="ex-ray.exe.old-$(Major).*" On="uninstall" />
+        <?endforeach?>
+        <RemoveFile Id="ex_ray.exe.staged" Directory="UPDATESTAGINGDIR" Name="ex-ray.exe" On="uninstall" />
       </Component>
       <!-- galoshes.exe — first-party YAMUX/UDP-capable SIP003 plugin. Built by
            `cargo xtask galoshes`, staged by xtask::bindir alongside ex-ray.
            A component's GUID must change whenever its KeyPath file changes. -->
       <Component Id="Galoshes" Guid="E09260EA-F450-4090-91D9-41B38DFC54E2">
         <File Id="galoshes.exe" Source="!(bindpath.BinDir)\galoshes.exe" KeyPath="yes" />
+        <?foreach Major in $(Majors)?>
+        <RemoveFile Id="galoshes.exe.old$(Major)" Directory="UPDATELEFTOVERDIR" Name="galoshes.exe.old-$(Major).*" On="uninstall" />
+        <?endforeach?>
+        <RemoveFile Id="galoshes.exe.staged" Directory="UPDATESTAGINGDIR" Name="galoshes.exe" On="uninstall" />
       </Component>
       <Component Id="WintunDll" Guid="C3D4E5F6-A7B8-9012-CDEF-123456789012">
         <File Id="wintun.dll" Source="!(bindpath.BinDir)\wintun.dll" KeyPath="yes" />
+        <?foreach Major in $(Majors)?>
+        <RemoveFile Id="wintun.dll.old$(Major)" Directory="UPDATELEFTOVERDIR" Name="wintun.dll.old-$(Major).*" On="uninstall" />
+        <?endforeach?>
+        <RemoveFile Id="wintun.dll.staged" Directory="UPDATESTAGINGDIR" Name="wintun.dll" On="uninstall" />
       </Component>
       <!-- NOTICES.md: the third-party notices `cargo xtask notices` generates. Same file name and
            folder as in releases 0.2.0 to 0.7.0, so the component keeps their GUID: a new GUID for a
@@ -189,6 +230,22 @@
            component rules forbid, and a regenerated file's new content does not change the code. -->
       <Component Id="NoticesMd" Guid="F6A7B8C9-D0E1-2345-F012-456789012345">
         <File Id="NOTICES.md" Source="!(bindpath.BinDir)\NOTICES.md" KeyPath="yes" />
+        <?foreach Major in $(Majors)?>
+        <RemoveFile Id="NOTICES.md.old$(Major)" Directory="UPDATELEFTOVERDIR" Name="NOTICES.md.old-$(Major).*" On="uninstall" />
+        <?endforeach?>
+        <RemoveFile Id="NOTICES.md.staged" Directory="UPDATESTAGINGDIR" Name="NOTICES.md" On="uninstall" />
+        <RemoveFile Id="update.archive" Directory="UPDATEPAYLOADDIR" Name="archive" On="uninstall" />
+        <!-- A copy left by Hole 0.7.1 or earlier has the name of the downloaded archive. -->
+        <?foreach Major in $(Majors)?>
+        <RemoveFile Id="update.zip$(Major)" Directory="UPDATEPAYLOADDIR" Name="hole-$(Major).*-windows-amd64.zip" On="uninstall" />
+        <?endforeach?>
+        <!-- Windows Installer removes a folder only with the last file it installed there; these folders empty later, so
+             each gets its own row. A row removes only an empty folder; the installed uninstall test checks that these
+             go. -->
+        <RemoveFolder Id="RemoveFolder1.staging" Directory="UPDATESTAGINGDIR" On="uninstall" />
+        <RemoveFolder Id="RemoveFolder2.payload" Directory="UPDATEPAYLOADDIR" On="uninstall" />
+        <RemoveFolder Id="RemoveFolder3.bin" Directory="BINDIR" On="uninstall" />
+        <RemoveFolder Id="RemoveFolder4.install" Directory="INSTALLFOLDER" On="uninstall" />
       </Component>
     </ComponentGroup>
 

@@ -53,10 +53,68 @@ it knows it missed in `C:\ProgramData\hole\logs\gui-cli.log`, and the uninstall 
 action and keep running; quit it, and remove the entry as below.
 
 An entry that remains names `C:\Program Files\hole\bin\hole.exe` (or the folder Hole was installed to). Once that file is
-gone, Windows starts nothing and shows nothing at that account's sign-in. To remove the entry, sign in as that account and delete the
-value `Hole` under both keys of `HKEY_CURRENT_USER`. The log names an entry that remains in HKLM as `HKLM`: it is every
-account's, and an administrator deletes it under the same keys there. The Startup apps page of Task Manager, which lists the
-entry as "Program", only switches it off.
+gone, Windows starts nothing and shows nothing at that account's sign-in. To remove the entry, sign in as that account and
+delete the value `Hole` under both keys of `HKEY_CURRENT_USER`. While that account is signed in, an administrator can
+also delete an entry the log names under `HKU\<SID>` there. The log names only hives that were loaded; if it says the
+list of the hives may be incomplete, a signed-in account it does not name may keep its entry too. The log names an entry
+in HKLM as `HKLM`:
+it is every account's, and an administrator deletes it under the same keys there. The Startup apps page of Task Manager,
+which lists the entry as "Program", only switches it off.
+
+### The files an in-place update leaves
+
+An in-place update writes these into the `bin` folder:
+
+| Name                      | What it is                                                                               | When it stays                                                                   |
+| ------------------------- | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| `<file>.old-<version>`    | each old file, renamed                                                                   | a process still runs it, or the update was cut short                            |
+| `.update-staging\<file>`  | the new files, unpacked                                                                  | the update failed or was cut short, or the installed MSI does not ship the file |
+| `.update-staging`         | the folder they are unpacked in                                                          | always                                                                          |
+| `.update-payload\archive` | the update archive, copied, in a folder of its own (Hole 0.7.1 or earlier kept its name) | the update was cut short, or could not delete it                                |
+
+When the service starts, it deletes each file named `hole.exe.old-` and any text, unless a process runs it. It deletes no
+renamed copy of another file.
+
+An uninstall deletes the files in the table, except in four cases described below: a file the installed MSI does not
+ship, an update to Hole 10.0.0 or later, an update that is still running, and a Hole whose MSI is 0.7.1 or earlier. Windows
+Installer did not install these files, so `hole.wxs` lists their names in `RemoveFile` rows. The rows cover the files that
+were there when the uninstall started. Windows Installer deletes them after `BridgeUninstall` and `EndProcesses`. Then
+`.update-staging`, `.update-payload`, `bin` and the install folder are deleted, each only if it is empty.
+
+These names in the `bin` folder belong to Hole. An uninstall deletes a file that has one, whoever made it. A bundled file
+is one the MSI installs into `bin`, such as `NOTICES.md`.
+
+| Folder            | Name that belongs to Hole                                             |
+| ----------------- | --------------------------------------------------------------------- |
+| `bin`             | `<bundled file>.old-<digit>`, alone or followed by a dot and any text |
+| `.update-staging` | `<bundled file>`                                                      |
+| `.update-payload` | `archive`, or `hole-<digit>.<any text>-windows-amd64.zip`             |
+
+For example, an uninstall deletes a person's `NOTICES.md.old-0.backup` and keeps their `NOTICES.md.old-backup`. It keeps
+a file with any other name, and the folder the file is in. The next update, however, deletes
+everything in `.update-payload`, and everything in `.update-staging` once its signature check passes, whatever its name.
+
+The rows name the files the installed MSI ships. An uninstall keeps what an update left of any other file, and the
+folders it is in. They can be deleted by hand. There are two such files:
+
+- A file only a newer release ships. An update that unpacks it leaves it in `.update-staging`, whether the update then
+  succeeds or fails ([#1264](https://github.com/bindreams/hole/issues/1264)).
+- A file an older MSI shipped and the installed one does not. An upgrade keeps the copies of it that updates left.
+
+Windows Installer patterns cannot spell out a version. It reads `.old-*.*.*` as `.old-*`, which would also delete
+`NOTICES.md.old-backup`, so `<digit>` is exactly one digit. An uninstall therefore keeps the `<file>.old-<version>` files
+left by an update to Hole 10.0.0 or later, and the folders they are in. It also keeps an archive that Hole 0.7.1 or earlier
+copied while updating to Hole 10.0.0 or later; the update names its copy `archive` from Hole 0.7.2 on.
+
+An uninstall started while an update is being installed can fail, or leave the update's files. Let the update finish first.
+If the uninstall failed, run it again. If Hole is gone and files are left, delete them by hand, or install Hole and
+uninstall it.
+
+The rows delete nothing on an upgrade, because the app may still be running one of the files. They delete from the folder
+`UPDATELEFTOVERDIR`, and an upgrade points that at a folder that does not exist.
+
+An uninstall runs the rows of the MSI that installed Hole. An in-place update does not replace that MSI, so an uninstall
+of a Hole whose MSI is 0.7.1 or earlier still leaves these files, whatever version it was updated to.
 
 ### The install, E2E and uninstall run
 
@@ -177,6 +235,12 @@ Four more installs each uninstall with the dashboard open ({src}`msi-installer/t
 one `LaunchApp` opened, or one the installing user opened by hand, not elevated, through `gsudo`; each with Restart
 Manager off and on. A case fails if the product is still installed or any `hole.exe` runs after the uninstall, or if
 `EndProcesses` did not run or did not log that it ended every process it should.
+
+Two more installs in that file add the files that in-place updates leave. In the first, the open dashboard runs a renamed
+`hole.exe`, as after a real update, and the case fails if the install folder is still there after the uninstall. In the
+second, the folder also holds a person's own files, and the case fails unless exactly those are left. The upgrade case
+adds the same leftovers. It fails if the upgrade deletes any of them, except those of `hole.exe`, which the new service
+deletes when it starts.
 
 One more install in that file turns Start at Login on from the dashboard, not elevated, through `gsudo`. It then writes
 the entries the dashboard cannot be made to write here: an elevated app's in HKLM, and the one a second account keeps

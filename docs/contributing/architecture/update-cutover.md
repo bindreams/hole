@@ -38,7 +38,9 @@ is what the app's self-heal compares to decide to relaunch.
 The swap covers the full set of bundled binaries (the `bindir` names from `xtask_lib::bindir`), not only `hole.exe`. If one
 image fails midway, the swaps already committed are rolled back to the prior consistent set before the error returns, so the
 service never boots a mix of old and new. Deleting the swapped-out images is deferred until the whole set has committed,
-which is what makes the rollback possible; the next bridge start sweeps `*.old-*` once no process maps them.
+which is what makes the rollback possible. The delete fails for an image a process still maps. A later service start
+deletes `hole.exe.old-*` once no process maps it; [the installers
+page](../installers.md#the-files-an-in-place-update-leaves) says what becomes of the other files.
 
 On macOS the `.app` bundle is swapped with `renamex_np` and `RENAME_SWAP`, and the privileged helper is moved by a plain
 rename. There is no `.old-<version>` and no `bindir` set.

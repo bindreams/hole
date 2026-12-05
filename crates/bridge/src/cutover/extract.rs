@@ -13,6 +13,12 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// Directory name of the private payload copy (see [`private_payload_dir`]).
+const PAYLOAD_NAME: &str = ".update-payload";
+
+/// File name of the private payload copy. The Windows uninstall deletes it by this name.
+const PAYLOAD_FILE: &str = "archive";
+
 /// Per-OS base for the bridge-private payload copy that closes the verify/extract
 /// TOCTOU. The IPC re-verifies and extracts ONLY this copy, never the caller-
 /// supplied path: a hole-group member can pass a genuinely-signed payload, then
@@ -30,11 +36,11 @@ pub fn private_payload_dir(state_dir: &Path) -> io::Result<PathBuf> {
             .parent()
             .ok_or_else(|| io::Error::other("current_exe has no parent dir"))?
             .to_path_buf();
-        Ok(install_dir.join(".update-payload"))
+        Ok(install_dir.join(PAYLOAD_NAME))
     }
     #[cfg(not(target_os = "windows"))]
     {
-        Ok(state_dir.join(".update-payload"))
+        Ok(state_dir.join(PAYLOAD_NAME))
     }
 }
 
@@ -53,10 +59,7 @@ pub fn stage_payload(payload_path: &Path, private_dir: &Path) -> io::Result<Path
         std::fs::set_permissions(private_dir, std::fs::Permissions::from_mode(0o700))?;
     }
 
-    let name = payload_path
-        .file_name()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "payload path has no file name"))?;
-    let copy = private_dir.join(name);
+    let copy = private_dir.join(PAYLOAD_FILE);
     std::fs::copy(payload_path, &copy)?;
     Ok(copy)
 }
