@@ -29,7 +29,10 @@ def pytest_configure(config: pytest.Config) -> None:
 
 def _journey_ids() -> set[str]:
     """The table's ids, from the reader `verify-journeys` uses (`cargo xtask journey-ids`)."""
-    out = subprocess.run(["cargo", "xtask", "journey-ids"], cwd=REPO_ROOT, capture_output=True, text=True, check=True)
+    # Only stdout is captured, so that cargo's and xtask's errors reach the console when collection fails.
+    out = subprocess.run(
+        ["cargo", "xtask", "journey-ids"], cwd=REPO_ROOT, stdout=subprocess.PIPE, text=True, check=True
+    )
     return set(json.loads(out.stdout))
 
 

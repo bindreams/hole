@@ -99,8 +99,9 @@ UDP_PLUGINS = (None, "galoshes")
 
 def _bundled_plugins() -> list[tuple[str, str]]:
     """Each plugin the build ships: (its name in a server entry, its binary), from `cargo xtask bundled-plugins`."""
+    # Only stdout is captured, so that cargo's and xtask's errors reach the console when collection fails.
     out = subprocess.run(
-        ["cargo", "xtask", "bundled-plugins"], cwd=REPO_ROOT, capture_output=True, text=True, check=True
+        ["cargo", "xtask", "bundled-plugins"], cwd=REPO_ROOT, stdout=subprocess.PIPE, text=True, check=True
     )
     return [(plugin["name"], plugin["binary"]) for plugin in json.loads(out.stdout)]
 
