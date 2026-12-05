@@ -81,6 +81,11 @@ def remove_from_hole_group(user_sid: str) -> None:
     assert removed.returncode == 0, f"could not take {user_sid} out of `hole`: {removed.stderr}"
 
 
+@pytest.mark.journey(
+    "second-account-admitted",
+    differs="The installing user, taken out of the `hole` group, stands for the second account; connects in SOCKS-only "
+    "mode and without a plugin, with `hole proxy start` (bindreams/hole#1407, bindreams/hole#1384)",
+)
 @pytest.mark.parametrize("ss_server", ["none"], indirect=True)
 def test_grant_access_admits_a_user_while_the_bridge_runs(
     member: UnelevatedMember, ss_server: dict, target: tuple[int, str]

@@ -179,7 +179,7 @@ def test_installed_bridge_connects(
 
 
 @pytest.mark.journey(
-    "connect-full-tunel",
+    "connect-full-tunnel",
     differs="Starts the tunnel with `hole proxy start` as root, not with the Connect button (bindreams/hole#1384)",
 )
 @pytest.mark.parametrize(("plugin", "kind"), SERVERS, ids=SERVER_IDS)
