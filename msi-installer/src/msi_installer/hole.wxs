@@ -5,8 +5,6 @@
   Always installs to [ProgramFiles64Folder]\hole\bin\,
   registers the bridge service, and adds hole to the system PATH.
 
-  Interactive flow:
-    Welcome → License (GPL-3.0) → Shortcuts → VerifyReady
   Silent (/quiet) skips the UI and takes the defaults:
     INSTALL_START_MENU=1, INSTALL_DESKTOP_ICON=0.
 
@@ -288,7 +286,6 @@
       </Component>
     </ComponentGroup>
 
-    <!-- Single hidden feature wrapping all component groups. -->
     <Feature Id="Main" Title="Hole" Level="1" AllowAbsent="no" Display="hidden">
       <ComponentGroupRef Id="BinaryComponents" />
       <ComponentGroupRef Id="ShortcutComponents" />
@@ -392,8 +389,8 @@
          app left running is untidy, not a lockout, so the uninstall goes on.
          Not on an upgrade: an app whose file the upgrade replaced relaunches
          itself on the new version, and LaunchApp does not run to start it
-         again. An app in a folder the upgrade moves Hole out of does not
-         relaunch. -->
+         again. An app in a folder the upgrade moves Hole out of is not
+         handled: it is neither ended nor relaunched. -->
     <CustomAction
       Id="EndProcesses"
       FileRef="hole.exe"

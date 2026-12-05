@@ -14,8 +14,9 @@ cd msi-installer && uv run --group dev pytest -v    # checks of the WiX source a
 msiexec /i target\release\hole.msi /quiet           # install (drop /quiet for the wizard)
 ```
 
-The installer always uses `C:\Program Files\hole`. `INSTALLFOLDER` and `BINDIR`, the properties that set the folder up to
-0.7.1, are ignored. An MSI run over a Hole in another folder moves it to Program Files.
+The installer always uses `%ProgramFiles%\hole` (usually `C:\Program Files\hole`). `INSTALLFOLDER` and `BINDIR`, the
+properties that set the folder up to 0.7.1, are ignored. An MSI run over a Hole in another folder moves it to Program
+Files.
 
 `hole-msi` builds the front end first, because a release build embeds `ui/dist/` (see [Building in
 detail](build.md#the-front-end-toggle)).
@@ -32,9 +33,9 @@ its uninstall runs, or under another file name, is not ended. An uninstall start
 leave a Hole running; close it, or sign out.
 
 An upgrade skips `EndProcesses`: an app whose file it replaced relaunches itself on the new version. An app in a folder
-the upgrade moves Hole out of does not relaunch. An uninstall that rolls back after `EndProcesses` does not restart the
-app. A Hole whose MSI is 0.7.1 or earlier, updated in-app since, still uninstalls with that MSI, which has no
-`EndProcesses` action.
+the upgrade moves Hole out of is neither ended nor relaunched, and runs the old version until it is quit. An uninstall
+that rolls back after `EndProcesses` does not restart the app. A Hole whose MSI is 0.7.1 or earlier, updated in-app
+since, still uninstalls with that MSI, which has no `EndProcesses` action.
 
 ### The start-on-login entries
 
@@ -45,9 +46,10 @@ person's own hive otherwise. Turning it off deletes only the first. The `RemoveA
 holds the hive of each signed-in account. It runs before `EndProcesses`, so an account that signs in meanwhile finds no
 entry to start Hole from, and again after it as `RemoveAutostartAgain`: an app that `EndProcesses` ends may have read
 its entry and written it back. An upgrade skips both, so the setting survives. If the upgrade moves Hole out of another
-folder, though, the entry still names the old path, and Windows starts nothing at sign-in. An uninstall that rolls back
-after the first, because the person cancelled it or a later step failed, leaves Hole installed with Start at Login off.
-A Hole whose MSI is 0.7.1 or earlier, updated in-app since, still uninstalls with that MSI, which has no
+folder, the entry still names the old path. Windows runs whatever `hole.exe` is there at sign-in: nothing while the file
+is absent, but anyone who can write to that path can put one there. Delete such an entry as below. An uninstall that
+rolls back after the first, because the person cancelled it or a later step failed, leaves Hole installed with Start at
+Login off. A Hole whose MSI is 0.7.1 or earlier, updated in-app since, still uninstalls with that MSI, which has no
 `RemoveAutostart` action and leaves every entry.
 
 An account whose hive is loaded during neither action keeps its entry. That is a signed-out account that no task runs
@@ -57,13 +59,13 @@ every place it knows it missed in `C:\ProgramData\hole\logs\gui-cli.log`, and th
 `EndProcesses` does not end, such as one started while the uninstall runs, may write its entry again after the second
 action and keep running; quit it, and remove the entry as below.
 
-An entry that remains names `C:\Program Files\hole\bin\hole.exe`, or the old path of a Hole that an upgrade moved there.
-Once that file is gone, Windows starts nothing and shows nothing at that account's sign-in. To remove the entry, sign in
-as that account and delete the value `Hole` under both keys of `HKEY_CURRENT_USER`. While that account is signed in, an
-administrator can also delete an entry the log names under `HKU\<SID>` there. The log names only hives that were loaded;
-if it says the list of the hives may be incomplete, a signed-in account it does not name may keep its entry too. The log
-names an entry in HKLM as `HKLM`: it is every account's, and an administrator deletes it under the same keys there. The
-Startup apps page of Task Manager, which lists the entry as "Program", only switches it off.
+An entry that remains names `%ProgramFiles%\hole\bin\hole.exe`, or, after an upgrade moved Hole out of another folder,
+its old path. Once that file is gone, Windows starts nothing and shows nothing at that account's sign-in. To remove the
+entry, sign in as that account and delete the value `Hole` under both keys of `HKEY_CURRENT_USER`. While that account is
+signed in, an administrator can also delete an entry the log names under `HKU\<SID>` there. The log names only hives
+that were loaded; if it says the list of the hives may be incomplete, a signed-in account it does not name may keep its
+entry too. The log names an entry in HKLM as `HKLM`: it is every account's, and an administrator deletes it under the
+same keys there. The Startup apps page of Task Manager, which lists the entry as "Program", only switches it off.
 
 ### The files an in-place update leaves
 
@@ -254,10 +256,10 @@ after turning the setting off, in the loaded hive of a local account the case cr
 if any `Hole` value is left in HKLM or under `HKEY_USERS`, or if `RemoveAutostart` did not log that it deleted each and
 missed none, or `RemoveAutostartAgain` that it found none. The upgrade case checks that the person's entry is unchanged.
 
-Two more cases check the install folder ({src}`msi-installer/tests/installed/test_upgrade.py`). One installs the MSI with
-`INSTALLFOLDER` and `BINDIR` set to another folder. The other downloads the published 0.7.1 MSI, installs it to that
-folder, and upgrades it with the same properties. In both, the service must then run from Program Files, with nothing left
-in the other folder.
+Two more cases check the install folder ({src}`msi-installer/tests/installed/test_upgrade.py`). One installs the MSI
+with `INSTALLFOLDER` and `BINDIR`, and the installer's own directory ids as written and in capitals, set to another
+folder. The other downloads the published 0.7.1 MSI, installs it to that folder, and upgrades it with the same
+properties. In both, the service must then run from Program Files, with nothing left in the other folder.
 
 ```{warning}
 This installs Hole system-wide on the machine you run it on. Use a throwaway machine or virtual machine, not the one you
@@ -277,10 +279,11 @@ run `cargo xtask build frontend-build` once if `hole-msi` has not left `node_mod
 it changes anything, when:
 
 - the shell is not elevated, or there is no MSI at `target\release\hole.msi` (or at the path `MSI_UNDER_TEST` names);
-- a Hole MSI product is registered, the `HoleBridge` service exists, `C:\Program Files\hole` or the install-folder cases'
-  `C:\hole-install-folder-test` exists (even empty), the `bin` folder of either is in the machine `PATH`, a start-on-login
-  entry of Hole's is set, or any `hole.exe` is running. It names what it found and kills nothing: a development build
-  shares the single-instance id and the bridge socket with the installed one, so the E2E would drive the wrong process.
+- a Hole MSI product is registered, the `HoleBridge` service exists, `%ProgramFiles%\hole` or the install-folder cases'
+  `%SystemDrive%\hole-install-folder-test` exists (even empty), the `bin` folder of either is in the machine `PATH`, a
+  start-on-login entry of Hole's is set, or any `hole.exe` is running. It names what it found and kills nothing: a
+  development build shares the single-instance id and the bridge socket with the installed one, so the E2E would drive
+  the wrong process.
 
 Before installing, it records the MSI's ProductCode in `target\.hole-installed-by-the-msi-test-harness`. The cleanup
 uninstalls, by that ProductCode, only a Hole this harness installed, and reports any other it finds. An upgrade case

@@ -20,12 +20,12 @@ constructors names a variant; `plugin_source_policy_lives_on_the_type_not_at_cal
 | Platform and mode                      | `PluginSource`    | Where the plugins are                                  | Who writes them                       | How they are vouched for                                                 |
 | -------------------------------------- | ----------------- | ------------------------------------------------------ | ------------------------------------- | ------------------------------------------------------------------------ |
 | macOS service                          | `Managed`         | `/Library/Application Support/Hole`, root-owned        | the service, from bytes inside `hole` | the repair of this start, [below](#macos-the-folder-the-service-keeps)   |
-| Windows service                        | `InstallDir`      | beside the bridge, in `C:\Program Files\hole\bin`      | the installer                         | Program Files is not user-writable by default; the bridge does not check |
+| Windows service                        | `InstallDir`      | beside the bridge, in `%ProgramFiles%\hole\bin`        | the installer                         | Program Files is not user-writable by default; the bridge does not check |
 | foreground, either platform            | `BuildDir`        | beside the bridge executable, a staged build directory | `cargo xtask stage`                   | nothing                                                                  |
 | foreground `--plugin-dir DIR`, Windows | `Explicit`        | `DIR`, read and never written                          | the administrator                     | nothing                                                                  |
 | foreground `--plugin-dir DIR`, macOS   | `ExplicitStamped` | `DIR`, read and never written                          | the administrator                     | a current layout stamp                                                   |
 
-The installer uses `C:\Program Files\hole\bin`. An install made by 0.7.1 or earlier can be in another folder.
+An install made by 0.7.1 or earlier can be in another folder.
 
 `BuildDir` and `InstallDir` look in the directory of the real executable: `beside` canonicalizes a symlinked
 registration, and requires an absolute executable path so the lookup never depends on the working directory. A missing

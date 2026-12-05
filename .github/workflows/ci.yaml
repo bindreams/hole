@@ -706,17 +706,9 @@ jobs:
               + package(hole-test-observability)'
 
       # Installer lifecycle (Windows) ===================================================================================
-      # The sequence (install, verify, de-elevated dashboard E2E, uninstall, verify; then install,
-      # connect through the installed service, uninstall; then install, connect as the installing
-      # user without elevation across two service restarts, uninstall; then install, start a full tunnel
-      # as that user and fetch pages from outside the machine, uninstall; then install, check that a service start and
-      # a stop make the person wait on no PowerShell, `pnputil` or `netsh wfp`, uninstall; then four installs, each
-      # uninstalled with the dashboard open, and one with Start at Login on; then the upgrade, uninstall; then an
-      # install given another folder, uninstall; then the published 0.7.1 installed to that folder and the upgrade
-      # over it, uninstall) is the
-      # msi-installer harness (`msi-installer/tests/installed/`). It drives the INSTALLED binary
-      # through WebDriver, a SOCKS proxy over loopback and, for the full-tunnel case, the runner's own
-      # routes and DNS, so it runs before the TUN lane.
+      # The msi-installer harness (`msi-installer/tests/installed/`) installs Hole system-wide. It drives the INSTALLED
+      # binary through WebDriver, a SOCKS proxy over loopback and, for the full-tunnel case, the runner's own routes and
+      # DNS, so it runs before the TUN lane.
       #
       # `installer-cleanup` runs `always()` after `installer-tests`: an idempotent uninstall that
       # verifies nothing is left. That step is the TUN lane's gate: the lane runs only once nothing

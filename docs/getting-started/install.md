@@ -75,7 +75,7 @@ sync-group: os
 2. Windows asks whether to allow the installer to make changes to the device. Choose **Yes**. This is expected: see
    [Why Hole asks for administrator rights](#administrator-rights).
 3. The installer walks through a welcome page, the license, and which shortcuts to create. A Start menu shortcut is on
-   by default and a desktop shortcut is off. Hole goes into `C:\Program Files\hole`.
+   by default and a desktop shortcut is off. Hole goes into Program Files, usually `C:\Program Files\hole`.
 4. When it finishes, Hole opens its {term}`dashboard`.
 
 If you open a terminal later, `hole` is available there: the installer adds its folder to the system `PATH`. Open a new

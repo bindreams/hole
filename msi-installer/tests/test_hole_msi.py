@@ -417,7 +417,7 @@ def test_the_install_folder_cannot_be_chosen(decompiled_tree: ET.ElementTree) ->
     assert [root.get("Id") for root in with_files] == ["ProgramFiles64Folder"]
     ids = [d.get("Id", "") for d in with_files[0].iter(f"{{{NS['wix']}}}Directory")]
     assert ids, "the files are directly in Program Files"
-    # A directory's id is a property; one with no lower-case letter can be set on the `msiexec` command line.
+    # Ids with no lower-case letter are public properties.
     public = [i for i in ids if i == i.upper()]
     assert not public, f"directories a command line can move: {public}"
 

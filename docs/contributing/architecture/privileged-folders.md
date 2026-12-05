@@ -4,7 +4,8 @@ The {term}`bridge` runs as root or SYSTEM, yet some of what it reads and writes 
 profile: the state directory when the bridge is started by hand, the log directory, the update marker. The user owns
 every folder on such a path, so the user can replace any component of it between two calls.
 
-The Windows installer always uses `C:\Program Files\hole`. An install made by 0.7.1 or earlier can be in another folder.
+The Windows install folder, `%ProgramFiles%\hole`, is not one of these; an install made by 0.7.1 or earlier can be in a
+folder that is.
 
 ## The threat
 

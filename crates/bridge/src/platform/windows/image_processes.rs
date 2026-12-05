@@ -124,7 +124,7 @@ pub fn end_processes_running(image: &Path, limit: Duration) -> Result<EndReport,
     end_listed(&files, &service, failures, limit, Stamp::listed_processes)
 }
 
-/// `image` and its leftovers, opened through one handle on their folder, never by path, with each failure to tell or
+/// `image` and its leftovers, opened through one handle on their folder, with each failure to tell or
 /// open a leftover.
 fn image_files(image: &Path) -> io::Result<(Vec<OwnedHandle>, Vec<EndFailure>)> {
     let (Some(folder), Some(name)) = (image.parent(), image.file_name()) else {
