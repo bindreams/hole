@@ -96,8 +96,18 @@ LOOKUP_SECONDS = 60
 # The plugins whose connection carries UDP; `v2ray-plugin` is TCP-only, and the product drops a UDP flow for it.
 UDP_PLUGINS = (None, "galoshes")
 
+
+def _bundled_plugins() -> list[tuple[str, str]]:
+    """Each plugin the build ships: (its name in a server entry, its binary), from `cargo xtask bundled-plugins`."""
+    # Only stdout is captured, so that cargo's and xtask's errors reach the console when collection fails.
+    out = subprocess.run(
+        ["cargo", "xtask", "bundled-plugins"], cwd=REPO_ROOT, stdout=subprocess.PIPE, text=True, check=True
+    )
+    return [(plugin["name"], plugin["binary"]) for plugin in json.loads(out.stdout)]
+
+
 # (plugin named in the server entry, or None for plain Shadowsocks; the `ss_plugin_server` argument that serves it)
-SERVERS: list[tuple[str | None, str]] = [("v2ray-plugin", "ex-ray"), ("galoshes", "galoshes"), (None, "none")]
+SERVERS: list[tuple[str | None, str]] = [*_bundled_plugins(), (None, "none")]
 SERVER_IDS = [plugin or "no-plugin" for plugin, _ in SERVERS]
 
 

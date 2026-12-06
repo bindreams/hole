@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
 use clap::ValueEnum;
-use serde::Serialize;
+use serde::ser::{Serialize, SerializeStruct};
 use xtask_lib::version::{parse_release_tag, Group};
 
 use crate::bindir::{
@@ -331,14 +331,25 @@ pub fn plan(
 }
 
 /// What a release ships for one platform.
-#[derive(Debug, PartialEq, Eq, Serialize)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct PlatformAssets {
-    pub os: String,
-    pub arch: String,
+    pub platform: Platform,
     /// The file the release notes link for the platform: its installer, or its binary.
     pub asset: String,
     /// Every file the platform adds to the release.
     pub assets: Vec<String>,
+}
+
+/// The draft workflow reads the platform as two keys, `os` and `arch`, spelt as [`Platform`] displays its parts.
+impl Serialize for PlatformAssets {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut row = serializer.serialize_struct("PlatformAssets", 4)?;
+        row.serialize_field("os", &self.platform.os.to_string())?;
+        row.serialize_field("arch", &self.platform.arch.to_string())?;
+        row.serialize_field("asset", &self.asset)?;
+        row.serialize_field("assets", &self.assets)?;
+        row.end()
+    }
 }
 
 /// Every platform a release of `group` ships on and the files it ships there: the union over all lanes of the
@@ -353,13 +364,11 @@ pub fn shipped(group: Group, version: &str, manifest: &Manifest) -> Result<Vec<P
             let shipment = plan(group, *lane, version, platform, Path::new(""), || Ok(PathBuf::new()))?;
             let mut names = shipment.names().map(str::to_owned);
             let Some(primary) = names.next() else { continue };
-            let (os, arch) = (platform.os.to_string(), platform.arch.to_string());
-            let at = match out.iter().position(|p| p.os == os && p.arch == arch) {
+            let at = match out.iter().position(|p| p.platform == platform) {
                 Some(at) => at,
                 None => {
                     out.push(PlatformAssets {
-                        os,
-                        arch,
+                        platform,
                         asset: primary.clone(),
                         assets: Vec::new(),
                     });

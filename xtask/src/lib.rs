@@ -35,6 +35,8 @@ pub mod git_util;
 pub mod global_net_state_conformance;
 pub mod golangci_lint;
 pub mod interrupt;
+pub mod journeys;
+mod junit;
 pub mod manifest;
 pub mod notices;
 pub mod orchestrate;
@@ -511,6 +513,25 @@ pub enum Command {
         #[arg(long = "junit", required = true)]
         junits: Vec<PathBuf>,
     },
+    /// Print, for this host's platform, the tests that passed each journey of the journey table
+    /// (`tests/installed/journeys.yaml`), as the installed lanes' JUnit files show — see `xtask::journeys`.
+    ///
+    /// A test naming a journey the table does not hold fails the step. A journey with no test on this platform fails
+    /// the step in a release of `hole`.
+    VerifyJourneys {
+        /// The folder of JUnit files (`*.xml`) the installed lanes wrote, relative to the repo root unless absolute.
+        #[arg(long)]
+        results: PathBuf,
+        /// The release being cut, `releases/<group>/vX.Y.Z`. Empty or absent for a run that releases nothing.
+        #[arg(long)]
+        tag: Option<String>,
+    },
+    /// Print the ids of the journey table's journeys as a JSON array. The installed lanes' `journey` marker
+    /// (`tests/installed/journey_marker.py`) refuses an id not among them.
+    JourneyIds,
+    /// Print the plugins a build of `hole` ships as a JSON array of `{"name", "binary"}`: the name a server entry
+    /// gives the plugin, and the binary that serves it. The installed lanes connect through each.
+    BundledPlugins,
     /// Verify that the startup strip covers every variable a real `cargo run`
     /// added to xtask's environment — see `xtask::run_injected_env`. Run it as
     /// `cargo run --package xtask -- verify-run-injected-env ...`, not through
@@ -625,6 +646,14 @@ pub fn dispatch(cli: Cli) -> Result<()> {
         Command::VerifyGlobalNetStateExecuted { expected, junits } => {
             global_net_state_conformance::verify_executed(&repo_root()?, &expected, &junits)
         }
+        Command::VerifyJourneys { results, tag } => {
+            journeys::verify(&repo_root()?, &results, tag.as_deref().filter(|tag| !tag.is_empty()))
+        }
+        Command::JourneyIds => journeys::print_ids(&repo_root()?),
+        Command::BundledPlugins => {
+            println!("{}", render_bundled_plugins()?);
+            Ok(())
+        }
         Command::VerifyRunInjectedEnv { parent_env_names } => {
             run_injected_env::verify(&repo_root()?.join(parent_env_names))
         }
@@ -640,6 +669,25 @@ pub fn render_bindir_names(os: manifest::Os, bundle: bool) -> String {
         false => bindir::bindir_dest_names(os),
     };
     serde_json::to_string(&names).expect("Vec<String> serializes")
+}
+
+/// Serialize, for `cargo xtask bundled-plugins`, each plugin binary a build ships ([`bindir::plugin_sidecar_names`])
+/// with the one name a person picks it by ([`hole_common::plugin::user_visible_plugin_names`]).
+pub fn render_bundled_plugins() -> Result<String> {
+    let mut out = Vec::new();
+    for &binary in bindir::plugin_sidecar_names() {
+        let names: Vec<&str> = hole_common::plugin::user_visible_plugin_names()
+            .filter(|name| hole_common::plugin::lookup(name).is_some_and(|p| p.binary_name == binary))
+            .collect();
+        let [name] = names[..] else {
+            anyhow::bail!(
+                "plugin binary {binary} has {} user-visible names, not one: {names:?}",
+                names.len()
+            );
+        };
+        out.push(serde_json::json!({ "name": name, "binary": binary }));
+    }
+    Ok(serde_json::to_string(&out).expect("JSON values serialize"))
 }
 
 pub fn run_stage(profile: Profile, out_dir: &Path) -> Result<()> {

@@ -127,9 +127,10 @@ of a Hole whose MSI is 0.7.1 or earlier still leaves these files, whatever versi
 ### The install, E2E and uninstall run
 
 CI's installer lane installs the MSI, drives the installed app through WebDriver, uninstalls it and checks nothing is
-left. It also upgrades over a second MSI linked from the same staged files. Both uninstall paths meet a running
-`HoleBridge` service, so the harness passes `MSIRESTARTMANAGERCONTROL=Disable` (under `/quiet`, Restart Manager would
-otherwise stop the service first); for the upgrade's nested removal it writes the property into the second MSI itself,
+left; the [journey table](#the-journey-table) says how its tests join the journeys a `hole` release needs. It also upgrades over a
+second MSI linked from the same staged files. Both uninstall paths meet a running `HoleBridge` service, so the
+harness passes `MSIRESTARTMANAGERCONTROL=Disable` (under `/quiet`, Restart Manager would otherwise stop the service
+first); for the upgrade's nested removal it writes the property into the second MSI itself,
 because the removal ignores the outer command line. The proof is a `stop wait: sending Stop` record with a `Running`
 look in `C:\ProgramData\hole\logs\gui-cli.log`, gained during the `msiexec` call and, for the upgrade, written by
 the old product's uninstall, not the new product's install. The upgrade then uninstalls on the shipped default and
@@ -152,14 +153,15 @@ test process, which the socket's Administrators entry admits whatever the bridge
 installed `hole.exe` from a child that `gsudo` de-elevated, whose token was made before the install and so carries no
 `hole` group. It connects to the server with no plugin, restarts the `HoleBridge` service, connects again, and does
 both once more. A second test takes the user out of the group, restarts the service, checks that the user is now
-refused, runs an elevated `hole bridge grant-access` and connects with no further restart. Each fails before its first
-connect when the child still holds Administrators, already carries the group,
-or is not the user the installer added. The child cannot read pytest's own temporary folder, so its files are in
-`member\<test name>\` under the log folder. A failure also says how the child's own connect to the bridge's socket went:
-`hole` can exit before its own error text reaches a pipe.
+refused, runs an elevated `hole bridge grant-access` and connects with no further restart. A third puts a member into
+`hole` whose account does not exist, as a deleted domain account leaves one, restarts the service, and checks that the
+bridge's log lists that member and that the user still connects. Each fails before its first connect when the child
+still holds Administrators, already carries the group, or is not the user the installer added. The child cannot read
+pytest's own temporary folder, so its files are in `member\<test name>\` under the log folder. A failure also says how
+the child's own connect to the bridge's socket went: `hole` can exit before its own error text reaches a pipe.
 
 Another install starts a full tunnel, the default of `hole proxy start`, as that same user
-({src}`msi-installer/tests/installed/test_full_tunnel.py`), once for a server behind each bundled plugin and once for a
+({src}`msi-installer/tests/installed/test_full_tunnel.py`), once for a server behind each plugin `cargo xtask bundled-plugins` lists and once for a
 server with no plugin. The server runs on the test machine, so it dials out of the machine's default interface instead of
 the routing table, which the tunnel now owns, and its sockets are bound to that interface's own IPv4 address. While the
 module runs, the `HoleBridge` service's `Environment` value holds `RUST_LOG=info,yamux=debug` and the service is
@@ -373,4 +375,38 @@ tunnel's routes win the table those dials fail with `ENETUNREACH`. The case adds
 if it added it. That route also changes what the product's own interface-bound sockets see
 ([#1414](https://github.com/bindreams/hole/issues/1414)); a macOS journey of a Bypass rule must run without it.
 It is meant for CI: it needs passwordless `sudo`, refuses to run over an existing install, and expects `hole-dmg` to
-have built the app and `cargo build -p plugin-e2e --example ss_plugin_server` to have built the test's server.
+have built the app and `cargo build -p plugin-e2e --example ss_plugin_server` to have built the test's server. The
+[journey table](#the-journey-table) says how its tests join the journeys a `hole` release needs.
+
+## The journey table
+
+{src}`tests/installed/journeys.yaml` lists the journeys a `hole` release must have a test for: things a person does with
+the installed product, each an `id` and what the person `does`. Its `installs` entry for each platform a release ships
+for says how that platform's lane installs the product where a person would not, and names the issue that tracks it.
+The table's reader refuses a repeated key or id, a merge key, a custom tag, an unknown key, an `id` that is not
+lowercase letters, digits and hyphens, an empty `does` or `installs` text, and an `installs` that does not name exactly
+those platforms; a table it refuses fails the collection of both lanes.
+
+A test joins a journey with a marker, once for each journey it runs:
+
+```python
+@pytest.mark.journey("connect-full-tunnel", differs="Starts the tunnel with `hole proxy start`, not with the Connect button (bindreams/hole#1384)")
+def test_installed_full_tunnel_carries_a_page(...): ...
+```
+
+`differs` says how the test differs from what the person does beyond the install, and names the issue that tracks it;
+`differs=""` when nothing does. Both lanes load the marker from {src}`tests/installed/journey_marker.py`, which fails the
+run at collection, before anything is installed, on any marker in the folder, selected or not, that does not hold
+exactly one id the table holds and a `differs` text. When a marked test passes, not as an expected failure, the marker
+writes the journey's id and `differs` into the lane's JUnit file in `target/journeys/`.
+
+`cargo xtask verify-journeys` runs in CI on each leg whose installed lane passed, and reads every `*.xml` file in
+`target/journeys/`. It prints each journey with the
+tests that passed it on that platform and their `differs` texts, or `none`, and fails when a test names a journey the
+table does not hold. In a draft release of `hole` it also fails on a journey that no test passed on that platform, so
+the leg's `release-upload` step does not run until the journey has a test there. Its output in any pull request's run
+lists the journeys that would fail a release.
+
+To add a journey, add its `id` and `does` to the table. To give a journey a test on a platform, mark the test. Both lanes
+run every test of their folder that carries the lane's marker (`system_wide` on Windows, `install_e2e` on macOS), so a
+new test file named `test_*.py` runs with no change to {src}`build.yaml`.

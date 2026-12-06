@@ -322,8 +322,7 @@ fn repo_manifest() -> Manifest {
 
 fn row(os: &str, arch: &str, asset: &str, assets: &[&str]) -> PlatformAssets {
     PlatformAssets {
-        os: os.into(),
-        arch: arch.into(),
+        platform: Platform::new(os.parse().unwrap(), arch.parse().unwrap()),
         asset: asset.into(),
         assets: assets.iter().map(|s| s.to_string()).collect(),
     }

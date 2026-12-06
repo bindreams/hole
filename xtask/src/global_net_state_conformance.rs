@@ -52,10 +52,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, ensure, Context, Result};
-use roxmltree::Document;
 use serde::{Deserialize, Serialize};
 
 use crate::ci_coverage;
+use crate::junit::{absolutize, junit_testcases};
 use crate::manifest::Manifest;
 use crate::skuld_label_coverage::{run_nextest_list, to_list_command};
 
@@ -363,27 +363,17 @@ pub(crate) fn verify_with(
 /// the nextest version pinned by this repo, a test that did not run is simply
 /// ABSENT from the report rather than present with a `<skipped>` child —
 /// confirmed for both filter exclusion and fail-fast cancellation, so absence
-/// is the signal [`set_missing`] actually keys on. The `<skipped>`-child
-/// branch below is not reachable today; it is kept forward-defensive against
+/// is the signal [`set_missing`] actually keys on. [`crate::junit::Outcome::Skipped`] is
+/// not reachable from nextest today; it is kept forward-defensive against
 /// a JUnit producer that does emit them, not attributed to any nextest
 /// config key — `[profile.default.junit].report-skipped` is not one; nextest
 /// rejects it as an unrecognized key.
 pub(crate) fn junit_executed_tests(xml: &str) -> Result<BTreeMap<String, BTreeSet<String>>> {
-    let doc = Document::parse(xml).context("parsing JUnit XML report")?;
-
     let mut out: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for node in doc.descendants().filter(|n| n.has_tag_name("testcase")) {
-        let classname = node
-            .attribute("classname")
-            .context("JUnit report has a <testcase> with no classname attribute")?;
-        let name = node
-            .attribute("name")
-            .context("JUnit report has a <testcase> with no name attribute")?;
-        let skipped = node.children().any(|c| c.is_element() && c.has_tag_name("skipped"));
-        if skipped {
-            continue;
+    for case in junit_testcases(xml)? {
+        if case.outcome.ran() {
+            out.entry(case.classname).or_default().insert(case.name);
         }
-        out.entry(classname.to_string()).or_default().insert(name.to_string());
     }
     Ok(out)
 }
@@ -436,15 +426,6 @@ pub(crate) struct Expectation {
     pub job: String,
     /// Per binary-id, the test names the group contains.
     pub tests: BTreeMap<String, BTreeSet<String>>,
-}
-
-/// `path` if absolute, else resolved against `repo_root`.
-fn absolutize(repo_root: &Path, path: &Path) -> PathBuf {
-    if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        repo_root.join(path)
-    }
 }
 
 pub(crate) fn write_expectation(path: &Path, expectation: &Expectation) -> Result<()> {
