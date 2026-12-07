@@ -117,13 +117,16 @@ the ICMPv6 message. Only a query, a message that asks for a reply, reaches the r
 Nothing is written back for a dropped packet. An answer longer than the TUN's MTU is fragmented to it on the way back.
 
 `HoleRouter::dispatch_icmp` decides a query as it decides a UDP flow, on the destination address alone: a query carries
-no name, so a domain rule never matches it. The [cascade](#the-cascade) then gives the answer:
+no name, so a domain rule never matches it. The [cascade](#the-cascade) then gives the answer, named as in
+[RFC 792](https://www.rfc-editor.org/rfc/rfc792) and [RFC 1812, section
+5.2.7.1](https://www.rfc-editor.org/rfc/rfc1812#section-5.2.7.1) for ICMP and
+[RFC 4443, section 3.1](https://www.rfc-editor.org/rfc/rfc4443#section-3.1) for ICMPv6:
 
 | Decision                                                  | Answer to an ICMP query (type/code)                                       | Answer to an ICMPv6 query (type/code)                                                     |
 | --------------------------------------------------------- | ------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
-| `Block`                                                   | Destination Unreachable, Communication Administratively Prohibited (3/13) | Destination Unreachable, Communication with Destination Administratively Prohibited (1/1) |
-| `Proxy`                                                   | Destination Unreachable, Protocol Unreachable (3/2)                       | Destination Unreachable, No Route to Destination (1/0)                                    |
-| `Bypass` to an IPv6 address, and the upstream has no IPv6 | Does not occur                                                            | Destination Unreachable, No Route to Destination (1/0)                                    |
+| `Block`                                                   | Destination Unreachable, Communication Administratively Prohibited (3/13) | Destination Unreachable, Communication with destination administratively prohibited (1/1) |
+| `Proxy`                                                   | Destination Unreachable, Protocol Unreachable (3/2)                       | Destination Unreachable, No route to destination (1/0)                                    |
+| `Bypass` to an IPv6 address, and the upstream has no IPv6 | Does not occur                                                            | Destination Unreachable, No route to destination (1/0)                                    |
 | `Bypass`                                                  | The destination's reply or a router's error, through `BypassPinger`       | The destination's reply or a router's error, through `BypassPinger`                       |
 
 A rule block is a refusal: Hole could carry the query and a rule says it will not, which is what Administratively
