@@ -65,23 +65,29 @@ func ApplyECH(c *Config, config *tls.Config) error {
 
 // PrefetchECH makes the first ECH lookup for c, the only one a dial waits on, so
 // it runs before the tunnel's routes exist. Under ech=always an answer with no
-// config is an error too: no dial could succeed. A no-op unless c looks up ECH
-// over DoH for a domain.
+// config is an error too, as is a configured name that is not a domain: no dial
+// could succeed. A no-op unless c looks up ECH over DoH for a domain.
 func PrefetchECH(c *Config) error {
 	if len(c.EchConfig) > 0 || c.Ech_DOHserver == "" {
 		return nil
 	}
 	domain := echCacheDomain(c.EchQueryDomain, c.parseServerName())
 	if domain == "" {
+		// With no name configured, each dial takes it from its destination, unknown here.
+		if c.RequireEch && (c.EchQueryDomain != "" || c.parseServerName() != "") {
+			return newError("the server name is not a domain, so ech=always cannot look up an ECH config")
+		}
 		return nil
 	}
-	// Refreshes then dial fresh, through the routes, not over this connection.
-	defer dohClient.CloseIdleConnections()
-	config, err := QueryRecord(domain, c.Ech_DOHserver)
-	if err != nil {
-		return err
+	// Its own client, so refreshes on dohClient dial through the routes, never over
+	// this connection.
+	client := newDoHClient()
+	defer client.CloseIdleConnections()
+	res := <-startLookup(domain, c.Ech_DOHserver, client)
+	if res.Err != nil {
+		return res.Err
 	}
-	if c.RequireEch && len(config) == 0 {
+	if config := res.Val.([]byte); c.RequireEch && len(config) == 0 {
 		return newError("the server's domain publishes no ECH config, which ech=always requires")
 	}
 	return nil
@@ -93,8 +99,8 @@ func PrefetchECH(c *Config) error {
 // used, so the write keys identically to a future ApplyECH lookup. No-op on empty
 // configs. retry_configs with no keyable domain (IP SNI, no EchQueryDomain) leaves
 // a debug breadcrumb and writes nothing. Only an entry holding a config is
-// updated, an expired one included since it is still served, and it keeps its
-// times: the DNS record's TTL is the only lifetime source.
+// updated, one due for refresh included since it is still served, and it keeps
+// its refresh point: the DNS record's TTL is the only lifetime source.
 func RefreshECHCache(c *Config, serverName string, retryConfigs []byte) {
 	if len(retryConfigs) == 0 {
 		return
@@ -122,10 +128,9 @@ func RefreshECHCache(c *Config, serverName string, retryConfigs []byte) {
 // record is a cached echAnswer; an empty record means the domain publishes no
 // ECH config. From refresh on (half the TTL, RFC 2131's T1) a dial starts a new
 // lookup and is served this answer meanwhile, expired or not. A failed first
-// lookup leaves a marker: empty, with zero times.
+// lookup leaves a marker: empty, with a zero refresh point.
 type record struct {
 	record  []byte
-	expire  time.Time
 	refresh time.Time
 }
 
@@ -136,9 +141,14 @@ var (
 	// echLookups makes concurrent dials for one domain share a DoH lookup.
 	echLookups singleflight.Group
 
-	// dohClient is shared so queries reuse its connections. The timeout bounds a
-	// resolver that never answers.
-	dohClient = &http.Client{
+	// dohClient is shared so queries reuse its connections.
+	dohClient = newDoHClient()
+)
+
+// newDoHClient builds a DoH client. The timeout bounds a resolver that never
+// answers.
+func newDoHClient() *http.Client {
+	return &http.Client{
 		Timeout: 5 * time.Second,
 		Transport: &http.Transport{
 			IdleConnTimeout:   90 * time.Second,
@@ -152,7 +162,7 @@ var (
 			},
 		},
 	}
-)
+}
 
 type lookupResult = singleflight.Result
 
@@ -170,11 +180,11 @@ func cachedEntry(domain string) (record, bool) {
 func QueryRecord(domain string, server string) ([]byte, error) {
 	if rec, found := cachedEntry(domain); found {
 		if !time.Now().Before(rec.refresh) {
-			startLookup(domain, server)
+			startLookup(domain, server, dohClient)
 		}
 		return rec.record, nil
 	}
-	res := <-startLookup(domain, server)
+	res := <-startLookup(domain, server, dohClient)
 	if res.Err != nil {
 		return nil, res.Err
 	}
@@ -184,13 +194,13 @@ func QueryRecord(domain string, server string) ([]byte, error) {
 // startLookup starts a DoH lookup for domain, or joins the one in flight, and
 // caches its answer for the answer's TTL. A failure keeps the last answer, or
 // leaves a marker when there is none.
-func startLookup(domain string, server string) <-chan lookupResult {
+func startLookup(domain string, server string, client *http.Client) <-chan lookupResult {
 	return echLookups.DoChan(domain, func() (interface{}, error) {
 		if rec, found := cachedEntry(domain); found && time.Now().Before(rec.refresh) {
 			return rec.record, nil
 		}
 		newError("Trying to query ECH config for domain: ", domain, " with ECH server: ", server).AtDebug().WriteToLog()
-		answer, err := dohQuery(server, domain)
+		answer, err := dohQuery(client, server, domain)
 		now := time.Now()
 		mutex.Lock()
 		defer mutex.Unlock()
@@ -200,7 +210,7 @@ func startLookup(domain string, server string) <-chan lookupResult {
 			}
 			return nil, err
 		}
-		dnsCache[domain] = record{record: answer.config, expire: now.Add(answer.ttl), refresh: now.Add(answer.ttl / 2)}
+		dnsCache[domain] = record{record: answer.config, refresh: now.Add(answer.ttl / 2)}
 		return answer.config, nil
 	})
 }
@@ -212,7 +222,7 @@ type echAnswer struct {
 	ttl    time.Duration
 }
 
-func dohQuery(server string, domain string) (echAnswer, error) {
+func dohQuery(client *http.Client, server string, domain string) (echAnswer, error) {
 	m := new(dns.Msg)
 	m.SetQuestion(dns.Fqdn(domain), dns.TypeHTTPS)
 	m.Id = 0
@@ -225,7 +235,7 @@ func dohQuery(server string, domain string) (echAnswer, error) {
 		return echAnswer{}, err
 	}
 	req.Header.Set("Content-Type", "application/dns-message")
-	resp, err := dohClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return echAnswer{}, err
 	}
@@ -284,11 +294,15 @@ func parseECHAnswer(msg *dns.Msg, domain string, server string) (echAnswer, erro
 	haveHTTPS := false
 	for _, rr := range msg.Answer {
 		https, ok := rr.(*dns.HTTPS)
-		if !ok || dns.CanonicalName(https.Hdr.Name) != name || https.Priority == 0 {
+		if !ok || dns.CanonicalName(https.Hdr.Name) != name {
 			continue
 		}
 		haveHTTPS = true
 		ttl = min(ttl, rrTTL(https.Hdr.Ttl))
+		// An AliasMode record (priority 0) carries no ECH; its target is not followed.
+		if https.Priority == 0 {
+			continue
+		}
 		for _, v := range https.Value {
 			if ech, ok := v.(*dns.SVCBECHConfig); ok && (best == nil || https.Priority < bestPriority) {
 				best, bestPriority = ech, https.Priority

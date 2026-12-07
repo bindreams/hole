@@ -5,10 +5,13 @@ package tls
 
 import (
 	"bytes"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/miekg/dns"
+
+	"github.com/v2fly/v2ray-core/v5/common/log"
 )
 
 func hdr(name string, rrtype uint16, ttl uint32) dns.RR_Header {
@@ -46,10 +49,11 @@ func TestParseECHAnswer(t *testing.T) {
 	ech := []byte{0x00, 0x05, 0xfe, 0x0d}
 	other := []byte{0x00, 0x05, 0xfe, 0x0e}
 	cases := []struct {
-		desc       string
-		msg        *dns.Msg
-		wantConfig []byte
-		wantTTL    time.Duration
+		desc        string
+		msg         *dns.Msg
+		wantConfig  []byte
+		wantTTL     time.Duration
+		wantWarning bool
 	}{
 		{
 			desc:       "config, record TTL below the old floor",
@@ -88,6 +92,13 @@ func TestParseECHAnswer(t *testing.T) {
 			wantTTL: 120 * time.Second,
 		},
 		{
+			desc: "AliasMode HTTPS record is an answer without ech, with its TTL",
+			msg: answerMsg(dns.RcodeSuccess, []dns.RR{
+				&dns.HTTPS{SVCB: dns.SVCB{Hdr: hdr("server.example", dns.TypeHTTPS, 90), Priority: 0, Target: "pool.example."}},
+			}, nil),
+			wantTTL: 90 * time.Second,
+		},
+		{
 			desc:    "NODATA: SOA header TTL below its minimum",
 			msg:     answerMsg(dns.RcodeSuccess, nil, []dns.RR{soaRR("example", 2888, 3600)}),
 			wantTTL: 2888 * time.Second,
@@ -105,8 +116,9 @@ func TestParseECHAnswer(t *testing.T) {
 			wantTTL: 60 * time.Second,
 		},
 		{
-			desc: "NODATA without an SOA is not cacheable",
-			msg:  answerMsg(dns.RcodeSuccess, nil, nil),
+			desc:        "NODATA without an SOA is not cacheable",
+			msg:         answerMsg(dns.RcodeSuccess, nil, nil),
+			wantWarning: true,
 		},
 		{
 			desc:       "a TTL with the high bit set reads as zero",
@@ -128,6 +140,10 @@ func TestParseECHAnswer(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.desc, func(t *testing.T) {
+			var sink allLogs
+			log.RegisterHandler(&sink)
+			t.Cleanup(func() { log.RegisterHandler(discardInternalLog{}) })
+
 			got, err := parseECHAnswer(c.msg, "server.example", "https://resolver.test/dns-query")
 			if err != nil {
 				t.Fatalf("parseECHAnswer() error = %v", err)
@@ -137,6 +153,13 @@ func TestParseECHAnswer(t *testing.T) {
 			}
 			if got.ttl != c.wantTTL {
 				t.Fatalf("ttl = %v, want %v", got.ttl, c.wantTTL)
+			}
+			warned := false
+			for _, msg := range sink.all() {
+				warned = warned || strings.Contains(msg, "[Warning]")
+			}
+			if warned != c.wantWarning {
+				t.Fatalf("warning logged = %v, want %v; logs: %q", warned, c.wantWarning, sink.all())
 			}
 		})
 	}

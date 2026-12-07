@@ -623,3 +623,24 @@ func TestStartupECHLookupIsFatalOnlyUnderAlways(t *testing.T) {
 		})
 	}
 }
+
+// A stop that arrives during the startup ECH lookup ends startup, so a stopping
+// process never reports ready.
+func TestLookupUnlessStoppedStopsOnSignalDuringLookup(t *testing.T) {
+	stop := make(chan os.Signal, 1)
+	stopped, _ := lookupUnlessStopped(func() error {
+		stop <- os.Interrupt
+		return nil
+	}, stop)
+	if !stopped {
+		t.Fatal("a stop during the lookup must end startup")
+	}
+}
+
+func TestLookupUnlessStoppedReturnsTheLookupResult(t *testing.T) {
+	want := errors.New("lookup failed")
+	stopped, err := lookupUnlessStopped(func() error { return want }, make(chan os.Signal, 1))
+	if stopped || !errors.Is(err, want) {
+		t.Fatalf("lookupUnlessStopped() = %v, %v; want false, %v", stopped, err, want)
+	}
+}

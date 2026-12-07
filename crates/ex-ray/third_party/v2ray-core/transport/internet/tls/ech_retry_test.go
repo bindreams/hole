@@ -54,7 +54,7 @@ func TestEchCacheDomain(t *testing.T) {
 func TestRefreshECHCacheWithoutConfigWritesNothing(t *testing.T) {
 	cases := map[string]*record{
 		"absent":   nil,
-		"negative": {expire: time.Now().Add(time.Hour), refresh: time.Now().Add(time.Hour)},
+		"negative": {refresh: time.Now().Add(time.Hour)},
 		"marker":   {},
 	}
 	for desc, seed := range cases {
@@ -79,21 +79,21 @@ func TestRefreshECHCacheWithoutConfigWritesNothing(t *testing.T) {
 				}
 				return
 			}
-			if string(rec.record) != string(seed.record) || !rec.expire.Equal(seed.expire) || !rec.refresh.Equal(seed.refresh) {
+			if string(rec.record) != string(seed.record) || !rec.refresh.Equal(seed.refresh) {
 				t.Fatalf("entry = %+v, want unchanged %+v", rec, *seed)
 			}
 		})
 	}
 }
 
-// An entry holding a config takes the retry_configs and keeps its expiry and
-// refresh point EXACTLY, so the DoH-derived TTL is not clobbered. An expired entry
-// is updated too: it is still being served.
-func TestRefreshECHCachePreservesUnexpiredTTL(t *testing.T) {
+// An entry holding a config takes the retry_configs and keeps its refresh point
+// EXACTLY, so the DoH-derived TTL is not clobbered. An entry due for refresh is
+// updated too: it is still being served.
+func TestRefreshECHCacheKeepsRefreshPoint(t *testing.T) {
 	now := time.Now()
 	cases := map[string]record{
-		"live":    {record: []byte{0x01}, expire: now.Add(9999 * time.Hour), refresh: now.Add(5000 * time.Hour)},
-		"expired": {record: []byte{0x01}, expire: now.Add(-time.Hour), refresh: now.Add(-2 * time.Hour)},
+		"live":  {record: []byte{0x01}, refresh: now.Add(5000 * time.Hour)},
+		"stale": {record: []byte{0x01}, refresh: now.Add(-2 * time.Hour)},
 	}
 	for desc, seed := range cases {
 		t.Run(desc, func(t *testing.T) {
@@ -107,8 +107,8 @@ func TestRefreshECHCachePreservesUnexpiredTTL(t *testing.T) {
 			if string(rec.record) != string([]byte{0x02, 0x03}) {
 				t.Fatalf("bytes not refreshed: %v", rec.record)
 			}
-			if !rec.expire.Equal(seed.expire) || !rec.refresh.Equal(seed.refresh) {
-				t.Fatalf("times = %v, %v; want exactly the seeded %v, %v", rec.expire, rec.refresh, seed.expire, seed.refresh)
+			if !rec.refresh.Equal(seed.refresh) {
+				t.Fatalf("refresh point = %v, want exactly the seeded %v", rec.refresh, seed.refresh)
 			}
 		})
 	}

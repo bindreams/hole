@@ -204,6 +204,24 @@ func printVersion() {
 	fmt.Println("Yet another SIP003 plugin for shadowsocks")
 }
 
+// lookupUnlessStopped runs lookup, returning early with stopped set when a signal
+// arrives on stop first. A signal pending when lookup returns also counts.
+func lookupUnlessStopped(lookup func() error, stop <-chan os.Signal) (stopped bool, err error) {
+	done := make(chan error, 1)
+	go func() { done <- lookup() }()
+	select {
+	case <-stop:
+		return true, nil
+	case err := <-done:
+		select {
+		case <-stop:
+			return true, nil
+		default:
+			return false, err
+		}
+	}
+}
+
 func main() {
 	flag.Parse()
 
@@ -279,7 +297,11 @@ func main() {
 	// The first ECH lookup, the only one a dial waits on. The host routes traffic
 	// into the tunnel only after ready, so it reaches the resolver directly.
 	if clientTLS != nil {
-		if err := tls.PrefetchECH(clientTLS); err != nil {
+		stopped, err := lookupUnlessStopped(func() error { return tls.PrefetchECH(clientTLS) }, osSignals)
+		if stopped {
+			return
+		}
+		if err != nil {
 			logWarn("ECH lookup failed:", err.Error())
 			if clientTLS.RequireEch {
 				failFatal(errors.New("could not obtain the ECH config required by ech=always"))

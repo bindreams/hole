@@ -136,7 +136,7 @@ func assertBetween(t *testing.T, what string, got, before, after time.Time, d ti
 // shared means no lookup was in flight.
 func joinHeldLookup(t *testing.T, doh *fakeDoH, domain string) lookupResult {
 	t.Helper()
-	joined := startLookup(domain, doh.url)
+	joined := startLookup(domain, doh.url, dohClient)
 	doh.unhold()
 	res := <-joined
 	if !res.Shared {
@@ -169,7 +169,7 @@ func TestQueryRecordCachesNegativeAnswer(t *testing.T) {
 	if !found {
 		t.Fatal("negative answer must be cached")
 	}
-	assertBetween(t, "expiry", rec.expire, before, after, 300*time.Second)
+	assertBetween(t, "refresh point", rec.refresh, before, after, 150*time.Second)
 }
 
 func TestQueryRecordCachesPositiveForRecordTTL(t *testing.T) {
@@ -188,7 +188,6 @@ func TestQueryRecordCachesPositiveForRecordTTL(t *testing.T) {
 		t.Fatalf("config = %x, want %x", config, ech)
 	}
 	rec, _ := cachedEntry(domain)
-	assertBetween(t, "expiry", rec.expire, before, after, 30*time.Second)
 	assertBetween(t, "refresh point", rec.refresh, before, after, 15*time.Second)
 }
 
@@ -196,7 +195,7 @@ func TestQueryRecordBeforeRefreshPointMakesNoRequest(t *testing.T) {
 	const domain = "before-refresh.example"
 	cleanCache(t, domain)
 	now := time.Now()
-	seedEntry(domain, record{record: []byte{0x01}, expire: now.Add(time.Hour), refresh: now.Add(time.Hour)})
+	seedEntry(domain, record{record: []byte{0x01}, refresh: now.Add(time.Hour)})
 	doh := newFakeDoH(t, false, positiveReply(domain, 60, []byte{0x02}))
 
 	config, err := QueryRecord(domain, doh.url)
@@ -208,12 +207,12 @@ func TestQueryRecordBeforeRefreshPointMakesNoRequest(t *testing.T) {
 	}
 }
 
-// assertServesWhileRefreshing seeds an entry past its refresh point and checks
-// that QueryRecord returns it without waiting on the held refresh, which then
-// replaces it.
-func assertServesWhileRefreshing(t *testing.T, domain string, seed record) {
-	t.Helper()
+// An entry past its refresh point is returned without waiting on the held
+// refresh, which then replaces it.
+func TestQueryRecordServesWhileRefreshing(t *testing.T) {
+	const domain = "serve-while-refreshing.example"
 	cleanCache(t, domain)
+	seed := record{record: []byte{0x01}, refresh: time.Now().Add(-time.Second)}
 	seedEntry(domain, seed)
 	fresh := []byte{0x02}
 	doh := newFakeDoH(t, true, positiveReply(domain, 60, fresh))
@@ -233,23 +232,10 @@ func assertServesWhileRefreshing(t *testing.T, domain string, seed record) {
 	}
 }
 
-func TestQueryRecordRefreshesAheadOfExpiry(t *testing.T) {
-	now := time.Now()
-	assertServesWhileRefreshing(t, "refresh-ahead.example",
-		record{record: []byte{0x01}, expire: now.Add(time.Hour), refresh: now.Add(-time.Second)})
-}
-
-func TestQueryRecordServesExpiredWhileRefreshing(t *testing.T) {
-	now := time.Now()
-	assertServesWhileRefreshing(t, "serve-expired.example",
-		record{record: []byte{0x01}, expire: now.Add(-time.Second), refresh: now.Add(-2 * time.Second)})
-}
-
 func TestQueryRecordFailedRefreshKeepsLastAnswer(t *testing.T) {
 	const domain = "failed-refresh.example"
 	cleanCache(t, domain)
-	now := time.Now()
-	seed := record{record: []byte{0x01}, expire: now.Add(time.Hour), refresh: now.Add(-time.Second)}
+	seed := record{record: []byte{0x01}, refresh: time.Now().Add(-time.Second)}
 	seedEntry(domain, seed)
 	doh := newFakeDoH(t, true, func(*dns.Msg) *dns.Msg { return nil })
 
@@ -261,7 +247,7 @@ func TestQueryRecordFailedRefreshKeepsLastAnswer(t *testing.T) {
 		t.Fatal("the refresh must fail")
 	}
 	rec, _ := cachedEntry(domain)
-	if !bytes.Equal(rec.record, seed.record) || !rec.expire.Equal(seed.expire) || !rec.refresh.Equal(seed.refresh) {
+	if !bytes.Equal(rec.record, seed.record) || !rec.refresh.Equal(seed.refresh) {
 		t.Fatalf("entry = %+v, want unchanged %+v", rec, seed)
 	}
 }
@@ -306,7 +292,7 @@ func TestQueryRecordFailureIsNotANegativeAnswer(t *testing.T) {
 				t.Fatal("QueryRecord() must fail")
 			}
 			rec, found := cachedEntry(domain)
-			if !found || len(rec.record) != 0 || !rec.expire.IsZero() || !rec.refresh.IsZero() {
+			if !found || len(rec.record) != 0 || !rec.refresh.IsZero() {
 				t.Fatalf("entry = %+v (found %v), want a marker with zero times", rec, found)
 			}
 		})
@@ -319,9 +305,9 @@ func TestStartLookupSharesInFlight(t *testing.T) {
 	cleanCache(t, domain)
 	doh := newFakeDoH(t, true, positiveReply(domain, 60, []byte{0x04}))
 
-	first := startLookup(domain, doh.url)
+	first := startLookup(domain, doh.url, dohClient)
 	<-doh.arrived
-	second := startLookup(domain, doh.url)
+	second := startLookup(domain, doh.url, dohClient)
 	doh.unhold()
 
 	for _, ch := range []<-chan lookupResult{first, second} {
@@ -350,7 +336,7 @@ func TestQueryRecordZeroTTLIsStaleOnArrival(t *testing.T) {
 	}
 	after := time.Now()
 	rec, found := cachedEntry(domain)
-	if !found || rec.refresh.IsZero() || rec.refresh.After(after) || !rec.expire.Equal(rec.refresh) {
+	if !found || rec.refresh.IsZero() || rec.refresh.After(after) {
 		t.Fatalf("entry = %+v (found %v), want one stale on arrival", rec, found)
 	}
 
@@ -383,7 +369,7 @@ func TestQueryRecordNoSOAWarnsAndIsStaleOnArrival(t *testing.T) {
 		t.Fatalf("QueryRecord() = %x, %v; want no config, no error", config, err)
 	}
 	rec, found := cachedEntry(domain)
-	if !found || rec.refresh.IsZero() || rec.refresh.After(after) || !rec.expire.Equal(rec.refresh) {
+	if !found || rec.refresh.IsZero() || rec.refresh.After(after) {
 		t.Fatalf("entry = %+v (found %v), want one stale on arrival", rec, found)
 	}
 	for _, msg := range sink.all() {
