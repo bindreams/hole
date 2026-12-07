@@ -590,12 +590,12 @@ func TestListenAddrFatalDetailKeepsTheReason(t *testing.T) {
 // lookup name that is not a domain is a config error (23); a failed lookup exits 1.
 func TestStartupECHLookupIsFatalOnlyUnderAlways(t *testing.T) {
 	cases := []struct {
-		desc, ech, host, want string
-		wantExit              int
+		desc, ech, host, want, wantDetail string
+		wantExit                          int
 	}{
-		{"always, unreachable resolver", "always", "example.com", "fatal", 1},
-		{"always, host not a domain", "always", "127.0.0.1", "fatal", 23},
-		{"auto, unreachable resolver", "auto", "example.com", "ready", 0},
+		{"always, unreachable resolver", "always", "example.com", "fatal", "could not obtain the ECH config required by ech=always", 1},
+		{"always, host not a domain", "always", "127.0.0.1", "fatal", "ech=always needs the server name (host) to be a domain", 23},
+		{"auto, unreachable resolver", "auto", "example.com", "ready", "", 0},
 	}
 	for _, c := range cases {
 		t.Run(c.desc, func(t *testing.T) {
@@ -621,8 +621,8 @@ func TestStartupECHLookupIsFatalOnlyUnderAlways(t *testing.T) {
 				if c.want != "fatal" {
 					return
 				}
-				if detail := terminal["detail"]; detail != "could not obtain the ECH config required by ech=always" {
-					t.Errorf("fatal detail = %q", detail)
+				if detail := terminal["detail"]; detail != c.wantDetail {
+					t.Errorf("fatal detail = %q, want %q", detail, c.wantDetail)
 				}
 				if exitCode != c.wantExit {
 					t.Errorf("exit code = %d, want %d", exitCode, c.wantExit)

@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"math"
 	"net/http"
@@ -65,7 +66,7 @@ func ApplyECH(c *Config, config *tls.Config) error {
 
 // ErrECHLookupNameNotADomain is PrefetchECH's error under ech=always when the
 // configured lookup name is not a domain: a config error, unlike a failed lookup.
-var ErrECHLookupNameNotADomain = newError("the ECH lookup name (the ECH query domain, else the server name) is not a domain, so ech=always cannot look up an ECH config")
+var ErrECHLookupNameNotADomain = errors.New("the ECH lookup name (the ECH query domain, else the server name) is not a domain, so ech=always cannot look up an ECH config")
 
 // PrefetchECH makes the first ECH lookup for c, the only one a dial waits on, so
 // it runs before the tunnel's routes exist. Under ech=always an answer with no

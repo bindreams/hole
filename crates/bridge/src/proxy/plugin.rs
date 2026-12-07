@@ -665,15 +665,16 @@ pub(crate) fn derive_ech_doh(
 /// against the vendored Go source by text.
 const EX_RAY_DEFAULT_HOST: &str = "cloudfront.com";
 
-/// Whether ex-ray's config build would REJECT this segment set outright: the plugin then exits before it dials
-/// anything, ECH-config fetch included. Mirrors `parseOptsIntoFlags` (options.go, main.go), `registerTCPKeepAlive`
-/// and `generateConfig` (config.go), `core.New` and main.go's startup ECH lookup, checking in ex-ray's own order. Returns the first rejecting key;
-/// among segments sharing a key the first wins, as `Args.Get` does.
+/// Whether ex-ray would refuse to start with this segment set, so it never reports ready or dials: its config build
+/// rejects it, or under ech=always its startup ECH lookup name is not a domain. Mirrors `parseOptsIntoFlags`
+/// (options.go, main.go), `registerTCPKeepAlive` and `generateConfig` (config.go), `core.New` and main.go's startup
+/// ECH lookup, checking in ex-ray's own order. Returns the first rejecting key; among segments sharing a key the first
+/// wins, as `Args.Get` does.
 ///
 /// Not modelled (reasons: the ECH-config reachability gate in docs/contributing/architecture/kill-switch.md):
 /// - `loglevel`: `inject_plugin_directives` always replaces it.
 /// - `cert`/`certRaw`/`key` content: needs file I/O; only presence without TLS is checked.
-/// - Whether a `server`-mode listener performs the ECH fetch at all.
+/// - Whether a `server`-mode listener fetches ECH configs while serving. Its startup makes no ECH lookup.
 fn ex_ray_fatal_config_error(
     segments: &[garter::OptionSegment<'_>],
     ech_doh: Option<&crate::dns::ech::EchDoh>,
@@ -3011,9 +3012,12 @@ mod inject_tests {
 
         assert!(
             main_source.contains("errors.Is(err, tls.ErrECHLookupNameNotADomain)")
-                && source.contains("tlsConfig := &tls.Config{ServerName: *host}"),
+                && source.contains("tlsConfig := &tls.Config{ServerName: *host}")
+                && !source.contains("EchQueryDomain")
+                && !source.contains("EchConfig"),
             "ex_ray_fatal_config_error's ech=always lookup-name check no longer matches main.go's startup \
-             ECH lookup or config.go's server name — update the check to the vendored source"
+             ECH lookup, or config.go sets an ECH lookup name or config of its own — update the check \
+             to the vendored source"
         );
 
         let ech_source = include_str!("../../../ex-ray/third_party/v2ray-core/transport/internet/tls/config.go");
