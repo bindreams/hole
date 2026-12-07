@@ -134,6 +134,7 @@ overrides:
   - {name: github.com/v2fly/v2ray-core/v5, ecosystem: go, version: v5.52.0, license: MIT}
   - {name: golang.org/x/crypto, ecosystem: go, version: v0.53.0, license: BSD-3-Clause}
   - {name: golang.org/x/net, ecosystem: go, version: v0.56.0, license: BSD-3-Clause}
+  - {name: golang.org/x/sync, ecosystem: go, version: v0.21.0, license: BSD-3-Clause}
   - {name: golang.org/x/sys, ecosystem: go, version: v0.49.0, license: BSD-3-Clause}
   - {name: golang.org/x/text, ecosystem: go, version: v0.38.0, license: BSD-3-Clause}
   - {name: google.golang.org/protobuf, ecosystem: go, version: v1.36.12, license: BSD-3-Clause}
