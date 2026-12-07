@@ -58,8 +58,9 @@ A server can rotate its ECH key, and a CDN may do it often: Cloudflare rotated t
 (`retry_configs` in [RFC 9849](https://www.rfc-editor.org/rfc/rfc9849)). ex-ray retries once with them and updates its
 cache, so a rotation costs one extra handshake.
 
-ex-ray keeps a fetched config for at least 600 seconds, whatever lifetime the DNS record carries. A server that rotates
-more often leaves the client with a stale config for part of each interval, and each such stretch costs one rejected
+ex-ray looks the config up again once half the DNS record's TTL has passed
+([details](../how-it-works/ech-and-doh.md#how-long-ex-ray-keeps-an-ech-config)). A server that rotates its key more
+often leaves the client with a stale config for part of each interval, and each such stretch costs one rejected
 handshake and its retry, not a failed connection.
 
 ## ClientHello fingerprint

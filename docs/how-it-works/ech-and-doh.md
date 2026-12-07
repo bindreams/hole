@@ -100,8 +100,9 @@ keeps using the last answer, past its TTL if need be, and tries again with each 
 
 In December 2026, Cloudflare's and Google's resolvers sent the SOA record with a negative answer.
 
-ex-ray does not follow an HTTPS record in alias form (priority 0) to its target, so a domain that publishes its ECH
-config only behind an alias reads as publishing none ([#1460](https://github.com/bindreams/hole/issues/1460)).
+An answer that holds an HTTPS record in alias form (priority 0) reads as publishing no ECH config: ex-ray ignores the
+other HTTPS records beside it, as RFC 9460 requires, and does not follow the alias to its target
+([#1460](https://github.com/bindreams/hole/issues/1460)).
 
 ```{dropdown} Where in the code
 The server lookup: {src}`crates/bridge/src/dns/bootstrap.rs`. The ECH resolver choice:
