@@ -166,6 +166,10 @@ impl Drop for Pending {
     }
 }
 
+/// DIAG: binds the next raw sockets to this address instead of the unspecified one.
+#[cfg(all(test, target_os = "windows"))]
+static DIAG_BIND: Mutex<Option<IpAddr>> = Mutex::new(None);
+
 /// One raw socket bound to the upstream interface, and the queries in flight on it.
 struct RawSocket {
     /// tokio's datagram I/O drives any datagram socket, a raw one included.
@@ -191,7 +195,17 @@ impl RawSocket {
             bind_to_interface_v4(&socket, iface_index)?;
             socket
         };
-        platform::bind_local(&socket, v6)?;
+        #[cfg(all(test, target_os = "windows"))]
+        let diag_bind = *lock(&DIAG_BIND);
+        #[cfg(not(all(test, target_os = "windows")))]
+        let diag_bind: Option<IpAddr> = None;
+        match diag_bind {
+            Some(address) => {
+                tracing::debug!(%address, "DIAG pinger socket bound to an address");
+                socket.bind(&SockAddr::from(SocketAddr::new(address, 0)))?;
+            }
+            None => platform::bind_local(&socket, v6)?,
+        }
         Self::over(socket, iface_index, v6, stop)
     }
 

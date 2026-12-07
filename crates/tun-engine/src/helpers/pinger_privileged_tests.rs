@@ -231,69 +231,130 @@ fn through_a_tun_standing_in_for_the_upstream<G>(behind: &Behind, engage: impl F
     let held = engage(&rt);
 
     let cancel = CancellationToken::new();
-    let pinger = BypassPinger::new(iface_index, cancel.clone());
-    rt.block_on(async {
+    let mut first = None;
+    for phase in diag::PHASES {
         #[cfg(target_os = "windows")]
-        let diag = diag::Listener::open(behind.peer.is_ipv6());
-        let query = echo(behind.peer, 1, &rand::random::<[u8; 16]>());
-        let (answer, ()) = tokio::join!(pinger.forward(&query), async {
-            let sent = read_sent_query(&tun, &query, behind.source).await;
-            let mut reply = sent.query.message.clone();
-            reply[0] = behind.echo_reply;
-            let packet = build_reply(&sent.frame, &reply).expect("HARNESS: frame the reply");
-            tun.send(&packet).await.expect("HARNESS: write the reply into the TUN");
+        let _allow = phase.allow_inbound_icmp(behind.peer.is_ipv6());
+        #[cfg(target_os = "windows")]
+        let _bind = phase.bind_pinger(behind.source);
+        let phase_cancel = cancel.child_token();
+        let pinger = BypassPinger::new(iface_index, phase_cancel.clone());
+        let legs = rt.block_on(async {
+            #[cfg(target_os = "windows")]
+            let observers = diag::Observers::open(behind.peer.is_ipv6(), behind.source);
+            let legs = legs(&pinger, &tun, behind).await;
+            #[cfg(target_os = "windows")]
+            observers.report(phase, &legs).await;
+            legs
         });
-        let answer = answer.expect("the pinger must send the echo and hear back");
-        let IcmpAnswer::Reply { message } = answer else {
-            panic!("the peer's reply, read as arriving on the upstream TUN, must answer the query, got {answer:?}");
-        };
-        assert_eq!(message[0], behind.echo_reply, "an echo reply");
-        assert_eq!(
-            message[4..],
-            query.message[4..],
-            "the host's identifier and sequence number, and the payload"
+        phase_cancel.cancel();
+        eprintln!(
+            "[DIAG] {phase:?}: the echo leg answered {:?}; the error leg answered {:?}",
+            legs.reply, legs.error
         );
+        #[cfg(target_os = "windows")]
+        diag::netevents(phase, &[behind.peer, behind.router]);
+        first.get_or_insert(legs);
+    }
+    let legs = first.expect("DIAG: at least one phase");
 
-        #[cfg(target_os = "windows")]
-        diag.mark("--- error leg ---");
-        let query = echo(behind.peer, 2, &rand::random::<[u8; 16]>());
-        let (answer, ()) = tokio::join!(pinger.forward(&query), async {
-            let sent = read_sent_query(&tun, &query, behind.source).await;
-            let packet = build_icmp_error(behind.router, &sent.frame, behind.time_exceeded, 0, 0)
-                .expect("HARNESS: frame the Time Exceeded");
-            eprintln!("[DIAG] the query as sent: {}", diag::frame(&sent.frame));
-            eprintln!("[DIAG] the Time Exceeded written: {}", diag::frame(&packet));
-            tun.send(&packet)
-                .await
-                .expect("HARNESS: write the Time Exceeded into the TUN");
-        });
-        let answer = answer.expect("the pinger must send the echo and hear back");
-        eprintln!("[DIAG] the pinger answered {answer:?}");
-        #[cfg(target_os = "windows")]
-        {
-            diag.finish().await;
-            diag::firewall(&alias, behind.router);
-        }
-        assert_eq!(
-            answer,
-            IcmpAnswer::Relayed {
-                from: behind.router,
-                error: RemoteError::TimeExceededInTransit
-            },
-            "the router's Time Exceeded must reach the pinger"
-        );
-    });
+    let answer = legs.reply.expect("the pinger must send the echo and hear back");
+    let IcmpAnswer::Reply { message } = answer else {
+        panic!("the peer's reply, read as arriving on the upstream TUN, must answer the query, got {answer:?}");
+    };
+    assert_eq!(message[0], behind.echo_reply, "an echo reply");
+    assert_eq!(
+        message[4..],
+        legs.reply_query.message[4..],
+        "the host's identifier and sequence number, and the payload"
+    );
+    assert_eq!(
+        legs.error.expect("the pinger must send the echo and hear back"),
+        IcmpAnswer::Relayed {
+            from: behind.router,
+            error: RemoteError::TimeExceededInTransit
+        },
+        "the router's Time Exceeded must reach the pinger"
+    );
     cancel.cancel();
     drop(held);
+}
+
+/// DIAG: one pass of both legs.
+struct Legs {
+    reply_query: IcmpQuery,
+    reply: std::io::Result<IcmpAnswer>,
+    error: std::io::Result<IcmpAnswer>,
+    /// The ICMP messages written into the TUN: the echo reply's, then the Time Exceeded's.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    written: [Vec<u8>; 2],
+}
+
+/// DIAG: the echo leg (the peer's reply), then the error leg (the router's Time Exceeded), through `pinger`.
+async fn legs(pinger: &BypassPinger, tun: &tun::AsyncDevice, behind: &Behind) -> Legs {
+    let reply_query = echo(behind.peer, 1, &rand::random::<[u8; 16]>());
+    let (reply, reply_written) = tokio::join!(pinger.forward(&reply_query), async {
+        let sent = read_sent_query(tun, &reply_query, behind.source).await;
+        let mut reply = sent.query.message.clone();
+        reply[0] = behind.echo_reply;
+        let packet = build_reply(&sent.frame, &reply).expect("HARNESS: frame the reply");
+        tun.send(&packet).await.expect("HARNESS: write the reply into the TUN");
+        diag::icmp_of(&packet)
+    });
+
+    let query = echo(behind.peer, 2, &rand::random::<[u8; 16]>());
+    let (error, error_written) = tokio::join!(pinger.forward(&query), async {
+        let sent = read_sent_query(tun, &query, behind.source).await;
+        let packet = build_icmp_error(behind.router, &sent.frame, behind.time_exceeded, 0, 0)
+            .expect("HARNESS: frame the Time Exceeded");
+        eprintln!("[DIAG] the query as sent: {}", diag::frame(&sent.frame));
+        eprintln!("[DIAG] the Time Exceeded written: {}", diag::frame(&packet));
+        tun.send(&packet)
+            .await
+            .expect("HARNESS: write the Time Exceeded into the TUN");
+        diag::icmp_of(&packet)
+    });
+    Legs {
+        reply_query,
+        reply,
+        error,
+        written: [reply_written, error_written],
+    }
 }
 
 /// DIAG (temporary): what reaches the host when the router's Time Exceeded does not reach the pinger.
 mod diag {
     use smoltcp::wire::{Icmpv4Packet, Icmpv6Packet, Ipv4Packet, Ipv6Packet};
 
+    /// The conditions each pass of the legs runs under; the first is the shipped one, and the test asserts on it.
+    #[derive(Debug, Clone, Copy)]
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(super) enum Phase {
+        AsShipped,
+        PingerBoundToTheTunAddress,
+        InboundIcmpAllowedForThisProgram,
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(super) const PHASES: [Phase; 3] = [
+        Phase::AsShipped,
+        Phase::PingerBoundToTheTunAddress,
+        Phase::InboundIcmpAllowedForThisProgram,
+    ];
+    #[cfg(not(target_os = "windows"))]
+    pub(super) const PHASES: [Phase; 1] = [Phase::AsShipped];
+
+    /// The ICMP message of a packet `build_icmp` framed (no IPv4 options, no IPv6 extension headers).
+    pub(super) fn icmp_of(packet: &[u8]) -> Vec<u8> {
+        match packet[0] >> 4 {
+            4 => packet[usize::from(packet[0] & 0x0f) * 4..].to_vec(),
+            6 => packet[40..].to_vec(),
+            version => unreachable!("DIAG: IP version {version}"),
+        }
+    }
+
     /// `packet` in hex, with whether its IPv4 header and ICMP checksums verify.
     pub(super) fn frame(packet: &[u8]) -> String {
-        let hex: String = packet.iter().map(|b| format!("{b:02x}")).collect();
         let checks = match packet.first().map(|b| b >> 4) {
             Some(4) => Ipv4Packet::new_checked(packet).map_or("bad IPv4 header".to_string(), |ip| {
                 let icmp = Icmpv4Packet::new_checked(ip.payload()).map(|icmp| icmp.verify_checksum());
@@ -315,136 +376,295 @@ mod diag {
             }),
             other => format!("not IP: version {other:?}"),
         };
-        format!("{checks} len={} {hex}", packet.len())
+        format!("{checks} len={} {}", packet.len(), hex(packet))
+    }
+
+    pub(super) fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
     }
 
     #[cfg(target_os = "windows")]
-    pub(super) use windows::{firewall, Listener};
+    pub(super) use on_windows::{netevents, Observers};
 
     #[cfg(target_os = "windows")]
-    mod windows {
+    mod on_windows {
         use std::net::IpAddr;
         use std::process::Command;
         use std::sync::{Arc, Mutex};
 
-        use socket2::{Domain, Protocol, Socket, Type};
+        use ::windows::Win32::Networking::WinSock::{WSAIoctl, RCVALL_IPLEVEL, RCVALL_ON, SIO_RCVALL, SOCKET};
+        use socket2::{Domain, Protocol, SockAddr, Socket, Type};
         use tokio::io::Interest;
         use tokio_util::sync::CancellationToken;
 
-        use crate::helpers::pinger::{lock, platform, received_message};
+        use super::{hex, Phase};
+        use crate::helpers::pinger::{lock, platform, DIAG_BIND};
 
-        /// A second raw socket of one family: bound to no interface and no address, filtering nothing, recording every
-        /// datagram it receives with its source, ICMP type and code, and IP_PKTINFO interface.
-        pub(in super::super) struct Listener {
-            log: Arc<Mutex<Vec<String>>>,
+        const RULE: &str = "hole-1457-diag-icmp-in";
+
+        impl Phase {
+            /// Binds the pinger's next raw socket to `address` while the result lives, in the phase that does.
+            pub(in super::super) fn bind_pinger(self, address: IpAddr) -> Option<BindPinger> {
+                match self {
+                    Phase::PingerBoundToTheTunAddress => {
+                        *lock(&DIAG_BIND) = Some(address);
+                        Some(BindPinger)
+                    }
+                    Phase::AsShipped => None,
+                    Phase::InboundIcmpAllowedForThisProgram => None,
+                }
+            }
+
+            /// Adds an inbound firewall rule allowing this test binary every ICMP (`v6`: ICMPv6) message while the
+            /// result lives, in the phase that does.
+            pub(in super::super) fn allow_inbound_icmp(self, v6: bool) -> Option<AllowRule> {
+                match self {
+                    Phase::InboundIcmpAllowedForThisProgram => {}
+                    Phase::AsShipped => return None,
+                    Phase::PingerBoundToTheTunAddress => return None,
+                }
+                let program = std::env::current_exe().expect("DIAG: current_exe");
+                let program = program.display().to_string().replace('\'', "''");
+                let protocol = if v6 { "ICMPv6" } else { "ICMPv4" };
+                let script = format!(
+                    "New-NetFirewallRule -DisplayName '{RULE}' -Direction Inbound -Action Allow -Protocol {protocol} \
+                     -Program '{program}' | Format-List DisplayName,Enabled,Action,Profile | Out-String -Width 300"
+                );
+                eprintln!(
+                    "[DIAG] add the inbound allow rule: {:?}",
+                    crate::test_utils::ps_capture(&script)
+                );
+                Some(AllowRule)
+            }
+        }
+
+        pub(in super::super) struct BindPinger;
+
+        impl Drop for BindPinger {
+            fn drop(&mut self) {
+                *lock(&DIAG_BIND) = None;
+            }
+        }
+
+        pub(in super::super) struct AllowRule;
+
+        impl Drop for AllowRule {
+            fn drop(&mut self) {
+                let script = format!("Remove-NetFirewallRule -DisplayName '{RULE}'");
+                eprintln!(
+                    "[DIAG] remove the inbound allow rule: {:?}",
+                    crate::test_utils::ps_capture(&script)
+                );
+            }
+        }
+
+        /// A datagram an observer received.
+        struct Seen {
+            from: Option<IpAddr>,
+            pktinfo: Option<u32>,
+            datagram: Vec<u8>,
+        }
+
+        enum Reader {
+            /// Through `WSARecvMsg`, with the arrival interface.
+            Pktinfo(platform::ArrivalReader),
+            /// Through `recvfrom`.
+            Plain,
+        }
+
+        struct Observer {
+            name: &'static str,
+            seen: Arc<Mutex<Vec<Seen>>>,
             stop: CancellationToken,
             reader: tokio::task::JoinHandle<()>,
         }
 
-        impl Listener {
-            pub(in super::super) fn open(v6: bool) -> Self {
-                let socket = if v6 {
-                    Socket::new(Domain::IPV6, Type::RAW, Some(Protocol::ICMPV6))
-                } else {
-                    Socket::new(Domain::IPV4, Type::RAW, Some(Protocol::ICMPV4))
+        /// Sockets beside the pinger's that record what the host hands them during both legs.
+        pub(in super::super) struct Observers(Vec<Result<Observer, (&'static str, String)>>);
+
+        impl Observers {
+            pub(in super::super) fn open(v6: bool, tun_address: IpAddr) -> Self {
+                Self(vec![
+                    Observer::icmp("raw ICMP socket on the unspecified address", v6, None),
+                    Observer::icmp("raw ICMP socket on the TUN's address", v6, Some(tun_address)),
+                    Observer::rcvall("SIO_RCVALL socket on the TUN's address", v6, tun_address),
+                ])
+            }
+
+            /// Stops every observer and prints whether it saw the echo reply and the Time Exceeded `legs` wrote.
+            pub(in super::super) async fn report(self, phase: Phase, legs: &super::super::Legs) {
+                for observer in self.0 {
+                    let observer = match observer {
+                        Ok(observer) => observer,
+                        Err((name, error)) => {
+                            eprintln!("[DIAG] {phase:?} / {name}: failed to open: {error}");
+                            continue;
+                        }
+                    };
+                    observer.stop.cancel();
+                    observer.reader.await.expect("DIAG: an observer's reader");
+                    let seen = lock(&observer.seen);
+                    let saw = |needle: &[u8]| {
+                        seen.iter()
+                            .any(|s| s.datagram.windows(needle.len()).any(|window| window == needle))
+                    };
+                    eprintln!(
+                        "[DIAG] {phase:?} / {}: saw the Echo Reply: {}; saw the Time Exceeded: {}; {} datagrams",
+                        observer.name,
+                        saw(&legs.written[0]),
+                        saw(&legs.written[1]),
+                        seen.len()
+                    );
+                    for s in seen.iter() {
+                        let head = &s.datagram[..s.datagram.len().min(64)];
+                        eprintln!(
+                            "[DIAG]     from={:?} pktinfo={:?} len={} head={}",
+                            s.from,
+                            s.pktinfo,
+                            s.datagram.len(),
+                            hex(head)
+                        );
+                    }
                 }
-                .expect("DIAG: raw socket");
-                platform::bind_local(&socket, v6).expect("DIAG: bind the unspecified address");
-                let arrival = platform::ArrivalReader::enable(&socket, v6).expect("DIAG: enable PKTINFO");
-                socket.set_nonblocking(true).expect("DIAG: nonblocking");
-                let socket = tokio::net::UdpSocket::from_std(socket.into()).expect("DIAG: register the socket");
-                let log = Arc::new(Mutex::new(Vec::new()));
+            }
+        }
+
+        impl Observer {
+            /// A raw ICMP (`v6`: ICMPv6) socket bound to `address`, or to the unspecified address, reading IP_PKTINFO.
+            fn icmp(name: &'static str, v6: bool, address: Option<IpAddr>) -> Result<Observer, (&'static str, String)> {
+                let opened = (|| {
+                    let socket = if v6 {
+                        Socket::new(Domain::IPV6, Type::RAW, Some(Protocol::ICMPV6))
+                    } else {
+                        Socket::new(Domain::IPV4, Type::RAW, Some(Protocol::ICMPV4))
+                    }?;
+                    match address {
+                        Some(address) => socket.bind(&SockAddr::from(std::net::SocketAddr::new(address, 0)))?,
+                        None => platform::bind_local(&socket, v6)?,
+                    }
+                    let arrival = platform::ArrivalReader::enable(&socket, v6)?;
+                    std::io::Result::Ok((socket, Reader::Pktinfo(arrival)))
+                })();
+                let (socket, reader) = opened.map_err(|error| (name, error.to_string()))?;
+                Observer::start(name, socket, reader)
+            }
+
+            /// A raw IP socket bound to `address` with `SIO_RCVALL` at the IP level (else promiscuous): every packet
+            /// passing through the interface, IP header included.
+            fn rcvall(name: &'static str, v6: bool, address: IpAddr) -> Result<Observer, (&'static str, String)> {
+                let opened = (|| {
+                    let socket = if v6 {
+                        Socket::new(Domain::IPV6, Type::RAW, Some(Protocol::from(41)))
+                    } else {
+                        Socket::new(Domain::IPV4, Type::RAW, Some(Protocol::from(0)))
+                    }?;
+                    socket.bind(&SockAddr::from(std::net::SocketAddr::new(address, 0)))?;
+                    let s = SOCKET(std::os::windows::io::AsRawSocket::as_raw_socket(&socket) as usize);
+                    let mut outcomes = Vec::new();
+                    for (label, value) in [("RCVALL_IPLEVEL", RCVALL_IPLEVEL), ("RCVALL_ON", RCVALL_ON)] {
+                        let value = value.0 as u32;
+                        let mut returned = 0u32;
+                        // SAFETY: the in-buffer is a live DWORD sized as passed; no out-buffer; synchronous.
+                        let status = unsafe {
+                            WSAIoctl(
+                                s,
+                                SIO_RCVALL,
+                                Some((&value as *const u32).cast()),
+                                4,
+                                None,
+                                0,
+                                &mut returned,
+                                None,
+                                None,
+                            )
+                        };
+                        if status == 0 {
+                            eprintln!("[DIAG] {name}: {label} on");
+                            return Ok((socket, Reader::Plain));
+                        }
+                        outcomes.push(format!("{label}: {}", std::io::Error::last_os_error()));
+                    }
+                    Err(std::io::Error::other(outcomes.join("; ")))
+                })();
+                let (socket, reader) = opened.map_err(|error| (name, error.to_string()))?;
+                Observer::start(name, socket, reader)
+            }
+
+            fn start(name: &'static str, socket: Socket, reader: Reader) -> Result<Observer, (&'static str, String)> {
+                socket
+                    .set_nonblocking(true)
+                    .map_err(|error| (name, error.to_string()))?;
+                let socket =
+                    tokio::net::UdpSocket::from_std(socket.into()).map_err(|error| (name, error.to_string()))?;
+                let seen = Arc::new(Mutex::new(Vec::new()));
                 let stop = CancellationToken::new();
-                let reader = tokio::spawn({
-                    let (log, stop) = (log.clone(), stop.clone());
+                let task = tokio::spawn({
+                    let (seen, stop) = (seen.clone(), stop.clone());
                     async move {
                         let mut buf = vec![0u8; 1 << 16];
                         loop {
                             let received = tokio::select! {
                                 _ = stop.cancelled() => return,
-                                received = socket.async_io(Interest::READABLE, || arrival.recv(&socket, &mut buf)) => received,
+                                received = async {
+                                    match &reader {
+                                        Reader::Pktinfo(arrival) => socket
+                                            .async_io(Interest::READABLE, || arrival.recv(&socket, &mut buf))
+                                            .await
+                                            .map(|r| (r.len, r.from, r.arrival)),
+                                        Reader::Plain => socket
+                                            .recv_from(&mut buf)
+                                            .await
+                                            .map(|(len, from)| (len, Some(from.ip()), None)),
+                                    }
+                                } => received,
                             };
-                            let received = match received {
-                                Ok(received) => received,
+                            match received {
+                                Ok((len, from, pktinfo)) => lock(&seen).push(Seen {
+                                    from,
+                                    pktinfo,
+                                    datagram: buf[..len].to_vec(),
+                                }),
                                 Err(error) => {
-                                    lock(&log).push(format!("receive failed: {error}"));
+                                    eprintln!("[DIAG] {name}: receive failed: {error}");
                                     return;
                                 }
-                            };
-                            let type_code = received_message(v6, &buf[..received.len])
-                                .and_then(|m| Some((*m.first()?, *m.get(1)?)));
-                            lock(&log).push(format!(
-                                "from={:?} pktinfo_index={:?} len={} type_code={type_code:?}",
-                                received.from, received.arrival, received.len
-                            ));
+                            }
                         }
                     }
                 });
-                Self { log, stop, reader }
-            }
-
-            pub(in super::super) fn mark(&self, line: &str) {
-                lock(&self.log).push(line.to_string());
-            }
-
-            /// Stops the reader and prints what it recorded.
-            pub(in super::super) async fn finish(self) {
-                self.stop.cancel();
-                self.reader.await.expect("DIAG: the listener's reader");
-                let log = lock(&self.log);
-                eprintln!("[DIAG] the unfiltered raw socket recorded {} lines:", log.len());
-                for line in log.iter() {
-                    eprintln!("[DIAG]   {line}");
-                }
+                Ok(Observer {
+                    name,
+                    seen,
+                    stop,
+                    reader: task,
+                })
             }
         }
 
-        /// Prints the firewall's profiles, the TUN's network category, the inbound ICMP rules, and WFP's net events
-        /// involving `router`.
-        pub(in super::super) fn firewall(alias: &str, router: IpAddr) {
-            let script = format!(
-                r#"
-Get-NetFirewallProfile | Format-Table Name,Enabled,DefaultInboundAction,DefaultOutboundAction,AllowLocalFirewallRules -AutoSize | Out-String -Width 300
-Get-NetConnectionProfile -InterfaceAlias '{alias}' -ErrorAction SilentlyContinue | Format-List Name,InterfaceAlias,InterfaceIndex,NetworkCategory | Out-String -Width 300
-Get-NetFirewallPortFilter -All | Where-Object {{ $_.Protocol -match 'ICMP' }} | ForEach-Object {{
-  $pf = $_
-  $rule = $pf | Get-NetFirewallRule
-  if ($rule.Direction -eq 'Inbound') {{
-    $app = $rule | Get-NetFirewallApplicationFilter
-    '{{0}} | enabled={{1}} | {{2}} | profile={{3}} | {{4}} type={{5}} | program={{6}}' -f $rule.DisplayName, $rule.Enabled, $rule.Action, $rule.Profile, $pf.Protocol, ($pf.IcmpType -join ','), $app.Program
-  }}
-}}
-"#
-            );
-            match crate::test_utils::ps_capture(&script) {
-                Ok(out) => eprintln!("[DIAG] firewall:\n{out}"),
-                Err(error) => eprintln!("[DIAG] firewall query failed: {error}"),
-            }
+        /// Prints WFP's net events (drops among them) with each of `remotes`.
+        pub(in super::super) fn netevents(phase: Phase, remotes: &[IpAddr]) {
             let dir = tempfile::tempdir().expect("DIAG: tempdir");
-            let commands = [
-                vec!["wfp".to_string(), "show".into(), "options".into(), "netevents".into()],
-                vec![
+            for remote in remotes {
+                let args = [
                     "wfp".to_string(),
                     "show".into(),
                     "netevents".into(),
                     "file=netevents.xml".into(),
-                    format!("remoteaddr={router}"),
-                    "timewindow=300".into(),
-                ],
-            ];
-            for args in commands {
+                    format!("remoteaddr={remote}"),
+                ];
                 match Command::new("netsh").args(&args).current_dir(dir.path()).output() {
                     Ok(out) => eprintln!(
-                        "[DIAG] netsh {}: {}",
+                        "[DIAG] {phase:?}: netsh {}: {}",
                         args.join(" "),
                         crate::test_utils::describe_output(&out)
                     ),
-                    Err(error) => eprintln!("[DIAG] netsh {} failed to start: {error}", args.join(" ")),
+                    Err(error) => eprintln!("[DIAG] {phase:?}: netsh failed to start: {error}"),
                 }
-            }
-            match std::fs::read_to_string(dir.path().join("netevents.xml")) {
-                Ok(xml) => eprintln!("[DIAG] WFP net events with {router}:\n{xml}"),
-                Err(error) => eprintln!("[DIAG] no netevents.xml: {error}"),
+                match std::fs::read_to_string(dir.path().join("netevents.xml")) {
+                    Ok(xml) => eprintln!("[DIAG] {phase:?}: WFP net events with {remote}:\n{xml}"),
+                    Err(error) => eprintln!("[DIAG] {phase:?}: no netevents.xml for {remote}: {error}"),
+                }
+                let _ = std::fs::remove_file(dir.path().join("netevents.xml"));
             }
         }
     }
