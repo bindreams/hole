@@ -2,7 +2,7 @@
 
 #![allow(clippy::disallowed_methods)] // attended test: bare-name host tools
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::process::Command;
 
 use super::command::{describe_output, ps_capture, ps_output};
@@ -66,6 +66,20 @@ pub fn netstat_dest(prefix: &str) -> String {
         octets.pop();
     }
     octets.join(".")
+}
+
+/// Whether `dest`, an IPv6 destination as `netstat -rn` prints it (`2001:db8::/32`; a host without a length; an
+/// optional `%scope`), is exactly the network `prefix`.
+pub fn netstat_v6_dest_is(dest: &str, prefix: &str) -> bool {
+    fn network(s: &str) -> Option<(Ipv6Addr, u8)> {
+        let (address, len) = match s.split_once('/') {
+            Some((address, len)) => (address, len.parse().ok()?),
+            None => (s, 128),
+        };
+        let address = address.split('%').next()?.parse().ok()?;
+        Some((address, len))
+    }
+    network(dest).is_some_and(|dest| network(prefix) == Some(dest))
 }
 
 /// A route this harness added, removed on `Drop` — and only ever a route it
@@ -240,10 +254,13 @@ fn assert_no_pre_existing(prefix: &str, v6: bool) {
     let needle = netstat_dest(prefix);
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     let existing = text.lines().find(|l| {
-        l.split_whitespace()
-            .next()
-            .map(|dest| dest.starts_with(&needle))
-            .unwrap_or(false)
+        l.split_whitespace().next().is_some_and(|dest| {
+            if v6 {
+                netstat_v6_dest_is(dest, prefix)
+            } else {
+                dest.starts_with(&needle)
+            }
+        })
     });
     assert!(
         existing.is_none(),

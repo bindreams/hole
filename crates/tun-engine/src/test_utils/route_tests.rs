@@ -1,4 +1,4 @@
-use super::netstat_dest;
+use super::{netstat_dest, netstat_v6_dest_is};
 #[cfg(target_os = "windows")]
 use super::{route_added, route_removed};
 
@@ -54,4 +54,23 @@ fn netstat_dest_keeps_significant_octets() {
 #[skuld::test]
 fn netstat_dest_never_empties() {
     assert_eq!(netstat_dest("0.0.0.0/0"), "0");
+}
+
+/// The IPv6 pre-existence guard refuses only a route to the same network, not one whose text merely starts the same.
+#[skuld::test]
+fn netstat_v6_dest_matches_the_exact_network() {
+    let prefix = "2001:db8::/32";
+    let cases = [
+        ("2001:db8::/32", true),
+        ("2001:0db8::/32", true),
+        ("2001:db8::/48", false),
+        ("2001:db8::1", false),
+        ("2001:db8::", false),
+        ("2001:db8:1::/48", false),
+        ("2001:db8::%utun3/32", true),
+        ("default", false),
+    ];
+    for (dest, same) in cases {
+        assert_eq!(netstat_v6_dest_is(dest, prefix), same, "{dest}");
+    }
 }
