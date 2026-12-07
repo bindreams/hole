@@ -317,7 +317,7 @@ mod roundtrips {
             matches!(
                 outcome,
                 Roundtrip::ChainFailed(ChainFailure::Start(garter::StartError::Fatal { detail, .. }))
-                    if detail.contains("ECH config")
+                    if detail == "could not obtain the ECH config required by ech=always"
             ),
             "ech=always + unreachable ech-doh must refuse to start over the ECH config, got {outcome:?}"
         );

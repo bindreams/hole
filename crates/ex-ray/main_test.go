@@ -638,41 +638,57 @@ func TestLookupUnlessStoppedStopsOnSignalDuringLookup(t *testing.T) {
 	}
 }
 
-// A stop pending while the lookup still runs ends startup without waiting for it.
+// A stop ends startup without waiting for a blocked lookup, whether it was
+// already pending (a signal during server.Start) or arrives during the lookup.
 // synctest.Wait returns once every goroutine is blocked, so a call still waiting
 // on the lookup fails the assertion instead of hanging.
-func TestLookupUnlessStoppedStopsWhileTheLookupIsBlocked(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		stop := make(chan os.Signal, 1)
-		release := make(chan struct{})
-		released := false
-		releaseLookup := func() {
-			if !released {
-				released = true
-				close(release)
-			}
-		}
-		t.Cleanup(releaseLookup)
+func TestLookupUnlessStoppedDoesNotWaitForABlockedLookup(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		stopAtEntry bool
+	}{
+		{"stop pending at entry", true},
+		{"stop arrives while the lookup is blocked", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				stop := make(chan os.Signal, 1)
+				if tc.stopAtEntry {
+					stop <- os.Interrupt
+				}
+				release := make(chan struct{})
+				released := false
+				releaseLookup := func() {
+					if !released {
+						released = true
+						close(release)
+					}
+				}
+				t.Cleanup(releaseLookup)
 
-		result := make(chan bool, 1)
-		go func() {
-			stopped, _ := lookupUnlessStopped(func() error { <-release; return nil }, stop)
-			result <- stopped
-		}()
-		synctest.Wait() // the lookup is blocked and lookupUnlessStopped waits
-		stop <- os.Interrupt
-		synctest.Wait()
+				result := make(chan bool, 1)
+				go func() {
+					stopped, _ := lookupUnlessStopped(func() error { <-release; return nil }, stop)
+					result <- stopped
+				}()
+				synctest.Wait()
+				if !tc.stopAtEntry {
+					stop <- os.Interrupt
+					synctest.Wait()
+				}
 
-		select {
-		case stopped := <-result:
-			if !stopped {
-				t.Fatal("a stop during a blocked lookup must end startup")
-			}
-		default:
-			t.Fatal("lookupUnlessStopped waited for a blocked lookup despite a stop")
-		}
-		releaseLookup()
-	})
+				select {
+				case stopped := <-result:
+					if !stopped {
+						t.Fatal("a stop during a blocked lookup must end startup")
+					}
+				default:
+					t.Fatal("lookupUnlessStopped waited for a blocked lookup despite a stop")
+				}
+				releaseLookup()
+			})
+		})
+	}
 }
 
 func TestLookupUnlessStoppedReturnsTheLookupResult(t *testing.T) {

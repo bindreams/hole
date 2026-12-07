@@ -94,7 +94,7 @@ pub struct RoundtripConfig {
     pub read_timeout: Duration,
     pub ready_timeout: Duration,
     /// How garter decides the client plugin is ready. The bridge runs ex-ray with
-    /// `ExpectSitrep`, the only mode that reports a plugin's own `fatal` detail.
+    /// `ExpectSitrep`; `Probe` does not read the plugin's sitrep `fatal` detail.
     pub client_readiness: garter::ReadinessMode,
 }
 
