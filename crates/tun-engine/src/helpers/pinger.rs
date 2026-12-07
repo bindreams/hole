@@ -152,7 +152,7 @@ impl Drop for Pending {
 struct RawSocket {
     /// tokio's datagram I/O drives any datagram socket, a raw one included.
     socket: tokio::net::UdpSocket,
-    /// Stops the reader: fires with the pinger's token, or when a send fails.
+    /// Stops the reader: a child of the pinger's token.
     stop: CancellationToken,
     /// Held from setting the TTL through the send, so concurrent queries never swap TTLs.
     sending: Mutex<()>,
@@ -185,31 +185,17 @@ impl RawSocket {
         })
     }
 
-    /// Sends `message` to `dst` with `ttl`, without waiting: `WouldBlock` when the send buffer is full.
+    /// Sends `message` to `dst` with `ttl`, without waiting: `WouldBlock` when the send buffer is full. An error leaves
+    /// the socket and its other queries as they were: it may be about `dst` alone.
     fn send(&self, message: &[u8], dst: IpAddr, ttl: u8) -> io::Result<()> {
         let socket = SockRef::from(&self.socket);
-        let sent = {
-            let _sending = lock(&self.sending);
-            match dst {
-                IpAddr::V4(_) => socket.set_ttl_v4(ttl.into()),
-                IpAddr::V6(_) => socket.set_unicast_hops_v6(ttl.into()),
-            }
-            .and_then(|()| socket.send_to(message, &SockAddr::from(SocketAddr::new(dst, 0))))
-            .map(drop)
-        };
-        self.after_send(sent)
-    }
-
-    /// Shuts the socket on a send error other than a full buffer: its queries end, and the next query opens another.
-    fn after_send(&self, sent: io::Result<()>) -> io::Result<()> {
-        if let Err(error) = &sent {
-            if error.kind() != io::ErrorKind::WouldBlock {
-                tracing::warn!(%error, "a send on the raw ICMP socket failed; closing it");
-                lock(&self.in_flight).close(PingerError::ReaderStopped);
-                self.stop.cancel();
-            }
+        let _sending = lock(&self.sending);
+        match dst {
+            IpAddr::V4(_) => socket.set_ttl_v4(ttl.into())?,
+            IpAddr::V6(_) => socket.set_unicast_hops_v6(ttl.into())?,
         }
-        sent
+        socket.send_to(message, &SockAddr::from(SocketAddr::new(dst, 0)))?;
+        Ok(())
     }
 }
 

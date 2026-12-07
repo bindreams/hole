@@ -452,13 +452,14 @@ fn a_closed_table_takes_no_query_and_ends_those_it_held() {
 
 // Sockets =============================================================================================================
 
-/// A socket in a raw ICMP one's place, for what needs no raw socket: a UDP socket on loopback, which receives nothing.
-fn stand_in(stop: CancellationToken) -> Arc<RawSocket> {
+/// A socket in a raw ICMP (`v6 == false`) or ICMPv6 one's place, for what needs no raw socket: a UDP socket on IPv4
+/// loopback, which receives nothing.
+fn stand_in(v6: bool, stop: CancellationToken) -> Arc<RawSocket> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
     socket
         .bind(&SockAddr::from(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))))
         .unwrap();
-    Arc::new(RawSocket::over(socket, false, stop).unwrap())
+    Arc::new(RawSocket::over(socket, v6, stop).unwrap())
 }
 
 /// The pinger's reason inside `error`.
@@ -473,44 +474,61 @@ fn current_thread() -> tokio::runtime::Runtime {
         .unwrap()
 }
 
+/// A send that fails ends only its own query: the socket, its reader and the other queries in flight on it go on.
 #[skuld::test]
-fn a_failed_send_shuts_the_socket_and_ends_its_queries() {
+fn a_failed_send_ends_only_its_own_query() {
     current_thread().block_on(async {
-        let raw = stand_in(CancellationToken::new());
+        let cancel = CancellationToken::new();
+        let pinger = BypassPinger::new(0, cancel.clone());
+        // An IPv6 table over an IPv4 socket, which takes no IPv6 hop limit: every send on it fails.
+        let raw = stand_in(true, pinger.cancel.child_token());
         let reader = tokio::spawn(read(raw.clone()));
-        let held = lock(&raw.in_flight).register(&echo(DST_V4, 1, 1, b"held")).unwrap();
+        *lock(&pinger.v6) = Some(raw.clone());
+        let held_query = echo(DST_V6, 1, 1, b"held");
+        let held = lock(&raw.in_flight).register(&held_query).unwrap();
+        let held_message = held.message.clone();
         let held = Pending {
             raw: raw.clone(),
             tag: held.tag,
             answer: held.answer,
         };
 
-        // An IPv4 socket takes no IPv6 hop limit: a send error other than a full buffer.
-        let failed = raw.send(b"any", DST_V6, 64).expect_err("HARNESS: the send must fail");
+        let failed = pinger
+            .send(&echo(DST_V6, 1, 2, b"fails"))
+            .err()
+            .expect("HARNESS: the send must fail");
         assert_ne!(failed.kind(), io::ErrorKind::WouldBlock, "HARNESS: not a full buffer");
+        assert_eq!(reason(&failed), None, "the OS's error, returned as it is");
 
-        let ended = held.answer().await.expect_err("the held query must end");
-        assert_eq!(reason(&ended), Some(PingerError::ReaderStopped));
-        reader.await.expect("the reader stops");
-        assert_eq!(lock(&raw.in_flight).closed, Some(PingerError::ReaderStopped));
-    });
-}
+        {
+            let in_flight = lock(&raw.in_flight);
+            assert_eq!(in_flight.closed, None, "the socket stays open");
+            assert_eq!(
+                in_flight.entries.keys().collect::<Vec<_>>(),
+                [&held.tag],
+                "only the failed query is forgotten"
+            );
+        }
+        assert!(!raw.stop.is_cancelled(), "the reader goes on");
+        assert!(
+            Arc::ptr_eq(lock(&pinger.v6).as_ref().unwrap(), &raw),
+            "the socket is kept"
+        );
 
-#[skuld::test]
-fn a_full_send_buffer_leaves_the_socket_open() {
-    current_thread().block_on(async {
-        let raw = stand_in(CancellationToken::new());
-        let error = io::Error::from(io::ErrorKind::WouldBlock);
-        raw.after_send(Err(error)).expect_err("the error is returned");
-        assert_eq!(lock(&raw.in_flight).closed, None);
-        assert!(!raw.stop.is_cancelled());
+        lock(&raw.in_flight).deliver(DST_V6, &reply_to(&held_query, &held_message));
+        assert!(
+            matches!(held.answer().await, Ok(IcmpAnswer::Reply { .. })),
+            "the other query still completes"
+        );
+        cancel.cancel();
+        reader.await.expect("the reader stops on cancellation");
     });
 }
 
 #[skuld::test]
 fn a_query_registers_on_an_open_socket_and_never_on_a_closed_one() {
     current_thread().block_on(async {
-        let open = stand_in(CancellationToken::new());
+        let open = stand_in(false, CancellationToken::new());
         let mut slot = Some(open.clone());
         let (on, _) = register_in(&mut slot, &echo(DST_V4, 1, 1, b"a"), || {
             panic!("an open socket must be used, not replaced")
@@ -520,7 +538,7 @@ fn a_query_registers_on_an_open_socket_and_never_on_a_closed_one() {
 
         // The reader closed the table before the query reached it.
         lock(&open.in_flight).close(PingerError::ReaderStopped);
-        let reopened = stand_in(CancellationToken::new());
+        let reopened = stand_in(false, CancellationToken::new());
         let (on, registration) = register_in(&mut slot, &echo(DST_V4, 1, 2, b"b"), || Ok(reopened.clone()))
             .expect("a closed table must be replaced, not fail the query");
         assert!(Arc::ptr_eq(&on, &reopened));
@@ -533,7 +551,7 @@ fn a_query_registers_on_an_open_socket_and_never_on_a_closed_one() {
 fn cancellation_ends_a_query_as_cancelled() {
     current_thread().block_on(async {
         let cancel = CancellationToken::new();
-        let raw = stand_in(cancel.child_token());
+        let raw = stand_in(false, cancel.child_token());
         let reader = tokio::spawn(read(raw.clone()));
         let held = lock(&raw.in_flight).register(&echo(DST_V4, 1, 1, b"held")).unwrap();
         let held = Pending {
