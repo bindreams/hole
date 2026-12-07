@@ -27,7 +27,7 @@ workspace = true
 # router without an OS device (`hole-bridge`, via a dev-dependency).
 # Production builds do NOT enable it, so none of these modules are compiled
 # into them. Same shape as garter's `test-utils`.
-test-utils = ["dep:rand", "dep:hole-test-observability"]
+test-utils = ["dep:hole-test-observability"]
 
 [lib]
 harness = false
@@ -48,6 +48,9 @@ tokio-util = "0.7"
 tokio-socks = "0.5"
 async-trait = "0.1"
 arc-swap = "1"
+# The bypass pinger's identifiers and node information nonces; also `test_utils::pktmon`'s nonces. Same pin as
+# `hole-bridge`.
+rand = "0.10"
 # Pinned to the same versions shadowsocks-service 1.24 uses transitively
 # (via tun-0.8.6) so cargo deduplicates the crates.
 tun = { version = "0.8", features = ["async"] }
@@ -89,11 +92,6 @@ windows = { version = "0.62", features = [
 # Pinned to the same minor version that shadowsocks-service 1.24 uses
 # transitively (via tun-0.8.6) so cargo deduplicates the crate.
 wintun-bindings = "0.7"
-# Nonce generation for `test_utils::pktmon` — optional, pulled in only by the
-# `test-utils` feature (see the feature's own comment). Version pinned to
-# match `hole-bridge`'s own `rand` dependency, which the same module's twin in
-# `cutover_nic_capture_privileged.rs` used before promotion.
-rand = { version = "0.10", optional = true }
 
 [dev-dependencies]
 skuld = { workspace = true }
@@ -127,12 +125,6 @@ windows = { version = "0.62", features = [
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
 ] }
-# `test_utils::pktmon` compiles under bare `cfg(test)` (this crate's own
-# privileged tests use it without needing the `test-utils` feature on) — same
-# gate as `test_utils` itself. The `[dependencies]` entry above only covers
-# the OTHER edge: a downstream crate (`hole-bridge`) depending on this crate
-# with the `test-utils` feature turned on, where dev-dependencies never leak.
-rand = "0.10"
 
 # Own binary, not a module in the lib test binary: skuld validates that a label
 # is declared once per binary, and the lib already declares `TUN` in

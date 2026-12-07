@@ -111,6 +111,13 @@ impl QueryKind {
             .find(|kind| kind.request_type(v6) == Some(icmp_type))
     }
 
+    /// The query whose reply has ICMP (`v6 == false`) or ICMPv6 type `icmp_type`, if any.
+    pub(crate) fn from_reply_type(icmp_type: u8, v6: bool) -> Option<QueryKind> {
+        Self::ALL
+            .into_iter()
+            .find(|kind| kind.reply_type(v6) == Some(icmp_type))
+    }
+
     /// The type of this query in ICMP (`v6 == false`) or ICMPv6; `None` where the family has no such query.
     pub(crate) fn request_type(self, v6: bool) -> Option<u8> {
         match self {
@@ -217,6 +224,15 @@ impl IcmpAnswer {
             IcmpAnswer::Silence => None,
         }
     }
+
+    /// The answer to a query a router's error ended: `error` relayed from `from`, or nothing when the host cannot be
+    /// told it.
+    pub(crate) fn ended_by(from: IpAddr, error: Option<RemoteError>) -> IcmpAnswer {
+        match error {
+            Some(error) => IcmpAnswer::Relayed { from, error },
+            None => IcmpAnswer::Silence,
+        }
+    }
 }
 
 impl IcmpGateways {
@@ -259,6 +275,48 @@ impl Refusal {
 }
 
 impl RemoteError {
+    /// What a router's Destination Unreachable, Packet Too Big, Time Exceeded or Parameter Problem (ICMP when
+    /// `v6 == false`, else ICMPv6) of `code` says, with the header's four type-specific bytes `extra`, about a packet
+    /// whose ICMP message starts at `message_at`. The inverse of [`RemoteError::codes`]. `None` for an error the host
+    /// cannot be told, a Parameter Problem pointing into the IP header among them: that field is the kernel's, not the
+    /// host's.
+    pub(crate) fn read(v6: bool, icmp_type: u8, code: u8, extra: u32, message_at: u32) -> Option<RemoteError> {
+        let parameter_problem = |pointer: u32| {
+            let pointer = pointer.checked_sub(message_at)?;
+            Some(Self::ParameterProblem { pointer })
+        };
+        if v6 {
+            // RFC 4443 §3, §4.
+            match (icmp_type, code) {
+                (1, 0) => Some(Self::NetUnreachable),
+                (1, 1) => Some(Self::AdministrativelyProhibited),
+                (1, 3) => Some(Self::HostUnreachable),
+                (1, 4) => Some(Self::PortUnreachable),
+                // Source address failed ingress/egress policy; reject route to destination.
+                (1, 5 | 6) => Some(Self::AdministrativelyProhibited),
+                (2, _) => Some(Self::PacketTooBig { mtu: extra }),
+                (3, 0) => Some(Self::TimeExceededInTransit),
+                (4, 0 | 2) => parameter_problem(extra),
+                // Unrecognized Next Header: the destination does not know ICMPv6.
+                (4, 1) => Some(Self::ProtocolUnreachable),
+                _ => None,
+            }
+        } else {
+            // RFC 792, RFC 1812 §5.2.7.1.
+            match (icmp_type, code) {
+                (3, 0 | 6 | 11) => Some(Self::NetUnreachable),
+                (3, 1 | 7 | 12) => Some(Self::HostUnreachable),
+                (3, 2) => Some(Self::ProtocolUnreachable),
+                (3, 3) => Some(Self::PortUnreachable),
+                (3, 4) => Some(Self::PacketTooBig { mtu: extra & 0xffff }),
+                (3, 9 | 10 | 13) => Some(Self::AdministrativelyProhibited),
+                (11, 0) => Some(Self::TimeExceededInTransit),
+                (12, 0 | 2) => parameter_problem(extra >> 24),
+                _ => None,
+            }
+        }
+    }
+
     /// The ICMP (`v6 == false`) or ICMPv6 type, code, and the header's four type-specific bytes, about a query whose
     /// field naming its protocol sits at `protocol_named_at` and whose ICMP message starts at `message_at`.
     pub(crate) fn codes(self, v6: bool, protocol_named_at: u32, message_at: u32) -> (u8, u8, u32) {

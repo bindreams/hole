@@ -198,7 +198,16 @@ impl Ipv6Chain {
 pub(crate) fn ipv6_chain(packet: &[u8]) -> Option<Ipv6Chain> {
     let ip = Ipv6Packet::new_checked(packet).ok()?;
     let end = IPV6_HEADER + usize::from(ip.payload_len());
-    let packet = &packet[..end];
+    ipv6_chain_of_prefix(&packet[..end])
+}
+
+/// [`ipv6_chain`] over `packet` as given, ending where it ends whatever its fixed header declares: for the start of a
+/// packet an ICMPv6 error embeds. `None` if it is cut short of its fixed header or a header the walk would pass.
+pub(crate) fn ipv6_chain_of_prefix(packet: &[u8]) -> Option<Ipv6Chain> {
+    if packet.len() < IPV6_HEADER || packet[0] >> 4 != 6 {
+        return None;
+    }
+    let end = packet.len();
     let (mut protocol, mut named_at, mut at) = (packet[6], 6, IPV6_HEADER);
     let mut fragment = None;
     loop {
