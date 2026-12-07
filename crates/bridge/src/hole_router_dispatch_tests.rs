@@ -6,11 +6,11 @@
 //! which reason was recorded when none did — the two questions the
 //! UDP-drop privacy invariant is actually about.
 //!
-//! Every test wires [`MockEndpoint`]s into the served slots and a
-//! [`RecordingDropSink`] into the drop slot via
-//! [`HoleRouter::with_endpoints`], then calls `route_udp` or `route_tcp`
-//! **to completion**. No real socket is opened, and nothing here needs an
-//! engine, a TUN device or a packet.
+//! Every test wires [`MockEndpoint`]s into the served slots, a [`FakePinger`]
+//! into the pinger slot and a [`RecordingDropSink`] into the drop slot via
+//! [`HoleRouter::with_endpoints`], then calls `route_udp`, `route_tcp` or
+//! `route_icmp_query` **to completion**. No real socket is opened, and
+//! nothing here needs an engine, a TUN device or a packet.
 //!
 //! **Only wired slots are asserted on.** An unwired mock's sender dies
 //! with `wire`, so its receiver reports `Disconnected` whatever the router
@@ -25,17 +25,23 @@
 
 use super::*;
 
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
-use tokio::sync::mpsc::UnboundedReceiver;
+use garter::tracing_test::set_default_in_current_thread;
+use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::Semaphore;
+use tracing_subscriber::filter::LevelFilter;
+use tracing_subscriber::fmt;
+use tracing_subscriber::layer::{Layer, SubscriberExt};
 use tun_engine::engine::FlowKey;
-use tun_engine::{Router, TcpFlow, TcpMeta, UdpMeta};
+use tun_engine::{IcmpAnswer, IcmpQuery, QueryKind, Refusal, Router, TcpFlow, TcpMeta, UdpMeta};
 
 use crate::drop_sink::recording::{Dropped, RecordingDropSink};
 use crate::endpoint::mock::{MockEndpoint, Served};
 use crate::filter::rules::RuleSet;
+use crate::test_support::log_capture::VecWriter;
 use hole_common::config::{FilterAction, FilterRule, MatchType};
 
 // Fixtures ============================================================================================================
@@ -74,6 +80,7 @@ struct Wired {
     bypass: UnboundedReceiver<Served>,
     /// `Some` iff the router was given a local-dns slot.
     local_dns: Option<UnboundedReceiver<Served>>,
+    pinger: UnboundedReceiver<IcmpQuery>,
     drops: UnboundedReceiver<Dropped>,
 }
 
@@ -82,6 +89,8 @@ struct Slots {
     proxy_plugin: Option<&'static str>,
     bypass_supports_ipv6: bool,
     with_local_dns: bool,
+    /// What the pinger answers every query with; `None` fails the test on any query.
+    pinger_answer: Option<Result<IcmpAnswer, io::ErrorKind>>,
 }
 
 impl Default for Slots {
@@ -91,6 +100,28 @@ impl Default for Slots {
             proxy_plugin: None,
             bypass_supports_ipv6: true,
             with_local_dns: false,
+            pinger_answer: None,
+        }
+    }
+}
+
+/// A [`Pinger`] that reports each query it is asked to forward and answers with the one answer the test stated.
+struct FakePinger {
+    answer: Option<Result<IcmpAnswer, io::ErrorKind>>,
+    asked: UnboundedSender<IcmpQuery>,
+}
+
+#[async_trait]
+impl Pinger for FakePinger {
+    async fn forward(&self, query: &IcmpQuery) -> io::Result<IcmpAnswer> {
+        let _ = self.asked.send(query.clone());
+        match self
+            .answer
+            .clone()
+            .expect("the pinger was asked a query the test stated no answer for")
+        {
+            Ok(answer) => Ok(answer),
+            Err(kind) => Err(io::Error::from(kind)),
         }
     }
 }
@@ -102,6 +133,11 @@ fn wire(slots: Slots, rules: RuleSet) -> Wired {
     };
     let (bypass, bypass_rx) = MockEndpoint::new("bypass", true, slots.bypass_supports_ipv6);
     let (drops, drops_rx) = RecordingDropSink::new();
+    let (asked, pinger_rx) = mpsc::unbounded_channel();
+    let pinger = FakePinger {
+        answer: slots.pinger_answer,
+        asked,
+    };
 
     let (local_dns_slot, local_dns_rx) = if slots.with_local_dns {
         let (local_dns, rx) = MockEndpoint::new("local-dns", true, true);
@@ -112,6 +148,7 @@ fn wire(slots: Slots, rules: RuleSet) -> Wired {
     let router = HoleRouter::with_endpoints(
         Box::new(proxy),
         Box::new(bypass),
+        Box::new(pinger),
         Box::new(drops),
         local_dns_slot,
         rules,
@@ -122,6 +159,7 @@ fn wire(slots: Slots, rules: RuleSet) -> Wired {
         proxy: proxy_rx,
         bypass: bypass_rx,
         local_dns: local_dns_rx,
+        pinger: pinger_rx,
         drops: drops_rx,
     }
 }
@@ -148,6 +186,10 @@ impl Wired {
 
     fn drained_drops(&mut self) -> Vec<Dropped> {
         std::iter::from_fn(|| self.drops.try_recv().ok()).collect()
+    }
+
+    fn asked_pinger(&mut self) -> Vec<IcmpQuery> {
+        std::iter::from_fn(|| self.pinger.try_recv().ok()).collect()
     }
 }
 
@@ -355,4 +397,228 @@ async fn a_tcp_rule_block_is_recorded_and_no_slot_is_served() {
         }]
     );
     w.assert_no_slot_served();
+}
+
+// ICMP ================================================================================================================
+
+fn ip(s: &str) -> IpAddr {
+    s.parse().unwrap()
+}
+
+/// A query of `kind`, ICMP type `icmp_type`, from the host's TUN address to `dst`.
+fn icmp_query(kind: QueryKind, icmp_type: u8, dst: IpAddr) -> IcmpQuery {
+    let src = match dst {
+        IpAddr::V4(_) => ip("10.255.0.1"),
+        IpAddr::V6(_) => ip("fdf8:f6d5:536e::1"),
+    };
+    IcmpQuery {
+        src,
+        dst,
+        ttl: 64,
+        kind,
+        message: vec![icmp_type, 0, 0, 0, 0x12, 0x34, 0x00, 0x01],
+    }
+}
+
+fn echo(dst: IpAddr) -> IcmpQuery {
+    let icmp_type = if dst.is_ipv6() { 128 } else { 8 };
+    icmp_query(QueryKind::Echo, icmp_type, dst)
+}
+
+#[skuld::test]
+async fn icmp_block_rule_is_refused_prohibited_and_recorded() {
+    let dst = ip("1.2.3.4");
+    let mut w = wire(
+        Slots::default(),
+        rules(&[("1.2.3.4/32", MatchType::Subnet, FilterAction::Block)]),
+    );
+
+    let answer = w.router.route_icmp_query(echo(dst)).await;
+
+    assert_eq!(answer, IcmpAnswer::Refused(Refusal::AdministrativelyProhibited));
+    assert_eq!(w.drained_drops(), vec![Dropped::RuleBlockIcmp { rule_index: 0, dst }]);
+    assert_eq!(w.asked_pinger(), vec![]);
+    w.assert_no_slot_served();
+}
+
+#[skuld::test]
+async fn icmp_proxied_is_refused_cannot_carry_and_never_reaches_the_pinger() {
+    // A UDP-capable plugin, so the refusal is about ICMP itself rather than the plugin's capabilities. The default
+    // rule set proxies everything.
+    for dst in [ip("8.8.8.8"), ip("2001:4860:4860::8888")] {
+        let mut w = wire(
+            Slots {
+                proxy_supports_udp: true,
+                proxy_plugin: Some("galoshes"),
+                ..Slots::default()
+            },
+            RuleSet::default(),
+        );
+
+        let answer = w.router.route_icmp_query(echo(dst)).await;
+
+        assert_eq!(answer, IcmpAnswer::Refused(Refusal::CannotCarry), "{dst}");
+        assert_eq!(
+            w.drained_drops(),
+            vec![Dropped::IcmpProxyUnavailable { rule_index: 0, dst }],
+            "{dst}"
+        );
+        assert_eq!(
+            w.asked_pinger(),
+            vec![],
+            "the pinger is the bypass: a proxied query to {dst} leaked to it"
+        );
+        w.assert_no_slot_served();
+    }
+}
+
+#[skuld::test]
+async fn icmp_bypass_reaches_the_pinger_and_returns_its_answer() {
+    let dst = ip("1.2.3.4");
+    let reply = IcmpAnswer::Reply {
+        message: vec![0, 0, 0, 0, 0x12, 0x34, 0x00, 0x01],
+    };
+    let mut w = wire(
+        Slots {
+            pinger_answer: Some(Ok(reply.clone())),
+            ..Slots::default()
+        },
+        rules(&[("1.2.3.0/24", MatchType::Subnet, FilterAction::Bypass)]),
+    );
+    let query = echo(dst);
+
+    let answer = w.router.route_icmp_query(query.clone()).await;
+
+    assert_eq!(answer, reply);
+    assert_eq!(w.asked_pinger(), vec![query]);
+    assert_eq!(w.drained_drops(), vec![]);
+    w.assert_no_slot_served();
+}
+
+#[skuld::test]
+async fn icmp_bypass_v6_without_upstream_v6_is_refused_no_route() {
+    let dst = ip("2001:db8::1");
+    let mut w = wire(
+        Slots {
+            bypass_supports_ipv6: false,
+            ..Slots::default()
+        },
+        rules(&[("2001:db8::/32", MatchType::Subnet, FilterAction::Bypass)]),
+    );
+
+    let answer = w.router.route_icmp_query(echo(dst)).await;
+
+    assert_eq!(answer, IcmpAnswer::Refused(Refusal::NoRoute));
+    assert_eq!(
+        w.drained_drops(),
+        vec![Dropped::Ipv6BypassUnreachable {
+            rule_index: 0,
+            dst: SocketAddr::new(dst, 0),
+            l4: "icmp",
+        }]
+    );
+    assert_eq!(w.asked_pinger(), vec![]);
+    w.assert_no_slot_served();
+}
+
+#[skuld::test]
+async fn icmp_matches_ip_rules_not_domain_rules() {
+    // A query carries no name, so the later domain rules, which would win if they matched, never do. Each would
+    // match a TCP flow sniffed to the name.
+    let dst = ip("93.184.216.34");
+    let reply = IcmpAnswer::Reply {
+        message: vec![0, 0, 0, 0, 0x12, 0x34, 0x00, 0x01],
+    };
+    let mut w = wire(
+        Slots {
+            pinger_answer: Some(Ok(reply.clone())),
+            ..Slots::default()
+        },
+        rules(&[
+            ("93.184.216.34/32", MatchType::Subnet, FilterAction::Bypass),
+            ("example.com", MatchType::Exactly, FilterAction::Block),
+            ("example.com", MatchType::WithSubdomains, FilterAction::Block),
+            ("*", MatchType::Wildcard, FilterAction::Block),
+        ]),
+    );
+
+    let answer = w.router.route_icmp_query(echo(dst)).await;
+
+    assert_eq!(answer, reply);
+    assert_eq!(w.asked_pinger().len(), 1);
+    assert_eq!(w.drained_drops(), vec![]);
+}
+
+#[skuld::test]
+async fn every_query_kind_on_bypass_reaches_the_pinger() {
+    // Each kind in each family that has it, with its request type (RFC 792, RFC 950, RFC 4443, RFC 4620, RFC 8335).
+    let v4 = ip("1.2.3.4");
+    let v6 = ip("2001:db8::1");
+    let table = [
+        (QueryKind::Echo, 8, v4),
+        (QueryKind::Echo, 128, v6),
+        (QueryKind::Timestamp, 13, v4),
+        (QueryKind::InformationRequest, 15, v4),
+        (QueryKind::AddressMask, 17, v4),
+        (QueryKind::NodeInformation, 139, v6),
+        (QueryKind::ExtendedEcho, 42, v4),
+        (QueryKind::ExtendedEcho, 160, v6),
+    ];
+    for (kind, icmp_type, dst) in table {
+        let reply = IcmpAnswer::Reply {
+            message: vec![icmp_type + 1, 0, 0, 0, 0x12, 0x34, 0x00, 0x01],
+        };
+        let mut w = wire(
+            Slots {
+                pinger_answer: Some(Ok(reply.clone())),
+                ..Slots::default()
+            },
+            rules(&[
+                ("1.2.3.4/32", MatchType::Subnet, FilterAction::Bypass),
+                ("2001:db8::/32", MatchType::Subnet, FilterAction::Bypass),
+            ]),
+        );
+        let query = icmp_query(kind, icmp_type, dst);
+
+        let answer = w.router.route_icmp_query(query.clone()).await;
+
+        assert_eq!(answer, reply, "{kind:?} to {dst}");
+        assert_eq!(w.asked_pinger(), vec![query], "{kind:?} to {dst}");
+        assert_eq!(w.drained_drops(), vec![], "{kind:?} to {dst}");
+    }
+}
+
+#[skuld::test]
+async fn a_pinger_failure_is_answered_with_silence_and_logged_at_warn() {
+    let writer = VecWriter::new();
+    let subscriber = tracing_subscriber::registry().with(
+        fmt::layer()
+            .with_writer(writer.clone())
+            .with_ansi(false)
+            .with_filter(LevelFilter::WARN),
+    );
+    let _guard = set_default_in_current_thread(subscriber);
+    let dst = ip("1.2.3.4");
+    let mut w = wire(
+        Slots {
+            pinger_answer: Some(Err(io::ErrorKind::PermissionDenied)),
+            ..Slots::default()
+        },
+        rules(&[("1.2.3.4/32", MatchType::Subnet, FilterAction::Bypass)]),
+    );
+
+    let answer = w.router.route_icmp_query(echo(dst)).await;
+
+    assert_eq!(answer, IcmpAnswer::Silence);
+    assert_eq!(w.asked_pinger().len(), 1);
+    let log = writer.snapshot_string();
+    assert_eq!(
+        log.matches(" WARN ").count(),
+        1,
+        "one warn line for the failed query:\n{log}"
+    );
+    assert!(
+        log.contains("1.2.3.4"),
+        "the warn names the query's destination:\n{log}"
+    );
 }

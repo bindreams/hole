@@ -2,11 +2,12 @@
 //! by logging it.
 //!
 //! Two rate limits, of different cardinality: a per-`(rule_index, dst)`
-//! window from [`BlockLog`] covers all three reasons, and a one-shot flag
+//! window from [`BlockLog`] covers every reason (an ICMP query's `dst` at
+//! port 0), and a one-shot flag
 //! covers the IPv6-unreachable `warn!`, which describes the upstream
 //! interface rather than any one flow.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
@@ -65,6 +66,28 @@ impl DropSink for LoggingDropSink {
                 plugin = plugin.unwrap_or("<none>"),
                 "UDP proxy unavailable (TCP-only plugin, dropping for privacy)"
             );
+        }
+    }
+
+    fn rule_block_icmp(&self, rule_index: u32, dst: IpAddr) {
+        let should_log = self
+            .block_log
+            .lock()
+            .unwrap()
+            .should_log(rule_index, SocketAddr::new(dst, 0));
+        if should_log {
+            info!(%dst, "blocked ICMP query");
+        }
+    }
+
+    fn icmp_proxy_unavailable(&self, rule_index: u32, dst: IpAddr) {
+        let should_log = self
+            .block_log
+            .lock()
+            .unwrap()
+            .should_log(rule_index, SocketAddr::new(dst, 0));
+        if should_log {
+            info!(%dst, "ICMP query refused: the proxy cannot carry ICMP");
         }
     }
 

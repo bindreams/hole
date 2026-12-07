@@ -1,16 +1,19 @@
 //! `HoleRouter` — hole's [`tun_engine::Router`] impl.
 //!
-//! Wires two [`Endpoint`] mechanisms, an optional in-tunnel DNS interceptor and a
-//! [`DropSink`] into the filter engine and TUN dispatch shape of `tun-engine`:
+//! Wires two [`Endpoint`] mechanisms, a [`Pinger`], an optional in-tunnel DNS
+//! interceptor and a [`DropSink`] into the filter engine and TUN dispatch shape
+//! of `tun-engine`:
 //!
 //! - `proxy`: [`Socks5Endpoint`] —
 //!   flows that should go through the SS tunnel.
 //! - `bypass`: [`InterfaceEndpoint`] —
 //!   flows that should egress via the real upstream interface.
+//! - `pinger`: [`BypassPinger`] —
+//!   ICMP queries the rules bypass, sent out of the same interface.
 //! - `local_dns`: [`LocalDnsEndpoint`] —
 //!   UDP/53 flows, answered in-process instead of reaching the cascade.
 //! - `drops`: [`LoggingDropSink`] —
-//!   records flows the cascade refused to carry. Nothing serves them.
+//!   records flows and queries the cascade refused to carry. Nothing serves them.
 //!
 //! ## Role vs. mechanism
 //!
@@ -30,6 +33,11 @@
 //!    of the action), recording any drop reason on the [`DropSink`].
 //! 4. Call `endpoint.serve_tcp` or `endpoint.serve_udp`.
 //!
+//! An ICMP query takes steps 2 and 3 like UDP, with no port. A drop is
+//! answered with [`DropReason::icmp_refusal`]; the bypass, with what the
+//! pinger brings back. The proxy never carries ICMP, and a proxied query is
+//! refused rather than bypassed, as UDP is below.
+//!
 //! ## UDP-drop privacy invariant
 //!
 //! `FilterAction::Proxy` + UDP + `!proxy.supports_udp()` resolves to a
@@ -44,6 +52,8 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
+use tracing::warn;
+use tun_engine::helpers::BypassPinger;
 use tun_engine::{IcmpAnswer, IcmpQuery, Router, TcpFlow, TcpMeta, UdpFlow, UdpMeta};
 
 use crate::drop_sink::{DropSink, LoggingDropSink};
@@ -53,6 +63,10 @@ use crate::filter::engine::{decide, ConnInfo, L4Proto};
 use crate::filter::rules::RuleSet;
 use hole_common::config::FilterAction;
 
+mod drop_reason;
+
+use drop_reason::DropReason;
+
 // Constants ===========================================================================================================
 
 /// Maximum bytes to peek for the sniffer (TLS ClientHello + HTTP request line).
@@ -61,11 +75,28 @@ const PEEK_BUF_SIZE: usize = 2048;
 /// Maximum time to wait for the first payload bytes (for sniffer).
 const PEEK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
 
+// Pinger ==============================================================================================================
+
+/// Carries a Bypass ICMP query out of the upstream interface and returns the remote's answer.
+#[async_trait]
+pub(crate) trait Pinger: Send + Sync {
+    async fn forward(&self, query: &IcmpQuery) -> io::Result<IcmpAnswer>;
+}
+
+#[async_trait]
+impl Pinger for BypassPinger {
+    async fn forward(&self, query: &IcmpQuery) -> io::Result<IcmpAnswer> {
+        BypassPinger::forward(self, query).await
+    }
+}
+
 // HoleRouter ==========================================================================================================
 
 pub struct HoleRouter {
     proxy: Box<dyn Endpoint>,
     bypass: Box<dyn Endpoint>,
+    /// Carries the ICMP queries the cascade sends to the bypass.
+    pinger: Box<dyn Pinger>,
     drops: Box<dyn DropSink>,
     /// Optional in-tunnel DNS interceptor. When `Some`, the cascade diverts
     /// UDP/53 flows to this endpoint instead of the proxy; `is_some()` is the
@@ -75,8 +106,21 @@ pub struct HoleRouter {
 }
 
 impl HoleRouter {
-    pub fn new(proxy: Socks5Endpoint, bypass: InterfaceEndpoint, drops: LoggingDropSink, rules: RuleSet) -> Self {
-        Self::with_endpoints(Box::new(proxy), Box::new(bypass), Box::new(drops), None, rules)
+    pub fn new(
+        proxy: Socks5Endpoint,
+        bypass: InterfaceEndpoint,
+        pinger: BypassPinger,
+        drops: LoggingDropSink,
+        rules: RuleSet,
+    ) -> Self {
+        Self::with_endpoints(
+            Box::new(proxy),
+            Box::new(bypass),
+            Box::new(pinger),
+            Box::new(drops),
+            None,
+            rules,
+        )
     }
 
     /// Construct with an in-tunnel DNS interceptor attached. When
@@ -85,6 +129,7 @@ impl HoleRouter {
     pub fn with_local_dns(
         proxy: Socks5Endpoint,
         bypass: InterfaceEndpoint,
+        pinger: BypassPinger,
         drops: LoggingDropSink,
         local_dns: Option<LocalDnsEndpoint>,
         rules: RuleSet,
@@ -92,6 +137,7 @@ impl HoleRouter {
         Self::with_endpoints(
             Box::new(proxy),
             Box::new(bypass),
+            Box::new(pinger),
             Box::new(drops),
             local_dns.map(|e| Box::new(e) as Box<dyn Endpoint>),
             rules,
@@ -101,15 +147,17 @@ impl HoleRouter {
     /// Construct over the slots directly, so a caller can put any
     /// mechanism in any slot. The production constructors above are thin
     /// wrappers; this is the seam tests use to substitute doubles for
-    /// `Socks5Endpoint` and `InterfaceEndpoint`, both of which dial real
-    /// sockets, and for `LoggingDropSink`, whose only output is a log line.
+    /// `Socks5Endpoint`, `InterfaceEndpoint` and `BypassPinger`, all of
+    /// which open real sockets, and for `LoggingDropSink`, whose only
+    /// output is a log line.
     ///
     /// Crate-private: outside the crate, `new` and `with_local_dns` are
-    /// the only ways to build a router, so the three-mechanism wiring
-    /// cannot be sidestepped in a production build.
+    /// the only ways to build a router, so the production wiring cannot
+    /// be sidestepped in a production build.
     pub(crate) fn with_endpoints(
         proxy: Box<dyn Endpoint>,
         bypass: Box<dyn Endpoint>,
+        pinger: Box<dyn Pinger>,
         drops: Box<dyn DropSink>,
         local_dns: Option<Box<dyn Endpoint>>,
         rules: RuleSet,
@@ -117,6 +165,7 @@ impl HoleRouter {
         Self {
             proxy,
             bypass,
+            pinger,
             drops,
             local_dns,
             rules: Arc::new(ArcSwap::from_pointee(rules)),
@@ -136,21 +185,8 @@ impl HoleRouter {
 
 // Cascade =============================================================================================================
 
-/// A flow whose cascade resolved to a drop, tagged with the reason so the
-/// caller can pick the right log path before dropping.
-#[derive(Debug, Clone, Copy)]
-enum DropReason {
-    /// The user's rule explicitly said `Block`.
-    RuleBlock { rule_index: u32 },
-    /// `FilterAction::Proxy` + UDP + the plugin cannot carry UDP.
-    /// Privacy invariant — we refuse to leak UDP to the bypass.
-    UdpProxyUnavailable { rule_index: u32 },
-    /// `FilterAction::Bypass` + IPv6 destination + upstream has no IPv6.
-    Ipv6BypassUnreachable { rule_index: u32 },
-}
-
 /// Cascade output: either a concrete endpoint to serve the flow, or a
-/// drop reason for the router to log before dropping.
+/// drop reason for the router to record before dropping.
 enum Dispatch<'a> {
     Endpoint(&'a dyn Endpoint),
     Drop(DropReason),
@@ -159,7 +195,8 @@ enum Dispatch<'a> {
 impl HoleRouter {
     /// Map a [`FilterAction`] + flow shape to a concrete endpoint, or to
     /// a drop reason when the cascade's privacy / reachability invariants
-    /// preclude carrying the flow.
+    /// preclude carrying the flow. An ICMP query resolves only to the
+    /// bypass, which the pinger carries, or to a drop.
     fn resolve_endpoint(
         &self,
         action: FilterAction,
@@ -177,14 +214,17 @@ impl HoleRouter {
             }
         }
         match action {
-            FilterAction::Proxy => {
+            FilterAction::Proxy => match l4 {
+                L4Proto::Tcp => Dispatch::Endpoint(self.proxy.as_ref()),
                 // Privacy invariant: if proxy can't carry this UDP flow,
                 // drop it. Do NOT fall back to the clear-text bypass.
-                if l4 == L4Proto::Udp && !self.proxy.supports_udp() {
-                    return Dispatch::Drop(DropReason::UdpProxyUnavailable { rule_index });
+                L4Proto::Udp if !self.proxy.supports_udp() => {
+                    Dispatch::Drop(DropReason::UdpProxyUnavailable { rule_index })
                 }
-                Dispatch::Endpoint(self.proxy.as_ref())
-            }
+                L4Proto::Udp => Dispatch::Endpoint(self.proxy.as_ref()),
+                // No plugin carries ICMP; the bypass would leak it as it would UDP.
+                L4Proto::Icmp => Dispatch::Drop(DropReason::IcmpProxyUnavailable { rule_index }),
+            },
             FilterAction::Bypass => {
                 if dst.is_ipv6() && !self.bypass.supports_ipv6_dst() {
                     return Dispatch::Drop(DropReason::Ipv6BypassUnreachable { rule_index });
@@ -195,34 +235,9 @@ impl HoleRouter {
         }
     }
 
-    /// Record a drop reason before the flow is released. Uses per-reason
-    /// methods on the [`DropSink`] so the sink can distinguish
-    /// explicit-rule from privacy from reachability drops.
+    /// Record a drop reason before the flow or query is released.
     fn log_drop(&self, reason: DropReason, dst: SocketAddr, domain: Option<&str>, l4: L4Proto) {
-        match (reason, l4) {
-            (DropReason::RuleBlock { rule_index }, L4Proto::Tcp) => {
-                self.drops.rule_block_tcp(rule_index, dst, domain);
-            }
-            (DropReason::RuleBlock { rule_index }, L4Proto::Udp) => {
-                self.drops.rule_block_udp(rule_index, dst);
-            }
-            (DropReason::UdpProxyUnavailable { rule_index }, L4Proto::Udp) => {
-                self.drops
-                    .udp_proxy_unavailable(rule_index, dst, self.proxy.plugin_name());
-            }
-            (DropReason::UdpProxyUnavailable { .. }, L4Proto::Tcp) => {
-                // Unreachable: UdpProxyUnavailable is UDP-only. debug_assert
-                // guards the contract.
-                debug_assert!(false, "UdpProxyUnavailable produced for TCP flow");
-            }
-            (DropReason::Ipv6BypassUnreachable { rule_index }, l4) => {
-                let l4_label = match l4 {
-                    L4Proto::Tcp => "tcp",
-                    L4Proto::Udp => "udp",
-                };
-                self.drops.ipv6_bypass_unreachable(rule_index, dst, l4_label);
-            }
-        }
+        reason.record(self.drops.as_ref(), dst, domain, l4, self.proxy.plugin_name());
     }
 }
 
@@ -238,9 +253,8 @@ impl Router for HoleRouter {
         self.dispatch_udp(meta, flow).await
     }
 
-    /// Leaves every query unanswered: ICMP is not yet routed by the filter rules.
-    async fn route_icmp_query(&self, _query: IcmpQuery) -> IcmpAnswer {
-        IcmpAnswer::Silence
+    async fn route_icmp_query(&self, query: IcmpQuery) -> IcmpAnswer {
+        self.dispatch_icmp(query).await
     }
 }
 
@@ -321,6 +335,47 @@ impl HoleRouter {
                 // for the 5-tuple silently fail to enqueue until the
                 // engine's idle sweep evicts the entry.
                 Ok(())
+            }
+        }
+    }
+}
+
+// ICMP dispatch =======================================================================================================
+
+impl HoleRouter {
+    /// Decides `query` by the IP rules alone (a query carries no name): a drop is answered with its reason's refusal,
+    /// and the bypass with what the pinger brings back.
+    async fn dispatch_icmp(&self, query: IcmpQuery) -> IcmpAnswer {
+        let dst = SocketAddr::new(query.dst, 0);
+        let conn_info = ConnInfo {
+            dst,
+            domain: None,
+            proto: L4Proto::Icmp,
+        };
+        let decision = decide(&self.rules.load(), &conn_info);
+
+        match self.resolve_endpoint(
+            decision.action,
+            L4Proto::Icmp,
+            dst,
+            decision.rule_index.map(|i| i as u32),
+        ) {
+            Dispatch::Endpoint(endpoint) => {
+                debug_assert!(
+                    std::ptr::addr_eq(endpoint, self.bypass.as_ref()),
+                    "the cascade served an ICMP query from a slot other than the bypass"
+                );
+                match self.pinger.forward(&query).await {
+                    Ok(answer) => answer,
+                    Err(e) => {
+                        warn!(dst = %query.dst, error = &e as &dyn std::error::Error, "bypass ICMP query failed");
+                        IcmpAnswer::Silence
+                    }
+                }
+            }
+            Dispatch::Drop(reason) => {
+                self.log_drop(reason, dst, None, L4Proto::Icmp);
+                IcmpAnswer::Refused(reason.icmp_refusal())
             }
         }
     }

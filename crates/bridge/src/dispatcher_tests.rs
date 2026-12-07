@@ -5,6 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
 use tokio::sync::oneshot;
+use tun_engine::helpers::BypassPinger;
 
 use super::*;
 use crate::drop_sink::LoggingDropSink;
@@ -24,13 +25,14 @@ pub(crate) fn build_dispatcher_over_cancel<F: Future<Output = ()> + Send + 'stat
     driver_body: impl FnOnce(CancellationToken) -> F,
 ) -> Dispatcher {
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1080);
+    let cancel = CancellationToken::new();
     let router = Arc::new(HoleRouter::new(
         Socks5Endpoint::new(addr, None, false),
         InterfaceEndpoint::new(0, false),
+        BypassPinger::new(0, cancel.clone()),
         LoggingDropSink::new(),
         RuleSet::default(),
     ));
-    let cancel = CancellationToken::new();
     let driver_handle = tokio::spawn(driver_body(cancel.clone()));
     let driver_abort = driver_handle.abort_handle();
 

@@ -6,6 +6,8 @@
 //! Real socket plumbing is exercised indirectly by the ProxyManager e2e
 //! tests.
 
+#![allow(clippy::disallowed_methods)] // fixtures build their own root CancellationToken; see clippy.toml
+
 use super::*;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -13,9 +15,11 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
 use garter::tracing_test::set_default_in_current_thread;
+use tokio_util::sync::CancellationToken;
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::fmt;
 use tracing_subscriber::layer::{Layer, SubscriberExt};
+use tun_engine::helpers::BypassPinger;
 
 use crate::dns::connector::DirectConnector;
 use crate::dns::forwarder::DnsForwarder;
@@ -36,8 +40,9 @@ fn v6(s: &str, port: u16) -> SocketAddr {
 fn router_with(proxy_udp: bool, bypass_v6: bool) -> HoleRouter {
     let proxy = Socks5Endpoint::new(v4("127.0.0.1", 1080), Some("test-plugin".into()), proxy_udp);
     let bypass = InterfaceEndpoint::new(1, bypass_v6);
+    let pinger = BypassPinger::new(1, CancellationToken::new());
     let drops = LoggingDropSink::new();
-    HoleRouter::new(proxy, bypass, drops, RuleSet::default())
+    HoleRouter::new(proxy, bypass, pinger, drops, RuleSet::default())
 }
 
 // Lifecycle smoke =====================================================================================================
@@ -127,6 +132,7 @@ fn classify(d: Dispatch<'_>, router: &HoleRouter) -> ExpectedEndpoint {
             let reason = match r {
                 DropReason::RuleBlock { .. } => "rule_block",
                 DropReason::UdpProxyUnavailable { .. } => "udp_proxy_unavailable",
+                DropReason::IcmpProxyUnavailable { .. } => "icmp_proxy_unavailable",
                 DropReason::Ipv6BypassUnreachable { .. } => "ipv6_bypass_unreachable",
             };
             ExpectedEndpoint::Drop { reason }
@@ -155,6 +161,7 @@ fn classify_with_dns(d: Dispatch<'_>, router: &HoleRouter) -> DnsExpectedEndpoin
             let reason = match r {
                 DropReason::RuleBlock { .. } => "rule_block",
                 DropReason::UdpProxyUnavailable { .. } => "udp_proxy_unavailable",
+                DropReason::IcmpProxyUnavailable { .. } => "icmp_proxy_unavailable",
                 DropReason::Ipv6BypassUnreachable { .. } => "ipv6_bypass_unreachable",
             };
             DnsExpectedEndpoint::Drop { reason }
@@ -174,20 +181,23 @@ fn sample_dns_cfg() -> DnsConfig {
 fn router_with_local_dns(proxy_udp: bool, bypass_v6: bool) -> HoleRouter {
     let proxy = Socks5Endpoint::new(v4("127.0.0.1", 1080), Some("test-plugin".into()), proxy_udp);
     let bypass = InterfaceEndpoint::new(1, bypass_v6);
+    let pinger = BypassPinger::new(1, CancellationToken::new());
     let drops = LoggingDropSink::new();
     let fwd = Arc::new(DnsForwarder::new(sample_dns_cfg(), Arc::new(DirectConnector), true));
     let local_dns = LocalDnsEndpoint::new(fwd);
-    HoleRouter::with_local_dns(proxy, bypass, drops, Some(local_dns), RuleSet::default())
+    HoleRouter::with_local_dns(proxy, bypass, pinger, drops, Some(local_dns), RuleSet::default())
 }
 
 #[skuld::test]
 fn cascade_table() {
     let ipv4 = v4("1.2.3.4", 443);
     let ipv6 = v6("2001:db8::1", 443);
+    let ipv4_icmp = v4("1.2.3.4", 0);
+    let ipv6_icmp = v6("2001:db8::1", 0);
 
     use ExpectedEndpoint as E;
     use FilterAction::{Block, Bypass, Proxy};
-    use L4Proto::{Tcp, Udp};
+    use L4Proto::{Icmp, Tcp, Udp};
 
     // (action, l4, dst, proxy_udp, bypass_v6, expected)
     let rows: &[(FilterAction, L4Proto, SocketAddr, bool, bool, ExpectedEndpoint)] = &[
@@ -261,6 +271,41 @@ fn cascade_table() {
         ),
         (Block, Tcp, ipv4, true, true, E::Drop { reason: "rule_block" }),
         (Block, Udp, ipv6, true, true, E::Drop { reason: "rule_block" }),
+        // ICMP never rides the proxy, whatever the plugin carries, and is never bypassed instead.
+        (
+            Proxy,
+            Icmp,
+            ipv4_icmp,
+            true,
+            true,
+            E::Drop {
+                reason: "icmp_proxy_unavailable",
+            },
+        ),
+        (
+            Proxy,
+            Icmp,
+            ipv6_icmp,
+            false,
+            true,
+            E::Drop {
+                reason: "icmp_proxy_unavailable",
+            },
+        ),
+        (Bypass, Icmp, ipv4_icmp, true, false, E::Bypass),
+        (Bypass, Icmp, ipv6_icmp, true, true, E::Bypass),
+        (
+            Bypass,
+            Icmp,
+            ipv6_icmp,
+            true,
+            false,
+            E::Drop {
+                reason: "ipv6_bypass_unreachable",
+            },
+        ),
+        (Block, Icmp, ipv4_icmp, true, true, E::Drop { reason: "rule_block" }),
+        (Block, Icmp, ipv6_icmp, true, true, E::Drop { reason: "rule_block" }),
     ];
 
     for (action, l4, dst, proxy_udp, bypass_v6, expected) in rows {
@@ -432,5 +477,32 @@ fn logging_drop_sink_rate_limits_rule_block_logs() {
         log.matches("blocked UDP flow").count(),
         1,
         "rule 7 suppressed, rule 8 logged:\n{log}"
+    );
+}
+
+// DropReason policy lives on the type =================================================================================
+
+/// What an ICMP query is refused with, and how each drop is recorded, are decided once per [`DropReason`] variant in
+/// `hole_router/drop_reason.rs`. A call site matching a variant itself would decide again, and a variant added later
+/// would silently fall into whatever group that site chose. The scan is `reconciler_tests::decisions_outside`, a line
+/// scan: a decision wrapped across lines, a variant imported unqualified, or a comparison written as `assert_eq!` or
+/// `.eq(` goes unseen.
+#[skuld::test]
+fn drop_reason_icmp_policy_lives_on_the_type_not_at_call_sites() {
+    let router = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/hole_router.rs"))
+        .expect("failed to read hole_router.rs");
+    // Somebody outside the type must still ask it, or this guard has nothing to be the alternative to.
+    assert!(
+        router.contains(".icmp_refusal()"),
+        "the router no longer asks `DropReason::icmp_refusal` what an ICMP query is refused with"
+    );
+
+    let offenders =
+        crate::reconciler::reconciler_tests::decisions_outside(&["hole_router/drop_reason.rs"], "DropReason::");
+    assert!(
+        offenders.is_empty(),
+        "per-variant DropReason policy decided outside `hole_router/drop_reason.rs`:\n  {}\n\
+         Add a method to `DropReason` (one exhaustive match, in one place) and ask it here instead.",
+        offenders.join("\n  ")
     );
 }

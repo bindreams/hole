@@ -8,14 +8,16 @@
 //! recording sink whose records make the drop assertable — including the
 //! UDP-drop privacy invariant.
 //!
-//! The three drop reasons ([`crate::hole_router`] holds the cascade):
+//! The four drop reasons ([`crate::hole_router`] holds the cascade):
 //!
 //! 1. `FilterAction::Block` — the user's rules asked to block.
 //! 2. **Privacy invariant** — `FilterAction::Proxy` + UDP + the plugin
 //!    cannot carry UDP. Falling back to the clear-text bypass would leak
 //!    the flow outside the encrypted tunnel, violating the user's VPN
 //!    guarantee. Do not 'fix' by cascading to `InterfaceEndpoint`.
-//! 3. **Reachability** — `FilterAction::Bypass` + IPv6 destination +
+//! 3. **ICMP through the proxy** — `FilterAction::Proxy` + an ICMP query.
+//!    No plugin carries ICMP, and the bypass would leak it as in 2.
+//! 4. **Reachability** — `FilterAction::Bypass` + IPv6 destination +
 //!    upstream interface has no IPv6.
 
 pub mod block_log;
@@ -23,7 +25,7 @@ pub mod logging;
 #[cfg(test)]
 pub mod recording;
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 pub use logging::LoggingDropSink;
 
@@ -42,7 +44,14 @@ pub trait DropSink: Send + Sync {
     /// `plugin` is the configured plugin name, for diagnostic context.
     fn udp_proxy_unavailable(&self, rule_index: u32, dst: SocketAddr, plugin: Option<&str>);
 
+    /// `FilterAction::Block` on an ICMP query to `dst`.
+    fn rule_block_icmp(&self, rule_index: u32, dst: IpAddr);
+
+    /// `FilterAction::Proxy` on an ICMP query to `dst`, which no plugin carries.
+    fn icmp_proxy_unavailable(&self, rule_index: u32, dst: IpAddr);
+
     /// `FilterAction::Bypass` to an IPv6 destination the upstream
-    /// interface cannot reach. `l4` is `"tcp"` or `"udp"`.
+    /// interface cannot reach. `l4` is `"tcp"`, `"udp"` or `"icmp"`; an
+    /// ICMP query's `dst` carries port 0.
     fn ipv6_bypass_unreachable(&self, rule_index: u32, dst: SocketAddr, l4: &'static str);
 }
