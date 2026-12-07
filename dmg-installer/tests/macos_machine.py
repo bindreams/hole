@@ -20,6 +20,7 @@ from typing import TypeVar
 
 from connect_journey import (
     DEFAULT_ROUTE,
+    PING_SECONDS,
     ChangeWatch,
     MachineReadError,
     Resolver,
@@ -31,6 +32,9 @@ from connect_journey import (
 )
 
 from dmg_installer.installed_bridge import describe, sudo
+
+# The line ping prints for each packet that answers its echo, an ICMP error too (`pr_pack` in Apple's `ping.c`).
+_PING_ANSWER = re.compile(r"\d+ bytes from ")
 
 # `scutil --dns` prints the resolvers of two sections; the second, for scoped queries, is the per-interface view of the
 # same configuration and is left out.
@@ -349,13 +353,36 @@ class MacMachine:
         return answer == "present"
 
     def run_curl(self, *args: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(["curl", *args], capture_output=True, text=True, encoding="utf-8", errors="replace")
+        return self._run_as_person(["curl", *args])
 
     def run_ping(self, address: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            ["ping", "-c", "1", address], capture_output=True, text=True, encoding="utf-8", errors="replace"
-        )
+        # ping counts no ICMP error as the echo's answer and would wait out all of `-W`, the failure bound, after one.
+        command = ["ping", "-c", "1", "-W", str(PING_SECONDS * 1000), address]
+        return self._run_as_person(command, answered=_PING_ANSWER.match)
 
     def run_python(self, script: Path, *args: str) -> subprocess.CompletedProcess[str]:
-        command = [sys.executable, str(script), *args]
-        return subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        return self._run_as_person([sys.executable, str(script), *args])
+
+    def _run_as_person(
+        self, command: list[str], *, answered: Callable[[str], object] | None = None
+    ) -> subprocess.CompletedProcess[str]:
+        """Run `command` as this test's user, the person whose journey this is.
+
+        With `answered`, the command is ended at the first line of its output that `answered` accepts; stderr is then
+        folded into stdout, so that one pipe is read as it arrives.
+        """
+        if answered is None:
+            return subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        with subprocess.Popen(
+            command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace"
+        ) as child:
+            assert child.stdout is not None
+            lines = []
+            for line in child.stdout:
+                lines.append(line)
+                if answered(line):
+                    child.terminate()
+                    break
+            lines.append(child.stdout.read())
+            returncode = child.wait()
+        return subprocess.CompletedProcess(command, returncode, "".join(lines), "")

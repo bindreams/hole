@@ -102,6 +102,8 @@ UDP_PLUGINS = (None, "galoshes")
 PING_TARGET = "1.1.1.1"
 TUN_GATEWAY = "10.255.0.2"
 _PROTOCOL_UNREACHABLE = re.compile(rf"from {re.escape(TUN_GATEWAY)}\b.*destination protocol unreachable", re.IGNORECASE)
+# Failure bound on the answer to that ping.
+PING_SECONDS = 60
 
 
 def _bundled_plugins() -> list[tuple[str, str]]:
@@ -547,7 +549,10 @@ class MachineView(Protocol):
         ...
 
     def run_ping(self, address: str) -> subprocess.CompletedProcess[str]:
-        """Run the system's `ping` of `address`, one echo, as the person whose journey this is."""
+        """Run the system's `ping` of `address`, one echo, as the person whose journey this is.
+
+        Returns once an answer to the echo arrives, an ICMP error too, or after `PING_SECONDS` with none.
+        """
         ...
 
     def run_python(self, script: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -708,15 +713,16 @@ def ping_problems(machine: MachineView) -> list[str]:
     """The person pings `PING_TARGET` once; the answer must be Protocol Unreachable from `TUN_GATEWAY`.
 
     That address is only on the tunnel's link, so the answer shows the echo went into the tunnel's device and was
-    refused there, not let out of the machine. ping's exit status is not read: Windows ping exits 0 on an unreachable
-    reply in some versions.
+    refused there, not let out of the machine. ping's exit status is not read: Windows ping exits 0 on an ICMP error,
+    and the macOS view ends ping once the answer arrives.
     """
     pinged = machine.run_ping(PING_TARGET)
     if _PROTOCOL_UNREACHABLE.search(pinged.stdout):
         return []
     return [
         f"the person's ping of {PING_TARGET} was not answered protocol unreachable from the tunnel's gateway "
-        f"{TUN_GATEWAY}: exit {pinged.returncode}, stdout {pinged.stdout!r}, stderr {pinged.stderr.strip()!r}"
+        f"{TUN_GATEWAY} in {PING_SECONDS} s: exit {pinged.returncode}, stdout {pinged.stdout!r}, "
+        f"stderr {pinged.stderr.strip()!r}"
     ]
 
 

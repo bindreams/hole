@@ -16,7 +16,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TypeVar
 
-from connect_journey import ChangeWatch, MachineReadError, Resolver, Route, Settled, Snapshot, settle_on_notices
+from connect_journey import (
+    PING_SECONDS,
+    ChangeWatch,
+    MachineReadError,
+    Resolver,
+    Route,
+    Settled,
+    Snapshot,
+    settle_on_notices,
+)
 from member import UnelevatedMember
 from support import SCRIPTS, run_bounded
 
@@ -184,28 +193,21 @@ class WindowsMachine:
         return True
 
     def run_curl(self, *args: str) -> subprocess.CompletedProcess[str]:
-        command = [str(CURL), *args]
-        try:
-            record = self.person.recorded_command(CURL, *args)
-        except TimeoutError as e:
-            # Returned as a failed command, not raised: the journey reports it, with the bridge's log.
-            return subprocess.CompletedProcess(command, returncode=-1, stdout="", stderr=f"(killed: {e})")
-        return subprocess.CompletedProcess(command, record["exit_code"], record["stdout"], record["stderr"])
+        return self._run_as_person([str(CURL), *args])
 
     def run_ping(self, address: str) -> subprocess.CompletedProcess[str]:
-        args = ("-n", "1", address)
-        command = [str(PING), *args]
-        try:
-            record = self.person.recorded_command(PING, *args)
-        except TimeoutError as e:
-            return subprocess.CompletedProcess(command, returncode=-1, stdout="", stderr=f"(killed: {e})")
-        return subprocess.CompletedProcess(command, record["exit_code"], record["stdout"], record["stderr"])
+        # Measured: ping returns as soon as an answer arrives, an ICMP error too, so `-w` is only the failure bound.
+        return self._run_as_person([str(PING), "-n", "1", "-w", str(PING_SECONDS * 1000), address])
 
     def run_python(self, script: Path, *args: str) -> subprocess.CompletedProcess[str]:
-        python = Path(sys.executable)
-        command = [str(python), str(script), *args]
+        return self._run_as_person([sys.executable, str(script), *args])
+
+    def _run_as_person(self, command: list[str]) -> subprocess.CompletedProcess[str]:
+        """Run `command` in the person's de-elevated child (`UnelevatedMember.recorded_command`)."""
+        exe, *args = command
         try:
-            record = self.person.recorded_command(python, str(script), *args)
+            record = self.person.recorded_command(Path(exe), *args)
         except TimeoutError as e:
+            # Returned as a failed command, not raised: the journey reports it, with the bridge's log.
             return subprocess.CompletedProcess(command, returncode=-1, stdout="", stderr=f"(killed: {e})")
         return subprocess.CompletedProcess(command, record["exit_code"], record["stdout"], record["stderr"])
