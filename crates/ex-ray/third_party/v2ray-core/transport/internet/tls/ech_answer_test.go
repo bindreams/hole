@@ -99,6 +99,15 @@ func TestParseECHAnswer(t *testing.T) {
 			wantTTL: 90 * time.Second,
 		},
 		{
+			// RFC 9460 §2.4.2: an AliasMode record makes the client ignore the RRset's ServiceMode records.
+			desc: "AliasMode beside a ServiceMode record with ech is an answer without ech",
+			msg: answerMsg(dns.RcodeSuccess, []dns.RR{
+				httpsRR("server.example", 60, 1, ech),
+				&dns.HTTPS{SVCB: dns.SVCB{Hdr: hdr("server.example", dns.TypeHTTPS, 300), Priority: 0, Target: "pool.example."}},
+			}, nil),
+			wantTTL: 60 * time.Second,
+		},
+		{
 			desc:    "NODATA: SOA header TTL below its minimum",
 			msg:     answerMsg(dns.RcodeSuccess, nil, []dns.RR{soaRR("example", 2888, 3600)}),
 			wantTTL: 2888 * time.Second,

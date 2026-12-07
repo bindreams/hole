@@ -75,7 +75,7 @@ func PrefetchECH(c *Config) error {
 	if domain == "" {
 		// With no name configured, each dial takes it from its destination, unknown here.
 		if c.RequireEch && (c.EchQueryDomain != "" || c.parseServerName() != "") {
-			return newError("the server name is not a domain, so ech=always cannot look up an ECH config")
+			return newError("the ECH lookup name (the ECH query domain, else the server name) is not a domain, so ech=always cannot look up an ECH config")
 		}
 		return nil
 	}
@@ -100,7 +100,7 @@ func PrefetchECH(c *Config) error {
 // configs. retry_configs with no keyable domain (IP SNI, no EchQueryDomain) leaves
 // a debug breadcrumb and writes nothing. Only an entry holding a config is
 // updated, one due for refresh included since it is still served, and it keeps
-// its refresh point: the DNS record's TTL is the only lifetime source.
+// its refresh point: only the DNS record's TTL sets it.
 func RefreshECHCache(c *Config, serverName string, retryConfigs []byte) {
 	if len(retryConfigs) == 0 {
 		return
@@ -126,9 +126,9 @@ func RefreshECHCache(c *Config, serverName string, retryConfigs []byte) {
 }
 
 // record is a cached echAnswer; an empty record means the domain publishes no
-// ECH config. From refresh on (half the TTL, RFC 2131's T1) a dial starts a new
-// lookup and is served this answer meanwhile, expired or not. A failed first
-// lookup leaves a marker: empty, with a zero refresh point.
+// ECH config. It is served until a later lookup replaces it. The TTL sets only
+// refresh (half the TTL, RFC 2131's T1), from which a dial starts a new lookup. A
+// failed first lookup leaves a marker: empty, with a zero refresh point.
 type record struct {
 	record  []byte
 	refresh time.Time
@@ -192,8 +192,8 @@ func QueryRecord(domain string, server string) ([]byte, error) {
 }
 
 // startLookup starts a DoH lookup for domain, or joins the one in flight, and
-// caches its answer for the answer's TTL. A failure keeps the last answer, or
-// leaves a marker when there is none.
+// caches its answer until a later lookup replaces it, due for refresh at half the
+// answer's TTL. A failure keeps the last answer, or leaves a marker when there is none.
 func startLookup(domain string, server string, client *http.Client) <-chan lookupResult {
 	return echLookups.DoChan(domain, func() (interface{}, error) {
 		if rec, found := cachedEntry(domain); found && time.Now().Before(rec.refresh) {
@@ -260,7 +260,9 @@ func dohQuery(client *http.Client, server string, domain string) (echAnswer, err
 }
 
 // parseECHAnswer reads an HTTPS-query response for domain. It follows CNAMEs, and
-// the TTL is the minimum over every record used. With no HTTPS record at the end
+// the TTL is the minimum over every record used. An AliasMode record at the end of
+// the chain makes the answer one without a config, whatever the ServiceMode records
+// beside it hold (RFC 9460 §2.4.2). With no HTTPS record at the end
 // of the chain, the TTL is the negative TTL of RFC 2308 §5, from the authority
 // SOA; with no SOA its TTL is 0, and a warning names server. A TTL with the high
 // bit set reads as 0 (RFC 2181 §8). Any Rcode other than NOERROR and NXDOMAIN is
@@ -291,7 +293,7 @@ func parseECHAnswer(msg *dns.Msg, domain string, server string) (echAnswer, erro
 
 	var best *dns.SVCBECHConfig
 	var bestPriority uint16
-	haveHTTPS := false
+	haveHTTPS, haveAlias := false, false
 	for _, rr := range msg.Answer {
 		https, ok := rr.(*dns.HTTPS)
 		if !ok || dns.CanonicalName(https.Hdr.Name) != name {
@@ -301,6 +303,7 @@ func parseECHAnswer(msg *dns.Msg, domain string, server string) (echAnswer, erro
 		ttl = min(ttl, rrTTL(https.Hdr.Ttl))
 		// An AliasMode record (priority 0) carries no ECH; its target is not followed.
 		if https.Priority == 0 {
+			haveAlias = true
 			continue
 		}
 		for _, v := range https.Value {
@@ -309,7 +312,7 @@ func parseECHAnswer(msg *dns.Msg, domain string, server string) (echAnswer, erro
 			}
 		}
 	}
-	if best != nil {
+	if best != nil && !haveAlias {
 		return echAnswer{config: best.ECH, ttl: time.Duration(ttl) * time.Second}, nil
 	}
 	if haveHTTPS {

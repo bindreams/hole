@@ -275,8 +275,8 @@ func TestQueryRecordColdFailureLeavesMarker(t *testing.T) {
 	}
 }
 
-// A failed lookup says nothing about the domain: its marker has no lifetime, so
-// it never reads as a negative answer.
+// A failed lookup says nothing about the domain: the call fails, and the marker it
+// leaves is due for refresh at once.
 func TestQueryRecordFailureIsNotANegativeAnswer(t *testing.T) {
 	replies := map[string]func(*dns.Msg) *dns.Msg{
 		"http-500": func(*dns.Msg) *dns.Msg { return nil },

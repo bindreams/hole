@@ -125,6 +125,8 @@ mod roundtrips {
     #[cfg(not(target_os = "windows"))]
     use plugin_e2e::locators::locate_ex_ray;
     #[cfg(not(target_os = "windows"))]
+    use plugin_e2e::roundtrip::ChainFailure;
+    #[cfg(not(target_os = "windows"))]
     use plugin_e2e::ssserver::{start_real_ss_server_with_plugin_quic, start_real_ss_server_with_plugin_ws_tls};
 
     use super::PORT_ALLOC;
@@ -298,11 +300,15 @@ mod roundtrips {
     /// Assert an ech=always run failed closed: ex-ray looks the ECH config up
     /// before it reports ready and exits when it cannot get one, so the chain
     /// never starts and no ClientHello is sent. The ech=auto control beside each
-    /// call proves the closed DoH port alone does not stop the start.
+    /// call proves the closed DoH port alone does not stop the start. The chain
+    /// garter reports carries no sitrep detail here, so only the variant is checked.
     #[cfg(not(target_os = "windows"))]
     fn assert_refused_at_start(outcome: &Roundtrip) {
         assert!(
-            matches!(outcome, Roundtrip::ChainFailed(_)),
+            matches!(
+                outcome,
+                Roundtrip::ChainFailed(ChainFailure::Start(garter::StartError::Fatal { .. }))
+            ),
             "ech=always + unreachable ech-doh must refuse to start, got {outcome:?}"
         );
     }

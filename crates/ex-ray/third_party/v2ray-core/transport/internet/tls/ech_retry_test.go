@@ -49,7 +49,7 @@ func TestEchCacheDomain(t *testing.T) {
 }
 
 // RefreshECHCache writes retry_configs only into an entry that holds a config:
-// the DNS record's TTL is the only source of a lifetime, so with no such entry it
+// only the DNS record's TTL sets a refresh point, so with no such entry it
 // writes nothing.
 func TestRefreshECHCacheWithoutConfigWritesNothing(t *testing.T) {
 	cases := map[string]*record{

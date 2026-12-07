@@ -5,6 +5,7 @@ package tls
 
 import (
 	"crypto/tls"
+	"strings"
 	"testing"
 	"time"
 )
@@ -120,6 +121,21 @@ func TestPrefetchECHAlwaysRefusesIPServerName(t *testing.T) {
 	}
 	if got := doh.requests.Load(); got != 0 {
 		t.Fatalf("DoH requests = %d, want 0", got)
+	}
+}
+
+// The lookup name is the ECH query domain when set, so the refusal must not blame
+// the server name, which here is a domain.
+func TestPrefetchECHAlwaysRefusalNamesTheLookupName(t *testing.T) {
+	doh := newFakeDoH(t, false, positiveReply("127.0.0.1", 60, []byte{0x0e}))
+
+	c := &Config{ServerName: "server.example", EchQueryDomain: "127.0.0.1", Ech_DOHserver: doh.url, RequireEch: true}
+	err := PrefetchECH(c)
+	if err == nil {
+		t.Fatal("ech=always: PrefetchECH() must fail without a domain to look up")
+	}
+	if !strings.Contains(err.Error(), "the ECH lookup name") {
+		t.Fatalf("PrefetchECH() error = %q, want it to name the ECH lookup name", err)
 	}
 }
 

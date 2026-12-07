@@ -299,6 +299,7 @@ func main() {
 	if clientTLS != nil {
 		stopped, err := lookupUnlessStopped(func() error { return tls.PrefetchECH(clientTLS) }, osSignals)
 		if stopped {
+			logInfo("stopped during the startup ECH lookup")
 			return
 		}
 		if err != nil {

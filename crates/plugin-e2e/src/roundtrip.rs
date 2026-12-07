@@ -54,11 +54,24 @@ pub enum Roundtrip {
     /// `HEAD /` traversed client-plugin → server-plugin → ss-server → sentinel
     /// and an `HTTP`-prefixed reply came all the way back.
     Reachable { latency_ms: u64 },
-    /// The client chain failed to start (plugin spawn / readiness error).
-    ChainFailed(String),
+    /// The client chain failed to start.
+    ChainFailed(ChainFailure),
     /// The tunnel connect/read failed, timed out, or returned non-HTTP bytes.
     /// `kind` is the typed disposition; `detail` is the human-readable cause.
     NotReachable { kind: NotReachableKind, detail: String },
+}
+
+/// Why the client chain did not start.
+#[derive(Debug)]
+pub enum ChainFailure {
+    /// Reserving the SS_LOCAL port failed.
+    Reservation(std::io::Error),
+    /// The chain reported a start error other than a retried bind conflict.
+    Start(garter::StartError),
+    /// The chain dropped its ready sender without reporting.
+    ReadyDropped(oneshot::error::RecvError),
+    /// The chain reported nothing within `ready_timeout`.
+    ReadyTimeout(tokio::time::error::Elapsed),
 }
 
 /// Tunable timeouts. Every budget here is a failure-to-human bound for a wedged
@@ -124,7 +137,7 @@ pub async fn run_roundtrip(
         // SS_LOCAL: why this reservation is TCP+UDP is in the `ports` module doc.
         let local = match ports::reserve_ss_local().await {
             Ok(addr) => addr,
-            Err(e) => return Roundtrip::ChainFailed(format!("reserve SS_LOCAL: {e}")),
+            Err(e) => return Roundtrip::ChainFailed(ChainFailure::Reservation(e)),
         };
 
         // Sanctioned: this crate is outside the bridge cancel chain
@@ -170,17 +183,17 @@ pub async fn run_roundtrip(
             Ok(Ok(Err(start_err))) => {
                 cancel.cancel();
                 let _ = handle.await;
-                return Roundtrip::ChainFailed(format!("{start_err:?}"));
+                return Roundtrip::ChainFailed(ChainFailure::Start(start_err));
             }
-            Ok(Err(_recv)) => {
+            Ok(Err(recv)) => {
                 cancel.cancel();
                 let _ = handle.await;
-                return Roundtrip::ChainFailed("client plugin exited before becoming ready".into());
+                return Roundtrip::ChainFailed(ChainFailure::ReadyDropped(recv));
             }
-            Err(_timeout) => {
+            Err(elapsed) => {
                 cancel.cancel();
                 handle.abort();
-                return Roundtrip::ChainFailed("client plugin did not become ready within budget".into());
+                return Roundtrip::ChainFailed(ChainFailure::ReadyTimeout(elapsed));
             }
         }
     };
