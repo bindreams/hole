@@ -63,6 +63,30 @@ func ApplyECH(c *Config, config *tls.Config) error {
 	return nil
 }
 
+// PrefetchECH makes the first ECH lookup for c, the only one a dial waits on, so
+// it runs before the tunnel's routes exist. Under ech=always an answer with no
+// config is an error too: no dial could succeed. A no-op unless c looks up ECH
+// over DoH for a domain.
+func PrefetchECH(c *Config) error {
+	if len(c.EchConfig) > 0 || c.Ech_DOHserver == "" {
+		return nil
+	}
+	domain := echCacheDomain(c.EchQueryDomain, c.parseServerName())
+	if domain == "" {
+		return nil
+	}
+	// Refreshes then dial fresh, through the routes, not over this connection.
+	defer dohClient.CloseIdleConnections()
+	config, err := QueryRecord(domain, c.Ech_DOHserver)
+	if err != nil {
+		return err
+	}
+	if c.RequireEch && len(config) == 0 {
+		return newError("the server's domain publishes no ECH config, which ech=always requires")
+	}
+	return nil
+}
+
 // RefreshECHCache stores the server's retry_configs so FUTURE dials skip the
 // stale config; the current connection's retry threads them directly, so this is
 // best-effort. serverName is the resolved config.ServerName the rejected dial

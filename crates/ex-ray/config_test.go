@@ -190,7 +190,7 @@ func TestGenerateConfigInboundListensOnTheValidatedAddress(t *testing.T) {
 		serverMode := c.serverMode
 		*localAddr, *localPort = c.addr, "1984"
 		restore := withFlags(t, 1, 0, serverMode)
-		cfg, err := generateConfig()
+		cfg, _, err := generateConfig()
 		restore()
 		if err != nil {
 			t.Fatalf("server=%v localAddr=%q: generateConfig() error: %v", serverMode, c.addr, err)
@@ -232,7 +232,7 @@ func TestGenerateConfigRejectsOutOfRange(t *testing.T) {
 	}
 	for _, c := range cases {
 		restore := withFlags(t, c.mux, c.fwmark, c.server)
-		_, err := generateConfig()
+		_, _, err := generateConfig()
 		restore()
 		if err == nil {
 			t.Errorf("%s: generateConfig() = nil error, want error mentioning %q", c.desc, c.wantInErr)
@@ -249,7 +249,7 @@ func TestGenerateConfigRejectsOutOfRange(t *testing.T) {
 func TestGenerateConfigAcceptsValidDefaults(t *testing.T) {
 	for _, srv := range []bool{false, true} {
 		restore := withFlags(t, 1, 0, srv)
-		_, err := generateConfig()
+		_, _, err := generateConfig()
 		restore()
 		if err != nil {
 			t.Errorf("server=%v: generateConfig() with valid defaults returned error: %v", srv, err)
@@ -478,7 +478,7 @@ func TestGenerateConfigWiresUTLSForWebsocketClient(t *testing.T) {
 	*mode, *tlsEnabled = "websocket", true
 	defer func() { *mode, *tlsEnabled = origMode, origTLS }()
 
-	cfg, err := generateConfig()
+	cfg, _, err := generateConfig()
 	if err != nil {
 		t.Fatalf("generateConfig: %v", err)
 	}
@@ -498,7 +498,7 @@ func TestGenerateConfigKeepsPlainTLSForQuicClient(t *testing.T) {
 	*mode, *tlsEnabled = "quic", true
 	defer func() { *mode, *tlsEnabled = origMode, origTLS }()
 
-	cfg, err := generateConfig()
+	cfg, _, err := generateConfig()
 	if err != nil {
 		t.Fatalf("generateConfig: %v", err)
 	}
@@ -521,7 +521,7 @@ func withKeepAliveFlag(t *testing.T, v int) func() {
 // client outbound, or nil when there is no outbound sender (server mode).
 func outboundSocketConfig(t *testing.T) *internet.SocketConfig {
 	t.Helper()
-	cfg, err := generateConfig()
+	cfg, _, err := generateConfig()
 	if err != nil {
 		t.Fatalf("generateConfig: %v", err)
 	}
@@ -543,7 +543,7 @@ func outboundSocketConfig(t *testing.T) *internet.SocketConfig {
 // this is the surface a server-mode keepalive leak would show up on.
 func inboundSocketConfig(t *testing.T) *internet.SocketConfig {
 	t.Helper()
-	cfg, err := generateConfig()
+	cfg, _, err := generateConfig()
 	if err != nil {
 		t.Fatalf("generateConfig: %v", err)
 	}
@@ -657,7 +657,7 @@ func TestGenerateConfigRejectsOutOfRangeKeepAlive(t *testing.T) {
 	for _, srv := range []bool{false, true} {
 		restoreFlags := withFlags(t, 1, 0, srv)
 		restoreKA := withKeepAliveFlag(t, 32768)
-		_, err := generateConfig()
+		_, _, err := generateConfig()
 		restoreKA()
 		restoreFlags()
 		if err == nil {
@@ -800,7 +800,7 @@ func TestGenerateConfigMuxDisablesMultiplexing(t *testing.T) {
 	for _, c := range cases {
 		t.Run(c.desc, func(t *testing.T) {
 			restore := withFlags(t, c.mux, 0, false)
-			clientCfg, err := generateConfig()
+			clientCfg, _, err := generateConfig()
 			restore()
 			if err != nil {
 				t.Fatalf("client generateConfig(): %v", err)
@@ -814,7 +814,7 @@ func TestGenerateConfigMuxDisablesMultiplexing(t *testing.T) {
 			}
 
 			restore = withFlags(t, c.mux, 0, true)
-			serverCfg, err := generateConfig()
+			serverCfg, _, err := generateConfig()
 			restore()
 			if err != nil {
 				t.Fatalf("server generateConfig(): %v", err)
@@ -825,6 +825,48 @@ func TestGenerateConfigMuxDisablesMultiplexing(t *testing.T) {
 			}
 			if got := dk.Address.AsAddress().String(); got != c.wantSrvAddr {
 				t.Errorf("server: dokodemo address = %q, want %q", got, c.wantSrvAddr)
+			}
+		})
+	}
+}
+
+// generateConfig hands back the TLS config a client dials with, so main can make
+// the first ECH lookup before ready; a server and a plaintext client get nil.
+func TestGenerateConfigReturnsClientTLSConfig(t *testing.T) {
+	const doh = "https://doh.example/dns-query"
+	defer withEchFlags(t, "auto", doh)()
+	origMode, origTLS, origCert, origKey, origHost := *mode, *tlsEnabled, *cert, *key, *host
+	defer func() { *mode, *tlsEnabled, *cert, *key, *host = origMode, origTLS, origCert, origKey, origHost }()
+	certPath, keyPath := writeSelfSignedCertKey(t, "example.com")
+
+	cases := []struct {
+		desc, mode    string
+		server, tls   bool
+		wantClientTLS bool
+	}{
+		{"websocket client", "websocket", false, true, true},
+		{"quic client", "quic", false, true, true},
+		{"plaintext client", "websocket", false, false, false},
+		{"tls server", "websocket", true, true, false},
+	}
+	for _, c := range cases {
+		t.Run(c.desc, func(t *testing.T) {
+			defer withFlags(t, 1, 0, c.server)()
+			*mode, *tlsEnabled, *host = c.mode, c.tls, "example.com"
+			*cert, *key = "", ""
+			if c.server {
+				*cert, *key = certPath, keyPath
+			}
+
+			_, got, err := generateConfig()
+			if err != nil {
+				t.Fatalf("generateConfig: %v", err)
+			}
+			if (got != nil) != c.wantClientTLS {
+				t.Fatalf("client TLS config present = %v, want %v", got != nil, c.wantClientTLS)
+			}
+			if got != nil && (got.ServerName != "example.com" || got.Ech_DOHserver != doh) {
+				t.Errorf("ServerName = %q, ech-doh = %q; want example.com and %q", got.ServerName, got.Ech_DOHserver, doh)
 			}
 		})
 	}

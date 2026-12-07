@@ -63,7 +63,7 @@ func TestClassifyBindError(t *testing.T) {
 // and addr match an independent OS oracle, not the test's own reservation values.
 func assertStartClassifiesAsConflict(t *testing.T, what, network, addr string) {
 	t.Helper()
-	server, err := buildV2Ray()
+	server, _, err := buildV2Ray()
 	if err != nil {
 		t.Fatalf("buildV2Ray(%s) = %v, want a buildable config", what, err)
 	}
@@ -231,7 +231,7 @@ func TestBuildV2RayMissingCertIsNotBindConflict(t *testing.T) {
 	*mode, *localAddr, *localPort = "quic", "127.0.0.1", "1984"
 	*cert, *key, *host = filepath.Join(dir, "absent.pem"), filepath.Join(dir, "absent.key"), "example.test"
 
-	_, err := buildV2Ray()
+	_, _, err := buildV2Ray()
 	if err == nil {
 		t.Fatal("buildV2Ray() = nil, want the absent-cert config error")
 	}

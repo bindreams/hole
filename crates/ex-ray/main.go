@@ -5,6 +5,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"net"
@@ -14,6 +15,7 @@ import (
 	"syscall"
 
 	core "github.com/v2fly/v2ray-core/v5"
+	"github.com/v2fly/v2ray-core/v5/transport/internet/tls"
 )
 
 // VERSION is the string `-version` prints. It is "ex-ray" unless a build
@@ -159,18 +161,19 @@ func parseOptsIntoFlags() error {
 	return nil
 }
 
-// buildV2Ray generates the v2ray-core config and constructs the instance.
+// buildV2Ray generates the v2ray-core config and constructs the instance. It
+// also returns the client TLS config generateConfig returns.
 // parseOptsIntoFlags must have run first.
-func buildV2Ray() (core.Server, error) {
-	config, err := generateConfig()
+func buildV2Ray() (core.Server, *tls.Config, error) {
+	config, clientTLS, err := generateConfig()
 	if err != nil {
-		return nil, newError("failed to parse config").Base(err)
+		return nil, nil, newError("failed to parse config").Base(err)
 	}
 	instance, err := core.New(config)
 	if err != nil {
-		return nil, newError("failed to create v2ray instance").Base(err)
+		return nil, nil, newError("failed to create v2ray instance").Base(err)
 	}
-	return instance, nil
+	return instance, clientTLS, nil
 }
 
 // listenerNetwork reports the transport of the inbound listener ex-ray binds,
@@ -239,7 +242,7 @@ func main() {
 	// The transport the inbound listener binds, reported as the sitrep transports.
 	network := listenerNetwork()
 
-	server, err := buildV2Ray()
+	server, clientTLS, err := buildV2Ray()
 	if err != nil {
 		failFatal(err)
 	}
@@ -272,6 +275,18 @@ func main() {
 			logWarn(err.Error())
 		}
 	}()
+
+	// The first ECH lookup, the only one a dial waits on. The host routes traffic
+	// into the tunnel only after ready, so it reaches the resolver directly.
+	if clientTLS != nil {
+		if err := tls.PrefetchECH(clientTLS); err != nil {
+			logWarn("ECH lookup failed:", err.Error())
+			if clientTLS.RequireEch {
+				failFatal(errors.New("could not obtain the ECH config required by ech=always"))
+			}
+			logWarn("dialing without ECH until a later lookup succeeds")
+		}
+	}
 
 	// Start is synchronous through the listener bind, so the listener is accepting
 	// once it returns nil. listenAddr refuses port 0, so the requested port is the

@@ -255,7 +255,7 @@ func TestGenerateConfigRejectsEchAlwaysWithoutTLS(t *testing.T) {
 	*tlsEnabled = false
 	defer func() { *tlsEnabled = origTLS }()
 
-	_, err := generateConfig()
+	_, _, err := generateConfig()
 	if err == nil {
 		t.Fatal("generateConfig() = nil error, want an error mentioning ech and tls")
 	}
@@ -275,7 +275,7 @@ func TestGenerateConfigAcceptsEchAlwaysWithQuicMode(t *testing.T) {
 	*mode, *tlsEnabled = "quic", false
 	defer func() { *mode, *tlsEnabled = origMode, origTLS }()
 
-	if _, err := generateConfig(); err != nil {
+	if _, _, err := generateConfig(); err != nil {
 		t.Errorf("generateConfig() with mode=quic, ech=always, tls not separately set = %v, want nil", err)
 	}
 }
@@ -290,7 +290,7 @@ func TestGenerateConfigAcceptsEchAutoAndNeverWithoutTLS(t *testing.T) {
 		origTLS := *tlsEnabled
 		*tlsEnabled = false
 
-		_, err := generateConfig()
+		_, _, err := generateConfig()
 		restoreEch()
 		*tlsEnabled = origTLS
 		if err != nil {
@@ -621,7 +621,7 @@ func TestGenerateConfigRejectsOutOfRangeRemotePort(t *testing.T) {
 
 	for _, bad := range []string{"65536", "70000", "4294967295"} {
 		*remotePort = bad
-		_, err := generateConfig()
+		_, _, err := generateConfig()
 		if err == nil {
 			t.Errorf("remotePort=%s: generateConfig() = nil error, want an error mentioning remotePort", bad)
 			continue
@@ -642,7 +642,7 @@ func TestGenerateConfigRejectsZeroRemotePort(t *testing.T) {
 	defer func() { *localPort, *remotePort = origLocalPort, origRemotePort }()
 	*localPort, *remotePort = "1984", "0"
 
-	_, err := generateConfig()
+	_, _, err := generateConfig()
 	if err == nil {
 		t.Fatal("generateConfig() with remotePort=0 = nil error, want an error mentioning remotePort")
 	}
@@ -660,7 +660,7 @@ func TestGenerateConfigRejectsZeroLocalPort(t *testing.T) {
 	defer func() { *localPort, *remotePort = origLocalPort, origRemotePort }()
 	*localPort, *remotePort = "0", "1080"
 
-	_, err := generateConfig()
+	_, _, err := generateConfig()
 	if err == nil {
 		t.Fatal("generateConfig() with localPort=0 = nil error, want an error mentioning localPort")
 	}
@@ -679,7 +679,7 @@ func TestGenerateConfigRejectsMultiAddressOrNonIPLocalAddr(t *testing.T) {
 
 	for _, bad := range []string{"127.0.0.1|127.0.0.2", "localhost", "cloudfront.com"} {
 		*localAddr = bad
-		_, err := generateConfig()
+		_, _, err := generateConfig()
 		if err == nil {
 			t.Errorf("localAddr=%q: generateConfig() = nil error, want an error mentioning localAddr", bad)
 			continue
@@ -710,7 +710,7 @@ func TestGenerateConfigRejectsCertMaterialWithoutTLS(t *testing.T) {
 	}
 	for _, c := range cases {
 		*cert, *certRaw, *key = c.cert, c.certRaw, c.key
-		_, err := generateConfig()
+		_, _, err := generateConfig()
 		if err == nil {
 			t.Errorf("%s: generateConfig() = nil error, want an error mentioning tls", c.desc)
 			continue
@@ -734,7 +734,7 @@ func TestGenerateConfigToleratesClientModeKey(t *testing.T) {
 	*cert, _ = writeSelfSignedCertKey(t, "example.com")
 	*key = "/some/key.pem"
 
-	if _, err := generateConfig(); err != nil {
+	if _, _, err := generateConfig(); err != nil {
 		t.Errorf("generateConfig() with a client-mode key = %v, want nil", err)
 	}
 }
@@ -801,7 +801,7 @@ func TestGenerateConfigRejectsEmptyOrAnyIPRemoteAddr(t *testing.T) {
 	// net.ParseAddress trims it, so it parses to an empty domain.
 	for _, bad := range []string{"", " ", "0.0.0.0", "::", "[::]"} {
 		*remoteAddr = bad
-		_, err := generateConfig()
+		_, _, err := generateConfig()
 		if err == nil {
 			t.Errorf("remoteAddr=%q: generateConfig() = nil error, want an error mentioning remoteAddr", bad)
 			continue
@@ -822,17 +822,17 @@ func TestGenerateConfigErrorsNeverEchoOptionValues(t *testing.T) {
 	defer func() { *localPort, *remotePort, *mode = origLocalPort, origRemotePort, origMode }()
 
 	*localPort, *remotePort, *mode = `1\;certRaw=SUPERSECRETVALUE`, "1080", "websocket"
-	if _, err := generateConfig(); err == nil || strings.Contains(err.Error(), "SUPERSECRETVALUE") {
+	if _, _, err := generateConfig(); err == nil || strings.Contains(err.Error(), "SUPERSECRETVALUE") {
 		t.Errorf("localPort error = %v, want a non-nil error not containing the secret", err)
 	}
 
 	*localPort, *remotePort, *mode = "1984", `1\;certRaw=SUPERSECRETVALUE`, "websocket"
-	if _, err := generateConfig(); err == nil || strings.Contains(err.Error(), "SUPERSECRETVALUE") {
+	if _, _, err := generateConfig(); err == nil || strings.Contains(err.Error(), "SUPERSECRETVALUE") {
 		t.Errorf("remotePort error = %v, want a non-nil error not containing the secret", err)
 	}
 
 	*localPort, *remotePort, *mode = "1984", "1080", `abc\;certRaw=SUPERSECRETVALUE`
-	if _, err := generateConfig(); err == nil || strings.Contains(err.Error(), "SUPERSECRETVALUE") {
+	if _, _, err := generateConfig(); err == nil || strings.Contains(err.Error(), "SUPERSECRETVALUE") {
 		t.Errorf("mode error = %v, want a non-nil error not containing the secret", err)
 	}
 }
@@ -866,7 +866,7 @@ func TestGenerateConfigAcceptsAllDocumentedLogLevels(t *testing.T) {
 	defer func() { *logLevel = orig }()
 	for _, lvl := range []string{"", "debug", "info", "warning", "error", "none"} {
 		*logLevel = lvl
-		if _, err := generateConfig(); err != nil {
+		if _, _, err := generateConfig(); err != nil {
 			t.Errorf("generateConfig() with loglevel=%q: %v, want nil", lvl, err)
 		}
 	}
@@ -879,7 +879,7 @@ func TestGenerateConfigRejectsUnrecognizedLogLevel(t *testing.T) {
 	orig := *logLevel
 	defer func() { *logLevel = orig }()
 	*logLevel = "warn" // a plausible typo for "warning"
-	_, err := generateConfig()
+	_, _, err := generateConfig()
 	if err == nil {
 		t.Fatal("generateConfig() = nil error, want an error mentioning loglevel")
 	}
@@ -896,7 +896,7 @@ func TestGenerateConfigLogLevelErrorNeverEchoesValue(t *testing.T) {
 	orig := *logLevel
 	defer func() { *logLevel = orig }()
 	*logLevel = `abc\;certRaw=SUPERSECRETVALUE`
-	_, err := generateConfig()
+	_, _, err := generateConfig()
 	if err == nil {
 		t.Fatal("generateConfig() = nil error, want an error mentioning loglevel")
 	}

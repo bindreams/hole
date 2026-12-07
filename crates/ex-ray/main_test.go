@@ -582,3 +582,44 @@ func TestListenAddrFatalDetailKeepsTheReason(t *testing.T) {
 		})
 	}
 }
+
+// The first ECH lookup runs before ready, while the host's routes do not exist
+// yet. Under ech=always its failure is fatal, since no dial could conceal the
+// server name; under ech=auto ex-ray reports ready and dials without ECH.
+func TestStartupECHLookupIsFatalOnlyUnderAlways(t *testing.T) {
+	cases := []struct{ ech, want string }{{"always", "fatal"}, {"auto", "ready"}}
+	for _, c := range cases {
+		t.Run(c.ech, func(t *testing.T) {
+			for {
+				port := freeTCPPort(t)
+				_, terminal, exitCode := runExRaySubprocess(t, map[string]string{
+					"SS_REMOTE_HOST":    "example.com",
+					"SS_REMOTE_PORT":    "443",
+					"SS_LOCAL_HOST":     "127.0.0.1",
+					"SS_LOCAL_PORT":     port,
+					"SS_PLUGIN_OPTIONS": "tls;host=example.com;path=/;ech=" + c.ech + ";ech-doh=https://127.0.0.1:1/dns-query",
+				})
+				if terminal["event"] == "bind_conflict" {
+					errno, _ := terminal["errno"].(float64)
+					if isAddrInUse(int(errno)) {
+						continue
+					}
+					t.Fatalf("bind_conflict with errno %v, want the address-in-use code to retry, anything else is a real failure; terminal: %v", terminal["errno"], terminal)
+				}
+				if terminal["event"] != c.want {
+					t.Fatalf("terminal sitrep event = %v, want %q; terminal: %v", terminal["event"], c.want, terminal)
+				}
+				if c.want != "fatal" {
+					return
+				}
+				if detail := terminal["detail"]; detail != "could not obtain the ECH config required by ech=always" {
+					t.Errorf("fatal detail = %q", detail)
+				}
+				if exitCode != 23 {
+					t.Errorf("exit code = %d, want 23", exitCode)
+				}
+				return
+			}
+		})
+	}
+}

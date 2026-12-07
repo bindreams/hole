@@ -6,6 +6,7 @@ package tls
 import (
 	"bytes"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -21,10 +22,11 @@ import (
 
 // fakeDoH is a plain-HTTP DoH server. respond builds the reply to each query; a
 // nil reply is an HTTP 500. With hold set, each request signals arrived and waits
-// for unhold before replying.
+// for unhold before replying. conns counts accepted connections.
 type fakeDoH struct {
 	url         string
 	requests    atomic.Int32
+	conns       atomic.Int32
 	hold        atomic.Bool
 	arrived     chan struct{}
 	release     chan struct{}
@@ -36,7 +38,7 @@ func (f *fakeDoH) unhold() { f.releaseOnce.Do(func() { close(f.release) }) }
 func newFakeDoH(t *testing.T, hold bool, respond func(q *dns.Msg) *dns.Msg) *fakeDoH {
 	f := &fakeDoH{arrived: make(chan struct{}, 16), release: make(chan struct{})}
 	f.hold.Store(hold)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.requests.Add(1)
 		if f.hold.Load() {
 			f.arrived <- struct{}{}
@@ -68,6 +70,12 @@ func newFakeDoH(t *testing.T, hold bool, respond func(q *dns.Msg) *dns.Msg) *fak
 		w.Header().Set("Content-Type", "application/dns-message")
 		_, _ = w.Write(out)
 	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			f.conns.Add(1)
+		}
+	}
+	srv.Start()
 	t.Cleanup(srv.Close)
 	// Runs before srv.Close, which waits for held handlers, when a test fails early.
 	t.Cleanup(f.unhold)

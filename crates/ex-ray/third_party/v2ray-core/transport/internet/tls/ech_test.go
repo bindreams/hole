@@ -59,3 +59,75 @@ func TestApplyECHKeysOnResolvedServerName(t *testing.T) {
 		t.Fatalf("ApplyECH must apply the cached config for the resolved domain, got %v", cfg.EncryptedClientHelloConfigList)
 	}
 }
+
+func TestPrefetchECHFillsCache(t *testing.T) {
+	const domain = "prefetch.example"
+	cleanCache(t, domain)
+	ech := []byte{0x0a}
+	doh := newFakeDoH(t, false, positiveReply(domain, 60, ech))
+
+	if err := PrefetchECH(&Config{ServerName: domain, Ech_DOHserver: doh.url}); err != nil {
+		t.Fatalf("PrefetchECH() error = %v", err)
+	}
+	if rec, found := cachedEntry(domain); !found || string(rec.record) != string(ech) {
+		t.Fatalf("entry = %+v (found %v), want config %x", rec, found, ech)
+	}
+}
+
+// ech=always against a domain that publishes no ECH config could never dial; the
+// prefetch reports it, while ech=auto accepts it.
+func TestPrefetchECHAlwaysRefusesNegativeAnswer(t *testing.T) {
+	for _, requireEch := range []bool{true, false} {
+		domain := "prefetch-negative-" + map[bool]string{true: "always", false: "auto"}[requireEch] + ".example"
+		cleanCache(t, domain)
+		doh := newFakeDoH(t, false, nodataReply(300))
+
+		err := PrefetchECH(&Config{ServerName: domain, Ech_DOHserver: doh.url, RequireEch: requireEch})
+		if requireEch && err == nil {
+			t.Fatal("ech=always: PrefetchECH() must fail on a negative answer")
+		}
+		if !requireEch && err != nil {
+			t.Fatalf("ech=auto: PrefetchECH() error = %v, want nil", err)
+		}
+	}
+}
+
+// A connection opened before the routes exist must not carry a later refresh.
+func TestPrefetchECHLeavesNoIdleConnection(t *testing.T) {
+	const domain = "prefetch-idle.example"
+	cleanCache(t, domain)
+	doh := newFakeDoH(t, false, positiveReply(domain, 60, []byte{0x0b}))
+
+	if err := PrefetchECH(&Config{ServerName: domain, Ech_DOHserver: doh.url}); err != nil {
+		t.Fatalf("PrefetchECH() error = %v", err)
+	}
+	if _, err := dohQuery(doh.url, domain); err != nil {
+		t.Fatalf("dohQuery() error = %v", err)
+	}
+	if got := doh.conns.Load(); got != 2 {
+		t.Fatalf("connections = %d, want 2 (the query after the prefetch opens its own)", got)
+	}
+}
+
+func TestPrefetchECHNoopWithoutDoHOrDomain(t *testing.T) {
+	doh := newFakeDoH(t, false, positiveReply("noop.example", 60, []byte{0x0c}))
+	cases := map[string]*Config{
+		"static config":  {ServerName: "noop.example", Ech_DOHserver: doh.url, EchConfig: []byte{0x0d}},
+		"IP server name": {ServerName: "127.0.0.1", Ech_DOHserver: doh.url},
+		"no DoH":         {ServerName: "noop.example"},
+	}
+	for desc, c := range cases {
+		t.Run(desc, func(t *testing.T) {
+			cleanCache(t, "noop.example")
+			if err := PrefetchECH(c); err != nil {
+				t.Fatalf("PrefetchECH() error = %v", err)
+			}
+			if _, found := cachedEntry("noop.example"); found {
+				t.Fatal("a no-op prefetch must not fill the cache")
+			}
+		})
+	}
+	if got := doh.requests.Load(); got != 0 {
+		t.Fatalf("DoH requests = %d, want 0", got)
+	}
+}
