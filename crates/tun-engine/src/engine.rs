@@ -29,6 +29,9 @@ mod egress;
 pub(crate) mod emit;
 // Not yet called by the driver.
 #[allow(dead_code)]
+mod fragment;
+// Not yet called by the driver.
+#[allow(dead_code)]
 mod icmp;
 mod parse;
 mod router;
