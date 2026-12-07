@@ -26,6 +26,8 @@
 //!   lexing.
 //! * A comparison by a callable the token list does not name (`[StaleKeyPolicy::Fail].contains(&p)`, a helper taking
 //!   two policies). The list is extended by adding to it, never by inference.
+//! * A variant whose name starts in lower case: `Ty::` and a lower-case letter reads as an associated function
+//!   (`QueryKind::from_type`), never a variant. Such a name trips the `non_camel_case_types` lint first.
 //! * An `impl` whose body shares a line with its head: its exemption runs to the next closing brace at its indentation.
 //!   rustfmt does not produce this shape.
 //!
@@ -160,6 +162,38 @@ fn verdict(policy: StaleKeyPolicy) -> bool {
         decision_sites(imported),
         ["1: use super::StaleKeyPolicy::Fail;"],
         "the spend is invisible, so the import is what must fire"
+    );
+}
+
+#[skuld::test]
+fn the_guard_reads_only_paths_to_the_types_own_variants() {
+    // `Ty::` and a capital names a variant. An associated function is no decision, and a type whose name merely ends
+    // in the scanned one is another type.
+    let other_paths = "fn f(q: OtherStaleKeyPolicy) -> bool {
+    if let Some(p) = StaleKeyPolicy::from_name(name) {}
+    q == OtherStaleKeyPolicy::Fail
+}
+";
+    assert!(
+        decision_sites(other_paths).is_empty(),
+        "{:?}",
+        decision_sites(other_paths)
+    );
+
+    // A braced or glob import brings the variants in unqualified, as a one-variant import does.
+    assert_eq!(
+        decision_sites(
+            "use super::StaleKeyPolicy::{Degrade, Fail};
+"
+        ),
+        ["1: use super::StaleKeyPolicy::{Degrade, Fail};"]
+    );
+    assert_eq!(
+        decision_sites(
+            "use super::StaleKeyPolicy::*;
+"
+        ),
+        ["1: use super::StaleKeyPolicy::*;"]
     );
 }
 
