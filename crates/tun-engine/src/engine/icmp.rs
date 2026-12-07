@@ -40,6 +40,9 @@ pub enum QueryKind {
 pub enum Correlation {
     /// The identifier and sequence number in the header's last four bytes.
     IdentSeq { ident: u16, seq: u16 },
+    /// An extended echo's identifier and 8-bit sequence number (RFC 8335), without the flags byte after them, which
+    /// differs between request and reply.
+    ExtendedEcho { ident: u16, seq: u8 },
     /// A node information message's nonce (RFC 4620).
     Nonce([u8; 8]),
 }
@@ -145,7 +148,13 @@ impl QueryKind {
             QueryKind::InformationRequest => ident_seq(),
             QueryKind::AddressMask => ident_seq(),
             QueryKind::NodeInformation => Some(Correlation::Nonce(message.get(NONCE)?.try_into().ok()?)),
-            QueryKind::ExtendedEcho => ident_seq(),
+            QueryKind::ExtendedEcho => {
+                let field = message.get(EXTENDED_ECHO)?;
+                Some(Correlation::ExtendedEcho {
+                    ident: u16::from_be_bytes([field[0], field[1]]),
+                    seq: field[2],
+                })
+            }
         }
     }
 
@@ -157,9 +166,14 @@ impl QueryKind {
                 message[IDENT_SEQ.start..IDENT_SEQ.start + 2].copy_from_slice(&ident.to_be_bytes());
                 message[IDENT_SEQ.start + 2..IDENT_SEQ.end].copy_from_slice(&seq.to_be_bytes());
             }
+            (Correlation::ExtendedEcho { .. }, Correlation::ExtendedEcho { ident, seq }) => {
+                message[EXTENDED_ECHO.start..EXTENDED_ECHO.start + 2].copy_from_slice(&ident.to_be_bytes());
+                message[EXTENDED_ECHO.end - 1] = seq;
+            }
             (Correlation::Nonce(_), Correlation::Nonce(nonce)) => message[NONCE].copy_from_slice(&nonce),
-            (Correlation::IdentSeq { .. }, Correlation::Nonce(_)) => return None,
-            (Correlation::Nonce(_), Correlation::IdentSeq { .. }) => return None,
+            (Correlation::IdentSeq { .. }, Correlation::ExtendedEcho { .. } | Correlation::Nonce(_)) => return None,
+            (Correlation::ExtendedEcho { .. }, Correlation::IdentSeq { .. } | Correlation::Nonce(_)) => return None,
+            (Correlation::Nonce(_), Correlation::IdentSeq { .. } | Correlation::ExtendedEcho { .. }) => return None,
         }
         Some(())
     }
@@ -344,6 +358,8 @@ const MAX_IPV4_PAYLOAD: usize = u16::MAX as usize - 20;
 const MAX_IPV6_PAYLOAD: usize = u16::MAX as usize;
 /// Where a message's identifier and sequence number sit (RFC 792, RFC 4443).
 const IDENT_SEQ: std::ops::Range<usize> = 4..8;
+/// Where an extended echo's identifier and 8-bit sequence number sit (RFC 8335 §2).
+const EXTENDED_ECHO: std::ops::Range<usize> = 4..7;
 /// Where a node information message's nonce sits (RFC 4620 §4).
 const NONCE: std::ops::Range<usize> = 8..16;
 

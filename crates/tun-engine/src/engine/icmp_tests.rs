@@ -473,10 +473,13 @@ fn correlation_round_trips_for_each_kind() {
         (QueryKind::NodeInformation, nonce, Correlation::Nonce([0xa1; 8])),
         (
             QueryKind::ExtendedEcho,
-            ident_seq,
-            Correlation::IdentSeq {
+            Correlation::ExtendedEcho {
+                ident: 0x0405,
+                seq: 0x06,
+            },
+            Correlation::ExtendedEcho {
                 ident: 0xa1a2,
-                seq: 0xa3a4,
+                seq: 0xa3,
             },
         ),
     ] {
@@ -493,6 +496,7 @@ fn correlation_round_trips_for_each_kind() {
         let changed: Vec<usize> = (0..message.len()).filter(|&i| rewritten[i] != message[i]).collect();
         let slot = match written {
             Correlation::IdentSeq { .. } => 4..8,
+            Correlation::ExtendedEcho { .. } => 4..7,
             Correlation::Nonce(_) => 8..16,
         };
         assert_eq!(
@@ -513,13 +517,65 @@ fn correlation_round_trips_for_each_kind() {
     assert_eq!(short, message[..15]);
 
     // Nor does a message take the other kind's correlation.
+    let extended = Correlation::ExtendedEcho { ident: 1, seq: 2 };
     let mut rewritten = message.clone();
-    assert_eq!(QueryKind::Echo.with_correlation(&mut rewritten, nonce), None);
-    assert_eq!(
-        QueryKind::NodeInformation.with_correlation(&mut rewritten, ident_seq),
-        None
-    );
+    for (kind, other) in [
+        (QueryKind::Echo, nonce),
+        (QueryKind::Echo, extended),
+        (QueryKind::NodeInformation, ident_seq),
+        (QueryKind::NodeInformation, extended),
+        (QueryKind::ExtendedEcho, ident_seq),
+        (QueryKind::ExtendedEcho, nonce),
+    ] {
+        assert_eq!(
+            kind.with_correlation(&mut rewritten, other),
+            None,
+            "{kind:?} takes {other:?}"
+        );
+    }
     assert_eq!(rewritten, message);
+}
+
+/// RFC 8335 §2-3: an extended echo's 8-bit sequence number is followed by a flags byte that differs between the request
+/// (the L bit) and the reply (state, A, 4 and 6 bits). The correlation covers neither.
+#[skuld::test]
+fn extended_echo_correlation_leaves_the_flags_byte_alone() {
+    for (request_type, reply_type) in [(42, 43), (160, 161)] {
+        let request = [request_type, 0, 0, 0, 0x12, 0x34, 0x56, 0x01];
+        let reply = [reply_type, 0, 0, 0, 0x12, 0x34, 0x56, 0b0010_0101];
+        let correlation = QueryKind::ExtendedEcho.correlation(&request);
+        assert_eq!(
+            correlation,
+            Some(Correlation::ExtendedEcho {
+                ident: 0x1234,
+                seq: 0x56
+            })
+        );
+        assert_eq!(
+            QueryKind::ExtendedEcho.correlation(&reply),
+            correlation,
+            "type {reply_type}"
+        );
+
+        for original in [request, reply] {
+            let mut rewritten = original;
+            let written = Correlation::ExtendedEcho {
+                ident: 0xfedc,
+                seq: 0xba,
+            };
+            assert_eq!(
+                QueryKind::ExtendedEcho.with_correlation(&mut rewritten, written),
+                Some(())
+            );
+            assert_eq!(rewritten, [original[0], 0, 0, 0, 0xfe, 0xdc, 0xba, original[7]]);
+        }
+    }
+
+    // Seven bytes carry the correlation, though not a whole message.
+    assert!(QueryKind::ExtendedEcho
+        .correlation(&[42, 0, 0, 0, 0x12, 0x34, 0x56])
+        .is_some());
+    assert_eq!(QueryKind::ExtendedEcho.correlation(&[42, 0, 0, 0, 0x12, 0x34]), None);
 }
 
 // Emission ============================================================================================================
