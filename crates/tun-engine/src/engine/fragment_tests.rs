@@ -115,6 +115,22 @@ fn an_atomic_v6_fragment_is_a_whole_datagram() {
     assert_eq!(IcmpReassembler::new().accept(&atomic, Instant::now()), Some(whole));
 }
 
+/// RFC 6946 §4: an atomic fragment is processed on its own, apart from any held fragments with its identification.
+#[skuld::test]
+fn an_atomic_v6_fragment_leaves_held_fragments_alone() {
+    let now = Instant::now();
+    let held = whole_v6(40);
+    let (head, rest) = (
+        v6_fragment(&held, V6_IDENT, 0, 16, true),
+        v6_fragment(&held, V6_IDENT, 16, 32, false),
+    );
+    let atomic_whole = whole_v6(100);
+    let atomic = v6_fragment(&atomic_whole, V6_IDENT, 0, atomic_whole.len() - 40, false);
+
+    let mut reassembler = IcmpReassembler::new();
+    assert_eq!(feed(&mut reassembler, &[head, atomic, rest], now), [atomic_whole, held]);
+}
+
 #[skuld::test]
 fn keeps_datagrams_apart_by_source_destination_and_ident() {
     let a = whole_v4(40);
@@ -291,12 +307,36 @@ fn evicts_the_oldest_datagram_past_the_byte_bound() {
     );
 }
 
+/// Fragments whose length fields disagree with each other or with the buffer, past what `new_checked` refuses.
+fn inconsistent_fragments() -> Vec<Vec<u8>> {
+    let v4 = v4_fragment(&whole_v4(40), 8, 16, true);
+    let v6 = v6_fragment(&whole_v6(40), V6_IDENT, 8, 16, true);
+    let with = |base: &Vec<u8>, at: usize, bytes: &[u8]| {
+        let mut packet = base.clone();
+        packet[at..at + bytes.len()].copy_from_slice(bytes);
+        packet
+    };
+    let be = |value: u16| value.to_be_bytes();
+    vec![
+        // IPv4: IHL eating the data, total length at the header's end, the last offset with data past 65535.
+        with(&v4, 0, &[0x49]),
+        with(&v4, 2, &be(20)),
+        with(&v4, 6, &be(0x3fff)),
+        // IPv6: payload length short of the Fragment header, exactly it, and the last offset.
+        with(&v6, 4, &be(4)),
+        with(&v6, 4, &be(8)),
+        with(&v6, 42, &be(0xfff9)),
+    ]
+}
+
 #[skuld::test]
 fn accept_never_panics_on_any_prefix() {
     let v4 = whole_v4(40);
     let v6 = whole_v6(40);
+    let mut packets = vec![v4_fragment(&v4, 8, 16, true), v6_fragment(&v6, V6_IDENT, 8, 16, true)];
+    packets.extend(inconsistent_fragments());
     let mut reassembler = IcmpReassembler::new();
-    for packet in [v4_fragment(&v4, 8, 16, true), v6_fragment(&v6, V6_IDENT, 8, 16, true)] {
+    for packet in &packets {
         for len in 0..=packet.len() {
             let prefix = &packet[..len];
             if icmp_protocol_of(prefix).is_some() {
@@ -304,6 +344,62 @@ fn accept_never_panics_on_any_prefix() {
             }
         }
     }
+    for packet in inconsistent_fragments() {
+        let mut reassembler = IcmpReassembler::new();
+        if icmp_protocol_of(&packet).is_some() {
+            assert_eq!(reassembler.accept(&packet, Instant::now()), None, "{packet:02x?}");
+        }
+    }
+}
+
+/// Fragments of a few bytes each, every one its own datagram, are charged for what holding them costs, not only for
+/// their data: enough of them evict the oldest datagram.
+#[skuld::test]
+fn tiny_fragments_count_against_the_byte_bound() {
+    let start = Instant::now();
+    let oldest = whole_v6(40);
+    let (oldest_head, oldest_rest) = (
+        v6_fragment(&oldest, 0, 0, 16, true),
+        v6_fragment(&oldest, 0, 16, 32, false),
+    );
+    let tiny = whole_v6(40);
+
+    let mut reassembler = IcmpReassembler::new();
+    reassembler.accept(&oldest_head, start);
+    // Their data alone is 160 KiB, well under the bound.
+    for ident in 1..=20_000 {
+        reassembler.accept(&v6_fragment(&tiny, ident, 8, 8, true), start);
+    }
+    assert_eq!(
+        reassembler.accept(&oldest_rest, start),
+        None,
+        "the oldest datagram was evicted"
+    );
+}
+
+/// A zero-length fragment that is not the last is refused, so it holds nothing and evicts nothing.
+#[skuld::test]
+fn zero_length_fragments_hold_nothing() {
+    let start = Instant::now();
+    let oldest = whole_v6(40);
+    let (oldest_head, oldest_rest) = (
+        v6_fragment(&oldest, 0, 0, 16, true),
+        v6_fragment(&oldest, 0, 16, 32, false),
+    );
+
+    let mut reassembler = IcmpReassembler::new();
+    reassembler.accept(&oldest_head, start);
+    for ident in 1..=20_000 {
+        assert_eq!(
+            reassembler.accept(&v6_fragment(&oldest, ident, 8, 0, true), start),
+            None
+        );
+    }
+    assert_eq!(
+        reassembler.accept(&oldest_rest, start),
+        Some(oldest),
+        "the oldest datagram was kept"
+    );
 }
 
 // Protocol ============================================================================================================
@@ -369,6 +465,40 @@ fn fragment_to_mtu_round_trips_through_accept() {
             assert_eq!(*reassembled, packet, "{src}");
         }
     }
+}
+
+/// An MTU too small for a header and 8 bytes of data yields no fragments, and spends no identification.
+#[skuld::test]
+fn fragment_to_mtu_refuses_an_mtu_too_small_for_one_block() {
+    for (src, dst, next_header, smallest) in [
+        (HOST_V4, TARGET_V4, IpProtocol::Icmp, 20 + 8),
+        (HOST_V6, TARGET_V6, IpProtocol::Icmpv6, 40 + 8 + 8),
+    ] {
+        let (packet, _) = build_ip_packet(ip(src), ip(dst), next_header, 100);
+        for mtu in [0, 1, smallest - 1] {
+            let mut next_id = 7;
+            assert_eq!(
+                fragment_to_mtu(packet.clone(), mtu, &mut next_id),
+                Vec::<Vec<u8>>::new(),
+                "{src} MTU {mtu}"
+            );
+            assert_eq!(next_id, 7);
+        }
+
+        let mut next_id = 7;
+        let fragments = fragment_to_mtu(packet.clone(), smallest, &mut next_id);
+        assert!(fragments.iter().all(|f| f.len() <= smallest), "{src}");
+        let done = feed(&mut IcmpReassembler::new(), &fragments, Instant::now());
+        assert_eq!(done.len(), 1, "{src}: the smallest MTU still round-trips");
+        assert_eq!(done[0][done[0].len() - 100..], packet[packet.len() - 100..], "{src}");
+    }
+
+    // Nor does a buffer that is no IP packet.
+    let mut next_id = 7;
+    assert_eq!(
+        fragment_to_mtu(vec![0; 2000], 1400, &mut next_id),
+        Vec::<Vec<u8>>::new()
+    );
 }
 
 #[skuld::test]

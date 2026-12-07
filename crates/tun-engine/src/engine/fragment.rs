@@ -29,8 +29,12 @@ impl IcmpFamily {
 pub(crate) const REASSEMBLY_TIMEOUT_V4: Duration = Duration::from_secs(15);
 /// How long an incomplete IPv6 datagram is kept (RFC 8200 §4.5).
 pub(crate) const REASSEMBLY_TIMEOUT_V6: Duration = Duration::from_secs(60);
-/// The most bytes held for incomplete datagrams at once; past it the oldest datagram is dropped.
+/// The most bytes held for incomplete datagrams at once, bookkeeping included; past it the oldest datagram is dropped.
 pub(crate) const MAX_REASSEMBLY_BYTES: usize = 1 << 20;
+/// What holding a datagram costs beside its data: its entries in the reassembler's two maps.
+const DATAGRAM_COST: usize = 2 * size_of::<Key>() + size_of::<Datagram>() + size_of::<Age>();
+/// What holding a fragment costs beside its data: its entry in its datagram's map.
+const PART_COST: usize = size_of::<usize>() + size_of::<Vec<u8>>();
 
 const IPV4_MIN_HEADER: usize = 20;
 const IPV6_HEADER: usize = 40;
@@ -56,7 +60,7 @@ pub(crate) struct IcmpReassembler {
     /// Every datagram's key, oldest first.
     by_age: BTreeMap<Age, Key>,
     next_age: u64,
-    /// The bytes all datagrams hold.
+    /// What all datagrams cost to hold: their data, headers and bookkeeping.
     bytes: usize,
 }
 
@@ -81,7 +85,7 @@ struct Datagram {
     end: Option<usize>,
     /// The data bytes received.
     received: usize,
-    /// The bytes this datagram holds, header included.
+    /// What this datagram costs to hold: its data, header and bookkeeping.
     bytes: usize,
 }
 
@@ -90,8 +94,8 @@ impl Datagram {
         now.saturating_duration_since(self.age.0) >= family.reassembly_timeout()
     }
 
-    /// Whether `fragment` fits beside the parts already held: no overlap, a consistent end, a whole number of 8-byte
-    /// blocks before the end, and no datagram past 65535 bytes.
+    /// Whether `fragment` fits beside the parts already held: no overlap, a consistent end, a whole and nonzero number
+    /// of 8-byte blocks before the end, and no datagram past 65535 bytes.
     fn admits(&self, fragment: &Fragment<'_>) -> bool {
         let end = fragment.offset + fragment.data.len();
         let held_end = self.parts.last_key_value().map_or(0, |(&o, d)| o + d.len());
@@ -107,7 +111,7 @@ impl Datagram {
             (false, Some(known)) => end == known,
             (false, None) => self.parts.last_key_value().is_none_or(|(&o, d)| o + d.len() <= end),
         };
-        let whole_blocks = !fragment.more || fragment.data.len().is_multiple_of(8);
+        let whole_blocks = !fragment.more || (!fragment.data.is_empty() && fragment.data.len().is_multiple_of(8));
         let after_previous = self
             .parts
             .range(..=fragment.offset)
@@ -119,10 +123,6 @@ impl Datagram {
             .next()
             .is_none_or(|(&o, _)| end <= o && o != fragment.offset);
         fits_size && fits_end && whole_blocks && after_previous && before_next
-    }
-
-    fn is_complete(&self) -> bool {
-        self.header.is_some() && self.end == Some(self.received)
     }
 }
 
@@ -148,6 +148,10 @@ impl IcmpReassembler {
             PieceKind::Whole => return Some(packet.to_vec()),
             PieceKind::Fragment(fragment) => fragment,
         };
+        // RFC 6946 §4: an atomic fragment is a datagram of its own, never matched against held fragments.
+        if fragment.offset == 0 && !fragment.more {
+            return Some(assemble(fragment.key.family, fragment.header.to_vec(), [fragment.data]));
+        }
 
         if self
             .datagrams
@@ -162,13 +166,14 @@ impl IcmpReassembler {
                 let age = (now, self.next_age);
                 self.next_age += 1;
                 self.by_age.insert(age, fragment.key);
+                self.bytes += DATAGRAM_COST;
                 vacant.insert(Datagram {
                     age,
                     header: None,
                     parts: BTreeMap::new(),
                     end: None,
                     received: 0,
-                    bytes: 0,
+                    bytes: DATAGRAM_COST,
                 })
             }
         };
@@ -176,7 +181,8 @@ impl IcmpReassembler {
             self.remove(&fragment.key);
             return None;
         }
-        let added = fragment.data.len() + if fragment.offset == 0 { fragment.header.len() } else { 0 };
+        let header_cost = if fragment.offset == 0 { fragment.header.len() } else { 0 };
+        let added = fragment.data.len() + PART_COST + header_cost;
         if fragment.offset == 0 {
             datagram.header = Some(fragment.header.to_vec());
         }
@@ -188,9 +194,9 @@ impl IcmpReassembler {
         datagram.bytes += added;
         self.bytes += added;
 
-        if datagram.is_complete() {
-            let datagram = self.remove(&fragment.key);
-            return Some(assemble(fragment.key.family, datagram));
+        if datagram.header.is_some() && datagram.end == Some(datagram.received) {
+            let Datagram { header, parts, .. } = self.remove(&fragment.key);
+            return header.map(|header| assemble(fragment.key.family, header, parts.values().map(Vec::as_slice)));
         }
         while self.bytes > MAX_REASSEMBLY_BYTES {
             let (_, oldest) = self.by_age.first_key_value().expect("held bytes belong to a datagram");
@@ -230,19 +236,17 @@ fn data_limit(family: IcmpFamily, header: Option<&[u8]>) -> usize {
     }
 }
 
-/// The whole packet a complete `datagram` makes.
-fn assemble(family: IcmpFamily, datagram: Datagram) -> Vec<u8> {
-    let mut packet = datagram
-        .header
-        .expect("a complete datagram has its first fragment's header");
-    let data_len = datagram.received;
-    for part in datagram.parts.into_values() {
-        packet.extend_from_slice(&part);
+/// The whole packet that `header`, a datagram's first IP header, and `data`, its data in order, make.
+fn assemble<'a>(family: IcmpFamily, header: Vec<u8>, data: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
+    let mut packet = header;
+    let header_len = packet.len();
+    for part in data {
+        packet.extend_from_slice(part);
     }
+    let data_len = packet.len() - header_len;
     match family {
         IcmpFamily::V4 => {
             let mut header = Ipv4Packet::new_unchecked(&mut packet);
-            let header_len = usize::from(header.header_len());
             header.set_total_len((header_len + data_len) as u16);
             header.set_more_frags(false);
             header.set_frag_offset(0);
@@ -348,28 +352,37 @@ impl<'a> Piece<'a> {
 
 /// `packet`, a packet the engine built (no IPv4 options, no IPv6 extension headers), cut into fragments of at most
 /// `mtu` bytes. A packet that fits comes back alone; otherwise its fragments carry identification `next_id`, which
-/// then advances.
+/// then advances. An MTU too small for a header and 8 bytes of data, or a buffer that is no IP packet, yields no
+/// fragments and leaves `next_id` alone.
 pub(crate) fn fragment_to_mtu(packet: Vec<u8>, mtu: usize, next_id: &mut u32) -> Vec<Vec<u8>> {
     if packet.len() <= mtu {
         return vec![packet];
     }
+    let (family, headers) = match packet[0] >> 4 {
+        4 => (IcmpFamily::V4, IPV4_MIN_HEADER),
+        6 => (IcmpFamily::V6, IPV6_HEADER + IPV6_FRAGMENT_HEADER),
+        _ => return Vec::new(),
+    };
+    let chunk = mtu.saturating_sub(headers) / 8 * 8;
+    if chunk == 0 {
+        return Vec::new();
+    }
     let ident = *next_id;
     *next_id = next_id.wrapping_add(1);
-    match packet[0] >> 4 {
-        4 => fragment_v4(&packet, mtu, ident as u16),
-        6 => fragment_v6(&packet, mtu, ident),
-        version => unreachable!("fragment_to_mtu: IP version {version} in a packet the engine built"),
+    match family {
+        IcmpFamily::V4 => fragment_v4(&packet, chunk, ident as u16),
+        IcmpFamily::V6 => fragment_v6(&packet, chunk, ident),
     }
 }
 
-fn fragment_v4(packet: &[u8], mtu: usize, ident: u16) -> Vec<Vec<u8>> {
-    let header_len = usize::from(Ipv4Packet::new_unchecked(packet).header_len());
+/// `packet`'s fragments of `chunk` data bytes each, a nonzero multiple of 8.
+fn fragment_v4(packet: &[u8], chunk: usize, ident: u16) -> Vec<Vec<u8>> {
+    let header_len = IPV4_MIN_HEADER;
     debug_assert_eq!(
-        header_len, 20,
+        usize::from(Ipv4Packet::new_unchecked(packet).header_len()),
+        header_len,
         "fragment_v4: IPv4 options are not copied into every fragment"
     );
-    let chunk = (mtu - header_len) / 8 * 8;
-    debug_assert!(chunk > 0, "fragment_v4: an MTU of {mtu} fits no data");
     let data = &packet[header_len..];
     data.chunks(chunk)
         .enumerate()
@@ -389,14 +402,13 @@ fn fragment_v4(packet: &[u8], mtu: usize, ident: u16) -> Vec<Vec<u8>> {
         .collect()
 }
 
-fn fragment_v6(packet: &[u8], mtu: usize, ident: u32) -> Vec<Vec<u8>> {
+/// `packet`'s fragments of `chunk` data bytes each, a nonzero multiple of 8.
+fn fragment_v6(packet: &[u8], chunk: usize, ident: u32) -> Vec<Vec<u8>> {
     let next_header = packet[6];
     debug_assert!(
         next_header == ICMPV6,
         "fragment_v6: extension headers are not split from the fragmentable part"
     );
-    let chunk = (mtu - IPV6_HEADER - IPV6_FRAGMENT_HEADER) / 8 * 8;
-    debug_assert!(chunk > 0, "fragment_v6: an MTU of {mtu} fits no data");
     let data = &packet[IPV6_HEADER..];
     data.chunks(chunk)
         .enumerate()
