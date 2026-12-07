@@ -91,7 +91,11 @@ impl ArrivalReader {
             while !cmsg.is_null() {
                 let header = &*cmsg;
                 let data = libc::CMSG_DATA(cmsg);
-                let len = (header.cmsg_len as usize).saturating_sub(data as usize - cmsg as usize);
+                // What the header claims, capped at what the kernel wrote.
+                let written_end = msg.msg_control as usize + msg.msg_controllen as usize;
+                let len = (header.cmsg_len as usize)
+                    .saturating_sub(data as usize - cmsg as usize)
+                    .min(written_end.saturating_sub(data as usize));
                 let index_at = offset_of!(libc::sockaddr_dl, sdl_index);
                 match (self.v6, header.cmsg_level, header.cmsg_type) {
                     (false, libc::IPPROTO_IP, libc::IP_RECVIF) if len >= index_at + size_of::<u16>() => {

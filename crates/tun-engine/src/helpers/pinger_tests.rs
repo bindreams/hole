@@ -728,3 +728,48 @@ fn the_arrival_interface_is_read_from_the_kernel() {
         }
     });
 }
+
+/// The control-message walk reads `WSARecvMsg`'s buffer as the kernel wrote it, and a length that runs past the buffer
+/// ends the walk instead of overflowing it.
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn the_control_message_walk_stays_inside_its_buffer() {
+    use windows::Win32::Networking::WinSock::{CMSGHDR, IPPROTO_IP, IP_PKTINFO};
+
+    // ws2def.h: data and the next header both start at the next pointer-size boundary.
+    let align = size_of::<usize>();
+    let cmsg = |len: usize, kind: i32, data: &[u8]| {
+        let mut bytes = len.to_ne_bytes().to_vec();
+        bytes.extend_from_slice(&IPPROTO_IP.0.to_ne_bytes());
+        bytes.extend_from_slice(&kind.to_ne_bytes());
+        bytes.resize(size_of::<CMSGHDR>().next_multiple_of(align), 0);
+        bytes.extend_from_slice(data);
+        bytes.resize(bytes.len().next_multiple_of(align), 0);
+        bytes
+    };
+    let pktinfo = [&[127, 0, 0, 1][..], &7u32.to_ne_bytes()[..]].concat();
+    let whole = size_of::<CMSGHDR>().next_multiple_of(align) + pktinfo.len();
+    let other_kind = IP_PKTINFO + 1;
+
+    let cases: [(&str, Vec<u8>, Option<u32>); 4] = [
+        ("one pktinfo", cmsg(whole, IP_PKTINFO, &pktinfo), Some(7)),
+        (
+            "past another message",
+            [cmsg(whole, other_kind, &pktinfo), cmsg(whole, IP_PKTINFO, &pktinfo)].concat(),
+            Some(7),
+        ),
+        (
+            "an unrelated length past the buffer",
+            cmsg(usize::MAX, other_kind, &pktinfo),
+            None,
+        ),
+        (
+            "a pktinfo length past the buffer",
+            cmsg(whole + 64, IP_PKTINFO, &pktinfo),
+            None,
+        ),
+    ];
+    for (what, control, expected) in cases {
+        assert_eq!(platform::arrival_in(&control, false), expected, "{what}");
+    }
+}

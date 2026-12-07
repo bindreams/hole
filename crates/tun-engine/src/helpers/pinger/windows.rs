@@ -126,8 +126,9 @@ fn pktinfo(v6: bool) -> (i32, i32) {
     }
 }
 
-/// The arrival interface in `control`, the control messages `WSARecvMsg` wrote; `None` if none carries it.
-fn arrival_in(control: &[u8], v6: bool) -> Option<u32> {
+/// The arrival interface in `control`, the control messages `WSARecvMsg` wrote; `None` if none carries it, or a length
+/// in it runs past the buffer.
+pub(super) fn arrival_in(control: &[u8], v6: bool) -> Option<u32> {
     // ws2def.h: headers align to `CMSGHDR`, data to the natural alignment, both the size of a pointer.
     let align = size_of::<usize>();
     let header = size_of::<CMSGHDR>();
@@ -137,7 +138,7 @@ fn arrival_in(control: &[u8], v6: bool) -> Option<u32> {
     while let Some(bytes) = control.get(at..at + header) {
         // SAFETY: `bytes` holds `size_of::<CMSGHDR>()` bytes; the read is unaligned.
         let cmsg: CMSGHDR = unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast()) };
-        if cmsg.cmsg_len < header {
+        if cmsg.cmsg_len < header || cmsg.cmsg_len > control.len() - at {
             return None;
         }
         if cmsg.cmsg_level == level && cmsg.cmsg_type == kind {
@@ -151,7 +152,7 @@ fn arrival_in(control: &[u8], v6: bool) -> Option<u32> {
                     .then(|| unsafe { std::ptr::read_unaligned(data.as_ptr().cast::<IN_PKTINFO>()) }.ipi_ifindex)
             };
         }
-        at += cmsg.cmsg_len.next_multiple_of(align);
+        at = at.checked_add(cmsg.cmsg_len.checked_next_multiple_of(align)?)?;
     }
     None
 }
