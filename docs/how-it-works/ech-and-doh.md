@@ -76,10 +76,11 @@ option in the config stands. The logic is `hole_ech_doh_outranks` in {src}`crate
 ## How long ex-ray keeps an ECH config
 
 ex-ray looks up the ECH config of the server's domain when it starts, before it reports ready. Hole routes traffic into
-the tunnel only after the plugin reports ready, so this first lookup does not pass through the tunnel. ex-ray keeps the
-answer for its {term}`TTL`: the shortest TTL among the records the answer is made of, which are the domain's HTTPS
-record and any CNAME in front of it. When the domain has no HTTPS record at all, it is the negative TTL that the
-resolver sends with the answer ([RFC 2308](https://www.rfc-editor.org/rfc/rfc2308#section-5)).
+the tunnel only after the plugin reports ready, so this first lookup goes to the resolver directly; a kill-switch block
+already in force has no rule for that resolver and can stop it ([#753](https://github.com/bindreams/hole/issues/753)).
+ex-ray keeps the answer for its {term}`TTL`: the shortest TTL among the records the answer is made of, which are the
+domain's HTTPS record and any CNAME in front of it. When the domain has no HTTPS record at all, it is the negative TTL
+that the resolver sends with the answer ([RFC 2308](https://www.rfc-editor.org/rfc/rfc2308#section-5)).
 
 Once half of that time has passed, the next connection ex-ray opens to the server starts a new lookup in the
 background. While Hole routes traffic through the tunnel, that lookup goes through it too, and the connection that

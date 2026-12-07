@@ -309,8 +309,7 @@ mod roundtrips {
 
     /// Assert an ech=always run failed closed: ex-ray looks the ECH config up
     /// before it reports ready and exits with a sitrep `fatal` when it cannot get
-    /// one, so the chain never starts and no ClientHello is sent. The ech=auto
-    /// control beside each call proves the closed DoH port alone does not stop the start.
+    /// one, so the chain never starts and no ClientHello is sent.
     #[cfg(not(target_os = "windows"))]
     fn assert_refused_at_start(outcome: &Roundtrip) {
         assert!(
@@ -326,8 +325,8 @@ mod roundtrips {
     /// ECH fail-closed over WS-TLS (off Windows — see file header). ech=always +
     /// an unobtainable ECH config must refuse to start, so the real SNI never
     /// reaches the wire. The ech=auto control (same closed DoH)
-    /// stays Reachable, proving the refusal is the always fail-closed gate, not
-    /// generic breakage from the closed port.
+    /// stays Reachable, proving the refusal comes from ech=always, not from the
+    /// closed port.
     #[cfg(not(target_os = "windows"))]
     #[skuld::test(labels = [PORT_ALLOC], serial = PORT_ALLOC)]
     fn ech_always_ws_tls_fails_closed() {

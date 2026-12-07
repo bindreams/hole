@@ -161,8 +161,9 @@ func parseOptsIntoFlags() error {
 	return nil
 }
 
-// buildV2Ray generates the v2ray-core config and constructs the instance. It
-// also returns the client TLS config generateConfig returns.
+// buildV2Ray generates the v2ray-core config and constructs the instance,
+// returning it with generateConfig's client TLS config (nil for a server or
+// plaintext client).
 // parseOptsIntoFlags must have run first.
 func buildV2Ray() (core.Server, *tls.Config, error) {
 	config, clientTLS, err := generateConfig()
@@ -205,7 +206,7 @@ func printVersion() {
 }
 
 // lookupUnlessStopped runs lookup, returning early with stopped set when a signal
-// arrives on stop first. A signal pending when lookup returns also counts.
+// arrives on stop first.
 func lookupUnlessStopped(lookup func() error, stop <-chan os.Signal) (stopped bool, err error) {
 	done := make(chan error, 1)
 	go func() { done <- lookup() }()
@@ -213,12 +214,18 @@ func lookupUnlessStopped(lookup func() error, stop <-chan os.Signal) (stopped bo
 	case <-stop:
 		return true, nil
 	case err := <-done:
-		select {
-		case <-stop:
-			return true, nil
-		default:
-			return false, err
-		}
+		return resultAfterLookup(err, stop)
+	}
+}
+
+// resultAfterLookup is lookupUnlessStopped's result once lookup returned err: a
+// signal already pending on stop still counts as a stop.
+func resultAfterLookup(err error, stop <-chan os.Signal) (stopped bool, _ error) {
+	select {
+	case <-stop:
+		return true, nil
+	default:
+		return false, err
 	}
 }
 
@@ -294,8 +301,8 @@ func main() {
 		}
 	}()
 
-	// The first ECH lookup, the only one a dial waits on. The host routes traffic
-	// into the tunnel only after ready, so it reaches the resolver directly.
+	// The first ECH lookup, the only one a dial waits on. It reaches the resolver
+	// directly, outside the tunnel, unless a lockdown cover blocks it (#753).
 	if clientTLS != nil {
 		stopped, err := lookupUnlessStopped(func() error { return tls.PrefetchECH(clientTLS) }, osSignals)
 		if stopped {
@@ -305,7 +312,14 @@ func main() {
 		if err != nil {
 			logWarn("ECH lookup failed:", err.Error())
 			if clientTLS.RequireEch {
-				failFatal(errors.New("could not obtain the ECH config required by ech=always"))
+				const detail = "could not obtain the ECH config required by ech=always"
+				if errors.Is(err, tls.ErrECHLookupNameNotADomain) {
+					failFatal(errors.New(detail))
+				}
+				// A failed lookup is not a config error, so it exits as a Start failure does.
+				emitFatal(detail, nil)
+				logFatal(detail)
+				os.Exit(1)
 			}
 			logWarn("dialing without ECH until a later lookup succeeds")
 		}

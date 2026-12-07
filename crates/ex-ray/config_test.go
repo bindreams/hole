@@ -830,8 +830,8 @@ func TestGenerateConfigMuxDisablesMultiplexing(t *testing.T) {
 	}
 }
 
-// generateConfig hands back the TLS config a client dials with, so main can make
-// the first ECH lookup before ready; a server and a plaintext client get nil.
+// generateConfig returns the client's TLS config; a server and a plaintext
+// client get nil.
 func TestGenerateConfigReturnsClientTLSConfig(t *testing.T) {
 	const doh = "https://doh.example/dns-query"
 	defer withEchFlags(t, "auto", doh)()

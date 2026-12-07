@@ -5,9 +5,13 @@ package tls
 
 import (
 	"crypto/tls"
+	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/miekg/dns"
 )
 
 // An empty (zero-length) DoH ECH record is "unobtainable", not a usable config:
@@ -136,6 +140,49 @@ func TestPrefetchECHAlwaysRefusalNamesTheLookupName(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "the ECH lookup name") {
 		t.Fatalf("PrefetchECH() error = %q, want it to name the ECH lookup name", err)
+	}
+}
+
+// Under ech=always only a lookup name that is not a domain is a config error; a
+// failed lookup or a domain without an ECH config says nothing about the config.
+func TestPrefetchECHAlwaysConfigErrorIsOnlyANonDomainName(t *testing.T) {
+	serving := func(reply func(*dns.Msg) *dns.Msg) func(*testing.T) string {
+		return func(t *testing.T) string { return newFakeDoH(t, false, reply).url }
+	}
+	cases := []struct {
+		desc           string
+		serverName     string
+		echQueryDomain string
+		doh            func(t *testing.T) string
+		configError    bool
+	}{
+		{"IP server name", "127.0.0.1", "", serving(nodataReply(300)), true},
+		{"IP ECH query domain", "server.example", "127.0.0.1", serving(nodataReply(300)), true},
+		{"unreachable resolver", "", "", func(*testing.T) string { return "https://127.0.0.1:1/dns-query" }, false},
+		{"HTTP error", "", "", serving(func(*dns.Msg) *dns.Msg { return nil }), false},
+		{"SERVFAIL", "", "", serving(func(*dns.Msg) *dns.Msg { return &dns.Msg{MsgHdr: dns.MsgHdr{Rcode: dns.RcodeServerFailure}} }), false},
+		{"no ECH config published", "", "", serving(nodataReply(300)), false},
+	}
+	for i, c := range cases {
+		t.Run(c.desc, func(t *testing.T) {
+			serverName := c.serverName
+			if serverName == "" {
+				serverName = fmt.Sprintf("prefetch-config-error-%d.example", i)
+			}
+			cleanCache(t, serverName)
+			err := PrefetchECH(&Config{
+				ServerName:     serverName,
+				EchQueryDomain: c.echQueryDomain,
+				Ech_DOHserver:  c.doh(t),
+				RequireEch:     true,
+			})
+			if err == nil {
+				t.Fatal("ech=always: PrefetchECH() must fail")
+			}
+			if got := errors.Is(err, ErrECHLookupNameNotADomain); got != c.configError {
+				t.Fatalf("errors.Is(%q, ErrECHLookupNameNotADomain) = %v, want %v", err, got, c.configError)
+			}
+		})
 	}
 }
 

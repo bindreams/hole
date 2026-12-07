@@ -68,8 +68,9 @@ pub enum ChainFailure {
     Reservation(std::io::Error),
     /// The chain reported a start error other than a retried bind conflict.
     Start(garter::StartError),
-    /// The chain dropped its ready sender without reporting.
-    ReadyDropped(oneshot::error::RecvError),
+    /// The chain dropped its ready sender without reporting; carries the runner's
+    /// result, the record of why.
+    ReadyDropped(Result<garter::Result<()>, tokio::task::JoinError>),
     /// The chain reported nothing within `ready_timeout`.
     ReadyTimeout(tokio::time::error::Elapsed),
 }
@@ -189,10 +190,9 @@ pub async fn run_roundtrip(
                 let _ = handle.await;
                 return Roundtrip::ChainFailed(ChainFailure::Start(start_err));
             }
-            Ok(Err(recv)) => {
+            Ok(Err(_recv)) => {
                 cancel.cancel();
-                let _ = handle.await;
-                return Roundtrip::ChainFailed(ChainFailure::ReadyDropped(recv));
+                return Roundtrip::ChainFailed(ChainFailure::ReadyDropped(handle.await));
             }
             Err(elapsed) => {
                 cancel.cancel();

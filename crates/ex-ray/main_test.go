@@ -586,11 +586,19 @@ func TestListenAddrFatalDetailKeepsTheReason(t *testing.T) {
 
 // The first ECH lookup runs before ready, while the host's routes do not exist
 // yet. Under ech=always its failure is fatal, since no dial could conceal the
-// server name; under ech=auto ex-ray reports ready and dials without ECH.
+// server name; under ech=auto ex-ray reports ready and dials without ECH. Only a
+// lookup name that is not a domain is a config error (23); a failed lookup exits 1.
 func TestStartupECHLookupIsFatalOnlyUnderAlways(t *testing.T) {
-	cases := []struct{ ech, want string }{{"always", "fatal"}, {"auto", "ready"}}
+	cases := []struct {
+		desc, ech, host, want string
+		wantExit              int
+	}{
+		{"always, unreachable resolver", "always", "example.com", "fatal", 1},
+		{"always, host not a domain", "always", "127.0.0.1", "fatal", 23},
+		{"auto, unreachable resolver", "auto", "example.com", "ready", 0},
+	}
 	for _, c := range cases {
-		t.Run(c.ech, func(t *testing.T) {
+		t.Run(c.desc, func(t *testing.T) {
 			for {
 				port := freeTCPPort(t)
 				_, terminal, exitCode := runExRaySubprocess(t, map[string]string{
@@ -598,7 +606,7 @@ func TestStartupECHLookupIsFatalOnlyUnderAlways(t *testing.T) {
 					"SS_REMOTE_PORT":    "443",
 					"SS_LOCAL_HOST":     "127.0.0.1",
 					"SS_LOCAL_PORT":     port,
-					"SS_PLUGIN_OPTIONS": "tls;host=example.com;path=/;ech=" + c.ech + ";ech-doh=https://127.0.0.1:1/dns-query",
+					"SS_PLUGIN_OPTIONS": "tls;host=" + c.host + ";path=/;ech=" + c.ech + ";ech-doh=https://127.0.0.1:1/dns-query",
 				})
 				if terminal["event"] == "bind_conflict" {
 					errno, _ := terminal["errno"].(float64)
@@ -616,8 +624,8 @@ func TestStartupECHLookupIsFatalOnlyUnderAlways(t *testing.T) {
 				if detail := terminal["detail"]; detail != "could not obtain the ECH config required by ech=always" {
 					t.Errorf("fatal detail = %q", detail)
 				}
-				if exitCode != 23 {
-					t.Errorf("exit code = %d, want 23", exitCode)
+				if exitCode != c.wantExit {
+					t.Errorf("exit code = %d, want %d", exitCode, c.wantExit)
 				}
 				return
 			}
@@ -625,16 +633,14 @@ func TestStartupECHLookupIsFatalOnlyUnderAlways(t *testing.T) {
 	}
 }
 
-// A stop that arrives during the startup ECH lookup ends startup, so a stopping
-// process never reports ready.
-func TestLookupUnlessStoppedStopsOnSignalDuringLookup(t *testing.T) {
+// A stop still pending when the lookup returns ends startup, so a process told to
+// stop during the lookup never reports ready.
+func TestResultAfterLookupCountsAPendingStop(t *testing.T) {
 	stop := make(chan os.Signal, 1)
-	stopped, _ := lookupUnlessStopped(func() error {
-		stop <- os.Interrupt
-		return nil
-	}, stop)
-	if !stopped {
-		t.Fatal("a stop during the lookup must end startup")
+	stop <- os.Interrupt
+	stopped, err := resultAfterLookup(errors.New("lookup failed"), stop)
+	if !stopped || err != nil {
+		t.Fatalf("resultAfterLookup() = %v, %v; want true, nil", stopped, err)
 	}
 }
 
