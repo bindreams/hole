@@ -1,8 +1,9 @@
 //! Tripwire: per-variant ICMP policy lives on its type (docs/contributing/architecture/kill-switch.md#the-decisions).
 //!
 //! The type and code a refusal or a router's error is sent as, a query's reply type, and the packet an answer is
-//! written back as are each decided by one exhaustive match in `icmp.rs`. A call site matching a variant itself would
-//! decide again, and a variant added later would silently fall into whatever group that site chose.
+//! written back as are each decided by one exhaustive match in `icmp.rs`; whether a pinger failure is its shutdown, by
+//! one in `helpers/pinger.rs`. A call site matching a variant itself would decide again, and a variant added later
+//! would silently fall into whatever group that site chose.
 //!
 //! The scan and what it cannot see are described in `crate::variant_scan_test_support` and `stale_key_policy_tests`.
 
@@ -10,7 +11,7 @@ use std::path::Path;
 
 use crate::variant_scan_test_support::{decision_sites, production_sources};
 
-const TYPES: [&str; 4] = ["QueryKind", "Refusal", "RemoteError", "IcmpAnswer"];
+const TYPES: [&str; 5] = ["QueryKind", "Refusal", "RemoteError", "IcmpAnswer", "PingerError"];
 
 fn read(path: &Path) -> String {
     std::fs::read_to_string(path).expect("read a walked source file")

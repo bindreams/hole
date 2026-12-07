@@ -39,6 +39,23 @@ pub enum PingerError {
     Cancelled,
 }
 
+impl PingerError {
+    /// The pinger's reason inside `error`, an error from [`BypassPinger::forward`]; `None` for an OS error.
+    pub fn of(error: &io::Error) -> Option<PingerError> {
+        error.get_ref()?.downcast_ref::<PingerError>().copied()
+    }
+
+    /// Whether the query ended because the pinger is shutting down rather than because something failed.
+    pub fn is_shutdown(self) -> bool {
+        match self {
+            PingerError::NoCorrelation => false,
+            PingerError::IdentifiersExhausted => false,
+            PingerError::ReaderStopped => false,
+            PingerError::Cancelled => true,
+        }
+    }
+}
+
 /// Sends a host's ICMP queries out of one upstream interface and returns the remote's answers.
 ///
 /// One raw ICMP and one raw ICMPv6 socket, each opened by the first query of its family and again after its reader
@@ -236,7 +253,9 @@ async fn read(raw: Arc<RawSocket>) {
     let reason = loop {
         let received = tokio::select! {
             // Dropping `async_io` owns no cleanup: a receive either completed inside it or did not start.
-            _ = raw.stop.cancelled() => break PingerError::Cancelled,
+            _ = raw.stop.cancelled() => {
+                break PingerError::Cancelled;
+            }
             received = raw.socket.async_io(Interest::READABLE, || raw.arrival.recv(&raw.socket, &mut buf)) => received,
         };
         match received {

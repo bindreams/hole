@@ -506,7 +506,7 @@ fn as_raw_datagram(v6: bool, message: &[u8]) -> Vec<u8> {
 
 /// The pinger's reason inside `error`.
 fn reason(error: &io::Error) -> Option<PingerError> {
-    error.get_ref()?.downcast_ref::<PingerError>().copied()
+    PingerError::of(error)
 }
 
 fn current_thread() -> tokio::runtime::Runtime {
@@ -772,4 +772,23 @@ fn the_control_message_walk_stays_inside_its_buffer() {
     for (what, control, expected) in cases {
         assert_eq!(platform::arrival_in(&control, false), expected, "{what}");
     }
+}
+
+// Shutdown ============================================================================================================
+
+#[skuld::test]
+fn only_a_cancelled_pinger_ends_a_query_by_shutting_down() {
+    assert!(PingerError::Cancelled.is_shutdown());
+    assert!(!PingerError::NoCorrelation.is_shutdown());
+    assert!(!PingerError::IdentifiersExhausted.is_shutdown());
+    assert!(!PingerError::ReaderStopped.is_shutdown());
+}
+
+#[skuld::test]
+fn the_pingers_reason_is_read_back_out_of_its_io_error() {
+    assert_eq!(
+        PingerError::of(&io::Error::other(PingerError::Cancelled)),
+        Some(PingerError::Cancelled)
+    );
+    assert_eq!(PingerError::of(&io::Error::from(io::ErrorKind::PermissionDenied)), None);
 }
