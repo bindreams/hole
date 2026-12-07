@@ -207,7 +207,7 @@ async fn datagrams_addressed_to_a_group_or_to_the_link_open_no_flow() {
     }
     h.wire.fail_next_read(io::ErrorKind::Other);
 
-    let mut rx = h.join().await;
+    let (_, mut rx) = h.join().await;
     let mut dispatched = Vec::new();
     while let Some(dispatch) = rx.recv().await {
         // Dropping the `Dispatch` releases the router task that sent it.

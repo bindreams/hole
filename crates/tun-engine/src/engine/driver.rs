@@ -3,7 +3,7 @@
 //! Owns the real TUN device, the wall clock, the connection map, and the
 //! UDP flow table; the smoltcp layer lives in
 //! [`SocketStack`]. Reads packets,
-//! dispatches TCP accepts + UDP flows to the caller-supplied
+//! dispatches TCP accepts, UDP flows and ICMP queries to the caller-supplied
 //! [`Router`], handles port-53 UDP via the optional
 //! [`DnsInterceptor`].
 
@@ -15,7 +15,7 @@ use smoltcp::iface::SocketHandle;
 use smoltcp::time::Instant as SmoltcpInstant;
 use smoltcp::wire::Ipv4Cidr;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
@@ -24,6 +24,8 @@ use super::config::EngineConfig;
 use super::dns::{self, DnsInterceptor};
 use super::egress::{self, Flush};
 use super::emit::build_udp_packet;
+use super::fragment::{fragment_to_mtu, icmp_protocol_of, IcmpReassembler};
+use super::icmp::{classify_icmp, IcmpAnswer, IcmpGateways, IcmpInbound, IcmpQuery};
 use super::parse::{is_addressed_to_the_link, parse_ip_dst, parse_ip_packet_full, IpProto};
 use super::router::{Router, TcpMeta, UdpMeta};
 use super::socket_stack::{decide_disposal, Disposal, Handshake, SocketStack};
@@ -43,6 +45,15 @@ struct TcpConn {
     /// Buffered remainder from a partial `smoltcp::send_slice` call.
     /// Drained on the next relay pass before reading new data from the channel.
     pending_send: Vec<u8>,
+}
+
+/// A Router's answer to an ICMP query, on its way back to the driver.
+struct IcmpAnswered {
+    /// The query as the engine read it, reassembled.
+    query_packet: Vec<u8>,
+    answer: IcmpAnswer,
+    /// Held until the driver takes the answer, so the in-flight limit also bounds the answers queued here.
+    _permit: OwnedSemaphorePermit,
 }
 
 /// `T` is the packet I/O — `tun::AsyncDevice` by default. A test drives the
@@ -75,6 +86,16 @@ pub(crate) struct Driver<T = tun::AsyncDevice> {
     pending_tun_writes: Vec<Vec<u8>>,
     /// Last time idle UDP flows were swept.
     last_sweep: StdInstant,
+
+    // ICMP ------------------------------------------------------------------------------------------------------------
+    reassembler: IcmpReassembler,
+    icmp_permits: Arc<Semaphore>,
+    icmp_answer_tx: mpsc::Sender<IcmpAnswered>,
+    icmp_answer_rx: mpsc::Receiver<IcmpAnswered>,
+    icmp_gateways: IcmpGateways,
+    mtu: usize,
+    /// The identification of the next packet the engine fragments.
+    next_fragment_id: u32,
 }
 
 impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
@@ -88,6 +109,13 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
         let stack = SocketStack::new(&device_config, &config);
         let epoch = StdInstant::now();
         let (reply_tx, reply_rx) = mpsc::channel(1024);
+        // Every queued answer holds a permit, so a sender never waits.
+        let (icmp_answer_tx, icmp_answer_rx) = mpsc::channel(config.max_icmp_in_flight.max(1));
+        let icmp_permits = Arc::new(Semaphore::new(config.max_icmp_in_flight));
+        let icmp_gateways = IcmpGateways {
+            v4: config.icmp_gateway_v4,
+            v6: config.icmp_gateway_v6,
+        };
 
         Self {
             tun,
@@ -106,6 +134,13 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
             reply_rx,
             pending_tun_writes: Vec::new(),
             last_sweep: StdInstant::now(),
+            reassembler: IcmpReassembler::new(),
+            icmp_permits,
+            icmp_answer_tx,
+            icmp_answer_rx,
+            icmp_gateways,
+            mtu: usize::from(device_config.mtu),
+            next_fragment_id: 0,
         }
     }
 
@@ -138,9 +173,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
                     }
                     Ok(n) => {
                         let packet = &tun_buf[..n];
-                        let consumed = self.handle_udp_packet(packet).await;
-
-                        if !consumed {
+                        if icmp_protocol_of(packet).is_some() {
+                            self.handle_icmp_packet(packet);
+                        } else if !self.handle_udp_packet(packet).await {
                             settle = Some(packet.to_vec());
                         }
                     }
@@ -155,6 +190,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
             let now = self.smoltcp_now();
             self.settle_packet(settle.as_deref(), now);
             self.process_udp_replies();
+            self.process_icmp_answers();
             match self.flush_to_tun().await {
                 Flush::Cancelled => break,
                 Flush::Failed(_) | Flush::Drained => {}
@@ -165,6 +201,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
                 if evicted > 0 {
                     debug!(count = evicted, "swept idle UDP flows");
                 }
+                self.reassembler.sweep(StdInstant::now());
                 self.last_sweep = StdInstant::now();
             }
         }
@@ -449,6 +486,72 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
         }
     }
 
+    // ICMP ============================================================================================================
+
+    /// Handle an ICMP packet or fragment, which smoltcp never sees: reassemble it, and hand a whole query to the
+    /// Router.
+    fn handle_icmp_packet(&mut self, packet: &[u8]) {
+        let Some(datagram) = self.reassembler.accept(packet, StdInstant::now()) else {
+            return;
+        };
+        let Some(inbound) = classify_icmp(&datagram, self.tun_ipv4) else {
+            return;
+        };
+        // Only a query is answered; the rest is consumed.
+        match inbound {
+            IcmpInbound::Query(query) => self.dispatch_icmp_query(query, datagram),
+            IcmpInbound::Error => {}
+            IcmpInbound::LinkScoped => {}
+            IcmpInbound::Informational => {}
+        }
+    }
+
+    /// Ask the Router about `query`, read as `query_packet`, unless `max_icmp_in_flight` queries already await it or
+    /// the TUN; then the query is dropped.
+    fn dispatch_icmp_query(&mut self, query: IcmpQuery, query_packet: Vec<u8>) {
+        let Ok(permit) = Arc::clone(&self.icmp_permits).try_acquire_owned() else {
+            debug!(
+                limit = self.config.max_icmp_in_flight,
+                "ICMP queries in flight at the limit; query dropped"
+            );
+            return;
+        };
+        let router = Arc::clone(&self.router);
+        let cancel = self.cancel.clone();
+        let answers = self.icmp_answer_tx.clone();
+        tokio::spawn(async move {
+            let answer = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return,
+                answer = router.route_icmp_query(query) => answer,
+            };
+            // Fails only once the driver is gone, and then nothing is written.
+            let _ = answers
+                .send(IcmpAnswered {
+                    query_packet,
+                    answer,
+                    _permit: permit,
+                })
+                .await;
+        });
+    }
+
+    fn process_icmp_answers(&mut self) {
+        while let Ok(answered) = self.icmp_answer_rx.try_recv() {
+            let Some(packet) = answered.answer.into_packet(&answered.query_packet, self.icmp_gateways) else {
+                continue;
+            };
+            let fragments = fragment_to_mtu(packet, self.mtu, &mut self.next_fragment_id);
+            if fragments.is_empty() {
+                debug!(
+                    mtu = self.mtu,
+                    "ICMP answer dropped: the MTU is too small to fragment it"
+                );
+            }
+            self.pending_tun_writes.extend(fragments);
+        }
+    }
+
     // TUN I/O =========================================================================================================
 
     async fn flush_to_tun(&mut self) -> Flush {
@@ -473,3 +576,7 @@ mod driver_dns_tests;
 #[cfg(test)]
 #[path = "driver_lifecycle_tests.rs"]
 mod driver_lifecycle_tests;
+
+#[cfg(test)]
+#[path = "driver_icmp_tests.rs"]
+mod driver_icmp_tests;

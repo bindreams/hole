@@ -1,5 +1,6 @@
 //! `EngineConfig` — tunable knobs for [`Engine::build`](super::Engine::build).
 
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -65,6 +66,13 @@ pub struct EngineConfig {
     /// interceptor causes the datagram to flow through to the Router
     /// normally.
     pub dns_interceptor: Option<Arc<dyn DnsInterceptor>>,
+
+    /// The address the engine's own ICMP refusals to an IPv4 query come from. `None`: such a refusal is not sent.
+    pub icmp_gateway_v4: Option<Ipv4Addr>,
+    /// The address the engine's own ICMPv6 refusals to an IPv6 query come from. `None`: such a refusal is not sent.
+    pub icmp_gateway_v6: Option<Ipv6Addr>,
+    /// Maximum ICMP queries awaiting the Router or the TUN at once. A query past the limit is dropped unanswered.
+    pub max_icmp_in_flight: usize,
 }
 
 impl Default for MutEngineConfig {
@@ -80,6 +88,9 @@ impl Default for MutEngineConfig {
             idle_sweep_interval: Duration::from_secs(5),
             udp_flow_idle_timeout: Duration::from_secs(30),
             dns_interceptor: None,
+            icmp_gateway_v4: None,
+            icmp_gateway_v6: None,
+            max_icmp_in_flight: 256,
         }
     }
 }

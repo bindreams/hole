@@ -1,6 +1,6 @@
 //! ICMP and ICMPv6 read off the TUN, and the packets written back in answer.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use smoltcp::wire::{Icmpv4Packet, Icmpv6Packet, IpProtocol, Ipv4Cidr, Ipv4Packet, Ipv6Packet};
 
@@ -110,7 +110,7 @@ impl QueryKind {
     }
 
     /// The type of this query in ICMP (`v6 == false`) or ICMPv6; `None` where the family has no such query.
-    fn request_type(self, v6: bool) -> Option<u8> {
+    pub(crate) fn request_type(self, v6: bool) -> Option<u8> {
         match self {
             QueryKind::Echo => Some(if v6 { 128 } else { 8 }),
             QueryKind::Timestamp => (!v6).then_some(13),
@@ -176,6 +176,44 @@ impl QueryKind {
             (Correlation::Nonce(_), Correlation::IdentSeq { .. } | Correlation::ExtendedEcho { .. }) => return None,
         }
         Some(())
+    }
+}
+
+/// The addresses the engine's own refusals come from, by the query's family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct IcmpGateways {
+    pub(crate) v4: Option<Ipv4Addr>,
+    pub(crate) v6: Option<Ipv6Addr>,
+}
+
+impl IcmpAnswer {
+    /// The packet written back to the sender of `query_packet`, a query [`classify_icmp`] accepted. `None` when nothing
+    /// is: silence, a refusal with no gateway of the query's family, or an answer [`build_reply`] or
+    /// [`build_icmp_error`] refuses.
+    pub(crate) fn into_packet(self, query_packet: &[u8], gateways: IcmpGateways) -> Option<Vec<u8>> {
+        let v6 = read_icmp(query_packet)?.src.is_ipv6();
+        match self {
+            IcmpAnswer::Reply { message } => build_reply(query_packet, &message),
+            IcmpAnswer::Refused(refusal) => {
+                let (icmp_type, code) = refusal.codes(v6);
+                build_icmp_error(gateways.of_family(v6)?, query_packet, icmp_type, code, 0)
+            }
+            IcmpAnswer::Relayed { from, error } => {
+                let (icmp_type, code, extra) = error.codes(v6);
+                build_icmp_error(from, query_packet, icmp_type, code, extra)
+            }
+            IcmpAnswer::Silence => None,
+        }
+    }
+}
+
+impl IcmpGateways {
+    fn of_family(self, v6: bool) -> Option<IpAddr> {
+        if v6 {
+            self.v6.map(IpAddr::V6)
+        } else {
+            self.v4.map(IpAddr::V4)
+        }
     }
 }
 
@@ -445,7 +483,7 @@ fn is_one_host(src: IpAddr, tun_ipv4: Option<Ipv4Cidr>) -> bool {
 /// An IP packet from `src` to `dst` carrying `message`, a whole ICMP or ICMPv6 message whose checksum is recomputed.
 /// `None` if the addresses are of two families, or `message` is shorter than an ICMP header or longer than one packet
 /// carries.
-fn build_icmp(src: IpAddr, dst: IpAddr, message: &[u8]) -> Option<Vec<u8>> {
+pub(crate) fn build_icmp(src: IpAddr, dst: IpAddr, message: &[u8]) -> Option<Vec<u8>> {
     match (src, dst) {
         (IpAddr::V4(_), IpAddr::V4(_)) => {
             let (mut packet, header_len) = frame(src, dst, IpProtocol::Icmp, message, MAX_IPV4_PAYLOAD)?;

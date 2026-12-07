@@ -44,7 +44,7 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use tun_engine::{Router, TcpFlow, TcpMeta, UdpFlow, UdpMeta};
+use tun_engine::{IcmpAnswer, IcmpQuery, Router, TcpFlow, TcpMeta, UdpFlow, UdpMeta};
 
 use crate::drop_sink::{DropSink, LoggingDropSink};
 use crate::endpoint::{Endpoint, InterfaceEndpoint, LocalDnsEndpoint, Socks5Endpoint};
@@ -236,6 +236,11 @@ impl Router for HoleRouter {
 
     async fn route_udp(&self, meta: UdpMeta, flow: UdpFlow) -> io::Result<()> {
         self.dispatch_udp(meta, flow).await
+    }
+
+    /// Leaves every query unanswered: ICMP is not yet routed by the filter rules.
+    async fn route_icmp_query(&self, _query: IcmpQuery) -> IcmpAnswer {
+        IcmpAnswer::Silence
     }
 }
 

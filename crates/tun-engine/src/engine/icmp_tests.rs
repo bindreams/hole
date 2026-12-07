@@ -3,6 +3,7 @@ use std::net::IpAddr;
 use smoltcp::phy::ChecksumCapabilities;
 use smoltcp::wire::{Icmpv4Packet, Icmpv6Packet, IpProtocol, Ipv4Cidr, Ipv4Packet, Ipv4Repr, Ipv6Packet, Ipv6Repr};
 
+use super::super::icmp_test_support::{read, Message};
 use super::*;
 
 const HOST_V4: &str = "10.255.0.1";
@@ -72,53 +73,6 @@ fn echo_rest(ident: u16, seq: u16) -> [u8; 4] {
     let [i0, i1] = ident.to_be_bytes();
     let [s0, s1] = seq.to_be_bytes();
     [i0, i1, s0, s1]
-}
-
-/// What an emitted ICMP packet carries.
-#[derive(Debug, PartialEq, Eq)]
-struct Message {
-    src: IpAddr,
-    dst: IpAddr,
-    msg_type: u8,
-    code: u8,
-    rest: [u8; 4],
-    body: Vec<u8>,
-}
-
-/// `packet`'s ICMP message, after asserting that its length fields and checksums are right.
-fn read(packet: &[u8]) -> Message {
-    let (src, dst, icmp) = match packet[0] >> 4 {
-        4 => {
-            let ip = Ipv4Packet::new_checked(packet).unwrap();
-            assert!(ip.verify_checksum(), "IPv4 header checksum");
-            assert_eq!(ip.total_len() as usize, packet.len());
-            assert_eq!(ip.next_header(), IpProtocol::Icmp);
-            assert!(
-                Icmpv4Packet::new_checked(ip.payload()).unwrap().verify_checksum(),
-                "ICMP checksum"
-            );
-            (IpAddr::V4(ip.src_addr()), IpAddr::V4(ip.dst_addr()), ip.payload())
-        }
-        6 => {
-            let ip = Ipv6Packet::new_checked(packet).unwrap();
-            assert_eq!(40 + ip.payload_len() as usize, packet.len());
-            assert_eq!(ip.next_header(), IpProtocol::Icmpv6);
-            assert!(ip.payload().len() >= 8, "ICMPv6 header");
-            // `new_checked` refuses the types smoltcp does not know, node information among them.
-            let icmp = Icmpv6Packet::new_unchecked(ip.payload());
-            assert!(icmp.verify_checksum(&ip.src_addr(), &ip.dst_addr()), "ICMPv6 checksum");
-            (IpAddr::V6(ip.src_addr()), IpAddr::V6(ip.dst_addr()), ip.payload())
-        }
-        v => panic!("IP version {v}"),
-    };
-    Message {
-        src,
-        dst,
-        msg_type: icmp[0],
-        code: icmp[1],
-        rest: icmp[4..8].try_into().unwrap(),
-        body: icmp[8..].to_vec(),
-    }
 }
 
 // Classification ======================================================================================================
@@ -738,4 +692,84 @@ fn build_icmp_error_refuses_a_source_of_the_other_family() {
         None,
         "an unreadable query"
     );
+}
+
+// Answers =============================================================================================================
+
+fn gateways(v4: Option<&str>, v6: Option<&str>) -> IcmpGateways {
+    IcmpGateways {
+        v4: v4.map(|a| a.parse().unwrap()),
+        v6: v6.map(|a| a.parse().unwrap()),
+    }
+}
+
+#[skuld::test]
+fn a_refusal_comes_from_the_gateway_of_the_querys_family() {
+    let both = gateways(Some(GATEWAY_V4), Some(GATEWAY_V6));
+    for (host, target, gateway, msg_type, code) in [
+        (HOST_V4, TARGET_V4, GATEWAY_V4, 3, 13),
+        (HOST_V6, TARGET_V6, GATEWAY_V6, 1, 1),
+    ] {
+        let query = echo_request(ip(host), ip(target), 64, 1, 2, b"data");
+        let packet = IcmpAnswer::Refused(Refusal::AdministrativelyProhibited)
+            .into_packet(&query, both)
+            .expect("a refusal with a gateway is written");
+        let message = read(&packet);
+        assert_eq!((message.src, message.dst), (ip(gateway), ip(host)));
+        assert_eq!((message.msg_type, message.code), (msg_type, code));
+    }
+}
+
+#[skuld::test]
+fn silence_and_a_refusal_without_a_gateway_write_nothing() {
+    let v4 = echo_request(ip(HOST_V4), ip(TARGET_V4), 64, 1, 2, b"data");
+    let v6 = echo_request(ip(HOST_V6), ip(TARGET_V6), 64, 1, 2, b"data");
+    let both = gateways(Some(GATEWAY_V4), Some(GATEWAY_V6));
+    assert_eq!(IcmpAnswer::Silence.into_packet(&v4, both), None);
+    assert_eq!(IcmpAnswer::Silence.into_packet(&v6, both), None);
+
+    let refused = IcmpAnswer::Refused(Refusal::CannotCarry);
+    assert_eq!(
+        refused.clone().into_packet(&v4, gateways(None, Some(GATEWAY_V6))),
+        None,
+        "IPv4 query, only an IPv6 gateway"
+    );
+    assert_eq!(
+        refused.into_packet(&v6, gateways(Some(GATEWAY_V4), None)),
+        None,
+        "IPv6 query, only an IPv4 gateway"
+    );
+}
+
+#[skuld::test]
+fn a_reply_and_a_relayed_error_come_from_their_own_source() {
+    let none = gateways(None, None);
+    let query = echo_request(ip(HOST_V4), ip(TARGET_V4), 64, 7, 9, b"data");
+    let mut reply = vec![0, 0, 0, 0];
+    reply.extend_from_slice(&echo_rest(7, 9));
+    reply.extend_from_slice(b"data");
+    let packet = IcmpAnswer::Reply { message: reply }
+        .into_packet(&query, none)
+        .expect("a well-formed reply is written");
+    let message = read(&packet);
+    assert_eq!(
+        (message.src, message.dst, message.msg_type),
+        (ip(TARGET_V4), ip(HOST_V4), 0)
+    );
+
+    for (host, target, router, msg_type) in [
+        (HOST_V4, TARGET_V4, "192.0.2.1", 11),
+        (HOST_V6, TARGET_V6, "2001:db8::1", 3),
+    ] {
+        let query = echo_request(ip(host), ip(target), 64, 1, 2, b"data");
+        let packet = IcmpAnswer::Relayed {
+            from: ip(router),
+            error: RemoteError::TimeExceededInTransit,
+        }
+        .into_packet(&query, none)
+        .expect("a relayed error is written");
+        let message = read(&packet);
+        assert_eq!((message.src, message.dst), (ip(router), ip(host)));
+        assert_eq!((message.msg_type, message.code), (msg_type, 0));
+    }
 }

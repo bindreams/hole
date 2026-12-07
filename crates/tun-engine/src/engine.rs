@@ -27,12 +27,9 @@ mod egress;
 // reach `build_udp_packet` — the simulator's UDP builder delegates to it so
 // it can never drift from what the engine itself emits for a reply.
 pub(crate) mod emit;
-// Not yet called by the driver.
-#[allow(dead_code)]
 mod fragment;
-// Not yet called by the driver.
-#[allow(dead_code)]
-mod icmp;
+// Widened so `sim::packet` can frame ICMP as the engine does, as `emit` is for UDP.
+pub(crate) mod icmp;
 mod parse;
 mod router;
 mod socket_stack;
@@ -41,6 +38,9 @@ mod tcp_flow;
 // by `socket_stack_tests.rs` and `driver_tests.rs`; see the module docs.
 #[cfg(test)]
 mod tcp_test_support;
+// The checksum-verifying ICMP reader shared by `icmp_tests.rs` and `driver_icmp_tests.rs`.
+#[cfg(test)]
+mod icmp_test_support;
 // The `Engine::run`-over-`sim::SimWire` harness shared by `driver_dns_tests.rs`,
 // `driver_udp_tests.rs`, and `driver_lifecycle_tests.rs`; see the module docs.
 #[cfg(test)]

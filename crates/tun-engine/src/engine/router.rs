@@ -12,6 +12,7 @@ use std::net::SocketAddr;
 
 use async_trait::async_trait;
 
+use super::icmp::{IcmpAnswer, IcmpQuery};
 use super::tcp_flow::TcpFlow;
 use super::udp_flow::UdpFlow;
 
@@ -32,7 +33,7 @@ pub struct UdpMeta {
 }
 
 /// Per-flow dispatch policy. The engine invokes one of these methods for
-/// every inbound TCP connection or UDP flow it sees on the TUN.
+/// every inbound TCP connection, UDP flow or ICMP query it sees on the TUN.
 ///
 /// The engine clones an `Arc<dyn Router>` into each spawned handler task,
 /// so impls must be `Send + Sync + 'static` and reasonably cheap to share.
@@ -55,4 +56,10 @@ pub trait Router: Send + Sync + 'static {
     /// The flow's `recv()` returns `None` when the engine's idle-sweep
     /// evicts the flow. The idiom is `while let Some(pkt) = flow.recv().await`.
     async fn route_udp(&self, meta: UdpMeta, flow: UdpFlow) -> io::Result<()>;
+
+    /// Answer an ICMP query read off the TUN; the engine writes the answer back to the query's sender.
+    ///
+    /// The engine drops this future when its cancel token fires, so an implementation must own nothing whose cleanup
+    /// that drop would skip, above all nothing the kernel can still write into.
+    async fn route_icmp_query(&self, query: IcmpQuery) -> IcmpAnswer;
 }
