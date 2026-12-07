@@ -2,8 +2,8 @@
 
 The datapath is what happens to traffic once the routes have sent it into the {term}`TUN` device: the packet loop reads
 it, a router decides what to do with each connection, UDP flow or {term}`ICMP` query, and an endpoint carries it. The user-level picture is
-in [the TUN device and the routes](../../how-it-works/tun.md) and [UDP: dropped, never
-bypassed](../../how-it-works/udp.md).
+in [the TUN device and the routes](../../how-it-works/tun.md), [UDP: dropped, never
+bypassed](../../how-it-works/udp.md) and [ping and traceroute](../../how-it-works/ping.md).
 
 ## The path of a flow
 
