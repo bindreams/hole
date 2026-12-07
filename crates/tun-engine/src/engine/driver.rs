@@ -520,6 +520,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
         let cancel = self.cancel.clone();
         let answers = self.icmp_answer_tx.clone();
         tokio::spawn(async move {
+            // Dropping the Router's future on cancel is safe: `route_icmp_query`'s contract is to own no cleanup.
             let answer = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return,

@@ -42,7 +42,7 @@ mod tcp_test_support;
 #[cfg(test)]
 mod icmp_test_support;
 // The `Engine::run`-over-`sim::SimWire` harness shared by `driver_dns_tests.rs`,
-// `driver_udp_tests.rs`, and `driver_lifecycle_tests.rs`; see the module docs.
+// `driver_udp_tests.rs`, `driver_lifecycle_tests.rs` and `driver_icmp_tests.rs`; see the module docs.
 #[cfg(test)]
 mod driver_sim_test_support;
 pub(crate) mod udp_flow;

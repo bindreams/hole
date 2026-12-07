@@ -1,5 +1,5 @@
 //! `Engine::run` driven over an in-memory wire, shared by `driver_dns_tests.rs`,
-//! `driver_udp_tests.rs`, and `driver_lifecycle_tests.rs`.
+//! `driver_udp_tests.rs`, `driver_lifecycle_tests.rs` and `driver_icmp_tests.rs`.
 //!
 //! Not `tcp_test_support.rs`: that module drives a real smoltcp `Interface`
 //! over a `VirtualTunDevice` for `socket_stack_tests.rs`/`driver_tests.rs`.

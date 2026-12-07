@@ -40,8 +40,10 @@ pub struct UdpMeta {
 /// Router state (filter rules, DNS caches, upstream config) typically
 /// lives behind `Arc`/`ArcSwap` so handlers can read it lock-free.
 ///
-/// Return values: `io::Result<()>` is logged at `debug!` on `Err`. The
-/// engine does not retry — the Router owns its own dispatch lifecycle.
+/// Return values: `route_tcp` and `route_udp`'s `io::Result<()>` is logged at
+/// `debug!` on `Err`; `route_icmp_query`'s [`IcmpAnswer`] is what the engine
+/// writes back. The engine does not retry — the Router owns its own dispatch
+/// lifecycle.
 #[async_trait]
 pub trait Router: Send + Sync + 'static {
     /// Handle a newly-accepted TCP connection.
