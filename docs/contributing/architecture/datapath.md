@@ -142,9 +142,9 @@ error from the router that sent it.
 `BypassPinger` sends a bypassed query out of the upstream interface for real, on one raw ICMP and one raw ICMPv6
 socket, each opened by the first query of its family. Each socket is pinned to the interface (`IP_UNICAST_IF` and
 `IPV6_UNICAST_IF` on Windows, `IP_BOUND_IF` and `IPV6_BOUND_IF` on macOS), and the kernel picks the source address. On
-Windows the socket is bound to the unspecified address, since a raw socket there receives nothing until it is bound. A
-raw socket hears every interface, Hole's own TUN included, so the pinger takes only what the kernel reports arrived on
-the upstream interface (`IP_PKTINFO` and `IPV6_PKTINFO` on Windows, `IP_RECVIF` and `IPV6_RECVPKTINFO` on macOS).
+Windows the socket is bound to the unspecified address, since a raw socket there receives nothing until it is bound. The
+pinger takes only what the kernel reports arrived on the upstream interface (`IP_PKTINFO` and `IPV6_PKTINFO` on
+Windows, `IP_RECVIF` and `IPV6_RECVPKTINFO` on macOS), so the ICMP the engine writes into the TUN never reaches a query.
 
 A query leaves with the TTL or hop limit it entered the TUN with, and with an identifier of the pinger's own (for Node
 Information, a nonce of its own), so two programs' queries with the same identifier never take each other's replies. The
@@ -156,15 +156,17 @@ cannot be told, such as a Parameter Problem that points into the IP header, ends
 
 Nothing is written back for a bypassed query when no answer arrives within `QUERY_FAILURE_BOUND` (30 seconds), when the
 socket's send buffer is full, or when the pinger fails: a socket that cannot be opened or sent on, a socket that stops
-receiving, every identifier in flight. A failure is logged as a warning at most once a second per rule and destination, the drop log's
-window (`SUPPRESS_DURATION` in {src}`crates/bridge/src/drop_sink/block_log.rs`); a query ended because the pinger is
-shutting down is logged at debug.
+receiving, every identifier in flight. A failure is logged as a warning through the drop log's window, `BlockLog`
+({src}`crates/bridge/src/drop_sink/block_log.rs`): once a rule and destination are logged, no record of the same pair,
+an ICMP drop included, is logged for `SUPPRESS_DURATION` (1 second), while the pair is among the 1024 the log
+remembers, the most recently looked up. A query ended because the pinger is shutting down is logged at debug.
 
 `tracert` on Windows and `traceroute -I` on macOS send ICMP Echo with a rising TTL, so they trace a bypassed
 destination: each router's Time Exceeded comes back from that router. The default `traceroute` on macOS sends UDP and
 cannot. The engine hands the router a UDP flow without its datagrams' TTL, and the bypass sends them from a socket of
 its own, so every probe leaves with the system's default TTL and no router on the path answers it. A proxied
-destination cannot be traced: the first answer is the gateway's refusal.
+destination cannot be traced either way: an ICMP tracer's probes are refused from the gateway, and UDP probes go through
+the proxy, or are dropped for a TCP-only plugin, without their TTL.
 
 ## The listener the datapath dials
 
