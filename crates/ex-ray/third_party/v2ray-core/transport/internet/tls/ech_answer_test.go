@@ -119,7 +119,7 @@ func TestParseECHAnswer(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.desc, func(t *testing.T) {
-			got, err := parseECHAnswer(c.msg, "server.example")
+			got, err := parseECHAnswer(c.msg, "server.example", "https://resolver.test/dns-query")
 			if err != nil {
 				t.Fatalf("parseECHAnswer() error = %v", err)
 			}
@@ -138,7 +138,7 @@ func TestParseECHAnswerFailureRcodes(t *testing.T) {
 	for _, rcode := range []int{dns.RcodeServerFailure, dns.RcodeRefused, dns.RcodeFormatError} {
 		t.Run(dns.RcodeToString[rcode], func(t *testing.T) {
 			msg := answerMsg(rcode, nil, []dns.RR{soaRR("example", 300, 300)})
-			if _, err := parseECHAnswer(msg, "server.example"); err == nil {
+			if _, err := parseECHAnswer(msg, "server.example", "https://resolver.test/dns-query"); err == nil {
 				t.Fatal("parseECHAnswer() must fail")
 			}
 		})
