@@ -10,6 +10,7 @@
 
 use super::*;
 
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use std::sync::Arc;
@@ -19,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 use tracing_subscriber::filter::LevelFilter;
 use tracing_subscriber::fmt;
 use tracing_subscriber::layer::{Layer, SubscriberExt};
-use tun_engine::helpers::BypassPinger;
+use tun_engine::helpers::{BypassPinger, PingerError};
 
 use crate::dns::connector::DirectConnector;
 use crate::dns::forwarder::DnsForwarder;
@@ -35,6 +36,10 @@ fn v4(s: &str, port: u16) -> SocketAddr {
 
 fn v6(s: &str, port: u16) -> SocketAddr {
     SocketAddr::new(IpAddr::V6(s.parse::<Ipv6Addr>().unwrap()), port)
+}
+
+fn ip(s: &str) -> IpAddr {
+    s.parse().unwrap()
 }
 
 fn router_with(proxy_udp: bool, bypass_v6: bool) -> HoleRouter {
@@ -477,6 +482,93 @@ fn logging_drop_sink_rate_limits_rule_block_logs() {
         log.matches("blocked UDP flow").count(),
         1,
         "rule 7 suppressed, rule 8 logged:\n{log}"
+    );
+}
+
+#[skuld::test]
+fn bypass_icmp_failures_log_once_per_window_per_destination() {
+    // One BlockLog window, keyed on (rule_index, dst), as the ICMP drop records are.
+    let (log, _guard) = capture(LevelFilter::WARN);
+    let drops = LoggingDropSink::new();
+    let stopped = || io::Error::other(PingerError::ReaderStopped);
+
+    for _ in 0..8 {
+        drops.bypass_icmp_failed(3, ip("198.51.100.7"), &stopped());
+    }
+    drops.bypass_icmp_failed(3, ip("198.51.100.8"), &stopped());
+
+    let log = log.snapshot_string();
+    assert_eq!(
+        log.matches(" WARN ").count(),
+        2,
+        "one line per destination:
+{log}"
+    );
+    assert_eq!(
+        log.matches("198.51.100.7").count(),
+        1,
+        "eight failures, one line:
+{log}"
+    );
+    assert_eq!(
+        log.matches("198.51.100.8").count(),
+        1,
+        "another destination still logs:
+{log}"
+    );
+}
+
+#[skuld::test]
+fn a_query_ended_by_the_pingers_shutdown_logs_at_debug_and_a_failure_at_warn() {
+    let (log, _guard) = capture(LevelFilter::DEBUG);
+    let drops = LoggingDropSink::new();
+
+    drops.bypass_icmp_failed(0, ip("198.51.100.1"), &io::Error::other(PingerError::Cancelled));
+    drops.bypass_icmp_failed(0, ip("198.51.100.2"), &io::Error::other(PingerError::ReaderStopped));
+    drops.bypass_icmp_failed(0, ip("198.51.100.3"), &io::Error::from(io::ErrorKind::PermissionDenied));
+
+    let text = log.snapshot_string();
+    let lines: Vec<&str> = text.lines().collect();
+    let level_of = |dst: &str| {
+        let line = lines
+            .iter()
+            .find(|l| l.contains(dst))
+            .unwrap_or_else(|| panic!("no line for {dst}: {lines:#?}"));
+        if line.contains(" WARN ") {
+            "warn"
+        } else if line.contains("DEBUG ") {
+            "debug"
+        } else {
+            panic!("{dst} logged at another level: {line}")
+        }
+    };
+    assert_eq!(level_of("198.51.100.1"), "debug", "shutdown is teardown, not a failure");
+    assert_eq!(level_of("198.51.100.2"), "warn");
+    assert_eq!(level_of("198.51.100.3"), "warn", "an OS error is a failure");
+}
+
+/// Whether a pinger failure is its shutdown is decided by `PingerError::is_shutdown`, never by a bridge site matching
+/// a variant. Same scan as below.
+#[skuld::test]
+fn pinger_error_policy_lives_on_the_type_not_at_call_sites() {
+    let logging =
+        std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/drop_sink/logging.rs"))
+            .expect("failed to read drop_sink/logging.rs");
+    assert!(
+        logging.contains("PingerError::is_shutdown"),
+        "the drop sink no longer asks `PingerError::is_shutdown` how to log a pinger failure"
+    );
+
+    let offenders = crate::reconciler::reconciler_tests::decisions_outside(&[], "PingerError::");
+    assert!(
+        offenders.is_empty(),
+        "per-variant PingerError policy decided in the bridge:
+  {}
+         Add a method to `PingerError` (one exhaustive match, in tun-engine) and ask it here instead.",
+        offenders.join(
+            "
+  "
+        )
     );
 }
 

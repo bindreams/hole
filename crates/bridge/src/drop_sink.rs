@@ -25,13 +25,15 @@ pub mod logging;
 #[cfg(test)]
 pub mod recording;
 
+use std::io;
 use std::net::{IpAddr, SocketAddr};
 
 pub use logging::LoggingDropSink;
 
-/// Records why the cascade dropped a flow. One method per reason, so an
-/// explicit rule block, the privacy drop and an unreachable destination
-/// stay distinguishable to whatever is on the other side.
+/// Records why the cascade dropped a flow, and a bypassed ICMP query the
+/// pinger failed to carry. One method per reason, so an explicit rule block,
+/// the privacy drops, an unreachable destination and a failed bypass stay
+/// distinguishable to whatever is on the other side.
 pub trait DropSink: Send + Sync {
     /// `FilterAction::Block` on a TCP flow. `domain` is the sniffed name
     /// when one was recovered.
@@ -49,6 +51,9 @@ pub trait DropSink: Send + Sync {
 
     /// `FilterAction::Proxy` on an ICMP query to `dst`, which no plugin carries.
     fn icmp_proxy_unavailable(&self, rule_index: u32, dst: IpAddr);
+
+    /// `FilterAction::Bypass` on an ICMP query to `dst` that the pinger failed to carry with `error`.
+    fn bypass_icmp_failed(&self, rule_index: u32, dst: IpAddr, error: &io::Error);
 
     /// `FilterAction::Bypass` to an IPv6 destination the upstream
     /// interface cannot reach. `l4` is `"tcp"`, `"udp"` or `"icmp"`; an

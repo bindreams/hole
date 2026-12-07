@@ -29,19 +29,14 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 
-use garter::tracing_test::set_default_in_current_thread;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::Semaphore;
-use tracing_subscriber::filter::LevelFilter;
-use tracing_subscriber::fmt;
-use tracing_subscriber::layer::{Layer, SubscriberExt};
 use tun_engine::engine::FlowKey;
 use tun_engine::{IcmpAnswer, IcmpQuery, QueryKind, Refusal, Router, TcpFlow, TcpMeta, UdpMeta};
 
 use crate::drop_sink::recording::{Dropped, RecordingDropSink};
 use crate::endpoint::mock::{MockEndpoint, Served};
 use crate::filter::rules::RuleSet;
-use crate::test_support::log_capture::VecWriter;
 use hole_common::config::{FilterAction, FilterRule, MatchType};
 
 // Fixtures ============================================================================================================
@@ -589,15 +584,7 @@ async fn every_query_kind_on_bypass_reaches_the_pinger() {
 }
 
 #[skuld::test]
-async fn a_pinger_failure_is_answered_with_silence_and_logged_at_warn() {
-    let writer = VecWriter::new();
-    let subscriber = tracing_subscriber::registry().with(
-        fmt::layer()
-            .with_writer(writer.clone())
-            .with_ansi(false)
-            .with_filter(LevelFilter::WARN),
-    );
-    let _guard = set_default_in_current_thread(subscriber);
+async fn a_pinger_failure_is_answered_with_silence_and_recorded() {
     let dst = ip("1.2.3.4");
     let mut w = wire(
         Slots {
@@ -611,14 +598,12 @@ async fn a_pinger_failure_is_answered_with_silence_and_logged_at_warn() {
 
     assert_eq!(answer, IcmpAnswer::Silence);
     assert_eq!(w.asked_pinger().len(), 1);
-    let log = writer.snapshot_string();
     assert_eq!(
-        log.matches(" WARN ").count(),
-        1,
-        "one warn line for the failed query:\n{log}"
-    );
-    assert!(
-        log.contains("1.2.3.4"),
-        "the warn names the query's destination:\n{log}"
+        w.drained_drops(),
+        vec![Dropped::BypassIcmpFailed {
+            rule_index: 0,
+            dst,
+            error: io::ErrorKind::PermissionDenied,
+        }]
     );
 }

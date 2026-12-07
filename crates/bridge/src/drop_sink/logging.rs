@@ -2,16 +2,18 @@
 //! by logging it.
 //!
 //! Two rate limits, of different cardinality: a per-`(rule_index, dst)`
-//! window from [`BlockLog`] covers every reason (an ICMP query's `dst` at
-//! port 0), and a one-shot flag
-//! covers the IPv6-unreachable `warn!`, which describes the upstream
-//! interface rather than any one flow.
+//! window from [`BlockLog`] covers every reason and every failed bypass ICMP
+//! query (an ICMP query's `dst` at port 0), and a one-shot flag covers the
+//! IPv6-unreachable `warn!`, which describes the upstream interface rather
+//! than any one flow.
 
+use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use tracing::{debug, info, warn};
+use tun_engine::helpers::PingerError;
 
 use super::block_log::BlockLog;
 use super::DropSink;
@@ -88,6 +90,23 @@ impl DropSink for LoggingDropSink {
             .should_log(rule_index, SocketAddr::new(dst, 0));
         if should_log {
             info!(%dst, "ICMP query refused: the proxy cannot carry ICMP");
+        }
+    }
+
+    fn bypass_icmp_failed(&self, rule_index: u32, dst: IpAddr, error: &io::Error) {
+        let should_log = self
+            .block_log
+            .lock()
+            .unwrap()
+            .should_log(rule_index, SocketAddr::new(dst, 0));
+        if !should_log {
+            return;
+        }
+        let error_ref = error as &dyn std::error::Error;
+        if PingerError::of(error).is_some_and(PingerError::is_shutdown) {
+            debug!(%dst, error = error_ref, "bypass ICMP query ended: the pinger is stopping");
+        } else {
+            warn!(%dst, error = error_ref, "bypass ICMP query failed");
         }
     }
 

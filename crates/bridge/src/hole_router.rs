@@ -13,7 +13,8 @@
 //! - `local_dns`: [`LocalDnsEndpoint`] —
 //!   UDP/53 flows, answered in-process instead of reaching the cascade.
 //! - `drops`: [`LoggingDropSink`] —
-//!   records flows and queries the cascade refused to carry. Nothing serves them.
+//!   records flows and queries the cascade refused to carry (nothing serves
+//!   them), and bypassed queries the pinger failed to carry.
 //!
 //! ## Role vs. mechanism
 //!
@@ -52,7 +53,6 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use tracing::warn;
 use tun_engine::helpers::BypassPinger;
 use tun_engine::{IcmpAnswer, IcmpQuery, Router, TcpFlow, TcpMeta, UdpFlow, UdpMeta};
 
@@ -353,13 +353,9 @@ impl HoleRouter {
             proto: L4Proto::Icmp,
         };
         let decision = decide(&self.rules.load(), &conn_info);
+        let rule_index = decision.rule_index.map(|i| i as u32);
 
-        match self.resolve_endpoint(
-            decision.action,
-            L4Proto::Icmp,
-            dst,
-            decision.rule_index.map(|i| i as u32),
-        ) {
+        match self.resolve_endpoint(decision.action, L4Proto::Icmp, dst, rule_index) {
             Dispatch::Endpoint(endpoint) => {
                 debug_assert!(
                     std::ptr::addr_eq(endpoint, self.bypass.as_ref()),
@@ -368,7 +364,7 @@ impl HoleRouter {
                 match self.pinger.forward(&query).await {
                     Ok(answer) => answer,
                     Err(e) => {
-                        warn!(dst = %query.dst, error = &e as &dyn std::error::Error, "bypass ICMP query failed");
+                        self.drops.bypass_icmp_failed(rule_index.unwrap_or(0), query.dst, &e);
                         IcmpAnswer::Silence
                     }
                 }
