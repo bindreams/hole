@@ -73,6 +73,36 @@ or when the option names a host rather than an IP address, since that would cost
 option in the config stands. The logic is `hole_ech_doh_outranks` in {src}`crates/bridge/src/proxy/plugin.rs`.
 ```
 
+## How long ex-ray keeps an ECH config
+
+ex-ray looks up the ECH config of the server's domain when it starts, before it reports ready. Hole routes traffic into
+the tunnel only after the plugin reports ready, so this first lookup does not pass through the tunnel. ex-ray keeps the
+answer for its {term}`TTL`: the shortest TTL among the records the answer is made of, which are the domain's HTTPS
+record and any CNAME in front of it. When the domain has no HTTPS record at all, it is the negative TTL that the
+resolver sends with the answer ([RFC 2308](https://www.rfc-editor.org/rfc/rfc2308#section-5)).
+
+Once half of that time has passed, the next connection ex-ray opens to the server starts a new lookup in the
+background. While Hole routes traffic through the tunnel, that lookup goes through it too, and the connection that
+carries it uses the config ex-ray already holds, so no connection waits for a lookup. While new lookups fail, ex-ray
+keeps using the last answer, past its TTL if need be, and tries again with each new connection.
+
+| Situation                                                                              | What happens                                                                                                                                        |
+| -------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The lookup at start fails, under `ech=always`                                          | ex-ray does not start, and the connection fails.                                                                                                    |
+| The domain publishes no ECH config, under `ech=always`                                 | ex-ray does not start, and the connection fails.                                                                                                    |
+| The domain stops publishing its ECH config while you are connected, under `ech=always` | Once a lookup returns no config, new connections fail. Reconnecting fails too, until the resolver returns an ECH config for the domain again.       |
+| The lookup at start fails, under `ech=auto`                                            | ex-ray connects with the name in the clear, and looks the config up again with each new connection until a lookup succeeds.                         |
+| The domain publishes no ECH config, under `ech=auto`                                   | ex-ray connects with the name in the clear, and looks again with the first new connection after half the answer's TTL.                              |
+| The domain stops publishing its ECH config while you are connected, under `ech=auto`   | Once a lookup returns no config, ex-ray connects with the name in the clear.                                                                        |
+| The resolver's negative answer carries no SOA record, under `ech=auto`                 | ex-ray cannot tell how long the answer holds, so it looks the config up again with every new connection and logs a warning that names the resolver. |
+| The server rejects ECH and sends new configs                                           | ex-ray retries the connection once with them.                                                                                                       |
+| The server rejects ECH and sends no new configs                                        | The connection fails, as it does when the server is down. A reconnect recovers once the resolver returns the domain's current record.               |
+
+In December 2026, Cloudflare's and Google's resolvers sent the SOA record with a negative answer.
+
+ex-ray does not follow an HTTPS record in alias form (priority 0) to its target, so a domain that publishes its ECH
+config only behind an alias reads as publishing none ([#1460](https://github.com/bindreams/hole/issues/1460)).
+
 ```{dropdown} Where in the code
 The server lookup: {src}`crates/bridge/src/dns/bootstrap.rs`. The ECH resolver choice:
 {src}`crates/bridge/src/dns/ech.rs`. ex-ray's options: {src}`crates/ex-ray/config.go`.

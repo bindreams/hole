@@ -124,6 +124,11 @@ TSPU
   [TSPU: Russia's Decentralized Censorship System](https://doi.org/10.1145/3517745.3561461) and the
   [field reports](../knowledge-base/field-reports/index.md).
 
+TTL
+  Time to live: how long a DNS answer may be kept before it has to be looked up again. A "no such record" answer has one
+  too, the negative TTL. See [RFC 2308](https://www.rfc-editor.org/rfc/rfc2308) and
+  [How long ex-ray keeps an ECH config](../how-it-works/ech-and-doh.md#how-long-ex-ray-keeps-an-ech-config).
+
 tray
   Hole's icon in the Windows notification area or the macOS menu bar. Click it to open the {term}`dashboard`; right-click
   it for the menu. See [Connecting](../getting-started/connect.md#the-tray).
