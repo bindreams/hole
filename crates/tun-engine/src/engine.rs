@@ -27,6 +27,9 @@ mod egress;
 // reach `build_udp_packet` — the simulator's UDP builder delegates to it so
 // it can never drift from what the engine itself emits for a reply.
 pub(crate) mod emit;
+// Not yet called by the driver.
+#[allow(dead_code)]
+mod icmp;
 mod parse;
 mod router;
 mod socket_stack;
@@ -50,6 +53,7 @@ use tun::AsyncDevice;
 
 pub use config::{EngineConfig, MutEngineConfig};
 pub use dns::DnsInterceptor;
+pub use icmp::{Correlation, IcmpAnswer, IcmpQuery, QueryKind, Refusal, RemoteError};
 pub use router::{Router, TcpMeta, UdpMeta};
 pub use tcp_flow::TcpFlow;
 pub use udp_flow::{FlowKey, UdpFlow, UdpSender};

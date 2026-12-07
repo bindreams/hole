@@ -10,7 +10,7 @@
 
 use std::net::{IpAddr, SocketAddr};
 
-use smoltcp::wire::{IpProtocol, Ipv4Packet, Ipv6Packet, TcpPacket, UdpPacket};
+use smoltcp::wire::{IpProtocol, Ipv4Cidr, Ipv4Packet, Ipv6Packet, TcpPacket, UdpPacket};
 
 /// Minimum IPv4 header length, and the minimum legal value of the IHL field
 /// scaled to bytes. A smaller IHL puts the L4 header inside the IP header.
@@ -142,6 +142,21 @@ fn parse_l4(proto: IpProtocol, src_ip: IpAddr, dst_ip: IpAddr, l4: &[u8]) -> Opt
         proto,
         payload,
     })
+}
+
+/// Whether `dst` is a multicast group, the limited broadcast address, the TUN subnet's directed broadcast address
+/// or a link-local unicast address (`169.254.0.0/16`, `fe80::/10`): a destination on the TUN's own link, which no
+/// flow to a server can reach.
+pub(crate) fn is_addressed_to_the_link(dst: IpAddr, tun_ipv4: Option<Ipv4Cidr>) -> bool {
+    match dst {
+        IpAddr::V4(v4) => {
+            v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_link_local()
+                || tun_ipv4.and_then(|cidr| cidr.broadcast()) == Some(v4)
+        }
+        IpAddr::V6(v6) => v6.is_multicast() || v6.is_unicast_link_local(),
+    }
 }
 
 #[cfg(test)]

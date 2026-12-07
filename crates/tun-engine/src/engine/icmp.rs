@@ -1,0 +1,452 @@
+//! ICMP and ICMPv6 read off the TUN, and the packets written back in answer.
+
+use std::net::IpAddr;
+
+use smoltcp::wire::{Icmpv4Packet, Icmpv6Packet, IpProtocol, Ipv4Cidr, Ipv4Packet, Ipv6Packet};
+
+use super::emit::build_ip_packet;
+use super::parse::is_addressed_to_the_link;
+
+/// An ICMP query (a message that asks for a reply) read off the TUN.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IcmpQuery {
+    pub src: IpAddr,
+    pub dst: IpAddr,
+    /// The TTL (IPv4) or hop limit (IPv6) the query entered the TUN with.
+    pub ttl: u8,
+    pub kind: QueryKind,
+    /// The whole ICMP message as received: type, code, checksum and body.
+    pub message: Vec<u8>,
+}
+
+/// The ICMP queries: RFC 792 and RFC 950 for IPv4, RFC 4443 and RFC 4620 for IPv6.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QueryKind {
+    Echo,
+    /// IPv4 only.
+    Timestamp,
+    /// IPv4 only.
+    InformationRequest,
+    /// IPv4 only.
+    AddressMask,
+    /// IPv6 only.
+    NodeInformation,
+}
+
+/// What ties a reply to its query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Correlation {
+    /// The identifier and sequence number in the header's last four bytes.
+    IdentSeq { ident: u16, seq: u16 },
+    /// A node information message's nonce (RFC 4620).
+    Nonce([u8; 8]),
+}
+
+/// A router's answer to an ICMP query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IcmpAnswer {
+    /// The destination's whole reply message, at least 8 bytes. The engine sends it from the query's destination to
+    /// its source, with the checksum recomputed.
+    Reply { message: Vec<u8> },
+    /// Hole refuses the query; the engine answers with a Destination Unreachable.
+    Refused(Refusal),
+    /// A router on the path answered with `error`; the engine sends it on from `from`, which must be of the query's
+    /// address family.
+    Relayed { from: IpAddr, error: RemoteError },
+    /// Nothing is written back.
+    Silence,
+}
+
+/// Why Hole refuses an ICMP query itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// A rule blocks the destination.
+    AdministrativelyProhibited,
+    /// The destination is reached through a tunnel that cannot carry ICMP.
+    CannotCarry,
+    /// No route reaches the destination.
+    NoRoute,
+}
+
+/// An ICMP error a router on the path sent about a forwarded query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteError {
+    NetUnreachable,
+    HostUnreachable,
+    ProtocolUnreachable,
+    PortUnreachable,
+    AdministrativelyProhibited,
+    TimeExceededInTransit,
+    /// The next hop's MTU is `mtu`.
+    PacketTooBig {
+        mtu: u32,
+    },
+    ParameterProblem,
+}
+
+impl QueryKind {
+    const ALL: [QueryKind; 5] = [
+        QueryKind::Echo,
+        QueryKind::Timestamp,
+        QueryKind::InformationRequest,
+        QueryKind::AddressMask,
+        QueryKind::NodeInformation,
+    ];
+
+    /// The query whose ICMP (`v6 == false`) or ICMPv6 type is `icmp_type`, if any.
+    pub fn from_type(icmp_type: u8, v6: bool) -> Option<QueryKind> {
+        Self::ALL
+            .into_iter()
+            .find(|kind| kind.request_type(v6) == Some(icmp_type))
+    }
+
+    /// The type of this query in ICMP (`v6 == false`) or ICMPv6; `None` where the family has no such query.
+    fn request_type(self, v6: bool) -> Option<u8> {
+        match self {
+            QueryKind::Echo => Some(if v6 { 128 } else { 8 }),
+            QueryKind::Timestamp => (!v6).then_some(13),
+            QueryKind::InformationRequest => (!v6).then_some(15),
+            QueryKind::AddressMask => (!v6).then_some(17),
+            QueryKind::NodeInformation => v6.then_some(139),
+        }
+    }
+
+    /// The type of the reply to this query in ICMP (`v6 == false`) or ICMPv6. The query must exist in that family.
+    pub fn reply_type(self, v6: bool) -> u8 {
+        debug_assert!(
+            self.request_type(v6).is_some(),
+            "{self:?} is not a query in this family"
+        );
+        match self {
+            QueryKind::Echo => {
+                if v6 {
+                    129
+                } else {
+                    0
+                }
+            }
+            QueryKind::Timestamp => 14,
+            QueryKind::InformationRequest => 16,
+            QueryKind::AddressMask => 18,
+            QueryKind::NodeInformation => 140,
+        }
+    }
+
+    /// The correlation in `message`, a whole query or reply message of this kind; `None` if it is cut short of it.
+    pub fn correlation(self, message: &[u8]) -> Option<Correlation> {
+        let ident_seq = || {
+            let field = message.get(IDENT_SEQ)?;
+            Some(Correlation::IdentSeq {
+                ident: u16::from_be_bytes([field[0], field[1]]),
+                seq: u16::from_be_bytes([field[2], field[3]]),
+            })
+        };
+        match self {
+            QueryKind::Echo => ident_seq(),
+            QueryKind::Timestamp => ident_seq(),
+            QueryKind::InformationRequest => ident_seq(),
+            QueryKind::AddressMask => ident_seq(),
+            QueryKind::NodeInformation => Some(Correlation::Nonce(message.get(NONCE)?.try_into().ok()?)),
+        }
+    }
+
+    /// Writes `c` into `message`, a query or reply message of this kind whose [`correlation`](Self::correlation) is
+    /// of `c`'s variant. The checksum is left as it was.
+    pub fn with_correlation(self, message: &mut [u8], c: Correlation) {
+        debug_assert!(
+            matches!(
+                (self.correlation(message), c),
+                (Some(Correlation::IdentSeq { .. }), Correlation::IdentSeq { .. })
+                    | (Some(Correlation::Nonce(_)), Correlation::Nonce(_))
+            ),
+            "{c:?} does not fit a {self:?} message of {} bytes",
+            message.len()
+        );
+        match c {
+            Correlation::IdentSeq { ident, seq } => {
+                message[IDENT_SEQ.start..IDENT_SEQ.start + 2].copy_from_slice(&ident.to_be_bytes());
+                message[IDENT_SEQ.start + 2..IDENT_SEQ.end].copy_from_slice(&seq.to_be_bytes());
+            }
+            Correlation::Nonce(nonce) => message[NONCE].copy_from_slice(&nonce),
+        }
+    }
+}
+
+impl Refusal {
+    /// The ICMP (`v6 == false`) or ICMPv6 type and code this refusal is sent as.
+    pub(crate) fn codes(self, v6: bool) -> (u8, u8) {
+        match self {
+            Refusal::AdministrativelyProhibited => {
+                if v6 {
+                    (1, 1)
+                } else {
+                    (3, 13)
+                }
+            }
+            Refusal::CannotCarry => {
+                if v6 {
+                    (1, 0)
+                } else {
+                    (3, 2)
+                }
+            }
+            Refusal::NoRoute => {
+                if v6 {
+                    (1, 0)
+                } else {
+                    (3, 0)
+                }
+            }
+        }
+    }
+}
+
+impl RemoteError {
+    /// The ICMP (`v6 == false`) or ICMPv6 type, code, and the header's four type-specific bytes.
+    pub(crate) fn codes(self, v6: bool) -> (u8, u8, u32) {
+        match self {
+            RemoteError::NetUnreachable => {
+                if v6 {
+                    (1, 0, 0)
+                } else {
+                    (3, 0, 0)
+                }
+            }
+            RemoteError::HostUnreachable => {
+                if v6 {
+                    (1, 3, 0)
+                } else {
+                    (3, 1, 0)
+                }
+            }
+            // ICMPv6 reports an unknown protocol as a Parameter Problem pointing at the Next Header field.
+            RemoteError::ProtocolUnreachable => {
+                if v6 {
+                    (4, 1, IPV6_NEXT_HEADER_OFFSET)
+                } else {
+                    (3, 2, 0)
+                }
+            }
+            RemoteError::PortUnreachable => {
+                if v6 {
+                    (1, 4, 0)
+                } else {
+                    (3, 3, 0)
+                }
+            }
+            RemoteError::AdministrativelyProhibited => {
+                if v6 {
+                    (1, 1, 0)
+                } else {
+                    (3, 13, 0)
+                }
+            }
+            RemoteError::TimeExceededInTransit => {
+                if v6 {
+                    (3, 0, 0)
+                } else {
+                    (11, 0, 0)
+                }
+            }
+            // IPv4 carries the next hop's MTU in the low 16 bits (RFC 1191).
+            RemoteError::PacketTooBig { mtu } => {
+                if v6 {
+                    (2, 0, mtu)
+                } else {
+                    debug_assert!(mtu <= u32::from(u16::MAX), "an IPv4 MTU of {mtu} does not fit 16 bits");
+                    (3, 4, mtu)
+                }
+            }
+            RemoteError::ParameterProblem => {
+                if v6 {
+                    (4, 0, 0)
+                } else {
+                    (12, 0, 0)
+                }
+            }
+        }
+    }
+}
+
+/// An ICMP packet read off the TUN, sorted by what the engine does with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum IcmpInbound {
+    Query(IcmpQuery),
+    /// An error message, which is never answered.
+    Error,
+    /// A packet to a destination on the TUN's own link, which is never answered.
+    LinkScoped,
+    /// Any other message: a reply, router and neighbour discovery, an unknown type.
+    Informational,
+}
+
+/// Sorts a whole (unfragmented or reassembled) ICMP or ICMPv6 packet. `None` for anything else: another protocol, a
+/// fragment, a truncated packet, a query cut short of its correlation, or a source that names no single host
+/// (RFC 1122 §3.2.2).
+///
+/// Checksums are not verified: a TUN adapter delivers packets without them (see `VirtualTunDevice`).
+pub(crate) fn classify_icmp(packet: &[u8], tun_ipv4: Option<Ipv4Cidr>) -> Option<IcmpInbound> {
+    let message = read_icmp(packet)?;
+    if is_addressed_to_the_link(message.dst, tun_ipv4) {
+        return Some(IcmpInbound::LinkScoped);
+    }
+    if !is_one_host(message.src, tun_ipv4) {
+        return None;
+    }
+    let v6 = message.src.is_ipv6();
+    let msg_type = message.icmp[0];
+    if let Some(kind) = QueryKind::from_type(msg_type, v6) {
+        kind.correlation(message.icmp)?;
+        return Some(IcmpInbound::Query(IcmpQuery {
+            src: message.src,
+            dst: message.dst,
+            ttl: message.ttl,
+            kind,
+            message: message.icmp.to_vec(),
+        }));
+    }
+    Some(if is_error(msg_type, v6) {
+        IcmpInbound::Error
+    } else {
+        IcmpInbound::Informational
+    })
+}
+
+/// The reply to `query_packet`, a query [`classify_icmp`] accepted: `reply_message`, a whole ICMP message of at least
+/// 8 bytes, from the query's destination to its source, with its checksum recomputed.
+pub(crate) fn build_reply(query_packet: &[u8], reply_message: &[u8]) -> Vec<u8> {
+    let query = read_icmp(query_packet).expect("build_reply: query_packet is a packet classify_icmp accepted");
+    build_icmp(query.dst, query.src, reply_message)
+}
+
+/// An ICMP error from `from` to the sender of `original`, a packet [`classify_icmp`] accepted. It embeds `original`'s
+/// IP header and 8 bytes (IPv4, RFC 792), or as much of `original` as keeps the error within 1280 bytes (IPv6,
+/// RFC 4443 §2.4(c)). `extra` is the header's four type-specific bytes. `from` must be of `original`'s family.
+pub(crate) fn build_icmp_error(from: IpAddr, original: &[u8], icmp_type: u8, code: u8, extra: u32) -> Vec<u8> {
+    let query = read_icmp(original).expect("build_icmp_error: original is a packet classify_icmp accepted");
+    let embedded = &original[..query.ip_len.min(query.embed_len)];
+    let mut message = vec![icmp_type, code, 0, 0];
+    message.extend_from_slice(&extra.to_be_bytes());
+    message.extend_from_slice(embedded);
+    build_icmp(from, query.src, &message)
+}
+
+// Reading and writing =================================================================================================
+
+/// IPv6's minimum MTU, which an ICMPv6 error must fit (RFC 4443 §2.4(c)).
+const IPV6_MIN_MTU: usize = 1280;
+const IPV6_HEADER: usize = 40;
+/// The offset of the IPv6 header's Next Header field.
+const IPV6_NEXT_HEADER_OFFSET: u32 = 6;
+const ICMP_HEADER: usize = 8;
+/// Where a message's identifier and sequence number sit (RFC 792, RFC 4443).
+const IDENT_SEQ: std::ops::Range<usize> = 4..8;
+/// Where a node information message's nonce sits (RFC 4620 §4).
+const NONCE: std::ops::Range<usize> = 8..16;
+
+/// Whether `msg_type` is an error message: RFC 1122 §3.2.2 for ICMP, RFC 4443 §2.1 for ICMPv6.
+fn is_error(msg_type: u8, v6: bool) -> bool {
+    if v6 {
+        msg_type < 128
+    } else {
+        // Destination Unreachable, Source Quench, Redirect, Time Exceeded, Parameter Problem.
+        matches!(msg_type, 3 | 4 | 5 | 11 | 12)
+    }
+}
+
+/// A whole ICMP or ICMPv6 packet.
+struct IcmpMessage<'a> {
+    src: IpAddr,
+    dst: IpAddr,
+    ttl: u8,
+    /// The ICMP message, at least its 8-byte header.
+    icmp: &'a [u8],
+    /// The packet's length as its IP header declares it.
+    ip_len: usize,
+    /// How much of the packet an error about it embeds, at most.
+    embed_len: usize,
+}
+
+fn read_icmp(packet: &[u8]) -> Option<IcmpMessage<'_>> {
+    let (src, dst, ttl, header_len, icmp, embed_len) = match packet.first()? >> 4 {
+        4 => {
+            let ip = Ipv4Packet::new_checked(packet).ok()?;
+            if ip.next_header() != IpProtocol::Icmp || ip.more_frags() || ip.frag_offset() != 0 {
+                return None;
+            }
+            let header_len = usize::from(ip.header_len());
+            let (src, dst) = (IpAddr::V4(ip.src_addr()), IpAddr::V4(ip.dst_addr()));
+            (
+                src,
+                dst,
+                ip.hop_limit(),
+                header_len,
+                ip.payload(),
+                header_len + ICMP_HEADER,
+            )
+        }
+        6 => {
+            let ip = Ipv6Packet::new_checked(packet).ok()?;
+            if ip.next_header() != IpProtocol::Icmpv6 {
+                return None;
+            }
+            let (src, dst) = (IpAddr::V6(ip.src_addr()), IpAddr::V6(ip.dst_addr()));
+            let embed_len = IPV6_MIN_MTU - IPV6_HEADER - ICMP_HEADER;
+            (src, dst, ip.hop_limit(), IPV6_HEADER, ip.payload(), embed_len)
+        }
+        _ => return None,
+    };
+    if icmp.len() < ICMP_HEADER {
+        return None;
+    }
+    Some(IcmpMessage {
+        src,
+        dst,
+        ttl,
+        icmp,
+        ip_len: header_len + icmp.len(),
+        embed_len,
+    })
+}
+
+/// Whether `src` names one host: not unspecified, loopback, multicast, a broadcast address or (IPv4) class E.
+fn is_one_host(src: IpAddr, tun_ipv4: Option<Ipv4Cidr>) -> bool {
+    match src {
+        IpAddr::V4(v4) => {
+            !(v4.is_unspecified()
+                || v4.is_loopback()
+                || v4.is_multicast()
+                || v4.octets()[0] >= 240
+                || tun_ipv4.and_then(|cidr| cidr.broadcast()) == Some(v4))
+        }
+        IpAddr::V6(v6) => !(v6.is_unspecified() || v6.is_loopback() || v6.is_multicast()),
+    }
+}
+
+/// An IP packet from `src` to `dst` carrying `message`, a whole ICMP or ICMPv6 message whose checksum is recomputed.
+fn build_icmp(src: IpAddr, dst: IpAddr, message: &[u8]) -> Vec<u8> {
+    debug_assert!(
+        message.len() >= ICMP_HEADER,
+        "an ICMP message of {} bytes",
+        message.len()
+    );
+    let next_header = if src.is_ipv4() {
+        IpProtocol::Icmp
+    } else {
+        IpProtocol::Icmpv6
+    };
+    let (mut buf, header_len) = build_ip_packet(src, dst, next_header, message.len());
+    let icmp = &mut buf[header_len..];
+    icmp.copy_from_slice(message);
+    match (src, dst) {
+        (IpAddr::V4(_), IpAddr::V4(_)) => Icmpv4Packet::new_unchecked(icmp).fill_checksum(),
+        (IpAddr::V6(src), IpAddr::V6(dst)) => Icmpv6Packet::new_unchecked(icmp).fill_checksum(&src, &dst),
+        // `build_ip_packet` has already refused a mixed pair.
+        _ => unreachable!("build_icmp: src/dst IP family mismatch ({src} / {dst})"),
+    }
+    buf
+}
+
+#[cfg(test)]
+#[path = "icmp_tests.rs"]
+mod icmp_tests;
