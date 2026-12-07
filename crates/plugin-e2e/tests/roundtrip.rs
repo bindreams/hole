@@ -295,26 +295,21 @@ mod roundtrips {
     #[cfg(not(target_os = "windows"))]
     const UNREACHABLE_ECH_DOH: &str = "ech-doh=https://127.0.0.1:1/dns-query";
 
-    /// Assert an ech=always run failed closed by the gate, not a transient. The
-    /// gate refuses the upstream TLS dial pre-handshake, so the client plugin
-    /// closes the local link before any reply — the `PeerClosed` disposition,
-    /// covering both the FIN (EOF) and RST (connection reset) teardown races. A
-    /// read-timeout transient is its own `ReadTimeout` kind and must NOT satisfy
-    /// this; a working tunnel would be `Reachable`, never this arm.
+    /// Assert an ech=always run failed closed: ex-ray looks the ECH config up
+    /// before it reports ready and exits when it cannot get one, so the chain
+    /// never starts and no ClientHello is sent. The ech=auto control beside each
+    /// call proves the closed DoH port alone does not stop the start.
     #[cfg(not(target_os = "windows"))]
-    fn assert_gate_refusal(outcome: &Roundtrip) {
-        let Roundtrip::NotReachable { kind, detail } = outcome else {
-            panic!("ech=always + unreachable ech-doh must fail closed (refuse the tunnel), got {outcome:?}");
-        };
+    fn assert_refused_at_start(outcome: &Roundtrip) {
         assert!(
-            matches!(kind, NotReachableKind::PeerClosed),
-            "fail-closed refusal must be the peer-closed-pre-reply disposition (not a timeout/transient), got {kind:?}: {detail}"
+            matches!(outcome, Roundtrip::ChainFailed(_)),
+            "ech=always + unreachable ech-doh must refuse to start, got {outcome:?}"
         );
     }
 
     /// ECH fail-closed over WS-TLS (off Windows — see file header). ech=always +
-    /// an unobtainable ECH config must refuse the dial BEFORE any ClientHello, so
-    /// the real SNI never reaches the wire. The ech=auto control (same closed DoH)
+    /// an unobtainable ECH config must refuse to start, so the real SNI never
+    /// reaches the wire. The ech=auto control (same closed DoH)
     /// stays Reachable, proving the refusal is the always fail-closed gate, not
     /// generic breakage from the closed port.
     #[cfg(not(target_os = "windows"))]
@@ -339,7 +334,7 @@ mod roundtrips {
                 &RoundtripConfig::default(),
             )
             .await;
-            assert_gate_refusal(&outcome);
+            assert_refused_at_start(&outcome);
 
             // Negative control: ech=auto (closed DoH unchanged) must still tunnel.
             let (svr, _h) = start_real_ss_server_with_plugin_ws_tls(TEST_METHOD, TEST_PASSWORD, &ex_ray, &certs).await;
@@ -363,9 +358,9 @@ mod roundtrips {
         });
     }
 
-    /// ECH fail-closed over QUIC (off Windows — see file header). QUIC's client
-    /// dial path also routes through GetTLSConfigForClient, so the same
-    /// always/auto contract holds as for WS-TLS above.
+    /// ECH fail-closed over QUIC (off Windows — see file header). The startup
+    /// ECH lookup is the same for every transport, so the same always/auto
+    /// contract holds as for WS-TLS above.
     #[cfg(not(target_os = "windows"))]
     #[skuld::test(labels = [PORT_ALLOC], serial = PORT_ALLOC)]
     fn ech_always_quic_fails_closed() {
@@ -388,7 +383,7 @@ mod roundtrips {
                 &RoundtripConfig::default(),
             )
             .await;
-            assert_gate_refusal(&outcome);
+            assert_refused_at_start(&outcome);
 
             let (svr, _h) = start_real_ss_server_with_plugin_quic(TEST_METHOD, TEST_PASSWORD, &ex_ray, &certs).await;
             let (sentinel, _s) = start_fake_sentinel(b"HTTP/1.0 200 OK\r\n\r\n".to_vec()).await;
