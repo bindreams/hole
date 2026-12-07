@@ -641,10 +641,9 @@ func TestLookupUnlessStoppedStopsOnSignalDuringLookup(t *testing.T) {
 // A stop pending while the lookup still runs ends startup without waiting for it.
 // synctest.Wait returns once every goroutine is blocked, so a call still waiting
 // on the lookup fails the assertion instead of hanging.
-func TestLookupUnlessStoppedDoesNotWaitForABlockedLookup(t *testing.T) {
+func TestLookupUnlessStoppedStopsWhileTheLookupIsBlocked(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		stop := make(chan os.Signal, 1)
-		stop <- os.Interrupt
 		release := make(chan struct{})
 		released := false
 		releaseLookup := func() {
@@ -660,15 +659,17 @@ func TestLookupUnlessStoppedDoesNotWaitForABlockedLookup(t *testing.T) {
 			stopped, _ := lookupUnlessStopped(func() error { <-release; return nil }, stop)
 			result <- stopped
 		}()
+		synctest.Wait() // the lookup is blocked and lookupUnlessStopped waits
+		stop <- os.Interrupt
 		synctest.Wait()
 
 		select {
 		case stopped := <-result:
 			if !stopped {
-				t.Fatal("a stop pending during the lookup must end startup")
+				t.Fatal("a stop during a blocked lookup must end startup")
 			}
 		default:
-			t.Fatal("lookupUnlessStopped waited for a blocked lookup despite a pending stop")
+			t.Fatal("lookupUnlessStopped waited for a blocked lookup despite a stop")
 		}
 		releaseLookup()
 	})

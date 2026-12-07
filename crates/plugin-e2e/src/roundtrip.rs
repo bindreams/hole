@@ -93,6 +93,9 @@ pub struct RoundtripConfig {
     pub ss_connect_timeout: Duration,
     pub read_timeout: Duration,
     pub ready_timeout: Duration,
+    /// How garter decides the client plugin is ready. The bridge runs ex-ray with
+    /// `ExpectSitrep`, the only mode that reports a plugin's own `fatal` detail.
+    pub client_readiness: garter::ReadinessMode,
 }
 
 impl Default for RoundtripConfig {
@@ -101,6 +104,7 @@ impl Default for RoundtripConfig {
             ss_connect_timeout: Duration::from_secs(20),
             read_timeout: Duration::from_secs(20),
             ready_timeout: Duration::from_secs(30),
+            client_readiness: garter::ReadinessMode::default(),
         }
     }
 }
@@ -146,7 +150,7 @@ pub async fn run_roundtrip(
         #[allow(clippy::disallowed_methods)]
         let cancel = CancellationToken::new();
         let (ready_tx, ready_rx) = oneshot::channel();
-        let plugin = garter::BinaryPlugin::new(client_plugin_path, client_opts);
+        let plugin = garter::BinaryPlugin::new(client_plugin_path, client_opts).readiness(cfg.client_readiness);
         let runner = garter::ChainRunner::new()
             .add(Box::new(plugin))
             .cancel_token(cancel.clone())

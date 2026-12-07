@@ -297,19 +297,29 @@ mod roundtrips {
     #[cfg(not(target_os = "windows"))]
     const UNREACHABLE_ECH_DOH: &str = "ech-doh=https://127.0.0.1:1/dns-query";
 
+    /// The client readiness the bridge gives ex-ray. A probe would ready on the
+    /// listener ex-ray binds before its ECH lookup, racing the refusal.
+    #[cfg(not(target_os = "windows"))]
+    fn sitrep_readiness() -> RoundtripConfig {
+        RoundtripConfig {
+            client_readiness: garter::ReadinessMode::ExpectSitrep,
+            ..RoundtripConfig::default()
+        }
+    }
+
     /// Assert an ech=always run failed closed: ex-ray looks the ECH config up
-    /// before it reports ready and exits when it cannot get one, so the chain
-    /// never starts and no ClientHello is sent. The ech=auto control beside each
-    /// call proves the closed DoH port alone does not stop the start. The chain
-    /// garter reports carries no sitrep detail here, so only the variant is checked.
+    /// before it reports ready and exits with a sitrep `fatal` when it cannot get
+    /// one, so the chain never starts and no ClientHello is sent. The ech=auto
+    /// control beside each call proves the closed DoH port alone does not stop the start.
     #[cfg(not(target_os = "windows"))]
     fn assert_refused_at_start(outcome: &Roundtrip) {
         assert!(
             matches!(
                 outcome,
-                Roundtrip::ChainFailed(ChainFailure::Start(garter::StartError::Fatal { .. }))
+                Roundtrip::ChainFailed(ChainFailure::Start(garter::StartError::Fatal { detail, .. }))
+                    if detail.contains("ECH config")
             ),
-            "ech=always + unreachable ech-doh must refuse to start, got {outcome:?}"
+            "ech=always + unreachable ech-doh must refuse to start over the ECH config, got {outcome:?}"
         );
     }
 
@@ -337,7 +347,7 @@ mod roundtrips {
                 TEST_METHOD,
                 TEST_PASSWORD,
                 sentinel,
-                &RoundtripConfig::default(),
+                &sitrep_readiness(),
             )
             .await;
             assert_refused_at_start(&outcome);
@@ -354,7 +364,7 @@ mod roundtrips {
                 TEST_METHOD,
                 TEST_PASSWORD,
                 sentinel,
-                &RoundtripConfig::default(),
+                &sitrep_readiness(),
             )
             .await;
             assert!(
@@ -386,7 +396,7 @@ mod roundtrips {
                 TEST_METHOD,
                 TEST_PASSWORD,
                 sentinel,
-                &RoundtripConfig::default(),
+                &sitrep_readiness(),
             )
             .await;
             assert_refused_at_start(&outcome);
@@ -402,7 +412,7 @@ mod roundtrips {
                 TEST_METHOD,
                 TEST_PASSWORD,
                 sentinel,
-                &RoundtripConfig::default(),
+                &sitrep_readiness(),
             )
             .await;
             assert!(
