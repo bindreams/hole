@@ -24,6 +24,8 @@ NETWORK_STATE = SCRIPTS / "network-state.ps1"
 
 # The `curl` Windows ships, not whichever one a `PATH` names first.
 CURL = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "curl.exe"
+# The `ping` Windows ships, likewise.
+PING = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "PING.EXE"
 
 # What Windows lists as the IPv6 DNS servers of an interface that was given none.
 _NO_IPV6_SERVER = ("fec0:0:0:ffff::1", "fec0:0:0:ffff::2", "fec0:0:0:ffff::3")
@@ -187,6 +189,15 @@ class WindowsMachine:
             record = self.person.recorded_command(CURL, *args)
         except TimeoutError as e:
             # Returned as a failed command, not raised: the journey reports it, with the bridge's log.
+            return subprocess.CompletedProcess(command, returncode=-1, stdout="", stderr=f"(killed: {e})")
+        return subprocess.CompletedProcess(command, record["exit_code"], record["stdout"], record["stderr"])
+
+    def run_ping(self, address: str) -> subprocess.CompletedProcess[str]:
+        args = ("-n", "1", address)
+        command = [str(PING), *args]
+        try:
+            record = self.person.recorded_command(PING, *args)
+        except TimeoutError as e:
             return subprocess.CompletedProcess(command, returncode=-1, stdout="", stderr=f"(killed: {e})")
         return subprocess.CompletedProcess(command, record["exit_code"], record["stdout"], record["stderr"])
 
