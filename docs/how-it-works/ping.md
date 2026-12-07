@@ -15,7 +15,9 @@ elsewhere. Your server's own address is one: it is routed around the tunnel
 A {term}`filter` then decides for each pinged address, and everything is proxied unless a rule says otherwise. A ping
 carries no name, so only **exactly** rules written with an IP address and **subnet** rules can match it. **with
 subdomains** and **wildcard** rules are domain patterns and never match a ping, even one written like an address; the
-locked default rule is a wildcard too. To see what a ping of an address gets, type the address into **Test filtering**.
+locked default rule is a wildcard too. **Test filtering** shows the action your rules give an address you type, which is the action its ping gets. It does not
+show the routes or the state of the real network, so not the server's own address or the bypassed IPv6 address without a
+route in the table below.
 
 | The pinged address                                                                                      | What Hole sends back to an IPv4 ping                                                                 | What Hole sends back to an IPv6 ping                                                                          |
 | ------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
@@ -31,8 +33,9 @@ Hole sends Protocol Unreachable when it cannot carry the ping, because the tunne
 server, and Administratively Prohibited when it could and a rule of yours says no. For IPv6 it sends No Route both when
 it cannot carry the ping and when a bypassed IPv6 address has no route on the real network.
 
-A bypassed ping gets no answer at all when nothing comes back within 30 seconds, or when Hole fails to send it out. The
-bridge then logs the failure as `bypass ICMP query failed`, which the logs from
+A bypassed ping gets no answer at all when nothing comes back within 30 seconds, when Hole's ICMP socket has a full
+send buffer, or when that socket fails: it cannot be opened, a send on it fails, it stops receiving, or every ping
+identifier is in use. Only a failure is logged, as `bypass ICMP query failed` in the bridge's log, which the logs from
 [Collecting the logs](../getting-started/troubleshooting.md#collecting-the-logs) include. Hole also drops a ping
 unanswered while 256 pings already wait for their answers.
 
@@ -61,8 +64,10 @@ so they trace the address as they would without Hole. Plain `traceroute` and `tr
 Hole sends that UDP on from a connection of its own, without the probe's hop limit, so no router answers it, and every
 line shows asterisks, the mark for a probe nothing answered. Use `-I`.
 
-A proxied address cannot be traced. Every ping a tracer sends to it is answered from `10.255.0.2`; `traceroute -I` prints
-`10.255.0.2` with `!P` at its first hop and stops there. Plain `traceroute`'s UDP goes through your server, or is dropped
+A proxied address cannot be traced. Every ping a tracer sends to it is answered from `10.255.0.2`, with Protocol
+Unreachable, or for an IPv6 address from `fdf8:f6d5:536e::2`, with No Route. `traceroute -I` prints `10.255.0.2` with
+`!P` at its first hop and stops there; `traceroute6 -I` prints `fdf8:f6d5:536e::2` with `!N` at its first hop and stops
+there. Plain `traceroute`'s UDP goes through your server, or is dropped
 where the plugin cannot carry UDP, and loses its hop limit either way.
 
 ```{dropdown} Where in the code
