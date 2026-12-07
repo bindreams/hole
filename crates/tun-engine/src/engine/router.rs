@@ -6,6 +6,10 @@
 //! for each UDP flow a [`UdpFlow`] handle + 5-tuple. What the Router does
 //! with that is its business — splice into a SOCKS5 upstream, open a
 //! direct bypass socket, filter, block, anything.
+//!
+//! The Router also answers each ICMP or ICMPv6 query the host sends into the TUN with an [`IcmpAnswer`]. The engine
+//! reassembles fragments first and drops ICMP errors, link-scoped traffic and messages that are not queries, so only
+//! queries arrive. Hole's policy for them: `docs/contributing/architecture/datapath.md`, "ICMP queries".
 
 use std::io;
 use std::net::SocketAddr;
