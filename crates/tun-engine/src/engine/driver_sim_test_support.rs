@@ -3,7 +3,7 @@
 //!
 //! Not `tcp_test_support.rs`: that module drives a real smoltcp `Interface`
 //! over a `VirtualTunDevice` for `socket_stack_tests.rs`/`driver_tests.rs`.
-//! These three files instead drive the whole engine end to end over
+//! These four files instead drive the whole engine end to end over
 //! `sim::SimWire` and a `sim::recording_router`.
 
 #![allow(clippy::disallowed_methods)]

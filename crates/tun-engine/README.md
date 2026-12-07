@@ -54,7 +54,9 @@ impl Router for MyRouter {
     }
 
     async fn route_icmp_query(&self, _query: IcmpQuery) -> IcmpAnswer {
-        // `IcmpAnswer::Reply` carries the destination's reply; `IcmpAnswer::Refused` sends a Destination Unreachable.
+        // `IcmpAnswer::Reply` carries the destination's reply. `IcmpAnswer::Refused` sends a Destination Unreachable
+        // from the gateway address set on the engine's config (`icmp_gateway_v4`, `icmp_gateway_v6`); with none set,
+        // as here, nothing is written.
         IcmpAnswer::Silence
     }
 }

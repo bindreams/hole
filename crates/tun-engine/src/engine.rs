@@ -38,7 +38,8 @@ mod tcp_flow;
 // by `socket_stack_tests.rs` and `driver_tests.rs`; see the module docs.
 #[cfg(test)]
 mod tcp_test_support;
-// The checksum-verifying ICMP reader shared by `icmp_tests.rs` and `driver_icmp_tests.rs`.
+// The checksum-verifying ICMP reader and IPv6 extension-header builders shared by `icmp_tests.rs`,
+// `fragment_tests.rs` and `driver_icmp_tests.rs`.
 #[cfg(test)]
 mod icmp_test_support;
 // The `Engine::run`-over-`sim::SimWire` harness shared by `driver_dns_tests.rs`,
