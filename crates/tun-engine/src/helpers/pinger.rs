@@ -26,7 +26,7 @@ mod platform;
 pub const QUERY_FAILURE_BOUND: Duration = Duration::from_secs(30);
 
 /// Why [`BypassPinger::forward`] failed, carried inside its [`io::Error`].
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum PingerError {
     #[error("the query's message is cut short of its correlation")]
     NoCorrelation,
@@ -69,7 +69,7 @@ impl BypassPinger {
     /// Sends `query` to its destination with its TTL and returns the remote's answer: its reply, or the error a router
     /// on the path sent about it. [`IcmpAnswer::Silence`] when neither arrives within [`QUERY_FAILURE_BOUND`], when the
     /// socket's send buffer is full, or when the router's error is one the host cannot be told. `Err` when the socket
-    /// cannot be opened or sent on, or its reader stops ([`PingerError`]).
+    /// cannot be opened or sent on, when it stops receiving, and when the cancel token fires ([`PingerError`]).
     pub async fn forward(&self, query: &IcmpQuery) -> io::Result<IcmpAnswer> {
         let Some(pending) = self.send(query)? else {
             return Ok(IcmpAnswer::Silence);
@@ -79,8 +79,15 @@ impl BypassPinger {
 
     /// Sends `query` before returning, and returns the wait for its answer; `None` if the send buffer is full.
     pub(crate) fn send(&self, query: &IcmpQuery) -> io::Result<Option<Pending>> {
-        let raw = self.socket(query.dst.is_ipv6())?;
-        let registration = lock(&raw.in_flight).register(query).map_err(io::Error::other)?;
+        if self.cancel.is_cancelled() {
+            return Err(io::Error::other(PingerError::Cancelled));
+        }
+        let v6 = query.dst.is_ipv6();
+        let (raw, registration) = register_in(&mut lock(if v6 { &self.v6 } else { &self.v4 }), query, || {
+            let raw = Arc::new(RawSocket::open(self.iface_index, v6, self.cancel.child_token())?);
+            tokio::spawn(read(raw.clone()));
+            Ok(raw)
+        })?;
         let pending = Pending {
             raw: raw.clone(),
             tag: registration.tag,
@@ -92,21 +99,27 @@ impl BypassPinger {
             Err(e) => Err(e),
         }
     }
+}
 
-    /// The open socket of the family, opened now if there is none or its reader has stopped.
-    fn socket(&self, v6: bool) -> io::Result<Arc<RawSocket>> {
-        let mut slot = lock(if v6 { &self.v6 } else { &self.v4 });
-        if let Some(raw) = slot.as_ref().filter(|raw| lock(&raw.in_flight).open) {
-            return Ok(raw.clone());
+/// Registers `query` on the socket in `slot`, or, if there is none or its table is closed, on one from `open`, which
+/// takes the slot. Checking that a table is open and registering on it is one step under its lock, so a query never
+/// registers on a table its reader is closing.
+fn register_in(
+    slot: &mut Option<Arc<RawSocket>>,
+    query: &IcmpQuery,
+    open: impl FnOnce() -> io::Result<Arc<RawSocket>>,
+) -> io::Result<(Arc<RawSocket>, Registration)> {
+    if let Some(raw) = slot.as_ref() {
+        let mut in_flight = lock(&raw.in_flight);
+        if in_flight.closed.is_none() {
+            let registration = in_flight.register(query).map_err(io::Error::other)?;
+            return Ok((raw.clone(), registration));
         }
-        if self.cancel.is_cancelled() {
-            return Err(io::Error::other(PingerError::Cancelled));
-        }
-        let raw = Arc::new(RawSocket::open(self.iface_index, v6)?);
-        tokio::spawn(read(raw.clone(), self.cancel.clone()));
-        *slot = Some(raw.clone());
-        Ok(raw)
     }
+    let raw = open()?;
+    *slot = Some(raw.clone());
+    let registration = lock(&raw.in_flight).register(query).map_err(io::Error::other)?;
+    Ok((raw, registration))
 }
 
 /// The wait for one sent query's answer. Dropping it forgets the query.
@@ -122,7 +135,10 @@ impl Pending {
         let Ok(answered) = tokio::time::timeout(QUERY_FAILURE_BOUND, &mut self.answer).await else {
             return Ok(IcmpAnswer::Silence);
         };
-        answered.map_err(|_| io::Error::other(PingerError::ReaderStopped))
+        answered.map_err(|_| {
+            let closed = lock(&self.raw.in_flight).closed;
+            io::Error::other(closed.expect("only closing the table drops an unanswered query's sender"))
+        })
     }
 }
 
@@ -136,13 +152,15 @@ impl Drop for Pending {
 struct RawSocket {
     /// tokio's datagram I/O drives any datagram socket, a raw one included.
     socket: tokio::net::UdpSocket,
+    /// Stops the reader: fires with the pinger's token, or when a send fails.
+    stop: CancellationToken,
     /// Held from setting the TTL through the send, so concurrent queries never swap TTLs.
     sending: Mutex<()>,
     in_flight: Mutex<InFlight>,
 }
 
 impl RawSocket {
-    fn open(iface_index: u32, v6: bool) -> io::Result<Self> {
+    fn open(iface_index: u32, v6: bool, stop: CancellationToken) -> io::Result<Self> {
         let socket = if v6 {
             let socket = Socket::new(Domain::IPV6, Type::RAW, Some(Protocol::ICMPV6))?;
             bind_to_interface_v6(&socket, iface_index)?;
@@ -152,10 +170,16 @@ impl RawSocket {
             bind_to_interface_v4(&socket, iface_index)?;
             socket
         };
-        platform::bind_local(&socket, iface_index, v6)?;
+        platform::bind_local(&socket, v6)?;
+        Self::over(socket, v6, stop)
+    }
+
+    /// `socket`, a bound socket of the family, made ready for the reader.
+    fn over(socket: Socket, v6: bool, stop: CancellationToken) -> io::Result<Self> {
         socket.set_nonblocking(true)?;
         Ok(Self {
             socket: tokio::net::UdpSocket::from_std(socket.into())?,
+            stop,
             sending: Mutex::new(()),
             in_flight: Mutex::new(InFlight::new(v6, rand::random())),
         })
@@ -164,24 +188,40 @@ impl RawSocket {
     /// Sends `message` to `dst` with `ttl`, without waiting: `WouldBlock` when the send buffer is full.
     fn send(&self, message: &[u8], dst: IpAddr, ttl: u8) -> io::Result<()> {
         let socket = SockRef::from(&self.socket);
-        let _sending = lock(&self.sending);
-        match dst {
-            IpAddr::V4(_) => socket.set_ttl_v4(ttl.into())?,
-            IpAddr::V6(_) => socket.set_unicast_hops_v6(ttl.into())?,
+        let sent = {
+            let _sending = lock(&self.sending);
+            match dst {
+                IpAddr::V4(_) => socket.set_ttl_v4(ttl.into()),
+                IpAddr::V6(_) => socket.set_unicast_hops_v6(ttl.into()),
+            }
+            .and_then(|()| socket.send_to(message, &SockAddr::from(SocketAddr::new(dst, 0))))
+            .map(drop)
+        };
+        self.after_send(sent)
+    }
+
+    /// Shuts the socket on a send error other than a full buffer: its queries end, and the next query opens another.
+    fn after_send(&self, sent: io::Result<()>) -> io::Result<()> {
+        if let Err(error) = &sent {
+            if error.kind() != io::ErrorKind::WouldBlock {
+                tracing::warn!(%error, "a send on the raw ICMP socket failed; closing it");
+                lock(&self.in_flight).close(PingerError::ReaderStopped);
+                self.stop.cancel();
+            }
         }
-        socket.send_to(message, &SockAddr::from(SocketAddr::new(dst, 0)))?;
-        Ok(())
+        sent
     }
 }
 
-/// Hands every ICMP message `raw` receives to its queries until `cancel` fires or a receive fails, then closes them.
-async fn read(raw: Arc<RawSocket>, cancel: CancellationToken) {
+/// Hands every ICMP message `raw` receives to its queries until its stop token fires or a receive fails, then closes
+/// them.
+async fn read(raw: Arc<RawSocket>) {
     let v6 = lock(&raw.in_flight).v6;
     let mut buf = vec![0u8; 1 << 16];
-    loop {
+    let reason = loop {
         let received = tokio::select! {
             // Dropping `recv_from` owns no cleanup.
-            _ = cancel.cancelled() => break,
+            _ = raw.stop.cancelled() => break PingerError::Cancelled,
             received = raw.socket.recv_from(&mut buf) => received,
         };
         match received {
@@ -192,11 +232,11 @@ async fn read(raw: Arc<RawSocket>, cancel: CancellationToken) {
             }
             Err(error) => {
                 tracing::warn!(%error, v6, "the raw ICMP socket stopped receiving");
-                break;
+                break PingerError::ReaderStopped;
             }
         }
-    }
-    lock(&raw.in_flight).close();
+    };
+    lock(&raw.in_flight).close(reason);
 }
 
 /// The ICMP message in a datagram a raw socket received: past the IP header for IPv4, the whole datagram for IPv6.
@@ -235,8 +275,8 @@ struct InFlight {
     v6: bool,
     next_ident: u16,
     entries: HashMap<Tag, Entry>,
-    /// False once the socket's reader has stopped.
-    open: bool,
+    /// Why the table closed, once it has: its socket stopped receiving, or the pinger was cancelled.
+    closed: Option<PingerError>,
 }
 
 struct Entry {
@@ -246,6 +286,8 @@ struct Entry {
     sent: Correlation,
     /// The host's own correlation.
     original: Correlation,
+    /// What the reply must carry back ([`QueryKind::copied_by_reply`]).
+    copied: Option<Vec<u8>>,
     /// Taken by the first answer.
     answer: Option<oneshot::Sender<IcmpAnswer>>,
 }
@@ -263,15 +305,15 @@ impl InFlight {
             v6,
             next_ident: first_ident,
             entries: HashMap::new(),
-            open: true,
+            closed: None,
         }
     }
 
     /// Takes `query` in flight under a correlation of the pinger's own, and returns its message carrying it. The
     /// ICMP checksum is recomputed; the ICMPv6 one is the kernel's to write.
     fn register(&mut self, query: &IcmpQuery) -> Result<Registration, PingerError> {
-        if !self.open {
-            return Err(PingerError::ReaderStopped);
+        if let Some(reason) = self.closed {
+            return Err(reason);
         }
         let original = query
             .kind
@@ -295,6 +337,7 @@ impl InFlight {
                 kind: query.kind,
                 sent,
                 original,
+                copied: query.kind.copied_by_reply(&query.message).map(<[u8]>::to_vec),
                 answer: Some(tx),
             },
         );
@@ -368,7 +411,10 @@ impl InFlight {
     }
 
     fn deliver_reply(&mut self, from: IpAddr, kind: QueryKind, message: &[u8]) {
-        let Some(entry) = self.entry(from, kind, message) else {
+        let Some(entry) = self
+            .entry(from, kind, message)
+            .filter(|entry| entry.copied.as_deref() == kind.copied_by_reply(message))
+        else {
             return;
         };
         let mut reply = message.to_vec();
@@ -389,9 +435,9 @@ impl InFlight {
         self.entries.remove(&tag);
     }
 
-    /// Takes no more queries, and ends those in flight.
-    fn close(&mut self) {
-        self.open = false;
+    /// Takes no more queries, and ends those in flight. The first `reason` stands.
+    fn close(&mut self, reason: PingerError) {
+        self.closed.get_or_insert(reason);
         self.entries.clear();
     }
 }

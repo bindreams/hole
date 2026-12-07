@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)] // test-owned cancel tokens
+
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use tokio::sync::oneshot::error::TryRecvError;
@@ -136,6 +138,8 @@ fn demux_ignores_icmp_it_did_not_send() {
     other_ident[4..6].copy_from_slice(&ident_of(&reply).wrapping_add(1).to_be_bytes());
     let mut other_seq = reply.clone();
     other_seq[7] ^= 1;
+    let mut other_data = reply.clone();
+    other_data[8] ^= 1;
     let mut timestamp_reply = reply.clone();
     timestamp_reply[0] = 14;
     let not_a_reply = sent.message.clone();
@@ -147,9 +151,10 @@ fn demux_ignores_icmp_it_did_not_send() {
         error
     };
     let redirect = error_about([5, 1, 0, 0, 0, 0, 0, 0], DST_V4, &sent.message, 8);
-    let cases: [(&str, IpAddr, &[u8]); 9] = [
+    let cases: [(&str, IpAddr, &[u8]); 10] = [
         ("another identifier", DST_V4, &other_ident),
         ("another sequence number", DST_V4, &other_seq),
+        ("another echo's data", DST_V4, &other_data),
         ("another source", other_dst, &reply),
         ("another reply type", DST_V4, &timestamp_reply),
         ("the request itself", DST_V4, &not_a_reply),
@@ -173,6 +178,86 @@ fn demux_ignores_icmp_it_did_not_send() {
 
     in_flight.deliver(DST_V4, &reply);
     assert!(matches!(answer(&mut sent.answer), Ok(IcmpAnswer::Reply { .. })));
+}
+
+/// A reply answers its query only if it carries back what the query sent: an echo's data, a timestamp request's
+/// originate timestamp. An extended echo reply is its header alone (RFC 8335 §3), so the correlation is all it has.
+#[skuld::test]
+fn a_reply_must_carry_back_what_its_query_sent() {
+    let originate = [0, 1, 2, 3];
+    let timestamp = |originate: [u8; 4]| {
+        let mut message = vec![13, 0, 0, 0, 0x12, 0x34, 0, 7];
+        message.extend_from_slice(&originate);
+        message.extend_from_slice(&[0; 8]);
+        IcmpQuery {
+            src: HOST_V4,
+            dst: DST_V4,
+            ttl: 64,
+            kind: QueryKind::Timestamp,
+            message,
+        }
+    };
+    let extended_echo = |dst: IpAddr| IcmpQuery {
+        src: if dst.is_ipv6() { HOST_V6 } else { HOST_V4 },
+        dst,
+        ttl: 64,
+        kind: QueryKind::ExtendedEcho,
+        // An interface probed by name: an extension structure follows the header.
+        message: [
+            &[if dst.is_ipv6() { 160 } else { 42 }, 0, 0, 0, 0x12, 0x34, 7, 1][..],
+            &[0x20, 0, 0, 0][..],
+        ]
+        .concat(),
+    };
+
+    for dst in [DST_V4, DST_V6] {
+        let mut in_flight = InFlight::new(dst.is_ipv6(), 0);
+        let query = echo(dst, 0x1234, 7, b"mine");
+        let mut sent = in_flight.register(&query).unwrap();
+        let mut foreign = reply_to(&query, &sent.message);
+        foreign[8..].copy_from_slice(b"your");
+        in_flight.deliver(dst, &foreign);
+        assert_eq!(
+            answer(&mut sent.answer),
+            Err(TryRecvError::Empty),
+            "{dst}: another echo's data"
+        );
+        in_flight.deliver(dst, &reply_to(&query, &sent.message));
+        assert!(
+            matches!(answer(&mut sent.answer), Ok(IcmpAnswer::Reply { .. })),
+            "{dst}: its own data"
+        );
+
+        let query = extended_echo(dst);
+        let mut sent = in_flight.register(&query).unwrap();
+        // The reply's last header byte carries its state and flags, not the request's.
+        let mut reply = reply_to(&query, &sent.message[..ICMP_HEADER]);
+        reply[7] = 0b0000_0110;
+        in_flight.deliver(dst, &reply);
+        assert!(
+            matches!(answer(&mut sent.answer), Ok(IcmpAnswer::Reply { .. })),
+            "{dst}: an extended echo reply"
+        );
+    }
+
+    let mut in_flight = InFlight::new(false, 0);
+    let query = timestamp(originate);
+    let mut sent = in_flight.register(&query).unwrap();
+    let mut reply = reply_to(&query, &sent.message);
+    reply[12..].copy_from_slice(&[9; 8]);
+    let mut foreign = reply.clone();
+    foreign[8..12].copy_from_slice(&[3, 2, 1, 0]);
+    in_flight.deliver(DST_V4, &foreign);
+    assert_eq!(
+        answer(&mut sent.answer),
+        Err(TryRecvError::Empty),
+        "another originate timestamp"
+    );
+    in_flight.deliver(DST_V4, &reply);
+    assert!(
+        matches!(answer(&mut sent.answer), Ok(IcmpAnswer::Reply { .. })),
+        "its own originate timestamp"
+    );
 }
 
 #[skuld::test]
@@ -354,10 +439,122 @@ fn a_closed_table_takes_no_query_and_ends_those_it_held() {
     let query = echo(DST_V4, 0x1234, 7, b"ping");
     let mut held = in_flight.register(&query).unwrap();
 
-    in_flight.close();
+    in_flight.close(PingerError::Cancelled);
+    in_flight.close(PingerError::ReaderStopped);
 
     assert_eq!(answer(&mut held.answer), Err(TryRecvError::Closed));
-    assert!(matches!(in_flight.register(&query), Err(PingerError::ReaderStopped)));
+    assert_eq!(
+        in_flight.register(&query).err(),
+        Some(PingerError::Cancelled),
+        "the first reason to close stands"
+    );
+}
+
+// Sockets =============================================================================================================
+
+/// A socket in a raw ICMP one's place, for what needs no raw socket: a UDP socket on loopback, which receives nothing.
+fn stand_in(stop: CancellationToken) -> Arc<RawSocket> {
+    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
+    socket
+        .bind(&SockAddr::from(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))))
+        .unwrap();
+    Arc::new(RawSocket::over(socket, false, stop).unwrap())
+}
+
+/// The pinger's reason inside `error`.
+fn reason(error: &io::Error) -> Option<PingerError> {
+    error.get_ref()?.downcast_ref::<PingerError>().copied()
+}
+
+fn current_thread() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
+#[skuld::test]
+fn a_failed_send_shuts_the_socket_and_ends_its_queries() {
+    current_thread().block_on(async {
+        let raw = stand_in(CancellationToken::new());
+        let reader = tokio::spawn(read(raw.clone()));
+        let held = lock(&raw.in_flight).register(&echo(DST_V4, 1, 1, b"held")).unwrap();
+        let held = Pending {
+            raw: raw.clone(),
+            tag: held.tag,
+            answer: held.answer,
+        };
+
+        // An IPv4 socket takes no IPv6 hop limit: a send error other than a full buffer.
+        let failed = raw.send(b"any", DST_V6, 64).expect_err("HARNESS: the send must fail");
+        assert_ne!(failed.kind(), io::ErrorKind::WouldBlock, "HARNESS: not a full buffer");
+
+        let ended = held.answer().await.expect_err("the held query must end");
+        assert_eq!(reason(&ended), Some(PingerError::ReaderStopped));
+        reader.await.expect("the reader stops");
+        assert_eq!(lock(&raw.in_flight).closed, Some(PingerError::ReaderStopped));
+    });
+}
+
+#[skuld::test]
+fn a_full_send_buffer_leaves_the_socket_open() {
+    current_thread().block_on(async {
+        let raw = stand_in(CancellationToken::new());
+        let error = io::Error::from(io::ErrorKind::WouldBlock);
+        raw.after_send(Err(error)).expect_err("the error is returned");
+        assert_eq!(lock(&raw.in_flight).closed, None);
+        assert!(!raw.stop.is_cancelled());
+    });
+}
+
+#[skuld::test]
+fn a_query_registers_on_an_open_socket_and_never_on_a_closed_one() {
+    current_thread().block_on(async {
+        let open = stand_in(CancellationToken::new());
+        let mut slot = Some(open.clone());
+        let (on, _) = register_in(&mut slot, &echo(DST_V4, 1, 1, b"a"), || {
+            panic!("an open socket must be used, not replaced")
+        })
+        .unwrap();
+        assert!(Arc::ptr_eq(&on, &open));
+
+        // The reader closed the table before the query reached it.
+        lock(&open.in_flight).close(PingerError::ReaderStopped);
+        let reopened = stand_in(CancellationToken::new());
+        let (on, registration) = register_in(&mut slot, &echo(DST_V4, 1, 2, b"b"), || Ok(reopened.clone()))
+            .expect("a closed table must be replaced, not fail the query");
+        assert!(Arc::ptr_eq(&on, &reopened));
+        assert!(Arc::ptr_eq(slot.as_ref().unwrap(), &reopened));
+        assert!(lock(&reopened.in_flight).entries.contains_key(&registration.tag));
+    });
+}
+
+#[skuld::test]
+fn cancellation_ends_a_query_as_cancelled() {
+    current_thread().block_on(async {
+        let cancel = CancellationToken::new();
+        let raw = stand_in(cancel.child_token());
+        let reader = tokio::spawn(read(raw.clone()));
+        let held = lock(&raw.in_flight).register(&echo(DST_V4, 1, 1, b"held")).unwrap();
+        let held = Pending {
+            raw: raw.clone(),
+            tag: held.tag,
+            answer: held.answer,
+        };
+
+        cancel.cancel();
+
+        let ended = held.answer().await.expect_err("the held query must end");
+        assert_eq!(reason(&ended), Some(PingerError::Cancelled), "in flight");
+        reader.await.expect("the reader stops");
+
+        let pinger = BypassPinger::new(0, cancel.clone());
+        let refused = pinger
+            .send(&echo(DST_V4, 1, 2, b"late"))
+            .err()
+            .expect("a query after cancellation must be refused");
+        assert_eq!(reason(&refused), Some(PingerError::Cancelled), "after");
+    });
 }
 
 // Receiving ===========================================================================================================

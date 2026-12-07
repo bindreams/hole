@@ -49,6 +49,8 @@ struct Behind {
     peer: IpAddr,
     /// A router on the path to `peer`.
     router: IpAddr,
+    /// The TUN's own address in this family: the source the kernel must pick for a query to `peer`.
+    source: IpAddr,
     /// The family's Echo Reply type.
     echo_reply: u8,
     /// The family's Time Exceeded type.
@@ -60,6 +62,7 @@ const BEHIND_V4: Behind = Behind {
     prefix: "203.0.113.0/24",
     peer: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 2)),
     router: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 3)),
+    source: IpAddr::V4(Ipv4Addr::new(10, 255, 237, 1)),
     echo_reply: 0,
     time_exceeded: 11,
 };
@@ -69,6 +72,7 @@ const BEHIND_V6: Behind = Behind {
     prefix: "2001:db8::/32",
     peer: IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
     router: IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2)),
+    source: IpAddr::V6(Ipv6Addr::new(0xfd45, 0x1457, 0, 0, 0, 0, 0, 1)),
     echo_reply: 129,
     time_exceeded: 3,
 };
@@ -208,8 +212,8 @@ fn engage_cover_naming_another_tun(rt: &tokio::runtime::Runtime, what: &'static 
 fn through_a_tun_standing_in_for_the_upstream<G>(behind: &Behind, engage: impl FnOnce(&tokio::runtime::Runtime) -> G) {
     let rt = runtime();
     let _remove = RemoveAdapter("pinger-reply-tun");
-    // Both families, as the bridge's TUN. `Device::build` creates both addresses non-tentative, so the pinger can bind
-    // to them as soon as it returns: there is no duplicate address detection to wait out.
+    // Both families, as the bridge's TUN, holding `BEHIND_V4.source` and `BEHIND_V6.source`. `Device::build` creates
+    // both addresses non-tentative, so the kernel can source a query from them as soon as it returns.
     let (tun, alias) = open_tun(&rt, "pinger-reply-tun", "10.255.237.1/24", Some("fd45:1457::1/64"));
     let route = OwnedRoute::add(behind.prefix, &alias, None);
     route.assert_wins_for(behind.peer);
@@ -222,7 +226,7 @@ fn through_a_tun_standing_in_for_the_upstream<G>(behind: &Behind, engage: impl F
     rt.block_on(async {
         let query = echo(behind.peer, 1, &rand::random::<[u8; 16]>());
         let (answer, ()) = tokio::join!(pinger.forward(&query), async {
-            let sent = read_sent_query(&tun, &query).await;
+            let sent = read_sent_query(&tun, &query, behind.source).await;
             let mut reply = sent.query.message.clone();
             reply[0] = behind.echo_reply;
             let packet = build_reply(&sent.frame, &reply).expect("HARNESS: frame the reply");
@@ -241,7 +245,7 @@ fn through_a_tun_standing_in_for_the_upstream<G>(behind: &Behind, engage: impl F
 
         let query = echo(behind.peer, 2, &rand::random::<[u8; 16]>());
         let (answer, ()) = tokio::join!(pinger.forward(&query), async {
-            let sent = read_sent_query(&tun, &query).await;
+            let sent = read_sent_query(&tun, &query, behind.source).await;
             let packet = build_icmp_error(behind.router, &sent.frame, behind.time_exceeded, 0, 0)
                 .expect("HARNESS: frame the Time Exceeded");
             tun.send(&packet)
@@ -269,8 +273,8 @@ struct SentQuery {
 
 /// Reads `tun` until the echo the pinger sent for `query` arrives (other frames are the OS's own), and asserts it is
 /// `query` under the pinger's own identifier: the host's sequence number and payload, the TTL or hop limit, and a valid
-/// checksum (on ICMPv6, the kernel's).
-async fn read_sent_query(tun: &tun::AsyncDevice, query: &IcmpQuery) -> SentQuery {
+/// checksum (on ICMPv6, the kernel's), sent from `source`.
+async fn read_sent_query(tun: &tun::AsyncDevice, query: &IcmpQuery, source: IpAddr) -> SentQuery {
     let mut buf = vec![0u8; 1 << 16];
     let read = async {
         loop {
@@ -293,6 +297,10 @@ async fn read_sent_query(tun: &tun::AsyncDevice, query: &IcmpQuery) -> SentQuery
     let sent = tokio::time::timeout(FRAME_BOUND, read)
         .await
         .unwrap_or_else(|_| panic!("the pinger's echo did not reach the TUN within {FRAME_BOUND:?}"));
+    assert_eq!(
+        sent.query.src, source,
+        "the kernel sources the query from the upstream interface's own address"
+    );
     assert_eq!(sent.query.ttl, QUERY_TTL, "the query leaves with the host's TTL");
     assert_eq!(
         sent.query.message[6..8],

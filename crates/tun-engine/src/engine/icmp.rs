@@ -142,6 +142,23 @@ impl QueryKind {
         }
     }
 
+    /// What a reply to a query of this kind carries back from it besides the correlation, read from `message`, a whole
+    /// query or reply message of this kind: an echo's data (RFC 792, RFC 4443) or a timestamp request's originate
+    /// timestamp (RFC 792). Empty where the reply carries back nothing else; `None` if `message` is cut short of it.
+    pub(crate) fn copied_by_reply(self, message: &[u8]) -> Option<&[u8]> {
+        match self {
+            QueryKind::Echo => message.get(ICMP_HEADER..),
+            QueryKind::Timestamp => message.get(ICMP_HEADER..ICMP_HEADER + 4),
+            QueryKind::InformationRequest => Some(&[]),
+            // RFC 950: the reply's mask is the answer.
+            QueryKind::AddressMask => Some(&[]),
+            // RFC 4620: the reply's data is the answer.
+            QueryKind::NodeInformation => Some(&[]),
+            // RFC 8335 §3: the reply is its header alone.
+            QueryKind::ExtendedEcho => Some(&[]),
+        }
+    }
+
     /// The correlation in `message`, a whole query or reply message of this kind; `None` if it is cut short of it.
     pub fn correlation(self, message: &[u8]) -> Option<Correlation> {
         let ident_seq = || {
