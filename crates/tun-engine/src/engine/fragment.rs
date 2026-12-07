@@ -54,7 +54,8 @@ pub(crate) fn icmp_protocol_of(packet: &[u8]) -> Option<IcmpFamily> {
 /// Collects ICMP fragments read off the TUN into whole datagrams.
 ///
 /// A datagram is keyed by source, destination, identification and family. One whose fragments overlap or disagree is
-/// discarded (RFC 5722); one left incomplete expires after its family's timeout.
+/// discarded with the fragments still to come (RFC 5722) until it would have expired; one left incomplete expires after
+/// its family's timeout.
 pub(crate) struct IcmpReassembler {
     datagrams: HashMap<Key, Datagram>,
     /// Every datagram's key, oldest first.
@@ -87,9 +88,23 @@ struct Datagram {
     received: usize,
     /// What this datagram costs to hold: its data, header and bookkeeping.
     bytes: usize,
+    /// Whether it was discarded (RFC 5722). Its data is freed, and its later fragments are dropped until it expires.
+    discarded: bool,
 }
 
 impl Datagram {
+    /// Frees the data and marks the datagram discarded; returns the bytes freed.
+    fn discard(&mut self) -> usize {
+        let freed = self.bytes - DATAGRAM_COST;
+        self.header = None;
+        self.parts = BTreeMap::new();
+        self.end = None;
+        self.received = 0;
+        self.bytes = DATAGRAM_COST;
+        self.discarded = true;
+        freed
+    }
+
     fn is_expired(&self, family: IcmpFamily, now: Instant) -> bool {
         now.saturating_duration_since(self.age.0) >= family.reassembly_timeout()
     }
@@ -160,25 +175,36 @@ impl IcmpReassembler {
         {
             self.remove(&fragment.key);
         }
-        let datagram = match self.datagrams.entry(fragment.key) {
-            Entry::Occupied(held) => held.into_mut(),
+        let (datagram, fresh) = match self.datagrams.entry(fragment.key) {
+            Entry::Occupied(held) => (held.into_mut(), false),
             Entry::Vacant(vacant) => {
                 let age = (now, self.next_age);
                 self.next_age += 1;
                 self.by_age.insert(age, fragment.key);
                 self.bytes += DATAGRAM_COST;
-                vacant.insert(Datagram {
+                let datagram = vacant.insert(Datagram {
                     age,
                     header: None,
                     parts: BTreeMap::new(),
                     end: None,
                     received: 0,
                     bytes: DATAGRAM_COST,
-                })
+                    discarded: false,
+                });
+                (datagram, true)
             }
         };
+        if datagram.discarded {
+            return None;
+        }
         if !datagram.admits(&fragment) {
-            self.remove(&fragment.key);
+            // A fragment refused on its own holds nothing to discard; one that clashes with held fragments discards
+            // their datagram, and the fragments still to come (RFC 5722 §4).
+            if fresh {
+                self.remove(&fragment.key);
+            } else {
+                self.bytes -= datagram.discard();
+            }
             return None;
         }
         let header_cost = if fragment.offset == 0 { fragment.header.len() } else { 0 };

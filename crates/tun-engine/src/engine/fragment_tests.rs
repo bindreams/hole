@@ -189,6 +189,94 @@ fn discards_overlapping_fragments() {
     }
 }
 
+/// RFC 5722 §4: a discarded datagram's fragments "not yet received" are discarded too, until its timeout passes.
+#[skuld::test]
+fn a_discarded_datagram_drops_its_later_fragments() {
+    let start = Instant::now();
+    let v4 = whole_v4(40);
+    let v6 = whole_v6(40);
+    for (whole, fragment, timeout) in [
+        (
+            &v4,
+            &(|o, l, m| v4_fragment(&v4, o, l, m)) as &dyn Fn(usize, usize, bool) -> Vec<u8>,
+            REASSEMBLY_TIMEOUT_V4,
+        ),
+        (
+            &v6,
+            &|o, l, m| v6_fragment(&v6, V6_IDENT, o, l, m),
+            REASSEMBLY_TIMEOUT_V6,
+        ),
+    ] {
+        let whole_set = [fragment(0, 16, true), fragment(16, 16, true), fragment(32, 16, false)];
+        let discarded = |reassembler: &mut IcmpReassembler| {
+            feed(reassembler, &[fragment(0, 16, true), fragment(8, 16, true)], start);
+            reassembler.bytes
+        };
+        let just_before = start + timeout - Duration::from_millis(1);
+
+        // A whole set of the key's fragments, arriving before the timeout, is dropped and holds nothing new.
+        let mut reassembler = IcmpReassembler::new();
+        let held = discarded(&mut reassembler);
+        assert!(
+            feed(&mut reassembler, &whole_set, just_before).is_empty(),
+            "{timeout:?}"
+        );
+        assert_eq!(
+            reassembler.bytes, held,
+            "{timeout:?}: the dropped fragments hold nothing"
+        );
+
+        // At the timeout the key is free again.
+        let mut reassembler = IcmpReassembler::new();
+        discarded(&mut reassembler);
+        assert_eq!(
+            feed(&mut reassembler, &whole_set, start + timeout),
+            std::slice::from_ref(whole)
+        );
+
+        // The sweep frees it too, and nothing stays held.
+        let mut reassembler = IcmpReassembler::new();
+        let held = discarded(&mut reassembler);
+        reassembler.sweep(just_before);
+        assert_eq!(reassembler.bytes, held, "{timeout:?}: the sweep keeps a young discard");
+        reassembler.sweep(start + timeout);
+        assert_eq!(reassembler.bytes, 0, "{timeout:?}");
+        assert_eq!(feed(&mut reassembler, &whole_set, start), std::slice::from_ref(whole));
+    }
+}
+
+/// What a discarded datagram leaves behind counts against the byte bound, so endless discards evict the oldest.
+#[skuld::test]
+fn discarded_datagrams_stay_within_the_byte_bound() {
+    let start = Instant::now();
+    let oldest = whole_v6(40);
+    let (oldest_head, oldest_rest) = (
+        v6_fragment(&oldest, 0, 0, 16, true),
+        v6_fragment(&oldest, 0, 16, 32, false),
+    );
+
+    let mut reassembler = IcmpReassembler::new();
+    reassembler.accept(&oldest_head, start);
+    for ident in 1..=20_000 {
+        reassembler.accept(&v6_fragment(&oldest, ident, 0, 16, true), start);
+        reassembler.accept(&v6_fragment(&oldest, ident, 8, 16, true), start);
+        assert!(
+            reassembler.bytes <= MAX_REASSEMBLY_BYTES,
+            "{} bytes held",
+            reassembler.bytes
+        );
+    }
+    assert!(
+        reassembler.datagrams.len() < 20_000,
+        "the oldest discarded datagrams were evicted"
+    );
+    assert_eq!(
+        reassembler.accept(&oldest_rest, start),
+        None,
+        "the oldest datagram was evicted"
+    );
+}
+
 #[skuld::test]
 fn discards_inconsistent_fragments() {
     let now = Instant::now();
