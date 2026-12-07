@@ -25,9 +25,11 @@ use std::time::Duration;
 use smoltcp::wire::{Icmpv4Packet, Icmpv6Packet};
 use tokio_util::sync::CancellationToken;
 
-use super::BypassPinger;
+use tokio::io::Interest;
+
+use super::{received_message, BypassPinger, RawSocket};
 use crate::device::{Assigned, Device, TunName};
-use crate::engine::icmp::{build_icmp_error, build_reply, classify_icmp, IcmpInbound};
+use crate::engine::icmp::{build_icmp, build_icmp_error, build_reply, classify_icmp, IcmpInbound};
 use crate::engine::{IcmpAnswer, IcmpQuery, QueryKind, RemoteError};
 use crate::test_utils::OwnedRoute;
 use crate::{GLOBAL_NET_STATE, TUN};
@@ -51,6 +53,8 @@ struct Behind {
     router: IpAddr,
     /// The TUN's own address in this family: the source the kernel must pick for a query to `peer`.
     source: IpAddr,
+    /// The decoy TUN's own address in this family.
+    decoy: IpAddr,
     /// The family's Echo Reply type.
     echo_reply: u8,
     /// The family's Time Exceeded type.
@@ -63,6 +67,7 @@ const BEHIND_V4: Behind = Behind {
     peer: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 2)),
     router: IpAddr::V4(Ipv4Addr::new(203, 0, 113, 3)),
     source: IpAddr::V4(Ipv4Addr::new(10, 255, 237, 1)),
+    decoy: IpAddr::V4(Ipv4Addr::new(10, 255, 234, 1)),
     echo_reply: 0,
     time_exceeded: 11,
 };
@@ -73,6 +78,7 @@ const BEHIND_V6: Behind = Behind {
     peer: IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
     router: IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2)),
     source: IpAddr::V6(Ipv6Addr::new(0xfd45, 0x1457, 0, 0, 0, 0, 0, 1)),
+    decoy: IpAddr::V6(Ipv6Addr::new(0xfd45, 0x1458, 0, 0, 0, 0, 0, 1)),
     echo_reply: 129,
     time_exceeded: 3,
 };
@@ -209,6 +215,9 @@ fn engage_cover_naming_another_tun(rt: &tokio::runtime::Runtime, what: &'static 
 /// Opens a TUN routing `behind.prefix`, holds what `engage` returns, and binds a pinger to the TUN as its upstream.
 /// The test reads each query the pinger sends off the TUN and writes the network's answer back in: an echo reply from
 /// the peer, then for a second query a Time Exceeded from the router embedding it.
+///
+/// Before the reply, a decoy TUN delivers the router's error about the same query, as Hole's own TUN delivers what the
+/// engine writes: the pinger's socket hears it, and must not take it.
 fn through_a_tun_standing_in_for_the_upstream<G>(behind: &Behind, engage: impl FnOnce(&tokio::runtime::Runtime) -> G) {
     let rt = runtime();
     let _remove = RemoveAdapter("pinger-reply-tun");
@@ -219,14 +228,33 @@ fn through_a_tun_standing_in_for_the_upstream<G>(behind: &Behind, engage: impl F
     route.assert_wins_for(behind.peer);
     let iface_index = crate::gateway::interface_index_by_name(&alias)
         .unwrap_or_else(|e| panic!("HARNESS: the index of {alias}: {e}"));
+    let _remove_decoy = RemoveAdapter("pinger-decoy-tun");
+    let (decoy, decoy_alias) = open_tun(&rt, "pinger-decoy-tun", "10.255.234.1/24", Some("fd45:1458::1/64"));
+    let decoy_index = crate::gateway::interface_index_by_name(&decoy_alias)
+        .unwrap_or_else(|e| panic!("HARNESS: the index of {decoy_alias}: {e}"));
     let held = engage(&rt);
 
     let cancel = CancellationToken::new();
     let pinger = BypassPinger::new(iface_index, cancel.clone());
     rt.block_on(async {
+        let v6 = behind.peer.is_ipv6();
+        let observer = RawSocket::open(decoy_index, v6, cancel.child_token()).expect("HARNESS: open the observer");
         let query = echo(behind.peer, 1, &rand::random::<[u8; 16]>());
         let (answer, ()) = tokio::join!(pinger.forward(&query), async {
             let sent = read_sent_query(&tun, &query, behind.source).await;
+            let decoy_error = build_icmp_error(behind.router, &sent.frame, behind.time_exceeded, 0, 0)
+                .and_then(|error| build_icmp(behind.router, behind.decoy, icmp_message_of(&error)))
+                .expect("HARNESS: frame the decoy error");
+            decoy
+                .send(&decoy_error)
+                .await
+                .expect("HARNESS: write the decoy error into the decoy TUN");
+            let arrival = observe(&observer, icmp_message_of(&decoy_error)).await;
+            assert_eq!(
+                arrival,
+                Some(decoy_index),
+                "the kernel reports the decoy TUN as the decoy error's arrival interface"
+            );
             let mut reply = sent.query.message.clone();
             reply[0] = behind.echo_reply;
             let packet = build_reply(&sent.frame, &reply).expect("HARNESS: frame the reply");
@@ -263,6 +291,39 @@ fn through_a_tun_standing_in_for_the_upstream<G>(behind: &Behind, engage: impl F
     });
     cancel.cancel();
     drop(held);
+}
+
+/// The ICMP message in `packet`, a packet `build_icmp` framed (no IPv4 options, no IPv6 extension headers).
+fn icmp_message_of(packet: &[u8]) -> &[u8] {
+    let header_len = if packet[0] >> 4 == 6 {
+        40
+    } else {
+        usize::from(packet[0] & 0x0f) * 4
+    };
+    &packet[header_len..]
+}
+
+/// Reads `observer`, a raw socket of its own, until `message` arrives, and returns the interface the kernel says it
+/// arrived on. A raw packet is handed to every raw socket in the one pass that delivers it, so once the observer has
+/// it, the pinger's socket has its copy queued: anything written afterwards is read after it.
+async fn observe(observer: &RawSocket, message: &[u8]) -> Option<u32> {
+    let v6 = super::lock(&observer.in_flight).v6;
+    let mut buf = vec![0u8; 1 << 16];
+    let read = async {
+        loop {
+            let received = observer
+                .socket
+                .async_io(Interest::READABLE, || observer.arrival.recv(&observer.socket, &mut buf))
+                .await
+                .expect("HARNESS: read the observer");
+            if received_message(v6, &buf[..received.len]) == Some(message) {
+                return received.arrival;
+            }
+        }
+    };
+    tokio::time::timeout(FRAME_BOUND, read)
+        .await
+        .unwrap_or_else(|_| panic!("the decoy error did not reach a raw socket within {FRAME_BOUND:?}"))
 }
 
 /// A query as the pinger's kernel wrote it into the TUN.

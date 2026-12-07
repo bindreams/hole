@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use smoltcp::wire::Icmpv4Packet;
 use socket2::{Domain, Protocol, SockAddr, SockRef, Socket, Type};
+use tokio::io::Interest;
 use tokio::sync::oneshot;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
@@ -152,6 +153,9 @@ impl Drop for Pending {
 struct RawSocket {
     /// tokio's datagram I/O drives any datagram socket, a raw one included.
     socket: tokio::net::UdpSocket,
+    /// The upstream interface: the only one whose datagrams reach the queries.
+    iface_index: u32,
+    arrival: platform::ArrivalReader,
     /// Stops the reader: a child of the pinger's token.
     stop: CancellationToken,
     /// Held from setting the TTL through the send, so concurrent queries never swap TTLs.
@@ -171,14 +175,17 @@ impl RawSocket {
             socket
         };
         platform::bind_local(&socket, v6)?;
-        Self::over(socket, v6, stop)
+        Self::over(socket, iface_index, v6, stop)
     }
 
-    /// `socket`, a bound socket of the family, made ready for the reader.
-    fn over(socket: Socket, v6: bool, stop: CancellationToken) -> io::Result<Self> {
+    /// `socket`, a bound socket of the family, made ready for the reader, which takes what arrives on `iface_index`.
+    fn over(socket: Socket, iface_index: u32, v6: bool, stop: CancellationToken) -> io::Result<Self> {
+        let arrival = platform::ArrivalReader::enable(&socket, v6)?;
         socket.set_nonblocking(true)?;
         Ok(Self {
             socket: tokio::net::UdpSocket::from_std(socket.into())?,
+            iface_index,
+            arrival,
             stop,
             sending: Mutex::new(()),
             in_flight: Mutex::new(InFlight::new(v6, rand::random())),
@@ -197,6 +204,28 @@ impl RawSocket {
         socket.send_to(message, &SockAddr::from(SocketAddr::new(dst, 0)))?;
         Ok(())
     }
+
+    /// Hands `buf`'s datagram to the queries if it arrived on the upstream interface. The socket, bound to no address,
+    /// hears every interface: Hole's own TUN carries ICMP the engine wrote, with the host's correlations.
+    fn take(&self, received: &Received, buf: &[u8]) {
+        if received.arrival != Some(self.iface_index) {
+            return;
+        }
+        let Some(from) = received.from else {
+            return;
+        };
+        let mut in_flight = lock(&self.in_flight);
+        if let Some(message) = received_message(in_flight.v6, &buf[..received.len]) {
+            in_flight.deliver(from, message);
+        }
+    }
+}
+
+/// A datagram a socket received: its length, its sender, and the interface it arrived on if the kernel said.
+struct Received {
+    len: usize,
+    from: Option<IpAddr>,
+    arrival: Option<u32>,
 }
 
 /// Hands every ICMP message `raw` receives to its queries until its stop token fires or a receive fails, then closes
@@ -206,16 +235,12 @@ async fn read(raw: Arc<RawSocket>) {
     let mut buf = vec![0u8; 1 << 16];
     let reason = loop {
         let received = tokio::select! {
-            // Dropping `recv_from` owns no cleanup.
+            // Dropping `async_io` owns no cleanup: a receive either completed inside it or did not start.
             _ = raw.stop.cancelled() => break PingerError::Cancelled,
-            received = raw.socket.recv_from(&mut buf) => received,
+            received = raw.socket.async_io(Interest::READABLE, || raw.arrival.recv(&raw.socket, &mut buf)) => received,
         };
         match received {
-            Ok((len, from)) => {
-                if let Some(message) = received_message(v6, &buf[..len]) {
-                    lock(&raw.in_flight).deliver(from.ip(), message);
-                }
-            }
+            Ok(received) => raw.take(&received, &buf),
             Err(error) => {
                 tracing::warn!(%error, v6, "the raw ICMP socket stopped receiving");
                 break PingerError::ReaderStopped;

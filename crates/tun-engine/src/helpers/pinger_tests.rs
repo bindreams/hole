@@ -452,14 +452,56 @@ fn a_closed_table_takes_no_query_and_ends_those_it_held() {
 
 // Sockets =============================================================================================================
 
-/// A socket in a raw ICMP (`v6 == false`) or ICMPv6 one's place, for what needs no raw socket: a UDP socket on IPv4
-/// loopback, which receives nothing.
-fn stand_in(v6: bool, stop: CancellationToken) -> Arc<RawSocket> {
-    let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).unwrap();
-    socket
-        .bind(&SockAddr::from(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))))
-        .unwrap();
-    Arc::new(RawSocket::over(socket, v6, stop).unwrap())
+/// A socket in a raw ICMP (`v6 == false`) or ICMPv6 one's place, for what needs no raw socket: a UDP socket on the
+/// family's loopback address, taking what arrives on `iface_index`. Its datagrams are what a test sends it.
+fn stand_in(v6: bool, iface_index: u32, stop: CancellationToken) -> Arc<RawSocket> {
+    let at = SocketAddr::new(loopback(v6), 0);
+    let socket = Socket::new(Domain::for_address(at), Type::DGRAM, Some(Protocol::UDP)).unwrap();
+    socket.bind(&SockAddr::from(at)).unwrap();
+    Arc::new(RawSocket::over(socket, iface_index, v6, stop).unwrap())
+}
+
+fn loopback(v6: bool) -> IpAddr {
+    if v6 {
+        IpAddr::V6(Ipv6Addr::LOCALHOST)
+    } else {
+        IpAddr::V4(Ipv4Addr::LOCALHOST)
+    }
+}
+
+/// The loopback interface's index, read from the route table rather than from a received datagram.
+#[cfg(target_os = "windows")]
+fn loopback_index(v6: bool) -> u32 {
+    use windows::Win32::NetworkManagement::IpHelper::GetBestInterfaceEx;
+
+    let address = SockAddr::from(SocketAddr::new(loopback(v6), 0));
+    let mut index = 0;
+    // SAFETY: `address` is a live socket address and `index` a live out-parameter.
+    let status = unsafe { GetBestInterfaceEx(address.as_ptr().cast(), &mut index) };
+    assert_eq!(status, 0, "HARNESS: GetBestInterfaceEx({})", loopback(v6));
+    index
+}
+
+/// The loopback interface's index, read by name rather than from a received datagram.
+#[cfg(target_os = "macos")]
+fn loopback_index(v6: bool) -> u32 {
+    let _ = v6;
+    // SAFETY: a NUL-terminated name.
+    let index = unsafe { libc::if_nametoindex(c"lo0".as_ptr()) };
+    assert_ne!(index, 0, "HARNESS: if_nametoindex(lo0)");
+    index
+}
+
+/// What a test sends a stand-in so that it reads as `message` received by a raw socket of the family: an IPv4 raw
+/// datagram carries its IP header, an IPv6 one does not.
+fn as_raw_datagram(v6: bool, message: &[u8]) -> Vec<u8> {
+    let mut datagram = if v6 {
+        Vec::new()
+    } else {
+        [&[0x45][..], &[0; 19]].concat()
+    };
+    datagram.extend_from_slice(message);
+    datagram
 }
 
 /// The pinger's reason inside `error`.
@@ -480,8 +522,8 @@ fn a_failed_send_ends_only_its_own_query() {
     current_thread().block_on(async {
         let cancel = CancellationToken::new();
         let pinger = BypassPinger::new(0, cancel.clone());
-        // An IPv6 table over an IPv4 socket, which takes no IPv6 hop limit: every send on it fails.
-        let raw = stand_in(true, pinger.cancel.child_token());
+        // A UDP socket refuses to send to port 0, where a raw socket's sends are addressed: every send on it fails.
+        let raw = stand_in(true, 0, pinger.cancel.child_token());
         let reader = tokio::spawn(read(raw.clone()));
         *lock(&pinger.v6) = Some(raw.clone());
         let held_query = echo(DST_V6, 1, 1, b"held");
@@ -528,7 +570,7 @@ fn a_failed_send_ends_only_its_own_query() {
 #[skuld::test]
 fn a_query_registers_on_an_open_socket_and_never_on_a_closed_one() {
     current_thread().block_on(async {
-        let open = stand_in(false, CancellationToken::new());
+        let open = stand_in(false, 0, CancellationToken::new());
         let mut slot = Some(open.clone());
         let (on, _) = register_in(&mut slot, &echo(DST_V4, 1, 1, b"a"), || {
             panic!("an open socket must be used, not replaced")
@@ -538,7 +580,7 @@ fn a_query_registers_on_an_open_socket_and_never_on_a_closed_one() {
 
         // The reader closed the table before the query reached it.
         lock(&open.in_flight).close(PingerError::ReaderStopped);
-        let reopened = stand_in(false, CancellationToken::new());
+        let reopened = stand_in(false, 0, CancellationToken::new());
         let (on, registration) = register_in(&mut slot, &echo(DST_V4, 1, 2, b"b"), || Ok(reopened.clone()))
             .expect("a closed table must be replaced, not fail the query");
         assert!(Arc::ptr_eq(&on, &reopened));
@@ -551,7 +593,7 @@ fn a_query_registers_on_an_open_socket_and_never_on_a_closed_one() {
 fn cancellation_ends_a_query_as_cancelled() {
     current_thread().block_on(async {
         let cancel = CancellationToken::new();
-        let raw = stand_in(false, cancel.child_token());
+        let raw = stand_in(false, 0, cancel.child_token());
         let reader = tokio::spawn(read(raw.clone()));
         let held = lock(&raw.in_flight).register(&echo(DST_V4, 1, 1, b"held")).unwrap();
         let held = Pending {
@@ -604,4 +646,85 @@ fn a_received_datagram_is_read_as_its_icmp_message() {
     for (what, v6, datagram, expected) in cases {
         assert_eq!(received_message(v6, datagram), expected, "{what}");
     }
+}
+
+// Arrival interface ===================================================================================================
+
+/// The socket hears every interface, Hole's own TUN among them: only what arrives on the upstream interface reaches the
+/// queries, and a datagram whose arrival the kernel did not report is dropped too.
+#[skuld::test]
+fn only_what_arrives_on_the_upstream_interface_reaches_the_queries() {
+    current_thread().block_on(async {
+        for (v6, dst) in [(false, DST_V4), (true, DST_V6)] {
+            let raw = stand_in(v6, 7, CancellationToken::new());
+            let query = echo(dst, 0x1234, 7, b"ping");
+            let mut sent = lock(&raw.in_flight).register(&query).unwrap();
+            let datagram = as_raw_datagram(v6, &reply_to(&query, &sent.message));
+            let arriving = |arrival| Received {
+                len: datagram.len(),
+                from: Some(dst),
+                arrival,
+            };
+
+            raw.take(&arriving(Some(8)), &datagram);
+            raw.take(&arriving(None), &datagram);
+            assert_eq!(
+                answer(&mut sent.answer),
+                Err(TryRecvError::Empty),
+                "{dst}: another interface"
+            );
+
+            raw.take(&arriving(Some(7)), &datagram);
+            assert!(
+                matches!(answer(&mut sent.answer), Ok(IcmpAnswer::Reply { .. })),
+                "{dst}: the upstream interface"
+            );
+        }
+    });
+}
+
+/// The kernel's own report: a datagram over loopback is read with the loopback interface's index, and the reader
+/// bound to that index answers a query with it.
+#[skuld::test]
+fn the_arrival_interface_is_read_from_the_kernel() {
+    current_thread().block_on(async {
+        for (v6, family) in [(false, "IPv4"), (true, "IPv6")] {
+            let index = loopback_index(v6);
+            let raw = stand_in(v6, index, CancellationToken::new());
+            let to = raw.socket.local_addr().unwrap();
+            let peer = tokio::net::UdpSocket::bind(SocketAddr::new(loopback(v6), 0))
+                .await
+                .unwrap();
+
+            peer.send_to(b"probe", to).await.unwrap();
+            let mut buf = [0u8; 64];
+            let received = raw
+                .socket
+                .async_io(tokio::io::Interest::READABLE, || {
+                    raw.arrival.recv(&raw.socket, &mut buf)
+                })
+                .await
+                .unwrap();
+            assert_eq!(received.arrival, Some(index), "{family}: the loopback interface");
+            assert_eq!(received.from, Some(loopback(v6)), "{family}: the sender");
+            assert_eq!(&buf[..received.len], b"probe", "{family}: the datagram");
+
+            let reader = tokio::spawn(read(raw.clone()));
+            let query = echo(loopback(v6), 0x1234, 7, b"ping");
+            let registration = lock(&raw.in_flight).register(&query).unwrap();
+            let datagram = as_raw_datagram(v6, &reply_to(&query, &registration.message));
+            let pending = Pending {
+                raw: raw.clone(),
+                tag: registration.tag,
+                answer: registration.answer,
+            };
+            peer.send_to(&datagram, to).await.unwrap();
+            assert!(
+                matches!(pending.answer().await, Ok(IcmpAnswer::Reply { .. })),
+                "{family}: the reply reaches its query through the reader"
+            );
+            raw.stop.cancel();
+            reader.await.unwrap();
+        }
+    });
 }

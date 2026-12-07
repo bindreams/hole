@@ -88,6 +88,8 @@ windows = { version = "0.62", features = [
     "Win32_Security",
     # RPC_C_AUTHN_WINNT for FwpmEngineOpen0's session auth.
     "Win32_System_Rpc",
+    # The bypass pinger's `WSARecvMsg` (its function-pointer type names OVERLAPPED).
+    "Win32_System_IO",
 ] }
 # Pinned to the same minor version that shadowsocks-service 1.24 uses
 # transitively (via tun-0.8.6) so cargo deduplicates the crate.
