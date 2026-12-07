@@ -19,7 +19,7 @@ pub struct IcmpQuery {
     pub message: Vec<u8>,
 }
 
-/// The ICMP queries: RFC 792 and RFC 950 for IPv4, RFC 4443 and RFC 4620 for IPv6.
+/// The ICMP queries: RFC 792 and RFC 950 for IPv4, RFC 4443 and RFC 4620 for IPv6, RFC 8335 for both.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueryKind {
     Echo,
@@ -31,6 +31,8 @@ pub enum QueryKind {
     AddressMask,
     /// IPv6 only.
     NodeInformation,
+    /// RFC 8335's probe of an interface.
+    ExtendedEcho,
 }
 
 /// What ties a reply to its query.
@@ -45,13 +47,13 @@ pub enum Correlation {
 /// A router's answer to an ICMP query.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IcmpAnswer {
-    /// The destination's whole reply message, at least 8 bytes. The engine sends it from the query's destination to
-    /// its source, with the checksum recomputed.
+    /// The destination's whole reply message. The engine sends it from the query's destination to its source, with
+    /// the checksum recomputed, if it is the query kind's reply and carries its correlation; otherwise nothing.
     Reply { message: Vec<u8> },
     /// Hole refuses the query; the engine answers with a Destination Unreachable.
     Refused(Refusal),
-    /// A router on the path answered with `error`; the engine sends it on from `from`, which must be of the query's
-    /// address family.
+    /// A router on the path answered with `error`; the engine sends it on from `from`, or nothing if `from` is not of
+    /// the query's address family.
     Relayed { from: IpAddr, error: RemoteError },
     /// Nothing is written back.
     Silence,
@@ -77,20 +79,24 @@ pub enum RemoteError {
     PortUnreachable,
     AdministrativelyProhibited,
     TimeExceededInTransit,
-    /// The next hop's MTU is `mtu`.
+    /// The next hop's MTU is `mtu`. IPv4 carries 16 bits of it; a larger value is sent as 65535.
     PacketTooBig {
         mtu: u32,
     },
-    ParameterProblem,
+    /// The problem is at byte `pointer` of the query. IPv4 carries 8 bits of it; a larger value is sent as 255.
+    ParameterProblem {
+        pointer: u32,
+    },
 }
 
 impl QueryKind {
-    const ALL: [QueryKind; 5] = [
+    const ALL: [QueryKind; 6] = [
         QueryKind::Echo,
         QueryKind::Timestamp,
         QueryKind::InformationRequest,
         QueryKind::AddressMask,
         QueryKind::NodeInformation,
+        QueryKind::ExtendedEcho,
     ];
 
     /// The query whose ICMP (`v6 == false`) or ICMPv6 type is `icmp_type`, if any.
@@ -108,27 +114,19 @@ impl QueryKind {
             QueryKind::InformationRequest => (!v6).then_some(15),
             QueryKind::AddressMask => (!v6).then_some(17),
             QueryKind::NodeInformation => v6.then_some(139),
+            QueryKind::ExtendedEcho => Some(if v6 { 160 } else { 42 }),
         }
     }
 
-    /// The type of the reply to this query in ICMP (`v6 == false`) or ICMPv6. The query must exist in that family.
-    pub fn reply_type(self, v6: bool) -> u8 {
-        debug_assert!(
-            self.request_type(v6).is_some(),
-            "{self:?} is not a query in this family"
-        );
+    /// The type of the reply to this query in ICMP (`v6 == false`) or ICMPv6; `None` where the family has no such query.
+    pub fn reply_type(self, v6: bool) -> Option<u8> {
         match self {
-            QueryKind::Echo => {
-                if v6 {
-                    129
-                } else {
-                    0
-                }
-            }
-            QueryKind::Timestamp => 14,
-            QueryKind::InformationRequest => 16,
-            QueryKind::AddressMask => 18,
-            QueryKind::NodeInformation => 140,
+            QueryKind::Echo => Some(if v6 { 129 } else { 0 }),
+            QueryKind::Timestamp => (!v6).then_some(14),
+            QueryKind::InformationRequest => (!v6).then_some(16),
+            QueryKind::AddressMask => (!v6).then_some(18),
+            QueryKind::NodeInformation => v6.then_some(140),
+            QueryKind::ExtendedEcho => Some(if v6 { 161 } else { 43 }),
         }
     }
 
@@ -147,28 +145,23 @@ impl QueryKind {
             QueryKind::InformationRequest => ident_seq(),
             QueryKind::AddressMask => ident_seq(),
             QueryKind::NodeInformation => Some(Correlation::Nonce(message.get(NONCE)?.try_into().ok()?)),
+            QueryKind::ExtendedEcho => ident_seq(),
         }
     }
 
-    /// Writes `c` into `message`, a query or reply message of this kind whose [`correlation`](Self::correlation) is
-    /// of `c`'s variant. The checksum is left as it was.
-    pub fn with_correlation(self, message: &mut [u8], c: Correlation) {
-        debug_assert!(
-            matches!(
-                (self.correlation(message), c),
-                (Some(Correlation::IdentSeq { .. }), Correlation::IdentSeq { .. })
-                    | (Some(Correlation::Nonce(_)), Correlation::Nonce(_))
-            ),
-            "{c:?} does not fit a {self:?} message of {} bytes",
-            message.len()
-        );
-        match c {
-            Correlation::IdentSeq { ident, seq } => {
+    /// Writes `c` into `message`, a query or reply message of this kind, leaving its checksum as it was. `None`, with
+    /// `message` untouched, if it is cut short of its correlation or `c` is the other kind of correlation.
+    pub fn with_correlation(self, message: &mut [u8], c: Correlation) -> Option<()> {
+        match (self.correlation(message)?, c) {
+            (Correlation::IdentSeq { .. }, Correlation::IdentSeq { ident, seq }) => {
                 message[IDENT_SEQ.start..IDENT_SEQ.start + 2].copy_from_slice(&ident.to_be_bytes());
                 message[IDENT_SEQ.start + 2..IDENT_SEQ.end].copy_from_slice(&seq.to_be_bytes());
             }
-            Correlation::Nonce(nonce) => message[NONCE].copy_from_slice(&nonce),
+            (Correlation::Nonce(_), Correlation::Nonce(nonce)) => message[NONCE].copy_from_slice(&nonce),
+            (Correlation::IdentSeq { .. }, Correlation::Nonce(_)) => return None,
+            (Correlation::Nonce(_), Correlation::IdentSeq { .. }) => return None,
         }
+        Some(())
     }
 }
 
@@ -253,15 +246,15 @@ impl RemoteError {
                 if v6 {
                     (2, 0, mtu)
                 } else {
-                    debug_assert!(mtu <= u32::from(u16::MAX), "an IPv4 MTU of {mtu} does not fit 16 bits");
-                    (3, 4, mtu)
+                    (3, 4, mtu.min(u32::from(u16::MAX)))
                 }
             }
-            RemoteError::ParameterProblem => {
+            // IPv4 carries the pointer in the first byte of the four (RFC 792).
+            RemoteError::ParameterProblem { pointer } => {
                 if v6 {
-                    (4, 0, 0)
+                    (4, 0, pointer)
                 } else {
-                    (12, 0, 0)
+                    (12, 0, pointer.min(u32::from(u8::MAX)) << 24)
                 }
             }
         }
@@ -312,18 +305,25 @@ pub(crate) fn classify_icmp(packet: &[u8], tun_ipv4: Option<Ipv4Cidr>) -> Option
     })
 }
 
-/// The reply to `query_packet`, a query [`classify_icmp`] accepted: `reply_message`, a whole ICMP message of at least
-/// 8 bytes, from the query's destination to its source, with its checksum recomputed.
-pub(crate) fn build_reply(query_packet: &[u8], reply_message: &[u8]) -> Vec<u8> {
-    let query = read_icmp(query_packet).expect("build_reply: query_packet is a packet classify_icmp accepted");
+/// The reply to `query_packet`, a query [`classify_icmp`] accepted: `reply_message` from the query's destination to its
+/// source, with its checksum recomputed. `None` unless `reply_message` is the query kind's reply, long enough to carry
+/// its correlation, and fits in one IP packet.
+pub(crate) fn build_reply(query_packet: &[u8], reply_message: &[u8]) -> Option<Vec<u8>> {
+    let query = read_icmp(query_packet)?;
+    let v6 = query.src.is_ipv6();
+    let kind = QueryKind::from_type(query.icmp[0], v6)?;
+    if reply_message.first().copied() != kind.reply_type(v6) {
+        return None;
+    }
+    kind.correlation(reply_message)?;
     build_icmp(query.dst, query.src, reply_message)
 }
 
 /// An ICMP error from `from` to the sender of `original`, a packet [`classify_icmp`] accepted. It embeds `original`'s
 /// IP header and 8 bytes (IPv4, RFC 792), or as much of `original` as keeps the error within 1280 bytes (IPv6,
-/// RFC 4443 §2.4(c)). `extra` is the header's four type-specific bytes. `from` must be of `original`'s family.
-pub(crate) fn build_icmp_error(from: IpAddr, original: &[u8], icmp_type: u8, code: u8, extra: u32) -> Vec<u8> {
-    let query = read_icmp(original).expect("build_icmp_error: original is a packet classify_icmp accepted");
+/// RFC 4443 §2.4(c)). `extra` is the header's four type-specific bytes. `None` if `from` is not of `original`'s family.
+pub(crate) fn build_icmp_error(from: IpAddr, original: &[u8], icmp_type: u8, code: u8, extra: u32) -> Option<Vec<u8>> {
+    let query = read_icmp(original)?;
     let embedded = &original[..query.ip_len.min(query.embed_len)];
     let mut message = vec![icmp_type, code, 0, 0];
     message.extend_from_slice(&extra.to_be_bytes());
@@ -339,6 +339,9 @@ const IPV6_HEADER: usize = 40;
 /// The offset of the IPv6 header's Next Header field.
 const IPV6_NEXT_HEADER_OFFSET: u32 = 6;
 const ICMP_HEADER: usize = 8;
+/// The most an IPv4 packet without options carries, and the most an IPv6 payload holds.
+const MAX_IPV4_PAYLOAD: usize = u16::MAX as usize - 20;
+const MAX_IPV6_PAYLOAD: usize = u16::MAX as usize;
 /// Where a message's identifier and sequence number sit (RFC 792, RFC 4443).
 const IDENT_SEQ: std::ops::Range<usize> = 4..8;
 /// Where a node information message's nonce sits (RFC 4620 §4).
@@ -424,27 +427,40 @@ fn is_one_host(src: IpAddr, tun_ipv4: Option<Ipv4Cidr>) -> bool {
 }
 
 /// An IP packet from `src` to `dst` carrying `message`, a whole ICMP or ICMPv6 message whose checksum is recomputed.
-fn build_icmp(src: IpAddr, dst: IpAddr, message: &[u8]) -> Vec<u8> {
-    debug_assert!(
-        message.len() >= ICMP_HEADER,
-        "an ICMP message of {} bytes",
-        message.len()
-    );
-    let next_header = if src.is_ipv4() {
-        IpProtocol::Icmp
-    } else {
-        IpProtocol::Icmpv6
-    };
-    let (mut buf, header_len) = build_ip_packet(src, dst, next_header, message.len());
-    let icmp = &mut buf[header_len..];
-    icmp.copy_from_slice(message);
+/// `None` if the addresses are of two families, or `message` is shorter than an ICMP header or longer than one packet
+/// carries.
+fn build_icmp(src: IpAddr, dst: IpAddr, message: &[u8]) -> Option<Vec<u8>> {
     match (src, dst) {
-        (IpAddr::V4(_), IpAddr::V4(_)) => Icmpv4Packet::new_unchecked(icmp).fill_checksum(),
-        (IpAddr::V6(src), IpAddr::V6(dst)) => Icmpv6Packet::new_unchecked(icmp).fill_checksum(&src, &dst),
-        // `build_ip_packet` has already refused a mixed pair.
-        _ => unreachable!("build_icmp: src/dst IP family mismatch ({src} / {dst})"),
+        (IpAddr::V4(_), IpAddr::V4(_)) => {
+            let (mut packet, header_len) = frame(src, dst, IpProtocol::Icmp, message, MAX_IPV4_PAYLOAD)?;
+            Icmpv4Packet::new_unchecked(&mut packet[header_len..]).fill_checksum();
+            Some(packet)
+        }
+        (IpAddr::V6(src_addr), IpAddr::V6(dst_addr)) => {
+            let (mut packet, header_len) = frame(src, dst, IpProtocol::Icmpv6, message, MAX_IPV6_PAYLOAD)?;
+            Icmpv6Packet::new_unchecked(&mut packet[header_len..]).fill_checksum(&src_addr, &dst_addr);
+            Some(packet)
+        }
+        (IpAddr::V4(_), IpAddr::V6(_)) => None,
+        (IpAddr::V6(_), IpAddr::V4(_)) => None,
     }
-    buf
+}
+
+/// `message` behind an IP header of one family, and the header's length; `None` unless `message` holds an ICMP header
+/// and at most `max_len` bytes.
+fn frame(
+    src: IpAddr,
+    dst: IpAddr,
+    next_header: IpProtocol,
+    message: &[u8],
+    max_len: usize,
+) -> Option<(Vec<u8>, usize)> {
+    if !(ICMP_HEADER..=max_len).contains(&message.len()) {
+        return None;
+    }
+    let (mut packet, header_len) = build_ip_packet(src, dst, next_header, message.len());
+    packet[header_len..].copy_from_slice(message);
+    Some((packet, header_len))
 }
 
 #[cfg(test)]

@@ -125,12 +125,13 @@ fn read(packet: &[u8]) -> Message {
 
 #[skuld::test]
 fn classify_reads_each_query_kind_v4() {
-    // RFC 792 (echo, timestamp, information) and RFC 950 (address mask).
+    // RFC 792 (echo, timestamp, information), RFC 950 (address mask) and RFC 8335 (extended echo).
     for (msg_type, kind) in [
         (8, QueryKind::Echo),
         (13, QueryKind::Timestamp),
         (15, QueryKind::InformationRequest),
         (17, QueryKind::AddressMask),
+        (42, QueryKind::ExtendedEcho),
     ] {
         let packet = icmp_packet(
             ip(HOST_V4),
@@ -157,8 +158,12 @@ fn classify_reads_each_query_kind_v4() {
 
 #[skuld::test]
 fn classify_reads_each_query_kind_v6() {
-    // RFC 4443 (echo) and RFC 4620 (node information, with its 8-byte nonce).
-    for (msg_type, kind) in [(128, QueryKind::Echo), (139, QueryKind::NodeInformation)] {
+    // RFC 4443 (echo), RFC 4620 (node information, with its 8-byte nonce) and RFC 8335 (extended echo).
+    for (msg_type, kind) in [
+        (128, QueryKind::Echo),
+        (139, QueryKind::NodeInformation),
+        (160, QueryKind::ExtendedEcho),
+    ] {
         let packet = icmp_packet(
             ip(HOST_V6),
             ip(TARGET_V6),
@@ -223,9 +228,9 @@ fn classify_marks_link_scoped() {
 #[skuld::test]
 fn classify_sorts_queries_from_informational() {
     let body = [0u8; 32];
-    // Echo, timestamp, information and address mask replies; router advertisement and solicitation; Extended Echo
-    // (RFC 8335) request and reply; ICMPv6's query numbers; unassigned types.
-    for msg_type in [0, 9, 10, 14, 16, 18, 42, 43, 128, 139, 200] {
+    // Echo, timestamp, information, address mask and extended echo replies; router advertisement and solicitation;
+    // ICMPv6's query numbers; unassigned types.
+    for msg_type in [0, 9, 10, 14, 16, 18, 43, 128, 139, 160, 200] {
         let packet = icmp_packet(ip(HOST_V4), ip(TARGET_V4), 64, msg_type, 0, [0; 4], &body);
         assert_eq!(
             classify_icmp(&packet, tun()),
@@ -233,9 +238,9 @@ fn classify_sorts_queries_from_informational() {
             "ICMP type {msg_type}"
         );
     }
-    // Echo and node information replies, MLD, router and neighbour discovery, redirect, Extended Echo (RFC 8335)
-    // request and reply, unassigned types.
-    for msg_type in [129, 130, 133, 134, 135, 136, 137, 140, 160, 161, 255] {
+    // Echo, node information and extended echo replies, MLD, router and neighbour discovery, redirect, unassigned
+    // types.
+    for msg_type in [129, 130, 133, 134, 135, 136, 137, 140, 161, 255] {
         let packet = icmp_packet(ip(HOST_V6), ip(TARGET_V6), 64, msg_type, 0, [0; 4], &body);
         assert_eq!(
             classify_icmp(&packet, tun()),
@@ -303,15 +308,47 @@ fn classify_reads_only_whole_icmp_packets() {
     );
 }
 
+/// Packets whose length fields disagree with each other or with the buffer, past what `new_checked` refuses.
+fn inconsistent_packets() -> Vec<Vec<u8>> {
+    let v4 = echo_request(ip(HOST_V4), ip(TARGET_V4), 64, 1, 1, b"payload!");
+    let v6 = echo_request(ip(HOST_V6), ip(TARGET_V6), 64, 1, 1, b"payload!");
+    let with = |base: &Vec<u8>, at: usize, bytes: &[u8]| {
+        let mut packet = base.clone();
+        packet[at..at + bytes.len()].copy_from_slice(bytes);
+        packet
+    };
+    let total = |len: u16| len.to_be_bytes();
+    vec![
+        // IHL leaving under 8 bytes for ICMP, past the total length, and below the minimum.
+        with(&v4, 0, &[0x48]),
+        with(&v4, 0, &[0x4f]),
+        with(&v4, 0, &[0x44]),
+        // Total length inside the header, at its end, short of the ICMP header, and past the buffer.
+        with(&v4, 2, &total(19)),
+        with(&v4, 2, &total(20)),
+        with(&v4, 2, &total(27)),
+        with(&v4, 2, &total(200)),
+        // IPv6 payload length zero, short of the ICMP header, and past the buffer.
+        with(&v6, 4, &total(0)),
+        with(&v6, 4, &total(7)),
+        with(&v6, 4, &total(200)),
+    ]
+}
+
 #[skuld::test]
 fn classify_never_panics_on_any_prefix() {
-    for packet in [
+    let mut packets = vec![
         echo_request(ip(HOST_V4), ip(TARGET_V4), 64, 1, 1, b"payload!"),
         echo_request(ip(HOST_V6), ip(TARGET_V6), 64, 1, 1, b"payload!"),
-    ] {
+    ];
+    packets.extend(inconsistent_packets());
+    for packet in packets {
         for len in 0..=packet.len() {
             let _ = classify_icmp(&packet[..len], tun());
         }
+    }
+    for packet in inconsistent_packets() {
+        assert_eq!(classify_icmp(&packet, tun()), None, "{packet:02x?}");
     }
 }
 
@@ -338,7 +375,19 @@ fn remote_error_codes_follow_rfc_792_and_4443() {
         (RemoteError::AdministrativelyProhibited, (3, 13, 0), (1, 1, 0)),
         (RemoteError::TimeExceededInTransit, (11, 0, 0), (3, 0, 0)),
         (RemoteError::PacketTooBig { mtu: 1400 }, (3, 4, 1400), (2, 0, 1400)),
-        (RemoteError::ParameterProblem, (12, 0, 0), (4, 0, 0)),
+        // The pointer is IPv4's first byte of the four (RFC 792), all four in ICMPv6 (RFC 4443).
+        (
+            RemoteError::ParameterProblem { pointer: 9 },
+            (12, 0, 9 << 24),
+            (4, 0, 9),
+        ),
+        // A value past what the IPv4 field holds is sent as the largest it holds.
+        (RemoteError::PacketTooBig { mtu: 70000 }, (3, 4, 65535), (2, 0, 70000)),
+        (
+            RemoteError::ParameterProblem { pointer: 300 },
+            (12, 0, 255 << 24),
+            (4, 0, 300),
+        ),
     ];
     for (error, v4, v6) in table {
         assert_eq!(error.codes(false), v4, "{error:?} over IPv4");
@@ -348,12 +397,36 @@ fn remote_error_codes_follow_rfc_792_and_4443() {
 
 #[skuld::test]
 fn query_kind_reply_types_match_the_rfcs() {
-    assert_eq!(QueryKind::Echo.reply_type(false), 0);
-    assert_eq!(QueryKind::Echo.reply_type(true), 129);
-    assert_eq!(QueryKind::Timestamp.reply_type(false), 14);
-    assert_eq!(QueryKind::InformationRequest.reply_type(false), 16);
-    assert_eq!(QueryKind::AddressMask.reply_type(false), 18);
-    assert_eq!(QueryKind::NodeInformation.reply_type(true), 140);
+    let table = [
+        (QueryKind::Echo, Some(0), Some(129)),
+        (QueryKind::Timestamp, Some(14), None),
+        (QueryKind::InformationRequest, Some(16), None),
+        (QueryKind::AddressMask, Some(18), None),
+        (QueryKind::NodeInformation, None, Some(140)),
+        (QueryKind::ExtendedEcho, Some(43), Some(161)),
+    ];
+    for (kind, v4, v6) in table {
+        assert_eq!(kind.reply_type(false), v4, "{kind:?} over IPv4");
+        assert_eq!(kind.reply_type(true), v6, "{kind:?} over IPv6");
+    }
+}
+
+/// `QueryKind::ALL` holds every variant, each once: `position` gives each variant its index in it, and a variant added
+/// to the enum does not compile here until it has one.
+#[skuld::test]
+fn query_kind_all_holds_every_variant() {
+    fn position(kind: QueryKind) -> usize {
+        match kind {
+            QueryKind::Echo => 0,
+            QueryKind::Timestamp => 1,
+            QueryKind::InformationRequest => 2,
+            QueryKind::AddressMask => 3,
+            QueryKind::NodeInformation => 4,
+            QueryKind::ExtendedEcho => 5,
+        }
+    }
+    let positions: Vec<usize> = QueryKind::ALL.iter().map(|&kind| position(kind)).collect();
+    assert_eq!(positions, (0..=position(QueryKind::ExtendedEcho)).collect::<Vec<_>>());
 }
 
 #[skuld::test]
@@ -398,11 +471,23 @@ fn correlation_round_trips_for_each_kind() {
             },
         ),
         (QueryKind::NodeInformation, nonce, Correlation::Nonce([0xa1; 8])),
+        (
+            QueryKind::ExtendedEcho,
+            ident_seq,
+            Correlation::IdentSeq {
+                ident: 0xa1a2,
+                seq: 0xa3a4,
+            },
+        ),
     ] {
         assert_eq!(kind.correlation(&message), Some(read), "{kind:?} reads");
 
         let mut rewritten = message.clone();
-        kind.with_correlation(&mut rewritten, written);
+        assert_eq!(
+            kind.with_correlation(&mut rewritten, written),
+            Some(()),
+            "{kind:?} writes"
+        );
         assert_eq!(kind.correlation(&rewritten), Some(written), "{kind:?} round trip");
 
         let changed: Vec<usize> = (0..message.len()).filter(|&i| rewritten[i] != message[i]).collect();
@@ -417,9 +502,24 @@ fn correlation_round_trips_for_each_kind() {
         );
     }
 
-    // A message cut short of its correlation has none.
+    // A message cut short of its correlation has none, and takes none.
     assert_eq!(QueryKind::Echo.correlation(&message[..7]), None);
     assert_eq!(QueryKind::NodeInformation.correlation(&message[..15]), None);
+    let mut short = message[..7].to_vec();
+    assert_eq!(QueryKind::Echo.with_correlation(&mut short, ident_seq), None);
+    assert_eq!(short, message[..7]);
+    let mut short = message[..15].to_vec();
+    assert_eq!(QueryKind::NodeInformation.with_correlation(&mut short, nonce), None);
+    assert_eq!(short, message[..15]);
+
+    // Nor does a message take the other kind's correlation.
+    let mut rewritten = message.clone();
+    assert_eq!(QueryKind::Echo.with_correlation(&mut rewritten, nonce), None);
+    assert_eq!(
+        QueryKind::NodeInformation.with_correlation(&mut rewritten, ident_seq),
+        None
+    );
+    assert_eq!(rewritten, message);
 }
 
 // Emission ============================================================================================================
@@ -446,7 +546,7 @@ fn reply_swaps_addresses_and_recomputes_the_checksum() {
         reply_message.extend_from_slice(&echo_rest(0xbeef, 42));
         reply_message.extend_from_slice(b"reply data, longer");
 
-        let reply = build_reply(&query, &reply_message);
+        let reply = build_reply(&query, &reply_message).expect("a well-formed reply");
         assert_eq!(
             read(&reply),
             Message {
@@ -466,7 +566,7 @@ fn reply_swaps_addresses_and_recomputes_the_checksum() {
 fn error_embeds_the_original_and_checksums() {
     // IPv4: the original's header and its first 8 data bytes (RFC 792).
     let request = echo_request(ip(HOST_V4), ip(TARGET_V4), 64, 1, 2, &[0xaa; 100]);
-    let error = build_icmp_error(ip(GATEWAY_V4), &request, 3, 13, 0);
+    let error = build_icmp_error(ip(GATEWAY_V4), &request, 3, 13, 0).expect("an error about a well-formed query");
     assert_eq!(
         read(&error),
         Message {
@@ -485,14 +585,15 @@ fn error_embeds_the_original_and_checksums() {
     with_options[0] = 0x46;
     let len = with_options.len() as u16;
     with_options[2..4].copy_from_slice(&len.to_be_bytes());
-    let error = build_icmp_error(ip(GATEWAY_V4), &with_options, 3, 4, 1400);
+    let error =
+        build_icmp_error(ip(GATEWAY_V4), &with_options, 3, 4, 1400).expect("an error about a well-formed query");
     let message = read(&error);
     assert_eq!(message.rest, 1400u32.to_be_bytes());
     assert_eq!(message.body, with_options[..32]);
 
     // IPv6: the whole original when it fits in 1280 bytes...
     let request = echo_request(ip(HOST_V6), ip(TARGET_V6), 64, 1, 2, &[0xbb; 100]);
-    let error = build_icmp_error(ip(GATEWAY_V6), &request, 1, 1, 0);
+    let error = build_icmp_error(ip(GATEWAY_V6), &request, 1, 1, 0).expect("an error about a well-formed query");
     assert_eq!(
         read(&error),
         Message {
@@ -507,9 +608,78 @@ fn error_embeds_the_original_and_checksums() {
 
     // ...and as much of it as keeps the error at 1280 bytes (RFC 4443 §2.4(c)).
     let request = echo_request(ip(HOST_V6), ip(TARGET_V6), 64, 1, 2, &[0xcc; 3000]);
-    let error = build_icmp_error(ip(GATEWAY_V6), &request, 2, 0, 1400);
+    let error = build_icmp_error(ip(GATEWAY_V6), &request, 2, 0, 1400).expect("an error about a well-formed query");
     assert_eq!(error.len(), 1280);
     let message = read(&error);
     assert_eq!(message.rest, 1400u32.to_be_bytes());
     assert_eq!(message.body, request[..1280 - 48]);
+}
+
+/// A router's answer is checked before it is framed: none of these panics, and none is written.
+#[skuld::test]
+fn build_reply_refuses_a_malformed_answer() {
+    let reply = |reply_type: u8, rest: [u8; 4], body: &[u8]| {
+        let mut message = vec![reply_type, 0, 0, 0];
+        message.extend_from_slice(&rest);
+        message.extend_from_slice(body);
+        message
+    };
+    let echo = echo_request(ip(HOST_V4), ip(TARGET_V4), 64, 1, 2, b"data");
+    assert!(
+        build_reply(&echo, &reply(0, echo_rest(1, 2), b"data")).is_some(),
+        "the control"
+    );
+
+    for short in 0..8 {
+        let message = reply(0, echo_rest(1, 2), b"");
+        assert_eq!(build_reply(&echo, &message[..short]), None, "{short} bytes");
+    }
+    assert_eq!(
+        build_reply(&echo, &reply(8, echo_rest(1, 2), b"data")),
+        None,
+        "a request for a reply"
+    );
+    assert_eq!(
+        build_reply(&echo, &reply(14, echo_rest(1, 2), b"data")),
+        None,
+        "another kind's reply"
+    );
+    let huge = reply(0, echo_rest(1, 2), &vec![0; 65535 - 20 - 7]);
+    assert_eq!(build_reply(&echo, &huge), None, "past 65535 bytes");
+    assert_eq!(
+        build_reply(&echo[..10], &reply(0, echo_rest(1, 2), b"data")),
+        None,
+        "an unreadable query"
+    );
+
+    let node_information = icmp_packet(ip(HOST_V6), ip(TARGET_V6), 64, 139, 0, [0; 4], b"nonce123");
+    assert!(
+        build_reply(&node_information, &reply(140, [0; 4], b"nonce123")).is_some(),
+        "the control"
+    );
+    let cut_short = reply(140, [0; 4], b"nonce12");
+    assert_eq!(
+        build_reply(&node_information, &cut_short),
+        None,
+        "a reply cut short of its nonce"
+    );
+    assert_eq!(
+        build_reply(&node_information, &reply(129, [0; 4], b"nonce123")),
+        None,
+        "an echo reply"
+    );
+}
+
+#[skuld::test]
+fn build_icmp_error_refuses_a_source_of_the_other_family() {
+    let v4 = echo_request(ip(HOST_V4), ip(TARGET_V4), 64, 1, 2, b"data");
+    let v6 = echo_request(ip(HOST_V6), ip(TARGET_V6), 64, 1, 2, b"data");
+    assert!(build_icmp_error(ip(GATEWAY_V4), &v4, 3, 13, 0).is_some(), "the control");
+    assert_eq!(build_icmp_error(ip(GATEWAY_V6), &v4, 3, 13, 0), None);
+    assert_eq!(build_icmp_error(ip(GATEWAY_V4), &v6, 1, 1, 0), None);
+    assert_eq!(
+        build_icmp_error(ip(GATEWAY_V4), &v4[..10], 3, 13, 0),
+        None,
+        "an unreadable query"
+    );
 }
