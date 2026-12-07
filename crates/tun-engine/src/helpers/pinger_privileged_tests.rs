@@ -233,6 +233,8 @@ fn through_a_tun_standing_in_for_the_upstream<G>(behind: &Behind, engage: impl F
     let cancel = CancellationToken::new();
     let pinger = BypassPinger::new(iface_index, cancel.clone());
     rt.block_on(async {
+        #[cfg(target_os = "windows")]
+        let diag = diag::Listener::open(behind.peer.is_ipv6());
         let query = echo(behind.peer, 1, &rand::random::<[u8; 16]>());
         let (answer, ()) = tokio::join!(pinger.forward(&query), async {
             let sent = read_sent_query(&tun, &query, behind.source).await;
@@ -252,17 +254,28 @@ fn through_a_tun_standing_in_for_the_upstream<G>(behind: &Behind, engage: impl F
             "the host's identifier and sequence number, and the payload"
         );
 
+        #[cfg(target_os = "windows")]
+        diag.mark("--- error leg ---");
         let query = echo(behind.peer, 2, &rand::random::<[u8; 16]>());
         let (answer, ()) = tokio::join!(pinger.forward(&query), async {
             let sent = read_sent_query(&tun, &query, behind.source).await;
             let packet = build_icmp_error(behind.router, &sent.frame, behind.time_exceeded, 0, 0)
                 .expect("HARNESS: frame the Time Exceeded");
+            eprintln!("[DIAG] the query as sent: {}", diag::frame(&sent.frame));
+            eprintln!("[DIAG] the Time Exceeded written: {}", diag::frame(&packet));
             tun.send(&packet)
                 .await
                 .expect("HARNESS: write the Time Exceeded into the TUN");
         });
+        let answer = answer.expect("the pinger must send the echo and hear back");
+        eprintln!("[DIAG] the pinger answered {answer:?}");
+        #[cfg(target_os = "windows")]
+        {
+            diag.finish().await;
+            diag::firewall(&alias, behind.router);
+        }
         assert_eq!(
-            answer.expect("the pinger must send the echo and hear back"),
+            answer,
             IcmpAnswer::Relayed {
                 from: behind.router,
                 error: RemoteError::TimeExceededInTransit
@@ -272,6 +285,169 @@ fn through_a_tun_standing_in_for_the_upstream<G>(behind: &Behind, engage: impl F
     });
     cancel.cancel();
     drop(held);
+}
+
+/// DIAG (temporary): what reaches the host when the router's Time Exceeded does not reach the pinger.
+mod diag {
+    use smoltcp::wire::{Icmpv4Packet, Icmpv6Packet, Ipv4Packet, Ipv6Packet};
+
+    /// `packet` in hex, with whether its IPv4 header and ICMP checksums verify.
+    pub(super) fn frame(packet: &[u8]) -> String {
+        let hex: String = packet.iter().map(|b| format!("{b:02x}")).collect();
+        let checks = match packet.first().map(|b| b >> 4) {
+            Some(4) => Ipv4Packet::new_checked(packet).map_or("bad IPv4 header".to_string(), |ip| {
+                let icmp = Icmpv4Packet::new_checked(ip.payload()).map(|icmp| icmp.verify_checksum());
+                format!(
+                    "ip_checksum_ok={} icmp_checksum_ok={icmp:?} ttl={} {} -> {}",
+                    ip.verify_checksum(),
+                    ip.hop_limit(),
+                    ip.src_addr(),
+                    ip.dst_addr()
+                )
+            }),
+            Some(6) => Ipv6Packet::new_checked(packet).map_or("bad IPv6 header".to_string(), |ip| {
+                let (src, dst) = (ip.src_addr(), ip.dst_addr());
+                let icmp = Icmpv6Packet::new_checked(ip.payload()).map(|icmp| icmp.verify_checksum(&src, &dst));
+                format!(
+                    "icmpv6_checksum_ok={icmp:?} hop_limit={} {src} -> {dst}",
+                    ip.hop_limit()
+                )
+            }),
+            other => format!("not IP: version {other:?}"),
+        };
+        format!("{checks} len={} {hex}", packet.len())
+    }
+
+    #[cfg(target_os = "windows")]
+    pub(super) use windows::{firewall, Listener};
+
+    #[cfg(target_os = "windows")]
+    mod windows {
+        use std::net::IpAddr;
+        use std::process::Command;
+        use std::sync::{Arc, Mutex};
+
+        use socket2::{Domain, Protocol, Socket, Type};
+        use tokio::io::Interest;
+        use tokio_util::sync::CancellationToken;
+
+        use crate::helpers::pinger::{lock, platform, received_message};
+
+        /// A second raw socket of one family: bound to no interface and no address, filtering nothing, recording every
+        /// datagram it receives with its source, ICMP type and code, and IP_PKTINFO interface.
+        pub(in super::super) struct Listener {
+            log: Arc<Mutex<Vec<String>>>,
+            stop: CancellationToken,
+            reader: tokio::task::JoinHandle<()>,
+        }
+
+        impl Listener {
+            pub(in super::super) fn open(v6: bool) -> Self {
+                let socket = if v6 {
+                    Socket::new(Domain::IPV6, Type::RAW, Some(Protocol::ICMPV6))
+                } else {
+                    Socket::new(Domain::IPV4, Type::RAW, Some(Protocol::ICMPV4))
+                }
+                .expect("DIAG: raw socket");
+                platform::bind_local(&socket, v6).expect("DIAG: bind the unspecified address");
+                let arrival = platform::ArrivalReader::enable(&socket, v6).expect("DIAG: enable PKTINFO");
+                socket.set_nonblocking(true).expect("DIAG: nonblocking");
+                let socket = tokio::net::UdpSocket::from_std(socket.into()).expect("DIAG: register the socket");
+                let log = Arc::new(Mutex::new(Vec::new()));
+                let stop = CancellationToken::new();
+                let reader = tokio::spawn({
+                    let (log, stop) = (log.clone(), stop.clone());
+                    async move {
+                        let mut buf = vec![0u8; 1 << 16];
+                        loop {
+                            let received = tokio::select! {
+                                _ = stop.cancelled() => return,
+                                received = socket.async_io(Interest::READABLE, || arrival.recv(&socket, &mut buf)) => received,
+                            };
+                            let received = match received {
+                                Ok(received) => received,
+                                Err(error) => {
+                                    lock(&log).push(format!("receive failed: {error}"));
+                                    return;
+                                }
+                            };
+                            let type_code = received_message(v6, &buf[..received.len])
+                                .and_then(|m| Some((*m.first()?, *m.get(1)?)));
+                            lock(&log).push(format!(
+                                "from={:?} pktinfo_index={:?} len={} type_code={type_code:?}",
+                                received.from, received.arrival, received.len
+                            ));
+                        }
+                    }
+                });
+                Self { log, stop, reader }
+            }
+
+            pub(in super::super) fn mark(&self, line: &str) {
+                lock(&self.log).push(line.to_string());
+            }
+
+            /// Stops the reader and prints what it recorded.
+            pub(in super::super) async fn finish(self) {
+                self.stop.cancel();
+                self.reader.await.expect("DIAG: the listener's reader");
+                let log = lock(&self.log);
+                eprintln!("[DIAG] the unfiltered raw socket recorded {} lines:", log.len());
+                for line in log.iter() {
+                    eprintln!("[DIAG]   {line}");
+                }
+            }
+        }
+
+        /// Prints the firewall's profiles, the TUN's network category, the inbound ICMP rules, and WFP's net events
+        /// involving `router`.
+        pub(in super::super) fn firewall(alias: &str, router: IpAddr) {
+            let script = format!(
+                r#"
+Get-NetFirewallProfile | Format-Table Name,Enabled,DefaultInboundAction,DefaultOutboundAction,AllowLocalFirewallRules -AutoSize | Out-String -Width 300
+Get-NetConnectionProfile -InterfaceAlias '{alias}' -ErrorAction SilentlyContinue | Format-List Name,InterfaceAlias,InterfaceIndex,NetworkCategory | Out-String -Width 300
+Get-NetFirewallPortFilter -All | Where-Object {{ $_.Protocol -match 'ICMP' }} | ForEach-Object {{
+  $pf = $_
+  $rule = $pf | Get-NetFirewallRule
+  if ($rule.Direction -eq 'Inbound') {{
+    $app = $rule | Get-NetFirewallApplicationFilter
+    '{{0}} | enabled={{1}} | {{2}} | profile={{3}} | {{4}} type={{5}} | program={{6}}' -f $rule.DisplayName, $rule.Enabled, $rule.Action, $rule.Profile, $pf.Protocol, ($pf.IcmpType -join ','), $app.Program
+  }}
+}}
+"#
+            );
+            match crate::test_utils::ps_capture(&script) {
+                Ok(out) => eprintln!("[DIAG] firewall:\n{out}"),
+                Err(error) => eprintln!("[DIAG] firewall query failed: {error}"),
+            }
+            let dir = tempfile::tempdir().expect("DIAG: tempdir");
+            let commands = [
+                vec!["wfp".to_string(), "show".into(), "options".into(), "netevents".into()],
+                vec![
+                    "wfp".to_string(),
+                    "show".into(),
+                    "netevents".into(),
+                    "file=netevents.xml".into(),
+                    format!("remoteaddr={router}"),
+                    "timewindow=300".into(),
+                ],
+            ];
+            for args in commands {
+                match Command::new("netsh").args(&args).current_dir(dir.path()).output() {
+                    Ok(out) => eprintln!(
+                        "[DIAG] netsh {}: {}",
+                        args.join(" "),
+                        crate::test_utils::describe_output(&out)
+                    ),
+                    Err(error) => eprintln!("[DIAG] netsh {} failed to start: {error}", args.join(" ")),
+                }
+            }
+            match std::fs::read_to_string(dir.path().join("netevents.xml")) {
+                Ok(xml) => eprintln!("[DIAG] WFP net events with {router}:\n{xml}"),
+                Err(error) => eprintln!("[DIAG] no netevents.xml: {error}"),
+            }
+        }
+    }
 }
 
 /// A query as the pinger's kernel wrote it into the TUN.

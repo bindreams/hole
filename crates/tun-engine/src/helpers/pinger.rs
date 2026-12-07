@@ -225,15 +225,24 @@ impl RawSocket {
     /// Hands `buf`'s datagram to the queries if it arrived on the upstream interface. The socket, bound to no address,
     /// hears every interface: Hole's own TUN carries ICMP the engine wrote, with the host's correlations.
     fn take(&self, received: &Received, buf: &[u8]) {
+        let diag_v6 = lock(&self.in_flight).v6;
+        let type_code = received_message(diag_v6, &buf[..received.len]).and_then(|m| Some((*m.first()?, *m.get(1)?)));
+        tracing::debug!(from = ?received.from, arrival = ?received.arrival, upstream = self.iface_index,
+            len = received.len, ?type_code, "DIAG pinger received a datagram");
         if received.arrival != Some(self.iface_index) {
+            tracing::debug!(arrival = ?received.arrival, upstream = self.iface_index,
+                "DIAG pinger dropped: no arrival interface, or not the upstream");
             return;
         }
         let Some(from) = received.from else {
+            tracing::debug!("DIAG pinger dropped: no source address");
             return;
         };
         let mut in_flight = lock(&self.in_flight);
         if let Some(message) = received_message(in_flight.v6, &buf[..received.len]) {
             in_flight.deliver(from, message);
+        } else {
+            tracing::debug!("DIAG pinger dropped: no ICMP message past the IP header");
         }
     }
 }
@@ -415,6 +424,7 @@ impl InFlight {
     /// Anything else, other programs' ICMP among it, is ignored.
     fn deliver(&mut self, from: IpAddr, message: &[u8]) {
         if message.len() < ICMP_HEADER {
+            tracing::debug!(len = message.len(), "DIAG pinger dropped: shorter than an ICMP header");
             return;
         }
         let icmp_type = message[0];
@@ -423,18 +433,33 @@ impl InFlight {
             return;
         }
         let Some(query) = embedded_query(self.v6, &message[ICMP_HEADER..]) else {
+            tracing::debug!(icmp_type, embedded = ?&message[ICMP_HEADER..message.len().min(ICMP_HEADER + 48)],
+                "DIAG pinger dropped: no ICMP query embedded");
             return;
         };
         let extra = u32::from_be_bytes([message[4], message[5], message[6], message[7]]);
         let Some(error) = RouterError::read(self.v6, icmp_type, message[1], extra, query.message_at) else {
+            tracing::debug!(icmp_type, code = message[1], "DIAG pinger dropped: not an error type");
             return;
         };
         let Some(kind) = QueryKind::from_type(query.message[0], self.v6) else {
+            tracing::debug!(
+                embedded_type = query.message[0],
+                "DIAG pinger dropped: embedded message is no query"
+            );
             return;
         };
+        let wanted = kind.correlation(query.message);
+        let table: Vec<_> = self
+            .entries
+            .iter()
+            .map(|(tag, e)| (*tag, e.kind, e.dst, e.sent))
+            .collect();
         let Some(entry) = self.entry(query.dst, kind, query.message) else {
+            tracing::debug!(dst = %query.dst, ?kind, ?wanted, ?table, "DIAG pinger dropped: error matches no query");
             return;
         };
+        tracing::debug!(?error, "DIAG pinger matched an error to its query");
         if let Some(answer) = error.answer(from) {
             entry.complete(answer);
         }
@@ -445,8 +470,10 @@ impl InFlight {
             .entry(from, kind, message)
             .filter(|entry| entry.copied.as_deref() == kind.copied_by_reply(message))
         else {
+            tracing::debug!(%from, ?kind, "DIAG pinger dropped: reply matches no query");
             return;
         };
+        tracing::debug!(%from, ?kind, "DIAG pinger matched a reply to its query");
         let mut reply = message.to_vec();
         if kind.with_correlation(&mut reply, entry.original).is_some() {
             entry.complete(IcmpAnswer::Reply { message: reply });
