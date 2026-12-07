@@ -410,11 +410,15 @@ fn remote_error_codes_follow_rfc_792_and_4443() {
         ),
     ];
     for (error, v4, v6) in table {
-        assert_eq!(error.codes(false, 9), v4, "{error:?} over IPv4");
-        assert_eq!(error.codes(true, 6), v6, "{error:?} over IPv6");
+        assert_eq!(error.codes(false, 9, 0), v4, "{error:?} over IPv4");
+        assert_eq!(error.codes(true, 6, 0), v6, "{error:?} over IPv6");
     }
     // Behind a Hop-by-Hop header, the field naming ICMPv6 is that header's own.
-    assert_eq!(RemoteError::ProtocolUnreachable.codes(true, 40), (4, 1, 40));
+    assert_eq!(RemoteError::ProtocolUnreachable.codes(true, 40, 48), (4, 1, 40));
+    // The pointer moves past the query's IP headers, and only then is clamped to what the field holds.
+    let pointer = |pointer| RemoteError::ParameterProblem { pointer };
+    assert_eq!(pointer(250).codes(false, 9, 20), (12, 0, 255 << 24));
+    assert_eq!(pointer(u32::MAX).codes(true, 6, 40), (4, 0, u32::MAX));
 }
 
 #[skuld::test]
@@ -890,5 +894,47 @@ fn a_relayed_error_from_an_address_that_names_no_host_writes_nothing() {
             error: RemoteError::HostUnreachable,
         };
         assert_eq!(relayed.into_packet(&query, none, tun()), None, "{from}");
+    }
+}
+
+/// A Parameter Problem's pointer counts from the query's ICMP message: the error points at the same byte of the query
+/// it embeds, past whatever IP headers the query carries.
+#[skuld::test]
+fn a_parameter_problem_points_into_the_embedded_query_past_its_headers() {
+    let v4 = echo_request(ip(HOST_V4), ip(TARGET_V4), 64, 0xabcd, 2, b"data");
+    let mut v4_options = v4[..20].to_vec();
+    v4_options.extend_from_slice(&[1, 1, 1, 0]); // three No Operations and an End of Options List
+    v4_options.extend_from_slice(&v4[20..]);
+    let len = v4_options.len() as u16;
+    let mut header = Ipv4Packet::new_unchecked(&mut v4_options);
+    header.set_header_len(24);
+    header.set_total_len(len);
+    header.fill_checksum();
+    let v6 = echo_request(ip(HOST_V6), ip(TARGET_V6), 64, 0xabcd, 2, b"data");
+    let v6_behind = behind(&[hop_by_hop(), destination_options()], &v6);
+
+    for (query, message_at, router) in [
+        (v4, 20, "192.0.2.1"),
+        (v4_options, 24, "192.0.2.1"),
+        (v6, 40, "2001:db8::1"),
+        (v6_behind, 56, "2001:db8::1"),
+    ] {
+        let packet = IcmpAnswer::Relayed {
+            from: ip(router),
+            error: RemoteError::ParameterProblem { pointer: 4 },
+        }
+        .into_packet(&query, gateways(None, None), tun())
+        .expect("a relayed error is written");
+        let message = read(&packet);
+        let pointer = if router.contains(':') {
+            u32::from_be_bytes(message.rest) as usize
+        } else {
+            usize::from(message.rest[0])
+        };
+        assert_eq!(pointer, message_at + 4, "{message_at}-byte headers");
+        assert_eq!(
+            message.body[pointer], 0xab,
+            "{message_at}-byte headers: the identifier's first byte"
+        );
     }
 }

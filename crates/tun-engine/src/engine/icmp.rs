@@ -86,7 +86,9 @@ pub enum RemoteError {
     PacketTooBig {
         mtu: u32,
     },
-    /// The problem is at byte `pointer` of the query. IPv4 carries 8 bits of it; a larger value is sent as 255.
+    /// The problem is at byte `pointer` of the query's ICMP message ([`IcmpQuery::message`]). The engine adds the
+    /// length of the query's IP headers, IPv4 options and IPv6 extension headers included, so the error points into
+    /// the query it embeds. IPv4 carries 8 bits of the sum; a larger value is sent as 255.
     ParameterProblem {
         pointer: u32,
     },
@@ -209,7 +211,7 @@ impl IcmpAnswer {
                 if !is_one_host(from, tun_ipv4) {
                     return None;
                 }
-                let (icmp_type, code, extra) = error.codes(v6, query.protocol_named_at as u32);
+                let (icmp_type, code, extra) = error.codes(v6, query.protocol_named_at as u32, query.message_at as u32);
                 build_icmp_error(from, query_packet, icmp_type, code, extra)
             }
             IcmpAnswer::Silence => None,
@@ -258,8 +260,8 @@ impl Refusal {
 
 impl RemoteError {
     /// The ICMP (`v6 == false`) or ICMPv6 type, code, and the header's four type-specific bytes, about a query whose
-    /// field naming its protocol sits at `protocol_named_at`.
-    pub(crate) fn codes(self, v6: bool, protocol_named_at: u32) -> (u8, u8, u32) {
+    /// field naming its protocol sits at `protocol_named_at` and whose ICMP message starts at `message_at`.
+    pub(crate) fn codes(self, v6: bool, protocol_named_at: u32, message_at: u32) -> (u8, u8, u32) {
         match self {
             RemoteError::NetUnreachable => {
                 if v6 {
@@ -314,6 +316,7 @@ impl RemoteError {
             }
             // IPv4 carries the pointer in the first byte of the four (RFC 792).
             RemoteError::ParameterProblem { pointer } => {
+                let pointer = pointer.saturating_add(message_at);
                 if v6 {
                     (4, 0, pointer)
                 } else {
@@ -431,6 +434,8 @@ struct IcmpMessage<'a> {
     icmp: &'a [u8],
     /// Where the field naming ICMP sits: IPv4's protocol field, or the Next Header field ending the IPv6 chain.
     protocol_named_at: usize,
+    /// Where the ICMP message starts: past the IP headers, IPv4 options and IPv6 extension headers included.
+    message_at: usize,
     /// The packet's length as its IP header declares it.
     ip_len: usize,
     /// How much of the packet an error about it embeds, at most.
@@ -485,6 +490,7 @@ fn read_icmp(packet: &[u8]) -> Option<IcmpMessage<'_>> {
         ttl,
         icmp,
         protocol_named_at,
+        message_at: header_len,
         ip_len: header_len + icmp.len(),
         embed_len,
     })
