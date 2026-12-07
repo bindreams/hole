@@ -434,13 +434,6 @@ impl LiveTun {
 // Platform device + route setup =======================================================================================
 
 #[cfg(target_os = "windows")]
-fn open_windows_device(name: &str, addr: &str, netmask: &str) -> tun::AsyncDevice {
-    let mut cfg = tun::Configuration::default();
-    cfg.tun_name(name).mtu(1500).up().address(addr).netmask(netmask);
-    tun::create_as_async(&cfg).unwrap_or_else(|e| panic!("HARNESS: create_as_async({name}) failed: {e}"))
-}
-
-#[cfg(target_os = "windows")]
 fn print_diagnostics(name1: &str, name2: &str) {
     eprintln!("[live_tun_permit] device1={name1} device2={name2}");
     if let Ok(out) = Command::new("route").args(["print", "-4"]).output() {
@@ -458,12 +451,12 @@ fn print_diagnostics(name1: &str, name2: &str) {
 /// collide with a bridge's adapter running on the box.
 #[cfg(target_os = "windows")]
 fn open_pair() -> (LiveTun, LiveTun, OwnedRoute) {
-    crate::device::wintun::ensure_loaded().expect("HARNESS: ensure_loaded (wintun.dll)");
+    use crate::test_utils::adapter_cleanup::open_adapter;
 
     let name1 = "permit-test-tun-a".to_string();
     let name2 = "permit-test-tun-b".to_string();
-    let dev1 = open_windows_device(&name1, DEV1_ADDR, "255.255.255.0");
-    let dev2 = open_windows_device(&name2, "10.255.252.1", "255.255.255.0");
+    let dev1 = open_adapter(&name1, DEV1_ADDR, "255.255.255.0");
+    let dev2 = open_adapter(&name2, "10.255.252.1", "255.255.255.0");
 
     print_diagnostics(&name1, &name2);
     // Ownership BEFORE verification: `assert_wins_for` panics on a

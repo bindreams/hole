@@ -186,8 +186,12 @@ fn engage_cover_naming_another_tun(rt: &tokio::runtime::Runtime, what: &'static 
     use crate::routing::failclosed::{engage_lockdown, CoverLock, SystemLuidResolver};
     use crate::test_utils::{EscapeGuard, RecordSpec};
 
-    let remove = RemoveAdapter("pinger-permit-tun");
-    let (permitted_tun, permitted_alias) = open_tun(rt, "pinger-permit-tun", "10.255.236.1/24", None);
+    use crate::test_utils::adapter_cleanup::open_adapter;
+
+    // A plain adapter: `Device::build` would request the GUID the reply TUN already holds.
+    let permitted_alias = "pinger-permit-tun";
+    let remove = RemoveAdapter(permitted_alias);
+    let permitted_tun = rt.block_on(async { open_adapter(permitted_alias, "10.255.236.1", "255.255.255.0") });
     let escape = EscapeGuard::with_temp_dir(&RecordSpec {
         file_name: "hole-pinger-privileged-reply-cover.txt",
         what,
@@ -196,7 +200,7 @@ fn engage_cover_naming_another_tun(rt: &tokio::runtime::Runtime, what: &'static 
     let cover = engage_lockdown(
         &CoverLock::acquire(escape.state_dir()),
         "1.1.1.1".parse().expect("literal"),
-        &permitted_alias,
+        permitted_alias,
         &SystemLuidResolver,
         &[this_binary],
         None,
@@ -210,11 +214,10 @@ fn engage_cover_naming_another_tun(rt: &tokio::runtime::Runtime, what: &'static 
 /// The test reads each query the pinger sends off the TUN and writes the network's answer back in: an echo reply from
 /// the peer, then for a second query a Time Exceeded from the router embedding it.
 ///
-/// The reply completing the query shows the pinger read the upstream TUN as the reply's arrival interface. That the
-/// pinger drops what arrives on another interface, and that the kernel reports another interface's index for it, the
-/// unprivileged `only_what_arrives_on_the_upstream_interface_reaches_the_queries` and
-/// `the_arrival_interface_is_read_from_the_kernel` show: a second TUN here would be a second adapter with Hole's GUID,
-/// which Wintun refuses to create while the first is up.
+/// The reply completing the query shows the pinger read the upstream TUN as the reply's arrival interface. A decoy on
+/// another interface would add nothing: the pinger dropping what arrives elsewhere, and the kernel reporting where a
+/// datagram arrived, are shown by the unprivileged
+/// `only_what_arrives_on_the_upstream_interface_reaches_the_queries` and `the_arrival_interface_is_read_from_the_kernel`.
 fn through_a_tun_standing_in_for_the_upstream<G>(behind: &Behind, engage: impl FnOnce(&tokio::runtime::Runtime) -> G) {
     let rt = runtime();
     let _remove = RemoveAdapter("pinger-reply-tun");
