@@ -520,3 +520,7 @@ fn frame(
 #[cfg(test)]
 #[path = "icmp_tests.rs"]
 mod icmp_tests;
+
+#[cfg(test)]
+#[path = "icmp_policy_tests.rs"]
+mod icmp_policy_tests;
