@@ -1,10 +1,12 @@
 use lru::LruCache;
 use std::net::SocketAddr;
 use std::num::NonZeroUsize;
-use std::time::Instant;
+// tokio's clock, so tests can pause it; it reads the system clock outside a runtime and in builds without `test-util`.
+use tokio::time::Instant;
 
 const BLOCK_LOG_LRU_CAPACITY: usize = 1024;
-const SUPPRESS_DURATION: std::time::Duration = std::time::Duration::from_secs(1);
+/// How long a key's repeats stay unlogged after it is logged.
+pub(crate) const SUPPRESS_DURATION: std::time::Duration = std::time::Duration::from_secs(1);
 
 type BlockKey = (u32, SocketAddr);
 

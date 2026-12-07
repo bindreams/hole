@@ -24,6 +24,7 @@ use tun_engine::helpers::{BypassPinger, PingerError};
 
 use crate::dns::connector::DirectConnector;
 use crate::dns::forwarder::DnsForwarder;
+use crate::drop_sink::block_log::SUPPRESS_DURATION;
 use crate::drop_sink::LoggingDropSink;
 use crate::endpoint::{InterfaceEndpoint, LocalDnsEndpoint, Socks5Endpoint};
 use crate::filter::rules::RuleSet;
@@ -452,9 +453,11 @@ fn ipv6_bypass_unreachable_warn_is_one_shot() {
 }
 
 #[skuld::test]
-fn logging_drop_sink_rate_limits_rule_block_logs() {
-    // One BlockLog window, keyed on (rule_index, dst), covers all three
-    // reasons — so a repeat of any of them under the same key is silent.
+async fn logging_drop_sink_rate_limits_rule_block_logs() {
+    // One BlockLog window, keyed on (rule_index, dst), covers every
+    // reason — so a repeat of any of them under the same key is silent.
+    // The paused clock keeps the repeats inside the window.
+    tokio::time::pause();
     let (log, _guard) = capture(LevelFilter::DEBUG);
     let drops = LoggingDropSink::new();
     let dst = v4("1.2.3.4", 80);
@@ -466,12 +469,14 @@ fn logging_drop_sink_rate_limits_rule_block_logs() {
     drops.udp_proxy_unavailable(7, dst, Some("v2ray-plugin"));
     // A different rule index is a different key, so this one still lands.
     drops.rule_block_udp(8, dst);
+    tokio::time::advance(SUPPRESS_DURATION).await;
+    drops.rule_block_tcp(7, dst, Some("example.com"));
 
     let log = log.snapshot_string();
     assert_eq!(
         log.matches("blocked example.com").count(),
-        1,
-        "eight identical blocks, one line:\n{log}"
+        2,
+        "eight identical blocks, one line; then the window expires:\n{log}"
     );
     assert_eq!(
         log.matches("UDP proxy unavailable").count(),
@@ -486,8 +491,10 @@ fn logging_drop_sink_rate_limits_rule_block_logs() {
 }
 
 #[skuld::test]
-fn bypass_icmp_failures_log_once_per_window_per_destination() {
-    // One BlockLog window, keyed on (rule_index, dst), as the ICMP drop records are.
+async fn bypass_icmp_failures_log_once_per_window_per_destination() {
+    // One BlockLog window, keyed on (rule_index, dst), as the ICMP drop records are. The paused clock keeps the burst
+    // inside the window however slowly the test runs.
+    tokio::time::pause();
     let (log, _guard) = capture(LevelFilter::WARN);
     let drops = LoggingDropSink::new();
     let stopped = || io::Error::other(PingerError::ReaderStopped);
@@ -496,25 +503,24 @@ fn bypass_icmp_failures_log_once_per_window_per_destination() {
         drops.bypass_icmp_failed(3, ip("198.51.100.7"), &stopped());
     }
     drops.bypass_icmp_failed(3, ip("198.51.100.8"), &stopped());
+    tokio::time::advance(SUPPRESS_DURATION).await;
+    drops.bypass_icmp_failed(3, ip("198.51.100.7"), &stopped());
 
     let log = log.snapshot_string();
     assert_eq!(
         log.matches(" WARN ").count(),
-        2,
-        "one line per destination:
-{log}"
+        3,
+        "one line per destination per window:\n{log}"
     );
     assert_eq!(
         log.matches("198.51.100.7").count(),
-        1,
-        "eight failures, one line:
-{log}"
+        2,
+        "eight failures, one line; then the window expires:\n{log}"
     );
     assert_eq!(
         log.matches("198.51.100.8").count(),
         1,
-        "another destination still logs:
-{log}"
+        "another destination still logs:\n{log}"
     );
 }
 
@@ -562,13 +568,9 @@ fn pinger_error_policy_lives_on_the_type_not_at_call_sites() {
     let offenders = crate::reconciler::reconciler_tests::decisions_outside(&[], "PingerError::");
     assert!(
         offenders.is_empty(),
-        "per-variant PingerError policy decided in the bridge:
-  {}
+        "per-variant PingerError policy decided in the bridge:\n  {}\n\
          Add a method to `PingerError` (one exhaustive match, in tun-engine) and ask it here instead.",
-        offenders.join(
-            "
-  "
-        )
+        offenders.join("\n  ")
     );
 }
 
