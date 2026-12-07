@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/tls"
 	"io"
+	"math"
 	"net/http"
 	"sync"
 	"time"
@@ -112,30 +113,33 @@ func QueryRecord(domain string, server string) ([]byte, error) {
 	mutex.Unlock()
 
 	newError("Trying to query ECH config for domain: ", domain, " with ECH server: ", server).AtDebug().WriteToLog()
-	record, ttl, err := dohQuery(server, domain)
+	answer, err := dohQuery(server, domain)
 	if err != nil {
 		return []byte{}, err
 	}
 
-	if ttl < 600 {
-		ttl = 600
-	}
-
 	mutex.Lock()
 	defer mutex.Unlock()
-	rec.record = record
-	rec.expire = time.Now().Add(time.Second * time.Duration(ttl))
+	rec.record = answer.config
+	rec.expire = time.Now().Add(answer.ttl)
 	dnsCache[domain] = rec
-	return record, nil
+	return answer.config, nil
 }
 
-func dohQuery(server string, domain string) ([]byte, uint32, error) {
+// echAnswer is what a DoH answer says about a domain's ECH config: the config, or
+// none (empty config), and how long that holds. A zero ttl must not be cached.
+type echAnswer struct {
+	config []byte
+	ttl    time.Duration
+}
+
+func dohQuery(server string, domain string) (echAnswer, error) {
 	m := new(dns.Msg)
 	m.SetQuestion(dns.Fqdn(domain), dns.TypeHTTPS)
 	m.Id = 0
 	msg, err := m.Pack()
 	if err != nil {
-		return []byte{}, 0, err
+		return echAnswer{}, err
 	}
 	tr := &http.Transport{
 		IdleConnTimeout:   90 * time.Second,
@@ -158,37 +162,90 @@ func dohQuery(server string, domain string) ([]byte, uint32, error) {
 	}
 	req, err := http.NewRequest("POST", server, bytes.NewReader(msg))
 	if err != nil {
-		return []byte{}, 0, err
+		return echAnswer{}, err
 	}
 	req.Header.Set("Content-Type", "application/dns-message")
 	resp, err := client.Do(req)
 	if err != nil {
-		return []byte{}, 0, err
+		return echAnswer{}, err
 	}
 	defer resp.Body.Close()
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return []byte{}, 0, err
+		return echAnswer{}, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return []byte{}, 0, newError("query failed with response code:", resp.StatusCode)
+		return echAnswer{}, newError("query failed with response code:", resp.StatusCode)
 	}
 	respMsg := new(dns.Msg)
-	err = respMsg.Unpack(respBody)
-	if err != nil {
-		return []byte{}, 0, err
+	if err := respMsg.Unpack(respBody); err != nil {
+		return echAnswer{}, err
 	}
-	if len(respMsg.Answer) > 0 {
-		for _, answer := range respMsg.Answer {
-			if https, ok := answer.(*dns.HTTPS); ok && https.Hdr.Name == dns.Fqdn(domain) {
-				for _, v := range https.Value {
-					if echConfig, ok := v.(*dns.SVCBECHConfig); ok {
-						newError(context.Background(), "Get ECH config:", echConfig.String(), " TTL:", respMsg.Answer[0].Header().Ttl).AtDebug().WriteToLog()
-						return echConfig.ECH, answer.Header().Ttl, nil
-					}
-				}
+	answer, err := parseECHAnswer(respMsg, domain)
+	if err != nil {
+		return echAnswer{}, err
+	}
+	newError("ECH answer for ", domain, ": config of ", len(answer.config), " bytes, TTL ", answer.ttl).AtDebug().WriteToLog()
+	return answer, nil
+}
+
+// parseECHAnswer reads an HTTPS-query response for domain. It follows CNAMEs, and
+// the TTL is the minimum over every record used. With no HTTPS record at the end
+// of the chain, the TTL is the negative TTL of RFC 2308 §5, from the authority
+// SOA; with no SOA the answer is not cacheable. Any Rcode other than NOERROR and
+// NXDOMAIN is a failed lookup, not an answer.
+func parseECHAnswer(msg *dns.Msg, domain string) (echAnswer, error) {
+	if msg.Rcode != dns.RcodeSuccess && msg.Rcode != dns.RcodeNameError {
+		return echAnswer{}, newError("ECH query failed with rcode ", dns.RcodeToString[msg.Rcode])
+	}
+
+	name := dns.CanonicalName(domain)
+	ttl := uint32(math.MaxUint32)
+	visited := map[string]bool{}
+	for !visited[name] {
+		visited[name] = true
+		next := ""
+		for _, rr := range msg.Answer {
+			if cname, ok := rr.(*dns.CNAME); ok && dns.CanonicalName(cname.Hdr.Name) == name {
+				ttl = min(ttl, cname.Hdr.Ttl)
+				next = dns.CanonicalName(cname.Target)
+				break
+			}
+		}
+		if next == "" {
+			break
+		}
+		name = next
+	}
+
+	var best *dns.SVCBECHConfig
+	var bestPriority uint16
+	haveHTTPS := false
+	for _, rr := range msg.Answer {
+		https, ok := rr.(*dns.HTTPS)
+		if !ok || dns.CanonicalName(https.Hdr.Name) != name || https.Priority == 0 {
+			continue
+		}
+		haveHTTPS = true
+		ttl = min(ttl, https.Hdr.Ttl)
+		for _, v := range https.Value {
+			if ech, ok := v.(*dns.SVCBECHConfig); ok && (best == nil || https.Priority < bestPriority) {
+				best, bestPriority = ech, https.Priority
 			}
 		}
 	}
-	return []byte{}, 0, newError("no ech record found")
+	if best != nil {
+		return echAnswer{config: best.ECH, ttl: time.Duration(ttl) * time.Second}, nil
+	}
+	if haveHTTPS {
+		return echAnswer{ttl: time.Duration(ttl) * time.Second}, nil
+	}
+
+	for _, rr := range msg.Ns {
+		if soa, ok := rr.(*dns.SOA); ok {
+			ttl = min(ttl, soa.Hdr.Ttl, soa.Minttl)
+			return echAnswer{ttl: time.Duration(ttl) * time.Second}, nil
+		}
+	}
+	return echAnswer{}, nil
 }
