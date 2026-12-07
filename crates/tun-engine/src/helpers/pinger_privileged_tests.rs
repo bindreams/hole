@@ -216,8 +216,9 @@ fn engage_cover_naming_another_tun(rt: &tokio::runtime::Runtime, what: &'static 
 /// The test reads each query the pinger sends off the TUN and writes the network's answer back in: an echo reply from
 /// the peer, then for a second query a Time Exceeded from the router embedding it.
 ///
-/// Before the reply, a decoy TUN delivers the router's error about the same query, as Hole's own TUN delivers what the
-/// engine writes: the pinger's socket hears it, and must not take it.
+/// Before the reply, a decoy TUN delivers the router's error about the same query, and the test's own raw socket shows
+/// the kernel reports the decoy as its arrival interface. The reply then completing the query shows the pinger read the
+/// upstream TUN as the reply's arrival interface. Whether the pinger drops the decoy is the unprivileged tests' to show.
 fn through_a_tun_standing_in_for_the_upstream<G>(behind: &Behind, engage: impl FnOnce(&tokio::runtime::Runtime) -> G) {
     let rt = runtime();
     let _remove = RemoveAdapter("pinger-reply-tun");
@@ -262,7 +263,7 @@ fn through_a_tun_standing_in_for_the_upstream<G>(behind: &Behind, engage: impl F
         });
         let answer = answer.expect("the pinger must send the echo and hear back");
         let IcmpAnswer::Reply { message } = answer else {
-            panic!("the peer's reply must reach the pinger, got {answer:?}");
+            panic!("the peer's reply, read as arriving on the upstream TUN, must answer the query, got {answer:?}");
         };
         assert_eq!(message[0], behind.echo_reply, "an echo reply");
         assert_eq!(
@@ -303,9 +304,8 @@ fn icmp_message_of(packet: &[u8]) -> &[u8] {
     &packet[header_len..]
 }
 
-/// Reads `observer`, a raw socket of its own, until `message` arrives, and returns the interface the kernel says it
-/// arrived on. A raw packet is handed to every raw socket in the one pass that delivers it, so once the observer has
-/// it, the pinger's socket has its copy queued: anything written afterwards is read after it.
+/// Reads `observer`, the test's own raw socket, until `message` arrives, and returns the interface the kernel says it
+/// arrived on.
 async fn observe(observer: &RawSocket, message: &[u8]) -> Option<u32> {
     let v6 = super::lock(&observer.in_flight).v6;
     let mut buf = vec![0u8; 1 << 16];
@@ -323,7 +323,7 @@ async fn observe(observer: &RawSocket, message: &[u8]) -> Option<u32> {
     };
     tokio::time::timeout(FRAME_BOUND, read)
         .await
-        .unwrap_or_else(|_| panic!("the decoy error did not reach a raw socket within {FRAME_BOUND:?}"))
+        .unwrap_or_else(|_| panic!("the decoy error did not reach the test's raw socket within {FRAME_BOUND:?}"))
 }
 
 /// A query as the pinger's kernel wrote it into the TUN.
