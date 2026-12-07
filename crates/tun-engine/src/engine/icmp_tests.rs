@@ -3,7 +3,9 @@ use std::net::IpAddr;
 use smoltcp::phy::ChecksumCapabilities;
 use smoltcp::wire::{Icmpv4Packet, Icmpv6Packet, IpProtocol, Ipv4Cidr, Ipv4Packet, Ipv4Repr, Ipv6Packet, Ipv6Repr};
 
-use super::super::icmp_test_support::{read, Message};
+use super::super::icmp_test_support::{
+    behind, destination_options, fragments_behind, hop_by_hop, read, routing, Extension, Message,
+};
 use super::*;
 
 const HOST_V4: &str = "10.255.0.1";
@@ -243,9 +245,16 @@ fn classify_reads_only_whole_icmp_packets() {
     later_fragment[7] = 1;
     assert_eq!(classify_icmp(&later_fragment, tun()), None, "IPv4 later fragment");
 
-    let mut hop_by_hop = v6.clone();
-    hop_by_hop[6] = 0;
-    assert_eq!(classify_icmp(&hop_by_hop, tun()), None, "IPv6 extension header");
+    let first_fragment_v6 = fragments_behind(&[], &[], &v6, 8, 1).remove(0);
+    assert_eq!(classify_icmp(&first_fragment_v6, tun()), None, "IPv6 first fragment");
+
+    let mut not_walked = v6.clone();
+    not_walked[6] = 0;
+    assert_eq!(
+        classify_icmp(&not_walked, tun()),
+        None,
+        "IPv6 Hop-by-Hop header followed by type 128"
+    );
 
     let short_v4 = icmp_packet(ip(HOST_V4), ip(TARGET_V4), 64, 8, 0, [0; 4], &[]);
     let short_v4 = &short_v4[..short_v4.len() - 1];
@@ -260,6 +269,61 @@ fn classify_reads_only_whole_icmp_packets() {
         None,
         "node information query cut short of its nonce"
     );
+}
+
+/// RFC 8200 §4: the walk passes Hop-by-Hop (first only), Destination Options and a Routing header with no segments
+/// left, in any order, and stops at any other header.
+#[skuld::test]
+fn classify_reads_icmpv6_behind_extension_headers() {
+    let echo = echo_request(ip(HOST_V6), ip(TARGET_V6), 64, 1, 1, b"payload!");
+    let message = echo[40..].to_vec();
+    let query = Some(IcmpInbound::Query(IcmpQuery {
+        src: ip(HOST_V6),
+        dst: ip(TARGET_V6),
+        ttl: 64,
+        kind: QueryKind::Echo,
+        message,
+    }));
+    let walked: [&[Extension]; 4] = [
+        &[hop_by_hop()],
+        &[destination_options(), routing(0), destination_options()],
+        &[hop_by_hop(), routing(0), destination_options()],
+        &[routing(0), destination_options(), routing(0)],
+    ];
+    for headers in walked {
+        assert_eq!(classify_icmp(&behind(headers, &echo), tun()), query, "{headers:?}");
+    }
+    let authentication: Extension = (51, vec![0, 0, 0, 0, 0, 0, 0, 0]);
+    let stopped: [&[Extension]; 4] = [
+        &[destination_options(), hop_by_hop()],
+        &[routing(1)],
+        &[authentication],
+        &[hop_by_hop(), hop_by_hop()],
+    ];
+    for headers in stopped {
+        assert_eq!(classify_icmp(&behind(headers, &echo), tun()), None, "{headers:?}");
+    }
+
+    let mld_report = icmp_packet(ip("fe80::1"), ip("ff02::16"), 1, 143, 0, [0, 0, 0, 0], &[]);
+    assert_eq!(
+        classify_icmp(&behind(&[hop_by_hop()], &mld_report), tun()),
+        Some(IcmpInbound::LinkScoped)
+    );
+}
+
+/// An extension header cut short, or longer than the packet, ends the walk with nothing.
+#[skuld::test]
+fn classify_refuses_a_truncated_extension_header() {
+    let echo = echo_request(ip(HOST_V6), ip(TARGET_V6), 64, 1, 1, b"payload!");
+    let mut long = behind(&[destination_options()], &echo);
+    long[41] = 200;
+    assert_eq!(classify_icmp(&long, tun()), None, "Hdr Ext Len past the packet");
+    let whole = behind(&[hop_by_hop()], &echo);
+    for len in 40..48 {
+        let mut cut = whole[..len].to_vec();
+        cut[4..6].copy_from_slice(&((len - 40) as u16).to_be_bytes());
+        assert_eq!(classify_icmp(&cut, tun()), None, "{} bytes of Hop-by-Hop", len - 40);
+    }
 }
 
 /// Packets whose length fields disagree with each other or with the buffer, past what `new_checked` refuses.
@@ -291,9 +355,11 @@ fn inconsistent_packets() -> Vec<Vec<u8>> {
 
 #[skuld::test]
 fn classify_never_panics_on_any_prefix() {
+    let v6 = echo_request(ip(HOST_V6), ip(TARGET_V6), 64, 1, 1, b"payload!");
     let mut packets = vec![
         echo_request(ip(HOST_V4), ip(TARGET_V4), 64, 1, 1, b"payload!"),
-        echo_request(ip(HOST_V6), ip(TARGET_V6), 64, 1, 1, b"payload!"),
+        behind(&[hop_by_hop(), routing(0), destination_options()], &v6),
+        v6,
     ];
     packets.extend(inconsistent_packets());
     for packet in packets {
@@ -344,9 +410,11 @@ fn remote_error_codes_follow_rfc_792_and_4443() {
         ),
     ];
     for (error, v4, v6) in table {
-        assert_eq!(error.codes(false), v4, "{error:?} over IPv4");
-        assert_eq!(error.codes(true), v6, "{error:?} over IPv6");
+        assert_eq!(error.codes(false, 9), v4, "{error:?} over IPv4");
+        assert_eq!(error.codes(true, 6), v6, "{error:?} over IPv6");
     }
+    // Behind a Hop-by-Hop header, the field naming ICMPv6 is that header's own.
+    assert_eq!(RemoteError::ProtocolUnreachable.codes(true, 40), (4, 1, 40));
 }
 
 #[skuld::test]
@@ -772,4 +840,28 @@ fn a_reply_and_a_relayed_error_come_from_their_own_source() {
         assert_eq!((message.src, message.dst), (ip(router), ip(host)));
         assert_eq!((message.msg_type, message.code), (msg_type, 0));
     }
+}
+
+/// An error about a query behind extension headers embeds the query as received, and points at the field that names
+/// ICMPv6.
+#[skuld::test]
+fn an_error_about_a_query_behind_extension_headers_embeds_it_as_received() {
+    let query = behind(
+        &[hop_by_hop(), destination_options()],
+        &echo_request(ip(HOST_V6), ip(TARGET_V6), 64, 1, 2, b"data"),
+    );
+    let refused = IcmpAnswer::Refused(Refusal::NoRoute)
+        .into_packet(&query, gateways(None, Some(GATEWAY_V6)))
+        .expect("a refusal with a gateway is written");
+    assert_eq!(read(&refused).body, query);
+
+    let relayed = IcmpAnswer::Relayed {
+        from: ip("2001:db8::1"),
+        error: RemoteError::ProtocolUnreachable,
+    }
+    .into_packet(&query, gateways(None, None))
+    .expect("a relayed error is written");
+    let message = read(&relayed);
+    assert_eq!((message.msg_type, message.code, message.rest), (4, 1, [0, 0, 0, 48]));
+    assert_eq!(message.body, query);
 }

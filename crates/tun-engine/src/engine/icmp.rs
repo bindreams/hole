@@ -5,7 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use smoltcp::wire::{Icmpv4Packet, Icmpv6Packet, IpProtocol, Ipv4Cidr, Ipv4Packet, Ipv6Packet};
 
 use super::emit::build_ip_packet;
-use super::parse::is_addressed_to_the_link;
+use super::parse::{ipv6_chain, is_addressed_to_the_link};
 
 /// An ICMP query (a message that asks for a reply) read off the TUN.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,7 +191,8 @@ impl IcmpAnswer {
     /// is: silence, a refusal with no gateway of the query's family, or an answer [`build_reply`] or
     /// [`build_icmp_error`] refuses.
     pub(crate) fn into_packet(self, query_packet: &[u8], gateways: IcmpGateways) -> Option<Vec<u8>> {
-        let v6 = read_icmp(query_packet)?.src.is_ipv6();
+        let query = read_icmp(query_packet)?;
+        let v6 = query.src.is_ipv6();
         match self {
             IcmpAnswer::Reply { message } => build_reply(query_packet, &message),
             IcmpAnswer::Refused(refusal) => {
@@ -199,7 +200,7 @@ impl IcmpAnswer {
                 build_icmp_error(gateways.of_family(v6)?, query_packet, icmp_type, code, 0)
             }
             IcmpAnswer::Relayed { from, error } => {
-                let (icmp_type, code, extra) = error.codes(v6);
+                let (icmp_type, code, extra) = error.codes(v6, query.protocol_named_at as u32);
                 build_icmp_error(from, query_packet, icmp_type, code, extra)
             }
             IcmpAnswer::Silence => None,
@@ -247,8 +248,9 @@ impl Refusal {
 }
 
 impl RemoteError {
-    /// The ICMP (`v6 == false`) or ICMPv6 type, code, and the header's four type-specific bytes.
-    pub(crate) fn codes(self, v6: bool) -> (u8, u8, u32) {
+    /// The ICMP (`v6 == false`) or ICMPv6 type, code, and the header's four type-specific bytes, about a query whose
+    /// field naming its protocol sits at `protocol_named_at`.
+    pub(crate) fn codes(self, v6: bool, protocol_named_at: u32) -> (u8, u8, u32) {
         match self {
             RemoteError::NetUnreachable => {
                 if v6 {
@@ -264,10 +266,10 @@ impl RemoteError {
                     (3, 1, 0)
                 }
             }
-            // ICMPv6 reports an unknown protocol as a Parameter Problem pointing at the Next Header field.
+            // ICMPv6 reports an unknown protocol as a Parameter Problem pointing at the Next Header field naming it.
             RemoteError::ProtocolUnreachable => {
                 if v6 {
-                    (4, 1, IPV6_NEXT_HEADER_OFFSET)
+                    (4, 1, protocol_named_at)
                 } else {
                     (3, 2, 0)
                 }
@@ -388,8 +390,8 @@ pub(crate) fn build_icmp_error(from: IpAddr, original: &[u8], icmp_type: u8, cod
 /// IPv6's minimum MTU, which an ICMPv6 error must fit (RFC 4443 §2.4(c)).
 const IPV6_MIN_MTU: usize = 1280;
 const IPV6_HEADER: usize = 40;
-/// The offset of the IPv6 header's Next Header field.
-const IPV6_NEXT_HEADER_OFFSET: u32 = 6;
+/// The offset of the IPv4 header's protocol field.
+const IPV4_PROTOCOL_OFFSET: usize = 9;
 const ICMP_HEADER: usize = 8;
 /// The most an IPv4 packet without options carries, and the most an IPv6 payload holds.
 const MAX_IPV4_PAYLOAD: usize = u16::MAX as usize - 20;
@@ -418,6 +420,8 @@ struct IcmpMessage<'a> {
     ttl: u8,
     /// The ICMP message, at least its 8-byte header.
     icmp: &'a [u8],
+    /// Where the field naming ICMP sits: IPv4's protocol field, or the Next Header field ending the IPv6 chain.
+    protocol_named_at: usize,
     /// The packet's length as its IP header declares it.
     ip_len: usize,
     /// How much of the packet an error about it embeds, at most.
@@ -425,7 +429,7 @@ struct IcmpMessage<'a> {
 }
 
 fn read_icmp(packet: &[u8]) -> Option<IcmpMessage<'_>> {
-    let (src, dst, ttl, header_len, icmp, embed_len) = match packet.first()? >> 4 {
+    let (src, dst, ttl, header_len, icmp, protocol_named_at, embed_len) = match packet.first()? >> 4 {
         4 => {
             let ip = Ipv4Packet::new_checked(packet).ok()?;
             if ip.next_header() != IpProtocol::Icmp || ip.more_frags() || ip.frag_offset() != 0 {
@@ -439,17 +443,27 @@ fn read_icmp(packet: &[u8]) -> Option<IcmpMessage<'_>> {
                 ip.hop_limit(),
                 header_len,
                 ip.payload(),
+                IPV4_PROTOCOL_OFFSET,
                 header_len + ICMP_HEADER,
             )
         }
         6 => {
             let ip = Ipv6Packet::new_checked(packet).ok()?;
-            if ip.next_header() != IpProtocol::Icmpv6 {
+            let chain = ipv6_chain(packet)?;
+            if chain.fragment.is_some() || IpProtocol::from(chain.protocol) != IpProtocol::Icmpv6 {
                 return None;
             }
             let (src, dst) = (IpAddr::V6(ip.src_addr()), IpAddr::V6(ip.dst_addr()));
             let embed_len = IPV6_MIN_MTU - IPV6_HEADER - ICMP_HEADER;
-            (src, dst, ip.hop_limit(), IPV6_HEADER, ip.payload(), embed_len)
+            (
+                src,
+                dst,
+                ip.hop_limit(),
+                chain.at,
+                &packet[chain.at..chain.end],
+                chain.named_at,
+                embed_len,
+            )
         }
         _ => return None,
     };
@@ -461,6 +475,7 @@ fn read_icmp(packet: &[u8]) -> Option<IcmpMessage<'_>> {
         dst,
         ttl,
         icmp,
+        protocol_named_at,
         ip_len: header_len + icmp.len(),
         embed_len,
     })

@@ -15,7 +15,9 @@ use tokio::sync::{mpsc, oneshot};
 use super::super::driver_sim_test_support::{start, Harness};
 use super::super::fragment::{fragment_to_mtu, IcmpReassembler};
 use super::super::icmp::build_icmp;
-use super::super::icmp_test_support::{read, Message};
+use super::super::icmp_test_support::{
+    behind, destination_options, fragments_behind, hop_by_hop, read, routing, Message,
+};
 use crate::sim::{icmp_echo_request, icmp_query, udp_packet, Dispatch};
 use crate::{IcmpAnswer, IcmpQuery, QueryKind, Refusal, RemoteError};
 
@@ -30,6 +32,13 @@ const MTU: usize = 1400;
 
 fn ip(s: &str) -> IpAddr {
     s.parse().unwrap()
+}
+
+fn ip_octets(s: &str) -> Vec<u8> {
+    match ip(s) {
+        IpAddr::V4(v4) => v4.octets().to_vec(),
+        IpAddr::V6(v6) => v6.octets().to_vec(),
+    }
 }
 
 fn ip_header_len(packet: &[u8]) -> usize {
@@ -79,6 +88,30 @@ async fn every_query_dispatched(
         tokio::task::yield_now().await;
     }
     received
+}
+
+/// The queries the packets injected so far make, each with its answer: once a control echo injected behind them is
+/// dispatched, the driver has read them all.
+async fn queries_before_control(
+    h: &mut Harness,
+    host: &str,
+    target: &str,
+) -> Vec<(IcmpQuery, oneshot::Sender<IcmpAnswer>)> {
+    let packet = icmp_echo_request(ip(host), ip(target), 0x0c0c, 1, b"control");
+    let control = packet[ip_header_len(&packet)..].to_vec();
+    h.wire.inject(packet).await;
+    let mut received = Vec::new();
+    while !received
+        .iter()
+        .any(|(query, _): &(IcmpQuery, _)| query.message == control)
+    {
+        received.push(next_query(h).await);
+    }
+    every_query_dispatched(h, received)
+        .await
+        .into_iter()
+        .filter(|(query, _)| query.message != control)
+        .collect()
 }
 
 /// Every query still to be dispatched, each left unanswered; ends once no router task is left.
@@ -373,21 +406,7 @@ async fn a_large_echo_round_trips_fragmented() {
         for fragment in fragments {
             h.wire.inject(fragment).await;
         }
-        // Read after every fragment: once it is dispatched, so is anything the fragments made.
-        let control = icmp_echo_request(ip(host), ip(target), 0x0c0c, 1, b"control");
-        h.wire.inject(control.clone()).await;
-        let mut received = Vec::new();
-        while !received
-            .iter()
-            .any(|(query, _): &(IcmpQuery, _)| query.message == control[ip_header_len(&control)..])
-        {
-            received.push(next_query(&mut h).await);
-        }
-        let mut whole: Vec<_> = every_query_dispatched(&mut h, received)
-            .await
-            .into_iter()
-            .filter(|(query, _)| query.message != control[ip_header_len(&control)..])
-            .collect();
+        let mut whole = queries_before_control(&mut h, host, target).await;
         assert_eq!(whole.len(), 1, "{host}: the fragments make one query");
         let (query, answer) = whole.pop().unwrap();
         assert_eq!(
@@ -420,6 +439,57 @@ async fn a_large_echo_round_trips_fragmented() {
                 rest: [0x42, 0x42, 0, 1],
                 body: data.clone(),
             }
+        );
+    }
+}
+
+/// RFC 8200 §4: whatever extension headers precede it, whole or fragmented, an echo is answered like any other.
+#[skuld::test]
+async fn an_echo_behind_extension_headers_is_answered() {
+    let echo = icmp_echo_request(ip(HOST_V6), ip(TARGET_V6), 0x1457, 1, &[0x5a; 200]);
+    let cases = [
+        ("Hop-by-Hop", vec![behind(&[hop_by_hop()], &echo)]),
+        (
+            "Hop-by-Hop, Routing, Destination Options",
+            vec![behind(&[hop_by_hop(), routing(0), destination_options()], &echo)],
+        ),
+        (
+            "Destination Options, Fragment",
+            fragments_behind(&[destination_options()], &[], &echo, 64, 7),
+        ),
+        (
+            "Fragment, Destination Options",
+            fragments_behind(&[], &[destination_options()], &echo, 64, 7),
+        ),
+    ];
+    for (case, packets) in cases {
+        let mut h = start(|_| {});
+        for packet in packets.into_iter().rev() {
+            h.wire.inject(packet).await;
+        }
+        let mut queries = queries_before_control(&mut h, HOST_V6, TARGET_V6).await;
+        assert_eq!(queries.len(), 1, "{case}: {queries:#?}");
+        let (query, answer) = queries.pop().unwrap();
+        assert_eq!(query.message, echo[40..], "{case}");
+        answer
+            .send(IcmpAnswer::Reply {
+                message: echo_reply_to(&echo),
+            })
+            .unwrap();
+
+        let (written, _) = finish(h).await;
+        let written: Vec<_> = written.iter().map(|packet| read(packet)).collect();
+        assert_eq!(
+            written,
+            [Message {
+                src: ip(TARGET_V6),
+                dst: ip(HOST_V6),
+                msg_type: 129,
+                code: 0,
+                rest: [0x14, 0x57, 0, 1],
+                body: vec![0x5a; 200],
+            }],
+            "{case}"
         );
     }
 }
@@ -478,6 +548,21 @@ async fn host_errors_link_scoped_and_informational_icmp_are_consumed() {
     ];
     for packet in consumed {
         h.wire.inject(packet.expect("a well-formed packet")).await;
+    }
+    // Behind a Hop-by-Hop header: an MLDv2 report, and an echo to the link.
+    let mld_report = build_icmp(
+        ip("fe80::1"),
+        ip("ff02::16"),
+        &message(
+            [143, 0, 0, 0, 0, 0, 0, 1],
+            &[[4, 0, 0, 0].as_slice(), &ip_octets("ff02::fb")].concat(),
+        ),
+    );
+    let link_echo = build_icmp(ip(HOST_V6), ip("ff02::1"), &message([128, 0, 0, 0, 0, 1, 0, 1], b""));
+    for packet in [mld_report, link_echo] {
+        h.wire
+            .inject(behind(&[hop_by_hop()], &packet.expect("a well-formed packet")))
+            .await;
     }
     // Read after all of the above, so anything they wrote is on the wire ahead of its answer.
     let echo = icmp_echo_request(ip(HOST_V4), ip(TARGET_V4), 99, 1, b"later");

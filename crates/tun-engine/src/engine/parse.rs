@@ -15,8 +15,13 @@ use smoltcp::wire::{IpProtocol, Ipv4Cidr, Ipv4Packet, Ipv6Packet, TcpPacket, Udp
 /// Minimum IPv4 header length, and the minimum legal value of the IHL field
 /// scaled to bytes. A smaller IHL puts the L4 header inside the IP header.
 const IPV4_MIN_HEADER: usize = 20;
-/// Fixed IPv6 header length; extension headers are not walked.
+/// Fixed IPv6 header length. The TCP and UDP parsers here do not walk extension headers; [`ipv6_chain`] does.
 const IPV6_HEADER: usize = 40;
+const HOP_BY_HOP: u8 = 0;
+const ROUTING: u8 = 43;
+const FRAGMENT: u8 = 44;
+const DESTINATION_OPTIONS: u8 = 60;
+const FRAGMENT_HEADER: usize = 8;
 
 /// The destination port and protocol of an unfragmented TCP or UDP packet,
 /// read without checking lengths beyond the ports; `None` for anything else.
@@ -142,6 +147,107 @@ fn parse_l4(proto: IpProtocol, src_ip: IpAddr, dst_ip: IpAddr, l4: &[u8]) -> Opt
         proto,
         payload,
     })
+}
+
+/// Where an IPv6 packet's extension-header chain ends, as [`ipv6_chain`] walks it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Ipv6Chain {
+    /// The header the walk stopped at: the upper-layer protocol, or a header it does not walk past.
+    pub(crate) protocol: u8,
+    /// Where that header starts. For a fragment past the first, where the fragment's data starts.
+    pub(crate) at: usize,
+    /// Where the Next Header field naming `protocol` sits.
+    pub(crate) named_at: usize,
+    /// Where the packet ends, as its fixed header declares it.
+    pub(crate) end: usize,
+    /// The Fragment header the walk passed, if any.
+    pub(crate) fragment: Option<Ipv6Fragment>,
+}
+
+/// An IPv6 Fragment header.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Ipv6Fragment {
+    /// Where it starts, which is the unfragmentable part's length.
+    pub(crate) at: usize,
+    /// Where the Next Header field naming it sits.
+    pub(crate) named_at: usize,
+    /// Its Next Header: the first header of the fragmentable part.
+    pub(crate) next_header: u8,
+    pub(crate) ident: u32,
+    pub(crate) offset: usize,
+    pub(crate) more: bool,
+}
+
+impl Ipv6Chain {
+    /// Whether the chain ends in `protocol`. A fragment past the first carries only the start of the fragmentable
+    /// part, so it may: its fragmentable part starts with `protocol` or a header the walk passes.
+    pub(crate) fn may_end_in(&self, protocol: u8) -> bool {
+        match self.fragment {
+            Some(fragment) if fragment.offset != 0 => {
+                fragment.next_header == protocol || matches!(fragment.next_header, ROUTING | DESTINATION_OPTIONS)
+            }
+            _ => self.protocol == protocol,
+        }
+    }
+}
+
+/// Walks `packet`'s IPv6 extension headers (RFC 8200 §4) to the upper-layer protocol: Hop-by-Hop first only,
+/// Destination Options, a Routing header with no segments left, and one Fragment header, in any order. The walk stops at
+/// any other header, and at the data of a fragment past the first. `None` if `packet` is no IPv6 packet or a header it
+/// would pass is truncated.
+pub(crate) fn ipv6_chain(packet: &[u8]) -> Option<Ipv6Chain> {
+    let ip = Ipv6Packet::new_checked(packet).ok()?;
+    let end = IPV6_HEADER + usize::from(ip.payload_len());
+    let packet = &packet[..end];
+    let (mut protocol, mut named_at, mut at) = (packet[6], 6, IPV6_HEADER);
+    let mut fragment = None;
+    loop {
+        let len = match protocol {
+            HOP_BY_HOP if at == IPV6_HEADER => options_len(packet, at)?,
+            DESTINATION_OPTIONS => options_len(packet, at)?,
+            // A Routing header with segments left means the packet is not yet at its destination (RFC 8200 §4.4).
+            ROUTING if *packet.get(at + 3)? == 0 => options_len(packet, at)?,
+            FRAGMENT if fragment.is_none() => {
+                let header = packet.get(at..at + FRAGMENT_HEADER)?;
+                let offset_and_more = u16::from_be_bytes([header[2], header[3]]);
+                let read = Ipv6Fragment {
+                    at,
+                    named_at,
+                    next_header: header[0],
+                    ident: u32::from_be_bytes(header[4..8].try_into().expect("a 4-byte slice")),
+                    offset: usize::from(offset_and_more & !0b111),
+                    more: offset_and_more & 1 == 1,
+                };
+                fragment = Some(read);
+                if read.offset != 0 {
+                    return Some(Ipv6Chain {
+                        protocol: read.next_header,
+                        at: at + FRAGMENT_HEADER,
+                        named_at: at,
+                        end,
+                        fragment,
+                    });
+                }
+                FRAGMENT_HEADER
+            }
+            _ => {
+                return Some(Ipv6Chain {
+                    protocol,
+                    at,
+                    named_at,
+                    end,
+                    fragment,
+                })
+            }
+        };
+        (protocol, named_at, at) = (packet[at], at, at + len);
+    }
+}
+
+/// The length of the Hop-by-Hop, Destination Options or Routing header at `at`; `None` if it is truncated.
+fn options_len(packet: &[u8], at: usize) -> Option<usize> {
+    let len = (usize::from(*packet.get(at + 1)?) + 1) * 8;
+    packet.get(at..at + len).map(<[u8]>::len)
 }
 
 /// Whether `dst` is a multicast group, the limited broadcast address, the TUN subnet's directed broadcast address

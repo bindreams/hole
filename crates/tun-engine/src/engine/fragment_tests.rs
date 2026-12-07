@@ -3,6 +3,7 @@ use std::net::IpAddr;
 use smoltcp::wire::{IpProtocol, Ipv4Packet, Ipv6Packet};
 
 use super::super::emit::build_ip_packet;
+use super::super::icmp_test_support::{behind, destination_options, fragments_behind, hop_by_hop, routing, Extension};
 use super::*;
 
 const HOST_V4: &str = "10.255.0.1";
@@ -129,6 +130,43 @@ fn an_atomic_v6_fragment_leaves_held_fragments_alone() {
 
     let mut reassembler = IcmpReassembler::new();
     assert_eq!(feed(&mut reassembler, &[head, atomic, rest], now), [atomic_whole, held]);
+}
+
+/// RFC 8200 §4.5: the unfragmentable part comes from the first fragment, and the field that named the Fragment header
+/// names what the Fragment header named.
+#[skuld::test]
+fn reassembles_fragments_behind_extension_headers() {
+    let whole = whole_v6(200);
+    let cases: [(&[Extension], &[Extension]); 4] = [
+        (&[destination_options()], &[]),
+        (&[], &[destination_options()]),
+        (&[hop_by_hop(), routing(0)], &[destination_options()]),
+        (&[hop_by_hop()], &[]),
+    ];
+    for (before, after) in cases {
+        let mut fragments = fragments_behind(before, after, &whole, 64, V6_IDENT);
+        assert!(fragments.len() >= 3);
+        fragments.reverse();
+        let expected = behind(&[before, after].concat(), &whole);
+        let mut reassembler = IcmpReassembler::new();
+        assert_eq!(
+            feed(&mut reassembler, &fragments, Instant::now()),
+            [expected],
+            "{before:?} {after:?}"
+        );
+    }
+}
+
+/// An atomic fragment behind extension headers is the datagram without its Fragment header.
+#[skuld::test]
+fn an_atomic_v6_fragment_behind_extension_headers_is_a_whole_datagram() {
+    let whole = whole_v6(40);
+    let atomic = fragments_behind(&[hop_by_hop()], &[destination_options()], &whole, 128, V6_IDENT);
+    assert_eq!(atomic.len(), 1);
+    assert_eq!(
+        IcmpReassembler::new().accept(&atomic[0], Instant::now()),
+        Some(behind(&[hop_by_hop(), destination_options()], &whole))
+    );
 }
 
 #[skuld::test]
@@ -318,6 +356,25 @@ fn discards_inconsistent_fragments() {
     assert!(feed(&mut IcmpReassembler::new(), &[head, huge, rest], now).is_empty());
 }
 
+/// RFC 8200 §4.5: the payload a datagram reassembles to, its unfragmentable extension headers included, is at most
+/// 65535 bytes.
+#[skuld::test]
+fn a_v6_datagram_past_65535_bytes_with_its_extension_headers_is_discarded() {
+    let now = Instant::now();
+    let whole = whole_v6(65_528 - 8);
+    assert_eq!(
+        feed(
+            &mut IcmpReassembler::new(),
+            &fragments_behind(&[], &[], &whole, 32_768, V6_IDENT),
+            now
+        ),
+        std::slice::from_ref(&whole),
+        "65528 bytes of data alone"
+    );
+    let behind_hop_by_hop = fragments_behind(&[hop_by_hop()], &[], &whole, 32_768, V6_IDENT);
+    assert!(feed(&mut IcmpReassembler::new(), &behind_hop_by_hop, now).is_empty());
+}
+
 #[skuld::test]
 fn expires_an_incomplete_datagram_at_the_timeout() {
     let start = Instant::now();
@@ -422,6 +479,13 @@ fn accept_never_panics_on_any_prefix() {
     let v4 = whole_v4(40);
     let v6 = whole_v6(40);
     let mut packets = vec![v4_fragment(&v4, 8, 16, true), v6_fragment(&v6, V6_IDENT, 8, 16, true)];
+    packets.extend(fragments_behind(
+        &[hop_by_hop(), routing(0)],
+        &[destination_options()],
+        &v6,
+        16,
+        9,
+    ));
     packets.extend(inconsistent_fragments());
     let mut reassembler = IcmpReassembler::new();
     for packet in &packets {
@@ -515,6 +579,35 @@ fn icmp_protocol_of_sees_a_v6_fragment() {
     let udp_v4 = whole(HOST_V4, TARGET_V4, IpProtocol::Udp, 40);
     assert_eq!(icmp_protocol_of(&udp_v4), None);
     assert_eq!(icmp_protocol_of(&v4_fragment(&udp_v4, 16, 32, false)), None);
+}
+
+/// The whole chain decides a whole packet and a first fragment; a later fragment carries only the start of its
+/// fragmentable part, which an ICMPv6 chain may follow.
+#[skuld::test]
+fn icmp_protocol_of_walks_ipv6_extension_headers() {
+    let icmp = whole_v6(40);
+    let udp = whole(HOST_V6, TARGET_V6, IpProtocol::Udp, 40);
+    let unfragmentable = [hop_by_hop(), routing(0)];
+    for (name, headers, expected) in [("ICMPv6", &icmp, Some(IcmpFamily::V6)), ("UDP", &udp, None)] {
+        assert_eq!(icmp_protocol_of(&behind(&unfragmentable, headers)), expected, "{name}");
+        for (i, fragment) in fragments_behind(&unfragmentable, &[destination_options()], headers, 16, 1)
+            .iter()
+            .enumerate()
+        {
+            // A later fragment of either starts its fragmentable part with Destination Options.
+            let expected = if i == 0 { expected } else { Some(IcmpFamily::V6) };
+            assert_eq!(icmp_protocol_of(fragment), expected, "{name} fragment {i}");
+        }
+    }
+    // A later fragment whose fragmentable part starts with a header no ICMPv6 chain is walked through.
+    let after_hop_by_hop = fragments_behind(&[], &[hop_by_hop()], &icmp, 16, 1);
+    assert_eq!(icmp_protocol_of(&after_hop_by_hop[1]), None);
+    // A second Fragment header, which the walk does not pass.
+    let nested = fragments_behind(&[], &[(44, vec![0, 0, 0, 0, 0, 0, 0, 2])], &icmp, 128, 1);
+    assert_eq!(icmp_protocol_of(&nested[0]), None);
+    // A first fragment too short to hold the whole chain (RFC 7112).
+    let short_first = fragments_behind(&[], &[destination_options(), destination_options()], &icmp, 8, 1);
+    assert_eq!(icmp_protocol_of(&short_first[0]), None);
 }
 
 // Fragmentation =======================================================================================================

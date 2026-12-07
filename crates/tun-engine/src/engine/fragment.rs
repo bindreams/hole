@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 use smoltcp::wire::{IpProtocol, Ipv4Packet, Ipv6Packet};
 
+use super::parse::ipv6_chain;
+
 /// The family of an ICMP packet or fragment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum IcmpFamily {
@@ -41,12 +43,11 @@ const IPV6_HEADER: usize = 40;
 const IPV6_FRAGMENT_HEADER: usize = 8;
 const ICMPV4: u8 = 1;
 const ICMPV6: u8 = 58;
-const IPV6_FRAGMENT: u8 = 44;
 /// The largest IPv4 packet, and the largest IPv6 payload.
 const MAX_LEN: usize = u16::MAX as usize;
 
-/// The family of `packet` if it is ICMP or ICMPv6, whole or a fragment: the IPv4 protocol field, or the IPv6 Next
-/// Header field directly or after one Fragment header.
+/// The family of `packet` if it is ICMP or ICMPv6, whole or a fragment: the IPv4 protocol field, or where the IPv6
+/// extension-header chain ends (a fragment past the first: where it may end).
 pub(crate) fn icmp_protocol_of(packet: &[u8]) -> Option<IcmpFamily> {
     Some(Piece::read(packet)?.family)
 }
@@ -78,7 +79,7 @@ type Age = (Instant, u64);
 
 struct Datagram {
     age: Age,
-    /// The IP header of the fragment at offset 0, once it arrives.
+    /// The header of the whole datagram, from the fragment at offset 0 once it arrives.
     header: Option<Vec<u8>>,
     /// The data received, by offset; no two parts overlap.
     parts: BTreeMap<usize, Vec<u8>>,
@@ -165,7 +166,7 @@ impl IcmpReassembler {
         };
         // RFC 6946 §4: an atomic fragment is a datagram of its own, never matched against held fragments.
         if fragment.offset == 0 && !fragment.more {
-            return Some(assemble(fragment.key.family, fragment.header.to_vec(), [fragment.data]));
+            return Some(assemble(fragment.key.family, fragment.whole_header(), [fragment.data]));
         }
 
         if self
@@ -210,7 +211,7 @@ impl IcmpReassembler {
         let header_cost = if fragment.offset == 0 { fragment.header.len() } else { 0 };
         let added = fragment.data.len() + PART_COST + header_cost;
         if fragment.offset == 0 {
-            datagram.header = Some(fragment.header.to_vec());
+            datagram.header = Some(fragment.whole_header());
         }
         if !fragment.more {
             datagram.end = Some(fragment.offset + fragment.data.len());
@@ -254,15 +255,16 @@ impl IcmpReassembler {
 }
 
 /// The most data a datagram can carry, given its first fragment's `header` once it has arrived: an IPv4 packet is at
-/// most 65535 bytes, an IPv6 payload at most 65535.
+/// most 65535 bytes, an IPv6 payload (its unfragmentable extension headers included) at most 65535.
 fn data_limit(family: IcmpFamily, header: Option<&[u8]>) -> usize {
     match family {
         IcmpFamily::V4 => MAX_LEN - header.map_or(IPV4_MIN_HEADER, <[u8]>::len),
-        IcmpFamily::V6 => MAX_LEN,
+        IcmpFamily::V6 => MAX_LEN - header.map_or(0, |header| header.len() - IPV6_HEADER),
     }
 }
 
-/// The whole packet that `header`, a datagram's first IP header, and `data`, its data in order, make.
+/// The whole packet that `header`, a datagram's header as [`Fragment::whole_header`] makes it, and `data`, its data in
+/// order, make.
 fn assemble<'a>(family: IcmpFamily, header: Vec<u8>, data: impl IntoIterator<Item = &'a [u8]>) -> Vec<u8> {
     let mut packet = header;
     let header_len = packet.len();
@@ -279,9 +281,8 @@ fn assemble<'a>(family: IcmpFamily, header: Vec<u8>, data: impl IntoIterator<Ite
             header.fill_checksum();
         }
         IcmpFamily::V6 => {
-            let mut header = Ipv6Packet::new_unchecked(&mut packet);
-            header.set_next_header(IpProtocol::Icmpv6);
-            header.set_payload_len(data_len as u16);
+            let payload_len = packet.len() - IPV6_HEADER;
+            Ipv6Packet::new_unchecked(&mut packet).set_payload_len(payload_len as u16);
         }
     }
     packet
@@ -300,11 +301,26 @@ enum PieceKind<'a> {
 
 struct Fragment<'a> {
     key: Key,
-    /// The IP header: IPv4's with its options, or IPv6's fixed header.
+    /// The IP header: IPv4's with its options, or IPv6's unfragmentable part, its fixed header and the extension
+    /// headers ahead of the Fragment header.
     header: &'a [u8],
+    /// For IPv6, where in `header` the Next Header field naming the Fragment header sits, and the Fragment header's
+    /// own Next Header, which that field names once the datagram is whole (RFC 8200 §4.5).
+    renamed: Option<(usize, u8)>,
     offset: usize,
     more: bool,
     data: &'a [u8],
+}
+
+impl Fragment<'_> {
+    /// `header` as the whole datagram carries it.
+    fn whole_header(&self) -> Vec<u8> {
+        let mut header = self.header.to_vec();
+        if let Some((at, next_header)) = self.renamed {
+            header[at] = next_header;
+        }
+        header
+    }
 }
 
 impl<'a> Piece<'a> {
@@ -332,6 +348,7 @@ impl<'a> Piece<'a> {
                     family: IcmpFamily::V4,
                 },
                 header: &packet[..usize::from(ip.header_len())],
+                renamed: None,
                 offset: usize::from(ip.frag_offset()),
                 more: ip.more_frags(),
                 data: ip.payload(),
@@ -344,30 +361,28 @@ impl<'a> Piece<'a> {
     }
 
     fn read_v6(packet: &'a [u8]) -> Option<Self> {
-        let ip = Ipv6Packet::new_checked(packet).ok()?;
-        let kind = match u8::from(ip.next_header()) {
-            ICMPV6 => PieceKind::Whole,
-            IPV6_FRAGMENT => {
-                let payload = ip.payload();
-                let fragment_header = payload.get(..IPV6_FRAGMENT_HEADER)?;
-                if fragment_header[0] != ICMPV6 {
-                    return None;
-                }
-                let offset_and_more = u16::from_be_bytes([fragment_header[2], fragment_header[3]]);
+        let chain = ipv6_chain(packet)?;
+        if !chain.may_end_in(ICMPV6) {
+            return None;
+        }
+        let kind = match chain.fragment {
+            None => PieceKind::Whole,
+            Some(fragment) => {
+                let ip = Ipv6Packet::new_unchecked(packet);
                 PieceKind::Fragment(Fragment {
                     key: Key {
                         src: IpAddr::V6(ip.src_addr()),
                         dst: IpAddr::V6(ip.dst_addr()),
-                        ident: u32::from_be_bytes(fragment_header[4..8].try_into().expect("a 4-byte slice")),
+                        ident: fragment.ident,
                         family: IcmpFamily::V6,
                     },
-                    header: &packet[..IPV6_HEADER],
-                    offset: usize::from(offset_and_more & !0b111),
-                    more: offset_and_more & 1 == 1,
-                    data: &payload[IPV6_FRAGMENT_HEADER..],
+                    header: &packet[..fragment.at],
+                    renamed: Some((fragment.named_at, fragment.next_header)),
+                    offset: fragment.offset,
+                    more: fragment.more,
+                    data: &packet[fragment.at + IPV6_FRAGMENT_HEADER..chain.end],
                 })
             }
-            _ => return None,
         };
         Some(Piece {
             family: IcmpFamily::V6,
