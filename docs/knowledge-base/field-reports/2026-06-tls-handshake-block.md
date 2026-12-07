@@ -1,6 +1,6 @@
 # Network interference blocking TLS handshakes
 
-In June 2026 a beta tester on a residential MGTS connection in Russia could not connect to a server hosted at LeaseWeb
+In June 2026 a beta tester on a home connection in Moscow, Russia, through the provider {term}`MGTS`, could not connect to a server hosted at LeaseWeb
 in the Netherlands. The server was healthy. Tests from the tester's machine showed that TCP connections to it were
 accepted and every TLS handshake on top of them failed, for every host in the server's neighbouring address ranges as
 well.
@@ -9,7 +9,7 @@ well.
 
 :Date: June 2026
 :Client: Windows 11 with Hole, on the project's test machine in Russia
-:Client network: MGTS, residential
+:Client network: {term}`MGTS`, a home connection in Moscow, Russia
 :Server: Shadowsocks with {term}`galoshes` over WebSocket and TLS, hosted at LeaseWeb in the Netherlands
 :Tests: Run on the client by a maintainer, over SSH
 :Control: The same server, reached from a network that does not interfere

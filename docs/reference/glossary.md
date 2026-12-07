@@ -76,6 +76,11 @@ kill switch
 lockdown
   See {term}`kill switch`: the name the tray menu uses.
 
+MGTS
+  Moscow City Telephone Network, a telephone and internet provider in Moscow, Russia. Russian providers carry the
+  state's {term}`TSPU` inspection equipment, so a connection through MGTS is subject to Russian censorship. See
+  [Moscow City Telephone Network](https://en.wikipedia.org/wiki/Moscow_City_Telephone_Network).
+
 Postern
   A self-hosted portal that runs Shadowsocks servers and gives each person you invite a ready-made client config. It is
   Hole's companion project. See [its documentation](https://postern.readthedocs.io).
