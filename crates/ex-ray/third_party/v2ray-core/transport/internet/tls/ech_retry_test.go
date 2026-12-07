@@ -48,14 +48,14 @@ func TestEchCacheDomain(t *testing.T) {
 	}
 }
 
-// RefreshECHCache writes retry_configs only into a live entry that holds a
-// config: the DNS record's TTL is the only source of a lifetime, so with no such
-// entry it writes nothing.
-func TestRefreshECHCacheWithoutLiveConfigWritesNothing(t *testing.T) {
+// RefreshECHCache writes retry_configs only into an entry that holds a config:
+// the DNS record's TTL is the only source of a lifetime, so with no such entry it
+// writes nothing.
+func TestRefreshECHCacheWithoutConfigWritesNothing(t *testing.T) {
 	cases := map[string]*record{
 		"absent":   nil,
-		"expired":  {record: []byte{0x01}, expire: time.Now().Add(-time.Hour)},
-		"negative": {expire: time.Now().Add(time.Hour)},
+		"negative": {expire: time.Now().Add(time.Hour), refresh: time.Now().Add(time.Hour)},
+		"marker":   {},
 	}
 	for desc, seed := range cases {
 		t.Run(desc, func(t *testing.T) {
@@ -79,37 +79,38 @@ func TestRefreshECHCacheWithoutLiveConfigWritesNothing(t *testing.T) {
 				}
 				return
 			}
-			if string(rec.record) != string(seed.record) || !rec.expire.Equal(seed.expire) {
+			if string(rec.record) != string(seed.record) || !rec.expire.Equal(seed.expire) || !rec.refresh.Equal(seed.refresh) {
 				t.Fatalf("entry = %+v, want unchanged %+v", rec, *seed)
 			}
 		})
 	}
 }
 
-// Refreshing an un-expired entry keeps its expiry EXACTLY (only the bytes update),
-// so a fresh DoH-derived TTL is not clobbered by the best-effort retry write.
+// An entry holding a config takes the retry_configs and keeps its expiry and
+// refresh point EXACTLY, so the DoH-derived TTL is not clobbered. An expired entry
+// is updated too: it is still being served.
 func TestRefreshECHCachePreservesUnexpiredTTL(t *testing.T) {
-	const domain = "refresh-keep.example"
-	seededExpiry := time.Now().Add(9999 * time.Hour)
-	mutex.Lock()
-	dnsCache[domain] = record{record: []byte{0x01}, expire: seededExpiry}
-	mutex.Unlock()
-	t.Cleanup(func() {
-		mutex.Lock()
-		delete(dnsCache, domain)
-		mutex.Unlock()
-	})
-
-	RefreshECHCache(&Config{ServerName: domain}, domain, []byte{0x02, 0x03})
-
-	mutex.RLock()
-	rec := dnsCache[domain]
-	mutex.RUnlock()
-	if string(rec.record) != string([]byte{0x02, 0x03}) {
-		t.Fatalf("bytes not refreshed: %v", rec.record)
+	now := time.Now()
+	cases := map[string]record{
+		"live":    {record: []byte{0x01}, expire: now.Add(9999 * time.Hour), refresh: now.Add(5000 * time.Hour)},
+		"expired": {record: []byte{0x01}, expire: now.Add(-time.Hour), refresh: now.Add(-2 * time.Hour)},
 	}
-	if !rec.expire.Equal(seededExpiry) {
-		t.Fatalf("expiry = %v, want exactly seeded %v", rec.expire, seededExpiry)
+	for desc, seed := range cases {
+		t.Run(desc, func(t *testing.T) {
+			domain := "refresh-keep-" + desc + ".example"
+			seedEntry(domain, seed)
+			t.Cleanup(func() { DeleteECHCacheEntryForTest(domain) })
+
+			RefreshECHCache(&Config{ServerName: domain}, domain, []byte{0x02, 0x03})
+
+			rec, _ := cachedEntry(domain)
+			if string(rec.record) != string([]byte{0x02, 0x03}) {
+				t.Fatalf("bytes not refreshed: %v", rec.record)
+			}
+			if !rec.expire.Equal(seed.expire) || !rec.refresh.Equal(seed.refresh) {
+				t.Fatalf("times = %v, %v; want exactly the seeded %v, %v", rec.expire, rec.refresh, seed.expire, seed.refresh)
+			}
+		})
 	}
 }
 

@@ -109,6 +109,15 @@ func TestParseECHAnswer(t *testing.T) {
 			msg:  answerMsg(dns.RcodeSuccess, nil, nil),
 		},
 		{
+			desc:       "a TTL with the high bit set reads as zero",
+			msg:        answerMsg(dns.RcodeSuccess, []dns.RR{httpsRR("server.example", 0x80000010, 1, ech)}, nil),
+			wantConfig: ech,
+		},
+		{
+			desc: "an SOA TTL with the high bit set reads as zero",
+			msg:  answerMsg(dns.RcodeSuccess, nil, []dns.RR{soaRR("example", 0x80000010, 600)}),
+		},
+		{
 			desc: "a CNAME loop ends",
 			msg: answerMsg(dns.RcodeSuccess, []dns.RR{
 				cnameRR("server.example", "edge.example", 60),

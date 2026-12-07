@@ -17,7 +17,7 @@ import (
 func TestApplyECHRejectsEmptyRecord(t *testing.T) {
 	const domain = "empty-ech.example"
 	mutex.Lock()
-	dnsCache[domain] = record{record: []byte{}, expire: time.Now().Add(time.Hour)}
+	dnsCache[domain] = record{record: []byte{}, expire: time.Now().Add(time.Hour), refresh: time.Now().Add(time.Hour)}
 	mutex.Unlock()
 	defer func() {
 		mutex.Lock()
@@ -42,7 +42,7 @@ func TestApplyECHRejectsEmptyRecord(t *testing.T) {
 func TestApplyECHKeysOnResolvedServerName(t *testing.T) {
 	const domain = "resolved-sni.example"
 	mutex.Lock()
-	dnsCache[domain] = record{record: []byte{0x09}, expire: time.Now().Add(time.Hour)}
+	dnsCache[domain] = record{record: []byte{0x09}, expire: time.Now().Add(time.Hour), refresh: time.Now().Add(time.Hour)}
 	mutex.Unlock()
 	t.Cleanup(func() {
 		mutex.Lock()

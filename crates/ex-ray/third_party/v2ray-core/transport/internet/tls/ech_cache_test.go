@@ -21,20 +21,24 @@ import (
 
 // fakeDoH is a plain-HTTP DoH server. respond builds the reply to each query; a
 // nil reply is an HTTP 500. With hold set, each request signals arrived and waits
-// for release before replying.
+// for unhold before replying.
 type fakeDoH struct {
-	url      string
-	requests atomic.Int32
-	hold     bool
-	arrived  chan struct{}
-	release  chan struct{}
+	url         string
+	requests    atomic.Int32
+	hold        atomic.Bool
+	arrived     chan struct{}
+	release     chan struct{}
+	releaseOnce sync.Once
 }
 
+func (f *fakeDoH) unhold() { f.releaseOnce.Do(func() { close(f.release) }) }
+
 func newFakeDoH(t *testing.T, hold bool, respond func(q *dns.Msg) *dns.Msg) *fakeDoH {
-	f := &fakeDoH{hold: hold, arrived: make(chan struct{}, 16), release: make(chan struct{})}
+	f := &fakeDoH{arrived: make(chan struct{}, 16), release: make(chan struct{})}
+	f.hold.Store(hold)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		f.requests.Add(1)
-		if f.hold {
+		if f.hold.Load() {
 			f.arrived <- struct{}{}
 			<-f.release
 		}
@@ -65,6 +69,8 @@ func newFakeDoH(t *testing.T, hold bool, respond func(q *dns.Msg) *dns.Msg) *fak
 		_, _ = w.Write(out)
 	}))
 	t.Cleanup(srv.Close)
+	// Runs before srv.Close, which waits for held handlers, when a test fails early.
+	t.Cleanup(f.unhold)
 	f.url = srv.URL + "/dns-query"
 	return f
 }
@@ -103,18 +109,32 @@ func cleanCache(t *testing.T, domain string) {
 	t.Cleanup(func() { DeleteECHCacheEntryForTest(domain) })
 }
 
-func cachedEntry(domain string) (record, bool) {
-	mutex.RLock()
-	defer mutex.RUnlock()
-	rec, found := dnsCache[domain]
-	return rec, found
+func seedEntry(domain string, rec record) {
+	mutex.Lock()
+	defer mutex.Unlock()
+	dnsCache[domain] = rec
 }
 
-func assertExpiresIn(t *testing.T, rec record, before, after time.Time, ttl time.Duration) {
+// assertBetween checks that got lies in [before+d, after+d].
+func assertBetween(t *testing.T, what string, got, before, after time.Time, d time.Duration) {
 	t.Helper()
-	if rec.expire.Before(before.Add(ttl)) || rec.expire.After(after.Add(ttl)) {
-		t.Fatalf("expiry %v not in [%v, %v]", rec.expire, before.Add(ttl), after.Add(ttl))
+	if got.Before(before.Add(d)) || got.After(after.Add(d)) {
+		t.Fatalf("%s %v not in [%v, %v]", what, got, before.Add(d), after.Add(d))
 	}
+}
+
+// joinHeldLookup joins the lookup in flight for domain, releases the server and
+// returns the result, so no request outlives the test. A result that was not
+// shared means no lookup was in flight.
+func joinHeldLookup(t *testing.T, doh *fakeDoH, domain string) lookupResult {
+	t.Helper()
+	joined := startLookup(domain, doh.url)
+	doh.unhold()
+	res := <-joined
+	if !res.Shared {
+		t.Fatal("no lookup was in flight to join")
+	}
+	return res
 }
 
 func TestQueryRecordCachesNegativeAnswer(t *testing.T) {
@@ -141,7 +161,7 @@ func TestQueryRecordCachesNegativeAnswer(t *testing.T) {
 	if !found {
 		t.Fatal("negative answer must be cached")
 	}
-	assertExpiresIn(t, rec, before, after, 300*time.Second)
+	assertBetween(t, "expiry", rec.expire, before, after, 300*time.Second)
 }
 
 func TestQueryRecordCachesPositiveForRecordTTL(t *testing.T) {
@@ -160,48 +180,110 @@ func TestQueryRecordCachesPositiveForRecordTTL(t *testing.T) {
 		t.Fatalf("config = %x, want %x", config, ech)
 	}
 	rec, _ := cachedEntry(domain)
-	assertExpiresIn(t, rec, before, after, 30*time.Second)
+	assertBetween(t, "expiry", rec.expire, before, after, 30*time.Second)
+	assertBetween(t, "refresh point", rec.refresh, before, after, 15*time.Second)
 }
 
-func TestQueryRecordRequeriesExpiredEntry(t *testing.T) {
-	const domain = "expired.example"
+func TestQueryRecordBeforeRefreshPointMakesNoRequest(t *testing.T) {
+	const domain = "before-refresh.example"
 	cleanCache(t, domain)
-	mutex.Lock()
-	dnsCache[domain] = record{record: []byte{0x01}, expire: time.Now().Add(-time.Second)}
-	mutex.Unlock()
-	ech := []byte{0x02}
-	doh := newFakeDoH(t, false, positiveReply(domain, 60, ech))
+	now := time.Now()
+	seedEntry(domain, record{record: []byte{0x01}, expire: now.Add(time.Hour), refresh: now.Add(time.Hour)})
+	doh := newFakeDoH(t, false, positiveReply(domain, 60, []byte{0x02}))
 
 	config, err := QueryRecord(domain, doh.url)
-	if err != nil {
-		t.Fatalf("QueryRecord() error = %v", err)
+	if err != nil || !bytes.Equal(config, []byte{0x01}) {
+		t.Fatalf("QueryRecord() = %x, %v; want the cached 01", config, err)
 	}
-	if !bytes.Equal(config, ech) || doh.requests.Load() != 1 {
-		t.Fatalf("config = %x after %d requests, want %x after 1", config, doh.requests.Load(), ech)
+	if got := doh.requests.Load(); got != 0 {
+		t.Fatalf("DoH requests = %d, want 0", got)
 	}
 }
 
-func TestQueryRecordZeroTTLNotCached(t *testing.T) {
-	const domain = "zero-ttl.example"
+// assertServesWhileRefreshing seeds an entry past its refresh point and checks
+// that QueryRecord returns it without waiting on the held refresh, which then
+// replaces it.
+func assertServesWhileRefreshing(t *testing.T, domain string, seed record) {
+	t.Helper()
 	cleanCache(t, domain)
-	doh := newFakeDoH(t, false, positiveReply(domain, 0, []byte{0x03}))
+	seedEntry(domain, seed)
+	fresh := []byte{0x02}
+	doh := newFakeDoH(t, true, positiveReply(domain, 60, fresh))
 
-	for i := 0; i < 2; i++ {
-		if _, err := QueryRecord(domain, doh.url); err != nil {
-			t.Fatalf("QueryRecord() error = %v", err)
-		}
+	config, err := QueryRecord(domain, doh.url)
+	if err != nil || !bytes.Equal(config, seed.record) {
+		t.Fatalf("QueryRecord() = %x, %v; want the cached %x", config, err, seed.record)
+	}
+	if res := joinHeldLookup(t, doh, domain); res.Err != nil {
+		t.Fatalf("refresh error = %v", res.Err)
+	}
+	if rec, _ := cachedEntry(domain); !bytes.Equal(rec.record, fresh) {
+		t.Fatalf("entry = %x after the refresh, want %x", rec.record, fresh)
+	}
+	if got := doh.requests.Load(); got != 1 {
+		t.Fatalf("DoH requests = %d, want 1", got)
+	}
+}
+
+func TestQueryRecordRefreshesAheadOfExpiry(t *testing.T) {
+	now := time.Now()
+	assertServesWhileRefreshing(t, "refresh-ahead.example",
+		record{record: []byte{0x01}, expire: now.Add(time.Hour), refresh: now.Add(-time.Second)})
+}
+
+func TestQueryRecordServesExpiredWhileRefreshing(t *testing.T) {
+	now := time.Now()
+	assertServesWhileRefreshing(t, "serve-expired.example",
+		record{record: []byte{0x01}, expire: now.Add(-time.Second), refresh: now.Add(-2 * time.Second)})
+}
+
+func TestQueryRecordFailedRefreshKeepsLastAnswer(t *testing.T) {
+	const domain = "failed-refresh.example"
+	cleanCache(t, domain)
+	now := time.Now()
+	seed := record{record: []byte{0x01}, expire: now.Add(time.Hour), refresh: now.Add(-time.Second)}
+	seedEntry(domain, seed)
+	doh := newFakeDoH(t, true, func(*dns.Msg) *dns.Msg { return nil })
+
+	config, err := QueryRecord(domain, doh.url)
+	if err != nil || !bytes.Equal(config, seed.record) {
+		t.Fatalf("QueryRecord() = %x, %v; want the cached 01", config, err)
+	}
+	if res := joinHeldLookup(t, doh, domain); res.Err == nil {
+		t.Fatal("the refresh must fail")
+	}
+	rec, _ := cachedEntry(domain)
+	if !bytes.Equal(rec.record, seed.record) || !rec.expire.Equal(seed.expire) || !rec.refresh.Equal(seed.refresh) {
+		t.Fatalf("entry = %+v, want unchanged %+v", rec, seed)
+	}
+}
+
+// After a failed first lookup, dials stop waiting on the resolver: the next one
+// gets no config at once while a new lookup runs behind it.
+func TestQueryRecordColdFailureLeavesMarker(t *testing.T) {
+	const domain = "cold-failure.example"
+	cleanCache(t, domain)
+	doh := newFakeDoH(t, false, func(*dns.Msg) *dns.Msg { return nil })
+
+	if _, err := QueryRecord(domain, doh.url); err == nil {
+		t.Fatal("the first QueryRecord() must fail")
+	}
+	doh.hold.Store(true)
+	config, err := QueryRecord(domain, doh.url)
+	if err != nil || len(config) != 0 {
+		t.Fatalf("QueryRecord() = %x, %v; want no config, no error", config, err)
+	}
+	if res := joinHeldLookup(t, doh, domain); res.Err == nil {
+		t.Fatal("the background lookup must fail")
 	}
 	if got := doh.requests.Load(); got != 2 {
 		t.Fatalf("DoH requests = %d, want 2", got)
 	}
-	if _, found := cachedEntry(domain); found {
-		t.Fatal("a zero-TTL answer must not be cached")
-	}
 }
 
-// A failed lookup says nothing about the domain: it is not cached, so the next
-// dial asks again.
-func TestQueryRecordFailureNotCached(t *testing.T) {
+// A failed lookup says nothing about the domain: its marker has no lifetime, so
+// it never reads as a negative answer.
+func TestQueryRecordFailureIsNotANegativeAnswer(t *testing.T) {
 	replies := map[string]func(*dns.Msg) *dns.Msg{
 		"http-500": func(*dns.Msg) *dns.Msg { return nil },
 		"servfail": func(*dns.Msg) *dns.Msg { return &dns.Msg{MsgHdr: dns.MsgHdr{Rcode: dns.RcodeServerFailure}} },
@@ -212,16 +294,12 @@ func TestQueryRecordFailureNotCached(t *testing.T) {
 			cleanCache(t, domain)
 			doh := newFakeDoH(t, false, reply)
 
-			for i := 0; i < 2; i++ {
-				if _, err := QueryRecord(domain, doh.url); err == nil {
-					t.Fatal("QueryRecord() must fail")
-				}
+			if _, err := QueryRecord(domain, doh.url); err == nil {
+				t.Fatal("QueryRecord() must fail")
 			}
-			if got := doh.requests.Load(); got != 2 {
-				t.Fatalf("DoH requests = %d, want 2", got)
-			}
-			if _, found := cachedEntry(domain); found {
-				t.Fatal("a failed lookup must not be cached")
+			rec, found := cachedEntry(domain)
+			if !found || len(rec.record) != 0 || !rec.expire.IsZero() || !rec.refresh.IsZero() {
+				t.Fatalf("entry = %+v (found %v), want a marker with zero times", rec, found)
 			}
 		})
 	}
@@ -236,7 +314,7 @@ func TestStartLookupSharesInFlight(t *testing.T) {
 	first := startLookup(domain, doh.url)
 	<-doh.arrived
 	second := startLookup(domain, doh.url)
-	close(doh.release)
+	doh.unhold()
 
 	for _, ch := range []<-chan lookupResult{first, second} {
 		res := <-ch
@@ -252,9 +330,38 @@ func TestStartLookupSharesInFlight(t *testing.T) {
 	}
 }
 
-// A negative answer with no SOA cannot be cached (RFC 2308 §5). The warning names
-// the resolver, so the per-dial lookup it causes has a visible cause.
-func TestQueryRecordNoSOAWarnsAndIsNotCached(t *testing.T) {
+// A zero-TTL answer is served, and the next dial refreshes it.
+func TestQueryRecordZeroTTLIsStaleOnArrival(t *testing.T) {
+	const domain = "zero-ttl.example"
+	cleanCache(t, domain)
+	ech := []byte{0x03}
+	doh := newFakeDoH(t, false, positiveReply(domain, 0, ech))
+
+	if _, err := QueryRecord(domain, doh.url); err != nil {
+		t.Fatalf("QueryRecord() error = %v", err)
+	}
+	after := time.Now()
+	rec, found := cachedEntry(domain)
+	if !found || rec.refresh.IsZero() || rec.refresh.After(after) || !rec.expire.Equal(rec.refresh) {
+		t.Fatalf("entry = %+v (found %v), want one stale on arrival", rec, found)
+	}
+
+	doh.hold.Store(true)
+	config, err := QueryRecord(domain, doh.url)
+	if err != nil || !bytes.Equal(config, ech) {
+		t.Fatalf("QueryRecord() = %x, %v; want the cached %x", config, err, ech)
+	}
+	if res := joinHeldLookup(t, doh, domain); res.Err != nil {
+		t.Fatalf("refresh error = %v", res.Err)
+	}
+	if got := doh.requests.Load(); got != 2 {
+		t.Fatalf("DoH requests = %d, want 2", got)
+	}
+}
+
+// A negative answer with no SOA has no TTL (RFC 2308 §5). The warning names the
+// resolver, so the per-dial lookup it causes has a visible cause.
+func TestQueryRecordNoSOAWarnsAndIsStaleOnArrival(t *testing.T) {
 	const domain = "no-soa.example"
 	cleanCache(t, domain)
 	doh := newFakeDoH(t, false, func(*dns.Msg) *dns.Msg { return &dns.Msg{} })
@@ -263,11 +370,13 @@ func TestQueryRecordNoSOAWarnsAndIsNotCached(t *testing.T) {
 	t.Cleanup(func() { log.RegisterHandler(discardInternalLog{}) })
 
 	config, err := QueryRecord(domain, doh.url)
+	after := time.Now()
 	if err != nil || len(config) != 0 {
 		t.Fatalf("QueryRecord() = %x, %v; want no config, no error", config, err)
 	}
-	if _, found := cachedEntry(domain); found {
-		t.Fatal("a negative answer with no SOA must not be cached")
+	rec, found := cachedEntry(domain)
+	if !found || rec.refresh.IsZero() || rec.refresh.After(after) || !rec.expire.Equal(rec.refresh) {
+		t.Fatalf("entry = %+v (found %v), want one stale on arrival", rec, found)
 	}
 	for _, msg := range sink.all() {
 		if strings.Contains(msg, "[Warning]") && strings.Contains(msg, doh.url) {
