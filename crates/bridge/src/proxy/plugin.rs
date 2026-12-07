@@ -3013,8 +3013,12 @@ mod inject_tests {
         assert!(
             main_source.contains("errors.Is(err, tls.ErrECHLookupNameNotADomain)")
                 && source.contains("tlsConfig := &tls.Config{ServerName: *host}")
-                && !source.contains("EchQueryDomain")
-                && !source.contains("EchConfig"),
+                && [source, main_source, include_str!("../../../ex-ray/options.go")]
+                    .iter()
+                    .all(|go| !go.contains(".EchQueryDomain")
+                        && !go.contains("EchQueryDomain:")
+                        && !go.contains(".EchConfig ")
+                        && !go.contains("EchConfig:")),
             "ex_ray_fatal_config_error's ech=always lookup-name check no longer matches main.go's startup \
              ECH lookup, or config.go sets an ECH lookup name or config of its own — update the check \
              to the vendored source"

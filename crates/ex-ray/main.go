@@ -310,11 +310,11 @@ func main() {
 			return
 		}
 		if err != nil {
-			if errors.Is(err, tls.ErrECHLookupNameNotADomain) {
-				failFatal(errors.New("ech=always needs the server name (host) to be a domain"))
-			}
 			logWarn("ECH lookup failed:", err.Error())
 			if clientTLS.RequireEch {
+				if errors.Is(err, tls.ErrECHLookupNameNotADomain) {
+					failFatal(errors.New("ech=always needs the server name (host) to be a domain"))
+				}
 				const detail = "could not obtain the ECH config required by ech=always"
 				// A failed lookup is not a config error, so it exits as a Start failure does.
 				emitFatal(detail, nil)
