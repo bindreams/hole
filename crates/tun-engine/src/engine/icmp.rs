@@ -56,7 +56,7 @@ pub enum IcmpAnswer {
     /// Hole refuses the query; the engine answers with a Destination Unreachable.
     Refused(Refusal),
     /// A router on the path answered with `error`; the engine sends it on from `from`, or nothing if `from` is not of
-    /// the query's address family.
+    /// the query's address family or names no single host (unspecified, loopback, multicast, a broadcast address).
     Relayed { from: IpAddr, error: RemoteError },
     /// Nothing is written back.
     Silence,
@@ -188,9 +188,14 @@ pub(crate) struct IcmpGateways {
 
 impl IcmpAnswer {
     /// The packet written back to the sender of `query_packet`, a query [`classify_icmp`] accepted. `None` when nothing
-    /// is: silence, a refusal with no gateway of the query's family, or an answer [`build_reply`] or
-    /// [`build_icmp_error`] refuses.
-    pub(crate) fn into_packet(self, query_packet: &[u8], gateways: IcmpGateways) -> Option<Vec<u8>> {
+    /// is: silence, a refusal with no gateway of the query's family, an error relayed from an address that names no
+    /// single host on `tun_ipv4` or anywhere, or an answer [`build_reply`] or [`build_icmp_error`] refuses.
+    pub(crate) fn into_packet(
+        self,
+        query_packet: &[u8],
+        gateways: IcmpGateways,
+        tun_ipv4: Option<Ipv4Cidr>,
+    ) -> Option<Vec<u8>> {
         let query = read_icmp(query_packet)?;
         let v6 = query.src.is_ipv6();
         match self {
@@ -200,6 +205,10 @@ impl IcmpAnswer {
                 build_icmp_error(gateways.of_family(v6)?, query_packet, icmp_type, code, 0)
             }
             IcmpAnswer::Relayed { from, error } => {
+                // RFC 1122 §3.2.1.3, RFC 4443 §2.2: no error comes from an address that names no single host.
+                if !is_one_host(from, tun_ipv4) {
+                    return None;
+                }
                 let (icmp_type, code, extra) = error.codes(v6, query.protocol_named_at as u32);
                 build_icmp_error(from, query_packet, icmp_type, code, extra)
             }

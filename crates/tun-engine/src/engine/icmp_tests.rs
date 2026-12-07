@@ -780,7 +780,7 @@ fn a_refusal_comes_from_the_gateway_of_the_querys_family() {
     ] {
         let query = echo_request(ip(host), ip(target), 64, 1, 2, b"data");
         let packet = IcmpAnswer::Refused(Refusal::AdministrativelyProhibited)
-            .into_packet(&query, both)
+            .into_packet(&query, both, tun())
             .expect("a refusal with a gateway is written");
         let message = read(&packet);
         assert_eq!((message.src, message.dst), (ip(gateway), ip(host)));
@@ -793,17 +793,19 @@ fn silence_and_a_refusal_without_a_gateway_write_nothing() {
     let v4 = echo_request(ip(HOST_V4), ip(TARGET_V4), 64, 1, 2, b"data");
     let v6 = echo_request(ip(HOST_V6), ip(TARGET_V6), 64, 1, 2, b"data");
     let both = gateways(Some(GATEWAY_V4), Some(GATEWAY_V6));
-    assert_eq!(IcmpAnswer::Silence.into_packet(&v4, both), None);
-    assert_eq!(IcmpAnswer::Silence.into_packet(&v6, both), None);
+    assert_eq!(IcmpAnswer::Silence.into_packet(&v4, both, tun()), None);
+    assert_eq!(IcmpAnswer::Silence.into_packet(&v6, both, tun()), None);
 
     let refused = IcmpAnswer::Refused(Refusal::CannotCarry);
     assert_eq!(
-        refused.clone().into_packet(&v4, gateways(None, Some(GATEWAY_V6))),
+        refused
+            .clone()
+            .into_packet(&v4, gateways(None, Some(GATEWAY_V6)), tun()),
         None,
         "IPv4 query, only an IPv6 gateway"
     );
     assert_eq!(
-        refused.into_packet(&v6, gateways(Some(GATEWAY_V4), None)),
+        refused.into_packet(&v6, gateways(Some(GATEWAY_V4), None), tun()),
         None,
         "IPv6 query, only an IPv4 gateway"
     );
@@ -817,7 +819,7 @@ fn a_reply_and_a_relayed_error_come_from_their_own_source() {
     reply.extend_from_slice(&echo_rest(7, 9));
     reply.extend_from_slice(b"data");
     let packet = IcmpAnswer::Reply { message: reply }
-        .into_packet(&query, none)
+        .into_packet(&query, none, tun())
         .expect("a well-formed reply is written");
     let message = read(&packet);
     assert_eq!(
@@ -834,7 +836,7 @@ fn a_reply_and_a_relayed_error_come_from_their_own_source() {
             from: ip(router),
             error: RemoteError::TimeExceededInTransit,
         }
-        .into_packet(&query, none)
+        .into_packet(&query, none, tun())
         .expect("a relayed error is written");
         let message = read(&packet);
         assert_eq!((message.src, message.dst), (ip(router), ip(host)));
@@ -851,7 +853,7 @@ fn an_error_about_a_query_behind_extension_headers_embeds_it_as_received() {
         &echo_request(ip(HOST_V6), ip(TARGET_V6), 64, 1, 2, b"data"),
     );
     let refused = IcmpAnswer::Refused(Refusal::NoRoute)
-        .into_packet(&query, gateways(None, Some(GATEWAY_V6)))
+        .into_packet(&query, gateways(None, Some(GATEWAY_V6)), tun())
         .expect("a refusal with a gateway is written");
     assert_eq!(read(&refused).body, query);
 
@@ -859,9 +861,34 @@ fn an_error_about_a_query_behind_extension_headers_embeds_it_as_received() {
         from: ip("2001:db8::1"),
         error: RemoteError::ProtocolUnreachable,
     }
-    .into_packet(&query, gateways(None, None))
+    .into_packet(&query, gateways(None, None), tun())
     .expect("a relayed error is written");
     let message = read(&relayed);
     assert_eq!((message.msg_type, message.code, message.rest), (4, 1, [0, 0, 0, 48]));
     assert_eq!(message.body, query);
+}
+
+/// RFC 1122 §3.2.1.3, RFC 4443 §2.2: an address that names no single host never sources an error, whatever the router
+/// says.
+#[skuld::test]
+fn a_relayed_error_from_an_address_that_names_no_host_writes_nothing() {
+    let none = gateways(None, None);
+    for (host, target, from) in [
+        (HOST_V4, TARGET_V4, "0.0.0.0"),
+        (HOST_V4, TARGET_V4, "127.0.0.1"),
+        (HOST_V4, TARGET_V4, "224.0.0.1"),
+        (HOST_V4, TARGET_V4, "255.255.255.255"),
+        (HOST_V4, TARGET_V4, "10.255.0.255"),
+        (HOST_V4, TARGET_V4, "240.0.0.1"),
+        (HOST_V6, TARGET_V6, "::"),
+        (HOST_V6, TARGET_V6, "::1"),
+        (HOST_V6, TARGET_V6, "ff02::1"),
+    ] {
+        let query = echo_request(ip(host), ip(target), 64, 1, 2, b"data");
+        let relayed = IcmpAnswer::Relayed {
+            from: ip(from),
+            error: RemoteError::HostUnreachable,
+        };
+        assert_eq!(relayed.into_packet(&query, none, tun()), None, "{from}");
+    }
 }

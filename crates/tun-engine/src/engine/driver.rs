@@ -538,7 +538,10 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
 
     fn process_icmp_answers(&mut self) {
         while let Ok(answered) = self.icmp_answer_rx.try_recv() {
-            let Some(packet) = answered.answer.into_packet(&answered.query_packet, self.icmp_gateways) else {
+            let Some(packet) = answered
+                .answer
+                .into_packet(&answered.query_packet, self.icmp_gateways, self.tun_ipv4)
+            else {
                 continue;
             };
             let fragments = fragment_to_mtu(packet, self.mtu, &mut self.next_fragment_id);
