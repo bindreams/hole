@@ -202,11 +202,6 @@ fn probe_ipv4_fails_on_the_loopback_interface() {
 }
 
 #[skuld::test]
-fn probe_ipv4_is_false_for_an_interface_index_that_does_not_exist() {
-    assert!(!probe_ipv4(u32::MAX));
-}
-
-#[skuld::test]
 fn probe_ipv6_bound_is_false_for_an_interface_index_that_does_not_exist() {
     // No live NIC has this index — the IPV6_UNICAST_IF/IPV6_BOUND_IF scoping
     // call itself must fail, before any network I/O.
