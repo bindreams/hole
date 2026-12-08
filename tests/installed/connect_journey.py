@@ -55,10 +55,6 @@ NAME_TARGETS = ("1.1.1.1:80", "1.0.0.1:80")
 
 # The DNS servers a start is given when its config names none (`DnsConfig::default()`), in their order.
 DNS_SERVERS = ("1.1.1.1", "1.0.0.1")
-# What a full tunnel routes into its device on every platform: each family but the block macOS leaves out of its split
-# routes (`tun_engine::routing::split`).
-TUNNEL_SPACE_V4 = tuple(ipaddress.IPv4Network("0.0.0.0/0").address_exclude(ipaddress.IPv4Network("0.0.0.0/8")))
-TUNNEL_SPACE_V6 = tuple(ipaddress.IPv6Network("::/0").address_exclude(ipaddress.IPv6Network("::/16")))
 # The IPv4 default route, as a `Route` destination.
 DEFAULT_ROUTE = "0.0.0.0/0"
 
@@ -528,6 +524,11 @@ class MachineView(Protocol):
         """Entered before a start or a stop, so that no change the command makes is missed."""
         ...
 
+    def left_out_of_tunnel(self) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+        """The addresses a full tunnel's split routes leave out of its device on this platform
+        (`tun_engine::routing::split`)."""
+        ...
+
     def route_record_present(self) -> bool:
         """Whether the installed bridge's record of the routes it installed is there now.
 
@@ -781,9 +782,11 @@ def _uncovered(required: tuple[Network, ...], routed: list[Network]) -> list[Net
     return list(ipaddress.collapse_addresses(left))
 
 
-def device_problems(before: Snapshot, during: Snapshot) -> list[str]:
+def device_problems(
+    before: Snapshot, during: Snapshot, left_out: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]
+) -> list[str]:
     """While the tunnel is up the machine has exactly one interface it had not before, and the routes into it cover
-    `TUNNEL_SPACE_V4` and `TUNNEL_SPACE_V6`.
+    every address of both families but `left_out`.
 
     It also shows that a snapshot can see a tunnel at all, without which a snapshot after the stop that equals the
     one before the start says nothing.
@@ -794,9 +797,12 @@ def device_problems(before: Snapshot, during: Snapshot) -> list[str]:
     into_tunnel = [route.destination for route in during.routes if route.interface == tunnel[0]]
     # A default route bound to the interface is not a split: every split is more specific.
     routed = [network for network in map(_network, into_tunnel) if network is not None and network.prefixlen > 0]
+    v4, v6 = ipaddress.IPv4Network, ipaddress.IPv6Network
+    space_v4 = _uncovered((v4("0.0.0.0/0"),), [network for network in left_out if isinstance(network, v4)])
+    space_v6 = _uncovered((v6("::/0"),), [network for network in left_out if isinstance(network, v6)])
     uncovered = [
-        *_uncovered(TUNNEL_SPACE_V4, [network for network in routed if isinstance(network, ipaddress.IPv4Network)]),
-        *_uncovered(TUNNEL_SPACE_V6, [network for network in routed if isinstance(network, ipaddress.IPv6Network)]),
+        *_uncovered(tuple(space_v4), [network for network in routed if isinstance(network, v4)]),
+        *_uncovered(tuple(space_v6), [network for network in routed if isinstance(network, v6)]),
     ]
     if uncovered:
         return [
@@ -833,10 +839,10 @@ def bypass_problems(before: Snapshot, during: Snapshot, address: str) -> list[st
     ]
 
 
-def tunnel_problems(before: Snapshot, during: Snapshot, address: str) -> list[str]:
+def tunnel_problems(machine: MachineView, before: Snapshot, during: Snapshot, address: str) -> list[str]:
     """What `during` shows wrong with the tunnel the start made: its DNS, its interface and routes, and, for a far side
     that is not on loopback, its route to the server. The start's settle waits for this to be empty."""
-    problems = dns_problems(before, during) + device_problems(before, during)
+    problems = dns_problems(before, during) + device_problems(before, during, machine.left_out_of_tunnel())
     if not ipaddress.ip_address(address).is_loopback:
         problems += bypass_problems(before, during, address)
     return problems
@@ -974,7 +980,9 @@ def full_tunnel_journey(
             settled = attempt(
                 problems,
                 "the reading of the machine after the start",
-                lambda: watch.settle(machine.snapshot, lambda snapshot: not tunnel_problems(before, snapshot, address)),
+                lambda: watch.settle(
+                    machine.snapshot, lambda snapshot: not tunnel_problems(machine, before, snapshot, address)
+                ),
             )
         if settled is not None:
             show_machine("while the tunnel is up", settled.reading)
@@ -997,7 +1005,7 @@ def full_tunnel_journey(
         if plugin in UDP_PLUGINS:
             run_check(problems, "the person's datagram", lambda: udp_problems(machine, server))
         if settled is not None:
-            problems += tunnel_problems(before, settled.reading, address)
+            problems += tunnel_problems(machine, before, settled.reading, address)
     except BaseException:
         # That failure stays the reported one. What the checks found prints first, so that it is out even if the stop
         # itself raises.

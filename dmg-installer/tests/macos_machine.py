@@ -5,6 +5,7 @@ this process's own, run as the user of the test, while `hole` runs as root.
 """
 
 import ctypes
+import ipaddress
 import os
 import re
 import select
@@ -302,6 +303,11 @@ class MacMachine:
             yield watch
         finally:
             watch.close()
+
+    def left_out_of_tunnel(self) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+        """`0.0.0.0/8` and `::/16`: a split holding the unspecified address would take the scoped default-route
+        lookup of a socket bound to an interface."""
+        return (ipaddress.IPv4Network("0.0.0.0/8"), ipaddress.IPv6Network("::/16"))
 
     def route_record_present(self) -> bool:
         check = sudo("sh", "-c", 'if [ -e "$1" ]; then echo present; else echo absent; fi', "sh", _ROUTE_RECORD)
