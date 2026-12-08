@@ -34,7 +34,7 @@ use tun_engine::engine::FlowKey;
 use tun_engine::{Router, TcpFlow, TcpMeta, UdpMeta};
 
 use crate::drop_sink::recording::{Dropped, RecordingDropSink};
-use crate::endpoint::mock::{MockEndpoint, Served};
+use crate::endpoint::mock::{MockEndpoint, Reach, Served};
 use crate::filter::rules::RuleSet;
 use hole_common::config::{FilterAction, FilterRule, MatchType};
 
@@ -80,7 +80,7 @@ struct Wired {
 struct Slots {
     proxy_supports_udp: bool,
     proxy_plugin: Option<&'static str>,
-    bypass_supports_ipv6: bool,
+    bypass_reach: Reach,
     with_local_dns: bool,
 }
 
@@ -89,7 +89,7 @@ impl Default for Slots {
         Self {
             proxy_supports_udp: true,
             proxy_plugin: None,
-            bypass_supports_ipv6: true,
+            bypass_reach: Reach::BOTH,
             with_local_dns: false,
         }
     }
@@ -97,14 +97,14 @@ impl Default for Slots {
 
 fn wire(slots: Slots, rules: RuleSet) -> Wired {
     let (proxy, proxy_rx) = match slots.proxy_plugin {
-        Some(plugin) => MockEndpoint::with_plugin("proxy", slots.proxy_supports_udp, true, plugin),
-        None => MockEndpoint::new("proxy", slots.proxy_supports_udp, true),
+        Some(plugin) => MockEndpoint::with_plugin("proxy", slots.proxy_supports_udp, Reach::BOTH, plugin),
+        None => MockEndpoint::new("proxy", slots.proxy_supports_udp, Reach::BOTH),
     };
-    let (bypass, bypass_rx) = MockEndpoint::new("bypass", true, slots.bypass_supports_ipv6);
+    let (bypass, bypass_rx) = MockEndpoint::new("bypass", true, slots.bypass_reach);
     let (drops, drops_rx) = RecordingDropSink::new();
 
     let (local_dns_slot, local_dns_rx) = if slots.with_local_dns {
-        let (local_dns, rx) = MockEndpoint::new("local-dns", true, true);
+        let (local_dns, rx) = MockEndpoint::new("local-dns", true, Reach::BOTH);
         (Some(Box::new(local_dns) as Box<dyn Endpoint>), Some(rx))
     } else {
         (None, None)
@@ -298,7 +298,10 @@ async fn an_ipv6_bypass_without_upstream_ipv6_is_recorded_and_no_slot_is_served(
     let dst = v6("2001:db8::1", 443);
     let mut w = wire(
         Slots {
-            bypass_supports_ipv6: false,
+            bypass_reach: Reach {
+                ipv4: true,
+                ipv6: false,
+            },
             with_local_dns: true,
             ..Slots::default()
         },
@@ -310,7 +313,36 @@ async fn an_ipv6_bypass_without_upstream_ipv6_is_recorded_and_no_slot_is_served(
 
     assert_eq!(
         w.drained_drops(),
-        vec![Dropped::Ipv6BypassUnreachable {
+        vec![Dropped::BypassUnreachable {
+            rule_index: 0,
+            dst,
+            l4: "udp",
+        }]
+    );
+    w.assert_no_slot_served();
+}
+
+#[skuld::test]
+async fn an_ipv4_bypass_without_upstream_ipv4_is_recorded_and_no_slot_is_served() {
+    let dst = v4("198.51.100.1", 443);
+    let mut w = wire(
+        Slots {
+            bypass_reach: Reach {
+                ipv4: false,
+                ipv6: true,
+            },
+            with_local_dns: true,
+            ..Slots::default()
+        },
+        rules(&[("198.51.100.0/24", MatchType::Subnet, FilterAction::Bypass)]),
+    );
+    let (meta, flow, _peer) = udp_flow(v4("10.255.0.2", 51000), dst);
+
+    w.router.route_udp(meta, flow).await.unwrap();
+
+    assert_eq!(
+        w.drained_drops(),
+        vec![Dropped::BypassUnreachable {
             rule_index: 0,
             dst,
             l4: "udp",

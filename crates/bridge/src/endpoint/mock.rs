@@ -8,7 +8,7 @@
 //! UDP-drop privacy invariant, that the bypass slot was reached by nothing.
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use async_trait::async_trait;
 use tokio::sync::mpsc;
@@ -23,10 +23,21 @@ pub enum Served {
     Udp(SocketAddr),
 }
 
+/// The destination address families a [`MockEndpoint`] reports it reaches.
+#[derive(Debug, Clone, Copy)]
+pub struct Reach {
+    pub ipv4: bool,
+    pub ipv6: bool,
+}
+
+impl Reach {
+    pub const BOTH: Self = Self { ipv4: true, ipv6: true };
+}
+
 pub struct MockEndpoint {
     label: &'static str,
     supports_udp: bool,
-    supports_ipv6_dst: bool,
+    reach: Reach,
     plugin_name: Option<&'static str>,
     served: mpsc::UnboundedSender<Served>,
 }
@@ -38,12 +49,8 @@ impl MockEndpoint {
     /// The channel is unbounded: a bounded one could park a `serve_*`
     /// call inside a router the test is still awaiting, turning a full
     /// queue into a hang.
-    pub fn new(
-        label: &'static str,
-        supports_udp: bool,
-        supports_ipv6_dst: bool,
-    ) -> (Self, mpsc::UnboundedReceiver<Served>) {
-        Self::build(label, supports_udp, supports_ipv6_dst, None)
+    pub fn new(label: &'static str, supports_udp: bool, reach: Reach) -> (Self, mpsc::UnboundedReceiver<Served>) {
+        Self::build(label, supports_udp, reach, None)
     }
 
     /// Same, carrying a plugin name — what the cascade reads off the
@@ -52,16 +59,16 @@ impl MockEndpoint {
     pub fn with_plugin(
         label: &'static str,
         supports_udp: bool,
-        supports_ipv6_dst: bool,
+        reach: Reach,
         plugin_name: &'static str,
     ) -> (Self, mpsc::UnboundedReceiver<Served>) {
-        Self::build(label, supports_udp, supports_ipv6_dst, Some(plugin_name))
+        Self::build(label, supports_udp, reach, Some(plugin_name))
     }
 
     fn build(
         label: &'static str,
         supports_udp: bool,
-        supports_ipv6_dst: bool,
+        reach: Reach,
         plugin_name: Option<&'static str>,
     ) -> (Self, mpsc::UnboundedReceiver<Served>) {
         let (served, rx) = mpsc::unbounded_channel();
@@ -69,7 +76,7 @@ impl MockEndpoint {
             Self {
                 label,
                 supports_udp,
-                supports_ipv6_dst,
+                reach,
                 plugin_name,
                 served,
             },
@@ -97,8 +104,11 @@ impl Endpoint for MockEndpoint {
         self.supports_udp
     }
 
-    fn supports_ipv6_dst(&self) -> bool {
-        self.supports_ipv6_dst
+    fn supports_dst_family(&self, dst: IpAddr) -> bool {
+        match dst {
+            IpAddr::V4(_) => self.reach.ipv4,
+            IpAddr::V6(_) => self.reach.ipv6,
+        }
     }
 
     fn name(&self) -> &str {

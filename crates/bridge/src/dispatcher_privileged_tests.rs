@@ -77,7 +77,7 @@ async fn open_dispatcher_the_production_way() -> Dispatcher {
     Dispatcher::new(
         0,
         BypassUpstream {
-            ipv4_index: 0,
+            ipv4_index: Some(0),
             ipv6_index: None,
         },
         None,

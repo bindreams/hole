@@ -25,7 +25,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use tracing::{debug, warn};
 
-use crate::net::bind_to_interface_v6;
+use crate::net::{bind_to_interface_v4, bind_to_interface_v6};
 
 /// The upstream route's form: a real gateway to bypass through, or on-link
 /// (no gateway — the destination is directly reachable off the interface
@@ -59,6 +59,8 @@ pub struct GatewayInfo {
     /// OS interface index (used by bypass socket helpers to bind to the
     /// upstream NIC).
     pub interface_index: u32,
+    /// Whether the upstream interface can reach an IPv4 destination: false for loopback, or an adapter with no IPv4.
+    pub ipv4_available: bool,
     /// Whether the upstream interface can reach an IPv6 destination.
     pub ipv6_available: bool,
 }
@@ -77,22 +79,26 @@ pub struct RouteHop {
     pub interface_alias: String,
 }
 
+/// A global IPv4 address: [`probe_ipv4`] connects to it.
+const IPV4_REACH_TARGET: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
+
 /// A global IPv6 address: the IPv6 upstream is the interface of the route to it, and [`probe_ipv6`] connects to it.
 const IPV6_REACH_TARGET: Ipv6Addr = Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111);
 
 /// The interfaces `Bypass` flows leave by, one per address family.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BypassUpstream {
-    pub ipv4_index: u32,
+    /// `None`: no interface reaches IPv4, so there is no IPv4 `Bypass`.
+    pub ipv4_index: Option<u32>,
     /// `None`: no interface reaches IPv6, so there is no IPv6 `Bypass`.
     pub ipv6_index: Option<u32>,
 }
 
 impl BypassUpstream {
-    /// The interface a flow to `dst` leaves by; `None` for an IPv6 destination with no IPv6 upstream.
+    /// The interface a flow to `dst` leaves by; `None` when no interface reaches `dst`'s family.
     pub fn interface_for(&self, dst: IpAddr) -> Option<u32> {
         match dst {
-            IpAddr::V4(_) => Some(self.ipv4_index),
+            IpAddr::V4(_) => self.ipv4_index,
             IpAddr::V6(_) => self.ipv6_index,
         }
     }
@@ -112,9 +118,7 @@ pub struct DefaultInterfaces {
 /// Detect the system's default gateway IP and original interface name.
 #[cfg(target_os = "windows")]
 pub fn get_default_gateway_info() -> Result<GatewayInfo, GatewayError> {
-    let hop = platform::best_route(IPV4_DEFAULT)?;
-    let ipv6_available = hop.as_ref().map(|h| probe_ipv6(h.interface_index)).unwrap_or(false);
-    classify_hop(hop, ipv6_available)
+    classify_probed(platform::best_route(IPV4_DEFAULT)?)
 }
 
 /// The IPv4 unspecified address: a lookup for `::` returns ERROR_NOT_FOUND on a working IPv4-only host, which would
@@ -180,15 +184,11 @@ pub fn get_default_gateway_info() -> Result<GatewayInfo, GatewayError> {
         .map(|gw| gw.ip_addr)
         .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
 
-    let ipv6_available = probe_ipv6(interface_index);
-    let info = classify_hop(
-        Some(RouteHop {
-            next_hop,
-            interface_index,
-            interface_alias,
-        }),
-        ipv6_available,
-    )?;
+    let info = classify_probed(Some(RouteHop {
+        next_hop,
+        interface_index,
+        interface_alias,
+    }))?;
     reject_macos_on_link(info)
 }
 
@@ -213,9 +213,7 @@ pub fn default_interfaces(server_route: &GatewayInfo) -> DefaultInterfaces {
 /// always [`get_default_gateway_info`]'s.
 #[cfg(target_os = "windows")]
 pub fn upstream_route(dest: IpAddr) -> Result<GatewayInfo, GatewayError> {
-    let hop = platform::best_route(dest)?;
-    let ipv6_available = hop.as_ref().map(|h| probe_ipv6(h.interface_index)).unwrap_or(false);
-    classify_hop(hop, ipv6_available)
+    classify_probed(platform::best_route(dest)?)
 }
 
 /// Detect the upstream route to `dest` — see the Windows doc above for why
@@ -238,7 +236,11 @@ pub fn upstream_route(_dest: IpAddr) -> Result<GatewayInfo, GatewayError> {
 /// bypass — see `reject_macos_on_link`) rejects it itself, after this
 /// classification, rather than this shared function guessing on the caller's
 /// behalf.
-pub(crate) fn classify_hop(hop: Option<RouteHop>, ipv6_available: bool) -> Result<GatewayInfo, GatewayError> {
+pub(crate) fn classify_hop(
+    hop: Option<RouteHop>,
+    ipv4_available: bool,
+    ipv6_available: bool,
+) -> Result<GatewayInfo, GatewayError> {
     let Some(hop) = hop else {
         debug!("the OS resolved no route");
         return Err(GatewayError::NoDefaultRoute);
@@ -272,8 +274,15 @@ pub(crate) fn classify_hop(hop: Option<RouteHop>, ipv6_available: bool) -> Resul
         next_hop,
         interface_name: hop.interface_alias,
         interface_index: hop.interface_index,
+        ipv4_available,
         ipv6_available,
     })
+}
+
+/// [`classify_hop`], with [`probe_ipv4`] and [`probe_ipv6`] run on the hop's interface.
+fn classify_probed(hop: Option<RouteHop>) -> Result<GatewayInfo, GatewayError> {
+    let index = hop.as_ref().map(|h| h.interface_index);
+    classify_hop(hop, index.is_some_and(probe_ipv4), index.is_some_and(probe_ipv6))
 }
 
 /// macOS has no interface-scoped IPv4 bypass form (`routing.rs`'s Windows IPv4
@@ -343,7 +352,26 @@ pub fn interface_index_by_name(name: &str) -> std::io::Result<u32> {
     Ok(idx)
 }
 
-// IPv6 availability probes ============================================================================================
+// Reachability probes =================================================================================================
+
+/// Whether `interface_index` can reach a real IPv4 destination: a UDP socket bound to it connects to
+/// [`IPV4_REACH_TARGET`], as [`probe_ipv6`] does for IPv6. Fails on loopback and on an adapter with no IPv4.
+fn probe_ipv4(interface_index: u32) -> bool {
+    let Ok(socket) = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    ) else {
+        return false;
+    };
+    if bind_to_interface_v4(&socket, interface_index).is_err() {
+        return false;
+    }
+    let target = std::net::SocketAddrV4::new(IPV4_REACH_TARGET, 443);
+    socket
+        .connect(&socket2::SockAddr::from(std::net::SocketAddr::V4(target)))
+        .is_ok()
+}
 
 /// A fresh IPv6 UDP socket scoped to `interface_index`, or `None` if that
 /// interface has no IPv6 binding at all (e.g. `DisabledComponents`, or an EDR

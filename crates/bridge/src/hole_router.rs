@@ -145,8 +145,8 @@ enum DropReason {
     /// `FilterAction::Proxy` + UDP + the plugin cannot carry UDP.
     /// Privacy invariant — we refuse to leak UDP to the bypass.
     UdpProxyUnavailable { rule_index: u32 },
-    /// `FilterAction::Bypass` + IPv6 destination + upstream has no IPv6.
-    Ipv6BypassUnreachable { rule_index: u32 },
+    /// `FilterAction::Bypass` + no upstream interface of the destination's address family.
+    BypassUnreachable { rule_index: u32 },
 }
 
 /// Cascade output: either a concrete endpoint to serve the flow, or a
@@ -186,8 +186,8 @@ impl HoleRouter {
                 Dispatch::Endpoint(self.proxy.as_ref())
             }
             FilterAction::Bypass => {
-                if dst.is_ipv6() && !self.bypass.supports_ipv6_dst() {
-                    return Dispatch::Drop(DropReason::Ipv6BypassUnreachable { rule_index });
+                if !self.bypass.supports_dst_family(dst.ip()) {
+                    return Dispatch::Drop(DropReason::BypassUnreachable { rule_index });
                 }
                 Dispatch::Endpoint(self.bypass.as_ref())
             }
@@ -215,12 +215,12 @@ impl HoleRouter {
                 // guards the contract.
                 debug_assert!(false, "UdpProxyUnavailable produced for TCP flow");
             }
-            (DropReason::Ipv6BypassUnreachable { rule_index }, l4) => {
+            (DropReason::BypassUnreachable { rule_index }, l4) => {
                 let l4_label = match l4 {
                     L4Proto::Tcp => "tcp",
                     L4Proto::Udp => "udp",
                 };
-                self.drops.ipv6_bypass_unreachable(rule_index, dst, l4_label);
+                self.drops.bypass_unreachable(rule_index, dst, l4_label);
             }
         }
     }

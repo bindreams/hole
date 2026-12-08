@@ -15,8 +15,8 @@
 //!    cannot carry UDP. Falling back to the clear-text bypass would leak
 //!    the flow outside the encrypted tunnel, violating the user's VPN
 //!    guarantee. Do not 'fix' by cascading to `InterfaceEndpoint`.
-//! 3. **Reachability** — `FilterAction::Bypass` + IPv6 destination +
-//!    upstream interface has no IPv6.
+//! 3. **Reachability** — `FilterAction::Bypass` + no upstream interface
+//!    of the destination's address family.
 
 pub mod block_log;
 pub mod logging;
@@ -42,7 +42,7 @@ pub trait DropSink: Send + Sync {
     /// `plugin` is the configured plugin name, for diagnostic context.
     fn udp_proxy_unavailable(&self, rule_index: u32, dst: SocketAddr, plugin: Option<&str>);
 
-    /// `FilterAction::Bypass` to an IPv6 destination the upstream
-    /// interface cannot reach. `l4` is `"tcp"` or `"udp"`.
-    fn ipv6_bypass_unreachable(&self, rule_index: u32, dst: SocketAddr, l4: &'static str);
+    /// `FilterAction::Bypass` to a destination whose address family no
+    /// upstream interface reaches. `l4` is `"tcp"` or `"udp"`.
+    fn bypass_unreachable(&self, rule_index: u32, dst: SocketAddr, l4: &'static str);
 }

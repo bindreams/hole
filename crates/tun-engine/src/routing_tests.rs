@@ -80,6 +80,7 @@ fn gateway_info(gateway_ip: IpAddr, interface_name: &str, ipv6_available: bool) 
         next_hop: gateway::NextHop::Via(gateway_ip),
         interface_name: interface_name.into(),
         interface_index: 1,
+        ipv4_available: true,
         ipv6_available,
     }
 }
@@ -104,6 +105,7 @@ fn on_link_gw() -> GatewayInfo {
         next_hop: gateway::NextHop::OnLink,
         interface_name: "en0".into(),
         interface_index: 1,
+        ipv4_available: true,
         ipv6_available: true,
     }
 }

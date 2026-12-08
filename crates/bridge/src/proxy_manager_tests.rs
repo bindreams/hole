@@ -371,6 +371,7 @@ fn mock_ethernet_route() -> GatewayInfo {
         next_hop: NextHop::Via(gateway),
         interface_name: "MockEthernet".into(),
         interface_index: 7,
+        ipv4_available: true,
         ipv6_available: false,
     }
 }
@@ -3637,31 +3638,50 @@ fn unreadable_v6() -> Result<Option<u32>, GatewayError> {
     Err(crate::test_support::mock_gateway_error())
 }
 
+/// A route to the server on `interface_index`, which reaches IPv4, and IPv6 when `ipv6_available`.
 fn route_via(interface_index: u32, ipv6_available: bool) -> GatewayInfo {
     GatewayInfo {
         interface_index,
+        ipv4_available: true,
         ipv6_available,
         ..mock_ethernet_route()
     }
 }
 
+/// The route to a loopback server: the loopback interface, which reaches neither family off the box.
+fn loopback_route() -> GatewayInfo {
+    GatewayInfo {
+        interface_index: 1,
+        ipv4_available: false,
+        ipv6_available: false,
+        ..mock_ethernet_route()
+    }
+}
+
 /// Each family leaves by its own default interface. A family whose default cannot be read leaves by the route to the
-/// server: always for IPv4, and for IPv6 when that route reaches IPv6.
+/// server when that route reaches the family, and otherwise has no Bypass.
 #[skuld::test]
 fn each_family_bypasses_by_its_own_default_or_else_by_the_route_to_the_server() {
     let found = |ipv4, ipv6| DefaultInterfaces { ipv4, ipv6 };
     let upstream = |ipv4_index, ipv6_index| BypassUpstream { ipv4_index, ipv6_index };
     #[rustfmt::skip]
     let cases: Vec<(&str, DefaultInterfaces, GatewayInfo, BypassUpstream)> = vec![
-        ("IPv4 on A, IPv6 on B", found(Ok(11), Ok(Some(22))), route_via(22, true), upstream(11, Some(22))),
-        ("no IPv6 route, the server's reaches IPv6", found(Ok(11), Ok(None)), route_via(11, true), upstream(11, None)),
-        ("a loopback server", found(Ok(11), Ok(Some(11))), route_via(1, false), upstream(11, Some(11))),
-        ("IPv4 unreadable", found(unreadable(), Ok(Some(22))), route_via(14, false), upstream(14, Some(22))),
+        ("IPv4 on A, IPv6 on B", found(Ok(11), Ok(Some(22))), route_via(22, true), upstream(Some(11), Some(22))),
+        ("no IPv6 route, the server's reaches IPv6", found(Ok(11), Ok(None)), route_via(11, true),
+            upstream(Some(11), None)),
+        ("a loopback server", found(Ok(11), Ok(Some(11))), loopback_route(), upstream(Some(11), Some(11))),
+        ("IPv4 unreadable", found(unreadable(), Ok(Some(22))), route_via(14, false), upstream(Some(14), Some(22))),
+        ("IPv4 unreadable, a loopback server", found(unreadable(), Ok(Some(22))), loopback_route(),
+            upstream(None, Some(22))),
+        ("IPv4 unreadable, an IPv6 server whose route reaches IPv4", found(unreadable(), Ok(Some(22))),
+            route_via(22, true), upstream(Some(22), Some(22))),
         ("IPv6 unreadable, the server's route reaches IPv6", found(Ok(11), unreadable_v6()), route_via(22, true),
-            upstream(11, Some(22))),
+            upstream(Some(11), Some(22))),
         ("IPv6 unreadable, the server's route does not", found(Ok(11), unreadable_v6()), route_via(22, false),
-            upstream(11, None)),
-        ("both unreadable", found(unreadable(), unreadable_v6()), route_via(22, true), upstream(22, Some(22))),
+            upstream(Some(11), None)),
+        ("both unreadable", found(unreadable(), unreadable_v6()), route_via(22, true), upstream(Some(22), Some(22))),
+        ("both unreadable, a loopback server", found(unreadable(), unreadable_v6()), loopback_route(),
+            upstream(None, None)),
     ];
     for (case, found, server_route, expected) in cases {
         assert_eq!(bypass_upstream(found, &server_route), expected, "{case}");
@@ -3725,14 +3745,9 @@ fn full_start_survives_one_unreadable_family_and_follows_the_route_to_the_server
     type Ipv6Answer = Result<Option<u32>, fn() -> GatewayError>;
     let no_route: fn() -> GatewayError = || GatewayError::NoDefaultRoute;
     let failed: fn() -> GatewayError = crate::test_support::mock_gateway_error;
-    let no_alias: fn() -> GatewayError = || GatewayError::InterfaceNameUnavailable {
-        interface_index: 22,
-        source: io::Error::other("ConvertInterfaceLuidToAlias failed"),
-    };
     #[rustfmt::skip]
-    let cases: [(&str, Ipv4Answer, Ipv6Answer, ProxyConfig, GatewayInfo, bool); 6] = [
+    let cases: [(&str, Ipv4Answer, Ipv6Answer, ProxyConfig, GatewayInfo, bool); 5] = [
         ("IPv6 query failed, IPv6 server", Ok(11), Err(failed), ipv6_server_config(), route_via(22, true), true),
-        ("IPv6 alias unavailable, IPv4 server", Ok(11), Err(no_alias), test_config(), route_via(22, true), true),
         ("IPv6 query failed, IPv4 server", Ok(11), Err(failed), test_config(), route_via(22, true), true),
         ("IPv6 query failed, IPv4 server with no IPv6", Ok(11), Err(failed), test_config(), route_via(22, false), false),
         ("IPv4 unreadable, IPv4 server", Err(no_route), Ok(Some(22)), test_config(), route_via(22, true), true),

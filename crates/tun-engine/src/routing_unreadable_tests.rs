@@ -29,6 +29,7 @@ fn gateway() -> GatewayInfo {
         next_hop: gateway::NextHop::Via(gateway_ip),
         interface_name: "en0".into(),
         interface_index: 1,
+        ipv4_available: true,
         ipv6_available: true,
     }
 }

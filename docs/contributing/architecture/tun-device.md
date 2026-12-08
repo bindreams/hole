@@ -59,7 +59,7 @@ destroy a live sibling bridge's.
 
 IPv6 traffic is meant to travel through the tunnel. The IPv6 [split
 routes](route-failure-policy.md#the-split-routes) capture it, `Socks5Endpoint` carries
-any IPv6 destination (`supports_ipv6_dst` is always true), and the cascade drops IPv6 only for a bypass flow
+any IPv6 destination (`supports_dst_family` is always true), and the cascade drops IPv6 only for a bypass flow
 ([the cascade](datapath.md#the-cascade)): a `Proxy` decision on an IPv6 flow goes to the proxy.
 
 ### The device holds the address twice
