@@ -2,7 +2,7 @@
 
 #![allow(clippy::disallowed_methods)] // attended test: bare-name host tools
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::process::Command;
 
 use super::command::{describe_output, ps_capture, ps_output};
@@ -33,6 +33,28 @@ fn route_removed(out: &std::process::Output) -> bool {
     }
 }
 
+fn is_v6(prefix: &str) -> bool {
+    prefix.contains(':')
+}
+
+/// `netsh interface`'s context for the family.
+fn netsh_family(v6: bool) -> &'static str {
+    if v6 {
+        "ipv6"
+    } else {
+        "ipv4"
+    }
+}
+
+/// macOS `route(8)`'s family flag: `-net` reads an IPv4 prefix, `-inet6` an IPv6 one.
+fn route_family(v6: bool) -> &'static str {
+    if v6 {
+        "-inet6"
+    } else {
+        "-net"
+    }
+}
+
 /// The destination form `netstat -rn` prints for `prefix`: it drops trailing
 /// zero octets, so `198.51.100.0/24` appears as `198.51.100`. Derived from
 /// the prefix rather than written out, so the pre-existence guard cannot go
@@ -44,6 +66,20 @@ pub fn netstat_dest(prefix: &str) -> String {
         octets.pop();
     }
     octets.join(".")
+}
+
+/// Whether `dest`, an IPv6 destination as `netstat -rn` prints it (`2001:db8::/32`; a host without a length; an
+/// optional `%scope`), is exactly the network `prefix`.
+pub fn netstat_v6_dest_is(dest: &str, prefix: &str) -> bool {
+    fn network(s: &str) -> Option<(Ipv6Addr, u8)> {
+        let (address, len) = match s.split_once('/') {
+            Some((address, len)) => (address, len.parse().ok()?),
+            None => (s, 128),
+        };
+        let address = address.split('%').next()?.parse().ok()?;
+        Some((address, len))
+    }
+    network(dest).is_some_and(|dest| network(prefix) == Some(dest))
 }
 
 /// A route this harness added, removed on `Drop` — and only ever a route it
@@ -61,14 +97,16 @@ pub fn netstat_dest(prefix: &str) -> String {
 pub struct OwnedRoute {
     prefix: String,
     interface: String,
+    v6: bool,
 }
 
 impl OwnedRoute {
-    /// Add `prefix` on `interface` (Windows: via `nexthop`, when the route is
-    /// not on-link), after refusing to double up on a pre-existing route to
-    /// the same prefix. `nexthop` is Windows-only.
+    /// Add `prefix`, IPv4 or IPv6, on `interface` (Windows: via `nexthop`,
+    /// when the route is not on-link), after refusing to double up on a
+    /// pre-existing route to the same prefix. `nexthop` is Windows-only.
     pub fn add(prefix: &str, interface: &str, nexthop: Option<IpAddr>) -> Self {
-        assert_no_pre_existing(prefix);
+        let v6 = is_v6(prefix);
+        assert_no_pre_existing(prefix, v6);
         let out = if cfg!(target_os = "windows") {
             // NOTE: no manual quotes around the interface value. `Command::args`
             // already escapes each element as ONE argv token for the standard
@@ -80,7 +118,7 @@ impl OwnedRoute {
             // against a runner interface name containing a space.
             let mut args = vec![
                 "interface".to_string(),
-                "ipv4".to_string(),
+                netsh_family(v6).to_string(),
                 "add".to_string(),
                 "route".to_string(),
                 format!("prefix={prefix}"),
@@ -94,7 +132,7 @@ impl OwnedRoute {
         } else {
             assert!(nexthop.is_none(), "HARNESS: nexthop is Windows-only");
             Command::new("route")
-                .args(["-n", "add", "-net", prefix, "-interface", interface])
+                .args(["-n", "add", route_family(v6), prefix, "-interface", interface])
                 .output()
         };
         let out = out.unwrap_or_else(|e| panic!("HARNESS: failed to spawn the route-add command: {e}"));
@@ -108,6 +146,7 @@ impl OwnedRoute {
         Self {
             prefix: prefix.to_string(),
             interface: interface.to_string(),
+            v6,
         }
     }
 
@@ -134,8 +173,13 @@ impl OwnedRoute {
                 "(Find-NetRoute -RemoteIPAddress '{dest}' -ErrorAction Stop | Select-Object -First 1 -ExpandProperty InterfaceAlias)"
             ));
         }
-        let out = Command::new("route")
-            .args(["-n", "get", &dest.to_string()])
+        let mut get = Command::new("route");
+        get.args(["-n", "get"]);
+        if dest.is_ipv6() {
+            get.arg("-inet6");
+        }
+        let out = get
+            .arg(dest.to_string())
             .output()
             .map_err(|e| format!("failed to spawn route get: {e}"))?;
         if !out.status.success() {
@@ -162,7 +206,7 @@ impl Drop for OwnedRoute {
             Command::new("netsh")
                 .args([
                     "interface",
-                    "ipv4",
+                    netsh_family(self.v6),
                     "delete",
                     "route",
                     &format!("prefix={prefix}"),
@@ -172,7 +216,7 @@ impl Drop for OwnedRoute {
                 .output()
         } else {
             Command::new("route")
-                .args(["-n", "delete", "-net", prefix, "-interface", interface])
+                .args(["-n", "delete", route_family(self.v6), prefix, "-interface", interface])
                 .output()
         };
         match out {
@@ -192,7 +236,7 @@ impl Drop for OwnedRoute {
 /// Refuse to add a second route to `prefix`: a route this harness did not
 /// create must never be doubled up on, nor deleted out from under whatever
 /// did create it.
-fn assert_no_pre_existing(prefix: &str) {
+fn assert_no_pre_existing(prefix: &str, v6: bool) {
     if cfg!(target_os = "windows") {
         let existing = ps_output(&format!(
             "(Get-NetRoute -DestinationPrefix '{prefix}' -ErrorAction SilentlyContinue | Format-Table -AutoSize | Out-String).Trim()"
@@ -203,16 +247,20 @@ fn assert_no_pre_existing(prefix: &str) {
         );
         return;
     }
-    let Ok(out) = Command::new("netstat").args(["-rn", "-f", "inet"]).output() else {
+    let family = if v6 { "inet6" } else { "inet" };
+    let Ok(out) = Command::new("netstat").args(["-rn", "-f", family]).output() else {
         return;
     };
     let needle = netstat_dest(prefix);
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     let existing = text.lines().find(|l| {
-        l.split_whitespace()
-            .next()
-            .map(|dest| dest.starts_with(&needle))
-            .unwrap_or(false)
+        l.split_whitespace().next().is_some_and(|dest| {
+            if v6 {
+                netstat_v6_dest_is(dest, prefix)
+            } else {
+                dest.starts_with(&needle)
+            }
+        })
     });
     assert!(
         existing.is_none(),
