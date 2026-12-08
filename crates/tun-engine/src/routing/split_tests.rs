@@ -58,10 +58,15 @@ fn a_split_prefix_round_trips_as_its_cidr_text() {
 #[skuld::test]
 fn network_reset_deletes_every_split_prefix_hole_installs() {
     let script = include_str!("../../../../scripts/network-reset.py");
+    // Only the macOS tuple: the Windows reset names the halves too.
+    let (_, tuple) = script
+        .split_once("\nMACOS_SPLIT_PREFIXES = (\n")
+        .expect("scripts/network-reset.py defines MACOS_SPLIT_PREFIXES");
+    let (tuple, _) = tuple.split_once("\n)\n").expect("MACOS_SPLIT_PREFIXES is closed");
     for prefix in HALVES.into_iter().chain(SUB_RANGES) {
         assert!(
-            script.contains(&format!("\"{prefix}\"")),
-            "scripts/network-reset.py does not delete {prefix}"
+            tuple.contains(&format!("\"{prefix}\"")),
+            "MACOS_SPLIT_PREFIXES in scripts/network-reset.py does not hold {prefix}"
         );
     }
 }

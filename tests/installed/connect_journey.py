@@ -393,7 +393,8 @@ class MachineReadError(Exception):
 
 @dataclass(frozen=True, order=True)
 class Route:
-    # An IPv4 network as `a.b.c.d/len`; anything else as the platform prints it.
+    # An IPv4 network as `a.b.c.d/len`; an IPv6 one as the platform prints it, but with no `%scope` and with `::/0`
+    # for `default`.
     destination: str
     gateway: str
     interface: str
@@ -791,7 +792,8 @@ def device_problems(before: Snapshot, during: Snapshot) -> list[str]:
     if len(tunnel) != 1:
         return [f"the machine gained {len(tunnel)} interface(s) while the tunnel is up, expected exactly one: {tunnel}"]
     into_tunnel = [route.destination for route in during.routes if route.interface == tunnel[0]]
-    routed = [network for network in map(_network, into_tunnel) if network is not None]
+    # A default route bound to the interface is not a split: every split is more specific.
+    routed = [network for network in map(_network, into_tunnel) if network is not None and network.prefixlen > 0]
     uncovered = [
         *_uncovered(TUNNEL_SPACE_V4, [network for network in routed if isinstance(network, ipaddress.IPv4Network)]),
         *_uncovered(TUNNEL_SPACE_V6, [network for network in routed if isinstance(network, ipaddress.IPv6Network)]),

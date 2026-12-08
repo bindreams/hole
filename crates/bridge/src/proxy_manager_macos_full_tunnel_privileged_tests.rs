@@ -144,9 +144,9 @@ fn netstat_inet() -> String {
 /// column because that column's format is not the production route strings:
 /// macOS's netstat elides trailing zero octets (`128.0.0.0/1` prints as
 /// `128.0/1`), so matching it verbatim against the prefixes
-/// `tun_engine::routing` installs is brittle, and swapping in the abbreviated form
-/// would only be brittle in the other direction — it would break on the next
-/// rendering variation instead of this one. `route -n get` sidesteps table
+/// `tun_engine::routing` installs is brittle, and swapping in the abbreviated
+/// form would only be brittle in the other direction — it would break on the
+/// next rendering variation instead of this one. `route -n get` sidesteps table
 /// formatting entirely by asking the kernel a real question ("what would you
 /// route this destination through") whose answer needs no un-abbreviating.
 ///
@@ -155,10 +155,10 @@ fn netstat_inet() -> String {
 /// `0.0.0.0/8` (see `tun_engine::routing::split`), so probing it asks the
 /// wrong question and reports a working tunnel as broken. Any address inside
 /// a split outranks the machine's default route (`0.0.0.0/0`) by
-/// longest-prefix match once the split is installed; when the split is absent (before Start, after
-/// Stop) the lookup answers with whatever route already covers it
-/// (typically the default), which the caller asserts differs from the TUN
-/// interface.
+/// longest-prefix match once the split is installed; when the split is absent
+/// (before Start, after Stop) the lookup answers with whatever route already
+/// covers it (typically the default), which the caller asserts differs from
+/// the TUN interface.
 fn route_get_interface(dest: &str) -> Option<String> {
     route_lookup(dest).unwrap_or_else(|why| panic!("HARNESS: {why}"))
 }
@@ -273,11 +273,11 @@ async fn run_macos_full_tunnel_os_state_e2e(dist: &Path, ss: &SsServerHandle) {
     };
     println!("[macos_full_tunnel] new utun after Start: {iface}");
 
-    // (b) the IPv4 split routes covering two probe addresses leaving via that interface. Read via
-    // `route -n get` on an ordinary address INSIDE each split — never the
-    // split's base address, which macOS answers from the default route (see
-    // `route_get_interface`'s doc) — not by parsing the table `netstat_inet`
-    // below prints for diagnostic context only.
+    // (b) the IPv4 split routes covering two probe addresses leaving via
+    // that interface. Read via `route -n get` on an ordinary address INSIDE
+    // each split — never the split's base address, which macOS answers from
+    // the default route (see `route_get_interface`'s doc) — not by parsing
+    // the table `netstat_inet` below prints for diagnostic context only.
     let low_half = route_get_interface(SPLIT_LOW_PROBE);
     let high_half = route_get_interface(SPLIT_HIGH_PROBE);
     println!(
