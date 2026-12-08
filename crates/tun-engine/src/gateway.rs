@@ -126,14 +126,14 @@ pub fn get_default_gateway_info() -> Result<GatewayInfo, GatewayError> {
 #[cfg(target_os = "windows")]
 const IPV4_DEFAULT: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
 
-/// Each family's default interface: the interface of `GetBestRoute2`'s route to `0.0.0.0`, and of its route to
-/// [`IPV6_REACH_TARGET`] when [`probe_ipv6`] passes on it. Read apart from `server_route`, which names one interface
-/// for one destination.
+/// Each family's default interface: the interface of `GetBestRoute2`'s route to `0.0.0.0` when [`probe_ipv4`] passes
+/// on it, and of its route to [`IPV6_REACH_TARGET`] when [`probe_ipv6`] passes on it. Read apart from `server_route`,
+/// which names one interface for one destination.
 #[cfg(target_os = "windows")]
 pub fn default_interfaces(_server_route: &GatewayInfo) -> DefaultInterfaces {
     let ipv4 = platform::best_route_interface(IPV4_DEFAULT)
         .and_then(|index| index.ok_or(GatewayError::NoDefaultRoute))
-        .map(Some);
+        .map(|index| Some(index).filter(|&index| probe_ipv4(index)));
     let ipv6 = platform::best_route_interface(IpAddr::V6(IPV6_REACH_TARGET))
         .map(|index| index.filter(|&index| probe_ipv6(index)));
     DefaultInterfaces { ipv4, ipv6 }

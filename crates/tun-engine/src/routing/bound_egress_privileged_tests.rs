@@ -149,7 +149,7 @@ fn routing_global_net_state_a_bound_socket_reaches_off_box_while_the_splits_are_
         let state_dir = tempfile::tempdir().expect("HARNESS: tempdir for the route record");
         let held = || held_covers(state_dir.path());
         let gateway = read_gateway(&held);
-        let mut hidden = hide_scoped_defaults(&gateway.interface_name);
+        let hidden = hide_scoped_defaults(&gateway.interface_name);
         let routing = SystemRouting::new(state_dir.path().to_path_buf(), None);
         rerun_uncovered("bound egress under the splits", NETWORK_CONTROL, &held, async || {
             bound_exchanges(gateway.interface_index)
@@ -157,17 +157,11 @@ fn routing_global_net_state_a_bound_socket_reaches_off_box_while_the_splits_are_
                 .map_err(|why| format!("HARNESS/CONTROL: before anything was installed, {why}"))?;
             let tun = open_test_tun();
             let routes = install(&routing, &tun, &gateway)?;
-            // A host event (configd, a router advertisement) can put a scoped default back at any time, and a measurement taken
-            // while it is there used it, not the fallback: hide it and measure again, for as long as that recurs. Each
-            // pass re-reads the table; no cap, no wait.
-            let under_splits = loop {
-                let measured = bound_exchanges(gateway.interface_index).await;
-                if !hidden.rehide_reappeared(HTTP_TARGET.ip()) {
-                    break measured;
-                }
-            };
+            let under_splits = bound_exchanges(gateway.interface_index).await;
+            let still_hidden = hidden.assert_still_hidden(HTTP_TARGET.ip());
             drop(routes);
             drop(tun);
+            still_hidden?;
             under_splits.map_err(|why| {
                 format!(
                     "while the split routes were installed, {why} (upstream interface {})",
@@ -238,7 +232,7 @@ mod scoped_lookup {
         runtime().block_on(async {
             let state_dir = tempfile::tempdir().expect("HARNESS: tempdir for the route record");
             let gateway = read_gateway(&|| held_covers(state_dir.path()));
-            let mut hidden = hide_scoped_defaults(&gateway.interface_name);
+            let hidden = hide_scoped_defaults(&gateway.interface_name);
             let _v6_default = hold_unscoped_default_v6(&gateway.interface_name);
 
             if let Err(why) = ipv6_scope_resolves(&gateway).await {
@@ -247,15 +241,13 @@ mod scoped_lookup {
             let tun = open_test_tun();
             let routing = SystemRouting::new(state_dir.path().to_path_buf(), None);
             let routes = install(&routing, &tun, &gateway).unwrap_or_else(|why| panic!("{why}"));
-            // A scoped default a host event puts back is hidden again and measured again, as in the IPv4 test.
-            let under_splits = loop {
-                let measured = ipv6_scope_resolves(&gateway).await;
-                if !hidden.rehide_reappeared(IpAddr::V6(IPV6_TARGET)) {
-                    break measured;
-                }
-            };
+            let under_splits = ipv6_scope_resolves(&gateway).await;
+            let still_hidden = hidden.assert_still_hidden(IpAddr::V6(IPV6_TARGET));
             drop(routes);
             drop(tun);
+            if let Err(why) = still_hidden {
+                panic!("{why}");
+            }
             if let Err(why) = under_splits {
                 panic!("while the split routes were installed, {why}");
             }

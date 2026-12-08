@@ -33,12 +33,13 @@ VPN's `0.0.0.0/1` on its own interface, which fails the scope check the same way
 That fallback works only when the unscoped default route of the flow's family is on the upstream interface. The bridge
 takes one upstream interface per address family from `Routing::default_interfaces` in `start_inner`
 ({src}`crates/bridge/src/proxy_manager.rs`), before the split routes go in. On Windows these are the interfaces of the
-routes to `0.0.0.0` and, when a socket bound to it can connect there, to `2606:4700:4700::1111`. The route to the
+routes to `0.0.0.0` and to `2606:4700:4700::1111`, each when a socket bound to it can connect to `1.1.1.1` or to that
+address. The route to the
 server, read first, feeds the server bypass route and stands in for a family whose default cannot be read, when a socket
 bound to its interface can connect to `1.1.1.1` for IPv4 or `2606:4700:4700::1111` for IPv6. Otherwise that family has
 no upstream, as under a loopback server, whose route is on the loopback interface, and the router drops its `Bypass`
 flows ([the cascade](datapath.md#the-cascade)). On macOS the upstream is the route to the server itself, since
-`upstream_route` ignores the destination, so a default route that cannot be read fails the start, and a family that
+`upstream_route` ignores the destination, so a default route that cannot be read fails the start, and a family for which
 the same socket test fails on that interface has no upstream. There
 `get_default_gateway_info` ({src}`crates/tun-engine/src/gateway.rs`) answers through `default-net` 0.22, which picks the interface holding the
 address that an unscoped UDP socket is given when it connects to `1.1.1.1`

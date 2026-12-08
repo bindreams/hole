@@ -3721,6 +3721,24 @@ fn full_start_on_a_split_adapter_host_bypasses_ipv6_by_the_ipv6_adapter() {
     });
 }
 
+/// A host whose IPv4 default route's interface reaches no IPv4 (the probe failed on it) still starts. What Start hands
+/// the router is not observable here: `Dispatcher::new` runs only outside tests.
+#[skuld::test]
+fn full_start_succeeds_when_the_ipv4_default_reaches_no_ipv4() {
+    rt().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let routing = MockRouting::new(dir.path().to_path_buf())
+            .with_server_route(route_via(22, true))
+            .with_default_interfaces(Ok(None), Ok(Some(22)));
+        let (mut pm, _dir) = new_manager_with_routing(MockProxy::new(), routing, dir);
+
+        pm.start(&ipv6_server_config()).await.unwrap();
+
+        assert!(pm.ipv6_bypass_available(), "IPv6 Bypass is unaffected");
+        pm.stop().await.unwrap();
+    });
+}
+
 /// A host whose IPv4 default route reaches no IPv6 and where no other interface does: no IPv6 Bypass.
 #[skuld::test]
 fn full_start_on_an_ipv4_only_host_has_no_ipv6_bypass() {

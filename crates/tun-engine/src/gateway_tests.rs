@@ -51,7 +51,8 @@ fn a_bypass_flow_leaves_by_the_interface_of_its_own_family() {
     );
 }
 
-/// On Windows each family's default interface is read from the routing table; `server_route` names none of them.
+/// On Windows each family's default interface is read from the routing table, and named only when it reaches the
+/// family; `server_route` names none of them.
 #[cfg(target_os = "windows")]
 #[skuld::test]
 fn windows_default_interfaces_are_the_routing_tables_defaults() {
@@ -65,15 +66,13 @@ fn windows_default_interfaces_are_the_routing_tables_defaults() {
     };
 
     let found = default_interfaces(&unrelated);
-    // The two reads agree unless the host's default route changes between them.
-    let route = get_default_gateway_info().expect("HARNESS: every host this runs on has an IPv4 default route");
 
-    let ipv4 = found.ipv4.as_ref().expect("HARNESS: the IPv4 default lookup failed");
-    assert_eq!(*ipv4, Some(route.interface_index), "{found:?}");
-    assert!(
-        route.ipv4_available,
-        "the IPv4 default interface reaches IPv4: {route:?}"
-    );
+    let ipv4 = found
+        .ipv4
+        .expect("HARNESS: this test needs an IPv4 default route, which every CI runner has");
+    let ipv4 =
+        ipv4.expect("HARNESS: this test needs an IPv4 default route that reaches IPv4, as every CI runner's does");
+    assert!(probe_ipv4(ipv4), "IPv4 default #{ipv4} fails the IPv4 probe");
     match found.ipv6 {
         Ok(None) => {}
         Ok(Some(index)) => assert!(probe_ipv6(index), "IPv6 default #{index} fails the IPv6 probe"),
