@@ -138,6 +138,8 @@ remove that route by hand when the record is missing or unreadable.
 - **Windows:** it stops the `HoleBridge` service, ends any bridge process and any `ex-ray` process, and removes Hole's
   network adapter.
 - **macOS:** it ends bridge processes and `ex-ray` processes, and flushes the route table. It does not remove an adapter.
+  It deletes Hole's split routes by prefix alone, so it also removes another program's routes on those prefixes, such as
+  a running sing-box TUN's.
 
 The script does not stop `galoshes`, the other plugin Hole ships, so a `galoshes` process left behind by a crashed
 connection survives it. Restart the computer afterwards. If DNS still looks wrong, run it again with

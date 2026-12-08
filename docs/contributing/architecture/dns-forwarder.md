@@ -39,7 +39,7 @@ live TUN with nothing to forward to would strand every DNS flow.
 
 ## How the operating system reaches it
 
-`Dns::apply` points the operating system's resolvers at the configured resolver addresses. Those addresses fall in the prefixes the split routes send into the device, so a lookup arrives at the bridge, and
+`Dns::apply` points the operating system's resolvers at the configured resolver addresses. Where the split routes carry those addresses into the device, a lookup arrives at the bridge, and
 `LocalDnsEndpoint` intercepts it. Hole reads nothing of the user's own DNS configuration, so there is nothing to capture
 or restore on a fresh apply. On Windows it writes DNS to no adapter except the tunnel's own. On macOS it writes to no
 adapter at all and publishes one machine-wide resolver instead, as the tab below describes. How the pointing is done

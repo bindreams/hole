@@ -41,8 +41,10 @@ Twenty-four routes: eight for IPv4, from `1.0.0.0/8` to `128.0.0.0/1`, and sixte
 network can still [find a route](../contributing/architecture/route-failure-policy.md#the-split-routes). Neither block
 is used to reach another machine.
 
-If another program's TUN device already holds one of these routes, Hole cannot add its own and the connect fails. The
-TUN mode of sing-box holds the same eight IPv4 routes.
+If another program's TUN device already holds one of these routes, Hole cannot add its own and the connect fails.
+sing-box run outside a macOS Network Extension, with automatic routes and no route list of its own, holds the same eight
+IPv4 routes, and eight of the IPv6 ones when its TUN has an IPv6 address. Started while Hole is connected, it
+replaces Hole's routes with its own, and Hole still reports connected.
 ```
 ````
 

@@ -27,18 +27,22 @@ When the interface holds no default route scoped to it, the lookup's last fallba
 longest-prefix match on the unspecified address, `0.0.0.0` or `::`, kept only if the route it finds leaves through the
 socket's interface. A split route that contains the unspecified address wins that match for the TUN, and the socket
 gets no route. The sub-ranges leave out the blocks that hold `0.0.0.0` and `::`, so the match finds the unscoped default
-route instead.
+route instead, unless another program holds a more specific route containing the unspecified address, such as another
+VPN's `0.0.0.0/1` on its own interface, which fails the scope check the same way.
 
 That fallback works only when the unscoped default route of the flow's family is on the upstream interface. The bridge
 takes the upstream from `Routing::default_route` in `start_inner` ({src}`crates/bridge/src/proxy_manager.rs`), before
-the split routes go in. When the default route cannot be read, `Bypass` flows leave by the route to the server instead;
-otherwise the route to the server feeds only the server bypass route. On macOS `get_default_gateway_info`
+the split routes go in. The route to the server, read first, feeds only the server bypass route. On Windows, when the
+default route cannot be read, `Bypass` flows leave by the route to the server instead. On macOS both come from the same
+lookup, since `upstream_route` ignores the destination, so a default route that cannot be read fails the start. There
+`get_default_gateway_info`
 ({src}`crates/tun-engine/src/gateway.rs`) answers through `default-net` 0.22, which picks the interface holding the
 address that an unscoped UDP socket is given when it connects to `1.1.1.1`
 ([`get_local_ipaddr`](https://github.com/shellrow/netdev/blob/v0.22.0/src/interface/shared.rs)). That is the
 interface of the unscoped IPv4 default route, unless a more specific route covers `1.1.1.1`. Nothing picks an IPv6
 upstream: IPv6 `Bypass` flows leave by the same interface, and where it holds no IPv6 default route, scoped or
-unscoped, they find no route.
+unscoped, a flow finds a route only to a destination that a more specific route through that interface covers, such as
+its on-link prefix.
 
 `routing_global_net_state_a_bound_socket_reaches_off_box_while_the_splits_are_installed`
 ({src}`crates/tun-engine/src/routing/bound_egress_privileged_tests.rs`) installs the splits through
@@ -51,7 +55,7 @@ keeps.
 On macOS traffic to `0.0.0.0/8` and `::/16` does not enter the TUN. [RFC 6890](https://www.rfc-editor.org/rfc/rfc6890)
 marks `0.0.0.0/8`, "this host on this network", not forwardable. `::/16` lies in `::/8`, which the [IANA IPv6 address
 space registry](https://www.iana.org/assignments/ipv6-address-space/) lists as reserved by the IETF, and the only
-blocks RFC 6890 lists inside it are `::/128`, `::1/128` and `::ffff:0:0/96`, none of them forwardable. The carve-out
+blocks RFC 6890 lists inside `::/16` are `::/128`, `::1/128` and `::ffff:0:0/96`, none of them forwardable. The carve-out
 stops at `::/16` rather than `::/8`, so NAT64's well-known prefix `64:ff9b::/96`
 ([RFC 6052](https://www.rfc-editor.org/rfc/rfc6052#section-2.1)) stays in the tunnel.
 
@@ -61,7 +65,9 @@ macOS keeps one unscoped route per prefix: an add for a prefix already in the ta
 ([`rtrequest_common_locked`](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/net/route.c#L1918)).
 While another program's TUN holds one of the split prefixes that way, Hole's add of it fails and the install fails
 ([a failed install](#a-failed-install)). The TUN inbound of sing-box 1.14.8 on macOS, outside a Network Extension,
-adds the same eight IPv4 prefixes, unscoped (`BuildAutoRouteRanges` and `setRoutes` in its sing-tun,
+with `auto_route` on and no `route_address` or `route_exclude_address`, adds unscoped routes that are all split
+prefixes: the eight IPv4 sub-ranges when the TUN has an IPv4 address, and `100::/8` to `8000::/1`, eight of the IPv6
+sub-ranges, when it has an IPv6 address (`BuildAutoRouteRanges` and `setRoutes` in its sing-tun,
 [`tun_rules.go`](https://github.com/SagerNet/sing-tun/blob/5ecc80f39d21a450778c3ed461c70c947e7e01e4/tun_rules.go) and
 [`tun_darwin.go`](https://github.com/SagerNet/sing-tun/blob/5ecc80f39d21a450778c3ed461c70c947e7e01e4/tun_darwin.go)).
 

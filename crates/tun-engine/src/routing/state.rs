@@ -102,7 +102,7 @@ pub struct StaleRecord {
 // Each version is its own frozen type, linked to the one before it. The file's
 // framing carries the version, so no type below holds it.
 
-/// A route of schemas 1 to 4, which named the four halves.
+/// A route of schemas 2 to 4, which named the four halves.
 #[derive(Debug, Clone, Copy, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RouteIdV4 {
