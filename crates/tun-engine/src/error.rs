@@ -41,23 +41,7 @@ impl RoutingError {
             RoutingError::StateUnreadable { .. } => state_unreadable(&crate::routing::state::STATE_FILE_NAME),
         }
     }
-
-    /// Whether the routing table was read and nothing routes off this host, as opposed to the lookup failing. One
-    /// exhaustive match, so a new variant must choose.
-    pub fn is_no_default_route(&self) -> bool {
-        match self {
-            RoutingError::Gateway(GatewayError::NoDefaultRoute) => true,
-            RoutingError::Gateway(GatewayError::RouteQueryFailed { .. }) => false,
-            RoutingError::Gateway(GatewayError::InterfaceNameUnavailable { .. }) => false,
-            RoutingError::RouteSetup(_) => false,
-            RoutingError::StateUnreadable { .. } => false,
-        }
-    }
 }
-
-#[cfg(test)]
-#[path = "error_tests.rs"]
-mod error_tests;
 
 /// What was asked of a state file when it failed: the user is told which, so a clear is not "written".
 #[cfg(any(target_os = "macos", test))]

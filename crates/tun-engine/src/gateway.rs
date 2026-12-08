@@ -184,7 +184,7 @@ pub fn upstream_route(_dest: IpAddr) -> Result<GatewayInfo, GatewayError> {
 /// behalf.
 pub(crate) fn classify_hop(hop: Option<RouteHop>, ipv6_available: bool) -> Result<GatewayInfo, GatewayError> {
     let Some(hop) = hop else {
-        warn!("no default route: nothing routes off this host");
+        debug!("the OS resolved no route");
         return Err(GatewayError::NoDefaultRoute);
     };
 

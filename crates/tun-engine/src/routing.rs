@@ -1560,7 +1560,8 @@ pub trait Routing: Send + Sync {
     fn default_gateway(&self, dest: IpAddr) -> Result<GatewayInfo, RoutingError>;
 
     /// Returns the host's default route, independent of any specific
-    /// destination. Its interface is the one Bypass flows leave by, and the
+    /// destination. Its interface is the one Bypass flows leave by (the bridge
+    /// uses the route to the server instead when this fails), and the
     /// diagnostics poll, which has no `server_ip`, reads it to answer "can
     /// this host reach the Internet at all". See
     /// [`default_gateway`](Self::default_gateway) for the server-scoped

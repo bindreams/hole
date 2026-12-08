@@ -148,7 +148,7 @@ struct RunningState<P: Proxy, R: Routing, D: Dns> {
     started_at: Instant,
     /// Whether UDP proxy relay is available (from plugin config).
     udp_proxy_available: bool,
-    /// Whether IPv6 bypass is available (from the default route).
+    /// Whether IPv6 bypass is available (from the default route, or the route to the server when it cannot be read).
     ipv6_bypass_available: bool,
     /// Rate window for [`ProxyManager::sample_traffic`]. `None` until the
     /// first sample after start. Lives here so it structurally cannot
@@ -168,7 +168,7 @@ struct TunnelPlan {
     socks5_port: u16,
     /// The route to the server, which the server bypass follows.
     server_route: GatewayInfo,
-    /// The host's default route, or the route to the server when the host has none: Bypass flows leave by its
+    /// The host's default route, or the route to the server when it cannot be read: Bypass flows leave by its
     /// interface, and its IPv6 decides whether they and the DNS forwarder may use IPv6.
     default_route: GatewayInfo,
     ruleset: crate::filter::rules::RuleSet,
@@ -1542,16 +1542,16 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         tun_engine::device::wintun::ensure_loaded()?;
 
         // Two routes: the one to the server (for a loopback server, the loopback interface) and the host's default.
-        // A host with no default route can still reach a server on its LAN; Bypass flows then follow the server's.
+        // A host whose default route cannot be read can still reach the server (on its LAN, say); Bypass flows then
+        // follow the server's route.
         let server_route = routing.default_gateway(server_ip)?;
-        let default_route = match routing.default_route() {
-            Ok(route) => route,
-            Err(e) if e.is_no_default_route() => {
-                info!("no default route: Bypass flows leave by the route to the server");
-                server_route.clone()
-            }
-            Err(e) => return Err(e.into()),
-        };
+        let default_route = routing.default_route().unwrap_or_else(|e| {
+            warn!(
+                error = &e as &dyn std::error::Error,
+                "the default route cannot be read: Bypass flows leave by the route to the server"
+            );
+            server_route.clone()
+        });
 
         // Compile filter rules.
         let ruleset = crate::filter::rules::RuleSet::from_user_rules(&config.filters);

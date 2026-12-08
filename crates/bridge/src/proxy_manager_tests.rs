@@ -3648,49 +3648,52 @@ fn full_start_bypasses_by_the_default_route_and_routes_the_server_by_its_own() {
     });
 }
 
-/// A host with no default route (an IPv4 one, on Windows) still reaches a server on its LAN: Start then bypasses by
-/// the route to the server, as it did before Bypass flows followed the default route.
+/// A failed default-route lookup does not fail Start: a host with no default route (an IPv4 one, on Windows) still
+/// reaches a server on its LAN, and Bypass reads only the route's interface index and IPv6, which the route to the
+/// server also has. Start then bypasses by the route to the server.
 #[skuld::test]
-fn full_start_without_a_default_route_bypasses_by_the_server_route() {
+fn full_start_bypasses_by_the_server_route_when_the_default_route_lookup_fails() {
+    let failures: [fn() -> RoutingError; 3] = [
+        || RoutingError::Gateway(tun_engine::gateway::GatewayError::NoDefaultRoute),
+        crate::test_support::mock_gateway_failure,
+        || {
+            RoutingError::Gateway(tun_engine::gateway::GatewayError::InterfaceNameUnavailable {
+                interface_index: 9,
+                source: std::io::Error::other("interface alias is empty"),
+            })
+        },
+    ];
     let lan = GatewayInfo {
         interface_index: 14,
         ipv6_available: true,
         ..mock_ethernet_route()
     };
-    rt().block_on(async {
-        let dir = tempfile::tempdir().unwrap();
-        let routing = MockRouting::new(dir.path().to_path_buf())
-            .with_routes(lan.clone(), mock_ethernet_route())
-            .failing_default_route(|| RoutingError::Gateway(tun_engine::gateway::GatewayError::NoDefaultRoute));
-        let rstate = routing.state();
-        let (mut pm, _dir) = new_manager_with_routing(MockProxy::new(), routing, dir);
+    for failure in failures {
+        let case = format!("{:?}", failure());
+        rt().block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let routing = MockRouting::new(dir.path().to_path_buf())
+                .with_routes(lan.clone(), mock_ethernet_route())
+                .failing_default_route(failure);
+            let rstate = routing.state();
+            let (mut pm, _dir) = new_manager_with_routing(MockProxy::new(), routing, dir);
 
-        pm.start(&test_config()).await.unwrap();
+            pm.start(&test_config())
+                .await
+                .unwrap_or_else(|e| panic!("{case}: Start failed: {e:?}"));
 
-        assert!(
-            pm.ipv6_bypass_available(),
-            "with no default route, IPv6 bypass follows the server route, which has IPv6"
-        );
-        assert_eq!(*rstate.last_install_gateway.lock().unwrap(), Some(lan));
-        pm.stop().await.unwrap();
-    });
-}
-
-/// Only "no default route" falls back to the server route: a default-route lookup that fails fails Start.
-#[skuld::test]
-fn full_start_fails_when_the_default_route_lookup_fails() {
-    rt().block_on(async {
-        let dir = tempfile::tempdir().unwrap();
-        let routing =
-            MockRouting::new(dir.path().to_path_buf()).failing_default_route(crate::test_support::mock_gateway_failure);
-        let rstate = routing.state();
-        let (mut pm, _dir) = new_manager_with_routing(MockProxy::new(), routing, dir);
-
-        let err = pm.start(&test_config()).await.unwrap_err();
-
-        assert!(matches!(err, ProxyError::Gateway(_)), "got {err:?}");
-        assert_eq!(rstate.install_calls.load(Ordering::SeqCst), 0, "no route is installed");
-    });
+            assert!(
+                pm.ipv6_bypass_available(),
+                "{case}: IPv6 bypass follows the server route, which has IPv6"
+            );
+            assert_eq!(
+                *rstate.last_install_gateway.lock().unwrap(),
+                Some(lan.clone()),
+                "{case}"
+            );
+            pm.stop().await.unwrap();
+        });
+    }
 }
 
 #[skuld::test]
