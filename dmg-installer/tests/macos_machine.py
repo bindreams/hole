@@ -26,7 +26,6 @@ from connect_journey import (
     Route,
     Settled,
     Snapshot,
-    report_teardown_failure,
     settle_on_notices,
 )
 
@@ -97,14 +96,6 @@ def _default_interface(read: Read) -> str:
     match = re.search(r"^\s*interface:\s*(\S+)", read("route", "-n", "get", "default"), re.MULTILINE)
     if match is None:
         raise MachineReadError("`route -n get default` names no interface: the machine has no default route")
-    return match.group(1)
-
-
-def _default_gateway(read: Read) -> str:
-    """`gateway: 192.168.64.1` in `route -n get default`."""
-    match = re.search(r"^\s*gateway:\s*(\S+)", read("route", "-n", "get", "default"), re.MULTILINE)
-    if match is None:
-        raise MachineReadError("`route -n get default` names no gateway: the default route is not through one")
     return match.group(1)
 
 
@@ -266,14 +257,6 @@ class _MacChangeWatch:
         )
 
 
-def _has_scoped_default(read: Read, interface: str) -> bool:
-    """Whether `netstat -rn -f inet` lists a default route bound to `interface` (flag `I`)."""
-    return any(
-        route.destination == DEFAULT_ROUTE and route.interface == interface and "I" in route.detail
-        for route in _routes(read)
-    )
-
-
 class MacMachine:
     def default_interface(self) -> str:
         return _default_interface(_Transcript().output)
@@ -291,38 +274,6 @@ class MacMachine:
         installs and removes that route all the same.
         """
         return self.default_interface_address()
-
-    @contextmanager
-    def scoped_default_route(self) -> Iterator[None]:
-        """Hold a default route in the default interface's scope, for a far side whose sockets are bound to it.
-
-        Such a socket (`IP_BOUND_IF`) looks routes up in the interface's scope only. A runner has none there, so once a
-        tunnel's split routes win the unscoped table, the lookup finds nothing and `connect` returns `ENETUNREACH`.
-        The route is added when the interface has no scoped default, through the gateway of the unscoped one, and
-        deleted on exit only if this added it. It also changes what the product's own interface-bound sockets see, so a
-        journey of a Bypass rule must not hold it.
-        """
-        transcript = _Transcript()
-        interface = _default_interface(transcript.output)
-        if _has_scoped_default(transcript.output, interface):
-            yield
-            return
-        gateway = _default_gateway(transcript.output)
-        add = ("route", "-n", "add", "-ifscope", interface, "default", gateway)
-        added = sudo(*add)
-        print(f"=== scoped default route: $ {' '.join(add)}\n{describe(added)}", flush=True)
-        if added.returncode != 0:
-            raise MachineReadError(f"`{' '.join(add)}` failed:\n{describe(added)}")
-        ok = False
-        try:
-            yield
-            ok = True
-        finally:
-            delete = ("route", "-n", "delete", "-ifscope", interface, "default")
-            deleted = sudo(*delete)
-            print(f"=== scoped default route: $ {' '.join(delete)}\n{describe(deleted)}", flush=True)
-            if deleted.returncode != 0:
-                report_teardown_failure(f"`{' '.join(delete)}` failed:\n{describe(deleted)}", primary_ok=ok)
 
     def snapshot(self) -> Snapshot:
         transcript = _Transcript()
