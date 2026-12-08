@@ -1,8 +1,9 @@
-//! A probe route owned for exactly as long as the test that installed it.
+//! Routes a test owns for exactly as long as it needs them: a probe route it adds, and the scoped default routes it
+//! hides.
 
 #![allow(clippy::disallowed_methods)] // attended test: bare-name host tools
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::process::Command;
 
 use super::command::{describe_output, ps_capture, ps_output};
@@ -33,17 +34,63 @@ fn route_removed(out: &std::process::Output) -> bool {
     }
 }
 
-/// The destination form `netstat -rn` prints for `prefix`: it drops trailing
-/// zero octets, so `198.51.100.0/24` appears as `198.51.100`. Derived from
-/// the prefix rather than written out, so the pre-existence guard cannot go
-/// stale when the prefix changes and start matching nothing.
-pub fn netstat_dest(prefix: &str) -> String {
-    let addr = prefix.split('/').next().unwrap_or(prefix);
-    let mut octets: Vec<&str> = addr.split('.').collect();
-    while octets.len() > 1 && octets.last() == Some(&"0") {
-        octets.pop();
+fn is_v6(prefix: &str) -> bool {
+    prefix.contains(':')
+}
+
+/// `netsh interface`'s context for the family.
+fn netsh_family(v6: bool) -> &'static str {
+    if v6 {
+        "ipv6"
+    } else {
+        "ipv4"
     }
-    octets.join(".")
+}
+
+/// macOS `route(8)`'s family flag: `-net` reads an IPv4 prefix, `-inet6` an IPv6 one.
+fn route_family(v6: bool) -> &'static str {
+    if v6 {
+        "-inet6"
+    } else {
+        "-net"
+    }
+}
+
+/// Whether `dest`, an IPv4 destination as `netstat -rn` prints it, is exactly the network `prefix`.
+///
+/// `netstat` prints BSD's classful `netname`: a network whose mask is its class's natural mask prints that many
+/// octets and no length (`1` is `1.0.0.0/8`, `192.168.0` is `192.168.0.0/24`), any other mask prints the class's
+/// octets and `/len` (`128.0/1`, `172.16/12`), and a host prints four octets. So the printed octets are padded with
+/// zeros to four, and the length is the printed one, else 8 per octet printed.
+pub fn netstat_v4_dest_is(dest: &str, prefix: &str) -> bool {
+    fn network(s: &str) -> Option<(Ipv4Addr, u8)> {
+        let (address, len) = match s.split_once('/') {
+            Some((address, len)) => (address, Some(len.parse().ok()?)),
+            None => (s, None),
+        };
+        let octets: Vec<u8> = address.split('.').map(|o| o.parse().ok()).collect::<Option<_>>()?;
+        if octets.len() > 4 {
+            return None;
+        }
+        let mut padded = [0; 4];
+        padded[..octets.len()].copy_from_slice(&octets);
+        Some((padded.into(), len.unwrap_or(8 * octets.len() as u8)))
+    }
+    network(dest).is_some_and(|dest| network(prefix) == Some(dest))
+}
+
+/// Whether `dest`, an IPv6 destination as `netstat -rn` prints it (`2001:db8::/32`; a host without a length; an
+/// optional `%scope`), is exactly the network `prefix`.
+pub fn netstat_v6_dest_is(dest: &str, prefix: &str) -> bool {
+    fn network(s: &str) -> Option<(Ipv6Addr, u8)> {
+        let (address, len) = match s.split_once('/') {
+            Some((address, len)) => (address, len.parse().ok()?),
+            None => (s, 128),
+        };
+        let address = address.split('%').next()?.parse().ok()?;
+        Some((address, len))
+    }
+    network(dest).is_some_and(|dest| network(prefix) == Some(dest))
 }
 
 /// A route this harness added, removed on `Drop` — and only ever a route it
@@ -61,14 +108,16 @@ pub fn netstat_dest(prefix: &str) -> String {
 pub struct OwnedRoute {
     prefix: String,
     interface: String,
+    v6: bool,
 }
 
 impl OwnedRoute {
-    /// Add `prefix` on `interface` (Windows: via `nexthop`, when the route is
-    /// not on-link), after refusing to double up on a pre-existing route to
-    /// the same prefix. `nexthop` is Windows-only.
+    /// Add `prefix`, IPv4 or IPv6, on `interface` (Windows: via `nexthop`,
+    /// when the route is not on-link), after refusing to double up on a
+    /// pre-existing route to the same prefix. `nexthop` is Windows-only.
     pub fn add(prefix: &str, interface: &str, nexthop: Option<IpAddr>) -> Self {
-        assert_no_pre_existing(prefix);
+        let v6 = is_v6(prefix);
+        assert_no_pre_existing(prefix, v6);
         let out = if cfg!(target_os = "windows") {
             // NOTE: no manual quotes around the interface value. `Command::args`
             // already escapes each element as ONE argv token for the standard
@@ -80,7 +129,7 @@ impl OwnedRoute {
             // against a runner interface name containing a space.
             let mut args = vec![
                 "interface".to_string(),
-                "ipv4".to_string(),
+                netsh_family(v6).to_string(),
                 "add".to_string(),
                 "route".to_string(),
                 format!("prefix={prefix}"),
@@ -94,7 +143,7 @@ impl OwnedRoute {
         } else {
             assert!(nexthop.is_none(), "HARNESS: nexthop is Windows-only");
             Command::new("route")
-                .args(["-n", "add", "-net", prefix, "-interface", interface])
+                .args(["-n", "add", route_family(v6), prefix, "-interface", interface])
                 .output()
         };
         let out = out.unwrap_or_else(|e| panic!("HARNESS: failed to spawn the route-add command: {e}"));
@@ -108,6 +157,7 @@ impl OwnedRoute {
         Self {
             prefix: prefix.to_string(),
             interface: interface.to_string(),
+            v6,
         }
     }
 
@@ -129,28 +179,76 @@ impl OwnedRoute {
     /// rendered diagnostic. Never panics, so it can also be read inside a
     /// covered window as a same-instant check that the path is still there.
     pub fn winner_for(&self, dest: IpAddr) -> Result<String, String> {
-        if cfg!(target_os = "windows") {
-            return ps_capture(&format!(
-                "(Find-NetRoute -RemoteIPAddress '{dest}' -ErrorAction Stop | Select-Object -First 1 -ExpandProperty InterfaceAlias)"
-            ));
+        match lookup_route(dest, None) {
+            RouteLookup::Interface(interface) => Ok(interface),
+            RouteLookup::NotInTable(stderr) => Err(format!("no route to {dest}: {stderr}")),
+            RouteLookup::Unreadable(why) => Err(why),
         }
-        let out = Command::new("route")
-            .args(["-n", "get", &dest.to_string()])
-            .output()
-            .map_err(|e| format!("failed to spawn route get: {e}"))?;
-        if !out.status.success() {
-            return Err(format!("route -n get {dest} failed: {}", describe_output(&out)));
-        }
-        let text = String::from_utf8_lossy(&out.stdout).into_owned();
-        text.lines()
-            .find_map(|l| l.trim().strip_prefix("interface:").map(|s| s.trim().to_string()))
-            .ok_or_else(|| format!("could not parse `route -n get {dest}` output:\n{text}"))
     }
 
     /// The interface this route names.
     pub fn interface(&self) -> &str {
         &self.interface
     }
+}
+
+/// What the kernel's own lookup of a destination answered.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RouteLookup {
+    /// The interface the destination leaves by.
+    Interface(String),
+    /// No route matches. Holds `route`'s stderr.
+    NotInTable(String),
+    /// Neither: a rendered diagnostic.
+    Unreadable(String),
+}
+
+/// The kernel's lookup of `dest`, right now: `route -n get` on macOS, in `scope`'s table (`-ifscope`, the lookup a
+/// socket bound to that interface makes) when given; `Find-NetRoute` on Windows, which has no scoped lookup, so
+/// `scope` must be `None` there. Never panics except on that contract, so it can be read inside a covered window.
+pub fn lookup_route(dest: IpAddr, scope: Option<&str>) -> RouteLookup {
+    if cfg!(target_os = "windows") {
+        assert!(scope.is_none(), "HARNESS: Windows has no scoped route lookup");
+        return ps_capture(&format!(
+            "(Find-NetRoute -RemoteIPAddress '{dest}' -ErrorAction Stop | Select-Object -First 1 -ExpandProperty InterfaceAlias)"
+        ))
+        .map_or_else(RouteLookup::Unreadable, RouteLookup::Interface);
+    }
+    let mut get = Command::new("route");
+    get.args(["-n", "get"]);
+    if dest.is_ipv6() {
+        get.arg("-inet6");
+    }
+    if let Some(scope) = scope {
+        get.args(["-ifscope", scope]);
+    }
+    let command = format!(
+        "route -n get{} -host {dest}",
+        scope.map(|s| format!(" -ifscope {s}")).unwrap_or_default()
+    );
+    // Without `-host`, route(8) reads an address whose classful host part is zero (`3.0.0.0`) as a network and sends
+    // a netmask, and an IPv6 global address with a zero interface ID (`3000::`) as a /64: the kernel then looks up
+    // that exact network, not the address. `-host` must come before an IPv4 address to be read.
+    let out = match get.args(["-host", &dest.to_string()]).output() {
+        Ok(out) => out,
+        Err(e) => return RouteLookup::Unreadable(format!("failed to spawn {command}: {e}")),
+    };
+    // `not in table` is read whatever the exit status, which route(8) does not set reliably (`routing`'s success
+    // oracle).
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if out.status.success() {
+        if let Some(interface) = stdout.lines().find_map(|l| l.trim().strip_prefix("interface:")) {
+            return RouteLookup::Interface(interface.trim().to_string());
+        }
+    }
+    if stderr.contains("not in table") {
+        return RouteLookup::NotInTable(stderr.trim().to_string());
+    }
+    RouteLookup::Unreadable(format!(
+        "{command} answered neither an interface nor `not in table`: {}",
+        describe_output(&out)
+    ))
 }
 
 impl Drop for OwnedRoute {
@@ -162,7 +260,7 @@ impl Drop for OwnedRoute {
             Command::new("netsh")
                 .args([
                     "interface",
-                    "ipv4",
+                    netsh_family(self.v6),
                     "delete",
                     "route",
                     &format!("prefix={prefix}"),
@@ -172,7 +270,7 @@ impl Drop for OwnedRoute {
                 .output()
         } else {
             Command::new("route")
-                .args(["-n", "delete", "-net", prefix, "-interface", interface])
+                .args(["-n", "delete", route_family(self.v6), prefix, "-interface", interface])
                 .output()
         };
         match out {
@@ -192,7 +290,7 @@ impl Drop for OwnedRoute {
 /// Refuse to add a second route to `prefix`: a route this harness did not
 /// create must never be doubled up on, nor deleted out from under whatever
 /// did create it.
-fn assert_no_pre_existing(prefix: &str) {
+fn assert_no_pre_existing(prefix: &str, v6: bool) {
     if cfg!(target_os = "windows") {
         let existing = ps_output(&format!(
             "(Get-NetRoute -DestinationPrefix '{prefix}' -ErrorAction SilentlyContinue | Format-Table -AutoSize | Out-String).Trim()"
@@ -203,22 +301,213 @@ fn assert_no_pre_existing(prefix: &str) {
         );
         return;
     }
-    let Ok(out) = Command::new("netstat").args(["-rn", "-f", "inet"]).output() else {
-        return;
-    };
-    let needle = netstat_dest(prefix);
-    let text = String::from_utf8_lossy(&out.stdout).into_owned();
-    let existing = text.lines().find(|l| {
-        l.split_whitespace()
-            .next()
-            .map(|dest| dest.starts_with(&needle))
-            .unwrap_or(false)
+    let table = netstat_routes(v6);
+    let existing = table.lines().find(|l| {
+        l.split_whitespace().next().is_some_and(|dest| {
+            if v6 {
+                netstat_v6_dest_is(dest, prefix)
+            } else {
+                netstat_v4_dest_is(dest, prefix)
+            }
+        })
     });
     assert!(
         existing.is_none(),
-        "HARNESS: a pre-existing route touching {prefix} already exists — refusing to add a second:\n{}",
+        "HARNESS: a pre-existing route to {prefix} already exists — refusing to add a second:\n{}",
         existing.unwrap_or_default()
     );
+}
+
+/// `netstat -rn -f inet` (`inet6` for `v6`): macOS's routing table, one route per row.
+fn netstat_routes(v6: bool) -> String {
+    let family = if v6 { "inet6" } else { "inet" };
+    let out = Command::new("netstat")
+        .args(["-rn", "-f", family])
+        .output()
+        .unwrap_or_else(|e| panic!("HARNESS: failed to spawn netstat -rn -f {family}: {e}"));
+    assert!(
+        out.status.success(),
+        "HARNESS: netstat -rn -f {family} failed: {}",
+        describe_output(&out)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// A `default` row of a [`netstat_routes`] table.
+struct DefaultRow {
+    gateway: String,
+    flags: String,
+    interface: String,
+}
+
+impl DefaultRow {
+    /// Scoped to its interface (`RTF_IFSCOPE`, printed `I`): only a socket bound to that interface looks it up.
+    fn is_scoped(&self) -> bool {
+        self.flags.contains('I')
+    }
+}
+
+fn default_rows(table: &str) -> impl Iterator<Item = DefaultRow> + '_ {
+    table.lines().filter_map(|line| {
+        let mut columns = line.split_whitespace();
+        if columns.next()? != "default" {
+            return None;
+        }
+        Some(DefaultRow {
+            gateway: columns.next()?.to_string(),
+            flags: columns.next()?.to_string(),
+            interface: columns.next()?.to_string(),
+        })
+    })
+}
+
+/// The default routes scoped to one interface that [`hide_scoped_defaults`] deleted, put back on `Drop`.
+///
+/// With such a route, a socket bound to the interface (`IP_BOUND_IF`) resolves every destination in the interface's
+/// own scope and never reaches the kernel's fallback to the unscoped table, which is the lookup a test of that
+/// fallback needs. `Drop` never panics: a failed re-add is announced, as [`OwnedRoute`]'s is.
+pub struct HiddenScopedDefaults {
+    interface: String,
+    /// `(v6, gateway)` of each route deleted.
+    deleted: Vec<(bool, String)>,
+}
+
+/// Print both routing tables, then delete every default route scoped to `interface`, IPv4 and IPv6, for as long as
+/// the returned guard lives. On Windows it reads and holds nothing: Windows has no interface-scoped routes.
+///
+/// Only a route whose gateway is an address is deleted, since the guard re-adds it through that gateway; any other
+/// fails the test before anything is deleted from that family.
+///
+/// [`HiddenScopedDefaults::assert_still_hidden`] sees only the routes present when it reads: one re-added and removed
+/// again between two reads goes unseen. CI runners have no scoped default (GitHub's macOS runners list en0's default
+/// without the `I` flag), so nothing can reappear there.
+pub fn hide_scoped_defaults(interface: &str) -> HiddenScopedDefaults {
+    let mut hidden = HiddenScopedDefaults {
+        interface: interface.to_string(),
+        deleted: Vec::new(),
+    };
+    if cfg!(target_os = "windows") {
+        return hidden;
+    }
+    for v6 in [false, true] {
+        let table = netstat_routes(v6);
+        let family = if v6 { "inet6" } else { "inet" };
+        println!("[hide_scoped_defaults] netstat -rn -f {family}:\n{table}");
+        let scoped: Vec<DefaultRow> = default_rows(&table)
+            .filter(|row| row.interface == interface && row.is_scoped())
+            .collect();
+        for row in &scoped {
+            let address = row.gateway.split('%').next().unwrap_or_default();
+            assert!(
+                address.parse::<IpAddr>().is_ok(),
+                "HARNESS: the default route scoped to {interface} has gateway '{}', which this guard cannot re-add \
+                 through, so it is not deleted",
+                row.gateway
+            );
+        }
+        for row in scoped {
+            let mut delete = Command::new("route");
+            delete.args(["-n", "delete"]);
+            if v6 {
+                delete.arg("-inet6");
+            }
+            let out = delete
+                .args(["-ifscope", interface, "default"])
+                .output()
+                .unwrap_or_else(|e| panic!("HARNESS: failed to spawn the scoped default's delete: {e}"));
+            assert!(
+                crate::routing::macos_route_confirmed_absent(&out),
+                "HARNESS: deleting the default route scoped to {interface} (gateway {}) failed: {}",
+                row.gateway,
+                describe_output(&out)
+            );
+            // `not in table` is absent too, but then something else removed it, and it is not this guard's to add.
+            if crate::routing::macos_route_command_succeeded(&out) {
+                println!(
+                    "[hide_scoped_defaults] deleted the {} default route scoped to {interface}, gateway {}",
+                    if v6 { "IPv6" } else { "IPv4" },
+                    row.gateway
+                );
+                hidden.deleted.push((v6, row.gateway));
+            }
+        }
+    }
+    hidden
+}
+
+impl HiddenScopedDefaults {
+    /// `Err`, a `HARNESS:` failure naming the route, if a default route scoped to the interface is back in `measured`'s
+    /// family: a measurement of `measured` taken while one was there resolved in the interface's own scope, not
+    /// through the fallback. Reads the table once and changes nothing. On Windows it reads nothing.
+    pub fn assert_still_hidden(&self, measured: IpAddr) -> Result<(), String> {
+        if cfg!(target_os = "windows") {
+            return Ok(());
+        }
+        let interface = &self.interface;
+        let table = netstat_routes(measured.is_ipv6());
+        let reappeared = default_rows(&table).find(|row| row.interface == *interface && row.is_scoped());
+        match reappeared {
+            None => Ok(()),
+            Some(row) => Err(format!(
+                "HARNESS: a default route scoped to {interface} (gateway {}, flags {}) reappeared during the \
+                 measurement; rerun:\n{table}",
+                row.gateway, row.flags
+            )),
+        }
+    }
+}
+
+impl Drop for HiddenScopedDefaults {
+    fn drop(&mut self) {
+        let interface = &self.interface;
+        for (v6, gateway) in &self.deleted {
+            let mut add = Command::new("route");
+            add.args(["-n", "add"]);
+            if *v6 {
+                add.arg("-inet6");
+            }
+            match add.args(["-ifscope", interface, "default", gateway]).output() {
+                Ok(o) if crate::routing::macos_route_command_succeeded(&o) => {}
+                // Something else (configd) put a scoped default back while it was hidden.
+                Ok(o) if String::from_utf8_lossy(&o.stderr).contains("writing to routing socket: File exists") => {
+                    println!(
+                        "[hide_scoped_defaults] a default route scoped to {interface} was back already, so the one \
+                         through {gateway} was not re-added"
+                    );
+                }
+                Ok(o) => super::escape::announce(&format!(
+                    "HARNESS: re-adding the default route scoped to {interface} through {gateway} failed: {} — the \
+                     host is left modified",
+                    describe_output(&o)
+                )),
+                Err(e) => super::escape::announce(&format!(
+                    "HARNESS: failed to spawn the re-add of the default route scoped to {interface} through {gateway}: \
+                     {e} — the host is left modified"
+                )),
+            }
+        }
+    }
+}
+
+/// Hold an unscoped IPv6 default route on `interface` for as long as the returned route lives: `None` when one is
+/// there already. macOS only: it reads macOS's `netstat`. Fails the test when the unscoped IPv6 default is on another
+/// interface, where adding a second would change where the host's own IPv6 traffic goes.
+pub fn hold_unscoped_default_v6(interface: &str) -> Option<OwnedRoute> {
+    let table = netstat_routes(true);
+    let unscoped: Vec<DefaultRow> = default_rows(&table).filter(|row| !row.is_scoped()).collect();
+    if unscoped.iter().any(|row| row.interface == interface) {
+        return None;
+    }
+    if let Some(other) = unscoped.first() {
+        panic!(
+            "HARNESS: the unscoped IPv6 default route is on '{}' (gateway {}), not on '{interface}'",
+            other.interface, other.gateway
+        );
+    }
+    let route = OwnedRoute::add("::/0", interface, None);
+    // RFC 3849 documentation prefix: nothing on a runner routes it more specifically.
+    route.assert_wins_for(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)));
+    Some(route)
 }
 
 #[cfg(test)]

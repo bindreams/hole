@@ -191,8 +191,8 @@ def test_installed_bridge_carries_a_full_tunnel(bridge: Bridge, plugin: str | No
     connection to the server out of the tunnel, and the case checks that it is installed and removed. The system
     delivers to an address of its own locally, so nothing crosses that route.
 
-    The case holds `MacMachine.scoped_default_route` for the far side's dials. It needs the internet.
+    It needs the internet.
     """
     machine = MacMachine()
-    with machine.scoped_default_route(), run_far_side(kind, tmp_path, machine) as server:
+    with run_far_side(kind, tmp_path, machine) as server:
         full_tunnel_journey(bridge, server, plugin, machine, tmp_path)

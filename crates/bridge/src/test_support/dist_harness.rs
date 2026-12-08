@@ -106,7 +106,7 @@ pub(crate) struct DistHarness {
     pub state_dir: TempDir,
     /// Log directory override for the subprocess. Held to keep it alive
     /// and out of the default log path.
-    _log_dir: TempDir,
+    log_dir: TempDir,
     child: Option<Child>,
     /// Client is wrapped in `Option` so `Drop` can `take()` it and
     /// dispatch a final `BridgeRequest::Stop` via a short-lived tokio
@@ -181,7 +181,18 @@ impl DistHarness {
             // (CONNECT target, tunnel established, relay errors) in `bridge.log`,
             // which the panic hook dumps. Not `trace`: it renders the config,
             // password included.
-            .env("HOLE_BRIDGE_LOG", "hole_bridge=debug,shadowsocks_service=debug")
+            //
+            // `tun_engine::engine::driver=debug` puts a flow's endpoint error (a bypass dial that failed, with its
+            // `io::Error`) in `bridge.log`.
+            //
+            // `hole_bridge::diagnostics::etw=info`: at debug, ETW's unknown-event lines (measured on a Windows CI
+            // runner at about 1.3 MB/s) rotate the 10 MB `bridge.log` every few seconds, and only one rotated file is
+            // kept, so a line logged a minute before a test reads the log is gone.
+            .env(
+                "HOLE_BRIDGE_LOG",
+                "hole_bridge=debug,hole_bridge::diagnostics::etw=info,shadowsocks_service=debug,\
+                 tun_engine::engine::driver=debug",
+            )
             .env("HOLE_BRIDGE_SELF_TEST", "1");
 
         // Use the diagnostic wrapper so any `ACCESS_DENIED` / `ETXTBSY`
@@ -245,11 +256,25 @@ impl DistHarness {
         Ok(Self {
             socket_path,
             state_dir,
-            _log_dir: log_dir,
+            log_dir,
             child: Some(child),
             client: Some(client),
             _panic_dump_guard: Some(panic_dump_guard),
         })
+    }
+
+    /// The bridge's `bridge.log`.
+    pub(crate) fn log_file(&self) -> PathBuf {
+        self.log_dir.path().join("bridge.log")
+    }
+
+    /// Whether the bridge process has exited.
+    pub(crate) fn has_exited(&mut self) -> bool {
+        let child = self.child.as_mut().expect("the child lives until Drop");
+        child
+            .try_wait()
+            .expect("HARNESS: try_wait on the bridge child")
+            .is_some()
     }
 
     /// The bridge's cumulative tunnel byte counters, `(bytes_in, bytes_out)`.

@@ -16,7 +16,7 @@ fn capabilities_are_stable() {
     let ep = LocalDnsEndpoint::new(fwd);
     assert!(ep.supports_udp(), "LocalDnsEndpoint carries UDP by definition");
     assert!(
-        ep.supports_ipv6_dst(),
+        ep.supports_dst_family("2001:db8::1".parse().unwrap()),
         "destination IPv6 is irrelevant — endpoint answers locally"
     );
     assert_eq!(ep.name(), "local-dns");

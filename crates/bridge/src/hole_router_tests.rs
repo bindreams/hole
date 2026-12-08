@@ -24,6 +24,7 @@ use crate::endpoint::{InterfaceEndpoint, LocalDnsEndpoint, Socks5Endpoint};
 use crate::filter::rules::RuleSet;
 use crate::test_support::log_capture::VecWriter;
 use hole_common::config::{DnsConfig, DnsProtocol, FilterAction};
+use tun_engine::gateway::BypassUpstream;
 
 fn v4(s: &str, port: u16) -> SocketAddr {
     SocketAddr::new(IpAddr::V4(s.parse::<Ipv4Addr>().unwrap()), port)
@@ -33,9 +34,20 @@ fn v6(s: &str, port: u16) -> SocketAddr {
     SocketAddr::new(IpAddr::V6(s.parse::<Ipv6Addr>().unwrap()), port)
 }
 
+fn bypass_upstream(bypass_v4: bool, bypass_v6: bool) -> BypassUpstream {
+    BypassUpstream {
+        ipv4_index: bypass_v4.then_some(1),
+        ipv6_index: bypass_v6.then_some(2),
+    }
+}
+
 fn router_with(proxy_udp: bool, bypass_v6: bool) -> HoleRouter {
+    router_with_bypass(proxy_udp, bypass_upstream(true, bypass_v6))
+}
+
+fn router_with_bypass(proxy_udp: bool, bypass: BypassUpstream) -> HoleRouter {
     let proxy = Socks5Endpoint::new(v4("127.0.0.1", 1080), Some("test-plugin".into()), proxy_udp);
-    let bypass = InterfaceEndpoint::new(1, bypass_v6);
+    let bypass = InterfaceEndpoint::new(bypass);
     let drops = LoggingDropSink::new();
     HoleRouter::new(proxy, bypass, drops, RuleSet::default())
 }
@@ -54,15 +66,16 @@ fn swap_rules_updates_and_invalid_filters_reads() {
 
 #[skuld::test]
 fn socks5_endpoint_capabilities_reflect_constructor() {
+    let to_ipv6 = v6("2001:db8::1", 443).ip();
     let with_udp = Socks5Endpoint::new(v4("127.0.0.1", 1080), Some("galoshes".into()), true);
     assert!(with_udp.supports_udp());
-    assert!(with_udp.supports_ipv6_dst());
+    assert!(with_udp.supports_dst_family(to_ipv6));
     assert_eq!(with_udp.name(), "socks5(galoshes)");
     assert_eq!(with_udp.plugin_name(), Some("galoshes"));
 
     let without_udp = Socks5Endpoint::new(v4("127.0.0.1", 1080), Some("v2ray-plugin".into()), false);
     assert!(!without_udp.supports_udp());
-    assert!(without_udp.supports_ipv6_dst()); // SOCKS5 always supports v6 dst.
+    assert!(without_udp.supports_dst_family(to_ipv6)); // SOCKS5 always supports v6 dst.
     assert_eq!(without_udp.name(), "socks5(v2ray-plugin)");
 
     let no_plugin = Socks5Endpoint::new(v4("127.0.0.1", 1080), None, true);
@@ -71,15 +84,23 @@ fn socks5_endpoint_capabilities_reflect_constructor() {
 }
 
 #[skuld::test]
-fn interface_endpoint_capabilities_reflect_constructor() {
-    let with_v6 = InterfaceEndpoint::new(5, true);
-    assert!(with_v6.supports_udp()); // Raw socket always supports UDP.
-    assert!(with_v6.supports_ipv6_dst());
-    assert_eq!(with_v6.iface_index(), 5);
+fn interface_endpoint_reaches_a_family_only_with_an_upstream_of_that_family() {
+    let to_ipv4 = v4("198.51.100.1", 443).ip();
+    let to_ipv6 = v6("2001:db8::1", 443).ip();
+    let endpoint = |ipv4_index, ipv6_index| InterfaceEndpoint::new(BypassUpstream { ipv4_index, ipv6_index });
 
-    let without_v6 = InterfaceEndpoint::new(5, false);
-    assert!(without_v6.supports_udp());
-    assert!(!without_v6.supports_ipv6_dst());
+    let both = endpoint(Some(5), Some(6));
+    assert!(both.supports_udp()); // Raw socket always supports UDP.
+    assert!(both.supports_dst_family(to_ipv4));
+    assert!(both.supports_dst_family(to_ipv6));
+
+    let without_v6 = endpoint(Some(5), None);
+    assert!(without_v6.supports_dst_family(to_ipv4));
+    assert!(!without_v6.supports_dst_family(to_ipv6));
+
+    let without_v4 = endpoint(None, Some(6));
+    assert!(!without_v4.supports_dst_family(to_ipv4));
+    assert!(without_v4.supports_dst_family(to_ipv6));
 }
 
 // Cascade table =======================================================================================================
@@ -91,7 +112,7 @@ fn interface_endpoint_capabilities_reflect_constructor() {
 // This is the primary unit-level regression gate for the UDP-drop
 // privacy invariant.
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExpectedEndpoint {
     Proxy,
     Bypass,
@@ -127,7 +148,7 @@ fn classify(d: Dispatch<'_>, router: &HoleRouter) -> ExpectedEndpoint {
             let reason = match r {
                 DropReason::RuleBlock { .. } => "rule_block",
                 DropReason::UdpProxyUnavailable { .. } => "udp_proxy_unavailable",
-                DropReason::Ipv6BypassUnreachable { .. } => "ipv6_bypass_unreachable",
+                DropReason::BypassUnreachable { .. } => "bypass_unreachable",
             };
             ExpectedEndpoint::Drop { reason }
         }
@@ -155,7 +176,7 @@ fn classify_with_dns(d: Dispatch<'_>, router: &HoleRouter) -> DnsExpectedEndpoin
             let reason = match r {
                 DropReason::RuleBlock { .. } => "rule_block",
                 DropReason::UdpProxyUnavailable { .. } => "udp_proxy_unavailable",
-                DropReason::Ipv6BypassUnreachable { .. } => "ipv6_bypass_unreachable",
+                DropReason::BypassUnreachable { .. } => "bypass_unreachable",
             };
             DnsExpectedEndpoint::Drop { reason }
         }
@@ -173,7 +194,7 @@ fn sample_dns_cfg() -> DnsConfig {
 
 fn router_with_local_dns(proxy_udp: bool, bypass_v6: bool) -> HoleRouter {
     let proxy = Socks5Endpoint::new(v4("127.0.0.1", 1080), Some("test-plugin".into()), proxy_udp);
-    let bypass = InterfaceEndpoint::new(1, bypass_v6);
+    let bypass = InterfaceEndpoint::new(bypass_upstream(true, bypass_v6));
     let drops = LoggingDropSink::new();
     let fwd = Arc::new(DnsForwarder::new(sample_dns_cfg(), Arc::new(DirectConnector), true));
     let local_dns = LocalDnsEndpoint::new(fwd);
@@ -243,7 +264,7 @@ fn cascade_table() {
             true,
             false,
             E::Drop {
-                reason: "ipv6_bypass_unreachable",
+                reason: "bypass_unreachable",
             },
         ),
         (Bypass, Tcp, ipv6, true, true, E::Bypass),
@@ -256,7 +277,7 @@ fn cascade_table() {
             true,
             false,
             E::Drop {
-                reason: "ipv6_bypass_unreachable",
+                reason: "bypass_unreachable",
             },
         ),
         (Block, Tcp, ipv4, true, true, E::Drop { reason: "rule_block" }),
@@ -270,6 +291,28 @@ fn cascade_table() {
             got, *expected,
             "resolve_endpoint({action:?}, {l4:?}, {dst}, proxy_udp={proxy_udp}, bypass_v6={bypass_v6})"
         );
+    }
+}
+
+/// With no IPv4 upstream, an IPv4 `Bypass` flow is dropped as an IPv6 one is with no IPv6 upstream; IPv6 `Bypass` and
+/// `Proxy` are untouched.
+#[skuld::test]
+fn cascade_without_an_ipv4_upstream_drops_ipv4_bypass() {
+    let ipv4 = v4("1.2.3.4", 443);
+    let ipv6 = v6("2001:db8::1", 443);
+    let unreachable = ExpectedEndpoint::Drop {
+        reason: "bypass_unreachable",
+    };
+    let rows = [
+        (FilterAction::Bypass, L4Proto::Tcp, ipv4, unreachable),
+        (FilterAction::Bypass, L4Proto::Udp, ipv4, unreachable),
+        (FilterAction::Bypass, L4Proto::Tcp, ipv6, ExpectedEndpoint::Bypass),
+        (FilterAction::Proxy, L4Proto::Tcp, ipv4, ExpectedEndpoint::Proxy),
+    ];
+    for (action, l4, dst, expected) in rows {
+        let router = router_with_bypass(true, bypass_upstream(false, true));
+        let got = classify(router.resolve_endpoint(action, l4, dst, Some(0)), &router);
+        assert_eq!(got, expected, "resolve_endpoint({action:?}, {l4:?}, {dst})");
     }
 }
 
@@ -384,21 +427,26 @@ fn capture(level: LevelFilter) -> (VecWriter, tracing::subscriber::DefaultGuard)
 }
 
 #[skuld::test]
-fn ipv6_bypass_unreachable_warn_is_one_shot() {
+fn bypass_unreachable_warn_is_one_shot_per_family() {
     let (log, _guard) = capture(LevelFilter::WARN);
     let drops = LoggingDropSink::new();
 
-    drops.ipv6_bypass_unreachable(0, v6("2001:db8::1", 443), "tcp");
+    drops.bypass_unreachable(0, v6("2001:db8::1", 443), "tcp");
     // A different (rule_index, dst), so BlockLog's per-flow dedup is not
     // what holds the second warn back — only the one-shot flag can be.
-    drops.ipv6_bypass_unreachable(1, v6("2001:db8::2", 443), "udp");
+    drops.bypass_unreachable(1, v6("2001:db8::2", 443), "udp");
+    drops.bypass_unreachable(2, v4("198.51.100.1", 443), "tcp");
+    drops.bypass_unreachable(3, v4("198.51.100.2", 443), "udp");
 
     let log = log.snapshot_string();
-    assert_eq!(
-        log.matches("upstream interface has no IPv6 connectivity").count(),
-        1,
-        "the interface-level warn describes the NIC, not a flow, so it fires once:\n{log}"
-    );
+    for family in ["IPv4", "IPv6"] {
+        assert_eq!(
+            log.matches(&format!("upstream interface has no {family} connectivity"))
+                .count(),
+            1,
+            "the interface-level warn describes the NIC, not a flow, so it fires once per family:\n{log}"
+        );
+    }
 }
 
 #[skuld::test]

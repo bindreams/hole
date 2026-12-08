@@ -57,15 +57,16 @@ destroy a live sibling bridge's.
 
 ## IPv6 in the tunnel
 
-IPv6 traffic is meant to travel through the tunnel. The `::/1` and `8000::/1` routes capture it, `Socks5Endpoint` carries
-any IPv6 destination (`supports_ipv6_dst` is always true), and the cascade drops IPv6 only for a bypass flow
+IPv6 traffic is meant to travel through the tunnel. The IPv6 [split
+routes](route-failure-policy.md#the-split-routes) capture it, `Socks5Endpoint` carries
+any IPv6 destination (`supports_dst_family` is always true), and the cascade drops IPv6 only for a bypass flow
 ([the cascade](datapath.md#the-cascade)): a `Proxy` decision on an IPv6 flow goes to the proxy.
 
 ### The device holds the address twice
 
 `TUN_SUBNET6` ({src}`crates/bridge/src/proxy/config.rs`) is configured in two places: on the operating system's
 interface, and in the address list of the smoltcp interface (`SocketStack::new`). The second is what the packet loop's own stack answers
-for. The first is what lets the kernel pick a source address for a packet that matches the `::/1` route.
+for. The first is what lets the kernel pick a source address for a packet that matches an IPv6 split route.
 Without it a host with no global IPv6 address has nothing to put in the source field, and every IPv6 flow fails instead
 of travelling.
 
@@ -125,11 +126,11 @@ platforms, before any assignment, a device whose interface index is unavailable 
 `Device::build` logs a warning for `Ipv6StackAbsent` and records it; `Dispatcher::ipv6_assigned()` exposes it, and
 `ProxyManager::bring_up_tunnel` logs it with the routes it installed.
 
-**Route installation reads a different measurement.** Whether the two IPv6 split routes are fatal is decided by
+**Route installation reads a different measurement.** Whether the IPv6 split routes are fatal is decided by
 `gateway::tun_ipv6_available(tun_name)` ({src}`crates/tun-engine/src/gateway.rs`), a probe of the TUN interface at install
-time that asks whether a socket can bind to it over IPv6. The two split routes are fatal exactly when that probe says yes
+time that asks whether a socket can bind to it over IPv6. They are fatal exactly when that probe says yes
 (`SetupCommand::fatal` in {src}`crates/tun-engine/src/routing.rs`); the IPv4 splits and the server bypass are always fatal.
-Non-fatal means issued and tolerated, never omitted. The upstream's IPv6 reachability (`GatewayInfo::ipv6_available`) is not an
+Non-fatal means issued and tolerated, never omitted. Whether the upstream reaches IPv6 (`BypassUpstream::ipv6_index`) is not an
 operand: a host whose security software unbinds IPv6 from new adapters has a reachable upstream and an unusable tunnel,
 and reading the upstream there would refuse a connection that works. The probe answers a different question from
 `ipv6_assigned()`, which reports what the assignment did.

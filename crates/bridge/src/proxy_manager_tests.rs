@@ -19,7 +19,7 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tun_engine::gateway::{GatewayInfo, NextHop};
+use tun_engine::gateway::{BypassUpstream, DefaultInterfaces, GatewayError, GatewayInfo, NextHop};
 use tun_engine::routing::failclosed::{lockdown_state, CoverKind, CoverLock, InstallStamp};
 use tun_engine::routing::{
     self, state as route_state, InstallFailure, InstallResult, InstalledRoutes, RouteId, RoutedFamilies,
@@ -226,6 +226,8 @@ pub(crate) struct MockRoutingState {
     /// Last `server_ip` passed to `install`, so a test can assert the bypass
     /// route received the DoH-resolved IP (not a system-resolved one).
     last_install_server_ip: std::sync::Mutex<Option<IpAddr>>,
+    /// The `gateway` passed to the last `install`.
+    last_install_gateway: std::sync::Mutex<Option<GatewayInfo>>,
     /// `tun.alias()` from the last `install` call — lets a test assert it
     /// matches what `install_lockdown` and `Dns::apply` were handed from the
     /// SAME `TunIdentity`.
@@ -292,6 +294,7 @@ impl Default for MockRoutingState {
             fail_release: AtomicBool::new(false),
             fail_lockdown_disengage_on_drop: AtomicBool::new(false),
             last_install_server_ip: std::sync::Mutex::new(None),
+            last_install_gateway: std::sync::Mutex::new(None),
             last_install_tun_alias: std::sync::Mutex::new(None),
             last_lockdown_tun_alias: std::sync::Mutex::new(None),
             last_lockdown_app_ids: std::sync::Mutex::new(None),
@@ -352,12 +355,25 @@ pub(crate) struct MockRouting {
     /// `SystemRouting::new(state_dir, owner)` does the same. Tests hand the
     /// routing a `TempDir` (see `new_manager`) to keep writes isolated.
     state_dir: PathBuf,
-    gateway: IpAddr,
-    /// `GatewayInfo::interface_name` returned by `default_gateway`. Default
-    /// "MockEthernet"; a test can override it via
-    /// [`Self::with_gateway_interface_name`] to stand in for a foreign VPN
-    /// adapter (`dns_apply_targets_only_the_hole_tun`).
-    gateway_interface_name: String,
+    /// What `default_gateway` (the route to the server) and `default_route` return.
+    server_route: GatewayInfo,
+    /// What `default_interfaces` answers for IPv4: an interface index, or the error it fails with.
+    default_ipv4: Result<Option<u32>, fn() -> GatewayError>,
+    /// What `default_interfaces` answers for IPv6.
+    default_ipv6: Result<Option<u32>, fn() -> GatewayError>,
+}
+
+/// The route `MockRouting`'s lookups return by default; its interface is also the IPv4 default interface.
+fn mock_ethernet_route() -> GatewayInfo {
+    let gateway = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1));
+    GatewayInfo {
+        gateway_ip: gateway,
+        next_hop: NextHop::Via(gateway),
+        interface_name: "MockEthernet".into(),
+        interface_index: 7,
+        ipv4_available: true,
+        ipv6_available: false,
+    }
 }
 
 impl MockRouting {
@@ -365,13 +381,30 @@ impl MockRouting {
         Self {
             state: Arc::new(MockRoutingState::default()),
             state_dir,
-            gateway: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
-            gateway_interface_name: "MockEthernet".into(),
+            server_route: mock_ethernet_route(),
+            default_ipv4: Ok(Some(mock_ethernet_route().interface_index)),
+            default_ipv6: Ok(None),
         }
     }
 
+    /// The route names `name`, standing in for a foreign VPN adapter (`dns_apply_targets_only_the_hole_tun`).
     fn with_gateway_interface_name(mut self, name: &str) -> Self {
-        self.gateway_interface_name = name.into();
+        self.server_route.interface_name = name.into();
+        self
+    }
+
+    fn with_server_route(mut self, server_route: GatewayInfo) -> Self {
+        self.server_route = server_route;
+        self
+    }
+
+    fn with_default_interfaces(
+        mut self,
+        ipv4: Result<Option<u32>, fn() -> GatewayError>,
+        ipv6: Result<Option<u32>, fn() -> GatewayError>,
+    ) -> Self {
+        self.default_ipv4 = ipv4;
+        self.default_ipv6 = ipv6;
         self
     }
 
@@ -391,6 +424,15 @@ impl MockRouting {
         let m = Self::new(state_dir);
         m.state.fail_lockdown.store(true, Ordering::SeqCst);
         m
+    }
+
+    /// Every split route of one family this platform installs, in install order.
+    pub(crate) fn splits_of(ipv6: bool) -> Vec<RouteId> {
+        routing::split_prefixes()
+            .iter()
+            .filter(|prefix| prefix.is_ipv6() == ipv6)
+            .map(|prefix| RouteId::Split(*prefix))
+            .collect()
     }
 
     /// `install` succeeds but excludes `ids` from the persisted/returned
@@ -421,6 +463,7 @@ impl Routing for MockRouting {
         let interface_name = gateway.interface_name.as_str();
         self.state.install_calls.fetch_add(1, Ordering::SeqCst);
         *self.state.last_install_server_ip.lock().unwrap() = Some(server_ip);
+        *self.state.last_install_gateway.lock().unwrap() = Some(gateway.clone());
         *self.state.last_install_tun_alias.lock().unwrap() = Some(tun_name.to_owned());
 
         // Narrowed by `fail_routes_for` — a real partial install (e.g.
@@ -463,13 +506,13 @@ impl Routing for MockRouting {
         }
 
         // Mirror the real install's all-or-nothing contract for the IPv4 splits and the server bypass.
-        // The IPv6 splits are tolerated here (a narrowed `installed` returns `Ok`, the shape
-        // `routed_families` reports), but the real `SystemRouting::install` fails the start on any
-        // narrowing, a v6 split included (open, bindreams/hole#1299; route-failure-policy.md). So
-        // the mock diverges from the real install on every v6 narrowing.
-        let missing_fatal = planned
-            .iter()
-            .any(|id| !installed.contains(id) && !matches!(id, RouteId::SplitV6Low | RouteId::SplitV6High));
+        // The IPv6 splits are tolerated here, as on a TUN with no IPv6 (a narrowed `installed` returns
+        // `Ok`, the shape `routed_families` reports), but the real `SystemRouting::install` fails the
+        // start on any narrowing, a v6 split included (route-failure-policy.md).
+        // So the mock diverges from the real install on every v6 narrowing.
+        let missing_fatal = planned.iter().any(|id| {
+            !installed.contains(id) && !matches!(id, RouteId::Split(prefix) if !prefix.install_is_fatal(false))
+        });
         if missing_fatal {
             // Fail closed as `rollback_and_record` does: the splits are rolled back, and a bypass that went in is
             // handed back with the error, its guard owning a record that names only it. Unlike
@@ -519,26 +562,27 @@ impl Routing for MockRouting {
         if self.state.fail_gateway.load(Ordering::SeqCst) {
             return Err(crate::test_support::mock_gateway_failure());
         }
-        Ok(GatewayInfo {
-            gateway_ip: self.gateway,
-            next_hop: NextHop::Via(self.gateway),
-            interface_name: self.gateway_interface_name.clone(),
-            interface_index: 1,
-            ipv6_available: false,
-        })
+        Ok(self.server_route.clone())
     }
 
     fn default_route(&self) -> Result<GatewayInfo, RoutingError> {
         if self.state.fail_gateway.load(Ordering::SeqCst) {
             return Err(crate::test_support::mock_gateway_failure());
         }
-        Ok(GatewayInfo {
-            gateway_ip: self.gateway,
-            next_hop: NextHop::Via(self.gateway),
-            interface_name: self.gateway_interface_name.clone(),
-            interface_index: 1,
-            ipv6_available: false,
-        })
+        Ok(self.server_route.clone())
+    }
+
+    fn default_interfaces(&self, _server_route: &GatewayInfo) -> DefaultInterfaces {
+        if self.state.fail_gateway.load(Ordering::SeqCst) {
+            return DefaultInterfaces {
+                ipv4: Err(crate::test_support::mock_gateway_error()),
+                ipv6: Err(crate::test_support::mock_gateway_error()),
+            };
+        }
+        DefaultInterfaces {
+            ipv4: self.default_ipv4.map_err(|failure| failure()),
+            ipv6: self.default_ipv6.map_err(|failure| failure()),
+        }
     }
 
     type Cover = MockCover;
@@ -660,13 +704,9 @@ impl Drop for MockBypass {
 }
 
 impl RoutesInstalled for MockRoutes {
-    // Mirrors `SystemSplitRoutes::routed_families`, reading the same `installed: Vec<RouteId>` shape
-    // `MockRouting::install` populates above (narrowed by `fail_routes_for`).
+    /// The families of the routes `MockRouting::install` confirmed (narrowed by `fail_routes_for`).
     fn routed_families(&self) -> RoutedFamilies {
-        RoutedFamilies {
-            v4: self.installed.contains(&RouteId::SplitV4Low) && self.installed.contains(&RouteId::SplitV4High),
-            v6: self.installed.contains(&RouteId::SplitV6Low) && self.installed.contains(&RouteId::SplitV6High),
-        }
+        RoutedFamilies::of(&self.installed)
     }
 }
 
@@ -1468,7 +1508,7 @@ fn a_failed_start_stops_exactly_what_it_started() {
             let dir = tempfile::tempdir().unwrap();
             let (mut pm, watched) = watched_manager(
                 MockProxy::new(),
-                MockRouting::failing_routes(dir.path().to_path_buf(), [RouteId::SplitV4Low]),
+                MockRouting::failing_routes(dir.path().to_path_buf(), [MockRouting::splits_of(false)[0]]),
                 MockDns::new(),
                 false,
             );
@@ -2870,7 +2910,7 @@ fn partial_route_failure_fails_closed_and_clears_state() {
         let proxy = MockProxy::new();
         let dir = tempfile::tempdir().unwrap();
         let state_path = dir.path().join(route_state::STATE_FILE_NAME);
-        let routing = MockRouting::failing_routes(dir.path().to_path_buf(), [routing::RouteId::SplitV4Low]);
+        let routing = MockRouting::failing_routes(dir.path().to_path_buf(), [MockRouting::splits_of(false)[0]]);
         let routing_state = routing.state();
 
         let (mut pm, _dir) = new_manager_with_routing(proxy, routing, dir);
@@ -2905,7 +2945,7 @@ fn a_failed_install_s_bypass_outlives_the_proxy_of_the_start() {
     rt().block_on(async {
         let proxy = MockProxy::new();
         let dir = tempfile::tempdir().unwrap();
-        let routing = MockRouting::failing_routes(dir.path().to_path_buf(), [RouteId::SplitV4High]);
+        let routing = MockRouting::failing_routes(dir.path().to_path_buf(), [MockRouting::splits_of(false)[0]]);
         // The proxy's drop, at the end of its `stop()`, logs "proxy" beside the bypass guard's "bypass".
         let events = Arc::clone(&routing.state().events);
         proxy.state_handle().log_drops_to(Arc::clone(&events));
@@ -3585,6 +3625,170 @@ fn doh_config_with_server_host(host: &str, mode: TunnelMode) -> ProxyConfig {
         proxy_http: false,
         local_port_http: 4074,
         diagnostic_plugin_tap: false,
+    }
+}
+
+// The Bypass upstream =================================================================================================
+
+fn unreadable() -> Result<Option<u32>, GatewayError> {
+    Err(GatewayError::NoDefaultRoute)
+}
+
+fn unreadable_v6() -> Result<Option<u32>, GatewayError> {
+    Err(crate::test_support::mock_gateway_error())
+}
+
+/// A route to the server on `interface_index`, which reaches IPv4, and IPv6 when `ipv6_available`.
+fn route_via(interface_index: u32, ipv6_available: bool) -> GatewayInfo {
+    GatewayInfo {
+        interface_index,
+        ipv4_available: true,
+        ipv6_available,
+        ..mock_ethernet_route()
+    }
+}
+
+/// The route to a loopback server: the loopback interface, which reaches neither family off the box.
+fn loopback_route() -> GatewayInfo {
+    GatewayInfo {
+        interface_index: 1,
+        ipv4_available: false,
+        ipv6_available: false,
+        ..mock_ethernet_route()
+    }
+}
+
+/// Each family leaves by its own default interface. A family whose default cannot be read leaves by the route to the
+/// server when that route reaches the family, and otherwise has no Bypass.
+#[skuld::test]
+fn each_family_bypasses_by_its_own_default_or_else_by_the_route_to_the_server() {
+    let found = |ipv4, ipv6| DefaultInterfaces { ipv4, ipv6 };
+    let upstream = |ipv4_index, ipv6_index| BypassUpstream { ipv4_index, ipv6_index };
+    #[rustfmt::skip]
+    let cases: Vec<(&str, DefaultInterfaces, GatewayInfo, BypassUpstream)> = vec![
+        ("IPv4 on A, IPv6 on B", found(Ok(Some(11)), Ok(Some(22))), route_via(22, true), upstream(Some(11), Some(22))),
+        ("no IPv6 route, the server's reaches IPv6", found(Ok(Some(11)), Ok(None)), route_via(11, true),
+            upstream(Some(11), None)),
+        ("a loopback server", found(Ok(Some(11)), Ok(Some(11))), loopback_route(), upstream(Some(11), Some(11))),
+        ("IPv4 read, its interface reaches no IPv4", found(Ok(None), Ok(Some(22))), route_via(22, true),
+            upstream(None, Some(22))),
+        ("IPv4 unreadable", found(unreadable(), Ok(Some(22))), route_via(14, false), upstream(Some(14), Some(22))),
+        ("IPv4 unreadable, a loopback server", found(unreadable(), Ok(Some(22))), loopback_route(),
+            upstream(None, Some(22))),
+        ("IPv4 unreadable, an IPv6 server whose route reaches IPv4", found(unreadable(), Ok(Some(22))),
+            route_via(22, true), upstream(Some(22), Some(22))),
+        ("IPv6 unreadable, the server's route reaches IPv6", found(Ok(Some(11)), unreadable_v6()), route_via(22, true),
+            upstream(Some(11), Some(22))),
+        ("IPv6 unreadable, the server's route does not", found(Ok(Some(11)), unreadable_v6()), route_via(22, false),
+            upstream(Some(11), None)),
+        ("both unreadable", found(unreadable(), unreadable_v6()), route_via(22, true), upstream(Some(22), Some(22))),
+        ("both unreadable, a loopback server", found(unreadable(), unreadable_v6()), loopback_route(),
+            upstream(None, None)),
+    ];
+    for (case, found, server_route, expected) in cases {
+        assert_eq!(bypass_upstream(found, &server_route), expected, "{case}");
+    }
+}
+
+fn ipv6_server_config() -> ProxyConfig {
+    let mut config = test_config();
+    config.server.server = "2001:db8::5".into();
+    config
+}
+
+/// IPv4 only on adapter A, native IPv6 only on adapter B, an IPv6 server: Start reads both families' defaults, so
+/// IPv6 Bypass is on, and the server bypass follows the route to the server.
+#[skuld::test]
+fn full_start_on_a_split_adapter_host_bypasses_ipv6_by_the_ipv6_adapter() {
+    let server_route = route_via(22, true);
+    rt().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let routing = MockRouting::new(dir.path().to_path_buf())
+            .with_server_route(server_route.clone())
+            .with_default_interfaces(Ok(Some(11)), Ok(Some(22)));
+        let rstate = routing.state();
+        let (mut pm, _dir) = new_manager_with_routing(MockProxy::new(), routing, dir);
+
+        pm.start(&ipv6_server_config()).await.unwrap();
+
+        assert!(pm.ipv6_bypass_available(), "adapter B reaches IPv6");
+        assert_eq!(
+            *rstate.last_install_gateway.lock().unwrap(),
+            Some(server_route),
+            "the server bypass follows the route to the server"
+        );
+        pm.stop().await.unwrap();
+    });
+}
+
+/// A host whose IPv4 default route's interface reaches no IPv4 (the probe failed on it) still starts. What Start hands
+/// the router is not observable here: `Dispatcher::new` runs only outside tests.
+#[skuld::test]
+fn full_start_succeeds_when_the_ipv4_default_reaches_no_ipv4() {
+    rt().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let routing = MockRouting::new(dir.path().to_path_buf())
+            .with_server_route(route_via(22, true))
+            .with_default_interfaces(Ok(None), Ok(Some(22)));
+        let (mut pm, _dir) = new_manager_with_routing(MockProxy::new(), routing, dir);
+
+        pm.start(&ipv6_server_config()).await.unwrap();
+
+        assert!(pm.ipv6_bypass_available(), "IPv6 Bypass is unaffected");
+        pm.stop().await.unwrap();
+    });
+}
+
+/// A host whose IPv4 default route reaches no IPv6 and where no other interface does: no IPv6 Bypass.
+#[skuld::test]
+fn full_start_on_an_ipv4_only_host_has_no_ipv6_bypass() {
+    rt().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let routing = MockRouting::new(dir.path().to_path_buf())
+            .with_server_route(route_via(11, false))
+            .with_default_interfaces(Ok(Some(11)), Ok(None));
+        let (mut pm, _dir) = new_manager_with_routing(MockProxy::new(), routing, dir);
+
+        pm.start(&test_config()).await.unwrap();
+
+        assert!(!pm.ipv6_bypass_available());
+        pm.stop().await.unwrap();
+    });
+}
+
+/// A family whose default cannot be read never fails Start, and its Bypass flows follow the route to the server: for
+/// IPv6, whatever the server's family, when that route reaches IPv6. A default that was read and found no IPv6 route
+/// leaves no IPv6 Bypass.
+#[skuld::test]
+fn full_start_survives_one_unreadable_family_and_follows_the_route_to_the_server() {
+    type Ipv4Answer = Result<Option<u32>, fn() -> GatewayError>;
+    type Ipv6Answer = Result<Option<u32>, fn() -> GatewayError>;
+    let no_route: fn() -> GatewayError = || GatewayError::NoDefaultRoute;
+    let failed: fn() -> GatewayError = crate::test_support::mock_gateway_error;
+    #[rustfmt::skip]
+    let cases: [(&str, Ipv4Answer, Ipv6Answer, ProxyConfig, GatewayInfo, bool); 6] = [
+        ("IPv6 query failed, IPv6 server", Ok(Some(11)), Err(failed), ipv6_server_config(), route_via(22, true), true),
+        ("IPv6 query failed, IPv4 server", Ok(Some(11)), Err(failed), test_config(), route_via(22, true), true),
+        ("IPv6 query failed, IPv4 server with no IPv6", Ok(Some(11)), Err(failed), test_config(), route_via(22, false), false),
+        ("IPv4 unreadable, IPv4 server", Err(no_route), Ok(Some(22)), test_config(), route_via(22, true), true),
+        ("IPv4 unreadable, no IPv6 route", Err(failed), Ok(None), ipv6_server_config(), route_via(22, true), false),
+        ("IPv4 unreadable, a loopback server", Err(no_route), Ok(None), test_config(), loopback_route(), false),
+    ];
+    for (case, ipv4, ipv6, config, server_route, ipv6_bypass) in cases {
+        rt().block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let routing = MockRouting::new(dir.path().to_path_buf())
+                .with_server_route(server_route)
+                .with_default_interfaces(ipv4, ipv6);
+            let (mut pm, _dir) = new_manager_with_routing(MockProxy::new(), routing, dir);
+
+            pm.start(&config)
+                .await
+                .unwrap_or_else(|e| panic!("{case}: Start failed: {e:?}"));
+
+            assert_eq!(pm.ipv6_bypass_available(), ipv6_bypass, "{case}");
+            pm.stop().await.unwrap();
+        });
     }
 }
 
@@ -7369,8 +7573,7 @@ fn the_installed_routed_families_reach_dns_apply() {
         let dns_state = dns.state_handle();
 
         let dir = tempfile::tempdir().unwrap();
-        let routing =
-            MockRouting::failing_routes(dir.path().to_path_buf(), [RouteId::SplitV6Low, RouteId::SplitV6High]);
+        let routing = MockRouting::failing_routes(dir.path().to_path_buf(), MockRouting::splits_of(true));
         let (mut pm, _dir) = new_manager_with_dns(MockProxy::new(), routing, dns, dir);
 
         let mut config = test_config();

@@ -8718,6 +8718,7 @@ dependencies = [
  "default-net",
  "garter",
  "hole-test-observability",
+ "ipnet",
  "libc",
  "proc-macro2",
  "rand 0.10.2",

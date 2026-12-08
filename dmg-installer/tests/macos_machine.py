@@ -5,6 +5,7 @@ this process's own, run as the user of the test, while `hole` runs as root.
 """
 
 import ctypes
+import ipaddress
 import os
 import re
 import select
@@ -26,7 +27,6 @@ from connect_journey import (
     Route,
     Settled,
     Snapshot,
-    report_teardown_failure,
     settle_on_notices,
 )
 
@@ -100,24 +100,28 @@ def _default_interface(read: Read) -> str:
     return match.group(1)
 
 
-def _default_gateway(read: Read) -> str:
-    """`gateway: 192.168.64.1` in `route -n get default`."""
-    match = re.search(r"^\s*gateway:\s*(\S+)", read("route", "-n", "get", "default"), re.MULTILINE)
-    if match is None:
-        raise MachineReadError("`route -n get default` names no gateway: the default route is not through one")
-    return match.group(1)
-
-
 def _ipv4_network(destination: str) -> str:
-    """`netstat` leaves the trailing zero octets of a network out (`128.0/1`) and calls the whole of IPv4 `default`;
-    written in full it is the text every platform has for it."""
+    """`netstat` leaves the trailing zero octets of a network out (`128.0/1`), leaves out the length of a network whose
+    length is 8 for each octet it prints (`1` is `1.0.0.0/8`) and of a host (`1.2.3.4`), and calls the whole of IPv4
+    `default`; written in full it is the text every platform has for it."""
     if destination == "default":
         return DEFAULT_ROUTE
     address, slash, length = destination.partition("/")
     octets = address.split(".")
-    if not slash or not all(octet.isdigit() for octet in octets):
+    if not all(octet.isdigit() for octet in octets) or len(octets) > 4:
         return destination
+    if not slash:
+        length = str(8 * len(octets))
     return ".".join(octets + ["0"] * (4 - len(octets))) + "/" + length
+
+
+def _ipv6_network(destination: str) -> str:
+    """`netstat` names the interface of a link-local destination (`fe80::%lo0/64`) and calls the whole of IPv6
+    `default`; without them it is the text every platform has for it."""
+    if destination == "default":
+        return "::/0"
+    address, slash, length = destination.partition("/")
+    return address.partition("%")[0] + slash + length
 
 
 def _routes(read: Read) -> list[Route]:
@@ -133,9 +137,8 @@ def _routes(read: Read) -> list[Route]:
             destination, gateway, flags, interface = columns[:4]
             if {"L", "W"} & set(flags):
                 continue
-            routes.append(
-                Route(_ipv4_network(destination) if family == "inet" else destination, gateway, interface, flags)
-            )
+            network = _ipv4_network(destination) if family == "inet" else _ipv6_network(destination)
+            routes.append(Route(network, gateway, interface, flags))
     return routes
 
 
@@ -255,14 +258,6 @@ class _MacChangeWatch:
         )
 
 
-def _has_scoped_default(read: Read, interface: str) -> bool:
-    """Whether `netstat -rn -f inet` lists a default route bound to `interface` (flag `I`)."""
-    return any(
-        route.destination == DEFAULT_ROUTE and route.interface == interface and "I" in route.detail
-        for route in _routes(read)
-    )
-
-
 class MacMachine:
     def default_interface(self) -> str:
         return _default_interface(_Transcript().output)
@@ -280,38 +275,6 @@ class MacMachine:
         installs and removes that route all the same.
         """
         return self.default_interface_address()
-
-    @contextmanager
-    def scoped_default_route(self) -> Iterator[None]:
-        """Hold a default route in the default interface's scope, for a far side whose sockets are bound to it.
-
-        Such a socket (`IP_BOUND_IF`) looks routes up in the interface's scope only. A runner has none there, so once a
-        tunnel's split routes win the unscoped table, the lookup finds nothing and `connect` returns `ENETUNREACH`.
-        The route is added when the interface has no scoped default, through the gateway of the unscoped one, and
-        deleted on exit only if this added it. It also changes what the product's own interface-bound sockets see, so a
-        journey of a Bypass rule must not hold it.
-        """
-        transcript = _Transcript()
-        interface = _default_interface(transcript.output)
-        if _has_scoped_default(transcript.output, interface):
-            yield
-            return
-        gateway = _default_gateway(transcript.output)
-        add = ("route", "-n", "add", "-ifscope", interface, "default", gateway)
-        added = sudo(*add)
-        print(f"=== scoped default route: $ {' '.join(add)}\n{describe(added)}", flush=True)
-        if added.returncode != 0:
-            raise MachineReadError(f"`{' '.join(add)}` failed:\n{describe(added)}")
-        ok = False
-        try:
-            yield
-            ok = True
-        finally:
-            delete = ("route", "-n", "delete", "-ifscope", interface, "default")
-            deleted = sudo(*delete)
-            print(f"=== scoped default route: $ {' '.join(delete)}\n{describe(deleted)}", flush=True)
-            if deleted.returncode != 0:
-                report_teardown_failure(f"`{' '.join(delete)}` failed:\n{describe(deleted)}", primary_ok=ok)
 
     def snapshot(self) -> Snapshot:
         transcript = _Transcript()
@@ -340,6 +303,11 @@ class MacMachine:
             yield watch
         finally:
             watch.close()
+
+    def left_out_of_tunnel(self) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+        """`0.0.0.0/8` and `::/16`: a split holding the unspecified address would take the scoped default-route
+        lookup of a socket bound to an interface."""
+        return (ipaddress.IPv4Network("0.0.0.0/8"), ipaddress.IPv6Network("::/16"))
 
     def route_record_present(self) -> bool:
         check = sudo("sh", "-c", 'if [ -e "$1" ]; then echo present; else echo absent; fi', "sh", _ROUTE_RECORD)

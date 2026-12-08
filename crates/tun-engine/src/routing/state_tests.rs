@@ -5,6 +5,8 @@ use std::path::{Path, PathBuf};
 use util::versioned_file::CannotRead;
 
 use super::*;
+use crate::routing::routing_tests::{a_split_no_install_here_plans, SCHEMA_4_RECORD, V4_HIGH, V4_LOW, V6_HIGH, V6_LOW};
+use crate::routing::split::{HALVES, SUB_RANGES};
 
 fn sample_ipv4() -> RouteState {
     let server_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42));
@@ -15,13 +17,7 @@ fn sample_ipv4() -> RouteState {
         original_gateway: Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1))),
         route_form: RouteForm::Via,
         // The order v0.6.0 installed and recorded them in, which the golden files below hold.
-        installed: vec![
-            RouteId::SplitV4Low,
-            RouteId::SplitV4High,
-            RouteId::SplitV6Low,
-            RouteId::SplitV6High,
-            RouteId::ServerBypass,
-        ],
+        installed: vec![V4_LOW, V4_HIGH, V6_LOW, V6_HIGH, RouteId::ServerBypass],
         stale: Vec::new(),
     }
 }
@@ -34,13 +30,13 @@ fn sample_ipv6() -> RouteState {
         interface_name: "Wi-Fi".into(),
         original_gateway: None,
         route_form: RouteForm::Via,
-        installed: vec![RouteId::SplitV6Low],
+        installed: vec![V6_LOW],
         stale: Vec::new(),
     }
 }
 
 /// A record carrying a stale group from an earlier, still-unswept session —
-/// the schema-3 shape [`load_v1_migrates_to_the_full_planned_set`] and
+/// the schema-3 shape [`a_schema_1_record_upgrades_to_the_halves_it_installed`] and
 /// friends never exercise.
 fn sample_ipv4_with_stale() -> RouteState {
     let stale_server_ip = IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9));
@@ -109,6 +105,23 @@ fn save_then_load_roundtrip_with_stale_groups() {
     assert_eq!(loaded, state);
 }
 
+/// Either platform's record may name either table: a macOS record from 0.7.x names the halves.
+#[skuld::test]
+fn a_record_naming_every_split_any_release_installs_reads_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let every_split: Vec<RouteId> = HALVES.into_iter().chain(SUB_RANGES).map(RouteId::Split).collect();
+    let state = RouteState {
+        installed: every_split.clone(),
+        stale: vec![StaleRecord {
+            installed: every_split,
+            ..sample_ipv4_with_stale().stale.remove(0)
+        }],
+        ..sample_ipv4()
+    };
+    save(dir.path(), &state, None).unwrap();
+    assert_eq!(load_record(dir.path()), Some(state));
+}
+
 #[skuld::test]
 fn load_missing_is_absent() {
     let dir = tempfile::tempdir().unwrap();
@@ -141,10 +154,17 @@ fn unreadable_cases() -> Vec<(&'static str, String, CannotRead)> {
         ),
         (
             "newer",
-            r#"{"version": 5, "tun_name": "hole-tun", "server_ip": "203.0.113.1"}"#.into(),
+            r#"{"version": 6, "tun_name": "hole-tun", "server_ip": "203.0.113.1"}"#.into(),
             CannotRead::Newer,
         ),
         ("far newer", r#"{"version": 99}"#.into(), CannotRead::Newer),
+        (
+            "a split no release installs",
+            r#"{"version": 5, "tun_name": "hole-tun", "server_ip": "203.0.113.1", "interface_name": "en0",
+                "original_gateway": null, "route_form": "via", "installed": [{"split": "0.0.0.0/0"}], "stale": []}"#
+                .into(),
+            CannotRead::Corrupt,
+        ),
     ]
 }
 
@@ -326,9 +346,8 @@ fn save_creates_missing_dir() {
 
 // Golden files ========================================================================================================
 //
-// Bytes a shipped release wrote, hand-written from its `save` (v0.6.0 wrote
-// schema 4 with this exact layout), so a change to the type cannot also move
-// what it is checked against.
+// Bytes hand-written from `save`, so a change to the type cannot also move what
+// it is checked against. v0.6.0 wrote schema 4 with this exact layout.
 
 const V4_ON_DISK: &str = r#"{
   "version": 4,
@@ -358,18 +377,54 @@ const V4_ON_DISK: &str = r#"{
   ]
 }"#;
 
+const V5_ON_DISK: &str = r#"{
+  "version": 5,
+  "tun_name": "hole-tun",
+  "server_ip": "203.0.113.42",
+  "interface_name": "en0",
+  "original_gateway": "203.0.113.1",
+  "route_form": "via",
+  "installed": [
+    {
+      "split": "0.0.0.0/1"
+    },
+    {
+      "split": "128.0.0.0/1"
+    },
+    {
+      "split": "::/1"
+    },
+    {
+      "split": "8000::/1"
+    },
+    "server-bypass"
+  ],
+  "stale": [
+    {
+      "tun_name": "hole-tun",
+      "server_ip": "9.9.9.9",
+      "interface_name": "en1",
+      "original_gateway": "9.9.9.1",
+      "route_form": "via",
+      "installed": [
+        "server-bypass"
+      ]
+    }
+  ]
+}"#;
+
 #[skuld::test]
-fn a_v4_file_written_by_v0_6_0_loads_as_it_was_written() {
+fn a_v4_file_written_by_v0_6_0_loads_migrated() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(state_file(dir.path()), V4_ON_DISK).unwrap();
     assert_eq!(load_record(dir.path()), Some(sample_ipv4_with_stale()));
 }
 
 #[skuld::test]
-fn save_writes_the_bytes_v0_6_0_wrote() {
+fn save_writes_schema_5() {
     let dir = tempfile::tempdir().unwrap();
     save(dir.path(), &sample_ipv4_with_stale(), None).unwrap();
-    assert_eq!(std::fs::read_to_string(state_file(dir.path())).unwrap(), V4_ON_DISK);
+    assert_eq!(std::fs::read_to_string(state_file(dir.path())).unwrap(), V5_ON_DISK);
 }
 
 // Unknown fields ======================================================================================================
@@ -381,7 +436,7 @@ fn save_writes_the_bytes_v0_6_0_wrote() {
 #[skuld::test]
 fn route_record_with_an_unknown_field_still_loads() {
     let dir = tempfile::tempdir().unwrap();
-    let mut json: serde_json::Value = serde_json::from_str(V4_ON_DISK).unwrap();
+    let mut json: serde_json::Value = serde_json::from_str(V5_ON_DISK).unwrap();
     json["from_the_future"] = serde_json::json!({"anything": [1, 2]});
     json["stale"][0]["also_from_the_future"] = serde_json::json!("x");
     std::fs::write(state_file(dir.path()), json.to_string()).unwrap();
@@ -419,14 +474,18 @@ fn older_route_records_ignore_unknown_fields_at_every_level() {
                 "version": 1, "tun_name": "hole-tun", "server_ip": "203.0.113.1", "interface_name": "en0",
                 "extra": true,
             }),
-            expected(planned_routes(server_ip), None, Vec::new()),
+            expected(
+                vec![RouteId::ServerBypass, V4_LOW, V4_HIGH, V6_LOW, V6_HIGH],
+                None,
+                Vec::new(),
+            ),
         ),
         (
             serde_json::json!({
                 "version": 2, "tun_name": "hole-tun", "server_ip": "203.0.113.1", "interface_name": "en0",
                 "installed": ["split-v4-low"], "extra": true,
             }),
-            expected(vec![RouteId::SplitV4Low], None, Vec::new()),
+            expected(vec![V4_LOW], None, Vec::new()),
         ),
         (
             serde_json::json!({
@@ -438,10 +497,23 @@ fn older_route_records_ignore_unknown_fields_at_every_level() {
                 }],
             }),
             expected(
-                vec![RouteId::SplitV4Low],
+                vec![V4_LOW],
                 Some("203.0.113.254".parse().unwrap()),
-                vec![stale_group],
+                vec![stale_group.clone()],
             ),
+        ),
+        (
+            serde_json::json!({
+                "version": 4, "tun_name": "hole-tun", "server_ip": "203.0.113.1", "interface_name": "en0",
+                "original_gateway": "203.0.113.254", "route_form": "via", "installed": ["split-v4-low"],
+                "extra": true,
+                "stale": [{
+                    "tun_name": "hole-tun", "server_ip": "9.9.9.9", "interface_name": "en1",
+                    "original_gateway": "9.9.9.1", "route_form": "via", "installed": ["server-bypass"],
+                    "extra": true,
+                }],
+            }),
+            expected(vec![V4_LOW], Some("203.0.113.254".parse().unwrap()), vec![stale_group]),
         ),
     ];
     for (json, expected) in cases {
@@ -458,7 +530,7 @@ fn older_route_records_ignore_unknown_fields_at_every_level() {
 // the host on split routes pointing at a TUN that no longer exists.
 
 #[skuld::test]
-fn load_v1_migrates_to_the_full_planned_set() {
+fn a_schema_1_record_upgrades_to_the_halves_it_installed() {
     let dir = tempfile::tempdir().unwrap();
     let json = serde_json::json!({
         "version": 1,
@@ -473,8 +545,8 @@ fn load_v1_migrates_to_the_full_planned_set() {
     assert_eq!(loaded.interface_name, "en0");
     assert_eq!(
         loaded.installed,
-        planned_routes(loaded.server_ip),
-        "v1 had no provenance and deleted every planned route; the migration must delete the same set"
+        vec![RouteId::ServerBypass, V4_LOW, V4_HIGH, V6_LOW, V6_HIGH],
+        "v1 had no provenance and deleted every route it planned; the migration must delete the same set"
     );
     assert_eq!(loaded.original_gateway, None, "v1 never persisted a gateway");
     assert_eq!(loaded.stale, Vec::new(), "v1 had no stale-group concept");
@@ -497,7 +569,7 @@ fn load_v2_migrates_preserving_installed_and_leaving_gateway_unknown() {
     assert_eq!(loaded.interface_name, "en0");
     assert_eq!(
         loaded.installed,
-        vec![RouteId::SplitV4Low, RouteId::ServerBypass],
+        vec![V4_LOW, RouteId::ServerBypass],
         "v2 DID have provenance — unlike v1, the migration must preserve it exactly, not widen to the full planned set"
     );
     assert_eq!(
@@ -562,6 +634,33 @@ fn a_stale_group_without_a_form_field_migrates_to_via() {
     assert_eq!(loaded.stale[0].route_form, RouteForm::Via);
 }
 
+/// A 0.7.x record names the halves by their old names; each becomes the split of its own prefix, in the file's order.
+#[skuld::test]
+fn a_schema_4_record_upgrades_its_halves_to_their_prefixes() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(state_file(dir.path()), SCHEMA_4_RECORD).unwrap();
+
+    assert_eq!(
+        load_record(dir.path()),
+        Some(RouteState {
+            tun_name: "hole-tun".into(),
+            server_ip: "203.0.113.1".parse().unwrap(),
+            interface_name: "en0".into(),
+            original_gateway: Some("203.0.113.254".parse().unwrap()),
+            route_form: RouteForm::Via,
+            installed: vec![RouteId::ServerBypass, V4_LOW, V4_HIGH, V6_LOW, V6_HIGH],
+            stale: vec![StaleRecord {
+                tun_name: "hole-tun-old".into(),
+                server_ip: "9.9.9.9".parse().unwrap(),
+                interface_name: "en1".into(),
+                original_gateway: Some("9.9.9.1".parse().unwrap()),
+                route_form: RouteForm::OnLink,
+                installed: vec![V6_LOW],
+            }],
+        })
+    );
+}
+
 #[skuld::test]
 fn load_v1_loopback_migrates_without_the_bypass() {
     let dir = tempfile::tempdir().unwrap();
@@ -586,8 +685,8 @@ fn load_v1_loopback_migrates_without_the_bypass() {
 // `coalesce` is the shared primitive every group-consuming path (sweep,
 // crash recovery) must route through: groups sharing an identity — the
 // tuple that determines the teardown argv they'd each emit — merge into one,
-// each survivor is sanitized against `planned_routes(server_ip)`, and an
-// empty survivor is dropped.
+// each survivor keeps only the ids that have a teardown, and an empty
+// survivor is dropped.
 
 fn group(server_ip: IpAddr, installed: Vec<RouteId>) -> StaleRecord {
     StaleRecord {
@@ -603,13 +702,13 @@ fn group(server_ip: IpAddr, installed: Vec<RouteId>) -> StaleRecord {
 #[skuld::test]
 fn coalesce_merges_two_groups_with_identical_identity() {
     let server_ip = IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9));
-    let a = group(server_ip, vec![RouteId::SplitV4Low]);
-    let b = group(server_ip, vec![RouteId::SplitV4High]);
+    let a = group(server_ip, vec![V4_LOW]);
+    let b = group(server_ip, vec![V4_HIGH]);
 
     let merged = coalesce(vec![a, b]);
 
     assert_eq!(merged.len(), 1, "identical-identity groups must become one: {merged:?}");
-    assert_eq!(merged[0].installed, vec![RouteId::SplitV4Low, RouteId::SplitV4High]);
+    assert_eq!(merged[0].installed, vec![V4_LOW, V4_HIGH]);
 }
 
 #[skuld::test]
@@ -636,8 +735,8 @@ fn coalesce_merges_more_than_two_duplicate_entries() {
 
 #[skuld::test]
 fn coalesce_keeps_distinct_identities_separate() {
-    let a = group(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), vec![RouteId::SplitV4Low]);
-    let b = group(IpAddr::V4(Ipv4Addr::new(2, 2, 2, 2)), vec![RouteId::SplitV4Low]);
+    let a = group(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), vec![V4_LOW]);
+    let b = group(IpAddr::V4(Ipv4Addr::new(2, 2, 2, 2)), vec![V4_LOW]);
 
     let merged = coalesce(vec![a.clone(), b.clone()]);
 
@@ -650,60 +749,58 @@ fn coalesce_keeps_distinct_identities_separate() {
     assert!(merged.contains(&b));
 }
 
+/// A loopback server gets no bypass, so no bypass delete exists for it: an id that can never drain must not pin the
+/// group open forever.
 #[skuld::test]
-fn coalesce_drops_an_id_with_no_possible_teardown_command() {
+fn coalesce_drops_the_bypass_of_a_loopback_server() {
     let loopback = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
-    // ServerBypass against a loopback server_ip can never produce a
-    // teardown command (see `platform_bypass_teardown_command`), so it can
-    // never drain from `still_installed` — must be sanitized away here,
-    // the same defense `recover_routes_with` already applies to its own
-    // two record kinds.
-    let unplannable = group(loopback, vec![RouteId::ServerBypass]);
+    let merged = coalesce(vec![group(loopback, vec![RouteId::ServerBypass])]);
+    assert!(merged.is_empty(), "{merged:?}");
+}
 
-    let merged = coalesce(vec![unplannable]);
-
-    assert!(
-        merged.is_empty(),
-        "an unplannable-only group must be dropped, not pin stale open forever: {merged:?}"
+/// A split an older release installed is deleted by its own prefix, whether or not this release still plans it.
+#[skuld::test]
+fn coalesce_keeps_a_split_no_install_plans_now() {
+    let g = group(
+        IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)),
+        vec![a_split_no_install_here_plans()],
     );
+    assert_eq!(coalesce(vec![g.clone()]), vec![g]);
 }
 
 #[skuld::test]
-fn coalesce_sanitizes_a_plannable_id_alongside_an_unplannable_one() {
+fn coalesce_keeps_an_id_with_a_teardown_beside_one_without() {
     let loopback = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
-    let mixed = group(loopback, vec![RouteId::SplitV4Low, RouteId::ServerBypass]);
+    let mixed = group(loopback, vec![V4_LOW, RouteId::ServerBypass]);
 
     let merged = coalesce(vec![mixed]);
 
     assert_eq!(merged.len(), 1);
     assert_eq!(
         merged[0].installed,
-        vec![RouteId::SplitV4Low],
-        "the plannable id must survive even though its sibling was dropped"
+        vec![V4_LOW],
+        "the id with a teardown must survive even though its sibling was dropped"
     );
 }
 
-/// Pin `installed`'s wire names: they are the persisted schema-2 format a
-/// newer binary must read back from an older run's crash-leftover file, so
-/// renaming a `RouteId` variant is a schema break needing a version
-/// bump and a migration arm, same as the v1 migration below.
+/// Pin `installed`'s wire form: a newer binary must read it back from an older
+/// run's leftover file, so changing a `RouteId`'s serialized shape is a schema
+/// break needing a version bump and a migration arm.
 #[skuld::test]
-fn installed_routes_serialize_as_kebab_case() {
+fn installed_routes_serialize_as_their_prefixes() {
     let dir = tempfile::tempdir().unwrap();
-    save(dir.path(), &sample_ipv4(), None).unwrap();
+    let full_install = RouteState {
+        installed: vec![RouteId::ServerBypass, V4_LOW, V4_HIGH, V6_LOW, V6_HIGH],
+        ..sample_ipv4()
+    };
+    save(dir.path(), &full_install, None).unwrap();
     let raw = std::fs::read_to_string(dir.path().join(STATE_FILE_NAME)).unwrap();
     let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    assert_eq!(
-        parsed["installed"],
-        serde_json::json!([
-            "split-v4-low",
-            "split-v4-high",
-            "split-v6-low",
-            "split-v6-high",
-            "server-bypass"
-        ]),
-        "in:\n{raw}"
-    );
+    let expected: serde_json::Value = serde_json::from_str(
+        r#"["server-bypass", {"split":"0.0.0.0/1"}, {"split":"128.0.0.0/1"}, {"split":"::/1"}, {"split":"8000::/1"}]"#,
+    )
+    .unwrap();
+    assert_eq!(parsed["installed"], expected, "in:\n{raw}");
 }
 
 // Parse-failure reporting ---------------------------------------------------------------------------------------------
@@ -768,7 +865,7 @@ fn a_corrupt_route_state_never_echoes_its_contents_into_the_log() {
 #[skuld::test]
 fn a_corrupt_route_state_body_never_echoes_its_contents_into_the_log() {
     const SECRET_ADDR: &str = "203.0.113.42";
-    let json = V4_ON_DISK.replacen(
+    let json = V5_ON_DISK.replacen(
         r#""route_form": "via""#,
         &format!(r#""route_form": "{SECRET_ADDR}""#),
         1,

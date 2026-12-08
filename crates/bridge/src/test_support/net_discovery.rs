@@ -4,12 +4,12 @@
 //!
 //! * [`detect_primary_ipv4`] — an address the host **holds**. Traffic to it
 //!   never reaches `hole-tun`: the kernel keeps an on-link `/32` for every
-//!   local address, and longest-prefix match beats whichever half of the
-//!   bridge's `/1` split pair covers it. That makes it the right target for
+//!   local address, and longest-prefix match beats whichever of the
+//!   bridge's split routes covers it. That makes it the right target for
 //!   "Full mode is up and host-local networking still works", and the wrong
 //!   one for transit.
 //! * [`UNOWNED_DSTS`] — addresses the host provably does **not** hold and
-//!   nothing routes, so the covering `/1` half wins and the only thing that
+//!   nothing routes, so the split covering each wins and the only thing that
 //!   can answer their SYN is the engine's smoltcp stack reading `hole-tun`.
 //!   That is the transit oracle; [`probe_tcp`] is how a test reads it.
 //!
@@ -250,13 +250,13 @@ fn log_route_wait(last_logged: &mut Option<String>, why: PrimaryIpv4Error) {
 // Unowned probe destinations ==========================================================================================
 
 /// IPv4 transit-oracle destination: `203.0.113.9`, RFC 5737 TEST-NET-3,
-/// reserved for documentation. It is in the **high** half of IPv4 space, so
-/// `128.0.0.0/1` is the route that captures it.
+/// reserved for documentation. `128.0.0.0/1`, a split on every platform,
+/// is the route that captures it.
 pub(crate) const UNOWNED_DST_V4: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9)), 80);
 
 /// IPv6 transit-oracle destination: `2001:db8::9`, RFC 3849 documentation
-/// space. It is in the **low** half of IPv6 space, so `::/1` is the route that
-/// captures it.
+/// space. The split that captures it is `::/1` on Windows and `2000::/3` on
+/// macOS.
 ///
 /// `fd00::ff00:1/64` reaches smoltcp's address list only — neither platform's
 /// setup commands assign an IPv6 address to the adapter — so the source
@@ -269,10 +269,10 @@ pub(crate) const UNOWNED_DST_V6: SocketAddr =
 /// Every destination the transit oracle probes, one per address family.
 ///
 /// Dialing any of them is dark on an ordinary host. Under `TunnelMode::Full`
-/// the covering half of the bridge's `/1` split pair captures the SYN and the
+/// the bridge's split covering each destination captures the SYN and the
 /// in-TUN smoltcp stack answers it, so a connect that gets *any* answer is the
 /// observation that the packet crossed the tunnel device. Both families are
-/// probed because both families' halves are installed as real routes, and an
+/// probed because both families' splits are installed as real routes, and an
 /// oracle that watches only one leaves the other's capture unproven.
 pub(crate) const UNOWNED_DSTS: [SocketAddr; 2] = [UNOWNED_DST_V4, UNOWNED_DST_V6];
 
@@ -358,7 +358,7 @@ pub(crate) fn probe_tcp(dst: SocketAddr) -> ProbeOutcome {
 ///
 /// Load-bearing in any `TunnelMode::Full` test, not decoration. Without it
 /// the in-process ss-server's onward dial to the client's destination leaves
-/// via the same routing table, matches the same `/1` split pair, re-enters
+/// via the same routing table, matches the same split routes, re-enters
 /// `hole-tun`, and is proxied again — a self-limiting burst up to the
 /// engine's `max_connections` ceiling, but a pile of needless sockets on a
 /// runner shared with the serialized WFP tests.

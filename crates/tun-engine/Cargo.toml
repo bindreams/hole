@@ -38,6 +38,7 @@ util = { path = "../util" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+ipnet = { version = "2", features = ["serde"] }
 tracing = "0.1"
 default-net = "0.22"
 socket2 = "0.6"
@@ -60,6 +61,9 @@ smoltcp = { version = "0.13", default-features = false, features = [
 ] }
 # `test-utils` feature: `test_utils::resolvers` reads the resolver set through the egress waits.
 hole-test-observability = { path = "../test-observability", optional = true }
+# `test-utils` feature: `test_utils::pktmon`'s nonces and `test_utils::exchange`'s QUIC connection IDs. Version pinned
+# to match `hole-bridge`'s own `rand` dependency.
+rand = { version = "0.10", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = { workspace = true }
@@ -89,11 +93,6 @@ windows = { version = "0.62", features = [
 # Pinned to the same minor version that shadowsocks-service 1.24 uses
 # transitively (via tun-0.8.6) so cargo deduplicates the crate.
 wintun-bindings = "0.7"
-# Nonce generation for `test_utils::pktmon` — optional, pulled in only by the
-# `test-utils` feature (see the feature's own comment). Version pinned to
-# match `hole-bridge`'s own `rand` dependency, which the same module's twin in
-# `cutover_nic_capture_privileged.rs` used before promotion.
-rand = { version = "0.10", optional = true }
 
 [dev-dependencies]
 skuld = { workspace = true }
@@ -102,6 +101,8 @@ static_assertions = "1.1"
 # `test-support`: lets route-record tests fail a read, and gives the state-directory tests their links.
 util = { path = "../util", features = ["test-support"] }
 hole-test-observability = { path = "../test-observability" }
+# `test_utils` compiles under bare `cfg(test)` too, where the `[dependencies]` entry (the `test-utils` feature's) is off.
+rand = "0.10"
 # The integration tests (`tests/*.rs`) link the library built without `cfg(test)`, so they reach
 # `test_utils` (the cover oracle) only through the feature.
 tun-engine = { path = ".", features = ["test-utils"] }
@@ -127,12 +128,6 @@ windows = { version = "0.62", features = [
     "Win32_NetworkManagement_Ndis",
     "Win32_Networking_WinSock",
 ] }
-# `test_utils::pktmon` compiles under bare `cfg(test)` (this crate's own
-# privileged tests use it without needing the `test-utils` feature on) — same
-# gate as `test_utils` itself. The `[dependencies]` entry above only covers
-# the OTHER edge: a downstream crate (`hole-bridge`) depending on this crate
-# with the `test-utils` feature turned on, where dev-dependencies never leak.
-rand = "0.10"
 
 # Own binary, not a module in the lib test binary: skuld validates that a label
 # is declared once per binary, and the lib already declares `TUN` in

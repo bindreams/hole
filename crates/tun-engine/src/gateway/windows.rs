@@ -62,6 +62,29 @@ pub(crate) fn map_query_error(code: u32) -> Option<GatewayError> {
 /// asking about a specific destination. Classification is
 /// [`super::classify_hop`]'s job.
 pub fn best_route(dest: IpAddr) -> Result<Option<RouteHop>, GatewayError> {
+    let Some(row) = best_route_row(dest)? else {
+        return Ok(None);
+    };
+    let interface_index = row.InterfaceIndex;
+    let interface_alias = interface_alias(&row.InterfaceLuid, interface_index)?;
+    let next_hop = from_sockaddr_inet(&row.NextHop);
+
+    debug!(%dest, %next_hop, interface_index, interface_alias, "resolved upstream route");
+    Ok(Some(RouteHop {
+        next_hop,
+        interface_index,
+        interface_alias,
+    }))
+}
+
+/// The interface of the route [`best_route`] would answer for `dest`, without naming it, so an interface whose alias
+/// cannot be read still answers.
+pub(crate) fn best_route_interface(dest: IpAddr) -> Result<Option<u32>, GatewayError> {
+    Ok(best_route_row(dest)?.map(|row| row.InterfaceIndex))
+}
+
+/// `GetBestRoute2`'s row for `dest`, with the outcomes of [`best_route`].
+fn best_route_row(dest: IpAddr) -> Result<Option<MIB_IPFORWARD_ROW2>, GatewayError> {
     let dest_sa = to_sockaddr_inet(dest);
     let mut row = MIB_IPFORWARD_ROW2::default();
     let mut best_source = SOCKADDR_INET::default();
@@ -93,17 +116,7 @@ pub fn best_route(dest: IpAddr) -> Result<Option<RouteHop>, GatewayError> {
             }
         };
     }
-
-    let interface_index = row.InterfaceIndex;
-    let interface_alias = interface_alias(&row.InterfaceLuid, interface_index)?;
-    let next_hop = from_sockaddr_inet(&row.NextHop);
-
-    debug!(%dest, %next_hop, interface_index, interface_alias, "resolved upstream route");
-    Ok(Some(RouteHop {
-        next_hop,
-        interface_index,
-        interface_alias,
-    }))
+    Ok(Some(row))
 }
 
 fn interface_alias(luid: &NET_LUID_LH, interface_index: u32) -> Result<String, GatewayError> {

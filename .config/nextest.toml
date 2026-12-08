@@ -21,7 +21,7 @@ nextest-version = "0.9.130"
 max-threads = 1
 
 [[profile.default.overrides]]
-filter = 'test(/^e2e_.*full_tunnel/) + test(/windows_lockdown_permits_server_ip_/) + test(/macos_lockdown_permits_server_ip_/) + test(/macos_lockdown_failed_engage_/) + test(/failclosed_permits_/) + test(/simulated_reboot_rearms_the_cover/) + test(/failclosed_cover_transition_/) + test(/failclosed_cover_state_purge_/) + test(/failclosed_cover_engage_does_not_sever_/) + test(/failclosed_cover_load_/) + test(/macos_recover_cover_/) + test(/release_all_/) + test(/boottime_global_net_state_/) + test(/cutover_global_net_state_/) + test(/live_tun_permit_/) + test(/tun_device_ipv6_/) + test(/gateway_global_net_state_/) + test(/dns_confine_global_net_state_/) + test(/dns_steer_global_net_state_/) + test(/macos_dns_global_net_state_/) + test(/opens_a_kernel_assigned/) + test(/dispatcher_opens_tun_/)'
+filter = 'test(/^e2e_.*full_tunnel/) + test(/windows_lockdown_permits_server_ip_/) + test(/macos_lockdown_permits_server_ip_/) + test(/macos_lockdown_failed_engage_/) + test(/failclosed_permits_/) + test(/simulated_reboot_rearms_the_cover/) + test(/failclosed_cover_transition_/) + test(/failclosed_cover_state_purge_/) + test(/failclosed_cover_engage_does_not_sever_/) + test(/failclosed_cover_load_/) + test(/macos_recover_cover_/) + test(/release_all_/) + test(/boottime_global_net_state_/) + test(/cutover_global_net_state_/) + test(/live_tun_permit_/) + test(/tun_device_ipv6_/) + test(/gateway_global_net_state_/) + test(/dns_confine_global_net_state_/) + test(/dns_steer_global_net_state_/) + test(/macos_dns_global_net_state_/) + test(/opens_a_kernel_assigned/) + test(/dispatcher_opens_tun_/) + test(/routing_global_net_state_/)'
 test-group = 'global_net_state'
 
 # `macos_failclosed_cover_transition_never_admits_blocked_flow` prints the
@@ -67,6 +67,12 @@ success-output = 'immediate-final'
 # `immediate-final` for the reason above.
 [[profile.default.overrides]]
 filter = 'test(/cutover_global_net_state_(stop_probe|service_sid_probe|probe)_/)'
+success-output = 'immediate-final'
+
+# The bound-egress tests and the bypass-rule e2e print the routing tables they found and how long the Start and the
+# Stop took to answer; those lines are the measurement.
+[[profile.default.overrides]]
+filter = 'test(/routing_global_net_state_/) + test(/^e2e_full_tunnel_bypass_rule_/)'
 success-output = 'immediate-final'
 
 # Every `cutover_global_net_state_` test waits on the real SCM state or the start-type lock with

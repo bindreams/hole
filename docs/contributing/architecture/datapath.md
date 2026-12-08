@@ -29,7 +29,7 @@ no routing decision itself. The {term}`bridge` supplies the one implementation,
 ({src}`crates/bridge/src/dispatcher.rs`) together with the TUN device and the engine.
 
 Every endpoint implements `Endpoint` ({src}`crates/bridge/src/endpoint.rs`): it serves a TCP flow or a UDP flow, and it
-reports two capabilities, `supports_udp` and `supports_ipv6_dst`, which the cascade below reads. `HoleRouter` holds three
+reports two capabilities, `supports_udp` and `supports_dst_family`, which the cascade below reads. `HoleRouter` holds three
 endpoints, named by the *role* they play (the filter action that picks them), and a drop sink:
 
 | Field       | Type                                                                 | Carries                                                                        |
@@ -49,14 +49,14 @@ HTTP `Host` header. UDP is never peeked and always matches on the address. It th
 `HoleRouter::resolve_endpoint` maps the {term}`filter` decision plus the shape of the flow to an endpoint or to a drop.
 It is the only place that does, and it reads top to bottom:
 
-| Flow                                                                     | Result                                     |
-| ------------------------------------------------------------------------ | ------------------------------------------ |
-| UDP to port 53, and a `local_dns` endpoint is present                    | `LocalDnsEndpoint`, whatever the rules say |
-| `Proxy`, UDP, and the proxy endpoint cannot carry UDP                    | drop: `UdpProxyUnavailable`                |
-| `Proxy`                                                                  | `Socks5Endpoint`                           |
-| `Bypass`, an IPv6 destination, and the bypass endpoint cannot reach IPv6 | drop: `Ipv6BypassUnreachable`              |
-| `Bypass`                                                                 | `InterfaceEndpoint`                        |
-| `Block`                                                                  | drop: `RuleBlock`                          |
+| Flow                                                                           | Result                                     |
+| ------------------------------------------------------------------------------ | ------------------------------------------ |
+| UDP to port 53, and a `local_dns` endpoint is present                          | `LocalDnsEndpoint`, whatever the rules say |
+| `Proxy`, UDP, and the proxy endpoint cannot carry UDP                          | drop: `UdpProxyUnavailable`                |
+| `Proxy`                                                                        | `Socks5Endpoint`                           |
+| `Bypass`, and the bypass endpoint has no interface of the destination's family | drop: `BypassUnreachable`                  |
+| `Bypass`                                                                       | `InterfaceEndpoint`                        |
+| `Block`                                                                        | drop: `RuleBlock`                          |
 
 A drop is not a dispatch: `resolve_endpoint` returns a drop reason in place of an endpoint, and the router closes the
 flow itself. `DropSink` has one method per reason (the rule block has a TCP and a UDP form), so a test can tell an explicit rule block from

@@ -304,6 +304,7 @@ impl Routing for MockRouting {
             next_hop: NextHop::Via(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))),
             interface_name: "MockEthernet".into(),
             interface_index: 1,
+            ipv4_available: true,
             ipv6_available: false,
         })
     }
@@ -322,8 +323,16 @@ impl Routing for MockRouting {
             next_hop: NextHop::Via(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))),
             interface_name: "MockEthernet".into(),
             interface_index: 1,
+            ipv4_available: true,
             ipv6_available: false,
         })
+    }
+
+    fn default_interfaces(&self, _server_route: &GatewayInfo) -> tun_engine::gateway::DefaultInterfaces {
+        tun_engine::gateway::DefaultInterfaces {
+            ipv4: Ok(Some(1)),
+            ipv6: Ok(None),
+        }
     }
 
     type Cover = MockCover;

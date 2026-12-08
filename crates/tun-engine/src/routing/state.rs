@@ -20,7 +20,8 @@ use util::versioned_file::{
     WhyUnreadable,
 };
 
-use super::{planned_routes, RouteId};
+use super::split::HALVES;
+use super::RouteId;
 
 // Types ===============================================================================================================
 
@@ -101,6 +102,45 @@ pub struct StaleRecord {
 // Each version is its own frozen type, linked to the one before it. The file's
 // framing carries the version, so no type below holds it.
 
+/// A route of schemas 2 to 4, which named the four halves.
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum RouteIdV4 {
+    SplitV4Low,
+    SplitV4High,
+    SplitV6Low,
+    SplitV6High,
+    ServerBypass,
+}
+
+impl From<RouteIdV4> for RouteId {
+    fn from(old: RouteIdV4) -> Self {
+        let [v4_low, v4_high, v6_low, v6_high] = HALVES;
+        match old {
+            RouteIdV4::SplitV4Low => Self::Split(v4_low),
+            RouteIdV4::SplitV4High => Self::Split(v4_high),
+            RouteIdV4::SplitV6Low => Self::Split(v6_low),
+            RouteIdV4::SplitV6High => Self::Split(v6_high),
+            RouteIdV4::ServerBypass => Self::ServerBypass,
+        }
+    }
+}
+
+/// The routes an install for `server_ip` attempted under schemas 1 to 4, in command order.
+fn planned_routes_v4(server_ip: IpAddr) -> Vec<RouteIdV4> {
+    let mut ids = Vec::new();
+    if !server_ip.to_canonical().is_loopback() {
+        ids.push(RouteIdV4::ServerBypass);
+    }
+    ids.extend([
+        RouteIdV4::SplitV4Low,
+        RouteIdV4::SplitV4High,
+        RouteIdV4::SplitV6Low,
+        RouteIdV4::SplitV6High,
+    ]);
+    ids
+}
+
 /// Schema 1: no `installed` field. Its teardown deleted every route an install
 /// for `server_ip` would have created, whether or not that install succeeded.
 #[derive(Debug, Deserialize)]
@@ -127,7 +167,7 @@ pub struct RouteStateV2 {
     tun_name: String,
     server_ip: IpAddr,
     interface_name: String,
-    installed: Vec<RouteId>,
+    installed: Vec<RouteIdV4>,
 }
 
 impl Schema for RouteStateV2 {
@@ -139,7 +179,7 @@ impl Schema for RouteStateV2 {
     /// assuming the full set cleans up at least as much as the old code did.
     fn upgrade(prev: RouteStateV1) -> Self {
         Self {
-            installed: planned_routes(prev.server_ip),
+            installed: planned_routes_v4(prev.server_ip),
             tun_name: prev.tun_name,
             server_ip: prev.server_ip,
             interface_name: prev.interface_name,
@@ -156,18 +196,18 @@ pub struct RouteStateV3 {
     server_ip: IpAddr,
     interface_name: String,
     original_gateway: Option<IpAddr>,
-    installed: Vec<RouteId>,
+    installed: Vec<RouteIdV4>,
     stale: Vec<StaleRecordV3>,
 }
 
-/// [`StaleRecord`] without `route_form`, matching [`RouteStateV3`]'s vintage.
+/// [`StaleRecordV4`] without `route_form`, matching [`RouteStateV3`]'s vintage.
 #[derive(Debug, Deserialize)]
 pub struct StaleRecordV3 {
     tun_name: String,
     server_ip: IpAddr,
     interface_name: String,
     original_gateway: Option<IpAddr>,
-    installed: Vec<RouteId>,
+    installed: Vec<RouteIdV4>,
 }
 
 impl Schema for RouteStateV3 {
@@ -188,7 +228,30 @@ impl Schema for RouteStateV3 {
     }
 }
 
-impl From<StaleRecordV3> for StaleRecord {
+/// Schema 4: like [`RouteState`], but naming the four halves by [`RouteIdV4`].
+#[derive(Debug, Deserialize)]
+pub struct RouteStateV4 {
+    tun_name: String,
+    server_ip: IpAddr,
+    interface_name: String,
+    original_gateway: Option<IpAddr>,
+    route_form: RouteForm,
+    installed: Vec<RouteIdV4>,
+    stale: Vec<StaleRecordV4>,
+}
+
+/// [`StaleRecord`] over [`RouteIdV4`], matching [`RouteStateV4`]'s vintage.
+#[derive(Debug, Deserialize)]
+pub struct StaleRecordV4 {
+    tun_name: String,
+    server_ip: IpAddr,
+    interface_name: String,
+    original_gateway: Option<IpAddr>,
+    route_form: RouteForm,
+    installed: Vec<RouteIdV4>,
+}
+
+impl From<StaleRecordV3> for StaleRecordV4 {
     fn from(old: StaleRecordV3) -> Self {
         Self {
             tun_name: old.tun_name,
@@ -201,8 +264,7 @@ impl From<StaleRecordV3> for StaleRecord {
     }
 }
 
-/// Schema 4, the current one.
-impl Schema for RouteState {
+impl Schema for RouteStateV4 {
     const VERSION: u32 = 4;
     type Prev = RouteStateV3;
 
@@ -216,6 +278,38 @@ impl Schema for RouteState {
             original_gateway: prev.original_gateway,
             route_form: RouteForm::Via,
             installed: prev.installed,
+            stale: prev.stale.into_iter().map(StaleRecordV4::from).collect(),
+        }
+    }
+}
+
+impl From<StaleRecordV4> for StaleRecord {
+    fn from(old: StaleRecordV4) -> Self {
+        Self {
+            tun_name: old.tun_name,
+            server_ip: old.server_ip,
+            interface_name: old.interface_name,
+            original_gateway: old.original_gateway,
+            route_form: old.route_form,
+            installed: old.installed.into_iter().map(RouteId::from).collect(),
+        }
+    }
+}
+
+/// Schema 5, the current one.
+impl Schema for RouteState {
+    const VERSION: u32 = 5;
+    type Prev = RouteStateV4;
+
+    /// Each half becomes the split of its own prefix.
+    fn upgrade(prev: RouteStateV4) -> Self {
+        Self {
+            tun_name: prev.tun_name,
+            server_ip: prev.server_ip,
+            interface_name: prev.interface_name,
+            original_gateway: prev.original_gateway,
+            route_form: prev.route_form,
+            installed: prev.installed.into_iter().map(RouteId::from).collect(),
             stale: prev.stale.into_iter().map(StaleRecord::from).collect(),
         }
     }
@@ -230,6 +324,7 @@ impl VersionedState for RouteState {
 util::assert_contiguous!(RouteStateV1);
 util::assert_contiguous!(RouteStateV2);
 util::assert_contiguous!(RouteStateV3);
+util::assert_contiguous!(RouteStateV4);
 util::assert_contiguous!(RouteState);
 
 // Canonical form ======================================================================================================
@@ -239,8 +334,8 @@ util::assert_contiguous!(RouteState);
 /// - groups sharing an identity (`tun_name`, `server_ip`, `interface_name`,
 ///   `original_gateway`, `route_form`: the tuple that determines the teardown
 ///   argv a group emits) merge into one whose `installed` is the union;
-/// - each surviving group's `installed` is sanitized against
-///   `planned_routes(server_ip)`, since an id with no possible teardown command
+/// - each surviving group keeps only the ids that [have a
+///   teardown](RouteId::has_teardown) for its `server_ip`, since one without
 ///   can never drain and would pin the group non-empty forever;
 /// - a group left with an empty `installed` is dropped.
 ///
@@ -272,9 +367,9 @@ pub fn coalesce(groups: Vec<StaleRecord>) -> Vec<StaleRecord> {
     }
 
     for g in &mut merged {
-        let plannable = planned_routes(g.server_ip);
+        let server_ip = g.server_ip;
         let before = g.installed.len();
-        g.installed.retain(|id| plannable.contains(id));
+        g.installed.retain(|id| id.has_teardown(server_ip));
         if g.installed.len() != before {
             tracing::warn!(
                 tun = %g.tun_name,

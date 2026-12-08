@@ -162,7 +162,7 @@ fn probe_tunnel() -> ProbeFate {
 // connect is exactly why this is a delivery bug, not merely a table-lookup
 // one). [`MacosGatewayRoute`] is the correct shape instead, matching
 // production's own mechanism verbatim: `tun_engine::routing`'s macOS
-// `platform_setup_commands` installs its `RouteId::ServerBypass` route the
+// `platform_bypass_setup_command` installs its `RouteId::ServerBypass` route the
 // same way — `route add -host <dest> <gateway-ip>`, gateway as a plain
 // positional argument, no `-interface`.
 
@@ -190,10 +190,10 @@ impl Bypass {
 }
 
 /// Own only what we installed. Without this route, `8.8.8.8` is a TUNNEL
-/// destination under a Full-mode session (the `0.0.0.0/1` split), so the
-/// interface permit would correctly permit it. Longest-prefix match puts this
-/// `/32` (Windows) / host route (non-Windows) ahead of the `/1` split once
-/// installed.
+/// destination under a Full-mode session (the `0.0.0.0/1` split on Windows,
+/// `8.0.0.0/5` on macOS), so the interface permit would correctly permit it.
+/// Longest-prefix match puts this `/32` (Windows) / host route (non-Windows)
+/// ahead of that split once installed.
 fn install_bypass_route(gw: &GatewayInfo) -> Bypass {
     if cfg!(target_os = "windows") {
         let route = OwnedRoute::add(

@@ -5,6 +5,7 @@ answers do not depend on who asks. The `curl` is the person's, run by the de-ele
 """
 
 import ctypes
+import ipaddress
 import json
 import os
 import subprocess
@@ -171,6 +172,10 @@ class WindowsMachine:
             yield watch
         finally:
             watch.close()
+
+    def left_out_of_tunnel(self) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+        """None: the split routes are the halves of each family."""
+        return ()
 
     def route_record_present(self) -> bool:
         try:

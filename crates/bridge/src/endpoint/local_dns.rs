@@ -15,7 +15,7 @@
 //! service on that port).
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -68,7 +68,7 @@ impl Endpoint for LocalDnsEndpoint {
         true
     }
 
-    fn supports_ipv6_dst(&self) -> bool {
+    fn supports_dst_family(&self, _dst: IpAddr) -> bool {
         // The forwarder reaches upstream via the shadowsocks tunnel, which
         // carries IPv6 via the SS ATYP field; the destination address the
         // *client* used is irrelevant — the local endpoint answers any

@@ -312,8 +312,7 @@ pub const TUN_SUBNET: &str = "10.255.0.1/24";
 
 /// TUN interface IPv6 subnet (hardcoded, not configurable via IPC). Held both
 /// by the OS interface and by smoltcp's address list — without the OS half, a
-/// host with no global IPv6 has no source address for the `::/1` + `8000::/1`
-/// split routes.
+/// host with no global IPv6 has no source address for the IPv6 split routes.
 ///
 /// The 40-bit global ID is pseudo-randomly generated per RFC 4193 §3.2.2
 /// rather than the hand-typed `fd00::`, which WireGuard examples, Docker,

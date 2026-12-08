@@ -5,7 +5,7 @@
 //! constrained to loopback; hole points it at `127.0.0.1:<ss_local_port>`.
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -99,10 +99,10 @@ impl Endpoint for Socks5Endpoint {
         self.udp_supported
     }
 
-    fn supports_ipv6_dst(&self) -> bool {
-        // SOCKS5 supports IPv6 destinations natively via ATYP=IPv6. The
-        // upstream SS server is responsible for reaching the address;
-        // from hole's perspective any v6 dst is always deliverable.
+    fn supports_dst_family(&self, _dst: IpAddr) -> bool {
+        // SOCKS5 carries both families natively via ATYP. The upstream SS
+        // server is responsible for reaching the address; from hole's
+        // perspective any dst is always deliverable.
         true
     }
 

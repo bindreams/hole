@@ -25,7 +25,7 @@ fn unowned_dsts_are_not_addresses_this_host_holds() {
 /// `serial = TUN` without `labels = [TUN]`, the same shape as
 /// `e2e_socks_only_leaves_unowned_destination_unreachable`: the kernel's
 /// off-link source address is discovered by routing to a public sentinel,
-/// which falls inside the `/1` split, so while a Full-mode test holds
+/// which falls inside a split route, so while a Full-mode test holds
 /// `hole-tun` up this would pin the TUN's own address and pass on the wrong
 /// one. skuld evaluates `serial` independently of selection, so this stays
 /// unlabelled for filtering while being mutually excluded from every `TUN`
