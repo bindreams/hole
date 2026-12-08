@@ -31,11 +31,13 @@ route instead, unless another program holds a more specific route containing the
 VPN's `0.0.0.0/1` on its own interface, which fails the scope check the same way.
 
 That fallback works only when the unscoped default route of the flow's family is on the upstream interface. The bridge
-takes the upstream from `Routing::default_route` in `start_inner` ({src}`crates/bridge/src/proxy_manager.rs`), before
-the split routes go in. The route to the server, read first, feeds only the server bypass route. On Windows, when the
-default route cannot be read, `Bypass` flows leave by the route to the server instead. On macOS both come from the same
-lookup, since `upstream_route` ignores the destination, so a default route that cannot be read fails the start. There
-`get_default_gateway_info`
+takes one upstream interface per address family from `Routing::default_interfaces` in `start_inner`
+({src}`crates/bridge/src/proxy_manager.rs`), before the split routes go in. On Windows these are the interfaces of the
+routes to `0.0.0.0` and, when a socket bound to it can connect there, to `2606:4700:4700::1111`. The route to the
+server, read first, feeds the server bypass route and stands in for a family whose default cannot be read: always for
+IPv4, and for IPv6 when the server is IPv6 and that route reaches IPv6; otherwise there is no IPv6 `Bypass`. On
+macOS the route to the server and the upstream come from the same lookup, since `upstream_route` ignores the
+destination, so a default route that cannot be read fails the start. There `get_default_gateway_info`
 ({src}`crates/tun-engine/src/gateway.rs`) answers through `default-net` 0.22, which picks the interface holding the
 address that an unscoped UDP socket is given when it connects to `1.1.1.1`
 ([`get_local_ipaddr`](https://github.com/shellrow/netdev/blob/v0.22.0/src/interface/shared.rs)). That is the
@@ -126,7 +128,7 @@ fails stays recorded, is under [what counts as gone](route-ownership.md#what-cou
 Within the fatal phase, one field decides: `SetupCommand::fatal`. The IPv4 splits and the server bypass are always fatal.
 The IPv6 splits are fatal only when the TUN device has an IPv6 binding, which
 `gateway::tun_ipv6_available` probes by the TUN's own name once the OS has created it. The probe is of the TUN, not of the
-upstream interface that `GatewayInfo::ipv6_available` measures, because the TUN's name is what those commands carry.
+IPv6 upstream interface (`BypassUpstream::ipv6_index`), because the TUN's name is what those commands carry.
 
 The intent: where a host has no IPv6 on the TUN (a `DisabledComponents` setting, or an EDR policy that unbinds IPv6 from
 new adapters), the IPv6 commands may fail outright, a host with no IPv6 stack has no IPv6 traffic to leak, and so the

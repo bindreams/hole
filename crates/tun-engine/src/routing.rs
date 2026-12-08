@@ -16,7 +16,9 @@ use util::system_tool::SystemTool;
 use util::versioned_file::StoreError;
 
 use crate::error::{CheckpointFailure, CommandFailure, RouteCommandError, RoutingError, SetupFailure};
-use crate::gateway::{self, get_default_gateway_info, tun_ipv6_available, GatewayError, GatewayInfo, NextHop};
+use crate::gateway::{
+    self, get_default_gateway_info, tun_ipv6_available, DefaultInterfaces, GatewayError, GatewayInfo, NextHop,
+};
 use split::SplitPrefix;
 
 /// Total number of routing subprocess spawns this process has performed,
@@ -1572,13 +1574,15 @@ pub trait Routing: Send + Sync {
     fn default_gateway(&self, dest: IpAddr) -> Result<GatewayInfo, RoutingError>;
 
     /// Returns the host's default route, independent of any specific
-    /// destination. Its interface is the one Bypass flows leave by (the bridge
-    /// uses the route to the server instead when this fails), and the
-    /// diagnostics poll, which has no `server_ip`, reads it to answer "can
-    /// this host reach the Internet at all". See
+    /// destination. The diagnostics poll, which has no `server_ip`, reads it to
+    /// answer "can this host reach the Internet at all". See
     /// [`default_gateway`](Self::default_gateway) for the server-scoped
     /// counterpart `install` bypasses the server through.
     fn default_route(&self) -> Result<GatewayInfo, RoutingError>;
+
+    /// Returns each address family's default interface, which that family's
+    /// `Bypass` flows leave by. Each family's lookup fails on its own.
+    fn default_interfaces(&self) -> DefaultInterfaces;
 
     /// RAII guard returned by [`install_failclosed_cover`](Self::install_failclosed_cover).
     /// Dropping it disengages the fail-closed cover. `Send` so a cutover
@@ -1794,6 +1798,10 @@ impl Routing for SystemRouting {
 
     fn default_route(&self) -> Result<GatewayInfo, RoutingError> {
         routing_gateway(get_default_gateway_info())
+    }
+
+    fn default_interfaces(&self) -> DefaultInterfaces {
+        gateway::default_interfaces()
     }
 
     fn install_failclosed_cover(

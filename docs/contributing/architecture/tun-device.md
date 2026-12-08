@@ -130,7 +130,7 @@ platforms, before any assignment, a device whose interface index is unavailable 
 `gateway::tun_ipv6_available(tun_name)` ({src}`crates/tun-engine/src/gateway.rs`), a probe of the TUN interface at install
 time that asks whether a socket can bind to it over IPv6. They are fatal exactly when that probe says yes
 (`SetupCommand::fatal` in {src}`crates/tun-engine/src/routing.rs`); the IPv4 splits and the server bypass are always fatal.
-Non-fatal means issued and tolerated, never omitted. The upstream's IPv6 reachability (`GatewayInfo::ipv6_available`) is not an
+Non-fatal means issued and tolerated, never omitted. Whether the upstream reaches IPv6 (`BypassUpstream::ipv6_index`) is not an
 operand: a host whose security software unbinds IPv6 from new adapters has a reachable upstream and an unusable tunnel,
 and reading the upstream there would refuse a connection that works. The probe answers a different question from
 `ipv6_assigned()`, which reports what the assignment did.

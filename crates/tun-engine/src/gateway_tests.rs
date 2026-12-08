@@ -16,6 +16,31 @@ fn get_default_gateway_info_returns_valid_result() {
     let _ = info.ipv6_available;
 }
 
+// BypassUpstream ======================================================================================================
+
+#[skuld::test]
+fn a_bypass_flow_leaves_by_the_interface_of_its_own_family() {
+    let both = BypassUpstream {
+        ipv4_index: 11,
+        ipv6_index: Some(22),
+    };
+    let ipv4_only = BypassUpstream {
+        ipv4_index: 11,
+        ipv6_index: None,
+    };
+    let to_ipv4 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+    let to_ipv6 = IpAddr::V6("2001:db8::1".parse().unwrap());
+
+    assert_eq!(both.interface_for(to_ipv4), Some(11));
+    assert_eq!(both.interface_for(to_ipv6), Some(22));
+    assert_eq!(ipv4_only.interface_for(to_ipv4), Some(11));
+    assert_eq!(
+        ipv4_only.interface_for(to_ipv6),
+        None,
+        "no IPv6 upstream: no IPv6 Bypass"
+    );
+}
+
 // tun_ipv6_available probes the TUN's OWN interface, not upstream =====================================================
 
 #[skuld::test]

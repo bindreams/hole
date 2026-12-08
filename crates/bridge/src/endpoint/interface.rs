@@ -11,58 +11,50 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use tokio::io::copy_bidirectional;
+use tun_engine::gateway::BypassUpstream;
 use tun_engine::helpers::{create_bypass_tcp, create_bypass_udp};
 use tun_engine::{TcpFlow, UdpFlow, UdpSender};
 
 use super::Endpoint;
 
 pub struct InterfaceEndpoint {
-    iface_index: u32,
-    ipv6_available: bool,
+    upstream: BypassUpstream,
     label: String,
 }
 
 impl InterfaceEndpoint {
-    pub fn new(iface_index: u32, ipv6_available: bool) -> Self {
+    pub fn new(upstream: BypassUpstream) -> Self {
+        let ipv6 = upstream
+            .ipv6_index
+            .map_or("none".to_owned(), |index| format!("#{index}"));
         Self {
-            iface_index,
-            ipv6_available,
-            label: format!("interface(#{iface_index})"),
+            upstream,
+            label: format!("interface(v4 #{}, v6 {ipv6})", upstream.ipv4_index),
         }
     }
 
-    pub fn iface_index(&self) -> u32 {
-        self.iface_index
+    /// The interface a flow to `dst` leaves by. Precondition: the `HoleRouter::resolve_endpoint` cascade drops
+    /// `Bypass` + IPv6 when `!supports_ipv6_dst()`, so an IPv6 `dst` always has an interface.
+    fn interface_for(&self, dst: SocketAddr) -> io::Result<u32> {
+        let index = self.upstream.interface_for(dst.ip());
+        debug_assert!(
+            index.is_some(),
+            "InterfaceEndpoint: IPv6 dst with no IPv6 upstream — cascade should have dropped"
+        );
+        index.ok_or_else(|| io::Error::from(io::ErrorKind::NetworkUnreachable))
     }
 }
 
 #[async_trait]
 impl Endpoint for InterfaceEndpoint {
     async fn serve_tcp(&self, flow: &mut TcpFlow, dst: SocketAddr) -> io::Result<()> {
-        // Precondition: the `HoleRouter::resolve_endpoint` cascade drops
-        // `Bypass` + IPv6 when `!supports_ipv6_dst()`, so this endpoint
-        // never serves an IPv6 dst it can't reach. `ipv6_available` is
-        // immutable, so this is a true contract (zero-cost in release).
-        debug_assert!(
-            !dst.is_ipv6() || self.ipv6_available,
-            "InterfaceEndpoint::serve_tcp: IPv6 dst despite !ipv6_available — cascade should have dropped"
-        );
-
-        let mut upstream = create_bypass_tcp(dst, self.iface_index).await?;
+        let mut upstream = create_bypass_tcp(dst, self.interface_for(dst)?).await?;
         copy_bidirectional(flow, &mut upstream).await?;
         Ok(())
     }
 
     async fn serve_udp(&self, mut flow: UdpFlow, dst: SocketAddr) -> io::Result<()> {
-        // Precondition mirror of `serve_tcp`: the cascade drops `Bypass` +
-        // IPv6 when `!supports_ipv6_dst()`. `ipv6_available` is immutable, so
-        // this is a true contract (zero-cost in release).
-        debug_assert!(
-            !dst.is_ipv6() || self.ipv6_available,
-            "InterfaceEndpoint::serve_udp: IPv6 dst despite !ipv6_available — cascade should have dropped"
-        );
-
-        let socket = create_bypass_udp(self.iface_index, dst.is_ipv6()).await?;
+        let socket = create_bypass_udp(self.interface_for(dst)?, dst.is_ipv6()).await?;
         socket.connect(dst).await?;
         let socket = Arc::new(socket);
 
@@ -91,7 +83,7 @@ impl Endpoint for InterfaceEndpoint {
     }
 
     fn supports_ipv6_dst(&self) -> bool {
-        self.ipv6_available
+        self.upstream.ipv6_index.is_some()
     }
 
     fn name(&self) -> &str {

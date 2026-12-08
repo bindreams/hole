@@ -21,7 +21,8 @@ pub use error::GatewayError;
 #[cfg(target_os = "windows")]
 pub use platform::best_route;
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
 
 use tracing::{debug, warn};
 
@@ -77,15 +78,62 @@ pub struct RouteHop {
     pub interface_alias: String,
 }
 
+/// A global IPv6 address: the IPv6 upstream is the interface of the route to it, and [`probe_ipv6`] connects to it.
+const IPV6_REACH_TARGET: Ipv6Addr = Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111);
+
+/// The interfaces `Bypass` flows leave by, one per address family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BypassUpstream {
+    pub ipv4_index: u32,
+    /// `None`: no interface reaches IPv6, so there is no IPv6 `Bypass`.
+    pub ipv6_index: Option<u32>,
+}
+
+impl BypassUpstream {
+    /// The interface a flow to `dst` leaves by; `None` for an IPv6 destination with no IPv6 upstream.
+    pub fn interface_for(&self, dst: IpAddr) -> Option<u32> {
+        match dst {
+            IpAddr::V4(_) => Some(self.ipv4_index),
+            IpAddr::V6(_) => self.ipv6_index,
+        }
+    }
+}
+
+/// Each address family's default interface, as the OS routes that family with no tunnel up. Each lookup fails on its
+/// own; on macOS both come from one lookup and fail together.
+#[derive(Debug)]
+pub struct DefaultInterfaces {
+    /// The interface of the IPv4 default route.
+    pub ipv4: Result<u32, Arc<GatewayError>>,
+    /// The interface of the route to a global IPv6 address, when it reaches that address; `Ok(None)` when no route
+    /// does.
+    pub ipv6: Result<Option<u32>, Arc<GatewayError>>,
+}
+
 /// Detect the system's default gateway IP and original interface name.
 #[cfg(target_os = "windows")]
 pub fn get_default_gateway_info() -> Result<GatewayInfo, GatewayError> {
-    // The IPv4 unspecified address: a lookup for `::` returns ERROR_NOT_FOUND on
-    // a working IPv4-only host, which would render as "no default route".
-    let dest = IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
-    let hop = platform::best_route(dest)?;
+    let hop = platform::best_route(IPV4_DEFAULT)?;
     let ipv6_available = hop.as_ref().map(|h| probe_ipv6(h.interface_index)).unwrap_or(false);
     classify_hop(hop, ipv6_available)
+}
+
+/// The IPv4 unspecified address: a lookup for `::` returns ERROR_NOT_FOUND on a working IPv4-only host, which would
+/// render as "no default route".
+#[cfg(target_os = "windows")]
+const IPV4_DEFAULT: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+
+/// Each family's default interface: the interface of `GetBestRoute2`'s route to `0.0.0.0`, and of its route to
+/// [`IPV6_REACH_TARGET`] when [`probe_ipv6`] passes on it.
+#[cfg(target_os = "windows")]
+pub fn default_interfaces() -> DefaultInterfaces {
+    let ipv4 = platform::best_route(IPV4_DEFAULT)
+        .and_then(|hop| hop.map(|h| h.interface_index).ok_or(GatewayError::NoDefaultRoute))
+        .map_err(Arc::new);
+    let ipv6 = platform::best_route(IpAddr::V6(IPV6_REACH_TARGET))
+        .map(|hop| hop.map(|h| h.interface_index).filter(|&index| probe_ipv6(index)))
+        .map_err(Arc::new);
+    DefaultInterfaces { ipv4, ipv6 }
 }
 
 /// `default-net` reports a failed query as text only, so that text becomes the
@@ -133,7 +181,7 @@ pub fn get_default_gateway_info() -> Result<GatewayInfo, GatewayError> {
         .gateway
         .as_ref()
         .map(|gw| gw.ip_addr)
-        .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
 
     let ipv6_available = probe_ipv6(interface_index);
     let info = classify_hop(
@@ -145,6 +193,25 @@ pub fn get_default_gateway_info() -> Result<GatewayInfo, GatewayError> {
         ipv6_available,
     )?;
     reject_macos_on_link(info)
+}
+
+/// Each family's default interface: `default-net` names one interface, which IPv4 leaves by, and IPv6 too when
+/// [`probe_ipv6`] passes on it.
+#[cfg(target_os = "macos")]
+pub fn default_interfaces() -> DefaultInterfaces {
+    match get_default_gateway_info() {
+        Ok(info) => DefaultInterfaces {
+            ipv4: Ok(info.interface_index),
+            ipv6: Ok(info.ipv6_available.then_some(info.interface_index)),
+        },
+        Err(e) => {
+            let e = Arc::new(e);
+            DefaultInterfaces {
+                ipv4: Err(Arc::clone(&e)),
+                ipv6: Err(e),
+            }
+        }
+    }
 }
 
 /// Detect the upstream route to `dest` — the destination-scoped counterpart
@@ -325,7 +392,7 @@ fn probe_ipv6(interface_index: u32) -> bool {
     let Some(socket) = bound_ipv6_socket(interface_index) else {
         return false;
     };
-    let target: std::net::SocketAddrV6 = "[2606:4700:4700::1111]:443".parse().unwrap();
+    let target = std::net::SocketAddrV6::new(IPV6_REACH_TARGET, 443, 0, 0);
     socket
         .connect(&socket2::SockAddr::from(std::net::SocketAddr::V6(target)))
         .is_ok()

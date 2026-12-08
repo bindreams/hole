@@ -24,6 +24,7 @@ use crate::endpoint::{InterfaceEndpoint, LocalDnsEndpoint, Socks5Endpoint};
 use crate::filter::rules::RuleSet;
 use crate::test_support::log_capture::VecWriter;
 use hole_common::config::{DnsConfig, DnsProtocol, FilterAction};
+use tun_engine::gateway::BypassUpstream;
 
 fn v4(s: &str, port: u16) -> SocketAddr {
     SocketAddr::new(IpAddr::V4(s.parse::<Ipv4Addr>().unwrap()), port)
@@ -33,9 +34,16 @@ fn v6(s: &str, port: u16) -> SocketAddr {
     SocketAddr::new(IpAddr::V6(s.parse::<Ipv6Addr>().unwrap()), port)
 }
 
+fn bypass_upstream(bypass_v6: bool) -> BypassUpstream {
+    BypassUpstream {
+        ipv4_index: 1,
+        ipv6_index: bypass_v6.then_some(2),
+    }
+}
+
 fn router_with(proxy_udp: bool, bypass_v6: bool) -> HoleRouter {
     let proxy = Socks5Endpoint::new(v4("127.0.0.1", 1080), Some("test-plugin".into()), proxy_udp);
-    let bypass = InterfaceEndpoint::new(1, bypass_v6);
+    let bypass = InterfaceEndpoint::new(bypass_upstream(bypass_v6));
     let drops = LoggingDropSink::new();
     HoleRouter::new(proxy, bypass, drops, RuleSet::default())
 }
@@ -71,13 +79,18 @@ fn socks5_endpoint_capabilities_reflect_constructor() {
 }
 
 #[skuld::test]
-fn interface_endpoint_capabilities_reflect_constructor() {
-    let with_v6 = InterfaceEndpoint::new(5, true);
+fn interface_endpoint_reaches_ipv6_only_with_an_ipv6_upstream() {
+    let with_v6 = InterfaceEndpoint::new(BypassUpstream {
+        ipv4_index: 5,
+        ipv6_index: Some(6),
+    });
     assert!(with_v6.supports_udp()); // Raw socket always supports UDP.
     assert!(with_v6.supports_ipv6_dst());
-    assert_eq!(with_v6.iface_index(), 5);
 
-    let without_v6 = InterfaceEndpoint::new(5, false);
+    let without_v6 = InterfaceEndpoint::new(BypassUpstream {
+        ipv4_index: 5,
+        ipv6_index: None,
+    });
     assert!(without_v6.supports_udp());
     assert!(!without_v6.supports_ipv6_dst());
 }
@@ -173,7 +186,7 @@ fn sample_dns_cfg() -> DnsConfig {
 
 fn router_with_local_dns(proxy_udp: bool, bypass_v6: bool) -> HoleRouter {
     let proxy = Socks5Endpoint::new(v4("127.0.0.1", 1080), Some("test-plugin".into()), proxy_udp);
-    let bypass = InterfaceEndpoint::new(1, bypass_v6);
+    let bypass = InterfaceEndpoint::new(bypass_upstream(bypass_v6));
     let drops = LoggingDropSink::new();
     let fwd = Arc::new(DnsForwarder::new(sample_dns_cfg(), Arc::new(DirectConnector), true));
     let local_dns = LocalDnsEndpoint::new(fwd);

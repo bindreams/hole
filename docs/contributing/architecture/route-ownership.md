@@ -182,6 +182,8 @@ A VPN that takes a prefix over *mid-session*, necessarily by deleting Hole's ent
 stop on macOS, because macOS has no compare-and-delete. sing-box does this when its add is refused: it deletes the route
 holding the prefix and adds its own (`setRoutes` in
 [`tun_darwin.go`](https://github.com/SagerNet/sing-tun/blob/5ecc80f39d21a450778c3ed461c70c947e7e01e4/tun_darwin.go)).
+Each of its up to 16 automatic routes is one of Hole's split prefixes, so a stop deletes every one of them that
+replaced Hole's.
 Closing that needs a different mechanism, not a different flag. Windows has no equivalent: the takeover's route has a
 different gateway and Hole's scoped delete does not match it.
 

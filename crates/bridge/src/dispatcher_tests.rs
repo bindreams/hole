@@ -26,7 +26,10 @@ pub(crate) fn build_dispatcher_over_cancel<F: Future<Output = ()> + Send + 'stat
     let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 1080);
     let router = Arc::new(HoleRouter::new(
         Socks5Endpoint::new(addr, None, false),
-        InterfaceEndpoint::new(0, false),
+        InterfaceEndpoint::new(BypassUpstream {
+            ipv4_index: 0,
+            ipv6_index: None,
+        }),
         LoggingDropSink::new(),
         RuleSet::default(),
     ));

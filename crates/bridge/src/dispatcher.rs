@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 #[cfg(target_os = "macos")]
 use tun_engine::device::TunName;
+use tun_engine::gateway::BypassUpstream;
 use tun_engine::{Assigned, Device, Engine, MutDeviceConfig, TunIdentity};
 
 use crate::drop_sink::LoggingDropSink;
@@ -92,8 +93,7 @@ impl Dispatcher {
     /// Create and start the dispatcher.
     ///
     /// - `local_port`: SS SOCKS5 listen port on 127.0.0.1.
-    /// - `iface_index`: upstream interface index for bypass sockets.
-    /// - `ipv6_available`: whether the upstream has IPv6.
+    /// - `bypass`: the interfaces bypass sockets bind to, one per address family.
     /// - `plugin_name`: optional human-readable plugin identifier, for
     ///   diagnostic logs. Kept adjacent to `plugin_supports_udp` — both
     ///   describe the plugin.
@@ -113,8 +113,7 @@ impl Dispatcher {
     #[allow(clippy::too_many_arguments)]
     pub async fn new(
         local_port: u16,
-        iface_index: u32,
-        ipv6_available: bool,
+        bypass: BypassUpstream,
         plugin_name: Option<String>,
         plugin_supports_udp: bool,
         rules: RuleSet,
@@ -210,11 +209,10 @@ impl Dispatcher {
         // Build the two endpoints, the drop sink, and the HoleRouter.
         let proxy_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), local_port);
         let proxy = Socks5Endpoint::new(proxy_addr, plugin_name, plugin_supports_udp);
-        let bypass = InterfaceEndpoint::new(iface_index, ipv6_available);
         let drops = LoggingDropSink::new();
         let router = Arc::new(HoleRouter::with_local_dns(
             proxy,
-            bypass,
+            InterfaceEndpoint::new(bypass),
             drops,
             local_dns_endpoint,
             rules,
@@ -237,7 +235,7 @@ impl Dispatcher {
         });
         let driver_abort = driver_handle.abort_handle();
 
-        debug!("Dispatcher started (local_port={local_port}, iface_index={iface_index})");
+        debug!("Dispatcher started (local_port={local_port}, bypass={bypass:?})");
 
         Ok(Some(Self {
             router,

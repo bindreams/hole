@@ -65,13 +65,13 @@ pub trait Endpoint: Send + Sync {
     fn supports_udp(&self) -> bool;
 
     /// Whether this endpoint can reach an IPv6 destination. For
-    /// `InterfaceEndpoint` this reflects whether the bound NIC has IPv6
-    /// connectivity; for `Socks5Endpoint` it is always `true` because
+    /// `InterfaceEndpoint` this is whether it has an IPv6 upstream
+    /// interface; for `Socks5Endpoint` it is always `true` because
     /// SOCKS5 carries IPv6 addresses via ATYP.
     fn supports_ipv6_dst(&self) -> bool;
 
     /// Short diagnostic label (e.g. `"socks5(ex-ray)"`,
-    /// `"interface(#5)"`). Backed by the endpoint's own storage — no
+    /// `"interface(v4 #5, v6 none)"`). Backed by the endpoint's own storage — no
     /// allocation per call.
     fn name(&self) -> &str;
 

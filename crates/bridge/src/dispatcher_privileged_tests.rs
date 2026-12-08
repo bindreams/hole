@@ -66,7 +66,7 @@ fn debug_subscriber_guard() -> tracing::subscriber::DefaultGuard {
 /// Opens the dispatcher via the exact production call
 /// `ProxyManager::start_inner` makes for a Full-mode start. Everything besides
 /// the device is inert: no packet ever flows, so `local_port` is never
-/// dialled and `iface_index` is only stored on the bypass endpoint.
+/// dialled and the bypass interfaces are only stored on the bypass endpoint.
 async fn open_dispatcher_the_production_way() -> Dispatcher {
     // Production preamble: `ProxyManager::start_inner` pre-loads wintun.dll
     // before reaching `Dispatcher::new`.
@@ -74,15 +74,26 @@ async fn open_dispatcher_the_production_way() -> Dispatcher {
     tun_engine::device::wintun::ensure_loaded().expect("wintun.dll must be resolvable");
 
     let cancel = CancellationToken::new();
-    Dispatcher::new(0, 0, false, None, false, RuleSet::default(), None, &cancel)
-        .await
-        .unwrap_or_else(|e| {
-            panic!(
-                "Full-mode start cannot open its TUN device on {}, so Full mode cannot start at all: {e}",
-                std::env::consts::OS,
-            )
-        })
-        .expect("HARNESS: cancel token was never cancelled, so build_or_cancel cannot return None")
+    Dispatcher::new(
+        0,
+        BypassUpstream {
+            ipv4_index: 0,
+            ipv6_index: None,
+        },
+        None,
+        false,
+        RuleSet::default(),
+        None,
+        &cancel,
+    )
+    .await
+    .unwrap_or_else(|e| {
+        panic!(
+            "Full-mode start cannot open its TUN device on {}, so Full mode cannot start at all: {e}",
+            std::env::consts::OS,
+        )
+    })
+    .expect("HARNESS: cancel token was never cancelled, so build_or_cancel cannot return None")
 }
 
 /// The production Full-mode device open must succeed on every platform Hole

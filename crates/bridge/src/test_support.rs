@@ -80,10 +80,15 @@ pub(crate) fn io_error_hiding(root_cause: &str) -> std::io::Error {
 /// A gateway failure shaped like macOS's: the route query failed with an
 /// OS-level cause that `Display` deliberately omits.
 pub(crate) fn mock_gateway_failure() -> tun_engine::RoutingError {
-    tun_engine::RoutingError::Gateway(tun_engine::gateway::GatewayError::RouteQueryFailed {
+    tun_engine::RoutingError::Gateway(mock_gateway_error())
+}
+
+/// The gateway error inside [`mock_gateway_failure`].
+pub(crate) fn mock_gateway_error() -> tun_engine::gateway::GatewayError {
+    tun_engine::gateway::GatewayError::RouteQueryFailed {
         code: 0,
         source: std::io::Error::other(MOCK_GATEWAY_CAUSE),
-    })
+    }
 }
 
 /// Build a fresh tokio runtime for one test. Mirrors `ipc_tests::rt()`.

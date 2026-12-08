@@ -19,7 +19,7 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tun_engine::gateway::{GatewayInfo, NextHop};
+use tun_engine::gateway::{BypassUpstream, DefaultInterfaces, GatewayError, GatewayInfo, NextHop};
 use tun_engine::routing::failclosed::{lockdown_state, CoverKind, CoverLock, InstallStamp};
 use tun_engine::routing::{
     self, state as route_state, InstallFailure, InstallResult, InstalledRoutes, RouteId, RoutedFamilies,
@@ -355,16 +355,15 @@ pub(crate) struct MockRouting {
     /// `SystemRouting::new(state_dir, owner)` does the same. Tests hand the
     /// routing a `TempDir` (see `new_manager`) to keep writes isolated.
     state_dir: PathBuf,
-    /// What `default_gateway` (the route to the server) returns.
+    /// What `default_gateway` (the route to the server) and `default_route` return.
     server_route: GatewayInfo,
-    /// What `default_route` (the host's default route) returns. The same as `server_route` unless a test sets
-    /// both with [`Self::with_routes`].
-    default_route: GatewayInfo,
-    /// What `default_route` alone fails with instead, while `default_gateway` still answers `server_route`.
-    default_route_failure: Option<fn() -> RoutingError>,
+    /// What `default_interfaces` answers for IPv4: an interface index, or the error it fails with.
+    default_ipv4: Result<u32, fn() -> GatewayError>,
+    /// What `default_interfaces` answers for IPv6.
+    default_ipv6: Result<Option<u32>, fn() -> GatewayError>,
 }
 
-/// The route both of `MockRouting`'s lookups return by default.
+/// The route `MockRouting`'s lookups return by default; its interface is also the IPv4 default interface.
 fn mock_ethernet_route() -> GatewayInfo {
     let gateway = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1));
     GatewayInfo {
@@ -382,26 +381,29 @@ impl MockRouting {
             state: Arc::new(MockRoutingState::default()),
             state_dir,
             server_route: mock_ethernet_route(),
-            default_route: mock_ethernet_route(),
-            default_route_failure: None,
+            default_ipv4: Ok(mock_ethernet_route().interface_index),
+            default_ipv6: Ok(None),
         }
     }
 
-    /// Both routes name `name`, standing in for a foreign VPN adapter (`dns_apply_targets_only_the_hole_tun`).
+    /// The route names `name`, standing in for a foreign VPN adapter (`dns_apply_targets_only_the_hole_tun`).
     fn with_gateway_interface_name(mut self, name: &str) -> Self {
         self.server_route.interface_name = name.into();
-        self.default_route.interface_name = name.into();
         self
     }
 
-    fn with_routes(mut self, server_route: GatewayInfo, default_route: GatewayInfo) -> Self {
+    fn with_server_route(mut self, server_route: GatewayInfo) -> Self {
         self.server_route = server_route;
-        self.default_route = default_route;
         self
     }
 
-    fn failing_default_route(mut self, failure: fn() -> RoutingError) -> Self {
-        self.default_route_failure = Some(failure);
+    fn with_default_interfaces(
+        mut self,
+        ipv4: Result<u32, fn() -> GatewayError>,
+        ipv6: Result<Option<u32>, fn() -> GatewayError>,
+    ) -> Self {
+        self.default_ipv4 = ipv4;
+        self.default_ipv6 = ipv6;
         self
     }
 
@@ -566,10 +568,21 @@ impl Routing for MockRouting {
         if self.state.fail_gateway.load(Ordering::SeqCst) {
             return Err(crate::test_support::mock_gateway_failure());
         }
-        if let Some(failure) = self.default_route_failure {
-            return Err(failure());
+        Ok(self.server_route.clone())
+    }
+
+    fn default_interfaces(&self) -> DefaultInterfaces {
+        if self.state.fail_gateway.load(Ordering::SeqCst) {
+            let failure = Arc::new(crate::test_support::mock_gateway_error());
+            return DefaultInterfaces {
+                ipv4: Err(Arc::clone(&failure)),
+                ipv6: Err(failure),
+            };
         }
-        Ok(self.default_route.clone())
+        DefaultInterfaces {
+            ipv4: self.default_ipv4.map_err(|failure| Arc::new(failure())),
+            ipv6: self.default_ipv6.map_err(|failure| Arc::new(failure())),
+        }
     }
 
     type Cover = MockCover;
@@ -3615,87 +3628,135 @@ fn doh_config_with_server_host(host: &str, mode: TunnelMode) -> ProxyConfig {
     }
 }
 
-/// Bypass flows leave by the host's default route, not by the route to the server, which for a loopback server is
-/// the loopback interface. The server bypass still follows the route to the server. The dispatcher's interface index
-/// is not visible here; `e2e_full_tunnel_bypass_rule_reaches_an_internet_address` shows it on Windows.
-#[skuld::test]
-fn full_start_bypasses_by_the_default_route_and_routes_the_server_by_its_own() {
-    let loopback = GatewayInfo {
-        gateway_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-        next_hop: NextHop::OnLink,
-        interface_name: "Loopback Pseudo-Interface 1".into(),
-        interface_index: 1,
-        ipv6_available: false,
-    };
-    let ethernet = GatewayInfo {
-        interface_index: 14,
-        ipv6_available: true,
+// The Bypass upstream =================================================================================================
+
+fn unreadable() -> Result<u32, Arc<GatewayError>> {
+    Err(Arc::new(GatewayError::NoDefaultRoute))
+}
+
+fn unreadable_v6() -> Result<Option<u32>, Arc<GatewayError>> {
+    Err(Arc::new(crate::test_support::mock_gateway_error()))
+}
+
+fn route_via(interface_index: u32, ipv6_available: bool) -> GatewayInfo {
+    GatewayInfo {
+        interface_index,
+        ipv6_available,
         ..mock_ethernet_route()
-    };
+    }
+}
+
+/// Each family leaves by its own default interface. A family whose default cannot be read leaves by the route to the
+/// server: always for IPv4, and for IPv6 only when the server is IPv6 and that route reaches IPv6.
+#[skuld::test]
+fn each_family_bypasses_by_its_own_default_or_else_by_the_route_to_the_server() {
+    let v4_server: IpAddr = "198.51.100.9".parse().unwrap();
+    let v6_server: IpAddr = "2001:db8::5".parse().unwrap();
+    let found = |ipv4, ipv6| DefaultInterfaces { ipv4, ipv6 };
+    let upstream = |ipv4_index, ipv6_index| BypassUpstream { ipv4_index, ipv6_index };
+    #[rustfmt::skip]
+    let cases: Vec<(&str, DefaultInterfaces, IpAddr, GatewayInfo, BypassUpstream)> = vec![
+        ("IPv4 on A, IPv6 on B", found(Ok(11), Ok(Some(22))), v6_server, route_via(22, true),
+            upstream(11, Some(22))),
+        ("no IPv6 anywhere", found(Ok(11), Ok(None)), v4_server, route_via(11, false),
+            upstream(11, None)),
+        ("a loopback server", found(Ok(11), Ok(Some(11))), "127.0.0.1".parse().unwrap(), route_via(1, false),
+            upstream(11, Some(11))),
+        ("IPv4 unreadable, IPv4 server", found(unreadable(), Ok(Some(22))), v4_server, route_via(14, false),
+            upstream(14, Some(22))),
+        ("IPv4 unreadable, IPv6 server", found(unreadable(), Ok(Some(22))), v6_server, route_via(23, true),
+            upstream(23, Some(22))),
+        ("IPv6 unreadable, IPv6 server", found(Ok(11), unreadable_v6()), v6_server, route_via(22, true),
+            upstream(11, Some(22))),
+        ("IPv6 unreadable, IPv6 server with no global IPv6", found(Ok(11), unreadable_v6()), v6_server,
+            route_via(22, false), upstream(11, None)),
+        ("IPv6 unreadable, IPv4 server", found(Ok(11), unreadable_v6()), v4_server, route_via(14, true),
+            upstream(11, None)),
+        ("both unreadable, IPv6 server", found(unreadable(), unreadable_v6()), v6_server, route_via(22, true),
+            upstream(22, Some(22))),
+    ];
+    for (case, found, server_ip, server_route, expected) in cases {
+        assert_eq!(bypass_upstream(found, server_ip, &server_route), expected, "{case}");
+    }
+}
+
+fn ipv6_server_config() -> ProxyConfig {
+    let mut config = test_config();
+    config.server.server = "2001:db8::5".into();
+    config
+}
+
+/// IPv4 only on adapter A, native IPv6 only on adapter B, an IPv6 server: Start reads both families' defaults, so
+/// IPv6 Bypass is on, and the server bypass follows the route to the server.
+#[skuld::test]
+fn full_start_on_a_split_adapter_host_bypasses_ipv6_by_the_ipv6_adapter() {
+    let server_route = route_via(22, true);
     rt().block_on(async {
         let dir = tempfile::tempdir().unwrap();
-        let routing = MockRouting::new(dir.path().to_path_buf()).with_routes(loopback.clone(), ethernet);
+        let routing = MockRouting::new(dir.path().to_path_buf())
+            .with_server_route(server_route.clone())
+            .with_default_interfaces(Ok(11), Ok(Some(22)));
         let rstate = routing.state();
         let (mut pm, _dir) = new_manager_with_routing(MockProxy::new(), routing, dir);
 
-        pm.start(&test_config()).await.unwrap();
+        pm.start(&ipv6_server_config()).await.unwrap();
 
-        assert!(
-            pm.ipv6_bypass_available(),
-            "IPv6 bypass follows the default route, which has IPv6, not the server's"
-        );
+        assert!(pm.ipv6_bypass_available(), "adapter B reaches IPv6");
         assert_eq!(
             *rstate.last_install_gateway.lock().unwrap(),
-            Some(loopback),
+            Some(server_route),
             "the server bypass follows the route to the server"
         );
         pm.stop().await.unwrap();
     });
 }
 
-/// A failed default-route lookup does not fail Start: a host with no default route (an IPv4 one, on Windows) still
-/// reaches a server on its LAN, and Bypass reads only the route's interface index and IPv6, which the route to the
-/// server also has. Start then bypasses by the route to the server.
+/// A host whose IPv4 default route reaches no IPv6 and where no other interface does: no IPv6 Bypass.
 #[skuld::test]
-fn full_start_bypasses_by_the_server_route_when_the_default_route_lookup_fails() {
-    let failures: [fn() -> RoutingError; 3] = [
-        || RoutingError::Gateway(tun_engine::gateway::GatewayError::NoDefaultRoute),
-        crate::test_support::mock_gateway_failure,
-        || {
-            RoutingError::Gateway(tun_engine::gateway::GatewayError::InterfaceNameUnavailable {
-                interface_index: 9,
-                source: std::io::Error::other("interface alias is empty"),
-            })
-        },
+fn full_start_on_an_ipv4_only_host_has_no_ipv6_bypass() {
+    rt().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let routing = MockRouting::new(dir.path().to_path_buf())
+            .with_server_route(route_via(11, false))
+            .with_default_interfaces(Ok(11), Ok(None));
+        let (mut pm, _dir) = new_manager_with_routing(MockProxy::new(), routing, dir);
+
+        pm.start(&test_config()).await.unwrap();
+
+        assert!(!pm.ipv6_bypass_available());
+        pm.stop().await.unwrap();
+    });
+}
+
+/// A family whose default cannot be read never fails Start. Its Bypass flows follow the route to the server when the
+/// server is of that family, here one that reaches IPv6; an IPv6 default that cannot be read beside an IPv4 server
+/// leaves no IPv6 Bypass.
+#[skuld::test]
+fn full_start_survives_one_unreadable_family_and_follows_the_server_of_that_family() {
+    type Ipv4Answer = Result<u32, fn() -> GatewayError>;
+    type Ipv6Answer = Result<Option<u32>, fn() -> GatewayError>;
+    let no_route: fn() -> GatewayError = || GatewayError::NoDefaultRoute;
+    let failed: fn() -> GatewayError = crate::test_support::mock_gateway_error;
+    #[rustfmt::skip]
+    let cases: [(&str, Ipv4Answer, Ipv6Answer, ProxyConfig, bool); 4] = [
+        ("IPv6 unreadable, IPv6 server", Ok(11), Err(failed), ipv6_server_config(), true),
+        ("IPv6 unreadable, IPv4 server", Ok(11), Err(failed), test_config(), false),
+        ("IPv4 unreadable, IPv4 server", Err(no_route), Ok(Some(22)), test_config(), true),
+        ("IPv4 unreadable, IPv6 server", Err(failed), Ok(None), ipv6_server_config(), false),
     ];
-    let lan = GatewayInfo {
-        interface_index: 14,
-        ipv6_available: true,
-        ..mock_ethernet_route()
-    };
-    for failure in failures {
-        let case = format!("{:?}", failure());
+    for (case, ipv4, ipv6, config, ipv6_bypass) in cases {
         rt().block_on(async {
             let dir = tempfile::tempdir().unwrap();
             let routing = MockRouting::new(dir.path().to_path_buf())
-                .with_routes(lan.clone(), mock_ethernet_route())
-                .failing_default_route(failure);
-            let rstate = routing.state();
+                .with_server_route(route_via(22, true))
+                .with_default_interfaces(ipv4, ipv6);
             let (mut pm, _dir) = new_manager_with_routing(MockProxy::new(), routing, dir);
 
-            pm.start(&test_config())
+            pm.start(&config)
                 .await
                 .unwrap_or_else(|e| panic!("{case}: Start failed: {e:?}"));
 
-            assert!(
-                pm.ipv6_bypass_available(),
-                "{case}: IPv6 bypass follows the server route, which has IPv6"
-            );
-            assert_eq!(
-                *rstate.last_install_gateway.lock().unwrap(),
-                Some(lan.clone()),
-                "{case}"
-            );
+            assert_eq!(pm.ipv6_bypass_available(), ipv6_bypass, "{case}");
             pm.stop().await.unwrap();
         });
     }
