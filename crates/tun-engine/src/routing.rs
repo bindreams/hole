@@ -1,6 +1,7 @@
 //! Route table management — platform-specific split routing.
 
 pub mod failclosed;
+pub mod split;
 pub mod state;
 
 use std::net::IpAddr;
@@ -15,7 +16,10 @@ use util::system_tool::SystemTool;
 use util::versioned_file::StoreError;
 
 use crate::error::{CheckpointFailure, CommandFailure, RouteCommandError, RoutingError, SetupFailure};
-use crate::gateway::{self, get_default_gateway_info, tun_ipv6_available, GatewayError, GatewayInfo, NextHop};
+use crate::gateway::{
+    self, get_default_gateway_info, tun_ipv6_available, DefaultInterfaces, GatewayError, GatewayInfo, NextHop,
+};
+use split::SplitPrefix;
 
 /// Total number of routing subprocess spawns this process has performed,
 /// incremented once per command executed. Exposed so `diagnostics` handlers and
@@ -36,25 +40,46 @@ pub static ROUTING_SUBPROCESS_SPAWN_COUNT: AtomicU32 = AtomicU32::new(0);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RouteId {
-    /// `0.0.0.0/1` via the TUN — first half of IPv4 space.
-    SplitV4Low,
-    /// `128.0.0.0/1` via the TUN — second half of IPv4 space.
-    SplitV4High,
-    /// `::/1` via the TUN — first half of IPv6 space.
-    SplitV6Low,
-    /// `8000::/1` via the TUN — second half of IPv6 space.
-    SplitV6High,
+    /// A prefix routed through the TUN. Deleted by this prefix, whether or not [`split_prefixes`] still holds it.
+    #[serde(deserialize_with = "deserialize_installed_split")]
+    Split(SplitPrefix),
     /// Host route reaching the proxy server outside the tunnel.
     ServerBypass,
 }
 
-/// The four fixed split routes, in install order.
-pub const SPLIT_ROUTES: [RouteId; 4] = [
-    RouteId::SplitV4Low,
-    RouteId::SplitV4High,
-    RouteId::SplitV6Low,
-    RouteId::SplitV6High,
-];
+impl RouteId {
+    /// Whether a delete of this route exists for a record whose server is `server_ip`. An id without one could never
+    /// leave the record.
+    pub fn has_teardown(self, server_ip: IpAddr) -> bool {
+        match self {
+            Self::Split(_) => true,
+            // A loopback server gets no bypass: see `build_setup_commands`.
+            Self::ServerBypass => !server_ip.to_canonical().is_loopback(),
+        }
+    }
+}
+
+/// A prefix some release installs, [`split::HALVES`] or [`split::SUB_RANGES`] on either platform. Any other fails the
+/// parse: a record's folder may be the user's, and the bridge deletes each split a record names.
+fn deserialize_installed_split<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<SplitPrefix, D::Error> {
+    let prefix = SplitPrefix::deserialize(deserializer)?;
+    if !split::HALVES.contains(&prefix) && !split::SUB_RANGES.contains(&prefix) {
+        return Err(serde::de::Error::custom("a split no release installs"));
+    }
+    Ok(prefix)
+}
+
+/// The prefixes an install routes through the TUN on this platform, in install order.
+#[cfg(target_os = "windows")]
+pub fn split_prefixes() -> &'static [SplitPrefix] {
+    &split::HALVES
+}
+
+/// The prefixes an install routes through the TUN on this platform, in install order.
+#[cfg(target_os = "macos")]
+pub fn split_prefixes() -> &'static [SplitPrefix] {
+    &split::SUB_RANGES
+}
 
 /// `a` with every id from `b` not already present appended, preserving `a`'s
 /// order. Used to keep a persisted `installed` set naming the union of "safe
@@ -71,15 +96,13 @@ fn union_ids(a: &[RouteId], b: &[RouteId]) -> Vec<RouteId> {
 }
 
 /// The routes an install for `server_ip` attempts, in command order: the
-/// server bypass, then the splits. The bypass is omitted for a loopback
-/// server — see [`build_setup_commands`].
+/// server bypass, then the [`split_prefixes`]. The bypass is omitted for a
+/// loopback server — see [`build_setup_commands`].
 pub fn planned_routes(server_ip: IpAddr) -> Vec<RouteId> {
-    let mut ids = Vec::new();
-    if !server_ip.to_canonical().is_loopback() {
-        ids.push(RouteId::ServerBypass);
-    }
-    ids.extend(SPLIT_ROUTES);
-    ids
+    std::iter::once(RouteId::ServerBypass)
+        .chain(split_prefixes().iter().copied().map(RouteId::Split))
+        .filter(|id| id.has_teardown(server_ip))
+        .collect()
 }
 
 /// The [`state::RouteForm`] this install's own IPv4 bypass takes, from the
@@ -101,7 +124,7 @@ fn route_form_of(gateway: &GatewayInfo) -> state::RouteForm {
 /// failure stops the runner.
 ///
 /// Fatality is per command. The IPv4 splits and the server bypass are always
-/// fatal. The two IPv6 splits are fatal only when the TUN interface they target
+/// fatal. The IPv6 splits are fatal only when the TUN interface they target
 /// has an IPv6 binding ([`tun_ipv6_available`]): where it does not,
 /// `netsh interface ipv6 add route` / `route add -inet6` on the TUN can fail
 /// (`DisabledComponents`, or an EDR policy that unbinds IPv6 from new adapters).
@@ -150,29 +173,23 @@ impl RouteCommand {
     }
 }
 
-/// Build the shell commands to set up split routing.
-///
-/// Creates four or five routes, in this order:
-/// 1. Server bypass — `<server_ip>` via `gateway.next_hop`'s gateway (IPv4
+/// Build the shell commands to set up split routing, in this order:
+/// 1. the server bypass — `<server_ip>` via `gateway.next_hop`'s gateway (IPv4
 ///    server, [`NextHop::Via`]), the interface (IPv4 server, on-link —
 ///    [`NextHop::OnLink`], Windows only), or `gateway.interface_name` (IPv6
-///    server)
-/// 2. `0.0.0.0/1` via TUN — captures first half of IPv4 space
-/// 3. `128.0.0.0/1` via TUN — captures second half of IPv4 space
-/// 4. `::/1` via TUN — captures first half of IPv6 space
-/// 5. `8000::/1` via TUN — captures second half of IPv6 space
+///    server);
+/// 2. one route via the TUN per entry of [`split_prefixes`], in its order.
 ///
 /// The bypass is first because the proxy already runs: a split added before
 /// it would capture the proxy's own connections to the server. Being fatal,
 /// a bypass that fails stops the install before any split is added.
 ///
-/// Routes 4 and 5 are non-fatal when `tun_ipv6_available` is false — see
-/// [`SetupCommand`].
+/// Each split's fatality is [`SplitPrefix::install_is_fatal`] of `tun_ipv6_available`.
 ///
-/// The server bypass (#1) is omitted when `server_ip` is loopback (checked in
+/// The server bypass is omitted when `server_ip` is loopback (checked in
 /// canonical form, so an IPv4-mapped `::ffff:127.0.0.1` counts too): a loopback
 /// destination is reached via the kernel's on-link `127.0.0.0/8` route, which is
-/// more specific than the `/1` splits, so it needs no bypass — and a `/32` (or
+/// more specific than any split, so it needs no bypass — and a `/32` (or
 /// `/128`) gateway bypass for loopback would hijack all loopback traffic to a
 /// gateway that cannot reach it.
 ///
@@ -185,7 +202,13 @@ pub fn build_setup_commands(
     gateway: &GatewayInfo,
     tun_ipv6_available: bool,
 ) -> Vec<SetupCommand> {
-    let cmds = platform_setup_commands(tun_name, server_ip, gateway, tun_ipv6_available);
+    let splits = split_prefixes()
+        .iter()
+        .map(|&prefix| split_setup_command(tun_name, prefix, prefix.install_is_fatal(tun_ipv6_available)));
+    let cmds: Vec<SetupCommand> = platform_bypass_setup_command(server_ip, gateway)
+        .into_iter()
+        .chain(splits)
+        .collect();
     debug_assert_eq!(
         cmds.iter().map(|c| c.id).collect::<Vec<_>>(),
         planned_routes(server_ip),
@@ -623,7 +646,7 @@ fn run_teardown_commands<R>(
 /// canonical form by [`state::coalesce`], running every group's split deletes
 /// before any group's bypass delete. Each distinct split argv runs at most once
 /// and its confirmation narrows every group that named it: a split delete's argv
-/// depends on `tun_name` alone, so distinct groups can name the identical
+/// depends on its prefix and `tun_name` alone, so distinct groups can name the identical
 /// command, and issuing it twice would re-delete whatever claimed the freed
 /// prefix in between. The bypass loop does the same: the macOS bypass delete
 /// embeds only `server_ip` and the Windows one is silent on `tun_name`, so two
@@ -642,26 +665,18 @@ where
 {
     let mut issued_split: Vec<(SystemTool, Vec<String>)> = Vec::new();
     for i in 0..groups.len() {
-        let cmds: Vec<RouteCommand> = platform_split_teardown_commands(&groups[i].tun_name)
-            .into_iter()
-            .filter(|c| {
-                groups[i].installed.contains(&c.id) && !issued_split.iter().any(|(t, a)| *t == c.tool && *a == c.args)
-            })
-            .collect();
-        for cmd in cmds {
+        for cmd in split_teardown_commands(&groups[i].tun_name, &groups[i].installed) {
+            if issued_split.iter().any(|(t, a)| *t == cmd.tool && *a == cmd.args) {
+                continue;
+            }
             issued_split.push((cmd.tool, cmd.args.clone()));
             if run_teardown_command(&cmd, BestEffortPhase::RecoverSplit, runner) {
-                // The command's argv is keyed on tun_name alone, so narrow
-                // every group whose own split command for this id would be
-                // the identical argv — not just group `i`.
+                // The command's argv is keyed on the prefix and tun_name
+                // alone, so narrow every group whose own split command for
+                // this id would be the identical argv — not just group `i`.
                 for g in &mut groups {
-                    if g.installed.contains(&cmd.id) {
-                        let same_route = platform_split_teardown_commands(&g.tun_name)
-                            .into_iter()
-                            .any(|c| c == cmd);
-                        if same_route {
-                            g.installed.retain(|id| *id != cmd.id);
-                        }
+                    if split_teardown_commands(&g.tun_name, &g.installed).contains(&cmd) {
+                        g.installed.retain(|id| *id != cmd.id);
                     }
                 }
             }
@@ -721,7 +736,7 @@ where
 /// never touches `.installed`. Every group is routed through
 /// [`state::coalesce`] before anything is swept, so a leftover sharing
 /// identity with an already-carried-forward group merges into it instead of
-/// growing the list, and an unplannable-only group never reaches the runner.
+/// growing the list, and a group whose ids all lack a teardown never reaches the runner.
 ///
 /// The new session's proxy already runs, yet a group's bypass is deleted after its splits even when a split delete
 /// did not confirm. That harms nothing: a leftover group belongs to an earlier session in this process whose stop
@@ -1278,10 +1293,9 @@ where
         // Merge the primary record and every carried-forward `stale` group
         // into one canonical set before anything runs. `state::coalesce`
         // merges groups sharing an identity (so a stale group matching the
-        // primary's own emits no duplicate command), sanitizes each against
-        // `planned_routes(server_ip)` (an id with no possible teardown
-        // command can never drain, so it would pin the state file open
-        // forever), and drops an empty survivor.
+        // primary's own emits no duplicate command), drops each id without
+        // a teardown (`RouteId::has_teardown`: it could never drain, so it
+        // would pin the state file open forever), and drops an empty survivor.
         let primary_group = state::StaleRecord {
             tun_name: tun_name.clone(),
             server_ip,
@@ -1560,11 +1574,18 @@ pub trait Routing: Send + Sync {
     fn default_gateway(&self, dest: IpAddr) -> Result<GatewayInfo, RoutingError>;
 
     /// Returns the host's default route, independent of any specific
-    /// destination. For the diagnostics poll, which runs with no session
-    /// (and so no `server_ip`) and answers "can this host reach the
-    /// Internet at all" — see [`default_gateway`](Self::default_gateway) for
-    /// the server-scoped counterpart `install` actually bypasses through.
+    /// destination. The diagnostics poll, which has no `server_ip`, reads it to
+    /// answer "can this host reach the Internet at all". See
+    /// [`default_gateway`](Self::default_gateway) for the server-scoped
+    /// counterpart `install` bypasses the server through.
     fn default_route(&self) -> Result<GatewayInfo, RoutingError>;
+
+    /// Returns each address family's default interface, which that family's
+    /// `Bypass` flows leave by. Each family's lookup fails on its own.
+    /// `server_route` is what [`default_gateway`](Self::default_gateway)
+    /// returned this Start: where the OS names one default interface for every
+    /// destination (macOS), the answer is taken from it rather than read again.
+    fn default_interfaces(&self, server_route: &GatewayInfo) -> DefaultInterfaces;
 
     /// RAII guard returned by [`install_failclosed_cover`](Self::install_failclosed_cover).
     /// Dropping it disengages the fail-closed cover. `Send` so a cutover
@@ -1725,10 +1746,7 @@ impl SystemRouting {
         if !extra_unconfirmed.is_empty() {
             warn!(uncertain = ?extra_unconfirmed, "install outcome unknown; left recorded for the next start's recovery");
         }
-        let splits: Vec<RouteCommand> = platform_split_teardown_commands(&persisted.tun_name)
-            .into_iter()
-            .filter(|c| confirmed.contains(&c.id))
-            .collect();
+        let splits = split_teardown_commands(&persisted.tun_name, confirmed);
         let mut record = SessionRecord {
             file: Arc::clone(&self.record_file),
             owner: self.owner,
@@ -1783,6 +1801,10 @@ impl Routing for SystemRouting {
 
     fn default_route(&self) -> Result<GatewayInfo, RoutingError> {
         routing_gateway(get_default_gateway_info())
+    }
+
+    fn default_interfaces(&self, server_route: &GatewayInfo) -> DefaultInterfaces {
+        gateway::default_interfaces(server_route)
     }
 
     fn install_failclosed_cover(
@@ -1988,6 +2010,23 @@ pub struct RoutedFamilies {
     pub v6: bool,
 }
 
+impl RoutedFamilies {
+    /// A family is routed iff `installed` holds every [`split_prefixes`] entry of that family: one missing split
+    /// leaves its part of the family's address space outside the tunnel.
+    pub fn of(installed: &[RouteId]) -> Self {
+        let routes_all = |ipv6: bool| {
+            split_prefixes()
+                .iter()
+                .filter(|prefix| prefix.is_ipv6() == ipv6)
+                .all(|prefix| installed.contains(&RouteId::Split(*prefix)))
+        };
+        Self {
+            v4: routes_all(false),
+            v6: routes_all(true),
+        }
+    }
+}
+
 /// Ground truth for which address families a [`Routing::Splits`] guard
 /// actually routed into the TUN — implemented by every `Routing::Splits`
 /// type so `Dns::apply`'s address-family filter can read it directly rather than
@@ -2123,7 +2162,7 @@ fn lock_record(record: &Mutex<SessionRecord>) -> std::sync::MutexGuard<'_, Sessi
     record.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The split-route guard of [`SystemRouting::install`]. Dropping it deletes the four splits, not the server bypass
+/// The split-route guard of [`SystemRouting::install`]. Dropping it deletes the splits, not the server bypass
 /// (see [`SystemServerBypass`]).
 pub struct SystemSplitRoutes {
     record: Arc<Mutex<SessionRecord>>,
@@ -2138,26 +2177,21 @@ pub struct SystemServerBypass {
 }
 
 impl RoutesInstalled for SystemSplitRoutes {
-    /// `v4`/`v6` are each true iff BOTH halves of that family's split pair
-    /// (`SplitV4Low`+`SplitV4High` / `SplitV6Low`+`SplitV6High`) are present
-    /// in `installed` — a single confirmed half routes nothing (the other
-    /// half of the address space still exits the tunnel), so it must not
-    /// read as "family routed".
+    /// [`RoutedFamilies::of`] the routes `install` confirmed.
     fn routed_families(&self) -> RoutedFamilies {
-        RoutedFamilies {
-            v4: self.installed.contains(&RouteId::SplitV4Low) && self.installed.contains(&RouteId::SplitV4High),
-            v6: self.installed.contains(&RouteId::SplitV6Low) && self.installed.contains(&RouteId::SplitV6High),
-        }
+        RoutedFamilies::of(&self.installed)
     }
 }
 
 impl SystemSplitRoutes {
-    /// Deletes the split routes through `runner` and settles the record.
+    /// Deletes the split routes the record names through `runner` and settles the record.
     fn teardown_with<R>(&mut self, runner: R)
     where
         R: Fn(SystemTool, &[String], BestEffortPhase) -> Result<(), CommandFailure>,
     {
-        lock_record(&self.record).release("splits", platform_split_teardown_commands(&self.tun_name), runner);
+        let mut record = lock_record(&self.record);
+        let cmds = split_teardown_commands(&self.tun_name, &record.state.installed);
+        record.release("splits", cmds, runner);
     }
 }
 
@@ -2193,185 +2227,111 @@ impl Drop for SystemServerBypass {
     }
 }
 
+/// The deletes of the split routes `installed` names, in its order, each by its own prefix.
+fn split_teardown_commands(tun_name: &str, installed: &[RouteId]) -> Vec<RouteCommand> {
+    installed
+        .iter()
+        .filter_map(|id| match *id {
+            RouteId::Split(prefix) => Some(split_teardown_command(tun_name, prefix)),
+            RouteId::ServerBypass => None,
+        })
+        .collect()
+}
+
 // Platform-specific command builders ==================================================================================
 //
-// Each platform contributes three builders: the setup commands, the four
-// split-route deletes, and the optional server-bypass delete. Teardown is
-// built from the same tagged commands as setup so the two can never drift
-// apart on which route is which.
+// Each platform contributes four builders: one split route's add and delete, and the optional server bypass's add
+// and delete. A split's delete is built from the id the record names, so a prefix no install plans any more is still
+// deleted by its own prefix.
 
+/// `netsh interface ip|ipv6 <verb> route <prefix> <tun>`.
 #[cfg(target_os = "windows")]
-fn platform_setup_commands(
-    tun_name: &str,
-    server_ip: IpAddr,
-    gateway: &GatewayInfo,
-    tun_ipv6_available: bool,
-) -> Vec<SetupCommand> {
-    let ipv6 = tun_ipv6_available;
-    let mut cmds = vec![
-        // IPv4 low half: 0.0.0.0/1 via TUN
-        SetupCommand::fatal(
-            RouteId::SplitV4Low,
-            SystemTool::Netsh,
-            vec![
-                "interface".into(),
-                "ip".into(),
-                "add".into(),
-                "route".into(),
-                "0.0.0.0/1".into(),
-                tun_name.into(),
-            ],
-        ),
-        // IPv4 high half: 128.0.0.0/1 via TUN
-        SetupCommand::fatal(
-            RouteId::SplitV4High,
-            SystemTool::Netsh,
-            vec![
-                "interface".into(),
-                "ip".into(),
-                "add".into(),
-                "route".into(),
-                "128.0.0.0/1".into(),
-                tun_name.into(),
-            ],
-        ),
-        // IPv6 low half: ::/1 via TUN
-        SetupCommand {
-            id: RouteId::SplitV6Low,
-            tool: SystemTool::Netsh,
-            args: vec![
-                "interface".into(),
-                "ipv6".into(),
-                "add".into(),
-                "route".into(),
-                "::/1".into(),
-                tun_name.into(),
-            ],
-            fatal: ipv6,
-        },
-        // IPv6 high half: 8000::/1 via TUN
-        SetupCommand {
-            id: RouteId::SplitV6High,
-            tool: SystemTool::Netsh,
-            args: vec![
-                "interface".into(),
-                "ipv6".into(),
-                "add".into(),
-                "route".into(),
-                "8000::/1".into(),
-                tun_name.into(),
-            ],
-            fatal: ipv6,
-        },
-    ];
-
-    // Bypass: server IP via original gateway/interface, ahead of the splits —
-    // see `build_setup_commands`. Skipped for loopback (on-link, a gateway
-    // bypass would hijack it).
-    if !server_ip.to_canonical().is_loopback() {
-        let (tool, args) = match (server_ip, gateway.next_hop) {
-            // On-link has no gateway to name, so the route names the interface; only
-            // `netsh interface ip` can do that, unlike the gateway form's `route add`.
-            // `store=active`: netsh defaults to `persistent`, which would outlive the
-            // session and uninstall.
-            (IpAddr::V4(_), NextHop::OnLink) => (
-                SystemTool::Netsh,
-                vec![
-                    "interface".into(),
-                    "ip".into(),
-                    "add".into(),
-                    "route".into(),
-                    format!("{server_ip}/32"),
-                    gateway.interface_name.clone(),
-                    "store=active".into(),
-                ],
-            ),
-            (IpAddr::V4(_), NextHop::Via(via)) => (
-                SystemTool::Route,
-                vec![
-                    "add".into(),
-                    format!("{server_ip}"),
-                    "mask".into(),
-                    "255.255.255.255".into(),
-                    format!("{via}"),
-                ],
-            ),
-            (IpAddr::V6(_), _) => (
-                SystemTool::Netsh,
-                vec![
-                    "interface".into(),
-                    "ipv6".into(),
-                    "add".into(),
-                    "route".into(),
-                    format!("{server_ip}/128"),
-                    gateway.interface_name.clone(),
-                ],
-            ),
-        };
-        cmds.insert(0, SetupCommand::fatal(RouteId::ServerBypass, tool, args));
-    }
-
-    cmds
+fn netsh_split_args(verb: &str, tun_name: &str, prefix: SplitPrefix) -> Vec<String> {
+    let family = match prefix.net() {
+        ipnet::IpNet::V4(_) => "ip",
+        ipnet::IpNet::V6(_) => "ipv6",
+    };
+    vec![
+        "interface".into(),
+        family.into(),
+        verb.into(),
+        "route".into(),
+        prefix.to_string(),
+        tun_name.into(),
+    ]
 }
 
 #[cfg(target_os = "windows")]
-fn platform_split_teardown_commands(tun_name: &str) -> Vec<RouteCommand> {
-    vec![
-        RouteCommand::new(
-            RouteId::SplitV4Low,
+fn split_setup_command(tun_name: &str, prefix: SplitPrefix, fatal: bool) -> SetupCommand {
+    SetupCommand {
+        id: RouteId::Split(prefix),
+        tool: SystemTool::Netsh,
+        args: netsh_split_args("add", tun_name, prefix),
+        fatal,
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn split_teardown_command(tun_name: &str, prefix: SplitPrefix) -> RouteCommand {
+    RouteCommand::new(
+        RouteId::Split(prefix),
+        SystemTool::Netsh,
+        netsh_split_args("delete", tun_name, prefix),
+    )
+}
+
+/// Server IP via the original gateway or interface. `None` for loopback (on-link, a gateway bypass would hijack it).
+#[cfg(target_os = "windows")]
+fn platform_bypass_setup_command(server_ip: IpAddr, gateway: &GatewayInfo) -> Option<SetupCommand> {
+    if server_ip.to_canonical().is_loopback() {
+        return None;
+    }
+    let (tool, args) = match (server_ip, gateway.next_hop) {
+        // On-link has no gateway to name, so the route names the interface; only
+        // `netsh interface ip` can do that, unlike the gateway form's `route add`.
+        // `store=active`: netsh defaults to `persistent`, which would outlive the
+        // session and uninstall.
+        (IpAddr::V4(_), NextHop::OnLink) => (
             SystemTool::Netsh,
             vec![
                 "interface".into(),
                 "ip".into(),
-                "delete".into(),
+                "add".into(),
                 "route".into(),
-                "0.0.0.0/1".into(),
-                tun_name.into(),
+                format!("{server_ip}/32"),
+                gateway.interface_name.clone(),
+                "store=active".into(),
             ],
         ),
-        RouteCommand::new(
-            RouteId::SplitV4High,
-            SystemTool::Netsh,
+        (IpAddr::V4(_), NextHop::Via(via)) => (
+            SystemTool::Route,
             vec![
-                "interface".into(),
-                "ip".into(),
-                "delete".into(),
-                "route".into(),
-                "128.0.0.0/1".into(),
-                tun_name.into(),
+                "add".into(),
+                format!("{server_ip}"),
+                "mask".into(),
+                "255.255.255.255".into(),
+                format!("{via}"),
             ],
         ),
-        RouteCommand::new(
-            RouteId::SplitV6Low,
-            SystemTool::Netsh,
-            vec![
-                "interface".into(),
-                "ipv6".into(),
-                "delete".into(),
-                "route".into(),
-                "::/1".into(),
-                tun_name.into(),
-            ],
-        ),
-        RouteCommand::new(
-            RouteId::SplitV6High,
+        (IpAddr::V6(_), _) => (
             SystemTool::Netsh,
             vec![
                 "interface".into(),
                 "ipv6".into(),
-                "delete".into(),
+                "add".into(),
                 "route".into(),
-                "8000::/1".into(),
-                tun_name.into(),
+                format!("{server_ip}/128"),
+                gateway.interface_name.clone(),
             ],
         ),
-    ]
+    };
+    Some(SetupCommand::fatal(RouteId::ServerBypass, tool, args))
 }
 
 /// `route_form` picks the IPv4 delete shape: [`state::RouteForm::OnLink`]
 /// deletes the interface-scoped form via `netsh interface ip delete route`
 /// (same command family the IPv6 arm below already uses, and the setup-side
-/// mirror in `platform_setup_commands`), never through classic `route
+/// mirror in `platform_bypass_setup_command`), never through classic `route
 /// delete` — that form was never told a gateway, so it has none to scope the
 /// delete with. [`state::RouteForm::Via`] keeps `original_gateway`, when
 /// known, appended as the `route delete` gateway operand — `route.exe`'s own
@@ -2429,13 +2389,52 @@ fn platform_bypass_teardown_command(
     Some(RouteCommand::new(RouteId::ServerBypass, tool, args))
 }
 
+/// `route(8)`'s family operand for a split: `-net` or `-inet6`.
 #[cfg(target_os = "macos")]
-fn platform_setup_commands(
-    tun_name: &str,
-    server_ip: IpAddr,
-    gateway: &GatewayInfo,
-    tun_ipv6_available: bool,
-) -> Vec<SetupCommand> {
+fn route_split_family(prefix: SplitPrefix) -> &'static str {
+    match prefix.net() {
+        ipnet::IpNet::V4(_) => "-net",
+        ipnet::IpNet::V6(_) => "-inet6",
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn split_setup_command(tun_name: &str, prefix: SplitPrefix, fatal: bool) -> SetupCommand {
+    SetupCommand {
+        id: RouteId::Split(prefix),
+        tool: SystemTool::Route,
+        args: vec![
+            "-n".into(),
+            "add".into(),
+            route_split_family(prefix).into(),
+            prefix.to_string(),
+            "-interface".into(),
+            tun_name.into(),
+        ],
+        fatal,
+    }
+}
+
+/// The macOS deletes name no interface, unlike their `add` counterparts:
+/// `-interface`/`-ifscope` are settled-and-rejected qualifiers (see
+/// [`RouteId`]'s doc for why). Selectivity comes from [`RouteId`] provenance instead.
+#[cfg(target_os = "macos")]
+fn split_teardown_command(_tun_name: &str, prefix: SplitPrefix) -> RouteCommand {
+    RouteCommand::new(
+        RouteId::Split(prefix),
+        SystemTool::Route,
+        vec![
+            "-n".into(),
+            "delete".into(),
+            route_split_family(prefix).into(),
+            prefix.to_string(),
+        ],
+    )
+}
+
+/// Server IP via the original gateway or interface. `None` for loopback (on-link, a gateway bypass would hijack it).
+#[cfg(target_os = "macos")]
+fn platform_bypass_setup_command(server_ip: IpAddr, gateway: &GatewayInfo) -> Option<SetupCommand> {
     // macOS has no interface-scoped IPv4 bypass form (unlike the Windows arm
     // above): `gateway.gateway_ip`, read below, is meaningless for
     // `NextHop::OnLink` (the unspecified address). `reject_macos_on_link`
@@ -2448,123 +2447,32 @@ fn platform_setup_commands(
         !matches!(gateway.next_hop, NextHop::OnLink),
         "on-link must never reach macOS's setup commands — reject_macos_on_link should have refused it upstream"
     );
-    let ipv6 = tun_ipv6_available;
-    let mut cmds = vec![
-        // IPv4 low half: 0.0.0.0/1 via TUN
-        SetupCommand::fatal(
-            RouteId::SplitV4Low,
-            SystemTool::Route,
-            vec![
-                "-n".into(),
-                "add".into(),
-                "-net".into(),
-                "0.0.0.0/1".into(),
-                "-interface".into(),
-                tun_name.into(),
-            ],
-        ),
-        // IPv4 high half: 128.0.0.0/1 via TUN
-        SetupCommand::fatal(
-            RouteId::SplitV4High,
-            SystemTool::Route,
-            vec![
-                "-n".into(),
-                "add".into(),
-                "-net".into(),
-                "128.0.0.0/1".into(),
-                "-interface".into(),
-                tun_name.into(),
-            ],
-        ),
-        // IPv6 low half: ::/1 via TUN
-        SetupCommand {
-            id: RouteId::SplitV6Low,
-            tool: SystemTool::Route,
-            args: vec![
-                "-n".into(),
-                "add".into(),
-                "-inet6".into(),
-                "::/1".into(),
-                "-interface".into(),
-                tun_name.into(),
-            ],
-            fatal: ipv6,
-        },
-        // IPv6 high half: 8000::/1 via TUN
-        SetupCommand {
-            id: RouteId::SplitV6High,
-            tool: SystemTool::Route,
-            args: vec![
-                "-n".into(),
-                "add".into(),
-                "-inet6".into(),
-                "8000::/1".into(),
-                "-interface".into(),
-                tun_name.into(),
-            ],
-            fatal: ipv6,
-        },
-    ];
-
-    // Bypass: server IP via original gateway/interface, ahead of the splits —
-    // see `build_setup_commands`. Skipped for loopback (on-link, a gateway
-    // bypass would hijack it).
-    if !server_ip.to_canonical().is_loopback() {
-        let original_gateway = gateway.gateway_ip;
-        let args = match server_ip {
-            IpAddr::V4(_) => vec![
-                "-n".into(),
-                "add".into(),
-                "-host".into(),
-                format!("{server_ip}"),
-                format!("{original_gateway}"),
-            ],
-            IpAddr::V6(_) => vec![
-                "-n".into(),
-                "add".into(),
-                "-inet6".into(),
-                "-host".into(),
-                format!("{server_ip}"),
-                "-interface".into(),
-                gateway.interface_name.clone(),
-            ],
-        };
-        cmds.insert(0, SetupCommand::fatal(RouteId::ServerBypass, SystemTool::Route, args));
+    if server_ip.to_canonical().is_loopback() {
+        return None;
     }
-
-    cmds
+    let original_gateway = gateway.gateway_ip;
+    let args = match server_ip {
+        IpAddr::V4(_) => vec![
+            "-n".into(),
+            "add".into(),
+            "-host".into(),
+            format!("{server_ip}"),
+            format!("{original_gateway}"),
+        ],
+        IpAddr::V6(_) => vec![
+            "-n".into(),
+            "add".into(),
+            "-inet6".into(),
+            "-host".into(),
+            format!("{server_ip}"),
+            "-interface".into(),
+            gateway.interface_name.clone(),
+        ],
+    };
+    Some(SetupCommand::fatal(RouteId::ServerBypass, SystemTool::Route, args))
 }
 
-/// The macOS deletes name no interface, unlike their `add` counterparts:
-/// `-interface`/`-ifscope` are settled-and-rejected qualifiers (see
-/// [`RouteId`]'s doc for why). Selectivity comes from [`RouteId`] provenance instead.
-#[cfg(target_os = "macos")]
-fn platform_split_teardown_commands(_tun_name: &str) -> Vec<RouteCommand> {
-    vec![
-        RouteCommand::new(
-            RouteId::SplitV4Low,
-            SystemTool::Route,
-            vec!["-n".into(), "delete".into(), "-net".into(), "0.0.0.0/1".into()],
-        ),
-        RouteCommand::new(
-            RouteId::SplitV4High,
-            SystemTool::Route,
-            vec!["-n".into(), "delete".into(), "-net".into(), "128.0.0.0/1".into()],
-        ),
-        RouteCommand::new(
-            RouteId::SplitV6Low,
-            SystemTool::Route,
-            vec!["-n".into(), "delete".into(), "-inet6".into(), "::/1".into()],
-        ),
-        RouteCommand::new(
-            RouteId::SplitV6High,
-            SystemTool::Route,
-            vec!["-n".into(), "delete".into(), "-inet6".into(), "8000::/1".into()],
-        ),
-    ]
-}
-
-/// Names no interface, for the reasons in [`platform_split_teardown_commands`].
+/// Names no interface, for the reasons in [`split_teardown_command`].
 /// The uplink outlives the tunnel, but it can still be renamed away — a
 /// Wi-Fi-to-Ethernet switch between connect and stop — and `route(8)` would
 /// abort on the stale name rather than delete the bypass. `original_gateway`
@@ -2605,3 +2513,7 @@ mod routing_tests;
 #[cfg(test)]
 #[path = "routing_unreadable_tests.rs"]
 mod routing_unreadable_tests;
+
+#[cfg(test)]
+#[path = "routing/bound_egress_privileged_tests.rs"]
+mod bound_egress_privileged_tests;

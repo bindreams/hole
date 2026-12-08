@@ -11,7 +11,7 @@ for a Postern server, [Postern's](https://postern.readthedocs.io/en/latest/).
 ## Choosing where to host the server
 
 A network can block whole address ranges of hosting providers. A server in such a range fails whatever name it uses:
-the connection is accepted and the TLS handshake then gets no answer. In June 2026, from an MGTS connection in Russia,
+the connection is accepted and the TLS handshake then gets no answer. In June 2026, from a home connection in Moscow, Russia, through the provider {term}`MGTS`,
 [every host tested](field-reports/2026-06-tls-handshake-block.md) in ranges of LeaseWeb and OVH failed this way, while
 hosts at Hetzner and DigitalOcean answered. In November 2026 the same ranges
 [answered again](field-reports/2026-11-cloudflare-and-direct-tunnels.md) from that connection.
@@ -22,7 +22,7 @@ CDN. A CDN proxies HTTP, so the server has to speak WebSocket over TLS: set the 
 
 ```{warning}
 A CDN is not a guarantee. In August 2026 [a server behind Cloudflare](field-reports/2026-08-cdn-fronted-server.md)
-could not carry traffic for clients in Russia. In November 2026, from an MGTS connection,
+could not carry traffic for clients in Russia. In November 2026, from the same MGTS connection in Moscow,
 [tunnels through Cloudflare](field-reports/2026-11-cloudflare-and-direct-tunnels.md) failed for 42 hours while tunnels straight to the same server passed every probe. A
 download from the domain proxied by Cloudflare stopped after about 17 KB on every attempt, and the same download
 straight from the server completed.
@@ -111,7 +111,7 @@ The network drops connection attempts to the server's address or port. Hole says
 (connection timed out)" on connect and "No response from the server." on Test. It says the same when the connect fails
 for another reason, such as a firewall on the machine, so check with the commands above before blaming the network.
 
-In November 2026, from an MGTS connection, one server's address stopped answering on every port and protocol tried, while
+In November 2026, from the same MGTS connection in Moscow, one server's address stopped answering on every port and protocol tried, while
 it answered from outside Russia and other addresses at the same provider still answered from that connection.
 Connections opened before the block went on carrying traffic: TCP connections for 23 minutes, until they closed, and two
 UDP flows for more than four hours. Moving the service to another address at the same provider restored it.

@@ -31,8 +31,8 @@ file: dns-lookup-path.svg
 </div>
 ```
 
-Hole points the operating system's DNS at the resolver addresses in its settings. Public resolver addresses, such as the defaults, fall in the halves of
-the address space that [the routes](tun.md#two-routes-per-address-family) send into the TUN device, so the
+Hole points the operating system's DNS at the resolver addresses in its settings. Public resolver addresses, such as the defaults, fall in
+the address space that [the routes](tun.md#routes-into-the-tunnel) send into the TUN device, so the
 lookup arrives at the bridge. With the forwarder on (the default), a UDP packet to port 53 always goes to it, whatever the [filter](tun.md#from-packets-to-connections) rules
 say. This holds for any destination, not only the configured resolvers, so an application that hard-codes its
 own resolver is answered by the forwarder too, and a rule that blocks that resolver does not stop the answer.

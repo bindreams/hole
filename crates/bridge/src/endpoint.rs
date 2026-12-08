@@ -30,7 +30,7 @@ pub mod mock;
 pub mod socks5;
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use async_trait::async_trait;
 use tun_engine::{TcpFlow, UdpFlow};
@@ -42,13 +42,13 @@ pub use socks5::Socks5Endpoint;
 /// A flow-carrying mechanism. Implementations take ownership of a flow
 /// and drive it to completion at `dst`.
 ///
-/// Capability accessors ([`supports_udp`], [`supports_ipv6_dst`]) MUST be
+/// Capability accessors ([`supports_udp`], [`supports_dst_family`]) MUST be
 /// pure functions of `&self` and stable for the endpoint's lifetime. The
 /// router's cascade caches on these values; a runtime-varying capability
 /// would silently leak flows past the cascade's drop gates.
 ///
 /// [`supports_udp`]: Endpoint::supports_udp
-/// [`supports_ipv6_dst`]: Endpoint::supports_ipv6_dst
+/// [`supports_dst_family`]: Endpoint::supports_dst_family
 #[async_trait]
 pub trait Endpoint: Send + Sync {
     /// Carry a TCP flow to `dst`. Returns when either end closes the
@@ -64,14 +64,14 @@ pub trait Endpoint: Send + Sync {
     /// dropped, not cascaded.
     fn supports_udp(&self) -> bool;
 
-    /// Whether this endpoint can reach an IPv6 destination. For
-    /// `InterfaceEndpoint` this reflects whether the bound NIC has IPv6
-    /// connectivity; for `Socks5Endpoint` it is always `true` because
-    /// SOCKS5 carries IPv6 addresses via ATYP.
-    fn supports_ipv6_dst(&self) -> bool;
+    /// Whether this endpoint can reach a destination of `dst`'s address
+    /// family. For `InterfaceEndpoint` this is whether it has an upstream
+    /// interface of that family; for `Socks5Endpoint` it is always `true`
+    /// because SOCKS5 carries either family via ATYP.
+    fn supports_dst_family(&self, dst: IpAddr) -> bool;
 
     /// Short diagnostic label (e.g. `"socks5(ex-ray)"`,
-    /// `"interface(#5)"`). Backed by the endpoint's own storage — no
+    /// `"interface(v4 #5, v6 none)"`). Backed by the endpoint's own storage — no
     /// allocation per call.
     fn name(&self) -> &str;
 

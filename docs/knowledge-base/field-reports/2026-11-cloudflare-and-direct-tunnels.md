@@ -1,6 +1,6 @@
 # Tunnels through Cloudflare compared with direct tunnels
 
-In November 2026 six tunnels to one server were probed from a residential MGTS connection every five minutes for 42
+In November 2026 six tunnels to one server were probed every five minutes from a home connection in Moscow, Russia, through the provider {term}`MGTS`, for 42
 hours. The two tunnels that went straight to the server passed every probe. The four that went through Cloudflare did
 not work as tunnels: with {term}`ECH` almost no connection carried anything, and without it a connection carried its
 first exchange and then stalled. The block on TLS handshakes to the server's provider, seen from the same connection in
@@ -12,7 +12,7 @@ first exchange and then stalled. The block on TLS handshakes to the server's pro
 :Client: The project's test machine in Russia (the client of the June 2026 report), Windows 11. Hole was not used: the
 tunnels were `sslocal` from shadowsocks-rust 1.25.0 with {term}`ex-ray` 0.3.1 and {term}`galoshes` 0.4.1, each
 listening on a local port.
-:Client network: MGTS, residential
+:Client network: {term}`MGTS`, a home connection in Moscow, Russia
 :Server: Shadowsocks with ex-ray and with galoshes, behind a web server with TLS, hosted at LeaseWeb within
 85.17.0.0/16. It answered under two names: one pointing straight at it, one proxied by Cloudflare with ECH on.
 :Tunnels: ex-ray and galoshes, each three ways: straight to the server, through Cloudflare with `ech=auto`, and through

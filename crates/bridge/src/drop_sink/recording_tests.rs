@@ -31,7 +31,7 @@ fn a_recording_drop_sink_reports_each_reason_with_its_fields() {
     sink.rule_block_udp(3, udp_dst);
     sink.udp_proxy_unavailable(4, privacy_dst, Some("v2ray-plugin"));
     sink.udp_proxy_unavailable(5, privacy_dst, None);
-    sink.ipv6_bypass_unreachable(6, v6_dst, "tcp");
+    sink.bypass_unreachable(6, v6_dst, "tcp");
 
     // Rendezvous: each record was sent before its `sink.*` call returned,
     // so the six reads below are ordered after all six sends.
@@ -63,7 +63,7 @@ fn a_recording_drop_sink_reports_each_reason_with_its_fields() {
                 dst: privacy_dst,
                 plugin: None,
             },
-            Dropped::Ipv6BypassUnreachable {
+            Dropped::BypassUnreachable {
                 rule_index: 6,
                 dst: v6_dst,
                 l4: "tcp",

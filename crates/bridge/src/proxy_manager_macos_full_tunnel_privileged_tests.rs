@@ -60,6 +60,7 @@
 #![cfg(target_os = "macos")]
 #![allow(clippy::disallowed_methods)] // attended test: bare-name host tools
 
+use std::net::IpAddr;
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -70,10 +71,13 @@ use crate::test_support::dist_harness::DistHarness;
 use crate::test_support::port_alloc::allocate_ephemeral_port;
 use crate::test_support::rt;
 use crate::test_support::skuld_fixtures::*;
+use crate::test_support::split_routes::{split_routes_held, utun_address_held, SPLIT_HIGH_PROBE, SPLIT_LOW_PROBE};
 use hole_common::config::{DnsConfig, ServerEntry};
 use hole_common::protocol::{BridgeRequest, BridgeResponse, ProxyConfig, TunnelMode};
 use hole_test_observability::egress;
-use tun_engine::test_utils::{held_covers, nameservers, resolver_set, DnsConfigNotify, NETWORK_CONTROL};
+use tun_engine::test_utils::{
+    held_covers, lookup_route, nameservers, resolver_set, DnsConfigNotify, RouteLookup, NETWORK_CONTROL,
+};
 use util::port_alloc::Protocols;
 
 fn budget(secs: u64) -> Instant {
@@ -94,48 +98,6 @@ fn scutil_dns() -> String {
 /// from the kernel's lookup and attributed to Hole by the `utun` carrying `TUN_SUBNET`'s address.
 fn held_state(state_dir: &Path) -> Option<String> {
     held_covers(state_dir).or_else(split_routes_held)
-}
-
-/// A split route that cannot be read counts as held, with the cause: left-behind routes starve the
-/// control, so reading "nothing held" off a failed read would wait out a defect as a network loss.
-fn split_routes_held() -> Option<String> {
-    [SPLIT_LOW_PROBE, SPLIT_HIGH_PROBE].into_iter().find_map(|dest| {
-        split_route_held(dest)
-            .unwrap_or_else(|why| Some(format!("the split route covering {dest} could not be read: {why}")))
-    })
-}
-
-fn split_route_held(dest: &str) -> Result<Option<String>, String> {
-    let tun_addr = TUN_SUBNET.split('/').next().expect("TUN_SUBNET has an address part");
-    let Some(iface) = route_lookup(dest)? else {
-        return Ok(None);
-    };
-    if !iface.starts_with("utun") || !utun_address_held(&iface, tun_addr)? {
-        return Ok(None);
-    }
-    Ok(Some(format!(
-        "the split route covering {dest}, through Hole's TUN {iface}"
-    )))
-}
-
-/// Whether `iface` currently holds `addr`, per `ifconfig <iface>`; `Err` when `ifconfig` could not answer.
-fn utun_address_held(iface: &str, addr: &str) -> Result<bool, String> {
-    let output = Command::new("ifconfig")
-        .arg(iface)
-        .output()
-        .map_err(|e| format!("ifconfig {iface} could not be spawned: {e}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "ifconfig {iface} exited with {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).lines().any(|line| {
-        // `ifconfig` prints e.g. "	inet 10.255.0.1 netmask 0xffffff00 ..."
-        let mut fields = line.split_whitespace();
-        fields.next() == Some("inet") && fields.next() == Some(addr)
-    }))
 }
 
 /// [`utun_address_held`] for a caller with no way to continue without the answer.
@@ -177,62 +139,28 @@ fn netstat_inet() -> String {
         .unwrap_or_else(|e| format!("HARNESS: failed to spawn netstat -rn -f inet: {e}"))
 }
 
-/// Ordinary addresses inside each IPv4 split, for [`route_get_interface`].
-/// Deliberately not the `0.0.0.0` / `128.0.0.0` base addresses — see that
-/// function's doc for why the base address answers the wrong question.
-const SPLIT_LOW_PROBE: &str = "1.2.3.4";
-const SPLIT_HIGH_PROBE: &str = "200.1.2.3";
-
-/// The interface the kernel's own longest-prefix-match lookup picks for
-/// `dest`, per `route -n get <dest>` — a real routing-table read, not a
-/// rendering of one. Chosen over parsing `netstat -rn -f inet`'s destination
-/// column because that column's format is not the production route strings:
-/// macOS's netstat elides trailing zero octets (`128.0.0.0/1` prints as
-/// `128.0/1`), so matching it verbatim against `tun_engine::routing`'s own
-/// `"128.0.0.0/1"` literal is brittle, and swapping in the abbreviated form
-/// would only be brittle in the other direction — it would break on the next
-/// rendering variation instead of this one. `route -n get` sidesteps table
-/// formatting entirely by asking the kernel a real question ("what would you
-/// route this destination through") whose answer needs no un-abbreviating.
+/// The interface the kernel's own longest-prefix-match lookup picks for `dest`, per `route -n get` ([`lookup_route`]),
+/// or `None` when no route covers it: a real routing-table read, not a rendering of one. Chosen over parsing
+/// `netstat -rn -f inet`'s destination column because that column's format is not the production route strings:
+/// macOS's netstat elides trailing zero octets (`128.0.0.0/1` prints as `128.0/1`), so matching it verbatim against
+/// the prefixes `tun_engine::routing` installs is brittle. `route -n get` asks the kernel directly and needs no
+/// un-abbreviating.
 ///
-/// `dest` must be an ordinary address *inside* a split — never the split's
-/// own base address. macOS treats `route get 0.0.0.0` as a request for the
-/// default route and answers with the physical interface even while
-/// `0.0.0.0/1` is installed and winning for every real address in that
-/// half, so probing the base address asks the wrong question and reports a
-/// working tunnel as broken. Any ordinary member of the /1 block outranks
-/// the machine's default route (`0.0.0.0/0`) by longest-prefix match once
-/// the split is installed; when the split is absent (before Start, after
-/// Stop) the lookup answers with whatever route already covers it
-/// (typically the default), which the caller asserts differs from the TUN
-/// interface.
-fn route_get_interface(dest: &str) -> Option<String> {
-    route_lookup(dest).unwrap_or_else(|why| panic!("HARNESS: {why}"))
-}
-
-/// [`route_get_interface`], with `Err` when `route(8)` could not answer. It exits 0 for a present and an
-/// absent destination alike, so presence is its stdout's `interface:` line and absence its stderr's
-/// `not in table` (as `tun_engine`'s own `prefix_route` reads it); anything else is no answer.
-fn route_lookup(dest: &str) -> Result<Option<String>, String> {
-    let output = Command::new("route")
-        .args(["-n", "get", dest])
-        .output()
-        .map_err(|e| format!("route -n get {dest} could not be spawned: {e}"))?;
-    if let Some(iface) = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("interface: "))
-    {
-        return Ok(Some(iface.to_owned()));
+/// `dest` must be an ordinary address *inside* a split. macOS treats
+/// `route get 0.0.0.0` as a request for the default route, and no split holds
+/// `0.0.0.0/8` (see `tun_engine::routing::split`), so probing it asks the
+/// wrong question and reports a working tunnel as broken. Any address inside
+/// a split outranks the machine's default route (`0.0.0.0/0`) by
+/// longest-prefix match once the split is installed; when the split is absent
+/// (before Start, after Stop) the lookup answers with whatever route already
+/// covers it (typically the default), which the caller asserts differs from
+/// the TUN interface.
+fn route_get_interface(dest: IpAddr) -> Option<String> {
+    match lookup_route(dest, None) {
+        RouteLookup::Interface(iface) => Some(iface),
+        RouteLookup::NotInTable(_) => None,
+        RouteLookup::Unreadable(why) => panic!("HARNESS: {why}"),
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if stderr.contains("not in table") {
-        return Ok(None);
-    }
-    Err(format!(
-        "route -n get {dest} reported neither an interface nor a confirmed absence (exit {}): {}",
-        output.status,
-        stderr.trim()
-    ))
 }
 
 // Config ==============================================================================================================
@@ -256,7 +184,7 @@ fn entry_from(ss: &SsServerHandle) -> ServerEntry {
 /// Starts a real Full-mode session with DNS enabled
 /// through the production `hole bridge run` subprocess, then asserts three
 /// facts read from the OS, not from our return values: a live `utun` the OS
-/// did not have before; the two IPv4 split routes (`0.0.0.0/1`, `128.0.0.0/1`)
+/// did not have before; the IPv4 split routes covering two probe addresses
 /// leaving via that interface; and the configured resolver present in the
 /// OS's own derived DNS configuration. Stops, then asserts all three are
 /// gone and the machine's `nameserver[…]` set is back to its pre-start
@@ -345,11 +273,11 @@ async fn run_macos_full_tunnel_os_state_e2e(dist: &Path, ss: &SsServerHandle) {
     };
     println!("[macos_full_tunnel] new utun after Start: {iface}");
 
-    // (b) the two IPv4 split routes leaving via that interface. Read via
-    // `route -n get` on an ordinary address INSIDE each split — never the
-    // split's base address, which macOS answers from the default route (see
-    // `route_get_interface`'s doc) — not by parsing the table `netstat_inet`
-    // below prints for diagnostic context only.
+    // (b) the IPv4 split routes covering two probe addresses leaving via
+    // that interface. Read via `route -n get` on an ordinary address INSIDE
+    // each split — never the split's base address, which macOS answers from
+    // the default route (see `route_get_interface`'s doc) — not by parsing
+    // the table `netstat_inet` below prints for diagnostic context only.
     let low_half = route_get_interface(SPLIT_LOW_PROBE);
     let high_half = route_get_interface(SPLIT_HIGH_PROBE);
     println!(

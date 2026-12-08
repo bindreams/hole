@@ -20,8 +20,8 @@ pub(super) enum DropReason {
     /// `FilterAction::Proxy` + an ICMP query, which no plugin carries.
     /// Refused, never bypassed, for the same reason as `UdpProxyUnavailable`.
     IcmpProxyUnavailable { rule_index: u32 },
-    /// `FilterAction::Bypass` + IPv6 destination + upstream has no IPv6.
-    Ipv6BypassUnreachable { rule_index: u32 },
+    /// `FilterAction::Bypass` + no upstream interface of the destination's address family.
+    BypassUnreachable { rule_index: u32 },
 }
 
 impl DropReason {
@@ -30,7 +30,7 @@ impl DropReason {
         match self {
             DropReason::RuleBlock { .. } => Refusal::AdministrativelyProhibited,
             DropReason::IcmpProxyUnavailable { .. } => Refusal::CannotCarry,
-            DropReason::Ipv6BypassUnreachable { .. } => Refusal::NoRoute,
+            DropReason::BypassUnreachable { .. } => Refusal::NoRoute,
             DropReason::UdpProxyUnavailable { .. } => {
                 debug_assert!(false, "UdpProxyUnavailable produced for an ICMP query");
                 Refusal::CannotCarry
@@ -70,8 +70,8 @@ impl DropReason {
             (DropReason::IcmpProxyUnavailable { .. }, L4Proto::Udp) => {
                 debug_assert!(false, "IcmpProxyUnavailable produced for a UDP flow");
             }
-            (DropReason::Ipv6BypassUnreachable { rule_index }, l4) => {
-                drops.ipv6_bypass_unreachable(rule_index, dst, l4.label());
+            (DropReason::BypassUnreachable { rule_index }, l4) => {
+                drops.bypass_unreachable(rule_index, dst, l4.label());
             }
         }
     }

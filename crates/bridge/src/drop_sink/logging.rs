@@ -3,9 +3,9 @@
 //!
 //! Two rate limits, of different cardinality: a per-`(rule_index, dst)`
 //! window from [`BlockLog`] covers every reason and every failed bypass ICMP
-//! query (an ICMP query's `dst` at port 0), and a one-shot flag covers the
-//! IPv6-unreachable `warn!`, which describes the upstream interface rather
-//! than any one flow.
+//! query (an ICMP query's `dst` at port 0), and a one-shot flag per address
+//! family covers the bypass-unreachable `warn!`, which describes the upstream
+//! interface rather than any one flow.
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -22,8 +22,9 @@ pub struct LoggingDropSink {
     /// Rate-limited warn/info dedup, keyed on (rule_index, dst). A
     /// `std::sync::Mutex` is enough: it is never held across an `.await`.
     block_log: Mutex<BlockLog>,
-    /// One-time flag for the IPv6-unreachable warn — different cardinality
-    /// from block_log (infrastructure-level, not per-flow).
+    /// One-time flags for the bypass-unreachable warn, per address family —
+    /// different cardinality from block_log (infrastructure-level, not per-flow).
+    ipv4_unreachable_warned: AtomicBool,
     ipv6_unreachable_warned: AtomicBool,
 }
 
@@ -31,6 +32,7 @@ impl LoggingDropSink {
     pub fn new() -> Self {
         Self {
             block_log: Mutex::new(BlockLog::new()),
+            ipv4_unreachable_warned: AtomicBool::new(false),
             ipv6_unreachable_warned: AtomicBool::new(false),
         }
     }
@@ -110,13 +112,17 @@ impl DropSink for LoggingDropSink {
         }
     }
 
-    fn ipv6_bypass_unreachable(&self, rule_index: u32, dst: SocketAddr, l4: &'static str) {
-        if !self.ipv6_unreachable_warned.swap(true, Ordering::Relaxed) {
-            warn!("IPv6 bypass unreachable; upstream interface has no IPv6 connectivity");
+    fn bypass_unreachable(&self, rule_index: u32, dst: SocketAddr, l4: &'static str) {
+        let (warned, family) = match dst {
+            SocketAddr::V4(_) => (&self.ipv4_unreachable_warned, "IPv4"),
+            SocketAddr::V6(_) => (&self.ipv6_unreachable_warned, "IPv6"),
+        };
+        if !warned.swap(true, Ordering::Relaxed) {
+            warn!("{family} bypass unreachable; upstream interface has no {family} connectivity");
         }
         let should_log = self.block_log.lock().unwrap().should_log(rule_index, dst);
         if should_log {
-            info!(%dst, l4, "bypass dropped: IPv6 destination without upstream IPv6");
+            info!(%dst, l4, "bypass dropped: {family} destination without upstream {family}");
         }
     }
 }

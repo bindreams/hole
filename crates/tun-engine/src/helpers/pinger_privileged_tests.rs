@@ -29,13 +29,12 @@ use super::BypassPinger;
 use crate::device::{Assigned, Device, TunName};
 use crate::engine::icmp::{build_icmp_error, build_reply, classify_icmp, IcmpInbound};
 use crate::engine::{IcmpAnswer, IcmpQuery, QueryKind, RemoteError};
+use crate::routing::split_prefixes;
 use crate::test_utils::OwnedRoute;
 use crate::{GLOBAL_NET_STATE, TUN};
 
 /// TEST-NET-1 (RFC 5737): routed by the default route, answered by no one.
 const OFF_BOX: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
-/// The split routes the bridge installs into the TUN for IPv4.
-const SPLIT_ROUTES_V4: [&str; 2] = ["0.0.0.0/1", "128.0.0.0/1"];
 /// The TTL and hop limit the queries leave with: neither OS's default, so the frame shows the pinger set it.
 const QUERY_TTL: u8 = 33;
 /// The external-event exception: the kernel may never write a sent query into the TUN.
@@ -138,6 +137,22 @@ fn open_tun(
     }
     let alias = device.identity().alias().to_string();
     (device.into_inner().0, alias)
+}
+
+/// The IPv4 routes the bridge installs into the TUN on this platform, added through `alias`; asserts that the one
+/// covering [`OFF_BOX`] wins its lookup.
+fn add_split_routes_v4(alias: &str) -> Vec<OwnedRoute> {
+    let prefixes: Vec<_> = split_prefixes().iter().filter(|prefix| !prefix.is_ipv6()).collect();
+    let routes: Vec<_> = prefixes
+        .iter()
+        .map(|prefix| OwnedRoute::add(&prefix.to_string(), alias, None))
+        .collect();
+    let covering = prefixes
+        .iter()
+        .position(|prefix| prefix.net().contains(&IpAddr::V4(OFF_BOX)))
+        .expect("the IPv4 splits cover every routable address");
+    routes[covering].assert_wins_for(OFF_BOX.into());
+    routes
 }
 
 // A real interface, both ways =========================================================================================
@@ -359,8 +374,7 @@ fn windows_leaves_by_the_upstream_nic(engage_cover: bool) {
     let gateway = crate::gateway::get_default_gateway_info().expect("HARNESS: the default gateway");
     let _remove_adapter = RemoveAdapter("pinger-test-tun");
     let (tun, alias) = open_tun(&rt, "pinger-test-tun", "10.255.239.1/24", None);
-    let routes = SPLIT_ROUTES_V4.map(|prefix| OwnedRoute::add(prefix, &alias, None));
-    routes[1].assert_wins_for(OFF_BOX.into());
+    let _routes = add_split_routes_v4(&alias);
 
     let escape = engage_cover.then(|| {
         EscapeGuard::with_temp_dir(&RecordSpec {
@@ -461,9 +475,10 @@ fn bypass_query_leaves_by_the_upstream_interface() {
     let rt = runtime();
     // Read before the split routes shadow the default route.
     let gateway = crate::gateway::get_default_gateway_info().expect("HARNESS: the default gateway");
+    // A default route scoped to the interface would answer the bound socket's lookup before the splits are consulted.
+    let hidden = crate::test_utils::hide_scoped_defaults(&gateway.interface_name);
     let (_tun, alias) = open_tun(&rt, "pinger-test-tun", "10.255.239.1/24", None);
-    let routes = SPLIT_ROUTES_V4.map(|prefix| OwnedRoute::add(prefix, &alias, None));
-    routes[1].assert_wins_for(OFF_BOX.into());
+    let routes = add_split_routes_v4(&alias);
 
     let mut tcpdump = Tcpdump(
         Command::new("tcpdump")
@@ -511,9 +526,15 @@ fn bypass_query_leaves_by_the_upstream_interface() {
             Err(_) => break false,
         }
     };
+    let still_hidden = hidden.assert_still_hidden(OFF_BOX.into());
     drop(tcpdump);
     drop(routes);
+    drop(hidden);
     cancel.cancel();
+
+    if let Err(why) = still_hidden {
+        panic!("{why}");
+    }
 
     assert!(
         sent.expect("the echo must be sent"),

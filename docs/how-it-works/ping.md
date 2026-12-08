@@ -10,7 +10,7 @@ the tunnel's gateway `10.255.0.2`, and sends a ping out for real only when a **B
 
 While Hole is connected, a ping goes into the tunnel like any other traffic, unless a more specific route sends it
 elsewhere. Your server's own address is one: it is routed around the tunnel
-([two routes per address family](tun.md#two-routes-per-address-family)), so its pings leave by the real network.
+([Routes into the tunnel](tun.md#routes-into-the-tunnel)), so its pings leave by the real network.
 
 A {term}`filter` then decides for each pinged address, and everything is proxied unless a rule says otherwise. A ping
 carries no name, so only **exactly** rules written with an IP address and **subnet** rules can match it. **with

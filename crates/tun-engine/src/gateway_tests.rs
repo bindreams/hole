@@ -16,6 +16,152 @@ fn get_default_gateway_info_returns_valid_result() {
     let _ = info.ipv6_available;
 }
 
+// BypassUpstream ======================================================================================================
+
+#[skuld::test]
+fn a_bypass_flow_leaves_by_the_interface_of_its_own_family() {
+    let both = BypassUpstream {
+        ipv4_index: Some(11),
+        ipv6_index: Some(22),
+    };
+    let ipv4_only = BypassUpstream {
+        ipv4_index: Some(11),
+        ipv6_index: None,
+    };
+    let ipv6_only = BypassUpstream {
+        ipv4_index: None,
+        ipv6_index: Some(22),
+    };
+    let to_ipv4 = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1));
+    let to_ipv6 = IpAddr::V6("2001:db8::1".parse().unwrap());
+
+    assert_eq!(both.interface_for(to_ipv4), Some(11));
+    assert_eq!(both.interface_for(to_ipv6), Some(22));
+    assert_eq!(ipv4_only.interface_for(to_ipv4), Some(11));
+    assert_eq!(
+        ipv4_only.interface_for(to_ipv6),
+        None,
+        "no IPv6 upstream: no IPv6 Bypass"
+    );
+    assert_eq!(ipv6_only.interface_for(to_ipv6), Some(22));
+    assert_eq!(
+        ipv6_only.interface_for(to_ipv4),
+        None,
+        "no IPv4 upstream: no IPv4 Bypass"
+    );
+}
+
+/// A family's default interface is kept only where that family's probe passes on it; no route, or a failed read,
+/// passes through without a probe.
+#[skuld::test]
+fn a_default_interface_is_kept_only_where_its_family_is_reached() {
+    // (IPv4 probe passes, IPv6 probe passes) -> (IPv4 default, IPv6 default)
+    let cases = [
+        ((true, true), (Some(4), Some(6))),
+        ((false, true), (None, Some(6))),
+        ((true, false), (Some(4), None)),
+        ((false, false), (None, None)),
+    ];
+    for ((reaches_ipv4, reaches_ipv6), expected) in cases {
+        let found = reachable_defaults(
+            Ok(Some(4)),
+            Ok(Some(6)),
+            |index| {
+                assert_eq!(index, 4, "the IPv4 probe runs on the IPv4 default");
+                reaches_ipv4
+            },
+            |index| {
+                assert_eq!(index, 6, "the IPv6 probe runs on the IPv6 default");
+                reaches_ipv6
+            },
+        );
+        assert_eq!(
+            (found.ipv4.unwrap(), found.ipv6.unwrap()),
+            expected,
+            "IPv4 probe passes: {reaches_ipv4}, IPv6 probe passes: {reaches_ipv6}"
+        );
+    }
+
+    let unprobed = |_: u32| -> bool { panic!("no interface to probe") };
+    let none = reachable_defaults(Ok(None), Ok(None), unprobed, unprobed);
+    assert_eq!((none.ipv4.unwrap(), none.ipv6.unwrap()), (None, None));
+    let failed = reachable_defaults(
+        Err(GatewayError::NoDefaultRoute),
+        Err(GatewayError::NoDefaultRoute),
+        unprobed,
+        unprobed,
+    );
+    assert!(matches!(failed.ipv4, Err(GatewayError::NoDefaultRoute)), "{failed:?}");
+    assert!(matches!(failed.ipv6, Err(GatewayError::NoDefaultRoute)), "{failed:?}");
+}
+
+/// On Windows each family's default interface is read from the routing table, and named only when it reaches the
+/// family; `server_route` names none of them.
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn windows_default_interfaces_are_the_routing_tables_defaults() {
+    let unrelated = GatewayInfo {
+        gateway_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
+        next_hop: NextHop::Via(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
+        interface_name: "not-an-adapter".into(),
+        interface_index: u32::MAX,
+        ipv4_available: true,
+        ipv6_available: true,
+    };
+
+    let found = default_interfaces(&unrelated);
+
+    let ipv4 = found
+        .ipv4
+        .expect("HARNESS: this test needs an IPv4 default route, which every CI runner has");
+    assert!(
+        ipv4.is_some(),
+        "HARNESS: this test needs an IPv4 default route that reaches IPv4, as every CI runner's does"
+    );
+    // The two reads agree unless the host's default route changes between them.
+    let route = get_default_gateway_info().expect("HARNESS: the IPv4 default route, read again");
+    assert_eq!(
+        ipv4,
+        Some(route.interface_index),
+        "the IPv4 default is the routing table's"
+    );
+    match found.ipv6 {
+        Ok(None) => {}
+        Ok(Some(index)) => assert!(probe_ipv6(index), "IPv6 default #{index} fails the IPv6 probe"),
+        Err(e) => panic!("the IPv6 default lookup failed: {e:?}"),
+    }
+}
+
+/// On macOS the default interfaces are the server route's own, not a second `default-net` read.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn macos_default_interfaces_are_the_server_routes() {
+    let route = |ipv4_available, ipv6_available| GatewayInfo {
+        gateway_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
+        next_hop: NextHop::Via(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))),
+        interface_name: "en7".into(),
+        interface_index: 7,
+        ipv4_available,
+        ipv6_available,
+    };
+
+    // (reaches IPv4, reaches IPv6) -> (IPv4 default, IPv6 default)
+    let cases = [
+        ((true, true), (Some(7), Some(7))),
+        ((true, false), (Some(7), None)),
+        ((false, true), (None, Some(7))),
+        ((false, false), (None, None)),
+    ];
+    for ((ipv4_available, ipv6_available), expected) in cases {
+        let found = default_interfaces(&route(ipv4_available, ipv6_available));
+        assert_eq!(
+            (found.ipv4.unwrap(), found.ipv6.unwrap()),
+            expected,
+            "reaches IPv4: {ipv4_available}, IPv6: {ipv6_available}"
+        );
+    }
+}
+
 // tun_ipv6_available probes the TUN's OWN interface, not upstream =====================================================
 
 #[skuld::test]
@@ -33,6 +179,26 @@ fn tun_ipv6_available_is_false_when_the_adapter_cannot_be_resolved() {
     // `false` is the safe default (the IPv6 route commands stop being fatal for
     // the runner, and are never skipped; see `SetupCommand`).
     assert!(!tun_ipv6_available("definitely-not-a-real-adapter-xyz"));
+}
+
+/// The interface of the route to `127.0.0.1`.
+#[cfg(target_os = "windows")]
+fn loopback_index() -> u32 {
+    platform::best_route_interface(IpAddr::V4(Ipv4Addr::LOCALHOST))
+        .expect("HARNESS: the route to 127.0.0.1")
+        .expect("HARNESS: a route to 127.0.0.1")
+}
+
+#[cfg(target_os = "macos")]
+fn loopback_index() -> u32 {
+    interface_index_by_name("lo0").expect("HARNESS: lo0's index")
+}
+
+/// Loopback holds no route off the box, so the IPv4 probe fails there: the route to a loopback server never stands in
+/// for the IPv4 default.
+#[skuld::test]
+fn probe_ipv4_fails_on_the_loopback_interface() {
+    assert!(!probe_ipv4(loopback_index()));
 }
 
 #[skuld::test]
@@ -58,7 +224,7 @@ fn hop(next_hop: IpAddr) -> RouteHop {
 
 #[skuld::test]
 fn classify_hop_maps_no_route_to_no_default_route() {
-    let err = classify_hop(None, false).expect_err("no route must be an error");
+    let err = classify_hop(None, false, false).expect_err("no route must be an error");
     assert!(matches!(err, GatewayError::NoDefaultRoute), "got {err:?}");
 }
 
@@ -69,13 +235,15 @@ fn classify_hop_maps_no_route_to_no_default_route() {
 /// this exists for.
 #[skuld::test]
 fn an_on_link_default_classifies_as_on_link_not_an_error() {
-    let info = classify_hop(Some(hop(IpAddr::V4(Ipv4Addr::UNSPECIFIED))), false).expect("on-link must not be refused");
+    let info =
+        classify_hop(Some(hop(IpAddr::V4(Ipv4Addr::UNSPECIFIED))), false, false).expect("on-link must not be refused");
     assert_eq!(info.next_hop, NextHop::OnLink);
 }
 
 #[skuld::test]
 fn an_on_link_ipv6_default_classifies_as_on_link() {
-    let info = classify_hop(Some(hop(IpAddr::V6(Ipv6Addr::UNSPECIFIED))), false).expect("on-link must not be refused");
+    let info =
+        classify_hop(Some(hop(IpAddr::V6(Ipv6Addr::UNSPECIFIED))), false, false).expect("on-link must not be refused");
     assert_eq!(info.next_hop, NextHop::OnLink);
 }
 
@@ -85,14 +253,14 @@ fn an_on_link_ipv6_default_classifies_as_on_link() {
 #[skuld::test]
 fn a_gateway_default_still_classifies_as_via() {
     let gateway = IpAddr::V4(Ipv4Addr::new(192, 168, 0, 1));
-    let info = classify_hop(Some(hop(gateway)), false).expect("a real next hop is usable");
+    let info = classify_hop(Some(hop(gateway)), false, false).expect("a real next hop is usable");
     assert_eq!(info.next_hop, NextHop::Via(gateway));
 }
 
 #[skuld::test]
 fn a_gateway_ipv6_default_classifies_as_via() {
     let gateway: IpAddr = "2001:db8::1".parse().unwrap();
-    let info = classify_hop(Some(hop(gateway)), false).expect("a real next hop is usable");
+    let info = classify_hop(Some(hop(gateway)), false, false).expect("a real next hop is usable");
     assert_eq!(info.next_hop, NextHop::Via(gateway));
 }
 
@@ -103,7 +271,7 @@ fn classify_hop_maps_empty_alias_to_interface_name_unavailable() {
         interface_index: 7,
         interface_alias: String::new(),
     };
-    let err = classify_hop(Some(nameless), false).expect_err("an unnamed adapter must be refused");
+    let err = classify_hop(Some(nameless), false, false).expect_err("an unnamed adapter must be refused");
     assert!(
         matches!(err, GatewayError::InterfaceNameUnavailable { interface_index: 7, .. }),
         "got {err:?}"
@@ -113,11 +281,12 @@ fn classify_hop_maps_empty_alias_to_interface_name_unavailable() {
 #[skuld::test]
 fn classify_hop_accepts_a_real_next_hop() {
     let gateway = IpAddr::V4(Ipv4Addr::new(192, 168, 0, 1));
-    let info = classify_hop(Some(hop(gateway)), true).expect("a real next hop is usable");
+    let info = classify_hop(Some(hop(gateway)), false, true).expect("a real next hop is usable");
     assert_eq!(info.gateway_ip, gateway);
     assert_eq!(info.next_hop, NextHop::Via(gateway));
     assert_eq!(info.interface_name, "ProtonVPN TUN");
     assert_eq!(info.interface_index, 42);
+    assert!(!info.ipv4_available);
     assert!(info.ipv6_available);
 }
 
@@ -130,7 +299,7 @@ fn classify_hop_accepts_a_real_next_hop() {
 
 #[skuld::test]
 fn reject_macos_on_link_refuses_on_link_as_no_default_route() {
-    let info = classify_hop(Some(hop(IpAddr::V4(Ipv4Addr::UNSPECIFIED))), false).unwrap();
+    let info = classify_hop(Some(hop(IpAddr::V4(Ipv4Addr::UNSPECIFIED))), false, false).unwrap();
     let err = reject_macos_on_link(info).expect_err("macOS must still refuse on-link");
     assert!(matches!(err, GatewayError::NoDefaultRoute), "got {err:?}");
 }
@@ -138,7 +307,7 @@ fn reject_macos_on_link_refuses_on_link_as_no_default_route() {
 #[skuld::test]
 fn reject_macos_on_link_passes_a_real_gateway_through_unchanged() {
     let gateway = IpAddr::V4(Ipv4Addr::new(192, 168, 0, 1));
-    let info = classify_hop(Some(hop(gateway)), true).unwrap();
+    let info = classify_hop(Some(hop(gateway)), true, true).unwrap();
     let passed = reject_macos_on_link(info.clone()).expect("a real gateway must not be refused");
     assert_eq!(passed, info);
 }

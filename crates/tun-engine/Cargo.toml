@@ -38,6 +38,7 @@ util = { path = "../util" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
+ipnet = { version = "2", features = ["serde"] }
 tracing = "0.1"
 default-net = "0.22"
 socket2 = "0.6"
@@ -48,8 +49,8 @@ tokio-util = "0.7"
 tokio-socks = "0.5"
 async-trait = "0.1"
 arc-swap = "1"
-# The bypass pinger's identifiers and node information nonces; also `test_utils::pktmon`'s nonces. Same pin as
-# `hole-bridge`.
+# The bypass pinger's identifiers and node information nonces; also `test_utils::pktmon`'s nonces and
+# `test_utils::exchange`'s QUIC connection IDs. Same pin as `hole-bridge`.
 rand = "0.10"
 # Pinned to the same versions shadowsocks-service 1.24 uses transitively
 # (via tun-0.8.6) so cargo deduplicates the crates.

@@ -42,7 +42,7 @@ use hole_common::logging::redact_arm::{ip_family, ip_scope, server_kind, token_f
 use hole_common::protocol::{ProxyConfig, TunnelMode};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
-use tun_engine::gateway::GatewayInfo;
+use tun_engine::gateway::{BypassUpstream, DefaultInterfaces, GatewayInfo};
 use tun_engine::routing::failclosed::lockdown_state::{self, Intent};
 use tun_engine::routing::failclosed::CoverLock;
 use tun_engine::routing::{CoverGuard, CoverPresence, RoutesInstalled, Routing, SystemRouting};
@@ -131,6 +131,33 @@ fn suppresses_reachability_probe(cover: CoverPresence, transient_pending: bool, 
     cover.is_present() || transient_pending || standing_expected
 }
 
+/// The interfaces Bypass flows leave by: each family's default interface in `found`. A family whose default cannot be
+/// read never fails Start; it falls back to the interface of `server_route`, the route to the server, when that
+/// interface reaches the family (`ipv4_available`, `ipv6_available`), whatever the server's family. Otherwise, as for
+/// loopback under a loopback server, the family has no upstream and its Bypass flows are dropped. A default that was
+/// read and names no interface reaching its family leaves no upstream of that family.
+fn bypass_upstream(found: DefaultInterfaces, server_route: &GatewayInfo) -> BypassUpstream {
+    let ipv4_index = found.ipv4.unwrap_or_else(|e| {
+        let fallback = server_route.ipv4_available.then_some(server_route.interface_index);
+        warn!(
+            error = &e as &dyn std::error::Error,
+            server_route_reaches_ipv4 = fallback.is_some(),
+            "the IPv4 default route cannot be read: IPv4 Bypass flows leave by the route to the server if it reaches IPv4"
+        );
+        fallback
+    });
+    let ipv6_index = found.ipv6.unwrap_or_else(|e| {
+        let fallback = server_route.ipv6_available.then_some(server_route.interface_index);
+        warn!(
+            error = &e as &dyn std::error::Error,
+            server_route_reaches_ipv6 = fallback.is_some(),
+            "the IPv6 default route cannot be read: IPv6 Bypass flows leave by the route to the server if it reaches IPv6"
+        );
+        fallback
+    });
+    BypassUpstream { ipv4_index, ipv6_index }
+}
+
 // State ===============================================================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -148,7 +175,7 @@ struct RunningState<P: Proxy, R: Routing, D: Dns> {
     started_at: Instant,
     /// Whether UDP proxy relay is available (from plugin config).
     udp_proxy_available: bool,
-    /// Whether IPv6 bypass is available (from gateway info).
+    /// Whether IPv6 bypass is available: whether the Bypass upstream has an IPv6 interface.
     ipv6_bypass_available: bool,
     /// Rate window for [`ProxyManager::sample_traffic`]. `None` until the
     /// first sample after start. Lives here so it structurally cannot
@@ -166,7 +193,11 @@ struct RunMeta {
 /// What the tunnel's phases need from the phases before them.
 struct TunnelPlan {
     socks5_port: u16,
-    gw_info: GatewayInfo,
+    /// The route to the server, which the server bypass follows.
+    server_route: GatewayInfo,
+    /// The interfaces Bypass flows leave by; whether it has an IPv6 one decides whether they and the DNS forwarder
+    /// may use IPv6.
+    bypass: BypassUpstream,
     ruleset: crate::filter::rules::RuleSet,
     udp_proxy_available: bool,
 }
@@ -1537,8 +1568,9 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         #[cfg(target_os = "windows")]
         tun_engine::device::wintun::ensure_loaded()?;
 
-        // Query the OS default gateway via the routing provider.
-        let gw_info = routing.default_gateway(server_ip)?;
+        // The route to the server feeds the server bypass; each family's default interface feeds Bypass flows.
+        let server_route = routing.default_gateway(server_ip)?;
+        let bypass = bypass_upstream(routing.default_interfaces(&server_route), &server_route);
 
         // Compile filter rules.
         let ruleset = crate::filter::rules::RuleSet::from_user_rules(&config.filters);
@@ -1601,7 +1633,8 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             plugin,
             TunnelPlan {
                 socks5_port,
-                gw_info,
+                server_route,
+                bypass,
                 ruleset,
                 udp_proxy_available,
             },
@@ -1627,10 +1660,12 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
     ) -> Result<RunMeta, ProxyError> {
         let TunnelPlan {
             socks5_port,
-            gw_info,
+            server_route,
+            bypass,
             ruleset,
             udp_proxy_available,
         } = plan;
+        let ipv6_bypass_available = bypass.ipv6_index.is_some();
 
         // Phase 3: build the in-TUN DNS endpoint + forwarder. Err on the
         // degenerate `dns.enabled && servers.is_empty()` config. Returns the
@@ -1639,7 +1674,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         let (local_dns_endpoint, forwarder) = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(ProxyError::Cancelled),
-            r = build_local_dns(&config.dns, socks5_port, gw_info.ipv6_available, cancel.clone()) => r?,
+            r = build_local_dns(&config.dns, socks5_port, ipv6_bypass_available, cancel.clone()) => r?,
         };
 
         // Phase 4: blocking forwarder self-test gate. Runs synchronously
@@ -1766,8 +1801,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         {
             session.dispatcher = match crate::dispatcher::Dispatcher::new(
                 socks5_port,
-                gw_info.interface_index,
-                gw_info.ipv6_available,
+                bypass,
                 plugin.as_ref().map(|p| p.descriptor().name.to_string()),
                 udp_proxy_available,
                 ruleset,
@@ -1815,14 +1849,10 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             return Err(ProxyError::Cancelled);
         }
         // Install the routes — NOW traffic starts flowing to the TUN.
-        let splits = session.hold_routes(routing.install(&tun_identity, server_ip, &gw_info))?;
+        let splits = session.hold_routes(routing.install(&tun_identity, server_ip, &server_route))?;
         // The families `splits` itself confirmed landed; see `RoutesInstalled::routed_families`.
         let routed = splits.routed_families();
-        info!(
-            ?tun_ipv6,
-            ipv6_upstream = gw_info.ipv6_available,
-            "TUN routes installed"
-        );
+        info!(?tun_ipv6, ?bypass, "TUN routes installed");
 
         // Process image paths for the standing lockdown cover's own
         // App-ID permit (`routing.install_lockdown` below) — see
@@ -1872,7 +1902,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
 
         Ok(RunMeta {
             udp_proxy_available,
-            ipv6_bypass_available: gw_info.ipv6_available,
+            ipv6_bypass_available,
         })
     }
 
@@ -2288,3 +2318,7 @@ mod proxy_manager_macos_full_tunnel_privileged_tests;
 #[cfg(test)]
 #[path = "proxy_manager_listener_e2e_tests.rs"]
 mod proxy_manager_listener_e2e_tests;
+
+#[cfg(test)]
+#[path = "proxy_manager_bypass_rule_e2e_tests.rs"]
+mod proxy_manager_bypass_rule_e2e_tests;

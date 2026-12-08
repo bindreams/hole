@@ -47,7 +47,7 @@ pub enum Dropped {
         dst: IpAddr,
         error: io::ErrorKind,
     },
-    Ipv6BypassUnreachable {
+    BypassUnreachable {
         rule_index: u32,
         dst: SocketAddr,
         l4: &'static str,
@@ -107,10 +107,8 @@ impl DropSink for RecordingDropSink {
         });
     }
 
-    fn ipv6_bypass_unreachable(&self, rule_index: u32, dst: SocketAddr, l4: &'static str) {
-        let _ = self
-            .records
-            .send(Dropped::Ipv6BypassUnreachable { rule_index, dst, l4 });
+    fn bypass_unreachable(&self, rule_index: u32, dst: SocketAddr, l4: &'static str) {
+        let _ = self.records.send(Dropped::BypassUnreachable { rule_index, dst, l4 });
     }
 }
 

@@ -131,13 +131,15 @@ sudo launchctl bootout system/com.hole.bridge
 sudo python3 network-reset.py
 ```
 
-What it does depends on the platform. Both remove Hole's four split routes, restore DNS settings that an older
+What it does depends on the platform. Both remove Hole's split routes, restore DNS settings that an older
 version of Hole recorded, if any, and flush the DNS cache; both need Hole's route record to find the host route that leads to the server, and print how to
 remove that route by hand when the record is missing or unreadable.
 
 - **Windows:** it stops the `HoleBridge` service, ends any bridge process and any `ex-ray` process, and removes Hole's
   network adapter.
 - **macOS:** it ends bridge processes and `ex-ray` processes, and flushes the route table. It does not remove an adapter.
+  It deletes Hole's split routes by prefix alone, so it also removes another program's routes on those prefixes, such as
+  a running sing-box TUN's.
 
 The script does not stop `galoshes`, the other plugin Hole ships, so a `galoshes` process left behind by a crashed
 connection survives it. Restart the computer afterwards. If DNS still looks wrong, run it again with

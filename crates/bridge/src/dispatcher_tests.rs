@@ -28,7 +28,10 @@ pub(crate) fn build_dispatcher_over_cancel<F: Future<Output = ()> + Send + 'stat
     let cancel = CancellationToken::new();
     let router = Arc::new(HoleRouter::new(
         Socks5Endpoint::new(addr, None, false),
-        InterfaceEndpoint::new(0, false),
+        InterfaceEndpoint::new(BypassUpstream {
+            ipv4_index: Some(0),
+            ipv6_index: None,
+        }),
         BypassPinger::new(0, cancel.clone()),
         LoggingDropSink::new(),
         RuleSet::default(),

@@ -226,8 +226,8 @@ impl HoleRouter {
                 L4Proto::Icmp => Dispatch::Drop(DropReason::IcmpProxyUnavailable { rule_index }),
             },
             FilterAction::Bypass => {
-                if dst.is_ipv6() && !self.bypass.supports_ipv6_dst() {
-                    return Dispatch::Drop(DropReason::Ipv6BypassUnreachable { rule_index });
+                if !self.bypass.supports_dst_family(dst.ip()) {
+                    return Dispatch::Drop(DropReason::BypassUnreachable { rule_index });
                 }
                 Dispatch::Endpoint(self.bypass.as_ref())
             }

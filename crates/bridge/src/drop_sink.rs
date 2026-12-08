@@ -17,8 +17,8 @@
 //!    guarantee. Do not 'fix' by cascading to `InterfaceEndpoint`.
 //! 3. **ICMP through the proxy** — `FilterAction::Proxy` + an ICMP query.
 //!    No plugin carries ICMP, and the bypass would leak it as in 2.
-//! 4. **Reachability** — `FilterAction::Bypass` + IPv6 destination +
-//!    upstream interface has no IPv6.
+//! 4. **Reachability** — `FilterAction::Bypass` + no upstream interface
+//!    of the destination's address family.
 
 pub mod block_log;
 pub mod logging;
@@ -55,8 +55,8 @@ pub trait DropSink: Send + Sync {
     /// `FilterAction::Bypass` on an ICMP query to `dst` that the pinger failed to carry with `error`.
     fn bypass_icmp_failed(&self, rule_index: u32, dst: IpAddr, error: &io::Error);
 
-    /// `FilterAction::Bypass` to an IPv6 destination the upstream
-    /// interface cannot reach. `l4` is `"tcp"`, `"udp"` or `"icmp"`; an
+    /// `FilterAction::Bypass` to a destination whose address family no
+    /// upstream interface reaches. `l4` is `"tcp"`, `"udp"` or `"icmp"`; an
     /// ICMP query's `dst` carries port 0.
-    fn ipv6_bypass_unreachable(&self, rule_index: u32, dst: SocketAddr, l4: &'static str);
+    fn bypass_unreachable(&self, rule_index: u32, dst: SocketAddr, l4: &'static str);
 }

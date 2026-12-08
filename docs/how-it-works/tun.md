@@ -10,10 +10,21 @@ to. Many do not, and many that do use it for some traffic only. A TUN device wor
 sends the machine's packets to it as it would to any network card, so every application is covered whether or not it
 knows Hole exists.
 
-## Two routes per address family
+## Routes into the tunnel
 
 Pointing the machine at a new adapter means changing its routing table. Hole does not replace the default route. It
-adds four routes that are more specific than the default one, each covering half of an address space:
+adds routes that are more specific than the default one, and a more specific route wins over the default, so traffic
+goes into the TUN device while the original default route stays in place untouched. When Hole disconnects it removes
+the routes it added, and the machine is back as it was. Which routes it adds depends on the platform.
+
+````{tab-set}
+---
+sync-group: os
+---
+```{tab-item} Windows
+:sync: windows
+
+Four routes, each covering half of an address space. Between them they cover every address.
 
 | Route         | Covers                  |
 | ------------- | ----------------------- |
@@ -21,17 +32,28 @@ adds four routes that are more specific than the default one, each covering half
 | `128.0.0.0/1` | The second half of IPv4 |
 | `::/1`        | The first half of IPv6  |
 | `8000::/1`    | The second half of IPv6 |
+```
+```{tab-item} macOS
+:sync: macos
 
-Between them they cover every address, and a more specific route wins over the default, so all traffic goes into the
-TUN device while the original default route stays in place untouched. When Hole disconnects it removes the routes it
-added, and the machine is back as it was.
+Twenty-four routes: eight for IPv4, from `1.0.0.0/8` to `128.0.0.0/1`, and sixteen for IPv6, from `1::/16` to
+`8000::/1`. On macOS, the tunnel leaves out `0.0.0.0/8` and `::/16`, so that connections Hole makes on the physical
+network can still [find a route](../contributing/architecture/route-failure-policy.md#the-split-routes). Neither block
+is used to reach another machine.
+
+If another program's TUN device already holds one of these routes, Hole cannot add its own and the connect fails.
+sing-box run outside a macOS Network Extension, with automatic routes and no route list of its own, holds the same eight
+IPv4 routes, and eight of the IPv6 ones when its TUN has an IPv6 address. Started while Hole is connected, it
+replaces Hole's routes with its own, and Hole still reports connected.
+```
+````
 
 One address must not go into the tunnel: the {term}`Shadowsocks` server's. The tunnel's own connection to it would otherwise
-loop back into the tunnel. Hole adds a fifth route, a host route for the server's address that goes out through the
+loop back into the tunnel. Hole adds one more route, a host route for the server's address that goes out through the
 machine's real network, not the tunnel. It names the real gateway as the next hop, or the real network interface itself
 where there is no gateway to name: for an IPv6 server always, and on Windows for an IPv4 server whose route has no
-gateway. It is left out when the server is on the same machine, since loopback is already more specific
-than the halves.
+gateway. It is left out when the server is on the same machine, since the machine's loopback route is more specific
+than the routes into the tunnel.
 
 ```{dropdown} Why Hole deletes only routes it recorded
 Hole writes down each route it installs, and teardown and crash recovery delete only those. A route that failed to
@@ -61,7 +83,7 @@ The adapter holds its IPv6 address with the operating system as well as inside H
 no global IPv6 address would otherwise have no source address for the IPv6 routes, and every IPv6 connection would fail
 instead of going through the tunnel.
 
-If the tunnel adapter has no IPv6 at all, Hole still issues the two IPv6 routes and does not stop at their failing. The
+If the tunnel adapter has no IPv6 at all, Hole still issues the IPv6 routes and does not stop at their failing. The
 install then counts fewer routes than it planned, so it is rolled back and the connect fails; see [route commands and what
 failing means](../contributing/architecture/route-failure-policy.md#fatality-is-per-command).
 

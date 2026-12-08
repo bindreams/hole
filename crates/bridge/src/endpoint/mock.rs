@@ -8,10 +8,11 @@
 //! UDP-drop privacy invariant, that the bypass slot was reached by nothing.
 
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use async_trait::async_trait;
 use tokio::sync::mpsc;
+use tun_engine::gateway::BypassUpstream;
 use tun_engine::{TcpFlow, UdpFlow};
 
 use super::Endpoint;
@@ -23,10 +24,16 @@ pub enum Served {
     Udp(SocketAddr),
 }
 
+/// An upstream with an interface for each family: a [`MockEndpoint`] built with it reaches every destination.
+pub const BOTH_FAMILIES: BypassUpstream = BypassUpstream {
+    ipv4_index: Some(1),
+    ipv6_index: Some(2),
+};
+
 pub struct MockEndpoint {
     label: &'static str,
     supports_udp: bool,
-    supports_ipv6_dst: bool,
+    reach: BypassUpstream,
     plugin_name: Option<&'static str>,
     served: mpsc::UnboundedSender<Served>,
 }
@@ -41,9 +48,9 @@ impl MockEndpoint {
     pub fn new(
         label: &'static str,
         supports_udp: bool,
-        supports_ipv6_dst: bool,
+        reach: BypassUpstream,
     ) -> (Self, mpsc::UnboundedReceiver<Served>) {
-        Self::build(label, supports_udp, supports_ipv6_dst, None)
+        Self::build(label, supports_udp, reach, None)
     }
 
     /// Same, carrying a plugin name — what the cascade reads off the
@@ -52,16 +59,16 @@ impl MockEndpoint {
     pub fn with_plugin(
         label: &'static str,
         supports_udp: bool,
-        supports_ipv6_dst: bool,
+        reach: BypassUpstream,
         plugin_name: &'static str,
     ) -> (Self, mpsc::UnboundedReceiver<Served>) {
-        Self::build(label, supports_udp, supports_ipv6_dst, Some(plugin_name))
+        Self::build(label, supports_udp, reach, Some(plugin_name))
     }
 
     fn build(
         label: &'static str,
         supports_udp: bool,
-        supports_ipv6_dst: bool,
+        reach: BypassUpstream,
         plugin_name: Option<&'static str>,
     ) -> (Self, mpsc::UnboundedReceiver<Served>) {
         let (served, rx) = mpsc::unbounded_channel();
@@ -69,7 +76,7 @@ impl MockEndpoint {
             Self {
                 label,
                 supports_udp,
-                supports_ipv6_dst,
+                reach,
                 plugin_name,
                 served,
             },
@@ -97,8 +104,8 @@ impl Endpoint for MockEndpoint {
         self.supports_udp
     }
 
-    fn supports_ipv6_dst(&self) -> bool {
-        self.supports_ipv6_dst
+    fn supports_dst_family(&self, dst: IpAddr) -> bool {
+        self.reach.interface_for(dst).is_some()
     }
 
     fn name(&self) -> &str {

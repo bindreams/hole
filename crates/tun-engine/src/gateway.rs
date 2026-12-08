@@ -21,11 +21,11 @@ pub use error::GatewayError;
 #[cfg(target_os = "windows")]
 pub use platform::best_route;
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use tracing::{debug, warn};
 
-use crate::net::bind_to_interface_v6;
+use crate::net::{bind_to_interface_v4, bind_to_interface_v6};
 
 /// The upstream route's form: a real gateway to bypass through, or on-link
 /// (no gateway — the destination is directly reachable off the interface
@@ -59,6 +59,8 @@ pub struct GatewayInfo {
     /// OS interface index (used by bypass socket helpers to bind to the
     /// upstream NIC).
     pub interface_index: u32,
+    /// Whether the upstream interface can reach an IPv4 destination: false for loopback, or an adapter with no IPv4.
+    pub ipv4_available: bool,
     /// Whether the upstream interface can reach an IPv6 destination.
     pub ipv6_available: bool,
 }
@@ -77,15 +79,77 @@ pub struct RouteHop {
     pub interface_alias: String,
 }
 
+/// A global IPv4 address: [`probe_ipv4`] connects to it.
+const IPV4_REACH_TARGET: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
+
+/// A global IPv6 address: the IPv6 upstream is the interface of the route to it, and [`probe_ipv6`] connects to it.
+const IPV6_REACH_TARGET: Ipv6Addr = Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111);
+
+/// The interfaces `Bypass` flows leave by, one per address family.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BypassUpstream {
+    /// `None`: no interface reaches IPv4, so there is no IPv4 `Bypass`.
+    pub ipv4_index: Option<u32>,
+    /// `None`: no interface reaches IPv6, so there is no IPv6 `Bypass`.
+    pub ipv6_index: Option<u32>,
+}
+
+impl BypassUpstream {
+    /// The interface a flow to `dst` leaves by; `None` when no interface reaches `dst`'s family.
+    pub fn interface_for(&self, dst: IpAddr) -> Option<u32> {
+        match dst {
+            IpAddr::V4(_) => self.ipv4_index,
+            IpAddr::V6(_) => self.ipv6_index,
+        }
+    }
+}
+
+/// Each address family's default interface, as the OS routes that family with no tunnel up. Each lookup fails on its
+/// own.
+#[derive(Debug)]
+pub struct DefaultInterfaces {
+    /// The interface of the IPv4 default route, when it reaches IPv4; `Ok(None)` when it does not.
+    pub ipv4: Result<Option<u32>, GatewayError>,
+    /// The interface of the route to a global IPv6 address, when it reaches that address; `Ok(None)` when no route
+    /// does.
+    pub ipv6: Result<Option<u32>, GatewayError>,
+}
+
 /// Detect the system's default gateway IP and original interface name.
 #[cfg(target_os = "windows")]
 pub fn get_default_gateway_info() -> Result<GatewayInfo, GatewayError> {
-    // The IPv4 unspecified address: a lookup for `::` returns ERROR_NOT_FOUND on
-    // a working IPv4-only host, which would render as "no default route".
-    let dest = IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
-    let hop = platform::best_route(dest)?;
-    let ipv6_available = hop.as_ref().map(|h| probe_ipv6(h.interface_index)).unwrap_or(false);
-    classify_hop(hop, ipv6_available)
+    classify_probed(platform::best_route(IPV4_DEFAULT)?)
+}
+
+/// The IPv4 unspecified address: a lookup for `::` returns ERROR_NOT_FOUND on a working IPv4-only host, which would
+/// render as "no default route".
+#[cfg(target_os = "windows")]
+const IPV4_DEFAULT: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+
+/// Each family's default interface: the interface of `GetBestRoute2`'s route to `0.0.0.0` when [`probe_ipv4`] passes
+/// on it, and of its route to [`IPV6_REACH_TARGET`] when [`probe_ipv6`] passes on it. Read apart from `server_route`,
+/// which names one interface for one destination.
+#[cfg(target_os = "windows")]
+pub fn default_interfaces(_server_route: &GatewayInfo) -> DefaultInterfaces {
+    let ipv4 = platform::best_route_interface(IPV4_DEFAULT)
+        .and_then(|index| index.ok_or(GatewayError::NoDefaultRoute))
+        .map(Some);
+    let ipv6 = platform::best_route_interface(IpAddr::V6(IPV6_REACH_TARGET));
+    reachable_defaults(ipv4, ipv6, probe_ipv4, probe_ipv6)
+}
+
+/// Each family's default interface as read (`ipv4`, `ipv6`), kept only where that family's probe passes on it.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn reachable_defaults(
+    ipv4: Result<Option<u32>, GatewayError>,
+    ipv6: Result<Option<u32>, GatewayError>,
+    reaches_ipv4: impl Fn(u32) -> bool,
+    reaches_ipv6: impl Fn(u32) -> bool,
+) -> DefaultInterfaces {
+    DefaultInterfaces {
+        ipv4: ipv4.map(|index| index.filter(|&index| reaches_ipv4(index))),
+        ipv6: ipv6.map(|index| index.filter(|&index| reaches_ipv6(index))),
+    }
 }
 
 /// `default-net` reports a failed query as text only, so that text becomes the
@@ -133,18 +197,25 @@ pub fn get_default_gateway_info() -> Result<GatewayInfo, GatewayError> {
         .gateway
         .as_ref()
         .map(|gw| gw.ip_addr)
-        .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED));
+        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
 
-    let ipv6_available = probe_ipv6(interface_index);
-    let info = classify_hop(
-        Some(RouteHop {
-            next_hop,
-            interface_index,
-            interface_alias,
-        }),
-        ipv6_available,
-    )?;
+    let info = classify_probed(Some(RouteHop {
+        next_hop,
+        interface_index,
+        interface_alias,
+    }))?;
     reject_macos_on_link(info)
+}
+
+/// Each family's default interface: `server_route`'s, for each family whose probe ([`probe_ipv4`], [`probe_ipv6`])
+/// passed on it. `default-net` names one interface for every destination, so `server_route` ([`upstream_route`]) is
+/// already the default; reading it again could name another interface.
+#[cfg(target_os = "macos")]
+pub fn default_interfaces(server_route: &GatewayInfo) -> DefaultInterfaces {
+    DefaultInterfaces {
+        ipv4: Ok(server_route.ipv4_available.then_some(server_route.interface_index)),
+        ipv6: Ok(server_route.ipv6_available.then_some(server_route.interface_index)),
+    }
 }
 
 /// Detect the upstream route to `dest` — the destination-scoped counterpart
@@ -157,9 +228,7 @@ pub fn get_default_gateway_info() -> Result<GatewayInfo, GatewayError> {
 /// always [`get_default_gateway_info`]'s.
 #[cfg(target_os = "windows")]
 pub fn upstream_route(dest: IpAddr) -> Result<GatewayInfo, GatewayError> {
-    let hop = platform::best_route(dest)?;
-    let ipv6_available = hop.as_ref().map(|h| probe_ipv6(h.interface_index)).unwrap_or(false);
-    classify_hop(hop, ipv6_available)
+    classify_probed(platform::best_route(dest)?)
 }
 
 /// Detect the upstream route to `dest` — see the Windows doc above for why
@@ -182,9 +251,13 @@ pub fn upstream_route(_dest: IpAddr) -> Result<GatewayInfo, GatewayError> {
 /// bypass — see `reject_macos_on_link`) rejects it itself, after this
 /// classification, rather than this shared function guessing on the caller's
 /// behalf.
-pub(crate) fn classify_hop(hop: Option<RouteHop>, ipv6_available: bool) -> Result<GatewayInfo, GatewayError> {
+pub(crate) fn classify_hop(
+    hop: Option<RouteHop>,
+    ipv4_available: bool,
+    ipv6_available: bool,
+) -> Result<GatewayInfo, GatewayError> {
     let Some(hop) = hop else {
-        warn!("no default route: nothing routes off this host");
+        debug!("the OS resolved no route");
         return Err(GatewayError::NoDefaultRoute);
     };
 
@@ -216,8 +289,15 @@ pub(crate) fn classify_hop(hop: Option<RouteHop>, ipv6_available: bool) -> Resul
         next_hop,
         interface_name: hop.interface_alias,
         interface_index: hop.interface_index,
+        ipv4_available,
         ipv6_available,
     })
+}
+
+/// [`classify_hop`], with [`probe_ipv4`] and [`probe_ipv6`] run on the hop's interface.
+fn classify_probed(hop: Option<RouteHop>) -> Result<GatewayInfo, GatewayError> {
+    let index = hop.as_ref().map(|h| h.interface_index);
+    classify_hop(hop, index.is_some_and(probe_ipv4), index.is_some_and(probe_ipv6))
 }
 
 /// macOS has no interface-scoped IPv4 bypass form (`routing.rs`'s Windows IPv4
@@ -287,7 +367,26 @@ pub fn interface_index_by_name(name: &str) -> std::io::Result<u32> {
     Ok(idx)
 }
 
-// IPv6 availability probes ============================================================================================
+// Reachability probes =================================================================================================
+
+/// Whether `interface_index` can reach a real IPv4 destination: a UDP socket bound to it connects to
+/// [`IPV4_REACH_TARGET`], as [`probe_ipv6`] does for IPv6. Fails on loopback and on an adapter with no IPv4.
+fn probe_ipv4(interface_index: u32) -> bool {
+    let Ok(socket) = socket2::Socket::new(
+        socket2::Domain::IPV4,
+        socket2::Type::DGRAM,
+        Some(socket2::Protocol::UDP),
+    ) else {
+        return false;
+    };
+    if bind_to_interface_v4(&socket, interface_index).is_err() {
+        return false;
+    }
+    let target = std::net::SocketAddrV4::new(IPV4_REACH_TARGET, 443);
+    socket
+        .connect(&socket2::SockAddr::from(std::net::SocketAddr::V4(target)))
+        .is_ok()
+}
 
 /// A fresh IPv6 UDP socket scoped to `interface_index`, or `None` if that
 /// interface has no IPv6 binding at all (e.g. `DisabledComponents`, or an EDR
@@ -325,7 +424,7 @@ fn probe_ipv6(interface_index: u32) -> bool {
     let Some(socket) = bound_ipv6_socket(interface_index) else {
         return false;
     };
-    let target: std::net::SocketAddrV6 = "[2606:4700:4700::1111]:443".parse().unwrap();
+    let target = std::net::SocketAddrV6::new(IPV6_REACH_TARGET, 443, 0, 0);
     socket
         .connect(&socket2::SockAddr::from(std::net::SocketAddr::V6(target)))
         .is_ok()

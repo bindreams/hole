@@ -55,9 +55,6 @@ NAME_TARGETS = ("1.1.1.1:80", "1.0.0.1:80")
 
 # The DNS servers a start is given when its config names none (`DnsConfig::default()`), in their order.
 DNS_SERVERS = ("1.1.1.1", "1.0.0.1")
-# The routes that capture all of IPv4 and IPv6 into a full tunnel's device (`tun_engine::routing::SPLIT_ROUTES`), as
-# each platform's snapshot prints them.
-SPLIT_ROUTES = frozenset({"0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"})
 # The IPv4 default route, as a `Route` destination.
 DEFAULT_ROUTE = "0.0.0.0/0"
 
@@ -401,7 +398,8 @@ class MachineReadError(Exception):
 
 @dataclass(frozen=True, order=True)
 class Route:
-    # An IPv4 network as `a.b.c.d/len`; anything else as the platform prints it.
+    # An IPv4 network as `a.b.c.d/len`; an IPv6 one as the platform prints it, but with no `%scope` and with `::/0`
+    # for `default`.
     destination: str
     gateway: str
     interface: str
@@ -533,6 +531,11 @@ class MachineView(Protocol):
 
     def watch_changes(self) -> AbstractContextManager[ChangeWatch]:
         """Entered before a start or a stop, so that no change the command makes is missed."""
+        ...
+
+    def left_out_of_tunnel(self) -> tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]:
+        """The addresses a full tunnel's split routes leave out of its device on this platform
+        (`tun_engine::routing::split`)."""
         ...
 
     def route_record_present(self) -> bool:
@@ -787,9 +790,36 @@ def dns_problems(before: Snapshot, during: Snapshot) -> list[str]:
     return problems
 
 
-def device_problems(before: Snapshot, during: Snapshot) -> list[str]:
-    """While the tunnel is up the machine has exactly one interface it had not before, and the `SPLIT_ROUTES` that
-    capture all of IPv4 and IPv6 are routed into it.
+def _network(destination: str) -> ipaddress.IPv4Network | ipaddress.IPv6Network | None:
+    """`destination` as a network, or `None` where it is not one."""
+    try:
+        return ipaddress.ip_network(destination)
+    except ValueError:
+        return None
+
+
+Network = TypeVar("Network", ipaddress.IPv4Network, ipaddress.IPv6Network)
+
+
+def _uncovered(required: tuple[Network, ...], routed: list[Network]) -> list[Network]:
+    """The parts of `required` no network of `routed` holds, collapsed, in address order."""
+    left = list(required)
+    for network in routed:
+        rest: list[Network] = []
+        for part in left:
+            if not part.overlaps(network):
+                rest.append(part)
+            elif not part.subnet_of(network):
+                rest.extend(part.address_exclude(network))
+        left = rest
+    return list(ipaddress.collapse_addresses(left))
+
+
+def device_problems(
+    before: Snapshot, during: Snapshot, left_out: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...]
+) -> list[str]:
+    """While the tunnel is up the machine has exactly one interface it had not before, and the routes into it cover
+    every address of both families but `left_out`.
 
     It also shows that a snapshot can see a tunnel at all, without which a snapshot after the stop that equals the
     one before the start says nothing.
@@ -797,11 +827,20 @@ def device_problems(before: Snapshot, during: Snapshot) -> list[str]:
     tunnel = interfaces_gained(before, during)
     if len(tunnel) != 1:
         return [f"the machine gained {len(tunnel)} interface(s) while the tunnel is up, expected exactly one: {tunnel}"]
-    routed = {route.destination for route in during.routes if route.interface == tunnel[0]}
-    if not SPLIT_ROUTES <= routed:
+    into_tunnel = [route.destination for route in during.routes if route.interface == tunnel[0]]
+    # A default route bound to the interface is not a split: every split is more specific.
+    routed = [network for network in map(_network, into_tunnel) if network is not None and network.prefixlen > 0]
+    v4, v6 = ipaddress.IPv4Network, ipaddress.IPv6Network
+    space_v4 = _uncovered((v4("0.0.0.0/0"),), [network for network in left_out if isinstance(network, v4)])
+    space_v6 = _uncovered((v6("::/0"),), [network for network in left_out if isinstance(network, v6)])
+    uncovered = [
+        *_uncovered(tuple(space_v4), [network for network in routed if isinstance(network, v4)]),
+        *_uncovered(tuple(space_v6), [network for network in routed if isinstance(network, v6)]),
+    ]
+    if uncovered:
         return [
-            f"the routes into the tunnel's interface {tunnel[0]} do not hold the split routes "
-            f"{sorted(SPLIT_ROUTES)}: {sorted(routed)}"
+            f"the routes into the tunnel's interface {tunnel[0]} leave {uncovered[0]} outside the tunnel: "
+            f"{sorted(into_tunnel)}"
         ]
     return []
 
@@ -833,10 +872,10 @@ def bypass_problems(before: Snapshot, during: Snapshot, address: str) -> list[st
     ]
 
 
-def tunnel_problems(before: Snapshot, during: Snapshot, address: str) -> list[str]:
+def tunnel_problems(machine: MachineView, before: Snapshot, during: Snapshot, address: str) -> list[str]:
     """What `during` shows wrong with the tunnel the start made: its DNS, its interface and routes, and, for a far side
     that is not on loopback, its route to the server. The start's settle waits for this to be empty."""
-    problems = dns_problems(before, during) + device_problems(before, during)
+    problems = dns_problems(before, during) + device_problems(before, during, machine.left_out_of_tunnel())
     if not ipaddress.ip_address(address).is_loopback:
         problems += bypass_problems(before, during, address)
     return problems
@@ -943,14 +982,13 @@ def full_tunnel_journey(
 ) -> None:
     """Start the proxy as a person does, a full tunnel, fetch pages from outside the machine, and stop it.
 
-    `server` must come from `run_far_side`, whose own dials leave by the machine's default interface; where that
-    interface is `en0` of a Mac, `MacMachine.scoped_default_route` must be held too, or the far side's dials, bound to
-    the interface, get `ENETUNREACH` once the tunnel's routes win the table. Fails if the start does not succeed, and
-    then for each of these that does not hold: a page by address and one by name arrive through the far side
-    (`page_problems`), for a plugin that carries UDP a datagram of the person's, resent until answered, is answered
-    through the far side (`udp_problems`), the person's ping is answered protocol unreachable from the tunnel's gateway
-    (`ping_problems`), the system holds the tunnel's resolver (`dns_problems`) and its device and routes
-    (`device_problems`), and after the stop the machine is as it was and the person's lookups work (`stop_problems`).
+    `server` must come from `run_far_side`, whose own dials leave by the machine's default interface. Fails if the
+    start does not succeed, and then for each of these that does not hold: a page by address and one by name arrive
+    through the far side (`page_problems`), for a plugin that carries UDP a datagram of the person's, resent until
+    answered, is answered through the far side (`udp_problems`), the person's ping is answered protocol unreachable
+    from the tunnel's gateway (`ping_problems`), the system holds the tunnel's resolver (`dns_problems`) and its device
+    and routes (`device_problems`), and after the stop the machine is as it was and the person's lookups work
+    (`stop_problems`).
 
     For a server that is not on loopback it also checks the route that keeps the product's connection to the server out
     of the tunnel (`bypass_problems`). On loopback the product installs none, and the journey does not see that route.
@@ -976,7 +1014,9 @@ def full_tunnel_journey(
             settled = attempt(
                 problems,
                 "the reading of the machine after the start",
-                lambda: watch.settle(machine.snapshot, lambda snapshot: not tunnel_problems(before, snapshot, address)),
+                lambda: watch.settle(
+                    machine.snapshot, lambda snapshot: not tunnel_problems(machine, before, snapshot, address)
+                ),
             )
         if settled is not None:
             show_machine("while the tunnel is up", settled.reading)
@@ -1000,7 +1040,7 @@ def full_tunnel_journey(
             run_check(problems, "the person's datagram", lambda: udp_problems(machine, server))
         run_check(problems, "the person's ping", lambda: ping_problems(machine))
         if settled is not None:
-            problems += tunnel_problems(before, settled.reading, address)
+            problems += tunnel_problems(machine, before, settled.reading, address)
     except BaseException:
         # That failure stays the reported one. What the checks found prints first, so that it is out even if the stop
         # itself raises.

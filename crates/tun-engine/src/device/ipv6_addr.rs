@@ -1,8 +1,8 @@
 //! Assignment of the TUN device's IPv6 address to the OS interface.
 //!
 //! The `tun` crate's `Configuration` holds a single address, so the v4 CIDR
-//! goes to it and the v6 CIDR comes here. Without this the `::/1` + `8000::/1`
-//! split routes point at an interface the kernel cannot source a packet from,
+//! goes to it and the v6 CIDR comes here. Without this the IPv6 split routes
+//! point at an interface the kernel cannot source a packet from,
 //! and every IPv6 flow fails on a host that has no global IPv6 of its own.
 //!
 //! `assign` takes `(if_index, cidr)` on every platform — the Windows
@@ -25,7 +25,7 @@ pub enum Assigned {
     Address,
     /// The interface has no IPv6 half, so it cannot hold an IPv6 address and
     /// the assignment is a no-op. Says nothing about whether the *host* can
-    /// emit IPv6 — that is `GatewayInfo::ipv6_available`, an independent
+    /// emit IPv6 — that is `BypassUpstream::ipv6_index`, an independent
     /// question about upstream reachability.
     Ipv6StackAbsent,
 }

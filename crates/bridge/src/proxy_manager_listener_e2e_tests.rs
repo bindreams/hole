@@ -373,7 +373,7 @@ fn e2e_start_rejects_full_mode_without_socks5(
 //
 // What it does not prove: in-TUN UDP transit. The datagram goes to the echo
 // server's primary non-loopback IPv4 — an address the host holds — so the
-// kernel's on-link `/32` beats whichever half of the `/1` split pair covers it
+// kernel's on-link `/32` beats whichever of the split routes covers it
 // and it is delivered locally to a `0.0.0.0`-bound socket.
 // `Socks5Endpoint::serve_udp` is never invoked.
 //
