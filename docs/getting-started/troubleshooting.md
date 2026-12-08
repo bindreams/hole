@@ -131,7 +131,7 @@ sudo launchctl bootout system/com.hole.bridge
 sudo python3 network-reset.py
 ```
 
-What it does depends on the platform. Both remove Hole's four split routes, restore DNS settings that an older
+What it does depends on the platform. Both remove Hole's split routes, restore DNS settings that an older
 version of Hole recorded, if any, and flush the DNS cache; both need Hole's route record to find the host route that leads to the server, and print how to
 remove that route by hand when the record is missing or unreadable.
 

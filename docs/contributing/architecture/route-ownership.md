@@ -11,9 +11,9 @@ Teardown and recovery delete **only** the routes in the `installed` list of `bri
 failed is not recorded once the install knows it failed, so it is never deleted: it belongs to whoever holds it now. The one
 exception is a setup command that could not be spawned ([checkpointing](#checkpointing)).
 
-The routes are the five values of `RouteId` ({src}`crates/tun-engine/src/routing.rs`): the four split routes (`0.0.0.0/1`,
-`128.0.0.0/1`, `::/1`, `8000::/1`) and the server bypass, which keeps traffic to the proxy server out of the tunnel. A
-loopback server has no bypass, and `planned_routes` leaves it out.
+The routes are the values of `RouteId` ({src}`crates/tun-engine/src/routing.rs`): `Split`, which carries its prefix, one
+per prefix of [the split routes](route-failure-policy.md#the-split-routes), and `ServerBypass`, which keeps traffic to the
+proxy server out of the tunnel. A loopback server has no bypass, and `planned_routes` leaves it out.
 
 ## Why only the record can say "ours"
 
@@ -23,9 +23,12 @@ code relies on. It also outlives the interface: the device of a crashed run is g
 
 A stop deletes the split routes
 before it closes the {term}`TUN` device that carries them (see [what one connect holds](overview.md#what-one-connect-holds)).
-On Windows closing the device removes its routes with it, so a later delete that names the closed device fails and the
-route stays recorded. On macOS a split delete names no interface, so one issued after the utun closed could remove
-another owner's route to the same prefix.
+Closing the device removes its routes with it on both platforms; on macOS, detaching the utun deletes every route
+through it (`if_proto_free` calls
+[`if_rtproto_del`](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/net/if.c#L6143), XNU
+`bsd/net/dlil_subr.c`). On Windows a later delete that names the closed device then fails and the route stays recorded.
+On macOS a split delete names no interface, so one issued after the utun closed can only remove another owner's route to
+the same prefix.
 
 ````{tab-set}
 ---
@@ -40,7 +43,7 @@ VPN's route to the same destination has a different gateway, so Hole's delete fa
 scoping is from `route.exe`'s documented syntax; nothing in the tree measures a takeover.
 
 The split-route deletes name the TUN interface (`netsh interface ip delete route 0.0.0.0/1 <tun name>`, and the `ipv6`
-form for the other two), so they match an entry on that interface only. That is from `netsh`'s syntax; nothing in the tree
+form for `::/1` and `8000::/1`), so they match an entry on that interface only. That is from `netsh`'s syntax; nothing in the tree
 measures a delete against a route another VPN placed on the same prefix.
 
 A record from an old schema has no gateway. Schemas 1 and 2 never stored one, so `original_gateway` is `None` and the
@@ -92,11 +95,16 @@ replaced, removed or acted on, and a connect is refused over it.
 | `tun_name`, `server_ip`, `interface_name` | What the run installed against                                                                                |
 | `original_gateway`                        | The gateway the bypass went through; `None` only for a record migrated from schema 1 or 2                     |
 | `route_form`                              | `Via` or `OnLink`: which shape of bypass command was used                                                     |
-| `installed`                               | The `RouteId`s this run got into the table: the only routes a delete may touch                                |
+| `installed`                               | The `RouteId`s this run got into the table, each split by its prefix: the only routes a delete may touch      |
 | `stale`                                   | Groups an earlier `install` or recovery could not confirm gone, each with its own copy of the identity fields |
 
 `route_form` is a field of its own, apart from `original_gateway`, because "no gateway was ever recorded" (a migrated
 record) and "the route was on-link" are different facts. A migrated record is read as `Via`.
+
+The current schema is 5. Schemas 1 to 4 named the four halves (`RouteIdV4`); the migration turns each into the
+`Split` of its own prefix ({src}`crates/tun-engine/src/routing/state.rs`). A split is deleted by the prefix its record
+names, whether or not `split_prefixes()` still holds it, so recovery on macOS deletes the halves an older release
+recorded although no install there plans them now.
 
 ## Checkpointing
 
@@ -127,8 +135,9 @@ leaves it as it is and deletes no route, because what it names cannot be told ap
 
 `state::coalesce` is the one place that folds groups together. Groups with the same identity (`tun_name`, `server_ip`,
 `interface_name`, `original_gateway`, `route_form`, the tuple that decides the argv) merge into one whose `installed` is the
-union; each survivor is cut to `planned_routes(server_ip)`, because an id with no possible teardown command can never
-drain and would keep `stale` non-empty for ever; an empty survivor is dropped.
+union; each survivor keeps only the ids `RouteId::has_teardown` accepts for its `server_ip` (every split, and the bypass
+unless the server is loopback), because an id with no teardown command can never drain and would keep `stale` non-empty
+for ever; an empty survivor is dropped.
 
 Without that, a reconnect to the same server, which shares `tun_name` and often `server_ip` with a carried-forward
 group, would issue a byte-identical delete twice. On Windows the first delete removes the route, the second finds it
@@ -136,7 +145,8 @@ absent and exits non-zero, which Windows never counts as confirmed ([what counts
 group stays recorded. On macOS the split deletes are unscoped, so the second one removes whatever a third party claimed
 after the first freed the prefix, which is the harm route ownership exists to prevent. `recover_groups` also runs every
 group's split deletes before any bypass delete, and issues each distinct argv once across all groups: a split delete's
-argv depends on `tun_name` alone, so two groups with different servers can still produce the same command.
+argv depends only on its prefix and, on Windows, `tun_name`, so two groups with different servers can still produce the
+same command.
 
 ## What counts as gone
 
@@ -165,12 +175,21 @@ refuses an on-link default route there before `install` is reached.
 ## What is not covered
 
 A VPN that takes a prefix over *mid-session*, necessarily by deleting Hole's entry first, is still torn down by Hole's
-stop on macOS, because macOS has no compare-and-delete. Closing that needs a different mechanism, not a different flag.
-Windows has no equivalent: the takeover's route has a different gateway and Hole's scoped delete does not match it.
+stop on macOS, because macOS has no compare-and-delete. sing-box does this when its add is refused: it deletes the route
+holding the prefix and adds its own (`setRoutes` in
+[`tun_darwin.go`](https://github.com/SagerNet/sing-tun/blob/5ecc80f39d21a450778c3ed461c70c947e7e01e4/tun_darwin.go)).
+Closing that needs a different mechanism, not a different flag. Windows has no equivalent: the takeover's route has a
+different gateway and Hole's scoped delete does not match it.
+
+Crash recovery and the sweep before an install delete a recorded split on macOS after its utun has closed, so the
+delete can only remove a route another program holds on the same prefix. A sing-box TUN holds all eight of macOS's IPv4
+split prefixes ([another TUN on the same prefixes](route-failure-policy.md#another-tun-on-the-same-prefixes)): one
+started after Hole crashed and before the bridge's recovery runs loses every IPv4 route to that recovery.
 
 ## The escape
 
 `scripts/network-reset.py` deliberately does not honour the record's `installed` list. It reads only `server_ip` from it,
-for the bypass, and stops the bridge and `ex-ray` processes. On macOS it deletes the four split routes unconditionally. On
-Windows it removes them only on an interface whose alias starts with `hole-tun`, and the bypass by destination prefix. It is the escape for when the in-bridge
-recovery cannot run; see [crash recovery](crash-recovery.md#the-escape).
+for the bypass, and stops the bridge and `ex-ray` processes. On macOS it deletes every prefix of both split tables
+unconditionally. On Windows it removes the halves only on an interface whose alias starts with `hole-tun`, and the bypass
+by destination prefix. It is the escape for when the in-bridge recovery cannot run; see [crash
+recovery](crash-recovery.md#the-escape).

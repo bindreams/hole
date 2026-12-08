@@ -4,6 +4,81 @@ The {term}`bridge` points the machine's routes at the {term}`TUN` device by runn
 tools. Whether a failed command stops what is running is a security decision, and the code makes it by type. Which
 routes Hole may delete is a separate question, answered in [route ownership](route-ownership.md).
 
+## The split routes
+
+An install sends traffic into the TUN with one split route per prefix of `split_prefixes()`
+({src}`crates/tun-engine/src/routing.rs`), the one definition of the set. Its two tables are in
+{src}`crates/tun-engine/src/routing/split.rs`. `scripts/network-reset.py` keeps its own list of the macOS prefixes,
+which `network_reset_deletes_every_split_prefix_hole_installs` checks against both tables.
+
+| Platform | Table        | Prefixes                                                                  | Covers                                    |
+| -------- | ------------ | ------------------------------------------------------------------------- | ----------------------------------------- |
+| Windows  | `HALVES`     | `0.0.0.0/1`, `128.0.0.0/1`, `::/1`, `8000::/1`                            | Every address                             |
+| macOS    | `SUB_RANGES` | 8 IPv4, `1.0.0.0/8` to `128.0.0.0/1`, and 16 IPv6, `1::/16` to `8000::/1` | Every address but `0.0.0.0/8` and `::/16` |
+
+### Sockets bound to the upstream interface
+
+The bridge sends a `Bypass` flow from a socket bound to the upstream interface, with `IP_BOUND_IF` or `IPV6_BOUND_IF` on
+macOS and `IP_UNICAST_IF` or `IPV6_UNICAST_IF` on Windows ({src}`crates/tun-engine/src/net.rs`). XNU looks up the route
+of such a socket in that interface's scope
+([`rt_lookup_common`](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/net/route.c#L3183)).
+When the interface holds no default route scoped to it, the lookup's last fallback is
+[`node_lookup_default`](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/net/route.c#L3123): a
+longest-prefix match on the unspecified address, `0.0.0.0` or `::`, kept only if the route it finds leaves through the
+socket's interface. A split route that contains the unspecified address wins that match for the TUN, and the socket
+gets no route. The sub-ranges leave out the blocks that hold `0.0.0.0` and `::`, so the match finds the unscoped default
+route instead.
+
+That fallback works only when the unscoped default route of the flow's family is on the upstream interface. The bridge
+takes the upstream from `Routing::default_route` in `start_inner` ({src}`crates/bridge/src/proxy_manager.rs`), before
+the split routes go in. When the default route cannot be read, `Bypass` flows leave by the route to the server instead;
+otherwise the route to the server feeds only the server bypass route. On macOS `get_default_gateway_info`
+({src}`crates/tun-engine/src/gateway.rs`) answers through `default-net` 0.22, which picks the interface holding the
+address that an unscoped UDP socket is given when it connects to `1.1.1.1`
+([`get_local_ipaddr`](https://github.com/shellrow/netdev/blob/v0.22.0/src/interface/shared.rs)). That is the
+interface of the unscoped IPv4 default route, unless a more specific route covers `1.1.1.1`. Nothing picks an IPv6
+upstream: IPv6 `Bypass` flows leave by the same interface, and where it holds no IPv6 default route, scoped or
+unscoped, they find no route.
+
+`routing_global_net_state_a_bound_socket_reaches_off_box_while_the_splits_are_installed`
+({src}`crates/tun-engine/src/routing/bound_egress_privileged_tests.rs`) installs the splits through
+`SystemRouting::install` and sends from a bound socket. On macOS it first removes the upstream interface's scoped
+default routes, so its lookups reach the fallback. On CI's windows/amd64 leg it passes under the halves, which Windows
+keeps.
+
+### What macOS leaves outside the tunnel
+
+On macOS traffic to `0.0.0.0/8` and `::/16` does not enter the TUN. [RFC 6890](https://www.rfc-editor.org/rfc/rfc6890)
+marks `0.0.0.0/8`, "this host on this network", not forwardable. `::/16` lies in `::/8`, which the [IANA IPv6 address
+space registry](https://www.iana.org/assignments/ipv6-address-space/) lists as reserved by the IETF, and the only
+blocks RFC 6890 lists inside it are `::/128`, `::1/128` and `::ffff:0:0/96`, none of them forwardable. The carve-out
+stops at `::/16` rather than `::/8`, so NAT64's well-known prefix `64:ff9b::/96`
+([RFC 6052](https://www.rfc-editor.org/rfc/rfc6052#section-2.1)) stays in the tunnel.
+
+### Another TUN on the same prefixes
+
+macOS keeps one unscoped route per prefix: an add for a prefix already in the table is refused with `EEXIST`
+([`rtrequest_common_locked`](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/net/route.c#L1918)).
+While another program's TUN holds one of the split prefixes that way, Hole's add of it fails and the install fails
+([a failed install](#a-failed-install)). The TUN inbound of sing-box 1.14.8 on macOS, outside a Network Extension,
+adds the same eight IPv4 prefixes, unscoped (`BuildAutoRouteRanges` and `setRoutes` in its sing-tun,
+[`tun_rules.go`](https://github.com/SagerNet/sing-tun/blob/5ecc80f39d21a450778c3ed461c70c947e7e01e4/tun_rules.go) and
+[`tun_darwin.go`](https://github.com/SagerNet/sing-tun/blob/5ecc80f39d21a450778c3ed461c70c947e7e01e4/tun_darwin.go)).
+
+### Connect and stop times on macOS
+
+A macOS install runs 25 route commands, the bypass and 24 splits, where Windows runs five, and the record is rewritten
+around each ([checkpointing](route-ownership.md#checkpointing)). In December 2026, on GitHub's macOS runners,
+`e2e_full_tunnel_bypass_rule_reaches_an_internet_address`
+({src}`crates/bridge/src/proxy_manager_bypass_rule_e2e_tests.rs`) measured the time from sending `Start` and `Stop` to
+the bridge's answer, one run each:
+
+| Split set  | Runner       | Start  | Stop   |
+| ---------- | ------------ | ------ | ------ |
+| Halves     | darwin/arm64 | 55 ms  | 176 ms |
+| Sub-ranges | darwin/arm64 | 389 ms | 254 ms |
+| Sub-ranges | darwin/amd64 | 687 ms | 439 ms |
+
 ## Two runners
 
 Every route command runs in a *phase*, and a phase belongs to one of two families. The code is in
@@ -43,17 +118,17 @@ fails stays recorded, is under [what counts as gone](route-ownership.md#what-cou
 ## Fatality is per command
 
 Within the fatal phase, one field decides: `SetupCommand::fatal`. The IPv4 splits and the server bypass are always fatal.
-The two IPv6 splits (`::/1` and `8000::/1`) are fatal only when the TUN device has an IPv6 binding, which
+The IPv6 splits are fatal only when the TUN device has an IPv6 binding, which
 `gateway::tun_ipv6_available` probes by the TUN's own name once the OS has created it. The probe is of the TUN, not of the
 upstream interface that `GatewayInfo::ipv6_available` measures, because the TUN's name is what those commands carry.
 
 The intent: where a host has no IPv6 on the TUN (a `DisabledComponents` setting, or an EDR policy that unbinds IPv6 from
-new adapters), the two IPv6 commands may fail outright, a host with no IPv6 stack has no IPv6 traffic to leak, and so the
+new adapters), the IPv6 commands may fail outright, a host with no IPv6 stack has no IPv6 traffic to leak, and so the
 start should go on without them.
 
 ```{warning}
 Today the tolerance does not reach the start. The flag stops at `run_setup_commands`: it drops a tolerated command from the confirmed set and carries on. `install_with`
-then compares that set with `planned_routes`, which always lists both IPv6 splits, so on an unbound TUN the install
+then compares that set with `planned_routes`, which always lists every IPv6 split, so on an unbound TUN the install
 still fails ([a failed install](#a-failed-install)). The per-command flag decides whether the runner stops, not whether
 the start succeeds. The unit tests cover the flag in `run_setup_commands` only; none runs `install_with` over it.
 Tracked in [#1299](https://github.com/bindreams/hole/issues/1299).
