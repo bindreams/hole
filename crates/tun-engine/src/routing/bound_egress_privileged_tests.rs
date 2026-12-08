@@ -178,7 +178,6 @@ fn routing_global_net_state_a_bound_socket_reaches_off_box_while_the_splits_are_
 #[cfg(target_os = "macos")]
 mod scoped_lookup {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-    use std::process::Command;
 
     use hole_test_observability::egress::rerun_uncovered;
 
@@ -186,8 +185,8 @@ mod scoped_lookup {
     use crate::gateway::GatewayInfo;
     use crate::helpers::{create_bypass_tcp, create_bypass_udp};
     use crate::test_utils::{
-        describe_output, held_covers, hide_scoped_defaults, hold_unscoped_default_v6, http_exchange, OwnedRoute,
-        HTTP_TARGET, NETWORK_CONTROL, NTP_REQUEST,
+        held_covers, hide_scoped_defaults, hold_unscoped_default_v6, http_exchange, lookup_route, OwnedRoute,
+        RouteLookup, HTTP_TARGET, NETWORK_CONTROL, NTP_REQUEST,
     };
     use crate::{GLOBAL_NET_STATE, TUN};
 
@@ -225,41 +224,10 @@ mod scoped_lookup {
         "8000::/1",
     ];
 
-    /// What `route -n get -ifscope <interface> <dest>` answered.
-    #[derive(Debug, PartialEq, Eq)]
-    enum Lookup {
-        Interface(String),
-        NotInTable,
-        /// Neither: the command's whole output.
-        Unreadable(String),
-    }
-
-    fn scoped_lookup(interface: &str, dest: IpAddr) -> Lookup {
-        let mut get = Command::new("route");
-        get.args(["-n", "get"]);
-        if dest.is_ipv6() {
-            get.arg("-inet6");
-        }
-        let out = match get.args(["-ifscope", interface, &dest.to_string()]).output() {
-            Ok(out) => out,
-            Err(e) => return Lookup::Unreadable(format!("failed to spawn route -n get: {e}")),
-        };
-        if let Some(found) = String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .find_map(|l| l.trim().strip_prefix("interface:"))
-        {
-            return Lookup::Interface(found.trim().to_string());
-        }
-        if String::from_utf8_lossy(&out.stderr).contains("not in table") {
-            return Lookup::NotInTable;
-        }
-        Lookup::Unreadable(describe_output(&out))
-    }
-
     /// Whether the lookup in `interface`'s scope resolves `dest` through `interface`.
     fn resolves(interface: &str, dest: IpAddr) -> Result<(), String> {
-        match scoped_lookup(interface, dest) {
-            Lookup::Interface(found) if found == interface => Ok(()),
+        match lookup_route(dest, Some(interface)) {
+            RouteLookup::Interface(found) if found == interface => Ok(()),
             other => Err(format!(
                 "route -n get -ifscope {interface} {dest} answered {other:?}, not interface {interface}"
             )),
@@ -299,17 +267,15 @@ mod scoped_lookup {
             let _hidden = hide_scoped_defaults(&gateway.interface_name);
             let _v6_default = hold_unscoped_default_v6(&gateway.interface_name);
 
-            let before = ipv6_scope_resolves(&gateway).await;
+            if let Err(why) = ipv6_scope_resolves(&gateway).await {
+                panic!("HARNESS/CONTROL: before anything was installed, {why}");
+            }
             let tun = open_test_tun();
             let routing = SystemRouting::new(state_dir.path().to_path_buf(), None);
             let routes = install(&routing, &tun, &gateway).unwrap_or_else(|why| panic!("{why}"));
             let under_splits = ipv6_scope_resolves(&gateway).await;
             drop(routes);
             drop(tun);
-
-            if let Err(why) = before {
-                panic!("HARNESS/CONTROL: before anything was installed, {why}");
-            }
             if let Err(why) = under_splits {
                 panic!("while the split routes were installed, {why}");
             }
@@ -340,16 +306,16 @@ mod scoped_lookup {
 
     /// The two scoped lookups and the bound HTTP exchange, under whatever routes are in.
     struct UnderRoutes {
-        v4: Lookup,
-        v6: Lookup,
+        v4: RouteLookup,
+        v6: RouteLookup,
         http: std::io::Result<()>,
     }
 
     async fn under_routes(gateway: &GatewayInfo) -> UnderRoutes {
         let interface = &gateway.interface_name;
         UnderRoutes {
-            v4: scoped_lookup(interface, HTTP_TARGET.ip()),
-            v6: scoped_lookup(interface, IpAddr::V6(IPV6_TARGET)),
+            v4: lookup_route(HTTP_TARGET.ip(), Some(interface)),
+            v6: lookup_route(IpAddr::V6(IPV6_TARGET), Some(interface)),
             http: async { http_exchange(create_bypass_tcp(HTTP_TARGET, gateway.interface_index).await?).await }.await,
         }
     }
@@ -373,7 +339,8 @@ mod scoped_lookup {
                 let halves = add_routes(&HALVES, &alias);
                 let a = under_routes(&gateway).await;
                 drop(halves);
-                if a.v4 != Lookup::NotInTable || a.v6 != Lookup::NotInTable || a.http.is_ok() {
+                let not_in_table = |lookup: &RouteLookup| matches!(lookup, RouteLookup::NotInTable(_));
+                if !not_in_table(&a.v4) || !not_in_table(&a.v6) || a.http.is_ok() {
                     return Err(format!(
                         "HARNESS: phase A (the halves on {alias}) did not break the upstream scope, so the test \
                          cannot tell the two route sets apart: IPv4 lookup {:?}, IPv6 lookup {:?}, bound HTTP \
@@ -385,7 +352,7 @@ mod scoped_lookup {
                 let sub_ranges = add_routes(&SUB_RANGES, &alias);
                 let b = under_routes(&gateway).await;
                 drop(sub_ranges);
-                let resolved = Lookup::Interface(interface.clone());
+                let resolved = RouteLookup::Interface(interface.clone());
                 if b.v4 != resolved || b.v6 != resolved || b.http.is_err() {
                     return Err(format!(
                         "phase B (the sub-ranges on {alias}): IPv4 lookup {:?}, IPv6 lookup {:?}, bound HTTP \

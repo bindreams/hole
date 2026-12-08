@@ -6,13 +6,15 @@
 //! default route (`tun_engine::routing`'s `bound_egress_privileged_tests` shows the lookup itself). The test holds
 //! `hide_scoped_defaults` on the default interface, so the run has none.
 //!
-//! It also prints, from the bridge's log, how long the install's and the teardown's route commands took.
+//! It also prints, from the bridge's log, how long the install's and the teardown's route commands took, and a failed
+//! exchange's message carries the bridge's own error for the bypass dial, so a red names its cause.
 //!
 //! Requires root or an elevated token and the staged dist binary. COUPLED NAME: the test's name holds `e2e_` and
 //! `full_tunnel`, which `.config/nextest.toml`'s `global_net_state` filter matches, and `e2e_full_tunnel_bypass_rule_`,
 //! which its success-output override matches.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use hole_common::config::{DnsConfig, FilterAction, FilterRule, MatchType, StartupBehavior};
 use hole_common::protocol::{BridgeRequest, BridgeResponse, ProxyConfig, TunnelMode};
@@ -66,6 +68,82 @@ async fn exchanges() -> Result<(), String> {
         Ok(())
     } else {
         Err(failures.join("; "))
+    }
+}
+
+// This run's log ======================================================================================================
+
+/// Where a run's lines start in `bridge.log`, and what `bridge.log.1` was then: a rotation renames the active file
+/// over it, so a change there means the offset no longer points into this file.
+struct LogMark {
+    offset: usize,
+    rotated: Option<(u64, SystemTime)>,
+}
+
+fn rotated_file(log_file: &Path) -> PathBuf {
+    log_file.with_extension("log.1")
+}
+
+fn rotated_state(log_file: &Path) -> Option<(u64, SystemTime)> {
+    let meta = std::fs::metadata(rotated_file(log_file)).ok()?;
+    Some((meta.len(), meta.modified().ok()?))
+}
+
+fn mark(log_file: &Path) -> LogMark {
+    LogMark {
+        offset: std::fs::metadata(log_file).map_or(0, |m| m.len() as usize),
+        rotated: rotated_state(log_file),
+    }
+}
+
+/// How often [`run_log`] reads the file again while the session's last event is not in it yet.
+const LOG_RECHECK: Duration = Duration::from_millis(50);
+
+/// This run's lines of `bridge.log`, read once they are all written. The bridge's file writer is non-blocking, so an
+/// acked Stop does not mean its lines are on disk; a single worker writes them in order, so once the session's last
+/// event, `proxy stopped`, is in the file, every line before it is. An acked Start commits a session, and every
+/// session ends through that event. Re-read until it is there, with no cap.
+async fn run_log(log_file: &Path, mark: &LogMark) -> Result<String, String> {
+    loop {
+        let bytes = std::fs::read(log_file).map_err(|e| format!("reading {} failed: {e}", log_file.display()))?;
+        // After the read: unchanged here means the bytes read are the file the offset was taken in.
+        if rotated_state(log_file) != mark.rotated {
+            return Err(format!(
+                "{} rotated during the run, so the run's lines are no longer at the offset taken at its start",
+                log_file.display()
+            ));
+        }
+        let run = String::from_utf8_lossy(bytes.get(mark.offset..).unwrap_or_default()).into_owned();
+        if run.lines().any(|l| l.trim_end().ends_with(": proxy stopped")) {
+            return Ok(run);
+        }
+        tokio::time::sleep(LOG_RECHECK).await;
+    }
+}
+
+/// The bridge's errors for flows to the two targets, each event with its field lines: the endpoint's `io::Error` when
+/// its bypass dial failed.
+fn bypass_dial_errors(log: &str) -> String {
+    let targets = [
+        format!("Router error for {HTTP_TARGET}"),
+        format!("Router error for {NTP_TARGET}"),
+    ];
+    let mut events = Vec::new();
+    let mut lines = log.lines().peekable();
+    while let Some(line) = lines.next() {
+        if !targets.iter().any(|t| line.contains(t.as_str())) {
+            continue;
+        }
+        let mut event = vec![line];
+        while let Some(field) = lines.next_if(|l| l.starts_with("  ")) {
+            event.push(field);
+        }
+        events.push(event.join("\n"));
+    }
+    if events.is_empty() {
+        "none logged".to_string()
+    } else {
+        events.join("\n")
     }
 }
 
@@ -155,10 +233,8 @@ async fn run_bypass_rule_e2e(dist: &Path, ss: &SsServerHandle) {
     let log_file = harness.log_file();
     let held = || hole_state(&state_dir);
 
-    // Where the last run's lines start, so the spans are of one Start and its Stop.
-    let mut run_log_start = 0;
     let outcome = rerun_uncovered("bypass rule e2e", NETWORK_CONTROL, &held, async || {
-        run_log_start = std::fs::metadata(&log_file).map_or(0, |m| m.len() as usize);
+        let mark = mark(&log_file);
         let start = harness
             .send(BridgeRequest::Start {
                 config: config.clone(),
@@ -177,12 +253,20 @@ async fn run_bypass_rule_e2e(dist: &Path, ss: &SsServerHandle) {
                 "HARNESS: Stop did not Ack: {stop:?} (the exchanges: {crossed:?})"
             ));
         }
-        crossed.map_err(|why| format!("with the Start acked, {why}"))
+        // Printed whatever the outcome: the spans of a red run are a measurement too.
+        let log = run_log(&log_file, &mark).await;
+        match &log {
+            Ok(log) => print_route_command_spans(log),
+            Err(why) => println!("[bypass_rule_e2e] this run's bridge log is not readable: {why}"),
+        }
+        crossed.map_err(|why| {
+            let dials = match &log {
+                Ok(log) => bypass_dial_errors(log),
+                Err(why) => format!("unknown, this run's bridge log is not readable: {why}"),
+            };
+            format!("with the Start acked, {why}. The bridge's errors for these flows:\n{dials}")
+        })
     })
     .await;
-
-    // Printed whatever the outcome: the spans of a red run are a measurement too.
-    let log = std::fs::read(&log_file).unwrap_or_else(|e| panic!("HARNESS: read {}: {e}", log_file.display()));
-    print_route_command_spans(&String::from_utf8_lossy(&log[run_log_start.min(log.len())..]));
     outcome.unwrap_or_else(|why| panic!("{why}"));
 }

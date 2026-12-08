@@ -179,33 +179,73 @@ impl OwnedRoute {
     /// rendered diagnostic. Never panics, so it can also be read inside a
     /// covered window as a same-instant check that the path is still there.
     pub fn winner_for(&self, dest: IpAddr) -> Result<String, String> {
-        if cfg!(target_os = "windows") {
-            return ps_capture(&format!(
-                "(Find-NetRoute -RemoteIPAddress '{dest}' -ErrorAction Stop | Select-Object -First 1 -ExpandProperty InterfaceAlias)"
-            ));
+        match lookup_route(dest, None) {
+            RouteLookup::Interface(interface) => Ok(interface),
+            RouteLookup::NotInTable(stderr) => Err(format!("no route to {dest}: {stderr}")),
+            RouteLookup::Unreadable(why) => Err(why),
         }
-        let mut get = Command::new("route");
-        get.args(["-n", "get"]);
-        if dest.is_ipv6() {
-            get.arg("-inet6");
-        }
-        let out = get
-            .arg(dest.to_string())
-            .output()
-            .map_err(|e| format!("failed to spawn route get: {e}"))?;
-        if !out.status.success() {
-            return Err(format!("route -n get {dest} failed: {}", describe_output(&out)));
-        }
-        let text = String::from_utf8_lossy(&out.stdout).into_owned();
-        text.lines()
-            .find_map(|l| l.trim().strip_prefix("interface:").map(|s| s.trim().to_string()))
-            .ok_or_else(|| format!("could not parse `route -n get {dest}` output:\n{text}"))
     }
 
     /// The interface this route names.
     pub fn interface(&self) -> &str {
         &self.interface
     }
+}
+
+/// What the kernel's own lookup of a destination answered.
+#[derive(Debug, PartialEq, Eq)]
+pub enum RouteLookup {
+    /// The interface the destination leaves by.
+    Interface(String),
+    /// No route matches. Holds `route`'s stderr.
+    NotInTable(String),
+    /// Neither: a rendered diagnostic.
+    Unreadable(String),
+}
+
+/// The kernel's lookup of `dest`, right now: `route -n get` on macOS, in `scope`'s table (`-ifscope`, the lookup a
+/// socket bound to that interface makes) when given; `Find-NetRoute` on Windows, which has no scoped lookup, so
+/// `scope` must be `None` there. Never panics but on that contract, so it can be read inside a covered window.
+pub fn lookup_route(dest: IpAddr, scope: Option<&str>) -> RouteLookup {
+    if cfg!(target_os = "windows") {
+        assert!(scope.is_none(), "HARNESS: Windows has no scoped route lookup");
+        return ps_capture(&format!(
+            "(Find-NetRoute -RemoteIPAddress '{dest}' -ErrorAction Stop | Select-Object -First 1 -ExpandProperty InterfaceAlias)"
+        ))
+        .map_or_else(RouteLookup::Unreadable, RouteLookup::Interface);
+    }
+    let mut get = Command::new("route");
+    get.args(["-n", "get"]);
+    if dest.is_ipv6() {
+        get.arg("-inet6");
+    }
+    if let Some(scope) = scope {
+        get.args(["-ifscope", scope]);
+    }
+    let command = format!(
+        "route -n get{} {dest}",
+        scope.map(|s| format!(" -ifscope {s}")).unwrap_or_default()
+    );
+    let out = match get.arg(dest.to_string()).output() {
+        Ok(out) => out,
+        Err(e) => return RouteLookup::Unreadable(format!("failed to spawn {command}: {e}")),
+    };
+    // `not in table` is read whatever the exit status, which route(8) does not set reliably (`routing`'s success
+    // oracle).
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if out.status.success() {
+        if let Some(interface) = stdout.lines().find_map(|l| l.trim().strip_prefix("interface:")) {
+            return RouteLookup::Interface(interface.trim().to_string());
+        }
+    }
+    if stderr.contains("not in table") {
+        return RouteLookup::NotInTable(stderr.trim().to_string());
+    }
+    RouteLookup::Unreadable(format!(
+        "{command} answered neither an interface nor `not in table`: {}",
+        describe_output(&out)
+    ))
 }
 
 impl Drop for OwnedRoute {
@@ -399,6 +439,13 @@ impl Drop for HiddenScopedDefaults {
             }
             match add.args(["-ifscope", interface, "default", gateway]).output() {
                 Ok(o) if crate::routing::macos_route_command_succeeded(&o) => {}
+                // Something else (configd) put a scoped default back while it was hidden.
+                Ok(o) if String::from_utf8_lossy(&o.stderr).contains("writing to routing socket: File exists") => {
+                    println!(
+                        "[hide_scoped_defaults] a default route scoped to {interface} was back already, so the one \
+                         through {gateway} was not re-added"
+                    );
+                }
                 Ok(o) => super::escape::announce(&format!(
                     "HARNESS: re-adding the default route scoped to {interface} through {gateway} failed: {} — the \
                      host is left modified",

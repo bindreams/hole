@@ -49,4 +49,6 @@ pub use probe::{classify, classify_send, ProbeFate, SendFate};
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 pub use resolvers::resolver_set_uncovered;
 pub use resolvers::{nameservers, resolver_set, scutil_dns_checked, NETWORK_CONTROL};
-pub use route::{hide_scoped_defaults, hold_unscoped_default_v6, HiddenScopedDefaults, OwnedRoute};
+pub use route::{
+    hide_scoped_defaults, hold_unscoped_default_v6, lookup_route, HiddenScopedDefaults, OwnedRoute, RouteLookup,
+};

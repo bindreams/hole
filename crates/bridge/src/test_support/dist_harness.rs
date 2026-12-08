@@ -181,7 +181,13 @@ impl DistHarness {
             // (CONNECT target, tunnel established, relay errors) in `bridge.log`,
             // which the panic hook dumps. Not `trace`: it renders the config,
             // password included.
-            .env("HOLE_BRIDGE_LOG", "hole_bridge=debug,shadowsocks_service=debug")
+            //
+            // `tun_engine::engine::driver=debug` puts a flow's endpoint error (a bypass dial that failed, with its
+            // `io::Error`) in `bridge.log`.
+            .env(
+                "HOLE_BRIDGE_LOG",
+                "hole_bridge=debug,shadowsocks_service=debug,tun_engine::engine::driver=debug",
+            )
             .env("HOLE_BRIDGE_SELF_TEST", "1");
 
         // Use the diagnostic wrapper so any `ACCESS_DENIED` / `ETXTBSY`
