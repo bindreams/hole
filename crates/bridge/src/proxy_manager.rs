@@ -132,10 +132,10 @@ fn suppresses_reachability_probe(cover: CoverPresence, transient_pending: bool, 
 }
 
 /// The interfaces Bypass flows leave by: each family's default interface in `found`. A family whose default cannot be
-/// read never fails Start; it falls back to the interface of `server_route`, the route to the server, which is what
-/// every Bypass flow left by before Bypass read the defaults. IPv4 always takes it: it still reaches an on-link IPv4
-/// network on a host with no IPv4 default route. IPv6 takes it when `server_route` reaches IPv6, whatever the server's
-/// family. A default that was read and names no IPv6 interface leaves no IPv6 upstream.
+/// read never fails Start; it falls back to the interface of `server_route`, the route to the server. IPv4 always takes
+/// it, unchecked: when that interface carries no IPv4 (an IPv6-only adapter, or loopback for a loopback server), IPv4
+/// Bypass flows fail. IPv6 takes it when `server_route` reaches IPv6, whatever the server's family. A default that was
+/// read and names no IPv6 interface leaves no IPv6 upstream.
 fn bypass_upstream(found: DefaultInterfaces, server_route: &GatewayInfo) -> BypassUpstream {
     let ipv4_index = found.ipv4.unwrap_or_else(|e| {
         warn!(
@@ -1566,8 +1566,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         #[cfg(target_os = "windows")]
         tun_engine::device::wintun::ensure_loaded()?;
 
-        // The route to the server (for a loopback server, the loopback interface) feeds the server bypass; each
-        // family's default interface feeds Bypass flows.
+        // The route to the server feeds the server bypass; each family's default interface feeds Bypass flows.
         let server_route = routing.default_gateway(server_ip)?;
         let bypass = bypass_upstream(routing.default_interfaces(&server_route), &server_route);
 

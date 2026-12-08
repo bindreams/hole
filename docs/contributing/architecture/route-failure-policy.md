@@ -37,8 +37,7 @@ routes to `0.0.0.0` and, when a socket bound to it can connect there, to `2606:4
 server, read first, feeds the server bypass route and stands in for a family whose default cannot be read: always for
 IPv4, and for IPv6 when that route reaches IPv6. On macOS the upstream is the route to the server itself, since
 `upstream_route` ignores the destination, so a default route that cannot be read fails the start. There
-`get_default_gateway_info`
-({src}`crates/tun-engine/src/gateway.rs`) answers through `default-net` 0.22, which picks the interface holding the
+`get_default_gateway_info` ({src}`crates/tun-engine/src/gateway.rs`) answers through `default-net` 0.22, which picks the interface holding the
 address that an unscoped UDP socket is given when it connects to `1.1.1.1`
 ([`get_local_ipaddr`](https://github.com/shellrow/netdev/blob/v0.22.0/src/interface/shared.rs)). That is the
 interface of the unscoped IPv4 default route, unless a more specific route covers `1.1.1.1`. Nothing picks an IPv6
