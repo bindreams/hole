@@ -50,7 +50,7 @@ const WITH_UNKNOWN_FIELD: &str = r#"{
 const NEWER: &str = r#"{"version": 6, "server_ip": "203.0.113.42", "tun_name": "hole-tun", "routes": []}"#;
 
 /// Each a file this release cannot read as a record.
-const CORRUPT: [(&str, &str); 4] = [
+const CORRUPT: [(&str, &str); 7] = [
     ("not json", "not json { ."),
     (
         "wrong shape for its version",
@@ -58,6 +58,26 @@ const CORRUPT: [(&str, &str); 4] = [
     ),
     ("version zero", r#"{"version": 0, "server_ip": "203.0.113.42"}"#),
     ("version is a string", r#"{"version": "203.0.113.42"}"#),
+    // The record's folder may be the user's, and the bridge deletes each split a record names.
+    (
+        "a default route as a split",
+        r#"{"version": 5, "tun_name": "hole-tun", "server_ip": "203.0.113.42", "interface_name": "en0",
+            "original_gateway": "192.168.1.1", "route_form": "via", "installed": [{"split": "0.0.0.0/0"}],
+            "stale": []}"#,
+    ),
+    (
+        "a split no release installs",
+        r#"{"version": 5, "tun_name": "hole-tun", "server_ip": "203.0.113.42", "interface_name": "en0",
+            "original_gateway": "192.168.1.1", "route_form": "via", "installed": [{"split": "10.0.0.0/8"}],
+            "stale": []}"#,
+    ),
+    (
+        "a split no release installs, in a stale group",
+        r#"{"version": 5, "tun_name": "hole-tun", "server_ip": "203.0.113.42", "interface_name": "en0",
+            "original_gateway": "192.168.1.1", "route_form": "via", "installed": [{"split": "0.0.0.0/1"}],
+            "stale": [{"tun_name": "hole-tun", "server_ip": "203.0.113.42", "interface_name": "en1",
+                       "original_gateway": "192.168.1.1", "route_form": "via", "installed": [{"split": "10.0.0.0/8"}]}]}"#,
+    ),
 ];
 
 /// Every unreadable record the tests below must treat alike.

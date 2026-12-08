@@ -39,6 +39,7 @@ pub static ROUTING_SUBPROCESS_SPAWN_COUNT: AtomicU32 = AtomicU32::new(0);
 #[serde(rename_all = "kebab-case")]
 pub enum RouteId {
     /// A prefix routed through the TUN. Deleted by this prefix, whether or not [`split_prefixes`] still holds it.
+    #[serde(deserialize_with = "deserialize_installed_split")]
     Split(SplitPrefix),
     /// Host route reaching the proxy server outside the tunnel.
     ServerBypass,
@@ -54,6 +55,16 @@ impl RouteId {
             Self::ServerBypass => !server_ip.to_canonical().is_loopback(),
         }
     }
+}
+
+/// A prefix some release installs, [`split::HALVES`] or [`split::SUB_RANGES`] on either platform. Any other fails the
+/// parse: a record's folder may be the user's, and the bridge deletes each split a record names.
+fn deserialize_installed_split<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<SplitPrefix, D::Error> {
+    let prefix = SplitPrefix::deserialize(deserializer)?;
+    if !split::HALVES.contains(&prefix) && !split::SUB_RANGES.contains(&prefix) {
+        return Err(serde::de::Error::custom("a split no release installs"));
+    }
+    Ok(prefix)
 }
 
 /// The prefixes an install routes through the TUN on this platform, in install order.

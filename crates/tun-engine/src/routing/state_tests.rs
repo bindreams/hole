@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 use util::versioned_file::CannotRead;
 
 use super::*;
-use crate::routing::routing_tests::{SCHEMA_4_RECORD, V4_HIGH, V4_LOW, V6_HIGH, V6_LOW};
-use crate::routing::split::SplitPrefix;
+use crate::routing::routing_tests::{a_split_no_install_here_plans, SCHEMA_4_RECORD, V4_HIGH, V4_LOW, V6_HIGH, V6_LOW};
+use crate::routing::split::{HALVES, SUB_RANGES};
 
 fn sample_ipv4() -> RouteState {
     let server_ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 42));
@@ -105,6 +105,23 @@ fn save_then_load_roundtrip_with_stale_groups() {
     assert_eq!(loaded, state);
 }
 
+/// Either platform's record may name either table: a macOS record from 0.7.x names the halves.
+#[skuld::test]
+fn a_record_naming_every_split_any_release_installs_reads_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let every_split: Vec<RouteId> = HALVES.into_iter().chain(SUB_RANGES).map(RouteId::Split).collect();
+    let state = RouteState {
+        installed: every_split.clone(),
+        stale: vec![StaleRecord {
+            installed: every_split,
+            ..sample_ipv4_with_stale().stale.remove(0)
+        }],
+        ..sample_ipv4()
+    };
+    save(dir.path(), &state, None).unwrap();
+    assert_eq!(load_record(dir.path()), Some(state));
+}
+
 #[skuld::test]
 fn load_missing_is_absent() {
     let dir = tempfile::tempdir().unwrap();
@@ -141,6 +158,13 @@ fn unreadable_cases() -> Vec<(&'static str, String, CannotRead)> {
             CannotRead::Newer,
         ),
         ("far newer", r#"{"version": 99}"#.into(), CannotRead::Newer),
+        (
+            "a split no release installs",
+            r#"{"version": 5, "tun_name": "hole-tun", "server_ip": "203.0.113.1", "interface_name": "en0",
+                "original_gateway": null, "route_form": "via", "installed": [{"split": "0.0.0.0/0"}], "stale": []}"#
+                .into(),
+            CannotRead::Corrupt,
+        ),
     ]
 }
 
@@ -737,8 +761,10 @@ fn coalesce_drops_the_bypass_of_a_loopback_server() {
 /// A split an older release installed is deleted by its own prefix, whether or not this release still plans it.
 #[skuld::test]
 fn coalesce_keeps_a_split_no_install_plans_now() {
-    let ten_slash_8 = RouteId::Split(SplitPrefix::v4(Ipv4Addr::new(10, 0, 0, 0), 8));
-    let g = group(IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)), vec![ten_slash_8]);
+    let g = group(
+        IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9)),
+        vec![a_split_no_install_here_plans()],
+    );
     assert_eq!(coalesce(vec![g.clone()]), vec![g]);
 }
 

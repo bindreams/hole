@@ -106,7 +106,9 @@ The current schema is 5. Schemas 2 to 4 named the four halves (`RouteIdV4`), and
 routes, is read as naming every route its install planned. The migration turns each half into the `Split` of its own
 prefix ({src}`crates/tun-engine/src/routing/state.rs`). A split is deleted by the prefix its record
 names, whether or not `split_prefixes()` still holds it, so recovery on macOS deletes the halves an older release
-recorded although no install there plans them now.
+recorded although no install there plans them now. A record may name only a prefix of `HALVES` or `SUB_RANGES`
+({src}`crates/tun-engine/src/routing/split.rs`); one naming any other is unreadable, because the record's folder may be
+the user's and the bridge would otherwise delete any route a planted record named.
 
 ## Checkpointing
 

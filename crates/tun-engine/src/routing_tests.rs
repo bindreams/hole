@@ -15,6 +15,16 @@ pub(crate) const V6_LOW: RouteId = RouteId::Split(SplitPrefix::v6(Ipv6Addr::new(
 pub(crate) const V6_HIGH: RouteId = RouteId::Split(SplitPrefix::v6(Ipv6Addr::new(0x8000, 0, 0, 0, 0, 0, 0, 0), 1));
 pub(crate) const HALF_IDS: [RouteId; 4] = [V4_LOW, V4_HIGH, V6_LOW, V6_HIGH];
 
+/// A split the other platform installs and this one does not: `1.0.0.0/8` on Windows, `0.0.0.0/1` on macOS.
+pub(crate) fn a_split_no_install_here_plans() -> RouteId {
+    let prefix = split::HALVES
+        .into_iter()
+        .chain(split::SUB_RANGES)
+        .find(|prefix| !split_prefixes().contains(prefix))
+        .expect("the two tables differ");
+    RouteId::Split(prefix)
+}
+
 /// A record a 0.7.x bridge left: schema 4, naming its five routes by their old names, with a stale group naming one.
 pub(crate) const SCHEMA_4_RECORD: &str = r#"{
   "version": 4,
@@ -2349,15 +2359,14 @@ fn recover_capturing(dir: &Path) -> Captured {
 #[skuld::test]
 fn recovery_deletes_a_recorded_split_by_its_own_prefix() {
     let tmp = tempfile::tempdir().unwrap();
-    let ten_slash_8 = RouteId::Split(SplitPrefix::v4(Ipv4Addr::new(10, 0, 0, 0), 8));
-    save_record(tmp.path(), &session_state(vec![ten_slash_8]), None).unwrap();
+    save_record(tmp.path(), &session_state(vec![a_split_no_install_here_plans()]), None).unwrap();
 
     let log = recover_capturing(tmp.path());
 
     #[cfg(target_os = "windows")]
-    let expected = ["netsh", "interface", "ip", "delete", "route", "10.0.0.0/8", "hole-tun"];
+    let expected = ["netsh", "interface", "ip", "delete", "route", "1.0.0.0/8", "hole-tun"];
     #[cfg(target_os = "macos")]
-    let expected = ["route", "-n", "delete", "-net", "10.0.0.0/8"];
+    let expected = ["route", "-n", "delete", "-net", "0.0.0.0/1"];
     let issued: Vec<Vec<String>> = log.into_iter().map(|(_, argv)| argv).collect();
     assert_eq!(issued, vec![expected.map(String::from).to_vec()]);
     assert!(!tmp.path().join(STATE_FILE_NAME).exists(), "nothing is left recorded");
