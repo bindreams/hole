@@ -48,15 +48,57 @@ pub enum RouteId {
 }
 
 impl RouteId {
-    /// Whether a delete of this route exists for a record whose server is `server_ip`. An id without one could never
-    /// leave the record.
-    pub fn has_teardown(self, server_ip: IpAddr) -> bool {
+    /// What crash recovery and the pre-install sweep do with this route, recorded by a group whose server is
+    /// `server_ip` and whose TUN descriptor was `tun`.
+    pub fn recovery(self, server_ip: IpAddr, tun: state::TunDescriptor) -> RouteRecovery {
         match self {
-            Self::Split(_) => true,
-            // A loopback server gets no bypass: see `build_setup_commands`.
-            Self::ServerBypass => !server_ip.to_canonical().is_loopback(),
+            Self::Split(_) => tun.split_recovery(),
+            Self::ServerBypass => {
+                if bypass_planned_for(server_ip) {
+                    RouteRecovery::Delete
+                } else {
+                    RouteRecovery::NeverInstalled
+                }
+            }
         }
     }
+}
+
+/// What crash recovery and the pre-install sweep do with a recorded route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteRecovery {
+    /// Delete it; it stays recorded until the delete confirms.
+    Delete,
+    /// It left with its TUN's last close, so there is nothing to delete.
+    WentWithTun,
+    /// No install for the record's server puts it in, so no delete exists for it.
+    NeverInstalled,
+}
+
+impl RouteRecovery {
+    /// Whether the route stays in the record for a delete.
+    pub fn stays_recorded(self) -> bool {
+        match self {
+            Self::Delete => true,
+            Self::WentWithTun => false,
+            Self::NeverInstalled => false,
+        }
+    }
+
+    /// Whether leaving the route out of the record is the ordinary course, not a sign of a record no install writes.
+    pub fn drop_is_expected(self) -> bool {
+        match self {
+            Self::Delete => false,
+            Self::WentWithTun => true,
+            Self::NeverInstalled => false,
+        }
+    }
+}
+
+/// Whether an install for `server_ip` puts in a server bypass: a loopback server gets none (see
+/// [`build_setup_commands`]).
+pub fn bypass_planned_for(server_ip: IpAddr) -> bool {
+    !server_ip.to_canonical().is_loopback()
 }
 
 /// A prefix some release installs, [`split::HALVES`] or [`split::SUB_RANGES`] on either platform. Any other fails the
@@ -99,9 +141,10 @@ fn union_ids(a: &[RouteId], b: &[RouteId]) -> Vec<RouteId> {
 /// server bypass, then the [`split_prefixes`]. The bypass is omitted for a
 /// loopback server — see [`build_setup_commands`].
 pub fn planned_routes(server_ip: IpAddr) -> Vec<RouteId> {
-    std::iter::once(RouteId::ServerBypass)
+    bypass_planned_for(server_ip)
+        .then_some(RouteId::ServerBypass)
+        .into_iter()
         .chain(split_prefixes().iter().copied().map(RouteId::Split))
-        .filter(|id| id.has_teardown(server_ip))
         .collect()
 }
 
@@ -770,6 +813,7 @@ where
             interface_name: leftover.interface_name,
             original_gateway: leftover.original_gateway,
             route_form: leftover.route_form,
+            tun_descriptor: leftover.tun_descriptor,
             installed: leftover.installed,
         });
     }
@@ -1289,19 +1333,22 @@ where
         let interface_name = loaded.interface_name.clone();
         let original_gateway = loaded.original_gateway;
         let route_form = loaded.route_form;
+        let tun_descriptor = loaded.tun_descriptor;
 
         // Merge the primary record and every carried-forward `stale` group
         // into one canonical set before anything runs. `state::coalesce`
         // merges groups sharing an identity (so a stale group matching the
-        // primary's own emits no duplicate command), drops each id without
-        // a teardown (`RouteId::has_teardown`: it could never drain, so it
-        // would pin the state file open forever), and drops an empty survivor.
+        // primary's own emits no duplicate command), drops each id whose
+        // `RouteId::recovery` does not stay recorded (one with no delete could
+        // never drain, so it would pin the state file open forever), and drops
+        // an empty survivor.
         let primary_group = state::StaleRecord {
             tun_name: tun_name.clone(),
             server_ip,
             interface_name: interface_name.clone(),
             original_gateway,
             route_form,
+            tun_descriptor,
             installed: loaded.installed,
         };
         let mut all_groups = loaded.stale;
@@ -1327,6 +1374,7 @@ where
                 && g.interface_name == interface_name
                 && g.original_gateway == original_gateway
                 && g.route_form == route_form
+                && g.tun_descriptor == tun_descriptor
         };
 
         let mut persisted = state::RouteState {
@@ -1335,6 +1383,7 @@ where
             interface_name: interface_name.clone(),
             original_gateway,
             route_form,
+            tun_descriptor,
             installed: Vec::new(),
             stale: Vec::new(),
         };
@@ -1922,6 +1971,7 @@ impl SystemRouting {
             interface_name: interface_name.to_owned(),
             original_gateway: Some(gateway.gateway_ip),
             route_form: route_form_of(gateway),
+            tun_descriptor: crate::device::TUN_DESCRIPTOR,
             installed: Vec::new(),
             stale: Vec::new(),
         };

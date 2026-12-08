@@ -24,6 +24,16 @@ use tracing::warn;
 use tun::{AbstractDevice, AsyncDevice};
 
 use crate::error::DeviceError;
+use crate::routing::state::TunDescriptor;
+
+/// What a route record written by this build says about its TUN descriptor: [`Device::build`] makes it
+/// close-on-exec.
+#[cfg(target_os = "macos")]
+pub(crate) const TUN_DESCRIPTOR: TunDescriptor = TunDescriptor::CloseOnExec;
+
+/// What a route record written by this build says about its TUN descriptor: no claim is made about a wintun handle.
+#[cfg(target_os = "windows")]
+pub(crate) const TUN_DESCRIPTOR: TunDescriptor = TunDescriptor::MaybeInherited;
 
 /// Bridges the real driver into [`identity::resolve_identity`]'s seam.
 /// `tun::AbstractDevice::tun_name` is itself cross-platform, so this impl is

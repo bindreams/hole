@@ -21,7 +21,7 @@ use util::versioned_file::{
 };
 
 use super::split::HALVES;
-use super::RouteId;
+use super::{RouteId, RouteRecovery};
 
 // Types ===============================================================================================================
 
@@ -44,6 +44,39 @@ pub enum RouteForm {
     Via,
     /// The bypass names only the interface — there was no gateway to name.
     OnLink,
+}
+
+/// Whether the bridge that wrote a group had made its TUN descriptor
+/// close-on-exec. A descriptor a child inherited keeps the TUN, and with it
+/// every route through the TUN, alive after the bridge is gone.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TunDescriptor {
+    /// A child spawned while the TUN was open may hold it. Every record
+    /// migrated from schema 5 or older.
+    MaybeInherited,
+    /// No child spawned after the open holds it.
+    CloseOnExec,
+}
+
+impl TunDescriptor {
+    /// What recovery does with a split route a group of this kind names.
+    #[cfg(target_os = "windows")]
+    pub fn split_recovery(self) -> RouteRecovery {
+        match self {
+            Self::MaybeInherited => RouteRecovery::Delete,
+            Self::CloseOnExec => RouteRecovery::Delete,
+        }
+    }
+
+    /// What recovery does with a split route a group of this kind names.
+    #[cfg(target_os = "macos")]
+    pub fn split_recovery(self) -> RouteRecovery {
+        match self {
+            Self::MaybeInherited => RouteRecovery::Delete,
+            Self::CloseOnExec => RouteRecovery::Delete,
+        }
+    }
 }
 
 /// Filename of the persisted state file under `state_dir`. Exported so
@@ -70,6 +103,8 @@ pub struct RouteState {
     /// `original_gateway` defaulting to `None`: on-link support postdates
     /// every schema this migrates from.
     pub route_form: RouteForm,
+    /// Whether that run's TUN descriptor was close-on-exec.
+    pub tun_descriptor: TunDescriptor,
     /// The routes that run got into the table. Recovery deletes these and
     /// nothing else — see [`RouteId`] for the delete-side selectivity this
     /// provides on top of.
@@ -94,6 +129,7 @@ pub struct StaleRecord {
     pub interface_name: String,
     pub original_gateway: Option<IpAddr>,
     pub route_form: RouteForm,
+    pub tun_descriptor: TunDescriptor,
     pub installed: Vec<RouteId>,
 }
 
@@ -283,7 +319,30 @@ impl Schema for RouteStateV4 {
     }
 }
 
-impl From<StaleRecordV4> for StaleRecord {
+/// Schema 5: like [`RouteState`] but without `tun_descriptor`.
+#[derive(Debug, Deserialize)]
+pub struct RouteStateV5 {
+    tun_name: String,
+    server_ip: IpAddr,
+    interface_name: String,
+    original_gateway: Option<IpAddr>,
+    route_form: RouteForm,
+    installed: Vec<RouteId>,
+    stale: Vec<StaleRecordV5>,
+}
+
+/// [`StaleRecord`] without `tun_descriptor`, matching [`RouteStateV5`]'s vintage.
+#[derive(Debug, Deserialize)]
+pub struct StaleRecordV5 {
+    tun_name: String,
+    server_ip: IpAddr,
+    interface_name: String,
+    original_gateway: Option<IpAddr>,
+    route_form: RouteForm,
+    installed: Vec<RouteId>,
+}
+
+impl From<StaleRecordV4> for StaleRecordV5 {
     fn from(old: StaleRecordV4) -> Self {
         Self {
             tun_name: old.tun_name,
@@ -296,8 +355,7 @@ impl From<StaleRecordV4> for StaleRecord {
     }
 }
 
-/// Schema 5, the current one.
-impl Schema for RouteState {
+impl Schema for RouteStateV5 {
     const VERSION: u32 = 5;
     type Prev = RouteStateV4;
 
@@ -310,6 +368,41 @@ impl Schema for RouteState {
             original_gateway: prev.original_gateway,
             route_form: prev.route_form,
             installed: prev.installed.into_iter().map(RouteId::from).collect(),
+            stale: prev.stale.into_iter().map(StaleRecordV5::from).collect(),
+        }
+    }
+}
+
+impl From<StaleRecordV5> for StaleRecord {
+    fn from(old: StaleRecordV5) -> Self {
+        Self {
+            tun_name: old.tun_name,
+            server_ip: old.server_ip,
+            interface_name: old.interface_name,
+            original_gateway: old.original_gateway,
+            route_form: old.route_form,
+            tun_descriptor: TunDescriptor::MaybeInherited,
+            installed: old.installed,
+        }
+    }
+}
+
+/// Schema 6, the current one.
+impl Schema for RouteState {
+    const VERSION: u32 = 6;
+    type Prev = RouteStateV5;
+
+    /// No older release made its TUN descriptor close-on-exec, so the record
+    /// and every group may have been inherited.
+    fn upgrade(prev: RouteStateV5) -> Self {
+        Self {
+            tun_name: prev.tun_name,
+            server_ip: prev.server_ip,
+            interface_name: prev.interface_name,
+            original_gateway: prev.original_gateway,
+            route_form: prev.route_form,
+            tun_descriptor: TunDescriptor::MaybeInherited,
+            installed: prev.installed,
             stale: prev.stale.into_iter().map(StaleRecord::from).collect(),
         }
     }
@@ -325,6 +418,7 @@ util::assert_contiguous!(RouteStateV1);
 util::assert_contiguous!(RouteStateV2);
 util::assert_contiguous!(RouteStateV3);
 util::assert_contiguous!(RouteStateV4);
+util::assert_contiguous!(RouteStateV5);
 util::assert_contiguous!(RouteState);
 
 // Canonical form ======================================================================================================
@@ -333,10 +427,12 @@ util::assert_contiguous!(RouteState);
 ///
 /// - groups sharing an identity (`tun_name`, `server_ip`, `interface_name`,
 ///   `original_gateway`, `route_form`: the tuple that determines the teardown
-///   argv a group emits) merge into one whose `installed` is the union;
-/// - each surviving group keeps only the ids that [have a
-///   teardown](RouteId::has_teardown) for its `server_ip`, since one without
-///   can never drain and would pin the group non-empty forever;
+///   argv a group emits; and `tun_descriptor`, which decides whether its splits
+///   are deleted) merge into one whose `installed` is the union;
+/// - each surviving group keeps only the ids whose
+///   [recovery](RouteId::recovery) [stays recorded](RouteRecovery::stays_recorded),
+///   since one with no delete can never drain and would pin the group non-empty
+///   forever;
 /// - a group left with an empty `installed` is dropped.
 ///
 /// Two groups with the same identity would otherwise emit byte-identical
@@ -354,6 +450,7 @@ pub fn coalesce(groups: Vec<StaleRecord>) -> Vec<StaleRecord> {
                 && m.interface_name == g.interface_name
                 && m.original_gateway == g.original_gateway
                 && m.route_form == g.route_form
+                && m.tun_descriptor == g.tun_descriptor
         }) {
             Some(existing) => {
                 for id in g.installed {
@@ -367,16 +464,23 @@ pub fn coalesce(groups: Vec<StaleRecord>) -> Vec<StaleRecord> {
     }
 
     for g in &mut merged {
-        let server_ip = g.server_ip;
-        let before = g.installed.len();
-        g.installed.retain(|id| id.has_teardown(server_ip));
-        if g.installed.len() != before {
-            tracing::warn!(
-                tun = %g.tun_name,
-                server_ip = %g.server_ip,
-                "route-provenance group names a route with no possible teardown command — dropping it"
-            );
-        }
+        let (tun, server_ip, tun_descriptor) = (&g.tun_name, g.server_ip, g.tun_descriptor);
+        g.installed.retain(|id| {
+            let recovery = id.recovery(server_ip, tun_descriptor);
+            if recovery.stays_recorded() {
+                return true;
+            }
+            if recovery.drop_is_expected() {
+                tracing::debug!(%tun, route = ?id, ?recovery, "recorded route needs no delete — dropping it");
+            } else {
+                tracing::warn!(
+                    %tun,
+                    %server_ip,
+                    "route-provenance group names a route with no possible teardown command — dropping it"
+                );
+            }
+            false
+        });
     }
 
     merged.retain(|g| !g.installed.is_empty());

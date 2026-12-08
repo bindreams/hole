@@ -118,6 +118,7 @@ fn session_state(installed: Vec<RouteId>) -> RouteState {
         interface_name: "en0".into(),
         original_gateway: Some(ipv4_gateway()),
         route_form: state::RouteForm::Via,
+        tun_descriptor: state::TunDescriptor::MaybeInherited,
         installed,
         stale: Vec::new(),
     }
@@ -1110,6 +1111,31 @@ fn install_returns_a_guard_when_every_setup_command_succeeds() {
     assert!(tmp.path().join(STATE_FILE_NAME).exists());
 }
 
+/// The record says whether this build's TUN descriptor was close-on-exec: on macOS it is, and on Windows no claim is
+/// made.
+#[skuld::test]
+fn install_records_this_builds_tun_descriptor() {
+    #[cfg(target_os = "macos")]
+    let expected = state::TunDescriptor::CloseOnExec;
+    #[cfg(target_os = "windows")]
+    let expected = state::TunDescriptor::MaybeInherited;
+    let tmp = tempfile::tempdir().unwrap();
+    let routing = SystemRouting::new(tmp.path().to_path_buf(), None);
+
+    // Disarmed: the guards' drops issue REAL netsh/route commands.
+    let result = ManuallyDrop::new(routing.install_with(
+        "hole-tun",
+        ipv4_server(),
+        &ipv4_gw(),
+        |_, _, _| Ok(()),
+        |_, _, _| unreachable!("a successful install must not roll back"),
+    ));
+    result.as_ref().expect("install must succeed when the setup phase does");
+
+    let record = load_record(tmp.path()).expect("install leaves its record");
+    assert_eq!(record.tun_descriptor, expected);
+}
+
 /// A loopback server gets no bypass, so its install hands back no bypass guard, whose drop would log a delete that
 /// never happens and give a stop a release step with nothing to release.
 #[skuld::test]
@@ -1234,6 +1260,7 @@ fn recover_with_state_file_runs_split_then_bypass_then_clears() {
         interface_name: "en0".into(),
         original_gateway: Some(ipv4_gateway()),
         route_form: state::RouteForm::Via,
+        tun_descriptor: state::TunDescriptor::MaybeInherited,
         installed: planned_routes(ipv4_server()),
         stale: Vec::new(),
     };
@@ -1291,6 +1318,7 @@ fn recover_with_loopback_server_skips_bypass() {
         interface_name: "en0".into(),
         original_gateway: Some(ipv4_gateway()),
         route_form: state::RouteForm::Via,
+        tun_descriptor: state::TunDescriptor::MaybeInherited,
         installed: planned_routes(loopback),
         stale: Vec::new(),
     };
@@ -1332,6 +1360,7 @@ fn recover_keeps_state_file_when_every_command_fails_to_spawn() {
         interface_name: "en0".into(),
         original_gateway: Some(ipv4_gateway()),
         route_form: state::RouteForm::Via,
+        tun_descriptor: state::TunDescriptor::MaybeInherited,
         installed: planned_routes(ipv4_server()),
         stale: Vec::new(),
     };
@@ -1368,6 +1397,7 @@ fn recover_narrows_the_state_file_to_the_command_that_failed_to_spawn() {
         interface_name: "en0".into(),
         original_gateway: Some(ipv4_gateway()),
         route_form: state::RouteForm::Via,
+        tun_descriptor: state::TunDescriptor::MaybeInherited,
         installed: planned_routes(ipv4_server()),
         stale: Vec::new(),
     };
@@ -1402,7 +1432,7 @@ fn recover_narrows_the_state_file_to_the_command_that_failed_to_spawn() {
 }
 
 /// An `installed` id with no teardown for the recorded `server_ip`
-/// ([`RouteId::has_teardown`]; no production writer records one, but a
+/// ([`RouteRecovery::NeverInstalled`]; no production writer records one, but a
 /// hand-edited file can) can never be attempted, so it can never drain from
 /// `still_installed`. It must be dropped up front instead of pinning the state
 /// file open forever.
@@ -1416,6 +1446,7 @@ fn recover_drops_an_id_without_a_teardown_instead_of_looping_forever() {
         interface_name: "en0".into(),
         original_gateway: Some(ipv4_gateway()),
         route_form: state::RouteForm::Via,
+        tun_descriptor: state::TunDescriptor::MaybeInherited,
         installed: vec![RouteId::ServerBypass], // no teardown: loopback never installs a bypass
         stale: Vec::new(),
     };
@@ -1858,6 +1889,7 @@ fn route_record() -> RouteState {
         interface_name: "en0".into(),
         original_gateway: Some(ipv4_gateway()),
         route_form: state::RouteForm::Via,
+        tun_descriptor: state::TunDescriptor::MaybeInherited,
         installed: planned_routes(ipv4_server()),
         stale: Vec::new(),
     }
@@ -2075,6 +2107,7 @@ fn recover_prefers_its_own_route_state_tun_name_over_the_fallback() {
         interface_name: "en0".into(),
         original_gateway: Some(ipv4_gateway()),
         route_form: state::RouteForm::Via,
+        tun_descriptor: state::TunDescriptor::MaybeInherited,
         installed: planned_routes(ipv4_server()),
         stale: Vec::new(),
     };
@@ -2311,6 +2344,7 @@ fn recovery_deletes_only_the_recorded_routes() {
             interface_name: "en0".into(),
             original_gateway: Some(ipv4_gateway()),
             route_form: state::RouteForm::Via,
+            tun_descriptor: state::TunDescriptor::MaybeInherited,
             installed: vec![V6_LOW],
             stale: Vec::new(),
         },
@@ -2432,6 +2466,7 @@ fn recovery_bypass_phase_does_not_repeat_the_split_deletes() {
             interface_name: "en0".into(),
             original_gateway: Some(ipv4_gateway()),
             route_form: state::RouteForm::Via,
+            tun_descriptor: state::TunDescriptor::MaybeInherited,
             installed: planned_routes(ipv4_server()),
             stale: Vec::new(),
         },
@@ -2484,6 +2519,7 @@ fn recover_attempts_a_stale_group_and_clears_the_file_once_everything_drains() {
             interface_name: "en0".into(),
             original_gateway: Some(ipv4_gateway()),
             route_form: state::RouteForm::Via,
+            tun_descriptor: state::TunDescriptor::MaybeInherited,
             installed: vec![V6_LOW],
             stale: vec![state::StaleRecord {
                 tun_name: "hole-tun-old".into(),
@@ -2491,6 +2527,7 @@ fn recover_attempts_a_stale_group_and_clears_the_file_once_everything_drains() {
                 interface_name: "en1".into(),
                 original_gateway: Some("9.9.9.1".parse().unwrap()),
                 route_form: state::RouteForm::Via,
+                tun_descriptor: state::TunDescriptor::MaybeInherited,
                 installed: vec![RouteId::ServerBypass],
             }],
         },
@@ -2535,6 +2572,7 @@ fn recover_keeps_the_file_when_only_the_stale_group_fails_to_confirm_gone() {
             interface_name: "en0".into(),
             original_gateway: Some(ipv4_gateway()),
             route_form: state::RouteForm::Via,
+            tun_descriptor: state::TunDescriptor::MaybeInherited,
             installed: vec![V6_LOW],
             stale: vec![state::StaleRecord {
                 tun_name: "hole-tun-old".into(),
@@ -2542,6 +2580,7 @@ fn recover_keeps_the_file_when_only_the_stale_group_fails_to_confirm_gone() {
                 interface_name: "en1".into(),
                 original_gateway: Some("9.9.9.1".parse().unwrap()),
                 route_form: state::RouteForm::Via,
+                tun_descriptor: state::TunDescriptor::MaybeInherited,
                 installed: vec![RouteId::ServerBypass],
             }],
         },
@@ -2590,6 +2629,7 @@ fn recover_keeps_the_file_when_only_the_stale_group_fails_to_confirm_gone() {
             interface_name: "en1".into(),
             original_gateway: Some("9.9.9.1".parse().unwrap()),
             route_form: state::RouteForm::Via,
+            tun_descriptor: state::TunDescriptor::MaybeInherited,
             installed: vec![RouteId::ServerBypass],
         }],
         "the stale group must survive with its own provenance intact: {:?}",
@@ -3133,6 +3173,7 @@ fn checkpoint_installed_rolls_back_in_memory_on_save_failure() {
         interface_name: "en0".into(),
         original_gateway: Some(ipv4_gateway()),
         route_form: state::RouteForm::Via,
+        tun_descriptor: state::TunDescriptor::MaybeInherited,
         installed: Vec::new(),
         stale: Vec::new(),
     };
@@ -3174,6 +3215,7 @@ fn install_rollback_clears_the_file_when_a_checkpoint_write_failure_leaves_nothi
         interface_name: "en0".into(),
         original_gateway: Some(ipv4_gateway()),
         route_form: state::RouteForm::Via,
+        tun_descriptor: state::TunDescriptor::MaybeInherited,
         installed: Vec::new(),
         stale: Vec::new(),
     };
@@ -3315,6 +3357,7 @@ fn install_sweep_carries_forward_a_still_unconfirmed_leftover_instead_of_losing_
             interface_name: "en0".into(),
             original_gateway: Some(ipv4_gateway()),
             route_form: state::RouteForm::Via,
+            tun_descriptor: state::TunDescriptor::MaybeInherited,
             installed: vec![RouteId::ServerBypass],
             stale: Vec::new(),
         },
@@ -3329,6 +3372,7 @@ fn install_sweep_carries_forward_a_still_unconfirmed_leftover_instead_of_losing_
         interface_name: "en0".into(),
         original_gateway: Some(ipv4_gateway()),
         route_form: state::RouteForm::Via,
+        tun_descriptor: state::TunDescriptor::MaybeInherited,
         installed: Vec::new(),
         stale: Vec::new(),
     };
@@ -3346,6 +3390,7 @@ fn install_sweep_carries_forward_a_still_unconfirmed_leftover_instead_of_losing_
         interface_name: "en0".into(),
         original_gateway: Some(ipv4_gateway()),
         route_form: state::RouteForm::Via,
+        tun_descriptor: state::TunDescriptor::MaybeInherited,
         installed: vec![RouteId::ServerBypass],
     }];
     assert_eq!(
@@ -3377,6 +3422,7 @@ fn install_sweep_drops_a_fully_confirmed_leftover() {
             interface_name: "en0".into(),
             original_gateway: Some(ipv4_gateway()),
             route_form: state::RouteForm::Via,
+            tun_descriptor: state::TunDescriptor::MaybeInherited,
             installed: vec![RouteId::ServerBypass],
             stale: Vec::new(),
         },
@@ -3390,6 +3436,7 @@ fn install_sweep_drops_a_fully_confirmed_leftover() {
         interface_name: "en0".into(),
         original_gateway: Some(ipv4_gateway()),
         route_form: state::RouteForm::Via,
+        tun_descriptor: state::TunDescriptor::MaybeInherited,
         installed: Vec::new(),
         stale: Vec::new(),
     };
@@ -3425,6 +3472,7 @@ fn install_sweep_also_retries_debt_carried_by_an_earlier_sweep() {
             interface_name: "en0".into(),
             original_gateway: Some(ipv4_gateway()),
             route_form: state::RouteForm::Via,
+            tun_descriptor: state::TunDescriptor::MaybeInherited,
             installed: vec![RouteId::ServerBypass],
             stale: vec![state::StaleRecord {
                 tun_name: "hole-tun".into(),
@@ -3432,6 +3480,7 @@ fn install_sweep_also_retries_debt_carried_by_an_earlier_sweep() {
                 interface_name: "en0".into(),
                 original_gateway: Some(ipv4_gateway()),
                 route_form: state::RouteForm::Via,
+                tun_descriptor: state::TunDescriptor::MaybeInherited,
                 installed: vec![RouteId::ServerBypass],
             }],
         },
@@ -3445,6 +3494,7 @@ fn install_sweep_also_retries_debt_carried_by_an_earlier_sweep() {
         interface_name: "en0".into(),
         original_gateway: Some(ipv4_gateway()),
         route_form: state::RouteForm::Via,
+        tun_descriptor: state::TunDescriptor::MaybeInherited,
         installed: Vec::new(),
         stale: Vec::new(),
     };
@@ -3504,6 +3554,7 @@ fn install_sweep_coalesces_a_stale_group_identical_to_the_leftover_primary() {
             interface_name: "en0".into(),
             original_gateway: Some(ipv4_gateway()),
             route_form: state::RouteForm::Via,
+            tun_descriptor: state::TunDescriptor::MaybeInherited,
             installed: vec![V4_LOW],
             stale: vec![state::StaleRecord {
                 tun_name: "hole-tun".into(),
@@ -3511,6 +3562,7 @@ fn install_sweep_coalesces_a_stale_group_identical_to_the_leftover_primary() {
                 interface_name: "en0".into(),
                 original_gateway: Some(ipv4_gateway()),
                 route_form: state::RouteForm::Via,
+                tun_descriptor: state::TunDescriptor::MaybeInherited,
                 installed: vec![V4_LOW],
             }],
         },
@@ -3524,6 +3576,7 @@ fn install_sweep_coalesces_a_stale_group_identical_to_the_leftover_primary() {
         interface_name: "en0".into(),
         original_gateway: Some(ipv4_gateway()),
         route_form: state::RouteForm::Via,
+        tun_descriptor: state::TunDescriptor::MaybeInherited,
         installed: Vec::new(),
         stale: Vec::new(),
     };
@@ -3562,6 +3615,7 @@ fn install_sweep_merges_a_new_leftover_into_an_existing_stale_group_of_the_same_
             interface_name: "en0".into(),
             original_gateway: Some(ipv4_gateway()),
             route_form: state::RouteForm::Via,
+            tun_descriptor: state::TunDescriptor::MaybeInherited,
             installed: vec![RouteId::ServerBypass],
             stale: vec![state::StaleRecord {
                 tun_name: "hole-tun".into(),
@@ -3569,6 +3623,7 @@ fn install_sweep_merges_a_new_leftover_into_an_existing_stale_group_of_the_same_
                 interface_name: "en0".into(),
                 original_gateway: Some(ipv4_gateway()),
                 route_form: state::RouteForm::Via,
+                tun_descriptor: state::TunDescriptor::MaybeInherited,
                 installed: vec![RouteId::ServerBypass],
             }],
         },
@@ -3582,6 +3637,7 @@ fn install_sweep_merges_a_new_leftover_into_an_existing_stale_group_of_the_same_
         interface_name: "en0".into(),
         original_gateway: Some(ipv4_gateway()),
         route_form: state::RouteForm::Via,
+        tun_descriptor: state::TunDescriptor::MaybeInherited,
         installed: Vec::new(),
         stale: Vec::new(),
     };
@@ -3625,6 +3681,7 @@ fn install_sweep_drops_a_stale_group_without_a_teardown() {
             interface_name: "en0".into(),
             original_gateway: Some(ipv4_gateway()),
             route_form: state::RouteForm::Via,
+            tun_descriptor: state::TunDescriptor::MaybeInherited,
             installed: Vec::new(),
             stale: vec![state::StaleRecord {
                 tun_name: "hole-tun".into(),
@@ -3632,6 +3689,7 @@ fn install_sweep_drops_a_stale_group_without_a_teardown() {
                 interface_name: "en0".into(),
                 original_gateway: Some(ipv4_gateway()),
                 route_form: state::RouteForm::Via,
+                tun_descriptor: state::TunDescriptor::MaybeInherited,
                 installed: vec![RouteId::ServerBypass],
             }],
         },
@@ -3645,6 +3703,7 @@ fn install_sweep_drops_a_stale_group_without_a_teardown() {
         interface_name: "en0".into(),
         original_gateway: Some(ipv4_gateway()),
         route_form: state::RouteForm::Via,
+        tun_descriptor: state::TunDescriptor::MaybeInherited,
         installed: Vec::new(),
         stale: Vec::new(),
     };
@@ -3679,6 +3738,7 @@ fn recovery_never_issues_the_same_split_delete_twice_across_groups() {
             interface_name: "en0".into(),
             original_gateway: Some(ipv4_gateway()),
             route_form: state::RouteForm::Via,
+            tun_descriptor: state::TunDescriptor::MaybeInherited,
             installed: vec![V4_LOW],
             stale: vec![state::StaleRecord {
                 tun_name: "hole-tun".into(),
@@ -3686,6 +3746,7 @@ fn recovery_never_issues_the_same_split_delete_twice_across_groups() {
                 interface_name: "en1".into(),
                 original_gateway: Some("9.9.9.1".parse().unwrap()),
                 route_form: state::RouteForm::Via,
+                tun_descriptor: state::TunDescriptor::MaybeInherited,
                 installed: vec![V4_LOW],
             }],
         },
@@ -3736,6 +3797,7 @@ fn recovery_never_issues_the_same_macos_split_delete_twice_across_different_tun_
             interface_name: "en0".into(),
             original_gateway: Some(ipv4_gateway()),
             route_form: state::RouteForm::Via,
+            tun_descriptor: state::TunDescriptor::MaybeInherited,
             installed: vec![V4_LOW],
             stale: vec![state::StaleRecord {
                 tun_name: "utun9".into(),
@@ -3743,6 +3805,7 @@ fn recovery_never_issues_the_same_macos_split_delete_twice_across_different_tun_
                 interface_name: "en1".into(),
                 original_gateway: Some("9.9.9.1".parse().unwrap()),
                 route_form: state::RouteForm::Via,
+                tun_descriptor: state::TunDescriptor::MaybeInherited,
                 installed: vec![V4_LOW],
             }],
         },
@@ -3798,6 +3861,7 @@ fn recover_groups_issues_one_bypass_delete_for_two_unmerged_groups() {
             interface_name: "en0".into(),
             original_gateway: Some(ipv4_gateway()),
             route_form: state::RouteForm::Via,
+            tun_descriptor: state::TunDescriptor::MaybeInherited,
             installed: vec![RouteId::ServerBypass],
             stale: vec![state::StaleRecord {
                 tun_name: "utun9".into(),
@@ -3805,6 +3869,7 @@ fn recover_groups_issues_one_bypass_delete_for_two_unmerged_groups() {
                 interface_name: "en0".into(),
                 original_gateway: Some(ipv4_gateway()),
                 route_form: state::RouteForm::Via,
+                tun_descriptor: state::TunDescriptor::MaybeInherited,
                 installed: vec![RouteId::ServerBypass],
             }],
         },
@@ -3860,6 +3925,7 @@ fn rollback_never_erases_extra_unconfirmed_mid_loop() {
         interface_name: "en0".into(),
         original_gateway: Some(ipv4_gateway()),
         route_form: state::RouteForm::Via,
+        tun_descriptor: state::TunDescriptor::MaybeInherited,
         installed: vec![V4_LOW, V4_HIGH, RouteId::ServerBypass],
         stale: Vec::new(),
     };
@@ -3920,6 +3986,7 @@ fn a_stale_server_bypass_is_not_what_the_lookup_returns() {
         interface_name: "en0".into(),
         original_gateway: Some(ipv4_gateway()),
         route_form: state::RouteForm::Via,
+        tun_descriptor: state::TunDescriptor::MaybeInherited,
         installed: vec![RouteId::ServerBypass],
         stale: Vec::new(),
     };
@@ -3958,6 +4025,7 @@ fn a_stale_bypass_to_a_different_server_is_left_alone() {
         interface_name: "en0".into(),
         original_gateway: Some(ipv4_gateway()),
         route_form: state::RouteForm::Via,
+        tun_descriptor: state::TunDescriptor::MaybeInherited,
         installed: vec![RouteId::ServerBypass],
         stale: Vec::new(),
     };
@@ -3990,6 +4058,7 @@ fn a_stale_server_bypass_inside_the_carried_forward_group_is_also_cleared() {
         interface_name: "en1".into(),
         original_gateway: None,
         route_form: state::RouteForm::Via,
+        tun_descriptor: state::TunDescriptor::MaybeInherited,
         installed: Vec::new(),
         stale: vec![state::StaleRecord {
             tun_name: "hole-tun".into(),
@@ -3997,6 +4066,7 @@ fn a_stale_server_bypass_inside_the_carried_forward_group_is_also_cleared() {
             interface_name: "en0".into(),
             original_gateway: Some(ipv4_gateway()),
             route_form: state::RouteForm::Via,
+            tun_descriptor: state::TunDescriptor::MaybeInherited,
             installed: vec![RouteId::ServerBypass],
         }],
     };

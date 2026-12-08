@@ -16,6 +16,7 @@ fn sample_ipv4() -> RouteState {
         interface_name: "en0".into(),
         original_gateway: Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1))),
         route_form: RouteForm::Via,
+        tun_descriptor: TunDescriptor::MaybeInherited,
         // The order v0.6.0 installed and recorded them in, which the golden files below hold.
         installed: vec![V4_LOW, V4_HIGH, V6_LOW, V6_HIGH, RouteId::ServerBypass],
         stale: Vec::new(),
@@ -30,6 +31,7 @@ fn sample_ipv6() -> RouteState {
         interface_name: "Wi-Fi".into(),
         original_gateway: None,
         route_form: RouteForm::Via,
+        tun_descriptor: TunDescriptor::MaybeInherited,
         installed: vec![V6_LOW],
         stale: Vec::new(),
     }
@@ -47,6 +49,7 @@ fn sample_ipv4_with_stale() -> RouteState {
             interface_name: "en1".into(),
             original_gateway: Some(IpAddr::V4(Ipv4Addr::new(9, 9, 9, 1))),
             route_form: RouteForm::Via,
+            tun_descriptor: TunDescriptor::MaybeInherited,
             installed: vec![RouteId::ServerBypass],
         }],
         ..sample_ipv4()
@@ -154,14 +157,15 @@ fn unreadable_cases() -> Vec<(&'static str, String, CannotRead)> {
         ),
         (
             "newer",
-            r#"{"version": 6, "tun_name": "hole-tun", "server_ip": "203.0.113.1"}"#.into(),
+            r#"{"version": 7, "tun_name": "hole-tun", "server_ip": "203.0.113.1"}"#.into(),
             CannotRead::Newer,
         ),
         ("far newer", r#"{"version": 99}"#.into(), CannotRead::Newer),
         (
             "a split no release installs",
-            r#"{"version": 5, "tun_name": "hole-tun", "server_ip": "203.0.113.1", "interface_name": "en0",
-                "original_gateway": null, "route_form": "via", "installed": [{"split": "0.0.0.0/0"}], "stale": []}"#
+            r#"{"version": 6, "tun_name": "hole-tun", "server_ip": "203.0.113.1", "interface_name": "en0",
+                "original_gateway": null, "route_form": "via", "tun_descriptor": "maybe-inherited",
+                "installed": [{"split": "0.0.0.0/0"}], "stale": []}"#
                 .into(),
             CannotRead::Corrupt,
         ),
@@ -413,6 +417,44 @@ const V5_ON_DISK: &str = r#"{
   ]
 }"#;
 
+const V6_ON_DISK: &str = r#"{
+  "version": 6,
+  "tun_name": "hole-tun",
+  "server_ip": "203.0.113.42",
+  "interface_name": "en0",
+  "original_gateway": "203.0.113.1",
+  "route_form": "via",
+  "tun_descriptor": "maybe-inherited",
+  "installed": [
+    {
+      "split": "0.0.0.0/1"
+    },
+    {
+      "split": "128.0.0.0/1"
+    },
+    {
+      "split": "::/1"
+    },
+    {
+      "split": "8000::/1"
+    },
+    "server-bypass"
+  ],
+  "stale": [
+    {
+      "tun_name": "hole-tun",
+      "server_ip": "9.9.9.9",
+      "interface_name": "en1",
+      "original_gateway": "9.9.9.1",
+      "route_form": "via",
+      "tun_descriptor": "maybe-inherited",
+      "installed": [
+        "server-bypass"
+      ]
+    }
+  ]
+}"#;
+
 #[skuld::test]
 fn a_v4_file_written_by_v0_6_0_loads_migrated() {
     let dir = tempfile::tempdir().unwrap();
@@ -421,10 +463,31 @@ fn a_v4_file_written_by_v0_6_0_loads_migrated() {
 }
 
 #[skuld::test]
-fn save_writes_schema_5() {
+fn save_writes_schema_6() {
     let dir = tempfile::tempdir().unwrap();
     save(dir.path(), &sample_ipv4_with_stale(), None).unwrap();
-    assert_eq!(std::fs::read_to_string(state_file(dir.path())).unwrap(), V5_ON_DISK);
+    assert_eq!(std::fs::read_to_string(state_file(dir.path())).unwrap(), V6_ON_DISK);
+}
+
+/// A 0.8 record says nothing of its TUN descriptor, so a child may have held it: the record and every group read as
+/// `MaybeInherited`, everything else as written.
+#[skuld::test]
+fn a_schema_5_record_migrates_to_maybe_inherited() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(state_file(dir.path()), V5_ON_DISK).unwrap();
+    assert_eq!(load_record(dir.path()), Some(sample_ipv4_with_stale()));
+}
+
+#[skuld::test]
+fn a_schema_4_record_migrates_to_maybe_inherited() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(state_file(dir.path()), SCHEMA_4_RECORD).unwrap();
+    let loaded = load_record(dir.path()).expect("a v4 file must still drive recovery");
+    assert_eq!(loaded.tun_descriptor, TunDescriptor::MaybeInherited);
+    assert!(!loaded.stale.is_empty(), "the fixture carries a stale group");
+    for g in &loaded.stale {
+        assert_eq!(g.tun_descriptor, TunDescriptor::MaybeInherited, "{g:?}");
+    }
 }
 
 // Unknown fields ======================================================================================================
@@ -436,7 +499,7 @@ fn save_writes_schema_5() {
 #[skuld::test]
 fn route_record_with_an_unknown_field_still_loads() {
     let dir = tempfile::tempdir().unwrap();
-    let mut json: serde_json::Value = serde_json::from_str(V5_ON_DISK).unwrap();
+    let mut json: serde_json::Value = serde_json::from_str(V6_ON_DISK).unwrap();
     json["from_the_future"] = serde_json::json!({"anything": [1, 2]});
     json["stale"][0]["also_from_the_future"] = serde_json::json!("x");
     std::fs::write(state_file(dir.path()), json.to_string()).unwrap();
@@ -457,6 +520,7 @@ fn older_route_records_ignore_unknown_fields_at_every_level() {
         interface_name: "en0".into(),
         original_gateway,
         route_form: RouteForm::Via,
+        tun_descriptor: TunDescriptor::MaybeInherited,
         installed,
         stale,
     };
@@ -466,6 +530,7 @@ fn older_route_records_ignore_unknown_fields_at_every_level() {
         interface_name: "en1".into(),
         original_gateway: Some("9.9.9.1".parse().unwrap()),
         route_form: RouteForm::Via,
+        tun_descriptor: TunDescriptor::MaybeInherited,
         installed: vec![RouteId::ServerBypass],
     };
     let cases = [
@@ -648,6 +713,7 @@ fn a_schema_4_record_upgrades_its_halves_to_their_prefixes() {
             interface_name: "en0".into(),
             original_gateway: Some("203.0.113.254".parse().unwrap()),
             route_form: RouteForm::Via,
+            tun_descriptor: TunDescriptor::MaybeInherited,
             installed: vec![RouteId::ServerBypass, V4_LOW, V4_HIGH, V6_LOW, V6_HIGH],
             stale: vec![StaleRecord {
                 tun_name: "hole-tun-old".into(),
@@ -655,6 +721,7 @@ fn a_schema_4_record_upgrades_its_halves_to_their_prefixes() {
                 interface_name: "en1".into(),
                 original_gateway: Some("9.9.9.1".parse().unwrap()),
                 route_form: RouteForm::OnLink,
+                tun_descriptor: TunDescriptor::MaybeInherited,
                 installed: vec![V6_LOW],
             }],
         })
@@ -695,6 +762,7 @@ fn group(server_ip: IpAddr, installed: Vec<RouteId>) -> StaleRecord {
         interface_name: "en0".into(),
         original_gateway: Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))),
         route_form: RouteForm::Via,
+        tun_descriptor: TunDescriptor::MaybeInherited,
         installed,
     }
 }
@@ -783,14 +851,34 @@ fn coalesce_keeps_an_id_with_a_teardown_beside_one_without() {
     );
 }
 
-/// Pin `installed`'s wire form: a newer binary must read it back from an older
-/// run's leftover file, so changing a `RouteId`'s serialized shape is a schema
-/// break needing a version bump and a migration arm.
+/// Recovery decides a group's splits by its `tun_descriptor`, so a migrated group must not merge into a fresh one of
+/// the same identity.
+#[skuld::test]
+fn coalesce_keeps_groups_of_different_tun_descriptors_apart() {
+    let server_ip = IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9));
+    let migrated = group(server_ip, vec![RouteId::ServerBypass]);
+    let fresh = StaleRecord {
+        tun_descriptor: TunDescriptor::CloseOnExec,
+        ..migrated.clone()
+    };
+
+    let merged = coalesce(vec![migrated.clone(), fresh.clone()]);
+
+    assert_eq!(merged, vec![migrated, fresh]);
+}
+
+/// Pin `installed`'s and `tun_descriptor`'s wire form: a newer binary must read
+/// them back from an older run's leftover file, so changing either's serialized
+/// shape is a schema break needing a version bump and a migration arm.
 #[skuld::test]
 fn installed_routes_serialize_as_their_prefixes() {
     let dir = tempfile::tempdir().unwrap();
     let full_install = RouteState {
         installed: vec![RouteId::ServerBypass, V4_LOW, V4_HIGH, V6_LOW, V6_HIGH],
+        stale: vec![StaleRecord {
+            tun_descriptor: TunDescriptor::CloseOnExec,
+            ..sample_ipv4_with_stale().stale.remove(0)
+        }],
         ..sample_ipv4()
     };
     save(dir.path(), &full_install, None).unwrap();
@@ -801,6 +889,8 @@ fn installed_routes_serialize_as_their_prefixes() {
     )
     .unwrap();
     assert_eq!(parsed["installed"], expected, "in:\n{raw}");
+    assert_eq!(parsed["tun_descriptor"], "maybe-inherited", "in:\n{raw}");
+    assert_eq!(parsed["stale"][0]["tun_descriptor"], "close-on-exec", "in:\n{raw}");
 }
 
 // Parse-failure reporting ---------------------------------------------------------------------------------------------
@@ -865,7 +955,7 @@ fn a_corrupt_route_state_never_echoes_its_contents_into_the_log() {
 #[skuld::test]
 fn a_corrupt_route_state_body_never_echoes_its_contents_into_the_log() {
     const SECRET_ADDR: &str = "203.0.113.42";
-    let json = V5_ON_DISK.replacen(
+    let json = V6_ON_DISK.replacen(
         r#""route_form": "via""#,
         &format!(r#""route_form": "{SECRET_ADDR}""#),
         1,

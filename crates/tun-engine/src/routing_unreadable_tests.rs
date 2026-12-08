@@ -48,7 +48,7 @@ const WITH_UNKNOWN_FIELD: &str = r#"{
 }"#;
 
 /// Written by a release newer than this one; carries the server address.
-const NEWER: &str = r#"{"version": 6, "server_ip": "203.0.113.42", "tun_name": "hole-tun", "routes": []}"#;
+const NEWER: &str = r#"{"version": 7, "server_ip": "203.0.113.42", "tun_name": "hole-tun", "routes": []}"#;
 
 /// Each a file this release cannot read as a record.
 const CORRUPT: [(&str, &str); 7] = [
@@ -405,6 +405,7 @@ fn persisted_with_no_routes() -> state::RouteState {
         interface_name: "en0".into(),
         original_gateway: None,
         route_form: state::RouteForm::Via,
+        tun_descriptor: state::TunDescriptor::MaybeInherited,
         installed: Vec::new(),
         stale: Vec::new(),
     }
