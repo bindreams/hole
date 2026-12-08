@@ -61,7 +61,7 @@ use util::port_alloc::Protocols;
 // Helpers =============================================================================================================
 
 /// Build a `ServerEntry` from a shared `SsServerHandle` fixture.
-fn entry_from(ss: &SsServerHandle) -> ServerEntry {
+pub(super) fn entry_from(ss: &SsServerHandle) -> ServerEntry {
     ServerEntry {
         id: "e2e-test".into(),
         name: "e2e-test".into(),

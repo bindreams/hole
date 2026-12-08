@@ -36,6 +36,8 @@ pub(crate) mod registry_scratch;
 pub(crate) mod skuld_fixtures;
 pub(crate) mod socks5_client;
 pub(crate) mod socks5_dns_upstream;
+#[cfg(target_os = "macos")]
+pub(crate) mod split_routes;
 pub(crate) mod target_records;
 pub(crate) mod udp_echo;
 

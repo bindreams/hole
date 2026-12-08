@@ -70,6 +70,9 @@ use crate::test_support::dist_harness::DistHarness;
 use crate::test_support::port_alloc::allocate_ephemeral_port;
 use crate::test_support::rt;
 use crate::test_support::skuld_fixtures::*;
+use crate::test_support::split_routes::{
+    route_lookup, split_routes_held, utun_address_held, SPLIT_HIGH_PROBE, SPLIT_LOW_PROBE,
+};
 use hole_common::config::{DnsConfig, ServerEntry};
 use hole_common::protocol::{BridgeRequest, BridgeResponse, ProxyConfig, TunnelMode};
 use hole_test_observability::egress;
@@ -94,48 +97,6 @@ fn scutil_dns() -> String {
 /// from the kernel's lookup and attributed to Hole by the `utun` carrying `TUN_SUBNET`'s address.
 fn held_state(state_dir: &Path) -> Option<String> {
     held_covers(state_dir).or_else(split_routes_held)
-}
-
-/// A split route that cannot be read counts as held, with the cause: left-behind routes starve the
-/// control, so reading "nothing held" off a failed read would wait out a defect as a network loss.
-fn split_routes_held() -> Option<String> {
-    [SPLIT_LOW_PROBE, SPLIT_HIGH_PROBE].into_iter().find_map(|dest| {
-        split_route_held(dest)
-            .unwrap_or_else(|why| Some(format!("the split route covering {dest} could not be read: {why}")))
-    })
-}
-
-fn split_route_held(dest: &str) -> Result<Option<String>, String> {
-    let tun_addr = TUN_SUBNET.split('/').next().expect("TUN_SUBNET has an address part");
-    let Some(iface) = route_lookup(dest)? else {
-        return Ok(None);
-    };
-    if !iface.starts_with("utun") || !utun_address_held(&iface, tun_addr)? {
-        return Ok(None);
-    }
-    Ok(Some(format!(
-        "the split route covering {dest}, through Hole's TUN {iface}"
-    )))
-}
-
-/// Whether `iface` currently holds `addr`, per `ifconfig <iface>`; `Err` when `ifconfig` could not answer.
-fn utun_address_held(iface: &str, addr: &str) -> Result<bool, String> {
-    let output = Command::new("ifconfig")
-        .arg(iface)
-        .output()
-        .map_err(|e| format!("ifconfig {iface} could not be spawned: {e}"))?;
-    if !output.status.success() {
-        return Err(format!(
-            "ifconfig {iface} exited with {}: {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).lines().any(|line| {
-        // `ifconfig` prints e.g. "	inet 10.255.0.1 netmask 0xffffff00 ..."
-        let mut fields = line.split_whitespace();
-        fields.next() == Some("inet") && fields.next() == Some(addr)
-    }))
 }
 
 /// [`utun_address_held`] for a caller with no way to continue without the answer.
@@ -177,12 +138,6 @@ fn netstat_inet() -> String {
         .unwrap_or_else(|e| format!("HARNESS: failed to spawn netstat -rn -f inet: {e}"))
 }
 
-/// Ordinary addresses inside each IPv4 split, for [`route_get_interface`].
-/// Deliberately not the `0.0.0.0` / `128.0.0.0` base addresses — see that
-/// function's doc for why the base address answers the wrong question.
-const SPLIT_LOW_PROBE: &str = "1.2.3.4";
-const SPLIT_HIGH_PROBE: &str = "200.1.2.3";
-
 /// The interface the kernel's own longest-prefix-match lookup picks for
 /// `dest`, per `route -n get <dest>` — a real routing-table read, not a
 /// rendering of one. Chosen over parsing `netstat -rn -f inet`'s destination
@@ -208,31 +163,6 @@ const SPLIT_HIGH_PROBE: &str = "200.1.2.3";
 /// interface.
 fn route_get_interface(dest: &str) -> Option<String> {
     route_lookup(dest).unwrap_or_else(|why| panic!("HARNESS: {why}"))
-}
-
-/// [`route_get_interface`], with `Err` when `route(8)` could not answer. It exits 0 for a present and an
-/// absent destination alike, so presence is its stdout's `interface:` line and absence its stderr's
-/// `not in table` (as `tun_engine`'s own `prefix_route` reads it); anything else is no answer.
-fn route_lookup(dest: &str) -> Result<Option<String>, String> {
-    let output = Command::new("route")
-        .args(["-n", "get", dest])
-        .output()
-        .map_err(|e| format!("route -n get {dest} could not be spawned: {e}"))?;
-    if let Some(iface) = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("interface: "))
-    {
-        return Ok(Some(iface.to_owned()));
-    }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if stderr.contains("not in table") {
-        return Ok(None);
-    }
-    Err(format!(
-        "route -n get {dest} reported neither an interface nor a confirmed absence (exit {}): {}",
-        output.status,
-        stderr.trim()
-    ))
 }
 
 // Config ==============================================================================================================

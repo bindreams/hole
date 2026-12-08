@@ -193,6 +193,8 @@ util = { path = "../util", features = ["test-support"] }
 # `tombstone::crash::write_marker_for`: the crash marker's write, as a row of the writer table.
 tombstone = { path = "../tombstone", features = ["test-support"] }
 hole-test-observability = { path = "../test-observability" }
+# Reads `bridge.log`'s RFC 3339 timestamps, for the route-command spans the bypass-rule e2e prints.
+time = { version = "0.3", features = ["parsing"] }
 # Test-harness-only (`test_support::dist_harness`). A dev-dependency so the
 # privileged bridge binary cannot link it: `handle_holders::find_holders` spawns
 # `lsof` by PATH on macOS.

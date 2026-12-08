@@ -2605,3 +2605,7 @@ mod routing_tests;
 #[cfg(test)]
 #[path = "routing_unreadable_tests.rs"]
 mod routing_unreadable_tests;
+
+#[cfg(test)]
+#[path = "routing/bound_egress_privileged_tests.rs"]
+mod bound_egress_privileged_tests;

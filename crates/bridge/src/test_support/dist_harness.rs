@@ -106,7 +106,7 @@ pub(crate) struct DistHarness {
     pub state_dir: TempDir,
     /// Log directory override for the subprocess. Held to keep it alive
     /// and out of the default log path.
-    _log_dir: TempDir,
+    log_dir: TempDir,
     child: Option<Child>,
     /// Client is wrapped in `Option` so `Drop` can `take()` it and
     /// dispatch a final `BridgeRequest::Stop` via a short-lived tokio
@@ -245,11 +245,16 @@ impl DistHarness {
         Ok(Self {
             socket_path,
             state_dir,
-            _log_dir: log_dir,
+            log_dir,
             child: Some(child),
             client: Some(client),
             _panic_dump_guard: Some(panic_dump_guard),
         })
+    }
+
+    /// The bridge's `bridge.log`.
+    pub(crate) fn log_file(&self) -> PathBuf {
+        self.log_dir.path().join("bridge.log")
     }
 
     /// The bridge's cumulative tunnel byte counters, `(bytes_in, bytes_out)`.
