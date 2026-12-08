@@ -263,6 +263,15 @@ impl DistHarness {
         self.log_dir.path().join("bridge.log")
     }
 
+    /// Whether the bridge process has exited.
+    pub(crate) fn has_exited(&mut self) -> bool {
+        let child = self.child.as_mut().expect("the child lives until Drop");
+        child
+            .try_wait()
+            .expect("HARNESS: try_wait on the bridge child")
+            .is_some()
+    }
+
     /// The bridge's cumulative tunnel byte counters, `(bytes_in, bytes_out)`.
     pub(crate) async fn tunnel_totals(&mut self) -> (u64, u64) {
         let resp = self.send(BridgeRequest::Metrics).await.expect("send Metrics");

@@ -205,7 +205,7 @@ pub enum RouteLookup {
 
 /// The kernel's lookup of `dest`, right now: `route -n get` on macOS, in `scope`'s table (`-ifscope`, the lookup a
 /// socket bound to that interface makes) when given; `Find-NetRoute` on Windows, which has no scoped lookup, so
-/// `scope` must be `None` there. Never panics but on that contract, so it can be read inside a covered window.
+/// `scope` must be `None` there. Never panics except on that contract, so it can be read inside a covered window.
 pub fn lookup_route(dest: IpAddr, scope: Option<&str>) -> RouteLookup {
     if cfg!(target_os = "windows") {
         assert!(scope.is_none(), "HARNESS: Windows has no scoped route lookup");

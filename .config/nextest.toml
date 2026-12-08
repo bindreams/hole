@@ -69,8 +69,8 @@ success-output = 'immediate-final'
 filter = 'test(/cutover_global_net_state_(stop_probe|service_sid_probe|probe)_/)'
 success-output = 'immediate-final'
 
-# The bound-egress tests and the bypass-rule e2e print the routing tables they found and the route commands' install
-# and teardown spans; those lines are the measurement.
+# The bound-egress tests and the bypass-rule e2e print the routing tables they found and how long the Start and the
+# Stop took to answer; those lines are the measurement.
 [[profile.default.overrides]]
 filter = 'test(/routing_global_net_state_/) + test(/^e2e_full_tunnel_bypass_rule_/)'
 success-output = 'immediate-final'

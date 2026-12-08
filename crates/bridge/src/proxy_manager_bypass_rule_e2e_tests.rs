@@ -6,15 +6,15 @@
 //! default route (`tun_engine::routing`'s `bound_egress_privileged_tests` shows the lookup itself). The test holds
 //! `hide_scoped_defaults` on the default interface, so the run has none.
 //!
-//! It also prints, from the bridge's log, how long the install's and the teardown's route commands took, and a failed
-//! exchange's message carries the bridge's own error for the bypass dial, so a red names its cause.
+//! It prints how long the Start and the Stop took to answer, on every run, and a failed exchange's message carries the
+//! bridge's own error for the bypass dial, read from its log, so a red names its cause.
 //!
 //! Requires root or an elevated token and the staged dist binary. COUPLED NAME: the test's name holds `e2e_` and
 //! `full_tunnel`, which `.config/nextest.toml`'s `global_net_state` filter matches, and `e2e_full_tunnel_bypass_rule_`,
 //! which its success-output override matches.
 
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant};
 
 use hole_common::config::{DnsConfig, FilterAction, FilterRule, MatchType, StartupBehavior};
 use hole_common::protocol::{BridgeRequest, BridgeResponse, ProxyConfig, TunnelMode};
@@ -71,65 +71,98 @@ async fn exchanges() -> Result<(), String> {
     }
 }
 
-// This run's log ======================================================================================================
-
-/// Where a run's lines start in `bridge.log`, and what `bridge.log.1` was then: a rotation renames the active file
-/// over it, so a change there means the offset no longer points into this file.
-struct LogMark {
-    offset: usize,
-    rotated: Option<(u64, SystemTime)>,
+/// Send `request` and print how long the bridge took to answer: the connect and stop figures this test measures.
+async fn timed(harness: &mut DistHarness, what: &str, request: BridgeRequest) -> BridgeResponse {
+    let sent = Instant::now();
+    let response = harness
+        .send(request)
+        .await
+        .unwrap_or_else(|e| panic!("HARNESS: send {what}: {e}"));
+    println!(
+        "[bypass_rule_e2e] {what} answered after {} ms: {response:?}",
+        sent.elapsed().as_millis()
+    );
+    response
 }
 
-fn rotated_file(log_file: &Path) -> PathBuf {
-    log_file.with_extension("log.1")
-}
+// The bridge's log ====================================================================================================
 
-fn rotated_state(log_file: &Path) -> Option<(u64, SystemTime)> {
-    let meta = std::fs::metadata(rotated_file(log_file)).ok()?;
-    Some((meta.len(), meta.modified().ok()?))
-}
-
-fn mark(log_file: &Path) -> LogMark {
-    LogMark {
-        offset: std::fs::metadata(log_file).map_or(0, |m| m.len() as usize),
-        rotated: rotated_state(log_file),
-    }
-}
-
-/// How often [`run_log`] reads the file again while the session's last event is not in it yet.
+/// How often [`read_after_stop`] looks again while the bridge lives and the stop is not in its log yet.
 const LOG_RECHECK: Duration = Duration::from_millis(50);
 
-/// This run's lines of `bridge.log`, read once they are all written. The bridge's file writer is non-blocking, so an
-/// acked Stop does not mean its lines are on disk; a single worker writes them in order, so once the session's last
-/// event, `proxy stopped`, is in the file, every line before it is. An acked Start commits a session, and every
-/// session ends through that event. Re-read until it is there, with no cap.
-async fn run_log(log_file: &Path, mark: &LogMark) -> Result<String, String> {
+/// The files a rotation of `bridge.log` leaves its older lines in: `bridge.log.1`, or `bridge.log.1.fallback` when
+/// the first name cannot take them (`hole_common::logging::dir_rotate`).
+fn rotated_files(log_file: &Path) -> [PathBuf; 2] {
+    [
+        log_file.with_extension("log.1"),
+        log_file.with_extension("log.1.fallback"),
+    ]
+}
+
+/// `bridge.log` as read for a failure message.
+struct LogRead {
+    text: String,
+    /// Why lines the bridge wrote may be missing from `text`; `None` when it holds them all.
+    gap: Option<String>,
+}
+
+/// The rotated files, then `bridge.log`, read once as they are now.
+fn read_once(log_file: &Path, gap: String) -> LogRead {
+    let mut text = String::new();
+    for file in rotated_files(log_file).into_iter().chain([log_file.to_path_buf()]) {
+        match std::fs::read(&file) {
+            Ok(bytes) => text.push_str(&String::from_utf8_lossy(&bytes)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => text.push_str(&format!("[reading {} failed: {e}]\n", file.display())),
+        }
+    }
+    LogRead { text, gap: Some(gap) }
+}
+
+/// `bridge.log` once it holds every line the bridge wrote before its last session ended.
+///
+/// `sessions` is the number of Starts the bridge acked: each commits one session, and each session ends with one
+/// `proxy stopped` line, whether a Stop or the health check ended it. The file writer is non-blocking but lossless,
+/// and one worker writes the lines in order, so once the file holds `sessions` of those lines it holds every line
+/// before them. A bridge that has exited writes nothing more. Until the first rotation the file is the bridge's whole
+/// log; after one, earlier lines may be gone, so the count proves nothing and the files are read once.
+async fn read_after_stop(harness: &mut DistHarness, sessions: usize) -> LogRead {
+    let log_file = harness.log_file();
     loop {
-        let bytes = std::fs::read(log_file).map_err(|e| format!("reading {} failed: {e}", log_file.display()))?;
-        // After the read: unchanged here means the bytes read are the file the offset was taken in.
-        if rotated_state(log_file) != mark.rotated {
-            return Err(format!(
-                "{} rotated during the run, so the run's lines are no longer at the offset taken at its start",
-                log_file.display()
-            ));
+        // Before the read: an exit seen here means the read below sees the final file.
+        let exited = harness.has_exited();
+        let text = match std::fs::read(&log_file) {
+            Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            Err(e) => return read_once(&log_file, format!("reading {} failed: {e}", log_file.display())),
+        };
+        // After the read: no rotated file now means none existed when the file was read.
+        if rotated_files(&log_file).iter().any(|f| f.exists()) {
+            return read_once(
+                &log_file,
+                "the log rotated, so its earlier lines may be gone".to_string(),
+            );
         }
-        let run = String::from_utf8_lossy(bytes.get(mark.offset..).unwrap_or_default()).into_owned();
-        if run.lines().any(|l| l.trim_end().ends_with(": proxy stopped")) {
-            return Ok(run);
+        let stops = text
+            .lines()
+            .filter(|l| l.trim_end().ends_with(": proxy stopped"))
+            .count();
+        if exited || stops >= sessions {
+            return LogRead { text, gap: None };
         }
+        // Paced re-check: the writer announces no line; each wake re-reads the file and the child, with no cap.
         tokio::time::sleep(LOG_RECHECK).await;
     }
 }
 
-/// The bridge's errors for flows to the two targets, each event with its field lines: the endpoint's `io::Error` when
-/// its bypass dial failed.
-fn bypass_dial_errors(log: &str) -> String {
+/// The bridge's errors for flows to the two targets, from the whole log, each event with its field lines: the
+/// endpoint's `io::Error` when its bypass dial failed. An earlier run's errors for the same targets are evidence too.
+fn bypass_dial_errors(log: &LogRead) -> String {
     let targets = [
         format!("Router error for {HTTP_TARGET}"),
         format!("Router error for {NTP_TARGET}"),
     ];
     let mut events = Vec::new();
-    let mut lines = log.lines().peekable();
+    let mut lines = log.text.lines().peekable();
     while let Some(line) = lines.next() {
         if !targets.iter().any(|t| line.contains(t.as_str())) {
             continue;
@@ -140,53 +173,14 @@ fn bypass_dial_errors(log: &str) -> String {
         }
         events.push(event.join("\n"));
     }
-    if events.is_empty() {
+    let found = if events.is_empty() {
         "none logged".to_string()
     } else {
         events.join("\n")
-    }
-}
-
-// Route-command spans =================================================================================================
-
-/// How many `running route command` lines of `phase` `log` holds, and the time from the first to the last, read from
-/// each line's leading timestamp. The phase is a field on the indented lines under the message.
-fn route_command_span(log: &str, phase: &str) -> Result<(usize, time::Duration), String> {
-    let mut stamps = Vec::new();
-    let mut lines = log.lines().peekable();
-    while let Some(line) = lines.next() {
-        if !line.contains("running route command") {
-            continue;
-        }
-        let mut line_phase = None;
-        while let Some(field) = lines.next_if(|l| l.starts_with("  ")) {
-            if let Some(value) = field.trim().strip_prefix("phase:") {
-                line_phase = Some(value.trim().trim_matches(['"', '\'']).to_string());
-            }
-        }
-        if line_phase.as_deref() != Some(phase) {
-            continue;
-        }
-        let stamp = line.split_whitespace().next().unwrap_or_default();
-        let stamp = time::OffsetDateTime::parse(stamp, &time::format_description::well_known::Rfc3339)
-            .map_err(|e| format!("the timestamp {stamp:?} does not parse: {e}"))?;
-        stamps.push(stamp);
-    }
-    match (stamps.first(), stamps.last()) {
-        (Some(first), Some(last)) => Ok((stamps.len(), *last - *first)),
-        _ => Err(format!("no `running route command` line of phase {phase}")),
-    }
-}
-
-fn print_route_command_spans(log: &str) {
-    for phase in ["setup", "teardown"] {
-        match route_command_span(log, phase) {
-            Ok((count, span)) => println!(
-                "[bypass_rule_e2e] route commands of phase {phase}: {count} over {} ms",
-                span.whole_milliseconds()
-            ),
-            Err(why) => println!("[bypass_rule_e2e] route commands of phase {phase}: {why}"),
-        }
+    };
+    match &log.gap {
+        None => found,
+        Some(gap) => format!("{found}\n(the read may be incomplete: {gap})"),
     }
 }
 
@@ -230,42 +224,47 @@ async fn run_bypass_rule_e2e(dist: &Path, ss: &SsServerHandle) {
 
     let mut harness = DistHarness::spawn(dist).await.expect("HARNESS: spawn DistHarness");
     let state_dir = harness.state_dir.path().to_path_buf();
-    let log_file = harness.log_file();
     let held = || hole_state(&state_dir);
 
+    // The Starts the bridge has acked: the `proxy stopped` lines its log holds once every session so far has ended.
+    let mut sessions = 0;
     let outcome = rerun_uncovered("bypass rule e2e", NETWORK_CONTROL, &held, async || {
-        let mark = mark(&log_file);
-        let start = harness
-            .send(BridgeRequest::Start {
-                config: config.clone(),
-                attempt_id: "bypass-rule-e2e".into(),
-                on_startup: Some(StartupBehavior::default()),
-            })
-            .await
-            .expect("HARNESS: send Start");
+        let start = BridgeRequest::Start {
+            config: config.clone(),
+            attempt_id: "bypass-rule-e2e".into(),
+            on_startup: Some(StartupBehavior::default()),
+        };
+        let start = timed(&mut harness, "Start", start).await;
         if !matches!(start, BridgeResponse::Ack) {
             return Err(format!("HARNESS: Start did not Ack, so nothing below ran: {start:?}"));
         }
+        sessions += 1;
         let crossed = exchanges().await;
-        let stop = harness.send(BridgeRequest::Stop).await.expect("HARNESS: send Stop");
-        if !matches!(stop, BridgeResponse::Ack) {
+        let stop = timed(&mut harness, "Stop", BridgeRequest::Stop).await;
+        let stop_acked = matches!(stop, BridgeResponse::Ack);
+        let crossed = match crossed {
+            Ok(()) => Ok(()),
+            Err(why) => {
+                let log = if stop_acked {
+                    read_after_stop(&mut harness, sessions).await
+                } else {
+                    read_once(
+                        &harness.log_file(),
+                        "Stop did not Ack, so the bridge's stop was not waited for".to_string(),
+                    )
+                };
+                let dials = bypass_dial_errors(&log);
+                Err(format!(
+                    "with the Start acked, {why}. The bridge's errors for these flows:\n{dials}"
+                ))
+            }
+        };
+        if !stop_acked {
             return Err(format!(
                 "HARNESS: Stop did not Ack: {stop:?} (the exchanges: {crossed:?})"
             ));
         }
-        // Printed whatever the outcome: the spans of a red run are a measurement too.
-        let log = run_log(&log_file, &mark).await;
-        match &log {
-            Ok(log) => print_route_command_spans(log),
-            Err(why) => println!("[bypass_rule_e2e] this run's bridge log is not readable: {why}"),
-        }
-        crossed.map_err(|why| {
-            let dials = match &log {
-                Ok(log) => bypass_dial_errors(log),
-                Err(why) => format!("unknown, this run's bridge log is not readable: {why}"),
-            };
-            format!("with the Start acked, {why}. The bridge's errors for these flows:\n{dials}")
-        })
+        crossed
     })
     .await;
     outcome.unwrap_or_else(|why| panic!("{why}"));
