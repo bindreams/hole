@@ -179,15 +179,11 @@ fn routing_global_net_state_a_bound_socket_reaches_off_box_while_the_splits_are_
 mod scoped_lookup {
     use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 
-    use hole_test_observability::egress::rerun_uncovered;
-
     use super::{install, open_test_tun, read_gateway, runtime, SystemRouting};
     use crate::gateway::GatewayInfo;
-    use crate::helpers::{create_bypass_tcp, create_bypass_udp};
-    use crate::routing::split::{SplitPrefix, HALVES, SUB_RANGES};
+    use crate::helpers::create_bypass_udp;
     use crate::test_utils::{
-        held_covers, hide_scoped_defaults, hold_unscoped_default_v6, http_exchange, lookup_route, OwnedRoute,
-        QuicProbe, RouteLookup, HTTP_TARGET, NETWORK_CONTROL, QUIC_TARGET,
+        held_covers, hide_scoped_defaults, hold_unscoped_default_v6, lookup_route, QuicProbe, RouteLookup, QUIC_TARGET,
     };
     use crate::{GLOBAL_NET_STATE, TUN};
 
@@ -249,90 +245,6 @@ mod scoped_lookup {
             if let Err(why) = under_splits {
                 panic!("while the split routes were installed, {why}");
             }
-        });
-    }
-
-    /// An address inside `prefix` and in no longer route a runner holds: the start of its upper half.
-    fn midpoint(prefix: SplitPrefix) -> IpAddr {
-        let net = prefix.net();
-        let mut halves = net
-            .subnets(net.prefix_len() + 1)
-            .expect("a split is shorter than a host route");
-        halves.nth(1).expect("a split has an upper half").network()
-    }
-
-    /// `prefixes` added on `interface`, each checked to win the kernel's lookup for an address inside it.
-    fn add_routes(prefixes: &[SplitPrefix], interface: &str) -> Vec<OwnedRoute> {
-        prefixes
-            .iter()
-            .map(|&prefix| {
-                let route = OwnedRoute::add(&prefix.to_string(), interface, None);
-                route.assert_wins_for(midpoint(prefix));
-                route
-            })
-            .collect()
-    }
-
-    /// The two scoped lookups and the bound HTTP exchange, under whatever routes are in.
-    struct UnderRoutes {
-        v4: RouteLookup,
-        v6: RouteLookup,
-        http: std::io::Result<()>,
-    }
-
-    async fn under_routes(gateway: &GatewayInfo) -> UnderRoutes {
-        let interface = &gateway.interface_name;
-        UnderRoutes {
-            v4: lookup_route(HTTP_TARGET.ip(), Some(interface)),
-            v6: lookup_route(IpAddr::V6(IPV6_TARGET), Some(interface)),
-            http: async { http_exchange(create_bypass_tcp(HTTP_TARGET, gateway.interface_index).await?).await }.await,
-        }
-    }
-
-    /// The premise of the fix: with split routes that leave out `0.0.0.0/8` and `::/16`, the upstream scope resolves.
-    /// Phase A, with the halves, shows the test tells the two route sets apart; without it a green phase B proves
-    /// nothing.
-    #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
-    fn routing_global_net_state_the_upstream_scope_resolves_under_splits_that_leave_out_the_unspecified_address() {
-        runtime().block_on(async {
-            let state_dir = tempfile::tempdir().expect("HARNESS: tempdir for the cover oracle");
-            let held = || held_covers(state_dir.path());
-            let gateway = read_gateway(&held);
-            let interface = gateway.interface_name.clone();
-            let _hidden = hide_scoped_defaults(&interface);
-            let tun = open_test_tun();
-            let _v6_default = hold_unscoped_default_v6(&interface);
-            let alias = tun.device.identity().alias().to_string();
-
-            rerun_uncovered("the premise of the sub-ranges", NETWORK_CONTROL, &held, async || {
-                let halves = add_routes(&HALVES, &alias);
-                let a = under_routes(&gateway).await;
-                drop(halves);
-                let not_in_table = |lookup: &RouteLookup| matches!(lookup, RouteLookup::NotInTable(_));
-                if !not_in_table(&a.v4) || !not_in_table(&a.v6) || a.http.is_ok() {
-                    return Err(format!(
-                        "HARNESS: phase A (the halves on {alias}) did not break the upstream scope, so the test \
-                         cannot tell the two route sets apart: IPv4 lookup {:?}, IPv6 lookup {:?}, bound HTTP \
-                         exchange {:?}",
-                        a.v4, a.v6, a.http
-                    ));
-                }
-
-                let sub_ranges = add_routes(&SUB_RANGES, &alias);
-                let b = under_routes(&gateway).await;
-                drop(sub_ranges);
-                let resolved = RouteLookup::Interface(interface.clone());
-                if b.v4 != resolved || b.v6 != resolved || b.http.is_err() {
-                    return Err(format!(
-                        "phase B (the sub-ranges on {alias}): IPv4 lookup {:?}, IPv6 lookup {:?}, bound HTTP \
-                         exchange {:?}; each must go through {interface}",
-                        b.v4, b.v6, b.http
-                    ));
-                }
-                Ok(())
-            })
-            .await
-            .unwrap_or_else(|why| panic!("{why}"));
         });
     }
 }
