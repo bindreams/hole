@@ -1,6 +1,7 @@
 //! Route table management — platform-specific split routing.
 
 pub mod failclosed;
+pub mod split;
 pub mod state;
 
 use std::net::IpAddr;

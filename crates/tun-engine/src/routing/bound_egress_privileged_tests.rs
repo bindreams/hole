@@ -177,13 +177,14 @@ fn routing_global_net_state_a_bound_socket_reaches_off_box_while_the_splits_are_
 /// The kernel's own scoped lookup, read with `route -n get -ifscope`, which is macOS's alone.
 #[cfg(target_os = "macos")]
 mod scoped_lookup {
-    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+    use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 
     use hole_test_observability::egress::rerun_uncovered;
 
     use super::{install, open_test_tun, read_gateway, runtime, SystemRouting};
     use crate::gateway::GatewayInfo;
     use crate::helpers::{create_bypass_tcp, create_bypass_udp};
+    use crate::routing::split::{SplitPrefix, HALVES, SUB_RANGES};
     use crate::test_utils::{
         held_covers, hide_scoped_defaults, hold_unscoped_default_v6, http_exchange, lookup_route, OwnedRoute,
         QuicProbe, RouteLookup, HTTP_TARGET, NETWORK_CONTROL, QUIC_TARGET,
@@ -192,37 +193,6 @@ mod scoped_lookup {
 
     /// `one.one.one.one`'s IPv6 address. No runner has IPv6 internet, so nothing here waits for its answer.
     const IPV6_TARGET: Ipv6Addr = Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111);
-
-    /// The four halves both platforms install today.
-    const HALVES: [&str; 4] = ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"];
-
-    /// Everything but `0.0.0.0/8` and `::/16`, so no route contains the unspecified address.
-    const SUB_RANGES: [&str; 24] = [
-        "1.0.0.0/8",
-        "2.0.0.0/7",
-        "4.0.0.0/6",
-        "8.0.0.0/5",
-        "16.0.0.0/4",
-        "32.0.0.0/3",
-        "64.0.0.0/2",
-        "128.0.0.0/1",
-        "1::/16",
-        "2::/15",
-        "4::/14",
-        "8::/13",
-        "10::/12",
-        "20::/11",
-        "40::/10",
-        "80::/9",
-        "100::/8",
-        "200::/7",
-        "400::/6",
-        "800::/5",
-        "1000::/4",
-        "2000::/3",
-        "4000::/2",
-        "8000::/1",
-    ];
 
     /// Whether the lookup in `interface`'s scope resolves `dest` through `interface`.
     fn resolves(interface: &str, dest: IpAddr) -> Result<(), String> {
@@ -283,21 +253,20 @@ mod scoped_lookup {
     }
 
     /// An address inside `prefix` and in no longer route a runner holds: the start of its upper half.
-    fn midpoint(prefix: &str) -> IpAddr {
-        let (address, len) = prefix.split_once('/').expect("a split has a length");
-        let len: u32 = len.parse().expect("a split's length is a number");
-        match address.parse().expect("a split's address parses") {
-            IpAddr::V4(a) => IpAddr::V4(Ipv4Addr::from_bits(a.to_bits() | 1 << (31 - len))),
-            IpAddr::V6(a) => IpAddr::V6(Ipv6Addr::from_bits(a.to_bits() | 1 << (127 - len))),
-        }
+    fn midpoint(prefix: SplitPrefix) -> IpAddr {
+        let net = prefix.net();
+        let mut halves = net
+            .subnets(net.prefix_len() + 1)
+            .expect("a split is shorter than a host route");
+        halves.nth(1).expect("a split has an upper half").network()
     }
 
     /// `prefixes` added on `interface`, each checked to win the kernel's lookup for an address inside it.
-    fn add_routes(prefixes: &[&str], interface: &str) -> Vec<OwnedRoute> {
+    fn add_routes(prefixes: &[SplitPrefix], interface: &str) -> Vec<OwnedRoute> {
         prefixes
             .iter()
-            .map(|prefix| {
-                let route = OwnedRoute::add(prefix, interface, None);
+            .map(|&prefix| {
+                let route = OwnedRoute::add(&prefix.to_string(), interface, None);
                 route.assert_wins_for(midpoint(prefix));
                 route
             })
