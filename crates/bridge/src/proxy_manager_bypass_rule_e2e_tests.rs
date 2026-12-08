@@ -96,29 +96,41 @@ fn rotated_files(log_file: &Path) -> [PathBuf; 2] {
     ]
 }
 
-/// The rotated files, then `bridge.log`, read once as they are now, oldest first. The read may be incomplete: the
-/// bridge's file writer drops a line whose write fails, and a line still queued in its worker is not in the file yet.
-fn read_once(log_file: &Path) -> String {
-    let mut text = String::new();
+/// The log as read once: the rotated files, then `bridge.log`, oldest first, and a sentence for each file that could
+/// not be read.
+struct LogRead {
+    text: String,
+    failures: Vec<String>,
+}
+
+/// Reads the rotated files, then `bridge.log`, once as they are now. The read may be incomplete: the bridge's file
+/// writer drops a line whose write fails, a line still queued in its worker is not in the file yet, and a line two
+/// rotations old is deleted.
+fn read_once(log_file: &Path) -> LogRead {
+    let mut read = LogRead {
+        text: String::new(),
+        failures: Vec::new(),
+    };
     for file in rotated_files(log_file).into_iter().chain([log_file.to_path_buf()]) {
         match std::fs::read(&file) {
-            Ok(bytes) => text.push_str(&String::from_utf8_lossy(&bytes)),
+            Ok(bytes) => read.text.push_str(&String::from_utf8_lossy(&bytes)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => text.push_str(&format!("[reading {} failed: {e}]\n", file.display())),
+            Err(e) => read.failures.push(format!("reading {} failed: {e}", file.display())),
         }
     }
-    text
+    read
 }
 
 /// The bridge's errors for flows to the two targets, from the whole log, each event with its field lines: the
 /// endpoint's `io::Error` when its bypass dial failed. An earlier run's errors for the same targets are evidence too.
-fn bypass_dial_errors(log: &str) -> String {
+/// A file that could not be read is named after them.
+fn bypass_dial_errors(log: &LogRead) -> String {
     let targets = [
         format!("Router error for {HTTP_TARGET}"),
         format!("Router error for {NTP_TARGET}"),
     ];
     let mut events = Vec::new();
-    let mut lines = log.lines().peekable();
+    let mut lines = log.text.lines().peekable();
     while let Some(line) = lines.next() {
         if !targets.iter().any(|t| line.contains(t.as_str())) {
             continue;
@@ -130,10 +142,10 @@ fn bypass_dial_errors(log: &str) -> String {
         events.push(event.join("\n"));
     }
     if events.is_empty() {
-        "none logged".to_string()
-    } else {
-        events.join("\n")
+        events.push("none in the files read".to_string());
     }
+    events.extend(log.failures.iter().cloned());
+    events.join("\n")
 }
 
 // The test ============================================================================================================

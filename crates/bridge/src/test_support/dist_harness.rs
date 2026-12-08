@@ -184,9 +184,14 @@ impl DistHarness {
             //
             // `tun_engine::engine::driver=debug` puts a flow's endpoint error (a bypass dial that failed, with its
             // `io::Error`) in `bridge.log`.
+            //
+            // `hole_bridge::diagnostics::etw=info`: at debug, ETW's unknown-event lines (measured on a Windows CI
+            // runner at about 1.3 MB/s) rotate the 10 MB `bridge.log` every few seconds, and only one rotated file is
+            // kept, so a line logged a minute before a test reads the log is gone.
             .env(
                 "HOLE_BRIDGE_LOG",
-                "hole_bridge=debug,shadowsocks_service=debug,tun_engine::engine::driver=debug",
+                "hole_bridge=debug,hole_bridge::diagnostics::etw=info,shadowsocks_service=debug,\
+                 tun_engine::engine::driver=debug",
             )
             .env("HOLE_BRIDGE_SELF_TEST", "1");
 
