@@ -30,6 +30,10 @@ Hole's answers are the ICMP messages of [RFC 792](https://www.rfc-editor.org/rfc
 | A rule says **Bypass**                                                                                | The destination's Echo Reply; or a router's error about the ping, such as Time Exceeded (type 11) code 0, from that router | The destination's Echo Reply; or a router's error about the ping, such as Time Exceeded (type 3) code 0, from that router      |
 | A rule says **Bypass**, and the real network had no route of the address's family when Hole connected | Destination Unreachable (type 3), code 0, Net Unreachable, from `10.255.0.2`                                               | Destination Unreachable (type 1), code 0, No route to destination, from `fdf8:f6d5:536e::2`                                    |
 
+On Windows a bypassed ping gets the destination's reply but no error from a router on the path, so `tracert`'s
+intermediate hops time out, and a host a router cannot reach looks like a timeout
+([#1468](https://github.com/bindreams/hole/issues/1468)).
+
 `ping` and `traceroute` show these messages in their own wording. On macOS, `ping` and `traceroute` handle IPv4 only; an
 IPv6 address needs `ping6` and `traceroute6`, and `ping6` shows an error message only with `-v`. Without it, a refused
 IPv6 ping looks like one that got no answer.
@@ -54,9 +58,10 @@ bypassed](udp.md#the-rule). To ping an address for real, add a **Bypass** rule f
 
 ## Tracing a route
 
-`tracert` on Windows, `traceroute -I` and `traceroute6 -I` on macOS send pings with a rising hop limit. Through a
-**Bypass** rule each router on the way answers one of them with Time Exceeded, which Hole passes back from that router,
-so they trace the address as they would without Hole. Plain `traceroute` and `traceroute6` on macOS send UDP instead.
+`traceroute -I` and `traceroute6 -I` on macOS send pings with a rising hop limit. Through a **Bypass** rule each router
+on the way answers one of them with Time Exceeded, which Hole passes back from that router, so they trace the address as
+they would without Hole. `tracert` on Windows sends the same pings, but only the destination's reply reaches it
+([what Hole sends back](#what-hole-sends-back)). Plain `traceroute` and `traceroute6` on macOS send UDP instead.
 Hole sends that UDP on from a connection of its own, without the probe's hop limit, so no router answers it and the
 trace shows no hops. Use `-I`.
 

@@ -156,7 +156,10 @@ program's own identifier is put back on the answer. A reply is taken only from t
 it carries back what the query sent: an echo's data, a Timestamp request's originate timestamp. A router's Destination
 Unreachable, Time Exceeded, Parameter Problem or ICMPv6 Packet Too Big about the query ends it, and the engine relays
 that error from the router's address; a Redirect or a Source Quench leaves the query waiting. An error the program
-cannot be told, such as a Parameter Problem that points into the IP header, ends the query unanswered.
+cannot be told, such as a Parameter Problem that points into the IP header, ends the query unanswered. On Windows a
+bypassed query gets the destination's reply but no error from a router on the path, since Windows hands a raw ICMP
+socket no ICMP error message, so `tracert`'s intermediate hops time out, and a host a router cannot reach looks like a
+timeout ([#1468](https://github.com/bindreams/hole/issues/1468)).
 
 Nothing is written back for a bypassed query when no answer arrives within `QUERY_FAILURE_BOUND` (30 seconds), when the
 socket's send buffer is full, or when the pinger fails: a socket that cannot be opened or sent on, a socket that stops
@@ -165,8 +168,9 @@ receiving, every identifier in flight. A failure is logged as a warning through 
 an ICMP drop included, is logged for `SUPPRESS_DURATION` (1 second), while the pair is among the 1024 the log
 remembers, the most recently looked up. A query ended because the pinger is shutting down is logged at debug.
 
-`tracert` on Windows and `traceroute -I` on macOS send ICMP Echo with a rising TTL, so they trace a bypassed
-destination: each router's Time Exceeded comes back from that router. The default `traceroute` on macOS sends UDP and
+`traceroute -I` on macOS sends ICMP Echo with a rising TTL, so it traces a bypassed destination: each router's Time
+Exceeded comes back from that router. `tracert` on Windows sends the same, and gets only the destination's reply. The
+default `traceroute` on macOS sends UDP and
 cannot. The engine hands the router a UDP flow without its datagrams' TTL, and the bypass sends them from a socket of
 its own, so every probe leaves with the system's default TTL and no router on the path answers it. A proxied
 destination cannot be traced either way: an ICMP tracer's probes are refused from the gateway, and UDP probes go through

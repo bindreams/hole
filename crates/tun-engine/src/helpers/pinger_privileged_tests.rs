@@ -2,9 +2,9 @@
 //!
 //! - A real interface carries the pinger's query out and a peer's reply and a router's error back in, over ICMP and
 //!   ICMPv6: a test TUN stands in for the upstream interface, and the test plays the network behind it. This measures
-//!   raw-socket send by interface binding, the TTL or hop limit it sets, and the delivery of an inbound echo reply and
-//!   ICMP error to the raw socket (on Windows through Windows Firewall, and again under the kill-switch cover), with no
-//!   internet involved.
+//!   raw-socket send by interface binding, the TTL or hop limit it sets, the delivery of an inbound echo reply to the
+//!   raw socket (on Windows through Windows Firewall, and again under the kill-switch cover), and the delivery of a
+//!   router's ICMP error on macOS and its absence on Windows, with no internet involved.
 //! - A query leaves by the upstream interface while a TUN holds the split routes (on Windows, also under the cover,
 //!   which permits it by the sending program's App-ID).
 //!
@@ -28,7 +28,7 @@ use tokio_util::sync::CancellationToken;
 use super::BypassPinger;
 use crate::device::{Assigned, Device, TunName};
 use crate::engine::icmp::{build_icmp_error, build_reply, classify_icmp, IcmpInbound};
-use crate::engine::{IcmpAnswer, IcmpQuery, QueryKind, RemoteError};
+use crate::engine::{IcmpAnswer, IcmpQuery, QueryKind};
 use crate::gateway::BypassUpstream;
 use crate::routing::split_prefixes;
 use crate::test_utils::OwnedRoute;
@@ -158,15 +158,16 @@ fn add_split_routes_v4(alias: &str) -> Vec<OwnedRoute> {
 
 // A real interface, both ways =========================================================================================
 
-/// A peer's echo reply and a router's Time Exceeded, arriving on a real interface, reach the pinger bound to it.
+/// A peer's echo reply, arriving on a real interface, reaches the pinger bound to it; a router's Time Exceeded does
+/// as [`after_time_exceeded`] says.
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
-fn bypass_query_reply_and_router_error_reach_the_pinger_through_a_real_interface() {
+fn bypass_query_reply_and_router_error_through_a_real_interface() {
     through_a_tun_standing_in_for_the_upstream(&BEHIND_V4, |_rt| ());
 }
 
 /// The same over ICMPv6.
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
-fn bypass_query_v6_reply_and_router_error_reach_the_pinger_through_a_real_interface() {
+fn bypass_query_v6_reply_and_router_error_through_a_real_interface() {
     through_a_tun_standing_in_for_the_upstream(&BEHIND_V6, |_rt| ());
 }
 
@@ -174,24 +175,18 @@ fn bypass_query_v6_reply_and_router_error_reach_the_pinger_through_a_real_interf
 /// lets the query out of the pinger's interface, as it does the bridge's out of the real one.
 #[cfg(target_os = "windows")]
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
-fn bypass_query_reply_and_router_error_reach_the_pinger_with_the_cover_engaged() {
+fn bypass_query_reply_and_router_error_with_the_cover_engaged() {
     through_a_tun_standing_in_for_the_upstream(&BEHIND_V4, |rt| {
-        engage_cover_naming_another_tun(
-            rt,
-            "bypass_query_reply_and_router_error_reach_the_pinger_with_the_cover_engaged",
-        )
+        engage_cover_naming_another_tun(rt, "bypass_query_reply_and_router_error_with_the_cover_engaged")
     });
 }
 
 /// The same over ICMPv6.
 #[cfg(target_os = "windows")]
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
-fn bypass_query_v6_reply_and_router_error_reach_the_pinger_with_the_cover_engaged() {
+fn bypass_query_v6_reply_and_router_error_with_the_cover_engaged() {
     through_a_tun_standing_in_for_the_upstream(&BEHIND_V6, |rt| {
-        engage_cover_naming_another_tun(
-            rt,
-            "bypass_query_v6_reply_and_router_error_reach_the_pinger_with_the_cover_engaged",
-        )
+        engage_cover_naming_another_tun(rt, "bypass_query_v6_reply_and_router_error_with_the_cover_engaged")
     });
 }
 
@@ -292,16 +287,29 @@ fn through_a_tun_standing_in_for_the_upstream<G>(behind: &Behind, engage: impl F
                 .expect("HARNESS: write the Time Exceeded into the TUN");
         });
         assert_eq!(
-            answer.expect("the pinger must send the echo and hear back"),
-            IcmpAnswer::Relayed {
-                from: behind.router,
-                error: RemoteError::TimeExceededInTransit
-            },
-            "the router's Time Exceeded must reach the pinger"
+            answer.expect("the pinger must send the echo"),
+            after_time_exceeded(behind.router),
+            "the answer to a query a router's Time Exceeded ended"
         );
     });
     cancel.cancel();
     drop(held);
+}
+
+/// What the pinger answers a query that `router`'s Time Exceeded ended: the error, relayed from `router`.
+#[cfg(target_os = "macos")]
+fn after_time_exceeded(router: IpAddr) -> IcmpAnswer {
+    IcmpAnswer::Relayed {
+        from: router,
+        error: crate::engine::RemoteError::TimeExceededInTransit,
+    }
+}
+
+/// What the pinger answers a query that `router`'s Time Exceeded ended: nothing once the query's failure bound has
+/// passed. Windows hands a raw ICMP socket no ICMP error message, so the error never reaches the pinger.
+#[cfg(target_os = "windows")]
+fn after_time_exceeded(_router: IpAddr) -> IcmpAnswer {
+    IcmpAnswer::Silence
 }
 
 /// A query as the pinger's kernel wrote it into the TUN.
