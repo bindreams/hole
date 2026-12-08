@@ -41,6 +41,24 @@ fn a_bypass_flow_leaves_by_the_interface_of_its_own_family() {
     );
 }
 
+/// On macOS the default interfaces are the server route's own, not a second `default-net` read.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn macos_default_interfaces_are_the_server_routes() {
+    let route = |ipv6_available| GatewayInfo {
+        gateway_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
+        next_hop: NextHop::Via(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))),
+        interface_name: "en7".into(),
+        interface_index: 7,
+        ipv6_available,
+    };
+
+    let with_ipv6 = default_interfaces(&route(true));
+    assert_eq!((with_ipv6.ipv4.unwrap(), with_ipv6.ipv6.unwrap()), (7, Some(7)));
+    let without_ipv6 = default_interfaces(&route(false));
+    assert_eq!((without_ipv6.ipv4.unwrap(), without_ipv6.ipv6.unwrap()), (7, None));
+}
+
 // tun_ipv6_available probes the TUN's OWN interface, not upstream =====================================================
 
 #[skuld::test]

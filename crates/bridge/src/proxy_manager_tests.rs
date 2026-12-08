@@ -571,17 +571,16 @@ impl Routing for MockRouting {
         Ok(self.server_route.clone())
     }
 
-    fn default_interfaces(&self) -> DefaultInterfaces {
+    fn default_interfaces(&self, _server_route: &GatewayInfo) -> DefaultInterfaces {
         if self.state.fail_gateway.load(Ordering::SeqCst) {
-            let failure = Arc::new(crate::test_support::mock_gateway_error());
             return DefaultInterfaces {
-                ipv4: Err(Arc::clone(&failure)),
-                ipv6: Err(failure),
+                ipv4: Err(crate::test_support::mock_gateway_error()),
+                ipv6: Err(crate::test_support::mock_gateway_error()),
             };
         }
         DefaultInterfaces {
-            ipv4: self.default_ipv4.map_err(|failure| Arc::new(failure())),
-            ipv6: self.default_ipv6.map_err(|failure| Arc::new(failure())),
+            ipv4: self.default_ipv4.map_err(|failure| failure()),
+            ipv6: self.default_ipv6.map_err(|failure| failure()),
         }
     }
 
@@ -3630,12 +3629,12 @@ fn doh_config_with_server_host(host: &str, mode: TunnelMode) -> ProxyConfig {
 
 // The Bypass upstream =================================================================================================
 
-fn unreadable() -> Result<u32, Arc<GatewayError>> {
-    Err(Arc::new(GatewayError::NoDefaultRoute))
+fn unreadable() -> Result<u32, GatewayError> {
+    Err(GatewayError::NoDefaultRoute)
 }
 
-fn unreadable_v6() -> Result<Option<u32>, Arc<GatewayError>> {
-    Err(Arc::new(crate::test_support::mock_gateway_error()))
+fn unreadable_v6() -> Result<Option<u32>, GatewayError> {
+    Err(crate::test_support::mock_gateway_error())
 }
 
 fn route_via(interface_index: u32, ipv6_available: bool) -> GatewayInfo {
@@ -3647,36 +3646,25 @@ fn route_via(interface_index: u32, ipv6_available: bool) -> GatewayInfo {
 }
 
 /// Each family leaves by its own default interface. A family whose default cannot be read leaves by the route to the
-/// server: always for IPv4, and for IPv6 only when the server is IPv6 and that route reaches IPv6.
+/// server: always for IPv4, and for IPv6 when that route reaches IPv6.
 #[skuld::test]
 fn each_family_bypasses_by_its_own_default_or_else_by_the_route_to_the_server() {
-    let v4_server: IpAddr = "198.51.100.9".parse().unwrap();
-    let v6_server: IpAddr = "2001:db8::5".parse().unwrap();
     let found = |ipv4, ipv6| DefaultInterfaces { ipv4, ipv6 };
     let upstream = |ipv4_index, ipv6_index| BypassUpstream { ipv4_index, ipv6_index };
     #[rustfmt::skip]
-    let cases: Vec<(&str, DefaultInterfaces, IpAddr, GatewayInfo, BypassUpstream)> = vec![
-        ("IPv4 on A, IPv6 on B", found(Ok(11), Ok(Some(22))), v6_server, route_via(22, true),
+    let cases: Vec<(&str, DefaultInterfaces, GatewayInfo, BypassUpstream)> = vec![
+        ("IPv4 on A, IPv6 on B", found(Ok(11), Ok(Some(22))), route_via(22, true), upstream(11, Some(22))),
+        ("no IPv6 route, the server's reaches IPv6", found(Ok(11), Ok(None)), route_via(11, true), upstream(11, None)),
+        ("a loopback server", found(Ok(11), Ok(Some(11))), route_via(1, false), upstream(11, Some(11))),
+        ("IPv4 unreadable", found(unreadable(), Ok(Some(22))), route_via(14, false), upstream(14, Some(22))),
+        ("IPv6 unreadable, the server's route reaches IPv6", found(Ok(11), unreadable_v6()), route_via(22, true),
             upstream(11, Some(22))),
-        ("no IPv6 anywhere", found(Ok(11), Ok(None)), v4_server, route_via(11, false),
+        ("IPv6 unreadable, the server's route does not", found(Ok(11), unreadable_v6()), route_via(22, false),
             upstream(11, None)),
-        ("a loopback server", found(Ok(11), Ok(Some(11))), "127.0.0.1".parse().unwrap(), route_via(1, false),
-            upstream(11, Some(11))),
-        ("IPv4 unreadable, IPv4 server", found(unreadable(), Ok(Some(22))), v4_server, route_via(14, false),
-            upstream(14, Some(22))),
-        ("IPv4 unreadable, IPv6 server", found(unreadable(), Ok(Some(22))), v6_server, route_via(23, true),
-            upstream(23, Some(22))),
-        ("IPv6 unreadable, IPv6 server", found(Ok(11), unreadable_v6()), v6_server, route_via(22, true),
-            upstream(11, Some(22))),
-        ("IPv6 unreadable, IPv6 server with no global IPv6", found(Ok(11), unreadable_v6()), v6_server,
-            route_via(22, false), upstream(11, None)),
-        ("IPv6 unreadable, IPv4 server", found(Ok(11), unreadable_v6()), v4_server, route_via(14, true),
-            upstream(11, None)),
-        ("both unreadable, IPv6 server", found(unreadable(), unreadable_v6()), v6_server, route_via(22, true),
-            upstream(22, Some(22))),
+        ("both unreadable", found(unreadable(), unreadable_v6()), route_via(22, true), upstream(22, Some(22))),
     ];
-    for (case, found, server_ip, server_route, expected) in cases {
-        assert_eq!(bypass_upstream(found, server_ip, &server_route), expected, "{case}");
+    for (case, found, server_route, expected) in cases {
+        assert_eq!(bypass_upstream(found, &server_route), expected, "{case}");
     }
 }
 
@@ -3728,27 +3716,33 @@ fn full_start_on_an_ipv4_only_host_has_no_ipv6_bypass() {
     });
 }
 
-/// A family whose default cannot be read never fails Start. Its Bypass flows follow the route to the server when the
-/// server is of that family, here one that reaches IPv6; an IPv6 default that cannot be read beside an IPv4 server
+/// A family whose default cannot be read never fails Start, and its Bypass flows follow the route to the server: for
+/// IPv6, whatever the server's family, when that route reaches IPv6. A default that was read and found no IPv6 route
 /// leaves no IPv6 Bypass.
 #[skuld::test]
-fn full_start_survives_one_unreadable_family_and_follows_the_server_of_that_family() {
+fn full_start_survives_one_unreadable_family_and_follows_the_route_to_the_server() {
     type Ipv4Answer = Result<u32, fn() -> GatewayError>;
     type Ipv6Answer = Result<Option<u32>, fn() -> GatewayError>;
     let no_route: fn() -> GatewayError = || GatewayError::NoDefaultRoute;
     let failed: fn() -> GatewayError = crate::test_support::mock_gateway_error;
+    let no_alias: fn() -> GatewayError = || GatewayError::InterfaceNameUnavailable {
+        interface_index: 22,
+        source: io::Error::other("ConvertInterfaceLuidToAlias failed"),
+    };
     #[rustfmt::skip]
-    let cases: [(&str, Ipv4Answer, Ipv6Answer, ProxyConfig, bool); 4] = [
-        ("IPv6 unreadable, IPv6 server", Ok(11), Err(failed), ipv6_server_config(), true),
-        ("IPv6 unreadable, IPv4 server", Ok(11), Err(failed), test_config(), false),
-        ("IPv4 unreadable, IPv4 server", Err(no_route), Ok(Some(22)), test_config(), true),
-        ("IPv4 unreadable, IPv6 server", Err(failed), Ok(None), ipv6_server_config(), false),
+    let cases: [(&str, Ipv4Answer, Ipv6Answer, ProxyConfig, GatewayInfo, bool); 6] = [
+        ("IPv6 query failed, IPv6 server", Ok(11), Err(failed), ipv6_server_config(), route_via(22, true), true),
+        ("IPv6 alias unavailable, IPv4 server", Ok(11), Err(no_alias), test_config(), route_via(22, true), true),
+        ("IPv6 query failed, IPv4 server", Ok(11), Err(failed), test_config(), route_via(22, true), true),
+        ("IPv6 query failed, IPv4 server with no IPv6", Ok(11), Err(failed), test_config(), route_via(22, false), false),
+        ("IPv4 unreadable, IPv4 server", Err(no_route), Ok(Some(22)), test_config(), route_via(22, true), true),
+        ("IPv4 unreadable, no IPv6 route", Err(failed), Ok(None), ipv6_server_config(), route_via(22, true), false),
     ];
-    for (case, ipv4, ipv6, config, ipv6_bypass) in cases {
+    for (case, ipv4, ipv6, config, server_route, ipv6_bypass) in cases {
         rt().block_on(async {
             let dir = tempfile::tempdir().unwrap();
             let routing = MockRouting::new(dir.path().to_path_buf())
-                .with_server_route(route_via(22, true))
+                .with_server_route(server_route)
                 .with_default_interfaces(ipv4, ipv6);
             let (mut pm, _dir) = new_manager_with_routing(MockProxy::new(), routing, dir);
 

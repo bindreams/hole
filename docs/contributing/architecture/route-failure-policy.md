@@ -35,9 +35,9 @@ takes one upstream interface per address family from `Routing::default_interface
 ({src}`crates/bridge/src/proxy_manager.rs`), before the split routes go in. On Windows these are the interfaces of the
 routes to `0.0.0.0` and, when a socket bound to it can connect there, to `2606:4700:4700::1111`. The route to the
 server, read first, feeds the server bypass route and stands in for a family whose default cannot be read: always for
-IPv4, and for IPv6 when the server is IPv6 and that route reaches IPv6; otherwise there is no IPv6 `Bypass`. On
-macOS the route to the server and the upstream come from the same lookup, since `upstream_route` ignores the
-destination, so a default route that cannot be read fails the start. There `get_default_gateway_info`
+IPv4, and for IPv6 when that route reaches IPv6. On macOS the upstream is the route to the server itself, since
+`upstream_route` ignores the destination, so a default route that cannot be read fails the start. There
+`get_default_gateway_info`
 ({src}`crates/tun-engine/src/gateway.rs`) answers through `default-net` 0.22, which picks the interface holding the
 address that an unscoped UDP socket is given when it connects to `1.1.1.1`
 ([`get_local_ipaddr`](https://github.com/shellrow/netdev/blob/v0.22.0/src/interface/shared.rs)). That is the

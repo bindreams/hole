@@ -1582,7 +1582,10 @@ pub trait Routing: Send + Sync {
 
     /// Returns each address family's default interface, which that family's
     /// `Bypass` flows leave by. Each family's lookup fails on its own.
-    fn default_interfaces(&self) -> DefaultInterfaces;
+    /// `server_route` is what [`default_gateway`](Self::default_gateway)
+    /// returned this Start: where the OS names one default interface for every
+    /// destination (macOS), the answer is taken from it rather than read again.
+    fn default_interfaces(&self, server_route: &GatewayInfo) -> DefaultInterfaces;
 
     /// RAII guard returned by [`install_failclosed_cover`](Self::install_failclosed_cover).
     /// Dropping it disengages the fail-closed cover. `Send` so a cutover
@@ -1800,8 +1803,8 @@ impl Routing for SystemRouting {
         routing_gateway(get_default_gateway_info())
     }
 
-    fn default_interfaces(&self) -> DefaultInterfaces {
-        gateway::default_interfaces()
+    fn default_interfaces(&self, server_route: &GatewayInfo) -> DefaultInterfaces {
+        gateway::default_interfaces(server_route)
     }
 
     fn install_failclosed_cover(

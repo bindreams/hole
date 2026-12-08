@@ -132,26 +132,26 @@ fn suppresses_reachability_probe(cover: CoverPresence, transient_pending: bool, 
 }
 
 /// The interfaces Bypass flows leave by: each family's default interface in `found`. A family whose default cannot be
-/// read never fails Start; it leaves by the route to the server (`server_route`, to `server_ip`) when that route can
-/// carry it. IPv4 always takes that route's interface, which is what IPv4 left by before Bypass had a route of its
-/// own, and which still reaches an on-link IPv4 network on a host with no IPv4 default route. IPv6 takes it only for
-/// an IPv6 server whose route reaches IPv6, and otherwise has no upstream.
-fn bypass_upstream(found: DefaultInterfaces, server_ip: IpAddr, server_route: &GatewayInfo) -> BypassUpstream {
+/// read never fails Start; it falls back to the interface of `server_route`, the route to the server, which is what
+/// every Bypass flow left by before Bypass read the defaults. IPv4 always takes it: it still reaches an on-link IPv4
+/// network on a host with no IPv4 default route. IPv6 takes it when `server_route` reaches IPv6, whatever the server's
+/// family. A default that was read and names no IPv6 interface leaves no IPv6 upstream.
+fn bypass_upstream(found: DefaultInterfaces, server_route: &GatewayInfo) -> BypassUpstream {
     let ipv4_index = found.ipv4.unwrap_or_else(|e| {
         warn!(
-            error = &*e as &dyn std::error::Error,
+            error = &e as &dyn std::error::Error,
             "the IPv4 default route cannot be read: IPv4 Bypass flows leave by the route to the server"
         );
         server_route.interface_index
     });
     let ipv6_index = found.ipv6.unwrap_or_else(|e| {
-        let via_server = (server_ip.is_ipv6() && server_route.ipv6_available).then_some(server_route.interface_index);
+        let fallback = server_route.ipv6_available.then_some(server_route.interface_index);
         warn!(
-            error = &*e as &dyn std::error::Error,
-            via_server = via_server.is_some(),
-            "the IPv6 default route cannot be read: IPv6 Bypass flows leave by the route to the server if it carries              them, and are dropped otherwise"
+            error = &e as &dyn std::error::Error,
+            server_route_reaches_ipv6 = fallback.is_some(),
+            "the IPv6 default route cannot be read: IPv6 Bypass flows leave by the route to the server if it reaches IPv6"
         );
-        via_server
+        fallback
     });
     BypassUpstream { ipv4_index, ipv6_index }
 }
@@ -1569,7 +1569,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         // The route to the server (for a loopback server, the loopback interface) feeds the server bypass; each
         // family's default interface feeds Bypass flows.
         let server_route = routing.default_gateway(server_ip)?;
-        let bypass = bypass_upstream(routing.default_interfaces(), server_ip, &server_route);
+        let bypass = bypass_upstream(routing.default_interfaces(&server_route), &server_route);
 
         // Compile filter rules.
         let ruleset = crate::filter::rules::RuleSet::from_user_rules(&config.filters);
