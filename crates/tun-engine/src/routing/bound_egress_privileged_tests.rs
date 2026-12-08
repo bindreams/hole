@@ -141,8 +141,8 @@ async fn bound_exchanges(index: u32) -> Result<(), String> {
 
 // Both platforms ======================================================================================================
 
-/// The demonstration on macOS; on Windows, where `IP_UNICAST_IF` picks among routes that each name an
-/// interface, evidence that nothing there has the same shape.
+/// On macOS, proves the bound-socket lookup survives the splits; on Windows, where `IP_UNICAST_IF` picks among routes
+/// that each name an interface, that nothing there has the same shape.
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn routing_global_net_state_a_bound_socket_reaches_off_box_while_the_splits_are_installed() {
     runtime().block_on(async {

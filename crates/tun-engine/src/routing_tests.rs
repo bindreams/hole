@@ -1280,8 +1280,7 @@ fn recover_with_state_file_runs_split_then_bypass_then_clears() {
 
 /// Crash recovery must inherit the loopback guard: a persisted loopback
 /// `server_ip` yields no bypass command in the recover-bypass phase (only the
-/// split deletes). Guards against re-leaking the recovery path if the guard
-/// were ever moved out of `platform_teardown_commands` to the call sites.
+/// split deletes).
 #[skuld::test]
 fn recover_with_loopback_server_skips_bypass() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1402,7 +1401,7 @@ fn recover_narrows_the_state_file_to_the_command_that_failed_to_spawn() {
     );
 }
 
-/// Defensive: an `installed` id with no teardown for the recorded `server_ip`
+/// An `installed` id with no teardown for the recorded `server_ip`
 /// ([`RouteId::has_teardown`]; no production writer records one, but a
 /// hand-edited file can) can never be attempted, so it can never drain from
 /// `still_installed`. It must be dropped up front instead of pinning the state

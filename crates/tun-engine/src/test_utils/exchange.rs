@@ -27,7 +27,7 @@ const CONNECTION_ID_LENGTH: usize = 8;
 
 const RESEND_EVERY: Duration = Duration::from_secs(1);
 
-/// The external-event exception: a remote host's answer, which may never come.
+/// The failure bound on a remote host's answer, which may never come.
 const REPLY_BOUND: Duration = Duration::from_secs(60);
 
 /// Send a `HEAD` over `stream` and read the start of the reply, which must be an HTTP/1.1 status line.

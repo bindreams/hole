@@ -71,7 +71,7 @@ async fn exchanges() -> Result<(), String> {
     }
 }
 
-/// Send `request` and print how long the bridge took to answer: the connect and stop figures this test measures.
+/// Send `request` and print how long the bridge took to answer.
 async fn timed(harness: &mut DistHarness, what: &str, request: BridgeRequest) -> BridgeResponse {
     let sent = Instant::now();
     let response = harness
@@ -161,8 +161,8 @@ fn e2e_full_tunnel_bypass_rule_reaches_an_internet_address(
 }
 
 async fn run_bypass_rule_e2e(dist: &Path, ss: &SsServerHandle) {
-    // The harness's state directory does not exist yet; the cover oracle reads the OS, so a directory of its own
-    // names nothing.
+    // The harness's state directory does not exist yet; `hole_state` needs some directory, and an empty one records no
+    // cover.
     let early_dir = tempfile::tempdir().expect("HARNESS: tempdir for the cover oracle");
     let gateway = read_with_network_up(
         "bypass rule e2e: the default gateway",

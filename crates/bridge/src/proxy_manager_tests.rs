@@ -508,7 +508,7 @@ impl Routing for MockRouting {
         // Mirror the real install's all-or-nothing contract for the IPv4 splits and the server bypass.
         // The IPv6 splits are tolerated here, as on a TUN with no IPv6 (a narrowed `installed` returns
         // `Ok`, the shape `routed_families` reports), but the real `SystemRouting::install` fails the
-        // start on any narrowing, a v6 split included (open, bindreams/hole#1299; route-failure-policy.md).
+        // start on any narrowing, a v6 split included (route-failure-policy.md).
         // So the mock diverges from the real install on every v6 narrowing.
         let missing_fatal = planned.iter().any(|id| {
             !installed.contains(id) && !matches!(id, RouteId::Split(prefix) if !prefix.install_is_fatal(false))

@@ -2319,9 +2319,6 @@ mod proxy_manager_macos_full_tunnel_privileged_tests;
 #[path = "proxy_manager_listener_e2e_tests.rs"]
 mod proxy_manager_listener_e2e_tests;
 
-// A Bypass rule's flows leave through a socket bound to the upstream interface; this proves they reach an internet
-// address under a real Full-mode session, on both platforms, and prints how long the bridge took to answer Start and
-// Stop.
 #[cfg(test)]
 #[path = "proxy_manager_bypass_rule_e2e_tests.rs"]
 mod proxy_manager_bypass_rule_e2e_tests;
