@@ -56,6 +56,16 @@ impl SplitPrefix {
     pub fn is_ipv6(self) -> bool {
         matches!(self.0, IpNet::V6(_))
     }
+
+    /// Whether a failed add of this prefix aborts the install. An IPv6 split is fatal only when the TUN has IPv6
+    /// bound: without it the add can fail (`DisabledComponents`, or an EDR policy that unbinds IPv6 from new
+    /// adapters).
+    pub fn install_is_fatal(self, tun_ipv6_available: bool) -> bool {
+        match self.0 {
+            IpNet::V4(_) => true,
+            IpNet::V6(_) => tun_ipv6_available,
+        }
+    }
 }
 
 impl TryFrom<IpNet> for SplitPrefix {

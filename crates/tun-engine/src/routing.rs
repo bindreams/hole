@@ -182,8 +182,7 @@ impl RouteCommand {
 /// it would capture the proxy's own connections to the server. Being fatal,
 /// a bypass that fails stops the install before any split is added.
 ///
-/// The IPv6 splits are non-fatal when `tun_ipv6_available` is false — see
-/// [`SetupCommand`].
+/// Each split's fatality is [`SplitPrefix::install_is_fatal`] of `tun_ipv6_available`.
 ///
 /// The server bypass is omitted when `server_ip` is loopback (checked in
 /// canonical form, so an IPv4-mapped `::ffff:127.0.0.1` counts too): a loopback
@@ -203,7 +202,7 @@ pub fn build_setup_commands(
 ) -> Vec<SetupCommand> {
     let splits = split_prefixes()
         .iter()
-        .map(|&prefix| split_setup_command(tun_name, prefix, !prefix.is_ipv6() || tun_ipv6_available));
+        .map(|&prefix| split_setup_command(tun_name, prefix, prefix.install_is_fatal(tun_ipv6_available)));
     let cmds: Vec<SetupCommand> = platform_bypass_setup_command(server_ip, gateway)
         .into_iter()
         .chain(splits)

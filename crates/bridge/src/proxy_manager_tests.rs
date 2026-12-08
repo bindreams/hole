@@ -503,13 +503,13 @@ impl Routing for MockRouting {
         }
 
         // Mirror the real install's all-or-nothing contract for the IPv4 splits and the server bypass.
-        // The IPv6 splits are tolerated here (a narrowed `installed` returns `Ok`, the shape
-        // `routed_families` reports), but the real `SystemRouting::install` fails the start on any
-        // narrowing, a v6 split included (open, bindreams/hole#1299; route-failure-policy.md). So
-        // the mock diverges from the real install on every v6 narrowing.
-        let missing_fatal = planned
-            .iter()
-            .any(|id| !installed.contains(id) && !matches!(id, RouteId::Split(prefix) if prefix.is_ipv6()));
+        // The IPv6 splits are tolerated here, as on a TUN with no IPv6 (a narrowed `installed` returns
+        // `Ok`, the shape `routed_families` reports), but the real `SystemRouting::install` fails the
+        // start on any narrowing, a v6 split included (open, bindreams/hole#1299; route-failure-policy.md).
+        // So the mock diverges from the real install on every v6 narrowing.
+        let missing_fatal = planned.iter().any(|id| {
+            !installed.contains(id) && !matches!(id, RouteId::Split(prefix) if !prefix.install_is_fatal(false))
+        });
         if missing_fatal {
             // Fail closed as `rollback_and_record` does: the splits are rolled back, and a bypass that went in is
             // handed back with the error, its guard owning a record that names only it. Unlike
