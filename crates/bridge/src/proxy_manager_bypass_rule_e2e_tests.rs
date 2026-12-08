@@ -170,7 +170,7 @@ async fn run_bypass_rule_e2e(dist: &Path, ss: &SsServerHandle) {
         &|| hole_state(early_dir.path()),
         tun_engine::get_default_gateway_info,
     );
-    let _hidden = hide_scoped_defaults(&gateway.interface_name);
+    let hidden = hide_scoped_defaults(&gateway.interface_name);
 
     let local_port = allocate_ephemeral_port(Protocols::TCP | Protocols::UDP).await;
     let config = ProxyConfig {
@@ -203,8 +203,12 @@ async fn run_bypass_rule_e2e(dist: &Path, ss: &SsServerHandle) {
             return Err(format!("HARNESS: Start did not Ack, so nothing below ran: {start:?}"));
         }
         let crossed = exchanges().await;
+        let still_hidden = hidden.check_still_hidden();
         let stop = timed(&mut harness, "Stop", BridgeRequest::Stop).await;
         let stop_acked = matches!(stop, BridgeResponse::Ack);
+        if let Err(why) = still_hidden {
+            panic!("{why}");
+        }
         let crossed = match crossed {
             Ok(()) => Ok(()),
             Err(why) => {

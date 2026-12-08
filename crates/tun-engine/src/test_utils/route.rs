@@ -431,6 +431,30 @@ pub fn hide_scoped_defaults(interface: &str) -> HiddenScopedDefaults {
     hidden
 }
 
+impl HiddenScopedDefaults {
+    /// `Err`, a `HARNESS:` failure naming the route, if a default route scoped to the interface is back, in either
+    /// family: a measurement taken while one was there resolved in the interface's own scope, not through the
+    /// fallback. Call it right after the measurement. On Windows it reads nothing.
+    pub fn check_still_hidden(&self) -> Result<(), String> {
+        if cfg!(target_os = "windows") {
+            return Ok(());
+        }
+        let interface = &self.interface;
+        for v6 in [false, true] {
+            let table = netstat_routes(v6);
+            let reappeared = default_rows(&table).find(|row| row.interface == *interface && row.is_scoped());
+            if let Some(row) = reappeared {
+                return Err(format!(
+                    "HARNESS: a default route scoped to {interface} (gateway {}, flags {}) came back while hidden, so \
+                     the measurement before this check may not have used the fallback:\n{table}",
+                    row.gateway, row.flags
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Drop for HiddenScopedDefaults {
     fn drop(&mut self) {
         let interface = &self.interface;

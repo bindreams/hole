@@ -149,7 +149,7 @@ fn routing_global_net_state_a_bound_socket_reaches_off_box_while_the_splits_are_
         let state_dir = tempfile::tempdir().expect("HARNESS: tempdir for the route record");
         let held = || held_covers(state_dir.path());
         let gateway = read_gateway(&held);
-        let _hidden = hide_scoped_defaults(&gateway.interface_name);
+        let hidden = hide_scoped_defaults(&gateway.interface_name);
         let routing = SystemRouting::new(state_dir.path().to_path_buf(), None);
         rerun_uncovered("bound egress under the splits", NETWORK_CONTROL, &held, async || {
             bound_exchanges(gateway.interface_index)
@@ -158,6 +158,7 @@ fn routing_global_net_state_a_bound_socket_reaches_off_box_while_the_splits_are_
             let tun = open_test_tun();
             let routes = install(&routing, &tun, &gateway)?;
             let under_splits = bound_exchanges(gateway.interface_index).await;
+            hidden.check_still_hidden().unwrap_or_else(|why| panic!("{why}"));
             drop(routes);
             drop(tun);
             under_splits.map_err(|why| {
@@ -230,7 +231,7 @@ mod scoped_lookup {
         runtime().block_on(async {
             let state_dir = tempfile::tempdir().expect("HARNESS: tempdir for the route record");
             let gateway = read_gateway(&|| held_covers(state_dir.path()));
-            let _hidden = hide_scoped_defaults(&gateway.interface_name);
+            let hidden = hide_scoped_defaults(&gateway.interface_name);
             let _v6_default = hold_unscoped_default_v6(&gateway.interface_name);
 
             if let Err(why) = ipv6_scope_resolves(&gateway).await {
@@ -240,6 +241,7 @@ mod scoped_lookup {
             let routing = SystemRouting::new(state_dir.path().to_path_buf(), None);
             let routes = install(&routing, &tun, &gateway).unwrap_or_else(|why| panic!("{why}"));
             let under_splits = ipv6_scope_resolves(&gateway).await;
+            hidden.check_still_hidden().unwrap_or_else(|why| panic!("{why}"));
             drop(routes);
             drop(tun);
             if let Err(why) = under_splits {
