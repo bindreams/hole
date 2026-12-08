@@ -145,13 +145,13 @@ fn open_tun(
 /// A peer's echo reply and a router's Time Exceeded, arriving on a real interface, reach the pinger bound to it.
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn bypass_query_reply_and_router_error_reach_the_pinger_through_a_real_interface() {
-    through_a_tun_standing_in_for_the_upstream(&BEHIND_V4, |_rt| ());
+    through_a_tun_standing_in_for_the_upstream(&BEHIND_V4, |_rt| (), diag::Scope::IcmpApiAndObservers);
 }
 
 /// The same over ICMPv6.
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn bypass_query_v6_reply_and_router_error_reach_the_pinger_through_a_real_interface() {
-    through_a_tun_standing_in_for_the_upstream(&BEHIND_V6, |_rt| ());
+    through_a_tun_standing_in_for_the_upstream(&BEHIND_V6, |_rt| (), diag::Scope::IcmpApi);
 }
 
 /// The same with the kill-switch cover engaged, naming another TUN: only the App-ID permit (here, this test binary's)
@@ -159,24 +159,32 @@ fn bypass_query_v6_reply_and_router_error_reach_the_pinger_through_a_real_interf
 #[cfg(target_os = "windows")]
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn bypass_query_reply_and_router_error_reach_the_pinger_with_the_cover_engaged() {
-    through_a_tun_standing_in_for_the_upstream(&BEHIND_V4, |rt| {
-        engage_cover_naming_another_tun(
-            rt,
-            "bypass_query_reply_and_router_error_reach_the_pinger_with_the_cover_engaged",
-        )
-    });
+    through_a_tun_standing_in_for_the_upstream(
+        &BEHIND_V4,
+        |rt| {
+            engage_cover_naming_another_tun(
+                rt,
+                "bypass_query_reply_and_router_error_reach_the_pinger_with_the_cover_engaged",
+            )
+        },
+        diag::Scope::AsShippedOnly,
+    );
 }
 
 /// The same over ICMPv6.
 #[cfg(target_os = "windows")]
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn bypass_query_v6_reply_and_router_error_reach_the_pinger_with_the_cover_engaged() {
-    through_a_tun_standing_in_for_the_upstream(&BEHIND_V6, |rt| {
-        engage_cover_naming_another_tun(
-            rt,
-            "bypass_query_v6_reply_and_router_error_reach_the_pinger_with_the_cover_engaged",
-        )
-    });
+    through_a_tun_standing_in_for_the_upstream(
+        &BEHIND_V6,
+        |rt| {
+            engage_cover_naming_another_tun(
+                rt,
+                "bypass_query_v6_reply_and_router_error_reach_the_pinger_with_the_cover_engaged",
+            )
+        },
+        diag::Scope::AsShippedOnly,
+    );
 }
 
 /// Engages the real kill-switch cover naming a second TUN, permitting this test binary by App-ID. Dropping the result
@@ -218,7 +226,11 @@ fn engage_cover_naming_another_tun(rt: &tokio::runtime::Runtime, what: &'static 
 /// another interface would add nothing: the pinger dropping what arrives elsewhere, and the kernel reporting where a
 /// datagram arrived, are shown by the unprivileged
 /// `only_what_arrives_on_the_upstream_interface_reaches_the_queries` and `the_arrival_interface_is_read_from_the_kernel`.
-fn through_a_tun_standing_in_for_the_upstream<G>(behind: &Behind, engage: impl FnOnce(&tokio::runtime::Runtime) -> G) {
+fn through_a_tun_standing_in_for_the_upstream<G>(
+    behind: &Behind,
+    engage: impl FnOnce(&tokio::runtime::Runtime) -> G,
+    scope: diag::Scope,
+) {
     let rt = runtime();
     let _remove = RemoveAdapter("pinger-reply-tun");
     // Both families, as the bridge's TUN, holding `BEHIND_V4.source` and `BEHIND_V6.source`. `Device::build` creates
@@ -232,28 +244,34 @@ fn through_a_tun_standing_in_for_the_upstream<G>(behind: &Behind, engage: impl F
 
     let cancel = CancellationToken::new();
     let mut first = None;
-    for phase in diag::PHASES {
+    for &phase in scope.phases() {
         #[cfg(target_os = "windows")]
         let _allow = phase.allow_inbound_icmp(behind.peer.is_ipv6());
-        #[cfg(target_os = "windows")]
-        let _bind = phase.bind_pinger(behind.source);
         let phase_cancel = cancel.child_token();
         let pinger = BypassPinger::new(iface_index, phase_cancel.clone());
         let legs = rt.block_on(async {
             #[cfg(target_os = "windows")]
-            let observers = diag::Observers::open(behind.peer.is_ipv6(), behind.source);
+            let observers = scope
+                .observers()
+                .then(|| diag::Observers::open(behind.peer.is_ipv6(), behind.source));
             let legs = legs(&pinger, &tun, behind).await;
             #[cfg(target_os = "windows")]
-            observers.report(phase, &legs).await;
+            if let Some(observers) = observers {
+                observers.report(phase, &legs).await;
+            }
             legs
         });
         phase_cancel.cancel();
+        eprintln!("[DIAG] SUMMARY {phase:?} / pinger / echo leg: {:?}", legs.reply);
         eprintln!(
-            "[DIAG] {phase:?}: the echo leg answered {:?}; the error leg answered {:?}",
-            legs.reply, legs.error
+            "[DIAG] SUMMARY {phase:?} / pinger / Time Exceeded leg: {:?}",
+            legs.error
         );
         #[cfg(target_os = "windows")]
-        diag::netevents(phase, &[behind.peer, behind.router]);
+        if scope.icmp_api() {
+            rt.block_on(diag::icmp_api_legs(phase, &tun, behind));
+            diag::netevents(phase, &[behind.router]);
+        }
         first.get_or_insert(legs);
     }
     let legs = first.expect("DIAG: at least one phase");
@@ -331,18 +349,54 @@ mod diag {
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     pub(super) enum Phase {
         AsShipped,
-        PingerBoundToTheTunAddress,
         InboundIcmpAllowedForThisProgram,
     }
 
-    #[cfg(target_os = "windows")]
-    pub(super) const PHASES: [Phase; 3] = [
-        Phase::AsShipped,
-        Phase::PingerBoundToTheTunAddress,
-        Phase::InboundIcmpAllowedForThisProgram,
-    ];
-    #[cfg(not(target_os = "windows"))]
-    pub(super) const PHASES: [Phase; 1] = [Phase::AsShipped];
+    /// How much DIAG a variant runs beside the shipped pass.
+    #[derive(Debug, Clone, Copy)]
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub(super) enum Scope {
+        /// Only the shipped pass: the cover variants, whose cover blocks the CI runner's own traffic while they run.
+        AsShippedOnly,
+        /// Both passes, each with the ICMP API legs.
+        IcmpApi,
+        /// Both passes, each with the ICMP API legs and the observers.
+        IcmpApiAndObservers,
+    }
+
+    impl Scope {
+        #[cfg(target_os = "windows")]
+        pub(super) fn phases(self) -> &'static [Phase] {
+            match self {
+                Scope::AsShippedOnly => &[Phase::AsShipped],
+                Scope::IcmpApi => &[Phase::AsShipped, Phase::InboundIcmpAllowedForThisProgram],
+                Scope::IcmpApiAndObservers => &[Phase::AsShipped, Phase::InboundIcmpAllowedForThisProgram],
+            }
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        pub(super) fn phases(self) -> &'static [Phase] {
+            &[Phase::AsShipped]
+        }
+
+        #[cfg(target_os = "windows")]
+        pub(super) fn icmp_api(self) -> bool {
+            match self {
+                Scope::AsShippedOnly => false,
+                Scope::IcmpApi => true,
+                Scope::IcmpApiAndObservers => true,
+            }
+        }
+
+        #[cfg(target_os = "windows")]
+        pub(super) fn observers(self) -> bool {
+            match self {
+                Scope::AsShippedOnly => false,
+                Scope::IcmpApi => false,
+                Scope::IcmpApiAndObservers => true,
+            }
+        }
+    }
 
     /// The ICMP message of a packet `build_icmp` framed (no IPv4 options, no IPv6 extension headers).
     pub(super) fn icmp_of(packet: &[u8]) -> Vec<u8> {
@@ -384,7 +438,187 @@ mod diag {
     }
 
     #[cfg(target_os = "windows")]
+    pub(super) use icmp_api::icmp_api_legs;
+    #[cfg(target_os = "windows")]
     pub(super) use on_windows::{netevents, Observers};
+
+    /// The Windows ICMP API (`IcmpSendEcho2Ex`, `Icmp6SendEcho2`), which is how `tracert` receives router errors: a
+    /// control for whether the router's Time Exceeded reaches the IP stack at all.
+    #[cfg(target_os = "windows")]
+    mod icmp_api {
+        use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+        use std::time::Duration;
+
+        use ::windows::Win32::NetworkManagement::IpHelper::{
+            Icmp6CreateFile, Icmp6SendEcho2, IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho2Ex, ICMPV6_ECHO_REPLY_LH,
+            ICMP_ECHO_REPLY, IP_OPTION_INFORMATION,
+        };
+        use ::windows::Win32::Networking::WinSock::SOCKADDR_IN6;
+        use socket2::SockAddr;
+
+        use super::super::{Behind, FRAME_BOUND, QUERY_TTL};
+        use super::{frame, Phase};
+        use crate::engine::icmp::{build_icmp_error, build_reply, classify_icmp, IcmpInbound};
+
+        /// The external-event exception: the stack may never hand the ICMP API an answer.
+        const ANSWER_BOUND: Duration = Duration::from_secs(10);
+
+        /// What the harness writes back for the ICMP API's echo.
+        #[derive(Debug, Clone, Copy)]
+        enum Answer {
+            EchoReply,
+            TimeExceeded,
+        }
+
+        /// Sends one echo through the ICMP API per answer, from the TUN's address to the peer with the pinger's TTL,
+        /// while the harness answers it off the TUN; prints one summary line per leg.
+        pub(in super::super) async fn icmp_api_legs(phase: Phase, tun: &tun::AsyncDevice, behind: &Behind) {
+            for answer in [Answer::EchoReply, Answer::TimeExceeded] {
+                let payload: [u8; 16] = rand::random();
+                let (source, peer) = (behind.source, behind.peer);
+                let (api, harness) = tokio::join!(
+                    tokio::task::spawn_blocking(move || send_echo(source, peer, &payload)),
+                    answer_off_the_tun(tun, behind, &payload, answer),
+                );
+                let api = api.expect("DIAG: the ICMP API call's thread");
+                eprintln!("[DIAG] SUMMARY {phase:?} / ICMP API / {answer:?} leg: {api}; harness: {harness}");
+            }
+        }
+
+        /// Reads the ICMP API's echo carrying `payload` off `tun` and writes `answer` for it.
+        async fn answer_off_the_tun(tun: &tun::AsyncDevice, behind: &Behind, payload: &[u8], answer: Answer) -> String {
+            let mut buf = vec![0u8; 1 << 16];
+            let read = async {
+                loop {
+                    let n = tun.recv(&mut buf).await.expect("HARNESS: read the TUN");
+                    let Some(IcmpInbound::Query(sent)) = classify_icmp(&buf[..n], None) else {
+                        continue;
+                    };
+                    if sent.dst == behind.peer && sent.message.get(8..) == Some(payload) {
+                        return (buf[..n].to_vec(), sent);
+                    }
+                }
+            };
+            let Ok((sent_frame, sent)) = tokio::time::timeout(FRAME_BOUND, read).await else {
+                return format!("the echo did not reach the TUN within {FRAME_BOUND:?}");
+            };
+            let packet = match answer {
+                Answer::EchoReply => {
+                    let mut reply = sent.message.clone();
+                    reply[0] = behind.echo_reply;
+                    build_reply(&sent_frame, &reply).expect("HARNESS: frame the reply")
+                }
+                Answer::TimeExceeded => build_icmp_error(behind.router, &sent_frame, behind.time_exceeded, 0, 0)
+                    .expect("HARNESS: frame the Time Exceeded"),
+            };
+            tun.send(&packet).await.expect("HARNESS: write the answer into the TUN");
+            format!("sent [{}]; wrote [{}]", frame(&sent_frame), frame(&packet))
+        }
+
+        /// One synchronous ICMP API echo from `source` to `peer` with [`QUERY_TTL`], described.
+        fn send_echo(source: IpAddr, peer: IpAddr, payload: &[u8; 16]) -> String {
+            // `u64`s, so the reply structures are aligned; room for the reply, the echoed data and an IO_STATUS_BLOCK.
+            let mut buffer = [0u64; 128];
+            let options = IP_OPTION_INFORMATION {
+                Ttl: QUERY_TTL,
+                ..Default::default()
+            };
+            let timeout_ms = ANSWER_BOUND.as_millis() as u32;
+            match (source, peer) {
+                (IpAddr::V4(source), IpAddr::V4(peer)) => {
+                    // SAFETY: no arguments.
+                    let handle = match unsafe { IcmpCreateFile() } {
+                        Ok(handle) => handle,
+                        Err(error) => return format!("IcmpCreateFile failed: {error}"),
+                    };
+                    // SAFETY: every buffer is live and sized as passed; no event and no APC, so the call is synchronous.
+                    let count = unsafe {
+                        IcmpSendEcho2Ex(
+                            handle,
+                            None,
+                            None,
+                            None,
+                            u32::from_ne_bytes(source.octets()),
+                            u32::from_ne_bytes(peer.octets()),
+                            payload.as_ptr().cast(),
+                            payload.len() as u16,
+                            Some(&options),
+                            buffer.as_mut_ptr().cast(),
+                            size_of_val(&buffer) as u32,
+                            timeout_ms,
+                        )
+                    };
+                    let last_error = std::io::Error::last_os_error().raw_os_error();
+                    // SAFETY: `handle` is IcmpCreateFile's and closed once.
+                    let _ = unsafe { IcmpCloseHandle(handle) };
+                    // SAFETY: the buffer is aligned for and larger than the reply; zeroed if nothing was written.
+                    let reply: ICMP_ECHO_REPLY = unsafe { std::ptr::read(buffer.as_ptr().cast()) };
+                    format!(
+                        "returned {count} (GetLastError {last_error:?}); Status={} ({}) Address={}",
+                        reply.Status,
+                        status_name(reply.Status),
+                        Ipv4Addr::from(reply.Address.to_ne_bytes())
+                    )
+                }
+                (IpAddr::V6(_), IpAddr::V6(_)) => {
+                    let (source, peer) = (
+                        SockAddr::from(SocketAddr::new(source, 0)),
+                        SockAddr::from(SocketAddr::new(peer, 0)),
+                    );
+                    // SAFETY: no arguments.
+                    let handle = match unsafe { Icmp6CreateFile() } {
+                        Ok(handle) => handle,
+                        Err(error) => return format!("Icmp6CreateFile failed: {error}"),
+                    };
+                    // SAFETY: both addresses are live `sockaddr_in6`s (socket2 builds them so); every buffer is live and
+                    // sized as passed; no event and no APC, so the call is synchronous.
+                    let count = unsafe {
+                        Icmp6SendEcho2(
+                            handle,
+                            None,
+                            None,
+                            None,
+                            source.as_ptr().cast::<SOCKADDR_IN6>(),
+                            peer.as_ptr().cast::<SOCKADDR_IN6>(),
+                            payload.as_ptr().cast(),
+                            payload.len() as u16,
+                            Some(&options),
+                            buffer.as_mut_ptr().cast(),
+                            size_of_val(&buffer) as u32,
+                            timeout_ms,
+                        )
+                    };
+                    let last_error = std::io::Error::last_os_error().raw_os_error();
+                    // SAFETY: `handle` is Icmp6CreateFile's and closed once.
+                    let _ = unsafe { IcmpCloseHandle(handle) };
+                    // SAFETY: the buffer is aligned for and larger than the reply; zeroed if nothing was written.
+                    let reply: ICMPV6_ECHO_REPLY_LH = unsafe { std::ptr::read(buffer.as_ptr().cast()) };
+                    // The words are in network order.
+                    let address = Ipv6Addr::from({ reply.Address.sin6_addr }.map(u16::from_be));
+                    format!(
+                        "returned {count} (GetLastError {last_error:?}); Status={} ({}) Address={}",
+                        reply.Status,
+                        status_name(reply.Status),
+                        address
+                    )
+                }
+                (source, peer) => unreachable!("DIAG: one family: {source} -> {peer}"),
+            }
+        }
+
+        /// ipexport.h's name for an ICMP API status; `IP_HOP_LIMIT_EXCEEDED` is `IP_TTL_EXPIRED_TRANSIT`.
+        fn status_name(status: u32) -> &'static str {
+            match status {
+                0 => "IP_SUCCESS",
+                11002 => "IP_DEST_NET_UNREACHABLE",
+                11003 => "IP_DEST_HOST_UNREACHABLE",
+                11010 => "IP_REQ_TIMED_OUT",
+                11013 => "IP_TTL_EXPIRED_TRANSIT",
+                11050 => "IP_GENERAL_FAILURE",
+                _ => "other",
+            }
+        }
+    }
 
     #[cfg(target_os = "windows")]
     mod on_windows {
@@ -398,30 +632,17 @@ mod diag {
         use tokio_util::sync::CancellationToken;
 
         use super::{hex, Phase};
-        use crate::helpers::pinger::{lock, platform, DIAG_BIND};
+        use crate::helpers::pinger::{lock, platform};
 
         const RULE: &str = "hole-1457-diag-icmp-in";
 
         impl Phase {
-            /// Binds the pinger's next raw socket to `address` while the result lives, in the phase that does.
-            pub(in super::super) fn bind_pinger(self, address: IpAddr) -> Option<BindPinger> {
-                match self {
-                    Phase::PingerBoundToTheTunAddress => {
-                        *lock(&DIAG_BIND) = Some(address);
-                        Some(BindPinger)
-                    }
-                    Phase::AsShipped => None,
-                    Phase::InboundIcmpAllowedForThisProgram => None,
-                }
-            }
-
             /// Adds an inbound firewall rule allowing this test binary every ICMP (`v6`: ICMPv6) message while the
             /// result lives, in the phase that does.
             pub(in super::super) fn allow_inbound_icmp(self, v6: bool) -> Option<AllowRule> {
                 match self {
                     Phase::InboundIcmpAllowedForThisProgram => {}
                     Phase::AsShipped => return None,
-                    Phase::PingerBoundToTheTunAddress => return None,
                 }
                 let program = std::env::current_exe().expect("DIAG: current_exe");
                 let program = program.display().to_string().replace('\'', "''");
@@ -435,14 +656,6 @@ mod diag {
                     crate::test_utils::ps_capture(&script)
                 );
                 Some(AllowRule)
-            }
-        }
-
-        pub(in super::super) struct BindPinger;
-
-        impl Drop for BindPinger {
-            fn drop(&mut self) {
-                *lock(&DIAG_BIND) = None;
             }
         }
 
