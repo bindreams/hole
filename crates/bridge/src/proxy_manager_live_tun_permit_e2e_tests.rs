@@ -190,10 +190,10 @@ impl Bypass {
 }
 
 /// Own only what we installed. Without this route, `8.8.8.8` is a TUNNEL
-/// destination under a Full-mode session (the `0.0.0.0/1` split), so the
-/// interface permit would correctly permit it. Longest-prefix match puts this
-/// `/32` (Windows) / host route (non-Windows) ahead of the `/1` split once
-/// installed.
+/// destination under a Full-mode session (the `0.0.0.0/1` split on Windows,
+/// `8.0.0.0/5` on macOS), so the interface permit would correctly permit it.
+/// Longest-prefix match puts this `/32` (Windows) / host route (non-Windows)
+/// ahead of that split once installed.
 fn install_bypass_route(gw: &GatewayInfo) -> Bypass {
     if cfg!(target_os = "windows") {
         let route = OwnedRoute::add(

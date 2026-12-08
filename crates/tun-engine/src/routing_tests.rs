@@ -122,8 +122,22 @@ fn argvs(cmds: &[SetupCommand]) -> Vec<Vec<String>> {
     cmds.iter().map(|c| argv_of(c.tool, &c.args)).collect()
 }
 
-fn is_ipv6_split(cmd: &SetupCommand) -> bool {
-    cmd.args.iter().any(|arg| arg == "::/1" || arg == "8000::/1")
+/// The [`split_prefixes`] of one family, in install order.
+fn splits_of(ipv6: bool) -> Vec<SplitPrefix> {
+    split_prefixes()
+        .iter()
+        .copied()
+        .filter(|prefix| prefix.is_ipv6() == ipv6)
+        .collect()
+}
+
+/// `true` when `argv` names `prefix` as an argument of its own.
+fn names_prefix(argv: &[String], prefix: SplitPrefix) -> bool {
+    argv.contains(&prefix.to_string())
+}
+
+fn names_an_ipv6_split(argv: &[String]) -> bool {
+    splits_of(true).into_iter().any(|prefix| names_prefix(argv, prefix))
 }
 
 /// The setup commands' bare argv, for the string-oracle assertions below.
@@ -185,10 +199,6 @@ fn joined(cmds: &[Vec<String>]) -> String {
 
 fn setup_cmds_joined(server_ip: IpAddr, gateway: &GatewayInfo) -> String {
     joined(&setup_argv("utun7", server_ip, gateway))
-}
-
-fn teardown_cmds_joined(server_ip: IpAddr) -> String {
-    joined(&teardown_argv("utun7", server_ip, "en0"))
 }
 
 /// True if any command has an argument that *is* the address (or its `/128`
@@ -346,36 +356,21 @@ fn route_confirmed_absent_keys_on_exit_status_when_not_macos() {
 // Setup tests — IPv4 server ===========================================================================================
 
 #[skuld::test]
-fn setup_generates_five_commands() {
+fn setup_generates_the_bypass_and_every_split() {
     let cmds = setup_argv("utun7", ipv4_server(), &ipv4_gw());
-    assert_eq!(cmds.len(), 5);
+    assert_eq!(cmds.len(), 1 + split_prefixes().len());
 }
 
 #[skuld::test]
-fn setup_includes_low_half_route() {
-    let joined = setup_cmds_joined(ipv4_server(), &ipv4_gw());
-    assert!(joined.contains("0.0.0.0/1"), "missing low-half route in:\n{joined}");
-}
-
-#[skuld::test]
-fn setup_includes_high_half_route() {
-    let joined = setup_cmds_joined(ipv4_server(), &ipv4_gw());
-    assert!(joined.contains("128.0.0.0/1"), "missing high-half route in:\n{joined}");
-}
-
-#[skuld::test]
-fn setup_includes_ipv6_low_half_route() {
-    let joined = setup_cmds_joined(ipv4_server(), &ipv4_gw());
-    assert!(joined.contains("::/1"), "missing IPv6 low-half route in:\n{joined}");
-}
-
-#[skuld::test]
-fn setup_includes_ipv6_high_half_route() {
-    let joined = setup_cmds_joined(ipv4_server(), &ipv4_gw());
-    assert!(
-        joined.contains("8000::/1"),
-        "missing IPv6 high-half route in:\n{joined}"
-    );
+fn setup_includes_every_split_route() {
+    let cmds = setup_argv("utun7", ipv4_server(), &ipv4_gw());
+    for &prefix in split_prefixes() {
+        assert!(
+            cmds.iter().any(|argv| names_prefix(argv, prefix)),
+            "missing {prefix} in:\n{}",
+            joined(&cmds)
+        );
+    }
 }
 
 #[skuld::test]
@@ -431,9 +426,9 @@ fn a_gateway_upstream_still_installs_the_gateway_form() {
 }
 
 /// A loopback server needs no bypass: it is reached via the kernel's on-link
-/// `127.0.0.0/8` route, more specific than the `/1` splits. Installing a `/32`
-/// gateway bypass for it would hijack all loopback traffic.
-/// So setup yields only the 4 split routes — no 5th bypass command.
+/// `127.0.0.0/8` route, more specific than the split that covers it. Installing
+/// a `/32` gateway bypass for it would hijack all loopback traffic.
+/// So setup yields only the split routes.
 #[skuld::test]
 fn setup_with_loopback_server_has_no_bypass() {
     for ip in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
@@ -441,8 +436,8 @@ fn setup_with_loopback_server_has_no_bypass() {
         let cmds = setup_argv("utun7", server_ip, &ipv4_gw());
         assert_eq!(
             cmds.len(),
-            4,
-            "loopback {ip}: expected only 4 split routes, got {cmds:?}"
+            split_prefixes().len(),
+            "loopback {ip}: expected only the split routes, got {cmds:?}"
         );
         assert!(
             !mentions_addr(&cmds, ip),
@@ -451,12 +446,32 @@ fn setup_with_loopback_server_has_no_bypass() {
     }
 }
 
+/// A split holding the unspecified address would win XNU's fallback lookup for every interface-scoped socket and
+/// leave it no route (see `split`'s module doc), so macOS installs the sub-ranges.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn macos_installs_the_bypass_then_every_sub_range_into_the_tun() {
+    let cmds = setup_argv("utun7", ipv4_server(), &ipv4_gw());
+    let (bypass, splits) = cmds.split_first().expect("an install adds routes");
+    assert!(names_the_server(bypass), "the first add is the server bypass: {cmds:?}");
+    let expected: Vec<Vec<String>> = super::split::SUB_RANGES
+        .iter()
+        .map(|prefix| {
+            let family = if prefix.is_ipv6() { "-inet6" } else { "-net" };
+            ["route", "-n", "add", family, &prefix.to_string(), "-interface", "utun7"]
+                .map(String::from)
+                .to_vec()
+        })
+        .collect();
+    assert_eq!(splits, expected);
+}
+
 // Setup tests — IPv6 server ===========================================================================================
 
 #[skuld::test]
-fn setup_with_ipv6_server_generates_five_commands() {
+fn setup_with_ipv6_server_generates_the_bypass_and_every_split() {
     let cmds = setup_argv("utun7", ipv6_server(), &ipv4_gw());
-    assert_eq!(cmds.len(), 5);
+    assert_eq!(cmds.len(), 1 + split_prefixes().len());
 }
 
 #[skuld::test]
@@ -486,36 +501,21 @@ fn setup_with_ipv6_server_has_no_ipv4_bypass() {
 // Teardown tests — IPv4 server ========================================================================================
 
 #[skuld::test]
-fn teardown_generates_five_commands() {
+fn teardown_generates_the_bypass_and_every_split() {
     let cmds = teardown_argv("utun7", ipv4_server(), "en0");
-    assert_eq!(cmds.len(), 5);
+    assert_eq!(cmds.len(), 1 + split_prefixes().len());
 }
 
 #[skuld::test]
-fn teardown_includes_low_half_route() {
-    let joined = teardown_cmds_joined(ipv4_server());
-    assert!(joined.contains("0.0.0.0/1"), "missing low-half route in:\n{joined}");
-}
-
-#[skuld::test]
-fn teardown_includes_high_half_route() {
-    let joined = teardown_cmds_joined(ipv4_server());
-    assert!(joined.contains("128.0.0.0/1"), "missing high-half route in:\n{joined}");
-}
-
-#[skuld::test]
-fn teardown_includes_ipv6_low_half_route() {
-    let joined = teardown_cmds_joined(ipv4_server());
-    assert!(joined.contains("::/1"), "missing IPv6 low-half route in:\n{joined}");
-}
-
-#[skuld::test]
-fn teardown_includes_ipv6_high_half_route() {
-    let joined = teardown_cmds_joined(ipv4_server());
-    assert!(
-        joined.contains("8000::/1"),
-        "missing IPv6 high-half route in:\n{joined}"
-    );
+fn teardown_includes_every_split_route() {
+    let cmds = teardown_argv("utun7", ipv4_server(), "en0");
+    for &prefix in split_prefixes() {
+        assert!(
+            cmds.iter().any(|argv| names_prefix(argv, prefix)),
+            "missing {prefix} in:\n{}",
+            joined(&cmds)
+        );
+    }
 }
 
 #[skuld::test]
@@ -526,7 +526,7 @@ fn teardown_includes_server_bypass() {
 }
 
 /// Mirror of [`setup_with_loopback_server_has_no_bypass`]: no bypass was
-/// installed for a loopback server, so teardown deletes only the 4 splits.
+/// installed for a loopback server, so teardown deletes only the splits.
 #[skuld::test]
 fn teardown_with_loopback_server_has_no_bypass() {
     for ip in ["127.0.0.1", "::1", "::ffff:127.0.0.1"] {
@@ -534,8 +534,8 @@ fn teardown_with_loopback_server_has_no_bypass() {
         let cmds = teardown_argv("utun7", server_ip, "en0");
         assert_eq!(
             cmds.len(),
-            4,
-            "loopback {ip}: expected only 4 split deletes, got {cmds:?}"
+            split_prefixes().len(),
+            "loopback {ip}: expected only the split deletes, got {cmds:?}"
         );
         assert!(
             !mentions_addr(&cmds, ip),
@@ -591,8 +591,12 @@ fn ipv6_splits_are_not_fatal_when_the_tun_has_no_ipv6() {
     // Gateway (upstream) says IPv6 IS reachable — proves fatality is decided
     // from `tun_ipv6_available`, not `GatewayInfo::ipv6_available`.
     let cmds = build_setup_commands("hole-tun", ipv4_server(), &ipv4_gw(), false);
-    let v6: Vec<_> = cmds.iter().filter(|c| is_ipv6_split(c)).collect();
-    assert_eq!(v6.len(), 2, "expected the ::/1 and 8000::/1 adds, got {v6:?}");
+    let v6: Vec<_> = cmds.iter().filter(|c| names_an_ipv6_split(&c.args)).collect();
+    assert_eq!(
+        v6.len(),
+        splits_of(true).len(),
+        "expected every IPv6 split add, got {v6:?}"
+    );
     for cmd in v6 {
         assert!(
             !cmd.fatal,
@@ -621,20 +625,24 @@ fn every_setup_command_is_fatal_when_the_tun_has_ipv6() {
 #[skuld::test]
 fn ipv4_splits_and_bypass_stay_fatal_without_tun_ipv6() {
     let cmds = build_setup_commands("hole-tun", ipv4_server(), &ipv4_gw(), false);
-    let non_v6: Vec<_> = cmds.iter().filter(|c| !is_ipv6_split(c)).collect();
-    assert_eq!(non_v6.len(), 3, "expected 2 IPv4 splits + bypass, got {non_v6:?}");
+    let non_v6: Vec<_> = cmds.iter().filter(|c| !names_an_ipv6_split(&c.args)).collect();
+    assert_eq!(
+        non_v6.len(),
+        1 + splits_of(false).len(),
+        "expected the IPv4 splits and the bypass, got {non_v6:?}"
+    );
     for cmd in non_v6 {
         assert!(cmd.fatal, "{cmd:?} must stay fatal");
     }
 }
 
-/// Fails exactly the two IPv6 adds, as an IPv6-unbound adapter does.
+/// Fails exactly the IPv6 adds, as an IPv6-unbound adapter does.
 fn fail_ipv6_splits(
     seen: &RefCell<Vec<String>>,
 ) -> impl Fn(SystemTool, &[String], FatalPhase) -> Result<(), CommandFailure> + '_ {
     |_, argv: &[String], _| {
         seen.borrow_mut().push(argv.join(" "));
-        if argv.iter().any(|arg| arg == "::/1" || arg == "8000::/1") {
+        if names_an_ipv6_split(argv) {
             return Err(CommandFailure::Exit(1));
         }
         Ok(())
@@ -642,7 +650,7 @@ fn fail_ipv6_splits(
 }
 
 #[skuld::test]
-fn a_host_without_ipv6_installs_even_when_both_ipv6_adds_fail() {
+fn a_host_without_ipv6_installs_even_when_every_ipv6_add_fails() {
     let cmds = build_setup_commands("hole-tun", ipv4_server(), &ipv4_gw(), false);
     let seen: RefCell<Vec<String>> = RefCell::new(Vec::new());
     let mut installed = Vec::new();
@@ -668,11 +676,16 @@ fn a_host_with_ipv6_aborts_when_an_ipv6_add_fails() {
     let err =
         command_failure(run_setup_commands(&cmds, &mut installed, fail_ipv6_splits(&seen), |_| Ok(())).unwrap_err());
 
+    let first_ipv6 = 1 + splits_of(false).len();
     assert_eq!(
-        err.index, 3,
-        "the ::/1 add is command 4 of the phase, after the bypass and the IPv4 splits"
+        err.index, first_ipv6,
+        "the first IPv6 add follows the bypass and the IPv4 splits"
     );
-    assert_eq!(seen.borrow().len(), 4, "no command after a fatal failure may be issued");
+    assert_eq!(
+        seen.borrow().len(),
+        first_ipv6 + 1,
+        "no command after a fatal failure may be issued"
+    );
 }
 
 // Command execution failure policy ====================================================================================
@@ -1229,8 +1242,8 @@ fn recover_with_state_file_runs_split_then_bypass_then_clears() {
     let log = log.into_inner();
     assert_eq!(
         commands_in_phase(&log, BestEffortPhase::RecoverSplit).len(),
-        4,
-        "expected the 4 split deletes, got {log:?}"
+        split_prefixes().len(),
+        "expected every split delete, got {log:?}"
     );
     assert_eq!(
         commands_in_phase(&log, BestEffortPhase::RecoverBypass).len(),
@@ -1255,7 +1268,7 @@ fn recover_with_state_file_runs_split_then_bypass_then_clears() {
 
 /// Crash recovery must inherit the loopback guard: a persisted loopback
 /// `server_ip` yields no bypass command in the recover-bypass phase (only the
-/// 4 split deletes). Guards against re-leaking the recovery path if the guard
+/// split deletes). Guards against re-leaking the recovery path if the guard
 /// were ever moved out of `platform_teardown_commands` to the call sites.
 #[skuld::test]
 fn recover_with_loopback_server_skips_bypass() {
@@ -1349,8 +1362,9 @@ fn recover_narrows_the_state_file_to_the_command_that_failed_to_spawn() {
     };
     save_record(tmp.path(), &persisted_state, None).unwrap();
 
+    let first_ipv6 = splits_of(true)[0];
     let failing_one = |_, cmd: &[String], _phase: BestEffortPhase| -> Result<(), CommandFailure> {
-        if cmd.iter().any(|a| a == "::/1") {
+        if names_prefix(cmd, first_ipv6) {
             Err(CommandFailure::Spawn(std::io::Error::other("simulated runner failure")))
         } else {
             Ok(())
@@ -1370,20 +1384,19 @@ fn recover_narrows_the_state_file_to_the_command_that_failed_to_spawn() {
     let remaining = load_record(tmp.path()).expect("the unconfirmed route must stay recorded");
     assert_eq!(
         remaining.installed,
-        vec![V6_LOW],
+        vec![RouteId::Split(first_ipv6)],
         "only the route whose delete failed to spawn should remain, got {:?}",
         remaining.installed
     );
 }
 
-/// Defensive: an `installed` id with no possible teardown command for the
-/// recorded `server_ip` (unreachable from any production writer — every
-/// writer keeps `installed` a subset of `planned_routes(server_ip)` — but
-/// reachable via a hand-edited file) can never be attempted, so it can never
-/// drain from `still_installed`. It must be dropped up front instead of
-/// pinning the state file open forever.
+/// Defensive: an `installed` id with no teardown for the recorded `server_ip`
+/// ([`RouteId::has_teardown`]; no production writer records one, but a
+/// hand-edited file can) can never be attempted, so it can never drain from
+/// `still_installed`. It must be dropped up front instead of pinning the state
+/// file open forever.
 #[skuld::test]
-fn recover_drops_an_unplannable_id_instead_of_looping_forever() {
+fn recover_drops_an_id_without_a_teardown_instead_of_looping_forever() {
     let tmp = tempfile::tempdir().unwrap();
     let loopback: IpAddr = "127.0.0.1".parse().unwrap();
     let persisted_state = RouteState {
@@ -1392,7 +1405,7 @@ fn recover_drops_an_unplannable_id_instead_of_looping_forever() {
         interface_name: "en0".into(),
         original_gateway: Some(ipv4_gateway()),
         route_form: state::RouteForm::Via,
-        installed: vec![RouteId::ServerBypass], // unplannable: loopback never installs a bypass
+        installed: vec![RouteId::ServerBypass], // no teardown: loopback never installs a bypass
         stale: Vec::new(),
     };
     save_record(tmp.path(), &persisted_state, None).unwrap();
@@ -1411,7 +1424,7 @@ fn recover_drops_an_unplannable_id_instead_of_looping_forever() {
 
     assert!(
         !tmp.path().join(STATE_FILE_NAME).exists(),
-        "an unplannable id must not permanently pin the state file open"
+        "an id without a teardown must not permanently pin the state file open"
     );
 }
 
@@ -2140,8 +2153,6 @@ fn recover_returns_its_decision() {
 mod macos_teardown_names_no_interface {
     use super::*;
 
-    const SPLIT_DESTS: [&str; 4] = ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"];
-
     /// route(8) resolves the operand after `-interface` (and after `-ifscope`)
     /// through `getifaddrs`/`if_nametoindex`, and exits on failure.
     fn names_an_interface(cmd: &[String]) -> bool {
@@ -2157,17 +2168,21 @@ mod macos_teardown_names_no_interface {
                 "a delete naming an interface aborts once that interface is gone, dropping the delete: {cmd:?}"
             );
         }
-        for dest in SPLIT_DESTS {
+        for &prefix in split_prefixes() {
             assert!(
-                cmds.iter().any(|c| c.iter().any(|a| a == dest)),
-                "no delete for {dest} in {cmds:?}"
+                cmds.iter().any(|c| names_prefix(c, prefix)),
+                "no delete for {prefix} in {cmds:?}"
             );
         }
     }
 
     #[skuld::test]
     fn crash_recovery_split_deletes_carry_no_interface_operand() {
-        for cmd in split_teardown_commands("utun7", &HALF_IDS) {
+        let recorded: Vec<RouteId> = HALF_IDS
+            .into_iter()
+            .chain(split_prefixes().iter().copied().map(RouteId::Split))
+            .collect();
+        for cmd in split_teardown_commands("utun7", &recorded) {
             assert!(
                 !names_an_interface(&cmd.args),
                 "recovery delete names an interface: {cmd:?}"
@@ -2181,14 +2196,14 @@ mod macos_teardown_names_no_interface {
     #[skuld::test]
     fn split_installs_still_name_the_tun() {
         let cmds = setup_argv("utun7", ipv4_server(), &ipv4_gw());
-        for dest in SPLIT_DESTS {
+        for &prefix in split_prefixes() {
             let cmd = cmds
                 .iter()
-                .find(|c| c.iter().any(|a| a == dest))
-                .unwrap_or_else(|| panic!("no install for {dest} in {cmds:?}"));
+                .find(|c| names_prefix(c, prefix))
+                .unwrap_or_else(|| panic!("no install for {prefix} in {cmds:?}"));
             assert!(
                 cmd.windows(2).any(|w| w[0] == "-interface" && w[1] == "utun7"),
-                "install of {dest} must point at the tun: {cmd:?}"
+                "install of {prefix} must point at the tun: {cmd:?}"
             );
         }
     }
@@ -2209,10 +2224,10 @@ fn teardown_emits_the_same_deletes_for_an_interface_that_no_longer_exists() {
         live.len(),
         "a dead interface must not suppress deletes — the leaked routes are exactly the ones pointing at it"
     );
-    for dest in ["0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"] {
+    for &prefix in split_prefixes() {
         assert!(
-            dead.iter().any(|c| c.iter().any(|a| a == dest)),
-            "missing delete for {dest} with a dead interface: {dead:?}"
+            dead.iter().any(|c| names_prefix(c, prefix)),
+            "missing delete for {prefix} with a dead interface: {dead:?}"
         );
     }
 }
@@ -2429,7 +2444,11 @@ fn recovery_bypass_phase_does_not_repeat_the_split_deletes() {
     let log = log.into_inner();
     let split = commands_in_phase(&log, BestEffortPhase::RecoverSplit);
     let bypass = commands_in_phase(&log, BestEffortPhase::RecoverBypass);
-    assert_eq!(split.len(), 4, "split phase deletes the 4 splits, got {log:?}");
+    assert_eq!(
+        split.len(),
+        split_prefixes().len(),
+        "split phase deletes every split, got {log:?}"
+    );
     assert_eq!(
         bypass.len(),
         1,
@@ -2583,12 +2602,13 @@ fn setup_routes_pops_a_route_the_runner_reports_not_installed() {
     // `a_host_with_ipv6_aborts_when_an_ipv6_add_fails`) — only a NON-fatal one
     // (an IPv6 split on a TUN with no IPv6 binding) pops and continues.
     let cmds = build_setup_commands("utun7", ipv4_server(), &ipv4_gw(), false);
+    let last_ipv6 = *splits_of(true).last().expect("an install routes IPv6");
     let mut installed = Vec::new();
     let result = run_setup_commands(
         &cmds,
         &mut installed,
         |_, argv, _phase| {
-            if argv.iter().any(|a| a == "8000::/1") {
+            if names_prefix(argv, last_ipv6) {
                 Err(CommandFailure::Exit(1))
             } else {
                 Ok(())
@@ -2597,11 +2617,14 @@ fn setup_routes_pops_a_route_the_runner_reports_not_installed() {
         |_ids| Ok(()),
     );
     assert!(result.is_ok());
-    assert!(
-        !installed.contains(&V6_HIGH),
-        "a non-fatal route the runner reported not-installed must not be recorded: {installed:?}"
+    let rest: Vec<RouteId> = planned_routes(ipv4_server())
+        .into_iter()
+        .filter(|id| *id != RouteId::Split(last_ipv6))
+        .collect();
+    assert_eq!(
+        installed, rest,
+        "a non-fatal route the runner reported not-installed is not recorded, and the rest still install"
     );
-    assert_eq!(installed.len(), 4, "the other 4 routes still install: {installed:?}");
 }
 
 /// A command whose spawn failed must not be rolled back — it never ran —
@@ -2610,13 +2633,14 @@ fn setup_routes_pops_a_route_the_runner_reports_not_installed() {
 #[skuld::test]
 fn setup_routes_excludes_a_spawn_failure_from_installed_but_not_from_the_last_checkpoint() {
     let cmds = build_setup_commands("utun7", ipv4_server(), &ipv4_gw(), true);
+    let first_ipv6 = splits_of(true)[0];
     let mut installed = Vec::new();
     let checkpoints: RefCell<Vec<Vec<RouteId>>> = RefCell::new(Vec::new());
     let result = run_setup_commands(
         &cmds,
         &mut installed,
         |_, argv, _phase| {
-            if argv.iter().any(|a| a == "::/1") {
+            if names_prefix(argv, first_ipv6) {
                 Err(CommandFailure::Spawn(std::io::Error::other("simulated spawn failure")))
             } else {
                 Ok(())
@@ -2628,15 +2652,17 @@ fn setup_routes_excludes_a_spawn_failure_from_installed_but_not_from_the_last_ch
         },
     );
     assert!(result.is_err());
+    let before_it: Vec<RouteId> = std::iter::once(RouteId::ServerBypass)
+        .chain(splits_of(false).into_iter().map(RouteId::Split))
+        .collect();
     assert_eq!(
-        installed,
-        vec![RouteId::ServerBypass, V4_LOW, V4_HIGH],
+        installed, before_it,
         "a command that never spawned must not be rolled back: {installed:?}"
     );
     let last_checkpoint = checkpoints.into_inner().pop().unwrap();
     assert_eq!(
         last_checkpoint,
-        vec![RouteId::ServerBypass, V4_LOW, V4_HIGH, V6_LOW],
+        [before_it, vec![RouteId::Split(first_ipv6)]].concat(),
         "the on-disk checkpoint from just before the failed spawn must still name the \
          speculative id — that's the accepted superset-of-one, got {last_checkpoint:?}"
     );
@@ -2821,7 +2847,11 @@ fn install_adds_the_server_bypass_before_any_split() {
     result.as_ref().expect("install succeeds when every command does");
 
     let issued = issued.into_inner();
-    assert_eq!(issued.len(), 5, "four splits and the bypass: {issued:?}");
+    assert_eq!(
+        issued.len(),
+        1 + split_prefixes().len(),
+        "every split and the bypass: {issued:?}"
+    );
     assert!(
         names_the_server(&issued[0]),
         "the first route added is the server bypass: {issued:?}"
@@ -2946,7 +2976,7 @@ fn the_record_names_the_bypass_until_its_own_guard_deletes_it() {
 /// bypass guard's drop issues a REAL route command.
 fn install_failing_at_split(
     dir: &Path,
-    prefix: &str,
+    prefix: SplitPrefix,
     deleted: &RefCell<Vec<Vec<String>>>,
     rollback: impl Fn(&[String]) -> Result<(), CommandFailure> + Copy,
 ) -> ManuallyDrop<InstallFailure<SystemServerBypass>> {
@@ -2955,7 +2985,7 @@ fn install_failing_at_split(
         ipv4_server(),
         &ipv4_gw(),
         |_, argv, _| {
-            if argv.iter().any(|a| a == prefix) {
+            if names_prefix(argv, prefix) {
                 Err(CommandFailure::Exit(1))
             } else {
                 Ok(())
@@ -2981,7 +3011,8 @@ fn a_failed_install_deletes_no_bypass_and_hands_its_guard_back() {
     let tmp = tempfile::tempdir().unwrap();
     let deleted = RefCell::new(Vec::new());
 
-    let mut failure = install_failing_at_split(tmp.path(), "128.0.0.0/1", &deleted, |_| Ok(()));
+    let ipv4 = splits_of(false);
+    let mut failure = install_failing_at_split(tmp.path(), ipv4[1], &deleted, |_| Ok(()));
 
     let deleted = deleted.into_inner();
     assert!(
@@ -2989,7 +3020,7 @@ fn a_failed_install_deletes_no_bypass_and_hands_its_guard_back() {
         "the rollback deleted the bypass while the proxy runs: {deleted:?}"
     );
     assert!(
-        deleted.iter().any(|argv| argv.iter().any(|a| a == "0.0.0.0/1")),
+        deleted.iter().any(|argv| names_prefix(argv, ipv4[0])),
         "the split that went in is rolled back: {deleted:?}"
     );
     let bypass = failure
@@ -3013,7 +3044,7 @@ fn a_failed_install_with_only_its_bypass_in_hands_that_guard_back() {
     let tmp = tempfile::tempdir().unwrap();
     let deleted = RefCell::new(Vec::new());
 
-    let mut failure = install_failing_at_split(tmp.path(), "0.0.0.0/1", &deleted, |_| Ok(()));
+    let mut failure = install_failing_at_split(tmp.path(), splits_of(false)[0], &deleted, |_| Ok(()));
 
     let deleted = deleted.into_inner();
     assert!(
@@ -3041,7 +3072,8 @@ fn a_failed_install_whose_split_delete_fails_still_releases_the_bypass_through_i
     let tmp = tempfile::tempdir().unwrap();
     let deleted = RefCell::new(Vec::new());
 
-    let mut failure = install_failing_at_split(tmp.path(), "128.0.0.0/1", &deleted, |_| Err(CommandFailure::Exit(1)));
+    let ipv4 = splits_of(false);
+    let mut failure = install_failing_at_split(tmp.path(), ipv4[1], &deleted, |_| Err(CommandFailure::Exit(1)));
 
     let bypass = failure
         .bypass
@@ -3057,7 +3089,7 @@ fn a_failed_install_whose_split_delete_fails_still_releases_the_bypass_through_i
     assert_eq!(bypass_deletes.get(), 1, "the bypass delete is attempted once");
     assert_eq!(
         load_record(tmp.path()).map(|r| r.installed),
-        Some(vec![V4_LOW]),
+        Some(vec![RouteId::Split(ipv4[0])]),
         "the split whose delete failed stays recorded, the bypass does not"
     );
 }
@@ -3572,7 +3604,7 @@ fn install_sweep_merges_a_new_leftover_into_an_existing_stale_group_of_the_same_
 /// never survive the sweep — it can never drain, so it would pin
 /// `persisted.stale` non-empty forever.
 #[skuld::test]
-fn install_sweep_drops_an_unplannable_stale_group() {
+fn install_sweep_drops_a_stale_group_without_a_teardown() {
     let tmp = tempfile::tempdir().unwrap();
     let loopback: IpAddr = "127.0.0.1".parse().unwrap();
     save_record(
@@ -3612,7 +3644,7 @@ fn install_sweep_drops_an_unplannable_stale_group() {
 
     assert!(
         persisted.stale.is_empty(),
-        "an unplannable-only stale group must not pin the sweep's carried-forward list open: {:?}",
+        "a stale group without a teardown must not pin the sweep's carried-forward list open: {:?}",
         persisted.stale
     );
     assert!(

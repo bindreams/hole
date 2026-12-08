@@ -6,8 +6,8 @@ use std::process::Command;
 
 use crate::proxy::TUN_SUBNET;
 
-/// Ordinary addresses inside each IPv4 split. Not the splits' base addresses: macOS answers `route get 0.0.0.0` from
-/// the default route even while `0.0.0.0/1` wins for every real address in that half.
+/// Ordinary addresses inside an IPv4 split on every platform, one in each half of the address space. Not `0.0.0.0`:
+/// macOS answers `route get 0.0.0.0` from the default route.
 pub(crate) const SPLIT_LOW_PROBE: &str = "1.2.3.4";
 pub(crate) const SPLIT_HIGH_PROBE: &str = "200.1.2.3";
 

@@ -53,3 +53,15 @@ fn a_split_prefix_round_trips_as_its_cidr_text() {
     assert_eq!(text, "\"8000::/1\"");
     assert_eq!(serde_json::from_str::<SplitPrefix>(&text).unwrap(), prefix);
 }
+
+/// `scripts/network-reset.py` deletes on macOS what a crashed bridge left there, which may be either table.
+#[skuld::test]
+fn network_reset_deletes_every_split_prefix_hole_installs() {
+    let script = include_str!("../../../../scripts/network-reset.py");
+    for prefix in HALVES.into_iter().chain(SUB_RANGES) {
+        assert!(
+            script.contains(&format!("\"{prefix}\"")),
+            "scripts/network-reset.py does not delete {prefix}"
+        );
+    }
+}

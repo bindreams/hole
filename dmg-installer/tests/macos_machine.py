@@ -109,15 +109,27 @@ def _default_gateway(read: Read) -> str:
 
 
 def _ipv4_network(destination: str) -> str:
-    """`netstat` leaves the trailing zero octets of a network out (`128.0/1`) and calls the whole of IPv4 `default`;
-    written in full it is the text every platform has for it."""
+    """`netstat` leaves the trailing zero octets of a network out (`128.0/1`), leaves out the length of a network whose
+    length is 8 for each octet it prints (`1` is `1.0.0.0/8`) and of a host (`1.2.3.4`), and calls the whole of IPv4
+    `default`; written in full it is the text every platform has for it."""
     if destination == "default":
         return DEFAULT_ROUTE
     address, slash, length = destination.partition("/")
     octets = address.split(".")
-    if not slash or not all(octet.isdigit() for octet in octets):
+    if not all(octet.isdigit() for octet in octets) or len(octets) > 4:
         return destination
+    if not slash:
+        length = str(8 * len(octets))
     return ".".join(octets + ["0"] * (4 - len(octets))) + "/" + length
+
+
+def _ipv6_network(destination: str) -> str:
+    """`netstat` names the interface of a link-local destination (`fe80::%lo0/64`) and calls the whole of IPv6
+    `default`; without them it is the text every platform has for it."""
+    if destination == "default":
+        return "::/0"
+    address, slash, length = destination.partition("/")
+    return address.partition("%")[0] + slash + length
 
 
 def _routes(read: Read) -> list[Route]:
@@ -133,9 +145,8 @@ def _routes(read: Read) -> list[Route]:
             destination, gateway, flags, interface = columns[:4]
             if {"L", "W"} & set(flags):
                 continue
-            routes.append(
-                Route(_ipv4_network(destination) if family == "inet" else destination, gateway, interface, flags)
-            )
+            network = _ipv4_network(destination) if family == "inet" else _ipv6_network(destination)
+            routes.append(Route(network, gateway, interface, flags))
     return routes
 
 

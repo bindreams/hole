@@ -365,9 +365,9 @@ async fn probe_unowned_destinations() -> Vec<(SocketAddr, ProbeOutcome)> {
 /// Drive one arm of the capture proof: start a bridge in `mode` and probe
 /// [`UNOWNED_DSTS`], destinations this host does not hold and nothing routes.
 ///
-/// Under `TunnelMode::Full` the covering half of the bridge's `/1` split pair
-/// captures the SYN — `128.0.0.0/1` for TEST-NET-3, `::/1` for the IPv6
-/// destination — and the engine's smoltcp stack answers it, `set_any_ip(true)`
+/// Under `TunnelMode::Full` the bridge's split covering each destination
+/// captures the SYN (see [`UNOWNED_DSTS`] for which) and the engine's smoltcp
+/// stack answers it, `set_any_ip(true)`
 /// making it answer for an arbitrary destination, so a connect that gets *any*
 /// answer is proof the packet crossed `hole-tun`. Under `SocksOnly` no routes
 /// are installed and the destinations stay dark.
@@ -522,7 +522,7 @@ mod tun {
     /// Loopback stays reachable throughout: the test's shadowsocks server is
     /// loopback-bound, and the bridge installs no gateway bypass for a loopback
     /// server (loopback is on-link via `127.0.0.0/8`, more specific than the
-    /// `0.0.0.0/1` split — see `tun_engine::routing`).
+    /// split that covers it — see `tun_engine::routing`).
     async fn direct_http_get(target_addr: SocketAddr) -> Vec<u8> {
         let mut sock = tokio::net::TcpStream::connect(target_addr)
             .await
@@ -538,8 +538,8 @@ mod tun {
     /// still reachable, with the sentinel body coming back over that path.
     ///
     /// Not transit coverage. The host holds that address and reaches it over
-    /// its own on-link `/32`, which beats whichever half of the bridge's `/1`
-    /// split pair covers it on longest-prefix match, so the packet never
+    /// its own on-link `/32`, which beats whichever of the bridge's split
+    /// routes covers it on longest-prefix match, so the packet never
     /// reaches `hole-tun` — which is also why the catch-all Block rules below
     /// cannot fire on it, and why no companion `Bypass` rule is added (a rule
     /// that can never match would only mislead). For transit see

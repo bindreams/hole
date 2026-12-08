@@ -143,21 +143,19 @@ fn netstat_inet() -> String {
 /// rendering of one. Chosen over parsing `netstat -rn -f inet`'s destination
 /// column because that column's format is not the production route strings:
 /// macOS's netstat elides trailing zero octets (`128.0.0.0/1` prints as
-/// `128.0/1`), so matching it verbatim against `tun_engine::routing`'s own
-/// `"128.0.0.0/1"` literal is brittle, and swapping in the abbreviated form
+/// `128.0/1`), so matching it verbatim against the prefixes
+/// `tun_engine::routing` installs is brittle, and swapping in the abbreviated form
 /// would only be brittle in the other direction — it would break on the next
 /// rendering variation instead of this one. `route -n get` sidesteps table
 /// formatting entirely by asking the kernel a real question ("what would you
 /// route this destination through") whose answer needs no un-abbreviating.
 ///
-/// `dest` must be an ordinary address *inside* a split — never the split's
-/// own base address. macOS treats `route get 0.0.0.0` as a request for the
-/// default route and answers with the physical interface even while
-/// `0.0.0.0/1` is installed and winning for every real address in that
-/// half, so probing the base address asks the wrong question and reports a
-/// working tunnel as broken. Any ordinary member of the /1 block outranks
-/// the machine's default route (`0.0.0.0/0`) by longest-prefix match once
-/// the split is installed; when the split is absent (before Start, after
+/// `dest` must be an ordinary address *inside* a split. macOS treats
+/// `route get 0.0.0.0` as a request for the default route, and no split holds
+/// `0.0.0.0/8` (see `tun_engine::routing::split`), so probing it asks the
+/// wrong question and reports a working tunnel as broken. Any address inside
+/// a split outranks the machine's default route (`0.0.0.0/0`) by
+/// longest-prefix match once the split is installed; when the split is absent (before Start, after
 /// Stop) the lookup answers with whatever route already covers it
 /// (typically the default), which the caller asserts differs from the TUN
 /// interface.
@@ -186,7 +184,7 @@ fn entry_from(ss: &SsServerHandle) -> ServerEntry {
 /// Starts a real Full-mode session with DNS enabled
 /// through the production `hole bridge run` subprocess, then asserts three
 /// facts read from the OS, not from our return values: a live `utun` the OS
-/// did not have before; the two IPv4 split routes (`0.0.0.0/1`, `128.0.0.0/1`)
+/// did not have before; the IPv4 split routes covering two probe addresses
 /// leaving via that interface; and the configured resolver present in the
 /// OS's own derived DNS configuration. Stops, then asserts all three are
 /// gone and the machine's `nameserver[…]` set is back to its pre-start
@@ -275,7 +273,7 @@ async fn run_macos_full_tunnel_os_state_e2e(dist: &Path, ss: &SsServerHandle) {
     };
     println!("[macos_full_tunnel] new utun after Start: {iface}");
 
-    // (b) the two IPv4 split routes leaving via that interface. Read via
+    // (b) the IPv4 split routes covering two probe addresses leaving via that interface. Read via
     // `route -n get` on an ordinary address INSIDE each split — never the
     // split's base address, which macOS answers from the default route (see
     // `route_get_interface`'s doc) — not by parsing the table `netstat_inet`

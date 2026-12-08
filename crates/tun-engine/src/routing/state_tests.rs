@@ -743,7 +743,7 @@ fn coalesce_keeps_a_split_no_install_plans_now() {
 }
 
 #[skuld::test]
-fn coalesce_sanitizes_a_plannable_id_alongside_an_unplannable_one() {
+fn coalesce_keeps_an_id_with_a_teardown_beside_one_without() {
     let loopback = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
     let mixed = group(loopback, vec![V4_LOW, RouteId::ServerBypass]);
 
@@ -753,7 +753,7 @@ fn coalesce_sanitizes_a_plannable_id_alongside_an_unplannable_one() {
     assert_eq!(
         merged[0].installed,
         vec![V4_LOW],
-        "the plannable id must survive even though its sibling was dropped"
+        "the id with a teardown must survive even though its sibling was dropped"
     );
 }
 

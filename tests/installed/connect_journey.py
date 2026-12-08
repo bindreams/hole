@@ -55,9 +55,10 @@ NAME_TARGETS = ("1.1.1.1:80", "1.0.0.1:80")
 
 # The DNS servers a start is given when its config names none (`DnsConfig::default()`), in their order.
 DNS_SERVERS = ("1.1.1.1", "1.0.0.1")
-# The routes that capture all of IPv4 and IPv6 into a full tunnel's device (`tun_engine::routing::SPLIT_ROUTES`), as
-# each platform's snapshot prints them.
-SPLIT_ROUTES = frozenset({"0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"})
+# What a full tunnel routes into its device on every platform: each family but the block macOS leaves out of its split
+# routes (`tun_engine::routing::split`).
+TUNNEL_SPACE_V4 = tuple(ipaddress.IPv4Network("0.0.0.0/0").address_exclude(ipaddress.IPv4Network("0.0.0.0/8")))
+TUNNEL_SPACE_V6 = tuple(ipaddress.IPv6Network("::/0").address_exclude(ipaddress.IPv6Network("::/16")))
 # The IPv4 default route, as a `Route` destination.
 DEFAULT_ROUTE = "0.0.0.0/0"
 
@@ -754,9 +755,34 @@ def dns_problems(before: Snapshot, during: Snapshot) -> list[str]:
     return problems
 
 
+def _network(destination: str) -> ipaddress.IPv4Network | ipaddress.IPv6Network | None:
+    """`destination` as a network, or `None` where it is not one."""
+    try:
+        return ipaddress.ip_network(destination)
+    except ValueError:
+        return None
+
+
+Network = TypeVar("Network", ipaddress.IPv4Network, ipaddress.IPv6Network)
+
+
+def _uncovered(required: tuple[Network, ...], routed: list[Network]) -> list[Network]:
+    """The parts of `required` no network of `routed` holds, collapsed, in address order."""
+    left = list(required)
+    for network in routed:
+        rest: list[Network] = []
+        for part in left:
+            if not part.overlaps(network):
+                rest.append(part)
+            elif not part.subnet_of(network):
+                rest.extend(part.address_exclude(network))
+        left = rest
+    return list(ipaddress.collapse_addresses(left))
+
+
 def device_problems(before: Snapshot, during: Snapshot) -> list[str]:
-    """While the tunnel is up the machine has exactly one interface it had not before, and the `SPLIT_ROUTES` that
-    capture all of IPv4 and IPv6 are routed into it.
+    """While the tunnel is up the machine has exactly one interface it had not before, and the routes into it cover
+    `TUNNEL_SPACE_V4` and `TUNNEL_SPACE_V6`.
 
     It also shows that a snapshot can see a tunnel at all, without which a snapshot after the stop that equals the
     one before the start says nothing.
@@ -764,11 +790,16 @@ def device_problems(before: Snapshot, during: Snapshot) -> list[str]:
     tunnel = interfaces_gained(before, during)
     if len(tunnel) != 1:
         return [f"the machine gained {len(tunnel)} interface(s) while the tunnel is up, expected exactly one: {tunnel}"]
-    routed = {route.destination for route in during.routes if route.interface == tunnel[0]}
-    if not SPLIT_ROUTES <= routed:
+    into_tunnel = [route.destination for route in during.routes if route.interface == tunnel[0]]
+    routed = [network for network in map(_network, into_tunnel) if network is not None]
+    uncovered = [
+        *_uncovered(TUNNEL_SPACE_V4, [network for network in routed if isinstance(network, ipaddress.IPv4Network)]),
+        *_uncovered(TUNNEL_SPACE_V6, [network for network in routed if isinstance(network, ipaddress.IPv6Network)]),
+    ]
+    if uncovered:
         return [
-            f"the routes into the tunnel's interface {tunnel[0]} do not hold the split routes "
-            f"{sorted(SPLIT_ROUTES)}: {sorted(routed)}"
+            f"the routes into the tunnel's interface {tunnel[0]} leave {uncovered[0]} outside the tunnel: "
+            f"{sorted(into_tunnel)}"
         ]
     return []
 

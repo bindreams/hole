@@ -65,7 +65,7 @@ pub fn split_prefixes() -> &'static [SplitPrefix] {
 /// The prefixes an install routes through the TUN on this platform, in install order.
 #[cfg(target_os = "macos")]
 pub fn split_prefixes() -> &'static [SplitPrefix] {
-    &split::HALVES
+    &split::SUB_RANGES
 }
 
 /// `a` with every id from `b` not already present appended, preserving `a`'s
@@ -724,7 +724,7 @@ where
 /// never touches `.installed`. Every group is routed through
 /// [`state::coalesce`] before anything is swept, so a leftover sharing
 /// identity with an already-carried-forward group merges into it instead of
-/// growing the list, and an unplannable-only group never reaches the runner.
+/// growing the list, and a group whose ids all lack a teardown never reaches the runner.
 ///
 /// The new session's proxy already runs, yet a group's bypass is deleted after its splits even when a split delete
 /// did not confirm. That harms nothing: a leftover group belongs to an earlier session in this process whose stop

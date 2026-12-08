@@ -1,8 +1,8 @@
 //! Assignment of the TUN device's IPv6 address to the OS interface.
 //!
 //! The `tun` crate's `Configuration` holds a single address, so the v4 CIDR
-//! goes to it and the v6 CIDR comes here. Without this the `::/1` + `8000::/1`
-//! split routes point at an interface the kernel cannot source a packet from,
+//! goes to it and the v6 CIDR comes here. Without this the IPv6 split routes
+//! point at an interface the kernel cannot source a packet from,
 //! and every IPv6 flow fails on a host that has no global IPv6 of its own.
 //!
 //! `assign` takes `(if_index, cidr)` on every platform — the Windows

@@ -46,6 +46,36 @@ STATE_FILE_NAME = "bridge-routes.json"
 # that rename rather than being hidden by it.
 DNS_STATE_FILE_NAME = "bridge-dns.json"
 DNS_STATE_SUPERSEDED_FILE_NAME = "bridge-dns.superseded.json"
+# Every prefix a bridge routes through its TUN on macOS: this release's sub-ranges and the halves of earlier ones
+# (`tun_engine::routing::split`).
+MACOS_SPLIT_PREFIXES = (
+    "0.0.0.0/1",
+    "1.0.0.0/8",
+    "2.0.0.0/7",
+    "4.0.0.0/6",
+    "8.0.0.0/5",
+    "16.0.0.0/4",
+    "32.0.0.0/3",
+    "64.0.0.0/2",
+    "128.0.0.0/1",
+    "::/1",
+    "1::/16",
+    "2::/15",
+    "4::/14",
+    "8::/13",
+    "10::/12",
+    "20::/11",
+    "40::/10",
+    "80::/9",
+    "100::/8",
+    "200::/7",
+    "400::/6",
+    "800::/5",
+    "1000::/4",
+    "2000::/3",
+    "4000::/2",
+    "8000::/1",
+)
 
 
 def load_dns_state_file() -> tuple[tuple[dict, Path] | None, list[Path]]:
@@ -418,10 +448,8 @@ def validate_dns_record(record: object) -> None:
 
 def reset_macos(state: dict | None) -> None:
     print("Removing split routes (IPv4 + IPv6)...")
-    run(["route", "-n", "delete", "-net", "0.0.0.0/1"])
-    run(["route", "-n", "delete", "-net", "128.0.0.0/1"])
-    run(["route", "-n", "delete", "-inet6", "::/1"])
-    run(["route", "-n", "delete", "-inet6", "8000::/1"])
+    for prefix in MACOS_SPLIT_PREFIXES:
+        run(["route", "-n", "delete", "-inet6" if ":" in prefix else "-net", prefix])
 
     if state is not None:
         server_ip = state["server_ip"]
