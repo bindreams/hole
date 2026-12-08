@@ -2,14 +2,17 @@
 
 #![allow(clippy::disallowed_methods)] // attended test: bare-name host tools
 
+use std::net::{IpAddr, Ipv4Addr};
 use std::process::Command;
+
+use tun_engine::test_utils::{lookup_route, RouteLookup};
 
 use crate::proxy::TUN_SUBNET;
 
 /// Ordinary addresses inside an IPv4 split on every platform, one in each half of the address space. Not `0.0.0.0`:
 /// macOS answers `route get 0.0.0.0` from the default route.
-pub(crate) const SPLIT_LOW_PROBE: &str = "1.2.3.4";
-pub(crate) const SPLIT_HIGH_PROBE: &str = "200.1.2.3";
+pub(crate) const SPLIT_LOW_PROBE: IpAddr = IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4));
+pub(crate) const SPLIT_HIGH_PROBE: IpAddr = IpAddr::V4(Ipv4Addr::new(200, 1, 2, 3));
 
 /// A split route Hole holds through its own TUN, or `None`. A split route that cannot be read counts as held, with the
 /// cause: left-behind routes starve the control, so reading "nothing held" off a failed read would wait out a defect
@@ -22,10 +25,12 @@ pub(crate) fn split_routes_held() -> Option<String> {
 }
 
 /// The route to `dest`, when it goes through a `utun` carrying `TUN_SUBNET`'s address, which is Hole's.
-fn split_route_held(dest: &str) -> Result<Option<String>, String> {
+fn split_route_held(dest: IpAddr) -> Result<Option<String>, String> {
     let tun_addr = TUN_SUBNET.split('/').next().expect("TUN_SUBNET has an address part");
-    let Some(iface) = route_lookup(dest)? else {
-        return Ok(None);
+    let iface = match lookup_route(dest, None) {
+        RouteLookup::Interface(iface) => iface,
+        RouteLookup::NotInTable(_) => return Ok(None),
+        RouteLookup::Unreadable(why) => return Err(why),
     };
     if !iface.starts_with("utun") || !utun_address_held(&iface, tun_addr)? {
         return Ok(None);
@@ -53,30 +58,4 @@ pub(crate) fn utun_address_held(iface: &str, addr: &str) -> Result<bool, String>
         let mut fields = line.split_whitespace();
         fields.next() == Some("inet") && fields.next() == Some(addr)
     }))
-}
-
-/// The interface the kernel's own longest-prefix-match lookup picks for `dest`, per `route -n get <dest>`; `None`
-/// when no route covers it, `Err` when `route(8)` could not answer. It exits 0 for a present and an absent destination
-/// alike, so presence is its stdout's `interface:` line and absence its stderr's `not in table` (as `tun_engine`'s own
-/// `prefix_route` reads it); anything else is no answer.
-pub(crate) fn route_lookup(dest: &str) -> Result<Option<String>, String> {
-    let output = Command::new("route")
-        .args(["-n", "get", dest])
-        .output()
-        .map_err(|e| format!("route -n get {dest} could not be spawned: {e}"))?;
-    if let Some(iface) = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .find_map(|l| l.trim().strip_prefix("interface: "))
-    {
-        return Ok(Some(iface.to_owned()));
-    }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if stderr.contains("not in table") {
-        return Ok(None);
-    }
-    Err(format!(
-        "route -n get {dest} reported neither an interface nor a confirmed absence (exit {}): {}",
-        output.status,
-        stderr.trim()
-    ))
 }

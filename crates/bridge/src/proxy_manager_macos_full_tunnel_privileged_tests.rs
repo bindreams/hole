@@ -60,6 +60,7 @@
 #![cfg(target_os = "macos")]
 #![allow(clippy::disallowed_methods)] // attended test: bare-name host tools
 
+use std::net::IpAddr;
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -70,13 +71,13 @@ use crate::test_support::dist_harness::DistHarness;
 use crate::test_support::port_alloc::allocate_ephemeral_port;
 use crate::test_support::rt;
 use crate::test_support::skuld_fixtures::*;
-use crate::test_support::split_routes::{
-    route_lookup, split_routes_held, utun_address_held, SPLIT_HIGH_PROBE, SPLIT_LOW_PROBE,
-};
+use crate::test_support::split_routes::{split_routes_held, utun_address_held, SPLIT_HIGH_PROBE, SPLIT_LOW_PROBE};
 use hole_common::config::{DnsConfig, ServerEntry};
 use hole_common::protocol::{BridgeRequest, BridgeResponse, ProxyConfig, TunnelMode};
 use hole_test_observability::egress;
-use tun_engine::test_utils::{held_covers, nameservers, resolver_set, DnsConfigNotify, NETWORK_CONTROL};
+use tun_engine::test_utils::{
+    held_covers, lookup_route, nameservers, resolver_set, DnsConfigNotify, RouteLookup, NETWORK_CONTROL,
+};
 use util::port_alloc::Protocols;
 
 fn budget(secs: u64) -> Instant {
@@ -138,17 +139,12 @@ fn netstat_inet() -> String {
         .unwrap_or_else(|e| format!("HARNESS: failed to spawn netstat -rn -f inet: {e}"))
 }
 
-/// The interface the kernel's own longest-prefix-match lookup picks for
-/// `dest`, per `route -n get <dest>` — a real routing-table read, not a
-/// rendering of one. Chosen over parsing `netstat -rn -f inet`'s destination
-/// column because that column's format is not the production route strings:
-/// macOS's netstat elides trailing zero octets (`128.0.0.0/1` prints as
-/// `128.0/1`), so matching it verbatim against the prefixes
-/// `tun_engine::routing` installs is brittle, and swapping in the abbreviated
-/// form would only be brittle in the other direction — it would break on the
-/// next rendering variation instead of this one. `route -n get` sidesteps table
-/// formatting entirely by asking the kernel a real question ("what would you
-/// route this destination through") whose answer needs no un-abbreviating.
+/// The interface the kernel's own longest-prefix-match lookup picks for `dest`, per `route -n get` ([`lookup_route`]),
+/// or `None` when no route covers it: a real routing-table read, not a rendering of one. Chosen over parsing
+/// `netstat -rn -f inet`'s destination column because that column's format is not the production route strings:
+/// macOS's netstat elides trailing zero octets (`128.0.0.0/1` prints as `128.0/1`), so matching it verbatim against
+/// the prefixes `tun_engine::routing` installs is brittle. `route -n get` asks the kernel directly and needs no
+/// un-abbreviating.
 ///
 /// `dest` must be an ordinary address *inside* a split. macOS treats
 /// `route get 0.0.0.0` as a request for the default route, and no split holds
@@ -159,8 +155,12 @@ fn netstat_inet() -> String {
 /// (before Start, after Stop) the lookup answers with whatever route already
 /// covers it (typically the default), which the caller asserts differs from
 /// the TUN interface.
-fn route_get_interface(dest: &str) -> Option<String> {
-    route_lookup(dest).unwrap_or_else(|why| panic!("HARNESS: {why}"))
+fn route_get_interface(dest: IpAddr) -> Option<String> {
+    match lookup_route(dest, None) {
+        RouteLookup::Interface(iface) => Some(iface),
+        RouteLookup::NotInTable(_) => None,
+        RouteLookup::Unreadable(why) => panic!("HARNESS: {why}"),
+    }
 }
 
 // Config ==============================================================================================================
