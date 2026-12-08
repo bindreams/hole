@@ -226,6 +226,8 @@ pub(crate) struct MockRoutingState {
     /// Last `server_ip` passed to `install`, so a test can assert the bypass
     /// route received the DoH-resolved IP (not a system-resolved one).
     last_install_server_ip: std::sync::Mutex<Option<IpAddr>>,
+    /// The `gateway` passed to the last `install`.
+    last_install_gateway: std::sync::Mutex<Option<GatewayInfo>>,
     /// `tun.alias()` from the last `install` call — lets a test assert it
     /// matches what `install_lockdown` and `Dns::apply` were handed from the
     /// SAME `TunIdentity`.
@@ -292,6 +294,7 @@ impl Default for MockRoutingState {
             fail_release: AtomicBool::new(false),
             fail_lockdown_disengage_on_drop: AtomicBool::new(false),
             last_install_server_ip: std::sync::Mutex::new(None),
+            last_install_gateway: std::sync::Mutex::new(None),
             last_install_tun_alias: std::sync::Mutex::new(None),
             last_lockdown_tun_alias: std::sync::Mutex::new(None),
             last_lockdown_app_ids: std::sync::Mutex::new(None),
@@ -352,12 +355,23 @@ pub(crate) struct MockRouting {
     /// `SystemRouting::new(state_dir, owner)` does the same. Tests hand the
     /// routing a `TempDir` (see `new_manager`) to keep writes isolated.
     state_dir: PathBuf,
-    gateway: IpAddr,
-    /// `GatewayInfo::interface_name` returned by `default_gateway`. Default
-    /// "MockEthernet"; a test can override it via
-    /// [`Self::with_gateway_interface_name`] to stand in for a foreign VPN
-    /// adapter (`dns_apply_targets_only_the_hole_tun`).
-    gateway_interface_name: String,
+    /// What `default_gateway` (the route to the server) returns.
+    server_route: GatewayInfo,
+    /// What `default_route` (the host's default route) returns. The same as `server_route` unless a test sets
+    /// both with [`Self::with_routes`].
+    default_route: GatewayInfo,
+}
+
+/// The route both of `MockRouting`'s lookups return by default.
+fn mock_ethernet_route() -> GatewayInfo {
+    let gateway = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1));
+    GatewayInfo {
+        gateway_ip: gateway,
+        next_hop: NextHop::Via(gateway),
+        interface_name: "MockEthernet".into(),
+        interface_index: 1,
+        ipv6_available: false,
+    }
 }
 
 impl MockRouting {
@@ -365,13 +379,21 @@ impl MockRouting {
         Self {
             state: Arc::new(MockRoutingState::default()),
             state_dir,
-            gateway: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
-            gateway_interface_name: "MockEthernet".into(),
+            server_route: mock_ethernet_route(),
+            default_route: mock_ethernet_route(),
         }
     }
 
+    /// Both routes name `name`, standing in for a foreign VPN adapter (`dns_apply_targets_only_the_hole_tun`).
     fn with_gateway_interface_name(mut self, name: &str) -> Self {
-        self.gateway_interface_name = name.into();
+        self.server_route.interface_name = name.into();
+        self.default_route.interface_name = name.into();
+        self
+    }
+
+    fn with_routes(mut self, server_route: GatewayInfo, default_route: GatewayInfo) -> Self {
+        self.server_route = server_route;
+        self.default_route = default_route;
         self
     }
 
@@ -421,6 +443,7 @@ impl Routing for MockRouting {
         let interface_name = gateway.interface_name.as_str();
         self.state.install_calls.fetch_add(1, Ordering::SeqCst);
         *self.state.last_install_server_ip.lock().unwrap() = Some(server_ip);
+        *self.state.last_install_gateway.lock().unwrap() = Some(gateway.clone());
         *self.state.last_install_tun_alias.lock().unwrap() = Some(tun_name.to_owned());
 
         // Narrowed by `fail_routes_for` — a real partial install (e.g.
@@ -519,26 +542,14 @@ impl Routing for MockRouting {
         if self.state.fail_gateway.load(Ordering::SeqCst) {
             return Err(crate::test_support::mock_gateway_failure());
         }
-        Ok(GatewayInfo {
-            gateway_ip: self.gateway,
-            next_hop: NextHop::Via(self.gateway),
-            interface_name: self.gateway_interface_name.clone(),
-            interface_index: 1,
-            ipv6_available: false,
-        })
+        Ok(self.server_route.clone())
     }
 
     fn default_route(&self) -> Result<GatewayInfo, RoutingError> {
         if self.state.fail_gateway.load(Ordering::SeqCst) {
             return Err(crate::test_support::mock_gateway_failure());
         }
-        Ok(GatewayInfo {
-            gateway_ip: self.gateway,
-            next_hop: NextHop::Via(self.gateway),
-            interface_name: self.gateway_interface_name.clone(),
-            interface_index: 1,
-            ipv6_available: false,
-        })
+        Ok(self.default_route.clone())
     }
 
     type Cover = MockCover;
@@ -3586,6 +3597,44 @@ fn doh_config_with_server_host(host: &str, mode: TunnelMode) -> ProxyConfig {
         local_port_http: 4074,
         diagnostic_plugin_tap: false,
     }
+}
+
+/// Bypass flows leave by the host's default route, not by the route to the server, which for a loopback server is
+/// the loopback interface. The server bypass still follows the route to the server. The dispatcher's interface index
+/// is not visible here; `e2e_full_tunnel_bypass_rule_reaches_an_internet_address` shows it on Windows.
+#[skuld::test]
+fn full_start_bypasses_by_the_default_route_and_routes_the_server_by_its_own() {
+    let loopback = GatewayInfo {
+        gateway_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        next_hop: NextHop::OnLink,
+        interface_name: "Loopback Pseudo-Interface 1".into(),
+        interface_index: 1,
+        ipv6_available: false,
+    };
+    let ethernet = GatewayInfo {
+        interface_index: 14,
+        ipv6_available: true,
+        ..mock_ethernet_route()
+    };
+    rt().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let routing = MockRouting::new(dir.path().to_path_buf()).with_routes(loopback.clone(), ethernet);
+        let rstate = routing.state();
+        let (mut pm, _dir) = new_manager_with_routing(MockProxy::new(), routing, dir);
+
+        pm.start(&test_config()).await.unwrap();
+
+        assert!(
+            pm.ipv6_bypass_available(),
+            "IPv6 bypass follows the default route, which has IPv6, not the server's"
+        );
+        assert_eq!(
+            *rstate.last_install_gateway.lock().unwrap(),
+            Some(loopback),
+            "the server bypass follows the route to the server"
+        );
+        pm.stop().await.unwrap();
+    });
 }
 
 #[skuld::test]

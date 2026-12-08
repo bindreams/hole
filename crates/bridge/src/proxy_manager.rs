@@ -166,7 +166,11 @@ struct RunMeta {
 /// What the tunnel's phases need from the phases before them.
 struct TunnelPlan {
     socks5_port: u16,
-    gw_info: GatewayInfo,
+    /// The route to the server, which the server bypass follows.
+    server_route: GatewayInfo,
+    /// The host's default route: Bypass flows leave by its interface, and its IPv6 decides whether they and the DNS
+    /// forwarder may use IPv6.
+    default_route: GatewayInfo,
     ruleset: crate::filter::rules::RuleSet,
     udp_proxy_available: bool,
 }
@@ -1537,8 +1541,9 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         #[cfg(target_os = "windows")]
         tun_engine::device::wintun::ensure_loaded()?;
 
-        // Query the OS default gateway via the routing provider.
-        let gw_info = routing.default_gateway(server_ip)?;
+        // Two routes: the one to the server (for a loopback server, the loopback interface) and the host's default.
+        let server_route = routing.default_gateway(server_ip)?;
+        let default_route = routing.default_route()?;
 
         // Compile filter rules.
         let ruleset = crate::filter::rules::RuleSet::from_user_rules(&config.filters);
@@ -1601,7 +1606,8 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             plugin,
             TunnelPlan {
                 socks5_port,
-                gw_info,
+                server_route,
+                default_route,
                 ruleset,
                 udp_proxy_available,
             },
@@ -1627,7 +1633,8 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
     ) -> Result<RunMeta, ProxyError> {
         let TunnelPlan {
             socks5_port,
-            gw_info,
+            server_route,
+            default_route,
             ruleset,
             udp_proxy_available,
         } = plan;
@@ -1639,7 +1646,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         let (local_dns_endpoint, forwarder) = tokio::select! {
             biased;
             _ = cancel.cancelled() => return Err(ProxyError::Cancelled),
-            r = build_local_dns(&config.dns, socks5_port, gw_info.ipv6_available, cancel.clone()) => r?,
+            r = build_local_dns(&config.dns, socks5_port, default_route.ipv6_available, cancel.clone()) => r?,
         };
 
         // Phase 4: blocking forwarder self-test gate. Runs synchronously
@@ -1766,8 +1773,8 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         {
             session.dispatcher = match crate::dispatcher::Dispatcher::new(
                 socks5_port,
-                gw_info.interface_index,
-                gw_info.ipv6_available,
+                default_route.interface_index,
+                default_route.ipv6_available,
                 plugin.as_ref().map(|p| p.descriptor().name.to_string()),
                 udp_proxy_available,
                 ruleset,
@@ -1815,12 +1822,12 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             return Err(ProxyError::Cancelled);
         }
         // Install the routes — NOW traffic starts flowing to the TUN.
-        let splits = session.hold_routes(routing.install(&tun_identity, server_ip, &gw_info))?;
+        let splits = session.hold_routes(routing.install(&tun_identity, server_ip, &server_route))?;
         // The families `splits` itself confirmed landed; see `RoutesInstalled::routed_families`.
         let routed = splits.routed_families();
         info!(
             ?tun_ipv6,
-            ipv6_upstream = gw_info.ipv6_available,
+            ipv6_upstream = default_route.ipv6_available,
             "TUN routes installed"
         );
 
@@ -1872,7 +1879,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
 
         Ok(RunMeta {
             udp_proxy_available,
-            ipv6_bypass_available: gw_info.ipv6_available,
+            ipv6_bypass_available: default_route.ipv6_available,
         })
     }
 

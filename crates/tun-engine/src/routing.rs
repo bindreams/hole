@@ -1560,10 +1560,11 @@ pub trait Routing: Send + Sync {
     fn default_gateway(&self, dest: IpAddr) -> Result<GatewayInfo, RoutingError>;
 
     /// Returns the host's default route, independent of any specific
-    /// destination. For the diagnostics poll, which runs with no session
-    /// (and so no `server_ip`) and answers "can this host reach the
-    /// Internet at all" — see [`default_gateway`](Self::default_gateway) for
-    /// the server-scoped counterpart `install` actually bypasses through.
+    /// destination. Its interface is the one Bypass flows leave by, and the
+    /// diagnostics poll, which has no `server_ip`, reads it to answer "can
+    /// this host reach the Internet at all". See
+    /// [`default_gateway`](Self::default_gateway) for the server-scoped
+    /// counterpart `install` bypasses the server through.
     fn default_route(&self) -> Result<GatewayInfo, RoutingError>;
 
     /// RAII guard returned by [`install_failclosed_cover`](Self::install_failclosed_cover).
