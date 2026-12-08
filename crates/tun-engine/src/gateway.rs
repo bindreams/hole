@@ -133,10 +133,23 @@ const IPV4_DEFAULT: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
 pub fn default_interfaces(_server_route: &GatewayInfo) -> DefaultInterfaces {
     let ipv4 = platform::best_route_interface(IPV4_DEFAULT)
         .and_then(|index| index.ok_or(GatewayError::NoDefaultRoute))
-        .map(|index| Some(index).filter(|&index| probe_ipv4(index)));
-    let ipv6 = platform::best_route_interface(IpAddr::V6(IPV6_REACH_TARGET))
-        .map(|index| index.filter(|&index| probe_ipv6(index)));
-    DefaultInterfaces { ipv4, ipv6 }
+        .map(Some);
+    let ipv6 = platform::best_route_interface(IpAddr::V6(IPV6_REACH_TARGET));
+    reachable_defaults(ipv4, ipv6, probe_ipv4, probe_ipv6)
+}
+
+/// Each family's default interface as read (`ipv4`, `ipv6`), kept only where that family's probe passes on it.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn reachable_defaults(
+    ipv4: Result<Option<u32>, GatewayError>,
+    ipv6: Result<Option<u32>, GatewayError>,
+    reaches_ipv4: impl Fn(u32) -> bool,
+    reaches_ipv6: impl Fn(u32) -> bool,
+) -> DefaultInterfaces {
+    DefaultInterfaces {
+        ipv4: ipv4.map(|index| index.filter(|&index| reaches_ipv4(index))),
+        ipv6: ipv6.map(|index| index.filter(|&index| reaches_ipv6(index))),
+    }
 }
 
 /// `default-net` reports a failed query as text only, so that text becomes the

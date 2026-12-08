@@ -379,7 +379,8 @@ pub struct HiddenScopedDefaults {
 /// fails the test before anything is deleted from that family.
 ///
 /// [`HiddenScopedDefaults::assert_still_hidden`] sees only the routes present when it reads: one re-added and removed
-/// again between two reads goes unseen. CI runners have no scoped default, so nothing can reappear there.
+/// again between two reads goes unseen. CI runners have no scoped default (GitHub's macOS runners list en0's default
+/// without the `I` flag), so nothing can reappear there.
 pub fn hide_scoped_defaults(interface: &str) -> HiddenScopedDefaults {
     let mut hidden = HiddenScopedDefaults {
         interface: interface.to_string(),

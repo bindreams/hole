@@ -51,6 +51,50 @@ fn a_bypass_flow_leaves_by_the_interface_of_its_own_family() {
     );
 }
 
+/// A family's default interface is kept only where that family's probe passes on it; no route, or a failed read,
+/// passes through without a probe.
+#[skuld::test]
+fn a_default_interface_is_kept_only_where_its_family_is_reached() {
+    // (IPv4 probe passes, IPv6 probe passes) -> (IPv4 default, IPv6 default)
+    let cases = [
+        ((true, true), (Some(4), Some(6))),
+        ((false, true), (None, Some(6))),
+        ((true, false), (Some(4), None)),
+        ((false, false), (None, None)),
+    ];
+    for ((reaches_ipv4, reaches_ipv6), expected) in cases {
+        let found = reachable_defaults(
+            Ok(Some(4)),
+            Ok(Some(6)),
+            |index| {
+                assert_eq!(index, 4, "the IPv4 probe runs on the IPv4 default");
+                reaches_ipv4
+            },
+            |index| {
+                assert_eq!(index, 6, "the IPv6 probe runs on the IPv6 default");
+                reaches_ipv6
+            },
+        );
+        assert_eq!(
+            (found.ipv4.unwrap(), found.ipv6.unwrap()),
+            expected,
+            "IPv4 probe passes: {reaches_ipv4}, IPv6 probe passes: {reaches_ipv6}"
+        );
+    }
+
+    let unprobed = |_: u32| -> bool { panic!("no interface to probe") };
+    let none = reachable_defaults(Ok(None), Ok(None), unprobed, unprobed);
+    assert_eq!((none.ipv4.unwrap(), none.ipv6.unwrap()), (None, None));
+    let failed = reachable_defaults(
+        Err(GatewayError::NoDefaultRoute),
+        Err(GatewayError::NoDefaultRoute),
+        unprobed,
+        unprobed,
+    );
+    assert!(matches!(failed.ipv4, Err(GatewayError::NoDefaultRoute)), "{failed:?}");
+    assert!(matches!(failed.ipv6, Err(GatewayError::NoDefaultRoute)), "{failed:?}");
+}
+
 /// On Windows each family's default interface is read from the routing table, and named only when it reaches the
 /// family; `server_route` names none of them.
 #[cfg(target_os = "windows")]
@@ -70,9 +114,17 @@ fn windows_default_interfaces_are_the_routing_tables_defaults() {
     let ipv4 = found
         .ipv4
         .expect("HARNESS: this test needs an IPv4 default route, which every CI runner has");
-    let ipv4 =
-        ipv4.expect("HARNESS: this test needs an IPv4 default route that reaches IPv4, as every CI runner's does");
-    assert!(probe_ipv4(ipv4), "IPv4 default #{ipv4} fails the IPv4 probe");
+    assert!(
+        ipv4.is_some(),
+        "HARNESS: this test needs an IPv4 default route that reaches IPv4, as every CI runner's does"
+    );
+    // The two reads agree unless the host's default route changes between them.
+    let route = get_default_gateway_info().expect("HARNESS: the IPv4 default route, read again");
+    assert_eq!(
+        ipv4,
+        Some(route.interface_index),
+        "the IPv4 default is the routing table's"
+    );
     match found.ipv6 {
         Ok(None) => {}
         Ok(Some(index)) => assert!(probe_ipv6(index), "IPv6 default #{index} fails the IPv6 probe"),
