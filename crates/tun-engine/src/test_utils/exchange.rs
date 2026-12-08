@@ -1,4 +1,4 @@
-//! An HTTP and an NTP exchange with a host on the internet, for the tests that ask whether a socket reaches one.
+//! An HTTP and a QUIC exchange with a host on the internet, for the tests that ask whether a socket reaches one.
 
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -14,17 +14,18 @@ const HTTP_REQUEST: &[u8] = b"HEAD / HTTP/1.1\r\nHost: 1.1.1.1\r\nConnection: cl
 
 const HTTP_REPLY_START: &[u8] = b"HTTP/1.1 ";
 
-/// `time.cloudflare.com`.
-pub const NTP_TARGET: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(162, 159, 200, 1)), 123);
+/// Google Public DNS, answering QUIC: the installed lane's `UDP_TARGET` (`tests/installed/connect_journey.py`).
+pub const QUIC_TARGET: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 4, 4)), 443);
 
-/// An NTP request: version 4, mode 3 (client), the rest zero.
-pub const NTP_REQUEST: [u8; 48] = {
-    let mut request = [0; 48];
-    request[0] = 0x23;
-    request
-};
+/// A reserved version (RFC 9000 section 15, `0x?a?a?a?a`), so that no server speaks it.
+const RESERVED_VERSION: u32 = 0x1A2A3A4A;
 
-const NTP_RESEND_EVERY: Duration = Duration::from_secs(1);
+/// A server answers with Version Negotiation only a datagram of at least 1200 bytes; the installed lane's `UDP_SIZE`.
+const QUIC_PACKET_SIZE: usize = 1237;
+
+const CONNECTION_ID_LENGTH: usize = 8;
+
+const RESEND_EVERY: Duration = Duration::from_secs(1);
 
 /// The external-event exception: a remote host's answer, which may never come.
 const REPLY_BOUND: Duration = Duration::from_secs(60);
@@ -56,38 +57,102 @@ pub async fn http_exchange(mut stream: TcpStream) -> io::Result<()> {
     Ok(())
 }
 
-/// Send [`NTP_REQUEST`] from `socket` to `target` until a server reply comes back from it.
+/// A QUIC long-header packet with [`RESERVED_VERSION`] and random connection IDs, zero-padded to
+/// [`QUIC_PACKET_SIZE`] bytes: the packet `tests/installed/quic_version_negotiation_probe.py` sends.
+pub struct QuicProbe {
+    dcid: [u8; CONNECTION_ID_LENGTH],
+    scid: [u8; CONNECTION_ID_LENGTH],
+}
+
+impl QuicProbe {
+    pub fn new() -> Self {
+        use rand::RngExt;
+        let mut rng = rand::rng();
+        Self {
+            dcid: rng.random(),
+            scid: rng.random(),
+        }
+    }
+
+    pub fn packet(&self) -> Vec<u8> {
+        let mut packet = vec![0xC0];
+        packet.extend_from_slice(&RESERVED_VERSION.to_be_bytes());
+        packet.push(CONNECTION_ID_LENGTH as u8);
+        packet.extend_from_slice(&self.dcid);
+        packet.push(CONNECTION_ID_LENGTH as u8);
+        packet.extend_from_slice(&self.scid);
+        packet.resize(QUIC_PACKET_SIZE, 0);
+        packet
+    }
+
+    /// Whether `reply` is Version Negotiation for this packet: a long header, version 0, and this packet's connection
+    /// IDs swapped (RFC 9000 section 17.2.1).
+    fn answered_by(&self, reply: &[u8]) -> bool {
+        let mut fields = vec![0, 0, 0, 0, CONNECTION_ID_LENGTH as u8];
+        fields.extend_from_slice(&self.scid);
+        fields.push(CONNECTION_ID_LENGTH as u8);
+        fields.extend_from_slice(&self.dcid);
+        reply.first().is_some_and(|flags| flags & 0x80 != 0) && reply[1..].starts_with(&fields)
+    }
+}
+
+impl Default for QuicProbe {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Send a [`QuicProbe`] from `socket` to `target` until a reply comes back from it, which must be Version Negotiation
+/// for the probe.
 ///
-/// The first send's error is returned as it is. The request is sent again every second, so a lost datagram is not a
-/// failure; only [`REPLY_BOUND`] without a reply is.
-pub async fn ntp_exchange(socket: &UdpSocket, target: SocketAddr) -> io::Result<()> {
-    socket.send_to(&NTP_REQUEST, target).await?;
-    let mut resend = tokio::time::interval_at(tokio::time::Instant::now() + NTP_RESEND_EVERY, NTP_RESEND_EVERY);
+/// The first send's error is returned as it is. The same packet is sent again every second, so a lost datagram is not
+/// a failure, nor is a later socket error (Windows reports an ICMP error to the next receive): only [`REPLY_BOUND`]
+/// without a reply is, and its error names the last socket error seen.
+pub async fn quic_exchange(socket: &UdpSocket, target: SocketAddr) -> io::Result<()> {
+    let probe = QuicProbe::new();
+    let packet = probe.packet();
+    socket.send_to(&packet, target).await?;
+    let mut resend = tokio::time::interval_at(tokio::time::Instant::now() + RESEND_EVERY, RESEND_EVERY);
+    let mut last_error = None;
     let replied = async {
-        let mut buf = [0; 512];
+        let mut buf = [0; 2048];
+        // Off after a receive error until the next send, so an error that returns at once is not a busy loop.
+        let mut receiving = true;
         loop {
             tokio::select! {
-                received = socket.recv_from(&mut buf) => {
-                    let (n, from) = received?;
-                    if from != target {
-                        continue;
+                received = socket.recv_from(&mut buf), if receiving => match received {
+                    Ok((n, from)) if from == target => {
+                        if probe.answered_by(&buf[..n]) {
+                            return Ok(());
+                        }
+                        return Err(io::Error::other(format!(
+                            "the reply is not Version Negotiation for the packet sent: {:02x?}",
+                            &buf[..n]
+                        )));
                     }
-                    // Mode 4 is a server reply.
-                    if n < NTP_REQUEST.len() || buf[0] & 0x07 != 4 {
-                        return Err(io::Error::other(format!("not an NTP server reply: {:02x?}", &buf[..n])));
+                    Ok(_) => {}
+                    Err(e) => {
+                        last_error = Some(e);
+                        receiving = false;
                     }
-                    return Ok(());
-                }
+                },
                 _ = resend.tick() => {
-                    socket.send_to(&NTP_REQUEST, target).await?;
+                    receiving = true;
+                    if let Err(e) = socket.send_to(&packet, target).await {
+                        last_error = Some(e);
+                    }
                 }
             }
         }
     };
-    tokio::time::timeout(REPLY_BOUND, replied).await.map_err(|_| {
-        io::Error::new(
+    let outcome = tokio::time::timeout(REPLY_BOUND, replied).await;
+    outcome.unwrap_or_else(|_| {
+        let last = last_error
+            .map(|e| format!("; the last socket error was {e}"))
+            .unwrap_or_default();
+        Err(io::Error::new(
             io::ErrorKind::TimedOut,
-            format!("no NTP reply from {target} within {REPLY_BOUND:?}"),
-        )
-    })?
+            format!("no reply from {target} within {REPLY_BOUND:?}{last}"),
+        ))
+    })
 }

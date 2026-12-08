@@ -20,7 +20,7 @@ use hole_common::config::{DnsConfig, FilterAction, FilterRule, MatchType, Startu
 use hole_common::protocol::{BridgeRequest, BridgeResponse, ProxyConfig, TunnelMode};
 use hole_test_observability::egress::{read_with_network_up, rerun_uncovered};
 use tun_engine::test_utils::{
-    hide_scoped_defaults, http_exchange, ntp_exchange, HTTP_TARGET, NETWORK_CONTROL, NTP_TARGET,
+    hide_scoped_defaults, http_exchange, quic_exchange, HTTP_TARGET, NETWORK_CONTROL, QUIC_TARGET,
 };
 use util::port_alloc::Protocols;
 
@@ -52,11 +52,11 @@ fn bypass(address: std::net::SocketAddr) -> FilterRule {
     }
 }
 
-/// The HTTP and the NTP exchange from plain sockets, both run; each failure keeps its `io::Error`.
+/// The HTTP and the QUIC exchange from plain sockets, both run; each failure keeps its `io::Error`.
 async fn exchanges() -> Result<(), String> {
     let http = async { http_exchange(tokio::net::TcpStream::connect(HTTP_TARGET).await?).await }.await;
-    let ntp = async { ntp_exchange(&tokio::net::UdpSocket::bind("0.0.0.0:0").await?, NTP_TARGET).await }.await;
-    let failures: Vec<String> = [("HTTP", HTTP_TARGET, http), ("NTP", NTP_TARGET, ntp)]
+    let quic = async { quic_exchange(&tokio::net::UdpSocket::bind("0.0.0.0:0").await?, QUIC_TARGET).await }.await;
+    let failures: Vec<String> = [("HTTP", HTTP_TARGET, http), ("QUIC", QUIC_TARGET, quic)]
         .into_iter()
         .filter_map(|(what, target, outcome)| {
             outcome
@@ -127,7 +127,7 @@ fn read_once(log_file: &Path) -> LogRead {
 fn bypass_dial_errors(log: &LogRead) -> String {
     let targets = [
         format!("Router error for {HTTP_TARGET}"),
-        format!("Router error for {NTP_TARGET}"),
+        format!("Router error for {QUIC_TARGET}"),
     ];
     let mut events = Vec::new();
     let mut lines = log.text.lines().peekable();
@@ -175,7 +175,7 @@ async fn run_bypass_rule_e2e(dist: &Path, ss: &SsServerHandle) {
         server: entry_from(ss),
         local_port,
         tunnel_mode: TunnelMode::Full,
-        filters: vec![bypass(HTTP_TARGET), bypass(NTP_TARGET)],
+        filters: vec![bypass(HTTP_TARGET), bypass(QUIC_TARGET)],
         dns: DnsConfig {
             enabled: false,
             ..DnsConfig::default()

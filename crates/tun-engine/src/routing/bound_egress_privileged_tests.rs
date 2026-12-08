@@ -27,7 +27,7 @@ use crate::helpers::{create_bypass_tcp, create_bypass_udp};
 use crate::routing::{InstalledRoutes, RoutedFamilies, RoutesInstalled, Routing, SystemRouting};
 use crate::routing::{SystemServerBypass, SystemSplitRoutes};
 use crate::test_utils::{
-    held_covers, hide_scoped_defaults, http_exchange, ntp_exchange, HTTP_TARGET, NETWORK_CONTROL, NTP_TARGET,
+    held_covers, hide_scoped_defaults, http_exchange, quic_exchange, HTTP_TARGET, NETWORK_CONTROL, QUIC_TARGET,
 };
 use crate::{GLOBAL_NET_STATE, TUN};
 
@@ -119,12 +119,12 @@ fn read_gateway(held: &dyn Fn() -> Option<String>) -> GatewayInfo {
 
 // The exchanges =======================================================================================================
 
-/// The HTTP and the NTP exchange, each from a socket bound to interface `index` as the bridge's bypass binds one. Both
+/// The HTTP and the QUIC exchange, each from a socket bound to interface `index` as the bridge's bypass binds one. Both
 /// run; each failure keeps its `io::Error`.
 async fn bound_exchanges(index: u32) -> Result<(), String> {
     let http = async { http_exchange(create_bypass_tcp(HTTP_TARGET, index).await?).await }.await;
-    let ntp = async { ntp_exchange(&create_bypass_udp(index, false).await?, NTP_TARGET).await }.await;
-    let failures: Vec<String> = [("HTTP", HTTP_TARGET, http), ("NTP", NTP_TARGET, ntp)]
+    let quic = async { quic_exchange(&create_bypass_udp(index, false).await?, QUIC_TARGET).await }.await;
+    let failures: Vec<String> = [("HTTP", HTTP_TARGET, http), ("QUIC", QUIC_TARGET, quic)]
         .into_iter()
         .filter_map(|(what, target, outcome)| {
             outcome.err().map(|e| {
@@ -186,7 +186,7 @@ mod scoped_lookup {
     use crate::helpers::{create_bypass_tcp, create_bypass_udp};
     use crate::test_utils::{
         held_covers, hide_scoped_defaults, hold_unscoped_default_v6, http_exchange, lookup_route, OwnedRoute,
-        RouteLookup, HTTP_TARGET, NETWORK_CONTROL, NTP_REQUEST,
+        QuicProbe, RouteLookup, HTTP_TARGET, NETWORK_CONTROL, QUIC_TARGET,
     };
     use crate::{GLOBAL_NET_STATE, TUN};
 
@@ -238,12 +238,12 @@ mod scoped_lookup {
     /// can be sent: the send fails at once unless a route resolves. No reply is awaited.
     async fn ipv6_scope_resolves(gateway: &GatewayInfo) -> Result<(), String> {
         let interface = &gateway.interface_name;
-        let target = SocketAddr::new(IpAddr::V6(IPV6_TARGET), 123);
+        let target = SocketAddr::new(IpAddr::V6(IPV6_TARGET), QUIC_TARGET.port());
         let mut failures: Vec<String> = resolves(interface, IpAddr::V6(IPV6_TARGET)).err().into_iter().collect();
         let sent = async {
             create_bypass_udp(gateway.interface_index, true)
                 .await?
-                .send_to(&NTP_REQUEST, target)
+                .send_to(&QuicProbe::new().packet(), target)
                 .await
         }
         .await;

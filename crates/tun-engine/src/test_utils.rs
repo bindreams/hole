@@ -1,7 +1,7 @@
 //! Harness shared by the privileged (elevated) test lanes of this crate and
 //! of `hole-bridge`: removing a test's own wintun adapter, rendering a shelled-out command's failure, owning a
 //! probe route for exactly as long as a test needs it (and hiding an interface's scoped default routes for as long),
-//! an HTTP and an NTP exchange with an internet host, classifying what a
+//! an HTTP and a QUIC exchange with an internet host, classifying what a
 //! probe's result says about the network stack, the escape from a
 //! fail-closed cover a killed test would otherwise strand on the host, and
 //! the resolver set and the configd change notification the macOS DNS tests compare and wait on.
@@ -42,7 +42,7 @@ pub use cover::held_covers;
 #[cfg(target_os = "macos")]
 pub use dns_notify::DnsConfigNotify;
 pub use escape::{recovery_command, write_recovery_record, EscapeGuard, RecordSpec};
-pub use exchange::{http_exchange, ntp_exchange, HTTP_TARGET, NTP_REQUEST, NTP_TARGET};
+pub use exchange::{http_exchange, quic_exchange, QuicProbe, HTTP_TARGET, QUIC_TARGET};
 #[cfg(target_os = "windows")]
 pub use pktmon::{capture_contains_nonce, nonce, pktmon, send_marker, PktmonGuard};
 pub use probe::{classify, classify_send, ProbeFate, SendFate};

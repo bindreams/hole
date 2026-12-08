@@ -223,10 +223,13 @@ pub fn lookup_route(dest: IpAddr, scope: Option<&str>) -> RouteLookup {
         get.args(["-ifscope", scope]);
     }
     let command = format!(
-        "route -n get{} {dest}",
+        "route -n get{} -host {dest}",
         scope.map(|s| format!(" -ifscope {s}")).unwrap_or_default()
     );
-    let out = match get.arg(dest.to_string()).output() {
+    // Without `-host`, route(8) reads an address whose classful host part is zero (`3.0.0.0`) as a network and sends
+    // a netmask, and an IPv6 global address with a zero interface ID (`3000::`) as a /64: the kernel then looks up
+    // that exact network, not the address. `-host` must come before an IPv4 address to be read.
+    let out = match get.args(["-host", &dest.to_string()]).output() {
         Ok(out) => out,
         Err(e) => return RouteLookup::Unreadable(format!("failed to spawn {command}: {e}")),
     };
