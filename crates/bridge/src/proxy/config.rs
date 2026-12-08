@@ -9,7 +9,7 @@ use shadowsocks::ServerConfig;
 use shadowsocks_service::config::{
     Config, ConfigType, LocalConfig, LocalInstanceConfig, ProtocolType, ServerInstanceConfig,
 };
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use thiserror::Error;
 
@@ -320,6 +320,13 @@ pub const TUN_SUBNET: &str = "10.255.0.1/24";
 /// route on `hole-tun`, and a collision would let the tunnel swallow a user's
 /// own ULA network.
 pub const TUN_SUBNET6: &str = "fdf8:f6d5:536e::1/64";
+
+/// The address in [`TUN_SUBNET`] that Hole's own ICMP refusals come from: a router on the TUN's link, never the
+/// host's own address there.
+pub const TUN_GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 255, 0, 2);
+
+/// The address in [`TUN_SUBNET6`] that Hole's own ICMPv6 refusals come from, as [`TUN_GATEWAY`] is for IPv4.
+pub const TUN_GATEWAY6: Ipv6Addr = Ipv6Addr::new(0xfdf8, 0xf6d5, 0x536e, 0, 0, 0, 0, 2);
 
 /// The fixed TUN adapter alias `Dispatcher::new` requests on Windows, where
 /// `tun`/wintun honor a requested name exactly. Meaningless on macOS: a

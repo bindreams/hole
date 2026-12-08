@@ -1,9 +1,9 @@
 # The datapath: from a packet to an endpoint
 
 The datapath is what happens to traffic once the routes have sent it into the {term}`TUN` device: the packet loop reads
-it, a router decides what to do with each connection or UDP flow, and an endpoint carries it. The user-level picture is
-in [the TUN device and the routes](../../how-it-works/tun.md) and [UDP: dropped, never
-bypassed](../../how-it-works/udp.md).
+it, a router decides what to do with each connection, UDP flow or {term}`ICMP` query, and an endpoint carries it. The user-level picture is
+in [the TUN device and the routes](../../how-it-works/tun.md), [UDP: dropped, never
+bypassed](../../how-it-works/udp.md) and [ping and traceroute](../../how-it-works/ping.md).
 
 ## The path of a flow
 
@@ -23,21 +23,22 @@ file: datapath.svg
 
 The `Driver` ({src}`crates/tun-engine/src/engine/driver.rs`, in `tun-engine`) runs the packet loop and the TCP/IP stack
 ([smoltcp](https://github.com/smoltcp-rs/smoltcp)). It knows nothing about filters or proxies: it hands each accepted TCP
-connection and each new UDP flow to a `Router` trait object ({src}`crates/tun-engine/src/engine/router.rs`) and takes
+connection, each new UDP flow and each ICMP query to a `Router` trait object ({src}`crates/tun-engine/src/engine/router.rs`) and takes
 no routing decision itself. The {term}`bridge` supplies the one implementation,
 `HoleRouter` ({src}`crates/bridge/src/hole_router.rs`), built by `Dispatcher::new`
 ({src}`crates/bridge/src/dispatcher.rs`) together with the TUN device and the engine.
 
 Every endpoint implements `Endpoint` ({src}`crates/bridge/src/endpoint.rs`): it serves a TCP flow or a UDP flow, and it
 reports two capabilities, `supports_udp` and `supports_dst_family`, which the cascade below reads. `HoleRouter` holds three
-endpoints, named by the *role* they play (the filter action that picks them), and a drop sink:
+endpoints, named by the *role* they play (the filter action that picks them), a pinger and a drop sink:
 
 | Field       | Type                                                                 | Carries                                                                        |
 | ----------- | -------------------------------------------------------------------- | ------------------------------------------------------------------------------ |
 | `proxy`     | `Socks5Endpoint` ({src}`crates/bridge/src/endpoint/socks5.rs`)       | Flows to dial through the {term}`Shadowsocks` client's {term}`SOCKS5` listener |
 | `bypass`    | `InterfaceEndpoint` ({src}`crates/bridge/src/endpoint/interface.rs`) | Flows to send from a socket bound to the real network interface                |
 | `local_dns` | `LocalDnsEndpoint` ({src}`crates/bridge/src/endpoint/local_dns.rs`)  | UDP port 53 flows, answered by [the DNS forwarder](dns-forwarder.md)           |
-| `drops`     | `DropSink` ({src}`crates/bridge/src/drop_sink.rs`)                   | Where a refused flow is recorded                                               |
+| `pinger`    | `BypassPinger` ({src}`crates/tun-engine/src/helpers/pinger.rs`)      | [ICMP queries](#icmp-queries) the rules bypass, sent from the real interface   |
+| `drops`     | `DropSink` ({src}`crates/bridge/src/drop_sink.rs`)                   | Where a refused flow or query, or a failed bypassed query, is recorded         |
 
 Per flow, the router does four things. For TCP, and only when the rule set has a domain rule (`has_domain_rules`), it
 peeks at the first bytes (at most `PEEK_BUF_SIZE`, waiting at most `PEEK_TIMEOUT`) to recover a TLS server name or an
@@ -53,14 +54,15 @@ It is the only place that does, and it reads top to bottom:
 | ------------------------------------------------------------------------------ | ------------------------------------------ |
 | UDP to port 53, and a `local_dns` endpoint is present                          | `LocalDnsEndpoint`, whatever the rules say |
 | `Proxy`, UDP, and the proxy endpoint cannot carry UDP                          | drop: `UdpProxyUnavailable`                |
+| `Proxy`, an ICMP query                                                         | drop: `IcmpProxyUnavailable`               |
 | `Proxy`                                                                        | `Socks5Endpoint`                           |
 | `Bypass`, and the bypass endpoint has no interface of the destination's family | drop: `BypassUnreachable`                  |
 | `Bypass`                                                                       | `InterfaceEndpoint`                        |
 | `Block`                                                                        | drop: `RuleBlock`                          |
 
 A drop is not a dispatch: `resolve_endpoint` returns a drop reason in place of an endpoint, and the router closes the
-flow itself. `DropSink` has one method per reason (the rule block has a TCP and a UDP form), so a test can tell an explicit rule block from
-the privacy drop from an unreachable destination. Production wires `LoggingDropSink`
+flow itself. `DropSink` has one method per reason (the rule block has a TCP, a UDP and an ICMP form), so a test can tell an explicit
+rule block from a privacy drop from an unreachable destination. Production wires `LoggingDropSink`
 ({src}`crates/bridge/src/drop_sink/logging.rs`), which logs them; tests wire a recording sink, which is what makes the
 invariant below assertable.
 
@@ -96,6 +98,83 @@ any destination, so DNS keeps working on a TCP-only plugin and
 a hard-coded resolver is answered too. TCP port 53 is not intercepted; it takes the normal cascade. `Driver` also has a
 generic `DnsInterceptor` hook ({src}`crates/tun-engine/src/engine/dns.rs`), but the bridge does not register one:
 `Dispatcher::new` leaves it unset, and the interception lives in the cascade.
+
+## ICMP queries
+
+The `Driver` reads ICMP and ICMPv6 itself; smoltcp never sees them. `Driver::handle_icmp_packet` reassembles fragments
+first (`IcmpReassembler`, {src}`crates/tun-engine/src/engine/fragment.rs`), then sorts the whole packet with
+`classify_icmp` ({src}`crates/tun-engine/src/engine/icmp.rs`), which walks an IPv6 packet's extension headers to reach
+the ICMPv6 message. Only a query, a message that asks for a reply, reaches the router:
+
+| Packet from the host                                                                                                                           | What the engine does                                                                                                                    |
+| ---------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| Any packet to a multicast group, a broadcast address or a link-local address (`is_addressed_to_the_link`, the set UDP drops), a query included | Drops it                                                                                                                                |
+| An ICMP Echo, Timestamp, Information Request, Address Mask or Extended Echo request; an ICMPv6 Echo, Node Information or Extended Echo query   | Hands it to `Router::route_icmp_query`; drops it when `max_icmp_in_flight` queries (256 by default) already await the router or the TUN |
+| An error message, such as Destination Unreachable or Time Exceeded                                                                             | Drops it                                                                                                                                |
+| Any other message: a reply, router or neighbour discovery, an unknown type                                                                     | Drops it                                                                                                                                |
+| A truncated packet, a query cut short of its identifier, a packet whose source names no single host                                            | Drops it                                                                                                                                |
+
+Nothing is written back for a dropped packet. An answer longer than the TUN's MTU is fragmented to it on the way back.
+
+`HoleRouter::dispatch_icmp` decides a query as it decides a UDP flow, on the destination address alone: a query carries
+no name, so a domain rule never matches it. The [cascade](#the-cascade) then gives the answer, named as in
+[RFC 792](https://www.rfc-editor.org/rfc/rfc792) and [RFC 1812, section
+5.2.7.1](https://www.rfc-editor.org/rfc/rfc1812#section-5.2.7.1) for ICMP and
+[RFC 4443, section 3.1](https://www.rfc-editor.org/rfc/rfc4443#section-3.1) for ICMPv6:
+
+| Decision                                                          | Answer to an ICMP query (type/code)                                       | Answer to an ICMPv6 query (type/code)                                                     |
+| ----------------------------------------------------------------- | ------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `Block`                                                           | Destination Unreachable, Communication Administratively Prohibited (3/13) | Destination Unreachable, Communication with destination administratively prohibited (1/1) |
+| `Proxy`                                                           | Destination Unreachable, Protocol Unreachable (3/2)                       | Destination Unreachable, No route to destination (1/0)                                    |
+| `Bypass`, and the upstream has no interface of the query's family | Destination Unreachable, Net Unreachable (3/0)                            | Destination Unreachable, No route to destination (1/0)                                    |
+| `Bypass`                                                          | The destination's reply or a router's error, through `BypassPinger`       | The destination's reply or a router's error, through `BypassPinger`                       |
+
+A rule block is a refusal: Hole could carry the query and a rule says it will not, which is what Administratively
+Prohibited reports. A proxied query is an inability: no plugin carries ICMP, so the tunnel cannot. That is reported as
+Protocol Unreachable, and in ICMPv6, whose Destination Unreachable has no code for a protocol
+([RFC 4443, section 3.1](https://www.rfc-editor.org/rfc/rfc4443#section-3.1)), as No Route. A proxied query is never
+sent by the bypass instead, for [the reason UDP is not](#udp-is-dropped-never-bypassed). The answer for each drop reason
+is one match, `DropReason::icmp_refusal` ({src}`crates/bridge/src/hole_router/drop_reason.rs`).
+
+Hole's refusals come from the tunnel's gateway, `10.255.0.2` and `fdf8:f6d5:536e::2` (`TUN_GATEWAY` and
+`TUN_GATEWAY6` in {src}`crates/bridge/src/proxy/config.rs`), which `Dispatcher::new` hands the engine. The gateway is an
+address on the TUN's subnet that the host does not hold. The host's own addresses there, `10.255.0.1` and
+`fdf8:f6d5:536e::1`, would make an error come from the host itself rather than from a router. A reply comes from the query's destination, and a relayed
+error from the router that sent it.
+
+`BypassPinger` sends a bypassed query out of the upstream interface for real, on one raw ICMP and one raw ICMPv6
+socket, each opened by the first query of its family. Each socket is pinned to its family's interface in
+`BypassUpstream`, the one TCP and UDP `Bypass` leave by (`IP_UNICAST_IF` and
+`IPV6_UNICAST_IF` on Windows, `IP_BOUND_IF` and `IPV6_BOUND_IF` on macOS), and the kernel picks the source address. On
+Windows the socket is bound to the unspecified address, since a raw socket there receives nothing until it is bound. The
+pinger takes only what the kernel reports arrived on the upstream interface (`IP_PKTINFO` and `IPV6_PKTINFO` on
+Windows, `IP_RECVIF` and `IPV6_RECVPKTINFO` on macOS), so the ICMP the engine writes into the TUN never reaches a query.
+
+A query leaves with the TTL or hop limit it entered the TUN with, and with an identifier of the pinger's own (for Node
+Information, a nonce of its own), so two programs' queries with the same identifier never take each other's replies. The
+program's own identifier is put back on the answer. A reply is taken only from the query's destination, and only when
+it carries back what the query sent: an echo's data, a Timestamp request's originate timestamp. A router's Destination
+Unreachable, Time Exceeded, Parameter Problem or ICMPv6 Packet Too Big about the query ends it, and the engine relays
+that error from the router's address; a Redirect or a Source Quench leaves the query waiting. An error the program
+cannot be told, such as a Parameter Problem that points into the IP header, ends the query unanswered. On Windows a
+bypassed query gets the destination's reply but no error from a router on the path, since Windows hands a raw ICMP
+socket no ICMP error message, so `tracert`'s intermediate hops time out, and a host a router cannot reach looks like a
+timeout ([#1468](https://github.com/bindreams/hole/issues/1468)).
+
+Nothing is written back for a bypassed query when no answer arrives within `QUERY_FAILURE_BOUND` (30 seconds), when the
+socket's send buffer is full, or when the pinger fails: a socket that cannot be opened or sent on, a socket that stops
+receiving, every identifier in flight. A failure is logged as a warning through the drop log's window, `BlockLog`
+({src}`crates/bridge/src/drop_sink/block_log.rs`): once a rule and destination are logged, no record of the same pair,
+an ICMP drop included, is logged for `SUPPRESS_DURATION` (1 second), while the pair is among the 1024 the log
+remembers, the most recently looked up. A query ended because the pinger is shutting down is logged at debug.
+
+`traceroute -I` on macOS sends ICMP Echo with a rising TTL, so it traces a bypassed destination: each router's Time
+Exceeded comes back from that router. `tracert` on Windows sends the same, and gets only the destination's reply. The
+default `traceroute` on macOS sends UDP and
+cannot. The engine hands the router a UDP flow without its datagrams' TTL, and the bypass sends them from a socket of
+its own, so every probe leaves with the system's default TTL and no router on the path answers it. A proxied
+destination cannot be traced either way: an ICMP tracer's probes are refused from the gateway, and UDP probes go through
+the proxy, or are dropped for a TCP-only plugin, without their TTL.
 
 ## The listener the datapath dials
 

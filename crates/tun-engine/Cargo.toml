@@ -27,7 +27,7 @@ workspace = true
 # router without an OS device (`hole-bridge`, via a dev-dependency).
 # Production builds do NOT enable it, so none of these modules are compiled
 # into them. Same shape as garter's `test-utils`.
-test-utils = ["dep:rand", "dep:hole-test-observability"]
+test-utils = ["dep:hole-test-observability"]
 
 [lib]
 harness = false
@@ -49,6 +49,9 @@ tokio-util = "0.7"
 tokio-socks = "0.5"
 async-trait = "0.1"
 arc-swap = "1"
+# The bypass pinger's identifiers and node information nonces; also `test_utils::pktmon`'s nonces and
+# `test_utils::exchange`'s QUIC connection IDs. Same pin as `hole-bridge`.
+rand = "0.10"
 # Pinned to the same versions shadowsocks-service 1.24 uses transitively
 # (via tun-0.8.6) so cargo deduplicates the crates.
 tun = { version = "0.8", features = ["async"] }
@@ -61,9 +64,6 @@ smoltcp = { version = "0.13", default-features = false, features = [
 ] }
 # `test-utils` feature: `test_utils::resolvers` reads the resolver set through the egress waits.
 hole-test-observability = { path = "../test-observability", optional = true }
-# `test-utils` feature: `test_utils::pktmon`'s nonces and `test_utils::exchange`'s QUIC connection IDs. Version pinned
-# to match `hole-bridge`'s own `rand` dependency.
-rand = { version = "0.10", optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = { workspace = true }
@@ -89,6 +89,8 @@ windows = { version = "0.62", features = [
     "Win32_Security",
     # RPC_C_AUTHN_WINNT for FwpmEngineOpen0's session auth.
     "Win32_System_Rpc",
+    # The bypass pinger's `WSARecvMsg` (its function-pointer type names OVERLAPPED).
+    "Win32_System_IO",
 ] }
 # Pinned to the same minor version that shadowsocks-service 1.24 uses
 # transitively (via tun-0.8.6) so cargo deduplicates the crate.
@@ -101,8 +103,6 @@ static_assertions = "1.1"
 # `test-support`: lets route-record tests fail a read, and gives the state-directory tests their links.
 util = { path = "../util", features = ["test-support"] }
 hole-test-observability = { path = "../test-observability" }
-# `test_utils` compiles under bare `cfg(test)` too, where the `[dependencies]` entry (the `test-utils` feature's) is off.
-rand = "0.10"
 # The integration tests (`tests/*.rs`) link the library built without `cfg(test)`, so they reach
 # `test_utils` (the cover oracle) only through the feature.
 tun-engine = { path = ".", features = ["test-utils"] }

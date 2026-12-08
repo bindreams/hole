@@ -2,8 +2,8 @@
 
 tun-engine is a Rust library for building a split-tunnel VPN or proxy daemon on Windows and macOS. It opens a TUN
 device, installs the operating system's routes, and runs a [smoltcp](https://github.com/smoltcp-rs/smoltcp) TCP/IP
-stack over the packets it reads. Each TCP connection or UDP flow that arrives is handed to a `Router` you write, which
-decides what to do with it. The crate knows nothing about the protocol you tunnel into.
+stack over the packets it reads. Each TCP connection, UDP flow or ICMP query that arrives is handed to a `Router` you
+write, which decides what to do with it. The crate knows nothing about the protocol you tunnel into.
 
 It is part of [Hole](https://github.com/bindreams/hole), a Shadowsocks client, whose bridge is its one consumer.
 
@@ -25,15 +25,16 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tokio-util = "0.7"
 ```
 
-A `Router` has two methods, one per flow. This one drops everything; a real one would splice the flow to an upstream,
-for which `tun_engine::helpers` has SOCKS5 and interface-bound sockets.
+A `Router` has three methods: one per TCP connection, one per UDP flow and one per ICMP query. This one drops every
+flow and answers no query; a real one would splice the flow to an upstream, for which `tun_engine::helpers` has SOCKS5
+and interface-bound sockets.
 
 ```rust
 use std::sync::Arc;
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 use tun_engine::device::TunName;
-use tun_engine::{Device, Engine, Router, TcpFlow, TcpMeta, UdpFlow, UdpMeta};
+use tun_engine::{Device, Engine, IcmpAnswer, IcmpQuery, Router, TcpFlow, TcpMeta, UdpFlow, UdpMeta};
 
 struct MyRouter;
 
@@ -50,6 +51,13 @@ impl Router for MyRouter {
             // `flow.send` replies to the sender.
         }
         Ok(())
+    }
+
+    async fn route_icmp_query(&self, _query: IcmpQuery) -> IcmpAnswer {
+        // `IcmpAnswer::Reply` carries the destination's reply. `IcmpAnswer::Refused` sends a Destination Unreachable
+        // from the gateway address set on the engine's config (`icmp_gateway_v4`, `icmp_gateway_v6`); with none set,
+        // as here, nothing is written.
+        IcmpAnswer::Silence
     }
 }
 

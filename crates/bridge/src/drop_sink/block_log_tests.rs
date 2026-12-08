@@ -1,6 +1,9 @@
-use std::net::{IpAddr, SocketAddr};
+//! The window's tests run on tokio's paused clock, so a slow runner cannot carry a repeat out of it.
 
-use super::BlockLog;
+use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
+
+use super::{BlockLog, SUPPRESS_DURATION};
 
 fn sa(ip: &str, port: u16) -> SocketAddr {
     SocketAddr::new(ip.parse::<IpAddr>().unwrap(), port)
@@ -13,13 +16,17 @@ fn first_block_is_always_logged() {
 }
 
 #[skuld::test]
-fn same_tuple_suppressed_within_one_second() {
+async fn same_tuple_suppressed_within_one_second() {
+    tokio::time::pause();
     let mut log = BlockLog::new();
     let dst = sa("10.0.0.1", 443);
 
     assert!(log.should_log(0, dst));
     assert!(!log.should_log(0, dst));
-    assert!(!log.should_log(0, dst));
+    tokio::time::advance(SUPPRESS_DURATION - Duration::from_millis(1)).await;
+    assert!(!log.should_log(0, dst), "still inside the window");
+    tokio::time::advance(Duration::from_millis(1)).await;
+    assert!(log.should_log(0, dst), "the window has expired");
 }
 
 #[skuld::test]
@@ -41,7 +48,8 @@ fn different_rule_index_not_suppressed() {
 }
 
 #[skuld::test]
-fn lru_eviction_allows_re_logging() {
+async fn lru_eviction_allows_re_logging() {
+    tokio::time::pause();
     let mut log = BlockLog::with_capacity(2);
     let dst1 = sa("10.0.0.1", 443);
     let dst2 = sa("10.0.0.2", 443);
@@ -57,6 +65,6 @@ fn lru_eviction_allows_re_logging() {
     // dst1 was evicted, so it should be logged again.
     assert!(log.should_log(0, dst1));
 
-    // dst2 and dst3 are still suppressed.
+    // dst3 is still suppressed.
     assert!(!log.should_log(0, dst3));
 }

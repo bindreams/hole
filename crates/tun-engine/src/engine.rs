@@ -27,7 +27,11 @@ mod egress;
 // reach `build_udp_packet` — the simulator's UDP builder delegates to it so
 // it can never drift from what the engine itself emits for a reply.
 pub(crate) mod emit;
-mod parse;
+mod fragment;
+// Widened so `sim::packet` can frame ICMP as the engine does, as `emit` is for UDP.
+pub(crate) mod icmp;
+// Widened so `helpers::pinger` walks the IPv6 headers of the query an ICMPv6 error embeds as the engine does.
+pub(crate) mod parse;
 mod router;
 mod socket_stack;
 mod tcp_flow;
@@ -35,8 +39,12 @@ mod tcp_flow;
 // by `socket_stack_tests.rs` and `driver_tests.rs`; see the module docs.
 #[cfg(test)]
 mod tcp_test_support;
+// The checksum-verifying ICMP reader and IPv6 extension-header builders shared by `icmp_tests.rs`,
+// `fragment_tests.rs`, `driver_icmp_tests.rs` and `helpers/pinger_tests.rs`.
+#[cfg(test)]
+pub(crate) mod icmp_test_support;
 // The `Engine::run`-over-`sim::SimWire` harness shared by `driver_dns_tests.rs`,
-// `driver_udp_tests.rs`, and `driver_lifecycle_tests.rs`; see the module docs.
+// `driver_udp_tests.rs`, `driver_lifecycle_tests.rs` and `driver_icmp_tests.rs`; see the module docs.
 #[cfg(test)]
 mod driver_sim_test_support;
 pub(crate) mod udp_flow;
@@ -50,6 +58,7 @@ use tun::AsyncDevice;
 
 pub use config::{EngineConfig, MutEngineConfig};
 pub use dns::DnsInterceptor;
+pub use icmp::{Correlation, IcmpAnswer, IcmpQuery, QueryKind, Refusal, RemoteError};
 pub use router::{Router, TcpMeta, UdpMeta};
 pub use tcp_flow::TcpFlow;
 pub use udp_flow::{FlowKey, UdpFlow, UdpSender};

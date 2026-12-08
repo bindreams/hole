@@ -1,7 +1,7 @@
-//! A [`Router`] double that records every dispatched flow instead of acting
-//! on it, so a test can drive the driver over a real wire and assert on
-//! dispatch without a proxy, a bypass socket, or any of a consumer's own
-//! cascade.
+//! A [`Router`] double that records every dispatched flow and ICMP query
+//! instead of acting on it, so a test can drive the driver over a real wire
+//! and assert on dispatch without a proxy, a bypass socket, or any of a
+//! consumer's own cascade.
 
 use std::io;
 use std::sync::Arc;
@@ -9,7 +9,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::engine::{Router, TcpFlow, TcpMeta, UdpFlow, UdpMeta};
+use crate::engine::{IcmpAnswer, IcmpQuery, Router, TcpFlow, TcpMeta, UdpFlow, UdpMeta};
 
 /// One flow the router dispatched.
 ///
@@ -28,6 +28,11 @@ pub enum Dispatch {
         meta: UdpMeta,
         flow: UdpFlow,
         release: oneshot::Sender<()>,
+    },
+    /// `route_icmp_query` returns what is sent on `answer`, or [`IcmpAnswer::Silence`] if it is dropped.
+    IcmpQuery {
+        query: IcmpQuery,
+        answer: oneshot::Sender<IcmpAnswer>,
     },
 }
 
@@ -56,9 +61,17 @@ impl Router for RecordingRouter {
         let _ = released.await;
         Ok(())
     }
+
+    async fn route_icmp_query(&self, query: IcmpQuery) -> IcmpAnswer {
+        let (answer, answered) = oneshot::channel();
+        if self.tx.send(Dispatch::IcmpQuery { query, answer }).await.is_err() {
+            return IcmpAnswer::Silence;
+        }
+        answered.await.unwrap_or(IcmpAnswer::Silence)
+    }
 }
 
-/// A [`Router`] that reports every dispatched flow on the returned channel.
+/// A [`Router`] that reports every dispatched flow and ICMP query on the returned channel.
 pub fn recording_router() -> (Arc<dyn Router>, mpsc::Receiver<Dispatch>) {
     let (tx, rx) = mpsc::channel(64);
     (Arc::new(RecordingRouter { tx }), rx)

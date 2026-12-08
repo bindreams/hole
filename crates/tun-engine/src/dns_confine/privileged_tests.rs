@@ -53,7 +53,8 @@ use hole_test_observability::egress::{Failure, InCover};
 use tun::AbstractDeviceExt;
 
 use super::engage;
-use crate::test_utils::{capture_contains_nonce, nonce, pktmon, send_marker, OwnedRoute, PktmonGuard};
+use crate::test_utils::adapter_cleanup::open_adapter;
+use crate::test_utils::{capture_contains_nonce, capture_window, nonce, send_marker, OwnedRoute};
 use crate::{GLOBAL_NET_STATE, TUN};
 
 /// TEST-NET-2 (RFC 5737) — never routable on the real internet, so its only
@@ -70,13 +71,6 @@ const OFF_TUNNEL_OTHER_PORT: &str = "8.8.8.8:443";
 /// anycast — same reliability rationale as
 /// `lockdown_privileged_tests::PERMITTED`.
 const SERVER_IP: &str = "1.1.1.1";
-
-fn open_device(name: &str, addr: &str, netmask: &str) -> tun::AsyncDevice {
-    crate::device::wintun::ensure_loaded().expect("HARNESS: ensure_loaded (wintun.dll)");
-    let mut cfg = tun::Configuration::default();
-    cfg.tun_name(name).mtu(1500).up().address(addr).netmask(netmask);
-    tun::create_as_async(&cfg).unwrap_or_else(|e| panic!("HARNESS: create_as_async({name}) failed: {e}"))
-}
 
 fn server_ip() -> IpAddr {
     SERVER_IP.parse().expect("literal")
@@ -212,35 +206,6 @@ fn probe_socket() -> (tokio::runtime::Runtime, tokio::net::UdpSocket) {
     (rt, socket)
 }
 
-/// Run `body` inside a fresh pktmon UDP capture window scoped to `label`
-/// under `dir`, returning the resulting pcapng path. Mirrors the proven
-/// phase structure in `cutover_nic_capture_privileged.rs`'s no-leak proof:
-/// filter to UDP only, capture every NIC component — the real physical
-/// egress AND any live wintun adapter, since pktmon's component discovery is
-/// not limited to physical hardware — at full packet size, `PktmonGuard` for
-/// teardown, then convert the trace to pcapng once the window closes.
-fn capture_udp_window(dir: &Path, label: &str, body: impl FnOnce()) -> std::path::PathBuf {
-    let cap = dir.join(format!("{label}.etl"));
-    let pcap = dir.join(format!("{label}.pcapng"));
-    pktmon(&["filter", "remove"]);
-    pktmon(&["filter", "add", "hole-nic-capture", "-t", "UDP"]);
-    let _guard = PktmonGuard;
-    pktmon(&[
-        "start",
-        "--capture",
-        "--comp",
-        "nics",
-        "--pkt-size",
-        "0",
-        "--file-name",
-        &cap.to_string_lossy(),
-    ]);
-    body();
-    pktmon(&["stop"]);
-    pktmon(&["etl2pcap", &cap.to_string_lossy(), "--out", &pcap.to_string_lossy()]);
-    pcap
-}
-
 /// Control + positive case: with the confinement engaged naming the device
 /// carrying the only route to `PROBE_IP`, a UDP send to `PROBE_IP:53` must
 /// actually egress — proven at the wire (module doc): `send_to`'s `Ok` alone
@@ -253,7 +218,7 @@ fn capture_udp_window(dir: &Path, label: &str, body: impl FnOnce()) -> std::path
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn dns_confine_global_net_state_permits_dns_on_the_named_tun() {
     let name = "dns-confine-test-tun-a";
-    let dev = open_device(name, "10.255.250.1", "255.255.255.0");
+    let dev = open_adapter(name, "10.255.250.1", "255.255.255.0");
     let luid = dev.tun_luid();
     let route = OwnedRoute::add(PROBE_NET, name, None);
     route.assert_wins_for(IpAddr::V4(PROBE_IP));
@@ -263,7 +228,7 @@ fn dns_confine_global_net_state_permits_dns_on_the_named_tun() {
     let (rt, socket) = probe_socket();
     let dir = tempfile::tempdir().expect("HARNESS: tempdir for the pktmon capture");
     let marker = nonce();
-    let pcap = capture_udp_window(dir.path(), "permits-named-tun", || {
+    let pcap = capture_window(dir.path(), "UDP", "permits-named-tun", || {
         send_marker(&rt, &socket, SocketAddr::from((PROBE_IP, 53)), marker)
             .expect("DNS to the address routed through the named tun must be accepted for send");
     });
@@ -285,7 +250,7 @@ fn dns_confine_global_net_state_permits_dns_on_the_named_tun() {
 /// own non-vacuous evidence that the server permit holds.
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn dns_confine_global_net_state_blocks_dns_off_the_tun() {
-    let dev = open_device("dns-confine-test-tun-b", "10.255.249.1", "255.255.255.0");
+    let dev = open_adapter("dns-confine-test-tun-b", "10.255.249.1", "255.255.255.0");
     let luid = dev.tun_luid();
 
     judged_off_box("dns_confine: DNS off the tun", || {
@@ -295,7 +260,7 @@ fn dns_confine_global_net_state_blocks_dns_off_the_tun() {
         let dir = tempfile::tempdir().expect("HARNESS: tempdir for the pktmon capture");
         let markers = Markers::new();
         let mut sent = Sent::default();
-        let pcap = capture_udp_window(dir.path(), "blocks-off-tun", || {
+        let pcap = capture_window(dir.path(), "UDP", "blocks-off-tun", || {
             sent = send_head_leak_tail(&rt, &socket, &markers, OFF_TUNNEL_DNS.parse().expect("literal"));
         });
 
@@ -320,7 +285,7 @@ fn dns_confine_global_net_state_blocks_dns_off_the_tun() {
 /// host on a non-DNS port must stay reachable.
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn dns_confine_global_net_state_leaves_other_ports_alone() {
-    let dev = open_device("dns-confine-test-tun-c", "10.255.248.1", "255.255.255.0");
+    let dev = open_adapter("dns-confine-test-tun-c", "10.255.248.1", "255.255.255.0");
     let luid = dev.tun_luid();
 
     judged_off_box("dns_confine: a non-DNS port", || {
@@ -350,8 +315,8 @@ fn dns_confine_global_net_state_leaves_other_ports_alone() {
 fn dns_confine_global_net_state_is_sensitive_to_the_interface_it_names() {
     let name_a = "dns-confine-test-tun-d";
     let name_b = "dns-confine-test-tun-e";
-    let dev_a = open_device(name_a, "10.255.247.1", "255.255.255.0");
-    let dev_b = open_device(name_b, "10.255.246.1", "255.255.255.0");
+    let dev_a = open_adapter(name_a, "10.255.247.1", "255.255.255.0");
+    let dev_b = open_adapter(name_b, "10.255.246.1", "255.255.255.0");
     let luid_a = dev_a.tun_luid();
 
     // The route carries the probe via device B, not device A.
@@ -366,7 +331,7 @@ fn dns_confine_global_net_state_is_sensitive_to_the_interface_it_names() {
         let dir = tempfile::tempdir().expect("HARNESS: tempdir for the pktmon capture");
         let markers = Markers::new();
         let mut sent = Sent::default();
-        let pcap = capture_udp_window(dir.path(), "sensitive-to-interface", || {
+        let pcap = capture_window(dir.path(), "UDP", "sensitive-to-interface", || {
             // The leak routes via device B, which the confinement does not name.
             sent = send_head_leak_tail(&rt, &socket, &markers, SocketAddr::from((PROBE_IP, 53)));
         });
@@ -394,7 +359,7 @@ fn dns_confine_global_net_state_is_sensitive_to_the_interface_it_names() {
 /// `send_to`'s `Ok` alone cannot attest that DNS is unblocked again.
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn dns_confine_global_net_state_filters_die_with_the_session() {
-    let dev = open_device("dns-confine-test-tun-f", "10.255.245.1", "255.255.255.0");
+    let dev = open_adapter("dns-confine-test-tun-f", "10.255.245.1", "255.255.255.0");
     let luid = dev.tun_luid();
 
     judged_off_box("dns_confine: DNS after the guard drops", || {
@@ -406,7 +371,7 @@ fn dns_confine_global_net_state_filters_die_with_the_session() {
             let dir = tempfile::tempdir().expect("HARNESS: tempdir for the pktmon capture");
             let marker = nonce();
             let mut sent = Ok(());
-            let pcap = capture_udp_window(dir.path(), "filters-die-with-session", || {
+            let pcap = capture_window(dir.path(), "UDP", "filters-die-with-session", || {
                 sent = send_marker(&rt, &socket, OFF_TUNNEL_DNS.parse().expect("literal"), marker);
             });
 
@@ -425,7 +390,7 @@ fn dns_confine_global_net_state_filters_die_with_the_session() {
 /// protect it. Proven at the wire.
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn dns_confine_global_net_state_permits_the_server_on_port_53() {
-    let dev = open_device("dns-confine-test-tun-g", "10.255.244.1", "255.255.255.0");
+    let dev = open_adapter("dns-confine-test-tun-g", "10.255.244.1", "255.255.255.0");
     let luid = dev.tun_luid();
 
     judged_off_box("dns_confine: the server on port 53", || {
@@ -440,7 +405,7 @@ fn dns_confine_global_net_state_permits_the_server_on_port_53() {
         let marker = nonce();
         let before = hole_test_observability::egress::probe(&control).is_ok();
         let mut sent = Ok(());
-        let pcap = capture_udp_window(dir.path(), "permits-server-53", || {
+        let pcap = capture_window(dir.path(), "UDP", "permits-server-53", || {
             sent = send_marker(&rt, &socket, SocketAddr::from((server_ip(), 53)), marker);
         });
         let after = hole_test_observability::egress::probe(&control).is_ok();

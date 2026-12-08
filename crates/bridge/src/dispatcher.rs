@@ -16,6 +16,7 @@ use tracing::{debug, warn};
 #[cfg(target_os = "macos")]
 use tun_engine::device::TunName;
 use tun_engine::gateway::BypassUpstream;
+use tun_engine::helpers::BypassPinger;
 use tun_engine::{Assigned, Device, Engine, MutDeviceConfig, TunIdentity};
 
 use crate::drop_sink::LoggingDropSink;
@@ -24,7 +25,7 @@ use crate::filter::rules::RuleSet;
 use crate::hole_router::HoleRouter;
 #[cfg(target_os = "windows")]
 use crate::proxy::config::WINDOWS_TUN_ALIAS;
-use crate::proxy::{TUN_SUBNET, TUN_SUBNET6};
+use crate::proxy::{TUN_GATEWAY, TUN_GATEWAY6, TUN_SUBNET, TUN_SUBNET6};
 
 /// How the spawned driver task ended, reported by `drain`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -206,13 +207,21 @@ impl Dispatcher {
         // Captured BEFORE `Engine::build` consumes `device` below.
         let identity = device.identity().clone();
 
-        // Build the two endpoints, the drop sink, and the HoleRouter.
+        // Cancellation token drives shutdown.
+        #[allow(clippy::disallowed_methods)]
+        // Dispatcher owns its own subsystem cancel scope (tied to its lifecycle, not the start-cancel). See clippy.toml CancellationToken::new rule.
+        let subsystem_cancel = CancellationToken::new();
+
+        // Build the two endpoints, the pinger, the drop sink, and the HoleRouter.
         let proxy_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), local_port);
         let proxy = Socks5Endpoint::new(proxy_addr, plugin_name, plugin_supports_udp);
+        // Its socket readers stop with the dispatcher.
+        let pinger = BypassPinger::new(bypass, subsystem_cancel.child_token());
         let drops = LoggingDropSink::new();
         let router = Arc::new(HoleRouter::with_local_dns(
             proxy,
             InterfaceEndpoint::new(bypass),
+            pinger,
             drops,
             local_dns_endpoint,
             rules,
@@ -222,13 +231,12 @@ impl Dispatcher {
         // traffic (no DnsInterceptor), and names are recovered from TLS/HTTP
         // peek at connect time.
         let router_for_engine: Arc<dyn tun_engine::Router> = router.clone();
-        let engine = Engine::build(device, router_for_engine, |_c| {})
-            .map_err(|e| std::io::Error::other(format!("failed to build engine: {e}")))?;
+        let engine = Engine::build(device, router_for_engine, |c| {
+            c.icmp_gateway_v4 = Some(TUN_GATEWAY);
+            c.icmp_gateway_v6 = Some(TUN_GATEWAY6);
+        })
+        .map_err(|e| std::io::Error::other(format!("failed to build engine: {e}")))?;
 
-        // Cancellation token drives shutdown.
-        #[allow(clippy::disallowed_methods)]
-        // Dispatcher owns its own subsystem cancel scope (tied to its lifecycle, not the start-cancel). See clippy.toml CancellationToken::new rule.
-        let subsystem_cancel = CancellationToken::new();
         let cancel_for_driver = subsystem_cancel.clone();
         let driver_handle = tokio::spawn(async move {
             engine.run(cancel_for_driver).await;

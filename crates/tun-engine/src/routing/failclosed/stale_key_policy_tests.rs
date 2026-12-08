@@ -15,10 +15,10 @@
 //!
 //! ## Disclosed residuals
 //!
-//! It is a line scan over a fixed set of deciding tokens. Four classes are handled explicitly, each with a fixture: a
-//! decision rustfmt wrapped ([`is_bare_variant`]); a comparison spelled as an assertion or a `PartialEq` method
-//! ([`line_decides`]); a variant import or a rename of the type ([`renames_the_type`]); and an `impl` nested in a
-//! `mod`, whose exemption is bounded by its own indentation ([`item_span`]).
+//! It is a line scan over a fixed set of deciding tokens (`crate::variant_scan_test_support`). Four classes are handled
+//! explicitly, each with a fixture: a decision rustfmt wrapped (`is_bare_variant`); a comparison spelled as an
+//! assertion or a `PartialEq` method (`line_decides`); a variant import or a rename of the type (`renames_the_type`);
+//! and an `impl` nested in a `mod`, whose exemption is bounded by its own indentation (`item_span`).
 //!
 //! What it does not see:
 //!
@@ -26,6 +26,8 @@
 //!   lexing.
 //! * A comparison by a callable the token list does not name (`[StaleKeyPolicy::Fail].contains(&p)`, a helper taking
 //!   two policies). The list is extended by adding to it, never by inference.
+//! * A variant whose name starts in lower case: `Ty::` and a lower-case letter reads as an associated function
+//!   (`QueryKind::from_type`), never a variant. Such a name trips the `non_camel_case_types` lint first.
 //! * An `impl` whose body shares a line with its head: its exemption runs to the next closing brace at its indentation.
 //!   rustfmt does not produce this shape.
 //!
@@ -34,186 +36,20 @@
 //! behaviour in `windows_tests` (`a_refused_pre_delete_fails_a_lockdown_engage_and_degrades_a_transient_one`), on the
 //! Windows lane only.
 
-use std::ops::Range;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-/// Whether `line` DECIDES from a value rather than merely naming or
-/// constructing one.
-///
-/// Copied from `reconciler_tests`' predicate rather than shared: that module
-/// is in a crate this one does not depend on. `=>` and `==`/`!=` are the
-/// obvious forms; the rest are the ones that silently slipped past an earlier
-/// version of those guards — `matches!`, a match arm split so a bare `Variant`
-/// sits alone on its own line (leading or trailing `|`), and the three binding
-/// forms, which pattern-match without any of the above tokens.
-///
-/// The assertion and method spellings carry no operator at all:
-/// `assert_eq!`/`assert_ne!` (and so the `debug_assert_*` pair that contains
-/// them) and `PartialEq`'s own `eq`/`ne`, reached as a method or as a path.
-/// `debug_assert!(… || policy == StaleKeyPolicy::Fail, …)` is the form `add_filter` must not take, and
-/// `debug_assert_eq!` is its obvious tidy-up.
-fn line_decides(line: &str) -> bool {
-    let t = line.trim();
-    t.contains("=>")
-        || t.contains("==")
-        || t.contains("!=")
-        || t.contains("matches!")
-        || t.contains("if let")
-        || t.contains("while let")
-        || (t.starts_with("let ") && t.contains(" else"))
-        || t.ends_with('|')
-        || t.starts_with('|')
-        || t.contains("assert_eq!")
-        || t.contains("assert_ne!")
-        || t.contains(".eq(")
-        || t.contains(".ne(")
-        || t.contains("::eq(")
-        || t.contains("::ne(")
-        || is_bare_variant(t)
-}
+use crate::variant_scan_test_support::{self, item_span};
 
-/// Whether the line binds a SECOND NAME to the type — `use … StaleKeyPolicy as
-/// Skp;` or `type Skp = StaleKeyPolicy;`.
-///
-/// Flagged wherever it sits, decision token or not, for the reason the variant
-/// import is: after either one, every decision can be written `Skp::Fail`,
-/// which carries neither the literal this scan filters on nor anything else it
-/// could recognise. Closing the variant import and leaving these open would
-/// have been exactly the half-closure `use StaleKeyPolicy::Fail as F;` already
-/// showed is reachable.
-///
-/// Importing the type under its own name is not this: it leaves every later
-/// decision spelled `StaleKeyPolicy::Fail`, in full view. So the `use` form
-/// matches `StaleKeyPolicy as `, not a bare ` as ` anywhere on the line — a
-/// neighbour's rename in the same braced list is not this type's.
-fn renames_the_type(trimmed: &str) -> bool {
-    if !trimmed.contains("StaleKeyPolicy") {
-        return false;
-    }
-    if trimmed.starts_with("use ") {
-        return trimmed.contains("StaleKeyPolicy as ");
-    }
-    // `pub`, `pub(crate)`, `pub(super)` — dropped so the alias is recognised by
-    // its `type` keyword rather than by its visibility.
-    let item = trimmed
-        .strip_prefix("pub")
-        .map_or(trimmed, |rest| rest.trim_start_matches(|c| c != ' ').trim_start());
-    item.starts_with("type ") && item.contains('=')
-}
-
-/// Whether the line is nothing but a variant path, optionally comma-terminated.
-///
-/// This is what a multi-line `matches!(policy,\n    StaleKeyPolicy::Fail\n)` —
-/// or a wrapped `==` operand — looks like once rustfmt has had it: the
-/// deciding TOKEN is on a different line from the variant, so none of the
-/// predicates above sees either half. Construction does not take this shape:
-/// a struct field carries its name (`stale_key: StaleKeyPolicy::Fail,`) and an
-/// argument carries its call.
-fn is_bare_variant(trimmed: &str) -> bool {
-    let t = trimmed.strip_suffix(',').unwrap_or(trimmed);
-    t.strip_prefix("StaleKeyPolicy::")
-        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_alphanumeric() || c == '_'))
-}
-
-/// The byte range of the item starting at `head`, bounded by the closing brace
-/// at the head's OWN indentation — so an exemption cannot drift onto a
-/// neighbouring item.
-///
-/// Bounding on a column-0 brace instead is only right while the item sits at
-/// column 0. An `impl` moved inside a `mod` closes on an indented brace, and
-/// the first column-0 one after it is the module's — which would exempt every
-/// decision site between the two.
-///
-/// `None` when the file does not hold the item at all, which is the ordinary
-/// answer for every source that is not the one defining the type.
-fn item_span(src: &str, head: &str) -> Option<Range<usize>> {
-    let start = src.find(head)?;
-    let line_start = src[..start].rfind('\n').map_or(0, |i| i + 1);
-    let indent = &src[line_start..start];
-    // A `head` found mid-line is not an item declaration; fall back to column 0
-    // rather than building a closing pattern out of whatever preceded it.
-    let indent = if indent.chars().all(char::is_whitespace) {
-        indent
-    } else {
-        ""
-    };
-    let close = format!("\n{indent}}}\n");
-    let after = &src[start..];
-    let len = after.find(&close).map(|i| i + close.len() - 1).unwrap_or(after.len());
-    Some(start..start + len)
-}
-
-/// Lines of `src` that decide from a `StaleKeyPolicy` variant, outside the
-/// type's own `impl` block.
-///
-/// Comment lines are skipped so this module's and `windows.rs`'s prose — both
-/// of which name the variants at length — are not read as decisions. Crude on
-/// purpose, the way `reconciler_tests`' is: a block-comment interior is a
-/// possible false ALARM, which is safe, where a silently skipped decision site
-/// is not.
-///
-/// Offsets are tracked from `split_inclusive`, never from `lines()`, so a CRLF
-/// checkout cannot shift the exempt span out from under the scan.
+/// Lines of `src` that decide from a `StaleKeyPolicy` variant outside its `impl`.
 fn decision_sites(src: &str) -> Vec<String> {
-    let exempt = item_span(src, "impl StaleKeyPolicy {");
-    let mut out = Vec::new();
-    let mut offset = 0usize;
-    for (idx, line) in src.split_inclusive('\n').enumerate() {
-        let start = offset;
-        offset += line.len();
-        let t = line.trim_start();
-        // NOT `starts_with('*')`: that also drops real code beginning with a
-        // dereference, exactly a line this guard exists to catch.
-        if t.starts_with("//") || t.starts_with("/*") {
-            continue;
-        }
-        // A variant IMPORT or a RENAME of the type is flagged wherever it sits,
-        // decision token or not: `use StaleKeyPolicy::Fail;` lets every later
-        // comparison be written unqualified (`policy == Fail`) and
-        // `use StaleKeyPolicy as Skp;` lets it be written under a name this
-        // scan's literal does not contain — neither of which a line-level scan
-        // can see at the spend. Same evasion `boot_time_tripwire_tests` closes
-        // for its own subject by reading the `use` rather than the spend.
-        let renames = renames_the_type(t);
-        if !renames && !line.contains("StaleKeyPolicy::") {
-            continue;
-        }
-        if !renames && !t.starts_with("use ") && !line_decides(line) {
-            continue;
-        }
-        if exempt.as_ref().is_some_and(|r| r.contains(&start)) {
-            continue;
-        }
-        out.push(format!("{}: {}", idx + 1, line.trim()));
-    }
-    out
-}
-
-/// A Rust source that ships, as opposed to one that tests it — the same
-/// exclusion `boot_time_tripwire_tests` makes, and load-bearing for the same
-/// reason: this very file decides from the variants in its own fixtures.
-fn is_production_source(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|n| n.ends_with(".rs") && !n.ends_with("_tests.rs"))
+    variant_scan_test_support::decision_sites(src, "StaleKeyPolicy")
 }
 
 fn production_sources() -> Vec<PathBuf> {
-    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut found: Vec<PathBuf> = walkdir::WalkDir::new(&src)
-        .follow_links(true)
-        .into_iter()
-        .map(|e| e.expect("walk the crate sources"))
-        .filter(|e| e.file_type().is_file())
-        .map(walkdir::DirEntry::into_path)
-        .filter(|p| is_production_source(p))
-        .collect();
-    found.sort();
+    let found = variant_scan_test_support::production_sources();
     assert!(
         found.iter().any(|p| p.ends_with("routing/failclosed/windows.rs")),
-        "the scan found no routing/failclosed/windows.rs under {}; a tripwire that reads nothing \
-         passes forever",
-        src.display()
+        "the scan found no routing/failclosed/windows.rs; a tripwire that reads nothing passes forever"
     );
     found
 }
@@ -326,6 +162,38 @@ fn verdict(policy: StaleKeyPolicy) -> bool {
         decision_sites(imported),
         ["1: use super::StaleKeyPolicy::Fail;"],
         "the spend is invisible, so the import is what must fire"
+    );
+}
+
+#[skuld::test]
+fn the_guard_reads_only_paths_to_the_types_own_variants() {
+    // `Ty::` and a capital names a variant. An associated function is no decision, and a type whose name merely ends
+    // in the scanned one is another type.
+    let other_paths = "fn f(q: OtherStaleKeyPolicy) -> bool {
+    if let Some(p) = StaleKeyPolicy::from_name(name) {}
+    q == OtherStaleKeyPolicy::Fail
+}
+";
+    assert!(
+        decision_sites(other_paths).is_empty(),
+        "{:?}",
+        decision_sites(other_paths)
+    );
+
+    // A braced or glob import brings the variants in unqualified, as a one-variant import does.
+    assert_eq!(
+        decision_sites(
+            "use super::StaleKeyPolicy::{Degrade, Fail};
+"
+        ),
+        ["1: use super::StaleKeyPolicy::{Degrade, Fail};"]
+    );
+    assert_eq!(
+        decision_sites(
+            "use super::StaleKeyPolicy::*;
+"
+        ),
+        ["1: use super::StaleKeyPolicy::*;"]
     );
 }
 

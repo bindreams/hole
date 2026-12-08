@@ -19,6 +19,8 @@ holds it. Product and install: [README.md](README.md). Everything else: [docs/in
 - **UDP drop policy.** A UDP flow that resolves to `Proxy` on a TCP-only plugin is dropped, never bypassed:
   bypassing leaks it outside the encrypted tunnel. →
   [datapath](docs/contributing/architecture/datapath.md#udp-is-dropped-never-bypassed)
+- **ICMP queries.** Block, Proxy and Bypass with no upstream of the query's family are refused from the TUN gateway `.2`; Bypass goes out on raw sockets bound to its family's upstream. →
+  [datapath](docs/contributing/architecture/datapath.md#icmp-queries)
 - **TUN naming.** The running device's name has one runtime source, `TunIdentity`. →
   [TUN device](docs/contributing/architecture/tun-device.md#the-device-name-has-one-source)
 - **IPv6 in the tunnel.** The split routes capture it and the interface holds a ULA address, set per platform. →

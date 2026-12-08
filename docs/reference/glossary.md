@@ -60,6 +60,12 @@ galoshes
   A {term}`SIP003 plugin` that embeds {term}`ex-ray` and adds UDP support by carrying many streams over one multiplexed
   connection. See [Distributions](distributions.md).
 
+ICMP
+  Internet Control Message Protocol: the messages hosts and routers exchange about delivering IP packets, such as the
+  echo that `ping` sends and the errors a router returns. ICMPv6 is its IPv6 counterpart. See
+  [Ping and traceroute through the tunnel](../how-it-works/ping.md),
+  [RFC 792](https://www.rfc-editor.org/rfc/rfc792) and [RFC 4443](https://www.rfc-editor.org/rfc/rfc4443).
+
 keepalive
   A probe a connection sends when it has been quiet, so the sender can tell a dead connection from an idle one. Hole has
   two. {term}`galoshes` probes its transport once nothing has arrived for an interval, and treats the transport as dead if

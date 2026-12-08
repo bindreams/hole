@@ -11,11 +11,24 @@ use hole_common::config::FilterAction;
 use super::rules::{CompiledRule, RuleSet};
 
 /// Layer-4 protocol of a connection. The dispatcher branches on this:
-/// TCP flows are peeked for a domain, UDP flows are matched on IP only.
+/// TCP flows are peeked for a domain, UDP flows and ICMP queries are matched on IP only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum L4Proto {
     Tcp,
     Udp,
+    /// An ICMP or ICMPv6 query. Its [`ConnInfo::dst`] carries port 0.
+    Icmp,
+}
+
+impl L4Proto {
+    /// The protocol's name in drop records and logs.
+    pub fn label(self) -> &'static str {
+        match self {
+            L4Proto::Tcp => "tcp",
+            L4Proto::Udp => "udp",
+            L4Proto::Icmp => "icmp",
+        }
+    }
 }
 
 /// Snapshot of the connection-level info the filter engine sees. The

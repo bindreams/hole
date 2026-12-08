@@ -9,7 +9,8 @@
 //! positive observable, and the completed `route_udp` call is the
 //! happens-after edge that makes the matching negatives sound.
 
-use std::net::SocketAddr;
+use std::io;
+use std::net::{IpAddr, SocketAddr};
 
 use tokio::sync::mpsc;
 
@@ -32,6 +33,19 @@ pub enum Dropped {
         rule_index: u32,
         dst: SocketAddr,
         plugin: Option<String>,
+    },
+    RuleBlockIcmp {
+        rule_index: u32,
+        dst: IpAddr,
+    },
+    IcmpProxyUnavailable {
+        rule_index: u32,
+        dst: IpAddr,
+    },
+    BypassIcmpFailed {
+        rule_index: u32,
+        dst: IpAddr,
+        error: io::ErrorKind,
     },
     BypassUnreachable {
         rule_index: u32,
@@ -74,6 +88,22 @@ impl DropSink for RecordingDropSink {
             rule_index,
             dst,
             plugin: plugin.map(str::to_string),
+        });
+    }
+
+    fn rule_block_icmp(&self, rule_index: u32, dst: IpAddr) {
+        let _ = self.records.send(Dropped::RuleBlockIcmp { rule_index, dst });
+    }
+
+    fn icmp_proxy_unavailable(&self, rule_index: u32, dst: IpAddr) {
+        let _ = self.records.send(Dropped::IcmpProxyUnavailable { rule_index, dst });
+    }
+
+    fn bypass_icmp_failed(&self, rule_index: u32, dst: IpAddr, error: &io::Error) {
+        let _ = self.records.send(Dropped::BypassIcmpFailed {
+            rule_index,
+            dst,
+            error: error.kind(),
         });
     }
 

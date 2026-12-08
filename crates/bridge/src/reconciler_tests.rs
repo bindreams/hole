@@ -894,9 +894,19 @@ const DISPATCH_ARMS: [&str; 3] = [
     "CoverPlan::FailOpen => {",
 ];
 
-/// Every non-test line of `crates/bridge/src` that names `token` and decides from it ([`line_decides`]), outside
+/// Whether `line` decides from a value named by `token` ([`line_decides`]). A match arm whose pattern does not name
+/// it only constructs one in its body (`Block => Dispatch::Drop(DropReason::RuleBlock { .. })`), unless that body
+/// decides from it itself.
+fn decides_from(line: &str, token: &str) -> bool {
+    match line.split_once("=>") {
+        Some((pattern, body)) => pattern.contains(token) || (body.contains(token) && line_decides(body)),
+        None => line.contains(token) && line_decides(line),
+    }
+}
+
+/// Every non-test line of `crates/bridge/src` that names `token` and decides from it ([`decides_from`]), outside
 /// the `sanctioned` files (paths relative to `src/`).
-fn decisions_outside(sanctioned: &[&str], token: &str) -> Vec<String> {
+pub(crate) fn decisions_outside(sanctioned: &[&str], token: &str) -> Vec<String> {
     let scan_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut offenders: Vec<String> = Vec::new();
 
@@ -922,7 +932,7 @@ fn decisions_outside(sanctioned: &[&str], token: &str) -> Vec<String> {
         }
         let text = std::fs::read_to_string(path).expect("failed to read a walked source file");
         for (idx, line) in code_lines(&text) {
-            if line.contains(token) && line_decides(line) {
+            if decides_from(line, token) {
                 offenders.push(format!("{}:{}: {}", path.display(), idx + 1, line.trim()));
             }
         }

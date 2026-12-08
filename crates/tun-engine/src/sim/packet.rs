@@ -1,6 +1,6 @@
 //! Synthetic packet builders for injecting traffic onto a [`super::SimWire`].
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use smoltcp::phy::ChecksumCapabilities;
 use smoltcp::wire::{
@@ -8,12 +8,40 @@ use smoltcp::wire::{
 };
 
 use crate::engine::emit::build_udp_packet;
+use crate::engine::icmp::build_icmp;
+use crate::engine::QueryKind;
 
 /// Build a raw IP+UDP packet. Delegates to the engine's own emitter so the
 /// simulator can never drift from what the engine itself builds for a UDP
 /// reply.
 pub fn udp_packet(src: SocketAddr, dst: SocketAddr, payload: &[u8]) -> Vec<u8> {
     build_udp_packet(src, dst, payload)
+}
+
+/// Build a raw ICMP or ICMPv6 echo request. Delegates to the engine's own ICMP framing, as [`udp_packet`] does.
+pub fn icmp_echo_request(src: IpAddr, dst: IpAddr, ident: u16, seq: u16, data: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(4 + data.len());
+    body.extend_from_slice(&ident.to_be_bytes());
+    body.extend_from_slice(&seq.to_be_bytes());
+    body.extend_from_slice(data);
+    icmp_request(src, dst, QueryKind::Echo, &body)
+}
+
+/// Build a raw query of `kind`, whose message is long enough to carry every kind's correlation.
+///
+/// Panics if `kind` has no query in the family of `src` and `dst`.
+pub fn icmp_query(src: IpAddr, dst: IpAddr, kind: QueryKind) -> Vec<u8> {
+    icmp_request(src, dst, kind, b"\x12\x34\x00\x01nonce-08")
+}
+
+/// An ICMP request of `kind` whose message after its type, code and checksum is `body`.
+fn icmp_request(src: IpAddr, dst: IpAddr, kind: QueryKind, body: &[u8]) -> Vec<u8> {
+    let request_type = kind
+        .request_type(src.is_ipv6())
+        .unwrap_or_else(|| panic!("{kind:?} has no request in the family of {src}"));
+    let mut message = vec![request_type, 0, 0, 0];
+    message.extend_from_slice(body);
+    build_icmp(src, dst, &message).unwrap_or_else(|| panic!("icmp_request: {src} and {dst} are of different families"))
 }
 
 /// Build a raw IP+TCP SYN packet with no payload and no options, requesting

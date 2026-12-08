@@ -83,9 +83,14 @@ pub mod sim;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_utils;
 
+// The source scan behind the tripwires that per-variant policy lives on its type.
+#[cfg(test)]
+mod variant_scan_test_support;
+
 pub use device::{Assigned, Device, DeviceConfig, MutDeviceConfig, TunIdentity};
 pub use engine::{
-    DnsInterceptor, Engine, EngineConfig, MutEngineConfig, Router, TcpFlow, TcpMeta, UdpFlow, UdpMeta, UdpSender,
+    Correlation, DnsInterceptor, Engine, EngineConfig, IcmpAnswer, IcmpQuery, MutEngineConfig, QueryKind, Refusal,
+    RemoteError, Router, TcpFlow, TcpMeta, UdpFlow, UdpMeta, UdpSender,
 };
 pub use error::{DeviceError, EngineError, RouteCommandError, RoutingError};
 pub use gateway::{get_default_gateway_info, GatewayInfo};

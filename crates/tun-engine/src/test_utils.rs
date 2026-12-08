@@ -44,7 +44,7 @@ pub use dns_notify::DnsConfigNotify;
 pub use escape::{recovery_command, write_recovery_record, EscapeGuard, RecordSpec};
 pub use exchange::{http_exchange, quic_exchange, QuicProbe, HTTP_TARGET, QUIC_TARGET};
 #[cfg(target_os = "windows")]
-pub use pktmon::{capture_contains_nonce, nonce, pktmon, send_marker, PktmonGuard};
+pub use pktmon::{capture_contains_nonce, capture_window, nonce, pktmon, send_marker, PktmonGuard};
 pub use probe::{classify, classify_send, ProbeFate, SendFate};
 #[cfg(any(target_os = "windows", target_os = "macos"))]
 pub use resolvers::resolver_set_uncovered;
