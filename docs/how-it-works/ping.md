@@ -17,18 +17,18 @@ carries no name, so only **exactly** rules written with an IP address and **subn
 subdomains** and **wildcard** rules are domain patterns and never match a ping, even one written like an address; the
 locked default rule is a wildcard too. **Test filtering** shows the action your rules give an address you type, which is the action its ping gets. It does not
 read the routes or the real network, so it shows neither that your server's address leaves by the real network nor that
-a bypassed IPv6 ping is refused when the real network has no IPv6 route.
+a bypassed ping is refused when the real network has no route of its address family.
 
 Hole's answers are the ICMP messages of [RFC 792](https://www.rfc-editor.org/rfc/rfc792) and
 [RFC 1812, section 5.2.7.1](https://www.rfc-editor.org/rfc/rfc1812#section-5.2.7.1) for IPv4, and of
 [RFC 4443](https://www.rfc-editor.org/rfc/rfc4443#section-3.1) for IPv6:
 
-| The pinged address                                                                                      | What Hole sends back to an IPv4 ping                                                                                       | What Hole sends back to an IPv6 ping                                                                                           |
-| ------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
-| **Proxy**, by a rule or because no rule matches                                                         | Destination Unreachable (type 3), code 2, Protocol Unreachable, from `10.255.0.2`                                          | Destination Unreachable (type 1), code 0, No route to destination, from `fdf8:f6d5:536e::2`                                    |
-| A rule says **Block**                                                                                   | Destination Unreachable (type 3), code 13, Communication Administratively Prohibited, from `10.255.0.2`                    | Destination Unreachable (type 1), code 1, Communication with destination administratively prohibited, from `fdf8:f6d5:536e::2` |
-| A rule says **Bypass**                                                                                  | The destination's Echo Reply; or a router's error about the ping, such as Time Exceeded (type 11) code 0, from that router | The destination's Echo Reply; or a router's error about the ping, such as Time Exceeded (type 3) code 0, from that router      |
-| A rule says **Bypass**, the address is IPv6, and the real network had no IPv6 route when Hole connected | Does not apply                                                                                                             | Destination Unreachable (type 1), code 0, No route to destination, from `fdf8:f6d5:536e::2`                                    |
+| The pinged address                                                                                    | What Hole sends back to an IPv4 ping                                                                                       | What Hole sends back to an IPv6 ping                                                                                           |
+| ----------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| **Proxy**, by a rule or because no rule matches                                                       | Destination Unreachable (type 3), code 2, Protocol Unreachable, from `10.255.0.2`                                          | Destination Unreachable (type 1), code 0, No route to destination, from `fdf8:f6d5:536e::2`                                    |
+| A rule says **Block**                                                                                 | Destination Unreachable (type 3), code 13, Communication Administratively Prohibited, from `10.255.0.2`                    | Destination Unreachable (type 1), code 1, Communication with destination administratively prohibited, from `fdf8:f6d5:536e::2` |
+| A rule says **Bypass**                                                                                | The destination's Echo Reply; or a router's error about the ping, such as Time Exceeded (type 11) code 0, from that router | The destination's Echo Reply; or a router's error about the ping, such as Time Exceeded (type 3) code 0, from that router      |
+| A rule says **Bypass**, and the real network had no route of the address's family when Hole connected | Destination Unreachable (type 3), code 0, Net Unreachable, from `10.255.0.2`                                               | Destination Unreachable (type 1), code 0, No route to destination, from `fdf8:f6d5:536e::2`                                    |
 
 `ping` and `traceroute` show these messages in their own wording. On macOS, `ping` and `traceroute` handle IPv4 only; an
 IPv6 address needs `ping6` and `traceroute6`, and `ping6` shows an error message only with `-v`. Without it, a refused
@@ -38,9 +38,9 @@ IPv6 ping looks like one that got no answer.
 tunnel and Hole answered it there; the ping never left your machine.
 
 Hole sends Protocol Unreachable when it cannot carry the ping, because the tunnel has no way to take ICMP to your
-server, and Communication Administratively Prohibited when it could and a rule of yours says no. For IPv6 it sends No
-route to destination both when
-it cannot carry the ping and when a bypassed IPv6 address has no route on the real network.
+server, and Communication Administratively Prohibited when it could and a rule of yours says no. It sends Net
+Unreachable for a bypassed IPv4 address when the real network has no IPv4 route. For IPv6 it sends No route to
+destination both when it cannot carry the ping and when a bypassed IPv6 address has no route on the real network.
 
 A bypassed ping gets no answer at all when nothing comes back within 30 seconds, when Hole's ICMP socket has a full
 send buffer, or when that socket fails: it cannot be opened, a send on it fails, it stops receiving, or every ping

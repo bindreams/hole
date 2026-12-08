@@ -9,7 +9,7 @@
 //! - `bypass`: [`InterfaceEndpoint`] —
 //!   flows that should egress via the real upstream interface.
 //! - `pinger`: [`BypassPinger`] —
-//!   ICMP queries the rules bypass, sent out of the same interface.
+//!   ICMP queries the rules bypass, sent out of the same interface per family.
 //! - `local_dns`: [`LocalDnsEndpoint`] —
 //!   UDP/53 flows, answered in-process instead of reaching the cascade.
 //! - `drops`: [`LoggingDropSink`] —

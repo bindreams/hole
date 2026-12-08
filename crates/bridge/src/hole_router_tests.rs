@@ -57,8 +57,8 @@ fn router_with(proxy_udp: bool, bypass_v6: bool) -> HoleRouter {
 
 fn router_with_bypass(proxy_udp: bool, bypass: BypassUpstream) -> HoleRouter {
     let proxy = Socks5Endpoint::new(v4("127.0.0.1", 1080), Some("test-plugin".into()), proxy_udp);
+    let pinger = BypassPinger::new(bypass, CancellationToken::new());
     let bypass = InterfaceEndpoint::new(bypass);
-    let pinger = BypassPinger::new(1, CancellationToken::new());
     let drops = LoggingDropSink::new();
     HoleRouter::new(proxy, bypass, pinger, drops, RuleSet::default())
 }
@@ -207,8 +207,9 @@ fn sample_dns_cfg() -> DnsConfig {
 
 fn router_with_local_dns(proxy_udp: bool, bypass_v6: bool) -> HoleRouter {
     let proxy = Socks5Endpoint::new(v4("127.0.0.1", 1080), Some("test-plugin".into()), proxy_udp);
-    let bypass = InterfaceEndpoint::new(bypass_upstream(true, bypass_v6));
-    let pinger = BypassPinger::new(1, CancellationToken::new());
+    let upstream = bypass_upstream(true, bypass_v6);
+    let bypass = InterfaceEndpoint::new(upstream);
+    let pinger = BypassPinger::new(upstream, CancellationToken::new());
     let drops = LoggingDropSink::new();
     let fwd = Arc::new(DnsForwarder::new(sample_dns_cfg(), Arc::new(DirectConnector), true));
     let local_dns = LocalDnsEndpoint::new(fwd);
@@ -345,19 +346,23 @@ fn cascade_table() {
     }
 }
 
-/// With no IPv4 upstream, an IPv4 `Bypass` flow is dropped as an IPv6 one is with no IPv6 upstream; IPv6 `Bypass` and
-/// `Proxy` are untouched.
+/// With no IPv4 upstream, an IPv4 `Bypass` flow or ICMP query is dropped as an IPv6 one is with no IPv6 upstream; IPv6
+/// `Bypass` and `Proxy` are untouched.
 #[skuld::test]
 fn cascade_without_an_ipv4_upstream_drops_ipv4_bypass() {
     let ipv4 = v4("1.2.3.4", 443);
     let ipv6 = v6("2001:db8::1", 443);
+    let ipv4_icmp = v4("1.2.3.4", 0);
+    let ipv6_icmp = v6("2001:db8::1", 0);
     let unreachable = ExpectedEndpoint::Drop {
         reason: "bypass_unreachable",
     };
     let rows = [
         (FilterAction::Bypass, L4Proto::Tcp, ipv4, unreachable),
         (FilterAction::Bypass, L4Proto::Udp, ipv4, unreachable),
+        (FilterAction::Bypass, L4Proto::Icmp, ipv4_icmp, unreachable),
         (FilterAction::Bypass, L4Proto::Tcp, ipv6, ExpectedEndpoint::Bypass),
+        (FilterAction::Bypass, L4Proto::Icmp, ipv6_icmp, ExpectedEndpoint::Bypass),
         (FilterAction::Proxy, L4Proto::Tcp, ipv4, ExpectedEndpoint::Proxy),
     ];
     for (action, l4, dst, expected) in rows {

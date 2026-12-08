@@ -122,12 +122,12 @@ no name, so a domain rule never matches it. The [cascade](#the-cascade) then giv
 5.2.7.1](https://www.rfc-editor.org/rfc/rfc1812#section-5.2.7.1) for ICMP and
 [RFC 4443, section 3.1](https://www.rfc-editor.org/rfc/rfc4443#section-3.1) for ICMPv6:
 
-| Decision                                                  | Answer to an ICMP query (type/code)                                       | Answer to an ICMPv6 query (type/code)                                                     |
-| --------------------------------------------------------- | ------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
-| `Block`                                                   | Destination Unreachable, Communication Administratively Prohibited (3/13) | Destination Unreachable, Communication with destination administratively prohibited (1/1) |
-| `Proxy`                                                   | Destination Unreachable, Protocol Unreachable (3/2)                       | Destination Unreachable, No route to destination (1/0)                                    |
-| `Bypass` to an IPv6 address, and the upstream has no IPv6 | Does not occur                                                            | Destination Unreachable, No route to destination (1/0)                                    |
-| `Bypass`                                                  | The destination's reply or a router's error, through `BypassPinger`       | The destination's reply or a router's error, through `BypassPinger`                       |
+| Decision                                                          | Answer to an ICMP query (type/code)                                       | Answer to an ICMPv6 query (type/code)                                                     |
+| ----------------------------------------------------------------- | ------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
+| `Block`                                                           | Destination Unreachable, Communication Administratively Prohibited (3/13) | Destination Unreachable, Communication with destination administratively prohibited (1/1) |
+| `Proxy`                                                           | Destination Unreachable, Protocol Unreachable (3/2)                       | Destination Unreachable, No route to destination (1/0)                                    |
+| `Bypass`, and the upstream has no interface of the query's family | Destination Unreachable, Net Unreachable (3/0)                            | Destination Unreachable, No route to destination (1/0)                                    |
+| `Bypass`                                                          | The destination's reply or a router's error, through `BypassPinger`       | The destination's reply or a router's error, through `BypassPinger`                       |
 
 A rule block is a refusal: Hole could carry the query and a rule says it will not, which is what Administratively
 Prohibited reports. A proxied query is an inability: no plugin carries ICMP, so the tunnel cannot. That is reported as
@@ -143,7 +143,8 @@ address on the TUN's subnet that the host does not hold. The host's own addresse
 error from the router that sent it.
 
 `BypassPinger` sends a bypassed query out of the upstream interface for real, on one raw ICMP and one raw ICMPv6
-socket, each opened by the first query of its family. Each socket is pinned to the interface (`IP_UNICAST_IF` and
+socket, each opened by the first query of its family. Each socket is pinned to its family's interface in
+`BypassUpstream`, the one TCP and UDP `Bypass` leave by (`IP_UNICAST_IF` and
 `IPV6_UNICAST_IF` on Windows, `IP_BOUND_IF` and `IPV6_BOUND_IF` on macOS), and the kernel picks the source address. On
 Windows the socket is bound to the unspecified address, since a raw socket there receives nothing until it is bound. The
 pinger takes only what the kernel reports arrived on the upstream interface (`IP_PKTINFO` and `IPV6_PKTINFO` on

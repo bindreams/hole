@@ -553,6 +553,35 @@ async fn icmp_bypass_v6_without_upstream_v6_is_refused_no_route() {
 }
 
 #[skuld::test]
+async fn icmp_bypass_v4_without_upstream_v4_is_refused_no_route() {
+    let dst = ip("198.51.100.1");
+    let mut w = wire(
+        Slots {
+            bypass_reach: BypassUpstream {
+                ipv4_index: None,
+                ipv6_index: Some(2),
+            },
+            ..Slots::default()
+        },
+        rules(&[("198.51.100.0/24", MatchType::Subnet, FilterAction::Bypass)]),
+    );
+
+    let answer = w.router.route_icmp_query(echo(dst)).await;
+
+    assert_eq!(answer, IcmpAnswer::Refused(Refusal::NoRoute));
+    assert_eq!(
+        w.drained_drops(),
+        vec![Dropped::BypassUnreachable {
+            rule_index: 0,
+            dst: SocketAddr::new(dst, 0),
+            l4: "icmp",
+        }]
+    );
+    assert_eq!(w.asked_pinger(), vec![]);
+    w.assert_no_slot_served();
+}
+
+#[skuld::test]
 async fn icmp_matches_ip_rules_not_domain_rules() {
     // A query carries no name, so the later domain rules, which would win if they matched, never do. Each would
     // match a TCP flow sniffed to the name.

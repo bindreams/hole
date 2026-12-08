@@ -17,6 +17,11 @@ const DST_V4: IpAddr = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 7));
 const DST_V6: IpAddr = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 2, 0, 0, 0, 7));
 const ROUTER_V4: IpAddr = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1));
 const ROUTER_V6: IpAddr = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 3, 0, 0, 0, 1));
+/// For a pinger whose sockets a test puts in place itself: nothing opens on these interfaces.
+const ANY_UPSTREAM: BypassUpstream = BypassUpstream {
+    ipv4_index: Some(0),
+    ipv6_index: Some(0),
+};
 
 /// An echo request (ICMP, or ICMPv6 when `dst` is IPv6) from the host.
 fn echo(dst: IpAddr, ident: u16, seq: u16, payload: &[u8]) -> IcmpQuery {
@@ -521,7 +526,7 @@ fn current_thread() -> tokio::runtime::Runtime {
 fn a_failed_send_ends_only_its_own_query() {
     current_thread().block_on(async {
         let cancel = CancellationToken::new();
-        let pinger = BypassPinger::new(0, cancel.clone());
+        let pinger = BypassPinger::new(ANY_UPSTREAM, cancel.clone());
         // A UDP socket refuses to send to port 0, where a raw socket's sends are addressed: every send on it fails.
         let raw = stand_in(true, 0, pinger.cancel.child_token());
         let reader = tokio::spawn(read(raw.clone()));
@@ -608,7 +613,7 @@ fn cancellation_ends_a_query_as_cancelled() {
         assert_eq!(reason(&ended), Some(PingerError::Cancelled), "in flight");
         reader.await.expect("the reader stops");
 
-        let pinger = BypassPinger::new(0, cancel.clone());
+        let pinger = BypassPinger::new(ANY_UPSTREAM, cancel.clone());
         let refused = pinger
             .send(&echo(DST_V4, 1, 2, b"late"))
             .err()

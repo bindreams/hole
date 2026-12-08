@@ -216,7 +216,7 @@ impl Dispatcher {
         let proxy_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), local_port);
         let proxy = Socks5Endpoint::new(proxy_addr, plugin_name, plugin_supports_udp);
         // Its socket readers stop with the dispatcher.
-        let pinger = BypassPinger::new(bypass.ipv4_index.unwrap_or_default(), subsystem_cancel.child_token());
+        let pinger = BypassPinger::new(bypass, subsystem_cancel.child_token());
         let drops = LoggingDropSink::new();
         let router = Arc::new(HoleRouter::with_local_dns(
             proxy,

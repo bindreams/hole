@@ -1,4 +1,4 @@
-//! [`BypassPinger`]: a host's ICMP query sent for real out of the upstream interface, over raw ICMP sockets.
+//! [`BypassPinger`]: a host's ICMP query sent for real out of its family's upstream interface, over raw ICMP sockets.
 
 use std::collections::HashMap;
 use std::io;
@@ -14,6 +14,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::engine::parse::ipv6_chain_of_prefix;
 use crate::engine::{Correlation, IcmpAnswer, IcmpQuery, QueryKind, RemoteError};
+use crate::gateway::BypassUpstream;
 use crate::net::{bind_to_interface_v4, bind_to_interface_v6};
 
 #[cfg(target_os = "macos")]
@@ -56,14 +57,14 @@ impl PingerError {
     }
 }
 
-/// Sends a host's ICMP queries out of one upstream interface and returns the remote's answers.
+/// Sends a host's ICMP queries out of the upstream interface of their family and returns the remote's answers.
 ///
-/// One raw ICMP and one raw ICMPv6 socket, each opened by the first query of its family and again after its reader
+/// One raw ICMP and one raw ICMPv6 socket, each bound to its family's interface and opened by the first query of its family and again after its reader
 /// stops. Raw sockets need root or an administrator; an open failure fails that query only. Each in-flight query
 /// leaves with an identifier (or, for node information, a nonce) of the pinger's own, so two hosts' queries with the
 /// same correlation never take each other's replies; the host's own is restored on the answer.
 pub struct BypassPinger {
-    iface_index: u32,
+    upstream: BypassUpstream,
     /// Stops the readers: fires with the caller's token, or when the pinger is dropped.
     cancel: CancellationToken,
     _stop_readers: DropGuard,
@@ -72,11 +73,12 @@ pub struct BypassPinger {
 }
 
 impl BypassPinger {
-    /// A pinger sending out of the interface `iface_index`. Opens nothing until the first query.
-    pub fn new(iface_index: u32, cancel: CancellationToken) -> Self {
+    /// A pinger sending each family's queries out of that family's interface in `upstream`. Opens nothing until the
+    /// first query.
+    pub fn new(upstream: BypassUpstream, cancel: CancellationToken) -> Self {
         let cancel = cancel.child_token();
         Self {
-            iface_index,
+            upstream,
             _stop_readers: cancel.clone().drop_guard(),
             cancel,
             v4: Mutex::new(None),
@@ -88,6 +90,8 @@ impl BypassPinger {
     /// on the path sent about it. [`IcmpAnswer::Silence`] when neither arrives within [`QUERY_FAILURE_BOUND`], when the
     /// socket's send buffer is full, or when the router's error is one the host cannot be told. `Err` when the socket
     /// cannot be opened or sent on, when it stops receiving, and when the cancel token fires ([`PingerError`]).
+    ///
+    /// Precondition: `upstream` has an interface of `query.dst`'s family. The caller refuses a query it has none for.
     pub async fn forward(&self, query: &IcmpQuery) -> io::Result<IcmpAnswer> {
         let Some(pending) = self.send(query)? else {
             return Ok(IcmpAnswer::Silence);
@@ -102,7 +106,11 @@ impl BypassPinger {
         }
         let v6 = query.dst.is_ipv6();
         let (raw, registration) = register_in(&mut lock(if v6 { &self.v6 } else { &self.v4 }), query, || {
-            let raw = Arc::new(RawSocket::open(self.iface_index, v6, self.cancel.child_token())?);
+            let iface_index = self
+                .upstream
+                .interface_for(query.dst)
+                .expect("the caller refuses a query whose family has no upstream interface");
+            let raw = Arc::new(RawSocket::open(iface_index, v6, self.cancel.child_token())?);
             tokio::spawn(read(raw.clone()));
             Ok(raw)
         })?;

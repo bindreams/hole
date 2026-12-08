@@ -29,6 +29,7 @@ use super::BypassPinger;
 use crate::device::{Assigned, Device, TunName};
 use crate::engine::icmp::{build_icmp_error, build_reply, classify_icmp, IcmpInbound};
 use crate::engine::{IcmpAnswer, IcmpQuery, QueryKind, RemoteError};
+use crate::gateway::BypassUpstream;
 use crate::routing::split_prefixes;
 use crate::test_utils::OwnedRoute;
 use crate::{GLOBAL_NET_STATE, TUN};
@@ -225,8 +226,9 @@ fn engage_cover_naming_another_tun(rt: &tokio::runtime::Runtime, what: &'static 
     (cover, escape, permitted_tun, remove)
 }
 
-/// Opens a TUN routing `behind.prefix`, holds what `engage` returns, and binds a pinger to the TUN as its upstream.
-/// The test reads each query the pinger sends off the TUN and writes the network's answer back in: an echo reply from
+/// Opens a TUN routing `behind.prefix`, holds what `engage` returns, and makes the TUN the pinger's upstream for
+/// `behind`'s family and the real upstream for the other, so a query sent by the other family's interface misses the
+/// TUN. The test reads each query the pinger sends off the TUN and writes the network's answer back in: an echo reply from
 /// the peer, then for a second query a Time Exceeded from the router embedding it.
 ///
 /// The reply completing the query shows the pinger read the upstream TUN as the reply's arrival interface. A decoy on
@@ -235,6 +237,9 @@ fn engage_cover_naming_another_tun(rt: &tokio::runtime::Runtime, what: &'static 
 /// `only_what_arrives_on_the_upstream_interface_reaches_the_queries` and `the_arrival_interface_is_read_from_the_kernel`.
 fn through_a_tun_standing_in_for_the_upstream<G>(behind: &Behind, engage: impl FnOnce(&tokio::runtime::Runtime) -> G) {
     let rt = runtime();
+    let elsewhere = crate::gateway::get_default_gateway_info()
+        .expect("HARNESS: the default gateway")
+        .interface_index;
     let _remove = RemoveAdapter("pinger-reply-tun");
     // Both families, as the bridge's TUN, holding `BEHIND_V4.source` and `BEHIND_V6.source`. `Device::build` creates
     // both addresses non-tentative, so the kernel can source a query from them as soon as it returns.
@@ -245,8 +250,18 @@ fn through_a_tun_standing_in_for_the_upstream<G>(behind: &Behind, engage: impl F
         .unwrap_or_else(|e| panic!("HARNESS: the index of {alias}: {e}"));
     let held = engage(&rt);
 
+    let upstream = match behind.peer {
+        IpAddr::V4(_) => BypassUpstream {
+            ipv4_index: Some(iface_index),
+            ipv6_index: Some(elsewhere),
+        },
+        IpAddr::V6(_) => BypassUpstream {
+            ipv4_index: Some(elsewhere),
+            ipv6_index: Some(iface_index),
+        },
+    };
     let cancel = CancellationToken::new();
-    let pinger = BypassPinger::new(iface_index, cancel.clone());
+    let pinger = BypassPinger::new(upstream, cancel.clone());
     rt.block_on(async {
         let query = echo(behind.peer, 1, &rand::random::<[u8; 16]>());
         let (answer, ()) = tokio::join!(pinger.forward(&query), async {
@@ -396,7 +411,13 @@ fn windows_leaves_by_the_upstream_nic(engage_cover: bool) {
     });
 
     let cancel = CancellationToken::new();
-    let pinger = BypassPinger::new(gateway.interface_index, cancel.clone());
+    let pinger = BypassPinger::new(
+        BypassUpstream {
+            ipv4_index: Some(gateway.interface_index),
+            ipv6_index: None,
+        },
+        cancel.clone(),
+    );
     let (probe, tail) = (nonce(), nonce());
     let dir = tempfile::tempdir().expect("HARNESS: tempdir for the capture");
     let mut sent = None;
@@ -508,7 +529,13 @@ fn bypass_query_leaves_by_the_upstream_interface() {
     });
 
     let cancel = CancellationToken::new();
-    let pinger = BypassPinger::new(gateway.interface_index, cancel.clone());
+    let pinger = BypassPinger::new(
+        BypassUpstream {
+            ipv4_index: Some(gateway.interface_index),
+            ipv6_index: None,
+        },
+        cancel.clone(),
+    );
     let probe = rand::random::<[u8; 16]>();
     let sent = rt.block_on(async {
         pinger
