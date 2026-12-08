@@ -138,6 +138,7 @@ impl Device {
         let tun_config = build_tun_configuration(&config);
 
         let tun = tun::create_as_async(&tun_config).map_err(|e| DeviceError::TunOpen(std::io::Error::other(e)))?;
+        close_on_exec(&tun).map_err(DeviceError::TunOpen)?;
 
         // Nothing is verified after the open (see the module doc on
         // `identity`). The LUID comes from the concrete device this call just
@@ -250,6 +251,33 @@ fn build_tun_configuration(config: &DeviceConfig) -> tun::Configuration {
     tun_config.platform_config(|pc| pc.device_guid(identity::HOLE_ADAPTER_GUID));
 
     tun_config
+}
+
+/// Keeps `tun`'s descriptor out of every child spawned after it opens. A child
+/// holding it keeps the utun, and with it every route through the utun, alive
+/// after the bridge is gone. macOS has no `SOCK_CLOEXEC`, so a fork between
+/// the open and this call still inherits it.
+#[cfg(target_os = "macos")]
+fn close_on_exec(tun: &AsyncDevice) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let fd = AsRawFd::as_raw_fd(&**tun);
+    // SAFETY: `fd` is the open descriptor `tun` owns for the whole call;
+    // F_GETFD/F_SETFD read and set only its descriptor flags.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    if flags < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: as above.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Nothing to do: this change makes no claim about a wintun handle.
+#[cfg(target_os = "windows")]
+fn close_on_exec(_tun: &AsyncDevice) -> std::io::Result<()> {
+    Ok(())
 }
 
 fn v4_mask(prefix_len: u8) -> [u8; 4] {
