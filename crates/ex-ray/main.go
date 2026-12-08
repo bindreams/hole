@@ -5,6 +5,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"net"
@@ -14,6 +15,7 @@ import (
 	"syscall"
 
 	core "github.com/v2fly/v2ray-core/v5"
+	"github.com/v2fly/v2ray-core/v5/transport/internet/tls"
 )
 
 // VERSION is the string `-version` prints. It is "ex-ray" unless a build
@@ -159,18 +161,20 @@ func parseOptsIntoFlags() error {
 	return nil
 }
 
-// buildV2Ray generates the v2ray-core config and constructs the instance.
+// buildV2Ray generates the v2ray-core config and constructs the instance,
+// returning it with generateConfig's client TLS config (nil for a server or
+// plaintext client).
 // parseOptsIntoFlags must have run first.
-func buildV2Ray() (core.Server, error) {
-	config, err := generateConfig()
+func buildV2Ray() (core.Server, *tls.Config, error) {
+	config, clientTLS, err := generateConfig()
 	if err != nil {
-		return nil, newError("failed to parse config").Base(err)
+		return nil, nil, newError("failed to parse config").Base(err)
 	}
 	instance, err := core.New(config)
 	if err != nil {
-		return nil, newError("failed to create v2ray instance").Base(err)
+		return nil, nil, newError("failed to create v2ray instance").Base(err)
 	}
-	return instance, nil
+	return instance, clientTLS, nil
 }
 
 // listenerNetwork reports the transport of the inbound listener ex-ray binds,
@@ -199,6 +203,30 @@ func printVersion() {
 	fmt.Println("ex-ray", VERSION)
 	fmt.Println("Go version", runtime.Version())
 	fmt.Println("Yet another SIP003 plugin for shadowsocks")
+}
+
+// lookupUnlessStopped runs lookup, returning early with stopped set when a signal
+// arrives on stop first.
+func lookupUnlessStopped(lookup func() error, stop <-chan os.Signal) (stopped bool, err error) {
+	done := make(chan error, 1)
+	go func() { done <- lookup() }()
+	select {
+	case <-stop:
+		return true, nil
+	case err := <-done:
+		return resultAfterLookup(err, stop)
+	}
+}
+
+// resultAfterLookup is lookupUnlessStopped's result once lookup returned err: a
+// signal already pending on stop still counts as a stop.
+func resultAfterLookup(err error, stop <-chan os.Signal) (stopped bool, _ error) {
+	select {
+	case <-stop:
+		return true, nil
+	default:
+		return false, err
+	}
 }
 
 func main() {
@@ -239,7 +267,7 @@ func main() {
 	// The transport the inbound listener binds, reported as the sitrep transports.
 	network := listenerNetwork()
 
-	server, err := buildV2Ray()
+	server, clientTLS, err := buildV2Ray()
 	if err != nil {
 		failFatal(err)
 	}
@@ -272,6 +300,30 @@ func main() {
 			logWarn(err.Error())
 		}
 	}()
+
+	// The first ECH lookup, the only one a dial waits on. It reaches the resolver
+	// directly, outside the tunnel, unless a lockdown cover blocks it (#753).
+	if clientTLS != nil {
+		stopped, err := lookupUnlessStopped(func() error { return tls.PrefetchECH(clientTLS) }, osSignals)
+		if stopped {
+			logInfo("stopped during the startup ECH lookup")
+			return
+		}
+		if err != nil {
+			logWarn("ECH lookup failed:", err.Error())
+			if clientTLS.RequireEch {
+				if errors.Is(err, tls.ErrECHLookupNameNotADomain) {
+					failFatal(errors.New("ech=always needs the server name (host) to be a domain"))
+				}
+				const detail = "could not obtain the ECH config required by ech=always"
+				// A failed lookup is not a config error, so it exits as a Start failure does.
+				emitFatal(detail, nil)
+				logFatal(detail)
+				os.Exit(1)
+			}
+			logWarn("dialing without ECH until a later lookup succeeds")
+		}
+	}
 
 	// Start is synchronous through the listener bind, so the listener is accepting
 	// once it returns nil. listenAddr refuses port 0, so the requested port is the

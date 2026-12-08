@@ -7,12 +7,15 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
+	"math"
 	"net/http"
 	"sync"
 	"time"
 
 	"github.com/miekg/dns"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/v2fly/v2ray-core/v5/common/net"
 	"github.com/v2fly/v2ray-core/v5/transport/internet"
@@ -51,13 +54,48 @@ func ApplyECH(c *Config, config *tls.Config) error {
 		}
 	}
 
-	// An empty record is unobtainable, not a usable config: leave the list empty
+	// No config (the domain publishes none, or an empty one): leave the list empty
 	// so the dial-path require-ECH gate fires instead of handshaking ECH-less.
 	if len(ECHConfig) == 0 {
-		return newError("empty ECH config")
+		return newError("no ECH config available")
 	}
 
 	config.EncryptedClientHelloConfigList = ECHConfig
+	return nil
+}
+
+// ErrECHLookupNameNotADomain is PrefetchECH's error under ech=always when the
+// configured lookup name is not a domain: a config error, unlike a failed lookup.
+var ErrECHLookupNameNotADomain = errors.New("the ECH lookup name (the ECH query domain, else the server name) is not a domain, so ech=always cannot look up an ECH config")
+
+// PrefetchECH makes the first ECH lookup for c, the only one a dial waits on, so
+// it runs before the tunnel's routes exist. Under ech=always an answer with no
+// config is an error too, as is a configured name that is not a domain
+// (ErrECHLookupNameNotADomain): no dial could succeed. A no-op unless c looks up
+// ECH over DoH for a domain.
+func PrefetchECH(c *Config) error {
+	if len(c.EchConfig) > 0 || c.Ech_DOHserver == "" {
+		return nil
+	}
+	domain := echCacheDomain(c.EchQueryDomain, c.parseServerName())
+	if domain == "" {
+		// With no name configured, each dial takes it from its destination, unknown here.
+		if c.RequireEch && (c.EchQueryDomain != "" || c.parseServerName() != "") {
+			return ErrECHLookupNameNotADomain
+		}
+		return nil
+	}
+	// Its own client, so refreshes on dohClient dial through the routes, never over
+	// this connection.
+	client := newDoHClient()
+	defer client.CloseIdleConnections()
+	res := <-startLookup(domain, c.Ech_DOHserver, client)
+	if res.Err != nil {
+		return res.Err
+	}
+	if config := res.Val.([]byte); c.RequireEch && len(config) == 0 {
+		return newError("the server's domain publishes no ECH config, which ech=always requires")
+	}
 	return nil
 }
 
@@ -66,8 +104,9 @@ func ApplyECH(c *Config, config *tls.Config) error {
 // best-effort. serverName is the resolved config.ServerName the rejected dial
 // used, so the write keys identically to a future ApplyECH lookup. No-op on empty
 // configs. retry_configs with no keyable domain (IP SNI, no EchQueryDomain) leaves
-// a debug breadcrumb and writes nothing. Keeps an un-expired entry's expiry so a
-// fresh DoH TTL is not clobbered.
+// a debug breadcrumb and writes nothing. Only an entry holding a config is
+// updated, one due for refresh included since it is still served, and it keeps
+// its refresh point: only the DNS record's TTL sets it.
 func RefreshECHCache(c *Config, serverName string, retryConfigs []byte) {
 	if len(retryConfigs) == 0 {
 		return
@@ -84,111 +123,221 @@ func RefreshECHCache(c *Config, serverName string, retryConfigs []byte) {
 
 	mutex.Lock()
 	defer mutex.Unlock()
-	rec := dnsCache[domain]
-	rec.record = retryConfigs
-	if !rec.expire.After(time.Now()) {
-		rec.expire = time.Now().Add(600 * time.Second)
+	rec, found := dnsCache[domain]
+	if !found || len(rec.record) == 0 {
+		return
 	}
+	rec.record = retryConfigs
 	dnsCache[domain] = rec
 }
 
+// record is a cached echAnswer; an empty record means the domain publishes no
+// ECH config. It is served until a later lookup replaces it. The TTL sets only
+// refresh (half the TTL, RFC 2131's T1), from which a dial starts a new lookup. A
+// failed first lookup leaves a marker: empty, with a zero refresh point.
 type record struct {
-	record []byte
-	expire time.Time
+	record  []byte
+	refresh time.Time
 }
 
 var (
 	dnsCache = make(map[string]record)
 	mutex    sync.RWMutex
+
+	// echLookups makes concurrent dials for one domain share a DoH lookup.
+	echLookups singleflight.Group
+
+	// dohClient is shared so queries reuse its connections.
+	dohClient = newDoHClient()
 )
 
-func QueryRecord(domain string, server string) ([]byte, error) {
-	mutex.Lock()
-	rec, found := dnsCache[domain]
-	if found && rec.expire.After(time.Now()) {
-		mutex.Unlock()
-		return rec.record, nil
+// newDoHClient builds a DoH client. The timeout bounds a resolver that never
+// answers.
+func newDoHClient() *http.Client {
+	return &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			IdleConnTimeout:   90 * time.Second,
+			ForceAttemptHTTP2: true,
+			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				dest, err := net.ParseDestination(network + ":" + addr)
+				if err != nil {
+					return nil, err
+				}
+				return internet.DialSystem(ctx, dest, nil)
+			},
+		},
 	}
-	mutex.Unlock()
-
-	newError("Trying to query ECH config for domain: ", domain, " with ECH server: ", server).AtDebug().WriteToLog()
-	record, ttl, err := dohQuery(server, domain)
-	if err != nil {
-		return []byte{}, err
-	}
-
-	if ttl < 600 {
-		ttl = 600
-	}
-
-	mutex.Lock()
-	defer mutex.Unlock()
-	rec.record = record
-	rec.expire = time.Now().Add(time.Second * time.Duration(ttl))
-	dnsCache[domain] = rec
-	return record, nil
 }
 
-func dohQuery(server string, domain string) ([]byte, uint32, error) {
+type lookupResult = singleflight.Result
+
+func cachedEntry(domain string) (record, bool) {
+	mutex.RLock()
+	defer mutex.RUnlock()
+	rec, found := dnsCache[domain]
+	return rec, found
+}
+
+// QueryRecord returns domain's ECH config, empty when it publishes none. With a
+// cache entry it returns at once, starting a background lookup once the entry is
+// due for refresh, so a dial never waits on a lookup routed through the tunnel.
+// Only the first lookup is waited on, and its failure is returned.
+func QueryRecord(domain string, server string) ([]byte, error) {
+	if rec, found := cachedEntry(domain); found {
+		if !time.Now().Before(rec.refresh) {
+			startLookup(domain, server, dohClient)
+		}
+		return rec.record, nil
+	}
+	res := <-startLookup(domain, server, dohClient)
+	if res.Err != nil {
+		return nil, res.Err
+	}
+	return res.Val.([]byte), nil
+}
+
+// startLookup starts a DoH lookup for domain, or joins the one in flight, and
+// caches its answer until a later lookup replaces it, due for refresh at half the
+// answer's TTL. A failure keeps the last answer, or leaves a marker when there is none.
+func startLookup(domain string, server string, client *http.Client) <-chan lookupResult {
+	return echLookups.DoChan(domain, func() (interface{}, error) {
+		if rec, found := cachedEntry(domain); found && time.Now().Before(rec.refresh) {
+			return rec.record, nil
+		}
+		newError("Trying to query ECH config for domain: ", domain, " with ECH server: ", server).AtDebug().WriteToLog()
+		answer, err := dohQuery(client, server, domain)
+		now := time.Now()
+		mutex.Lock()
+		defer mutex.Unlock()
+		if err != nil {
+			if _, found := dnsCache[domain]; !found {
+				dnsCache[domain] = record{}
+			}
+			return nil, err
+		}
+		dnsCache[domain] = record{record: answer.config, refresh: now.Add(answer.ttl / 2)}
+		return answer.config, nil
+	})
+}
+
+// echAnswer is what a DoH answer says about a domain's ECH config: the config, or
+// none (empty config), and how long that holds.
+type echAnswer struct {
+	config []byte
+	ttl    time.Duration
+}
+
+func dohQuery(client *http.Client, server string, domain string) (echAnswer, error) {
 	m := new(dns.Msg)
 	m.SetQuestion(dns.Fqdn(domain), dns.TypeHTTPS)
 	m.Id = 0
 	msg, err := m.Pack()
 	if err != nil {
-		return []byte{}, 0, err
-	}
-	tr := &http.Transport{
-		IdleConnTimeout:   90 * time.Second,
-		ForceAttemptHTTP2: true,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			dest, err := net.ParseDestination(network + ":" + addr)
-			if err != nil {
-				return nil, err
-			}
-			conn, err := internet.DialSystem(ctx, dest, nil)
-			if err != nil {
-				return nil, err
-			}
-			return conn, nil
-		},
-	}
-	client := &http.Client{
-		Timeout:   5 * time.Second,
-		Transport: tr,
+		return echAnswer{}, err
 	}
 	req, err := http.NewRequest("POST", server, bytes.NewReader(msg))
 	if err != nil {
-		return []byte{}, 0, err
+		return echAnswer{}, err
 	}
 	req.Header.Set("Content-Type", "application/dns-message")
 	resp, err := client.Do(req)
 	if err != nil {
-		return []byte{}, 0, err
+		return echAnswer{}, err
 	}
 	defer resp.Body.Close()
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return []byte{}, 0, err
+		return echAnswer{}, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return []byte{}, 0, newError("query failed with response code:", resp.StatusCode)
+		return echAnswer{}, newError("query failed with response code:", resp.StatusCode)
 	}
 	respMsg := new(dns.Msg)
-	err = respMsg.Unpack(respBody)
-	if err != nil {
-		return []byte{}, 0, err
+	if err := respMsg.Unpack(respBody); err != nil {
+		return echAnswer{}, err
 	}
-	if len(respMsg.Answer) > 0 {
-		for _, answer := range respMsg.Answer {
-			if https, ok := answer.(*dns.HTTPS); ok && https.Hdr.Name == dns.Fqdn(domain) {
-				for _, v := range https.Value {
-					if echConfig, ok := v.(*dns.SVCBECHConfig); ok {
-						newError(context.Background(), "Get ECH config:", echConfig.String(), " TTL:", respMsg.Answer[0].Header().Ttl).AtDebug().WriteToLog()
-						return echConfig.ECH, answer.Header().Ttl, nil
-					}
-				}
+	answer, err := parseECHAnswer(respMsg, domain, server)
+	if err != nil {
+		return echAnswer{}, err
+	}
+	newError("ECH answer: config of ", len(answer.config), " bytes, TTL ", answer.ttl).AtDebug().WriteToLog()
+	return answer, nil
+}
+
+// parseECHAnswer reads an HTTPS-query response for domain. It follows CNAMEs, and
+// the TTL is the minimum over every record used. An AliasMode record at the end of
+// the chain makes the answer one without a config, whatever the ServiceMode records
+// beside it hold (RFC 9460 §2.4.2). With no HTTPS record at the end
+// of the chain, the TTL is the negative TTL of RFC 2308 §5, from the authority
+// SOA; with no SOA its TTL is 0, and a warning names server. A TTL with the high
+// bit set reads as 0 (RFC 2181 §8). Any Rcode other than NOERROR and NXDOMAIN is
+// a failed lookup, not an answer.
+func parseECHAnswer(msg *dns.Msg, domain string, server string) (echAnswer, error) {
+	if msg.Rcode != dns.RcodeSuccess && msg.Rcode != dns.RcodeNameError {
+		return echAnswer{}, newError("ECH query failed with rcode ", dns.RcodeToString[msg.Rcode])
+	}
+
+	name := dns.CanonicalName(domain)
+	ttl := uint32(math.MaxUint32)
+	visited := map[string]bool{}
+	for !visited[name] {
+		visited[name] = true
+		next := ""
+		for _, rr := range msg.Answer {
+			if cname, ok := rr.(*dns.CNAME); ok && dns.CanonicalName(cname.Hdr.Name) == name {
+				ttl = min(ttl, rrTTL(cname.Hdr.Ttl))
+				next = dns.CanonicalName(cname.Target)
+				break
+			}
+		}
+		if next == "" {
+			break
+		}
+		name = next
+	}
+
+	var best *dns.SVCBECHConfig
+	var bestPriority uint16
+	haveHTTPS, haveAlias := false, false
+	for _, rr := range msg.Answer {
+		https, ok := rr.(*dns.HTTPS)
+		if !ok || dns.CanonicalName(https.Hdr.Name) != name {
+			continue
+		}
+		haveHTTPS = true
+		ttl = min(ttl, rrTTL(https.Hdr.Ttl))
+		// An AliasMode record (priority 0) carries no ECH; its target is not followed.
+		if https.Priority == 0 {
+			haveAlias = true
+			continue
+		}
+		for _, v := range https.Value {
+			if ech, ok := v.(*dns.SVCBECHConfig); ok && (best == nil || https.Priority < bestPriority) {
+				best, bestPriority = ech, https.Priority
 			}
 		}
 	}
-	return []byte{}, 0, newError("no ech record found")
+	if best != nil && !haveAlias {
+		return echAnswer{config: best.ECH, ttl: time.Duration(ttl) * time.Second}, nil
+	}
+	if haveHTTPS {
+		return echAnswer{ttl: time.Duration(ttl) * time.Second}, nil
+	}
+
+	for _, rr := range msg.Ns {
+		if soa, ok := rr.(*dns.SOA); ok {
+			ttl = min(ttl, rrTTL(soa.Hdr.Ttl), rrTTL(soa.Minttl))
+			return echAnswer{ttl: time.Duration(ttl) * time.Second}, nil
+		}
+	}
+	newError("ECH resolver ", server, " sent a negative answer without an SOA, so it cannot be cached; every dial will query it again").AtWarning().WriteToLog()
+	return echAnswer{}, nil
+}
+
+func rrTTL(ttl uint32) uint32 {
+	if ttl&0x80000000 != 0 {
+		return 0
+	}
+	return ttl
 }

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -580,5 +581,126 @@ func TestListenAddrFatalDetailKeepsTheReason(t *testing.T) {
 				t.Errorf("exit code = %d, want 23", exitCode)
 			}
 		})
+	}
+}
+
+// The first ECH lookup runs before ready, while the host's routes do not exist
+// yet. Under ech=always its failure is fatal, since no dial could conceal the
+// server name; under ech=auto ex-ray reports ready and dials without ECH. Only a
+// lookup name that is not a domain is a config error (23); a failed lookup exits 1.
+func TestStartupECHLookupIsFatalOnlyUnderAlways(t *testing.T) {
+	cases := []struct {
+		desc, ech, host, want, wantDetail string
+		wantExit                          int
+	}{
+		{"always, unreachable resolver", "always", "example.com", "fatal", "could not obtain the ECH config required by ech=always", 1},
+		{"always, host not a domain", "always", "127.0.0.1", "fatal", "ech=always needs the server name (host) to be a domain", 23},
+		{"auto, unreachable resolver", "auto", "example.com", "ready", "", 0},
+	}
+	for _, c := range cases {
+		t.Run(c.desc, func(t *testing.T) {
+			for {
+				port := freeTCPPort(t)
+				_, terminal, exitCode := runExRaySubprocess(t, map[string]string{
+					"SS_REMOTE_HOST":    "example.com",
+					"SS_REMOTE_PORT":    "443",
+					"SS_LOCAL_HOST":     "127.0.0.1",
+					"SS_LOCAL_PORT":     port,
+					"SS_PLUGIN_OPTIONS": "tls;host=" + c.host + ";path=/;ech=" + c.ech + ";ech-doh=https://127.0.0.1:1/dns-query",
+				})
+				if terminal["event"] == "bind_conflict" {
+					errno, _ := terminal["errno"].(float64)
+					if isAddrInUse(int(errno)) {
+						continue
+					}
+					t.Fatalf("bind_conflict with errno %v, want the address-in-use code to retry, anything else is a real failure; terminal: %v", terminal["errno"], terminal)
+				}
+				if terminal["event"] != c.want {
+					t.Fatalf("terminal sitrep event = %v, want %q; terminal: %v", terminal["event"], c.want, terminal)
+				}
+				if c.want != "fatal" {
+					return
+				}
+				if detail := terminal["detail"]; detail != c.wantDetail {
+					t.Errorf("fatal detail = %q, want %q", detail, c.wantDetail)
+				}
+				if exitCode != c.wantExit {
+					t.Errorf("exit code = %d, want %d", exitCode, c.wantExit)
+				}
+				return
+			}
+		})
+	}
+}
+
+// A stop still pending when the lookup returns ends startup, so a process told to
+// stop during the lookup never reports ready.
+func TestResultAfterLookupCountsAPendingStop(t *testing.T) {
+	stop := make(chan os.Signal, 1)
+	stop <- os.Interrupt
+	stopped, err := resultAfterLookup(errors.New("lookup failed"), stop)
+	if !stopped || err != nil {
+		t.Fatalf("resultAfterLookup() = %v, %v; want true, nil", stopped, err)
+	}
+}
+
+// A stop ends startup without waiting for a blocked lookup, whether it was
+// already pending (a signal during server.Start) or arrives during the lookup.
+// synctest.Wait returns once every goroutine is blocked, so a call still waiting
+// on the lookup fails the assertion instead of hanging.
+func TestLookupUnlessStoppedDoesNotWaitForABlockedLookup(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		stopAtEntry bool
+	}{
+		{"stop pending at entry", true},
+		{"stop arrives while the lookup is blocked", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				stop := make(chan os.Signal, 1)
+				if tc.stopAtEntry {
+					stop <- os.Interrupt
+				}
+				release := make(chan struct{})
+				released := false
+				releaseLookup := func() {
+					if !released {
+						released = true
+						close(release)
+					}
+				}
+				t.Cleanup(releaseLookup)
+
+				result := make(chan bool, 1)
+				go func() {
+					stopped, _ := lookupUnlessStopped(func() error { <-release; return nil }, stop)
+					result <- stopped
+				}()
+				synctest.Wait()
+				if !tc.stopAtEntry {
+					stop <- os.Interrupt
+					synctest.Wait()
+				}
+
+				select {
+				case stopped := <-result:
+					if !stopped {
+						t.Fatal("a stop during a blocked lookup must end startup")
+					}
+				default:
+					t.Fatal("lookupUnlessStopped waited for a blocked lookup despite a stop")
+				}
+				releaseLookup()
+			})
+		})
+	}
+}
+
+func TestLookupUnlessStoppedReturnsTheLookupResult(t *testing.T) {
+	want := errors.New("lookup failed")
+	stopped, err := lookupUnlessStopped(func() error { return want }, make(chan os.Signal, 1))
+	if stopped || !errors.Is(err, want) {
+		t.Fatalf("lookupUnlessStopped() = %v, %v; want false, %v", stopped, err, want)
 	}
 }

@@ -19,10 +19,16 @@ Patched so ex-ray's TLS engine survives real-world ECH:
   transports) or `GetTLSConfigForUnsupportedClient` (engines that cannot do ECH: hysteria2, and the uTLS presets whose ClientHello cannot carry an ECH extension).
   `RequireEchSatisfied` aborts an `ech=always` dial that cannot obtain an ECH config, so the real SNI is never sent in
   cleartext. Server listeners keep calling bare `GetTLSConfig`.
+
 - **`retry_configs` recovery (RFC 9849).** On an `*tls.ECHRejectionError`, `DialClientWithECHRetry` retries once with the
   server-provided configs and refreshes the ECH cache through `RefreshECHCache`. It is wired for tcp, websocket, http, uTLS
   and the `transportcommon` transports (httpupgrade and request-assembly); quic does the same with its own
   `dialQUICWithECHRetry`. gRPC has no `security.Engine` seam, so it is not wired; hysteria2 cannot do ECH.
+
+- **ECH lookup cache.** `QueryRecord` keeps each DoH answer, a config or "none", for its TTL (the minimum over the
+  records it is made of, or RFC 2308's negative TTL when the domain has no HTTPS record), refreshes it in the background from half the TTL on, and keeps serving the last answer while refreshes
+  fail, so no dial waits on a lookup that has to travel through the tunnel. `PrefetchECH` makes the first lookup before
+  ex-ray reports ready.
 
 ### What guards the patches on a bump
 

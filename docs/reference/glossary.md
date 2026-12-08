@@ -76,6 +76,11 @@ kill switch
 lockdown
   See {term}`kill switch`: the name the tray menu uses.
 
+MGTS
+  Moscow City Telephone Network, a telephone and internet provider in Moscow, Russia. Russian providers carry the
+  state's {term}`TSPU` inspection equipment, so a connection through MGTS is subject to Russian censorship. See
+  [Moscow City Telephone Network](https://en.wikipedia.org/wiki/Moscow_City_Telephone_Network).
+
 Postern
   A self-hosted portal that runs Shadowsocks servers and gives each person you invite a ready-made client config. It is
   Hole's companion project. See [its documentation](https://postern.readthedocs.io).
@@ -123,6 +128,11 @@ TSPU
   address, protocol or content. See
   [TSPU: Russia's Decentralized Censorship System](https://doi.org/10.1145/3517745.3561461) and the
   [field reports](../knowledge-base/field-reports/index.md).
+
+TTL
+  Time to live: how long a DNS answer may be kept before it has to be looked up again. A "no such record" answer has one
+  too, the negative TTL. See [RFC 2308](https://www.rfc-editor.org/rfc/rfc2308) and
+  [How long ex-ray keeps an ECH config](../how-it-works/ech-and-doh.md#how-long-ex-ray-keeps-an-ech-config).
 
 tray
   Hole's icon in the Windows notification area or the macOS menu bar. Click it to open the {term}`dashboard`; right-click

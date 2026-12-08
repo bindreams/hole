@@ -358,19 +358,22 @@ func securitySettings(tlsConfig *tls.Config) proto.Message {
 // tests call it directly. With tls on it calls buildTLSConfig, which refuses
 // ech=always with an empty ech-doh; the form of ech-doh is checked by
 // parseURLOption. Error text never contains an option value.
-func generateConfig() (*core.Config, error) {
+//
+// In client mode with tls on it also returns the TLS config the dials use (for
+// websocket, the one inside the uTLS config); otherwise nil.
+func generateConfig() (*core.Config, *tls.Config, error) {
 	listenHost, listenPort, err := listenAddr()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	rport, err := net.PortFromString(*remotePort)
 	if err != nil {
-		return nil, newError("invalid remotePort: not a valid port")
+		return nil, nil, newError("invalid remotePort: not a valid port")
 	}
 	// freedom applies its destination-port override only `if server.Port != 0`, so
 	// port 0 would silently forward to a zero port.
 	if rport == 0 {
-		return nil, newError("invalid remotePort: must not be 0")
+		return nil, nil, newError("invalid remotePort: must not be 0")
 	}
 	// An empty or whitespace-only remoteAddr parses as an empty domain that
 	// core.New accepts, after which every dial to the upstream fails. The
@@ -382,17 +385,17 @@ func generateConfig() (*core.Config, error) {
 	remoteAddress := net.ParseAddress(*remoteAddr)
 	family := remoteAddress.Family()
 	if (family.IsDomain() && remoteAddress.Domain() == "") || (family.IsIP() && remoteAddress.IP().IsUnspecified()) {
-		return nil, newError("invalid remoteAddr: must not be empty or the unspecified address")
+		return nil, nil, newError("invalid remoteAddr: must not be empty or the unspecified address")
 	}
 	// Validated before the server/client split so both modes reject the same
 	// values; this also dominates the casts below for gosec G115.
 	muxU32, err := uint32Opt("mux", *mux)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	fwmarkU32, err := uint32Opt("fwmark", *fwmark)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	outboundProxy := serial.ToTypedMessage(&freedom.Config{
 		DestinationOverride: &freedom.DestinationOverride{
@@ -422,22 +425,22 @@ func generateConfig() (*core.Config, error) {
 		}
 		*tlsEnabled = true
 	default:
-		return nil, newError("unsupported mode (expected websocket or quic)")
+		return nil, nil, newError("unsupported mode (expected websocket or quic)")
 	}
 
 	// Checked after the mode switch, because quic sets *tlsEnabled. ech=always
 	// without tls would otherwise apply nothing and silently give a plaintext
 	// transport; auto and never make no such promise, so only always is checked.
 	if !slices.Contains(allowedEchModes, *echMode) {
-		return nil, newError(fmt.Sprintf("invalid ech mode (expected one of %s)", strings.Join(allowedEchModes, ", ")))
+		return nil, nil, newError(fmt.Sprintf("invalid ech mode (expected one of %s)", strings.Join(allowedEchModes, ", ")))
 	}
 	if *echMode == "always" && !*tlsEnabled {
-		return nil, newError("ech=always requires tls to be enabled")
+		return nil, nil, newError("ech=always requires tls to be enabled")
 	}
 	// Without tls, buildTLSConfig does not run, so a cert, certRaw or key would be
 	// silently ignored and ex-ray would report ready on a plaintext transport.
 	if !*tlsEnabled && (*cert != "" || *certRaw != "" || *key != "") {
-		return nil, newError("cert/certRaw/key require tls to be enabled")
+		return nil, nil, newError("cert/certRaw/key require tls to be enabled")
 	}
 	// A client-mode `key` is not rejected, unlike a cert without tls: it is read
 	// only in server mode, and real client options carry an unused `key=<path>`
@@ -452,7 +455,7 @@ func generateConfig() (*core.Config, error) {
 	}
 	keepAlive, err := tcpKeepAliveParams()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	// Client mode only -- server-mode streamConfig lands on the inbound, which
 	// would strip Go's keepalive from every accepted connection.
@@ -478,11 +481,13 @@ func generateConfig() (*core.Config, error) {
 
 		streamConfig.SocketSettings = socketConfig
 	}
+	var clientTLS *tls.Config
 	if *tlsEnabled {
 		tlsConfig, err := buildTLSConfig()
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
+		clientTLS = tlsConfig
 		sec := securitySettings(tlsConfig)
 		streamConfig.SecurityType = serial.GetMessageType(sec)
 		streamConfig.SecuritySettings = []*anypb.Any{serial.ToTypedMessage(sec)}
@@ -490,7 +495,7 @@ func generateConfig() (*core.Config, error) {
 
 	logCfg, err := logConfig(*logLevel)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	apps := []*anypb.Any{
 		serial.ToTypedMessage(&dispatcher.Config{}),
@@ -523,7 +528,7 @@ func generateConfig() (*core.Config, error) {
 				ProxySettings: outboundProxy,
 			}},
 			App: apps,
-		}, nil
+		}, nil, nil
 	}
 
 	senderConfig := proxyman.SenderConfig{StreamSettings: &streamConfig}
@@ -546,5 +551,5 @@ func generateConfig() (*core.Config, error) {
 			ProxySettings:  outboundProxy,
 		}},
 		App: apps,
-	}, nil
+	}, clientTLS, nil
 }

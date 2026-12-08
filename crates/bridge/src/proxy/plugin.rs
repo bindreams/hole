@@ -665,15 +665,16 @@ pub(crate) fn derive_ech_doh(
 /// against the vendored Go source by text.
 const EX_RAY_DEFAULT_HOST: &str = "cloudfront.com";
 
-/// Whether ex-ray's config build would REJECT this segment set outright: the plugin then exits before it dials
-/// anything, ECH-config fetch included. Mirrors `parseOptsIntoFlags` (options.go, main.go), `registerTCPKeepAlive`
-/// and `generateConfig` (config.go) and `core.New`, checking in ex-ray's own order. Returns the first rejecting key;
-/// among segments sharing a key the first wins, as `Args.Get` does.
+/// Whether ex-ray would refuse to start with this segment set, so it never reports ready or dials: its config build
+/// rejects it, or under ech=always its startup ECH lookup name is not a domain. Mirrors `parseOptsIntoFlags`
+/// (options.go, main.go), `registerTCPKeepAlive` and `generateConfig` (config.go), `core.New` and main.go's startup
+/// ECH lookup, checking in ex-ray's own order. Returns the first rejecting key; among segments sharing a key the first
+/// wins, as `Args.Get` does.
 ///
 /// Not modelled (reasons: the ECH-config reachability gate in docs/contributing/architecture/kill-switch.md):
 /// - `loglevel`: `inject_plugin_directives` always replaces it.
 /// - `cert`/`certRaw`/`key` content: needs file I/O; only presence without TLS is checked.
-/// - Whether a `server`-mode listener performs the ECH fetch at all.
+/// - Whether a `server`-mode listener fetches ECH configs while serving. Its startup makes no ECH lookup.
 fn ex_ray_fatal_config_error(
     segments: &[garter::OptionSegment<'_>],
     ech_doh: Option<&crate::dns::ech::EchDoh>,
@@ -850,7 +851,26 @@ fn ex_ray_fatal_config_error(
             return Some("mux");
         }
     }
+    // main.go's startup ECH lookup (`tls.PrefetchECH`), after `server.Start`: under ech=always a client's lookup
+    // name must be a domain when present. ex-ray sets no ECH query domain, so the name is the server name.
+    if ech == Some("always") && tls_enabled && !server_present {
+        let name = ex_ray_server_name(segments);
+        if !name.is_empty() && !v2ray_core_parses_as_a_domain(name) {
+            return Some("host");
+        }
+    }
     None
+}
+
+/// The TLS server name ex-ray's client resolves (`parseServerName`): `host`, else [`EX_RAY_DEFAULT_HOST`], with a
+/// leading [`V2RAY_CORE_EXP_8357_PREFIX`] stripped. An unstripped name can read as a domain (e.g.
+/// "experiment:8357203.0.113.5") while the stripped one ex-ray uses is an IP.
+fn ex_ray_server_name<'a>(segments: &'a [garter::OptionSegment<'_>]) -> &'a str {
+    let host = segments
+        .iter()
+        .find(|s| s.key == "host")
+        .map_or(EX_RAY_DEFAULT_HOST, ex_ray_flag_value);
+    host.strip_prefix(V2RAY_CORE_EXP_8357_PREFIX).unwrap_or(host)
 }
 
 /// The `ech-doh` value ex-ray will actually receive, reduced to just
@@ -942,15 +962,7 @@ fn ech_fetch_is_reachable(segments: &[garter::OptionSegment<'_>], ech_doh: Optio
     }
     let mode = segments.iter().find(|s| s.key == "mode").map(ex_ray_flag_value);
     let tls_enabled = segments.iter().any(|s| s.key == "tls") || mode == Some("quic");
-    let sni = segments
-        .iter()
-        .find(|s| s.key == "host")
-        .map_or(EX_RAY_DEFAULT_HOST, ex_ray_flag_value);
-    // `parseServerName` strips this prefix before `ApplyECH` ever sees the
-    // SNI — an unstripped `sni` here can read as a domain (e.g.
-    // "experiment:8357203.0.113.5") while the stripped value ex-ray
-    // actually uses ("203.0.113.5") is an IP, unreachable.
-    let sni = sni.strip_prefix(V2RAY_CORE_EXP_8357_PREFIX).unwrap_or(sni);
+    let sni = ex_ray_server_name(segments);
     // An absent `remoteAddr` falls back to Hole's own `SS_REMOTE_HOST` (env,
     // invisible here) — but is ALWAYS an IP literal in Hole's own spawn path
     // (`garter::binary::sip003_env` passes an already-resolved `SocketAddr`),
@@ -2720,6 +2732,41 @@ mod inject_tests {
         }
     }
 
+    // ex-ray's startup ECH lookup (main.go, after `server.Start`) refuses ech=always
+    // in a client whose lookup name, `host` with the exp8357 prefix stripped, is
+    // present but not a domain.
+    #[skuld::test]
+    fn ech_always_with_a_host_that_is_not_a_domain_is_fatal() {
+        let e = pinned("https://9.9.9.9/dns-query");
+        for (opts, want) in [
+            ("tls;ech=always;host=203.0.113.5", Some("host")),
+            ("tls;ech=always;host=[2001:db8::1]", Some("host")),
+            ("tls;ech=always;host= 203.0.113.5", Some("host")),
+            ("tls;ech=always;host= ", Some("host")),
+            ("tls;ech=always;host=experiment:8357203.0.113.5", Some("host")),
+            ("mode=quic;ech=always;host=203.0.113.5", Some("host")),
+            ("tls;ech=always;host=203.0.113.5;host=cdn.example", Some("host")),
+            // An empty name after the strip: each dial takes it from its destination.
+            ("tls;ech=always;host=experiment:8357", None),
+            ("tls;ech=always;host=cdn.example", None),
+            ("tls;ech=always", None),
+            ("tls;ech=auto;host=203.0.113.5", None),
+            ("tls;ech=never;host=203.0.113.5", None),
+            // A server builds no client TLS config, so makes no startup lookup.
+            ("server;tls;ech=always;host=203.0.113.5", None),
+            // core.New runs before the lookup.
+            ("tls;ech=always;host=203.0.113.5;mux=2000", Some("mux")),
+        ] {
+            let segments = garter::split_plugin_options(opts).unwrap();
+            assert_eq!(ex_ray_fatal_config_error(&segments, Some(&e)), want, "opts={opts:?}");
+        }
+        let out = warnings_for("ex-ray", Some("tls;ech=always;host=203.0.113.5"), Some(&e));
+        assert!(
+            out.contains("ex-ray will refuse to start") && out.contains("(host)"),
+            "expected the fatal-config warning naming `host`; got:\n{out}"
+        );
+    }
+
     // `parseStringOption(opts, "host", host, false)` rejects a present,
     // explicitly EMPTY `host=` at parse time — the whole plugin process
     // exits before it ever dials anything, regardless of what `remoteAddr`
@@ -2961,6 +3008,20 @@ mod inject_tests {
             "ex_ray_fatal_config_error's unconditional `ech` enum check no longer matches \
              main.go's `parseOptsIntoFlags` — if this call moved back inside a `tlsEnabled` \
              gate, the check must be re-gated too"
+        );
+
+        assert!(
+            main_source.contains("errors.Is(err, tls.ErrECHLookupNameNotADomain)")
+                && source.contains("tlsConfig := &tls.Config{ServerName: *host}")
+                && [source, main_source, include_str!("../../../ex-ray/options.go")]
+                    .iter()
+                    .all(|go| !go.contains(".EchQueryDomain")
+                        && !go.contains("EchQueryDomain:")
+                        && !go.contains(".EchConfig ")
+                        && !go.contains("EchConfig:")),
+            "ex_ray_fatal_config_error's ech=always lookup-name check no longer matches main.go's startup \
+             ECH lookup, or config.go sets an ECH lookup name or config of its own — update the check \
+             to the vendored source"
         );
 
         let ech_source = include_str!("../../../ex-ray/third_party/v2ray-core/transport/internet/tls/config.go");
