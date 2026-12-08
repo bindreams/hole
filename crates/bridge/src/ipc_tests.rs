@@ -330,7 +330,7 @@ impl Routing for MockRouting {
 
     fn default_interfaces(&self, _server_route: &GatewayInfo) -> tun_engine::gateway::DefaultInterfaces {
         tun_engine::gateway::DefaultInterfaces {
-            ipv4: Ok(1),
+            ipv4: Ok(Some(1)),
             ipv6: Ok(None),
         }
     }

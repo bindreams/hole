@@ -135,9 +135,9 @@ fn suppresses_reachability_probe(cover: CoverPresence, transient_pending: bool, 
 /// read never fails Start; it falls back to the interface of `server_route`, the route to the server, when that
 /// interface reaches the family (`ipv4_available`, `ipv6_available`), whatever the server's family. Otherwise, as for
 /// loopback under a loopback server, the family has no upstream and its Bypass flows are dropped. A default that was
-/// read and names no IPv6 interface leaves no IPv6 upstream.
+/// read and names no interface reaching its family leaves no upstream of that family.
 fn bypass_upstream(found: DefaultInterfaces, server_route: &GatewayInfo) -> BypassUpstream {
-    let ipv4_index = found.ipv4.map(Some).unwrap_or_else(|e| {
+    let ipv4_index = found.ipv4.unwrap_or_else(|e| {
         let fallback = server_route.ipv4_available.then_some(server_route.interface_index);
         warn!(
             error = &e as &dyn std::error::Error,

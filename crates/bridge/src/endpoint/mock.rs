@@ -12,6 +12,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use async_trait::async_trait;
 use tokio::sync::mpsc;
+use tun_engine::gateway::BypassUpstream;
 use tun_engine::{TcpFlow, UdpFlow};
 
 use super::Endpoint;
@@ -23,21 +24,16 @@ pub enum Served {
     Udp(SocketAddr),
 }
 
-/// The destination address families a [`MockEndpoint`] reports it reaches.
-#[derive(Debug, Clone, Copy)]
-pub struct Reach {
-    pub ipv4: bool,
-    pub ipv6: bool,
-}
-
-impl Reach {
-    pub const BOTH: Self = Self { ipv4: true, ipv6: true };
-}
+/// An upstream with an interface for each family: a [`MockEndpoint`] built with it reaches every destination.
+pub const BOTH_FAMILIES: BypassUpstream = BypassUpstream {
+    ipv4_index: Some(1),
+    ipv6_index: Some(2),
+};
 
 pub struct MockEndpoint {
     label: &'static str,
     supports_udp: bool,
-    reach: Reach,
+    reach: BypassUpstream,
     plugin_name: Option<&'static str>,
     served: mpsc::UnboundedSender<Served>,
 }
@@ -49,7 +45,11 @@ impl MockEndpoint {
     /// The channel is unbounded: a bounded one could park a `serve_*`
     /// call inside a router the test is still awaiting, turning a full
     /// queue into a hang.
-    pub fn new(label: &'static str, supports_udp: bool, reach: Reach) -> (Self, mpsc::UnboundedReceiver<Served>) {
+    pub fn new(
+        label: &'static str,
+        supports_udp: bool,
+        reach: BypassUpstream,
+    ) -> (Self, mpsc::UnboundedReceiver<Served>) {
         Self::build(label, supports_udp, reach, None)
     }
 
@@ -59,7 +59,7 @@ impl MockEndpoint {
     pub fn with_plugin(
         label: &'static str,
         supports_udp: bool,
-        reach: Reach,
+        reach: BypassUpstream,
         plugin_name: &'static str,
     ) -> (Self, mpsc::UnboundedReceiver<Served>) {
         Self::build(label, supports_udp, reach, Some(plugin_name))
@@ -68,7 +68,7 @@ impl MockEndpoint {
     fn build(
         label: &'static str,
         supports_udp: bool,
-        reach: Reach,
+        reach: BypassUpstream,
         plugin_name: Option<&'static str>,
     ) -> (Self, mpsc::UnboundedReceiver<Served>) {
         let (served, rx) = mpsc::unbounded_channel();
@@ -105,10 +105,7 @@ impl Endpoint for MockEndpoint {
     }
 
     fn supports_dst_family(&self, dst: IpAddr) -> bool {
-        match dst {
-            IpAddr::V4(_) => self.reach.ipv4,
-            IpAddr::V6(_) => self.reach.ipv6,
-        }
+        self.reach.interface_for(dst).is_some()
     }
 
     fn name(&self) -> &str {

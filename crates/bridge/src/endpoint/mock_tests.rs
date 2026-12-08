@@ -20,7 +20,7 @@ fn v4(s: &str, port: u16) -> SocketAddr {
 /// — a `UdpFlow` has no constructor reachable from here.
 #[skuld::test]
 async fn a_mock_endpoint_reports_what_it_served() {
-    let (endpoint, mut served) = MockEndpoint::new("mock", true, Reach::BOTH);
+    let (endpoint, mut served) = MockEndpoint::new("mock", true, BOTH_FAMILIES);
     let dst = v4("1.2.3.4", 443);
     let (mut flow, _to_handler, _from_handler) = TcpFlow::new(Arc::new(Semaphore::new(1)));
 
@@ -38,7 +38,7 @@ fn mock_capability_flags_are_stable() {
     // Pins the Endpoint::supports_* purity contract (see the trait doc).
     let to_ipv4 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
     let to_ipv6 = IpAddr::V6("2001:db8::1".parse().unwrap());
-    let (endpoint, _served) = MockEndpoint::new("tcp-only", false, Reach::BOTH);
+    let (endpoint, _served) = MockEndpoint::new("tcp-only", false, BOTH_FAMILIES);
     assert!(!endpoint.supports_udp());
     assert!(endpoint.supports_dst_family(to_ipv6));
     assert!(!endpoint.supports_udp());
@@ -46,9 +46,9 @@ fn mock_capability_flags_are_stable() {
     assert_eq!(endpoint.name(), "tcp-only");
     assert_eq!(endpoint.plugin_name(), None);
 
-    let v6_less_reach = Reach {
-        ipv4: true,
-        ipv6: false,
+    let v6_less_reach = BypassUpstream {
+        ipv4_index: Some(1),
+        ipv6_index: None,
     };
     let (v6_less, _served) = MockEndpoint::with_plugin("bypass", true, v6_less_reach, "v2ray-plugin");
     assert!(v6_less.supports_udp());

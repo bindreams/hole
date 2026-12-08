@@ -65,14 +65,15 @@ fn windows_default_interfaces_are_the_routing_tables_defaults() {
     };
 
     let found = default_interfaces(&unrelated);
+    // The two reads agree unless the host's default route changes between them.
+    let route = get_default_gateway_info().expect("HARNESS: every host this runs on has an IPv4 default route");
 
-    if let Ok(route) = get_default_gateway_info() {
-        assert_eq!(found.ipv4.as_ref().ok(), Some(&route.interface_index), "{found:?}");
-        assert!(
-            route.ipv4_available,
-            "the IPv4 default interface reaches IPv4: {route:?}"
-        );
-    }
+    let ipv4 = found.ipv4.as_ref().expect("HARNESS: the IPv4 default lookup failed");
+    assert_eq!(*ipv4, Some(route.interface_index), "{found:?}");
+    assert!(
+        route.ipv4_available,
+        "the IPv4 default interface reaches IPv4: {route:?}"
+    );
     match found.ipv6 {
         Ok(None) => {}
         Ok(Some(index)) => assert!(probe_ipv6(index), "IPv6 default #{index} fails the IPv6 probe"),
@@ -84,19 +85,30 @@ fn windows_default_interfaces_are_the_routing_tables_defaults() {
 #[cfg(target_os = "macos")]
 #[skuld::test]
 fn macos_default_interfaces_are_the_server_routes() {
-    let route = |ipv6_available| GatewayInfo {
+    let route = |ipv4_available, ipv6_available| GatewayInfo {
         gateway_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
         next_hop: NextHop::Via(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))),
         interface_name: "en7".into(),
         interface_index: 7,
-        ipv4_available: true,
+        ipv4_available,
         ipv6_available,
     };
 
-    let with_ipv6 = default_interfaces(&route(true));
-    assert_eq!((with_ipv6.ipv4.unwrap(), with_ipv6.ipv6.unwrap()), (7, Some(7)));
-    let without_ipv6 = default_interfaces(&route(false));
-    assert_eq!((without_ipv6.ipv4.unwrap(), without_ipv6.ipv6.unwrap()), (7, None));
+    // (reaches IPv4, reaches IPv6) -> (IPv4 default, IPv6 default)
+    let cases = [
+        ((true, true), (Some(7), Some(7))),
+        ((true, false), (Some(7), None)),
+        ((false, true), (None, Some(7))),
+        ((false, false), (None, None)),
+    ];
+    for ((ipv4_available, ipv6_available), expected) in cases {
+        let found = default_interfaces(&route(ipv4_available, ipv6_available));
+        assert_eq!(
+            (found.ipv4.unwrap(), found.ipv6.unwrap()),
+            expected,
+            "reaches IPv4: {ipv4_available}, IPv6: {ipv6_available}"
+        );
+    }
 }
 
 // tun_ipv6_available probes the TUN's OWN interface, not upstream =====================================================

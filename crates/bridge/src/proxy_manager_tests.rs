@@ -358,7 +358,7 @@ pub(crate) struct MockRouting {
     /// What `default_gateway` (the route to the server) and `default_route` return.
     server_route: GatewayInfo,
     /// What `default_interfaces` answers for IPv4: an interface index, or the error it fails with.
-    default_ipv4: Result<u32, fn() -> GatewayError>,
+    default_ipv4: Result<Option<u32>, fn() -> GatewayError>,
     /// What `default_interfaces` answers for IPv6.
     default_ipv6: Result<Option<u32>, fn() -> GatewayError>,
 }
@@ -382,7 +382,7 @@ impl MockRouting {
             state: Arc::new(MockRoutingState::default()),
             state_dir,
             server_route: mock_ethernet_route(),
-            default_ipv4: Ok(mock_ethernet_route().interface_index),
+            default_ipv4: Ok(Some(mock_ethernet_route().interface_index)),
             default_ipv6: Ok(None),
         }
     }
@@ -400,7 +400,7 @@ impl MockRouting {
 
     fn with_default_interfaces(
         mut self,
-        ipv4: Result<u32, fn() -> GatewayError>,
+        ipv4: Result<Option<u32>, fn() -> GatewayError>,
         ipv6: Result<Option<u32>, fn() -> GatewayError>,
     ) -> Self {
         self.default_ipv4 = ipv4;
@@ -3630,7 +3630,7 @@ fn doh_config_with_server_host(host: &str, mode: TunnelMode) -> ProxyConfig {
 
 // The Bypass upstream =================================================================================================
 
-fn unreadable() -> Result<u32, GatewayError> {
+fn unreadable() -> Result<Option<u32>, GatewayError> {
     Err(GatewayError::NoDefaultRoute)
 }
 
@@ -3666,18 +3666,20 @@ fn each_family_bypasses_by_its_own_default_or_else_by_the_route_to_the_server() 
     let upstream = |ipv4_index, ipv6_index| BypassUpstream { ipv4_index, ipv6_index };
     #[rustfmt::skip]
     let cases: Vec<(&str, DefaultInterfaces, GatewayInfo, BypassUpstream)> = vec![
-        ("IPv4 on A, IPv6 on B", found(Ok(11), Ok(Some(22))), route_via(22, true), upstream(Some(11), Some(22))),
-        ("no IPv6 route, the server's reaches IPv6", found(Ok(11), Ok(None)), route_via(11, true),
+        ("IPv4 on A, IPv6 on B", found(Ok(Some(11)), Ok(Some(22))), route_via(22, true), upstream(Some(11), Some(22))),
+        ("no IPv6 route, the server's reaches IPv6", found(Ok(Some(11)), Ok(None)), route_via(11, true),
             upstream(Some(11), None)),
-        ("a loopback server", found(Ok(11), Ok(Some(11))), loopback_route(), upstream(Some(11), Some(11))),
+        ("a loopback server", found(Ok(Some(11)), Ok(Some(11))), loopback_route(), upstream(Some(11), Some(11))),
+        ("IPv4 read, its interface reaches no IPv4", found(Ok(None), Ok(Some(22))), route_via(22, true),
+            upstream(None, Some(22))),
         ("IPv4 unreadable", found(unreadable(), Ok(Some(22))), route_via(14, false), upstream(Some(14), Some(22))),
         ("IPv4 unreadable, a loopback server", found(unreadable(), Ok(Some(22))), loopback_route(),
             upstream(None, Some(22))),
         ("IPv4 unreadable, an IPv6 server whose route reaches IPv4", found(unreadable(), Ok(Some(22))),
             route_via(22, true), upstream(Some(22), Some(22))),
-        ("IPv6 unreadable, the server's route reaches IPv6", found(Ok(11), unreadable_v6()), route_via(22, true),
+        ("IPv6 unreadable, the server's route reaches IPv6", found(Ok(Some(11)), unreadable_v6()), route_via(22, true),
             upstream(Some(11), Some(22))),
-        ("IPv6 unreadable, the server's route does not", found(Ok(11), unreadable_v6()), route_via(22, false),
+        ("IPv6 unreadable, the server's route does not", found(Ok(Some(11)), unreadable_v6()), route_via(22, false),
             upstream(Some(11), None)),
         ("both unreadable", found(unreadable(), unreadable_v6()), route_via(22, true), upstream(Some(22), Some(22))),
         ("both unreadable, a loopback server", found(unreadable(), unreadable_v6()), loopback_route(),
@@ -3703,7 +3705,7 @@ fn full_start_on_a_split_adapter_host_bypasses_ipv6_by_the_ipv6_adapter() {
         let dir = tempfile::tempdir().unwrap();
         let routing = MockRouting::new(dir.path().to_path_buf())
             .with_server_route(server_route.clone())
-            .with_default_interfaces(Ok(11), Ok(Some(22)));
+            .with_default_interfaces(Ok(Some(11)), Ok(Some(22)));
         let rstate = routing.state();
         let (mut pm, _dir) = new_manager_with_routing(MockProxy::new(), routing, dir);
 
@@ -3726,7 +3728,7 @@ fn full_start_on_an_ipv4_only_host_has_no_ipv6_bypass() {
         let dir = tempfile::tempdir().unwrap();
         let routing = MockRouting::new(dir.path().to_path_buf())
             .with_server_route(route_via(11, false))
-            .with_default_interfaces(Ok(11), Ok(None));
+            .with_default_interfaces(Ok(Some(11)), Ok(None));
         let (mut pm, _dir) = new_manager_with_routing(MockProxy::new(), routing, dir);
 
         pm.start(&test_config()).await.unwrap();
@@ -3741,17 +3743,18 @@ fn full_start_on_an_ipv4_only_host_has_no_ipv6_bypass() {
 /// leaves no IPv6 Bypass.
 #[skuld::test]
 fn full_start_survives_one_unreadable_family_and_follows_the_route_to_the_server() {
-    type Ipv4Answer = Result<u32, fn() -> GatewayError>;
+    type Ipv4Answer = Result<Option<u32>, fn() -> GatewayError>;
     type Ipv6Answer = Result<Option<u32>, fn() -> GatewayError>;
     let no_route: fn() -> GatewayError = || GatewayError::NoDefaultRoute;
     let failed: fn() -> GatewayError = crate::test_support::mock_gateway_error;
     #[rustfmt::skip]
-    let cases: [(&str, Ipv4Answer, Ipv6Answer, ProxyConfig, GatewayInfo, bool); 5] = [
-        ("IPv6 query failed, IPv6 server", Ok(11), Err(failed), ipv6_server_config(), route_via(22, true), true),
-        ("IPv6 query failed, IPv4 server", Ok(11), Err(failed), test_config(), route_via(22, true), true),
-        ("IPv6 query failed, IPv4 server with no IPv6", Ok(11), Err(failed), test_config(), route_via(22, false), false),
+    let cases: [(&str, Ipv4Answer, Ipv6Answer, ProxyConfig, GatewayInfo, bool); 6] = [
+        ("IPv6 query failed, IPv6 server", Ok(Some(11)), Err(failed), ipv6_server_config(), route_via(22, true), true),
+        ("IPv6 query failed, IPv4 server", Ok(Some(11)), Err(failed), test_config(), route_via(22, true), true),
+        ("IPv6 query failed, IPv4 server with no IPv6", Ok(Some(11)), Err(failed), test_config(), route_via(22, false), false),
         ("IPv4 unreadable, IPv4 server", Err(no_route), Ok(Some(22)), test_config(), route_via(22, true), true),
         ("IPv4 unreadable, no IPv6 route", Err(failed), Ok(None), ipv6_server_config(), route_via(22, true), false),
+        ("IPv4 unreadable, a loopback server", Err(no_route), Ok(None), test_config(), loopback_route(), false),
     ];
     for (case, ipv4, ipv6, config, server_route, ipv6_bypass) in cases {
         rt().block_on(async {

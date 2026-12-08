@@ -170,7 +170,7 @@ async fn run_bypass_rule_e2e(dist: &Path, ss: &SsServerHandle) {
         &|| hole_state(early_dir.path()),
         tun_engine::get_default_gateway_info,
     );
-    let hidden = hide_scoped_defaults(&gateway.interface_name);
+    let mut hidden = hide_scoped_defaults(&gateway.interface_name);
 
     let local_port = allocate_ephemeral_port(Protocols::TCP | Protocols::UDP).await;
     let config = ProxyConfig {
@@ -202,13 +202,17 @@ async fn run_bypass_rule_e2e(dist: &Path, ss: &SsServerHandle) {
         if !matches!(start, BridgeResponse::Ack) {
             return Err(format!("HARNESS: Start did not Ack, so nothing below ran: {start:?}"));
         }
-        let crossed = exchanges().await;
-        let still_hidden = hidden.check_still_hidden();
+        // A host event (configd, a router advertisement) can put a scoped default back at any time, and an exchange made
+        // while it is there used it, not the fallback: hide it and exchange again, for as long as that recurs. Each pass
+        // re-reads the table; no cap, no wait.
+        let crossed = loop {
+            let crossed = exchanges().await;
+            if !hidden.rehide_reappeared(HTTP_TARGET.ip()) {
+                break crossed;
+            }
+        };
         let stop = timed(&mut harness, "Stop", BridgeRequest::Stop).await;
         let stop_acked = matches!(stop, BridgeResponse::Ack);
-        if let Err(why) = still_hidden {
-            panic!("{why}");
-        }
         let crossed = match crossed {
             Ok(()) => Ok(()),
             Err(why) => {

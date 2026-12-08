@@ -386,6 +386,26 @@ pub fn hide_scoped_defaults(interface: &str) -> HiddenScopedDefaults {
         return hidden;
     }
     for v6 in [false, true] {
+        hidden.hide_family(v6);
+    }
+    hidden
+}
+
+impl HiddenScopedDefaults {
+    /// Whether a default route scoped to the interface is back in `dest`'s family, hiding it again if so. A
+    /// measurement of `dest` taken while one was there resolved in the interface's own scope, not through the
+    /// fallback, so the caller measures again. Call it right after the measurement. On Windows: `false`, nothing read.
+    pub fn rehide_reappeared(&mut self, dest: IpAddr) -> bool {
+        if cfg!(target_os = "windows") {
+            return false;
+        }
+        self.hide_family(dest.is_ipv6())
+    }
+
+    /// Print the `v6` family's table and delete every default route scoped to the interface in it. Whether it held
+    /// one.
+    fn hide_family(&mut self, v6: bool) -> bool {
+        let interface = self.interface.clone();
         let table = netstat_routes(v6);
         let family = if v6 { "inet6" } else { "inet" };
         println!("[hide_scoped_defaults] netstat -rn -f {family}:\n{table}");
@@ -401,6 +421,7 @@ pub fn hide_scoped_defaults(interface: &str) -> HiddenScopedDefaults {
                 row.gateway
             );
         }
+        let held = !scoped.is_empty();
         for row in scoped {
             let mut delete = Command::new("route");
             delete.args(["-n", "delete"]);
@@ -408,7 +429,7 @@ pub fn hide_scoped_defaults(interface: &str) -> HiddenScopedDefaults {
                 delete.arg("-inet6");
             }
             let out = delete
-                .args(["-ifscope", interface, "default"])
+                .args(["-ifscope", &interface, "default"])
                 .output()
                 .unwrap_or_else(|e| panic!("HARNESS: failed to spawn the scoped default's delete: {e}"));
             assert!(
@@ -424,34 +445,13 @@ pub fn hide_scoped_defaults(interface: &str) -> HiddenScopedDefaults {
                     if v6 { "IPv6" } else { "IPv4" },
                     row.gateway
                 );
-                hidden.deleted.push((v6, row.gateway));
+                let deleted = (v6, row.gateway);
+                if !self.deleted.contains(&deleted) {
+                    self.deleted.push(deleted);
+                }
             }
         }
-    }
-    hidden
-}
-
-impl HiddenScopedDefaults {
-    /// `Err`, a `HARNESS:` failure naming the route, if a default route scoped to the interface is back, in either
-    /// family: a measurement taken while one was there resolved in the interface's own scope, not through the
-    /// fallback. Call it right after the measurement. On Windows it reads nothing.
-    pub fn check_still_hidden(&self) -> Result<(), String> {
-        if cfg!(target_os = "windows") {
-            return Ok(());
-        }
-        let interface = &self.interface;
-        for v6 in [false, true] {
-            let table = netstat_routes(v6);
-            let reappeared = default_rows(&table).find(|row| row.interface == *interface && row.is_scoped());
-            if let Some(row) = reappeared {
-                return Err(format!(
-                    "HARNESS: a default route scoped to {interface} (gateway {}, flags {}) came back while hidden, so \
-                     the measurement before this check may not have used the fallback:\n{table}",
-                    row.gateway, row.flags
-                ));
-            }
-        }
-        Ok(())
+        held
     }
 }
 

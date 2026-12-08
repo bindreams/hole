@@ -108,8 +108,8 @@ impl BypassUpstream {
 /// own.
 #[derive(Debug)]
 pub struct DefaultInterfaces {
-    /// The interface of the IPv4 default route.
-    pub ipv4: Result<u32, GatewayError>,
+    /// The interface of the IPv4 default route, when it reaches IPv4; `Ok(None)` when it does not.
+    pub ipv4: Result<Option<u32>, GatewayError>,
     /// The interface of the route to a global IPv6 address, when it reaches that address; `Ok(None)` when no route
     /// does.
     pub ipv6: Result<Option<u32>, GatewayError>,
@@ -131,7 +131,9 @@ const IPV4_DEFAULT: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
 /// for one destination.
 #[cfg(target_os = "windows")]
 pub fn default_interfaces(_server_route: &GatewayInfo) -> DefaultInterfaces {
-    let ipv4 = platform::best_route_interface(IPV4_DEFAULT).and_then(|index| index.ok_or(GatewayError::NoDefaultRoute));
+    let ipv4 = platform::best_route_interface(IPV4_DEFAULT)
+        .and_then(|index| index.ok_or(GatewayError::NoDefaultRoute))
+        .map(Some);
     let ipv6 = platform::best_route_interface(IpAddr::V6(IPV6_REACH_TARGET))
         .map(|index| index.filter(|&index| probe_ipv6(index)));
     DefaultInterfaces { ipv4, ipv6 }
@@ -192,13 +194,13 @@ pub fn get_default_gateway_info() -> Result<GatewayInfo, GatewayError> {
     reject_macos_on_link(info)
 }
 
-/// Each family's default interface: `server_route`'s, for IPv4, and for IPv6 too when [`probe_ipv6`] passed on it.
-/// `default-net` names one interface for every destination, so `server_route` ([`upstream_route`]) is already the
-/// default; reading it again could name another interface.
+/// Each family's default interface: `server_route`'s, for each family whose probe ([`probe_ipv4`], [`probe_ipv6`])
+/// passed on it. `default-net` names one interface for every destination, so `server_route` ([`upstream_route`]) is
+/// already the default; reading it again could name another interface.
 #[cfg(target_os = "macos")]
 pub fn default_interfaces(server_route: &GatewayInfo) -> DefaultInterfaces {
     DefaultInterfaces {
-        ipv4: Ok(server_route.interface_index),
+        ipv4: Ok(server_route.ipv4_available.then_some(server_route.interface_index)),
         ipv6: Ok(server_route.ipv6_available.then_some(server_route.interface_index)),
     }
 }
