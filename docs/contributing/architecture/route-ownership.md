@@ -50,7 +50,7 @@ bypass delete falls back to the unscoped form. That is a disclosed residual.
 :sync: macos
 
 No qualifier on `route delete` can express "only if it is ours", and the code deliberately names no interface and no
-gateway in any macOS delete (`platform_split_teardown_commands`, `platform_bypass_teardown_command`): a split delete
+gateway in any macOS delete (`split_teardown_command`, `platform_bypass_teardown_command`): a split delete
 carries only the prefix, and the bypass delete only the server address.
 
 - `route delete` is read, from the sources of `route(8)` and the kernel, as choosing its victim by destination and

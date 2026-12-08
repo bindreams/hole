@@ -423,6 +423,15 @@ impl MockRouting {
         m
     }
 
+    /// Every split route of one family this platform installs, in install order.
+    pub(crate) fn splits_of(ipv6: bool) -> Vec<RouteId> {
+        routing::split_prefixes()
+            .iter()
+            .filter(|prefix| prefix.is_ipv6() == ipv6)
+            .map(|prefix| RouteId::Split(*prefix))
+            .collect()
+    }
+
     /// `install` succeeds but excludes `ids` from the persisted/returned
     /// `installed` set — simulating a partial route failure (e.g. another
     /// VPN already holding one of the split prefixes).
@@ -500,7 +509,7 @@ impl Routing for MockRouting {
         // the mock diverges from the real install on every v6 narrowing.
         let missing_fatal = planned
             .iter()
-            .any(|id| !installed.contains(id) && !matches!(id, RouteId::SplitV6Low | RouteId::SplitV6High));
+            .any(|id| !installed.contains(id) && !matches!(id, RouteId::Split(prefix) if prefix.is_ipv6()));
         if missing_fatal {
             // Fail closed as `rollback_and_record` does: the splits are rolled back, and a bypass that went in is
             // handed back with the error, its guard owning a record that names only it. Unlike
@@ -682,13 +691,9 @@ impl Drop for MockBypass {
 }
 
 impl RoutesInstalled for MockRoutes {
-    // Mirrors `SystemSplitRoutes::routed_families`, reading the same `installed: Vec<RouteId>` shape
-    // `MockRouting::install` populates above (narrowed by `fail_routes_for`).
+    /// The families of the routes `MockRouting::install` confirmed (narrowed by `fail_routes_for`).
     fn routed_families(&self) -> RoutedFamilies {
-        RoutedFamilies {
-            v4: self.installed.contains(&RouteId::SplitV4Low) && self.installed.contains(&RouteId::SplitV4High),
-            v6: self.installed.contains(&RouteId::SplitV6Low) && self.installed.contains(&RouteId::SplitV6High),
-        }
+        RoutedFamilies::of(&self.installed)
     }
 }
 
@@ -1490,7 +1495,7 @@ fn a_failed_start_stops_exactly_what_it_started() {
             let dir = tempfile::tempdir().unwrap();
             let (mut pm, watched) = watched_manager(
                 MockProxy::new(),
-                MockRouting::failing_routes(dir.path().to_path_buf(), [RouteId::SplitV4Low]),
+                MockRouting::failing_routes(dir.path().to_path_buf(), [MockRouting::splits_of(false)[0]]),
                 MockDns::new(),
                 false,
             );
@@ -2892,7 +2897,7 @@ fn partial_route_failure_fails_closed_and_clears_state() {
         let proxy = MockProxy::new();
         let dir = tempfile::tempdir().unwrap();
         let state_path = dir.path().join(route_state::STATE_FILE_NAME);
-        let routing = MockRouting::failing_routes(dir.path().to_path_buf(), [routing::RouteId::SplitV4Low]);
+        let routing = MockRouting::failing_routes(dir.path().to_path_buf(), [MockRouting::splits_of(false)[0]]);
         let routing_state = routing.state();
 
         let (mut pm, _dir) = new_manager_with_routing(proxy, routing, dir);
@@ -2927,7 +2932,7 @@ fn a_failed_install_s_bypass_outlives_the_proxy_of_the_start() {
     rt().block_on(async {
         let proxy = MockProxy::new();
         let dir = tempfile::tempdir().unwrap();
-        let routing = MockRouting::failing_routes(dir.path().to_path_buf(), [RouteId::SplitV4High]);
+        let routing = MockRouting::failing_routes(dir.path().to_path_buf(), [MockRouting::splits_of(false)[0]]);
         // The proxy's drop, at the end of its `stop()`, logs "proxy" beside the bypass guard's "bypass".
         let events = Arc::clone(&routing.state().events);
         proxy.state_handle().log_drops_to(Arc::clone(&events));
@@ -7477,8 +7482,7 @@ fn the_installed_routed_families_reach_dns_apply() {
         let dns_state = dns.state_handle();
 
         let dir = tempfile::tempdir().unwrap();
-        let routing =
-            MockRouting::failing_routes(dir.path().to_path_buf(), [RouteId::SplitV6Low, RouteId::SplitV6High]);
+        let routing = MockRouting::failing_routes(dir.path().to_path_buf(), MockRouting::splits_of(true));
         let (mut pm, _dir) = new_manager_with_dns(MockProxy::new(), routing, dns, dir);
 
         let mut config = test_config();

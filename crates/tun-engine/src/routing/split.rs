@@ -1,9 +1,12 @@
 //! The prefixes the full tunnel routes through the TUN, each more specific than the default route it overrides.
 //!
-//! Windows installs [`HALVES`], which cover every address. macOS installs [`SUB_RANGES`], which leave out `0.0.0.0/8`
-//! and `::/16`: a socket bound to an interface finds its default route through XNU's scoped lookup, which falls back
-//! (`rt_lookup_common`, `node_lookup_default`) to a longest-prefix match on the unspecified address, and a split that
-//! contains that address wins the match on the TUN, leaving the socket no route.
+//! Windows installs [`HALVES`], which cover every address: `IP_UNICAST_IF` selects among the routes that name an
+//! interface, and Windows has no lookup keyed on the unspecified address. macOS installs [`SUB_RANGES`], which leave
+//! out `0.0.0.0/8` and `::/16`: a socket bound to an interface finds its default route through XNU's scoped lookup,
+//! which falls back (`rt_lookup_common`, `node_lookup_default`) to a longest-prefix match on the unspecified address,
+//! and a split that contains that address wins the match on the TUN, leaving the socket no route. Neither block carries
+//! routable traffic: `0.0.0.0/8` is "this network", and `::/16` is reserved and holds `::`, `::1` and the IPv4-mapped
+//! addresses.
 
 use std::fmt;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -89,7 +92,7 @@ const fn v6(a: u16, len: u8) -> SplitPrefix {
 /// The two halves of each family.
 pub const HALVES: [SplitPrefix; 4] = [v4(0, 1), v4(128, 1), v6(0, 1), v6(0x8000, 1)];
 
-/// Every address but `0.0.0.0/8` and `::/16`, IPv4 first, each family from its smallest prefix up.
+/// Every address but `0.0.0.0/8` and `::/16`, IPv4 first, each family in address order.
 pub const SUB_RANGES: [SplitPrefix; 24] = [
     v4(1, 8),
     v4(2, 7),

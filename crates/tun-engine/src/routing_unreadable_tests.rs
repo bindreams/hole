@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+use super::routing_tests::V4_LOW;
 use super::state::STATE_FILE_NAME;
 use super::*;
 
@@ -46,7 +47,7 @@ const WITH_UNKNOWN_FIELD: &str = r#"{
 }"#;
 
 /// Written by a release newer than this one; carries the server address.
-const NEWER: &str = r#"{"version": 5, "server_ip": "203.0.113.42", "tun_name": "hole-tun", "routes": []}"#;
+const NEWER: &str = r#"{"version": 6, "server_ip": "203.0.113.42", "tun_name": "hole-tun", "routes": []}"#;
 
 /// Each a file this release cannot read as a record.
 const CORRUPT: [(&str, &str); 4] = [
@@ -398,7 +399,7 @@ fn a_checkpoint_over_a_record_whose_read_fails_is_refused() {
 
     let mut result = Ok(());
     let logs = logs_of(|| {
-        result = checkpoint_installed(&mut persisted, &file, None, &[RouteId::SplitV4Low]);
+        result = checkpoint_installed(&mut persisted, &file, None, &[V4_LOW]);
     });
 
     let failure = result.expect_err("the record must not be overwritten");
@@ -484,12 +485,9 @@ fn teardown_over_a_record_whose_read_fails_leaves_it_and_names_it() {
 
     let logs = logs_of(|| {
         // The delete is not confirmed, so the route would stay recorded.
-        routing.rollback_and_record(
-            &[RouteId::SplitV4Low],
-            persisted,
-            vec![RouteId::ServerBypass],
-            |_, _, _| Err(CommandFailure::Exit(1)),
-        );
+        routing.rollback_and_record(&[V4_LOW], persisted, vec![RouteId::ServerBypass], |_, _, _| {
+            Err(CommandFailure::Exit(1))
+        });
     });
 
     assert!(logs.contains(STATE_FILE_NAME), "{logs}");
@@ -504,7 +502,7 @@ fn a_checkpoint_over_a_record_that_turned_unreadable_is_refused() {
 
     let mut result = Ok(());
     let logs = logs_of(|| {
-        result = checkpoint_installed(&mut persisted, &state::file(dir.path()), None, &[RouteId::SplitV4Low]);
+        result = checkpoint_installed(&mut persisted, &state::file(dir.path()), None, &[V4_LOW]);
     });
 
     let failure = result.expect_err("the record must not be overwritten");
@@ -532,7 +530,7 @@ fn a_checkpoint_that_did_not_land_rolls_memory_back() {
     let path = PathBuf::from("/state/bridge-routes.json");
     let mut persisted = persisted_with_no_routes();
 
-    let result = checkpoint_installed_with(&mut persisted, &path, &[RouteId::SplitV4Low], |_| {
+    let result = checkpoint_installed_with(&mut persisted, &path, &[V4_LOW], |_| {
         Err(StoreError::Io(std::io::Error::from(
             std::io::ErrorKind::PermissionDenied,
         )))
@@ -563,10 +561,8 @@ fn a_checkpoint_that_could_not_be_written_reaches_the_toast_without_a_path() {
 
     let mut failure = None;
     let logs = errors_of(|| {
-        failure = checkpoint_installed_with(&mut persisted, &record, &[RouteId::SplitV4Low], |_| {
-            Err(StoreError::Io(io_error))
-        })
-        .err();
+        failure =
+            checkpoint_installed_with(&mut persisted, &record, &[V4_LOW], |_| Err(StoreError::Io(io_error))).err();
     });
 
     let toast = RoutingError::from(SetupFailure::Checkpoint(failure.unwrap())).redacted();
@@ -625,7 +621,7 @@ fn teardown_deletes_its_routes_and_leaves_an_unreadable_record_naming_it() {
     for (what, bytes) in unreadable_records() {
         let dir = tempfile::tempdir().unwrap();
         let path = write_record(dir.path(), bytes);
-        let routes = routes_over(state::file(dir.path()), vec![RouteId::SplitV4Low]);
+        let routes = routes_over(state::file(dir.path()), vec![V4_LOW]);
 
         let mut commands = Vec::new();
         let logs = errors_of(|| commands = tear_down(routes));
@@ -648,7 +644,7 @@ fn teardown_leaves_a_record_whose_read_fails_and_names_it() {
     let dir = tempfile::tempdir().unwrap();
     let path = write_record(dir.path(), WITH_UNKNOWN_FIELD);
     let file = state::RouteFile::with_fs(dir.path(), Arc::new(DeniedRead));
-    let routes = routes_over(file, vec![RouteId::SplitV4Low]);
+    let routes = routes_over(file, vec![V4_LOW]);
 
     let logs = errors_of(|| {
         tear_down(routes);
@@ -662,7 +658,7 @@ fn teardown_leaves_a_record_whose_read_fails_and_names_it() {
 fn teardown_clears_a_record_it_can_read_without_a_word() {
     let dir = tempfile::tempdir().unwrap();
     let path = a_current_record(dir.path());
-    let routes = routes_over(state::file(dir.path()), vec![RouteId::SplitV4Low]);
+    let routes = routes_over(state::file(dir.path()), vec![V4_LOW]);
 
     let logs = errors_of(|| {
         tear_down(routes);
@@ -675,7 +671,7 @@ fn teardown_clears_a_record_it_can_read_without_a_word() {
 #[skuld::test]
 fn teardown_with_no_record_is_silent() {
     let dir = tempfile::tempdir().unwrap();
-    let routes = routes_over(state::file(dir.path()), vec![RouteId::SplitV4Low]);
+    let routes = routes_over(state::file(dir.path()), vec![V4_LOW]);
 
     let logs = errors_of(|| {
         tear_down(routes);
@@ -687,7 +683,7 @@ fn teardown_with_no_record_is_silent() {
 /// A rollback that confirmed every delete: nothing is left to record.
 fn roll_back_everything(routing: &SystemRouting) {
     routing.rollback_and_record(
-        &[RouteId::SplitV4Low],
+        &[V4_LOW],
         state::RouteState {
             original_gateway: Some("192.168.1.1".parse().unwrap()),
             ..persisted_with_no_routes()

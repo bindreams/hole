@@ -162,7 +162,7 @@ fn probe_tunnel() -> ProbeFate {
 // connect is exactly why this is a delivery bug, not merely a table-lookup
 // one). [`MacosGatewayRoute`] is the correct shape instead, matching
 // production's own mechanism verbatim: `tun_engine::routing`'s macOS
-// `platform_setup_commands` installs its `RouteId::ServerBypass` route the
+// `platform_bypass_setup_command` installs its `RouteId::ServerBypass` route the
 // same way — `route add -host <dest> <gateway-ip>`, gateway as a plain
 // positional argument, no `-interface`.
 

@@ -12,7 +12,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
-use tun_engine::routing::{RouteId, Routing};
+use tun_engine::routing::Routing;
 use tun_engine::TunIdentity;
 
 type TestSession = Session<MockRouting, MockDns, Option<MockRunning>>;
@@ -236,7 +236,7 @@ fn a_failed_install_s_bypass_is_released_after_the_proxy_stops() {
     // The install failed after its bypass went in: the proxy still runs, so the bypass goes only once it has stopped.
     rt().block_on(async {
         let dir = tempfile::tempdir().unwrap();
-        let routing = MockRouting::failing_routes(dir.path().to_path_buf(), [RouteId::SplitV4High]);
+        let routing = MockRouting::failing_routes(dir.path().to_path_buf(), [MockRouting::splits_of(false)[0]]);
         let routing_state = routing.state();
         let proxy = MockProxy::new();
         let proxy_state = proxy.state_handle();
