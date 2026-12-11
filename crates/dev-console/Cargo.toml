@@ -39,4 +39,4 @@ tempfile = "3"
 tokio = { version = "1", features = ["full", "test-util"] }
 
 [target.'cfg(windows)'.dev-dependencies]
-windows = { version = "0.62", features = ["Win32_System_Console"] } # console-corruption check
+windows = { version = "0.101", features = ["Win32_System_Console"] } # console-corruption check
