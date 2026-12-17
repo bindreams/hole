@@ -30,6 +30,7 @@ from dmg_installer.installed_bridge import (
     bridge_log,
     describe,
     job_state,
+    local_group_ids,
     sudo,
     tear_down,
 )
@@ -191,14 +192,12 @@ def send(hole: Bridge | Person | Account, request: str, folder: Path) -> subproc
 def person_view(request: pytest.FixtureRequest, person: Person, folder: Path) -> None:
     """Fail unless `person` is who the test is about: not root, and a member of `hole` by the account database. Print
     what this process's groups hold, which says whether the membership reached a process older than it."""
-    import grp  # POSIX only
-
     user = current_user()
     assert os.geteuid() != 0, "the test runs as root, so it cannot show what a person who is not root meets"
     assert is_member(user, GROUP), (
         f"{user} is not a member of `{GROUP}` after the install, which adds the installing user"
     )
-    gid = grp.getgrnam(GROUP).gr_gid
+    gid = local_group_ids()[GROUP]
     status = send(person, STATUS_REQUEST, folder)
     emit(
         request,
