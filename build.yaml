@@ -237,11 +237,11 @@ targets:
     run: uv run --directory msi-installer --group dev pytest -v -s -m cleanup tests/installed/test_cleanup.py
 
   hole-dmg-install-e2e:
-    # Installs the built Hole.app's bridge as root and connects through each
-    # bundled plugin and without one, SOCKS-only and as a full tunnel, on the layout a
-    # user's machine has. It mutates the host (root daemon, launchd job; routes and DNS
-    # during a tunnel), needs the internet and passwordless sudo, so it is its own
-    # target: `hole-dmg-tests` stays safe to run locally.
+    # Installs the built Hole.app's bridge as root from a copy in /Applications, once per test module, and drives it
+    # as a user's machine would: SOCKS-only and full-tunnel connects through each bundled plugin and without one, a
+    # restart by launchd, a second account, Lockdown and its three ways out, and the uninstall. It mutates the host
+    # (root daemon, launchd job, /Applications/Hole.app, a local account; routes, DNS and pf during a tunnel), needs
+    # the internet and passwordless sudo, so it is its own target: `hole-dmg-tests` stays safe to run locally.
     #
     # Run-only, no `depends:`: it consumes the app, `galoshes` and `ex-ray` that
     # `hole-dmg` built in the same job, so a second cascade here would roll the

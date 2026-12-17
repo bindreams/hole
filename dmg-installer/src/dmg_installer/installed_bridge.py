@@ -50,14 +50,29 @@ def read_job_loaded() -> str | None:
     return r.stdout if r.returncode == 0 else None
 
 
-def group_exists() -> bool:
-    import grp  # POSIX only: the install e2e's test module must still be collected on Windows
+class GroupReadError(Exception):
+    """`dscl` did not list the local groups in the shape `local_group_ids` reads."""
 
-    try:
-        grp.getgrnam(GROUP)
-    except KeyError:
-        return False
-    return True
+
+def local_group_ids() -> dict[str, int]:
+    """Each local group's gid, read from the local directory node (`dscl . -list /Groups PrimaryGroupID`).
+
+    Not `getgrnam`: on a runner it still answered for `hole` after `dseditgroup -o delete` had removed it ("Group not
+    found."). Raises `GroupReadError`, with the raw output, unless the listing holds `staff` 20 and `admin` 80.
+    """
+    r = subprocess.run(["dscl", ".", "-list", "/Groups", "PrimaryGroupID"], capture_output=True, text=True)
+    ids = {}
+    for line in r.stdout.splitlines():
+        match = re.fullmatch(r"(\S+)\s+(\d+)", line.strip())
+        if match is not None:
+            ids[match.group(1)] = int(match.group(2))
+    if r.returncode != 0 or ids.get("staff") != 20 or ids.get("admin") != 80:
+        raise GroupReadError(f"`dscl . -list /Groups PrimaryGroupID` listed no staff 20 and admin 80: {describe(r)}")
+    return ids
+
+
+def group_exists() -> bool:
+    return GROUP in local_group_ids()
 
 
 @dataclass(frozen=True)

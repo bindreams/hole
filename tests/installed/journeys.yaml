@@ -6,8 +6,8 @@
 # How each platform's lane installs the product, where that is not how a person does.
 installs:
   windows/amd64: With `msiexec` and a quiet UI from an elevated shell, not by double-click (bindreams/hole#1403)
-  darwin/amd64: The app copied from the DMG to a temporary folder and the helper installed with `sudo`, not by dragging the app to Applications (bindreams/hole#1404)
-  darwin/arm64: The app copied from the DMG to a temporary folder and the helper installed with `sudo`, not by dragging the app to Applications (bindreams/hole#1404)
+  darwin/amd64: The app copied from the DMG to /Applications by a script, and the helper installed with `sudo` in place of the First-Time Setup's password prompt (bindreams/hole#1404)
+  darwin/arm64: The app copied from the DMG to /Applications by a script, and the helper installed with `sudo` in place of the First-Time Setup's password prompt (bindreams/hole#1404)
 
 journeys:
   - id: install
@@ -16,8 +16,6 @@ journeys:
   - id: connect-full-tunnel
     does: Press Connect with the default settings and load a page by name, without a plugin and through each bundled one
 
-  # The full-tunnel tests stop the tunnel and compare the machine's routes and DNS with those before it, but load no
-  # page afterwards.
   - id: disconnect-and-load-directly
     does: Disconnect, and load a page directly
 
@@ -29,6 +27,12 @@ journeys:
 
   - id: update-from-last-release
     does: Update from the last published release, then connect
+
+  - id: connect-with-lockdown
+    does: Turn Lockdown on, connect, disconnect, and load a page directly
+
+  - id: unblock-network
+    does: Choose Unblock Network while connected with Lockdown on, disconnect, and load a page directly
 
   - id: lift-lockdown
     does: Lift a Lockdown block with the commands the troubleshooting page gives

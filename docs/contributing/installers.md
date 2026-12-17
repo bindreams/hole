@@ -348,20 +348,43 @@ Three things about the payload are checked by `hole-dmg-tests` ({src}`dmg-instal
 cargo xtask run hole-dmg-install-e2e
 ```
 
-installs the built app's bridge as root, connects with `hole proxy start` to a server behind each bundled plugin and to
-one with no plugin, and fetches a page through each. Under the same install it then starts a full tunnel for each of the
-three and makes the checks of [the Windows lane's full-tunnel case](#the-install-e2e-and-uninstall-run), and uninstalls
-last. On macOS the DNS servers are those of the one resolver `scutil --dns` gained. The case reads the machine again
+drives the built app the way a person's Mac runs it. Each test module copies Hole.app out of the DMG into
+`/Applications`, installs its bridge with `sudo hole bridge install` (the First-Time Setup runs the same command through
+osascript's password prompt), and uninstalls it at the end, so a module that breaks the bridge does not change what the
+next one meets. The person is the runner's own user, not root, whom the install made a member of `hole` while the test
+process was already running, as the app a person has open when they press Install is.
+
+- `test_install_connect.py` connects as root with `hole proxy start` to a server behind each bundled plugin and to one
+  with no plugin, and fetches a page through each. Then the person starts a full tunnel for each of the three and the
+  case makes the checks of [the Windows lane's full-tunnel case](#the-install-e2e-and-uninstall-run); after the stop
+  the person loads a page directly, and the far side must have relayed nothing for it.
+- `test_install.py` installs from a copy whose every file carries a browser's quarantine mark, not approved with Open
+  Anyway, and prints what `xattr`, `spctl` and `codesign` say of the app and of the helper the install copies out of it.
+  It checks that the helper is root's alone and that the person reaches the bridge.
+- `test_service_restart.py` restarts the bridge with `launchctl kickstart -k` while the person is connected; the tunnel
+  must come back before the new bridge answers, and a page must come through it. The person then connects again.
+- `test_second_account.py` makes a standard account, checks that the bridge refuses it, runs `hole bridge grant-access`
+  for it as root, and connects as it.
+- `test_lockdown.py` turns Lockdown on as the person and connects; pf must hold Lockdown's block. It then lifts the
+  block three ways: Disconnect, Unblock Network while connected, and the troubleshooting page's commands after the
+  bridge service stopped. No page loads while the block holds: the far side on the same machine cannot dial out
+  through it.
+- `test_uninstall.py` runs `hole bridge uninstall` while the person is connected; nothing of the bridge may remain.
+
+On macOS the DNS servers are those of the one resolver `scutil --dns` gained. The case reads the machine again
 after each post from configd that it rebuilt the DNS configuration and each routing-socket message about a route, an
 interface or an address (`RTM_ADD`, `RTM_DELETE`, `RTM_CHANGE`, `RTM_IFINFO`, `RTM_NEWADDR`, `RTM_DELADDR`; not the
 `RTM_GET` that the snapshot's own `route -n get` makes), the other tables the snapshot reads. Those values are from
 XNU's `net/route.h`; the message type is the fourth byte of every routing message (`rt_msghdr` there, `if_msghdr` and
-`ifa_msghdr` in `net/if.h`). The wait and its 30-second bound are those of the Windows lane. The
+`ifa_msghdr` in `net/if.h`). The wait and its 30-second bound are those of the Windows lane. pf posts nothing, and the
+bridge changes it before it answers, so the snapshot reads it as root once per reading: whether it is enabled, its
+filter rules and its translation rules (`pfctl -s info`, `-s rules`, `-s nat`). The
 device is the new `utun` interface, and the comparison after the stop leaves out neighbour and cloned routes and
 temporary IPv6 addresses. Each case prints, before the start and while the tunnel is up, everything the commands it
-read printed (`netstat -rn -f inet`, `netstat -rn -f inet6`, `ifconfig -a`, `scutil --dns`, `route -n get default`,
-and `route -n get 1.1.1.1` unscoped and in the default interface's scope), passing or failing. `hole` runs as root, as in the cases above, and `curl` runs as the user of the
-test. The connections are the same code the Windows lane runs ({src}`tests/installed/connect_journey.py`).
+read printed (`netstat -rn -f inet`, `netstat -rn -f inet6`, `ifconfig -a`, `scutil --dns`, the three `pfctl` reads,
+`route -n get default`, and `route -n get 1.1.1.1` unscoped and in the default interface's scope), passing or failing.
+`curl` runs as the user of the test. The connections are the same code the Windows lane runs
+({src}`tests/installed/connect_journey.py`).
 
 The macOS server listens at the default interface's own address, so the product installs the host route that keeps its
 connection to the server out of the tunnel (`UGHS en0` through the gateway the default route had). A further check reads
@@ -369,7 +392,8 @@ that route from the route table while the tunnel is up; the comparison after the
 system keeps for the address, flags `L` and `W`, is left out like the other cloned routes). The route carries nothing:
 the system delivers to an address of the machine locally, so the case does not see the route used.
 
-It is meant for CI: it needs passwordless `sudo`, refuses to run over an existing install, and expects `hole-dmg` to
+It is meant for CI: it needs passwordless `sudo`, refuses to run over an existing install or `/Applications/Hole.app`,
+cuts the machine off the network while a Lockdown case holds its block, and expects `hole-dmg` to
 have built the app and `cargo build -p plugin-e2e --example ss_plugin_server` to have built the test's server. The
 [journey table](#the-journey-table) says how its tests join the journeys a `hole` release needs.
 
