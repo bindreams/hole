@@ -143,10 +143,13 @@ func RefreshECHCache(c *Config, serverName string, retryConfigs []byte) {
 // record is a cached echAnswer; an empty record means the domain publishes no
 // ECH config. It is served until a later lookup replaces it. The TTL sets only
 // refresh (half the TTL, RFC 2131's T1), from which a dial starts a new lookup. A
-// failed first lookup leaves a marker: empty, with a zero refresh point.
+// failed first lookup leaves a marker: empty, with a zero refresh point. failing
+// is set while the latest lookup failed, so a log line is written when that
+// changes, not at every attempt.
 type record struct {
 	record  []byte
 	refresh time.Time
+	failing bool
 }
 
 // isFailureMarker reports whether the entry only records that no lookup has
@@ -223,8 +226,10 @@ func QueryRecord(domain string, server string) ([]byte, error) {
 
 // startLookup starts a DoH lookup for domain, or joins the one in flight, and
 // caches its answer until a later lookup replaces it, due for refresh at half the
-// answer's TTL. A failure is logged here, once per attempt, and keeps the last
-// answer, or leaves a marker when there is none.
+// answer's TTL. A failure keeps the last answer, or leaves a marker when there is
+// none. Each attempt retries on the next dial, so what is logged is the change: a
+// first failure (or one after a success) at Error, a failure while failing at
+// Debug, the first success after failures at Info.
 func startLookup(domain string, server string, client *http.Client) <-chan lookupResult {
 	return echLookups.DoChan(domain, func() (interface{}, error) {
 		if rec, found := cachedEntry(domain); found && time.Now().Before(rec.refresh) {
@@ -236,11 +241,19 @@ func startLookup(domain string, server string, client *http.Client) <-chan looku
 		mutex.Lock()
 		defer mutex.Unlock()
 		if err != nil {
-			newError("ECH lookup for ", domain, " failed").Base(err).AtError().WriteToLog()
-			if _, found := dnsCache[domain]; !found {
-				dnsCache[domain] = record{}
+			rec := dnsCache[domain] // the last answer, or the zero marker
+			if rec.failing {
+				// Not Base(err): a wrapped error's severity is the more severe of the two.
+				newError("ECH lookup for ", domain, " still failing: ", err).AtDebug().WriteToLog()
+			} else {
+				newError("ECH lookup for ", domain, " failed").Base(err).AtError().WriteToLog()
 			}
+			rec.failing = true
+			dnsCache[domain] = rec
 			return nil, err
+		}
+		if dnsCache[domain].failing {
+			newError("ECH lookup for ", domain, " recovered").AtInfo().WriteToLog()
 		}
 		dnsCache[domain] = record{record: answer.config, refresh: now.Add(answer.ttl / 2)}
 		return answer.config, nil

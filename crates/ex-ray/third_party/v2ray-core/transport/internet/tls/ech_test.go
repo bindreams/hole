@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -273,16 +274,18 @@ func TestGetTLSConfigLogsMissingECHAtErrorOnlyWhenItIsAFailure(t *testing.T) {
 	}
 }
 
-// A lookup that failed is logged at Error once per attempt, wherever the attempt
-// was made: the one a dial waits on, a later one a dial starts in the background
-// while it handshakes without ECH, and a refresh of a config still being served.
-// None of them may go silent because an earlier one failed.
-func TestEveryFailedECHLookupIsLogged(t *testing.T) {
+// A failed lookup is logged by its transition, per domain: the first failure, and
+// the first after a success, at Error; failures while already failing at Debug; the
+// first success after failures at Info. So an outage makes one Error line, not one
+// per dial, and no failure goes unlogged. The same holds wherever the attempt is
+// made: the one a dial waits on, a later one a dial starts in the background, and a
+// refresh of a config still being served.
+func TestFailedECHLookupsAreLoggedByTransition(t *testing.T) {
 	const unreachable = "https://127.0.0.1:1/dns-query"
-	errorLines := func(sink *allLogs) int {
+	count := func(sink *allLogs, level, text string) int {
 		n := 0
 		for _, msg := range sink.all() {
-			if strings.Contains(msg, "[Error]") {
+			if strings.Contains(msg, "["+level+"]") && strings.Contains(msg, text) {
 				n++
 			}
 		}
@@ -295,21 +298,66 @@ func TestEveryFailedECHLookupIsLogged(t *testing.T) {
 		return sink
 	}
 
-	t.Run("a retry after the first failure", func(t *testing.T) {
-		const domain = "failed-lookup-logged.example"
+	t.Run("failures, a recovery, failures again", func(t *testing.T) {
+		const domain = "failed-lookup-transitions.example"
+		cleanCache(t, domain)
+		var answering atomic.Bool
+		doh := newFakeDoH(t, false, func(q *dns.Msg) *dns.Msg {
+			if !answering.Load() {
+				return nil
+			}
+			return positiveReply(domain, 0, []byte{0x22})(q) // due for refresh at once
+		})
+		sink := register(t)
+		lookup := func() { <-startLookup(domain, doh.url, dohClient) }
+		want := func(step string, errors, stillFailing, recovered int) {
+			t.Helper()
+			if got := count(sink, "Error", "failed"); got != errors {
+				t.Errorf("%s: Error lines = %d, want %d; log: %q", step, got, errors, sink.all())
+			}
+			if got := count(sink, "Debug", "still failing"); got != stillFailing {
+				t.Errorf("%s: 'still failing' Debug lines = %d, want %d; log: %q", step, got, stillFailing, sink.all())
+			}
+			if got := count(sink, "Info", "recovered"); got != recovered {
+				t.Errorf("%s: 'recovered' Info lines = %d, want %d; log: %q", step, got, recovered, sink.all())
+			}
+		}
+
+		lookup() // the lookup a dial waits on
+		want("first failure", 1, 0, 0)
+		lookup() // a retry a later dial starts
+		lookup()
+		want("two more failures", 1, 2, 0)
+
+		answering.Store(true)
+		lookup()
+		want("recovery", 1, 2, 1)
+
+		answering.Store(false)
+		lookup() // a failed refresh of the served config
+		want("first failure after a success", 2, 2, 1)
+		lookup()
+		want("a failure while failing", 2, 3, 1)
+
+		answering.Store(true)
+		lookup()
+		want("second recovery", 2, 3, 2)
+	})
+
+	t.Run("a dial's own lookups", func(t *testing.T) {
+		const domain = "failed-dials-logged.example"
 		cleanCache(t, domain)
 		sink := register(t)
 		config := &Config{ServerName: domain, Ech_DOHserver: unreachable}
 
 		config.GetTLSConfig() // the dial waits on the first lookup, which fails
-		first := errorLines(sink)
-		if first == 0 {
-			t.Fatalf("the first failed lookup was not logged: %q", sink.all())
-		}
 		config.GetTLSConfig() // finds the failure marker and starts another lookup in the background
 		<-startLookup(domain, unreachable, dohClient)
-		if got := errorLines(sink); got <= first {
-			t.Errorf("Error lines = %d after the second failed lookup, want more than %d; log: %q", got, first, sink.all())
+		if got := count(sink, "Error", "failed"); got != 1 {
+			t.Errorf("Error lines = %d across the failed dials, want 1; log: %q", got, sink.all())
+		}
+		if count(sink, "Debug", "still failing") == 0 {
+			t.Errorf("a failed retry was not logged: %q", sink.all())
 		}
 	})
 
@@ -325,7 +373,7 @@ func TestEveryFailedECHLookupIsLogged(t *testing.T) {
 			t.Fatalf("QueryRecord() = %x, %v, want the served config", got, err)
 		}
 		<-startLookup(domain, unreachable, dohClient)
-		if errorLines(sink) == 0 {
+		if count(sink, "Error", "failed") == 0 {
 			t.Errorf("a failed refresh was not logged: %q", sink.all())
 		}
 	})
