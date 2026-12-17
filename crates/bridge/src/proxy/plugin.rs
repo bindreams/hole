@@ -852,12 +852,13 @@ fn ex_ray_fatal_config_error(
         }
     }
     // main.go's startup ECH lookup (`tls.PrefetchECH`), after `server.Start`: under ech=always a client's lookup
-    // name must be a domain when present. ex-ray sets no ECH query domain, so the name is the server name.
-    if ech == Some("always") && tls_enabled && !server_present {
-        let name = ex_ray_server_name(segments);
-        if !name.is_empty() && !v2ray_core_parses_as_a_domain(name) {
-            return Some("host");
-        }
+    // name must be a domain. ex-ray sets no ECH query domain, so the name is the server name or its fallback.
+    if ech == Some("always")
+        && tls_enabled
+        && !server_present
+        && !v2ray_core_parses_as_a_domain(ex_ray_lookup_name(segments))
+    {
+        return Some("host");
     }
     None
 }
@@ -871,6 +872,21 @@ fn ex_ray_server_name<'a>(segments: &'a [garter::OptionSegment<'_>]) -> &'a str 
         .find(|s| s.key == "host")
         .map_or(EX_RAY_DEFAULT_HOST, ex_ray_flag_value);
     host.strip_prefix(V2RAY_CORE_EXP_8357_PREFIX).unwrap_or(host)
+}
+
+/// The name a client's ECH lookup is made for: [`ex_ray_server_name`], else, when that strips to nothing, the
+/// destination every dial goes to, `remoteAddr` (`WithDestination`). An absent `remoteAddr` falls back to Hole's own
+/// `SS_REMOTE_HOST` (env, invisible here), but is ALWAYS an IP literal in Hole's own spawn path
+/// (`garter::binary::sip003_env` passes an already-resolved `SocketAddr`), so treating an absent value as `""` here is safe.
+fn ex_ray_lookup_name<'a>(segments: &'a [garter::OptionSegment<'_>]) -> &'a str {
+    let name = ex_ray_server_name(segments);
+    if !name.is_empty() {
+        return name;
+    }
+    segments
+        .iter()
+        .find(|s| s.key == "remoteAddr")
+        .map_or("", ex_ray_flag_value)
 }
 
 /// The `ech-doh` value ex-ray will actually receive, reduced to just
@@ -962,20 +978,7 @@ fn ech_fetch_is_reachable(segments: &[garter::OptionSegment<'_>], ech_doh: Optio
     }
     let mode = segments.iter().find(|s| s.key == "mode").map(ex_ray_flag_value);
     let tls_enabled = segments.iter().any(|s| s.key == "tls") || mode == Some("quic");
-    let sni = ex_ray_server_name(segments);
-    // An absent `remoteAddr` falls back to Hole's own `SS_REMOTE_HOST` (env,
-    // invisible here) — but is ALWAYS an IP literal in Hole's own spawn path
-    // (`garter::binary::sip003_env` passes an already-resolved `SocketAddr`),
-    // so treating an absent value as `""` here is safe.
-    let sni = if sni.is_empty() {
-        segments
-            .iter()
-            .find(|s| s.key == "remoteAddr")
-            .map_or("", ex_ray_flag_value)
-    } else {
-        sni
-    };
-    tls_enabled && v2ray_core_parses_as_a_domain(sni)
+    tls_enabled && v2ray_core_parses_as_a_domain(ex_ray_lookup_name(segments))
 }
 
 /// v2ray-core's `Config.parseServerName` strips this literal prefix from the
@@ -2746,11 +2749,23 @@ mod inject_tests {
             ("tls;ech=always;host=experiment:8357203.0.113.5", Some("host")),
             ("mode=quic;ech=always;host=203.0.113.5", Some("host")),
             ("tls;ech=always;host=203.0.113.5;host=cdn.example", Some("host")),
-            // An empty name after the strip: each dial takes it from its destination.
-            ("tls;ech=always;host=experiment:8357", None),
+            // An empty name after the strip: each dial takes it from its destination, `remoteAddr`
+            // (with none, Hole's own `SS_REMOTE_HOST`, always an IP literal), which is then the lookup name.
+            ("tls;ech=always;host=experiment:8357", Some("host")),
+            (
+                "tls;ech=always;host=experiment:8357;remoteAddr=203.0.113.5",
+                Some("host"),
+            ),
+            (
+                "tls;ech=always;host=experiment:8357;remoteAddr=[2001:db8::1]",
+                Some("host"),
+            ),
+            ("tls;ech=always;host=experiment:8357;remoteAddr=cdn.example", None),
+            ("tls;ech=always;host=experiment:8357;host=cdn.example", Some("host")),
             ("tls;ech=always;host=cdn.example", None),
             ("tls;ech=always", None),
             ("tls;ech=auto;host=203.0.113.5", None),
+            ("tls;ech=auto;host=experiment:8357", None),
             ("tls;ech=never;host=203.0.113.5", None),
             // A server builds no client TLS config, so makes no startup lookup.
             ("server;tls;ech=always;host=203.0.113.5", None),
@@ -2764,6 +2779,15 @@ mod inject_tests {
         assert!(
             out.contains("ex-ray will refuse to start") && out.contains("(host)"),
             "expected the fatal-config warning naming `host`; got:\n{out}"
+        );
+        let out = warnings_for(
+            "ex-ray",
+            Some("tls;ech=always;host=experiment:8357;remoteAddr=203.0.113.5"),
+            Some(&e),
+        );
+        assert!(
+            out.contains("ex-ray will refuse to start") && out.contains("(host)"),
+            "an empty name that falls back to an IP remoteAddr is refused too; got:\n{out}"
         );
     }
 
