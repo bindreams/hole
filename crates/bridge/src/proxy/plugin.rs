@@ -851,8 +851,7 @@ fn ex_ray_fatal_config_error(
             return Some("mux");
         }
     }
-    // main.go's startup ECH lookup (`tls.PrefetchECH`), after `server.Start`: under ech=always a client's lookup
-    // name must be a domain. ex-ray sets no ECH query domain, so the name is the server name or its fallback.
+    // Mirrors main.go's startup ECH lookup (`tls.PrefetchECH`): under ech=always the lookup name must be a domain.
     if ech == Some("always")
         && tls_enabled
         && !server_present
@@ -874,10 +873,8 @@ fn ex_ray_server_name<'a>(segments: &'a [garter::OptionSegment<'_>]) -> &'a str 
     host.strip_prefix(V2RAY_CORE_EXP_8357_PREFIX).unwrap_or(host)
 }
 
-/// The name a client's ECH lookup is made for: [`ex_ray_server_name`], else, when that strips to nothing, the
-/// destination every dial goes to, `remoteAddr` (`WithDestination`). An absent `remoteAddr` falls back to Hole's own
-/// `SS_REMOTE_HOST` (env, invisible here), but is ALWAYS an IP literal in Hole's own spawn path
-/// (`garter::binary::sip003_env` passes an already-resolved `SocketAddr`), so treating an absent value as `""` here is safe.
+/// The name a client's ECH lookup is made for: [`ex_ray_server_name`], else `remoteAddr`. An absent `remoteAddr`
+/// counts as `""` because Hole's own `SS_REMOTE_HOST` is always an IP literal.
 fn ex_ray_lookup_name<'a>(segments: &'a [garter::OptionSegment<'_>]) -> &'a str {
     let name = ex_ray_server_name(segments);
     if !name.is_empty() {
@@ -2749,8 +2746,7 @@ mod inject_tests {
             ("tls;ech=always;host=experiment:8357203.0.113.5", Some("host")),
             ("mode=quic;ech=always;host=203.0.113.5", Some("host")),
             ("tls;ech=always;host=203.0.113.5;host=cdn.example", Some("host")),
-            // An empty name after the strip: each dial takes it from its destination, `remoteAddr`
-            // (with none, Hole's own `SS_REMOTE_HOST`, always an IP literal), which is then the lookup name.
+            // An empty name after the strip falls back to `remoteAddr`.
             ("tls;ech=always;host=experiment:8357", Some("host")),
             (
                 "tls;ech=always;host=experiment:8357;remoteAddr=203.0.113.5",
