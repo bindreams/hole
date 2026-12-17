@@ -17,8 +17,17 @@ pub enum BridgeState {
 pub enum NoAnswer {
     /// The bridge refused the connection: this account is not admitted to it.
     NoAccess,
-    /// The bridge could not be reached; the service manager's state of the service.
-    Unreachable(BridgeInstallStatus),
+    /// The bridge could not be reached.
+    Unreachable(ServiceState),
+}
+
+/// What is known of a bridge that could not be reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceState {
+    /// The service manager's state of the bridge service, asked at that moment.
+    Managed(BridgeInstallStatus),
+    /// The bridge is no service (`HOLE_BRIDGE_SOCKET`), so nothing names its state.
+    Unmanaged,
 }
 
 impl BridgeState {
@@ -54,15 +63,24 @@ impl NoAnswer {
     pub fn status_text(self) -> &'static str {
         match self {
             NoAnswer::NoAccess => "No access to the bridge",
-            NoAnswer::Unreachable(BridgeInstallStatus::NotInstalled) => "Bridge not installed",
-            NoAnswer::Unreachable(BridgeInstallStatus::Installed) => "Bridge stopped",
-            NoAnswer::Unreachable(BridgeInstallStatus::Disabled(DisabledBy::InterruptedChange)) => {
-                "Bridge needs repair"
-            }
-            NoAnswer::Unreachable(BridgeInstallStatus::Disabled(DisabledBy::Elsewhere)) => "Bridge disabled",
-            NoAnswer::Unreachable(BridgeInstallStatus::ChangeInProgress) => "Bridge being changed",
+            NoAnswer::Unreachable(service) => service.status_text(),
+        }
+    }
+}
+
+impl ServiceState {
+    fn status_text(self) -> &'static str {
+        use BridgeInstallStatus as S;
+        match self {
+            ServiceState::Managed(S::NotInstalled) => "Bridge not installed",
+            ServiceState::Managed(S::Installed) => "Bridge stopped",
+            ServiceState::Managed(S::Disabled(DisabledBy::InterruptedChange)) => "Bridge needs repair",
+            ServiceState::Managed(S::Disabled(DisabledBy::Elsewhere)) => "Bridge disabled",
+            ServiceState::Managed(S::ChangeInProgress) => "Bridge being changed",
             // The service runs, but its socket did not answer: it is starting, or it is stuck.
-            NoAnswer::Unreachable(BridgeInstallStatus::Running) => "Bridge not responding",
+            ServiceState::Managed(S::Running) => "Bridge not responding",
+            // Nothing says whether the process runs.
+            ServiceState::Unmanaged => "Bridge not responding",
         }
     }
 }

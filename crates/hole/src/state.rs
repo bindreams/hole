@@ -1,8 +1,7 @@
 // Application state management.
 
 use crate::bridge_client::{BridgeClient, ClientError};
-use crate::bridge_state::{BridgeState, NoAnswer};
-use crate::setup::BridgeInstallStatus;
+use crate::bridge_state::{BridgeState, NoAnswer, ServiceState};
 use hole_common::config::AppConfig;
 use hole_common::config_store::ConfigStore;
 use hole_common::protocol::{BridgeRequest, BridgeResponse, CoverPresence, StartError};
@@ -103,19 +102,19 @@ fn resolve_bridge_socket(override_path: Option<PathBuf>) -> (PathBuf, bool) {
 }
 
 /// The service-manager probe for a bridge that did not answer. An externally supervised bridge is no service, so
-/// the production service is not asked about it: one that does not answer is stopped.
+/// the production service is not asked about it.
 fn service_status_probe(externally_supervised: bool) -> ServiceStatusProbe {
     if externally_supervised {
-        return std::sync::Arc::new(|| BridgeInstallStatus::Installed);
+        return std::sync::Arc::new(|| ServiceState::Unmanaged);
     }
-    std::sync::Arc::new(crate::setup::bridge_install_status)
+    std::sync::Arc::new(|| ServiceState::Managed(crate::setup::bridge_install_status()))
 }
 
 // BridgeLink ==========================================================================================================
 
 /// Asks the service manager for the bridge service's state when the bridge did not answer. Injected so tests state
 /// the answer instead of reading this machine's service.
-pub type ServiceStatusProbe = std::sync::Arc<dyn Fn() -> BridgeInstallStatus + Send + Sync>;
+pub type ServiceStatusProbe = std::sync::Arc<dyn Fn() -> ServiceState + Send + Sync>;
 
 /// Fired (off the reactor) whenever a bridge exchange reveals a version
 /// mismatch, to drive the GUI self-heal. Injected so `BridgeLink` stays
@@ -255,8 +254,9 @@ impl BridgeLink {
         observation: Observation,
         result: &Result<BridgeResponse, ClientError>,
     ) {
-        let bridge = match observation {
-            Observation::Answered { running } => BridgeState::Answered { running },
+        let seen = match observation {
+            Observation::Answered { running: true } => Resolved::Running,
+            Observation::Answered { running: false } => Resolved::Stopped(Stopped::Answered),
             // A refusal says nothing about the tunnel: no wedge, and the bridge's last report stands.
             Observation::Refused => {
                 self.cell.commit_refused();
@@ -264,14 +264,14 @@ impl BridgeLink {
             }
             Observation::Unreachable => {
                 let probe = self.service_status.clone();
-                let status = match tokio::task::spawn_blocking(move || probe()).await {
-                    Ok(status) => status,
+                let service = match tokio::task::spawn_blocking(move || probe()).await {
+                    Ok(service) => service,
                     Err(e) => std::panic::resume_unwind(e.into_panic()),
                 };
-                BridgeState::Unanswered(NoAnswer::Unreachable(status))
+                Resolved::Stopped(Stopped::Unreachable(service))
             }
         };
-        if !bridge.running() && decision == CutoverDecision::UnmaskFailed {
+        if let (Resolved::Stopped(stopped), CutoverDecision::UnmaskFailed) = (seen, decision) {
             // "Successor won" ⇒ the marker is gone. Presence, not a parse: the
             // wedge test is "did a cutover complete", which is the claim's
             // existence, not a schema this build can read.
@@ -279,19 +279,21 @@ impl BridgeLink {
                 // Carry any lockdown fields the triggering Status revealed so a
                 // reachable running:false wedge does not drop a fresh lockdown edge.
                 self.cell
-                    .commit_update_failed(UPDATE_FAILED, bridge, observed_lockdown(result));
+                    .commit_update_failed(UPDATE_FAILED, stopped, observed_lockdown(result));
                 return;
             }
             tracing::debug!("cutover marker file gone before commit; treating as a completed cutover");
         }
         // A resolved observation retracts any stale wedge failure.
         self.cell.clear_update_failed(UPDATE_FAILED);
-        match (bridge, observed_lockdown(result)) {
-            (BridgeState::Answered { running }, Some((le, cp, blk))) => {
-                self.cell.commit_status(running, observed_error(result), le, cp, blk)
-            }
-            (BridgeState::Answered { running }, None) => self.cell.commit(running),
-            (BridgeState::Unanswered(why), _) => self.cell.commit_unanswered(why),
+        let running = match seen {
+            Resolved::Running => true,
+            Resolved::Stopped(Stopped::Answered) => false,
+            Resolved::Stopped(Stopped::Unreachable(service)) => return self.cell.commit_unanswered(service),
+        };
+        match observed_lockdown(result) {
+            Some((le, cp, blk)) => self.cell.commit_status(running, observed_error(result), le, cp, blk),
+            None => self.cell.commit(running),
         }
     }
 
@@ -563,11 +565,9 @@ impl ProxyStateCell {
         self.commit_bridge(BridgeState::Answered { running });
     }
 
-    /// Commit a bridge that could not be reached, as [`commit`](Self::commit) commits a running state. A refusal
-    /// goes through [`commit_refused`](Self::commit_refused) instead.
-    pub fn commit_unanswered(&self, why: NoAnswer) {
-        debug_assert!(why != NoAnswer::NoAccess, "a refusal is committed by commit_refused");
-        self.commit_bridge(BridgeState::Unanswered(why));
+    /// Commit a bridge that could not be reached, as [`commit`](Self::commit) commits a running state.
+    pub fn commit_unanswered(&self, service: ServiceState) {
+        self.commit_bridge(BridgeState::Unanswered(NoAnswer::Unreachable(service)));
     }
 
     /// Commit a refused connection. It says nothing about the tunnel or the host, so the bridge's last report
@@ -639,7 +639,6 @@ impl ProxyStateCell {
         });
     }
 
-    /// Commit a wedged-cutover failure: `bridge` (not running) + the path-free reason.
     /// `lockdown` is `Some((enabled, cover_presence, blocked))` when the
     /// triggering Status carried fresh values (apply them) and `None`
     /// otherwise (preserve prior). Idempotent — bumps `seq` only when
@@ -647,13 +646,10 @@ impl ProxyStateCell {
     pub fn commit_update_failed(
         &self,
         reason: &'static str,
-        bridge: BridgeState,
+        stopped: Stopped,
         lockdown: Option<(bool, CoverPresence, bool)>,
     ) {
-        debug_assert!(
-            !bridge.running(),
-            "a wedged cutover is committed only for a bridge whose proxy is not running"
-        );
+        let bridge = stopped.state();
         self.tx.send_if_modified(|snap| {
             let (le, cp, blk) =
                 lockdown.unwrap_or((snap.lockdown_enabled, snap.cover_presence, snap.blocked_until_connected));
@@ -777,11 +773,37 @@ impl ReqKind {
     }
 }
 
+/// A bridge whose proxy does not run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stopped {
+    /// The bridge said so.
+    Answered,
+    /// The bridge could not be reached.
+    Unreachable(ServiceState),
+}
+
+impl Stopped {
+    fn state(self) -> BridgeState {
+        match self {
+            Stopped::Answered => BridgeState::Answered { running: false },
+            Stopped::Unreachable(service) => BridgeState::Unanswered(NoAnswer::Unreachable(service)),
+        }
+    }
+}
+
+/// What a resolved observation, other than a refusal, says about the proxy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Resolved {
+    Running,
+    Stopped(Stopped),
+}
+
 /// What a tracked exchange showed about the bridge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Observation {
-    /// The bridge answered; `running` is whether its proxy runs.
-    Answered { running: bool },
+    Answered {
+        running: bool,
+    },
     /// The bridge refused the connection: this account is not admitted to it.
     Refused,
     /// The exchange broke off before a reply arrived.

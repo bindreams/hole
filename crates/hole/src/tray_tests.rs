@@ -640,15 +640,18 @@ fn the_gui_no_longer_decides() {
 
 #[skuld::test]
 fn tray_names_a_bridge_that_did_not_answer() {
-    use crate::bridge_state::NoAnswer;
+    use crate::bridge_state::{NoAnswer, ServiceState};
     use crate::setup::BridgeInstallStatus;
     let table = [
         (NoAnswer::NoAccess, "No access to the bridge"),
         (
-            NoAnswer::Unreachable(BridgeInstallStatus::NotInstalled),
+            NoAnswer::Unreachable(ServiceState::Managed(BridgeInstallStatus::NotInstalled)),
             "Bridge not installed",
         ),
-        (NoAnswer::Unreachable(BridgeInstallStatus::Installed), "Bridge stopped"),
+        (
+            NoAnswer::Unreachable(ServiceState::Managed(BridgeInstallStatus::Installed)),
+            "Bridge stopped",
+        ),
     ];
     for (why, status) in table {
         let a = tray_actions(BridgeState::Unanswered(why), None, false);

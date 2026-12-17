@@ -1,5 +1,6 @@
 use super::*;
 use crate::bridge_client::ClientError;
+use crate::setup::BridgeInstallStatus;
 use hole_common::protocol::{BridgeResponse, StartError};
 use hole_common::update_marker::{Marker, MarkerInfo};
 
@@ -268,11 +269,13 @@ fn a_death_reason_survives_a_coalesced_unreachable_bridge() {
         CoverPresence::Absent,
         false,
     );
-    cell.commit_unanswered(NoAnswer::Unreachable(BridgeInstallStatus::Installed));
+    cell.commit_unanswered(ServiceState::Managed(BridgeInstallStatus::Installed));
     let seen = rx.borrow_and_update().clone();
     assert_eq!(
         seen.bridge,
-        BridgeState::Unanswered(NoAnswer::Unreachable(BridgeInstallStatus::Installed))
+        BridgeState::Unanswered(NoAnswer::Unreachable(ServiceState::Managed(
+            BridgeInstallStatus::Installed
+        )))
     );
     assert_eq!(seen.error.as_deref(), Some("proxy task exited unexpectedly"));
 }
@@ -440,7 +443,7 @@ fn test_link(socket_path: PathBuf, self_heal: SelfHealHook) -> BridgeLink {
 
 /// A service-status stub stating `status` for every read.
 fn service_stub(status: BridgeInstallStatus) -> ServiceStatusProbe {
-    std::sync::Arc::new(move || status)
+    std::sync::Arc::new(move || ServiceState::Managed(status))
 }
 
 /// The service manager's answer for a link whose test does not turn on it: installed, not running.
@@ -609,7 +612,7 @@ async fn transport_error_names_the_service_state() {
             link.cell().snapshot(),
             ProxySnapshot {
                 seq: 2,
-                bridge: BridgeState::Unanswered(NoAnswer::Unreachable(status)),
+                bridge: BridgeState::Unanswered(NoAnswer::Unreachable(ServiceState::Managed(status))),
                 error: None,
                 lockdown_enabled: false,
                 cover_presence: CoverPresence::Absent,
@@ -630,7 +633,7 @@ fn link_counting_probe(path: PathBuf, marker_dir: &std::path::Path) -> (BridgeLi
         noop_hook(),
         std::sync::Arc::new(move || {
             asked2.fetch_add(1, Ordering::SeqCst);
-            BridgeInstallStatus::Running
+            ServiceState::Managed(BridgeInstallStatus::Running)
         }),
     );
     (link, asked)
@@ -656,7 +659,7 @@ fn the_service_manager_is_asked_off_the_async_thread() {
         noop_hook(),
         std::sync::Arc::new(move || {
             *probe_thread2.lock().unwrap() = Some(std::thread::current().id());
-            BridgeInstallStatus::Installed
+            ServiceState::Managed(BridgeInstallStatus::Installed)
         }),
     );
     runtime.block_on(async {
@@ -666,7 +669,9 @@ fn the_service_manager_is_asked_off_the_async_thread() {
     assert_ne!(asked_on, async_thread);
     assert_eq!(
         link.cell().snapshot().bridge,
-        BridgeState::Unanswered(NoAnswer::Unreachable(BridgeInstallStatus::Installed))
+        BridgeState::Unanswered(NoAnswer::Unreachable(ServiceState::Managed(
+            BridgeInstallStatus::Installed
+        )))
     );
 }
 
@@ -684,7 +689,9 @@ async fn a_bridge_that_drops_the_connection_is_unreachable() {
     let _ = link.send(BridgeRequest::Status).await.unwrap_err();
     assert_eq!(
         link.cell().snapshot().bridge,
-        BridgeState::Unanswered(NoAnswer::Unreachable(BridgeInstallStatus::Running))
+        BridgeState::Unanswered(NoAnswer::Unreachable(ServiceState::Managed(
+            BridgeInstallStatus::Running
+        )))
     );
     assert_eq!(asked.load(Ordering::SeqCst), 1);
 }
@@ -703,7 +710,7 @@ async fn an_answering_bridge_is_not_looked_up_in_the_service_manager() {
         noop_hook(),
         std::sync::Arc::new(move || {
             asked2.fetch_add(1, Ordering::SeqCst);
-            BridgeInstallStatus::Installed
+            ServiceState::Managed(BridgeInstallStatus::Installed)
         }),
     );
     link.send(BridgeRequest::Status).await.unwrap();
@@ -994,7 +1001,7 @@ async fn update_failed_clears_when_marker_gone() {
         stopped_service(),
     );
     link.cell()
-        .commit_update_failed(super::UPDATE_FAILED, BridgeState::Answered { running: false }, None); // seed a prior wedge
+        .commit_update_failed(super::UPDATE_FAILED, Stopped::Answered, None); // seed a prior wedge
     let _ = link.send(BridgeRequest::Status).await;
     assert!(
         link.cell().snapshot().error.is_none(),
@@ -1061,10 +1068,10 @@ async fn wedge_via_reload_surfaces_failure() {
 fn commit_update_failed_is_idempotent() {
     let cell = super::ProxyStateCell::new();
     cell.commit(true);
-    cell.commit_update_failed(super::UPDATE_FAILED, BridgeState::Answered { running: false }, None);
+    cell.commit_update_failed(super::UPDATE_FAILED, Stopped::Answered, None);
     let a = cell.snapshot();
     assert!(!a.running() && a.error.as_deref() == Some(super::UPDATE_FAILED));
-    cell.commit_update_failed(super::UPDATE_FAILED, BridgeState::Answered { running: false }, None);
+    cell.commit_update_failed(super::UPDATE_FAILED, Stopped::Answered, None);
     assert_eq!(cell.snapshot().seq, a.seq);
 }
 
@@ -1076,7 +1083,7 @@ fn commit_update_failed_applies_a_lockdown_change() {
     cell.commit_status(true, None, false, CoverPresence::Absent, false); // connected, no lockdown
     cell.commit_update_failed(
         super::UPDATE_FAILED,
-        BridgeState::Answered { running: false },
+        Stopped::Answered,
         Some((true, CoverPresence::Absent, false)),
     );
     let s = cell.snapshot();
@@ -1089,14 +1096,14 @@ fn commit_update_failed_applies_a_lockdown_change() {
     let seq = s.seq;
     cell.commit_update_failed(
         super::UPDATE_FAILED,
-        BridgeState::Answered { running: false },
+        Stopped::Answered,
         Some((true, CoverPresence::Absent, false)),
     );
     assert_eq!(cell.snapshot().seq, seq);
     // A lockdown change bumps seq even though running/error are unchanged.
     cell.commit_update_failed(
         super::UPDATE_FAILED,
-        BridgeState::Answered { running: false },
+        Stopped::Answered,
         Some((true, CoverPresence::Live, false)),
     );
     let s2 = cell.snapshot();
@@ -1815,12 +1822,16 @@ fn snapshot_after(seen: Seen, decision: CutoverDecision, status_answer: bool) ->
             ..changed
         },
         Seen::Unreachable if wedged => ProxySnapshot {
-            bridge: BridgeState::Unanswered(NoAnswer::Unreachable(BridgeInstallStatus::Running)),
+            bridge: BridgeState::Unanswered(NoAnswer::Unreachable(ServiceState::Managed(
+                BridgeInstallStatus::Running,
+            ))),
             error: Some(UPDATE_FAILED.to_string()),
             ..changed
         },
         Seen::Unreachable => ProxySnapshot {
-            bridge: BridgeState::Unanswered(NoAnswer::Unreachable(BridgeInstallStatus::Running)),
+            bridge: BridgeState::Unanswered(NoAnswer::Unreachable(ServiceState::Managed(
+                BridgeInstallStatus::Running,
+            ))),
             blocked_until_connected: false,
             ..changed
         },
@@ -1980,4 +1991,23 @@ async fn a_reply_the_app_cannot_read_changes_nothing() {
         assert_eq!(link.cell().snapshot(), before, "{name}");
         assert_eq!(asked.load(Ordering::SeqCst), 0, "{name}");
     }
+}
+
+// service_status_probe ================================================================================================
+
+#[skuld::test]
+fn a_bridge_that_is_no_service_and_does_not_answer_is_not_responding() {
+    // `HOLE_BRIDGE_SOCKET` names a bridge the service manager does not run, so it cannot say why it is silent.
+    let service = service_status_probe(true)();
+    assert_eq!(service, ServiceState::Unmanaged);
+    assert_eq!(
+        BridgeState::Unanswered(NoAnswer::Unreachable(service)).status_text(),
+        "Bridge not responding"
+    );
+}
+
+#[skuld::test]
+fn a_bridge_the_app_supervises_is_looked_up_in_the_service_manager() {
+    // Reads this machine's service manager, as `hole bridge status` does; the state it holds does not matter here.
+    assert!(matches!(service_status_probe(false)(), ServiceState::Managed(_)));
 }

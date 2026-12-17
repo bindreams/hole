@@ -12,32 +12,41 @@ fn each_state_names_itself() {
             Some("No access to the bridge"),
         ),
         (
-            BridgeState::Unanswered(NoAnswer::Unreachable(NotInstalled)),
+            BridgeState::Unanswered(NoAnswer::Unreachable(ServiceState::Managed(NotInstalled))),
             false,
             Some("Bridge not installed"),
         ),
         (
-            BridgeState::Unanswered(NoAnswer::Unreachable(Installed)),
+            BridgeState::Unanswered(NoAnswer::Unreachable(ServiceState::Managed(Installed))),
             false,
             Some("Bridge stopped"),
         ),
         (
-            BridgeState::Unanswered(NoAnswer::Unreachable(Disabled(DisabledBy::InterruptedChange))),
+            BridgeState::Unanswered(NoAnswer::Unreachable(ServiceState::Managed(Disabled(
+                DisabledBy::InterruptedChange,
+            )))),
             false,
             Some("Bridge needs repair"),
         ),
         (
-            BridgeState::Unanswered(NoAnswer::Unreachable(Disabled(DisabledBy::Elsewhere))),
+            BridgeState::Unanswered(NoAnswer::Unreachable(ServiceState::Managed(Disabled(
+                DisabledBy::Elsewhere,
+            )))),
             false,
             Some("Bridge disabled"),
         ),
         (
-            BridgeState::Unanswered(NoAnswer::Unreachable(ChangeInProgress)),
+            BridgeState::Unanswered(NoAnswer::Unreachable(ServiceState::Managed(ChangeInProgress))),
             false,
             Some("Bridge being changed"),
         ),
         (
-            BridgeState::Unanswered(NoAnswer::Unreachable(Running)),
+            BridgeState::Unanswered(NoAnswer::Unreachable(ServiceState::Managed(Running))),
+            false,
+            Some("Bridge not responding"),
+        ),
+        (
+            BridgeState::Unanswered(NoAnswer::Unreachable(ServiceState::Unmanaged)),
             false,
             Some("Bridge not responding"),
         ),
