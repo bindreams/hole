@@ -155,10 +155,10 @@ fn production_driver_liveness() -> DriverLiveness {
 
 /// The GUI's bridge channel plus the runtime-state cell it feeds.
 ///
-/// All pooled requests flow through `send`, which commits what the
-/// exchange revealed about `running` (see `observed_running`) BEFORE
-/// releasing the client lock — commit order therefore equals bridge
-/// processing order, with no separate synchronization.
+/// All pooled requests flow through `send`, which commits what the exchange showed ([`observe`]) before releasing
+/// the client lock, so commits follow the order the bridge processed the exchanges. The one exception is a bridge
+/// that could not be reached: the service manager is asked after the lock is released, and the answer is committed
+/// only if no later exchange has finished meanwhile.
 pub struct BridgeLink {
     socket_path: PathBuf,
     /// SERVICE log dir where the privileged bridge writes the update-in-progress
@@ -172,6 +172,17 @@ pub struct BridgeLink {
     /// `production_driver_liveness`; tests inject a stub.
     driver_liveness: DriverLiveness,
     service_status: ServiceStatusProbe,
+    /// How many pooled exchanges have finished; held while one commits.
+    exchanges: std::sync::Mutex<u64>,
+}
+
+/// A tracked exchange that could not reach the bridge, waiting for the service manager's answer.
+#[derive(Debug)]
+#[must_use = "finish it once the client lock is released"]
+struct Unreached {
+    /// The exchange's number in [`BridgeLink::exchanges`].
+    exchange: u64,
+    decision: CutoverDecision,
 }
 
 impl BridgeLink {
@@ -219,6 +230,7 @@ impl BridgeLink {
             self_heal,
             driver_liveness,
             service_status,
+            exchanges: std::sync::Mutex::new(0),
         }
     }
 
@@ -239,70 +251,99 @@ impl BridgeLink {
         (marker, driver)
     }
 
-    /// Commit an exchange's observation under the current cutover decision. On a
-    /// wedged cutover (`UnmaskFailed` + not running) surface `UPDATE_FAILED` —
-    /// but only if the marker FILE is still present at commit: a swept marker
-    /// means the successor won (a completed cutover), so pass through. Any other
-    /// resolved observation retracts a stale `UPDATE_FAILED`. A refusal commits only
-    /// the no-access state. A bridge that could not be reached is named by asking the
-    /// service manager at this moment, on a blocking thread: the probe spawns
-    /// processes and waits on them. The caller holds the client lock throughout, so
-    /// commits stay in the order the bridge processed the exchanges.
-    async fn commit_observation(
+    /// Commit what a resolved observation says, under the cutover decision. On a wedged cutover (`UnmaskFailed` + not
+    /// running) surface `UPDATE_FAILED`, but only if the marker FILE is still present at commit: a swept marker means
+    /// the successor won (a completed cutover), so pass through. Any other resolved observation retracts a stale
+    /// `UPDATE_FAILED`. `status` is what a Status answer carried: its error and lockdown fields.
+    fn commit_resolved(
         &self,
         decision: CutoverDecision,
-        observation: Observation,
-        result: &Result<BridgeResponse, ClientError>,
+        resolved: Resolved,
+        status: Option<(Option<String>, (bool, CoverPresence, bool))>,
     ) {
-        let seen = match observation {
-            Observation::Answered { running: true } => Resolved::Running,
-            Observation::Answered { running: false } => Resolved::Stopped(Stopped::Answered),
-            // A refusal says nothing about the tunnel: no wedge, and the bridge's last report stands.
-            Observation::Refused => {
-                self.cell.commit_refused();
-                return;
-            }
-            Observation::Unreachable => {
-                let probe = self.service_status.clone();
-                let service = match tokio::task::spawn_blocking(move || probe()).await {
-                    Ok(service) => service,
-                    Err(e) => std::panic::resume_unwind(e.into_panic()),
-                };
-                Resolved::Stopped(Stopped::Unreachable(service))
-            }
-        };
-        if let (Resolved::Stopped(stopped), CutoverDecision::UnmaskFailed) = (seen, decision) {
+        let lockdown = status.as_ref().map(|(_, lockdown)| *lockdown);
+        if let (Resolved::Stopped(stopped), CutoverDecision::UnmaskFailed) = (resolved, decision) {
             // "Successor won" ⇒ the marker is gone. Presence, not a parse: the
             // wedge test is "did a cutover complete", which is the claim's
             // existence, not a schema this build can read.
             if hole_common::update_marker::is_present(&self.service_log_dir) {
                 // Carry any lockdown fields the triggering Status revealed so a
                 // reachable running:false wedge does not drop a fresh lockdown edge.
-                self.cell
-                    .commit_update_failed(UPDATE_FAILED, stopped, observed_lockdown(result));
+                self.cell.commit_update_failed(UPDATE_FAILED, stopped, lockdown);
                 return;
             }
             tracing::debug!("cutover marker file gone before commit; treating as a completed cutover");
         }
         // A resolved observation retracts any stale wedge failure.
         self.cell.clear_update_failed(UPDATE_FAILED);
-        let running = match seen {
+        let running = match resolved {
             Resolved::Running => true,
             Resolved::Stopped(Stopped::Answered) => false,
             Resolved::Stopped(Stopped::Unreachable(service)) => return self.cell.commit_unanswered(service),
         };
-        match observed_lockdown(result) {
-            Some((le, cp, blk)) => self.cell.commit_status(running, observed_error(result), le, cp, blk),
+        match status {
+            Some((error, (le, cp, blk))) => self.cell.commit_status(running, error, le, cp, blk),
             None => self.cell.commit(running),
         }
     }
 
-    /// Commit what an exchange of `kind` showed about the bridge ([`observe`]) under the cutover decision taken
-    /// before it was sent.
-    async fn record(&self, kind: ReqKind, decision: CutoverDecision, result: &Result<BridgeResponse, ClientError>) {
-        if let Some(observation) = observe(kind, result, matches!(decision, CutoverDecision::Mask)) {
-            self.commit_observation(decision, observation, result).await;
+    /// Under the client lock: count the exchange and commit what it showed about the bridge ([`observe`]) under the
+    /// cutover decision taken before it was sent. A refusal commits only the no-access state. A bridge that could not
+    /// be reached is returned, for [`finish_unreached`](Self::finish_unreached) once the lock is released.
+    fn record(
+        &self,
+        kind: ReqKind,
+        decision: CutoverDecision,
+        result: &Result<BridgeResponse, ClientError>,
+    ) -> Option<Unreached> {
+        let mut exchanges = self.exchanges.lock().expect("no commit panics");
+        *exchanges += 1;
+        let resolved = match observe(kind, result, matches!(decision, CutoverDecision::Mask))? {
+            Observation::Answered { running: true } => Resolved::Running,
+            Observation::Answered { running: false } => Resolved::Stopped(Stopped::Answered),
+            // A refusal says nothing about the tunnel: no wedge, and the bridge's last report stands.
+            Observation::Refused => {
+                self.cell.commit_refused();
+                return None;
+            }
+            Observation::Unreachable => {
+                return Some(Unreached {
+                    exchange: *exchanges,
+                    decision,
+                })
+            }
+        };
+        let status = observed_lockdown(result).map(|lockdown| (observed_error(result), lockdown));
+        self.commit_resolved(decision, resolved, status);
+        None
+    }
+
+    /// Name a bridge that could not be reached by asking the service manager, on a blocking thread (the probe
+    /// spawns processes and waits on them), and commit the answer unless a later exchange has finished meanwhile:
+    /// that one saw the bridge more recently.
+    async fn finish_unreached(&self, unreached: Unreached) {
+        let probe = self.service_status.clone();
+        let service = match tokio::task::spawn_blocking(move || probe()).await {
+            Ok(service) => service,
+            Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+            // The runtime is shutting down: nobody is left to show the answer to.
+            Err(e) => {
+                tracing::debug!(
+                    error = &e as &dyn std::error::Error,
+                    "the service-manager probe was cancelled"
+                );
+                return;
+            }
+        };
+        let exchanges = self.exchanges.lock().expect("no commit panics");
+        if *exchanges != unreached.exchange {
+            return;
         }
+        self.commit_resolved(
+            unreached.decision,
+            Resolved::Stopped(Stopped::Unreachable(service)),
+            None,
+        );
     }
 
     /// Drive the self-heal hook if the exchange revealed a version mismatch.
@@ -318,11 +359,17 @@ impl BridgeLink {
     /// reconnects.
     pub async fn send(&self, req: BridgeRequest) -> Result<BridgeResponse, ClientError> {
         let kind = ReqKind::of(&req);
-        let mut guard = self.client.lock().await;
-        let (marker, driver) = self.cutover_state();
-        let decision = cutover_decision(&marker, driver);
-        let result = Self::send_locked(&mut guard, &self.socket_path, req).await;
-        self.record(kind, decision, &result).await;
+        let (result, unreached) = {
+            let mut guard = self.client.lock().await;
+            let (marker, driver) = self.cutover_state();
+            let decision = cutover_decision(&marker, driver);
+            let result = Self::send_locked(&mut guard, &self.socket_path, req).await;
+            let unreached = self.record(kind, decision, &result);
+            (result, unreached)
+        };
+        if let Some(unreached) = unreached {
+            self.finish_unreached(unreached).await;
+        }
         self.note_mismatch(&result);
         result
     }
@@ -330,29 +377,44 @@ impl BridgeLink {
     /// The transport body, operating on the already-held client guard so
     /// every exit path stays inside the lock until the caller has
     /// committed its observation.
+    ///
+    /// A pooled connection the bridge closed while it sat idle (a restart) proves nothing about the bridge: the
+    /// request goes once over a fresh connection instead. So a [`ClientError::Closed`] this returns is from a
+    /// connection opened for this exchange.
     async fn send_locked(
         guard: &mut Option<BridgeClient>,
         socket_path: &std::path::Path,
         req: BridgeRequest,
     ) -> Result<BridgeResponse, ClientError> {
-        // Lazy connect
-        if guard.is_none() {
-            match BridgeClient::connect(socket_path).await {
-                Ok(client) => *guard = Some(client),
-                Err(e) => {
-                    warn!(error = &e as &dyn std::error::Error, "failed to connect to bridge");
-                    return Err(e);
+        if let Some(pooled) = guard.as_mut() {
+            match pooled.send(req.clone()).await {
+                Err(ClientError::Closed(e)) => {
+                    tracing::debug!(
+                        error = &e as &dyn std::error::Error,
+                        "pooled bridge connection had closed"
+                    );
+                    *guard = None;
                 }
+                result => return Self::keep_or_drop(guard, result),
             }
         }
+        let client = match BridgeClient::connect(socket_path).await {
+            Ok(client) => guard.insert(client),
+            Err(e) => {
+                warn!(error = &e as &dyn std::error::Error, "failed to connect to bridge");
+                return Err(e);
+            }
+        };
+        let result = client.send(req).await;
+        Self::keep_or_drop(guard, result)
+    }
 
-        // Send request
-        match guard
-            .as_mut()
-            .expect("guaranteed Some after lazy-connect block")
-            .send(req)
-            .await
-        {
+    /// Keep the pooled client after `result`, or drop it so the next exchange reconnects.
+    fn keep_or_drop(
+        guard: &mut Option<BridgeClient>,
+        result: Result<BridgeResponse, ClientError>,
+    ) -> Result<BridgeResponse, ClientError> {
+        match result {
             Ok(resp) => Ok(resp),
             // A version mismatch is not a broken connection — keep the pooled
             // client (reconnecting cannot fix a version skew). `ClientError`
@@ -404,20 +466,26 @@ impl BridgeLink {
         let decision = cutover_decision(&marker, driver);
         let status = Self::send_locked(&mut guard, &self.socket_path, BridgeRequest::Status).await;
         self.note_mismatch(&status);
-        self.record(ReqKind::Status, decision, &status).await;
-        match reload_gate(&status) {
-            ReloadGate::Send => {}
-            ReloadGate::NotRunning => return Ok(false), // Changes apply on next start.
-            ReloadGate::Fail(message) => return Err(message),
+        let unreached = self.record(ReqKind::Status, decision, &status);
+        let outcome = match reload_gate(&status) {
+            ReloadGate::Send => {
+                let reload = Self::send_locked(&mut guard, &self.socket_path, BridgeRequest::Reload { config }).await;
+                self.note_mismatch(&reload);
+                match reload {
+                    Ok(BridgeResponse::Ack) => Ok(true),
+                    Ok(BridgeResponse::Error { message }) => Err(message),
+                    Ok(_) => Err("unexpected response from bridge".into()),
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+            ReloadGate::NotRunning => Ok(false), // Changes apply on next start.
+            ReloadGate::Fail(message) => Err(message),
+        };
+        drop(guard);
+        if let Some(unreached) = unreached {
+            self.finish_unreached(unreached).await;
         }
-        let reload = Self::send_locked(&mut guard, &self.socket_path, BridgeRequest::Reload { config }).await;
-        self.note_mismatch(&reload);
-        match reload {
-            Ok(BridgeResponse::Ack) => Ok(true),
-            Ok(BridgeResponse::Error { message }) => Err(message),
-            Ok(_) => Err("unexpected response from bridge".into()),
-            Err(e) => Err(e.to_string()),
-        }
+        outcome
     }
 }
 
@@ -450,6 +518,7 @@ pub(crate) fn reload_gate(status: &Result<BridgeResponse, ClientError>) -> Reloa
         Ok(R::Diagnostics { .. }) => unexpected(),
         Ok(R::TestServerResult { .. }) => unexpected(),
         Err(E::Connection(_)) => ReloadGate::NotRunning,
+        Err(e @ E::Closed(_)) => failed(e),
         Err(e @ E::PermissionDenied) => failed(e),
         Err(e @ E::NotSent(_)) => failed(e),
         Err(e @ E::Transport(_)) => failed(e),
@@ -814,7 +883,8 @@ pub(crate) enum Observation {
 ///
 /// - A request that was never sent, and a reply that arrived but could not be used, prove nothing.
 /// - A refused connection is `Refused`: this account has no access, which says nothing about the tunnel.
-/// - A transport failure is `Unreachable`: an unreachable bridge tunnels nothing for this account.
+/// - A transport failure, or a connection opened for the exchange that closed before the request was written, is
+///   `Unreachable`: an unreachable bridge tunnels nothing for this account.
 /// - An answer is taken as the bridge gave it, except Stop+Error: the bridge takes the running slot before
 ///   teardown (`ProxyManager::stop`), so its own Status already reports false, and the caller follows up with one.
 /// - While the cutover mask is active (a marker present with a live/unassessed driver) a transport failure and a
@@ -838,6 +908,8 @@ pub(crate) fn observe(
         (Status | Start | Stop, Err(E::UnusableReply(_))) => None,
         (Status | Start | Stop, Err(E::PermissionDenied)) => Some(Observation::Refused),
         (Status | Start | Stop, Err(E::Connection(_))) => unreachable,
+        // `send_locked` replaced a pooled connection that had closed, so this one was opened for the exchange.
+        (Status | Start | Stop, Err(E::Closed(_))) => unreachable,
         (Status | Start | Stop, Err(E::Transport(_))) => unreachable,
         // A version mismatch triggers self-heal; do not flip `running` during the self-heal window.
         (Status | Start | Stop, Err(E::VersionMismatch { .. })) => None,
@@ -885,6 +957,11 @@ pub(crate) fn observe(
 }
 
 fn contract_breach(kind: ReqKind, result: &Result<BridgeResponse, ClientError>) -> Option<Observation> {
+    tracing::error!(
+        ?kind,
+        ?result,
+        "BridgeClient::send never answers this request with this result"
+    );
     debug_assert!(false, "BridgeClient::send never answers {kind:?} with {result:?}");
     None
 }

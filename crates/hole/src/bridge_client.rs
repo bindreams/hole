@@ -27,6 +27,9 @@ pub enum ClientError {
     /// The request could not be built, so nothing reached the bridge.
     #[error("the request to the Hole bridge could not be built")]
     NotSent(#[source] RequestError),
+    /// The connection had closed before the request was written to it, so nothing reached the bridge on it.
+    #[error("the connection to the Hole bridge had closed before the request was sent")]
+    Closed(#[source] hyper::Error),
     /// The HTTP exchange with the bridge broke off: the connection closed or failed before a whole answer arrived.
     #[error("transport error")]
     Transport(#[source] hyper::Error),
@@ -339,9 +342,7 @@ impl BridgeClient {
             .header("host", "localhost")
             .body(Full::new(Bytes::new()))
             .map_err(|e| ClientError::NotSent(RequestError::Build(e)))?;
-        self.sender.ready().await.map_err(ClientError::Transport)?;
-        #[allow(clippy::disallowed_methods)] // ready() called above
-        self.sender.send_request(req).await.map_err(ClientError::Transport)
+        self.exchange(req).await
     }
 
     async fn http_post_unchecked(
@@ -361,9 +362,23 @@ impl BridgeClient {
         let req = builder
             .body(Full::new(Bytes::from(body)))
             .map_err(|e| ClientError::NotSent(RequestError::Build(e)))?;
-        self.sender.ready().await.map_err(ClientError::Transport)?;
-        #[allow(clippy::disallowed_methods)] // ready() called above
-        self.sender.send_request(req).await.map_err(ClientError::Transport)
+        self.exchange(req).await
+    }
+
+    /// Send `req` on the connection. A request hyper hands back unwritten is [`ClientError::Closed`]; once written, a
+    /// failure is [`ClientError::Transport`].
+    async fn exchange(
+        &mut self,
+        req: http::Request<Full<Bytes>>,
+    ) -> Result<http::Response<hyper::body::Incoming>, ClientError> {
+        self.sender.ready().await.map_err(ClientError::Closed)?;
+        self.sender
+            .try_send_request(req)
+            .await
+            .map_err(|mut e| match e.take_message() {
+                Some(_unsent) => ClientError::Closed(e.into_error()),
+                None => ClientError::Transport(e.into_error()),
+            })
     }
 
     /// Compare the bridge's stamped version against ours. An absent header

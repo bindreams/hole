@@ -487,7 +487,11 @@ fn sweeping_dead_stub(dir: PathBuf) -> DriverLiveness {
 /// fresh). Each connection is served on its own task so a parked handler
 /// cannot block later accepts.
 async fn serve_router(path: &std::path::Path, router: axum::Router) -> tokio::task::JoinHandle<()> {
-    let listener = hole_bridge::socket::LocalListener::bind(path).unwrap();
+    serve_router_on(hole_bridge::socket::LocalListener::bind(path).unwrap(), router)
+}
+
+/// [`serve_router`] on a listener the test already bound.
+fn serve_router_on(listener: hole_bridge::socket::LocalListener, router: axum::Router) -> tokio::task::JoinHandle<()> {
     // Stamp the matching version unless the test already set one (mismatch
     // tests do) — otherwise the client's per-response check rejects every reply.
     let router = router.layer(axum::middleware::map_response(
@@ -722,12 +726,13 @@ async fn an_answering_bridge_is_not_looked_up_in_the_service_manager() {
 async fn a_refused_connection_commits_no_access() {
     let link = test_link(test_socket_path("refused"), noop_hook());
     link.cell().commit(true); // believed Connected before the refusal
-    link.commit_observation(
-        CutoverDecision::PassThrough,
-        Observation::Refused,
-        &Err(ClientError::PermissionDenied),
-    )
-    .await;
+    assert!(link
+        .record(
+            ReqKind::Status,
+            CutoverDecision::PassThrough,
+            &Err(ClientError::PermissionDenied)
+        )
+        .is_none());
     let snap = link.cell().snapshot();
     assert_eq!(snap.bridge, BridgeState::Unanswered(NoAnswer::NoAccess));
     assert_eq!(snap.seq, 2);
@@ -744,12 +749,13 @@ async fn a_refusal_during_an_abandoned_cutover_is_not_a_failed_update() {
         cosca::identity::Liveness::Dead,
     );
     link.cell().commit(true);
-    link.commit_observation(
-        CutoverDecision::UnmaskFailed,
-        Observation::Refused,
-        &Err(ClientError::PermissionDenied),
-    )
-    .await;
+    assert!(link
+        .record(
+            ReqKind::Status,
+            CutoverDecision::UnmaskFailed,
+            &Err(ClientError::PermissionDenied)
+        )
+        .is_none());
     let snap = link.cell().snapshot();
     assert_eq!(snap.bridge, BridgeState::Unanswered(NoAnswer::NoAccess));
     assert_eq!(snap.error, None);
@@ -767,12 +773,13 @@ async fn a_refusal_keeps_what_the_last_answer_said_about_the_host() {
         CoverPresence::Live,
         true,
     );
-    link.commit_observation(
-        CutoverDecision::PassThrough,
-        Observation::Refused,
-        &Err(ClientError::PermissionDenied),
-    )
-    .await;
+    assert!(link
+        .record(
+            ReqKind::Status,
+            CutoverDecision::PassThrough,
+            &Err(ClientError::PermissionDenied)
+        )
+        .is_none());
     let snap = link.cell().snapshot();
     assert_eq!(
         snap,
@@ -1561,6 +1568,7 @@ enum Outcome {
     TestServerResult,
     PermissionDenied,
     Connection,
+    Closed,
     Transport,
     NotEncoded,
     NotBuilt,
@@ -1575,7 +1583,7 @@ enum Outcome {
     ConcurrentStart,
 }
 
-const EVERY_OUTCOME: [Outcome; 25] = {
+const EVERY_OUTCOME: [Outcome; 26] = {
     use Outcome::*;
     [
         Ack,
@@ -1591,6 +1599,7 @@ const EVERY_OUTCOME: [Outcome; 25] = {
         TestServerResult,
         PermissionDenied,
         Connection,
+        Closed,
         Transport,
         NotEncoded,
         NotBuilt,
@@ -1623,6 +1632,7 @@ impl Outcome {
             Ok(BridgeResponse::TestServerResult { .. }) => Self::TestServerResult,
             Err(ClientError::PermissionDenied) => Self::PermissionDenied,
             Err(ClientError::Connection(_)) => Self::Connection,
+            Err(ClientError::Closed(_)) => Self::Closed,
             Err(ClientError::Transport(_)) => Self::Transport,
             Err(ClientError::NotSent(RequestError::Encode(_))) => Self::NotEncoded,
             Err(ClientError::NotSent(RequestError::Build(_))) => Self::NotBuilt,
@@ -1670,6 +1680,7 @@ impl Outcome {
             }),
             Self::PermissionDenied => Err(ClientError::PermissionDenied),
             Self::Connection => Err(transport_err()),
+            Self::Closed => Err(ClientError::Closed(a_broken_exchange().await)),
             Self::Transport => Err(ClientError::Transport(a_broken_exchange().await)),
             Self::NotEncoded => Err(ClientError::NotSent(RequestError::Encode(a_json_error()))),
             Self::NotBuilt => Err(ClientError::NotSent(RequestError::Build(
@@ -1698,7 +1709,6 @@ fn a_json_error() -> serde_json::Error {
     serde_json::from_str::<StatusResponse>("{}").unwrap_err()
 }
 
-/// A real exchange whose peer is gone.
 async fn a_broken_exchange() -> hyper::Error {
     use http_body_util::Full;
     let (client, server) = tokio::io::duplex(64);
@@ -1761,6 +1771,8 @@ fn seen_after(outcome: Outcome) -> ([Seen; 4], [Seen; 4]) {
         Outcome::TestServerResult => same([X, X, X, N]),
         Outcome::PermissionDenied => same([R, R, R, N]),
         Outcome::Connection => ([U, U, U, N], [N, N, N, N]),
+        // A connection opened for the exchange; a stale pooled one is replaced first.
+        Outcome::Closed => ([U, U, U, N], [N, N, N, N]),
         Outcome::Transport => ([U, U, U, N], [N, N, N, N]),
         Outcome::NotEncoded => same([N, N, N, N]),
         Outcome::NotBuilt => same([N, N, N, N]),
@@ -1888,7 +1900,9 @@ async fn every_exchange_outcome_commits_only_what_the_bridge_said() {
                     s0.blocked_until_connected,
                 );
                 assert_eq!(link.cell().snapshot(), s0);
-                link.record(kind, decision, &result).await;
+                if let Some(unreached) = link.record(kind, decision, &result) {
+                    link.finish_unreached(unreached).await;
+                }
                 let status_answer = matches!(result, Ok(BridgeResponse::Status { .. }));
                 let expected = snapshot_after(seen, decision, status_answer);
                 let actual = link.cell().snapshot();
@@ -1918,6 +1932,7 @@ fn reload_gate_for(outcome: Outcome) -> &'static str {
         Outcome::Diagnostics => "fail",
         Outcome::TestServerResult => "fail",
         Outcome::PermissionDenied => "fail",
+        Outcome::Closed => "fail",
         Outcome::Transport => "fail",
         Outcome::NotEncoded => "fail",
         Outcome::NotBuilt => "fail",
@@ -2010,4 +2025,147 @@ fn a_bridge_that_is_no_service_and_does_not_answer_is_not_responding() {
 fn a_bridge_the_app_supervises_is_looked_up_in_the_service_manager() {
     // Reads this machine's service manager, as `hole bridge status` does; the state it holds does not matter here.
     assert!(matches!(service_status_probe(false)(), ServiceState::Managed(_)));
+}
+
+// A pooled connection the bridge closed ===============================================================================
+
+/// Answer the Status request on `stream` with `running: false`, close the connection, and return once the app's end
+/// of it has closed too: the app's pooled client to it is then stale, as after a bridge restart.
+async fn answer_once_and_close(mut stream: hole_bridge::socket::LocalStream) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut request = Vec::new();
+    while !request.ends_with(b"\r\n\r\n") {
+        let mut byte = [0u8; 1];
+        assert_eq!(
+            stream.read(&mut byte).await.unwrap(),
+            1,
+            "the request ends with its header block"
+        );
+        request.push(byte[0]);
+    }
+    let body = serde_json::to_vec(&status_response(false)).unwrap();
+    let head = format!(
+        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nx-hole-bridge-version: {}\r\ncontent-length: {}\r\n\r\n",
+        hole::version::VERSION,
+        body.len()
+    );
+    stream.write_all(head.as_bytes()).await.unwrap();
+    stream.write_all(&body).await.unwrap();
+    stream.shutdown().await.unwrap();
+    let mut rest = Vec::new();
+    stream.read_to_end(&mut rest).await.unwrap();
+    assert!(rest.is_empty(), "the app sent nothing more on the closed connection");
+}
+
+#[skuld::test]
+async fn a_pooled_connection_the_bridge_closed_is_replaced_not_reported_unreachable() {
+    let path = test_socket_path("stale-pool");
+    let _ = std::fs::remove_file(&path);
+    let listener = hole_bridge::socket::LocalListener::bind(&path).unwrap();
+    let marker_dir = tempfile::tempdir().unwrap();
+    let (link, asked) = link_counting_probe(path, marker_dir.path());
+
+    let first = link.send(BridgeRequest::Status);
+    let serve_first = async { answer_once_and_close(listener.accept().await.unwrap()).await };
+    let (first, ()) = tokio::join!(first, serve_first);
+    assert!(
+        matches!(first, Ok(BridgeResponse::Status { running: false, .. })),
+        "{first:?}"
+    );
+
+    // The bridge is back and its proxy runs.
+    let router = axum::Router::new().route(ROUTE_STATUS, get(|| async { Json(status_response(true)) }));
+    let _mock = serve_router_on(listener, router);
+    let second = link.send(BridgeRequest::Status).await;
+    assert!(
+        matches!(second, Ok(BridgeResponse::Status { running: true, .. })),
+        "{second:?}"
+    );
+    assert_eq!(link.cell().snapshot().bridge, BridgeState::Answered { running: true });
+    assert_eq!(
+        asked.load(Ordering::SeqCst),
+        0,
+        "a stale pooled connection is no news of the bridge"
+    );
+}
+
+// The service-manager probe and the client lock =======================================================================
+
+/// A link to `path` whose service probe reports "running" once the test releases it. `entered` fires each time the
+/// probe is asked; each send on the returned sender releases one read.
+fn link_with_held_probe(
+    path: PathBuf,
+    marker_dir: &std::path::Path,
+) -> (
+    BridgeLink,
+    tokio::sync::mpsc::UnboundedReceiver<()>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let (entered_tx, entered_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let release_rx = Mutex::new(release_rx);
+    let link = BridgeLink::with_service_log_dir(
+        path,
+        marker_dir.to_path_buf(),
+        noop_hook(),
+        std::sync::Arc::new(move || {
+            entered_tx.send(()).unwrap();
+            release_rx.lock().unwrap().recv().unwrap();
+            ServiceState::Managed(BridgeInstallStatus::Running)
+        }),
+    );
+    (link, entered_rx, release_tx)
+}
+
+#[skuld::test]
+async fn other_requests_do_not_wait_for_the_service_manager() {
+    let path = test_socket_path("probe-unlocked");
+    let _ = std::fs::remove_file(&path);
+    let marker_dir = tempfile::tempdir().unwrap();
+    let (link, mut entered, release) = link_with_held_probe(path, marker_dir.path());
+    let first = link.send(BridgeRequest::Status);
+    let while_asked = async {
+        entered.recv().await.unwrap();
+        let free = link.client.try_lock().is_ok();
+        release.send(()).unwrap();
+        free
+    };
+    let (first, free) = tokio::join!(first, while_asked);
+    assert!(first.is_err(), "{first:?}");
+    assert!(free, "the client lock is held while the service manager is asked");
+    assert_eq!(
+        link.cell().snapshot().bridge,
+        BridgeState::Unanswered(NoAnswer::Unreachable(ServiceState::Managed(
+            BridgeInstallStatus::Running
+        )))
+    );
+}
+
+#[skuld::test]
+async fn an_answer_that_arrives_while_the_service_manager_is_asked_is_not_overwritten() {
+    let path = test_socket_path("probe-superseded");
+    let _ = std::fs::remove_file(&path);
+    let marker_dir = tempfile::tempdir().unwrap();
+    let (link, mut entered, release) = link_with_held_probe(path.clone(), marker_dir.path());
+    let first = link.send(BridgeRequest::Status);
+    let meanwhile = async {
+        entered.recv().await.unwrap();
+        // The bridge comes up while the service manager is asked about its silence.
+        let router = axum::Router::new().route(ROUTE_STATUS, get(|| async { Json(status_response(true)) }));
+        let mock = serve_router(&path, router).await;
+        assert!(
+            link.client.try_lock().is_ok(),
+            "the client lock is held while the service manager is asked"
+        );
+        let second = link.send(BridgeRequest::Status).await;
+        release.send(()).unwrap();
+        (second, mock)
+    };
+    let (first, (second, _mock)) = tokio::join!(first, meanwhile);
+    assert!(first.is_err(), "{first:?}");
+    assert!(
+        matches!(second, Ok(BridgeResponse::Status { running: true, .. })),
+        "{second:?}"
+    );
+    assert_eq!(link.cell().snapshot().bridge, BridgeState::Answered { running: true });
 }
