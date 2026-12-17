@@ -188,7 +188,8 @@ async fn each_query_kind_reaches_the_router() {
             src: ip(src),
             dst: ip(dst),
             ttl: 64,
-            dont_fragment: src == HOST_V4, // smoltcp emits IPv4 with Don't Fragment set.
+            // Each arrives whole, and smoltcp emits IPv4 with Don't Fragment set.
+            dont_fragment: true,
             kind,
             message: packet[ip_header_len(&packet)..].to_vec(),
         });
@@ -461,7 +462,7 @@ async fn a_large_echo_round_trips_fragmented() {
         let mut whole = Vec::new();
         for packet in &written {
             assert!(packet.len() <= MTU, "{host}: a {}-byte packet", packet.len());
-            whole.extend(reassembler.accept(packet, Instant::now()));
+            whole.extend(reassembler.accept(packet, Instant::now()).map(|(datagram, _)| datagram));
         }
         assert_eq!(whole.len(), 1, "{host}: the fragments make one datagram");
         assert_eq!(
@@ -476,6 +477,43 @@ async fn a_large_echo_round_trips_fragmented() {
             }
         );
     }
+}
+
+/// A query the host sent in one packet must leave in one: on IPv4 when its Don't Fragment bit says so, on IPv6 always,
+/// since only the source fragments there. A query the host fragmented may leave fragmented, whatever bit its
+/// fragments carry.
+#[skuld::test]
+async fn only_a_query_that_arrived_whole_leaves_unfragmented() {
+    let mut leaves_unfragmented = Vec::new();
+    for (host, target) in [(HOST_V4, TARGET_V4), (HOST_V6, TARGET_V6)] {
+        let mut h = start(|_| {});
+        // smoltcp emits IPv4 with Don't Fragment set.
+        h.wire
+            .inject(icmp_echo_request(ip(host), ip(target), 1, 1, &[0x5a; 100]))
+            .await;
+        let large = icmp_echo_request(ip(host), ip(target), 2, 1, &[0x5a; 3000]);
+        for mut fragment in fragment_to_mtu(large, MTU, &mut 7) {
+            if host == HOST_V4 {
+                fragment[6] |= 0x40;
+            }
+            h.wire.inject(fragment).await;
+        }
+        for (query, _) in queries_before_control(&mut h, host, target).await {
+            let ident = u16::from_be_bytes([query.message[4], query.message[5]]);
+            leaves_unfragmented.push((host, ident, query.dont_fragment));
+        }
+        finish(h).await;
+    }
+    leaves_unfragmented.sort();
+    assert_eq!(
+        leaves_unfragmented,
+        [
+            (HOST_V4, 1, true),
+            (HOST_V4, 2, false),
+            (HOST_V6, 1, true),
+            (HOST_V6, 2, false),
+        ]
+    );
 }
 
 /// RFC 8200 §4: whatever extension headers precede it, whole or fragmented, an echo is answered like any other.

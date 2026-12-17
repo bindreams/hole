@@ -5,6 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use smoltcp::wire::{Icmpv4Packet, Icmpv6Packet, IpProtocol, Ipv4Cidr, Ipv4Packet, Ipv6Packet};
 
 use super::emit::build_ip_packet;
+use super::fragment::{Arrival, IcmpFamily};
 use super::parse::{ipv6_chain, is_addressed_to_the_link};
 
 /// An ICMP query (a message that asks for a reply) read off the TUN.
@@ -14,7 +15,7 @@ pub struct IcmpQuery {
     pub dst: IpAddr,
     /// The TTL (IPv4) or hop limit (IPv6) the query entered the TUN with.
     pub ttl: u8,
-    /// IPv4: the Don't Fragment bit the query entered the TUN with. IPv6, which has no such bit: `false`.
+    /// Whether the query must leave unfragmented: it entered the TUN in one packet, with Don't Fragment set on IPv4.
     pub dont_fragment: bool,
     pub kind: QueryKind,
     /// The whole ICMP message as received: type, code, checksum and body.
@@ -416,12 +417,12 @@ pub(crate) enum IcmpInbound {
     Informational,
 }
 
-/// Sorts a whole (unfragmented or reassembled) ICMP or ICMPv6 packet. `None` for anything else: another protocol, a
-/// fragment, a truncated packet, a query cut short of its correlation, or a source that names no single host
-/// (RFC 1122 §3.2.2).
+/// Sorts a whole (unfragmented or reassembled) ICMP or ICMPv6 packet, which arrived as `arrival`. `None` for anything
+/// else: another protocol, a fragment, a truncated packet, a query cut short of its correlation, or a source that names
+/// no single host (RFC 1122 §3.2.2).
 ///
 /// Checksums are not verified: a TUN adapter delivers packets without them (see `VirtualTunDevice`).
-pub(crate) fn classify_icmp(packet: &[u8], tun_ipv4: Option<Ipv4Cidr>) -> Option<IcmpInbound> {
+pub(crate) fn classify_icmp(packet: &[u8], arrival: Arrival, tun_ipv4: Option<Ipv4Cidr>) -> Option<IcmpInbound> {
     let message = read_icmp(packet)?;
     if is_addressed_to_the_link(message.dst, tun_ipv4) {
         return Some(IcmpInbound::LinkScoped);
@@ -437,7 +438,7 @@ pub(crate) fn classify_icmp(packet: &[u8], tun_ipv4: Option<Ipv4Cidr>) -> Option
             src: message.src,
             dst: message.dst,
             ttl: message.ttl,
-            dont_fragment: message.dont_fragment,
+            dont_fragment: arrival.leaves_unfragmented(message.family, message.dont_fragment_bit),
             kind,
             message: message.icmp.to_vec(),
         }));
@@ -508,8 +509,9 @@ struct IcmpMessage<'a> {
     src: IpAddr,
     dst: IpAddr,
     ttl: u8,
+    family: IcmpFamily,
     /// IPv4's Don't Fragment bit; `false` for IPv6.
-    dont_fragment: bool,
+    dont_fragment_bit: bool,
     /// The ICMP message, at least its 8-byte header.
     icmp: &'a [u8],
     /// Where the field naming ICMP sits: IPv4's protocol field, or the Next Header field ending the IPv6 chain.
@@ -523,46 +525,49 @@ struct IcmpMessage<'a> {
 }
 
 fn read_icmp(packet: &[u8]) -> Option<IcmpMessage<'_>> {
-    let (src, dst, ttl, dont_fragment, header_len, icmp, protocol_named_at, embed_len) = match packet.first()? >> 4 {
-        4 => {
-            let ip = Ipv4Packet::new_checked(packet).ok()?;
-            if ip.next_header() != IpProtocol::Icmp || ip.more_frags() || ip.frag_offset() != 0 {
-                return None;
+    let (src, dst, ttl, family, dont_fragment_bit, header_len, icmp, protocol_named_at, embed_len) =
+        match packet.first()? >> 4 {
+            4 => {
+                let ip = Ipv4Packet::new_checked(packet).ok()?;
+                if ip.next_header() != IpProtocol::Icmp || ip.more_frags() || ip.frag_offset() != 0 {
+                    return None;
+                }
+                let header_len = usize::from(ip.header_len());
+                let (src, dst) = (IpAddr::V4(ip.src_addr()), IpAddr::V4(ip.dst_addr()));
+                (
+                    src,
+                    dst,
+                    ip.hop_limit(),
+                    IcmpFamily::V4,
+                    ip.dont_frag(),
+                    header_len,
+                    ip.payload(),
+                    IPV4_PROTOCOL_OFFSET,
+                    header_len + ICMP_HEADER,
+                )
             }
-            let header_len = usize::from(ip.header_len());
-            let (src, dst) = (IpAddr::V4(ip.src_addr()), IpAddr::V4(ip.dst_addr()));
-            (
-                src,
-                dst,
-                ip.hop_limit(),
-                ip.dont_frag(),
-                header_len,
-                ip.payload(),
-                IPV4_PROTOCOL_OFFSET,
-                header_len + ICMP_HEADER,
-            )
-        }
-        6 => {
-            let ip = Ipv6Packet::new_checked(packet).ok()?;
-            let chain = ipv6_chain(packet)?;
-            if chain.fragment.is_some() || IpProtocol::from(chain.protocol) != IpProtocol::Icmpv6 {
-                return None;
+            6 => {
+                let ip = Ipv6Packet::new_checked(packet).ok()?;
+                let chain = ipv6_chain(packet)?;
+                if chain.fragment.is_some() || IpProtocol::from(chain.protocol) != IpProtocol::Icmpv6 {
+                    return None;
+                }
+                let (src, dst) = (IpAddr::V6(ip.src_addr()), IpAddr::V6(ip.dst_addr()));
+                let embed_len = IPV6_MIN_MTU - IPV6_HEADER - ICMP_HEADER;
+                (
+                    src,
+                    dst,
+                    ip.hop_limit(),
+                    IcmpFamily::V6,
+                    false,
+                    chain.at,
+                    &packet[chain.at..chain.end],
+                    chain.named_at,
+                    embed_len,
+                )
             }
-            let (src, dst) = (IpAddr::V6(ip.src_addr()), IpAddr::V6(ip.dst_addr()));
-            let embed_len = IPV6_MIN_MTU - IPV6_HEADER - ICMP_HEADER;
-            (
-                src,
-                dst,
-                ip.hop_limit(),
-                false,
-                chain.at,
-                &packet[chain.at..chain.end],
-                chain.named_at,
-                embed_len,
-            )
-        }
-        _ => return None,
-    };
+            _ => return None,
+        };
     if icmp.len() < ICMP_HEADER {
         return None;
     }
@@ -570,7 +575,8 @@ fn read_icmp(packet: &[u8]) -> Option<IcmpMessage<'_>> {
         src,
         dst,
         ttl,
-        dont_fragment,
+        family,
+        dont_fragment_bit,
         icmp,
         protocol_named_at,
         message_at: header_len,

@@ -501,48 +501,52 @@ fn loopback_index(v6: bool) -> u32 {
     index
 }
 
-/// Whether `raw`'s socket has `IP_DONTFRAGMENT` set.
+/// Whether `raw`'s socket has `IP_DONTFRAGMENT` or `IPV6_DONTFRAG` set.
 #[cfg(target_os = "windows")]
-fn dont_fragment_v4(raw: &RawSocket) -> bool {
+fn dont_fragment_set(raw: &RawSocket, v6: bool) -> bool {
     use std::os::windows::io::AsRawSocket;
     use windows::core::PSTR;
-    use windows::Win32::Networking::WinSock::{getsockopt, IPPROTO_IP, IP_DONTFRAGMENT, SOCKET};
+    use windows::Win32::Networking::WinSock::{
+        getsockopt, IPPROTO_IP, IPPROTO_IPV6, IPV6_DONTFRAG, IP_DONTFRAGMENT, SOCKET,
+    };
 
+    let (level, name) = if v6 {
+        (IPPROTO_IPV6.0, IPV6_DONTFRAG)
+    } else {
+        (IPPROTO_IP.0, IP_DONTFRAGMENT)
+    };
     let mut value = 0u32;
     let mut len = size_of::<u32>() as i32;
     let s = SOCKET(raw.socket.as_raw_socket() as usize);
     // SAFETY: `value` is a live DWORD and `len` its size.
-    let status = unsafe {
-        getsockopt(
-            s,
-            IPPROTO_IP.0,
-            IP_DONTFRAGMENT,
-            PSTR((&mut value as *mut u32).cast()),
-            &mut len,
-        )
-    };
-    assert_eq!(status, 0, "HARNESS: getsockopt(IP_DONTFRAGMENT)");
+    let status = unsafe { getsockopt(s, level, name, PSTR((&mut value as *mut u32).cast()), &mut len) };
+    assert_eq!(status, 0, "HARNESS: getsockopt(don't fragment, v6 = {v6})");
     value != 0
 }
 
-/// Whether `raw`'s socket has `IP_DONTFRAG` set.
+/// Whether `raw`'s socket has `IP_DONTFRAG` or `IPV6_DONTFRAG` set.
 #[cfg(target_os = "macos")]
-fn dont_fragment_v4(raw: &RawSocket) -> bool {
+fn dont_fragment_set(raw: &RawSocket, v6: bool) -> bool {
     use std::os::fd::AsRawFd;
 
+    let (level, name) = if v6 {
+        (libc::IPPROTO_IPV6, platform::IPV6_DONTFRAG)
+    } else {
+        (libc::IPPROTO_IP, libc::IP_DONTFRAG)
+    };
     let mut value: libc::c_int = 0;
     let mut len = size_of::<libc::c_int>() as libc::socklen_t;
     // SAFETY: `value` is a live int and `len` its size.
     let status = unsafe {
         libc::getsockopt(
             raw.socket.as_raw_fd(),
-            libc::IPPROTO_IP,
-            libc::IP_DONTFRAG,
+            level,
+            name,
             (&mut value as *mut libc::c_int).cast(),
             &mut len,
         )
     };
-    assert_eq!(status, 0, "HARNESS: getsockopt(IP_DONTFRAG)");
+    assert_eq!(status, 0, "HARNESS: getsockopt(don't fragment, v6 = {v6})");
     value != 0
 }
 
@@ -621,26 +625,29 @@ fn a_failed_send_ends_only_its_own_query() {
     });
 }
 
-/// Each IPv4 send sets Don't Fragment to its query's bit, so the kernel never fragments what the host forbade
-/// fragmenting, and fragments what it allowed.
+/// Each send refuses fragmentation as its query says, so the kernel never fragments what must leave whole, and
+/// fragments what the host allowed.
 #[skuld::test]
-fn each_ipv4_send_carries_its_querys_dont_fragment_bit() {
+fn each_send_carries_its_querys_dont_fragment() {
     current_thread().block_on(async {
-        let cancel = CancellationToken::new();
-        let pinger = BypassPinger::new(ANY_UPSTREAM, cancel.clone());
-        // A UDP socket refuses to send to port 0, where a raw socket's sends are addressed; the option is set first.
-        let raw = stand_in(false, 0, pinger.cancel.child_token());
-        *lock(&pinger.v4) = Some(raw.clone());
+        for (v6, dst) in [(false, DST_V4), (true, DST_V6)] {
+            let cancel = CancellationToken::new();
+            let pinger = BypassPinger::new(ANY_UPSTREAM, cancel.clone());
+            // A UDP socket refuses to send to port 0, where a raw socket's sends are addressed; the option is set
+            // first.
+            let raw = stand_in(v6, 0, pinger.cancel.child_token());
+            *lock(if v6 { &pinger.v6 } else { &pinger.v4 }) = Some(raw.clone());
 
-        for (seq, dont_fragment) in [(1, true), (2, false), (3, true)] {
-            let query = IcmpQuery {
-                dont_fragment,
-                ..echo(DST_V4, 1, seq, b"df")
-            };
-            let _ = pinger.send(&query);
-            assert_eq!(dont_fragment_v4(&raw), dont_fragment, "query {seq}");
+            for (seq, dont_fragment) in [(1, true), (2, false), (3, true)] {
+                let query = IcmpQuery {
+                    dont_fragment,
+                    ..echo(dst, 1, seq, b"df")
+                };
+                let _ = pinger.send(&query);
+                assert_eq!(dont_fragment_set(&raw, v6), dont_fragment, "{dst}: query {seq}");
+            }
+            cancel.cancel();
         }
-        cancel.cancel();
     });
 }
 

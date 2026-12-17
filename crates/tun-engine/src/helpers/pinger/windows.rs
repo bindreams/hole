@@ -8,8 +8,8 @@ use std::os::windows::io::AsRawSocket;
 use socket2::{SockAddr, Socket};
 use windows::core::{GUID, PSTR};
 use windows::Win32::Networking::WinSock::{
-    setsockopt, WSAGetLastError, WSAIoctl, CMSGHDR, IN6_PKTINFO, IN_PKTINFO, IPPROTO_IP, IPPROTO_IPV6, IPV6_PKTINFO,
-    IP_DONTFRAGMENT, IP_PKTINFO, LPFN_WSARECVMSG, LPWSAOVERLAPPED_COMPLETION_ROUTINE,
+    setsockopt, WSAGetLastError, WSAIoctl, CMSGHDR, IN6_PKTINFO, IN_PKTINFO, IPPROTO_IP, IPPROTO_IPV6, IPV6_DONTFRAG,
+    IPV6_PKTINFO, IP_DONTFRAGMENT, IP_PKTINFO, LPFN_WSARECVMSG, LPWSAOVERLAPPED_COMPLETION_ROUTINE,
     SIO_GET_EXTENSION_FUNCTION_POINTER, SOCKET, SOCKET_ERROR, WSABUF, WSAID_WSARECVMSG, WSAMSG,
 };
 use windows::Win32::System::IO::OVERLAPPED;
@@ -27,18 +27,16 @@ pub(super) fn bind_local(socket: &Socket, v6: bool) -> io::Result<()> {
     socket.bind(&SockAddr::from(SocketAddr::new(unspecified, 0)))
 }
 
-/// Sets `IP_DONTFRAGMENT` on an IPv4 `socket`: whether the kernel refuses to fragment what it sends.
-pub(super) fn set_dont_fragment_v4(socket: &impl AsRawSocket, on: bool) -> io::Result<()> {
+/// Sets `IP_DONTFRAGMENT` or `IPV6_DONTFRAG` on `socket`: whether the kernel refuses to fragment what it sends.
+pub(super) fn set_dont_fragment(socket: &impl AsRawSocket, v6: bool, on: bool) -> io::Result<()> {
+    let (level, name) = if v6 {
+        (IPPROTO_IPV6.0, IPV6_DONTFRAG)
+    } else {
+        (IPPROTO_IP.0, IP_DONTFRAGMENT)
+    };
     let value = u32::from(on).to_ne_bytes();
     // SAFETY: `value` is a live DWORD for the duration of the call.
-    let status = unsafe {
-        setsockopt(
-            SOCKET(socket.as_raw_socket() as usize),
-            IPPROTO_IP.0,
-            IP_DONTFRAGMENT,
-            Some(&value),
-        )
-    };
+    let status = unsafe { setsockopt(SOCKET(socket.as_raw_socket() as usize), level, name, Some(&value)) };
     if status == SOCKET_ERROR {
         return Err(wsa_error());
     }

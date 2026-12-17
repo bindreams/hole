@@ -491,10 +491,10 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
     /// Handle an ICMP packet or fragment, which smoltcp never sees: reassemble it, and hand a whole query to the
     /// Router.
     fn handle_icmp_packet(&mut self, packet: &[u8]) {
-        let Some(datagram) = self.reassembler.accept(packet, StdInstant::now()) else {
+        let Some((datagram, arrival)) = self.reassembler.accept(packet, StdInstant::now()) else {
             return;
         };
-        let Some(inbound) = classify_icmp(&datagram, self.tun_ipv4) else {
+        let Some(inbound) = classify_icmp(&datagram, arrival, self.tun_ipv4) else {
             return;
         };
         // Only a query is answered; the rest is consumed.

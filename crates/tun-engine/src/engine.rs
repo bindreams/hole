@@ -27,7 +27,8 @@ mod egress;
 // reach `build_udp_packet` — the simulator's UDP builder delegates to it so
 // it can never drift from what the engine itself emits for a reply.
 pub(crate) mod emit;
-mod fragment;
+// Widened so `helpers/pinger_privileged_tests.rs` reassembles what the pinger's kernel fragmented as the engine does.
+pub(crate) mod fragment;
 // Widened so `sim::packet` can frame ICMP as the engine does, as `emit` is for UDP.
 pub(crate) mod icmp;
 // Widened so `helpers::pinger` walks the IPv6 headers of the query an ICMPv6 error embeds as the engine does.

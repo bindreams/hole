@@ -152,8 +152,10 @@ Windows the socket is bound to the unspecified address, since a raw socket there
 pinger takes only what the kernel reports arrived on the upstream interface (`IP_PKTINFO` and `IPV6_PKTINFO` on
 Windows, `IP_RECVIF` and `IPV6_RECVPKTINFO` on macOS), so the ICMP the engine writes into the TUN never reaches a query.
 
-A query leaves with the TTL or hop limit it entered the TUN with, an IPv4 query with its Don't Fragment bit
-(`IP_DONTFRAGMENT` on Windows, `IP_DONTFRAG` on macOS), and with an identifier of the pinger's own (for Node
+A query leaves with the TTL or hop limit it entered the TUN with, and with fragmentation refused (`IP_DONTFRAGMENT`
+and `IPV6_DONTFRAG` on Windows, `IP_DONTFRAG` and `IPV6_DONTFRAG` on macOS) if it entered the TUN in one packet with,
+on IPv4, Don't Fragment set. An IPv6 query has no such bit, and only its source may fragment it, so one that arrived
+whole leaves whole. A query the host fragmented may leave fragmented. It leaves with an identifier of the pinger's own (for Node
 Information, a nonce of its own), so two programs' queries with the same identifier never take each other's replies. The
 program's own identifier is put back on the answer. A reply is taken only from the query's destination, and only when
 it carries back what the query sent: an echo's data, a Timestamp request's originate timestamp. A router's Destination
@@ -166,7 +168,7 @@ timeout ([#1468](https://github.com/bindreams/hole/issues/1468)).
 
 Nothing is written back for a bypassed query when no answer arrives within `QUERY_FAILURE_BOUND` (30 seconds), when the
 socket's send buffer is full, or when the pinger fails: a socket that cannot be opened or sent on (the kernel refuses
-an IPv4 query with Don't Fragment set that is larger than the upstream interface's MTU), a socket that stops
+a query with fragmentation refused that is larger than the upstream interface's MTU), a socket that stops
 receiving, every identifier in flight. A failure is logged as a warning through the drop log's window, `BlockLog`
 ({src}`crates/bridge/src/drop_sink/block_log.rs`): once a rule and destination are logged, no record of the same pair,
 an ICMP drop included, is logged for `SUPPRESS_DURATION` (1 second), while the pair is among the 1024 the log

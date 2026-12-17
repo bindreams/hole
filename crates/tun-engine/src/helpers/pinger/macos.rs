@@ -15,15 +15,23 @@ pub(super) fn bind_local(socket: &Socket, v6: bool) -> io::Result<()> {
     Ok(())
 }
 
-/// Sets `IP_DONTFRAG` on an IPv4 `socket`: whether the kernel refuses to fragment what it sends.
-pub(super) fn set_dont_fragment_v4(socket: &impl AsRawFd, on: bool) -> io::Result<()> {
+/// XNU's `IPV6_DONTFRAG` (`netinet6/in6.h`), which `libc` does not define for Apple targets.
+pub(super) const IPV6_DONTFRAG: libc::c_int = 62;
+
+/// Sets `IP_DONTFRAG` or `IPV6_DONTFRAG` on `socket`: whether the kernel refuses to fragment what it sends.
+pub(super) fn set_dont_fragment(socket: &impl AsRawFd, v6: bool, on: bool) -> io::Result<()> {
+    let (level, name) = if v6 {
+        (libc::IPPROTO_IPV6, IPV6_DONTFRAG)
+    } else {
+        (libc::IPPROTO_IP, libc::IP_DONTFRAG)
+    };
     let value = libc::c_int::from(on);
     // SAFETY: `value` is a live `c_int` for the duration of the call.
     let status = unsafe {
         libc::setsockopt(
             socket.as_raw_fd(),
-            libc::IPPROTO_IP,
-            libc::IP_DONTFRAG,
+            level,
+            name,
             (&value as *const libc::c_int).cast(),
             size_of::<libc::c_int>() as libc::socklen_t,
         )

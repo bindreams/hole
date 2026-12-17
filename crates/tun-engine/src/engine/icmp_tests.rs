@@ -99,7 +99,7 @@ fn classify_reads_each_query_kind_v4() {
             b"abcdefghijkl",
         );
         assert_eq!(
-            classify_icmp(&packet, tun()),
+            classify_icmp(&packet, Arrival::Unfragmented, tun()),
             Some(IcmpInbound::Query(IcmpQuery {
                 src: ip(HOST_V4),
                 dst: ip(TARGET_V4),
@@ -131,12 +131,12 @@ fn classify_reads_each_query_kind_v6() {
             b"nonce123data",
         );
         assert_eq!(
-            classify_icmp(&packet, tun()),
+            classify_icmp(&packet, Arrival::Unfragmented, tun()),
             Some(IcmpInbound::Query(IcmpQuery {
                 src: ip(HOST_V6),
                 dst: ip(TARGET_V6),
                 ttl: 3,
-                dont_fragment: false,
+                dont_fragment: true,
                 kind,
                 message: packet[40..].to_vec(),
             })),
@@ -152,7 +152,7 @@ fn classify_carries_the_dont_fragment_bit_of_an_ipv4_query() {
         let mut header = Ipv4Packet::new_unchecked(&mut packet);
         header.set_dont_frag(dont_fragment);
         header.fill_checksum();
-        let Some(IcmpInbound::Query(query)) = classify_icmp(&packet, tun()) else {
+        let Some(IcmpInbound::Query(query)) = classify_icmp(&packet, Arrival::Unfragmented, tun()) else {
             panic!("an echo request is a query");
         };
         assert_eq!(query.dont_fragment, dont_fragment);
@@ -166,7 +166,7 @@ fn classify_marks_errors_as_errors() {
     for msg_type in [3, 4, 5, 11, 12] {
         let packet = icmp_packet(ip(HOST_V4), ip(TARGET_V4), 64, msg_type, 0, [0; 4], &embedded);
         assert_eq!(
-            classify_icmp(&packet, tun()),
+            classify_icmp(&packet, Arrival::Unfragmented, tun()),
             Some(IcmpInbound::Error),
             "ICMP type {msg_type}"
         );
@@ -175,7 +175,7 @@ fn classify_marks_errors_as_errors() {
     for msg_type in [1, 2, 3, 4, 127] {
         let packet = icmp_packet(ip(HOST_V6), ip(TARGET_V6), 64, msg_type, 0, [0; 4], &embedded);
         assert_eq!(
-            classify_icmp(&packet, tun()),
+            classify_icmp(&packet, Arrival::Unfragmented, tun()),
             Some(IcmpInbound::Error),
             "ICMPv6 type {msg_type}"
         );
@@ -186,15 +186,26 @@ fn classify_marks_errors_as_errors() {
 fn classify_marks_link_scoped() {
     for dst in ["224.0.0.1", "255.255.255.255", "10.255.0.255", "169.254.7.7"] {
         let packet = echo_request(ip(HOST_V4), ip(dst), 64, 1, 1, b"x");
-        assert_eq!(classify_icmp(&packet, tun()), Some(IcmpInbound::LinkScoped), "{dst}");
+        assert_eq!(
+            classify_icmp(&packet, Arrival::Unfragmented, tun()),
+            Some(IcmpInbound::LinkScoped),
+            "{dst}"
+        );
     }
     for dst in ["ff02::1", "fe80::1"] {
         let packet = echo_request(ip(HOST_V6), ip(dst), 64, 1, 1, b"x");
-        assert_eq!(classify_icmp(&packet, tun()), Some(IcmpInbound::LinkScoped), "{dst}");
+        assert_eq!(
+            classify_icmp(&packet, Arrival::Unfragmented, tun()),
+            Some(IcmpInbound::LinkScoped),
+            "{dst}"
+        );
     }
     // A query other than echo is no different.
     let timestamp = icmp_packet(ip(HOST_V4), ip("255.255.255.255"), 64, 13, 0, [0; 4], &[0; 12]);
-    assert_eq!(classify_icmp(&timestamp, tun()), Some(IcmpInbound::LinkScoped));
+    assert_eq!(
+        classify_icmp(&timestamp, Arrival::Unfragmented, tun()),
+        Some(IcmpInbound::LinkScoped)
+    );
 }
 
 #[skuld::test]
@@ -205,7 +216,7 @@ fn classify_sorts_queries_from_informational() {
     for msg_type in [0, 9, 10, 14, 16, 18, 43, 128, 139, 160, 200] {
         let packet = icmp_packet(ip(HOST_V4), ip(TARGET_V4), 64, msg_type, 0, [0; 4], &body);
         assert_eq!(
-            classify_icmp(&packet, tun()),
+            classify_icmp(&packet, Arrival::Unfragmented, tun()),
             Some(IcmpInbound::Informational),
             "ICMP type {msg_type}"
         );
@@ -215,7 +226,7 @@ fn classify_sorts_queries_from_informational() {
     for msg_type in [129, 130, 133, 134, 135, 136, 137, 140, 161, 255] {
         let packet = icmp_packet(ip(HOST_V6), ip(TARGET_V6), 64, msg_type, 0, [0; 4], &body);
         assert_eq!(
-            classify_icmp(&packet, tun()),
+            classify_icmp(&packet, Arrival::Unfragmented, tun()),
             Some(IcmpInbound::Informational),
             "ICMPv6 type {msg_type}"
         );
@@ -234,11 +245,11 @@ fn classify_ignores_a_source_that_is_not_one_host() {
         "240.0.0.1",
     ] {
         let packet = echo_request(ip(src), ip(TARGET_V4), 64, 1, 1, b"x");
-        assert_eq!(classify_icmp(&packet, tun()), None, "{src}");
+        assert_eq!(classify_icmp(&packet, Arrival::Unfragmented, tun()), None, "{src}");
     }
     for src in ["::", "::1", "ff02::1"] {
         let packet = echo_request(ip(src), ip(TARGET_V6), 64, 1, 1, b"x");
-        assert_eq!(classify_icmp(&packet, tun()), None, "{src}");
+        assert_eq!(classify_icmp(&packet, Arrival::Unfragmented, tun()), None, "{src}");
     }
 }
 
@@ -246,28 +257,44 @@ fn classify_ignores_a_source_that_is_not_one_host() {
 fn classify_reads_only_whole_icmp_packets() {
     let v4 = echo_request(ip(HOST_V4), ip(TARGET_V4), 64, 1, 1, b"payload!");
     let v6 = echo_request(ip(HOST_V6), ip(TARGET_V6), 64, 1, 1, b"payload!");
-    assert!(classify_icmp(&v4, tun()).is_some());
-    assert!(classify_icmp(&v6, tun()).is_some());
+    assert!(classify_icmp(&v4, Arrival::Unfragmented, tun()).is_some());
+    assert!(classify_icmp(&v6, Arrival::Unfragmented, tun()).is_some());
 
     let mut udp = v4.clone();
     udp[9] = 17;
-    assert_eq!(classify_icmp(&udp, tun()), None, "IPv4 protocol UDP");
+    assert_eq!(
+        classify_icmp(&udp, Arrival::Unfragmented, tun()),
+        None,
+        "IPv4 protocol UDP"
+    );
 
     let mut first_fragment = v4.clone();
     first_fragment[6] |= 0x20;
-    assert_eq!(classify_icmp(&first_fragment, tun()), None, "IPv4 first fragment");
+    assert_eq!(
+        classify_icmp(&first_fragment, Arrival::Unfragmented, tun()),
+        None,
+        "IPv4 first fragment"
+    );
 
     let mut later_fragment = v4.clone();
     later_fragment[7] = 1;
-    assert_eq!(classify_icmp(&later_fragment, tun()), None, "IPv4 later fragment");
+    assert_eq!(
+        classify_icmp(&later_fragment, Arrival::Unfragmented, tun()),
+        None,
+        "IPv4 later fragment"
+    );
 
     let first_fragment_v6 = fragments_behind(&[], &[], &v6, 8, 1).remove(0);
-    assert_eq!(classify_icmp(&first_fragment_v6, tun()), None, "IPv6 first fragment");
+    assert_eq!(
+        classify_icmp(&first_fragment_v6, Arrival::Unfragmented, tun()),
+        None,
+        "IPv6 first fragment"
+    );
 
     let mut not_walked = v6.clone();
     not_walked[6] = 0;
     assert_eq!(
-        classify_icmp(&not_walked, tun()),
+        classify_icmp(&not_walked, Arrival::Unfragmented, tun()),
         None,
         "IPv6 Hop-by-Hop header followed by type 128"
     );
@@ -277,11 +304,15 @@ fn classify_reads_only_whole_icmp_packets() {
     let mut short_v4 = short_v4.to_vec();
     let len = short_v4.len() as u16;
     short_v4[2..4].copy_from_slice(&len.to_be_bytes());
-    assert_eq!(classify_icmp(&short_v4, tun()), None, "7-byte ICMP header");
+    assert_eq!(
+        classify_icmp(&short_v4, Arrival::Unfragmented, tun()),
+        None,
+        "7-byte ICMP header"
+    );
 
     let no_nonce = icmp_packet(ip(HOST_V6), ip(TARGET_V6), 64, 139, 0, [0; 4], b"1234567");
     assert_eq!(
-        classify_icmp(&no_nonce, tun()),
+        classify_icmp(&no_nonce, Arrival::Unfragmented, tun()),
         None,
         "node information query cut short of its nonce"
     );
@@ -297,7 +328,7 @@ fn classify_reads_icmpv6_behind_extension_headers() {
         src: ip(HOST_V6),
         dst: ip(TARGET_V6),
         ttl: 64,
-        dont_fragment: false,
+        dont_fragment: true,
         kind: QueryKind::Echo,
         message,
     }));
@@ -308,7 +339,11 @@ fn classify_reads_icmpv6_behind_extension_headers() {
         &[routing(0), destination_options(), routing(0)],
     ];
     for headers in walked {
-        assert_eq!(classify_icmp(&behind(headers, &echo), tun()), query, "{headers:?}");
+        assert_eq!(
+            classify_icmp(&behind(headers, &echo), Arrival::Unfragmented, tun()),
+            query,
+            "{headers:?}"
+        );
     }
     let authentication: Extension = (51, vec![0, 0, 0, 0, 0, 0, 0, 0]);
     let stopped: [&[Extension]; 4] = [
@@ -318,12 +353,16 @@ fn classify_reads_icmpv6_behind_extension_headers() {
         &[hop_by_hop(), hop_by_hop()],
     ];
     for headers in stopped {
-        assert_eq!(classify_icmp(&behind(headers, &echo), tun()), None, "{headers:?}");
+        assert_eq!(
+            classify_icmp(&behind(headers, &echo), Arrival::Unfragmented, tun()),
+            None,
+            "{headers:?}"
+        );
     }
 
     let mld_report = icmp_packet(ip("fe80::1"), ip("ff02::16"), 1, 143, 0, [0, 0, 0, 0], &[]);
     assert_eq!(
-        classify_icmp(&behind(&[hop_by_hop()], &mld_report), tun()),
+        classify_icmp(&behind(&[hop_by_hop()], &mld_report), Arrival::Unfragmented, tun()),
         Some(IcmpInbound::LinkScoped)
     );
 }
@@ -334,12 +373,21 @@ fn classify_refuses_a_truncated_extension_header() {
     let echo = echo_request(ip(HOST_V6), ip(TARGET_V6), 64, 1, 1, b"payload!");
     let mut long = behind(&[destination_options()], &echo);
     long[41] = 200;
-    assert_eq!(classify_icmp(&long, tun()), None, "Hdr Ext Len past the packet");
+    assert_eq!(
+        classify_icmp(&long, Arrival::Unfragmented, tun()),
+        None,
+        "Hdr Ext Len past the packet"
+    );
     let whole = behind(&[hop_by_hop()], &echo);
     for len in 40..48 {
         let mut cut = whole[..len].to_vec();
         cut[4..6].copy_from_slice(&((len - 40) as u16).to_be_bytes());
-        assert_eq!(classify_icmp(&cut, tun()), None, "{} bytes of Hop-by-Hop", len - 40);
+        assert_eq!(
+            classify_icmp(&cut, Arrival::Unfragmented, tun()),
+            None,
+            "{} bytes of Hop-by-Hop",
+            len - 40
+        );
     }
 }
 
@@ -381,11 +429,15 @@ fn classify_never_panics_on_any_prefix() {
     packets.extend(inconsistent_packets());
     for packet in packets {
         for len in 0..=packet.len() {
-            let _ = classify_icmp(&packet[..len], tun());
+            let _ = classify_icmp(&packet[..len], Arrival::Unfragmented, tun());
         }
     }
     for packet in inconsistent_packets() {
-        assert_eq!(classify_icmp(&packet, tun()), None, "{packet:02x?}");
+        assert_eq!(
+            classify_icmp(&packet, Arrival::Unfragmented, tun()),
+            None,
+            "{packet:02x?}"
+        );
     }
 }
 

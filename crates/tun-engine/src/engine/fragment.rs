@@ -27,6 +27,29 @@ impl IcmpFamily {
     }
 }
 
+/// How a datagram reached the reassembler.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Arrival {
+    /// In one packet with no Fragment header.
+    Unfragmented,
+    /// In fragments, or (IPv6) in one atomic fragment (RFC 6946), whose header says its source let it be fragmented.
+    Fragmented,
+}
+
+impl Arrival {
+    /// Whether a query of `family` that arrived so must leave unfragmented. `dont_fragment_bit` is IPv4's Don't
+    /// Fragment bit, which IPv6 lacks: there only the source fragments (RFC 8200 §4.5), so a query it sent whole must
+    /// leave whole. A query its source fragmented may leave fragmented.
+    pub(crate) fn leaves_unfragmented(self, family: IcmpFamily, dont_fragment_bit: bool) -> bool {
+        match (self, family) {
+            (Arrival::Unfragmented, IcmpFamily::V4) => dont_fragment_bit,
+            (Arrival::Unfragmented, IcmpFamily::V6) => true,
+            (Arrival::Fragmented, IcmpFamily::V4) => false,
+            (Arrival::Fragmented, IcmpFamily::V6) => false,
+        }
+    }
+}
+
 /// How long an incomplete IPv4 datagram is kept (RFC 791).
 pub(crate) const REASSEMBLY_TIMEOUT_V4: Duration = Duration::from_secs(15);
 /// How long an incomplete IPv6 datagram is kept (RFC 8200 §4.5).
@@ -153,20 +176,23 @@ impl IcmpReassembler {
     }
 
     /// Takes `packet`, which [`icmp_protocol_of`] accepts. A whole packet comes back as it is; a fragment comes back
-    /// as the whole datagram when it completes one, and `None` otherwise.
-    pub(crate) fn accept(&mut self, packet: &[u8], now: Instant) -> Option<Vec<u8>> {
+    /// as the whole datagram when it completes one, and `None` otherwise. Either comes with how it arrived.
+    pub(crate) fn accept(&mut self, packet: &[u8], now: Instant) -> Option<(Vec<u8>, Arrival)> {
         debug_assert!(
             icmp_protocol_of(packet).is_some(),
             "accept: not an ICMP packet or fragment"
         );
         let piece = Piece::read(packet)?;
         let fragment = match piece.kind {
-            PieceKind::Whole => return Some(packet.to_vec()),
+            PieceKind::Whole => {
+                return Some((packet.to_vec(), Arrival::Unfragmented));
+            }
             PieceKind::Fragment(fragment) => fragment,
         };
         // RFC 6946 §4: an atomic fragment is a datagram of its own, never matched against held fragments.
         if fragment.offset == 0 && !fragment.more {
-            return Some(assemble(fragment.key.family, fragment.whole_header(), [fragment.data]));
+            let whole = assemble(fragment.key.family, fragment.whole_header(), [fragment.data]);
+            return Some((whole, Arrival::Fragmented));
         }
 
         if self
@@ -223,7 +249,10 @@ impl IcmpReassembler {
 
         if datagram.header.is_some() && datagram.end == Some(datagram.received) {
             let Datagram { header, parts, .. } = self.remove(&fragment.key);
-            return header.map(|header| assemble(fragment.key.family, header, parts.values().map(Vec::as_slice)));
+            return header.map(|header| {
+                let whole = assemble(fragment.key.family, header, parts.values().map(Vec::as_slice));
+                (whole, Arrival::Fragmented)
+            });
         }
         while self.bytes > MAX_REASSEMBLY_BYTES {
             let (_, oldest) = self.by_age.first_key_value().expect("held bytes belong to a datagram");

@@ -217,19 +217,17 @@ impl RawSocket {
         })
     }
 
-    /// Sends `message`, `query`'s message as it leaves, to `query`'s destination with its TTL and (IPv4) Don't Fragment
-    /// bit, without waiting: `WouldBlock` when the send buffer is full. An error leaves the socket and its other queries
-    /// as they were: it may be about the destination alone.
+    /// Sends `message`, `query`'s message as it leaves, to `query`'s destination with its TTL and with fragmentation
+    /// refused when the query must leave unfragmented, without waiting: `WouldBlock` when the send buffer is full. An
+    /// error leaves the socket and its other queries as they were: it may be about the destination alone.
     fn send(&self, message: &[u8], query: &IcmpQuery) -> io::Result<()> {
         let socket = SockRef::from(&self.socket);
         let _sending = lock(&self.sending);
         match query.dst {
-            IpAddr::V4(_) => {
-                socket.set_ttl_v4(query.ttl.into())?;
-                platform::set_dont_fragment_v4(&self.socket, query.dont_fragment)?;
-            }
+            IpAddr::V4(_) => socket.set_ttl_v4(query.ttl.into())?,
             IpAddr::V6(_) => socket.set_unicast_hops_v6(query.ttl.into())?,
         }
+        platform::set_dont_fragment(&self.socket, query.dst.is_ipv6(), query.dont_fragment)?;
         socket.send_to(message, &SockAddr::from(SocketAddr::new(query.dst, 0)))?;
         Ok(())
     }

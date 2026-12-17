@@ -27,6 +27,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::BypassPinger;
 use crate::device::{Assigned, Device, TunName};
+use crate::engine::fragment::{icmp_protocol_of, Arrival, IcmpReassembler};
 use crate::engine::icmp::{build_icmp_error, build_reply, classify_icmp, IcmpInbound};
 use crate::engine::{IcmpAnswer, IcmpQuery, QueryKind};
 use crate::gateway::BypassUpstream;
@@ -344,6 +345,78 @@ fn bypass_query_leaves_with_the_hosts_dont_fragment_bit() {
     cancel.cancel();
 }
 
+/// An IPv6 query that must leave unfragmented, too large for the upstream interface's MTU, is refused by the kernel;
+/// the same query allowed to be fragmented leaves in fragments.
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+fn bypass_query_v6_leaves_unfragmented_only_when_it_must() {
+    let rt = runtime();
+    let _remove = RemoveAdapter("pinger-df6-tun");
+    let (tun, alias) = open_tun(&rt, "pinger-df6-tun", "10.255.237.1/24", Some("fd45:1457::1/64"));
+    let route = OwnedRoute::add(BEHIND_V6.prefix, &alias, None);
+    route.assert_wins_for(BEHIND_V6.peer);
+    let iface_index = crate::gateway::interface_index_by_name(&alias)
+        .unwrap_or_else(|e| panic!("HARNESS: the index of {alias}: {e}"));
+    let cancel = CancellationToken::new();
+    let pinger = BypassPinger::new(
+        BypassUpstream {
+            ipv4_index: None,
+            ipv6_index: Some(iface_index),
+        },
+        cancel.clone(),
+    );
+    rt.block_on(async {
+        // The TUN's MTU is 1500.
+        let refused = pinger
+            .send(&IcmpQuery {
+                dont_fragment: true,
+                ..echo(BEHIND_V6.peer, 1, &[0x5a; 1600])
+            })
+            .err()
+            .expect("the kernel must refuse to fragment a query that must leave unfragmented");
+        assert_eq!(refused.raw_os_error(), Some(EMSGSIZE), "{refused}");
+
+        let query = IcmpQuery {
+            dont_fragment: false,
+            ..echo(BEHIND_V6.peer, 2, &[0xa5; 1600])
+        };
+        let _pending = pinger.send(&query).expect("the pinger must send the echo");
+        assert_eq!(
+            read_sent_arrival(&tun, &query).await,
+            Arrival::Fragmented,
+            "a query allowed to be fragmented leaves in fragments"
+        );
+    });
+    cancel.cancel();
+}
+
+/// Reads `tun` until the query the pinger sent for `query` is whole (other frames are the OS's own), and returns how it
+/// arrived.
+async fn read_sent_arrival(tun: &tun::AsyncDevice, query: &IcmpQuery) -> Arrival {
+    let mut buf = vec![0u8; 1 << 16];
+    let mut reassembler = IcmpReassembler::new();
+    let read = async {
+        loop {
+            let n = tun.recv(&mut buf).await.expect("HARNESS: read the TUN");
+            let frame = &buf[..n];
+            if icmp_protocol_of(frame).is_none() {
+                continue;
+            }
+            let Some((datagram, arrival)) = reassembler.accept(frame, std::time::Instant::now()) else {
+                continue;
+            };
+            let Some(IcmpInbound::Query(sent)) = classify_icmp(&datagram, arrival, None) else {
+                continue;
+            };
+            if sent.dst == query.dst && sent.message.get(8..) == query.message.get(8..) {
+                return arrival;
+            }
+        }
+    };
+    tokio::time::timeout(FRAME_BOUND, read)
+        .await
+        .unwrap_or_else(|_| panic!("the pinger's echo did not reach the TUN within {FRAME_BOUND:?}"))
+}
+
 #[cfg(target_os = "windows")]
 const EMSGSIZE: i32 = windows::Win32::Networking::WinSock::WSAEMSGSIZE.0;
 #[cfg(target_os = "macos")]
@@ -380,7 +453,7 @@ async fn read_sent_query(tun: &tun::AsyncDevice, query: &IcmpQuery, source: IpAd
         loop {
             let n = tun.recv(&mut buf).await.expect("HARNESS: read the TUN");
             let frame = &buf[..n];
-            let Some(IcmpInbound::Query(sent)) = classify_icmp(frame, None) else {
+            let Some(IcmpInbound::Query(sent)) = classify_icmp(frame, Arrival::Unfragmented, None) else {
                 continue;
             };
             let is_ours = sent.dst == query.dst

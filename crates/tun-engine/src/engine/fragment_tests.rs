@@ -70,7 +70,14 @@ fn v6_fragment(whole: &[u8], ident: u32, offset: usize, len: usize, more: bool) 
 
 /// Feeds `packets` in order; the datagrams completed along the way.
 fn feed(reassembler: &mut IcmpReassembler, packets: &[Vec<u8>], now: Instant) -> Vec<Vec<u8>> {
-    packets.iter().filter_map(|p| reassembler.accept(p, now)).collect()
+    packets
+        .iter()
+        .filter_map(|p| reassembler.accept(p, now))
+        .map(|(datagram, arrival)| {
+            assert_eq!(arrival, Arrival::Fragmented);
+            datagram
+        })
+        .collect()
 }
 
 // Reassembly ==========================================================================================================
@@ -80,7 +87,7 @@ fn a_whole_packet_passes_through() {
     let now = Instant::now();
     let mut reassembler = IcmpReassembler::new();
     for packet in [whole_v4(100), whole_v6(100)] {
-        assert_eq!(reassembler.accept(&packet, now), Some(packet));
+        assert_eq!(reassembler.accept(&packet, now), Some((packet, Arrival::Unfragmented)));
     }
 }
 
@@ -113,7 +120,10 @@ fn reassembles_out_of_order_fragments_v6() {
 fn an_atomic_v6_fragment_is_a_whole_datagram() {
     let whole = whole_v6(100);
     let atomic = v6_fragment(&whole, V6_IDENT, 0, whole.len() - 40, false);
-    assert_eq!(IcmpReassembler::new().accept(&atomic, Instant::now()), Some(whole));
+    assert_eq!(
+        IcmpReassembler::new().accept(&atomic, Instant::now()),
+        Some((whole, Arrival::Fragmented))
+    );
 }
 
 /// RFC 6946 §4: an atomic fragment is processed on its own, apart from any held fragments with its identification.
@@ -165,7 +175,10 @@ fn an_atomic_v6_fragment_behind_extension_headers_is_a_whole_datagram() {
     assert_eq!(atomic.len(), 1);
     assert_eq!(
         IcmpReassembler::new().accept(&atomic[0], Instant::now()),
-        Some(behind(&[hop_by_hop(), destination_options()], &whole))
+        Some((
+            behind(&[hop_by_hop(), destination_options()], &whole),
+            Arrival::Fragmented
+        ))
     );
 }
 
@@ -411,7 +424,7 @@ fn expires_an_incomplete_datagram_at_the_timeout() {
     reassembler.accept(&v6_head, start);
     reassembler.sweep(start + REASSEMBLY_TIMEOUT_V4);
     assert_eq!(reassembler.accept(&v4_rest, start), None);
-    assert_eq!(reassembler.accept(&v6_rest, start), Some(v6));
+    assert_eq!(reassembler.accept(&v6_rest, start), Some((v6, Arrival::Fragmented)));
 }
 
 #[skuld::test]
@@ -549,7 +562,7 @@ fn zero_length_fragments_hold_nothing() {
     }
     assert_eq!(
         reassembler.accept(&oldest_rest, start),
-        Some(oldest),
+        Some((oldest, Arrival::Fragmented)),
         "the oldest datagram was kept"
     );
 }
