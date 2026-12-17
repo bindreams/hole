@@ -74,7 +74,12 @@ static int job(void) {
         jlog("JOB pid=%d fd[%zu]=%d getsockname rc=%d path=%s", me, i, fds[i], g, g == 0 ? sa.sun_path : "?");
     }
     int lfd = cnt > 0 ? fds[0] : -1;
-    ev("started pid=%d activate_rc=%d cnt=%zu", me, rc, cnt);
+    // Whether a connection was already waiting when this process started: a start with pending=0 was not driven by a
+    // connect.
+    struct pollfd sp = {lfd, POLLIN, 0};
+    int start_pending = lfd < 0 ? -1 : poll(&sp, 1, 0);
+    jlog("JOB pid=%d pending_at_start=%d", me, start_pending);
+    ev("started pid=%d activate_rc=%d cnt=%zu pending=%d", me, rc, cnt, start_pending);
 
     int cfd = open(W "/cmd.fifo", O_RDWR);
     FILE *cmds = fdopen(cfd, "r");

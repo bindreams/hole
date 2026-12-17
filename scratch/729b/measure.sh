@@ -91,6 +91,20 @@ idle_check() { # label
     show_job "$1"
 }
 
+# No client connects here. A start line in the window is a start nobody asked for (its pending= is 0); the state is
+# printed before and after. The window is a measurement bound (ThrottleInterval is 1 s), not synchronisation.
+QUIET_S=6
+quiet_check() { # label
+    show_job "$1 (immediately)"
+    local line
+    if read -t "$QUIET_S" -r -u 10 line; then
+        say "RESULT $1: UNPROMPTED EVENT within ${QUIET_S}s: '$line'"
+    else
+        say "RESULT $1: no start line within ${QUIET_S}s, no client connecting"
+    fi
+    show_job "$1 (after ${QUIET_S}s)"
+}
+
 send() { # command; skipped when launchd says the job is not running, so a missing start cannot block the run
     if ! sudo launchctl print "system/$JOB" 2>/dev/null | grep -qE '^\s*state = running'; then
         ev "SKIPPED send $1: the job is not running"
@@ -210,6 +224,8 @@ write_plist() { # file extra-xml
     <array><string>$JOBS/h729</string><string>job</string></array>
     <key>RunAtLoad</key>
     <false/>
+    <key>ThrottleInterval</key>
+    <integer>1</integer>
 $(sockets_xml)
 $2
 </dict>
@@ -231,15 +247,21 @@ write_plist "$W/b.plist" "    <key>KeepAlive</key>
 
 # ---- bootstrap (item 1 already measured) -----------------------------------------------------------------------------
 
-# Item 1 (group, mode, non-member EACCES, start by a member, launch_activate_socket) and item 2a (exit 0 with nothing
-# pending) were measured in run 50112586104; only the bootstrap and the socket remain, as the base for item 2b.
-say "=== BOOTSTRAP: plist A (item 1 and 2a already measured) ==="
+# Item 1 (group, mode, non-member EACCES, start by a member, launch_activate_socket) was measured in run 50112586104;
+# only the bootstrap and the socket remain. Item 2a is measured again with a quiet window: there it was one immediate
+# read, and launchd's 10 s throttle hid a spontaneous relaunch.
+say "=== BOOTSTRAP: plist A (item 1 already measured) ==="
 load "1: plist A" "$W/a.plist"
 show_socket
 
 # ---- item 2: exit 0 with and without a connection pending -----------------------------------------------------------
 
 say "=== ITEM 2 (plist A) ==="
+start_by_member 2a-start
+send exit0
+await_ev "2a exit 0, nothing pending: the job's exit line"
+quiet_check "2a' after exit 0 with nothing pending (expect no relaunch)"
+
 start_by_member 2b-start
 client_bg 2b u729a 2b-pending reply
 ev "client 2b connected; the job does not accept it"
@@ -275,7 +297,7 @@ idle_check "4a bootstrap, marker absent (expect not running)"
 start_by_member 4b-start
 send exit0
 await_ev "4b exit 0, marker absent, nothing pending: the job's exit line"
-idle_check "4b' clean exit, marker absent (expect stopped)"
+quiet_check "4b' clean exit, marker absent, nothing pending (expect stopped)"
 
 ev "4c: create marker while idle"
 sudo touch "$MARKER"
@@ -290,7 +312,7 @@ await_ev "4d exit 1, marker absent: the job's exit line"
 await_ev "4d' relaunch after a non-zero exit? (a start line means yes)"
 send exit0
 await_ev "4d'' exit 0: the job's exit line"
-idle_check "4d''' clean exit, marker absent (expect stopped)"
+quiet_check "4d''' clean exit, marker absent (expect stopped)"
 
 start_by_member 4e-start
 client_bg 4e u729a 4e-pending reply
