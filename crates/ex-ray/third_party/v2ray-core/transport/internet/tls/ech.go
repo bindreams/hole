@@ -229,7 +229,8 @@ func QueryRecord(domain string, server string) ([]byte, error) {
 // answer's TTL. A failure keeps the last answer, or leaves a marker when there is
 // none. Each attempt retries on the next dial, so what is logged is the change: a
 // first failure (or one after a success) at Error, a failure while failing at
-// Debug, the first success after failures at Info.
+// Debug, the first success after failures at Warning (the default log level then
+// shows where an outage ends).
 func startLookup(domain string, server string, client *http.Client) <-chan lookupResult {
 	return echLookups.DoChan(domain, func() (interface{}, error) {
 		if rec, found := cachedEntry(domain); found && time.Now().Before(rec.refresh) {
@@ -253,7 +254,7 @@ func startLookup(domain string, server string, client *http.Client) <-chan looku
 			return nil, err
 		}
 		if dnsCache[domain].failing {
-			newError("ECH lookup for ", domain, " recovered").AtInfo().WriteToLog()
+			newError("ECH lookup for ", domain, " recovered").AtWarning().WriteToLog()
 		}
 		dnsCache[domain] = record{record: answer.config, refresh: now.Add(answer.ttl / 2)}
 		return answer.config, nil

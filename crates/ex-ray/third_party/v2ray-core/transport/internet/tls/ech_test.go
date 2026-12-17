@@ -278,10 +278,11 @@ func TestGetTLSConfigLogsMissingECHAtErrorOnlyWhenItIsAFailure(t *testing.T) {
 
 // A failed lookup is logged by its transition, per domain: the first failure, and
 // the first after a success, at Error; failures while already failing at Debug; the
-// first success after failures at Info. So an outage makes one Error line, not one
-// per dial, and no failure goes unlogged. The same holds wherever the attempt is
-// made: the one a dial waits on, a later one a dial starts in the background, and a
-// refresh of a config still being served.
+// first success after failures at Warning (the default level shows where an outage
+// ends). So an outage makes one Error line, not one per dial, and no failure goes
+// unlogged. The same holds wherever the attempt is made: the one a dial waits on, a
+// later one a dial starts in the background, and a refresh of a config still being
+// served.
 func TestFailedECHLookupsAreLoggedByTransition(t *testing.T) {
 	const unreachable = "https://127.0.0.1:1/dns-query"
 	// count is the lines at level about domain's lookups: another test's lookup
@@ -322,8 +323,8 @@ func TestFailedECHLookupsAreLoggedByTransition(t *testing.T) {
 			if got := count(sink, domain, "Debug", "still failing"); got != stillFailing {
 				t.Errorf("%s: 'still failing' Debug lines = %d, want %d; log: %q", step, got, stillFailing, sink.all())
 			}
-			if got := count(sink, domain, "Info", "recovered"); got != recovered {
-				t.Errorf("%s: 'recovered' Info lines = %d, want %d; log: %q", step, got, recovered, sink.all())
+			if got := count(sink, domain, "Warning", "recovered"); got != recovered {
+				t.Errorf("%s: 'recovered' Warning lines = %d, want %d; log: %q", step, got, recovered, sink.all())
 			}
 		}
 
