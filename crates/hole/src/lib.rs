@@ -6,6 +6,7 @@ extern crate self as hole;
 
 pub mod autostart_registration;
 pub mod bridge_client;
+pub mod bridge_state;
 #[macro_use]
 pub mod cli_log;
 pub mod commands;

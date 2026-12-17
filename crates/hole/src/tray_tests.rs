@@ -17,7 +17,7 @@ use std::sync::Mutex;
 fn tray_actions_blocked_offers_retry_and_go_offline() {
     // A covered start failed → host fail-closed while not running: a distinct
     // blocked state (never silent Disconnected), Retry + Go Offline.
-    let a = tray_actions(false, None, true);
+    let a = tray_actions(BridgeState::Answered { running: false }, None, true);
     assert_eq!(a.status, "Blocked — connect failed");
     assert_eq!(a.action_id, ID_BLOCKED_RETRY);
     assert_eq!(a.action_text, "Retry");
@@ -28,20 +28,32 @@ fn tray_actions_blocked_offers_retry_and_go_offline() {
 fn tray_actions_running_and_transition_take_precedence_over_blocked() {
     // A live transition or a running proxy is never overridden by a stale blocked
     // flag (blocked applies only when not running and not mid-transition).
-    let running = tray_actions(true, None, true);
+    let running = tray_actions(BridgeState::Answered { running: true }, None, true);
     assert_eq!(running.action_id, ID_DISCONNECT);
     assert!(!running.show_go_offline);
-    let connecting = tray_actions(false, Some(true), true);
+    let connecting = tray_actions(BridgeState::Answered { running: false }, Some(true), true);
     assert_eq!(connecting.status, "Connecting...");
     assert!(!connecting.show_go_offline);
 }
 
 #[skuld::test]
 fn tray_actions_normal_states_unchanged() {
-    assert_eq!(tray_actions(false, None, false).action_id, ID_CONNECT);
-    assert_eq!(tray_actions(false, None, false).status, "Disconnected");
-    assert_eq!(tray_actions(true, None, false).action_id, ID_DISCONNECT);
-    assert_eq!(tray_actions(true, None, false).status, "Connected");
+    assert_eq!(
+        tray_actions(BridgeState::Answered { running: false }, None, false).action_id,
+        ID_CONNECT
+    );
+    assert_eq!(
+        tray_actions(BridgeState::Answered { running: false }, None, false).status,
+        "Disconnected"
+    );
+    assert_eq!(
+        tray_actions(BridgeState::Answered { running: true }, None, false).action_id,
+        ID_DISCONNECT
+    );
+    assert_eq!(
+        tray_actions(BridgeState::Answered { running: true }, None, false).status,
+        "Connected"
+    );
 }
 
 #[skuld::test]
@@ -624,4 +636,33 @@ fn the_gui_no_longer_decides() {
             .map(|(file, line_no, line)| format!("  {file}:{line_no}: {line}\n"))
             .collect::<String>()
     );
+}
+
+#[skuld::test]
+fn tray_names_a_bridge_that_did_not_answer() {
+    use crate::bridge_state::NoAnswer;
+    use crate::setup::BridgeInstallStatus;
+    let table = [
+        (NoAnswer::NoAccess, "No access to the bridge"),
+        (
+            NoAnswer::Unreachable(BridgeInstallStatus::NotInstalled),
+            "Bridge not installed",
+        ),
+        (NoAnswer::Unreachable(BridgeInstallStatus::Installed), "Bridge stopped"),
+    ];
+    for (why, status) in table {
+        let a = tray_actions(BridgeState::Unanswered(why), None, false);
+        assert_eq!(a.status, status, "{why:?}");
+        // Connect is the existing route to the install, repair and access prompts.
+        assert_eq!(a.action_id, ID_CONNECT, "{why:?}");
+        assert_eq!(tray_tooltip(&a), format!("Hole: {status}"), "{why:?}");
+    }
+}
+
+#[skuld::test]
+fn tray_tooltip_names_the_connection_state() {
+    let a = tray_actions(BridgeState::Answered { running: true }, None, false);
+    assert_eq!(tray_tooltip(&a), "Hole: Connected");
+    let a = tray_actions(BridgeState::Answered { running: false }, Some(true), false);
+    assert_eq!(tray_tooltip(&a), "Hole: Connecting...");
 }

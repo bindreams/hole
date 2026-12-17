@@ -579,7 +579,7 @@ fn get_diagnostics_unexpected_response_falls_back() {
 fn status_snap(seq: u64, running: bool, error: Option<&str>) -> crate::state::ProxySnapshot {
     crate::state::ProxySnapshot {
         seq,
-        running,
+        bridge: crate::bridge_state::BridgeState::Answered { running },
         error: error.map(Into::into),
         lockdown_enabled: false,
         cover_presence: CoverPresence::Absent,
@@ -678,6 +678,18 @@ fn map_status_transport_error_caps_null() {
     assert_eq!(j["running"], false);
     assert_eq!(j["state_seq"], 1);
     assert!(j["error"].is_null());
+}
+
+#[skuld::test]
+fn map_status_names_a_bridge_that_did_not_answer() {
+    use crate::bridge_state::{BridgeState, NoAnswer};
+    let mut snap = status_snap(3, false, None);
+    snap.bridge = BridgeState::Unanswered(NoAnswer::NoAccess);
+    let j = map_status_response(Err(ClientError::PermissionDenied), snap);
+    assert_eq!(j["running"], false);
+    assert_eq!(j["bridge_notice"], "No access to the bridge");
+    let j = map_status_response(Err(ClientError::PermissionDenied), status_snap(3, false, None));
+    assert!(j["bridge_notice"].is_null(), "a bridge that answered has no notice");
 }
 
 /// PII guard: on a death the mapper emits the snapshot's path-free sentinel,

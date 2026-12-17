@@ -21,6 +21,8 @@ import { toggleFromIdle } from "./toggle-flow";
 import type { ProxyStatus } from "./types";
 
 let currentState: ConnectionState = "disconnected";
+/// Names a bridge that did not answer (from the backend's snapshot); shown in place of "Disconnected".
+let bridgeNotice: string | null = null;
 let powerBtn: HTMLElement | null = null;
 let statusWord: HTMLElement | null = null;
 // Id of the in-progress connect attempt. Minted when leaving idle to connect
@@ -43,7 +45,8 @@ function updateConnectionUI(): void {
   if (!powerBtn || !statusWord) return;
   powerBtn.className = powerBtnClassFor(currentState);
   statusWord.className = statusWordClassFor(currentState);
-  statusWord.textContent = statusTextFor(currentState);
+  statusWord.textContent =
+    currentState === "disconnected" && bridgeNotice !== null ? bridgeNotice : statusTextFor(currentState);
 }
 
 async function handlePowerClick(): Promise<void> {
@@ -121,7 +124,8 @@ let lastAppliedSeq = -1;
 
 /**
  * Apply a `(seq, running)` observation from either the periodic status
- * poll or a `proxy-state-changed` event.
+ * poll or a `proxy-state-changed` event. `notice` names a bridge that did
+ * not answer; it replaces "Disconnected" in the status word.
  *
  * An observation whose seq is not newer than the last applied one is
  * dropped — including a re-observation of the unchanged truth, which
@@ -144,6 +148,7 @@ export function applyProxyStateObservation(
   seq: number,
   running: boolean,
   error: string | null = null,
+  notice: string | null = null,
 ): { state: ConnectionState; changed: boolean } {
   if (seq <= lastAppliedSeq) {
     return { state: currentState, changed: false };
@@ -159,7 +164,13 @@ export function applyProxyStateObservation(
   lastAppliedSeq = seq;
   const prior = currentState;
   const polled = stateForPolledRunning(running);
+  const priorNotice = bridgeNotice;
+  bridgeNotice = notice;
   if (polled === prior) {
+    if (notice !== priorNotice) {
+      updateConnectionUI();
+      return { state: currentState, changed: true };
+    }
     return { state: currentState, changed: false };
   }
   setState(polled);
@@ -176,7 +187,7 @@ export function applyProxyStateObservation(
 
 /** Update the connection state from a periodic proxy status poll. */
 export function updateProxyStatus(status: ProxyStatus): { state: ConnectionState; changed: boolean } {
-  return applyProxyStateObservation(status.state_seq, !!status.running, status.error);
+  return applyProxyStateObservation(status.state_seq, !!status.running, status.error, status.bridge_notice);
 }
 
 /** Returns the current connection state. */

@@ -307,10 +307,8 @@ pub fn delete_server(state: State<AppState>, entry_id: String) -> Result<(), Str
 /// string the `proxy-state-changed` event carries — see `map_status_response`.
 /// The remaining fields are cosmetics from the raw response.
 ///
-/// On `PermissionDenied` the cell is NOT committed (a DACL-gated Status says
-/// nothing about the tunnel), so `running`/`state_seq`/`error` report the last
-/// committed values — stale truth beats flapping to false, and the unchanged
-/// `state_seq` makes the frontend gate drop the observation (no spurious toast).
+/// A bridge that did not answer (refused, or unreachable) is named by
+/// `bridge_notice`, from the same snapshot.
 #[tauri::command]
 pub async fn get_proxy_status(state: State<'_, AppState>) -> Result<serde_json::Value, String> {
     let result = state.bridge_send(BridgeRequest::Status).await;
@@ -371,7 +369,8 @@ fn map_status_response(
         }
     };
     serde_json::json!({
-        "running": snap.running,
+        "running": snap.running(),
+        "bridge_notice": snap.bridge.notice(),
         "state_seq": snap.seq,
         "error": snap.error,
         "uptime_secs": uptime_secs,

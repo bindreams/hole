@@ -94,7 +94,7 @@ fn cell_bumps_seq_only_on_change() {
         cell.snapshot(),
         ProxySnapshot {
             seq: 0,
-            running: false,
+            bridge: BridgeState::Answered { running: false },
             error: None,
             lockdown_enabled: false,
             cover_presence: CoverPresence::Absent,
@@ -108,7 +108,7 @@ fn cell_bumps_seq_only_on_change() {
         cell.snapshot(),
         ProxySnapshot {
             seq: 1,
-            running: true,
+            bridge: BridgeState::Answered { running: true },
             error: None,
             lockdown_enabled: false,
             cover_presence: CoverPresence::Absent,
@@ -120,7 +120,7 @@ fn cell_bumps_seq_only_on_change() {
         cell.snapshot(),
         ProxySnapshot {
             seq: 2,
-            running: false,
+            bridge: BridgeState::Answered { running: false },
             error: None,
             lockdown_enabled: false,
             cover_presence: CoverPresence::Absent,
@@ -141,7 +141,7 @@ async fn cell_wakes_watchers_only_on_change() {
         rx.borrow_and_update().clone(),
         ProxySnapshot {
             seq: 1,
-            running: true,
+            bridge: BridgeState::Answered { running: true },
             error: None,
             lockdown_enabled: false,
             cover_presence: CoverPresence::Absent,
@@ -159,7 +159,7 @@ fn commit_status_carries_lockdown_fields() {
     // A Status commit threads both lockdown bools alongside `running`.
     cell.commit_status(true, None, true, CoverPresence::Absent, false);
     let s1 = cell.snapshot();
-    assert!(s1.running && s1.lockdown_enabled && s1.cover_presence == CoverPresence::Absent);
+    assert!(s1.running() && s1.lockdown_enabled && s1.cover_presence == CoverPresence::Absent);
     assert_eq!(s1.seq, 1, "seq bumped on change");
 }
 
@@ -175,7 +175,7 @@ fn commit_preserves_lockdown_fields() {
 
     cell.commit(false); // a Stop/transport observation knows only `running`
     let after = cell.snapshot();
-    assert!(!after.running, "running flipped to false");
+    assert!(!after.running(), "running flipped to false");
     assert!(
         after.lockdown_enabled && after.cover_presence == CoverPresence::Absent,
         "commit must preserve the lockdown fields, got {after:?}"
@@ -222,7 +222,7 @@ fn commit_status_carries_error_on_death() {
         false,
     );
     let snap = cell.snapshot();
-    assert!(!snap.running);
+    assert!(!snap.running());
     assert_eq!(snap.error.as_deref(), Some("proxy task exited unexpectedly"));
     assert_eq!(snap.seq, 2, "running change bumps seq");
 }
@@ -259,7 +259,7 @@ fn proxy_snapshot_serializes_error() {
     // `event.payload.error`. Some -> string, None -> null (no skip).
     let some = serde_json::to_value(ProxySnapshot {
         seq: 1,
-        running: false,
+        bridge: BridgeState::Answered { running: false },
         error: Some("boom".into()),
         lockdown_enabled: false,
         cover_presence: CoverPresence::Absent,
@@ -269,7 +269,7 @@ fn proxy_snapshot_serializes_error() {
     assert_eq!(some["error"], "boom");
     let none = serde_json::to_value(ProxySnapshot {
         seq: 0,
-        running: false,
+        bridge: BridgeState::Answered { running: false },
         error: None,
         lockdown_enabled: false,
         cover_presence: CoverPresence::Absent,
@@ -280,6 +280,19 @@ fn proxy_snapshot_serializes_error() {
         none["error"].is_null(),
         "None error serializes as null for the TS payload"
     );
+    assert_eq!(none["running"], false);
+    assert!(none["bridge_notice"].is_null());
+    let refused = serde_json::to_value(ProxySnapshot {
+        seq: 2,
+        bridge: BridgeState::Unanswered(NoAnswer::NoAccess),
+        error: None,
+        lockdown_enabled: false,
+        cover_presence: CoverPresence::Absent,
+        blocked_until_connected: false,
+    })
+    .unwrap();
+    assert_eq!(refused["running"], false);
+    assert_eq!(refused["bridge_notice"], "No access to the bridge");
 }
 
 #[skuld::test]
@@ -303,7 +316,7 @@ fn observed_error_only_from_status_ok() {
     assert_eq!(observed_error(&Err(ClientError::PermissionDenied)), None);
 }
 
-// observed_running ====================================================================================================
+// observe =============================================================================================================
 
 fn status_resp(running: bool) -> BridgeResponse {
     BridgeResponse::Status {
@@ -328,92 +341,102 @@ fn transport_err() -> ClientError {
 }
 
 #[skuld::test]
-fn observed_running_rules() {
+fn observe_rules() {
+    use Observation::*;
     use ReqKind::*;
     // (kind, result, expected) — owned Results, only ever borrowed:
     // BridgeResponse/ClientError are not Clone.
-    let table: Vec<(ReqKind, Result<BridgeResponse, ClientError>, Option<bool>)> = vec![
-        (Status, Ok(status_resp(true)), Some(true)),
-        (Status, Ok(status_resp(false)), Some(false)),
-        (Start, Ok(BridgeResponse::Ack), Some(true)),
+    let table: Vec<(ReqKind, Result<BridgeResponse, ClientError>, Option<Observation>)> = vec![
+        (Status, Ok(status_resp(true)), Some(Answered { running: true })),
+        (Status, Ok(status_resp(false)), Some(Answered { running: false })),
+        (Start, Ok(BridgeResponse::Ack), Some(Answered { running: true })),
         (
             Start,
             Ok(BridgeResponse::StartFailed(StartError::Cancelled)),
-            Some(false),
+            Some(Answered { running: false }),
         ),
         (
             Start,
             Ok(BridgeResponse::StartFailed(StartError::AlreadyRunning)),
-            Some(true),
+            Some(Answered { running: true }),
         ),
         (
             Start,
             Ok(BridgeResponse::StartFailed(StartError::NetworkBlocked)),
-            Some(false),
+            Some(Answered { running: false }),
         ),
         (
             Start,
             Ok(BridgeResponse::StartFailed(StartError::Failed {
                 message: "plugin failed".into(),
             })),
-            Some(false),
+            Some(Answered { running: false }),
         ),
         (Start, Err(ClientError::ConcurrentStart), None),
-        (Stop, Ok(BridgeResponse::Ack), Some(false)),
+        (Stop, Ok(BridgeResponse::Ack), Some(Answered { running: false })),
         (Stop, Ok(err_resp("teardown failed")), None),
-        (Start, Err(ClientError::PermissionDenied), None),
-        (Stop, Err(ClientError::PermissionDenied), None),
-        (Status, Err(transport_err()), Some(false)),
-        (Start, Err(transport_err()), Some(false)),
-        (Stop, Err(transport_err()), Some(false)),
+        (Status, Err(ClientError::PermissionDenied), Some(Refused)),
+        (Start, Err(ClientError::PermissionDenied), Some(Refused)),
+        (Stop, Err(ClientError::PermissionDenied), Some(Refused)),
+        (Status, Err(transport_err()), Some(Unreachable)),
+        (Start, Err(transport_err()), Some(Unreachable)),
+        (Stop, Err(transport_err()), Some(Unreachable)),
+        (
+            Status,
+            Err(ClientError::Io(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "pipe",
+            ))),
+            Some(Unreachable),
+        ),
+        (Status, Err(ClientError::Protocol("garbled".into())), Some(Unreachable)),
         (Other, Ok(BridgeResponse::Ack), None),
         (Other, Err(transport_err()), None),
+        (Other, Err(ClientError::PermissionDenied), None),
     ];
     for (kind, result, expected) in &table {
-        assert_eq!(
-            observed_running(*kind, result, false),
-            *expected,
-            "{kind:?} / {result:?}"
-        );
+        assert_eq!(observe(*kind, result, false), *expected, "{kind:?} / {result:?}");
     }
 }
 
 #[skuld::test]
-fn observed_running_update_in_progress_holds_snapshot() {
+fn observe_update_in_progress_holds_snapshot() {
     let transport_err: Result<BridgeResponse, ClientError> = Err(ClientError::Protocol("boom".into()));
 
-    // Marker SET: a transport error commits None (hold last snapshot), not Some(false).
+    // Marker SET: a transport error commits None (hold last snapshot).
     for kind in [ReqKind::Status, ReqKind::Start, ReqKind::Stop] {
-        assert_eq!(
-            observed_running(kind, &transport_err, true),
-            None,
-            "{kind:?} marker-set"
-        );
+        assert_eq!(observe(kind, &transport_err, true), None, "{kind:?} marker-set");
     }
-    // Marker CLEAR: the existing pessimistic flip stands.
+    // Marker CLEAR: the bridge is unreachable.
     for kind in [ReqKind::Status, ReqKind::Start, ReqKind::Stop] {
         assert_eq!(
-            observed_running(kind, &transport_err, false),
-            Some(false),
+            observe(kind, &transport_err, false),
+            Some(Observation::Unreachable),
             "{kind:?} no-marker"
         );
     }
+    // A refusal is an answer about this account, not the restart gap: the mask does not hold it.
+    let refused: Result<BridgeResponse, ClientError> = Err(ClientError::PermissionDenied);
+    assert_eq!(observe(ReqKind::Status, &refused, true), Some(Observation::Refused));
     // VersionMismatch precedence unchanged (None regardless of the marker).
     let vm: Result<BridgeResponse, ClientError> = Err(ClientError::VersionMismatch {
         bridge: Some("9.9.9".into()),
     });
-    assert_eq!(observed_running(ReqKind::Status, &vm, false), None);
-    assert_eq!(observed_running(ReqKind::Status, &vm, true), None);
+    assert_eq!(observe(ReqKind::Status, &vm, false), None);
+    assert_eq!(observe(ReqKind::Status, &vm, true), None);
     // A successful Status still reports truth (marker irrelevant on Ok{running:true}).
     let ok: Result<BridgeResponse, ClientError> = Ok(status_resp(true));
-    assert_eq!(observed_running(ReqKind::Status, &ok, true), Some(true));
+    assert_eq!(
+        observe(ReqKind::Status, &ok, true),
+        Some(Observation::Answered { running: true })
+    );
     // A reachable Ok{running:false} DURING a cutover is masked (held), but flips
     // to Disconnected once the marker is gone.
     let ok_false: Result<BridgeResponse, ClientError> = Ok(status_resp(false));
-    assert_eq!(observed_running(ReqKind::Status, &ok_false, true), None, "masking");
+    assert_eq!(observe(ReqKind::Status, &ok_false, true), None, "masking");
     assert_eq!(
-        observed_running(ReqKind::Status, &ok_false, false),
-        Some(false),
+        observe(ReqKind::Status, &ok_false, false),
+        Some(Observation::Answered { running: false }),
         "not masking"
     );
 }
@@ -489,7 +512,17 @@ fn test_link(socket_path: PathBuf, self_heal: SelfHealHook) -> BridgeLink {
         std::process::id(),
         socket_path.file_name().and_then(|s| s.to_str()).unwrap_or("x")
     ));
-    BridgeLink::with_service_log_dir(socket_path, marker_dir, self_heal)
+    BridgeLink::with_service_log_dir(socket_path, marker_dir, self_heal, stopped_service())
+}
+
+/// A service-status stub stating `status` for every read.
+fn service_stub(status: BridgeInstallStatus) -> ServiceStatusProbe {
+    std::sync::Arc::new(move || status)
+}
+
+/// The service manager's answer for a link whose test does not turn on it: installed, not running.
+fn stopped_service() -> ServiceStatusProbe {
+    service_stub(BridgeInstallStatus::Installed)
 }
 
 /// A driver-liveness stub reporting a fixed `Liveness` regardless of the marker.
@@ -499,7 +532,13 @@ fn liveness_stub(a: cosca::identity::Liveness) -> DriverLiveness {
 
 /// A `BridgeLink` with an explicit service-log dir AND a stubbed driver liveness.
 fn link_with(path: PathBuf, dir: &std::path::Path, a: cosca::identity::Liveness) -> BridgeLink {
-    BridgeLink::with_service_log_dir_and_liveness(path, dir.to_path_buf(), noop_hook(), liveness_stub(a))
+    BridgeLink::with_service_log_dir_and_liveness(
+        path,
+        dir.to_path_buf(),
+        noop_hook(),
+        liveness_stub(a),
+        stopped_service(),
+    )
 }
 
 /// Write the sample cutover marker into `dir`.
@@ -565,7 +604,7 @@ async fn start_ack_commits_true() {
     let _mock = serve_router(&path, router).await;
 
     let link = test_link(path, noop_hook());
-    assert!(!link.cell().snapshot().running);
+    assert!(!link.cell().snapshot().running());
     let resp = link
         .send(BridgeRequest::Start {
             attempt_id: "x".into(),
@@ -579,7 +618,7 @@ async fn start_ack_commits_true() {
         link.cell().snapshot(),
         ProxySnapshot {
             seq: 1,
-            running: true,
+            bridge: BridgeState::Answered { running: true },
             error: None,
             lockdown_enabled: false,
             cover_presence: CoverPresence::Absent,
@@ -622,23 +661,76 @@ async fn version_mismatch_fires_hook_and_does_not_flip_running() {
 }
 
 #[skuld::test]
-async fn transport_error_commits_false() {
-    let path = test_socket_path("dead");
-    let _ = std::fs::remove_file(&path);
-    let link = test_link(path, noop_hook());
-    link.cell().commit(true); // pretend we believed it was running
-    let _ = link.send(BridgeRequest::Status).await.unwrap_err();
-    assert_eq!(
-        link.cell().snapshot(),
-        ProxySnapshot {
-            seq: 2,
-            running: false,
-            error: None,
-            lockdown_enabled: false,
-            cover_presence: CoverPresence::Absent,
-            blocked_until_connected: false
-        }
+async fn transport_error_names_the_service_state() {
+    use crate::setup::BridgeInstallStatus::*;
+    use hole_bridge::disable_record::DisabledBy;
+    for (i, status) in [
+        NotInstalled,
+        Installed,
+        Running,
+        Disabled(DisabledBy::InterruptedChange),
+        Disabled(DisabledBy::Elsewhere),
+        ChangeInProgress,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = test_socket_path(&format!("dead-{i}"));
+        let _ = std::fs::remove_file(&path);
+        let marker_dir = tempfile::tempdir().unwrap();
+        let link =
+            BridgeLink::with_service_log_dir(path, marker_dir.path().to_path_buf(), noop_hook(), service_stub(status));
+        link.cell().commit(true); // pretend we believed it was running
+        let _ = link.send(BridgeRequest::Status).await.unwrap_err();
+        assert_eq!(
+            link.cell().snapshot(),
+            ProxySnapshot {
+                seq: 2,
+                bridge: BridgeState::Unanswered(NoAnswer::Unreachable(status)),
+                error: None,
+                lockdown_enabled: false,
+                cover_presence: CoverPresence::Absent,
+                blocked_until_connected: false
+            },
+            "{status:?}"
+        );
+    }
+}
+
+#[skuld::test]
+async fn an_answering_bridge_is_not_looked_up_in_the_service_manager() {
+    let path = test_socket_path("answers");
+    let router = axum::Router::new().route(ROUTE_STATUS, get(|| async { Json(status_response(false)) }));
+    let _mock = serve_router(&path, router).await;
+    let asked = Arc::new(AtomicUsize::new(0));
+    let asked2 = asked.clone();
+    let marker_dir = tempfile::tempdir().unwrap();
+    let link = BridgeLink::with_service_log_dir(
+        path,
+        marker_dir.path().to_path_buf(),
+        noop_hook(),
+        std::sync::Arc::new(move || {
+            asked2.fetch_add(1, Ordering::SeqCst);
+            BridgeInstallStatus::Installed
+        }),
     );
+    link.send(BridgeRequest::Status).await.unwrap();
+    assert_eq!(link.cell().snapshot().bridge, BridgeState::Answered { running: false });
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+}
+
+#[skuld::test]
+fn a_refused_connection_commits_no_access() {
+    let link = test_link(test_socket_path("refused"), noop_hook());
+    link.cell().commit(true); // believed Connected before the refusal
+    link.commit_observation(
+        CutoverDecision::PassThrough,
+        Observation::Refused,
+        &Err(ClientError::PermissionDenied),
+    );
+    let snap = link.cell().snapshot();
+    assert_eq!(snap.bridge, BridgeState::Unanswered(NoAnswer::NoAccess));
+    assert_eq!(snap.seq, 2);
 }
 
 #[skuld::test]
@@ -657,7 +749,7 @@ async fn transport_error_holds_snapshot_while_marker_present() {
         link.cell().snapshot(),
         ProxySnapshot {
             seq: 1,
-            running: true,
+            bridge: BridgeState::Answered { running: true },
             error: None,
             lockdown_enabled: false,
             cover_presence: CoverPresence::Absent,
@@ -690,7 +782,7 @@ async fn cutover_marker_suppresses_then_resumes_disconnected_flash() {
         "no Disconnected flash while the marker is set"
     );
     assert!(
-        link.cell().snapshot().running,
+        link.cell().snapshot().running(),
         "snapshot still Connected during the gap"
     );
 
@@ -698,7 +790,7 @@ async fn cutover_marker_suppresses_then_resumes_disconnected_flash() {
     hole_common::update_marker::clear(marker_dir.path()).unwrap();
     let _ = link.send(BridgeRequest::Status).await.unwrap_err();
     assert!(
-        !link.cell().snapshot().running,
+        !link.cell().snapshot().running(),
         "Disconnected commits once the marker is gone"
     );
 }
@@ -718,7 +810,7 @@ async fn wedge_transport_error_surfaces_failure() {
     link.cell().commit(true);
     let _ = link.send(BridgeRequest::Status).await;
     let s = link.cell().snapshot();
-    assert!(!s.running && s.error.as_deref() == Some(super::UPDATE_FAILED));
+    assert!(!s.running() && s.error.as_deref() == Some(super::UPDATE_FAILED));
 }
 
 // Reachable Ok{running:false}, driver dead, marker STILL PRESENT → UPDATE_FAILED.
@@ -736,7 +828,7 @@ async fn wedge_reachable_not_running_surfaces_failure() {
     link.cell().commit(true);
     let _ = link.send(BridgeRequest::Status).await;
     let s = link.cell().snapshot();
-    assert!(!s.running && s.error.as_deref() == Some(super::UPDATE_FAILED));
+    assert!(!s.running() && s.error.as_deref() == Some(super::UPDATE_FAILED));
 }
 
 // A reachable running:false wedge whose Status reports a lockdown change must
@@ -765,7 +857,7 @@ async fn wedge_reachable_carries_lockdown_change() {
     link.cell().commit(true);
     let _ = link.send(BridgeRequest::Status).await;
     let s = link.cell().snapshot();
-    assert!(!s.running && s.error.as_deref() == Some(super::UPDATE_FAILED));
+    assert!(!s.running() && s.error.as_deref() == Some(super::UPDATE_FAILED));
     assert!(
         s.lockdown_enabled && s.cover_presence == CoverPresence::Absent,
         "the wedge Status's lockdown fields must apply, not the stale prior ones"
@@ -786,12 +878,13 @@ async fn healthy_swept_before_commit_no_false_failure() {
         dir.path().to_path_buf(),
         noop_hook(),
         sweeping_dead_stub(dir.path().to_path_buf()),
+        stopped_service(),
     );
     link.cell().commit(true);
     let _ = link.send(BridgeRequest::Status).await;
     let s = link.cell().snapshot();
     assert!(
-        !s.running && s.error.is_none(),
+        !s.running() && s.error.is_none(),
         "swept marker at commit → no UPDATE_FAILED"
     );
 }
@@ -814,7 +907,7 @@ async fn reachable_not_running_during_cutover_holds() {
     let _ = link.send(BridgeRequest::Status).await;
     let s = link.cell().snapshot();
     assert!(
-        s.running && s.seq == before,
+        s.running() && s.seq == before,
         "reachable running:false is held during a cutover"
     );
 }
@@ -832,7 +925,7 @@ async fn healthy_gap_holds_snapshot() {
     link.cell().commit(true);
     let before = link.cell().snapshot().seq;
     let _ = link.send(BridgeRequest::Status).await;
-    assert!(link.cell().snapshot().running && link.cell().snapshot().seq == before);
+    assert!(link.cell().snapshot().running() && link.cell().snapshot().seq == before);
 }
 
 // A stale UPDATE_FAILED is retracted once the cutover resolves (marker gone).
@@ -851,8 +944,10 @@ async fn update_failed_clears_when_marker_gone() {
         swept,
         noop_hook(),
         liveness_stub(cosca::identity::Liveness::Unknown),
+        stopped_service(),
     );
-    link.cell().commit_update_failed(super::UPDATE_FAILED, None); // seed a prior wedge
+    link.cell()
+        .commit_update_failed(super::UPDATE_FAILED, BridgeState::Answered { running: false }, None); // seed a prior wedge
     let _ = link.send(BridgeRequest::Status).await;
     assert!(
         link.cell().snapshot().error.is_none(),
@@ -868,12 +963,13 @@ async fn assert_wedge_surfaces_failure(case: &str, dir: &std::path::Path) {
         dir.to_path_buf(),
         noop_hook(),
         super::production_driver_liveness(),
+        stopped_service(),
     );
     link.cell().commit(true);
     let _ = link.send(BridgeRequest::Status).await;
     let s = link.cell().snapshot();
     assert!(
-        !s.running && s.error.as_deref() == Some(super::UPDATE_FAILED),
+        !s.running() && s.error.as_deref() == Some(super::UPDATE_FAILED),
         "{case}: a wedged cutover whose driver this build cannot read must report the failed update; got {s:?}"
     );
 }
@@ -911,17 +1007,17 @@ async fn wedge_via_reload_surfaces_failure() {
     link.cell().commit(true);
     let _ = link.reload_if_running(test_proxy_config()).await;
     let s = link.cell().snapshot();
-    assert!(!s.running && s.error.as_deref() == Some(super::UPDATE_FAILED));
+    assert!(!s.running() && s.error.as_deref() == Some(super::UPDATE_FAILED));
 }
 
 #[skuld::test]
 fn commit_update_failed_is_idempotent() {
     let cell = super::ProxyStateCell::new();
     cell.commit(true);
-    cell.commit_update_failed(super::UPDATE_FAILED, None);
+    cell.commit_update_failed(super::UPDATE_FAILED, BridgeState::Answered { running: false }, None);
     let a = cell.snapshot();
-    assert!(!a.running && a.error.as_deref() == Some(super::UPDATE_FAILED));
-    cell.commit_update_failed(super::UPDATE_FAILED, None);
+    assert!(!a.running() && a.error.as_deref() == Some(super::UPDATE_FAILED));
+    cell.commit_update_failed(super::UPDATE_FAILED, BridgeState::Answered { running: false }, None);
     assert_eq!(cell.snapshot().seq, a.seq);
 }
 
@@ -931,19 +1027,31 @@ fn commit_update_failed_applies_a_lockdown_change() {
     // AND the new lockdown fields — not preserve the stale prior ones.
     let cell = super::ProxyStateCell::new();
     cell.commit_status(true, None, false, CoverPresence::Absent, false); // connected, no lockdown
-    cell.commit_update_failed(super::UPDATE_FAILED, Some((true, CoverPresence::Absent, false)));
+    cell.commit_update_failed(
+        super::UPDATE_FAILED,
+        BridgeState::Answered { running: false },
+        Some((true, CoverPresence::Absent, false)),
+    );
     let s = cell.snapshot();
-    assert!(!s.running && s.error.as_deref() == Some(super::UPDATE_FAILED));
+    assert!(!s.running() && s.error.as_deref() == Some(super::UPDATE_FAILED));
     assert!(
         s.lockdown_enabled && s.cover_presence == CoverPresence::Absent,
         "the wedge's lockdown fields apply"
     );
     // Re-committing the same wedge + lockdown is idempotent.
     let seq = s.seq;
-    cell.commit_update_failed(super::UPDATE_FAILED, Some((true, CoverPresence::Absent, false)));
+    cell.commit_update_failed(
+        super::UPDATE_FAILED,
+        BridgeState::Answered { running: false },
+        Some((true, CoverPresence::Absent, false)),
+    );
     assert_eq!(cell.snapshot().seq, seq);
     // A lockdown change bumps seq even though running/error are unchanged.
-    cell.commit_update_failed(super::UPDATE_FAILED, Some((true, CoverPresence::Live, false)));
+    cell.commit_update_failed(
+        super::UPDATE_FAILED,
+        BridgeState::Answered { running: false },
+        Some((true, CoverPresence::Live, false)),
+    );
     let s2 = cell.snapshot();
     assert!(s2.cover_presence != CoverPresence::Absent && s2.seq == seq + 1);
 }
@@ -959,11 +1067,12 @@ async fn real_live_driver_holds_via_send() {
         dir.path().to_path_buf(),
         noop_hook(),
         super::production_driver_liveness(),
+        stopped_service(),
     );
     link.cell().commit(true);
     let before = link.cell().snapshot().seq;
     let _ = link.send(BridgeRequest::Status).await;
-    assert!(link.cell().snapshot().running && link.cell().snapshot().seq == before);
+    assert!(link.cell().snapshot().running() && link.cell().snapshot().seq == before);
 }
 
 // Real seam, dead (zombie handle retained), through send(): UnmaskFailed once.
@@ -986,11 +1095,12 @@ async fn real_dead_driver_unmasks_once() {
         dir.path().to_path_buf(),
         noop_hook(),
         super::production_driver_liveness(),
+        stopped_service(),
     );
     link.cell().commit(true);
     let _ = link.send(BridgeRequest::Status).await;
     let first = link.cell().snapshot();
-    assert!(!first.running && first.error.as_deref() == Some(super::UPDATE_FAILED));
+    assert!(!first.running() && first.error.as_deref() == Some(super::UPDATE_FAILED));
     let _ = link.send(BridgeRequest::Status).await;
     assert_eq!(link.cell().snapshot().seq, first.seq);
     drop(child);
@@ -1014,7 +1124,7 @@ async fn oneshot_never_commits() {
         link.cell().snapshot(),
         ProxySnapshot {
             seq: 1,
-            running: true,
+            bridge: BridgeState::Answered { running: true },
             error: None,
             lockdown_enabled: false,
             cover_presence: CoverPresence::Absent,
@@ -1047,7 +1157,7 @@ async fn untracked_requests_never_commit() {
         link.cell().snapshot(),
         ProxySnapshot {
             seq: 0,
-            running: false,
+            bridge: BridgeState::Answered { running: false },
             error: None,
             lockdown_enabled: false,
             cover_presence: CoverPresence::Absent,
@@ -1110,7 +1220,7 @@ async fn concurrent_requests_commit_in_bridge_order() {
         link.cell().snapshot(),
         ProxySnapshot {
             seq: 1,
-            running: true,
+            bridge: BridgeState::Answered { running: true },
             error: None,
             lockdown_enabled: false,
             cover_presence: CoverPresence::Absent,
@@ -1174,7 +1284,7 @@ async fn reload_if_running_reloads_when_running() {
         link.cell().snapshot(),
         ProxySnapshot {
             seq: 1,
-            running: true,
+            bridge: BridgeState::Answered { running: true },
             error: None,
             lockdown_enabled: false,
             cover_presence: CoverPresence::Absent,
@@ -1284,7 +1394,7 @@ async fn an_unreadable_marker_reports_the_failed_update_through_send() {
 
     let s = link.cell().snapshot();
     assert!(
-        !s.running && s.error.as_deref() == Some(super::UPDATE_FAILED),
+        !s.running() && s.error.as_deref() == Some(super::UPDATE_FAILED),
         "an unverifiable cutover claim must surface the failed update; got {s:?}"
     );
 }

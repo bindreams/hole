@@ -1,0 +1,72 @@
+// What the app knows about the bridge, as the tray, its tooltip and the dashboard show it.
+
+use crate::setup::BridgeInstallStatus;
+use hole_bridge::disable_record::DisabledBy;
+
+/// What the last tracked exchange with the bridge showed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BridgeState {
+    /// The bridge answered; `running` is whether its proxy runs.
+    Answered { running: bool },
+    /// The bridge did not answer this account.
+    Unanswered(NoAnswer),
+}
+
+/// Why the bridge did not answer, from the refusal or from the service manager asked at that moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoAnswer {
+    /// The bridge refused the connection: this account is not admitted to it.
+    NoAccess,
+    /// The bridge could not be reached; the service manager's state of the service.
+    Unreachable(BridgeInstallStatus),
+}
+
+impl BridgeState {
+    /// Whether the proxy runs, as far as this account can tell.
+    pub fn running(self) -> bool {
+        match self {
+            BridgeState::Answered { running } => running,
+            BridgeState::Unanswered(_) => false,
+        }
+    }
+
+    /// The status line the tray and its tooltip show when no connect or disconnect is under way.
+    pub fn status_text(self) -> &'static str {
+        match self {
+            BridgeState::Answered { running: true } => "Connected",
+            BridgeState::Answered { running: false } => "Disconnected",
+            BridgeState::Unanswered(why) => why.status_text(),
+        }
+    }
+
+    /// The text that names this state on the dashboard in place of "Disconnected", or `None` when the bridge
+    /// answered and the connection state says it all.
+    pub fn notice(self) -> Option<&'static str> {
+        match self {
+            BridgeState::Answered { .. } => None,
+            BridgeState::Unanswered(why) => Some(why.status_text()),
+        }
+    }
+}
+
+impl NoAnswer {
+    /// The status line the tray and its tooltip show.
+    pub fn status_text(self) -> &'static str {
+        match self {
+            NoAnswer::NoAccess => "No access to the bridge",
+            NoAnswer::Unreachable(BridgeInstallStatus::NotInstalled) => "Bridge not installed",
+            NoAnswer::Unreachable(BridgeInstallStatus::Installed) => "Bridge stopped",
+            NoAnswer::Unreachable(BridgeInstallStatus::Disabled(DisabledBy::InterruptedChange)) => {
+                "Bridge needs repair"
+            }
+            NoAnswer::Unreachable(BridgeInstallStatus::Disabled(DisabledBy::Elsewhere)) => "Bridge disabled",
+            NoAnswer::Unreachable(BridgeInstallStatus::ChangeInProgress) => "Bridge being changed",
+            // The service runs, but its socket did not answer: it is starting, or it is stuck.
+            NoAnswer::Unreachable(BridgeInstallStatus::Running) => "Bridge not responding",
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "bridge_state_tests.rs"]
+mod bridge_state_tests;
