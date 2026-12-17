@@ -682,13 +682,37 @@ fn map_status_transport_error_caps_null() {
 
 #[skuld::test]
 fn map_status_names_a_bridge_that_did_not_answer() {
-    use crate::bridge_state::{BridgeState, NoAnswer};
-    let mut snap = status_snap(3, false, None);
-    snap.bridge = BridgeState::Unanswered(NoAnswer::NoAccess);
-    let j = map_status_response(Err(ClientError::PermissionDenied), snap);
-    assert_eq!(j["running"], false);
-    assert_eq!(j["bridge_notice"], "No access to the bridge");
-    let j = map_status_response(Err(ClientError::PermissionDenied), status_snap(3, false, None));
+    use crate::bridge_state::{BridgeState, NoAnswer, ServiceState};
+    use crate::setup::BridgeInstallStatus;
+    let refused = || ClientError::PermissionDenied;
+    let unreachable = || ClientError::Connection(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+    let cases: [(NoAnswer, ClientError, &str); 2] = [
+        (NoAnswer::NoAccess, refused(), "No access to the bridge"),
+        (
+            NoAnswer::Unreachable(ServiceState::Managed(BridgeInstallStatus::Installed)),
+            unreachable(),
+            "Bridge stopped",
+        ),
+    ];
+    for (why, err, notice) in cases {
+        let mut snap = status_snap(3, false, None);
+        snap.bridge = BridgeState::Unanswered(why);
+        let j = map_status_response(Err(err), snap);
+        assert_eq!(j["running"], false, "{why:?}");
+        assert_eq!(j["bridge_notice"], notice, "{why:?}");
+    }
+    let answered = Ok(BridgeResponse::Status {
+        running: false,
+        uptime_secs: 0,
+        error: None,
+        invalid_filters: vec![],
+        udp_proxy_available: true,
+        ipv6_bypass_available: true,
+        lockdown_enabled: false,
+        cover_presence: CoverPresence::Absent,
+        blocked_until_connected: false,
+    });
+    let j = map_status_response(answered, status_snap(3, false, None));
     assert!(j["bridge_notice"].is_null(), "a bridge that answered has no notice");
 }
 

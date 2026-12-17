@@ -621,7 +621,7 @@ pub fn build_proxy_config(config: &AppConfig) -> Option<ProxyConfig> {
 
 /// Reload the proxy's filter rules from the current config. If the bridge
 /// says the proxy is not running, or cannot be connected to, this is a
-/// no-op (a bridge that restarts on its own keeps its old rules, #1480);
+/// no-op (a bridge that restarts on its own keeps its old rules);
 /// if the bridge does not say whether it runs, it fails.
 ///
 /// The running check rides the same client-lock acquisition as the
