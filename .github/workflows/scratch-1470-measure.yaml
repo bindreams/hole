@@ -1,0 +1,45 @@
+# Scratch measurement for #1470 (plan-1470, Task 0): what macOS does that the bridge-install wait and the socket
+# permission change rest on. Nothing here builds Hole. Every check prints its raw output and the job goes on.
+#
+#   scratch/1470/measure.sh   items 1-7 (group admission, ACL, socket rename + folder kqueue, launchd kickstart -p,
+#                             NOTE_EXIT from a non-parent, a job launchd cannot run, bootout vs process exit,
+#                             LOCAL_PEERPID)
+#   scratch/1470/routemon.py  PF_ROUTE messages while the default route is deleted and re-added (#1471)
+#
+# Not for merging. `workflow_dispatch` needs the file on the default branch, so a push to this branch starts it.
+name: scratch-1470-measure
+
+on:
+  push:
+    branches: [azhukova/1470-measure]
+
+jobs:
+  measure:
+    name: measure (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Items 1-7 (group, ACL, rename, launchd, peer pid)
+        shell: bash
+        run: bash scratch/1470/measure.sh 2>&1 | tee "$RUNNER_TEMP/measure-items.log"
+
+      - name: Default route removed and re-added (PF_ROUTE)
+        # Last, so a lost connection costs only this step. One shell command deletes and re-adds the route.
+        shell: bash
+        run: |
+          set +e
+          sudo /usr/bin/python3 scratch/1470/routemon.py 2>&1 | tee "$RUNNER_TEMP/measure-route.log"
+          echo "--- connectivity after the route change"
+          curl -X GET -sS --max-time 20 -o /dev/null -w 'api.github.com HTTP %{http_code}\n' https://api.github.com/
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: 1470-measure-${{ matrix.os }}
+          path: ${{ runner.temp }}/measure-*.log
