@@ -9,9 +9,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [windows-11-arm, windows-latest]
+        runner: [windows-11-arm]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 150
     defaults:
       run:
         shell: bash
@@ -35,6 +35,7 @@ jobs:
           git clone --branch 0.4.9 --depth 1 https://github.com/ingydotnet/git-subrepo "$RUNNER_TEMP/git-subrepo"
           echo "$RUNNER_TEMP/git-subrepo/lib" >> "$GITHUB_PATH"
       - name: Clone loop (4 in parallel, as nextest runs them)
+        if: false
         run: |
           git config --global user.email scratch@example.invalid
           git config --global user.name scratch
@@ -64,7 +65,14 @@ jobs:
           import os, subprocess, concurrent.futures as cf, multiprocessing as mp, platform, pathlib, shutil, sys
           print("python", platform.machine(), sys.version)
           root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "n"; root.mkdir()
-          up = pathlib.Path(os.environ["RUNNER_TEMP"]) / "m" / "up"
+          up = pathlib.Path(os.environ["RUNNER_TEMP"]) / "m" / "up"; up.mkdir(parents=True)
+          for a in (["init", "-q", "-b", "main"], ["config", "user.email", "s@x.invalid"], ["config", "user.name", "s"]):
+              subprocess.run(["git", *a], cwd=up, check=True)
+          (up / "a.txt").write_text("a"); subprocess.run(["git", "add", "a.txt"], cwd=up, check=True)
+          subprocess.run(["git", "commit", "-qm", "v1"], cwd=up, check=True); subprocess.run(["git", "branch", "v1"], cwd=up, check=True)
+          subprocess.run(["git", "config", "--global", "user.email", "s@x.invalid"], check=True)
+          subprocess.run(["git", "config", "--global", "user.name", "s"], check=True)
+          done = [0]
           burners = [subprocess.Popen(["python", "-c", "while True: pass"]) for _ in range(os.cpu_count())]
           def g(cwd, *a):
               return subprocess.run(["git", *a], cwd=cwd, capture_output=True, text=True)
@@ -79,9 +87,12 @@ jobs:
               elif r.returncode != 0:
                   res = f"FAIL k{k} rc={r.returncode} err=[{r.stderr!r}]"
               shutil.rmtree(d, ignore_errors=True)
+              done[0] += 1
+              if res: print(res, flush=True)
+              if done[0] % 50 == 0: print("progress", done[0], flush=True)
               return res
           with cf.ThreadPoolExecutor(8) as ex:
-              results = list(ex.map(one, range(1200)))
+              results = list(ex.map(one, range(600)))
           for b in burners: b.kill()
           bad = [r for r in results if r]
           print("\n".join(bad)); print(f"native-parent: {len(bad)} bad of {len(results)}")
