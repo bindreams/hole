@@ -413,7 +413,7 @@ class Resolver:
 
 @dataclass(frozen=True)
 class Snapshot:
-    """What the operating system says of the machine's network at one moment, each part sorted.
+    """What the operating system says of the machine's network at one moment, each part but the firewall sorted.
 
     It leaves out what changes with no tunnel involved: neighbour and cloned routes, temporary IPv6 addresses, the
     reachability and query flags of a resolver.
@@ -424,6 +424,9 @@ class Snapshot:
     # `<interface> <address>/<prefix length>`, or the platform's own words for the same.
     addresses: tuple[str, ...]
     resolvers: tuple[Resolver, ...]
+    # The packet filter's state as the platform words it, in its own order, which is the rules' order: empty where the
+    # platform's reader does not read it.
+    firewall: tuple[str, ...] = ()
     # What the commands that made this reading printed, in full, as the parsers read it. Printed by the journey; two
     # readings of the same state are equal whatever they printed.
     raw: str = field(default="", compare=False, repr=False)
@@ -434,6 +437,7 @@ class Snapshot:
             *(f"route {r.destination} via {r.gateway} on {r.interface} {r.detail}".rstrip() for r in self.routes),
             *(f"address {address}" for address in self.addresses),
             *(f"resolver {r.scope}: {', '.join(r.servers) or 'no server'}" for r in self.resolvers),
+            *(f"firewall {line}" for line in self.firewall),
         ]
 
 
@@ -621,6 +625,23 @@ def page_problems(
             f"the page requested {how} ({url}) arrived, but not through the tunnel: the far side opened no relay to "
             f"{' or '.join(targets)} while it was fetched (every relay it has opened so far: {server.relayed()})"
         ]
+    return []
+
+
+def direct_page_problems(machine: MachineView, server: SsServer, folder: Path) -> list[str]:
+    """Fetch the page by name as the person with no tunnel up; it must arrive, and the far side, still running, must
+    have opened no relay for it: the page came the machine's own way."""
+    relays_before = len(server.relayed())
+    page = fetch(machine, NAME_URL, folder, ipv4_only=True)
+    opened = server.relayed()[relays_before:]
+    if page.result.returncode != 0 or page.status != 301 or page.redirect != NAME_REDIRECT:
+        return [
+            f"the page requested directly ({NAME_URL}) did not arrive: expected status 301 redirecting to "
+            f"{NAME_REDIRECT}, got status {page.status} redirecting to {page.redirect!r}, body starting "
+            f"{page.body[:200]!r}; curl exited {page.result.returncode}: {page.result.stderr.strip()}"
+        ]
+    if opened:
+        return [f"the page requested directly ({NAME_URL}) went through the far side, which opened relays to {opened}"]
     return []
 
 
@@ -944,8 +965,117 @@ def stop_problems(hole: InstalledHole, machine: MachineView, before: Snapshot) -
     ]
 
 
+def settle_tunnel(
+    watch: ChangeWatch, machine: MachineView, before: Snapshot, address: str, problems: list[str], what: str
+) -> Snapshot | None:
+    """The first reading of the machine that shows the tunnel up as `tunnel_problems` checks it, or the last reading
+    when none did, its `unsettled` text added to `problems`; `None` when the machine could not be read (`attempt`).
+    `what` names the event the reading follows, for the report. The reading is printed."""
+    settled = attempt(
+        problems,
+        f"the reading of the machine after {what}",
+        lambda: watch.settle(
+            machine.snapshot, lambda snapshot: not tunnel_problems(machine, before, snapshot, address)
+        ),
+    )
+    if settled is None:
+        return None
+    show_machine(f"while the tunnel is up, after {what}", settled.reading)
+    if settled.unsettled:
+        problems.append(settled.unsettled)
+    return settled.reading
+
+
+def start_tunnel(
+    hole: InstalledHole,
+    server: SsServer,
+    plugin: str | None,
+    machine: MachineView,
+    tmp_path: Path,
+    before: Snapshot,
+    problems: list[str],
+) -> tuple[subprocess.CompletedProcess[str], Snapshot | None]:
+    """Start a full tunnel to `server`, a `run_far_side`, and wait for the machine to show it (`settle_tunnel`).
+
+    Fails the case if the start does not succeed. Returns the start and the settled reading; what the reading shows
+    wrong is added to `problems`. `before` is the reading before the start.
+    """
+    config = tmp_path / "server.json"
+    config.write_text(json.dumps(server_entry(server.description, plugin)), encoding="utf-8")
+    with watching(machine, problems) as watch:
+        # No `--tunnel-mode`: a full tunnel is the default.
+        started = hole.run("proxy", "start", "--config-file", str(config))
+        fail_unless_started(hole, started, f"a full tunnel through {plugin or 'a server with no plugin'}")
+        during = settle_tunnel(watch, machine, before, server.description["server"], problems, "the start")
+    return started, during
+
+
+@dataclass
+class TunnelSession:
+    """A full tunnel started by `tunnel_session`, for the checks made while it is up."""
+
+    hole: InstalledHole
+    machine: MachineView
+    server: SsServer
+    # The server's address, which `tunnel_problems` checks the route to.
+    address: str
+    before: Snapshot
+    # What the checks found, in order. The session's end adds the stop's and fails the case on any.
+    problems: list[str]
+    started: subprocess.CompletedProcess[str]
+    # The settled reading after the start; `None` when the machine could not be read.
+    during: Snapshot | None
+
+
+@contextmanager
+def tunnel_session(
+    hole: InstalledHole,
+    server: SsServer,
+    plugin: str | None,
+    machine: MachineView,
+    tmp_path: Path,
+    *,
+    load_directly: bool = False,
+) -> Iterator[TunnelSession]:
+    """Start the proxy as a person does, a full tunnel, for the block's checks; stop it at the end, check the stop
+    (`stop_problems`) and fail the case on every problem found.
+
+    `server` must come from `run_far_side`. Fails at once if the start does not succeed. With `load_directly`, the
+    person loads a page after the stop (`direct_page_problems`). The stop runs whatever the block did, so no case
+    leaves a tunnel up for the next one to find; when the block raises, that failure stays the reported one.
+    """
+    case = plugin or "a server with no plugin"
+    before = machine.snapshot()
+    show_machine("before the start", before)
+    problems: list[str] = []
+    try:
+        started, during = start_tunnel(hole, server, plugin, machine, tmp_path, before, problems)
+        yield TunnelSession(hole, machine, server, server.description["server"], before, problems, started, during)
+    except BaseException:
+        # What the checks found prints first, so that it is out even if the stop itself raises.
+        for problem in problems:
+            print(f"a check found, before that failure:\n{problem}", file=sys.stderr)
+        for problem in stop_problems(hole, machine, before):
+            report_teardown_failure(problem, primary_ok=False)
+        raise
+    problems += stop_problems(hole, machine, before)
+    if load_directly:
+        run_check(
+            problems, "the page loaded directly after the stop", lambda: direct_page_problems(machine, server, tmp_path)
+        )
+    if problems:
+        numbered = "\n".join(f"{n}. {problem}" for n, problem in enumerate(problems, 1))
+        pytest.fail(hole.report(f"the full tunnel through {case} is not right:\n{numbered}", started), pytrace=False)
+
+
 def full_tunnel_journey(
-    hole: InstalledHole, server: SsServer, plugin: str | None, machine: MachineView, tmp_path: Path
+    hole: InstalledHole,
+    server: SsServer,
+    plugin: str | None,
+    machine: MachineView,
+    tmp_path: Path,
+    *,
+    load_directly: bool = False,
 ) -> None:
     """Start the proxy as a person does, a full tunnel, fetch pages from outside the machine, and stop it.
 
@@ -954,7 +1084,7 @@ def full_tunnel_journey(
     through the far side (`page_problems`), for a plugin that carries UDP a datagram of the person's, resent until
     answered, is answered through the far side (`udp_problems`), the system holds the tunnel's resolver (`dns_problems`)
     and its device and routes (`device_problems`), and after the stop the machine is as it was and the person's lookups
-    work (`stop_problems`).
+    work (`stop_problems`). With `load_directly`, a page then arrives without the far side (`direct_page_problems`).
 
     For a server that is not on loopback it also checks the route that keeps the product's connection to the server out
     of the tunnel (`bypass_problems`). On loopback the product installs none, and the journey does not see that route.
@@ -962,60 +1092,22 @@ def full_tunnel_journey(
     The checks add to one list of problems as they are found; a check that cannot be made is a problem in it
     (`attempt`), and the stop and the report, which carries the installed bridge's log, run whatever the checks did.
     """
-    case = plugin or "a server with no plugin"
-    address = server.description["server"]
-    config = tmp_path / "server.json"
-    config.write_text(json.dumps(server_entry(server.description, plugin)), encoding="utf-8")
-
-    before = machine.snapshot()
-    show_machine("before the start", before)
-    problems: list[str] = []
-    started = None
-    # The stop runs whatever the start did, so no case leaves a tunnel up for the next one to find.
-    try:
-        with watching(machine, problems) as watch:
-            # No `--tunnel-mode`: a full tunnel is the default.
-            started = hole.run("proxy", "start", "--config-file", str(config))
-            fail_unless_started(hole, started, f"a full tunnel through {case}")
-            settled = attempt(
-                problems,
-                "the reading of the machine after the start",
-                lambda: watch.settle(
-                    machine.snapshot, lambda snapshot: not tunnel_problems(machine, before, snapshot, address)
-                ),
-            )
-        if settled is not None:
-            show_machine("while the tunnel is up", settled.reading)
-            if settled.unsettled:
-                problems.append(settled.unsettled)
+    with tunnel_session(hole, server, plugin, machine, tmp_path, load_directly=load_directly) as tunnel:
         run_check(
-            problems,
+            tunnel.problems,
             "the page by address",
             lambda: page_problems(
                 machine, server, "by address", ADDRESS_URL, ADDRESS_REDIRECT, ADDRESS_TARGETS, tmp_path, ipv4_only=False
             ),
         )
         run_check(
-            problems,
+            tunnel.problems,
             "the page by name",
             lambda: page_problems(
                 machine, server, "by name", NAME_URL, NAME_REDIRECT, NAME_TARGETS, tmp_path, ipv4_only=True
             ),
         )
         if plugin in UDP_PLUGINS:
-            run_check(problems, "the person's datagram", lambda: udp_problems(machine, server))
-        if settled is not None:
-            problems += tunnel_problems(machine, before, settled.reading, address)
-    except BaseException:
-        # That failure stays the reported one. What the checks found prints first, so that it is out even if the stop
-        # itself raises.
-        for problem in problems:
-            print(f"a check found, before that failure:\n{problem}", file=sys.stderr)
-        for problem in stop_problems(hole, machine, before):
-            report_teardown_failure(problem, primary_ok=False)
-        raise
-    problems += stop_problems(hole, machine, before)
-    if problems:
-        assert started is not None  # `fail_unless_started` raised otherwise
-        numbered = "\n".join(f"{n}. {problem}" for n, problem in enumerate(problems, 1))
-        pytest.fail(hole.report(f"the full tunnel through {case} is not right:\n{numbered}", started), pytrace=False)
+            run_check(tunnel.problems, "the person's datagram", lambda: udp_problems(machine, server))
+        if tunnel.during is not None:
+            tunnel.problems += tunnel_problems(machine, tunnel.before, tunnel.during, tunnel.address)

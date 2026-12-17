@@ -3,6 +3,7 @@
 import json
 import shutil
 import subprocess
+import tempfile
 import warnings
 from collections.abc import Iterator
 from pathlib import Path
@@ -50,56 +51,71 @@ def embedded_plugin_names() -> set[str]:
     return _bindir_names() - _bindir_names("--bundle")
 
 
-@pytest.fixture(scope="module")
-def installed_app(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
-    """Mount the built DMG, copy Hole.app to a tmp dir, mark it quarantined.
+def copy_app_out_of_dmg(install_dir: Path, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Mount the built DMG, copy Hole.app into `install_dir`, and detach it. Returns the copy.
 
-    The copy is what we test — copying out of the read-only mount mirrors
-    what Finder does on `cp -R` and what the OS does when the user drags
-    Hole.app into /Applications. Quarantine is applied so Gatekeeper's
-    assessment runs in the same code path it would for a real download.
+    Copying out of the read-only mount mirrors what Finder does when the user drags Hole.app into /Applications.
 
-    Flags align with the bridge cutover's DMG attach in
-    `crates/bridge/src/cutover/extract.rs` (-nobrowse, -quiet, -mountpoint) and
-    add -readonly + -noverify which only make sense for read-only test mounts.
+    Flags align with the bridge cutover's DMG attach in `crates/bridge/src/cutover/extract.rs` (-nobrowse, -quiet,
+    -mountpoint) and add -readonly + -noverify which only make sense for read-only test mounts.
     """
     dmg = dmg_installer.find_built_dmg(REPO_ROOT)
-
     mount_dir = tmp_path_factory.mktemp("mount")
-    install_dir = tmp_path_factory.mktemp("install")
-
     subprocess.run(
-        [
-            "hdiutil",
-            "attach",
-            "-nobrowse",
-            "-readonly",
-            "-noverify",
-            "-quiet",
-            "-mountpoint",
-            str(mount_dir),
-            str(dmg),
-        ],
+        ["hdiutil", "attach", "-nobrowse", "-readonly", "-noverify", "-quiet", "-mountpoint", str(mount_dir), str(dmg)],
         check=True,
     )
     try:
         src_app = mount_dir / "Hole.app"
         if not src_app.is_dir():
             raise dmg_installer.DmgTestError(f"Hole.app not found in DMG (looked in {mount_dir})")
-
         dst_app = install_dir / "Hole.app"
         shutil.copytree(src_app, dst_app, symlinks=True)
-
-        subprocess.run(
-            ["xattr", "-w", "com.apple.quarantine", QUARANTINE_VALUE, str(dst_app)],
-            check=True,
-        )
-
-        yield dst_app
+        return dst_app
     finally:
         r = subprocess.run(["hdiutil", "detach", str(mount_dir)], capture_output=True, text=True)
         if r.returncode != 0:
             warnings.warn(f"hdiutil detach {mount_dir} failed (rc={r.returncode}): {r.stderr.strip()}")
+
+
+@pytest.fixture(scope="module")
+def installed_app(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Hole.app copied out of the built DMG into a tmp dir and marked quarantined, so Gatekeeper's assessment runs in
+    the same code path it would for a real download."""
+    app = copy_app_out_of_dmg(tmp_path_factory.mktemp("install"), tmp_path_factory)
+    subprocess.run(["xattr", "-w", "com.apple.quarantine", QUARANTINE_VALUE, str(app)], check=True)
+    return app
+
+
+# Where a person drags the app.
+APPLICATIONS_APP = Path("/Applications/Hole.app")
+
+
+@pytest.fixture(scope="module")
+def applications_app(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
+    """Hole.app copied out of the built DMG into /Applications, removed again at the end. Every account can run it
+    there. It carries no quarantine mark: a module that wants one sets it."""
+    if APPLICATIONS_APP.exists():
+        pytest.fail(f"refusing to replace {APPLICATIONS_APP}, which this run did not put there", pytrace=False)
+    app = copy_app_out_of_dmg(APPLICATIONS_APP.parent, tmp_path_factory)
+    try:
+        yield app
+    finally:
+        shutil.rmtree(app)
+
+
+@pytest.fixture(scope="module")
+def shared_folder() -> Iterator[Path]:
+    """A folder every account can read and write: the requests and server files of a module whose `hole` runs as more
+    than one user. Removed at the end."""
+    # Not the user's own temporary folder, which no other account can enter.
+    folder = Path(tempfile.mkdtemp(prefix="hole-e2e-", dir="/private/tmp"))
+    folder.chmod(0o777)
+    try:
+        yield folder
+    finally:
+        # Root may have left files in it.
+        subprocess.run(["sudo", "-n", "rm", "-rf", str(folder)], check=True)
 
 
 @pytest.fixture(scope="module")
