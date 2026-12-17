@@ -221,13 +221,93 @@ fn other_io_error_maps_to_connection() {
     );
 }
 
+/// Read one request's header block from `stream`.
+async fn read_request_head(stream: &mut hole_bridge::socket::LocalStream) {
+    use tokio::io::AsyncReadExt;
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        let mut byte = [0u8; 1];
+        assert_eq!(
+            stream.read(&mut byte).await.unwrap(),
+            1,
+            "the request ends with its header block"
+        );
+        head.push(byte[0]);
+    }
+}
+
 #[skuld::test]
 fn a_connection_closed_before_the_answer_is_a_transport_error() {
     rt().block_on(async {
         let path = test_socket_path("closes");
         let listener = hole_bridge::socket::LocalListener::bind(&path).unwrap();
         let _server = tokio::spawn(async move {
-            let stream = listener.accept().await.unwrap();
+            let mut stream = listener.accept().await.unwrap();
+            read_request_head(&mut stream).await;
+            drop(stream);
+        });
+        let mut client = BridgeClient::connect(&path).await.unwrap();
+        let result = client.send(BridgeRequest::Status).await;
+        assert!(matches!(result, Err(ClientError::Transport(_))), "got {result:?}");
+    });
+}
+
+#[skuld::test]
+fn a_request_on_a_connection_the_bridge_closed_is_not_sent() {
+    rt().block_on(async {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let path = test_socket_path("closed-idle");
+        let listener = hole_bridge::socket::LocalListener::bind(&path).unwrap();
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+        let _server = tokio::spawn(async move {
+            let mut stream = listener.accept().await.unwrap();
+            stream.shutdown().await.unwrap();
+            let mut rest = Vec::new();
+            stream.read_to_end(&mut rest).await.unwrap();
+            closed_tx.send(rest).unwrap();
+        });
+        let mut client = BridgeClient::connect(&path).await.unwrap();
+        // The client's end has closed too: nothing it sends from now on can reach the bridge.
+        assert_eq!(closed_rx.await.unwrap(), b"");
+        let result = client.send(BridgeRequest::Status).await;
+        assert!(matches!(result, Err(ClientError::Closed(_))), "got {result:?}");
+    });
+}
+
+#[skuld::test]
+fn a_status_body_over_the_limit_is_an_unusable_reply() {
+    rt().block_on(async {
+        let path = test_socket_path("status-big");
+        let listener = hole_bridge::socket::LocalListener::bind(&path).unwrap();
+        let body = "x".repeat(MAX_RESPONSE_SIZE + 1);
+        let router = stamp_version(axum::Router::new().route(
+            hole_common::protocol::ROUTE_STATUS,
+            axum::routing::get(move || async move { body }),
+        ));
+        let _m = serve_one(listener, router);
+        let mut client = BridgeClient::connect(&path).await.unwrap();
+        let result = client.send(BridgeRequest::Status).await;
+        assert!(
+            matches!(result, Err(ClientError::UnusableReply(ReplyError::OverLimit(_)))),
+            "got {result:?}"
+        );
+    });
+}
+
+#[skuld::test]
+fn a_status_body_cut_off_by_a_closed_connection_is_a_transport_error() {
+    rt().block_on(async {
+        use tokio::io::AsyncWriteExt;
+        let path = test_socket_path("status-cut");
+        let listener = hole_bridge::socket::LocalListener::bind(&path).unwrap();
+        let _server = tokio::spawn(async move {
+            let mut stream = listener.accept().await.unwrap();
+            read_request_head(&mut stream).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nx-hole-bridge-version: {}\r\ncontent-length: 100\r\n\r\n{{\"running\"",
+                hole::version::VERSION
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
             drop(stream);
         });
         let mut client = BridgeClient::connect(&path).await.unwrap();
