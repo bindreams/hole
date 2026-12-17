@@ -758,6 +758,58 @@ fn a_refused_connection_commits_no_access() {
 }
 
 #[skuld::test]
+fn a_refusal_during_an_abandoned_cutover_is_not_a_failed_update() {
+    // A refusal says nothing about the tunnel, so it is no evidence the cutover wedged.
+    let dir = tempfile::tempdir().unwrap();
+    marker_in(dir.path());
+    let link = link_with(
+        test_socket_path("refused-wedge"),
+        dir.path(),
+        cosca::identity::Liveness::Dead,
+    );
+    link.cell().commit(true);
+    link.commit_observation(
+        CutoverDecision::UnmaskFailed,
+        Observation::Refused,
+        &Err(ClientError::PermissionDenied),
+    );
+    let snap = link.cell().snapshot();
+    assert_eq!(snap.bridge, BridgeState::Unanswered(NoAnswer::NoAccess));
+    assert_eq!(snap.error, None);
+}
+
+#[skuld::test]
+fn a_refusal_keeps_what_the_last_answer_said_about_the_host() {
+    // Blocked-until-connected and the death reason are the bridge's own report; a refusal does not retract them.
+    let link = test_link(test_socket_path("refused-blocked"), noop_hook());
+    link.cell().commit(true);
+    link.cell().commit_status(
+        false,
+        Some("proxy task exited unexpectedly".into()),
+        true,
+        CoverPresence::Live,
+        true,
+    );
+    link.commit_observation(
+        CutoverDecision::PassThrough,
+        Observation::Refused,
+        &Err(ClientError::PermissionDenied),
+    );
+    let snap = link.cell().snapshot();
+    assert_eq!(
+        snap,
+        ProxySnapshot {
+            seq: 3,
+            bridge: BridgeState::Unanswered(NoAnswer::NoAccess),
+            error: Some("proxy task exited unexpectedly".into()),
+            lockdown_enabled: true,
+            cover_presence: CoverPresence::Live,
+            blocked_until_connected: true,
+        }
+    );
+}
+
+#[skuld::test]
 async fn transport_error_holds_snapshot_while_marker_present() {
     // End-to-end wiring: a cutover marker in the link's service log dir must make
     // a transport error hold the last snapshot (no surprise Disconnected),

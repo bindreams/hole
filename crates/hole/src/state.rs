@@ -244,8 +244,9 @@ impl BridgeLink {
     /// wedged cutover (`UnmaskFailed` + not running) surface `UPDATE_FAILED` —
     /// but only if the marker FILE is still present at commit: a swept marker
     /// means the successor won (a completed cutover), so pass through. Any other
-    /// resolved observation retracts a stale `UPDATE_FAILED`. A bridge that did
-    /// not answer is named by asking the service manager at this moment.
+    /// resolved observation retracts a stale `UPDATE_FAILED`. A refusal commits only
+    /// the no-access state. A bridge that could not be reached is named by asking the
+    /// service manager at this moment.
     fn commit_observation(
         &self,
         decision: CutoverDecision,
@@ -254,7 +255,11 @@ impl BridgeLink {
     ) {
         let bridge = match observation {
             Observation::Answered { running } => BridgeState::Answered { running },
-            Observation::Refused => BridgeState::Unanswered(NoAnswer::NoAccess),
+            // A refusal says nothing about the tunnel: no wedge, and the bridge's last report stands.
+            Observation::Refused => {
+                self.cell.commit_refused();
+                return;
+            }
             Observation::Unreachable => BridgeState::Unanswered(NoAnswer::Unreachable((self.service_status)())),
         };
         if !bridge.running() && decision == CutoverDecision::UnmaskFailed {
@@ -501,9 +506,25 @@ impl ProxyStateCell {
         self.commit_bridge(BridgeState::Answered { running });
     }
 
-    /// Commit a bridge that did not answer, as [`commit`](Self::commit) commits a running state.
+    /// Commit a bridge that could not be reached, as [`commit`](Self::commit) commits a running state. A refusal
+    /// goes through [`commit_refused`](Self::commit_refused) instead.
     pub fn commit_unanswered(&self, why: NoAnswer) {
+        debug_assert!(why != NoAnswer::NoAccess, "a refusal is committed by commit_refused");
         self.commit_bridge(BridgeState::Unanswered(why));
+    }
+
+    /// Commit a refused connection. It says nothing about the tunnel or the host, so the bridge's last report
+    /// (`error`, the lockdown fields, `blocked_until_connected`) stays.
+    pub fn commit_refused(&self) {
+        let bridge = BridgeState::Unanswered(NoAnswer::NoAccess);
+        self.tx.send_if_modified(|snap| {
+            if snap.bridge == bridge {
+                return false;
+            }
+            snap.seq += 1;
+            snap.bridge = bridge;
+            true
+        });
     }
 
     fn commit_bridge(&self, bridge: BridgeState) {
