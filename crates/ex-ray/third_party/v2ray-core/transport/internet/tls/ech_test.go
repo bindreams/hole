@@ -254,13 +254,15 @@ func TestGetTLSConfigLogsMissingECHAtErrorOnlyWhenItIsAFailure(t *testing.T) {
 			for range 3 { // three dials
 				config.GetTLSConfig()
 			}
+			awaitLookups(domain)
 
+			// Only this case's lines: a dial's own, and its domain's lookups.
 			errors, debugs := 0, 0
 			for _, msg := range sink.all() {
-				if strings.Contains(msg, "[Error]") {
+				if strings.Contains(msg, "[Error]") && (strings.Contains(msg, "unable to set ECH") || strings.Contains(msg, "ECH lookup for "+domain+" ")) {
 					errors++
 				}
-				if strings.Contains(msg, "[Debug]") && strings.Contains(msg, "publishes no ECH config") {
+				if strings.Contains(msg, "[Debug]") && strings.Contains(msg, domain+" publishes no ECH config") {
 					debugs++
 				}
 			}
@@ -282,10 +284,12 @@ func TestGetTLSConfigLogsMissingECHAtErrorOnlyWhenItIsAFailure(t *testing.T) {
 // refresh of a config still being served.
 func TestFailedECHLookupsAreLoggedByTransition(t *testing.T) {
 	const unreachable = "https://127.0.0.1:1/dns-query"
-	count := func(sink *allLogs, level, text string) int {
+	// count is the lines at level about domain's lookups: another test's lookup
+	// may log into this sink.
+	count := func(sink *allLogs, domain, level, text string) int {
 		n := 0
 		for _, msg := range sink.all() {
-			if strings.Contains(msg, "["+level+"]") && strings.Contains(msg, text) {
+			if strings.Contains(msg, "["+level+"]") && strings.Contains(msg, "ECH lookup for "+domain+" "+text) {
 				n++
 			}
 		}
@@ -312,13 +316,13 @@ func TestFailedECHLookupsAreLoggedByTransition(t *testing.T) {
 		lookup := func() { <-startLookup(domain, doh.url, dohClient) }
 		want := func(step string, errors, stillFailing, recovered int) {
 			t.Helper()
-			if got := count(sink, "Error", "failed"); got != errors {
+			if got := count(sink, domain, "Error", "failed"); got != errors {
 				t.Errorf("%s: Error lines = %d, want %d; log: %q", step, got, errors, sink.all())
 			}
-			if got := count(sink, "Debug", "still failing"); got != stillFailing {
+			if got := count(sink, domain, "Debug", "still failing"); got != stillFailing {
 				t.Errorf("%s: 'still failing' Debug lines = %d, want %d; log: %q", step, got, stillFailing, sink.all())
 			}
-			if got := count(sink, "Info", "recovered"); got != recovered {
+			if got := count(sink, domain, "Info", "recovered"); got != recovered {
 				t.Errorf("%s: 'recovered' Info lines = %d, want %d; log: %q", step, got, recovered, sink.all())
 			}
 		}
@@ -352,11 +356,11 @@ func TestFailedECHLookupsAreLoggedByTransition(t *testing.T) {
 
 		config.GetTLSConfig() // the dial waits on the first lookup, which fails
 		config.GetTLSConfig() // finds the failure marker and starts another lookup in the background
-		<-startLookup(domain, unreachable, dohClient)
-		if got := count(sink, "Error", "failed"); got != 1 {
+		awaitLookups(domain)
+		if got := count(sink, domain, "Error", "failed"); got != 1 {
 			t.Errorf("Error lines = %d across the failed dials, want 1; log: %q", got, sink.all())
 		}
-		if count(sink, "Debug", "still failing") == 0 {
+		if count(sink, domain, "Debug", "still failing") == 0 {
 			t.Errorf("a failed retry was not logged: %q", sink.all())
 		}
 	})
@@ -372,9 +376,9 @@ func TestFailedECHLookupsAreLoggedByTransition(t *testing.T) {
 		if err != nil || string(got) != string(config) {
 			t.Fatalf("QueryRecord() = %x, %v, want the served config", got, err)
 		}
-		<-startLookup(domain, unreachable, dohClient)
-		if count(sink, "Error", "failed") == 0 {
-			t.Errorf("a failed refresh was not logged: %q", sink.all())
+		awaitLookups(domain)
+		if got := count(sink, domain, "Error", "failed"); got != 1 {
+			t.Errorf("Error lines = %d for the failed refresh, want 1; log: %q", got, sink.all())
 		}
 	})
 }

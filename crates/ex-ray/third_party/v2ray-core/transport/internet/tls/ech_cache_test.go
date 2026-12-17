@@ -113,9 +113,21 @@ func (l *allLogs) all() []string {
 	return append([]string(nil), l.msgs...)
 }
 
+// cleanCache empties domain's cache entry now and when the test ends, after any
+// lookup for domain the test started in the background, so none outlives the test
+// to log into a later one's sink.
 func cleanCache(t *testing.T, domain string) {
 	DeleteECHCacheEntryForTest(domain)
-	t.Cleanup(func() { DeleteECHCacheEntryForTest(domain) })
+	t.Cleanup(func() {
+		awaitLookups(domain)
+		DeleteECHCacheEntryForTest(domain)
+	})
+}
+
+// awaitLookups returns once no lookup for domain is in flight: it joins the one in
+// flight, or runs an empty call when there is none.
+func awaitLookups(domain string) {
+	<-echLookups.DoChan(domain, func() (interface{}, error) { return nil, nil })
 }
 
 func seedEntry(domain string, rec record) {
