@@ -254,6 +254,30 @@ fn reconnect_clears_death_error() {
 }
 
 #[skuld::test]
+fn a_death_reason_survives_a_coalesced_unreachable_bridge() {
+    // The tray watcher reads only the newest snapshot. A death the reconciler saw, followed at once by a poll that
+    // finds the bridge gone, must still reach it with its reason: the toast fires on that reason.
+    let cell = ProxyStateCell::new();
+    let mut rx = cell.subscribe();
+    cell.commit(true);
+    rx.borrow_and_update();
+    cell.commit_status(
+        false,
+        Some("proxy task exited unexpectedly".into()),
+        false,
+        CoverPresence::Absent,
+        false,
+    );
+    cell.commit_unanswered(NoAnswer::Unreachable(BridgeInstallStatus::Installed));
+    let seen = rx.borrow_and_update().clone();
+    assert_eq!(
+        seen.bridge,
+        BridgeState::Unanswered(NoAnswer::Unreachable(BridgeInstallStatus::Installed))
+    );
+    assert_eq!(seen.error.as_deref(), Some("proxy task exited unexpectedly"));
+}
+
+#[skuld::test]
 fn proxy_snapshot_serializes_error() {
     // The proxy-state-changed event emits the snapshot; the webview reads
     // `event.payload.error`. Some -> string, None -> null (no skip).

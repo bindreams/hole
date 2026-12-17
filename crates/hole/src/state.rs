@@ -490,8 +490,9 @@ impl ProxyStateCell {
 
     /// Commit an observed running state. Bumps `seq` (and wakes watchers) only when
     /// something changes. Preserves the lockdown fields (the non-Status paths that
-    /// call this only know `running`); clears `error` (a running edge is
-    /// user-initiated, no death reason); and clears `blocked_until_connected`. The
+    /// call this only know `running`); clears `error` on a running edge (user-initiated,
+    /// no death reason) and keeps it otherwise, so a death still reaches a watcher that
+    /// wakes after a later commit; and clears `blocked_until_connected`. The
     /// callers are settled non-Status Acks (Start/Stop/Cancel) — the bridge has
     /// dropped the transient cover — so a Go-Offline from the blocked state
     /// (`running` already false) must still clear the flag and repaint, not
@@ -513,7 +514,11 @@ impl ProxyStateCell {
             *snap = ProxySnapshot {
                 seq: snap.seq + 1,
                 bridge,
-                error: None,
+                error: if snap.bridge.running() == bridge.running() {
+                    snap.error.take()
+                } else {
+                    None
+                },
                 lockdown_enabled: snap.lockdown_enabled,
                 cover_presence: snap.cover_presence,
                 blocked_until_connected: false,
