@@ -37,6 +37,14 @@ func echCacheDomain(echQueryDomain, serverName string) string {
 	return ""
 }
 
+// dialServerName is the server name a dial to dest handshakes with: the
+// configured name, else dest's address (WithDestination).
+func (c *Config) dialServerName(dest net.Destination) string {
+	config := &tls.Config{ServerName: c.parseServerName()}
+	WithDestination(dest)(config)
+	return config.ServerName
+}
+
 func ApplyECH(c *Config, config *tls.Config) error {
 	var ECHConfig []byte
 	var err error
