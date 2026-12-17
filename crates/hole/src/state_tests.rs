@@ -413,7 +413,16 @@ fn observe_rules() {
             ))),
             Some(Unreachable),
         ),
-        (Status, Err(ClientError::Protocol("garbled".into())), Some(Unreachable)),
+        (
+            Status,
+            Err(ClientError::Protocol("garbled".into())),
+            Some(Answered { running: false }),
+        ),
+        (
+            Start,
+            Err(ClientError::Protocol("unexpected HTTP status: 413".into())),
+            Some(Answered { running: false }),
+        ),
         (Other, Ok(BridgeResponse::Ack), None),
         (Other, Err(transport_err()), None),
         (Other, Err(ClientError::PermissionDenied), None),
@@ -425,11 +434,17 @@ fn observe_rules() {
 
 #[skuld::test]
 fn observe_update_in_progress_holds_snapshot() {
-    let transport_err: Result<BridgeResponse, ClientError> = Err(ClientError::Protocol("boom".into()));
+    let transport_err: Result<BridgeResponse, ClientError> = Err(transport_err());
+    let unreadable: Result<BridgeResponse, ClientError> = Err(ClientError::Protocol("boom".into()));
 
-    // Marker SET: a transport error commits None (hold last snapshot).
+    // Marker SET: a transport error or an unreadable answer commits None (hold last snapshot).
     for kind in [ReqKind::Status, ReqKind::Start, ReqKind::Stop] {
         assert_eq!(observe(kind, &transport_err, true), None, "{kind:?} marker-set");
+        assert_eq!(
+            observe(kind, &unreadable, true),
+            None,
+            "{kind:?} marker-set, unreadable"
+        );
     }
     // Marker CLEAR: the bridge is unreachable.
     for kind in [ReqKind::Status, ReqKind::Start, ReqKind::Stop] {
@@ -719,6 +734,68 @@ async fn transport_error_names_the_service_state() {
             "{status:?}"
         );
     }
+}
+
+/// A link to `path` whose service probe counts its reads and answers "running": a bridge whose service runs.
+fn link_counting_probe(path: PathBuf, marker_dir: &std::path::Path) -> (BridgeLink, Arc<AtomicUsize>) {
+    let asked = Arc::new(AtomicUsize::new(0));
+    let asked2 = asked.clone();
+    let link = BridgeLink::with_service_log_dir(
+        path,
+        marker_dir.to_path_buf(),
+        noop_hook(),
+        std::sync::Arc::new(move || {
+            asked2.fetch_add(1, Ordering::SeqCst);
+            BridgeInstallStatus::Running
+        }),
+    );
+    (link, asked)
+}
+
+#[skuld::test]
+async fn a_status_answer_the_app_cannot_read_comes_from_a_live_bridge() {
+    // An unexpected status and an undecodable body are answers: the bridge is up, it is not "not responding".
+    let cases = [
+        ("status-404", axum::Router::new()),
+        (
+            "status-garbled",
+            axum::Router::new().route(ROUTE_STATUS, get(|| async { Json(serde_json::json!({ "bogus": 1 })) })),
+        ),
+    ];
+    for (name, router) in cases {
+        let path = test_socket_path(name);
+        let _mock = serve_router(&path, router).await;
+        let marker_dir = tempfile::tempdir().unwrap();
+        let (link, asked) = link_counting_probe(path, marker_dir.path());
+        link.cell().commit(true);
+        let result = link.send(BridgeRequest::Status).await;
+        assert!(matches!(result, Err(ClientError::Protocol(_))), "{name}: {result:?}");
+        assert_eq!(
+            link.cell().snapshot().bridge,
+            BridgeState::Answered { running: false },
+            "{name}"
+        );
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "{name}");
+    }
+}
+
+#[skuld::test]
+async fn a_bridge_that_drops_the_connection_is_unreachable() {
+    let path = test_socket_path("drops");
+    let listener = hole_bridge::socket::LocalListener::bind(&path).unwrap();
+    let _server = tokio::spawn(async move {
+        while let Ok(stream) = listener.accept().await {
+            drop(stream);
+        }
+    });
+    let marker_dir = tempfile::tempdir().unwrap();
+    let (link, asked) = link_counting_probe(path, marker_dir.path());
+    let _ = link.send(BridgeRequest::Status).await.unwrap_err();
+    assert_eq!(
+        link.cell().snapshot().bridge,
+        BridgeState::Unanswered(NoAnswer::Unreachable(BridgeInstallStatus::Running))
+    );
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
 }
 
 #[skuld::test]

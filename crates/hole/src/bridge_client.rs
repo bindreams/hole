@@ -26,6 +26,10 @@ pub enum ClientError {
     Connection(#[source] std::io::Error),
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
+    /// The HTTP exchange with the bridge broke off: the connection closed or failed before a whole answer arrived.
+    #[error("transport error")]
+    Transport(#[source] hyper::Error),
+    /// The bridge answered with something this client cannot use: an unexpected status, or a body it cannot read.
     #[error("protocol error: {0}")]
     Protocol(String),
     /// The bridge reported a different version than ours (or, when `bridge`
@@ -95,9 +99,7 @@ impl BridgeClient {
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
         let io = TokioIo::new(stream);
-        let (sender, conn) = http1::handshake(io)
-            .await
-            .map_err(|e| ClientError::Protocol(e.to_string()))?;
+        let (sender, conn) = http1::handshake(io).await.map_err(ClientError::Transport)?;
         let conn_task = tokio::spawn(async move {
             if let Err(e) = conn.await {
                 debug!(error = &e as &dyn std::error::Error, "HTTP client connection ended");
@@ -324,15 +326,9 @@ impl BridgeClient {
             .header("host", "localhost")
             .body(Full::new(Bytes::new()))
             .map_err(|e| ClientError::Protocol(e.to_string()))?;
-        self.sender
-            .ready()
-            .await
-            .map_err(|e| ClientError::Protocol(e.to_string()))?;
+        self.sender.ready().await.map_err(ClientError::Transport)?;
         #[allow(clippy::disallowed_methods)] // ready() called above
-        self.sender
-            .send_request(req)
-            .await
-            .map_err(|e| ClientError::Protocol(e.to_string()))
+        self.sender.send_request(req).await.map_err(ClientError::Transport)
     }
 
     async fn http_post_unchecked(
@@ -352,15 +348,9 @@ impl BridgeClient {
         let req = builder
             .body(Full::new(Bytes::from(body)))
             .map_err(|e| ClientError::Protocol(e.to_string()))?;
-        self.sender
-            .ready()
-            .await
-            .map_err(|e| ClientError::Protocol(e.to_string()))?;
+        self.sender.ready().await.map_err(ClientError::Transport)?;
         #[allow(clippy::disallowed_methods)] // ready() called above
-        self.sender
-            .send_request(req)
-            .await
-            .map_err(|e| ClientError::Protocol(e.to_string()))
+        self.sender.send_request(req).await.map_err(ClientError::Transport)
     }
 
     /// Compare the bridge's stamped version against ours. An absent header
@@ -397,7 +387,11 @@ async fn read_body(resp: http::Response<hyper::body::Incoming>) -> Result<Bytes,
         .collect()
         .await
         .map(|c| c.to_bytes())
-        .map_err(|e| ClientError::Protocol(e.to_string()))
+        .map_err(|e| match e.downcast::<hyper::Error>() {
+            Ok(transport) => ClientError::Transport(*transport),
+            // The other error `Limited` raises: a body over the limit.
+            Err(over_limit) => ClientError::Protocol(over_limit.to_string()),
+        })
 }
 
 /// Map a non-success response on the **update-apply** route to a typed error. Its

@@ -731,7 +731,8 @@ pub(crate) enum Observation {
 /// - PermissionDenied is `Refused`: the connect was refused by the socket's
 ///   access list, which says this account has no access, not that the tunnel is down.
 /// - Transport errors on tracked kinds are `Unreachable`: an unreachable
-///   bridge tunnels nothing for this account.
+///   bridge tunnels nothing for this account. A `Protocol` error is an answer
+///   from a live bridge, so it is not.
 /// - While the cutover mask is active (a marker present with a live/unassessed
 ///   driver) both a transport error AND a reachable running:false commit
 ///   nothing: the bridge is mid-restart, so the gap is expected, not a
@@ -756,10 +757,16 @@ pub(crate) fn observe(
             // error here is the expected gap, not a Disconnected — hold the last
             // snapshot. Keying on VersionMismatch alone is too late, as it arrives
             // only after the new bridge answers.
-            ClientError::Connection(_) | ClientError::Io(_) | ClientError::Protocol(_) if update_in_progress => None,
-            ClientError::Connection(_) | ClientError::Io(_) | ClientError::Protocol(_) => {
+            ClientError::Connection(_) | ClientError::Io(_) | ClientError::Transport(_) | ClientError::Protocol(_)
+                if update_in_progress =>
+            {
+                None
+            }
+            ClientError::Connection(_) | ClientError::Io(_) | ClientError::Transport(_) => {
                 Some(Observation::Unreachable)
             }
+            // An answer this client cannot use: the bridge is up, and nothing shows the proxy runs.
+            ClientError::Protocol(_) => Some(Observation::Answered { running: false }),
             // Only the update route returns these; a tracked request never does.
             ClientError::ConsentRequired { .. }
             | ClientError::CutoverInProgress { .. }

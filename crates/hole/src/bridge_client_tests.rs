@@ -222,6 +222,21 @@ fn other_io_error_maps_to_connection() {
 }
 
 #[skuld::test]
+fn a_connection_closed_before_the_answer_is_a_transport_error() {
+    rt().block_on(async {
+        let path = test_socket_path("closes");
+        let listener = hole_bridge::socket::LocalListener::bind(&path).unwrap();
+        let _server = tokio::spawn(async move {
+            let stream = listener.accept().await.unwrap();
+            drop(stream);
+        });
+        let mut client = BridgeClient::connect(&path).await.unwrap();
+        let result = client.send(BridgeRequest::Status).await;
+        assert!(matches!(result, Err(ClientError::Transport(_))), "got {result:?}");
+    });
+}
+
+#[skuld::test]
 fn send_cancel_receives_ack() {
     rt().block_on(async {
         let path = test_socket_path("cancel");
