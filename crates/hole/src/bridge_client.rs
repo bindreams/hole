@@ -24,14 +24,15 @@ pub enum ClientError {
     PermissionDenied,
     #[error("connection error: {0}")]
     Connection(#[source] std::io::Error),
-    #[error("i/o error: {0}")]
-    Io(#[from] std::io::Error),
+    /// The request could not be built, so nothing reached the bridge.
+    #[error("the request to the Hole bridge could not be built")]
+    NotSent(#[source] RequestError),
     /// The HTTP exchange with the bridge broke off: the connection closed or failed before a whole answer arrived.
     #[error("transport error")]
     Transport(#[source] hyper::Error),
-    /// The bridge answered with something this client cannot use: an unexpected status, or a body it cannot read.
-    #[error("protocol error: {0}")]
-    Protocol(String),
+    /// A reply arrived that this client cannot use.
+    #[error("the Hole bridge sent a reply this client cannot use")]
+    UnusableReply(#[source] ReplyError),
     /// The bridge reported a different version than ours (or, when `bridge`
     /// is `None`, sent no version header — an old bridge predating the
     /// stamp). Path-free by construction so it can never leak PII to a toast.
@@ -55,6 +56,26 @@ pub enum ClientError {
     /// The bridge rejected a start because another is already in flight (409).
     #[error("a start is already in progress")]
     ConcurrentStart,
+}
+
+/// Why a request could not be built.
+#[derive(Debug, Error)]
+pub enum RequestError {
+    #[error("could not encode the request body")]
+    Encode(#[source] serde_json::Error),
+    #[error("could not build the HTTP request")]
+    Build(#[source] http::Error),
+}
+
+/// Why a reply that arrived could not be used.
+#[derive(Debug, Error)]
+pub enum ReplyError {
+    #[error("unexpected HTTP status {0}")]
+    UnexpectedStatus(http::StatusCode),
+    #[error("could not decode the reply body")]
+    Undecodable(#[source] serde_json::Error),
+    #[error("the reply body is over the size limit")]
+    OverLimit(#[source] http_body_util::LengthLimitError),
 }
 
 // Client ==============================================================================================================
@@ -122,8 +143,7 @@ impl BridgeClient {
                 let resp = self.http_get(ROUTE_STATUS).await?;
                 if resp.status().is_success() {
                     let body = read_body(resp).await?;
-                    let status: StatusResponse =
-                        serde_json::from_slice(&body).map_err(|e| ClientError::Protocol(e.to_string()))?;
+                    let status: StatusResponse = serde_json::from_slice(&body).map_err(undecodable)?;
                     Ok(BridgeResponse::Status {
                         running: status.running,
                         uptime_secs: status.uptime_secs,
@@ -144,7 +164,7 @@ impl BridgeClient {
                 attempt_id,
                 on_startup,
             } => {
-                let body = serde_json::to_vec(&config).map_err(|e| ClientError::Protocol(e.to_string()))?;
+                let body = serde_json::to_vec(&config).map_err(encode_failed)?;
                 let mut headers: Vec<(&str, &str)> = vec![("x-hole-attempt-id", attempt_id.as_str())];
                 if let Some(on_startup) = on_startup {
                     headers.push(("x-hole-on-startup", on_startup.as_header_value()));
@@ -157,10 +177,7 @@ impl BridgeClient {
                 } else if resp.status().is_server_error() {
                     Ok(BridgeResponse::StartFailed(parse_start_error(resp).await))
                 } else {
-                    Err(ClientError::Protocol(format!(
-                        "unexpected HTTP status: {}",
-                        resp.status()
-                    )))
+                    Err(ClientError::UnusableReply(ReplyError::UnexpectedStatus(resp.status())))
                 }
             }
             BridgeRequest::Stop => {
@@ -182,7 +199,7 @@ impl BridgeClient {
                 }
             }
             BridgeRequest::Reload { config } => {
-                let body = serde_json::to_vec(&config).map_err(|e| ClientError::Protocol(e.to_string()))?;
+                let body = serde_json::to_vec(&config).map_err(encode_failed)?;
                 let resp = self.http_post(ROUTE_RELOAD, body, &[]).await?;
                 if resp.status().is_success() {
                     Ok(BridgeResponse::Ack)
@@ -194,8 +211,7 @@ impl BridgeClient {
                 let resp = self.http_get(ROUTE_METRICS).await?;
                 if resp.status().is_success() {
                     let body = read_body(resp).await?;
-                    let metrics: MetricsResponse =
-                        serde_json::from_slice(&body).map_err(|e| ClientError::Protocol(e.to_string()))?;
+                    let metrics: MetricsResponse = serde_json::from_slice(&body).map_err(undecodable)?;
                     Ok(BridgeResponse::Metrics {
                         bytes_in: metrics.bytes_in,
                         bytes_out: metrics.bytes_out,
@@ -212,8 +228,7 @@ impl BridgeClient {
                 let resp = self.http_get(ROUTE_DIAGNOSTICS).await?;
                 if resp.status().is_success() {
                     let body = read_body(resp).await?;
-                    let diag: DiagnosticsResponse =
-                        serde_json::from_slice(&body).map_err(|e| ClientError::Protocol(e.to_string()))?;
+                    let diag: DiagnosticsResponse = serde_json::from_slice(&body).map_err(undecodable)?;
                     Ok(BridgeResponse::Diagnostics {
                         app: diag.app,
                         bridge: diag.bridge,
@@ -227,12 +242,11 @@ impl BridgeClient {
             }
             BridgeRequest::TestServer { entry, dns } => {
                 let req_body = TestServerRequest { entry, dns };
-                let body = serde_json::to_vec(&req_body).map_err(|e| ClientError::Protocol(e.to_string()))?;
+                let body = serde_json::to_vec(&req_body).map_err(encode_failed)?;
                 let resp = self.http_post(ROUTE_TEST_SERVER, body, &[]).await?;
                 if resp.status().is_success() {
                     let body = read_body(resp).await?;
-                    let parsed: TestServerResponse =
-                        serde_json::from_slice(&body).map_err(|e| ClientError::Protocol(e.to_string()))?;
+                    let parsed: TestServerResponse = serde_json::from_slice(&body).map_err(undecodable)?;
                     Ok(BridgeResponse::TestServerResult {
                         outcome: parsed.outcome,
                     })
@@ -241,8 +255,7 @@ impl BridgeClient {
                 }
             }
             BridgeRequest::SetLockdown { enabled } => {
-                let body = serde_json::to_vec(&LockdownRequest { enabled })
-                    .map_err(|e| ClientError::Protocol(e.to_string()))?;
+                let body = serde_json::to_vec(&LockdownRequest { enabled }).map_err(encode_failed)?;
                 let resp = self.http_post(ROUTE_LOCKDOWN, body, &[]).await?;
                 if resp.status().is_success() {
                     Ok(BridgeResponse::Ack)
@@ -284,7 +297,7 @@ impl BridgeClient {
                     asset_name,
                     app_dest,
                 })
-                .map_err(|e| ClientError::Protocol(e.to_string()))?;
+                .map_err(encode_failed)?;
                 let resp = self.http_post(ROUTE_UPDATE_APPLY, body, &[]).await?;
                 if resp.status().is_success() {
                     Ok(BridgeResponse::Ack)
@@ -325,7 +338,7 @@ impl BridgeClient {
             .uri(path)
             .header("host", "localhost")
             .body(Full::new(Bytes::new()))
-            .map_err(|e| ClientError::Protocol(e.to_string()))?;
+            .map_err(|e| ClientError::NotSent(RequestError::Build(e)))?;
         self.sender.ready().await.map_err(ClientError::Transport)?;
         #[allow(clippy::disallowed_methods)] // ready() called above
         self.sender.send_request(req).await.map_err(ClientError::Transport)
@@ -347,7 +360,7 @@ impl BridgeClient {
         }
         let req = builder
             .body(Full::new(Bytes::from(body)))
-            .map_err(|e| ClientError::Protocol(e.to_string()))?;
+            .map_err(|e| ClientError::NotSent(RequestError::Build(e)))?;
         self.sender.ready().await.map_err(ClientError::Transport)?;
         #[allow(clippy::disallowed_methods)] // ready() called above
         self.sender.send_request(req).await.map_err(ClientError::Transport)
@@ -380,6 +393,14 @@ fn map_connect_error(e: std::io::Error) -> ClientError {
     }
 }
 
+fn encode_failed(e: serde_json::Error) -> ClientError {
+    ClientError::NotSent(RequestError::Encode(e))
+}
+
+fn undecodable(e: serde_json::Error) -> ClientError {
+    ClientError::UnusableReply(ReplyError::Undecodable(e))
+}
+
 /// Read the response body, enforcing a size limit.
 async fn read_body(resp: http::Response<hyper::body::Incoming>) -> Result<Bytes, ClientError> {
     let limited = http_body_util::Limited::new(resp.into_body(), MAX_RESPONSE_SIZE);
@@ -389,14 +410,16 @@ async fn read_body(resp: http::Response<hyper::body::Incoming>) -> Result<Bytes,
         .map(|c| c.to_bytes())
         .map_err(|e| match e.downcast::<hyper::Error>() {
             Ok(transport) => ClientError::Transport(*transport),
-            // The other error `Limited` raises: a body over the limit.
-            Err(over_limit) => ClientError::Protocol(over_limit.to_string()),
+            Err(e) => match e.downcast::<http_body_util::LengthLimitError>() {
+                Ok(over_limit) => ClientError::UnusableReply(ReplyError::OverLimit(*over_limit)),
+                Err(other) => unreachable!("`Limited` over `Incoming` raises only these two errors: {other}"),
+            },
         })
 }
 
 /// Map a non-success response on the **update-apply** route to a typed error. Its
 /// 4xx statuses are update-specific (consent / cutover / payload / destination);
-/// 5xx is a generic operational error; any other status is a protocol error. Only
+/// 5xx is a generic operational error; any other status is an unusable reply. Only
 /// `ApplyUpdate` uses this — other routes use [`parse_generic_error`], the Start
 /// route has its own bespoke mapping (see the `Start` arm).
 async fn parse_update_error(resp: http::Response<hyper::body::Incoming>) -> Result<BridgeResponse, ClientError> {
@@ -425,7 +448,7 @@ async fn parse_update_error(resp: http::Response<hyper::body::Incoming>) -> Resu
 }
 
 /// Map a non-success response on a non-Start, non-update route: 5xx →
-/// `BridgeResponse::Error`; any other status → an opaque protocol error.
+/// `BridgeResponse::Error`; any other status → an unusable reply.
 async fn parse_generic_error(resp: http::Response<hyper::body::Incoming>) -> Result<BridgeResponse, ClientError> {
     let status = resp.status();
     if status.is_server_error() {
@@ -433,7 +456,7 @@ async fn parse_generic_error(resp: http::Response<hyper::body::Incoming>) -> Res
             message: error_message(resp).await,
         })
     } else {
-        Err(ClientError::Protocol(format!("unexpected HTTP status: {status}")))
+        Err(ClientError::UnusableReply(ReplyError::UnexpectedStatus(status)))
     }
 }
 

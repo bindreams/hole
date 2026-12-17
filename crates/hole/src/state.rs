@@ -295,6 +295,14 @@ impl BridgeLink {
         }
     }
 
+    /// Commit what an exchange of `kind` showed about the bridge ([`observe`]) under the cutover decision taken
+    /// before it was sent.
+    async fn record(&self, kind: ReqKind, decision: CutoverDecision, result: &Result<BridgeResponse, ClientError>) {
+        if let Some(observation) = observe(kind, result, matches!(decision, CutoverDecision::Mask)) {
+            self.commit_observation(decision, observation, result).await;
+        }
+    }
+
     /// Drive the self-heal hook if the exchange revealed a version mismatch.
     /// Covers every send path (pooled, oneshot, reload) since all funnel here.
     fn note_mismatch(&self, result: &Result<BridgeResponse, ClientError>) {
@@ -312,9 +320,7 @@ impl BridgeLink {
         let (marker, driver) = self.cutover_state();
         let decision = cutover_decision(&marker, driver);
         let result = Self::send_locked(&mut guard, &self.socket_path, req).await;
-        if let Some(observation) = observe(kind, &result, matches!(decision, CutoverDecision::Mask)) {
-            self.commit_observation(decision, observation, &result).await;
-        }
+        self.record(kind, decision, &result).await;
         self.note_mismatch(&result);
         result
     }
@@ -396,9 +402,7 @@ impl BridgeLink {
         let decision = cutover_decision(&marker, driver);
         let status = Self::send_locked(&mut guard, &self.socket_path, BridgeRequest::Status).await;
         self.note_mismatch(&status);
-        if let Some(observation) = observe(ReqKind::Status, &status, matches!(decision, CutoverDecision::Mask)) {
-            self.commit_observation(decision, observation, &status).await;
-        }
+        self.record(ReqKind::Status, decision, &status).await;
         if !matches!(status, Ok(BridgeResponse::Status { running: true, .. })) {
             return Ok(false); // Not running; changes apply on next start.
         }
@@ -716,7 +720,15 @@ impl ReqKind {
             BridgeRequest::Status => Self::Status,
             BridgeRequest::Start { .. } => Self::Start,
             BridgeRequest::Stop => Self::Stop,
-            _ => Self::Other,
+            BridgeRequest::Cancel { .. }
+            | BridgeRequest::Reload { .. }
+            | BridgeRequest::Metrics
+            | BridgeRequest::Diagnostics
+            | BridgeRequest::TestServer { .. }
+            | BridgeRequest::SetLockdown { .. }
+            | BridgeRequest::Unblock
+            | BridgeRequest::RefreshAccess
+            | BridgeRequest::ApplyUpdate { .. } => Self::Other,
         }
     }
 }
@@ -728,81 +740,87 @@ pub(crate) enum Observation {
     Answered { running: bool },
     /// The bridge refused the connection: this account is not admitted to it.
     Refused,
-    /// The bridge could not be reached, or its answer could not be read.
+    /// The exchange broke off before a reply arrived.
     Unreachable,
 }
 
-/// What a completed bridge exchange proves about the bridge, if anything.
+/// What a completed bridge exchange proves about the bridge, if anything. The app commits only what the bridge said:
 ///
-/// - Stop+Error commits nothing: the bridge takes the running slot before
-///   teardown (`ProxyManager::stop`), so its own Status already reports
-///   false — the caller follows up with a Status instead of guessing.
-/// - PermissionDenied is `Refused`: the connect was refused by the socket's
-///   access list, which says this account has no access, not that the tunnel is down.
-/// - Transport errors on tracked kinds are `Unreachable`: an unreachable
-///   bridge tunnels nothing for this account. A `Protocol` error is an answer
-///   from a live bridge, so it is not.
-/// - While the cutover mask is active (a marker present with a live/unassessed
-///   driver) both a transport error AND a reachable running:false commit
-///   nothing: the bridge is mid-restart, so the gap is expected, not a
-///   Disconnected — hold the last snapshot. The mask is dropped (decision
-///   PassThrough) once the marker is swept or the driver is confirmed dead.
+/// - A request that was never sent, and a reply that arrived but could not be used, prove nothing.
+/// - A refused connection is `Refused`: this account has no access, which says nothing about the tunnel.
+/// - A transport failure is `Unreachable`: an unreachable bridge tunnels nothing for this account.
+/// - An answer is taken as the bridge gave it, except Stop+Error: the bridge takes the running slot before
+///   teardown (`ProxyManager::stop`), so its own Status already reports false, and the caller follows up with one.
+/// - While the cutover mask is active (a marker present with a live/unassessed driver) a transport failure and a
+///   running:false Status prove nothing: the bridge is mid-restart, so the gap is expected, not a Disconnected. The
+///   mask is dropped (decision PassThrough) once the marker is swept or the driver is confirmed dead.
+/// - A pair `BridgeClient::send` never produces is a contract breach.
 pub(crate) fn observe(
     kind: ReqKind,
     result: &Result<BridgeResponse, ClientError>,
     update_in_progress: bool,
 ) -> Option<Observation> {
+    use BridgeResponse as R;
+    use ClientError as E;
     use ReqKind::*;
+    let unreachable = (!update_in_progress).then_some(Observation::Unreachable);
+    let answered = |running| Some(Observation::Answered { running });
     match (kind, result) {
         (Other, _) => None,
-        (_, Err(e)) => match e {
-            ClientError::PermissionDenied => Some(Observation::Refused),
-            // A version mismatch triggers self-heal; do not flip `running` during
-            // the self-heal window.
-            ClientError::VersionMismatch { .. } => None,
-            // Concurrent start (409): another start owns the running slot, so this says nothing.
-            ClientError::ConcurrentStart => None,
-            // A cutover is in progress (the bridge is mid-restart). A transport
-            // error here is the expected gap, not a Disconnected — hold the last
-            // snapshot. Keying on VersionMismatch alone is too late, as it arrives
-            // only after the new bridge answers.
-            ClientError::Connection(_) | ClientError::Io(_) | ClientError::Transport(_) | ClientError::Protocol(_)
-                if update_in_progress =>
-            {
-                None
-            }
-            ClientError::Connection(_) | ClientError::Io(_) | ClientError::Transport(_) => {
-                Some(Observation::Unreachable)
-            }
-            // An answer this client cannot use: the bridge is up, and nothing shows the proxy runs.
-            ClientError::Protocol(_) => Some(Observation::Answered { running: false }),
-            // Only the update route returns these; a tracked request never does.
-            ClientError::ConsentRequired { .. }
-            | ClientError::CutoverInProgress { .. }
-            | ClientError::PayloadVerificationFailed { .. }
-            | ClientError::InvalidUpdateDestination { .. } => {
-                debug_assert!(false, "{kind:?} got an update-route error: {e:?}");
-                None
-            }
-        },
-        // A reachable running:false DURING a cutover is held (no surprise
-        // Disconnected — e.g. the proxy self-dies via `check_health` while the old
-        // bridge still serves); released once the marker is swept (the decision is
-        // then PassThrough, not Mask). Must precede the general Status-Ok arm.
-        (Status, Ok(BridgeResponse::Status { running: false, .. })) if update_in_progress => None,
-        (Status, Ok(BridgeResponse::Status { running, .. })) => Some(Observation::Answered { running: *running }),
-        (Start, Ok(BridgeResponse::Ack)) => Some(Observation::Answered { running: true }),
-        (Start, Ok(BridgeResponse::StartFailed(e))) => match e {
-            // A failed start is rolled back bridge-side.
-            StartError::Cancelled | StartError::NetworkBlocked | StartError::Failed { .. } => {
-                Some(Observation::Answered { running: false })
-            }
-            StartError::AlreadyRunning => Some(Observation::Answered { running: true }),
-        },
-        (Stop, Ok(BridgeResponse::Ack)) => Some(Observation::Answered { running: false }),
-        (Stop, Ok(BridgeResponse::Error { .. })) => None,
-        (_, Ok(_)) => None,
+
+        (Status | Start | Stop, Err(E::NotSent(_))) => None,
+        (Status | Start | Stop, Err(E::UnusableReply(_))) => None,
+        (Status | Start | Stop, Err(E::PermissionDenied)) => Some(Observation::Refused),
+        (Status | Start | Stop, Err(E::Connection(_))) => unreachable,
+        (Status | Start | Stop, Err(E::Transport(_))) => unreachable,
+        // A version mismatch triggers self-heal; do not flip `running` during the self-heal window.
+        (Status | Start | Stop, Err(E::VersionMismatch { .. })) => None,
+        // Another start owns the running slot.
+        (Start, Err(E::ConcurrentStart)) => None,
+        // Only Start answers with this.
+        (Status | Stop, Err(E::ConcurrentStart)) => contract_breach(kind, result),
+        // Only the update route answers with these.
+        (Status | Start | Stop, Err(E::ConsentRequired { .. })) => contract_breach(kind, result),
+        (Status | Start | Stop, Err(E::CutoverInProgress { .. })) => contract_breach(kind, result),
+        (Status | Start | Stop, Err(E::PayloadVerificationFailed { .. })) => contract_breach(kind, result),
+        (Status | Start | Stop, Err(E::InvalidUpdateDestination { .. })) => contract_breach(kind, result),
+
+        // E.g. the proxy self-dies via `check_health` while the old bridge still serves.
+        (Status, Ok(R::Status { running: false, .. })) if update_in_progress => None,
+        (Status, Ok(R::Status { running, .. })) => answered(*running),
+        // The bridge's own failure to report.
+        (Status, Ok(R::Error { .. })) => None,
+        (Status, Ok(R::Ack)) => contract_breach(kind, result),
+        (Status, Ok(R::StartFailed(_))) => contract_breach(kind, result),
+        (Status, Ok(R::Metrics { .. })) => contract_breach(kind, result),
+        (Status, Ok(R::Diagnostics { .. })) => contract_breach(kind, result),
+        (Status, Ok(R::TestServerResult { .. })) => contract_breach(kind, result),
+
+        (Start, Ok(R::Ack)) => answered(true),
+        // A failed start is rolled back bridge-side.
+        (Start, Ok(R::StartFailed(StartError::Cancelled))) => answered(false),
+        (Start, Ok(R::StartFailed(StartError::NetworkBlocked))) => answered(false),
+        (Start, Ok(R::StartFailed(StartError::Failed { .. }))) => answered(false),
+        (Start, Ok(R::StartFailed(StartError::AlreadyRunning))) => answered(true),
+        (Start, Ok(R::Status { .. })) => contract_breach(kind, result),
+        (Start, Ok(R::Error { .. })) => contract_breach(kind, result),
+        (Start, Ok(R::Metrics { .. })) => contract_breach(kind, result),
+        (Start, Ok(R::Diagnostics { .. })) => contract_breach(kind, result),
+        (Start, Ok(R::TestServerResult { .. })) => contract_breach(kind, result),
+
+        (Stop, Ok(R::Ack)) => answered(false),
+        (Stop, Ok(R::Error { .. })) => None,
+        (Stop, Ok(R::Status { .. })) => contract_breach(kind, result),
+        (Stop, Ok(R::StartFailed(_))) => contract_breach(kind, result),
+        (Stop, Ok(R::Metrics { .. })) => contract_breach(kind, result),
+        (Stop, Ok(R::Diagnostics { .. })) => contract_breach(kind, result),
+        (Stop, Ok(R::TestServerResult { .. })) => contract_breach(kind, result),
     }
+}
+
+fn contract_breach(kind: ReqKind, result: &Result<BridgeResponse, ClientError>) -> Option<Observation> {
+    debug_assert!(false, "BridgeClient::send never answers {kind:?} with {result:?}");
+    None
 }
 
 /// The error a Status exchange revealed, if any. Only a `Status` Ok carries it;

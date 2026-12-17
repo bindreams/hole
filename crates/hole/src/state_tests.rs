@@ -364,127 +364,11 @@ fn transport_err() -> ClientError {
     ClientError::Connection(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused"))
 }
 
-#[skuld::test]
-fn observe_rules() {
-    use Observation::*;
-    use ReqKind::*;
-    // (kind, result, expected) — owned Results, only ever borrowed:
-    // BridgeResponse/ClientError are not Clone.
-    let table: Vec<(ReqKind, Result<BridgeResponse, ClientError>, Option<Observation>)> = vec![
-        (Status, Ok(status_resp(true)), Some(Answered { running: true })),
-        (Status, Ok(status_resp(false)), Some(Answered { running: false })),
-        (Start, Ok(BridgeResponse::Ack), Some(Answered { running: true })),
-        (
-            Start,
-            Ok(BridgeResponse::StartFailed(StartError::Cancelled)),
-            Some(Answered { running: false }),
-        ),
-        (
-            Start,
-            Ok(BridgeResponse::StartFailed(StartError::AlreadyRunning)),
-            Some(Answered { running: true }),
-        ),
-        (
-            Start,
-            Ok(BridgeResponse::StartFailed(StartError::NetworkBlocked)),
-            Some(Answered { running: false }),
-        ),
-        (
-            Start,
-            Ok(BridgeResponse::StartFailed(StartError::Failed {
-                message: "plugin failed".into(),
-            })),
-            Some(Answered { running: false }),
-        ),
-        (Start, Err(ClientError::ConcurrentStart), None),
-        (Stop, Ok(BridgeResponse::Ack), Some(Answered { running: false })),
-        (Stop, Ok(err_resp("teardown failed")), None),
-        (Status, Err(ClientError::PermissionDenied), Some(Refused)),
-        (Start, Err(ClientError::PermissionDenied), Some(Refused)),
-        (Stop, Err(ClientError::PermissionDenied), Some(Refused)),
-        (Status, Err(transport_err()), Some(Unreachable)),
-        (Start, Err(transport_err()), Some(Unreachable)),
-        (Stop, Err(transport_err()), Some(Unreachable)),
-        (
-            Status,
-            Err(ClientError::Io(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "pipe",
-            ))),
-            Some(Unreachable),
-        ),
-        (
-            Status,
-            Err(ClientError::Protocol("garbled".into())),
-            Some(Answered { running: false }),
-        ),
-        (
-            Start,
-            Err(ClientError::Protocol("unexpected HTTP status: 413".into())),
-            Some(Answered { running: false }),
-        ),
-        (Other, Ok(BridgeResponse::Ack), None),
-        (Other, Err(transport_err()), None),
-        (Other, Err(ClientError::PermissionDenied), None),
-    ];
-    for (kind, result, expected) in &table {
-        assert_eq!(observe(*kind, result, false), *expected, "{kind:?} / {result:?}");
-    }
-}
-
-#[skuld::test]
-fn observe_update_in_progress_holds_snapshot() {
-    let transport_err: Result<BridgeResponse, ClientError> = Err(transport_err());
-    let unreadable: Result<BridgeResponse, ClientError> = Err(ClientError::Protocol("boom".into()));
-
-    // Marker SET: a transport error or an unreadable answer commits None (hold last snapshot).
-    for kind in [ReqKind::Status, ReqKind::Start, ReqKind::Stop] {
-        assert_eq!(observe(kind, &transport_err, true), None, "{kind:?} marker-set");
-        assert_eq!(
-            observe(kind, &unreadable, true),
-            None,
-            "{kind:?} marker-set, unreadable"
-        );
-    }
-    // Marker CLEAR: the bridge is unreachable.
-    for kind in [ReqKind::Status, ReqKind::Start, ReqKind::Stop] {
-        assert_eq!(
-            observe(kind, &transport_err, false),
-            Some(Observation::Unreachable),
-            "{kind:?} no-marker"
-        );
-    }
-    // A refusal is an answer about this account, not the restart gap: the mask does not hold it.
-    let refused: Result<BridgeResponse, ClientError> = Err(ClientError::PermissionDenied);
-    assert_eq!(observe(ReqKind::Status, &refused, true), Some(Observation::Refused));
-    // VersionMismatch precedence unchanged (None regardless of the marker).
-    let vm: Result<BridgeResponse, ClientError> = Err(ClientError::VersionMismatch {
-        bridge: Some("9.9.9".into()),
-    });
-    assert_eq!(observe(ReqKind::Status, &vm, false), None);
-    assert_eq!(observe(ReqKind::Status, &vm, true), None);
-    // A successful Status still reports truth (marker irrelevant on Ok{running:true}).
-    let ok: Result<BridgeResponse, ClientError> = Ok(status_resp(true));
-    assert_eq!(
-        observe(ReqKind::Status, &ok, true),
-        Some(Observation::Answered { running: true })
-    );
-    // A reachable Ok{running:false} DURING a cutover is masked (held), but flips
-    // to Disconnected once the marker is gone.
-    let ok_false: Result<BridgeResponse, ClientError> = Ok(status_resp(false));
-    assert_eq!(observe(ReqKind::Status, &ok_false, true), None, "masking");
-    assert_eq!(
-        observe(ReqKind::Status, &ok_false, false),
-        Some(Observation::Answered { running: false }),
-        "not masking"
-    );
-}
-
 // BridgeLink ==========================================================================================================
 
 use axum::routing::{get, post};
 use axum::Json;
-use hole_common::protocol::{EmptyResponse, StatusResponse, ROUTE_RELOAD, ROUTE_START, ROUTE_STATUS};
+use hole_common::protocol::{EmptyResponse, StatusResponse, ROUTE_RELOAD, ROUTE_START, ROUTE_STATUS, ROUTE_STOP};
 use hyper::body::Incoming;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -750,33 +634,6 @@ fn link_counting_probe(path: PathBuf, marker_dir: &std::path::Path) -> (BridgeLi
         }),
     );
     (link, asked)
-}
-
-#[skuld::test]
-async fn a_status_answer_the_app_cannot_read_comes_from_a_live_bridge() {
-    // An unexpected status and an undecodable body are answers: the bridge is up, it is not "not responding".
-    let cases = [
-        ("status-404", axum::Router::new()),
-        (
-            "status-garbled",
-            axum::Router::new().route(ROUTE_STATUS, get(|| async { Json(serde_json::json!({ "bogus": 1 })) })),
-        ),
-    ];
-    for (name, router) in cases {
-        let path = test_socket_path(name);
-        let _mock = serve_router(&path, router).await;
-        let marker_dir = tempfile::tempdir().unwrap();
-        let (link, asked) = link_counting_probe(path, marker_dir.path());
-        link.cell().commit(true);
-        let result = link.send(BridgeRequest::Status).await;
-        assert!(matches!(result, Err(ClientError::Protocol(_))), "{name}: {result:?}");
-        assert_eq!(
-            link.cell().snapshot().bridge,
-            BridgeState::Answered { running: false },
-            "{name}"
-        );
-        assert_eq!(asked.load(Ordering::SeqCst), 0, "{name}");
-    }
 }
 
 #[skuld::test]
@@ -1632,4 +1489,392 @@ fn off_windows_the_driver_is_always_unassessed() {
         (super::production_driver_liveness())(cosca::identity::ProcessId::current()),
         cosca::identity::Liveness::Unknown
     );
+}
+
+// Every exchange outcome ==============================================================================================
+
+/// One outcome `BridgeClient::send` can return. [`Outcome::of`] maps every result onto one, so a new
+/// `ClientError` or `BridgeResponse` variant fails to compile here until the table has a row for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    Ack,
+    StatusRunning,
+    StatusStopped,
+    BridgeError,
+    StartCancelled,
+    StartNetworkBlocked,
+    StartFailed,
+    StartAlreadyRunning,
+    Metrics,
+    Diagnostics,
+    TestServerResult,
+    PermissionDenied,
+    Connection,
+    Transport,
+    NotEncoded,
+    NotBuilt,
+    UnexpectedStatus,
+    Undecodable,
+    OverLimit,
+    VersionMismatch,
+    ConsentRequired,
+    CutoverInProgress,
+    PayloadVerificationFailed,
+    InvalidUpdateDestination,
+    ConcurrentStart,
+}
+
+const EVERY_OUTCOME: [Outcome; 25] = {
+    use Outcome::*;
+    [
+        Ack,
+        StatusRunning,
+        StatusStopped,
+        BridgeError,
+        StartCancelled,
+        StartNetworkBlocked,
+        StartFailed,
+        StartAlreadyRunning,
+        Metrics,
+        Diagnostics,
+        TestServerResult,
+        PermissionDenied,
+        Connection,
+        Transport,
+        NotEncoded,
+        NotBuilt,
+        UnexpectedStatus,
+        Undecodable,
+        OverLimit,
+        VersionMismatch,
+        ConsentRequired,
+        CutoverInProgress,
+        PayloadVerificationFailed,
+        InvalidUpdateDestination,
+        ConcurrentStart,
+    ]
+};
+
+impl Outcome {
+    fn of(result: &Result<BridgeResponse, ClientError>) -> Self {
+        use crate::bridge_client::{ReplyError, RequestError};
+        match result {
+            Ok(BridgeResponse::Ack) => Self::Ack,
+            Ok(BridgeResponse::Status { running: true, .. }) => Self::StatusRunning,
+            Ok(BridgeResponse::Status { running: false, .. }) => Self::StatusStopped,
+            Ok(BridgeResponse::Error { .. }) => Self::BridgeError,
+            Ok(BridgeResponse::StartFailed(StartError::Cancelled)) => Self::StartCancelled,
+            Ok(BridgeResponse::StartFailed(StartError::NetworkBlocked)) => Self::StartNetworkBlocked,
+            Ok(BridgeResponse::StartFailed(StartError::Failed { .. })) => Self::StartFailed,
+            Ok(BridgeResponse::StartFailed(StartError::AlreadyRunning)) => Self::StartAlreadyRunning,
+            Ok(BridgeResponse::Metrics { .. }) => Self::Metrics,
+            Ok(BridgeResponse::Diagnostics { .. }) => Self::Diagnostics,
+            Ok(BridgeResponse::TestServerResult { .. }) => Self::TestServerResult,
+            Err(ClientError::PermissionDenied) => Self::PermissionDenied,
+            Err(ClientError::Connection(_)) => Self::Connection,
+            Err(ClientError::Transport(_)) => Self::Transport,
+            Err(ClientError::NotSent(RequestError::Encode(_))) => Self::NotEncoded,
+            Err(ClientError::NotSent(RequestError::Build(_))) => Self::NotBuilt,
+            Err(ClientError::UnusableReply(ReplyError::UnexpectedStatus(_))) => Self::UnexpectedStatus,
+            Err(ClientError::UnusableReply(ReplyError::Undecodable(_))) => Self::Undecodable,
+            Err(ClientError::UnusableReply(ReplyError::OverLimit(_))) => Self::OverLimit,
+            Err(ClientError::VersionMismatch { .. }) => Self::VersionMismatch,
+            Err(ClientError::ConsentRequired { .. }) => Self::ConsentRequired,
+            Err(ClientError::CutoverInProgress { .. }) => Self::CutoverInProgress,
+            Err(ClientError::PayloadVerificationFailed { .. }) => Self::PayloadVerificationFailed,
+            Err(ClientError::InvalidUpdateDestination { .. }) => Self::InvalidUpdateDestination,
+            Err(ClientError::ConcurrentStart) => Self::ConcurrentStart,
+        }
+    }
+
+    async fn make(self) -> Result<BridgeResponse, ClientError> {
+        use crate::bridge_client::{ReplyError, RequestError};
+        let message = || "m".to_string();
+        match self {
+            Self::Ack => Ok(BridgeResponse::Ack),
+            Self::StatusRunning => Ok(status_resp(true)),
+            Self::StatusStopped => Ok(status_resp(false)),
+            Self::BridgeError => Ok(err_resp("teardown failed")),
+            Self::StartCancelled => Ok(BridgeResponse::StartFailed(StartError::Cancelled)),
+            Self::StartNetworkBlocked => Ok(BridgeResponse::StartFailed(StartError::NetworkBlocked)),
+            Self::StartFailed => Ok(BridgeResponse::StartFailed(StartError::Failed { message: message() })),
+            Self::StartAlreadyRunning => Ok(BridgeResponse::StartFailed(StartError::AlreadyRunning)),
+            Self::Metrics => Ok(BridgeResponse::Metrics {
+                bytes_in: 0,
+                bytes_out: 0,
+                speed_in_bps: 0,
+                speed_out_bps: 0,
+                uptime_secs: 0,
+                filter: None,
+            }),
+            Self::Diagnostics => Ok(BridgeResponse::Diagnostics {
+                app: message(),
+                bridge: message(),
+                network: message(),
+                vpn_server: message(),
+                internet: message(),
+            }),
+            Self::TestServerResult => Ok(BridgeResponse::TestServerResult {
+                outcome: hole_common::protocol::ServerTestOutcome::Reachable { latency_ms: 1 },
+            }),
+            Self::PermissionDenied => Err(ClientError::PermissionDenied),
+            Self::Connection => Err(transport_err()),
+            Self::Transport => Err(ClientError::Transport(a_broken_exchange().await)),
+            Self::NotEncoded => Err(ClientError::NotSent(RequestError::Encode(a_json_error()))),
+            Self::NotBuilt => Err(ClientError::NotSent(RequestError::Build(
+                http::Request::builder().header("bad header", "v").body(()).unwrap_err(),
+            ))),
+            Self::UnexpectedStatus => Err(ClientError::UnusableReply(ReplyError::UnexpectedStatus(
+                http::StatusCode::CONFLICT,
+            ))),
+            Self::Undecodable => Err(ClientError::UnusableReply(ReplyError::Undecodable(a_json_error()))),
+            Self::OverLimit => Err(ClientError::UnusableReply(ReplyError::OverLimit(
+                a_body_over_limit().await,
+            ))),
+            Self::VersionMismatch => Err(ClientError::VersionMismatch {
+                bridge: Some("9.9.9".into()),
+            }),
+            Self::ConsentRequired => Err(ClientError::ConsentRequired { message: message() }),
+            Self::CutoverInProgress => Err(ClientError::CutoverInProgress { message: message() }),
+            Self::PayloadVerificationFailed => Err(ClientError::PayloadVerificationFailed { message: message() }),
+            Self::InvalidUpdateDestination => Err(ClientError::InvalidUpdateDestination { message: message() }),
+            Self::ConcurrentStart => Err(ClientError::ConcurrentStart),
+        }
+    }
+}
+
+fn a_json_error() -> serde_json::Error {
+    serde_json::from_str::<StatusResponse>("{}").unwrap_err()
+}
+
+/// A real exchange whose peer is gone.
+async fn a_broken_exchange() -> hyper::Error {
+    use http_body_util::Full;
+    let (client, server) = tokio::io::duplex(64);
+    drop(server);
+    let (mut sender, conn) =
+        hyper::client::conn::http1::handshake::<_, Full<bytes::Bytes>>(hyper_util::rt::TokioIo::new(client))
+            .await
+            .unwrap();
+    tokio::spawn(conn);
+    let req = http::Request::get("/").body(Full::default()).unwrap();
+    #[allow(clippy::disallowed_methods)] // the failed exchange is the point; ready() would fail first
+    sender.send_request(req).await.unwrap_err()
+}
+
+async fn a_body_over_limit() -> http_body_util::LengthLimitError {
+    use http_body_util::{BodyExt, Full, Limited};
+    let body = Limited::new(Full::new(bytes::Bytes::from_static(b"ab")), 1);
+    *body.collect().await.unwrap_err().downcast().unwrap()
+}
+
+/// What an exchange leaves in the snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Seen {
+    /// Nothing is committed.
+    Nothing,
+    /// The proxy runs, or does not.
+    Running(bool),
+    /// This account has no access.
+    NoAccess,
+    /// The bridge did not answer; the service manager names its state.
+    Unreachable,
+    /// `BridgeClient::send` never returns this for the request: a contract breach.
+    Breach,
+}
+
+/// What an exchange of each tracked kind (Status, Start, Stop, an untracked one) leaves, with no cutover running
+/// and while the cutover mask holds.
+fn seen_after(outcome: Outcome) -> ([Seen; 4], [Seen; 4]) {
+    use Seen::*;
+    const N: Seen = Nothing;
+    const T: Seen = Running(true);
+    const F: Seen = Running(false);
+    const R: Seen = NoAccess;
+    const U: Seen = Unreachable;
+    const X: Seen = Breach;
+    let same = |row: [Seen; 4]| (row, row);
+    match outcome {
+        Outcome::Ack => same([X, T, F, N]),
+        Outcome::StatusRunning => same([T, X, X, N]),
+        // The restart gap of a cutover is no Disconnected.
+        Outcome::StatusStopped => ([F, X, X, N], [N, X, X, N]),
+        // Stop: the follow-up Status settles it.
+        Outcome::BridgeError => same([N, X, N, N]),
+        Outcome::StartCancelled => same([X, F, X, N]),
+        Outcome::StartNetworkBlocked => same([X, F, X, N]),
+        Outcome::StartFailed => same([X, F, X, N]),
+        Outcome::StartAlreadyRunning => same([X, T, X, N]),
+        Outcome::Metrics => same([X, X, X, N]),
+        Outcome::Diagnostics => same([X, X, X, N]),
+        Outcome::TestServerResult => same([X, X, X, N]),
+        Outcome::PermissionDenied => same([R, R, R, N]),
+        Outcome::Connection => ([U, U, U, N], [N, N, N, N]),
+        Outcome::Transport => ([U, U, U, N], [N, N, N, N]),
+        Outcome::NotEncoded => same([N, N, N, N]),
+        Outcome::NotBuilt => same([N, N, N, N]),
+        Outcome::UnexpectedStatus => same([N, N, N, N]),
+        Outcome::Undecodable => same([N, N, N, N]),
+        Outcome::OverLimit => same([N, N, N, N]),
+        Outcome::VersionMismatch => same([N, N, N, N]),
+        Outcome::ConsentRequired => same([X, X, X, N]),
+        Outcome::CutoverInProgress => same([X, X, X, N]),
+        Outcome::PayloadVerificationFailed => same([X, X, X, N]),
+        Outcome::InvalidUpdateDestination => same([X, X, X, N]),
+        Outcome::ConcurrentStart => same([X, N, X, N]),
+    }
+}
+
+/// The snapshot before every exchange: running, a standing cover, and the host blocked, so each field a commit
+/// may change differs from what a Status answer (`status_resp`) carries.
+fn before() -> ProxySnapshot {
+    ProxySnapshot {
+        seq: 1,
+        bridge: BridgeState::Answered { running: true },
+        error: None,
+        lockdown_enabled: true,
+        cover_presence: CoverPresence::Live,
+        blocked_until_connected: true,
+    }
+}
+
+/// The snapshot `seen` leaves after [`before`], under `decision`. A Status answer carries `status_resp`'s
+/// lockdown fields (off, absent, not blocked).
+fn snapshot_after(seen: Seen, decision: CutoverDecision, status_answer: bool) -> ProxySnapshot {
+    let s0 = before();
+    let changed = ProxySnapshot { seq: 2, ..s0.clone() };
+    let (lockdown_enabled, cover_presence, answered_blocked) = if status_answer {
+        (false, CoverPresence::Absent, false)
+    } else {
+        (s0.lockdown_enabled, s0.cover_presence, s0.blocked_until_connected)
+    };
+    let wedged = decision == CutoverDecision::UnmaskFailed;
+    match seen {
+        Seen::Nothing => s0,
+        Seen::NoAccess => ProxySnapshot {
+            bridge: BridgeState::Unanswered(NoAnswer::NoAccess),
+            ..changed
+        },
+        Seen::Running(false) if wedged => ProxySnapshot {
+            bridge: BridgeState::Answered { running: false },
+            error: Some(UPDATE_FAILED.to_string()),
+            lockdown_enabled,
+            cover_presence,
+            blocked_until_connected: answered_blocked,
+            ..changed
+        },
+        Seen::Running(running) => ProxySnapshot {
+            bridge: BridgeState::Answered { running },
+            lockdown_enabled,
+            cover_presence,
+            blocked_until_connected: false,
+            ..changed
+        },
+        Seen::Unreachable if wedged => ProxySnapshot {
+            bridge: BridgeState::Unanswered(NoAnswer::Unreachable(BridgeInstallStatus::Running)),
+            error: Some(UPDATE_FAILED.to_string()),
+            ..changed
+        },
+        Seen::Unreachable => ProxySnapshot {
+            bridge: BridgeState::Unanswered(NoAnswer::Unreachable(BridgeInstallStatus::Running)),
+            blocked_until_connected: false,
+            ..changed
+        },
+        Seen::Breach => unreachable!("a breach commits nothing to compare"),
+    }
+}
+
+#[skuld::test]
+async fn every_exchange_outcome_commits_only_what_the_bridge_said() {
+    let kinds = [ReqKind::Status, ReqKind::Start, ReqKind::Stop, ReqKind::Other];
+    let decisions = [
+        CutoverDecision::PassThrough,
+        CutoverDecision::Mask,
+        CutoverDecision::UnmaskFailed,
+    ];
+    let mut wrong = Vec::new();
+    for outcome in EVERY_OUTCOME {
+        assert_eq!(Outcome::of(&outcome.make().await), outcome);
+        let (unmasked, masked) = seen_after(outcome);
+        for (i, kind) in kinds.into_iter().enumerate() {
+            for decision in decisions {
+                let seen = if decision == CutoverDecision::Mask {
+                    masked[i]
+                } else {
+                    unmasked[i]
+                };
+                let result = outcome.make().await;
+                let case = format!("{kind:?} / {outcome:?} / {decision:?}");
+                if seen == Seen::Breach {
+                    let mask = decision == CutoverDecision::Mask;
+                    let observed =
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| observe(kind, &result, mask)));
+                    if observed.is_ok() {
+                        wrong.push(format!("{case}: expected a contract breach, got {observed:?}"));
+                    }
+                    continue;
+                }
+                let marker_dir = tempfile::tempdir().unwrap();
+                if decision == CutoverDecision::UnmaskFailed {
+                    marker_in(marker_dir.path());
+                }
+                let link = BridgeLink::with_service_log_dir(
+                    test_socket_path("table"),
+                    marker_dir.path().to_path_buf(),
+                    noop_hook(),
+                    service_stub(BridgeInstallStatus::Running),
+                );
+                let s0 = before();
+                link.cell().commit_status(
+                    true,
+                    None,
+                    s0.lockdown_enabled,
+                    s0.cover_presence,
+                    s0.blocked_until_connected,
+                );
+                assert_eq!(link.cell().snapshot(), s0);
+                link.record(kind, decision, &result).await;
+                let status_answer = matches!(result, Ok(BridgeResponse::Status { .. }));
+                let expected = snapshot_after(seen, decision, status_answer);
+                let actual = link.cell().snapshot();
+                if actual != expected {
+                    wrong.push(format!("{case}: expected {expected:?}, got {actual:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+#[skuld::test]
+async fn a_reply_the_app_cannot_read_changes_nothing() {
+    // A reply that arrived but cannot be used says nothing about the proxy or the host: Connected and Blocked stay.
+    let cases = [
+        ("status-404", axum::Router::new(), BridgeRequest::Status),
+        (
+            "status-garbled",
+            axum::Router::new().route(ROUTE_STATUS, get(|| async { Json(serde_json::json!({ "bogus": 1 })) })),
+            BridgeRequest::Status,
+        ),
+        (
+            "stop-409",
+            axum::Router::new().route(ROUTE_STOP, post(|| async { axum::http::StatusCode::CONFLICT })),
+            BridgeRequest::Stop,
+        ),
+    ];
+    for (name, router, request) in cases {
+        let path = test_socket_path(name);
+        let _mock = serve_router(&path, router).await;
+        let marker_dir = tempfile::tempdir().unwrap();
+        let (link, asked) = link_counting_probe(path, marker_dir.path());
+        link.cell().commit_status(true, None, true, CoverPresence::Live, true);
+        let before = link.cell().snapshot();
+        let result = link.send(request).await;
+        assert!(
+            matches!(result, Err(ClientError::UnusableReply(_))),
+            "{name}: {result:?}"
+        );
+        assert_eq!(link.cell().snapshot(), before, "{name}");
+        assert_eq!(asked.load(Ordering::SeqCst), 0, "{name}");
+    }
 }

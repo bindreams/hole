@@ -62,7 +62,8 @@ The menu renders the runtime truth, never persisted config:
 
 - **Bridge state** comes from `ProxyStateCell`, the app's single view of the bridge
   ({src}`crates/hole/src/state.rs`). `BridgeLink::send` commits what an exchange with the bridge reveals into it while it
-  still holds the client lock, so the cell cannot lag the exchange that produced it. The state is a `BridgeState`
+  still holds the client lock, so the cell cannot lag the exchange that produced it. It commits only what the bridge
+  said: a request that was never sent, or a reply the app cannot use, changes nothing. The state is a `BridgeState`
   ({src}`crates/hole/src/bridge_state.rs`): the bridge answered, and its proxy runs or not; it refused this account's
   connection; or it could not be reached, and the service manager is asked at that moment what state the service is
   in. The status line, the tooltip and the dashboard name each of these.

@@ -694,7 +694,7 @@ fn absent_version_header_is_version_mismatch() {
 /// Mock serving GET /v1/status with a mismatched version header AND a body
 /// missing `cover_presence` — a field this client's `StatusResponse` requires.
 /// An older bridge's body can lack a required field, so if decoding ran before
-/// (or instead of) the version check it would surface as `ClientError::Protocol`
+/// (or instead of) the version check it would surface as `ReplyError::Undecodable`
 /// (a decode failure) and never trigger the version-mismatch self-heal; this
 /// pins that the version check runs first.
 async fn spawn_version_skewed_incompatible_status_mock(path: &std::path::Path) -> tokio::task::JoinHandle<()> {
@@ -890,11 +890,19 @@ fn bad_request_maps_to_invalid_update_destination() {
 }
 
 #[skuld::test]
-fn update_other_4xx_maps_to_protocol() {
+fn update_other_4xx_is_an_unusable_reply() {
     rt().block_on(async {
         let result =
             update_against_status(&test_socket_path("err404"), axum::http::StatusCode::NOT_FOUND, "nope").await;
-        assert!(matches!(result, Err(ClientError::Protocol(_))), "got {result:?}");
+        assert!(
+            matches!(
+                result,
+                Err(ClientError::UnusableReply(ReplyError::UnexpectedStatus(
+                    axum::http::StatusCode::NOT_FOUND
+                )))
+            ),
+            "got {result:?}"
+        );
     });
 }
 
@@ -916,11 +924,19 @@ fn generic_route_5xx_maps_to_error() {
 }
 
 #[skuld::test]
-fn generic_route_4xx_maps_to_protocol() {
+fn generic_route_4xx_is_an_unusable_reply() {
     rt().block_on(async {
         // A non-Start, non-update route must NOT inherit the update 4xx mappings.
         let result = stop_against_status(&test_socket_path("stop409"), axum::http::StatusCode::CONFLICT, "nope").await;
-        assert!(matches!(result, Err(ClientError::Protocol(_))), "got {result:?}");
+        assert!(
+            matches!(
+                result,
+                Err(ClientError::UnusableReply(ReplyError::UnexpectedStatus(
+                    axum::http::StatusCode::CONFLICT
+                )))
+            ),
+            "got {result:?}"
+        );
     });
 }
 
@@ -933,7 +949,7 @@ fn unblock_200_maps_to_ack() {
 }
 
 #[skuld::test]
-fn unblock_409_maps_to_protocol() {
+fn unblock_409_is_an_unusable_reply() {
     rt().block_on(async {
         // The handler reads no session posture, so the bridge
         // never answers Unblock with a 409 in the first place; but if it
@@ -944,7 +960,15 @@ fn unblock_409_maps_to_protocol() {
             "nope",
         )
         .await;
-        assert!(matches!(result, Err(ClientError::Protocol(_))), "got {result:?}");
+        assert!(
+            matches!(
+                result,
+                Err(ClientError::UnusableReply(ReplyError::UnexpectedStatus(
+                    axum::http::StatusCode::CONFLICT
+                )))
+            ),
+            "got {result:?}"
+        );
     });
 }
 
@@ -1102,7 +1126,7 @@ fn start_500_oversized_body_is_read_failure() {
 }
 
 #[skuld::test]
-fn start_unexpected_status_is_protocol_error() {
+fn start_unexpected_status_is_an_unusable_reply() {
     rt().block_on(async {
         // A framework status (e.g. a body-limit 413) is NOT a typed StartError.
         let r = start_raw(
@@ -1111,7 +1135,15 @@ fn start_unexpected_status_is_protocol_error() {
             "length limit exceeded",
         )
         .await;
-        assert!(matches!(r, Err(ClientError::Protocol(_))), "got {r:?}");
+        assert!(
+            matches!(
+                r,
+                Err(ClientError::UnusableReply(ReplyError::UnexpectedStatus(
+                    axum::http::StatusCode::PAYLOAD_TOO_LARGE
+                )))
+            ),
+            "got {r:?}"
+        );
     });
 }
 
