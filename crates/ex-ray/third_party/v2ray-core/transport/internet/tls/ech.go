@@ -54,7 +54,7 @@ func ApplyECH(c *Config, config *tls.Config) error {
 	} else { // ECH config > DOH lookup
 		domain := echCacheDomain(c.EchQueryDomain, config.ServerName)
 		if domain == "" {
-			return newError("Using DOH for ECH needs SNI")
+			return errNoECHName
 		}
 		ECHConfig, err = QueryRecord(domain, c.Ech_DOHserver)
 		if err != nil {
@@ -65,7 +65,7 @@ func ApplyECH(c *Config, config *tls.Config) error {
 	// No config (the domain publishes none, or an empty one): leave the list empty
 	// so the dial-path require-ECH gate fires instead of handshaking ECH-less.
 	if len(ECHConfig) == 0 {
-		return newError("no ECH config available")
+		return errNoECHConfig
 	}
 
 	config.EncryptedClientHelloConfigList = ECHConfig
@@ -269,7 +269,11 @@ func dohQuery(client *http.Client, server string, domain string) (echAnswer, err
 	if err != nil {
 		return echAnswer{}, err
 	}
-	newError("ECH answer: config of ", len(answer.config), " bytes, TTL ", answer.ttl).AtDebug().WriteToLog()
+	if len(answer.config) == 0 {
+		newError("ECH answer: ", domain, " publishes no ECH config, TTL ", answer.ttl).AtDebug().WriteToLog()
+	} else {
+		newError("ECH answer: config of ", len(answer.config), " bytes, TTL ", answer.ttl).AtDebug().WriteToLog()
+	}
 	return answer, nil
 }
 

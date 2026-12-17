@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+
+	"github.com/v2fly/v2ray-core/v5/common/log"
 )
 
 // An empty (zero-length) DoH ECH record is "unobtainable", not a usable config:
@@ -208,5 +210,66 @@ func TestPrefetchECHNoopWithoutDoHOrDomain(t *testing.T) {
 	}
 	if got := doh.requests.Load(); got != 0 {
 		t.Fatalf("DoH requests = %d, want 0", got)
+	}
+}
+
+// Under ech=auto a destination ECH cannot apply to is expected, so dialing it
+// writes no Error line: a domain that publishes no ECH config logs one Debug line
+// for its answer, not one per dial; an IP name has nothing to look up. A failed
+// lookup stays an Error, and so does everything under ech=always, which refuses
+// the dial.
+func TestGetTLSConfigLogsMissingECHAtErrorOnlyWhenItIsAFailure(t *testing.T) {
+	cases := []struct {
+		desc       string
+		config     func(t *testing.T, domain string) *Config
+		wantErrors bool
+		wantDebugs int // lines saying the domain publishes no ECH config
+	}{
+		{"auto, domain publishes no ECH config", func(t *testing.T, domain string) *Config {
+			return &Config{ServerName: domain, Ech_DOHserver: newFakeDoH(t, false, nodataReply(300)).url}
+		}, false, 1},
+		{"auto, IP server name", func(t *testing.T, domain string) *Config {
+			return &Config{ServerName: "127.0.0.1", Ech_DOHserver: "https://127.0.0.1:1/dns-query"}
+		}, false, 0},
+		{"auto, resolver unreachable", func(t *testing.T, domain string) *Config {
+			return &Config{ServerName: domain, Ech_DOHserver: "https://127.0.0.1:1/dns-query"}
+		}, true, 0},
+		{"always, domain publishes no ECH config", func(t *testing.T, domain string) *Config {
+			return &Config{ServerName: domain, RequireEch: true, Ech_DOHserver: newFakeDoH(t, false, nodataReply(300)).url}
+		}, true, 1},
+		{"always, IP server name", func(t *testing.T, domain string) *Config {
+			return &Config{ServerName: "127.0.0.1", RequireEch: true, Ech_DOHserver: "https://127.0.0.1:1/dns-query"}
+		}, true, 0},
+	}
+	for i, c := range cases {
+		t.Run(c.desc, func(t *testing.T) {
+			// A domain of its own: lookups still in flight from another case are shared by name.
+			domain := fmt.Sprintf("no-ech-log-%d.example", i)
+			cleanCache(t, domain)
+			config := c.config(t, domain)
+			var sink allLogs
+			log.RegisterHandler(&sink)
+			t.Cleanup(func() { log.RegisterHandler(discardInternalLog{}) })
+
+			for range 3 { // three dials
+				config.GetTLSConfig()
+			}
+
+			errors, debugs := 0, 0
+			for _, msg := range sink.all() {
+				if strings.Contains(msg, "[Error]") {
+					errors++
+				}
+				if strings.Contains(msg, "[Debug]") && strings.Contains(msg, "publishes no ECH config") {
+					debugs++
+				}
+			}
+			if (errors > 0) != c.wantErrors {
+				t.Errorf("Error lines = %d, want some = %v; log: %q", errors, c.wantErrors, sink.all())
+			}
+			if debugs != c.wantDebugs {
+				t.Errorf("'publishes no ECH config' Debug lines = %d, want %d; log: %q", debugs, c.wantDebugs, sink.all())
+			}
+		})
 	}
 }

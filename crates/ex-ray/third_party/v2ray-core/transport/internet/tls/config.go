@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"errors"
 	"os"
 	"strings"
 	"sync"
@@ -298,7 +299,7 @@ func (c *Config) GetTLSConfig(opts ...Option) *tls.Config {
 		// GetTLSConfigForClient gate then aborts an ech=always dial (require_ech)
 		// or proceeds in cleartext (auto).
 		if err := ApplyECH(c, config); err != nil {
-			newError("unable to set ECH").AtError().Base(err).WriteToLog()
+			c.logApplyECHError(err)
 		}
 	}
 
@@ -310,6 +311,29 @@ func (c *Config) GetTLSConfig(opts ...Option) *tls.Config {
 	}
 
 	return config
+}
+
+// errNoECHConfig is ApplyECH's error for a name that publishes no ECH config.
+var errNoECHConfig = errors.New("no ECH config available")
+
+// errNoECHName is ApplyECH's error when the lookup has no domain to ask about.
+var errNoECHName = errors.New("Using DOH for ECH needs SNI")
+
+// logApplyECHError logs why ApplyECH applied no ECH config. Under ech=auto a name
+// ECH cannot apply to is the normal case: a domain without a config is already
+// logged at Debug once, with its answer, and a name that is not a domain is logged
+// at Debug per dial. Anything else, and everything under ech=always, is an Error.
+func (c *Config) logApplyECHError(err error) {
+	if !c.RequireEch {
+		switch {
+		case errors.Is(err, errNoECHConfig):
+			return
+		case errors.Is(err, errNoECHName):
+			newError("not applying ECH").AtDebug().Base(err).WriteToLog()
+			return
+		}
+	}
+	newError("unable to set ECH").AtError().Base(err).WriteToLog()
 }
 
 // RequireEchSatisfied reports an error when ech=always (RequireEch) was set but
