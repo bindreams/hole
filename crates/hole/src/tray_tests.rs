@@ -669,3 +669,50 @@ fn tray_tooltip_names_the_connection_state() {
     let a = tray_actions(BridgeState::Answered { running: false }, Some(true), false);
     assert_eq!(tray_tooltip(&a), "Hole: Connecting...");
 }
+
+/// Every state of a bridge that did not answer.
+fn every_no_answer() -> Vec<crate::bridge_state::NoAnswer> {
+    use crate::bridge_state::{NoAnswer, ServiceState};
+    use crate::setup::BridgeInstallStatus::*;
+    use hole_bridge::disable_record::DisabledBy;
+    let mut all = vec![NoAnswer::NoAccess, NoAnswer::Unreachable(ServiceState::Unmanaged)];
+    all.extend(
+        [
+            Running,
+            Installed,
+            Disabled(DisabledBy::InterruptedChange),
+            Disabled(DisabledBy::Elsewhere),
+            ChangeInProgress,
+            NotInstalled,
+        ]
+        .map(|status| NoAnswer::Unreachable(ServiceState::Managed(status))),
+    );
+    all
+}
+
+#[skuld::test]
+fn a_blocked_host_is_named_over_a_bridge_that_did_not_answer() {
+    // The host is fail-closed whatever this account can learn of the bridge: Retry and Go Offline stay offered.
+    for why in every_no_answer() {
+        let a = tray_actions(BridgeState::Unanswered(why), None, true);
+        assert_eq!(a.status, "Blocked — connect failed", "{why:?}");
+        assert_eq!(a.action_id, ID_BLOCKED_RETRY, "{why:?}");
+        assert!(a.show_go_offline, "{why:?}");
+        assert_eq!(tray_tooltip(&a), "Hole: Blocked — connect failed", "{why:?}");
+    }
+}
+
+#[skuld::test]
+fn a_transition_is_named_over_a_bridge_that_did_not_answer() {
+    for why in every_no_answer() {
+        for blocked in [false, true] {
+            for (target, status) in [(true, "Connecting..."), (false, "Disconnecting...")] {
+                let a = tray_actions(BridgeState::Unanswered(why), Some(target), blocked);
+                let case = format!("{why:?} blocked={blocked} target={target}");
+                assert_eq!(a.status, status, "{case}");
+                assert_eq!(a.action_id, ID_CONNECT, "{case}");
+                assert!(!a.show_go_offline, "{case}");
+            }
+        }
+    }
+}
