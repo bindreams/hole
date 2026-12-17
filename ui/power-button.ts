@@ -21,7 +21,6 @@ import { toggleFromIdle } from "./toggle-flow";
 import type { ProxyStatus } from "./types";
 
 let currentState: ConnectionState = "disconnected";
-/// Names a bridge that did not answer (from the backend's snapshot); shown in place of "Disconnected".
 let bridgeNotice: string | null = null;
 let powerBtn: HTMLElement | null = null;
 let statusWord: HTMLElement | null = null;
@@ -167,10 +166,8 @@ export function applyProxyStateObservation(
   const priorNotice = bridgeNotice;
   bridgeNotice = notice;
   if (polled === prior) {
-    if (notice !== priorNotice) {
-      updateConnectionUI();
-      return { state: currentState, changed: true };
-    }
+    // The name alone is no change of the connection.
+    if (notice !== priorNotice) updateConnectionUI();
     return { state: currentState, changed: false };
   }
   setState(polled);
