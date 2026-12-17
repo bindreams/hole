@@ -396,3 +396,187 @@ fn a_plugin_runtime_folder_that_cannot_be_made_leaves_a_verdict_that_refuses_plu
 
     assert_eq!(verdict.standing(), crate::plugin_repair::Standing::RuntimeDirNotMade);
 }
+
+// The files `install` writes ==========================================================================================
+
+mod service_files {
+    use super::*;
+    use std::ffi::CString;
+    use std::fs;
+    use std::io;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    const SOURCE_BYTES: &[u8] = b"the hole binary, as the person's app carries it";
+
+    fn c_path(path: &Path) -> CString {
+        CString::new(path.as_os_str().as_bytes()).unwrap()
+    }
+
+    /// Gives `path` the quarantine mark a download carries.
+    fn quarantine(path: &Path) {
+        let name = CString::new("com.apple.quarantine").unwrap();
+        let value = b"0081;00000000;Safari;";
+        // SAFETY: both strings are NUL-terminated and `value` is valid for its length.
+        let rc = unsafe {
+            libc::setxattr(
+                c_path(path).as_ptr(),
+                name.as_ptr(),
+                value.as_ptr().cast(),
+                value.len(),
+                0,
+                0,
+            )
+        };
+        assert_eq!(rc, 0, "set the quarantine mark: {}", io::Error::last_os_error());
+    }
+
+    /// The length of the list of extended attribute names on `path`: 0 for none.
+    fn xattr_list_len(path: &Path) -> isize {
+        // SAFETY: a null buffer of size 0 asks only for the length.
+        let len = unsafe { libc::listxattr(c_path(path).as_ptr(), std::ptr::null_mut(), 0, libc::XATTR_NOFOLLOW) };
+        assert!(len >= 0, "list the attributes: {}", io::Error::last_os_error());
+        len
+    }
+
+    /// The person's app under `root`, holding the binary, writable by all as a careless copy leaves it.
+    fn app_with_binary(root: &Path) -> PathBuf {
+        let macos = root.join("Hole.app").join("Contents").join("MacOS");
+        fs::create_dir_all(&macos).unwrap();
+        let source = macos.join("hole");
+        fs::write(&source, SOURCE_BYTES).unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o777)).unwrap();
+        source
+    }
+
+    fn files_in(root: &Path, owner: (u32, u32)) -> ServiceFiles {
+        ServiceFiles {
+            helper: root.join("PrivilegedHelperTools").join("com.hole.bridge"),
+            plist: root.join("LaunchDaemons").join("com.hole.bridge.plist"),
+            dirs: vec![
+                (root.join("log"), 0o755),
+                (root.join("db"), 0o755),
+                (root.join("db").join("state"), 0o700),
+            ],
+            owner,
+        }
+    }
+
+    fn me() -> (u32, u32) {
+        // SAFETY: geteuid and getegid take no arguments and cannot fail.
+        unsafe { (libc::geteuid(), libc::getegid()) }
+    }
+
+    fn mode(path: &Path) -> u32 {
+        fs::symlink_metadata(path).unwrap().mode() & 0o7777
+    }
+
+    #[skuld::test]
+    fn the_helper_carries_the_sources_bytes_and_none_of_its_attributes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = app_with_binary(&tmp.path().join("Applications"));
+        quarantine(&source);
+        assert_ne!(xattr_list_len(&source), 0, "the source carries the mark");
+        let files = files_in(&tmp.path().join("system"), me());
+
+        write_service_files(&files, &source).unwrap();
+
+        assert_eq!(fs::read(&files.helper).unwrap(), SOURCE_BYTES);
+        assert_eq!(xattr_list_len(&files.helper), 0, "the helper has extended attributes");
+        assert_eq!(mode(&files.helper), 0o755);
+        assert_eq!(
+            fs::read_to_string(&files.plist).unwrap(),
+            generate_plist(files.helper.to_str().unwrap())
+        );
+        assert_eq!(mode(&files.plist), 0o644);
+        for (dir, dir_mode) in &files.dirs {
+            assert_eq!(mode(dir), *dir_mode, "{dir:?}");
+        }
+    }
+
+    #[skuld::test]
+    fn a_second_install_rewrites_what_the_first_wrote() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = app_with_binary(&tmp.path().join("Applications"));
+        let files = files_in(&tmp.path().join("system"), me());
+        write_service_files(&files, &source).unwrap();
+        let newer = b"the next version of hole";
+        fs::write(&source, newer).unwrap();
+
+        write_service_files(&files, &source).unwrap();
+
+        assert_eq!(fs::read(&files.helper).unwrap(), newer);
+        assert_eq!(mode(&files.helper), 0o755);
+    }
+
+    #[skuld::test]
+    fn a_source_that_is_a_link_is_not_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let secret = tmp.path().join("secret");
+        fs::write(&secret, b"not the person's to read").unwrap();
+        let apps = tmp.path().join("Applications");
+        fs::create_dir_all(&apps).unwrap();
+        let source = apps.join("hole");
+        std::os::unix::fs::symlink(&secret, &source).unwrap();
+        let files = files_in(&tmp.path().join("system"), me());
+
+        let err = write_service_files(&files, &source).unwrap_err();
+
+        assert!(util::dir::Refusal::from_error(&err).is_some(), "{err:?}");
+        assert!(!files.helper.exists(), "a helper was written");
+    }
+
+    /// As root, on the elevated lane (the `TUN` label): only root can make the app someone else's and see whether the
+    /// helper keeps that owner.
+    mod as_root {
+        use super::*;
+        use crate::test_support::skuld_fixtures::TUN;
+
+        /// A user that is not root.
+        const USER: u32 = 4242;
+
+        #[skuld::test(labels = [TUN], serial = TUN)]
+        fn root_owns_everything_install_writes_whoever_owned_the_app_and_what_was_there() {
+            assert_eq!(me().0, 0, "the elevated lane runs as root");
+            let tmp = tempfile::tempdir().unwrap();
+            let apps = tmp.path().join("Applications");
+            let source = app_with_binary(&apps);
+            quarantine(&source);
+            for path in [
+                apps.join("Hole.app"),
+                apps.join("Hole.app/Contents"),
+                apps.join("Hole.app/Contents/MacOS"),
+                source.clone(),
+            ] {
+                std::os::unix::fs::chown(path, Some(USER), Some(USER)).unwrap();
+            }
+            let files = files_in(&tmp.path().join("system"), (0, 0));
+            // What an earlier install left: a helper and a plist the user owns, writable by all.
+            for path in [&files.helper, &files.plist] {
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, b"left by an earlier install").unwrap();
+                fs::set_permissions(path, fs::Permissions::from_mode(0o777)).unwrap();
+                std::os::unix::fs::chown(path, Some(USER), Some(USER)).unwrap();
+            }
+
+            write_service_files(&files, &source).unwrap();
+
+            for (path, path_mode) in [(&files.helper, 0o755), (&files.plist, 0o644)] {
+                let meta = fs::symlink_metadata(path).unwrap();
+                assert_eq!((meta.uid(), meta.gid()), (0, 0), "{path:?}");
+                assert_eq!(meta.mode() & 0o7777, path_mode, "{path:?}");
+                assert_eq!(meta.nlink(), 1, "{path:?}");
+            }
+            assert_eq!(xattr_list_len(&files.helper), 0, "the helper has extended attributes");
+            assert_eq!(fs::read(&files.helper).unwrap(), SOURCE_BYTES);
+            for (dir, dir_mode) in &files.dirs {
+                let meta = fs::symlink_metadata(dir).unwrap();
+                assert_eq!(
+                    (meta.uid(), meta.gid(), meta.mode() & 0o7777),
+                    (0, 0, *dir_mode),
+                    "{dir:?}"
+                );
+            }
+        }
+    }
+}

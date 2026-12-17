@@ -155,37 +155,93 @@ fn launchctl_status(label: &str, args: &[&str]) -> std::io::Result<Option<i32>> 
 
 // Install/uninstall ===================================================================================================
 
-/// Install the bridge: copy binary to a stable location and register with launchd.
-///
-/// The binary is copied atomically to `/Library/PrivilegedHelperTools/com.hole.bridge`
-/// and the plist references that stable path.
+/// Install the bridge: write the helper and its plist as root, then register with launchd.
 pub fn install(source_binary: &Path) -> std::io::Result<()> {
-    let helper_dir = Path::new("/Library/PrivilegedHelperTools");
-    std::fs::create_dir_all(helper_dir)?;
-
-    // Create the service log + state dirs (running elevated here, so
-    // LaunchDaemons can write to them later).
-    std::fs::create_dir_all(SERVICE_LOG_DIR)?;
-    std::fs::create_dir_all(SERVICE_STATE_DIR)?;
-
-    // Atomic copy: write to temp file, then rename
-    let tmp_path = helper_dir.join("com.hole.bridge.tmp");
-    std::fs::copy(source_binary, &tmp_path)?;
-
-    // Preserve executable permissions
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755))?;
-
-    std::fs::rename(&tmp_path, HELPER_PATH)?;
-
-    let plist = generate_plist(HELPER_PATH);
-    std::fs::write(PLIST_PATH, plist)?;
+    write_service_files(&ServiceFiles::system(), source_binary)?;
 
     // Use modern launchctl bootstrap (replaces deprecated `load -w`)
     run_launchctl("bootstrap", &["bootstrap", "system", PLIST_PATH])?;
 
     info!("launchd bridge installed and loaded");
     Ok(())
+}
+
+/// What `install` writes, and whom it all belongs to.
+pub(crate) struct ServiceFiles {
+    /// The program launchd runs as root.
+    pub helper: PathBuf,
+    /// The job's plist, naming [`Self::helper`].
+    pub plist: PathBuf,
+    /// Folders the service writes in, each with its mode, parents before children.
+    pub dirs: Vec<(PathBuf, u32)>,
+    /// `(uid, gid)` of every file and folder above.
+    pub owner: (u32, u32),
+}
+
+impl ServiceFiles {
+    /// The system's: root's, at the paths launchd and the service use.
+    fn system() -> ServiceFiles {
+        let state_parent = Path::new(SERVICE_STATE_DIR)
+            .parent()
+            .expect("the state folder is not the root");
+        ServiceFiles {
+            helper: PathBuf::from(HELPER_PATH),
+            plist: PathBuf::from(PLIST_PATH),
+            // The log folder holds the update marker the person's app reads, so others may read and list it.
+            dirs: vec![
+                (PathBuf::from(SERVICE_LOG_DIR), 0o755),
+                (state_parent.to_path_buf(), 0o755),
+                (PathBuf::from(SERVICE_STATE_DIR), 0o700),
+            ],
+            owner: (0, 0),
+        }
+    }
+}
+
+/// Writes the helper and the plist as new files given to `files.owner` before they take their names, and makes the
+/// folders `files.owner`'s, writable by no one else.
+///
+/// The source sits in the installing person's app, which they own: it is read through a handle and only if its
+/// folder's owner vouches for it, and the helper is a fresh file, so neither the source's owner nor its extended
+/// attributes reach what root runs.
+pub(crate) fn write_service_files(files: &ServiceFiles, source_binary: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    use util::dir::{Dir, ReadDir};
+
+    let owner = Some(files.owner);
+    let (source_dir, source_name) = split_file_path(source_binary)?;
+    let binary = ReadDir::open(source_dir)?.read_vouched(source_name)?;
+
+    for (dir, mode) in &files.dirs {
+        Dir::open(dir, true, owner)?.secure(owner, Some(*mode))?;
+    }
+
+    let helper_path = files
+        .helper
+        .to_str()
+        .expect("the helper path is UTF-8: a constant outside tests");
+    let plist = generate_plist(helper_path);
+    for (path, bytes, mode) in [
+        (&files.helper, binary.as_slice(), 0o755),
+        (&files.plist, plist.as_bytes(), 0o644),
+    ] {
+        let (dir, name) = split_file_path(path)?;
+        Dir::open(dir, true, owner)?.write_atomic(name, bytes, owner, |temp| {
+            temp.set_permissions(std::fs::Permissions::from_mode(mode))
+        })?;
+    }
+    Ok(())
+}
+
+/// The folder and the file name of `path`.
+fn split_file_path(path: &Path) -> std::io::Result<(&Path, &std::ffi::OsStr)> {
+    match (path.parent(), path.file_name()) {
+        (Some(dir), Some(name)) => Ok((dir, name)),
+        _ => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "the path does not name a file in a folder",
+        )),
+    }
 }
 
 /// launchd's "could not find the specified service" status, as `launchctl`

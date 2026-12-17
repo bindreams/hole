@@ -278,14 +278,36 @@ fn macos_writers() -> Vec<Writer> {
                 _ => Ok(()),
             },
         },
+        Writer {
+            name: "the service's helper and plist, installed",
+            sources: &["crates/bridge/src/platform/macos.rs"],
+            names: &["com.hole.bridge", "com.hole.bridge.plist"],
+            at_a_planted_name: AtAPlantedName::Replaces,
+            runs_here: true,
+            run: |dir, owner| {
+                let app = tempfile::tempdir()?;
+                let source = app.path().join("hole");
+                std::fs::write(&source, b"hole fixture")?;
+                let files = crate::platform::os::ServiceFiles {
+                    helper: dir.join("com.hole.bridge"),
+                    plist: dir.join("com.hole.bridge.plist"),
+                    dirs: vec![(dir.join("log"), 0o755)],
+                    owner: owner.expect("the unix owner is always given"),
+                };
+                crate::platform::os::write_service_files(&files, &source)
+            },
+        },
     ]
 }
 
 #[cfg(not(target_os = "macos"))]
 fn macos_writers() -> Vec<Writer> {
     vec![Writer {
-        name: "the pf states (macOS)",
-        sources: &["crates/tun-engine/src/routing/failclosed/pf_record.rs"],
+        name: "the pf states and the service's files (macOS)",
+        sources: &[
+            "crates/tun-engine/src/routing/failclosed/pf_record.rs",
+            "crates/bridge/src/platform/macos.rs",
+        ],
         names: &[],
         at_a_planted_name: AtAPlantedName::Replaces,
         runs_here: false,
