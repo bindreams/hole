@@ -11,6 +11,9 @@ use crate::proxy::PluginSource;
 pub const LAUNCHD_LABEL: &str = "com.hole.bridge";
 pub const PLIST_PATH: &str = "/Library/LaunchDaemons/com.hole.bridge.plist";
 pub const HELPER_PATH: &str = "/Library/PrivilegedHelperTools/com.hole.bridge";
+/// Where an update stages the next helper: beside [`HELPER_PATH`], so the swap is a rename inside a folder only root
+/// can write.
+pub const STAGED_HELPER_PATH: &str = "/Library/PrivilegedHelperTools/com.hole.bridge.staged";
 pub const SERVICE_LOG_DIR: &str = "/var/log/hole";
 /// System state directory for the launchd daemon (Apple convention:
 /// `/var/db/<daemon>`). Holds the bridge crash-recovery state files
@@ -205,15 +208,11 @@ impl ServiceFiles {
 /// folder's owner vouches for it, and the helper is a fresh file, so neither the source's owner nor its extended
 /// attributes reach what root runs.
 pub(crate) fn write_service_files(files: &ServiceFiles, source_binary: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    use util::dir::{Dir, ReadDir};
-
     let owner = Some(files.owner);
-    let (source_dir, source_name) = split_file_path(source_binary)?;
-    let binary = ReadDir::open(source_dir)?.read_vouched(source_name)?;
+    let binary = read_vouched_file(source_binary)?;
 
     for (dir, mode) in &files.dirs {
-        Dir::open(dir, true, owner)?.secure(owner, Some(*mode))?;
+        util::dir::Dir::open(dir, true, owner)?.secure(owner, Some(*mode))?;
     }
 
     let helper_path = files
@@ -221,16 +220,26 @@ pub(crate) fn write_service_files(files: &ServiceFiles, source_binary: &Path) ->
         .to_str()
         .expect("the helper path is UTF-8: a constant outside tests");
     let plist = generate_plist(helper_path);
-    for (path, bytes, mode) in [
-        (&files.helper, binary.as_slice(), 0o755),
-        (&files.plist, plist.as_bytes(), 0o644),
-    ] {
-        let (dir, name) = split_file_path(path)?;
-        Dir::open(dir, true, owner)?.write_atomic(name, bytes, owner, |temp| {
-            temp.set_permissions(std::fs::Permissions::from_mode(mode))
-        })?;
-    }
-    Ok(())
+    write_owned_file(&files.helper, &binary, 0o755, files.owner)?;
+    write_owned_file(&files.plist, plist.as_bytes(), 0o644, files.owner)
+}
+
+/// The bytes of the file at `path`, read through a handle on its folder, and only if that folder's owner vouches for
+/// the file: a link at the name, or a second name of a file the owner did not make, is a [`util::dir::Refusal`].
+pub(crate) fn read_vouched_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    let (dir, name) = split_file_path(path)?;
+    util::dir::ReadDir::open(dir)?.read_vouched(name)
+}
+
+/// Writes `bytes` to `path` as a new file given to `owner` with `mode` before it takes the name, in a folder of
+/// `owner`'s opened through handles (made if missing). Nothing of a file already at the name is kept.
+pub(crate) fn write_owned_file(path: &Path, bytes: &[u8], mode: u32, owner: (u32, u32)) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (dir, name) = split_file_path(path)?;
+    util::dir::Dir::open(dir, true, Some(owner))?.write_atomic(name, bytes, Some(owner), |temp| {
+        temp.set_permissions(std::fs::Permissions::from_mode(mode))
+    })
 }
 
 /// The folder and the file name of `path`.
@@ -382,6 +391,10 @@ pub fn uninstall() -> std::io::Result<()> {
         ),
         ("remove the launchd plist", remove_if_present(PLIST_PATH)),
         ("remove the helper", remove_if_present(HELPER_PATH)),
+        (
+            "remove an update's staged helper",
+            remove_if_present(STAGED_HELPER_PATH),
+        ),
     ])?;
 
     info!("launchd bridge uninstalled");

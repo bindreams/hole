@@ -91,7 +91,7 @@ pub struct ExtractedImages {
     /// The staged `Hole.app` bundle.
     #[cfg(target_os = "macos")]
     pub app: PathBuf,
-    /// The staged helper Mach-O inside the bundle.
+    /// The staged helper Mach-O, beside the installed one.
     #[cfg(target_os = "macos")]
     pub helper: PathBuf,
 }
@@ -225,7 +225,7 @@ mod imp_windows {
 #[cfg(target_os = "macos")]
 mod imp_macos {
     //! Unpack the verified `.tar.gz` payload in-process, select its single
-    //! `Hole.app`, and stage the helper Mach-O beside it.
+    //! `Hole.app`, and stage the helper Mach-O beside the installed helper.
     //!
     //! Same-volume assumption: `/Applications`, `/Library`, and `/var` (the
     //! staging parent) are firmlinks into the one shared APFS Data volume on a
@@ -237,17 +237,24 @@ mod imp_macos {
     use std::path::Path;
 
     use super::ExtractedImages;
+    use crate::platform::os::{read_vouched_file, write_owned_file, STAGED_HELPER_PATH};
 
     /// Subdirectory on the destination volume where the bundle is staged.
     const STAGING_NAME: &str = ".update-staging";
     /// Helper Mach-O inside the `.app` (what the privileged helper runs).
     const HELPER_IN_APP: &str = "Contents/MacOS/hole";
-    /// Staged-helper basename, a SIBLING of the staged `.app` (NOT inside it).
-    /// The app swap deletes the staged `.app` tree, so the helper must live
-    /// outside it or its staging path vanishes before the helper swap.
-    const STAGED_HELPER_NAME: &str = "com.hole.bridge.staged";
 
     pub fn extract(payload_path: &Path, staging_parent: &Path) -> std::io::Result<ExtractedImages> {
+        extract_to(payload_path, staging_parent, Path::new(STAGED_HELPER_PATH), (0, 0))
+    }
+
+    /// [`extract`], staging the helper at `staged_helper` as `owner`'s.
+    pub(crate) fn extract_to(
+        payload_path: &Path,
+        staging_parent: &Path,
+        staged_helper: &Path,
+        owner: (u32, u32),
+    ) -> std::io::Result<ExtractedImages> {
         let staging_dir = staging_parent.join(STAGING_NAME);
         if staging_dir.exists() {
             std::fs::remove_dir_all(&staging_dir)?;
@@ -257,14 +264,14 @@ mod imp_macos {
         payload_archive::unpack_targz(payload_path, &staging_dir)?;
         let app = payload_archive::find_single_app(&staging_dir)?;
 
-        // Stage the helper as a sibling of the `.app` (the app swap deletes the
-        // staged `.app`, so a helper path inside it would vanish before its swap).
-        let helper = staging_dir.join(STAGED_HELPER_NAME);
-        std::fs::copy(app.join(HELPER_IN_APP), &helper)?;
+        // Staged outside the `.app`, whose swap deletes the staged tree, as a new file given to `owner` at 0755: only
+        // the unpacked binary's bytes reach what root runs, never its owner, mode or attributes.
+        let binary = read_vouched_file(&app.join(HELPER_IN_APP))?;
+        write_owned_file(staged_helper, &binary, 0o755, owner)?;
         Ok(ExtractedImages {
             staging_dir,
             app,
-            helper,
+            helper: staged_helper.to_path_buf(),
         })
     }
 }

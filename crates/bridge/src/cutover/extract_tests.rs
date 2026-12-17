@@ -152,11 +152,146 @@ fn extract_finds_app_and_stages_helper() {
     let dir = tempfile::tempdir().unwrap();
     let targz = dir.path().join("payload.tar.gz");
     write_app_targz(&targz);
+    let staged_helper = dir.path().join("PrivilegedHelperTools").join("com.hole.bridge.staged");
 
-    let images = imp_macos::extract(&targz, dir.path()).unwrap();
+    let images = imp_macos::extract_to(&targz, dir.path(), &staged_helper, staged_helper::me()).unwrap();
     assert!(images.app.ends_with("Hole.app"));
-    assert!(images.helper.exists());
+    assert_eq!(images.helper, staged_helper);
     assert_eq!(std::fs::read(&images.helper).unwrap(), b"MACHO");
+}
+
+/// What the update stages for root to run: a new file, given to the owner with mode 0755, whatever the archive's
+/// entry or an earlier stage left.
+#[cfg(target_os = "macos")]
+mod staged_helper {
+    use std::ffi::CString;
+    use std::fs;
+    use std::io;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
+
+    use super::imp_macos;
+
+    const HELPER_BYTES: &[u8] = b"the next hole binary";
+
+    pub(super) fn me() -> (u32, u32) {
+        // SAFETY: geteuid and getegid take no arguments and cannot fail.
+        unsafe { (libc::geteuid(), libc::getegid()) }
+    }
+
+    fn c_path(path: &Path) -> CString {
+        CString::new(path.as_os_str().as_bytes()).unwrap()
+    }
+
+    /// Gives `path` the quarantine mark a download carries.
+    fn quarantine(path: &Path) {
+        let name = CString::new("com.apple.quarantine").unwrap();
+        let value = b"0081;00000000;Safari;";
+        // SAFETY: both strings are NUL-terminated and `value` is valid for its length.
+        let rc = unsafe {
+            libc::setxattr(
+                c_path(path).as_ptr(),
+                name.as_ptr(),
+                value.as_ptr().cast(),
+                value.len(),
+                0,
+                0,
+            )
+        };
+        assert_eq!(rc, 0, "set the quarantine mark: {}", io::Error::last_os_error());
+    }
+
+    /// The length of the list of extended attribute names on `path`: 0 for none.
+    fn xattr_list_len(path: &Path) -> isize {
+        // SAFETY: a null buffer of size 0 asks only for the length.
+        let len = unsafe { libc::listxattr(c_path(path).as_ptr(), std::ptr::null_mut(), 0, libc::XATTR_NOFOLLOW) };
+        assert!(len >= 0, "list the attributes: {}", io::Error::last_os_error());
+        len
+    }
+
+    /// A payload under `root` whose `Hole.app` holds `entry` as its helper, made by `make(entry)`.
+    fn payload_with_helper(root: &Path, make: impl FnOnce(&Path)) -> PathBuf {
+        let app = root.join("built").join("Hole.app");
+        let macos = app.join("Contents").join("MacOS");
+        fs::create_dir_all(&macos).unwrap();
+        make(&macos.join("hole"));
+        let targz = root.join("payload.tar.gz");
+        payload_archive::pack_targz(&app, &targz).unwrap();
+        targz
+    }
+
+    /// A payload whose helper is writable by all, as a careless build leaves it.
+    fn payload_with_open_helper(root: &Path) -> PathBuf {
+        payload_with_helper(root, |helper| {
+            fs::write(helper, HELPER_BYTES).unwrap();
+            fs::set_permissions(helper, fs::Permissions::from_mode(0o777)).unwrap();
+        })
+    }
+
+    fn staged_helper_in(root: &Path) -> PathBuf {
+        root.join("PrivilegedHelperTools").join("com.hole.bridge.staged")
+    }
+
+    #[skuld::test]
+    fn the_staged_helper_is_0755_whatever_mode_the_archive_gives() {
+        let tmp = tempfile::tempdir().unwrap();
+        let targz = payload_with_open_helper(tmp.path());
+        let staged = staged_helper_in(tmp.path());
+
+        imp_macos::extract_to(&targz, &tmp.path().join("state"), &staged, me()).unwrap();
+
+        assert_eq!(fs::symlink_metadata(&staged).unwrap().mode() & 0o7777, 0o755);
+        assert_eq!(fs::read(&staged).unwrap(), HELPER_BYTES);
+    }
+
+    #[skuld::test]
+    fn a_helper_entry_that_is_a_link_is_not_staged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let secret = tmp.path().join("secret");
+        fs::write(&secret, b"not the payload's").unwrap();
+        let targz = payload_with_helper(tmp.path(), |helper| {
+            std::os::unix::fs::symlink(&secret, helper).unwrap()
+        });
+        let staged = staged_helper_in(tmp.path());
+
+        let err = imp_macos::extract_to(&targz, &tmp.path().join("state"), &staged, me()).unwrap_err();
+
+        assert!(util::dir::Refusal::from_error(&err).is_some(), "{err:?}");
+        assert!(!staged.exists(), "a helper was staged");
+    }
+
+    /// As root, on the elevated lane (the `TUN` label): only root can leave a staged helper someone else owns.
+    mod as_root {
+        use super::*;
+        use crate::test_support::skuld_fixtures::TUN;
+
+        /// A user that is not root.
+        const USER: u32 = 4242;
+
+        #[skuld::test(labels = [TUN], serial = TUN)]
+        fn root_owns_the_staged_helper_whoever_owned_what_was_there() {
+            assert_eq!(me().0, 0, "the elevated lane runs as root");
+            let tmp = tempfile::tempdir().unwrap();
+            let targz = payload_with_open_helper(tmp.path());
+            let staged = staged_helper_in(tmp.path());
+            // What an earlier stage left: a file the user owns, writable by all, with the quarantine mark.
+            fs::create_dir_all(staged.parent().unwrap()).unwrap();
+            fs::write(&staged, b"left by an earlier stage").unwrap();
+            fs::set_permissions(&staged, fs::Permissions::from_mode(0o777)).unwrap();
+            quarantine(&staged);
+            std::os::unix::fs::chown(&staged, Some(USER), Some(USER)).unwrap();
+
+            imp_macos::extract_to(&targz, &tmp.path().join("state"), &staged, (0, 0)).unwrap();
+
+            let meta = fs::symlink_metadata(&staged).unwrap();
+            assert_eq!((meta.uid(), meta.gid()), (0, 0));
+            assert_eq!(meta.mode() & 0o7777, 0o755);
+            assert_eq!(meta.nlink(), 1);
+            assert_eq!(xattr_list_len(&staged), 0, "the staged helper has extended attributes");
+            assert_eq!(fs::read(&staged).unwrap(), HELPER_BYTES);
+        }
+    }
 }
 
 // find_single_app's zero-AND-many error contract is unit-tested in

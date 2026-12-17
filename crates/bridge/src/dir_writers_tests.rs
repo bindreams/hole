@@ -2029,7 +2029,7 @@ const BY_NAME_ALLOWED: &[(&str, &str, usize, &str)] = &[
     (
         "crates/bridge/src/cutover/extract.rs",
         "std::fs::copy",
-        2,
+        1,
         "open owner question: the macOS update cutover stages and extracts by path in the state dir; on Windows, the install folder: %ProgramFiles%\\hole, which users cannot add names to, or wherever 0.7.1 or earlier installed it",
     ),
     (
@@ -2102,7 +2102,7 @@ const BY_NAME_ALLOWED: &[(&str, &str, usize, &str)] = &[
         "crates/bridge/src/platform/swap.rs",
         "std::fs::rename",
         1,
-        "open owner question: the macOS update cutover stages and extracts by path in the state dir (the swap moves the staged images out of it and removes what is left)",
+        "the swap of the staged helper onto the installed one, both in /Library/PrivilegedHelperTools, which only root can add names to",
     ),
     (
         "crates/bridge/src/platform/windows.rs",
