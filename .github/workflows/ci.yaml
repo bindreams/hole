@@ -363,8 +363,10 @@ jobs:
             --workspace-remap "${{ github.workspace }}" \
             -E 'package(stepstool) + package(dev-console) + package(xtask) + package(xtask-lib) + package(payload-archive) + package(util) + package(file-lock)'
 
-      - name: Upload git-subrepo traces (windows/arm64, #1156)
-        if: ${{ failure() && steps.test-tooling.outcome == 'failure' && matrix.os == 'windows' && matrix.arch == 'arm64' }}
+      - id: upload-subrepo-trace
+        name: Upload git-subrepo traces (windows/arm64, #1156)
+        if: ${{ !cancelled() && steps.test-tooling.outcome == 'failure' && matrix.os == 'windows' && matrix.arch == 'arm64' }}
+        timeout-minutes: 10
         uses: actions/upload-artifact@v7
         with:
           name: subrepo-trace-windows-arm64
