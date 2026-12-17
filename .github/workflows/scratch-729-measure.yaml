@@ -1,0 +1,28 @@
+# Scratch measurement for #729 (plan-729, Task 0): launchd PathState / SuccessfulExit / QueueDirectories and the
+# request folder's permissions. Nothing here builds Hole. Every check prints its raw output and the job goes on.
+#
+# Not for merging. `workflow_dispatch` needs the file on the default branch, so a push to this branch starts it.
+name: scratch-729-measure
+
+on:
+  push:
+    branches: [azhukova/729-measure]
+
+jobs:
+  measure:
+    # One job: the macOS runners are a shared pool.
+    name: measure (macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Items 1-3, item 5 load-time proxy
+        shell: bash
+        run: bash scratch/729/measure.sh 2>&1 | tee "$RUNNER_TEMP/measure-729.log"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: 729-measure-macos-latest
+          path: ${{ runner.temp }}/measure-*.log
