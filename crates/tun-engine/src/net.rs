@@ -6,7 +6,7 @@
 //! gateway discovery needs them but has no other device coupling.
 //!
 //! The `metric` submodule (Windows-only; see its module doc) sets
-//! `hole-tun`'s interface metric.
+//! `hole-tun`'s interface metric and reads an interface's MTU.
 
 use socket2::Socket;
 

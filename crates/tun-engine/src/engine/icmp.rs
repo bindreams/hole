@@ -56,7 +56,8 @@ pub enum IcmpAnswer {
     /// The destination's whole reply message. The engine sends it from the query's destination to its source, with
     /// the checksum recomputed, if it is the query kind's reply and carries its correlation; otherwise nothing.
     Reply { message: Vec<u8> },
-    /// Hole refuses the query; the engine answers with a Destination Unreachable.
+    /// Hole refuses the query; the engine answers from the TUN gateway of the query's family with the refusal's error
+    /// (`Refusal::codes`).
     Refused(Refusal),
     /// A router on the path answered with `error`; the engine sends it on from `from`, or nothing if `from` is not of
     /// the query's address family or names no single host (unspecified, loopback, multicast, a broadcast address).
@@ -74,6 +75,9 @@ pub enum Refusal {
     CannotCarry,
     /// No route reaches the destination.
     NoRoute,
+    /// The query must leave unfragmented and is larger than `mtu`, the upstream interface's MTU. IPv4 carries 16 bits
+    /// of it; a larger value is sent as 65535.
+    PacketTooBig { mtu: u32 },
 }
 
 /// An ICMP error a router on the path sent about a forwarded query.
@@ -230,8 +234,8 @@ impl IcmpAnswer {
         match self {
             IcmpAnswer::Reply { message } => build_reply(query_packet, &message),
             IcmpAnswer::Refused(refusal) => {
-                let (icmp_type, code) = refusal.codes(v6);
-                build_icmp_error(gateways.of_family(v6)?, query_packet, icmp_type, code, 0)
+                let (icmp_type, code, extra) = refusal.codes(v6);
+                build_icmp_error(gateways.of_family(v6)?, query_packet, icmp_type, code, extra)
             }
             IcmpAnswer::Relayed { from, error } => {
                 // RFC 1122 §3.2.1.3, RFC 4443 §2.2: no error comes from an address that names no single host.
@@ -266,29 +270,35 @@ impl IcmpGateways {
 }
 
 impl Refusal {
-    /// The ICMP (`v6 == false`) or ICMPv6 type and code this refusal is sent as.
-    pub(crate) fn codes(self, v6: bool) -> (u8, u8) {
+    /// The ICMP (`v6 == false`) or ICMPv6 type, code, and the header's four type-specific bytes this refusal is sent
+    /// as.
+    pub(crate) fn codes(self, v6: bool) -> (u8, u8, u32) {
         match self {
             Refusal::AdministrativelyProhibited => {
                 if v6 {
-                    (1, 1)
+                    (1, 1, 0)
                 } else {
-                    (3, 13)
+                    (3, 13, 0)
                 }
             }
             Refusal::CannotCarry => {
                 if v6 {
-                    (1, 0)
+                    (1, 0, 0)
                 } else {
-                    (3, 2)
+                    (3, 2, 0)
                 }
             }
             Refusal::NoRoute => {
                 if v6 {
-                    (1, 0)
+                    (1, 0, 0)
                 } else {
-                    (3, 0)
+                    (3, 0, 0)
                 }
+            }
+            Refusal::PacketTooBig { mtu } => {
+                let error = RemoteError::PacketTooBig { mtu };
+                // The offsets matter only to an error that points into the query.
+                error.codes(v6, 0, 0)
             }
         }
     }

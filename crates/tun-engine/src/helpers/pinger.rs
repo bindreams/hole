@@ -13,7 +13,7 @@ use tokio::sync::oneshot;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::engine::parse::ipv6_chain_of_prefix;
-use crate::engine::{Correlation, IcmpAnswer, IcmpQuery, QueryKind, RemoteError};
+use crate::engine::{Correlation, IcmpAnswer, IcmpQuery, QueryKind, Refusal, RemoteError};
 use crate::gateway::BypassUpstream;
 use crate::net::{bind_to_interface_v4, bind_to_interface_v6};
 
@@ -87,20 +87,24 @@ impl BypassPinger {
     }
 
     /// Sends `query` to its destination with its TTL and returns the remote's answer: its reply, or the error a router
-    /// on the path sent about it. [`IcmpAnswer::Silence`] when neither arrives within [`QUERY_FAILURE_BOUND`], when the
-    /// socket's send buffer is full, or when the router's error is one the host cannot be told. `Err` when the socket
-    /// cannot be opened or sent on, when it stops receiving, and when the cancel token fires ([`PingerError`]).
+    /// on the path sent about it. [`Refusal::PacketTooBig`] with the upstream interface's MTU when the query must
+    /// leave unfragmented and the kernel refuses it as larger than that. [`IcmpAnswer::Silence`] when no answer arrives
+    /// within [`QUERY_FAILURE_BOUND`], when the socket's send buffer is full, or when the router's error is one the
+    /// host cannot be told. `Err` when the socket cannot be opened or sent on, when the interface's MTU cannot be read,
+    /// when the socket stops receiving, and when the cancel token fires ([`PingerError`]).
     ///
     /// Precondition: `upstream` has an interface of `query.dst`'s family. The caller refuses a query it has none for.
     pub async fn forward(&self, query: &IcmpQuery) -> io::Result<IcmpAnswer> {
-        let Some(pending) = self.send(query)? else {
-            return Ok(IcmpAnswer::Silence);
-        };
-        pending.answer().await
+        match self.send(query)? {
+            SendOutcome::Sent(pending) => pending.answer().await,
+            SendOutcome::Answered(answer) => Ok(answer),
+        }
     }
 
-    /// Sends `query` before returning, and returns the wait for its answer; `None` if the send buffer is full.
-    pub(crate) fn send(&self, query: &IcmpQuery) -> io::Result<Option<Pending>> {
+    /// Sends `query` before returning, and returns the wait for its answer, or the answer when the send settles it:
+    /// [`IcmpAnswer::Silence`] if the send buffer is full, [`Refusal::PacketTooBig`] if the kernel refuses the query as
+    /// larger than the upstream interface's MTU.
+    pub(crate) fn send(&self, query: &IcmpQuery) -> io::Result<SendOutcome> {
         if self.cancel.is_cancelled() {
             return Err(io::Error::other(PingerError::Cancelled));
         }
@@ -119,12 +123,33 @@ impl BypassPinger {
             tag: registration.tag,
             answer: registration.answer,
         };
-        match raw.send(&registration.message, query) {
-            Ok(()) => Ok(Some(pending)),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
-            Err(e) => Err(e),
-        }
+        let Err(error) = raw.send(&registration.message, query) else {
+            return Ok(SendOutcome::Sent(pending));
+        };
+        Ok(SendOutcome::Answered(answer_unsent(error, raw.iface_index, v6)?))
     }
+}
+
+/// The answer to a query whose send on the interface at `iface_index` failed with `error`: [`IcmpAnswer::Silence`] if
+/// the send buffer is full, [`Refusal::PacketTooBig`] with the interface's MTU if the kernel refused the query as larger
+/// than that. Any other error, and a failure to read the MTU, is returned.
+fn answer_unsent(error: io::Error, iface_index: u32, v6: bool) -> io::Result<IcmpAnswer> {
+    if error.kind() == io::ErrorKind::WouldBlock {
+        return Ok(IcmpAnswer::Silence);
+    }
+    if error.raw_os_error() != Some(platform::EMSGSIZE) {
+        return Err(error);
+    }
+    let mtu = platform::interface_mtu(iface_index, v6)?;
+    Ok(IcmpAnswer::Refused(Refusal::PacketTooBig { mtu }))
+}
+
+/// What [`BypassPinger::send`] came to.
+pub(crate) enum SendOutcome {
+    /// The query left; its answer is awaited.
+    Sent(Pending),
+    /// The send settled the query without it leaving.
+    Answered(IcmpAnswer),
 }
 
 /// Registers `query` on the socket in `slot`, or, if there is none or its table is closed, on one from `open`, which
@@ -218,8 +243,9 @@ impl RawSocket {
     }
 
     /// Sends `message`, `query`'s message as it leaves, to `query`'s destination with its TTL and with fragmentation
-    /// refused when the query must leave unfragmented, without waiting: `WouldBlock` when the send buffer is full. An
-    /// error leaves the socket and its other queries as they were: it may be about the destination alone.
+    /// refused when the query must leave unfragmented, without waiting: `WouldBlock` when the send buffer is full,
+    /// `EMSGSIZE` when fragmentation is refused and the message is larger than the interface's MTU. An error leaves the
+    /// socket and its other queries as they were: it may be about the destination alone.
     fn send(&self, message: &[u8], query: &IcmpQuery) -> io::Result<()> {
         let socket = SockRef::from(&self.socket);
         let _sending = lock(&self.sending);

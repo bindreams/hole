@@ -1,6 +1,7 @@
 //! Give `hole-tun` the lowest interface metric, per address family, so
 //! Windows prefers whatever resolver Hole advertises over the physical
-//! adapter's (the negative half is `crate::dns_confine`).
+//! adapter's (the negative half is `crate::dns_confine`). Also reads an
+//! interface's MTU ([`interface_mtu`]) from the same interface row.
 //!
 //! The metric is set here rather than through `tun::Configuration::metric`:
 //! `tun` swallows `ERROR_NOT_FOUND` on the IPv6 call into a `log` record Hole
@@ -19,7 +20,7 @@ use std::io;
 use windows::Win32::Foundation::{ERROR_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::NetworkManagement::IpHelper::{GetIpInterfaceEntry, SetIpInterfaceEntry, MIB_IPINTERFACE_ROW};
 use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
-use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6};
+use windows::Win32::Networking::WinSock::{ADDRESS_FAMILY, AF_INET, AF_INET6};
 
 /// The metric `Dispatcher::new` requests for `hole-tun`, both families: the
 /// lowest value the OS accepts, not a tuned rank.
@@ -29,6 +30,15 @@ pub const TUNNEL_INTERFACE_METRIC: u32 = 1;
 pub enum Family {
     V4,
     V6,
+}
+
+impl Family {
+    fn address_family(self) -> ADDRESS_FAMILY {
+        match self {
+            Family::V4 => AF_INET,
+            Family::V6 => AF_INET6,
+        }
+    }
 }
 
 /// What [`set_interface_metric`] actually did. `NoInterfaceRow` is a value
@@ -60,12 +70,8 @@ fn classify_metric_status(status: u32) -> io::Result<MetricOutcome> {
 /// `GetIpInterfaceEntry` `ERROR_NOT_FOUND` short-circuits to
 /// `Ok(NoInterfaceRow)` without attempting the set.
 pub fn set_interface_metric(luid: u64, metric: u32, family: Family) -> io::Result<MetricOutcome> {
-    let af = match family {
-        Family::V4 => AF_INET,
-        Family::V6 => AF_INET6,
-    };
     let mut row = MIB_IPINTERFACE_ROW {
-        Family: af,
+        Family: family.address_family(),
         InterfaceLuid: NET_LUID_LH { Value: luid },
         ..Default::default()
     };
@@ -94,6 +100,22 @@ pub fn set_interface_metric(luid: u64, metric: u32, family: Family) -> io::Resul
     // `SetIpInterfaceEntry` requires.
     let rc = unsafe { SetIpInterfaceEntry(&mut row) };
     classify_metric_status(rc.0)
+}
+
+/// The IP MTU (`NlMtu`) of the interface at `index` for `family`.
+pub fn interface_mtu(index: u32, family: Family) -> io::Result<u32> {
+    // A zero LUID makes the lookup key the index.
+    let mut row = MIB_IPINTERFACE_ROW {
+        Family: family.address_family(),
+        InterfaceIndex: index,
+        ..Default::default()
+    };
+    // SAFETY: `row` is a live out-parameter with its lookup keys set.
+    let rc = unsafe { GetIpInterfaceEntry(&mut row) };
+    if rc != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(rc.0 as i32));
+    }
+    Ok(row.NlMtu)
 }
 
 #[cfg(test)]

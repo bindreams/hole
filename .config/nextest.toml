@@ -75,6 +75,12 @@ success-output = 'immediate-final'
 filter = 'test(/routing_global_net_state_/) + test(/^e2e_full_tunnel_bypass_rule_/)'
 success-output = 'immediate-final'
 
+# The path-MTU tests print whether the kernel refused a Don't Fragment query a router's Packet Too Big made too big, or
+# sent it; that line is the measurement.
+[[profile.default.overrides]]
+filter = 'test(/bypass_query_(v6_)?after_a_routers_packet_too_big_/)'
+success-output = 'immediate-final'
+
 # Every `cutover_global_net_state_` test waits on the real SCM state or the start-type lock with
 # no bound of its own, so a false premise never ends, and `terminate-after` turns the hang into a
 # failure that names the test. A test here takes seconds.

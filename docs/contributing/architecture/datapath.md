@@ -124,12 +124,13 @@ no name, so a domain rule never matches it. The [cascade](#the-cascade) then giv
 5.2.7.1](https://www.rfc-editor.org/rfc/rfc1812#section-5.2.7.1) for ICMP and
 [RFC 4443, section 3.1](https://www.rfc-editor.org/rfc/rfc4443#section-3.1) for ICMPv6:
 
-| Decision                                                          | Answer to an ICMP query (type/code)                                       | Answer to an ICMPv6 query (type/code)                                                     |
-| ----------------------------------------------------------------- | ------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------- |
-| `Block`                                                           | Destination Unreachable, Communication Administratively Prohibited (3/13) | Destination Unreachable, Communication with destination administratively prohibited (1/1) |
-| `Proxy`                                                           | Destination Unreachable, Protocol Unreachable (3/2)                       | Destination Unreachable, No route to destination (1/0)                                    |
-| `Bypass`, and the upstream has no interface of the query's family | Destination Unreachable, Net Unreachable (3/0)                            | Destination Unreachable, No route to destination (1/0)                                    |
-| `Bypass`                                                          | The destination's reply or a router's error, through `BypassPinger`       | The destination's reply or a router's error, through `BypassPinger`                       |
+| Decision                                                                                        | Answer to an ICMP query (type/code)                                                                                                             | Answer to an ICMPv6 query (type/code)                                                                                                     |
+| ----------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `Block`                                                                                         | Destination Unreachable, Communication Administratively Prohibited (3/13)                                                                       | Destination Unreachable, Communication with destination administratively prohibited (1/1)                                                 |
+| `Proxy`                                                                                         | Destination Unreachable, Protocol Unreachable (3/2)                                                                                             | Destination Unreachable, No route to destination (1/0)                                                                                    |
+| `Bypass`, and the upstream has no interface of the query's family                               | Destination Unreachable, Net Unreachable (3/0)                                                                                                  | Destination Unreachable, No route to destination (1/0)                                                                                    |
+| `Bypass`                                                                                        | The destination's reply or a router's error, through `BypassPinger`                                                                             | The destination's reply or a router's error, through `BypassPinger`                                                                       |
+| `Bypass`, and the query must leave unfragmented and is larger than the upstream interface's MTU | Destination Unreachable, Fragmentation Needed (3/4), carrying the upstream interface's MTU ([RFC 1191](https://www.rfc-editor.org/rfc/rfc1191)) | Packet Too Big (2/0), carrying the upstream interface's MTU ([RFC 4443, section 3.2](https://www.rfc-editor.org/rfc/rfc4443#section-3.2)) |
 
 A rule block is a refusal: Hole could carry the query and a rule says it will not, which is what Administratively
 Prohibited reports. A proxied query is an inability: no plugin carries ICMP, so the tunnel cannot. That is reported as
@@ -167,9 +168,8 @@ socket no ICMP error message, so `tracert`'s intermediate hops time out, and a h
 timeout ([#1468](https://github.com/bindreams/hole/issues/1468)).
 
 Nothing is written back for a bypassed query when no answer arrives within `QUERY_FAILURE_BOUND` (30 seconds), when the
-socket's send buffer is full, or when the pinger fails: a socket that cannot be opened or sent on (the kernel refuses
-a query with fragmentation refused that is larger than the upstream interface's MTU), a socket that stops
-receiving, every identifier in flight. A failure is logged as a warning through the drop log's window, `BlockLog`
+socket's send buffer is full, or when the pinger fails: a socket that cannot be opened or sent on, an upstream interface
+whose MTU cannot be read, a socket that stops receiving, every identifier in flight. A failure is logged as a warning through the drop log's window, `BlockLog`
 ({src}`crates/bridge/src/drop_sink/block_log.rs`): once a rule and destination are logged, no record of the same pair,
 an ICMP drop included, is logged for `SUPPRESS_DURATION` (1 second), while the pair is among the 1024 the log
 remembers, the most recently looked up. A query ended because the pinger is shutting down is logged at debug.

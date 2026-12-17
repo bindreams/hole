@@ -10,11 +10,20 @@ use windows::core::{GUID, PSTR};
 use windows::Win32::Networking::WinSock::{
     setsockopt, WSAGetLastError, WSAIoctl, CMSGHDR, IN6_PKTINFO, IN_PKTINFO, IPPROTO_IP, IPPROTO_IPV6, IPV6_DONTFRAG,
     IPV6_PKTINFO, IP_DONTFRAGMENT, IP_PKTINFO, LPFN_WSARECVMSG, LPWSAOVERLAPPED_COMPLETION_ROUTINE,
-    SIO_GET_EXTENSION_FUNCTION_POINTER, SOCKET, SOCKET_ERROR, WSABUF, WSAID_WSARECVMSG, WSAMSG,
+    SIO_GET_EXTENSION_FUNCTION_POINTER, SOCKET, SOCKET_ERROR, WSABUF, WSAEMSGSIZE, WSAID_WSARECVMSG, WSAMSG,
 };
 use windows::Win32::System::IO::OVERLAPPED;
 
 use super::Received;
+use crate::net::metric::{self, Family};
+
+/// The error a send refused as larger than the interface's MTU fails with.
+pub(super) const EMSGSIZE: i32 = WSAEMSGSIZE.0;
+
+/// The IP MTU of the interface at `iface_index`, for IPv6 if `v6`, else IPv4.
+pub(super) fn interface_mtu(iface_index: u32, v6: bool) -> io::Result<u32> {
+    metric::interface_mtu(iface_index, if v6 { Family::V6 } else { Family::V4 })
+}
 
 /// Binds `socket` to its family's unspecified address. It then receives, and the kernel picks each query's source for
 /// its destination on the interface `IP_UNICAST_IF` names, so an address change on it needs no new socket.

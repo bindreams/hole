@@ -15,6 +15,42 @@ pub(super) fn bind_local(socket: &Socket, v6: bool) -> io::Result<()> {
     Ok(())
 }
 
+/// The error a send refused as larger than the interface's MTU fails with.
+pub(super) const EMSGSIZE: i32 = libc::EMSGSIZE;
+
+/// The MTU of the interface at `iface_index`, from its link-layer entry in `getifaddrs`, for either family: `v6` is
+/// unused, and an IPv6 link MTU a router advertisement lowered is not read.
+pub(super) fn interface_mtu(iface_index: u32, v6: bool) -> io::Result<u32> {
+    let _ = v6;
+    let mut addrs: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: `addrs` is a live out-parameter; a successful call hands over a list freed below.
+    if unsafe { libc::getifaddrs(&mut addrs) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut mtu = None;
+    let mut at = addrs;
+    // SAFETY: walks the list `getifaddrs` returned, before freeing it. An `AF_LINK` entry's address is a `sockaddr_dl`
+    // and its data an `if_data`; each field is read unaligned.
+    unsafe {
+        while let Some(entry) = at.as_ref() {
+            at = entry.ifa_next;
+            let (addr, data) = (entry.ifa_addr.cast::<u8>(), entry.ifa_data.cast::<u8>());
+            if addr.is_null() || data.is_null() || i32::from((*entry.ifa_addr).sa_family) != libc::AF_LINK {
+                continue;
+            }
+            let index = std::ptr::read_unaligned(addr.add(offset_of!(libc::sockaddr_dl, sdl_index)).cast::<u16>());
+            if u32::from(index) == iface_index {
+                mtu = Some(std::ptr::read_unaligned(
+                    data.add(offset_of!(libc::if_data, ifi_mtu)).cast::<u32>(),
+                ));
+                break;
+            }
+        }
+        libc::freeifaddrs(addrs);
+    }
+    mtu.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no link-layer entry names the interface"))
+}
+
 /// XNU's `IPV6_DONTFRAG` (`netinet6/in6.h`), which `libc` does not define for Apple targets.
 pub(super) const IPV6_DONTFRAG: libc::c_int = 62;
 

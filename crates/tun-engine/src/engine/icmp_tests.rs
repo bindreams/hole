@@ -445,12 +445,19 @@ fn classify_never_panics_on_any_prefix() {
 
 #[skuld::test]
 fn refusal_codes_match_the_owner_table() {
-    assert_eq!(Refusal::AdministrativelyProhibited.codes(false), (3, 13));
-    assert_eq!(Refusal::AdministrativelyProhibited.codes(true), (1, 1));
-    assert_eq!(Refusal::CannotCarry.codes(false), (3, 2));
-    assert_eq!(Refusal::CannotCarry.codes(true), (1, 0));
-    assert_eq!(Refusal::NoRoute.codes(false), (3, 0));
-    assert_eq!(Refusal::NoRoute.codes(true), (1, 0));
+    let table = [
+        (Refusal::AdministrativelyProhibited, (3, 13, 0), (1, 1, 0)),
+        (Refusal::CannotCarry, (3, 2, 0), (1, 0, 0)),
+        (Refusal::NoRoute, (3, 0, 0), (1, 0, 0)),
+        // Fragmentation Needed (RFC 1191) and Packet Too Big (RFC 4443 §3.2), carrying the MTU.
+        (Refusal::PacketTooBig { mtu: 1400 }, (3, 4, 1400), (2, 0, 1400)),
+        // IPv4 carries 16 bits of the MTU.
+        (Refusal::PacketTooBig { mtu: 70000 }, (3, 4, 65535), (2, 0, 70000)),
+    ];
+    for (refusal, v4, v6) in table {
+        assert_eq!(refusal.codes(false), v4, "{refusal:?} over IPv4");
+        assert_eq!(refusal.codes(true), v6, "{refusal:?} over IPv6");
+    }
 }
 
 #[skuld::test]
@@ -847,17 +854,40 @@ fn gateways(v4: Option<&str>, v6: Option<&str>) -> IcmpGateways {
 #[skuld::test]
 fn a_refusal_comes_from_the_gateway_of_the_querys_family() {
     let both = gateways(Some(GATEWAY_V4), Some(GATEWAY_V6));
-    for (host, target, gateway, msg_type, code) in [
-        (HOST_V4, TARGET_V4, GATEWAY_V4, 3, 13),
-        (HOST_V6, TARGET_V6, GATEWAY_V6, 1, 1),
+    let too_big = Refusal::PacketTooBig { mtu: 1500 };
+    for (refusal, host, target, gateway, msg_type, code, rest) in [
+        (
+            Refusal::AdministrativelyProhibited,
+            HOST_V4,
+            TARGET_V4,
+            GATEWAY_V4,
+            3,
+            13,
+            [0; 4],
+        ),
+        (
+            Refusal::AdministrativelyProhibited,
+            HOST_V6,
+            TARGET_V6,
+            GATEWAY_V6,
+            1,
+            1,
+            [0; 4],
+        ),
+        (too_big, HOST_V4, TARGET_V4, GATEWAY_V4, 3, 4, [0, 0, 0x05, 0xdc]),
+        (too_big, HOST_V6, TARGET_V6, GATEWAY_V6, 2, 0, [0, 0, 0x05, 0xdc]),
     ] {
         let query = echo_request(ip(host), ip(target), 64, 1, 2, b"data");
-        let packet = IcmpAnswer::Refused(Refusal::AdministrativelyProhibited)
+        let packet = IcmpAnswer::Refused(refusal)
             .into_packet(&query, both, tun())
             .expect("a refusal with a gateway is written");
         let message = read(&packet);
-        assert_eq!((message.src, message.dst), (ip(gateway), ip(host)));
-        assert_eq!((message.msg_type, message.code), (msg_type, code));
+        assert_eq!((message.src, message.dst), (ip(gateway), ip(host)), "{refusal:?}");
+        assert_eq!(
+            (message.msg_type, message.code, message.rest),
+            (msg_type, code, rest),
+            "{refusal:?}"
+        );
     }
 }
 
