@@ -57,7 +57,34 @@ jobs:
             echo "worker $w: silent=$bad"
           }
           for w in 1 2 3 4; do worker $w & done; wait
-          ls "$root"/trace-* 2>/dev/null | head
+          ls "$root"/trace-* 2>/dev/null | head || true
+      - name: Native-parent loop under CPU load (as nextest spawns git)
+        shell: python
+        run: |
+          import os, subprocess, concurrent.futures as cf, multiprocessing as mp, platform, pathlib, shutil, sys
+          print("python", platform.machine(), sys.version)
+          root = pathlib.Path(os.environ["RUNNER_TEMP"]) / "n"; root.mkdir()
+          up = pathlib.Path(os.environ["RUNNER_TEMP"]) / "m" / "up"
+          burners = [subprocess.Popen(["python", "-c", "while True: pass"]) for _ in range(os.cpu_count())]
+          def g(cwd, *a):
+              return subprocess.run(["git", *a], cwd=cwd, capture_output=True, text=True)
+          def one(k):
+              d = root / f"d{k}"; d.mkdir()
+              g(d, "init", "-q"); (d / "R").write_text("r"); g(d, "add", "R"); g(d, "commit", "-qm", "i")
+              r = g(d, "subrepo", "clone", str(up), "vendor", "-b", "v1")
+              ok = (d / "vendor" / "a.txt").exists()
+              res = None
+              if r.returncode == 0 and not ok:
+                  res = f"SILENT k{k} out=[{r.stdout!r}] err=[{r.stderr!r}]"
+              elif r.returncode != 0:
+                  res = f"FAIL k{k} rc={r.returncode} err=[{r.stderr!r}]"
+              shutil.rmtree(d, ignore_errors=True)
+              return res
+          with cf.ThreadPoolExecutor(8) as ex:
+              results = list(ex.map(one, range(1200)))
+          for b in burners: b.kill()
+          bad = [r for r in results if r]
+          print("\n".join(bad)); print(f"native-parent: {len(bad)} bad of {len(results)}")
       - name: Upload traces
         if: always()
         uses: actions/upload-artifact@v7
