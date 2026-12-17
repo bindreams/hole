@@ -13,32 +13,41 @@ operating system's web view (WebView2 on Windows), and the app's own code behind
 is the exception: `beforeDevCommand` starts Vite's dev server and the window loads `devUrl` from it
 ([development](../development.md)).
 
-## One instance per session
+## One app per account
 
-The app is single-instance through `tauri-plugin-single-instance`, keyed on the `com.hole.app` identifier. A second
-launch forwards its argv and working directory to the running instance and exits. The running instance's callback
-(in `launch_gui`, {src}`crates/hole/src/main.rs`) reveals the dashboard, unless the forwarded argv asks for no dashboard,
-which is how a login-autostart entry that lands on a running instance stays quiet. The callback runs on a thread the
-plugin owns, so UI work goes through `AppHandle::run_on_main_thread`.
+Each account runs one app. The lock is Hole's own, the same on every platform ({src}`crates/hole/src/single_instance.rs`).
+The account's app folder, `hole/app` under the local data folder (`%LOCALAPPDATA%` on Windows,
+`~/Library/Application Support` on macOS), holds three names:
 
-The scope of the lock differs by platform, because the plugin implements it differently:
+- `instance.lock`, a [`file_lock::Exclusive`](file-lock.md#cross-process-locks) the running app holds for its whole life;
+- `launch.lock`, the launch gate, which every launch holds while it decides;
+- `instance.sock`, an AF_UNIX socket on which the running app takes later launches' argv.
 
-| Platform | Lock                                                          | Scope                                                            |
-| -------- | ------------------------------------------------------------- | ---------------------------------------------------------------- |
-| Windows  | a named mutex from `CreateMutexW`, without a `Global\` prefix | per session: each RDP or fast-user-switch user has their own app |
-| macOS    | an AF_UNIX listener under `/tmp`, named from the identifier   | machine-wide                                                     |
+A launch takes the gate, then tries the instance lock. If it gets the lock, it removes a stale socket from a crashed
+copy, binds and listens, and only then drops the gate: only the lock holder ever replaces the socket, and a launch that
+finds the lock held always finds a listener. Otherwise it forwards its argv and waits for a one-byte ack. The running
+app's callback (in `launch_gui`, {src}`crates/hole/src/main.rs`) reveals the dashboard, unless the forwarded argv asks
+for no dashboard, which is how a login-autostart entry that lands on a running app stays quiet. The callback runs on
+the single-instance thread, so UI work goes through `AppHandle::run_on_main_thread`, and the ack is written after it.
 
-Two things follow from where the plugin is registered.
+A forward that fails or gets no ack means the running app is exiting, since it listens until its process ends. The
+launch, still holding the gate, waits for the instance lock and becomes the app. A forward sent before the running app
+starts serving waits in the socket's backlog. No step waits on a clock.
 
-- It is registered **inside `launch_gui`**, as the first plugin, so a duplicate launch exits before any other plugin does
+Two accounts each have their own folder, so each runs its own app, on every platform. A socket path must fit
+`sun_path` (103 bytes on macOS): a home folder longer than 52 bytes leaves the launch running without the guarantee,
+logged at warn. So does any other error taking the locks or binding.
+
+Two things follow from where the claim runs.
+
+- It runs **first in `launch_gui`**, before logging and before any plugin, so a duplicate launch exits before any
   startup work. Every command-line subcommand goes to `cli::dispatch` instead and never reaches it: `hole bridge status`
   runs beside a running app.
-- A process that must take over from a running app cannot just start: it would lose the lock to the old one and
-  forward-and-exit. [The version handoff](#the-bridge-and-the-app-agree-on-a-version) below does the take-over with an
-  explicit exit-wait.
+- A process that must take over from a running app cannot just start: it would find the lock held and
+  forward-and-exit. [The version handoff](#the-bridge-and-the-app-agree-on-a-version) below does the take-over.
 
 On macOS, opening the bundle again while the app runs (from Finder, Launchpad or Spotlight) launches no new process, so
-single-instance never fires; the app handles the `Reopen` run event instead and reveals the dashboard.
+no claim runs; the app handles the `Reopen` run event instead and reveals the dashboard.
 
 ## The tray menu has one commit point
 
@@ -108,10 +117,11 @@ contract has no version negotiation.
    | The file is the one running, bridge still differs | `Reinstall`: show a dialog that carries no path      |
    | The file is absent                                | `Transient`: the swap is mid-flight, try again later |
 
-The relaunch ({src}`crates/hole/src/relaunch.rs`) is an exit-wait handoff: the old app spawns the new image with
-`HOLE_AWAIT_EXIT_PID` set and blocks on a `READY` line. The successor reads the old process's identity while that process
-is provably alive, prints `READY`, and waits for it to exit. Only then does it launch normally, which wins the
-single-instance lock. Reading the identity before `READY`, plus the start token inside it, is what closes the window in
+The relaunch ({src}`crates/hole/src/relaunch.rs`) is an exit-wait handoff: the old app takes the launch gate, spawns
+the new image with `HOLE_AWAIT_EXIT_PID` set and blocks on a `READY` line. The successor reads the old process's
+identity while that process is provably alive, prints `READY`, and waits for it to exit. Only then does it claim the
+app folder, which finds the instance lock free, or forwards to a launch that won it. The gate is released only when
+the old process ends, so a launch in between waits instead of forwarding to a copy about to exit. Reading the identity before `READY`, plus the start token inside it, is what closes the window in
 which a process id could be reused. `relaunch.rs` has no platform `#[cfg]` (only `#[cfg(test)]`), and the policy and wiring are table-tested.
 
 Self-heal is **inert** until an update produces a mismatch, and off for development and snapshot builds, which are built

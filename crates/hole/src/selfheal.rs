@@ -156,7 +156,18 @@ impl SelfHealOs for ProdOs {
             .state::<hole::dashboard::DashboardWindow>()
             .current_label()
             .is_some();
-        crate::relaunch::spawn_successor(&self.exe, show_dashboard)
+        // A launch during the handoff waits for the successor instead of forwarding to us. Held until this
+        // process ends, or dropped if the spawn fails.
+        let gate = crate::single_instance::hold_launches(&hole_common::paths::default_app_dir());
+        if let Err(e) = &gate {
+            tracing::warn!(
+                error = e as &dyn std::error::Error,
+                "self-heal: could not hold the launch gate"
+            );
+        }
+        crate::relaunch::spawn_successor(&self.exe, show_dashboard)?;
+        std::mem::forget(gate);
+        Ok(())
     }
     fn show_reinstall_dialog(&mut self) {
         show_reinstall_dialog(&self.app);

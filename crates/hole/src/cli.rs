@@ -326,7 +326,7 @@ pub(crate) fn resolve_show_dashboard(flag_present: bool, flag_value: bool, env_s
 }
 
 /// Resolve whether a duplicate launch asked for the dashboard, from the argv
-/// `tauri-plugin-single-instance` forwarded (including `argv[0]`).
+/// [`hole::single_instance`] forwarded (including `argv[0]`).
 ///
 /// Reuses the real parser so last-wins resolution lives in one place. A parse
 /// failure should not happen — the forwarding process parsed the same argv

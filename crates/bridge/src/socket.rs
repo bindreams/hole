@@ -290,6 +290,40 @@ pub async fn connect(path: &Path) -> io::Result<LocalStream> {
     LocalStream::connect(path).await
 }
 
+// Blocking ============================================================================================================
+
+/// An AF_UNIX path that fits the platform's `sun_path`, for blocking sockets on every platform: for code that runs
+/// before any async runtime exists. The sockets are not inherited by child processes.
+pub struct Address {
+    path: std::path::PathBuf,
+    addr: socket2::SockAddr,
+}
+
+impl Address {
+    /// `InvalidInput` when `path` does not fit `sun_path` (103 bytes on macOS, 107 on Windows).
+    pub fn new(path: &Path) -> io::Result<Self> {
+        Ok(Self {
+            path: path.to_path_buf(),
+            addr: socket2::SockAddr::unix(path)?,
+        })
+    }
+
+    /// Makes the folder if missing, frees the name (a stale socket is removed), binds and listens.
+    pub fn bind(&self) -> io::Result<socket2::Socket> {
+        make_room(&self.path)?;
+        let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+        socket.bind(&self.addr)?;
+        socket.listen(128)?;
+        Ok(socket)
+    }
+
+    pub fn connect(&self) -> io::Result<socket2::Socket> {
+        let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
+        socket.connect(&self.addr)?;
+        Ok(socket)
+    }
+}
+
 #[cfg(test)]
 #[path = "socket_tests.rs"]
 mod socket_tests;

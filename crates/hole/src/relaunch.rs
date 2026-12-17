@@ -1,12 +1,15 @@
 //! Cross-platform exit-wait relaunch.
 //!
 //! When the GUI must replace itself with a new on-disk image (self-heal, or
-//! post-update), it can't just spawn-and-exit: the new instance would lose the
-//! `com.hole.app` single-instance lock to the still-running old one and
-//! silently forward-and-exit. Instead the old GUI spawns the new image with
-//! [`spawn_successor`] and blocks on a `READY` line; the new image's
-//! [`await_predecessor`] prints it and then waits for the old process to exit,
-//! after which a normal launch wins the now-free lock.
+//! post-update), it can't just spawn-and-exit: the new instance would find the
+//! old one still holding the account's instance lock and forward-and-exit
+//! ([`crate::single_instance`]). Instead the old GUI holds the launch gate and
+//! spawns the new image with [`spawn_successor`], blocking on a `READY` line;
+//! the new image's [`await_predecessor`] prints it and then waits for the old
+//! process to exit, after which its claim finds the instance lock free, or
+//! forwards to a launch that won it. The gate, released only when the old
+//! process ends, keeps any launch in between from forwarding to it. The exit
+//! wait is what a predecessor from before the instance lock existed offers.
 //!
 //! The successor reads the predecessor's identity — pid plus the kernel's start
 //! token — while the predecessor is provably alive, because the predecessor
@@ -16,8 +19,8 @@
 //! gap. The window is closed by that ordering plus the token, not by cosca
 //! alone — `wait` takes an identity as input and cannot manufacture one.
 //!
-//! `READY` also sequences the single-instance lock handoff and proves the
-//! successor viable before the predecessor commits to exiting.
+//! `READY` also proves the successor viable before the predecessor commits to
+//! exiting.
 //!
 //! Nothing here may log through `tracing` or `log`: this runs before the
 //! subscriber exists, and stdout carries the handshake.

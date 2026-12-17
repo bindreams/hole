@@ -88,15 +88,24 @@ fn launch_gui(show_dashboard: bool) {
     // BEFORE logging redirects stdout into the (lossy) log relay: if we were
     // relaunched to take over a stale predecessor (version self-heal, or
     // post-update), signal READY over the inherited stdout pipe and wait for
-    // the predecessor to exit, so the single-instance plugin acquires the
-    // `com.hole.app` lock uncontested. Routing READY through the relay could
-    // drop it and hang the handshake, so it must happen pre-`logging::init`.
-    // No-op (returns immediately) for an ordinary launch — the env marker is
-    // unset, so no console/stdout is touched. No subscriber yet, so report a
-    // (rare) failure to stderr.
+    // the predecessor to exit. Routing READY through the relay could drop it
+    // and hang the handshake, so it must happen pre-`logging::init`. No-op
+    // (returns immediately) for an ordinary launch — the env marker is unset,
+    // so no console/stdout is touched. No subscriber yet, so report a (rare)
+    // failure to stderr.
     if let Err(e) = hole::relaunch::await_predecessor() {
         eprintln!("hole: await_predecessor failed; launching anyway: {e}");
     }
+
+    // One app per account, decided before any startup work: a duplicate launch
+    // forwards its argv and exits here, before it touches the log folder.
+    let argv: Vec<String> = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
+    let claim = hole::single_instance::claim(&hole_common::paths::default_app_dir(), &argv);
+    let (instance, unguarded) = match claim {
+        hole::single_instance::ClaimOutcome::Owner(instance) => (Some(instance), None),
+        hole::single_instance::ClaimOutcome::Forwarded => return,
+        hole::single_instance::ClaimOutcome::Unguarded(e) => (None, Some(e)),
+    };
 
     // Determine paths
     let config_dir = dirs::config_dir().expect("no config directory found").join("hole");
@@ -104,6 +113,12 @@ fn launch_gui(show_dashboard: bool) {
     let log_dir = hole_common::logging::resolve_log_dir(None);
 
     let _log_guard = logging::init(&log_dir);
+    if let Some(e) = unguarded {
+        tracing::warn!(
+            error = &e as &dyn std::error::Error,
+            "single-instance: the app folder is unusable; running without the one-app-per-account guarantee"
+        );
+    }
 
     // Native-crash observability: report any crash
     // marker a previously-crashed GUI/foreground-bridge left in this dir.
@@ -116,32 +131,6 @@ fn launch_gui(show_dashboard: bool) {
     hole::selfheal::init_startup();
 
     tauri::Builder::default()
-        // `tauri-plugin-single-instance` must be registered first per
-        // upstream guidance: the duplicate-instance process exits during
-        // this plugin's init, so any plugin registered earlier would do
-        // startup work in vain (and `tauri-plugin-autostart::init` touches
-        // the Windows registry / macOS LaunchAgent plist, which would race
-        // against the live first instance). The callback fires on a
-        // plugin-owned thread; `WebviewWindowBuilder::build` and Cocoa UI
-        // work require the main thread, so dispatch via
-        // `run_on_main_thread`. `argv` decides whether to reveal: an autostart
-        // entry landing on a running instance forwards `--no-show-dashboard` and
-        // must stay quiet, while any other launch is a user asking for the UI.
-        // `cwd` is irrelevant.
-        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
-            if !cli::show_dashboard_from_argv(&args) {
-                return;
-            }
-            let handle = app.clone();
-            if let Err(e) = app.run_on_main_thread(move || {
-                tray::open_settings_window(&handle);
-            }) {
-                tracing::warn!(
-                    error = &e as &dyn std::error::Error,
-                    "single-instance: failed to dispatch to main thread"
-                );
-            }
-        }))
         // On macOS the builder's default launcher is a LaunchAgent.
         .plugin(
             tauri_plugin_autostart::Builder::new()
@@ -184,6 +173,25 @@ fn launch_gui(show_dashboard: bool) {
         .menu(window_menu::build)
         .on_menu_event(window_menu::handle_event)
         .setup(move |app| {
+            // The forwards that waited in the backlog are served from here on. The
+            // callback runs on the single-instance thread; window work needs the main
+            // thread. `argv` decides whether to reveal: an autostart entry landing on a
+            // running app forwards `--no-show-dashboard` and must stay quiet.
+            if let Some(instance) = instance {
+                let handle = app.handle().clone();
+                instance.serve(move |args| {
+                    if !cli::show_dashboard_from_argv(&args) {
+                        return;
+                    }
+                    let app = handle.clone();
+                    if let Err(e) = handle.run_on_main_thread(move || tray::open_settings_window(&app)) {
+                        tracing::warn!(
+                            error = &e as &dyn std::error::Error,
+                            "single-instance: failed to dispatch to main thread"
+                        );
+                    }
+                });
+            }
             // Manage shared state here (instead of pre-`.setup()`) so that
             // `AppState` has access to a real `tauri::AppHandle` for emitting
             // events from commands like `test_server`.

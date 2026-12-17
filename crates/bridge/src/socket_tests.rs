@@ -199,3 +199,31 @@ fn socket_created_with_restrictive_dacl() {
 
     let _ = std::fs::remove_file(&path);
 }
+
+// Blocking address ----------------------------------------------------------------------------------------------------
+
+#[skuld::test]
+fn a_blocking_listener_replaces_a_stale_name_and_accepts() {
+    use std::io::{Read, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.sock");
+    std::fs::write(&path, "stale").unwrap();
+
+    let address = Address::new(&path).unwrap();
+    let listener = address.bind().unwrap();
+    let mut client = address.connect().unwrap();
+    client.write_all(b"hi").unwrap();
+    let (mut server, _) = listener.accept().unwrap();
+    let mut buf = [0u8; 2];
+    server.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"hi");
+}
+
+#[skuld::test]
+fn an_address_longer_than_sun_path_is_refused() {
+    let path = std::env::temp_dir().join("x".repeat(200));
+    let err = Address::new(&path)
+        .err()
+        .expect("200 bytes do not fit any platform's sun_path");
+    assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+}
