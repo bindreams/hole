@@ -66,7 +66,10 @@ The menu renders the runtime truth, never persisted config:
   said: a request that was never sent, or a reply the app cannot use, changes nothing. The state is a `BridgeState`
   ({src}`crates/hole/src/bridge_state.rs`): the bridge answered, and its proxy runs or not; it refused this account's
   connection; or it could not be reached, and the service manager is asked at that moment what state the service is
-  in. The status line, the tooltip and the dashboard name each of these.
+  in. That question is asked after the client lock is released, so other requests do not wait for it, and its answer
+  is committed only if no later exchange has finished meanwhile. A pooled connection the bridge closed while it sat
+  idle (a restart) is no news of the bridge: the request goes once over a fresh connection. The status line, the
+  tooltip and the dashboard name each of these.
 - **Direction**, Connecting or Disconnecting, comes from the in-flight `TransitionSlot`. It admits one transition at a
   time, so a Cancel is never overtaken by a second Start queued behind the bridge lock.
 - Status and connect text are baked into the menu when it is built.
