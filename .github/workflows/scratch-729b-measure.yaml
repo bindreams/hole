@@ -1,0 +1,30 @@
+# Scratch measurement for #729 (plan-729-r2, Task 0b): launchd Sockets with SockPathGroup, socket activation on
+# exit, LOCAL_PEERPID + NOTE_EXIT as a member, Sockets with PathState/SuccessfulExit. Nothing here builds Hole.
+# Every check prints its raw output and the job goes on.
+#
+# Not for merging. `workflow_dispatch` needs the file on the default branch, so a push to this branch starts it.
+name: scratch-729b-measure
+
+on:
+  push:
+    branches: [azhukova/729-measure]
+    paths: [scratch/729b/**, .github/workflows/scratch-729b-measure.yaml]
+
+jobs:
+  measure:
+    # One job: the macOS runners are a shared pool.
+    name: measure (macos-latest)
+    runs-on: macos-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Items 1-4
+        shell: bash
+        run: bash scratch/729b/measure.sh 2>&1 | tee "$RUNNER_TEMP/measure-729b.log"
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: 729b-measure-macos-latest
+          path: ${{ runner.temp }}/measure-*.log

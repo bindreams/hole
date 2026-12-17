@@ -7,6 +7,7 @@ name: scratch-729-measure
 on:
   push:
     branches: [azhukova/729-measure]
+    paths: [scratch/729/**]
 
 jobs:
   measure:
