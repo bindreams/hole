@@ -14,6 +14,7 @@ import (
 	"github.com/miekg/dns"
 
 	"github.com/v2fly/v2ray-core/v5/common/log"
+	"github.com/v2fly/v2ray-core/v5/common/net"
 )
 
 // An empty (zero-length) DoH ECH record is "unobtainable", not a usable config:
@@ -73,7 +74,7 @@ func TestPrefetchECHFillsCache(t *testing.T) {
 	ech := []byte{0x0a}
 	doh := newFakeDoH(t, false, positiveReply(domain, 60, ech))
 
-	if err := PrefetchECH(&Config{ServerName: domain, Ech_DOHserver: doh.url}); err != nil {
+	if err := PrefetchECH(&Config{ServerName: domain, Ech_DOHserver: doh.url}, net.DomainAddress("destination.example")); err != nil {
 		t.Fatalf("PrefetchECH() error = %v", err)
 	}
 	if rec, found := cachedEntry(domain); !found || string(rec.record) != string(ech) {
@@ -89,7 +90,7 @@ func TestPrefetchECHAlwaysRefusesNegativeAnswer(t *testing.T) {
 		cleanCache(t, domain)
 		doh := newFakeDoH(t, false, nodataReply(300))
 
-		err := PrefetchECH(&Config{ServerName: domain, Ech_DOHserver: doh.url, RequireEch: requireEch})
+		err := PrefetchECH(&Config{ServerName: domain, Ech_DOHserver: doh.url, RequireEch: requireEch}, net.DomainAddress("destination.example"))
 		if requireEch && err == nil {
 			t.Fatal("ech=always: PrefetchECH() must fail on a negative answer")
 		}
@@ -106,7 +107,7 @@ func TestPrefetchECHLeavesNoIdleConnection(t *testing.T) {
 	cleanCache(t, domain)
 	doh := newFakeDoH(t, false, positiveReply(domain, 60, []byte{0x0b}))
 
-	if err := PrefetchECH(&Config{ServerName: domain, Ech_DOHserver: doh.url}); err != nil {
+	if err := PrefetchECH(&Config{ServerName: domain, Ech_DOHserver: doh.url}, net.DomainAddress("destination.example")); err != nil {
 		t.Fatalf("PrefetchECH() error = %v", err)
 	}
 	if _, err := dohQuery(dohClient, doh.url, domain); err != nil {
@@ -122,7 +123,7 @@ func TestPrefetchECHLeavesNoIdleConnection(t *testing.T) {
 func TestPrefetchECHAlwaysRefusesIPServerName(t *testing.T) {
 	doh := newFakeDoH(t, false, positiveReply("127.0.0.1", 60, []byte{0x0e}))
 
-	if err := PrefetchECH(&Config{ServerName: "127.0.0.1", Ech_DOHserver: doh.url, RequireEch: true}); err == nil {
+	if err := PrefetchECH(&Config{ServerName: "127.0.0.1", Ech_DOHserver: doh.url, RequireEch: true}, net.DomainAddress("destination.example")); err == nil {
 		t.Fatal("ech=always: PrefetchECH() must fail without a domain to look up")
 	}
 	if got := doh.requests.Load(); got != 0 {
@@ -136,7 +137,7 @@ func TestPrefetchECHAlwaysRefusalNamesTheLookupName(t *testing.T) {
 	doh := newFakeDoH(t, false, positiveReply("127.0.0.1", 60, []byte{0x0e}))
 
 	c := &Config{ServerName: "server.example", EchQueryDomain: "127.0.0.1", Ech_DOHserver: doh.url, RequireEch: true}
-	err := PrefetchECH(c)
+	err := PrefetchECH(c, net.DomainAddress("destination.example"))
 	if err == nil {
 		t.Fatal("ech=always: PrefetchECH() must fail without a domain to look up")
 	}
@@ -177,7 +178,7 @@ func TestPrefetchECHAlwaysConfigErrorIsOnlyANonDomainName(t *testing.T) {
 				EchQueryDomain: c.echQueryDomain,
 				Ech_DOHserver:  c.doh(t),
 				RequireEch:     true,
-			})
+			}, net.DomainAddress("destination.example"))
 			if err == nil {
 				t.Fatal("ech=always: PrefetchECH() must fail")
 			}
@@ -194,13 +195,11 @@ func TestPrefetchECHNoopWithoutDoHOrDomain(t *testing.T) {
 		"static config":  {ServerName: "noop.example", Ech_DOHserver: doh.url, EchConfig: []byte{0x0d}},
 		"IP server name": {ServerName: "127.0.0.1", Ech_DOHserver: doh.url},
 		"no DoH":         {ServerName: "noop.example"},
-		// Each dial takes the name from its destination.
-		"no server name, ech=always": {Ech_DOHserver: doh.url, RequireEch: true},
 	}
 	for desc, c := range cases {
 		t.Run(desc, func(t *testing.T) {
 			cleanCache(t, "noop.example")
-			if err := PrefetchECH(c); err != nil {
+			if err := PrefetchECH(c, net.DomainAddress("destination.example")); err != nil {
 				t.Fatalf("PrefetchECH() error = %v", err)
 			}
 			if _, found := cachedEntry("noop.example"); found {
@@ -269,6 +268,56 @@ func TestGetTLSConfigLogsMissingECHAtErrorOnlyWhenItIsAFailure(t *testing.T) {
 			}
 			if debugs != c.wantDebugs {
 				t.Errorf("'publishes no ECH config' Debug lines = %d, want %d; log: %q", debugs, c.wantDebugs, sink.all())
+			}
+		})
+	}
+}
+
+// With no server name, each dial takes it from the server address, so that is the
+// name the first lookup is made for; ech=always against an address that is not a
+// domain could never dial, and is refused before any request.
+func TestPrefetchECHWithoutServerNameUsesTheServerAddress(t *testing.T) {
+	cases := []struct {
+		desc       string
+		config     *Config
+		server     net.Address
+		wantLookup string // the domain looked up, "" for none
+		wantErr    error
+	}{
+		{"domain address", &Config{}, net.DomainAddress("server-address.example"), "server-address.example", nil},
+		{"domain address, ech=always", &Config{RequireEch: true}, net.DomainAddress("server-address.example"), "server-address.example", nil},
+		{"configured name wins", &Config{ServerName: "configured.example"}, net.DomainAddress("server-address.example"), "configured.example", nil},
+		{"query domain wins", &Config{EchQueryDomain: "query.example"}, net.DomainAddress("server-address.example"), "query.example", nil},
+		{"IP address, ech=auto", &Config{}, net.ParseAddress("192.0.2.1"), "", nil},
+		{"IP address, ech=always", &Config{RequireEch: true}, net.ParseAddress("192.0.2.1"), "", ErrECHLookupNameNotADomain},
+		{"IPv6 address, ech=always", &Config{RequireEch: true}, net.ParseAddress("2001:db8::1"), "", ErrECHLookupNameNotADomain},
+	}
+	for _, c := range cases {
+		t.Run(c.desc, func(t *testing.T) {
+			for _, domain := range []string{"server-address.example", "configured.example", "query.example"} {
+				cleanCache(t, domain)
+			}
+			ech := []byte{0x0f}
+			doh := newFakeDoH(t, false, func(q *dns.Msg) *dns.Msg {
+				return &dns.Msg{Answer: []dns.RR{httpsRR(strings.TrimSuffix(q.Question[0].Name, "."), 60, 1, ech)}}
+			})
+			c.config.Ech_DOHserver = doh.url
+
+			err := PrefetchECH(c.config, c.server)
+			if !errors.Is(err, c.wantErr) {
+				t.Fatalf("PrefetchECH() error = %v, want %v", err, c.wantErr)
+			}
+			wantRequests := int32(0)
+			if c.wantLookup != "" {
+				wantRequests = 1
+			}
+			if got := doh.requests.Load(); got != wantRequests {
+				t.Fatalf("DoH requests = %d, want %d", got, wantRequests)
+			}
+			if c.wantLookup != "" {
+				if rec, found := cachedEntry(c.wantLookup); !found || string(rec.record) != string(ech) {
+					t.Fatalf("entry for %s = %+v (found %v), want config %x", c.wantLookup, rec, found, ech)
+				}
 			}
 		})
 	}

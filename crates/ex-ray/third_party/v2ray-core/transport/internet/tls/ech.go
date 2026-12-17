@@ -74,21 +74,21 @@ func ApplyECH(c *Config, config *tls.Config) error {
 
 // ErrECHLookupNameNotADomain is PrefetchECH's error under ech=always when the
 // configured lookup name is not a domain: a config error, unlike a failed lookup.
-var ErrECHLookupNameNotADomain = errors.New("the ECH lookup name (the ECH query domain, else the server name) is not a domain, so ech=always cannot look up an ECH config")
+var ErrECHLookupNameNotADomain = errors.New("the ECH lookup name (the ECH query domain, else the server name, else the server address) is not a domain, so ech=always cannot look up an ECH config")
 
 // PrefetchECH makes the first ECH lookup for c, the only one a dial waits on, so
 // it runs before the tunnel's routes exist. Under ech=always an answer with no
 // config is an error too, as is a configured name that is not a domain
-// (ErrECHLookupNameNotADomain): no dial could succeed. A no-op unless c looks up
-// ECH over DoH for a domain.
-func PrefetchECH(c *Config) error {
+// (ErrECHLookupNameNotADomain): no dial could succeed. server is the address
+// every dial goes to, which names the lookup when c has no server name. A no-op
+// unless c looks up ECH over DoH for a domain.
+func PrefetchECH(c *Config, server net.Address) error {
 	if len(c.EchConfig) > 0 || c.Ech_DOHserver == "" {
 		return nil
 	}
-	domain := echCacheDomain(c.EchQueryDomain, c.parseServerName())
+	domain := echCacheDomain(c.EchQueryDomain, c.dialServerName(net.Destination{Address: server}))
 	if domain == "" {
-		// With no name configured, each dial takes it from its destination, unknown here.
-		if c.RequireEch && (c.EchQueryDomain != "" || c.parseServerName() != "") {
+		if c.RequireEch {
 			return ErrECHLookupNameNotADomain
 		}
 		return nil

@@ -101,7 +101,7 @@ func TestMainHelperProcess(_ *testing.T) {
 const runExRaySubprocessTimeout = 30 * time.Second
 
 // runExRaySubprocess re-execs the test binary as a fresh ex-ray process with env
-// set, and returns the parsed hello event, the parsed terminal sitrep event
+// set and args as its command-line flags, and returns the parsed hello event, the parsed terminal sitrep event
 // (whichever of ready, bind_conflict or fatal follows hello), and the exit code.
 //
 // Exactly one terminal event follows hello (crates/garter/SITREP.md, "Event
@@ -111,12 +111,12 @@ const runExRaySubprocessTimeout = 30 * time.Second
 // a message instead of waiting for go test's package timeout. After a `ready`
 // the child is killed, since main then exits only on SIGINT or SIGTERM, and the
 // exit code is -1.
-func runExRaySubprocess(t *testing.T, env map[string]string) (hello, terminal map[string]any, exitCode int) {
+func runExRaySubprocess(t *testing.T, env map[string]string, args ...string) (hello, terminal map[string]any, exitCode int) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), runExRaySubprocessTimeout)
 	defer cancel()
 	//nolint:gosec // G204: re-execs this very test binary (os.Args[0]) with a fixed -test.run; no external input reaches Command.
-	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestMainHelperProcess$")
+	cmd := exec.CommandContext(ctx, os.Args[0], append([]string{"-test.run=^TestMainHelperProcess$"}, args...)...)
 	cmd.Env = append(os.Environ(), exRayHelperProcessEnv+"=1")
 	for k, v := range env {
 		cmd.Env = append(cmd.Env, k+"="+v)
@@ -589,25 +589,36 @@ func TestListenAddrFatalDetailKeepsTheReason(t *testing.T) {
 // server name; under ech=auto ex-ray reports ready and dials without ECH. Only a
 // lookup name that is not a domain is a config error (23); a failed lookup exits 1.
 func TestStartupECHLookupIsFatalOnlyUnderAlways(t *testing.T) {
+	// An empty host leaves ex-ray no server name, so each dial takes it from the
+	// server address (remote); the SIP003 host option cannot be empty, so it is
+	// the -host flag.
+	const noDomainDetail = "ech=always needs the server name (host), or the server address when there is none, to be a domain"
 	cases := []struct {
-		desc, ech, host, want, wantDetail string
-		wantExit                          int
+		desc, ech, host, remote, want, wantDetail string
+		wantExit                                  int
 	}{
-		{"always, unreachable resolver", "always", "example.com", "fatal", "could not obtain the ECH config required by ech=always", 1},
-		{"always, host not a domain", "always", "127.0.0.1", "fatal", "ech=always needs the server name (host) to be a domain", 23},
-		{"auto, unreachable resolver", "auto", "example.com", "ready", "", 0},
+		{"always, unreachable resolver", "always", "example.com", "example.com", "fatal", "could not obtain the ECH config required by ech=always", 1},
+		{"always, host not a domain", "always", "127.0.0.1", "example.com", "fatal", noDomainDetail, 23},
+		{"auto, unreachable resolver", "auto", "example.com", "example.com", "ready", "", 0},
+		{"always, no host, server address not a domain", "always", "", "127.0.0.1", "fatal", noDomainDetail, 23},
+		{"always, no host, domain server address, unreachable resolver", "always", "", "example.com", "fatal", "could not obtain the ECH config required by ech=always", 1},
+		{"auto, no host, server address not a domain", "auto", "", "127.0.0.1", "ready", "", 0},
 	}
 	for _, c := range cases {
 		t.Run(c.desc, func(t *testing.T) {
 			for {
 				port := freeTCPPort(t)
+				options, args := "tls;host="+c.host+";path=/;ech="+c.ech+";ech-doh=https://127.0.0.1:1/dns-query", []string(nil)
+				if c.host == "" {
+					options, args = "tls;path=/;ech="+c.ech+";ech-doh=https://127.0.0.1:1/dns-query", []string{"-host="}
+				}
 				_, terminal, exitCode := runExRaySubprocess(t, map[string]string{
-					"SS_REMOTE_HOST":    "example.com",
+					"SS_REMOTE_HOST":    c.remote,
 					"SS_REMOTE_PORT":    "443",
 					"SS_LOCAL_HOST":     "127.0.0.1",
 					"SS_LOCAL_PORT":     port,
-					"SS_PLUGIN_OPTIONS": "tls;host=" + c.host + ";path=/;ech=" + c.ech + ";ech-doh=https://127.0.0.1:1/dns-query",
-				})
+					"SS_PLUGIN_OPTIONS": options,
+				}, args...)
 				if terminal["event"] == "bind_conflict" {
 					errno, _ := terminal["errno"].(float64)
 					if isAddrInUse(int(errno)) {

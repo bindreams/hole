@@ -41,9 +41,9 @@ inside an HTTPS connection to a resolver:
    its DNS settings, and never through the operating system. The connection to the resolver is made straight to the
    resolver's address. Where Hole knows the provider, its name is sent as the server name and checked against the
    certificate. A server given as an IP address needs no lookup.
-1. **Fetching the ECH config.** ex-ray asks a DoH resolver for the ECH config of the TLS server name, which is the plugin's `host` option, and its
-   lookup supports only DoH. With no domain there to look up (`host` is an IP address), ECH is not applied: under `ech=auto` the connection goes
-   ahead without it, and under `ech=always` it is refused.
+1. **Fetching the ECH config.** ex-ray asks a DoH resolver for the ECH config of the TLS server name, which is the plugin's `host` option, or the server's address when there is no `host`, and its
+   lookup supports only DoH. With no domain there to look up (that name is an IP address), ECH is not applied: under `ech=auto` the connection goes
+   ahead without it, and under `ech=always` ex-ray refuses to start.
 1. **DNS inside the tunnel,** when the DNS protocol is DoH, which is the default. See [DNS through the
    tunnel](dns.md).
 
