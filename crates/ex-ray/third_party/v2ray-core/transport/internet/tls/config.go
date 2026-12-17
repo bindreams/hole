@@ -319,11 +319,15 @@ var errNoECHConfig = errors.New("no ECH config available")
 // errNoECHName is ApplyECH's error when the lookup has no domain to ask about.
 var errNoECHName = errors.New("Using DOH for ECH needs SNI")
 
-// logApplyECHError logs why ApplyECH applied no ECH config. Under ech=auto a name
-// ECH cannot apply to is the normal case: a domain without a config is already
-// logged at Debug once, with its answer, and a name that is not a domain is logged
-// at Debug per dial. Anything else, and everything under ech=always, is an Error.
+// logApplyECHError logs why ApplyECH applied no ECH config. A failed lookup was
+// logged by the attempt, so it is not logged again here. Under ech=auto a name ECH
+// cannot apply to is the normal case: a domain without a config is already logged
+// at Debug once, with its answer, and a name that is not a domain is logged at
+// Debug per dial. Anything else, and everything under ech=always, is an Error.
 func (c *Config) logApplyECHError(err error) {
+	if errors.Is(err, errECHLookupFailed) {
+		return
+	}
 	if !c.RequireEch {
 		switch {
 		case errors.Is(err, errNoECHConfig):

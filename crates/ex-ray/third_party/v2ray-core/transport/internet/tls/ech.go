@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -148,6 +149,17 @@ type record struct {
 	refresh time.Time
 }
 
+// isFailureMarker reports whether the entry only records that no lookup has
+// succeeded yet. An answer, even one without a config, always has a refresh point.
+func (r record) isFailureMarker() bool {
+	return len(r.record) == 0 && r.refresh.IsZero()
+}
+
+// errECHLookupFailed is QueryRecord's error when no lookup for the domain has
+// succeeded, unlike a nil error with no config, which is an answer. Each failed
+// attempt is logged where it is made, so a caller does not log it again.
+var errECHLookupFailed = errors.New("ECH lookup failed")
+
 var (
 	dnsCache = make(map[string]record)
 	mutex    sync.RWMutex
@@ -190,24 +202,29 @@ func cachedEntry(domain string) (record, bool) {
 // QueryRecord returns domain's ECH config, empty when it publishes none. With a
 // cache entry it returns at once, starting a background lookup once the entry is
 // due for refresh, so a dial never waits on a lookup routed through the tunnel.
-// Only the first lookup is waited on, and its failure is returned.
+// Only the first lookup is waited on. While no lookup has succeeded, the error is
+// errECHLookupFailed.
 func QueryRecord(domain string, server string) ([]byte, error) {
 	if rec, found := cachedEntry(domain); found {
 		if !time.Now().Before(rec.refresh) {
 			startLookup(domain, server, dohClient)
 		}
+		if rec.isFailureMarker() {
+			return nil, errECHLookupFailed
+		}
 		return rec.record, nil
 	}
 	res := <-startLookup(domain, server, dohClient)
 	if res.Err != nil {
-		return nil, res.Err
+		return nil, fmt.Errorf("%w: %w", errECHLookupFailed, res.Err)
 	}
 	return res.Val.([]byte), nil
 }
 
 // startLookup starts a DoH lookup for domain, or joins the one in flight, and
 // caches its answer until a later lookup replaces it, due for refresh at half the
-// answer's TTL. A failure keeps the last answer, or leaves a marker when there is none.
+// answer's TTL. A failure is logged here, once per attempt, and keeps the last
+// answer, or leaves a marker when there is none.
 func startLookup(domain string, server string, client *http.Client) <-chan lookupResult {
 	return echLookups.DoChan(domain, func() (interface{}, error) {
 		if rec, found := cachedEntry(domain); found && time.Now().Before(rec.refresh) {
@@ -219,6 +236,7 @@ func startLookup(domain string, server string, client *http.Client) <-chan looku
 		mutex.Lock()
 		defer mutex.Unlock()
 		if err != nil {
+			newError("ECH lookup for ", domain, " failed").Base(err).AtError().WriteToLog()
 			if _, found := dnsCache[domain]; !found {
 				dnsCache[domain] = record{}
 			}

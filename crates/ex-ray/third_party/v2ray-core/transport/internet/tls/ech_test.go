@@ -273,6 +273,90 @@ func TestGetTLSConfigLogsMissingECHAtErrorOnlyWhenItIsAFailure(t *testing.T) {
 	}
 }
 
+// A lookup that failed is logged at Error once per attempt, wherever the attempt
+// was made: the one a dial waits on, a later one a dial starts in the background
+// while it handshakes without ECH, and a refresh of a config still being served.
+// None of them may go silent because an earlier one failed.
+func TestEveryFailedECHLookupIsLogged(t *testing.T) {
+	const unreachable = "https://127.0.0.1:1/dns-query"
+	errorLines := func(sink *allLogs) int {
+		n := 0
+		for _, msg := range sink.all() {
+			if strings.Contains(msg, "[Error]") {
+				n++
+			}
+		}
+		return n
+	}
+	register := func(t *testing.T) *allLogs {
+		sink := &allLogs{}
+		log.RegisterHandler(sink)
+		t.Cleanup(func() { log.RegisterHandler(discardInternalLog{}) })
+		return sink
+	}
+
+	t.Run("a retry after the first failure", func(t *testing.T) {
+		const domain = "failed-lookup-logged.example"
+		cleanCache(t, domain)
+		sink := register(t)
+		config := &Config{ServerName: domain, Ech_DOHserver: unreachable}
+
+		config.GetTLSConfig() // the dial waits on the first lookup, which fails
+		first := errorLines(sink)
+		if first == 0 {
+			t.Fatalf("the first failed lookup was not logged: %q", sink.all())
+		}
+		config.GetTLSConfig() // finds the failure marker and starts another lookup in the background
+		<-startLookup(domain, unreachable, dohClient)
+		if got := errorLines(sink); got <= first {
+			t.Errorf("Error lines = %d after the second failed lookup, want more than %d; log: %q", got, first, sink.all())
+		}
+	})
+
+	t.Run("a refresh of a served config", func(t *testing.T) {
+		const domain = "failed-refresh-logged.example"
+		cleanCache(t, domain)
+		config := []byte{0x21}
+		seedEntry(domain, record{record: config, refresh: time.Now().Add(-time.Minute)})
+		sink := register(t)
+
+		got, err := QueryRecord(domain, unreachable) // serves the config, refreshes in the background
+		if err != nil || string(got) != string(config) {
+			t.Fatalf("QueryRecord() = %x, %v, want the served config", got, err)
+		}
+		<-startLookup(domain, unreachable, dohClient)
+		if errorLines(sink) == 0 {
+			t.Errorf("a failed refresh was not logged: %q", sink.all())
+		}
+	})
+}
+
+// A name whose lookup failed is not a name that publishes no config: every dial
+// that finds no config because the lookup failed, the first or a later one, sees
+// the failure, and only an answer says "none".
+func TestApplyECHTellsAFailedLookupFromNoConfig(t *testing.T) {
+	cases := []struct {
+		desc string
+		doh  func(t *testing.T) string
+		want error
+	}{
+		{"resolver unreachable", func(*testing.T) string { return "https://127.0.0.1:1/dns-query" }, errECHLookupFailed},
+		{"domain publishes no ECH config", func(t *testing.T) string { return newFakeDoH(t, false, nodataReply(300)).url }, errNoECHConfig},
+	}
+	for i, c := range cases {
+		t.Run(c.desc, func(t *testing.T) {
+			domain := fmt.Sprintf("failed-or-none-%d.example", i)
+			cleanCache(t, domain)
+			config := &Config{ServerName: domain, Ech_DOHserver: c.doh(t)}
+			for dial := 1; dial <= 3; dial++ {
+				if err := ApplyECH(config, &tls.Config{ServerName: domain}); !errors.Is(err, c.want) {
+					t.Fatalf("dial %d: ApplyECH() error = %v, want %v", dial, err, c.want)
+				}
+			}
+		})
+	}
+}
+
 // With no server name, each dial takes it from the server address, so that is the
 // name the first lookup is made for; ech=always against an address that is not a
 // domain could never dial, and is refused before any request.

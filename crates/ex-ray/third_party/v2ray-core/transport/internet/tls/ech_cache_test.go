@@ -5,6 +5,7 @@ package tls
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -253,7 +254,7 @@ func TestQueryRecordFailedRefreshKeepsLastAnswer(t *testing.T) {
 }
 
 // After a failed first lookup, dials stop waiting on the resolver: the next one
-// gets no config at once while a new lookup runs behind it.
+// gets the failure at once, with no config, while a new lookup runs behind it.
 func TestQueryRecordColdFailureLeavesMarker(t *testing.T) {
 	const domain = "cold-failure.example"
 	cleanCache(t, domain)
@@ -264,8 +265,8 @@ func TestQueryRecordColdFailureLeavesMarker(t *testing.T) {
 	}
 	doh.hold.Store(true)
 	config, err := QueryRecord(domain, doh.url)
-	if err != nil || len(config) != 0 {
-		t.Fatalf("QueryRecord() = %x, %v; want no config, no error", config, err)
+	if !errors.Is(err, errECHLookupFailed) || len(config) != 0 {
+		t.Fatalf("QueryRecord() = %x, %v; want no config, errECHLookupFailed", config, err)
 	}
 	if res := joinHeldLookup(t, doh, domain); res.Err == nil {
 		t.Fatal("the background lookup must fail")
