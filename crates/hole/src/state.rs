@@ -246,8 +246,10 @@ impl BridgeLink {
     /// means the successor won (a completed cutover), so pass through. Any other
     /// resolved observation retracts a stale `UPDATE_FAILED`. A refusal commits only
     /// the no-access state. A bridge that could not be reached is named by asking the
-    /// service manager at this moment.
-    fn commit_observation(
+    /// service manager at this moment, on a blocking thread: the probe spawns
+    /// processes and waits on them. The caller holds the client lock throughout, so
+    /// commits stay in the order the bridge processed the exchanges.
+    async fn commit_observation(
         &self,
         decision: CutoverDecision,
         observation: Observation,
@@ -260,7 +262,14 @@ impl BridgeLink {
                 self.cell.commit_refused();
                 return;
             }
-            Observation::Unreachable => BridgeState::Unanswered(NoAnswer::Unreachable((self.service_status)())),
+            Observation::Unreachable => {
+                let probe = self.service_status.clone();
+                let status = match tokio::task::spawn_blocking(move || probe()).await {
+                    Ok(status) => status,
+                    Err(e) => std::panic::resume_unwind(e.into_panic()),
+                };
+                BridgeState::Unanswered(NoAnswer::Unreachable(status))
+            }
         };
         if !bridge.running() && decision == CutoverDecision::UnmaskFailed {
             // "Successor won" ⇒ the marker is gone. Presence, not a parse: the
@@ -304,7 +313,7 @@ impl BridgeLink {
         let decision = cutover_decision(&marker, driver);
         let result = Self::send_locked(&mut guard, &self.socket_path, req).await;
         if let Some(observation) = observe(kind, &result, matches!(decision, CutoverDecision::Mask)) {
-            self.commit_observation(decision, observation, &result);
+            self.commit_observation(decision, observation, &result).await;
         }
         self.note_mismatch(&result);
         result
@@ -388,7 +397,7 @@ impl BridgeLink {
         let status = Self::send_locked(&mut guard, &self.socket_path, BridgeRequest::Status).await;
         self.note_mismatch(&status);
         if let Some(observation) = observe(ReqKind::Status, &status, matches!(decision, CutoverDecision::Mask)) {
-            self.commit_observation(decision, observation, &status);
+            self.commit_observation(decision, observation, &status).await;
         }
         if !matches!(status, Ok(BridgeResponse::Status { running: true, .. })) {
             return Ok(false); // Not running; changes apply on next start.

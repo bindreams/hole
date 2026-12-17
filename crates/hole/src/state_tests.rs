@@ -780,6 +780,40 @@ async fn a_status_answer_the_app_cannot_read_comes_from_a_live_bridge() {
 }
 
 #[skuld::test]
+fn the_service_manager_is_asked_off_the_async_thread() {
+    // The probe spawns processes and reads the service manager: on the one thread of a current-thread runtime it
+    // would stall every other task, the tray and the dashboard's commands included.
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let async_thread = std::thread::current().id();
+    let probe_thread = Arc::new(Mutex::new(None));
+    let probe_thread2 = probe_thread.clone();
+    let path = test_socket_path("probe-thread");
+    let _ = std::fs::remove_file(&path);
+    let marker_dir = tempfile::tempdir().unwrap();
+    let link = BridgeLink::with_service_log_dir(
+        path,
+        marker_dir.path().to_path_buf(),
+        noop_hook(),
+        std::sync::Arc::new(move || {
+            *probe_thread2.lock().unwrap() = Some(std::thread::current().id());
+            BridgeInstallStatus::Installed
+        }),
+    );
+    runtime.block_on(async {
+        let _ = link.send(BridgeRequest::Status).await.unwrap_err();
+    });
+    let asked_on = probe_thread.lock().unwrap().expect("the probe was asked");
+    assert_ne!(asked_on, async_thread);
+    assert_eq!(
+        link.cell().snapshot().bridge,
+        BridgeState::Unanswered(NoAnswer::Unreachable(BridgeInstallStatus::Installed))
+    );
+}
+
+#[skuld::test]
 async fn a_bridge_that_drops_the_connection_is_unreachable() {
     let path = test_socket_path("drops");
     let listener = hole_bridge::socket::LocalListener::bind(&path).unwrap();
@@ -821,21 +855,22 @@ async fn an_answering_bridge_is_not_looked_up_in_the_service_manager() {
 }
 
 #[skuld::test]
-fn a_refused_connection_commits_no_access() {
+async fn a_refused_connection_commits_no_access() {
     let link = test_link(test_socket_path("refused"), noop_hook());
     link.cell().commit(true); // believed Connected before the refusal
     link.commit_observation(
         CutoverDecision::PassThrough,
         Observation::Refused,
         &Err(ClientError::PermissionDenied),
-    );
+    )
+    .await;
     let snap = link.cell().snapshot();
     assert_eq!(snap.bridge, BridgeState::Unanswered(NoAnswer::NoAccess));
     assert_eq!(snap.seq, 2);
 }
 
 #[skuld::test]
-fn a_refusal_during_an_abandoned_cutover_is_not_a_failed_update() {
+async fn a_refusal_during_an_abandoned_cutover_is_not_a_failed_update() {
     // A refusal says nothing about the tunnel, so it is no evidence the cutover wedged.
     let dir = tempfile::tempdir().unwrap();
     marker_in(dir.path());
@@ -849,14 +884,15 @@ fn a_refusal_during_an_abandoned_cutover_is_not_a_failed_update() {
         CutoverDecision::UnmaskFailed,
         Observation::Refused,
         &Err(ClientError::PermissionDenied),
-    );
+    )
+    .await;
     let snap = link.cell().snapshot();
     assert_eq!(snap.bridge, BridgeState::Unanswered(NoAnswer::NoAccess));
     assert_eq!(snap.error, None);
 }
 
 #[skuld::test]
-fn a_refusal_keeps_what_the_last_answer_said_about_the_host() {
+async fn a_refusal_keeps_what_the_last_answer_said_about_the_host() {
     // Blocked-until-connected and the death reason are the bridge's own report; a refusal does not retract them.
     let link = test_link(test_socket_path("refused-blocked"), noop_hook());
     link.cell().commit(true);
@@ -871,7 +907,8 @@ fn a_refusal_keeps_what_the_last_answer_said_about_the_host() {
         CutoverDecision::PassThrough,
         Observation::Refused,
         &Err(ClientError::PermissionDenied),
-    );
+    )
+    .await;
     let snap = link.cell().snapshot();
     assert_eq!(
         snap,
