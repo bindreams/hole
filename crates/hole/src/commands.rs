@@ -620,7 +620,8 @@ pub fn build_proxy_config(config: &AppConfig) -> Option<ProxyConfig> {
 }
 
 /// Reload the proxy's filter rules from the current config. If the proxy
-/// is not running, this is a no-op (changes apply on next start).
+/// is not running, this is a no-op (changes apply on next start); if the
+/// bridge does not say whether it runs, it fails.
 ///
 /// The running check rides the same client-lock acquisition as the
 /// Reload (`BridgeLink::reload_if_running`), so it cannot go stale

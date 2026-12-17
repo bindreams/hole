@@ -394,8 +394,8 @@ impl BridgeLink {
     /// on a stopped proxy STARTS it, so an unguarded Reload queued behind
     /// a failed Start would resurrect the tunnel.
     ///
-    /// Returns Ok(false) when skipped (not running), Ok(true) on a
-    /// successful reload.
+    /// Returns Ok(false) when skipped (the bridge said the proxy is not running, or nothing listens), Ok(true) on a
+    /// successful reload, and Err for every other Status outcome ([`reload_gate`]).
     pub async fn reload_if_running(&self, config: hole_common::protocol::ProxyConfig) -> Result<bool, String> {
         let mut guard = self.client.lock().await;
         let (marker, driver) = self.cutover_state();
@@ -403,8 +403,10 @@ impl BridgeLink {
         let status = Self::send_locked(&mut guard, &self.socket_path, BridgeRequest::Status).await;
         self.note_mismatch(&status);
         self.record(ReqKind::Status, decision, &status).await;
-        if !matches!(status, Ok(BridgeResponse::Status { running: true, .. })) {
-            return Ok(false); // Not running; changes apply on next start.
+        match reload_gate(&status) {
+            ReloadGate::Send => {}
+            ReloadGate::NotRunning => return Ok(false), // Changes apply on next start.
+            ReloadGate::Fail(message) => return Err(message),
         }
         let reload = Self::send_locked(&mut guard, &self.socket_path, BridgeRequest::Reload { config }).await;
         self.note_mismatch(&reload);
@@ -414,6 +416,48 @@ impl BridgeLink {
             Ok(_) => Err("unexpected response from bridge".into()),
             Err(e) => Err(e.to_string()),
         }
+    }
+}
+
+/// What a Status exchange allows [`BridgeLink::reload_if_running`] to do.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ReloadGate {
+    /// The proxy runs: send the Reload.
+    Send,
+    /// No proxy runs: skip the Reload (bridge-side it would start one).
+    NotRunning,
+    /// The exchange does not say whether the proxy runs; the rules cannot be applied.
+    Fail(String),
+}
+
+/// Only a definite "no proxy runs" skips a reload: the bridge's own `running: false`, or no listener at all
+/// (`Connection`, so no bridge process holds a proxy). Every other outcome fails it, so the caller reports that the
+/// rules were not applied rather than leave a running tunnel on its old rules behind a success.
+pub(crate) fn reload_gate(status: &Result<BridgeResponse, ClientError>) -> ReloadGate {
+    use BridgeResponse as R;
+    use ClientError as E;
+    let unexpected = || ReloadGate::Fail("unexpected response from bridge".into());
+    let failed = |e: &ClientError| ReloadGate::Fail(e.to_string());
+    match status {
+        Ok(R::Status { running: true, .. }) => ReloadGate::Send,
+        Ok(R::Status { running: false, .. }) => ReloadGate::NotRunning,
+        Ok(R::Error { message }) => ReloadGate::Fail(message.clone()),
+        Ok(R::Ack) => unexpected(),
+        Ok(R::StartFailed(_)) => unexpected(),
+        Ok(R::Metrics { .. }) => unexpected(),
+        Ok(R::Diagnostics { .. }) => unexpected(),
+        Ok(R::TestServerResult { .. }) => unexpected(),
+        Err(E::Connection(_)) => ReloadGate::NotRunning,
+        Err(e @ E::PermissionDenied) => failed(e),
+        Err(e @ E::NotSent(_)) => failed(e),
+        Err(e @ E::Transport(_)) => failed(e),
+        Err(e @ E::UnusableReply(_)) => failed(e),
+        Err(e @ E::VersionMismatch { .. }) => failed(e),
+        Err(e @ E::ConsentRequired { .. }) => failed(e),
+        Err(e @ E::CutoverInProgress { .. }) => failed(e),
+        Err(e @ E::PayloadVerificationFailed { .. }) => failed(e),
+        Err(e @ E::InvalidUpdateDestination { .. }) => failed(e),
+        Err(e @ E::ConcurrentStart) => failed(e),
     }
 }
 

@@ -1340,6 +1340,50 @@ async fn reload_if_running_reloads_when_running() {
     );
 }
 
+#[skuld::test]
+async fn a_status_reply_the_app_cannot_read_fails_the_reload_instead_of_skipping_it() {
+    // The tray still says Connected (an unusable reply commits nothing), so a silent skip would leave the tunnel on
+    // the old rules while the command reports success.
+    let cases = [
+        ("reload-status-404", axum::Router::new()),
+        (
+            "reload-status-garbled",
+            axum::Router::new().route(ROUTE_STATUS, get(|| async { Json(serde_json::json!({ "bogus": 1 })) })),
+        ),
+    ];
+    for (name, router) in cases {
+        let path = test_socket_path(name);
+        let reloads = Arc::new(AtomicUsize::new(0));
+        let reloads2 = reloads.clone();
+        let router = router.route(
+            ROUTE_RELOAD,
+            post(move || {
+                let reloads = reloads2.clone();
+                async move {
+                    reloads.fetch_add(1, Ordering::SeqCst);
+                    Json(EmptyResponse {})
+                }
+            }),
+        );
+        let _mock = serve_router(&path, router).await;
+        let link = test_link(path, noop_hook());
+        link.cell().commit(true);
+
+        let reloaded = link.reload_if_running(test_proxy_config()).await;
+
+        assert!(reloaded.is_err(), "{name}: {reloaded:?}");
+        assert_eq!(reloads.load(Ordering::SeqCst), 0, "{name}: a reload was sent");
+        assert!(link.cell().snapshot().running(), "{name}: the tray view changed");
+    }
+}
+
+#[skuld::test]
+async fn a_reload_with_no_bridge_listening_is_skipped() {
+    // Nothing listens, so no proxy runs: the reload is a no-op, as the filter editor relies on.
+    let link = test_link(test_socket_path("reload-no-bridge"), noop_hook());
+    assert!(!link.reload_if_running(test_proxy_config()).await.unwrap());
+}
+
 // resolve_bridge_socket ===============================================================================================
 
 #[skuld::test]
@@ -1844,6 +1888,65 @@ async fn every_exchange_outcome_commits_only_what_the_bridge_said() {
         }
     }
     assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// What the reload gate does with a Status exchange of each outcome.
+fn reload_gate_for(outcome: Outcome) -> &'static str {
+    match outcome {
+        Outcome::StatusRunning => "send",
+        Outcome::StatusStopped => "not running",
+        // No listener: no bridge, so no proxy.
+        Outcome::Connection => "not running",
+        Outcome::Ack => "fail",
+        Outcome::BridgeError => "fail",
+        Outcome::StartCancelled => "fail",
+        Outcome::StartNetworkBlocked => "fail",
+        Outcome::StartFailed => "fail",
+        Outcome::StartAlreadyRunning => "fail",
+        Outcome::Metrics => "fail",
+        Outcome::Diagnostics => "fail",
+        Outcome::TestServerResult => "fail",
+        Outcome::PermissionDenied => "fail",
+        Outcome::Transport => "fail",
+        Outcome::NotEncoded => "fail",
+        Outcome::NotBuilt => "fail",
+        Outcome::UnexpectedStatus => "fail",
+        Outcome::Undecodable => "fail",
+        Outcome::OverLimit => "fail",
+        Outcome::VersionMismatch => "fail",
+        Outcome::ConsentRequired => "fail",
+        Outcome::CutoverInProgress => "fail",
+        Outcome::PayloadVerificationFailed => "fail",
+        Outcome::InvalidUpdateDestination => "fail",
+        Outcome::ConcurrentStart => "fail",
+    }
+}
+
+#[skuld::test]
+async fn only_a_definite_not_running_skips_a_reload() {
+    let mut wrong = Vec::new();
+    for outcome in EVERY_OUTCOME {
+        let actual = match super::reload_gate(&outcome.make().await) {
+            super::ReloadGate::Send => "send",
+            super::ReloadGate::NotRunning => "not running",
+            super::ReloadGate::Fail(_) => "fail",
+        };
+        if actual != reload_gate_for(outcome) {
+            wrong.push(format!(
+                "{outcome:?}: expected {}, got {actual}",
+                reload_gate_for(outcome)
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+#[skuld::test]
+async fn a_failed_reload_gate_carries_the_bridges_own_message() {
+    assert_eq!(
+        super::reload_gate(&Ok(err_resp("teardown failed"))),
+        super::ReloadGate::Fail("teardown failed".into())
+    );
 }
 
 #[skuld::test]
