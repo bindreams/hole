@@ -158,7 +158,7 @@ impl SelfHealOs for ProdOs {
             .is_some();
         // A launch during the handoff waits for the successor instead of forwarding to us. Held until this
         // process ends, or dropped if the spawn fails.
-        let gate = crate::single_instance::hold_launches(&hole_common::paths::default_app_dir());
+        let gate = crate::single_instance::AppFolder::current().and_then(|folder| folder.hold_launches());
         if let Err(e) = &gate {
             tracing::warn!(
                 error = e as &dyn std::error::Error,

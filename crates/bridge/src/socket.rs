@@ -92,7 +92,7 @@ mod imp {
 
 #[cfg(target_os = "windows")]
 mod imp {
-    use socket2::{Domain, SockAddr, Socket, Type};
+    use socket2::Socket;
     use std::io;
     use std::os::windows::io::{FromRawSocket, IntoRawSocket};
     use std::path::Path;
@@ -126,11 +126,7 @@ mod imp {
         }
 
         fn bind_inner(path: &Path, restrict: bool) -> io::Result<Self> {
-            super::make_room(path)?;
-
-            let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
-            let addr = SockAddr::unix(path)?;
-            socket.bind(&addr)?;
+            let socket = super::Address::new(path)?.bind_without_listen()?;
             if restrict {
                 // Use the shared base SDDL with P (protected) prefix to block
                 // inherited ACEs from the parent directory.
@@ -181,9 +177,7 @@ mod imp {
         pub async fn connect(path: &Path) -> io::Result<Self> {
             let path = path.to_owned();
             let stream = tokio::task::spawn_blocking(move || -> io::Result<std::net::TcpStream> {
-                let socket = Socket::new(Domain::UNIX, Type::STREAM, None)?;
-                let addr = SockAddr::unix(&path)?;
-                socket.connect(&addr)?;
+                let socket = super::Address::new(&path)?.connect()?;
                 socket.set_nonblocking(true)?;
                 let raw = socket.into_raw_socket();
                 // SAFETY: same as accept — AF_UNIX socket used for I/O only.
@@ -294,6 +288,10 @@ pub async fn connect(path: &Path) -> io::Result<LocalStream> {
 
 /// An AF_UNIX path that fits the platform's `sun_path`, for blocking sockets on every platform: for code that runs
 /// before any async runtime exists. The sockets are not inherited by child processes.
+///
+/// A relative path is resolved against the process's working directory at each [`bind`](Self::bind) and
+/// [`connect`](Self::connect). The working directory is shared by every thread, so a caller that changes it to reach
+/// a folder by a short relative name does so before the process starts any other thread.
 pub struct Address {
     path: std::path::PathBuf,
     addr: socket2::SockAddr,
@@ -310,10 +308,17 @@ impl Address {
 
     /// Makes the folder if missing, frees the name (a stale socket is removed), binds and listens.
     pub fn bind(&self) -> io::Result<socket2::Socket> {
+        let socket = self.bind_without_listen()?;
+        socket.listen(128)?;
+        Ok(socket)
+    }
+
+    /// [`bind`](Self::bind) without the `listen`: no connection is possible until the caller listens, so it can set
+    /// the socket's permissions first.
+    pub fn bind_without_listen(&self) -> io::Result<socket2::Socket> {
         make_room(&self.path)?;
         let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
         socket.bind(&self.addr)?;
-        socket.listen(128)?;
         Ok(socket)
     }
 

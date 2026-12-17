@@ -13,15 +13,18 @@ operating system's web view (WebView2 on Windows), and the app's own code behind
 is the exception: `beforeDevCommand` starts Vite's dev server and the window loads `devUrl` from it
 ([development](../development.md)).
 
-## One app per account
+## One app per session
 
-Each account runs one app. The lock is Hole's own, the same on every platform ({src}`crates/hole/src/single_instance.rs`).
+Each login session runs one app. The lock is Hole's own, the same on every platform ({src}`crates/hole/src/single_instance.rs`).
 The account's app folder, `hole/app` under the local data folder (`%LOCALAPPDATA%` on Windows,
-`~/Library/Application Support` on macOS), holds three names:
+`~/Library/Application Support` on macOS), holds three names per session:
 
 - `instance.lock`, a [`file_lock::Exclusive`](file-lock.md#cross-process-locks) the running app holds for its whole life;
 - `launch.lock`, the launch gate, which every launch holds while it decides;
 - `instance.sock`, an AF_UNIX socket on which the running app takes later launches' argv.
+
+On Windows each name carries the session id (`instance-2.lock`), so the console and a Remote Desktop session of one
+account each run an app. macOS gives an account one GUI session, and the names carry nothing.
 
 A launch takes the gate, then tries the instance lock. If it gets the lock, it removes a stale socket from a crashed
 copy, binds and listens, and only then drops the gate: only the lock holder ever replaces the socket, and a launch that
@@ -34,9 +37,18 @@ A forward that fails or gets no ack means the running app is exiting, since it l
 launch, still holding the gate, waits for the instance lock and becomes the app. A forward sent before the running app
 starts serving waits in the socket's backlog. No step waits on a clock.
 
-Two accounts each have their own folder, so each runs its own app, on every platform. A socket path must fit
-`sun_path` (103 bytes on macOS): a home folder longer than 52 bytes leaves the launch running without the guarantee,
-logged at warn. So does any other error taking the locks or binding.
+The socket is bound and dialled by its bare name, with the working directory set to the app folder for the length of
+the claim, so a long home folder never meets the `sun_path` limit. The working directory is shared by the whole
+process, so the claim runs before the app starts any other thread, and sets the directory back before it returns.
+
+If the running app's socket is gone (someone deleted it), a later launch finds the lock held and no listener, takes
+that for an app that is exiting, and waits until the running app exits; then it becomes the app. A self-heal relaunch
+waits the same way, behind its predecessor's exit. The running app stops listening on an accept error that is not one
+connection's own (anything but an aborted, reset or interrupted connection), logs it, and keeps the lock: later
+launches then wait the same way.
+
+Two accounts each have their own folder, so each runs its own app, on every platform. Any error taking the locks or
+binding leaves the launch running without the guarantee, logged at warn.
 
 Two things follow from where the claim runs.
 

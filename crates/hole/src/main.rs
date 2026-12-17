@@ -97,11 +97,18 @@ fn launch_gui(show_dashboard: bool) {
         eprintln!("hole: await_predecessor failed; launching anyway: {e}");
     }
 
-    // One app per account, decided before any startup work: a duplicate launch
+    // One app per session, decided before any startup work: a duplicate launch
     // forwards its argv and exits here, before it touches the log folder.
     let argv: Vec<String> = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
-    let claim = hole::single_instance::claim(&hole_common::paths::default_app_dir(), &argv);
-    let (instance, unguarded) = match claim {
+    // Also before any other thread: the claim borrows the process's working directory.
+    let (outcome, cwd_not_restored) = match hole::single_instance::AppFolder::current() {
+        Ok(folder) => {
+            let claim = folder.claim(&argv);
+            (claim.outcome, claim.cwd_not_restored)
+        }
+        Err(e) => (hole::single_instance::ClaimOutcome::Unguarded(e), None),
+    };
+    let (instance, unguarded) = match outcome {
         hole::single_instance::ClaimOutcome::Owner(instance) => (Some(instance), None),
         hole::single_instance::ClaimOutcome::Forwarded => return,
         hole::single_instance::ClaimOutcome::Unguarded(e) => (None, Some(e)),
@@ -116,7 +123,13 @@ fn launch_gui(show_dashboard: bool) {
     if let Some(e) = unguarded {
         tracing::warn!(
             error = &e as &dyn std::error::Error,
-            "single-instance: the app folder is unusable; running without the one-app-per-account guarantee"
+            "single-instance: the app folder is unusable; running without the one-app-per-session guarantee"
+        );
+    }
+    if let Some(e) = cwd_not_restored {
+        tracing::warn!(
+            error = &e as &dyn std::error::Error,
+            "single-instance: could not return to the working directory the app started in"
         );
     }
 

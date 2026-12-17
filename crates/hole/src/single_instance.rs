@@ -1,10 +1,13 @@
-//! One app per account.
+//! One app per session.
 //!
-//! The account's app folder ([`hole_common::paths::default_app_dir`]) holds three names:
+//! The account's app folder ([`hole_common::paths::default_app_dir`]) holds three names per [`Scope`]:
 //!
 //! - `instance.lock`, held by the running app (the owner) for its whole life;
 //! - `launch.lock`, the launch gate: every launch holds it while it decides;
 //! - `instance.sock`, where the owner listens for later launches' argv.
+//!
+//! The socket is bound and dialled by its bare name from inside the folder, so the folder's path never meets the
+//! `sun_path` limit.
 //!
 //! A launch takes the gate, then tries the instance lock. If it gets it, it frees the socket name (only the lock
 //! holder ever removes a stale socket), binds and listens, and only then drops the gate. Otherwise it forwards its
@@ -16,15 +19,97 @@
 //! The message is each argument followed by `\0`. A message cut short gets no ack and no callback.
 
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use file_lock::Exclusive;
 use hole_bridge::socket::Address;
 
-const LOCK: &str = "instance.lock";
-const GATE: &str = "launch.lock";
-const SOCKET: &str = "instance.sock";
+#[cfg_attr(target_os = "windows", path = "single_instance/windows.rs")]
+#[cfg_attr(target_os = "macos", path = "single_instance/macos.rs")]
+mod platform;
+
+const LOCK: Name = Name("instance", "lock");
+const GATE: Name = Name("launch", "lock");
+const SOCKET: Name = Name("instance", "sock");
 const ACK: u8 = 1;
+
+/// Who one app serves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    /// Every session of the account.
+    Account,
+    /// One login session, by its id.
+    Session(u32),
+}
+
+/// A file name's stem and extension, before the scope is added.
+#[derive(Clone, Copy)]
+struct Name(&'static str, &'static str);
+
+impl Scope {
+    fn name(self, Name(stem, ext): Name) -> String {
+        match self {
+            Scope::Account => format!("{stem}.{ext}"),
+            Scope::Session(id) => format!("{stem}-{id}.{ext}"),
+        }
+    }
+}
+
+/// One scope's names in an account's app folder.
+pub struct AppFolder {
+    dir: PathBuf,
+    scope: Scope,
+}
+
+impl AppFolder {
+    pub fn new(dir: PathBuf, scope: Scope) -> Self {
+        Self { dir, scope }
+    }
+
+    /// This process's folder: the account's app folder, in the scope the platform gives one app.
+    pub fn current() -> io::Result<Self> {
+        Ok(Self::new(
+            hole_common::paths::default_app_dir(),
+            platform::current_scope()?,
+        ))
+    }
+
+    fn path(&self, name: Name) -> PathBuf {
+        self.dir.join(self.scope.name(name))
+    }
+
+    /// Claims the folder for this launch, whose argv is `argv`. Blocks while another launch decides, and while an
+    /// owner that is exiting finishes.
+    ///
+    /// The claim works with the folder as the process's working directory and sets the old one back before it
+    /// returns. The working directory is shared by every thread: call this before the process starts any other.
+    pub fn claim(&self, argv: &[String]) -> Claim {
+        let previous = std::env::current_dir();
+        let outcome = match try_claim(self, argv) {
+            Ok(Some(instance)) => ClaimOutcome::Owner(instance),
+            Ok(None) => ClaimOutcome::Forwarded,
+            Err(e) => ClaimOutcome::Unguarded(e),
+        };
+        Claim {
+            outcome,
+            cwd_not_restored: previous.and_then(std::env::set_current_dir).err(),
+        }
+    }
+
+    /// Holds the launch gate: until it is dropped, no launch decides. A predecessor holds it across a version handoff
+    /// so that a launch in between waits for the successor instead of forwarding to a copy about to exit.
+    pub fn hold_launches(&self) -> io::Result<Exclusive> {
+        Exclusive::acquire(&self.path(GATE), None)
+    }
+}
+
+/// A claim's outcome, and whether the working directory it borrowed was given back.
+pub struct Claim {
+    pub outcome: ClaimOutcome,
+    /// The claim works inside the folder and then returns to the working directory it started in; this is why it
+    /// could not. The outcome stands either way.
+    pub cwd_not_restored: Option<io::Error>,
+}
 
 /// How a launch's claim on its account's app folder went.
 pub enum ClaimOutcome {
@@ -39,41 +124,25 @@ pub enum ClaimOutcome {
 
 /// The running app's hold on its folder: the instance lock and the listener.
 pub struct Instance {
-    _lock: Exclusive,
+    lock: Exclusive,
     listener: socket2::Socket,
 }
 
-/// Claims the app folder `dir` for this launch, whose argv is `argv`. Blocks while another launch decides, and while
-/// an owner that is exiting finishes.
-pub fn claim(dir: &Path, argv: &[String]) -> ClaimOutcome {
-    match try_claim(dir, argv) {
-        Ok(Some(instance)) => ClaimOutcome::Owner(instance),
-        Ok(None) => ClaimOutcome::Forwarded,
-        Err(e) => ClaimOutcome::Unguarded(e),
-    }
-}
-
-fn try_claim(dir: &Path, argv: &[String]) -> io::Result<Option<Instance>> {
-    // First, so an unusable folder takes no lock that a later launch would wait on.
-    let address = Address::new(&dir.join(SOCKET))?;
-    let _gate = hold_launches(dir)?;
-    let lock = match Exclusive::try_acquire(&dir.join(LOCK), None)? {
+fn try_claim(folder: &AppFolder, argv: &[String]) -> io::Result<Option<Instance>> {
+    let _gate = folder.hold_launches()?; // makes the folder
+    std::env::set_current_dir(&folder.dir)?;
+    let address = Address::new(Path::new(&folder.scope.name(SOCKET)))?;
+    let lock = match Exclusive::try_acquire(&folder.path(LOCK), None)? {
         Some(lock) => lock,
         None => {
             if forward(&address, argv) {
                 return Ok(None);
             }
-            Exclusive::acquire(&dir.join(LOCK), None)?
+            Exclusive::acquire(&folder.path(LOCK), None)?
         }
     };
     let listener = address.bind()?;
-    Ok(Some(Instance { _lock: lock, listener }))
-}
-
-/// Holds the launch gate of `dir`: until it is dropped, no launch decides. A predecessor holds it across a version
-/// handoff so that a launch in between waits for the successor instead of forwarding to a copy about to exit.
-pub fn hold_launches(dir: &Path) -> io::Result<Exclusive> {
-    Exclusive::acquire(&dir.join(GATE), None)
+    Ok(Some(Instance { lock, listener }))
 }
 
 /// Whether the owner acknowledged `argv`. Any failure means the owner is gone or going.
@@ -96,19 +165,37 @@ impl Instance {
         std::thread::Builder::new()
             .name("single-instance".into())
             .spawn(move || {
-                // The whole of `self`: a closure that named only the listener would drop the lock here.
-                let instance = self;
+                // Both fields move into the thread: a closure that named only the listener would drop the lock.
+                let Instance { lock, listener } = self;
                 loop {
-                    match instance.listener.accept() {
+                    match listener.accept() {
                         Ok((conn, _)) => receive(conn, &on_forward),
-                        Err(e) => {
+                        Err(e) if accept_error_is_transient(e.kind()) => {
                             tracing::warn!(error = &e as &dyn std::error::Error, "single-instance: accept failed")
+                        }
+                        Err(e) => {
+                            tracing::error!(
+                                error = &e as &dyn std::error::Error,
+                                "single-instance: accept failed; later launches wait until this app exits"
+                            );
+                            break;
                         }
                     }
                 }
+                // A forward now fails, and its launch waits for the lock: held until the process ends.
+                drop(listener);
+                std::mem::forget(lock);
             })
             .expect("spawning the single-instance thread");
     }
+}
+
+/// Whether an accept that failed with `kind` failed for that one connection, so the next accept can succeed.
+fn accept_error_is_transient(kind: io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionReset | io::ErrorKind::Interrupted
+    )
 }
 
 fn receive(mut conn: socket2::Socket, on_forward: &impl Fn(Vec<String>)) {
