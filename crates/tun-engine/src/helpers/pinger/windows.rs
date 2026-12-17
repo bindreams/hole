@@ -9,8 +9,8 @@ use socket2::{SockAddr, Socket};
 use windows::core::{GUID, PSTR};
 use windows::Win32::Networking::WinSock::{
     setsockopt, WSAGetLastError, WSAIoctl, CMSGHDR, IN6_PKTINFO, IN_PKTINFO, IPPROTO_IP, IPPROTO_IPV6, IPV6_PKTINFO,
-    IP_PKTINFO, LPFN_WSARECVMSG, LPWSAOVERLAPPED_COMPLETION_ROUTINE, SIO_GET_EXTENSION_FUNCTION_POINTER, SOCKET,
-    SOCKET_ERROR, WSABUF, WSAID_WSARECVMSG, WSAMSG,
+    IP_DONTFRAGMENT, IP_PKTINFO, LPFN_WSARECVMSG, LPWSAOVERLAPPED_COMPLETION_ROUTINE,
+    SIO_GET_EXTENSION_FUNCTION_POINTER, SOCKET, SOCKET_ERROR, WSABUF, WSAID_WSARECVMSG, WSAMSG,
 };
 use windows::Win32::System::IO::OVERLAPPED;
 
@@ -25,6 +25,24 @@ pub(super) fn bind_local(socket: &Socket, v6: bool) -> io::Result<()> {
         IpAddr::V4(Ipv4Addr::UNSPECIFIED)
     };
     socket.bind(&SockAddr::from(SocketAddr::new(unspecified, 0)))
+}
+
+/// Sets `IP_DONTFRAGMENT` on an IPv4 `socket`: whether the kernel refuses to fragment what it sends.
+pub(super) fn set_dont_fragment_v4(socket: &impl AsRawSocket, on: bool) -> io::Result<()> {
+    let value = u32::from(on).to_ne_bytes();
+    // SAFETY: `value` is a live DWORD for the duration of the call.
+    let status = unsafe {
+        setsockopt(
+            SOCKET(socket.as_raw_socket() as usize),
+            IPPROTO_IP.0,
+            IP_DONTFRAGMENT,
+            Some(&value),
+        )
+    };
+    if status == SOCKET_ERROR {
+        return Err(wsa_error());
+    }
+    Ok(())
 }
 
 /// Receives a socket's datagrams with the interface each arrived on (`IP_PKTINFO`, `IPV6_PKTINFO`).

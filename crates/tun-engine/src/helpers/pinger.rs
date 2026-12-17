@@ -119,7 +119,7 @@ impl BypassPinger {
             tag: registration.tag,
             answer: registration.answer,
         };
-        match raw.send(&registration.message, query.dst, query.ttl) {
+        match raw.send(&registration.message, query) {
             Ok(()) => Ok(Some(pending)),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(None),
             Err(e) => Err(e),
@@ -183,7 +183,7 @@ struct RawSocket {
     arrival: platform::ArrivalReader,
     /// Stops the reader: a child of the pinger's token.
     stop: CancellationToken,
-    /// Held from setting the TTL through the send, so concurrent queries never swap TTLs.
+    /// Held from setting the TTL and Don't Fragment through the send, so concurrent queries never swap them.
     sending: Mutex<()>,
     in_flight: Mutex<InFlight>,
 }
@@ -217,16 +217,20 @@ impl RawSocket {
         })
     }
 
-    /// Sends `message` to `dst` with `ttl`, without waiting: `WouldBlock` when the send buffer is full. An error leaves
-    /// the socket and its other queries as they were: it may be about `dst` alone.
-    fn send(&self, message: &[u8], dst: IpAddr, ttl: u8) -> io::Result<()> {
+    /// Sends `message`, `query`'s message as it leaves, to `query`'s destination with its TTL and (IPv4) Don't Fragment
+    /// bit, without waiting: `WouldBlock` when the send buffer is full. An error leaves the socket and its other queries
+    /// as they were: it may be about the destination alone.
+    fn send(&self, message: &[u8], query: &IcmpQuery) -> io::Result<()> {
         let socket = SockRef::from(&self.socket);
         let _sending = lock(&self.sending);
-        match dst {
-            IpAddr::V4(_) => socket.set_ttl_v4(ttl.into())?,
-            IpAddr::V6(_) => socket.set_unicast_hops_v6(ttl.into())?,
+        match query.dst {
+            IpAddr::V4(_) => {
+                socket.set_ttl_v4(query.ttl.into())?;
+                platform::set_dont_fragment_v4(&self.socket, query.dont_fragment)?;
+            }
+            IpAddr::V6(_) => socket.set_unicast_hops_v6(query.ttl.into())?,
         }
-        socket.send_to(message, &SockAddr::from(SocketAddr::new(dst, 0)))?;
+        socket.send_to(message, &SockAddr::from(SocketAddr::new(query.dst, 0)))?;
         Ok(())
     }
 

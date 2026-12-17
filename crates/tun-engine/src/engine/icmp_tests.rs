@@ -104,6 +104,7 @@ fn classify_reads_each_query_kind_v4() {
                 src: ip(HOST_V4),
                 dst: ip(TARGET_V4),
                 ttl: 7,
+                dont_fragment: true, // smoltcp emits IPv4 with Don't Fragment set.
                 kind,
                 message: packet[20..].to_vec(),
             })),
@@ -135,11 +136,26 @@ fn classify_reads_each_query_kind_v6() {
                 src: ip(HOST_V6),
                 dst: ip(TARGET_V6),
                 ttl: 3,
+                dont_fragment: false,
                 kind,
                 message: packet[40..].to_vec(),
             })),
             "ICMPv6 type {msg_type}"
         );
+    }
+}
+
+#[skuld::test]
+fn classify_carries_the_dont_fragment_bit_of_an_ipv4_query() {
+    for dont_fragment in [true, false] {
+        let mut packet = echo_request(ip(HOST_V4), ip(TARGET_V4), 64, 1, 1, b"data");
+        let mut header = Ipv4Packet::new_unchecked(&mut packet);
+        header.set_dont_frag(dont_fragment);
+        header.fill_checksum();
+        let Some(IcmpInbound::Query(query)) = classify_icmp(&packet, tun()) else {
+            panic!("an echo request is a query");
+        };
+        assert_eq!(query.dont_fragment, dont_fragment);
     }
 }
 
@@ -281,6 +297,7 @@ fn classify_reads_icmpv6_behind_extension_headers() {
         src: ip(HOST_V6),
         dst: ip(TARGET_V6),
         ttl: 64,
+        dont_fragment: false,
         kind: QueryKind::Echo,
         message,
     }));

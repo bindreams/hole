@@ -14,6 +14,8 @@ pub struct IcmpQuery {
     pub dst: IpAddr,
     /// The TTL (IPv4) or hop limit (IPv6) the query entered the TUN with.
     pub ttl: u8,
+    /// IPv4: the Don't Fragment bit the query entered the TUN with. IPv6, which has no such bit: `false`.
+    pub dont_fragment: bool,
     pub kind: QueryKind,
     /// The whole ICMP message as received: type, code, checksum and body.
     pub message: Vec<u8>,
@@ -435,6 +437,7 @@ pub(crate) fn classify_icmp(packet: &[u8], tun_ipv4: Option<Ipv4Cidr>) -> Option
             src: message.src,
             dst: message.dst,
             ttl: message.ttl,
+            dont_fragment: message.dont_fragment,
             kind,
             message: message.icmp.to_vec(),
         }));
@@ -505,6 +508,8 @@ struct IcmpMessage<'a> {
     src: IpAddr,
     dst: IpAddr,
     ttl: u8,
+    /// IPv4's Don't Fragment bit; `false` for IPv6.
+    dont_fragment: bool,
     /// The ICMP message, at least its 8-byte header.
     icmp: &'a [u8],
     /// Where the field naming ICMP sits: IPv4's protocol field, or the Next Header field ending the IPv6 chain.
@@ -518,7 +523,7 @@ struct IcmpMessage<'a> {
 }
 
 fn read_icmp(packet: &[u8]) -> Option<IcmpMessage<'_>> {
-    let (src, dst, ttl, header_len, icmp, protocol_named_at, embed_len) = match packet.first()? >> 4 {
+    let (src, dst, ttl, dont_fragment, header_len, icmp, protocol_named_at, embed_len) = match packet.first()? >> 4 {
         4 => {
             let ip = Ipv4Packet::new_checked(packet).ok()?;
             if ip.next_header() != IpProtocol::Icmp || ip.more_frags() || ip.frag_offset() != 0 {
@@ -530,6 +535,7 @@ fn read_icmp(packet: &[u8]) -> Option<IcmpMessage<'_>> {
                 src,
                 dst,
                 ip.hop_limit(),
+                ip.dont_frag(),
                 header_len,
                 ip.payload(),
                 IPV4_PROTOCOL_OFFSET,
@@ -548,6 +554,7 @@ fn read_icmp(packet: &[u8]) -> Option<IcmpMessage<'_>> {
                 src,
                 dst,
                 ip.hop_limit(),
+                false,
                 chain.at,
                 &packet[chain.at..chain.end],
                 chain.named_at,
@@ -563,6 +570,7 @@ fn read_icmp(packet: &[u8]) -> Option<IcmpMessage<'_>> {
         src,
         dst,
         ttl,
+        dont_fragment,
         icmp,
         protocol_named_at,
         message_at: header_len,

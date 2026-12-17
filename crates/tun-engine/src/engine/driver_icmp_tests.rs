@@ -188,6 +188,7 @@ async fn each_query_kind_reaches_the_router() {
             src: ip(src),
             dst: ip(dst),
             ttl: 64,
+            dont_fragment: src == HOST_V4, // smoltcp emits IPv4 with Don't Fragment set.
             kind,
             message: packet[ip_header_len(&packet)..].to_vec(),
         });

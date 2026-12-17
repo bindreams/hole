@@ -15,6 +15,25 @@ pub(super) fn bind_local(socket: &Socket, v6: bool) -> io::Result<()> {
     Ok(())
 }
 
+/// Sets `IP_DONTFRAG` on an IPv4 `socket`: whether the kernel refuses to fragment what it sends.
+pub(super) fn set_dont_fragment_v4(socket: &impl AsRawFd, on: bool) -> io::Result<()> {
+    let value = libc::c_int::from(on);
+    // SAFETY: `value` is a live `c_int` for the duration of the call.
+    let status = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_IP,
+            libc::IP_DONTFRAG,
+            (&value as *const libc::c_int).cast(),
+            size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if status != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Receives a socket's datagrams with the interface each arrived on.
 pub(super) struct ArrivalReader {
     v6: bool,

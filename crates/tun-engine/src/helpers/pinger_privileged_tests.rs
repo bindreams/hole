@@ -87,6 +87,7 @@ fn echo(dst: IpAddr, seq: u16, payload: &[u8]) -> IcmpQuery {
         src: dst,
         dst,
         ttl: QUERY_TTL,
+        dont_fragment: false,
         kind: QueryKind::Echo,
         message,
     }
@@ -295,6 +296,58 @@ fn through_a_tun_standing_in_for_the_upstream<G>(behind: &Behind, engage: impl F
     cancel.cancel();
     drop(held);
 }
+
+/// A query leaves with the host's Don't Fragment bit, and one too large for the upstream interface's MTU with the bit
+/// set is refused by the kernel rather than fragmented.
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+fn bypass_query_leaves_with_the_hosts_dont_fragment_bit() {
+    let rt = runtime();
+    let _remove = RemoveAdapter("pinger-df-tun");
+    let (tun, alias) = open_tun(&rt, "pinger-df-tun", "10.255.237.1/24", None);
+    let route = OwnedRoute::add(BEHIND_V4.prefix, &alias, None);
+    route.assert_wins_for(BEHIND_V4.peer);
+    let iface_index = crate::gateway::interface_index_by_name(&alias)
+        .unwrap_or_else(|e| panic!("HARNESS: the index of {alias}: {e}"));
+    let cancel = CancellationToken::new();
+    let pinger = BypassPinger::new(
+        BypassUpstream {
+            ipv4_index: Some(iface_index),
+            ipv6_index: None,
+        },
+        cancel.clone(),
+    );
+    rt.block_on(async {
+        for (seq, dont_fragment) in [(1, true), (2, false)] {
+            let query = IcmpQuery {
+                dont_fragment,
+                ..echo(BEHIND_V4.peer, seq, &rand::random::<[u8; 16]>())
+            };
+            let _pending = pinger.send(&query).expect("the pinger must send the echo");
+            let sent = read_sent_query(&tun, &query, BEHIND_V4.source).await;
+            assert_eq!(
+                sent.query.dont_fragment, dont_fragment,
+                "query {seq}'s Don't Fragment bit"
+            );
+        }
+
+        // The TUN's MTU is 1500.
+        let oversized = IcmpQuery {
+            dont_fragment: true,
+            ..echo(BEHIND_V4.peer, 3, &[0x5a; 1600])
+        };
+        let refused = pinger
+            .send(&oversized)
+            .err()
+            .expect("the kernel must refuse to send a Don't Fragment query past the MTU");
+        assert_eq!(refused.raw_os_error(), Some(EMSGSIZE), "{refused}");
+    });
+    cancel.cancel();
+}
+
+#[cfg(target_os = "windows")]
+const EMSGSIZE: i32 = windows::Win32::Networking::WinSock::WSAEMSGSIZE.0;
+#[cfg(target_os = "macos")]
+const EMSGSIZE: i32 = libc::EMSGSIZE;
 
 /// What the pinger answers a query that `router`'s Time Exceeded ended: the error, relayed from `router`.
 #[cfg(target_os = "macos")]

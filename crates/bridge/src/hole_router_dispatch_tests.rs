@@ -443,6 +443,7 @@ fn icmp_query(kind: QueryKind, icmp_type: u8, dst: IpAddr) -> IcmpQuery {
         src,
         dst,
         ttl: 64,
+        dont_fragment: false,
         kind,
         message: vec![icmp_type, 0, 0, 0, 0x12, 0x34, 0x00, 0x01],
     }

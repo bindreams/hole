@@ -33,6 +33,7 @@ fn echo(dst: IpAddr, ident: u16, seq: u16, payload: &[u8]) -> IcmpQuery {
         src: if dst.is_ipv6() { HOST_V6 } else { HOST_V4 },
         dst,
         ttl: 64,
+        dont_fragment: false,
         kind: QueryKind::Echo,
         message,
     }
@@ -46,6 +47,7 @@ fn node_information(dst: IpAddr, nonce: [u8; 8]) -> IcmpQuery {
         src: HOST_V6,
         dst,
         ttl: 64,
+        dont_fragment: false,
         kind: QueryKind::NodeInformation,
         message,
     }
@@ -198,6 +200,7 @@ fn a_reply_must_carry_back_what_its_query_sent() {
             src: HOST_V4,
             dst: DST_V4,
             ttl: 64,
+            dont_fragment: false,
             kind: QueryKind::Timestamp,
             message,
         }
@@ -206,6 +209,7 @@ fn a_reply_must_carry_back_what_its_query_sent() {
         src: if dst.is_ipv6() { HOST_V6 } else { HOST_V4 },
         dst,
         ttl: 64,
+        dont_fragment: false,
         kind: QueryKind::ExtendedEcho,
         // An interface probed by name: an extension structure follows the header.
         message: [
@@ -497,6 +501,51 @@ fn loopback_index(v6: bool) -> u32 {
     index
 }
 
+/// Whether `raw`'s socket has `IP_DONTFRAGMENT` set.
+#[cfg(target_os = "windows")]
+fn dont_fragment_v4(raw: &RawSocket) -> bool {
+    use std::os::windows::io::AsRawSocket;
+    use windows::core::PSTR;
+    use windows::Win32::Networking::WinSock::{getsockopt, IPPROTO_IP, IP_DONTFRAGMENT, SOCKET};
+
+    let mut value = 0u32;
+    let mut len = size_of::<u32>() as i32;
+    let s = SOCKET(raw.socket.as_raw_socket() as usize);
+    // SAFETY: `value` is a live DWORD and `len` its size.
+    let status = unsafe {
+        getsockopt(
+            s,
+            IPPROTO_IP.0,
+            IP_DONTFRAGMENT,
+            PSTR((&mut value as *mut u32).cast()),
+            &mut len,
+        )
+    };
+    assert_eq!(status, 0, "HARNESS: getsockopt(IP_DONTFRAGMENT)");
+    value != 0
+}
+
+/// Whether `raw`'s socket has `IP_DONTFRAG` set.
+#[cfg(target_os = "macos")]
+fn dont_fragment_v4(raw: &RawSocket) -> bool {
+    use std::os::fd::AsRawFd;
+
+    let mut value: libc::c_int = 0;
+    let mut len = size_of::<libc::c_int>() as libc::socklen_t;
+    // SAFETY: `value` is a live int and `len` its size.
+    let status = unsafe {
+        libc::getsockopt(
+            raw.socket.as_raw_fd(),
+            libc::IPPROTO_IP,
+            libc::IP_DONTFRAG,
+            (&mut value as *mut libc::c_int).cast(),
+            &mut len,
+        )
+    };
+    assert_eq!(status, 0, "HARNESS: getsockopt(IP_DONTFRAG)");
+    value != 0
+}
+
 /// What a test sends a stand-in so that it reads as `message` received by a raw socket of the family: an IPv4 raw
 /// datagram carries its IP header, an IPv6 one does not.
 fn as_raw_datagram(v6: bool, message: &[u8]) -> Vec<u8> {
@@ -569,6 +618,29 @@ fn a_failed_send_ends_only_its_own_query() {
         );
         cancel.cancel();
         reader.await.expect("the reader stops on cancellation");
+    });
+}
+
+/// Each IPv4 send sets Don't Fragment to its query's bit, so the kernel never fragments what the host forbade
+/// fragmenting, and fragments what it allowed.
+#[skuld::test]
+fn each_ipv4_send_carries_its_querys_dont_fragment_bit() {
+    current_thread().block_on(async {
+        let cancel = CancellationToken::new();
+        let pinger = BypassPinger::new(ANY_UPSTREAM, cancel.clone());
+        // A UDP socket refuses to send to port 0, where a raw socket's sends are addressed; the option is set first.
+        let raw = stand_in(false, 0, pinger.cancel.child_token());
+        *lock(&pinger.v4) = Some(raw.clone());
+
+        for (seq, dont_fragment) in [(1, true), (2, false), (3, true)] {
+            let query = IcmpQuery {
+                dont_fragment,
+                ..echo(DST_V4, 1, seq, b"df")
+            };
+            let _ = pinger.send(&query);
+            assert_eq!(dont_fragment_v4(&raw), dont_fragment, "query {seq}");
+        }
+        cancel.cancel();
     });
 }
 
