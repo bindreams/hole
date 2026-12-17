@@ -71,7 +71,8 @@ pub struct EngineConfig {
     pub icmp_gateway_v4: Option<Ipv4Addr>,
     /// The address the engine's own ICMPv6 refusals to an IPv6 query come from. `None`: such a refusal is not sent.
     pub icmp_gateway_v6: Option<Ipv6Addr>,
-    /// Maximum ICMP queries awaiting the Router or the TUN at once. A query past the limit is dropped unanswered.
+    /// Maximum forwarded ICMP queries ([`IcmpRoute::Forwarded`](crate::IcmpRoute::Forwarded)) awaiting their answer
+    /// or the TUN at once. A forwarded query past the limit is dropped unanswered; the Router's own answers never count.
     pub max_icmp_in_flight: usize,
 }
 

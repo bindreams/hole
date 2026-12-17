@@ -9,7 +9,7 @@
 //! Every test wires [`MockEndpoint`]s into the served slots, a [`FakePinger`]
 //! into the pinger slot and a [`RecordingDropSink`] into the drop slot via
 //! [`HoleRouter::with_endpoints`], then calls `route_udp`, `route_tcp` or
-//! `route_icmp_query` **to completion**. No real socket is opened, and
+//! `route_icmp_query` **to completion**, a forwarded query's wait included. No real socket is opened, and
 //! nothing here needs an engine, a TUN device or a packet.
 //!
 //! **Only wired slots are asserted on.** An unwired mock's sender dies
@@ -32,7 +32,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::Semaphore;
 use tun_engine::engine::FlowKey;
-use tun_engine::{IcmpAnswer, IcmpQuery, QueryKind, Refusal, Router, TcpFlow, TcpMeta, UdpMeta};
+use tun_engine::{IcmpAnswer, IcmpQuery, IcmpRoute, QueryKind, Refusal, Router, TcpFlow, TcpMeta, UdpMeta};
 
 use crate::drop_sink::recording::{Dropped, RecordingDropSink};
 use crate::endpoint::mock::{MockEndpoint, Served, BOTH_FAMILIES};
@@ -448,6 +448,22 @@ fn icmp_query(kind: QueryKind, icmp_type: u8, dst: IpAddr) -> IcmpQuery {
     }
 }
 
+/// The answer a route gives at once; panics on a forwarded query.
+fn answered(route: IcmpRoute) -> IcmpAnswer {
+    match route {
+        IcmpRoute::Answered(answer) => answer,
+        IcmpRoute::Forwarded(_) => panic!("expected an answer given at once, got a forwarded query"),
+    }
+}
+
+/// The answer a forwarded query's wait resolves to; panics on an answer given at once.
+async fn forwarded(route: IcmpRoute) -> IcmpAnswer {
+    match route {
+        IcmpRoute::Forwarded(wait) => wait.await,
+        IcmpRoute::Answered(answer) => panic!("expected a forwarded query, got {answer:?} at once"),
+    }
+}
+
 fn echo(dst: IpAddr) -> IcmpQuery {
     let icmp_type = if dst.is_ipv6() { 128 } else { 8 };
     icmp_query(QueryKind::Echo, icmp_type, dst)
@@ -461,7 +477,7 @@ async fn icmp_block_rule_is_refused_prohibited_and_recorded() {
         rules(&[("1.2.3.4/32", MatchType::Subnet, FilterAction::Block)]),
     );
 
-    let answer = w.router.route_icmp_query(echo(dst)).await;
+    let answer = answered(w.router.route_icmp_query(echo(dst)));
 
     assert_eq!(answer, IcmpAnswer::Refused(Refusal::AdministrativelyProhibited));
     assert_eq!(w.drained_drops(), vec![Dropped::RuleBlockIcmp { rule_index: 0, dst }]);
@@ -483,7 +499,7 @@ async fn icmp_proxied_is_refused_cannot_carry_and_never_reaches_the_pinger() {
             RuleSet::default(),
         );
 
-        let answer = w.router.route_icmp_query(echo(dst)).await;
+        let answer = answered(w.router.route_icmp_query(echo(dst)));
 
         assert_eq!(answer, IcmpAnswer::Refused(Refusal::CannotCarry), "{dst}");
         assert_eq!(
@@ -515,12 +531,30 @@ async fn icmp_bypass_reaches_the_pinger_and_returns_its_answer() {
     );
     let query = echo(dst);
 
-    let answer = w.router.route_icmp_query(query.clone()).await;
+    let answer = forwarded(w.router.route_icmp_query(query.clone())).await;
 
     assert_eq!(answer, reply);
     assert_eq!(w.asked_pinger(), vec![query]);
     assert_eq!(w.drained_drops(), vec![]);
     w.assert_no_slot_served();
+}
+
+#[skuld::test]
+async fn a_bypassed_query_dropped_unpolled_never_reaches_the_pinger() {
+    let mut w = wire(
+        Slots {
+            pinger_answer: Some(Ok(IcmpAnswer::Silence)),
+            ..Slots::default()
+        },
+        rules(&[("1.2.3.0/24", MatchType::Subnet, FilterAction::Bypass)]),
+    );
+
+    let route = w.router.route_icmp_query(echo(ip("1.2.3.4")));
+    assert!(matches!(route, IcmpRoute::Forwarded(_)));
+    drop(route);
+
+    assert_eq!(w.asked_pinger(), vec![]);
+    assert_eq!(w.drained_drops(), vec![]);
 }
 
 #[skuld::test]
@@ -537,7 +571,7 @@ async fn icmp_bypass_v6_without_upstream_v6_is_refused_no_route() {
         rules(&[("2001:db8::/32", MatchType::Subnet, FilterAction::Bypass)]),
     );
 
-    let answer = w.router.route_icmp_query(echo(dst)).await;
+    let answer = answered(w.router.route_icmp_query(echo(dst)));
 
     assert_eq!(answer, IcmpAnswer::Refused(Refusal::NoRoute));
     assert_eq!(
@@ -566,7 +600,7 @@ async fn icmp_bypass_v4_without_upstream_v4_is_refused_no_route() {
         rules(&[("198.51.100.0/24", MatchType::Subnet, FilterAction::Bypass)]),
     );
 
-    let answer = w.router.route_icmp_query(echo(dst)).await;
+    let answer = answered(w.router.route_icmp_query(echo(dst)));
 
     assert_eq!(answer, IcmpAnswer::Refused(Refusal::NoRoute));
     assert_eq!(
@@ -602,7 +636,7 @@ async fn icmp_matches_ip_rules_not_domain_rules() {
         ]),
     );
 
-    let answer = w.router.route_icmp_query(echo(dst)).await;
+    let answer = forwarded(w.router.route_icmp_query(echo(dst))).await;
 
     assert_eq!(answer, reply);
     assert_eq!(w.asked_pinger().len(), 1);
@@ -640,7 +674,7 @@ async fn every_query_kind_on_bypass_reaches_the_pinger() {
         );
         let query = icmp_query(kind, icmp_type, dst);
 
-        let answer = w.router.route_icmp_query(query.clone()).await;
+        let answer = forwarded(w.router.route_icmp_query(query.clone())).await;
 
         assert_eq!(answer, reply, "{kind:?} to {dst}");
         assert_eq!(w.asked_pinger(), vec![query], "{kind:?} to {dst}");
@@ -659,7 +693,7 @@ async fn a_pinger_failure_is_answered_with_silence_and_recorded() {
         rules(&[("1.2.3.4/32", MatchType::Subnet, FilterAction::Bypass)]),
     );
 
-    let answer = w.router.route_icmp_query(echo(dst)).await;
+    let answer = forwarded(w.router.route_icmp_query(echo(dst))).await;
 
     assert_eq!(answer, IcmpAnswer::Silence);
     assert_eq!(w.asked_pinger().len(), 1);

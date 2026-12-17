@@ -37,5 +37,5 @@ pub mod wire;
 
 pub use flow::{udp_flow, UdpFlowPeer};
 pub use packet::{icmp_echo_request, icmp_query, tcp_syn, udp_packet};
-pub use router::{recording_router, Dispatch};
+pub use router::{recording_router, recording_router_answering, Dispatch};
 pub use wire::{packet_pair, Direction, SimTun, SimWire, WireTap};

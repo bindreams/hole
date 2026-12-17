@@ -11,8 +11,10 @@
 //! reassembles fragments first and drops ICMP errors, link-scoped traffic and messages that are not queries, so only
 //! queries arrive. Hole's policy for them: `docs/contributing/architecture/datapath.md`, "ICMP queries".
 
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
 
 use async_trait::async_trait;
 
@@ -45,7 +47,7 @@ pub struct UdpMeta {
 /// lives behind `Arc`/`ArcSwap` so handlers can read it lock-free.
 ///
 /// Return values: `route_tcp` and `route_udp`'s `io::Result<()>` is logged at
-/// `debug!` on `Err`; `route_icmp_query`'s [`IcmpAnswer`] is what the engine
+/// `debug!` on `Err`; `route_icmp_query`'s [`IcmpRoute`] gives what the engine
 /// writes back. The engine does not retry — the Router owns its own dispatch
 /// lifecycle.
 #[async_trait]
@@ -63,9 +65,49 @@ pub trait Router: Send + Sync + 'static {
     /// evicts the flow. The idiom is `while let Some(pkt) = flow.recv().await`.
     async fn route_udp(&self, meta: UdpMeta, flow: UdpFlow) -> io::Result<()>;
 
-    /// Answer an ICMP query read off the TUN; the engine writes the answer back to the query's sender.
-    ///
-    /// The engine drops this future when its cancel token fires, so an implementation must own nothing whose cleanup
-    /// that drop would skip, above all nothing the kernel can still write into.
-    async fn route_icmp_query(&self, query: IcmpQuery) -> IcmpAnswer;
+    /// Decide an ICMP query read off the TUN; the engine writes the answer back to the query's sender. Called on the
+    /// engine's packet loop, so it must return without waiting.
+    fn route_icmp_query(&self, query: IcmpQuery) -> IcmpRoute;
 }
+
+/// How a [`Router`] answers an ICMP query.
+pub enum IcmpRoute {
+    /// The Router's own answer, known at once.
+    Answered(IcmpAnswer),
+    /// The query is sent on, and its answer is what the wait resolves to. The engine may drop the wait before polling
+    /// it, and drops it when its cancel token fires, so the wait must send nothing until polled and own nothing whose
+    /// cleanup that drop would skip, above all nothing the kernel can still write into. The engine holds the Router
+    /// until the answer is queued for the TUN.
+    Forwarded(Pin<Box<dyn Future<Output = IcmpAnswer> + Send>>),
+}
+
+/// What the driver does with an [`IcmpRoute`].
+pub(crate) enum IcmpAdmission<P> {
+    /// Write the answer now.
+    Write(IcmpAnswer),
+    /// Await the answer, holding the in-flight resource `P` until it is written.
+    Await {
+        wait: Pin<Box<dyn Future<Output = IcmpAnswer> + Send>>,
+        permit: P,
+    },
+    /// Drop the query unanswered.
+    Drop,
+}
+
+impl IcmpRoute {
+    /// Only a forwarded query counts against the in-flight limit, so an answer the Router gives at once never waits
+    /// behind a slow forwarded one. `acquire` takes the forwarded query's in-flight resource, `None` at the limit.
+    pub(crate) fn admit<P>(self, acquire: impl FnOnce() -> Option<P>) -> IcmpAdmission<P> {
+        match self {
+            IcmpRoute::Answered(answer) => IcmpAdmission::Write(answer),
+            IcmpRoute::Forwarded(wait) => match acquire() {
+                Some(permit) => IcmpAdmission::Await { wait, permit },
+                None => IcmpAdmission::Drop,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "router_tests.rs"]
+mod router_tests;

@@ -11,7 +11,8 @@
 // `Engine::run` driven directly has no cooperative-cancel chain to shadow
 // (that rule is about `crates/bridge/src/`). See clippy.toml.
 
-use std::net::SocketAddr;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
@@ -20,8 +21,8 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::device::MutDeviceConfig;
-use crate::sim::{packet_pair, recording_router, Dispatch, SimWire};
-use crate::{DeviceConfig, Engine, MutEngineConfig, Router};
+use crate::sim::{packet_pair, recording_router_answering, Dispatch, SimWire};
+use crate::{DeviceConfig, Engine, IcmpAnswer, MutEngineConfig, Router};
 
 pub(crate) fn device_config() -> DeviceConfig {
     MutDeviceConfig {
@@ -56,8 +57,16 @@ pub(crate) struct Harness {
 }
 
 pub(crate) fn start(init: impl FnOnce(&mut MutEngineConfig)) -> Harness {
+    start_answering(HashMap::new(), init)
+}
+
+/// [`start`] over a router that answers a query to a destination in `answers` itself, at once.
+pub(crate) fn start_answering(
+    answers: HashMap<IpAddr, IcmpAnswer>,
+    init: impl FnOnce(&mut MutEngineConfig),
+) -> Harness {
     let (tun, wire) = packet_pair(64);
-    let (router, dispatch) = recording_router();
+    let (router, dispatch) = recording_router_answering(answers);
     let weak_router = Arc::downgrade(&router);
     let cancel = CancellationToken::new();
     let engine = Engine::from_io(tun, device_config(), router, |c: &mut MutEngineConfig| {

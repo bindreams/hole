@@ -27,7 +27,7 @@ use super::emit::build_udp_packet;
 use super::fragment::{fragment_to_mtu, icmp_protocol_of, IcmpReassembler};
 use super::icmp::{classify_icmp, IcmpAnswer, IcmpGateways, IcmpInbound, IcmpQuery};
 use super::parse::{is_addressed_to_the_link, parse_ip_dst, parse_ip_packet_full, IpProto};
-use super::router::{Router, TcpMeta, UdpMeta};
+use super::router::{IcmpAdmission, Router, TcpMeta, UdpMeta};
 use super::socket_stack::{decide_disposal, Disposal, Handshake, SocketStack};
 use super::tcp_flow::TcpFlow;
 use super::udp_flow::{FlowKey, FlowTable, UdpReply};
@@ -506,25 +506,32 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
         }
     }
 
-    /// Ask the Router about `query`, read as `query_packet`, unless `max_icmp_in_flight` queries already await it or
-    /// the TUN; then the query is dropped.
+    /// Ask the Router about `query`, read as `query_packet`. Its own answer is written at once; a forwarded query is
+    /// dropped when `max_icmp_in_flight` forwarded queries already await their answer or the TUN.
     fn dispatch_icmp_query(&mut self, query: IcmpQuery, query_packet: Vec<u8>) {
-        let Ok(permit) = Arc::clone(&self.icmp_permits).try_acquire_owned() else {
-            debug!(
-                limit = self.config.max_icmp_in_flight,
-                "ICMP queries in flight at the limit; query dropped"
-            );
-            return;
+        let route = self.router.route_icmp_query(query);
+        let (wait, permit) = match route.admit(|| Arc::clone(&self.icmp_permits).try_acquire_owned().ok()) {
+            IcmpAdmission::Write(answer) => {
+                self.write_icmp_answer(&query_packet, answer);
+                return;
+            }
+            IcmpAdmission::Await { wait, permit } => (wait, permit),
+            IcmpAdmission::Drop => {
+                debug!(
+                    limit = self.config.max_icmp_in_flight,
+                    "forwarded ICMP queries in flight at the limit; query dropped"
+                );
+                return;
+            }
         };
         let router = Arc::clone(&self.router);
         let cancel = self.cancel.clone();
         let answers = self.icmp_answer_tx.clone();
         tokio::spawn(async move {
-            // Dropping the Router's future on cancel is safe: `route_icmp_query`'s contract is to own no cleanup.
             let answer = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return,
-                answer = router.route_icmp_query(query) => answer,
+                answer = wait => answer,
             };
             // Fails only once the driver is gone, and then nothing is written.
             let _ = answers
@@ -534,26 +541,30 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
                     _permit: permit,
                 })
                 .await;
+            // `IcmpRoute::Forwarded`'s contract: the Router outlives the wait until its answer is queued.
+            drop(router);
         });
     }
 
     fn process_icmp_answers(&mut self) {
         while let Ok(answered) = self.icmp_answer_rx.try_recv() {
-            let Some(packet) = answered
-                .answer
-                .into_packet(&answered.query_packet, self.icmp_gateways, self.tun_ipv4)
-            else {
-                continue;
-            };
-            let fragments = fragment_to_mtu(packet, self.mtu, &mut self.next_fragment_id);
-            if fragments.is_empty() {
-                debug!(
-                    mtu = self.mtu,
-                    "ICMP answer dropped: the MTU is too small to fragment it"
-                );
-            }
-            self.pending_tun_writes.extend(fragments);
+            self.write_icmp_answer(&answered.query_packet, answered.answer);
         }
+    }
+
+    /// Queue `answer` to the query read as `query_packet` for the TUN, fragmented to its MTU.
+    fn write_icmp_answer(&mut self, query_packet: &[u8], answer: IcmpAnswer) {
+        let Some(packet) = answer.into_packet(query_packet, self.icmp_gateways, self.tun_ipv4) else {
+            return;
+        };
+        let fragments = fragment_to_mtu(packet, self.mtu, &mut self.next_fragment_id);
+        if fragments.is_empty() {
+            debug!(
+                mtu = self.mtu,
+                "ICMP answer dropped: the MTU is too small to fragment it"
+            );
+        }
+        self.pending_tun_writes.extend(fragments);
     }
 
     // TUN I/O =========================================================================================================

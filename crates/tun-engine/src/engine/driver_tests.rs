@@ -22,7 +22,8 @@ use smoltcp::wire::{TcpControl, TcpSeqNumber};
 use tokio::io::{Empty, Join, Sink};
 use tokio::sync::{mpsc, oneshot};
 
-use super::super::icmp::{IcmpAnswer, IcmpQuery};
+use super::super::icmp::IcmpQuery;
+use super::super::router::IcmpRoute;
 use super::super::tcp_test_support::*;
 use super::super::udp_flow::UdpFlow;
 use super::*;
@@ -44,8 +45,8 @@ impl Router for HoldingRouter {
         std::future::pending().await
     }
 
-    async fn route_icmp_query(&self, _query: IcmpQuery) -> IcmpAnswer {
-        std::future::pending().await
+    fn route_icmp_query(&self, _query: IcmpQuery) -> IcmpRoute {
+        IcmpRoute::Forwarded(Box::pin(std::future::pending()))
     }
 }
 
@@ -67,8 +68,8 @@ impl Router for DroppingRouter {
         std::future::pending().await
     }
 
-    async fn route_icmp_query(&self, _query: IcmpQuery) -> IcmpAnswer {
-        std::future::pending().await
+    fn route_icmp_query(&self, _query: IcmpQuery) -> IcmpRoute {
+        IcmpRoute::Forwarded(Box::pin(std::future::pending()))
     }
 }
 

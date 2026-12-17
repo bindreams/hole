@@ -6,13 +6,14 @@
 //! dispatch: once the engine is joined, its wire holds every packet it wrote, and its dispatch receiver ends after the
 //! last query any task dispatched.
 
+use std::collections::HashMap;
 use std::io;
 use std::net::IpAddr;
 use std::time::Instant;
 
 use tokio::sync::{mpsc, oneshot};
 
-use super::super::driver_sim_test_support::{start, Harness};
+use super::super::driver_sim_test_support::{start, start_answering, Harness};
 use super::super::fragment::{fragment_to_mtu, IcmpReassembler};
 use super::super::icmp::build_icmp;
 use super::super::icmp_test_support::{
@@ -233,6 +234,39 @@ async fn in_flight_echoes_beyond_the_cap_are_dropped() {
 
     dispatched.sort();
     assert_eq!(dispatched, [1, 2, 4], "the third echo was not dropped at the cap");
+}
+
+#[skuld::test]
+async fn a_refusal_is_written_while_forwarded_queries_hold_every_permit() {
+    const REFUSED_V4: &str = "198.51.100.1";
+    let answers = HashMap::from([(ip(REFUSED_V4), IcmpAnswer::Refused(Refusal::CannotCarry))]);
+    let mut h = start_answering(answers, |c| {
+        with_gateways(c);
+        c.max_icmp_in_flight = 1;
+    });
+    h.wire
+        .inject(icmp_echo_request(ip(HOST_V4), ip(TARGET_V4), 1, 1, b"waits"))
+        .await;
+    // The test holds the forwarded query's answer, so its permit stays taken.
+    let (_, held) = next_query(&mut h).await;
+
+    h.wire
+        .inject(icmp_echo_request(ip(HOST_V4), ip(REFUSED_V4), 2, 1, b"refused"))
+        .await;
+    inject_marker(&h).await;
+    h.wire.fail_next_read(io::ErrorKind::Other);
+    let (mut wire, _) = h.join().await;
+    drop(held);
+
+    let mut written = Vec::new();
+    while let Some(packet) = wire.next_egress().await {
+        written.push(read(&packet));
+    }
+    assert_eq!(written.len(), 1, "{written:?}");
+    assert_eq!(
+        (written[0].src, written[0].msg_type, written[0].code),
+        (ip(GATEWAY_V4), 3, 2)
+    );
 }
 
 #[skuld::test]

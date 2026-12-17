@@ -59,7 +59,7 @@ use tun::AsyncDevice;
 pub use config::{EngineConfig, MutEngineConfig};
 pub use dns::DnsInterceptor;
 pub use icmp::{Correlation, IcmpAnswer, IcmpQuery, QueryKind, Refusal, RemoteError};
-pub use router::{Router, TcpMeta, UdpMeta};
+pub use router::{IcmpRoute, Router, TcpMeta, UdpMeta};
 pub use tcp_flow::TcpFlow;
 pub use udp_flow::{FlowKey, UdpFlow, UdpSender};
 

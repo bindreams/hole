@@ -54,7 +54,7 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use tun_engine::helpers::BypassPinger;
-use tun_engine::{IcmpAnswer, IcmpQuery, Router, TcpFlow, TcpMeta, UdpFlow, UdpMeta};
+use tun_engine::{IcmpAnswer, IcmpQuery, IcmpRoute, Router, TcpFlow, TcpMeta, UdpFlow, UdpMeta};
 
 use crate::drop_sink::{DropSink, LoggingDropSink};
 use crate::endpoint::{Endpoint, InterfaceEndpoint, LocalDnsEndpoint, Socks5Endpoint};
@@ -96,8 +96,8 @@ pub struct HoleRouter {
     proxy: Box<dyn Endpoint>,
     bypass: Box<dyn Endpoint>,
     /// Carries the ICMP queries the cascade sends to the bypass.
-    pinger: Box<dyn Pinger>,
-    drops: Box<dyn DropSink>,
+    pinger: Arc<dyn Pinger>,
+    drops: Arc<dyn DropSink>,
     /// Optional in-tunnel DNS interceptor. When `Some`, the cascade diverts
     /// UDP/53 flows to this endpoint instead of the proxy; `is_some()` is the
     /// sole gate. `None` disables interception (DNS disabled or SocksOnly mode).
@@ -165,8 +165,8 @@ impl HoleRouter {
         Self {
             proxy,
             bypass,
-            pinger,
-            drops,
+            pinger: Arc::from(pinger),
+            drops: Arc::from(drops),
             local_dns,
             rules: Arc::new(ArcSwap::from_pointee(rules)),
         }
@@ -253,8 +253,8 @@ impl Router for HoleRouter {
         self.dispatch_udp(meta, flow).await
     }
 
-    async fn route_icmp_query(&self, query: IcmpQuery) -> IcmpAnswer {
-        self.dispatch_icmp(query).await
+    fn route_icmp_query(&self, query: IcmpQuery) -> IcmpRoute {
+        self.dispatch_icmp(query)
     }
 }
 
@@ -343,9 +343,9 @@ impl HoleRouter {
 // ICMP dispatch =======================================================================================================
 
 impl HoleRouter {
-    /// Decides `query` by the IP rules alone (a query carries no name): a drop is answered with its reason's refusal,
-    /// and the bypass with what the pinger brings back.
-    async fn dispatch_icmp(&self, query: IcmpQuery) -> IcmpAnswer {
+    /// Decides `query` by the IP rules alone (a query carries no name): a drop is answered at once with its reason's
+    /// refusal, and the bypass is forwarded to the pinger.
+    fn dispatch_icmp(&self, query: IcmpQuery) -> IcmpRoute {
         let dst = SocketAddr::new(query.dst, 0);
         let conn_info = ConnInfo {
             dst,
@@ -361,17 +361,21 @@ impl HoleRouter {
                     std::ptr::addr_eq(endpoint, self.bypass.as_ref()),
                     "the cascade served an ICMP query from a slot other than the bypass"
                 );
-                match self.pinger.forward(&query).await {
-                    Ok(answer) => answer,
-                    Err(e) => {
-                        self.drops.bypass_icmp_failed(rule_index.unwrap_or(0), query.dst, &e);
-                        IcmpAnswer::Silence
+                let pinger = Arc::clone(&self.pinger);
+                let drops = Arc::clone(&self.drops);
+                IcmpRoute::Forwarded(Box::pin(async move {
+                    match pinger.forward(&query).await {
+                        Ok(answer) => answer,
+                        Err(e) => {
+                            drops.bypass_icmp_failed(rule_index.unwrap_or(0), query.dst, &e);
+                            IcmpAnswer::Silence
+                        }
                     }
-                }
+                }))
             }
             Dispatch::Drop(reason) => {
                 self.log_drop(reason, dst, None, L4Proto::Icmp);
-                IcmpAnswer::Refused(reason.icmp_refusal())
+                IcmpRoute::Answered(IcmpAnswer::Refused(reason.icmp_refusal()))
             }
         }
     }

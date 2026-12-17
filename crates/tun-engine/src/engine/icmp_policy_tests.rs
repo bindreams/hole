@@ -2,8 +2,9 @@
 //!
 //! The type and code a refusal or a router's error is sent as, a query's reply type, and the packet an answer is
 //! written back as are each decided by one exhaustive match in `icmp.rs`; whether a pinger failure is its shutdown, by
-//! one in `helpers/pinger.rs`. A call site matching a variant itself would decide again, and a variant added later
-//! would silently fall into whatever group that site chose.
+//! one in `helpers/pinger.rs`; whether a query counts against the in-flight limit, by one in `router.rs`. A call site
+//! matching a variant itself would decide again, and a variant added later would silently fall into whatever group
+//! that site chose.
 //!
 //! The scan and what it cannot see are described in `crate::variant_scan_test_support` and `stale_key_policy_tests`.
 
@@ -11,7 +12,14 @@ use std::path::Path;
 
 use crate::variant_scan_test_support::{decision_sites, production_sources};
 
-const TYPES: [&str; 5] = ["QueryKind", "Refusal", "RemoteError", "IcmpAnswer", "PingerError"];
+const TYPES: [&str; 6] = [
+    "QueryKind",
+    "Refusal",
+    "RemoteError",
+    "IcmpAnswer",
+    "PingerError",
+    "IcmpRoute",
+];
 
 fn read(path: &Path) -> String {
     std::fs::read_to_string(path).expect("read a walked source file")
