@@ -521,7 +521,7 @@ fn install_gate_skips_externally_supervised_bridge() {
     assert_eq!(
         install_gate_for(true, || {
             probed = true;
-            NotInstalled
+            Ok(NotInstalled)
         }),
         InstallGate::Proceed
     );
@@ -537,23 +537,31 @@ fn install_gate_offers_what_the_production_service_needs() {
     // enable for a disabled one, nothing for one that is there, and a wait for
     // one whose start type is being changed.
     assert_eq!(
-        install_gate_for(false, || NotInstalled),
+        install_gate_for(false, || Ok(NotInstalled)),
         InstallGate::Prompt(InstallPrompt::Install)
     );
     assert_eq!(
-        install_gate_for(false, || Disabled(DisabledBy::InterruptedChange)),
+        install_gate_for(false, || Ok(Disabled(DisabledBy::InterruptedChange))),
         InstallGate::Prompt(InstallPrompt::Repair)
     );
     assert_eq!(
-        install_gate_for(false, || Disabled(DisabledBy::Elsewhere)),
+        install_gate_for(false, || Ok(Disabled(DisabledBy::Elsewhere))),
         InstallGate::Prompt(InstallPrompt::Enable)
     );
-    assert_eq!(install_gate_for(false, || Installed), InstallGate::Proceed);
-    assert_eq!(install_gate_for(false, || Running), InstallGate::Proceed);
+    assert_eq!(install_gate_for(false, || Ok(Installed)), InstallGate::Proceed);
+    assert_eq!(install_gate_for(false, || Ok(Running)), InstallGate::Proceed);
     assert_eq!(
-        install_gate_for(false, || ChangeInProgress),
+        install_gate_for(false, || Ok(ChangeInProgress)),
         InstallGate::ChangeInProgress
     );
+}
+
+/// A service manager that cannot be read says nothing about the service, so the connect goes on: the bridge's own
+/// answer then says what is wrong, not an Install dialog for a service that may be there.
+#[skuld::test]
+fn install_gate_proceeds_when_the_service_manager_cannot_be_read() {
+    let gate = install_gate_for(false, || Err(std::io::Error::other("injected")));
+    assert_eq!(gate, InstallGate::Proceed);
 }
 
 // decide_elevation ====================================================================================================
@@ -675,7 +683,11 @@ fn every_no_answer() -> Vec<crate::bridge_state::NoAnswer> {
     use crate::bridge_state::{NoAnswer, ServiceState};
     use crate::setup::BridgeInstallStatus::*;
     use hole_bridge::disable_record::DisabledBy;
-    let mut all = vec![NoAnswer::NoAccess, NoAnswer::Unreachable(ServiceState::Unmanaged)];
+    let mut all = vec![
+        NoAnswer::NoAccess,
+        NoAnswer::Unreachable(ServiceState::Unmanaged),
+        NoAnswer::Unreachable(ServiceState::Unreadable),
+    ];
     all.extend(
         [
             Running,

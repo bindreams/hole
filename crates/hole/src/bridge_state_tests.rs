@@ -50,6 +50,11 @@ fn each_state_names_itself() {
             false,
             Some("Bridge not responding"),
         ),
+        (
+            BridgeState::Unanswered(NoAnswer::Unreachable(ServiceState::Unreadable)),
+            false,
+            Some("Bridge not responding"),
+        ),
     ];
     for (state, running, notice) in table {
         assert_eq!(state.running(), running, "{state:?}");
@@ -61,4 +66,19 @@ fn each_state_names_itself() {
     }
     assert_eq!(BridgeState::Answered { running: true }.status_text(), "Connected");
     assert_eq!(BridgeState::Answered { running: false }.status_text(), "Disconnected");
+}
+
+/// A service manager that could not be read names nothing about the service: the bridge is only not responding.
+#[skuld::test]
+fn a_service_manager_that_could_not_be_read_is_not_responding() {
+    let service = ServiceState::of(Err(std::io::Error::other("injected")));
+    assert_eq!(service, ServiceState::Unreadable);
+    assert_eq!(
+        BridgeState::Unanswered(NoAnswer::Unreachable(service)).status_text(),
+        "Bridge not responding"
+    );
+    assert_eq!(
+        ServiceState::of(Ok(BridgeInstallStatus::Installed)),
+        ServiceState::Managed(BridgeInstallStatus::Installed)
+    );
 }

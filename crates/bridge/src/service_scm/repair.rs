@@ -38,11 +38,11 @@ pub fn observe<S: StartConfig>(session: &mut S) -> io::Result<RepairStep> {
     Ok(RepairStep::of(session.record_state(), start))
 }
 
-/// What the GUI's status shows of the service: a reader that must never fail.
-/// It reads the change mark, the start type and the record's changer, and
-/// writes nothing. A lock holder or record writer that still runs is a change
-/// in progress, whatever the start type says (or whether it could be read);
-/// otherwise a start type that could not be read says nothing is disabled.
+/// What the GUI's status shows of the service. It reads the change mark, the
+/// start type and the record's changer, and writes nothing. A lock holder or
+/// record writer that still runs is a change in progress, whatever the start
+/// type says (or whether it could be read); otherwise a start type that could
+/// not be read is the read's error, since it says nothing of a disable.
 ///
 /// The reads are separate, so a change that begins or ends between them would
 /// be read half done. The mark is read before and after, and a pass counts
@@ -50,7 +50,7 @@ pub fn observe<S: StartConfig>(session: &mut S) -> io::Result<RepairStep> {
 /// else it is read again. The passes have no count or timer; each re-reads the
 /// real values, and a holder that crashed leaves its mark as it is, so they
 /// end.
-pub fn display<S: StartRead>(session: &mut S) -> DisabledState {
+pub fn display<S: StartRead>(session: &mut S) -> io::Result<DisabledState> {
     loop {
         let before = session.read_mark();
         let start = session.read_start_type();
@@ -62,14 +62,15 @@ pub fn display<S: StartRead>(session: &mut S) -> DisabledState {
             Some(_) => RecordState::Present,
             None => RecordState::Absent,
         };
-        if let Err(error) = &start {
-            warn!(
-                error = error as &dyn std::error::Error,
-                "could not read the service's start type, so it is taken as not disabled"
-            );
-        }
-        let disabled_by = start.ok().and_then(|start| RepairStep::of(record, start).disabled_by());
-        return DisabledState::of(before.holder(), changer, disabled_by);
+        return match start {
+            Ok(start) => Ok(DisabledState::of(
+                before.holder(),
+                changer,
+                RepairStep::of(record, start).disabled_by(),
+            )),
+            Err(_) if DisabledState::changing(before.holder(), changer) => Ok(DisabledState::InChange),
+            Err(error) => Err(error),
+        };
     }
 }
 

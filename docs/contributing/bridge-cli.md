@@ -35,6 +35,10 @@ Options of `bridge run`:
 IPC request afterwards (`--then-send`, `--then-send-file`). The GUI's elevated paths run these commands, and pass
 `--result-file` to `grant-access` and `ipc-send` to read the outcome back across stripped stdio.
 
+`bridge status` prints one line and exits with a code a script can read: 0 running, 1 stopped, 2 not installed, 3
+disabled, 4 being changed by an uninstall, repair or update. When it cannot read the service manager it prints why on
+stderr and exits 5: that says nothing about the bridge.
+
 `bridge grant-access` exits 0 once the user is in the group and the running bridge, if there is one, has read the group
 again; with a send, it exits with the send's code. If a running bridge did not read the group, it exits 1, or the
 send's code when that is not 0, and it still runs the send first.

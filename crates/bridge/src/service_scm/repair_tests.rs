@@ -271,7 +271,7 @@ fn a_failed_enable_write_removes_the_record_it_made_and_leaves_the_disable_an_ad
         (StartType::Disabled, RecordState::Absent)
     );
     assert_eq!(
-        display(&mut config),
+        display(&mut config).unwrap(),
         DisabledState::By(DisabledBy::Elsewhere),
         "the GUI still offers Enable, not Repair"
     );
@@ -313,7 +313,7 @@ fn a_gui_reading_reads_and_writes_nothing() {
     for record in RECORDS {
         for start in STARTS {
             let mut config = FakeConfig::new(record, start);
-            display(&mut config);
+            display(&mut config).unwrap();
             assert_eq!(
                 config.calls(),
                 ["start_type", "record_changer"],
@@ -325,7 +325,7 @@ fn a_gui_reading_reads_and_writes_nothing() {
 
 #[skuld::test]
 fn a_gui_reading_names_who_disabled_the_service_from_what_it_found() {
-    let state = |record, start| display(&mut FakeConfig::new(record, start));
+    let state = |record, start| display(&mut FakeConfig::new(record, start)).unwrap();
     assert_eq!(
         state(RecordState::Present, StartType::Disabled),
         DisabledState::By(DisabledBy::InterruptedChange)
@@ -345,19 +345,21 @@ fn a_gui_reading_names_who_disabled_the_service_from_what_it_found() {
 fn a_gui_reading_of_a_record_whose_writer_runs_is_a_change_in_progress() {
     for start in STARTS {
         let mut config = FakeConfig::new(RecordState::Present, start).stamped_by(Changer::Running);
-        assert_eq!(display(&mut config), DisabledState::InChange, "{start:?}");
+        assert_eq!(display(&mut config).unwrap(), DisabledState::InChange, "{start:?}");
     }
 }
 
+/// A start type that cannot be read says nothing about a disable, so the read fails rather than answer "not
+/// disabled"; a running changer is a change in progress whatever the start type.
 #[skuld::test]
-fn a_gui_reading_that_cannot_read_the_start_type_says_nothing_of_a_disable_but_still_sees_a_running_changer() {
+fn a_gui_reading_that_cannot_read_the_start_type_fails_but_still_sees_a_running_changer() {
     let mut config = FakeConfig::new(RecordState::Present, StartType::Disabled).failing("start_type");
-    assert_eq!(display(&mut config), DisabledState::NotDisabled);
+    assert!(display(&mut config).is_err());
 
     let mut config = FakeConfig::new(RecordState::Present, StartType::Disabled)
         .failing("start_type")
         .stamped_by(Changer::Running);
-    assert_eq!(display(&mut config), DisabledState::InChange);
+    assert_eq!(display(&mut config).unwrap(), DisabledState::InChange);
 }
 
 // Displaying while a writer changes the service -----------------------------------------------------------------------
@@ -450,7 +452,7 @@ fn a_status_read_that_a_whole_change_straddles_reads_again() {
         service.changer = None;
         service.mark = idle(2);
     });
-    assert_eq!(display(&mut reader), DisabledState::NotDisabled);
+    assert_eq!(display(&mut reader).unwrap(), DisabledState::NotDisabled);
 }
 
 /// A holder that stamps nothing is still a change in progress.
@@ -461,7 +463,7 @@ fn a_status_read_while_a_holder_runs_is_a_change_in_progress_with_no_record() {
         changer: None,
         mark: busy(1, Changer::Running),
     });
-    assert_eq!(display(&mut reader), DisabledState::InChange);
+    assert_eq!(display(&mut reader).unwrap(), DisabledState::InChange);
 }
 
 /// A holder that crashed leaves its mark busy for good; reads go on as if
@@ -473,7 +475,10 @@ fn a_status_read_over_a_holder_that_is_gone_answers_from_the_record() {
         changer: Some(Changer::NotRunning),
         mark: busy(1, Changer::NotRunning),
     });
-    assert_eq!(display(&mut reader), DisabledState::By(DisabledBy::InterruptedChange));
+    assert_eq!(
+        display(&mut reader).unwrap(),
+        DisabledState::By(DisabledBy::InterruptedChange)
+    );
     assert_eq!(reader.reads, 4, "one pass: mark, start type, record, mark");
 }
 
@@ -488,7 +493,7 @@ fn a_status_read_goes_again_until_two_marks_match() {
     })
     .after_read(3, |service| service.mark = idle(2))
     .after_read(7, |service| service.mark = idle(4));
-    assert_eq!(display(&mut reader), DisabledState::NotDisabled);
+    assert_eq!(display(&mut reader).unwrap(), DisabledState::NotDisabled);
     assert_eq!(
         reader.reads, 12,
         "passes of four reads: the first two differ, the third matches"

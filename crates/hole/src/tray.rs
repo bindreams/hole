@@ -232,12 +232,22 @@ pub(crate) fn persist_intended_enabled(
 /// for one whose start type is being changed.
 pub(crate) fn install_gate_for(
     externally_supervised: bool,
-    status_fn: impl FnOnce() -> crate::setup::BridgeInstallStatus,
+    status_fn: impl FnOnce() -> std::io::Result<crate::setup::BridgeInstallStatus>,
 ) -> InstallGate {
     if externally_supervised {
         return InstallGate::Proceed;
     }
-    status_fn().install_gate()
+    match status_fn() {
+        Ok(status) => status.install_gate(),
+        // Nothing says the service is missing: the connect goes on, and the bridge's own answer says what is wrong.
+        Err(e) => {
+            tracing::warn!(
+                error = &e as &dyn std::error::Error,
+                "could not read the bridge service's state; connecting without the install check"
+            );
+            InstallGate::Proceed
+        }
+    }
 }
 
 // Menu IDs ============================================================================================================

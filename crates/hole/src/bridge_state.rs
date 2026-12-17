@@ -28,6 +28,8 @@ pub enum ServiceState {
     Managed(BridgeInstallStatus),
     /// The bridge is no service (`HOLE_BRIDGE_SOCKET`), so nothing names its state.
     Unmanaged,
+    /// The service manager could not be read, so nothing names the service's state.
+    Unreadable,
 }
 
 impl BridgeState {
@@ -69,6 +71,20 @@ impl NoAnswer {
 }
 
 impl ServiceState {
+    /// The state for what the service manager answered. A failed read is logged here.
+    pub fn of(status: std::io::Result<BridgeInstallStatus>) -> ServiceState {
+        match status {
+            Ok(status) => ServiceState::Managed(status),
+            Err(e) => {
+                tracing::warn!(
+                    error = &e as &dyn std::error::Error,
+                    "could not read the bridge service's state from the service manager"
+                );
+                ServiceState::Unreadable
+            }
+        }
+    }
+
     fn status_text(self) -> &'static str {
         use BridgeInstallStatus as S;
         match self {
@@ -81,6 +97,7 @@ impl ServiceState {
             ServiceState::Managed(S::Running) => "Bridge not responding",
             // Nothing says whether the process runs.
             ServiceState::Unmanaged => "Bridge not responding",
+            ServiceState::Unreadable => "Bridge not responding",
         }
     }
 }

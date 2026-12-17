@@ -29,7 +29,8 @@ use windows::Win32::Security::Authorization::{
 use windows::Win32::Security::{GetSecurityDescriptorDacl, DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID};
 use windows::Win32::System::Services::{
     ChangeServiceConfigW, CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceObjectSecurity,
-    ENUM_SERVICE_TYPE, SC_MANAGER_CONNECT, SERVICE_ERROR, SERVICE_NO_CHANGE, SERVICE_QUERY_CONFIG, SERVICE_START_TYPE,
+    ENUM_SERVICE_TYPE, SC_MANAGER_CONNECT, SERVICE_ERROR, SERVICE_NO_CHANGE, SERVICE_QUERY_CONFIG,
+    SERVICE_QUERY_STATUS, SERVICE_START_TYPE,
 };
 use windows_service::service::{ServiceAccess, ServiceStartType};
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
@@ -97,7 +98,7 @@ pub(super) fn set_start_type(to: ServiceStartType) {
 /// The GUI's status read as the whose-disable answer. No change of Hole's is
 /// running when it is made, so a change in progress is a failure.
 fn gui_disabled_by() -> Option<DisabledBy> {
-    match os::disabled_state() {
+    match os::disabled_state().expect("the GUI's read") {
         DisabledState::By(by) => Some(by),
         DisabledState::NotDisabled => None,
         DisabledState::InChange => panic!("the GUI's read found a change in progress"),
@@ -141,7 +142,7 @@ fn gui_state_if_killed_now() -> DisabledState {
         mark.begin(&a_writer_that_is_gone())
             .expect("mark the change as a dead holder's");
     }
-    let state = os::disabled_state();
+    let state = os::disabled_state().expect("the GUI's read");
     if marked {
         mark.begin(&Stamp::current())
             .expect("mark the change as this process's again");
@@ -177,7 +178,7 @@ fn assert_a_disabled_service_has_its_record(at: &recording::Event) {
         return;
     };
     let record = record();
-    let running = os::disabled_state();
+    let running = os::disabled_state().expect("the GUI's read");
     let killed = gui_state_if_killed_now();
     assert_eq!(running, DisabledState::InChange, "while the retirement runs, at {at:?}");
     match start {
@@ -353,7 +354,7 @@ fn cutover_global_net_state_a_standard_users_read_sees_a_system_writer_run_and_t
     set_start_type(ServiceStartType::Disabled);
     RecordKey::service().write_as(&writer).expect("stamp the record");
 
-    let read = || as_a_standard_user(os::disabled_state);
+    let read = || as_a_standard_user(os::disabled_state).expect("the GUI's read");
     assert_eq!(read(), DisabledState::InChange, "the SYSTEM writer runs");
 
     CutoverOs::stop_service_wait_stopped(&mut os_actor()).expect("stop the service");
@@ -382,7 +383,7 @@ fn cutover_global_net_state_a_standard_users_read_sees_a_system_holders_change_m
     RecordKey::service().write_as(&holder).expect("stamp the record");
     ChangeKey::service().begin(&holder).expect("mark the change");
 
-    let read = || as_a_standard_user(os::disabled_state);
+    let read = || as_a_standard_user(os::disabled_state).expect("the GUI's read");
     assert_eq!(read(), DisabledState::InChange, "the SYSTEM holder runs");
 
     CutoverOs::stop_service_wait_stopped(&mut os_actor()).expect("stop the service");
@@ -408,7 +409,7 @@ fn cutover_global_net_state_a_standard_users_read_sees_a_system_holder_that_stam
         .expect("the service process is listed");
     ChangeKey::service().begin(&holder).expect("mark the change");
 
-    let read = || as_a_standard_user(os::disabled_state);
+    let read = || as_a_standard_user(os::disabled_state).expect("the GUI's read");
     assert_eq!(read(), DisabledState::InChange, "the SYSTEM holder runs");
 
     CutoverOs::stop_service_wait_stopped(&mut os_actor()).expect("stop the service");
@@ -489,12 +490,12 @@ fn cutover_global_net_state_probe_marked_service_start_type_read() {
 
     let read = describe_start_type_read();
     eprintln!(
-        "MARKED ANSWER: {read}. {}. record: {:?}. is_installed: {}. is_running: {}. disabled_state(): {:?}. disabled_by(): {:?}.",
+        "MARKED ANSWER: {read}. {}. record: {:?}. is_installed: {:?}. is_running: {:?}. disabled_state(): {:?}. disabled_by(): {:?}.",
         describe_key_read(),
         record(),
-        os::is_installed(),
-        os::is_running(),
-        os::disabled_state(),
+        os::is_installed().map_err(|e| e.to_string()),
+        os::is_running().map_err(|e| e.to_string()),
+        os::disabled_state().map_err(|e| e.to_string()),
         os::disabled_by().map_err(|e| e.to_string()),
     );
     drop(holder);
@@ -573,11 +574,12 @@ fn service_dacl(service_name: &str) -> Vec<u8> {
 }
 
 /// Proves: a service created by the production `install()` lets a standard
-/// interactive user open it for `SERVICE_QUERY_CONFIG`, the one right the GUI's
-/// start-type read asks for, so the GUI can tell a disabled service from a
-/// stopped one without elevation. If this fails the GUI cannot tell the two
-/// cases apart unprivileged, and the design returns to the owner. Red under:
-/// a security descriptor on the service that does not grant it (`sc sdset`).
+/// interactive user open it for `SERVICE_QUERY_CONFIG` and `SERVICE_QUERY_STATUS`,
+/// the rights the GUI's start-type read and its installed and running reads ask
+/// for, so the GUI can tell a disabled service from a stopped one, and a stopped
+/// one from a running one, without elevation. If this fails the GUI's status
+/// reads "Bridge not responding" for every unprivileged user. Red under: a
+/// security descriptor on the service that does not grant them (`sc sdset`).
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn cutover_global_net_state_the_service_dacl_lets_an_interactive_user_query_its_config() {
     ProvisionedService::require_no_leftover();
@@ -606,6 +608,11 @@ fn cutover_global_net_state_the_service_dacl_lets_an_interactive_user_query_its_
         rights & SERVICE_QUERY_CONFIG,
         0,
         "a standard user is not granted SERVICE_QUERY_CONFIG ({rights:#010x}): the GUI cannot read the start type"
+    );
+    assert_ne!(
+        rights & SERVICE_QUERY_STATUS,
+        0,
+        "a standard user is not granted SERVICE_QUERY_STATUS ({rights:#010x}): the GUI cannot read whether it runs"
     );
 }
 
