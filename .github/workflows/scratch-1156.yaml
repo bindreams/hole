@@ -1,0 +1,67 @@
+name: scratch-1156
+# Measurement for #1156: does git-subrepo on windows-11-arm exit 0 without running? Not for merge.
+on:
+  push:
+    branches: [azhukova/1156]
+
+jobs:
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-11-arm, windows-latest]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Toolchain on PATH
+        run: |
+          for t in git bash sh env; do echo "== $t"; which -a $t; done
+          git --version; bash --version | head -1; uname -a
+          python - <<'EOF'
+          import shutil, struct
+          for name in ("git", "bash"):
+              p = shutil.which(name)
+              with open(p, "rb") as f:
+                  d = f.read(4096)
+              off = struct.unpack_from("<I", d, 0x3C)[0]
+              m = struct.unpack_from("<H", d, off + 4)[0]
+              print(name, p, {0x8664: "x64", 0xAA64: "arm64", 0x14C: "x86"}.get(m, hex(m)))
+          EOF
+      - name: Install git-subrepo 0.4.9
+        run: |
+          git clone --branch 0.4.9 --depth 1 https://github.com/ingydotnet/git-subrepo "$RUNNER_TEMP/git-subrepo"
+          echo "$RUNNER_TEMP/git-subrepo/lib" >> "$GITHUB_PATH"
+      - name: Clone loop (4 in parallel, as nextest runs them)
+        run: |
+          git config --global user.email scratch@example.invalid
+          git config --global user.name scratch
+          git config --global init.defaultBranch main
+          root="$RUNNER_TEMP/m"; mkdir -p "$root/up"; cd "$root/up"; git init -q
+          echo a > a.txt; git add a.txt; git commit -qm v1; git branch -q v1
+          worker() {
+            local w=$1 i bad=0
+            for i in $(seq 1 150); do
+              local d="$root/d-$w-$i"; mkdir -p "$d"; cd "$d"; git init -q
+              echo r > README.md; git add README.md; git commit -qm init
+              out=$(git subrepo clone "$root/up" vendor -b v1 2>&1); rc=$?
+              if [ $rc -eq 0 ] && [ ! -e vendor/a.txt ]; then
+                bad=$((bad+1)); echo "SILENT w$w i$i rc=$rc out=[$out]"
+                GIT_SUBREPO_DEBUG=1 bash -x "$(command -v git-subrepo)" clone "$root/up" vendor2 -b v1 > "$root/trace-$w-$i.txt" 2>&1
+                echo "  retrace rc=$? vendor2=$( [ -e vendor2/a.txt ] && echo yes || echo no )"
+              elif [ $rc -ne 0 ]; then echo "FAIL w$w i$i rc=$rc out=[$out]"; fi
+              cd "$root"; rm -rf "$d"
+            done
+            echo "worker $w: silent=$bad"
+          }
+          for w in 1 2 3 4; do worker $w & done; wait
+          ls "$root"/trace-* 2>/dev/null | head
+      - name: Upload traces
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: traces-${{ matrix.runner }}
+          path: ${{ runner.temp }}/m/trace-*
+          if-no-files-found: ignore
