@@ -1985,12 +1985,6 @@ const BY_NAME_ALLOWED: &[(&str, &str, usize, &str)] = &[
         "open owner question: socket folder (the mode of the socket file, by path)",
     ),
     (
-        "crates/bridge/src/platform/macos.rs",
-        "std::fs::set_permissions",
-        1,
-        "the install runs once as root, on a file in /Library/PrivilegedHelperTools, which only root can add names to",
-    ),
-    (
         "crates/common/src/config.rs",
         "std::fs::set_permissions",
         1,
@@ -2064,31 +2058,7 @@ const BY_NAME_ALLOWED: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "crates/bridge/src/platform/macos.rs",
-        "std::fs::copy",
-        1,
-        "the install and uninstall run as root, in /Library/PrivilegedHelperTools, /Library/LaunchDaemons, /var/log/hole and /var/db/hole/state, which only root can add names to",
-    ),
-    (
-        "crates/bridge/src/platform/macos.rs",
-        "std::fs::create_dir_all",
-        3,
-        "the install and uninstall run as root, in /Library/PrivilegedHelperTools, /Library/LaunchDaemons, /var/log/hole and /var/db/hole/state, which only root can add names to",
-    ),
-    (
-        "crates/bridge/src/platform/macos.rs",
         "std::fs::remove_file",
-        1,
-        "the install and uninstall run as root, in /Library/PrivilegedHelperTools, /Library/LaunchDaemons, /var/log/hole and /var/db/hole/state, which only root can add names to",
-    ),
-    (
-        "crates/bridge/src/platform/macos.rs",
-        "std::fs::rename",
-        1,
-        "the install and uninstall run as root, in /Library/PrivilegedHelperTools, /Library/LaunchDaemons, /var/log/hole and /var/db/hole/state, which only root can add names to",
-    ),
-    (
-        "crates/bridge/src/platform/macos.rs",
-        "std::fs::write",
         1,
         "the install and uninstall run as root, in /Library/PrivilegedHelperTools, /Library/LaunchDaemons, /var/log/hole and /var/db/hole/state, which only root can add names to",
     ),
