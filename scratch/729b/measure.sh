@@ -101,13 +101,13 @@ send() { # command; skipped when launchd says the job is not running, so a missi
 }
 
 make_user() { # name uid
-    sudo dscl . -create "/Users/$1"
-    sudo dscl . -create "/Users/$1" UserShell /bin/bash
-    sudo dscl . -create "/Users/$1" RealName "$1"
-    sudo dscl . -create "/Users/$1" UniqueID "$2"
-    sudo dscl . -create "/Users/$1" PrimaryGroupID 20
-    sudo dscl . -create "/Users/$1" GeneratedUID "$(uuidgen)"
-    sudo dscl . -create "/Users/$1" NFSHomeDirectory "$W/home-$1"
+    run sudo dscl . -create "/Users/$1"
+    run sudo dscl . -create "/Users/$1" UserShell /bin/bash
+    run sudo dscl . -create "/Users/$1" RealName "$1"
+    run sudo dscl . -create "/Users/$1" UniqueID "$2"
+    run sudo dscl . -create "/Users/$1" PrimaryGroupID 20
+    run sudo dscl . -create "/Users/$1" GeneratedUID "$(uuidgen)"
+    run sudo dscl . -create "/Users/$1" NFSHomeDirectory "$W/home-$1"
     mkdir -p "$W/home-$1"
     sudo chown "$1" "$W/home-$1"
 }
@@ -117,12 +117,12 @@ client_bg() { # tag user msg mode
     ev "client $1 ($2, $4) connects"
     sudo -u "$2" "$W/h729" client "$SOCK" "$3" "$4" > "$W/client-$1.out" 2>&1 &
     CLIENT_PIDS="$CLIENT_PIDS $!"
-    eval "CLIENT_$1=$!"
+    echo "$!" > "$W/client-$1.pid"
 }
 
 client_done() { # tag: waits for the client process to end (each client bounds its own waits), prints its output
     local pid
-    eval "pid=\$CLIENT_$1"
+    pid=$(cat "$W/client-$1.pid")
     wait "$pid"
     echo "--- client $1 exit=$? output:"
     sed 's/^/    /' "$W/client-$1.out"
@@ -229,34 +229,17 @@ write_plist "$W/b.plist" "    <key>KeepAlive</key>
         </dict>
     </dict>"
 
-# ---- item 1: Sockets with SockPathGroup -----------------------------------------------------------------------------
+# ---- bootstrap (item 1 already measured) -----------------------------------------------------------------------------
 
-say "=== ITEM 1: Sockets, SockPathMode 0660, SockPathOwner 0, SockPathGroup $GID, RunAtLoad false ==="
+# Item 1 (group, mode, non-member EACCES, start by a member, launch_activate_socket) and item 2a (exit 0 with nothing
+# pending) were measured in run 50112586104; only the bootstrap and the socket remain, as the base for item 2b.
+say "=== BOOTSTRAP: plist A (item 1 and 2a already measured) ==="
 load "1: plist A" "$W/a.plist"
-echo "--- launchctl print (full)"
-sudo launchctl print "system/$JOB" 2>&1 | sed 's/^/    /'
 show_socket
-idle_check "1a bootstrap (expect not running)"
-
-client_bg 1n u729n 1n try
-client_done 1n
-idle_check "1b non-member connect (expect refused, job not started)"
-
-client_bg 1a u729a 1a reply
-await_ev "1c member connect (does it start the job? does launch_activate_socket give the fd?)"
-send accept
-await_ev "1c' job accepted"
-client_done 1a
 
 # ---- item 2: exit 0 with and without a connection pending -----------------------------------------------------------
 
 say "=== ITEM 2 (plist A) ==="
-send poll
-await_ev "2a poll before exit (expect pending=0)"
-send exit0
-await_ev "2a exit 0, nothing pending: the job's exit line"
-idle_check "2a' after exit 0 with nothing pending (expect no relaunch)"
-
 start_by_member 2b-start
 client_bg 2b u729a 2b-pending reply
 ev "client 2b connected; the job does not accept it"
