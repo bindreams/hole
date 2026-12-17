@@ -430,9 +430,9 @@ pub(crate) enum ReloadGate {
     Fail(String),
 }
 
-/// Only a definite "no proxy runs" skips a reload: the bridge's own `running: false`, or no listener at all
-/// (`Connection`, so no bridge process holds a proxy). Every other outcome fails it, so the caller reports that the
-/// rules were not applied rather than leave a running tunnel on its old rules behind a success.
+/// The bridge's own `running: false` and a failed connect (`Connection`) skip a reload; every other outcome fails it,
+/// so the caller reports that the rules were not applied. A failed connect is not proof that no proxy runs: a busy
+/// bridge, or one its service manager restarts with its persisted filters, keeps the old rules (#1480).
 pub(crate) fn reload_gate(status: &Result<BridgeResponse, ClientError>) -> ReloadGate {
     use BridgeResponse as R;
     use ClientError as E;
