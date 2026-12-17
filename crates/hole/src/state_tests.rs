@@ -2089,6 +2089,105 @@ async fn a_pooled_connection_the_bridge_closed_is_replaced_not_reported_unreacha
     );
 }
 
+/// Read one request off `stream`: its header block and the body its `content-length` names.
+async fn read_request(stream: &mut hole_bridge::socket::LocalStream) {
+    use tokio::io::AsyncReadExt;
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        let mut byte = [0u8; 1];
+        assert_eq!(
+            stream.read(&mut byte).await.unwrap(),
+            1,
+            "the request ends with its header block"
+        );
+        head.push(byte[0]);
+    }
+    let head = String::from_utf8(head).unwrap().to_ascii_lowercase();
+    let length = head
+        .lines()
+        .find_map(|line| line.strip_prefix("content-length:"))
+        .map_or(0, |n| n.trim().parse::<usize>().unwrap());
+    let mut body = vec![0u8; length];
+    stream.read_exact(&mut body).await.unwrap();
+}
+
+/// Send `request` on a pooled connection that the bridge closes after reading it, without an answer, as a bridge
+/// that closes an idle connection at the moment the app writes to it. A fresh connection is answered by `router`.
+async fn send_on_a_pooled_connection_closed_under_it(
+    name: &str,
+    request: BridgeRequest,
+    router: axum::Router,
+) -> (Result<BridgeResponse, ClientError>, BridgeLink, Arc<AtomicUsize>) {
+    use tokio::io::AsyncWriteExt;
+    let path = test_socket_path(name);
+    let _ = std::fs::remove_file(&path);
+    let listener = hole_bridge::socket::LocalListener::bind(&path).unwrap();
+    let marker_dir = tempfile::tempdir().unwrap();
+    let (link, asked) = link_counting_probe(path, marker_dir.path());
+
+    // The first Status opens the pooled connection, and the bridge keeps it open.
+    let open = async {
+        let mut stream = listener.accept().await.unwrap();
+        read_request(&mut stream).await;
+        let body = serde_json::to_vec(&status_response(false)).unwrap();
+        let head = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nx-hole-bridge-version: {}\r\ncontent-length: {}\r\n\r\n",
+            hole::version::VERSION,
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).await.unwrap();
+        stream.write_all(&body).await.unwrap();
+        stream
+    };
+    let (first, mut stream) = tokio::join!(link.send(BridgeRequest::Status), open);
+    assert!(
+        matches!(first, Ok(BridgeResponse::Status { running: false, .. })),
+        "{first:?}"
+    );
+
+    let _close_under_it = tokio::spawn(async move {
+        read_request(&mut stream).await;
+        drop(stream);
+        let _mock = serve_router_on(listener, router);
+    });
+    let result = link.send(request).await;
+    (result, link, asked)
+}
+
+#[skuld::test]
+async fn a_status_written_to_a_pooled_connection_the_bridge_closed_is_sent_again_on_a_fresh_one() {
+    let router = axum::Router::new().route(ROUTE_STATUS, get(|| async { Json(status_response(true)) }));
+    let (result, link, asked) =
+        send_on_a_pooled_connection_closed_under_it("redial-status", BridgeRequest::Status, router).await;
+    assert!(
+        matches!(result, Ok(BridgeResponse::Status { running: true, .. })),
+        "{result:?}"
+    );
+    assert_eq!(link.cell().snapshot().bridge, BridgeState::Answered { running: true });
+    assert_eq!(asked.load(Ordering::SeqCst), 0, "the bridge answered");
+}
+
+/// Start and Stop act: one the bridge read before it closed may have been carried out, so neither is sent twice.
+#[skuld::test]
+async fn a_start_or_stop_written_to_a_pooled_connection_the_bridge_closed_is_not_sent_again() {
+    let router = axum::Router::new()
+        .route(ROUTE_START, post(|| async { Json(EmptyResponse {}) }))
+        .route(ROUTE_STOP, post(|| async { Json(EmptyResponse {}) }));
+    let start = BridgeRequest::Start {
+        attempt_id: "x".into(),
+        on_startup: Some(hole_common::config::StartupBehavior::default()),
+        config: test_proxy_config(),
+    };
+    let mut sent_again = Vec::new();
+    for (name, request) in [("redial-start", start), ("redial-stop", BridgeRequest::Stop)] {
+        let (result, _link, _asked) = send_on_a_pooled_connection_closed_under_it(name, request, router.clone()).await;
+        if !matches!(result, Err(ClientError::Transport(_))) {
+            sent_again.push(format!("{name}: {result:?}"));
+        }
+    }
+    assert!(sent_again.is_empty(), "{sent_again:?}");
+}
+
 // The service-manager probe and the client lock =======================================================================
 
 /// A link to `path` whose service probe reports "running" once the test releases it. `entered` fires each time the

@@ -378,9 +378,10 @@ impl BridgeLink {
     /// every exit path stays inside the lock until the caller has
     /// committed its observation.
     ///
-    /// A pooled connection the bridge closed while it sat idle (a restart) proves nothing about the bridge: the
-    /// request goes once over a fresh connection instead. So a [`ClientError::Closed`] this returns is from a
-    /// connection opened for this exchange.
+    /// A pooled connection the bridge closed while it sat idle (a restart) proves nothing about the bridge: a request
+    /// it was never written to goes once over a fresh connection instead, and so does one written to it that got no
+    /// answer, if [`ReqKind::resent_after_no_answer`]. So a [`ClientError::Closed`] this returns is from a connection
+    /// opened for this exchange.
     async fn send_locked(
         guard: &mut Option<BridgeClient>,
         socket_path: &std::path::Path,
@@ -392,6 +393,13 @@ impl BridgeLink {
                     tracing::debug!(
                         error = &e as &dyn std::error::Error,
                         "pooled bridge connection had closed"
+                    );
+                    *guard = None;
+                }
+                Err(ClientError::Transport(e)) if ReqKind::of(&req).resent_after_no_answer() => {
+                    tracing::debug!(
+                        error = &e as &dyn std::error::Error,
+                        "pooled bridge connection closed without an answer; sending again on a fresh one"
                     );
                     *guard = None;
                 }
@@ -838,6 +846,18 @@ impl ReqKind {
             | BridgeRequest::Unblock
             | BridgeRequest::RefreshAccess
             | BridgeRequest::ApplyUpdate { .. } => Self::Other,
+        }
+    }
+
+    /// Whether a request written to a pooled connection that then closed without an answer goes again over a fresh
+    /// one. The bridge may have closed the idle connection as the request went out, so only a request that changes
+    /// nothing does: one that acts may have been carried out.
+    fn resent_after_no_answer(self) -> bool {
+        match self {
+            Self::Status => true,
+            Self::Start => false,
+            Self::Stop => false,
+            Self::Other => false,
         }
     }
 }
