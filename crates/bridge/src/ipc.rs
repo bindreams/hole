@@ -9,6 +9,7 @@ use crate::proxy_manager::{LockdownOffError, ProxyManager, ProxyState};
 use crate::server_test::{run_server_test, TestConfig};
 use crate::socket::LocalListener;
 use crate::target::{self, Target};
+use crate::unsafe_folders::UnsafeFolders;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::Json;
@@ -905,13 +906,14 @@ fn lockdown_off_error_message(e: &LockdownOffError) -> &'static str {
 
 /// Map an extraction failure to a PII-free client response, logging the
 /// path-bearing detail to bridge.log (an IPC message reaches a GUI toast
-/// verbatim, so it must not carry a filesystem path).
+/// verbatim, so it must not carry a filesystem path). The one exception is a
+/// folder refused because others can change it ([`UnsafeFolders`]): the answer
+/// names the folder and the commands that fix it. An update checks only the
+/// helper's folder, a fixed system path, so that is no personal data.
 fn extraction_failure(detail: &(dyn std::error::Error + 'static)) -> (StatusCode, String) {
     error!(error = detail as &dyn std::error::Error, "update extraction failed");
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        "update extraction failed".to_string(),
-    )
+    let message = UnsafeFolders::instructions_in(detail).unwrap_or_else(|| "update extraction failed".to_string());
+    (StatusCode::INTERNAL_SERVER_ERROR, message)
 }
 
 /// The 500 body of a refresh that did not set the socket's access list. The error's chain goes to bridge.log.

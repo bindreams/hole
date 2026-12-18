@@ -84,6 +84,28 @@ Administrators-owned, and if a user later puts a link they own above it, the wal
 hands the final folder over in `Dir::secure`; Windows has no counterpart (`secure_dir` there does nothing).
 ```
 
+## System folders Hole writes in (macOS)
+
+The install puts the helper in `/Library/PrivilegedHelperTools` and the property list in `/Library/LaunchDaemons`, and an
+update stages the next helper beside the first. What root runs is read from there, so both folders must be ones only root
+can change. They are the system's, so Hole never changes their owner, mode or access list: it refuses to write
+(`UnsafeFolders`, {src}`crates/bridge/src/unsafe_folders.rs`) and tells the person which commands to run.
+
+- **The check** is `OwnedFile::open` ({src}`crates/bridge/src/dir_ops.rs`). It reads three things through the folder's open
+  handle: the owner, the mode, and the extended access list. An entry that allows anyone but root more than reading
+  refuses the folder; a deny entry does not. An access list that cannot be read is an error. A missing folder is made,
+  root's at mode 0755.
+- **Every cause in every folder is reported at once**, each with its command (`Cause::remedy`).
+- **A reinstall checks before it stops the installed bridge** (`open_install_target`), so a refusal leaves it running. The
+  install then writes through the handles the check opened.
+- **An update's refusal** reaches the app as the same text, the one update error that names a path
+  (`extraction_failure`, {src}`crates/bridge/src/ipc.rs`).
+- **Hole's own log and state folders are repaired** (`repair`), once no system folder is refused and also before the stop:
+  root becomes the owner, the access list is removed and the mode is set, with a warning in the log if someone else could
+  change the folder. Whoever could may undo a step while the repair runs, so the same check follows it, and a folder that
+  fails it is refused. A link at the name of one is refused, never followed: its target is not Hole's.
+- **A removal checks none of this** (`remove_owned_file`): an uninstall finishes whoever owns the folder.
+
 ## Reading a file the user might have planted
 
 `ReadDir::read_vouched` is what a state-file read uses. It refuses (`Refusal::ForeignFile`) a file the folder's owner cannot

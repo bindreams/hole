@@ -589,11 +589,19 @@ fn service_log_dir() -> PathBuf {
 /// base that predates this config up to date. `install` does not call it: its
 /// errors would fail the install.
 pub fn install(binary_path: &Path) -> std::io::Result<()> {
-    install_as(binary_path, InstallStart::Automatic)
+    install_as(binary_path, InstallStart::Automatic, open_install_target()?)
+}
+
+/// What [`install_as`] writes to.
+pub struct InstallTarget;
+
+/// The service runs the installed program where it is, so there is no folder to check.
+pub fn open_install_target() -> std::io::Result<InstallTarget> {
+    Ok(InstallTarget)
 }
 
 /// [`install`] with the start type the service is registered with.
-pub fn install_as(binary_path: &Path, start: InstallStart) -> std::io::Result<()> {
+pub fn install_as(binary_path: &Path, start: InstallStart, _target: InstallTarget) -> std::io::Result<()> {
     let manager = ServiceManager::local_computer(
         None::<&str>,
         ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,

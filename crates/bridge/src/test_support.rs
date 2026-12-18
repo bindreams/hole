@@ -25,6 +25,8 @@ pub(crate) mod doh_stub;
 pub(crate) mod http_connect_client;
 pub(crate) mod http_target;
 pub(crate) mod log_capture;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos_files;
 pub(crate) mod mock_dns;
 pub(crate) mod net_discovery;
 pub(crate) mod plugin_install;
