@@ -469,7 +469,7 @@ fn save_writes_schema_6() {
     assert_eq!(std::fs::read_to_string(state_file(dir.path())).unwrap(), V6_ON_DISK);
 }
 
-/// A 0.8 record says nothing of its TUN descriptor, so a child may have held it: the record and every group read as
+/// A schema 5 record says nothing of its TUN descriptor, so a child may have held it: the record and every group read as
 /// `MaybeInherited`, everything else as written.
 #[skuld::test]
 fn a_schema_5_record_migrates_to_maybe_inherited() {
@@ -572,6 +572,23 @@ fn older_route_records_ignore_unknown_fields_at_every_level() {
                 "version": 4, "tun_name": "hole-tun", "server_ip": "203.0.113.1", "interface_name": "en0",
                 "original_gateway": "203.0.113.254", "route_form": "via", "installed": ["split-v4-low"],
                 "extra": true,
+                "stale": [{
+                    "tun_name": "hole-tun", "server_ip": "9.9.9.9", "interface_name": "en1",
+                    "original_gateway": "9.9.9.1", "route_form": "via", "installed": ["server-bypass"],
+                    "extra": true,
+                }],
+            }),
+            expected(
+                vec![V4_LOW],
+                Some("203.0.113.254".parse().unwrap()),
+                vec![stale_group.clone()],
+            ),
+        ),
+        (
+            serde_json::json!({
+                "version": 5, "tun_name": "hole-tun", "server_ip": "203.0.113.1", "interface_name": "en0",
+                "original_gateway": "203.0.113.254", "route_form": "via",
+                "installed": [{"split": "0.0.0.0/1"}], "extra": true,
                 "stale": [{
                     "tun_name": "hole-tun", "server_ip": "9.9.9.9", "interface_name": "en1",
                     "original_gateway": "9.9.9.1", "route_form": "via", "installed": ["server-bypass"],

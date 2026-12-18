@@ -28,9 +28,10 @@
 //! COUPLED NAMES: the test names below contain the substrings
 //! `opens_a_kernel_assigned`, `tun_device_close_` and `tun_device_ipv6_`, which
 //! `.config/nextest.toml`'s `global_net_state` filter matches. Renaming one
-//! without updating that filter silently drops it from the group. NOT the bare `kernel_assigned` substring — that also
-//! matches this crate's unlabelled unprivileged unit tests
-//! (`identity_tests.rs`), which must stay out of the group.
+//! without updating that filter silently drops it from the group. NOT the bare
+//! `kernel_assigned` substring — that also matches this crate's unlabelled
+//! unprivileged unit tests (`identity_tests.rs`), which must stay out of the
+//! group.
 
 #![allow(clippy::disallowed_methods)] // attended test: spawns /bin/cat by absolute path
 
@@ -41,6 +42,7 @@ use std::process::{Command, Stdio};
 use tun::AbstractDevice;
 
 use super::{Assigned, Device, MutDeviceConfig, TunName};
+use crate::routing::state::TunDescriptor;
 use crate::test_utils::command::describe_output;
 use crate::test_utils::route::{lookup_route, OwnedRoute, RouteLookup};
 use crate::{GLOBAL_NET_STATE, TUN};
@@ -97,26 +99,22 @@ fn ipv6_addresses_on(interface: &str) -> Vec<Ipv6Addr> {
     found
 }
 
-/// Assert that each route, added on `alias` before its device closed, is gone: the kernel's lookup of its probe
-/// answers no route or another interface. A route confirmed gone is forgotten, since its `Drop` would delete by the
-/// vanished interface's name and report a false leak; a surviving one is dropped, so the host is cleaned.
-fn assert_gone_with_the_device(alias: &str, routes: Vec<(OwnedRoute, IpAddr)>) {
-    let mut failures = Vec::new();
+/// Wait until each route, added on `alias` before its device closed, is gone: the kernel's lookup of its probe answers
+/// no route or another interface. A packet in flight can delay the removal past the close, so the lookup repeats; a
+/// route that never leaves hangs the test until nextest ends it. A route confirmed gone is forgotten, since its `Drop`
+/// would delete by the vanished interface's name and report a false leak.
+fn wait_gone_with_the_device(alias: &str, routes: Vec<(OwnedRoute, IpAddr)>) {
     for (route, probe) in routes {
-        match lookup_route(probe, None) {
-            RouteLookup::NotInTable(_) => std::mem::forget(route),
-            RouteLookup::Interface(other) if other != alias => std::mem::forget(route),
-            RouteLookup::Interface(_) => {
-                failures.push(format!("{probe} still routes via {alias} after the device closed"));
-                drop(route);
-            }
-            RouteLookup::Unreadable(why) => {
-                failures.push(format!("the lookup of {probe} answered nothing: {why}"));
-                drop(route);
+        loop {
+            match lookup_route(probe, None) {
+                RouteLookup::NotInTable(_) => break,
+                RouteLookup::Interface(other) if other != alias => break,
+                RouteLookup::Interface(_) => {}
+                RouteLookup::Unreadable(why) => panic!("the lookup of {probe} answered nothing: {why}"),
             }
         }
+        std::mem::forget(route);
     }
-    assert!(failures.is_empty(), "{failures:#?}");
 }
 
 /// `Device::build` must run inside a live Tokio runtime, same as production:
@@ -198,6 +196,7 @@ fn tun_device_close_is_not_held_by_a_child_spawned_after_open() {
             c.ipv4 = Some("10.255.242.1/24".parse().expect("literal"));
         })
         .expect("HARNESS: Device::build");
+        assert_eq!(device.identity().descriptor(), TunDescriptor::CloseOnExec);
         let alias = device.identity().alias().to_string();
 
         // `cat` blocks on its stdin until the test closes it.
@@ -223,7 +222,7 @@ fn tun_device_close_is_not_held_by_a_child_spawned_after_open() {
     });
 }
 
-/// The routes through a utun leave inside its last close, for both families,
+/// The routes through a utun leave with its last close, for both families,
 /// configured as `Dispatcher::new` configures the device.
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn tun_device_close_removes_its_ipv4_and_ipv6_routes() {
@@ -251,7 +250,7 @@ fn tun_device_close_removes_its_ipv4_and_ipv6_routes() {
         }
         drop(device);
 
-        assert_gone_with_the_device(&alias, routes);
+        wait_gone_with_the_device(&alias, routes);
     });
 }
 

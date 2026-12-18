@@ -86,10 +86,16 @@ impl NameSource for PanickingNameSource {
 
 #[skuld::test]
 fn requested_alias_is_not_read_back() {
-    let identity = resolve_identity(&TunName::Requested("hole-tun".to_string()), &PanickingNameSource, 42)
-        .expect("Requested must never consult the seam, so this cannot fail");
+    let identity = resolve_identity(
+        &TunName::Requested("hole-tun".to_string()),
+        &PanickingNameSource,
+        42,
+        TunDescriptor::CloseOnExec,
+    )
+    .expect("Requested must never consult the seam, so this cannot fail");
     assert_eq!(identity.alias(), "hole-tun");
     assert_eq!(identity.luid(), 42);
+    assert_eq!(identity.descriptor(), TunDescriptor::CloseOnExec);
 }
 
 /// A [`NameSource`] returning a fixed, pre-armed result — the seam
@@ -114,14 +120,15 @@ impl NameSource for FakeNameSource {
 #[skuld::test]
 fn kernel_assigned_alias_is_read_back() {
     let source = FakeNameSource(Ok("utun7".to_string()));
-    let identity = resolve_identity(&TunName::KernelAssigned, &source, 0).expect("seam succeeded");
+    let identity =
+        resolve_identity(&TunName::KernelAssigned, &source, 0, TunDescriptor::MaybeInherited).expect("seam succeeded");
     assert_eq!(identity.alias(), "utun7");
 }
 
 #[skuld::test]
 fn kernel_assigned_build_fails_when_the_device_cannot_report_its_name() {
     let source = FakeNameSource(Err(std::io::Error::other("getsockopt(UTUN_OPT_IFNAME) failed")));
-    let err = resolve_identity(&TunName::KernelAssigned, &source, 0).unwrap_err();
+    let err = resolve_identity(&TunName::KernelAssigned, &source, 0, TunDescriptor::MaybeInherited).unwrap_err();
     assert!(
         matches!(err, DeviceError::TunOpen(_)),
         "a seam failure must be fatal via DeviceError::TunOpen — there is nothing to fall back to, got {err:?}"

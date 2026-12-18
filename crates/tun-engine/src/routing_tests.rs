@@ -5,6 +5,11 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use super::split::SplitPrefix;
 use super::state::{self, RouteState, STATE_FILE_NAME};
 use super::*;
+use crate::device::TunIdentity;
+
+pub(super) fn hole_tun() -> TunIdentity {
+    TunIdentity::synthetic(0, "hole-tun")
+}
 
 // Helpers =============================================================================================================
 
@@ -1009,7 +1014,7 @@ fn a_bypass_that_fails_to_go_in_hands_back_nothing() {
 
     // Disarmed: the guards' drops would issue real route commands.
     let result = ManuallyDrop::new(routing.install_with(
-        "hole-tun",
+        &hole_tun(),
         ipv4_server(),
         &ipv4_gw(),
         |_, _, _| Err(CommandFailure::Exit(1)),
@@ -1038,7 +1043,7 @@ fn install_rolls_back_and_clears_state_when_a_setup_command_fails() {
     let calls = std::cell::Cell::new(0u32);
     // Disarmed: the guards' drops issue REAL netsh/route commands.
     let result = ManuallyDrop::new(routing.install_with(
-        "hole-tun",
+        &hole_tun(),
         "127.0.0.1".parse().unwrap(),
         &ipv4_gw(),
         |_, _, _| {
@@ -1076,7 +1081,7 @@ fn install_persists_state_before_the_setup_phase_runs() {
 
     // Disarmed: the guards' drops issue REAL netsh/route commands.
     let _result = ManuallyDrop::new(routing.install_with(
-        "hole-tun",
+        &hole_tun(),
         ipv4_server(),
         &ipv4_gw(),
         |_, _, _| {
@@ -1100,7 +1105,7 @@ fn install_returns_a_guard_when_every_setup_command_succeeds() {
     // Disarmed: the guards' drops issue REAL netsh/route commands, which the
     // `Routing` test-isolation contract forbids from a unit test.
     let result = ManuallyDrop::new(routing.install_with(
-        "hole-tun",
+        &hole_tun(),
         ipv4_server(),
         &ipv4_gw(),
         |_, _, _| Ok(()),
@@ -1111,29 +1116,26 @@ fn install_returns_a_guard_when_every_setup_command_succeeds() {
     assert!(tmp.path().join(STATE_FILE_NAME).exists());
 }
 
-/// The record says whether this build's TUN descriptor was close-on-exec: on macOS it is, and on Windows no claim is
-/// made.
+/// The record says of the TUN descriptor what the opened device says.
 #[skuld::test]
-fn install_records_this_builds_tun_descriptor() {
-    #[cfg(target_os = "macos")]
-    let expected = state::TunDescriptor::CloseOnExec;
-    #[cfg(target_os = "windows")]
-    let expected = state::TunDescriptor::MaybeInherited;
-    let tmp = tempfile::tempdir().unwrap();
-    let routing = SystemRouting::new(tmp.path().to_path_buf(), None);
+fn install_records_the_opened_devices_descriptor() {
+    for descriptor in [state::TunDescriptor::CloseOnExec, state::TunDescriptor::MaybeInherited] {
+        let tmp = tempfile::tempdir().unwrap();
+        let routing = SystemRouting::new(tmp.path().to_path_buf(), None);
 
-    // Disarmed: the guards' drops issue REAL netsh/route commands.
-    let result = ManuallyDrop::new(routing.install_with(
-        "hole-tun",
-        ipv4_server(),
-        &ipv4_gw(),
-        |_, _, _| Ok(()),
-        |_, _, _| unreachable!("a successful install must not roll back"),
-    ));
-    result.as_ref().expect("install must succeed when the setup phase does");
+        // Disarmed: the guards' drops issue REAL netsh/route commands.
+        let result = ManuallyDrop::new(routing.install_with(
+            &TunIdentity::from_open_device("hole-tun", 0, descriptor),
+            ipv4_server(),
+            &ipv4_gw(),
+            |_, _, _| Ok(()),
+            |_, _, _| unreachable!("a successful install must not roll back"),
+        ));
+        result.as_ref().expect("install must succeed when the setup phase does");
 
-    let record = load_record(tmp.path()).expect("install leaves its record");
-    assert_eq!(record.tun_descriptor, expected);
+        let record = load_record(tmp.path()).expect("install leaves its record");
+        assert_eq!(record.tun_descriptor, descriptor);
+    }
 }
 
 /// A loopback server gets no bypass, so its install hands back no bypass guard, whose drop would log a delete that
@@ -1145,7 +1147,7 @@ fn a_loopback_install_hands_back_no_bypass_guard() {
         let routing = SystemRouting::new(tmp.path().to_path_buf(), None);
         // Disarmed: the guards' drops issue REAL netsh/route commands.
         let result = ManuallyDrop::new(routing.install_with(
-            "hole-tun",
+            &hole_tun(),
             ip.parse().unwrap(),
             &ipv4_gw(),
             |_, _, _| Ok(()),
@@ -2652,7 +2654,7 @@ fn planned_record(server_ip: IpAddr, tun: state::TunDescriptor) -> RouteState {
     }
 }
 
-/// Each split of this platform is deleted once, and the bypass of `server` once.
+/// A schema 5 record's utun may have been inherited, so its splits are deleted on every platform.
 #[skuld::test]
 fn a_record_migrated_from_schema_5_keeps_its_split_deletes() {
     let tmp = tempfile::tempdir().unwrap();
@@ -3157,7 +3159,7 @@ fn install_adds_the_server_bypass_before_any_split() {
 
     // Disarmed: the guards' drops issue REAL netsh/route commands.
     let result = ManuallyDrop::new(routing.install_with(
-        "hole-tun",
+        &hole_tun(),
         ipv4_server(),
         &ipv4_gw(),
         |_, argv, _| {
@@ -3192,7 +3194,7 @@ fn a_bypass_that_fails_to_go_in_fails_the_install_before_any_split() {
 
     // Disarmed: the guards' drops issue REAL netsh/route commands.
     let result = ManuallyDrop::new(routing.install_with(
-        "hole-tun",
+        &hole_tun(),
         ipv4_server(),
         &ipv4_gw(),
         |_, argv, _| {
@@ -3221,7 +3223,7 @@ const SERVER_GETS_A_BYPASS: &str = "a non-loopback server's install hands back a
 /// REAL netsh/route commands.
 fn installed_guards(dir: &Path) -> ManuallyDrop<InstalledRoutes<SystemSplitRoutes, SystemServerBypass>> {
     let result = SystemRouting::new(dir.to_path_buf(), None).install_with(
-        "hole-tun",
+        &hole_tun(),
         ipv4_server(),
         &ipv4_gw(),
         |_, _, _| Ok(()),
@@ -3303,7 +3305,7 @@ fn install_failing_at_split(
     rollback: impl Fn(&[String]) -> Result<(), CommandFailure> + Copy,
 ) -> ManuallyDrop<InstallFailure<SystemServerBypass>> {
     let result = SystemRouting::new(dir.to_path_buf(), None).install_with(
-        "hole-tun",
+        &hole_tun(),
         ipv4_server(),
         &ipv4_gw(),
         |_, argv, _| {

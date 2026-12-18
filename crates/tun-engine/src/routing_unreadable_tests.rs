@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use super::routing_tests::V4_LOW;
+use super::routing_tests::{hole_tun, V4_LOW};
 use super::state::STATE_FILE_NAME;
 use super::*;
 
@@ -134,7 +134,7 @@ fn install_over(dir: &Path) -> (Option<String>, bool) {
     let ran = Cell::new(false);
     let routing = SystemRouting::new(dir.to_path_buf(), None);
     let result = routing.install_with(
-        "hole-tun",
+        &hole_tun(),
         server(),
         &gateway(),
         |_, _, _| {
@@ -204,7 +204,7 @@ fn install_sweeps_a_leftover_record_that_has_an_unknown_field() {
 
     // Disarmed: the guards' drops run real route commands.
     let result = ManuallyDrop::new(routing.install_with(
-        "hole-tun",
+        &hole_tun(),
         server(),
         &gateway(),
         |_, _, _| Err(CommandFailure::Exit(1)),
@@ -468,7 +468,7 @@ fn a_checkpoint_refused_mid_install_fails_the_install_as_state_unreadable() {
     let ran = Cell::new(false);
 
     let result = routing.install_with(
-        "hole-tun",
+        &hole_tun(),
         server(),
         &gateway(),
         |_, _, _| {

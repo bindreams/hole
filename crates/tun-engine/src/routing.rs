@@ -1344,10 +1344,8 @@ where
         // into one canonical set before anything runs. `state::coalesce`
         // merges groups sharing an identity (so a stale group matching the
         // primary's own emits no duplicate command), drops each id whose
-        // `RouteId::recovery` does not stay recorded (a macOS close-on-exec
-        // group's splits, which left with its utun, and any id with no delete,
-        // which could never drain and would pin the state file open forever),
-        // and drops an empty survivor.
+        // `RouteId::recovery` does not stay recorded, and drops an empty
+        // survivor.
         let primary_group = state::StaleRecord {
             tun_name: tun_name.clone(),
             server_ip,
@@ -1841,7 +1839,7 @@ impl Routing for SystemRouting {
     ) -> InstallResult<Self::Splits, Self::Bypass> {
         #[allow(clippy::disallowed_methods)] // we ARE the Routing impl
         self.install_with(
-            tun.alias(),
+            tun,
             server_ip,
             gateway,
             exec_one::<FatalPhase>,
@@ -1952,7 +1950,7 @@ impl SystemRouting {
     ///    report the tunnel up.
     fn install_with<Rs, Rt>(
         &self,
-        tun_name: &str,
+        tun: &crate::device::TunIdentity,
         server_ip: IpAddr,
         gateway: &GatewayInfo,
         setup_runner: Rs,
@@ -1962,6 +1960,7 @@ impl SystemRouting {
         Rs: Fn(SystemTool, &[String], FatalPhase) -> Result<(), CommandFailure>,
         Rt: Fn(SystemTool, &[String], BestEffortPhase) -> Result<(), CommandFailure> + Copy,
     {
+        let tun_name = tun.alias();
         let interface_name = gateway.interface_name.as_str();
         // Checkpoint template: `setup_routes` calls `checkpoint(ids)` before
         // AND after every route command, so `persisted.installed` — and the
@@ -1977,7 +1976,7 @@ impl SystemRouting {
             interface_name: interface_name.to_owned(),
             original_gateway: Some(gateway.gateway_ip),
             route_form: route_form_of(gateway),
-            tun_descriptor: crate::device::TUN_DESCRIPTOR,
+            tun_descriptor: tun.descriptor(),
             installed: Vec::new(),
             stale: Vec::new(),
         };

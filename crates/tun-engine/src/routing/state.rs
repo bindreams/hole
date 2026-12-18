@@ -55,7 +55,8 @@ pub enum TunDescriptor {
     /// A child spawned while the TUN was open may hold it. Every record
     /// migrated from schema 5 or older.
     MaybeInherited,
-    /// No child spawned after the open holds it.
+    /// No child spawned after the flag was set holds it. One spawned between
+    /// the open and that call may.
     CloseOnExec,
 }
 

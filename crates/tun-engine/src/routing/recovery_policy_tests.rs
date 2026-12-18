@@ -8,16 +8,16 @@
 
 use crate::variant_scan_test_support::{decision_sites, item_span, production_sources};
 
-/// Each type, and the `impl`s besides its own that name its variants: the ones that choose a value of it. To the scan
-/// the result of a match arm looks like a decision.
+/// Each type, and the items besides its own `impl` that name its variants: the ones that choose a value of it. To the
+/// scan a returned value looks like a decision.
 const TYPES: [(&str, &[&str]); 2] = [
-    ("TunDescriptor", &[]),
+    ("TunDescriptor", &["fn close_on_exec("]),
     ("RouteRecovery", &["impl RouteId {", "impl TunDescriptor {"]),
 ];
 
-/// `src` with the item at `head` blanked, its line count kept.
-fn without_item(mut src: String, head: &str) -> String {
-    if let Some(span) = item_span(&src, head) {
+/// `src` with every item at `head` blanked (one per platform, for some), its line count kept.
+fn without_items(mut src: String, head: &str) -> String {
+    while let Some(span) = item_span(&src, head) {
         let lines = src[span.clone()].matches('\n').count();
         src.replace_range(span, &"\n".repeat(lines));
     }
@@ -37,7 +37,7 @@ fn recovery_policy_lives_on_the_types_not_at_call_sites() {
         .iter()
         .find(|(path, _)| path.ends_with("routing/state.rs"))
         .expect("the scan found no routing/state.rs; a tripwire that reads nothing passes forever");
-    // Somebody outside the types must still ask them, or this guard has nothing to be the alternative to.
+    // The call sites must still ask the types, or the scan guards nothing.
     for question in [".recovery(", ".stays_recorded()"] {
         assert!(state.contains(question), "routing/state.rs no longer asks `{question}`");
     }
@@ -51,7 +51,7 @@ fn recovery_policy_lives_on_the_types_not_at_call_sites() {
         for (path, text) in &sources {
             let text = choosers
                 .iter()
-                .fold(text.clone(), |text, head| without_item(text, head));
+                .fold(text.clone(), |text, head| without_items(text, head));
             offenders.extend(
                 decision_sites(&text, ty)
                     .into_iter()

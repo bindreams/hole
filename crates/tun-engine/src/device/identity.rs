@@ -31,6 +31,8 @@
 //! (unreachable from this crate, and its error path returns a sentinel). The
 //! reasoning is in `docs/contributing/architecture/tun-device.md`.
 
+use crate::routing::state::TunDescriptor;
+
 /// The GUID Hole requests for every adapter it mints, and the value
 /// `probe_incumbent` compares an incumbent's GUID against. Never reuse it for
 /// anything else.
@@ -114,8 +116,8 @@ pub fn probe_incumbent(alias: &str, expect: u128) -> std::io::Result<Incumbent> 
     classify_incumbent(rc.0, Some(guid.to_u128()), expect)
 }
 
-/// The identity of an opened TUN adapter — its LUID and the alias it was
-/// opened under. Carried through to `Dns::apply` and (Windows) to
+/// The identity of an opened TUN adapter — its LUID, the alias it was opened
+/// under, and whether its descriptor is close-on-exec. Carried through to `Dns::apply` and (Windows) to
 /// `dns_confine::engage`, so both key on the concrete OS object this process
 /// opened rather than a name it merely requested.
 ///
@@ -125,13 +127,15 @@ pub fn probe_incumbent(alias: &str, expect: u128) -> std::io::Result<Incumbent> 
 pub struct TunIdentity {
     luid: u64,
     alias: String,
+    descriptor: TunDescriptor,
 }
 
 impl TunIdentity {
-    pub(crate) fn from_open_device(alias: &str, luid: u64) -> Self {
+    pub(crate) fn from_open_device(alias: &str, luid: u64, descriptor: TunDescriptor) -> Self {
         Self {
             luid,
             alias: alias.to_string(),
+            descriptor,
         }
     }
 
@@ -147,10 +151,15 @@ impl TunIdentity {
         &self.alias
     }
 
+    /// What a route record says of this adapter's descriptor.
+    pub(crate) fn descriptor(&self) -> TunDescriptor {
+        self.descriptor
+    }
+
     /// Test-only. Production callers go through [`super::Device::identity`].
     #[cfg(any(test, feature = "test-utils"))]
     pub fn synthetic(luid: u64, alias: &str) -> Self {
-        Self::from_open_device(alias, luid)
+        Self::from_open_device(alias, luid, TunDescriptor::MaybeInherited)
     }
 }
 
@@ -181,12 +190,13 @@ pub(crate) fn resolve_identity<T: NameSource>(
     requested: &super::config::TunName,
     source: &T,
     luid: u64,
+    descriptor: TunDescriptor,
 ) -> Result<TunIdentity, crate::error::DeviceError> {
     match requested {
-        super::config::TunName::Requested(name) => Ok(TunIdentity::from_open_device(name, luid)),
+        super::config::TunName::Requested(name) => Ok(TunIdentity::from_open_device(name, luid, descriptor)),
         super::config::TunName::KernelAssigned => source
             .tun_name()
-            .map(|name| TunIdentity::from_open_device(&name, luid))
+            .map(|name| TunIdentity::from_open_device(&name, luid, descriptor))
             .map_err(crate::error::DeviceError::TunOpen),
     }
 }
