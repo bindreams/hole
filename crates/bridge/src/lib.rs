@@ -41,6 +41,7 @@ pub mod service_stop;
 pub(crate) mod session;
 pub mod socket;
 pub mod target;
+pub mod unsafe_folders;
 
 // Cross-cutting test helpers. Deviates from the sibling `foo_tests.rs`
 // convention used everywhere else in this crate because there is no

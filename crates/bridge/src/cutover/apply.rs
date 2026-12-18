@@ -367,49 +367,52 @@ mod macos {
             staged.helper.path(),
             std::path::Path::new(HELPER_PATH),
         );
-        let staged_helper = staged.helper;
         let mut os = MacosCutoverOs { plan };
         // The handler already wrote the cutover marker before the 200 — that
         // marker, not flush ordering, is the GUI's source of truth: it masks the
         // restart gap (`HoleAppState::update_in_progress`, state.rs) and the
         // version flip drives self-heal (`note_mismatch`). The detached
-        // `tokio::spawn` only lets the 200 flush for a clean UX; correctness does
+        // task only lets the 200 flush for a clean UX; correctness does
         // NOT depend on the actor running after the response.
-        // Never joined — on success the actor SIGTERMs this process, so control
-        // never returns here. The ONLY way past `run_cutover` is a swap failure
-        // BEFORE the SIGTERM; clear the marker so the GUI stops masking
-        // Disconnected (no new bridge will start to clear it).
+        // Never joined — on success the actor SIGTERMs this process.
+        let _detached = spawn_actor_task(move || run_cutover(&mut os).map(|_| ()), staged.helper, log_dir);
+        Ok(())
+    }
+
+    /// Runs `cutover` on a blocking thread. The staged helper is that thread's, and settled on it: the runtime's
+    /// shutdown drops this task but not a running thread, and the helper must not go while the swap takes it.
+    /// [`StagedHelper`]'s drop removes it if the cutover fails or panics.
+    ///
+    /// The only way past the cutover without this process ending is a failure before the SIGTERM; the marker the
+    /// handler wrote into `log_dir` is then cleared, so the GUI stops masking Disconnected (no new bridge will start to
+    /// clear it).
+    pub(super) fn spawn_actor_task(
+        cutover: impl FnOnce() -> std::io::Result<()> + Send + 'static,
+        staged_helper: StagedHelper,
+        log_dir: PathBuf,
+    ) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
-            let outcome = tokio::task::spawn_blocking(move || run_cutover(&mut os).map(|_| ())).await;
+            let outcome = tokio::task::spawn_blocking(move || {
+                cutover()?;
+                staged_helper.swapped_in();
+                Ok(())
+            })
+            .await;
             let result = match outcome {
                 Ok(r) => r,
                 Err(e) => Err(std::io::Error::other(format!("cutover actor panicked: {e}"))),
             };
-            clean_up_after_actor_failure(result, &log_dir, staged_helper);
-        });
-        Ok(())
+            if let Err(e) = result {
+                clear_marker_after_failure(&e, &log_dir);
+            }
+        })
     }
 
-    /// On a pre-SIGTERM cutover failure, clear the marker the handler wrote into
-    /// `log_dir` so the GUI stops masking Disconnected (no new bridge will start
-    /// to clear it), and remove the helper the update staged, which no swap will
-    /// take. On success the swap took the helper, and the actor SIGTERMs this
-    /// process. Extracted so the failure path is table-testable without driving
-    /// the real swap/launchctl.
-    pub(super) fn clean_up_after_actor_failure(
-        result: std::io::Result<()>,
-        log_dir: &Path,
-        staged_helper: StagedHelper,
-    ) {
-        let Err(e) = result else {
-            staged_helper.swapped_in();
-            return;
-        };
+    fn clear_marker_after_failure(e: &std::io::Error, log_dir: &Path) {
         tracing::error!(
-            error = &e as &dyn std::error::Error,
+            error = e as &dyn std::error::Error,
             "macOS cutover failed before restart; clearing marker"
         );
-        drop(staged_helper);
         if let Err(ce) = hole_common::update_marker::clear(log_dir) {
             tracing::warn!(
                 error = &ce as &dyn std::error::Error,

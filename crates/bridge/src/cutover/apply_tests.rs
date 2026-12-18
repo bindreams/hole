@@ -57,25 +57,80 @@ fn preflight_app_dest_anchors_to_the_hole_identity() {
     preflight_app_dest(Some(&genuine)).expect("a genuine com.hole.app bundle must pass");
 }
 
+/// Runs the actor's task over `cutover` to its end, with the marker claimed. Returns whether the marker and the staged
+/// helper are left.
 #[cfg(target_os = "macos")]
-#[skuld::test]
-fn macos_actor_failure_clears_the_injected_log_dir() {
-    // The macOS inline actor SIGTERMs its own process on success, so the only
-    // way past `run_cutover` is a swap failure before the SIGTERM. That failure
-    // path must clear the marker in the handler-supplied `log_dir` (next to
-    // bridge.log), NOT re-resolve `service_log_dir()` — a marker stranded in the
-    // wrong dir would make the GUI mask Disconnected forever.
+fn left_after_the_actor(cutover: impl FnOnce() -> std::io::Result<()> + Send + 'static) -> (bool, bool) {
     let dir = tempfile::tempdir().unwrap();
     hole_common::update_marker::claim(dir.path(), &sample_marker(), None).unwrap();
-    macos::clean_up_after_actor_failure(
-        Err(std::io::Error::other("swap failed")),
-        dir.path(),
-        staged_images(dir.path()).helper,
+    let staged = staged_images(dir.path()).helper;
+    let helper = staged.path().to_path_buf();
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    runtime
+        .block_on(async { macos::spawn_actor_task(cutover, staged, dir.path().to_path_buf()).await })
+        .unwrap();
+    (hole_common::update_marker::is_present(dir.path()), helper.exists())
+}
+
+/// The marker cleared is the one in the handler-supplied `log_dir`, not in a re-resolved `service_log_dir()`: one
+/// stranded there would make the GUI mask Disconnected forever. No swap will take the helper either.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn an_actor_that_fails_leaves_neither_the_marker_nor_the_staged_helper() {
+    assert_eq!(
+        left_after_the_actor(|| Err(std::io::Error::other("swap failed"))),
+        (false, false)
     );
+}
+
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn an_actor_that_panics_leaves_neither_the_marker_nor_the_staged_helper() {
+    assert_eq!(left_after_the_actor(|| panic!("injected")), (false, false));
+}
+
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn an_actor_that_succeeds_leaves_the_marker_and_the_helper_alone() {
+    assert_eq!(left_after_the_actor(|| Ok(())), (true, true));
+}
+
+/// The runtime's shutdown drops the actor's task while its blocking thread runs on: the swap still needs the helper.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn the_staged_helper_outlives_a_dropped_task_while_the_swap_runs() {
+    use std::sync::mpsc::channel;
+    let dir = tempfile::tempdir().unwrap();
+    let staged = staged_images(dir.path()).helper;
+    let helper = staged.path().to_path_buf();
+    let (swapping, swap_started) = channel();
+    let (let_the_swap_go_on, go_on) = channel::<()>();
+    let (saw, seen) = channel();
+    let in_swap = helper.clone();
+    let cutover = move || {
+        swapping.send(()).unwrap();
+        go_on.recv().unwrap();
+        saw.send(in_swap.exists()).unwrap();
+        Err(std::io::Error::other("swap failed"))
+    };
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let task = {
+        let _context = runtime.enter();
+        macos::spawn_actor_task(cutover, staged, dir.path().to_path_buf())
+    };
+    swap_started.recv().unwrap();
+
+    task.abort();
     assert!(
-        !hole_common::update_marker::is_present(dir.path()),
-        "the injected log_dir's marker must be cleared on actor failure"
+        runtime.block_on(task).unwrap_err().is_cancelled(),
+        "the task was dropped"
     );
+    let_the_swap_go_on.send(()).unwrap();
+
+    assert!(seen.recv().unwrap(), "the helper went while the swap ran");
+    // Waits for the blocking thread.
+    drop(runtime);
+    assert!(!helper.exists(), "the staged helper outlived the failed cutover");
 }
 
 /// `ExtractedImages` whose helper is a file in `dir`.
@@ -91,31 +146,6 @@ fn staged_images(dir: &std::path::Path) -> ExtractedImages {
             owner: crate::test_support::macos_files::me(),
         }),
     }
-}
-
-#[cfg(target_os = "macos")]
-#[skuld::test]
-fn macos_actor_failure_removes_the_helper_the_update_staged() {
-    // The actor failed before the swap took the helper: nothing will, so it must not stay in
-    // /Library/PrivilegedHelperTools until the next update or the uninstall.
-    let dir = tempfile::tempdir().unwrap();
-    let staged = staged_images(dir.path());
-    let helper = staged.helper.path().to_path_buf();
-    macos::clean_up_after_actor_failure(Err(std::io::Error::other("swap failed")), dir.path(), staged.helper);
-    assert!(
-        std::fs::symlink_metadata(&helper).is_err(),
-        "the staged helper outlived the failed cutover"
-    );
-}
-
-#[cfg(target_os = "macos")]
-#[skuld::test]
-fn macos_actor_success_leaves_the_helper_alone() {
-    let dir = tempfile::tempdir().unwrap();
-    let staged = staged_images(dir.path());
-    let helper = staged.helper.path().to_path_buf();
-    macos::clean_up_after_actor_failure(Ok(()), dir.path(), staged.helper);
-    assert!(helper.exists());
 }
 
 #[cfg(target_os = "macos")]

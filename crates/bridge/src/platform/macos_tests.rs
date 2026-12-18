@@ -571,6 +571,11 @@ mod service_files {
         }
     }
 
+    /// What `install_as` does before it registers the job.
+    fn install_files(files: &ServiceFiles, source: &Path) -> std::io::Result<()> {
+        write_service_files(files, &files.open_target()?, source)
+    }
+
     fn mode(path: &Path) -> u32 {
         fs::symlink_metadata(path).unwrap().mode() & 0o7777
     }
@@ -583,7 +588,7 @@ mod service_files {
         assert_ne!(xattr_list_len(&source), 0, "the source carries the mark");
         let files = files_in(&tmp.path().join("system"), me());
 
-        write_service_files(&files, &source).unwrap();
+        install_files(&files, &source).unwrap();
 
         assert_eq!(fs::read(&files.helper).unwrap(), SOURCE_BYTES);
         assert_eq!(xattr_list_len(&files.helper), 0, "the helper has extended attributes");
@@ -603,11 +608,11 @@ mod service_files {
         let tmp = tempfile::tempdir().unwrap();
         let source = app_with_binary(&tmp.path().join("Applications"));
         let files = files_in(&tmp.path().join("system"), me());
-        write_service_files(&files, &source).unwrap();
+        install_files(&files, &source).unwrap();
         let newer = b"the next version of hole";
         fs::write(&source, newer).unwrap();
 
-        write_service_files(&files, &source).unwrap();
+        install_files(&files, &source).unwrap();
 
         assert_eq!(fs::read(&files.helper).unwrap(), newer);
         assert_eq!(mode(&files.helper), 0o755);
@@ -624,10 +629,30 @@ mod service_files {
         std::os::unix::fs::symlink(&secret, &source).unwrap();
         let files = files_in(&tmp.path().join("system"), me());
 
-        let err = write_service_files(&files, &source).unwrap_err();
+        let err = install_files(&files, &source).unwrap_err();
 
         assert!(util::dir::Refusal::from_error(&err).is_some(), "{err:?}");
         assert!(!files.helper.exists(), "a helper was written");
+    }
+
+    #[skuld::test]
+    fn a_folder_others_can_change_is_refused_for_the_helper_and_the_plist_together() {
+        let tmp = tempfile::tempdir().unwrap();
+        let files = files_in(tmp.path(), me());
+        let folders = [files.helper.parent().unwrap(), files.plist.parent().unwrap()];
+        for folder in folders {
+            fs::create_dir(folder).unwrap();
+            fs::set_permissions(folder, fs::Permissions::from_mode(0o777)).unwrap();
+        }
+
+        let err = files.open_target().err().expect("the folders are refused");
+
+        let refusal = util::error::find::<crate::unsafe_folders::UnsafeFolders>(&err).unwrap();
+        let refused: Vec<&Path> = refusal.0.iter().map(|folder| folder.path.as_path()).collect();
+        assert_eq!(refused, folders);
+        for folder in folders {
+            assert_eq!(mode(folder), 0o777, "the folder was changed");
+        }
     }
 
     /// As root, on the elevated lane (the `TUN` label): only root can make the app someone else's and see whether the
@@ -636,6 +661,22 @@ mod service_files {
         use super::*;
         use crate::test_support::macos_files::USER;
         use crate::test_support::skuld_fixtures::TUN;
+
+        #[skuld::test(labels = [TUN], serial = TUN)]
+        fn the_removal_finishes_in_folders_someone_else_owns() {
+            assert_eq!(me().0, 0, "the elevated lane runs as root");
+            let tmp = tempfile::tempdir().unwrap();
+            let mut installed = installed_files_in(tmp.path());
+            lay_out(&installed);
+            installed.folders.clear();
+            for (_, path) in &installed.files {
+                std::os::unix::fs::chown(path.parent().unwrap(), Some(USER), Some(USER)).unwrap();
+            }
+
+            installed.remove().unwrap();
+
+            assert!(!installed.any_present());
+        }
 
         #[skuld::test(labels = [TUN], serial = TUN)]
         fn root_owns_everything_install_writes_whoever_owned_the_app_and_what_was_there() {
@@ -653,6 +694,10 @@ mod service_files {
                 std::os::unix::fs::chown(path, Some(USER), Some(USER)).unwrap();
             }
             let files = files_in(&tmp.path().join("system"), (0, 0));
+            // The log folder is Hole's own: taken back, whoever's it became.
+            let log = &files.dirs[0].0;
+            fs::create_dir_all(log).unwrap();
+            std::os::unix::fs::chown(log, Some(USER), Some(USER)).unwrap();
             // What an earlier install left: a helper and a plist the user owns, writable by all.
             for path in [&files.helper, &files.plist] {
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -661,7 +706,7 @@ mod service_files {
                 std::os::unix::fs::chown(path, Some(USER), Some(USER)).unwrap();
             }
 
-            write_service_files(&files, &source).unwrap();
+            install_files(&files, &source).unwrap();
 
             for (path, path_mode) in [(&files.helper, 0o755), (&files.plist, 0o644)] {
                 let meta = fs::symlink_metadata(path).unwrap();

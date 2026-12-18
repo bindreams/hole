@@ -101,7 +101,8 @@ pub struct ExtractedImages {
 /// Windows: unzip the verified `.zip` payload into a staging dir on the same
 /// volume as the install dir (the cutover re-finds each bundled binary under
 /// it). macOS: untar-gz the verified payload's `Hole.app` onto the destination
-/// volume, then stage the helper.
+/// volume, then stage the helper. A folder of the helper's that someone other than root can change is an
+/// [`UnsafeFolders`](crate::unsafe_folders::UnsafeFolders) error, with nothing written in it.
 pub fn extract(payload_path: &Path, staging_parent: &Path) -> std::io::Result<ExtractedImages> {
     #[cfg(target_os = "windows")]
     {
@@ -243,7 +244,7 @@ mod imp_macos {
     use std::path::{Path, PathBuf};
 
     use super::ExtractedImages;
-    use crate::dir_ops::{read_vouched_file, remove_owned_file, write_owned_file};
+    use crate::dir_ops::{read_vouched_file, remove_owned_file, OwnedFile};
     use crate::platform::os::STAGED_HELPER_PATH;
 
     /// Subdirectory on the destination volume where the bundle is staged.
@@ -307,7 +308,7 @@ mod imp_macos {
     /// Removes the helper staged at `stage` and what a write of it cut short left. A failure is logged and no more:
     /// the next update's `extract` replaces what is left, and an uninstall removes it.
     pub fn discard_staged_helper(stage: &HelperStage) {
-        if let Err(e) = remove_owned_file(&stage.path, stage.owner) {
+        if let Err(e) = remove_owned_file(&stage.path) {
             tracing::warn!(
                 error = &e as &dyn std::error::Error,
                 "could not remove the helper an update staged"
@@ -333,7 +334,8 @@ mod imp_macos {
         // Outside the `.app`: its swap deletes the staged tree. Written as a fresh `owner`-owned 0755 file, so only the
         // binary's bytes reach what root runs.
         let binary = read_vouched_file(&app.join(HELPER_IN_APP))?;
-        write_owned_file(&stage.path, &binary, 0o755, stage.owner)?;
+        let [helper] = OwnedFile::open([&stage.path], stage.owner)?;
+        helper.write(&binary, 0o755)?;
         Ok(ExtractedImages {
             staging_dir,
             app,

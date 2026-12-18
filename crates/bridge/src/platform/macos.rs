@@ -3,9 +3,10 @@
 use std::path::{Path, PathBuf};
 use tracing::info;
 
-use crate::dir_ops::{read_vouched_file, write_owned_file};
+use crate::dir_ops::{read_vouched_file, OwnedFile};
 use crate::plugin_repair::{EmbeddedPlugin, PluginDirLayout, Prepared, RepairOutcome, RepairVerdict};
 use crate::proxy::PluginSource;
+use crate::service_start::InstallStart;
 
 // Constants ===========================================================================================================
 
@@ -159,9 +160,25 @@ fn launchctl_status(label: &str, args: &[&str]) -> std::io::Result<Option<i32>> 
 
 // Install/uninstall ===================================================================================================
 
-/// Install the bridge: write the helper and its plist as root, then register with launchd.
-pub fn install(source_binary: &Path) -> std::io::Result<()> {
-    write_service_files(&ServiceFiles::system(), source_binary)?;
+/// Where [`install_as`] writes the helper and the plist: folders only root can change, held open since the check.
+pub struct InstallTarget {
+    helper: OwnedFile,
+    plist: OwnedFile,
+}
+
+/// The [`InstallTarget`], checked before a reinstall stops the installed bridge. The error for a folder someone other
+/// than root can change is an [`UnsafeFolders`](crate::unsafe_folders::UnsafeFolders).
+pub fn open_install_target() -> std::io::Result<InstallTarget> {
+    ServiceFiles::system().open_target()
+}
+
+/// Install the bridge: write the helper and its plist to `target` as root, then register with launchd.
+pub fn install_as(source_binary: &Path, start: InstallStart, target: InstallTarget) -> std::io::Result<()> {
+    match start {
+        InstallStart::Automatic => {}
+        InstallStart::LeaveDisabled => unreachable!("only the Windows bridge reports a disabled service"),
+    }
+    write_service_files(&ServiceFiles::system(), &target, source_binary)?;
 
     // Use modern launchctl bootstrap (replaces deprecated `load -w`)
     run_launchctl("bootstrap", &["bootstrap", "system", PLIST_PATH])?;
@@ -170,7 +187,7 @@ pub fn install(source_binary: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// What `install` writes, and whom it all belongs to.
+/// What `install_as` writes, and whom it all belongs to.
 pub(crate) struct ServiceFiles {
     /// The program launchd runs as root.
     pub helper: PathBuf,
@@ -199,19 +216,29 @@ impl ServiceFiles {
             owner: (0, 0),
         }
     }
+
+    pub(crate) fn open_target(&self) -> std::io::Result<InstallTarget> {
+        let [helper, plist] = OwnedFile::open([&self.helper, &self.plist], self.owner)?;
+        Ok(InstallTarget { helper, plist })
+    }
 }
 
-/// Writes the helper and the plist as new files given to `files.owner` before they take their names, and makes the
-/// folders `files.owner`'s, writable by no one else.
+/// Writes the helper and the plist to `target` ([`ServiceFiles::open_target`]) as new files given to `files.owner`
+/// before they take their names, and makes the folders the service writes in, which are Hole's own, `files.owner`'s
+/// whoever's they were.
 ///
 /// The source is in the installing person's app, so only its bytes are taken ([`read_vouched_file`]) and written to a
 /// fresh file; its owner and extended attributes never reach what root runs.
-pub(crate) fn write_service_files(files: &ServiceFiles, source_binary: &Path) -> std::io::Result<()> {
+pub(crate) fn write_service_files(
+    files: &ServiceFiles,
+    target: &InstallTarget,
+    source_binary: &Path,
+) -> std::io::Result<()> {
     let owner = Some(files.owner);
     let binary = read_vouched_file(source_binary)?;
 
     for (dir, mode) in &files.dirs {
-        util::dir::Dir::open(dir, true, owner)?.secure(owner, Some(*mode))?;
+        util::dir::Dir::open(dir, true, None)?.secure(owner, Some(*mode))?;
     }
 
     let helper_path = files
@@ -219,8 +246,8 @@ pub(crate) fn write_service_files(files: &ServiceFiles, source_binary: &Path) ->
         .to_str()
         .expect("the helper path is UTF-8: a constant outside tests");
     let plist = generate_plist(helper_path);
-    write_owned_file(&files.helper, &binary, 0o755, files.owner)?;
-    write_owned_file(&files.plist, plist.as_bytes(), 0o644, files.owner)
+    target.helper.write(&binary, 0o755)?;
+    target.plist.write(plist.as_bytes(), 0o644)
 }
 
 /// launchd's "could not find the specified service" status, as `launchctl`
@@ -345,7 +372,7 @@ pub(crate) struct InstalledFiles {
     pub folders: Vec<(&'static str, PathBuf)>,
     /// Files removed with the temp files a write of them cut short left, each with what to say when it cannot go.
     pub files: Vec<(&'static str, PathBuf)>,
-    /// `(uid, gid)` of the folders all of them are in.
+    /// `(uid, gid)` of the folders [`Self::folders`] are in.
     pub owner: (u32, u32),
 }
 
@@ -376,7 +403,7 @@ impl InstalledFiles {
         let files = self
             .files
             .iter()
-            .map(|(what, path)| (*what, crate::dir_ops::remove_owned_file(path, self.owner)));
+            .map(|(what, path)| (*what, crate::dir_ops::remove_owned_file(path)));
         remove_all(folders.chain(files))
     }
 

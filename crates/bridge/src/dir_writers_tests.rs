@@ -294,7 +294,7 @@ fn macos_writers() -> Vec<Writer> {
                     dirs: vec![(dir.join("log"), 0o755)],
                     owner: owner.expect("the unix owner is always given"),
                 };
-                crate::platform::os::write_service_files(&files, &source)
+                crate::platform::os::write_service_files(&files, &files.open_target()?, &source)
             },
         },
         Writer {

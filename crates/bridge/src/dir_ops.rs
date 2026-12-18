@@ -1,24 +1,19 @@
 //! Files root runs or reads, in folders only root may write, read, written and removed through a handle on their folder
 //! (`util::dir`): the helper, the helper an update stages and the launchd plist.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use util::dir::{Dir, ReadDir};
 
-/// The mode of a folder [`write_owned_file`] makes.
-const FOLDER_MODE: u32 = 0o755;
+use crate::unsafe_folders::{FolderAccess, UnsafeFolder, UnsafeFolders};
 
-/// A folder a file was to be written in that users other than its owner may write: any of them could put their own
-/// file at the name once it is written.
-#[derive(Debug, thiserror::Error)]
-#[error("{} may be written by users other than its owner (mode {mode:o})", .folder.display())]
-pub(crate) struct OpenFolder {
-    pub folder: PathBuf,
-    pub mode: u32,
-}
+mod access_list;
+
+/// The mode of a folder [`OwnedFile::open`] makes.
+const FOLDER_MODE: u32 = 0o755;
 
 /// The bytes of the file at `path`, read through a handle on its folder, and only if that folder's owner vouches for
 /// the file: a link at the name, or a second name of a file the owner did not make, is a [`util::dir::Refusal`].
@@ -27,44 +22,79 @@ pub(crate) fn read_vouched_file(path: &Path) -> io::Result<Vec<u8>> {
     ReadDir::open(dir)?.read_vouched(name)
 }
 
-/// Writes `bytes` to `path` as a new file given to `owner` with `mode` before it takes the name, and removes the temp
-/// files an earlier write of the name left. The folder must be `owner`'s and writable by no one else ([`OpenFolder`]);
-/// a missing one is made so, at mode 0755. Nothing of a file already at the name is kept.
-pub(crate) fn write_owned_file(path: &Path, bytes: &[u8], mode: u32, owner: (u32, u32)) -> io::Result<()> {
-    let (folder, name) = split_file_path(path)?;
-    let dir = open_closed_folder(folder, owner)?;
-    dir.remove_temps_of(name)?;
-    dir.write_atomic(name, bytes, Some(owner), |temp| {
-        temp.set_permissions(std::fs::Permissions::from_mode(mode))
+/// A name in a folder only root and one owner can change, held open since that was checked: a write goes to the folder
+/// the check saw, whatever has happened to its path.
+pub(crate) struct OwnedFile {
+    folder: Dir,
+    name: OsString,
+    owner: (u32, u32),
+}
+
+impl OwnedFile {
+    /// The names at `paths`, each in a folder only root and `owner` can change. A missing folder is made so, at mode
+    /// 0755; nothing about one that exists is changed. The error for folders someone else can change is an
+    /// [`UnsafeFolders`] naming every one, with every cause.
+    pub fn open<const N: usize>(paths: [&Path; N], owner: (u32, u32)) -> io::Result<[OwnedFile; N]> {
+        let mut files = Vec::with_capacity(N);
+        let mut refused = Vec::new();
+        for path in paths {
+            let (path, name) = split_file_path(path)?;
+            let folder = open_or_make_folder(path, owner)?;
+            let causes = access_to(&folder, owner.0)?.causes(owner.0);
+            if !causes.is_empty() {
+                refused.push(UnsafeFolder {
+                    path: path.to_path_buf(),
+                    causes,
+                });
+            }
+            files.push(OwnedFile {
+                folder,
+                name: name.to_os_string(),
+                owner,
+            });
+        }
+        if !refused.is_empty() {
+            return Err(io::Error::other(UnsafeFolders(refused)));
+        }
+        Ok(files.try_into().unwrap_or_else(|_| unreachable!("one file per path")))
+    }
+
+    /// Writes `bytes` as a new file given to the owner with `mode` before it takes the name, and removes the temp files
+    /// an earlier write of the name left. Nothing of a file already at the name is kept.
+    pub fn write(&self, bytes: &[u8], mode: u32) -> io::Result<()> {
+        self.folder.remove_temps_of(&self.name)?;
+        self.folder.write_atomic(&self.name, bytes, Some(self.owner), |temp| {
+            temp.set_permissions(std::fs::Permissions::from_mode(mode))
+        })
+    }
+}
+
+fn open_or_make_folder(path: &Path, owner: (u32, u32)) -> io::Result<Dir> {
+    match Dir::open(path, false, None) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let made = Dir::open(path, true, None)?;
+            made.secure(Some(owner), Some(FOLDER_MODE))?;
+            Ok(made)
+        }
+        opened => opened,
+    }
+}
+
+/// Who may change `folder`; root and `owner` (a uid) are not "others".
+fn access_to(folder: &Dir, owner: u32) -> io::Result<FolderAccess> {
+    let meta = folder.file().metadata()?;
+    Ok(FolderAccess {
+        uid: meta.uid(),
+        mode: meta.mode() & 0o7777,
+        list_lets_others_change: access_list::lets_others_change(folder.file(), &[0, owner])?,
     })
 }
 
-/// The folder at `path`, `owner`'s and writable by no one else; made with [`FOLDER_MODE`] if missing.
-fn open_closed_folder(path: &Path, owner: (u32, u32)) -> io::Result<Dir> {
-    let dir = match Dir::open(path, false, Some(owner)) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let made = Dir::open(path, true, Some(owner))?;
-            made.secure(Some(owner), Some(FOLDER_MODE))?;
-            made
-        }
-        opened => opened?,
-    };
-    // The owner is `Dir::open`'s to check.
-    let mode = dir.file().metadata()?.mode() & 0o7777;
-    if mode & 0o022 != 0 {
-        return Err(io::Error::other(OpenFolder {
-            folder: path.to_path_buf(),
-            mode,
-        }));
-    }
-    Ok(dir)
-}
-
 /// Removes the file or link at `path` (never a link's target) and the temp files a write of it left, through a handle
-/// on its folder, which must be `owner`'s. A missing folder or name is Ok.
-pub(crate) fn remove_owned_file(path: &Path, owner: (u32, u32)) -> io::Result<()> {
+/// on its folder, whoever owns that folder or can change it. A missing folder or name is Ok.
+pub(crate) fn remove_owned_file(path: &Path) -> io::Result<()> {
     let (dir, name) = split_file_path(path)?;
-    let dir = match Dir::open(dir, false, Some(owner)) {
+    let dir = match Dir::open(dir, false, None) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         opened => opened?,
     };
