@@ -1308,6 +1308,89 @@ fn unlink_frees_the_name_at_once_even_while_a_reader_holds_the_file() {
     drop(reader);
 }
 
+// Temp files a stage left =============================================================================================
+
+#[skuld::test]
+fn the_temp_of_a_stage_is_a_temp_of_its_name_and_of_no_other() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = Dir::open(tmp.path(), false, None).unwrap();
+
+    let staged = dir.stage(&name("state.json"), b"new", None, |_| Ok(())).unwrap();
+    let listed = names(tmp.path());
+    drop(staged);
+
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert!(is_temp_of(&listed[0], &name("state.json")), "{listed:?}");
+    assert!(!is_temp_of(&listed[0], &name("state")), "{listed:?}");
+}
+
+#[skuld::test]
+fn only_a_name_shaped_like_a_stages_temp_is_a_temp_of_the_name() {
+    for (candidate, is_temp) in [
+        (".state.json.4242.0.tmp", true),
+        (".state.json.1.123456789.tmp", true),
+        ("state.json", false),
+        ("state.json.4242.0.tmp", false),
+        (".state.json.tmp", false),
+        (".state.json.4242.tmp", false),
+        (".state.json.4242.0.1.tmp", false),
+        (".state.json.x.0.tmp", false),
+        (".state.json.4242..tmp", false),
+        (".state.json.4242.0.tmp.bak", false),
+        (".other.json.4242.0.tmp", false),
+        (".state.json.other.4242.0.tmp", false),
+    ] {
+        assert_eq!(
+            is_temp_of(&name(candidate), &name("state.json")),
+            is_temp,
+            "{candidate}"
+        );
+    }
+}
+
+#[skuld::test]
+fn removing_the_temps_of_a_name_leaves_the_name_and_everything_else() {
+    let tmp = tempfile::tempdir().unwrap();
+    for left in [
+        "state.json",
+        ".state.json.4242.0.tmp",
+        ".state.json.4243.7.tmp",
+        ".other.json.4242.0.tmp",
+        ".state.json.x.0.tmp",
+    ] {
+        std::fs::write(tmp.path().join(left), b"x").unwrap();
+    }
+    let dir = Dir::open(tmp.path(), false, None).unwrap();
+
+    dir.remove_temps_of(&name("state.json")).unwrap();
+
+    assert_eq!(
+        names(tmp.path()),
+        vec![
+            name(".other.json.4242.0.tmp"),
+            name(".state.json.x.0.tmp"),
+            name("state.json")
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[skuld::test]
+fn a_link_shaped_like_a_temp_is_removed_as_itself() {
+    let tmp = tempfile::tempdir().unwrap();
+    let target = tmp.path().join("target");
+    std::fs::write(&target, b"not a temp").unwrap();
+    let held = tmp.path().join("held");
+    std::fs::create_dir(&held).unwrap();
+    std::os::unix::fs::symlink(&target, held.join(".state.json.1.0.tmp")).unwrap();
+    let dir = Dir::open(&held, false, None).unwrap();
+
+    dir.remove_temps_of(&name("state.json")).unwrap();
+
+    assert!(names(&held).is_empty());
+    assert_eq!(std::fs::read(&target).unwrap(), b"not a temp");
+}
+
 // A file replaced under a reader ======================================================================================
 
 #[cfg(unix)]

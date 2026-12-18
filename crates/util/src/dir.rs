@@ -490,17 +490,30 @@ impl Dir {
         self.stage(name, bytes, owner, protect)?.publish_with(after_rename)
     }
 
+    /// Removes every temp file a [`Self::stage`] of `name` left in the directory ([`is_temp_of`]), each as itself.
+    /// One that cannot go does not stop the others; the first failure is returned.
+    pub fn remove_temps_of(&self, name: &OsStr) -> io::Result<()> {
+        single_component(name)?;
+        let mut first_failure = None;
+        for found in self.reader()?.names()? {
+            if !is_temp_of(&found, name) {
+                continue;
+            }
+            match platform::unlink(&self.file, &found) {
+                Err(err) if err.kind() != io::ErrorKind::NotFound => {
+                    first_failure.get_or_insert(err);
+                }
+                _ => {}
+            }
+        }
+        first_failure.map_or(Ok(()), Err)
+    }
+
     /// A new file named after `name` that nobody else holds, and its name.
     fn create_temp(&self, name: &OsStr) -> io::Result<(OsString, File)> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         loop {
-            let mut temp_name = OsString::from(".");
-            temp_name.push(name);
-            temp_name.push(format!(
-                ".{}.{}.tmp",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
+            let temp_name = temp_name_of(name, std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
             match platform::create_temp(&self.file, &temp_name) {
                 Ok(file) => return Ok((temp_name, file)),
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -508,6 +521,29 @@ impl Dir {
             }
         }
     }
+}
+
+/// The name of the temp file a [`Dir::stage`] of `name` writes: `.<name>.<pid>.<n>.tmp`.
+fn temp_name_of(name: &OsStr, pid: u32, n: u64) -> OsString {
+    let mut temp_name = OsString::from(".");
+    temp_name.push(name);
+    temp_name.push(format!(".{pid}.{n}.tmp"));
+    temp_name
+}
+
+/// Whether `candidate` is a name [`Dir::stage`] gives the temp file of `name`, one a write cut short leaves behind.
+pub fn is_temp_of(candidate: &OsStr, name: &OsStr) -> bool {
+    let Some(rest) = candidate.as_encoded_bytes().strip_prefix(b".") else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix(name.as_encoded_bytes()) else {
+        return false;
+    };
+    let Some(numbers) = rest.strip_prefix(b".").and_then(|r| r.strip_suffix(b".tmp")) else {
+        return false;
+    };
+    let is_number = |part: &[u8]| !part.is_empty() && part.iter().all(u8::is_ascii_digit);
+    matches!(numbers.split(|&b| b == b'.').collect::<Vec<_>>()[..], [pid, n] if is_number(pid) && is_number(n))
 }
 
 /// A complete temp file in a [`Dir`] that does not yet have its final name; see [`Dir::stage`].
