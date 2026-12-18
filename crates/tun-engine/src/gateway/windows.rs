@@ -62,7 +62,7 @@ pub(crate) fn map_query_error(code: u32) -> Option<GatewayError> {
 /// asking about a specific destination. Classification is
 /// [`super::classify_hop`]'s job.
 pub fn best_route(dest: IpAddr) -> Result<Option<RouteHop>, GatewayError> {
-    let Some(row) = best_route_row(dest)? else {
+    let Some((row, _)) = best_route_row(dest, None)? else {
         return Ok(None);
     };
     let interface_index = row.InterfaceIndex;
@@ -80,22 +80,33 @@ pub fn best_route(dest: IpAddr) -> Result<Option<RouteHop>, GatewayError> {
 /// The interface of the route [`best_route`] would answer for `dest`, without naming it, so an interface whose alias
 /// cannot be read still answers.
 pub(crate) fn best_route_interface(dest: IpAddr) -> Result<Option<u32>, GatewayError> {
-    Ok(best_route_row(dest)?.map(|row| row.InterfaceIndex))
+    Ok(best_route_row(dest, None)?.map(|(row, _)| row.InterfaceIndex))
 }
 
-/// `GetBestRoute2`'s row for `dest`, with the outcomes of [`best_route`].
-fn best_route_row(dest: IpAddr) -> Result<Option<MIB_IPFORWARD_ROW2>, GatewayError> {
+/// The source address the kernel picks for `dest` out of the interface at `interface_index`; `None` when no route
+/// reaches `dest` there.
+pub(crate) fn best_source_on(dest: IpAddr, interface_index: u32) -> Result<Option<IpAddr>, GatewayError> {
+    Ok(best_route_row(dest, Some(interface_index))?.map(|(_, source)| from_sockaddr_inet(&source)))
+}
+
+/// `GetBestRoute2`'s row for `dest`, and the source address it picks, with the outcomes of [`best_route`]. The lookup
+/// is limited to the interface at `interface`, if given.
+fn best_route_row(
+    dest: IpAddr,
+    interface: Option<u32>,
+) -> Result<Option<(MIB_IPFORWARD_ROW2, SOCKADDR_INET)>, GatewayError> {
     let dest_sa = to_sockaddr_inet(dest);
     let mut row = MIB_IPFORWARD_ROW2::default();
     let mut best_source = SOCKADDR_INET::default();
 
     // SAFETY: `GetBestRoute2` reads `dest_sa` and writes `row` / `best_source`,
     // all three owned locals of the exact FFI types. The optional LUID and
-    // source-address parameters are `None` (unscoped lookup, OS-chosen source).
+    // source-address parameters are `None` (OS-chosen source); an index of 0
+    // leaves the lookup unscoped.
     let status = unsafe {
         GetBestRoute2(
             None,
-            0,
+            interface.unwrap_or(0),
             None,
             &dest_sa,
             0,
@@ -116,7 +127,7 @@ fn best_route_row(dest: IpAddr) -> Result<Option<MIB_IPFORWARD_ROW2>, GatewayErr
             }
         };
     }
-    Ok(Some(row))
+    Ok(Some((row, best_source)))
 }
 
 fn interface_alias(luid: &NET_LUID_LH, interface_index: u32) -> Result<String, GatewayError> {

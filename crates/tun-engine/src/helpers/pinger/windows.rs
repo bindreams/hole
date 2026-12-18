@@ -21,13 +21,23 @@ use crate::net::metric::{self, Family};
 pub(super) const EMSGSIZE: i32 = WSAEMSGSIZE.0;
 
 /// The largest datagram the kernel sends to `dst` out of the interface at `iface_index` with fragmentation refused: the
-/// smallest of the interface's MTU and every path MTU it holds for `dst` on that interface.
+/// smallest of the interface's MTU and every path MTU it holds for `dst` on that interface from the source it picks for
+/// `dst` there, the socket being bound to the unspecified address.
 pub(super) fn enforced_mtu(iface_index: u32, dst: IpAddr) -> io::Result<u32> {
+    let source = crate::gateway::best_source_on(dst, iface_index)
+        .map_err(io::Error::other)?
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "no route reaches the destination on the interface",
+            )
+        })?;
     let family = if dst.is_ipv6() { Family::V6 } else { Family::V4 };
     let interface_mtu = metric::interface_mtu(iface_index, family)?;
     Ok(metric::smallest_mtu(
         interface_mtu,
         iface_index,
+        source,
         &metric::path_entries(dst)?,
     ))
 }

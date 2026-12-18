@@ -21,7 +21,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use windows::Win32::Foundation::{ERROR_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::NetworkManagement::IpHelper::{
-    FreeMibTable, GetIpInterfaceEntry, GetIpPathTable, SetIpInterfaceEntry, MIB_IPINTERFACE_ROW, MIB_IPPATH_TABLE,
+    FreeMibTable, GetIpInterfaceEntry, GetIpPathTable, SetIpInterfaceEntry, MIB_IPINTERFACE_ROW, MIB_IPPATH_ROW,
+    MIB_IPPATH_TABLE,
 };
 use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows::Win32::Networking::WinSock::{ADDRESS_FAMILY, AF_INET, AF_INET6, SOCKADDR_INET};
@@ -130,18 +131,26 @@ pub struct PathEntry {
     pub source: Option<IpAddr>,
 }
 
-/// Every entry of the kernel's path table whose destination is `dst`. Read from the whole table (`GetIpPathTable`):
-/// `GetIpPathEntry` does not find an entry the table lists.
+/// Every entry of the kernel's path table whose destination is `dst`; none when the family's table is empty. Read from
+/// the whole table (`GetIpPathTable`): `GetIpPathEntry` does not find an entry the table lists.
 pub fn path_entries(dst: IpAddr) -> io::Result<Vec<PathEntry>> {
     let family = if dst.is_ipv6() { Family::V6 } else { Family::V4 };
     let mut table: *mut MIB_IPPATH_TABLE = std::ptr::null_mut();
-    // SAFETY: `table` is an out-pointer the call fills with a table freed below.
+    // SAFETY: `table` is an out-pointer the call fills, on success, with a table freed below.
     let rc = unsafe { GetIpPathTable(family.address_family(), &mut table) };
+    // The documented answer for a family with no entries.
+    if rc == ERROR_NOT_FOUND {
+        return Ok(Vec::new());
+    }
     if rc != ERROR_SUCCESS {
         return Err(io::Error::from_raw_os_error(rc.0 as i32));
     }
-    // SAFETY: on success `table` points at a table of `NumEntries` rows, live until it is freed.
-    let rows = unsafe { std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize) };
+    // SAFETY: on success `table` points at a table of `NumEntries` rows, live until it is freed. The rows run past the
+    // one-element array the type declares, so the slice starts from the field's address, not from that array.
+    let rows = unsafe {
+        let first = std::ptr::addr_of!((*table).Table).cast::<MIB_IPPATH_ROW>();
+        std::slice::from_raw_parts(first, (*table).NumEntries as usize)
+    };
     let entries = rows
         .iter()
         .filter(|row| address(&row.Destination) == Some(dst))
@@ -156,14 +165,21 @@ pub fn path_entries(dst: IpAddr) -> io::Result<Vec<PathEntry>> {
     Ok(entries)
 }
 
-/// The smallest of `interface_mtu` and the MTU of every entry of `paths` on the interface at `iface_index`.
-pub fn smallest_mtu(interface_mtu: u32, iface_index: u32, paths: &[PathEntry]) -> u32 {
+/// The smallest of `interface_mtu` and the MTU of every entry of `paths` on the interface at `iface_index` from
+/// `source`, leaving out an MTU below the family's minimum: one the kernel holds unset.
+pub fn smallest_mtu(interface_mtu: u32, iface_index: u32, source: IpAddr, paths: &[PathEntry]) -> u32 {
+    let minimum = if source.is_ipv6() { IPV6_MIN_MTU } else { IPV4_MIN_MTU };
     paths
         .iter()
-        .filter(|path| path.interface_index == iface_index)
+        .filter(|path| path.interface_index == iface_index && path.source == Some(source) && path.mtu >= minimum)
         .map(|path| path.mtu)
         .fold(interface_mtu, u32::min)
 }
+
+/// The smallest MTU IPv4 allows (RFC 791).
+const IPV4_MIN_MTU: u32 = 68;
+/// The smallest MTU IPv6 allows (RFC 8200 §5).
+const IPV6_MIN_MTU: u32 = 1280;
 
 /// The address in `a`; `None` for a family other than IPv4 and IPv6.
 fn address(a: &SOCKADDR_INET) -> Option<IpAddr> {
