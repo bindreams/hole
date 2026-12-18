@@ -34,7 +34,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 use tun_engine::device::TunName;
-use tun_engine::{Device, Engine, IcmpAnswer, IcmpQuery, Router, TcpFlow, TcpMeta, UdpFlow, UdpMeta};
+use tun_engine::{Device, Engine, IcmpAnswer, IcmpQuery, IcmpRoute, Router, TcpFlow, TcpMeta, UdpFlow, UdpMeta};
 
 struct MyRouter;
 
@@ -53,11 +53,12 @@ impl Router for MyRouter {
         Ok(())
     }
 
-    async fn route_icmp_query(&self, _query: IcmpQuery) -> IcmpAnswer {
+    fn route_icmp_query(&self, _query: IcmpQuery) -> IcmpRoute {
         // `IcmpAnswer::Reply` carries the destination's reply. `IcmpAnswer::Refused` sends a Destination Unreachable
         // from the gateway address set on the engine's config (`icmp_gateway_v4`, `icmp_gateway_v6`); with none set,
         // as here, nothing is written.
-        IcmpAnswer::Silence
+        // A query sent on is returned as `IcmpRoute::Forwarded(future)`: this method runs on the packet loop.
+        IcmpRoute::Answered(IcmpAnswer::Silence)
     }
 }
 

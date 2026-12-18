@@ -13,10 +13,9 @@ use std::path::{Path, PathBuf};
 ///
 /// Copied from `reconciler_tests`' predicate rather than shared: that module
 /// is in a crate this one does not depend on. `=>` and `==`/`!=` are the
-/// obvious forms; the rest are the ones that silently slipped past an earlier
-/// version of those guards — `matches!`, a match arm split so a bare `Variant`
-/// sits alone on its own line (leading or trailing `|`), and the three binding
-/// forms, which pattern-match without any of the above tokens.
+/// obvious forms. The others are `matches!`, a match arm split so a bare
+/// `Variant` sits alone on its own line (leading or trailing `|`), and the
+/// three binding forms, which pattern-match without any of the above tokens.
 ///
 /// The assertion and method spellings carry no operator at all:
 /// `assert_eq!`/`assert_ne!` (and so the `debug_assert_*` pair that contains
@@ -49,9 +48,7 @@ fn line_decides(line: &str, ty: &str) -> bool {
 /// Flagged wherever it sits, decision token or not, for the reason the variant
 /// import is: after either one, every decision can be written `T::Variant`,
 /// which carries neither the literal this scan filters on nor anything else it
-/// could recognise. Closing the variant import and leaving these open would
-/// have been exactly the half-closure `use Ty::Variant as V;` already
-/// showed is reachable.
+/// could recognise.
 ///
 /// Importing the type under its own name is not this: it leaves every later
 /// decision spelled `Ty::Variant`, in full view. So the `use` form
@@ -90,10 +87,8 @@ fn is_bare_variant(trimmed: &str, ty: &str) -> bool {
 /// at the head's OWN indentation — so an exemption cannot drift onto a
 /// neighbouring item.
 ///
-/// Bounding on a column-0 brace instead is only right while the item sits at
-/// column 0. An `impl` moved inside a `mod` closes on an indented brace, and
-/// the first column-0 one after it is the module's — which would exempt every
-/// decision site between the two.
+/// Bounded on the head's own indentation, not column 0: an `impl` inside a
+/// `mod` would otherwise run to the module's brace.
 ///
 /// `None` when the file does not hold the item at all, which is the ordinary
 /// answer for every source that is not the one defining the type.
@@ -140,10 +135,8 @@ pub(crate) fn decision_sites(src: &str, ty: &str) -> Vec<String> {
         // A variant IMPORT or a RENAME of the type is flagged wherever it sits,
         // decision token or not: `use Ty::Variant;` lets every later
         // comparison be written unqualified (`policy == Variant`) and
-        // `use Ty as T;` lets it be written under a name this
-        // scan's literal does not contain — neither of which a line-level scan
-        // can see at the spend. Same evasion `boot_time_tripwire_tests` closes
-        // for its own subject by reading the `use` rather than the spend.
+        // `use Ty as T;` lets it be written under a name this scan's literal
+        // does not contain.
         let renames = renames_the_type(t, ty);
         if !renames && !names_a_variant(line, ty) {
             continue;

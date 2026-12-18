@@ -1,10 +1,8 @@
 //! Tripwire: per-variant ICMP policy lives on its type (docs/contributing/architecture/kill-switch.md#the-decisions).
 //!
-//! The type and code a refusal or a router's error is sent as, a query's reply type, and the packet an answer is
-//! written back as are each decided by one exhaustive match in `icmp.rs`; whether a pinger failure is its shutdown, by
-//! one in `helpers/pinger.rs`; whether a query counts against the in-flight limit, by one in `router.rs`; whether a query must leave unfragmented, by one in `fragment.rs`. A call site
-//! matching a variant itself would decide again, and a variant added later would silently fall into whatever group
-//! that site chose.
+//! Each ICMP policy (refusal type/code, reply type, answer packet, pinger shutdown, in-flight accounting, DF
+//! requirement) is one exhaustive match on its type in its own module. A call site matching a variant itself would
+//! decide again, and a later variant would fall into whatever group that site chose.
 //!
 //! The scan and what it cannot see are described in `crate::variant_scan_test_support` and `stale_key_policy_tests`.
 
