@@ -89,6 +89,14 @@ pub(crate) fn take_over_folder(path: &Path, mode: u32, owner: (u32, u32)) -> io:
     folder.secure(Some(owner), None)?;
     access_list::clear(folder.file())?;
     folder.secure(Some(owner), Some(mode))?;
+    // Someone the old list allowed to take the folder back may have raced the steps above. The list before the owner:
+    // once it lets no one else change the folder, only an owner can, and the owner read after it is still the owner.
+    if access_list::lets_others_change(folder.file(), &[0, owner.0])? {
+        return Err(io::Error::other(format!(
+            "the access list of {} still lets others change it",
+            path.display()
+        )));
+    }
     // `secure` logs a failed change of owner and goes on.
     let meta = folder.file().metadata()?;
     if (meta.uid(), meta.gid()) != owner {

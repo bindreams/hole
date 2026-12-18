@@ -707,7 +707,7 @@ mod service_files {
             // The folders the service writes in are Hole's own: taken back, whoever's they became.
             for (dir, _) in &files.dirs {
                 fs::create_dir_all(dir).unwrap();
-                add_to_access_list(dir, &format!("user:{USER} allow add_file,delete_child,writesecurity"));
+                add_to_access_list(dir, "everyone allow add_file,delete_child,writesecurity");
                 std::os::unix::fs::chown(dir, Some(USER), Some(USER)).unwrap();
             }
             // What an earlier install left: a helper and a plist the user owns, writable by all.
