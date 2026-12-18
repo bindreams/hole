@@ -131,7 +131,8 @@ whether or not the forwarder is on.
 
 - **The power button and status.** Click the button to connect or disconnect. The status reads **Disconnected**,
   **Connecting...**, **Connected**, **Disconnecting...**, **Cancelling...** (after you click the button while it connects),
-  **Connection failed** or **Disconnect failed**.
+  **Connection failed** or **Disconnect failed**. In place of **Disconnected** it names why Hole cannot reach its
+  bridge, as the [tray](connect.md#the-tray) does.
 - **The address.** The public IP address websites see, with its country's flag. Hole looks it up when the connection
   state changes and once a minute while the dashboard is visible, not while it is hidden or minimized. The copy button
   beside it copies the address.

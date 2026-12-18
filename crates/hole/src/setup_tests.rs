@@ -100,15 +100,9 @@ fn build_cmdline_multiple_empty_args() {
 // Status detection ====================================================================================================
 
 #[skuld::test]
-fn bridge_install_status_returns_a_value() {
-    // On a dev machine the bridge is typically not installed,
-    // but we just verify the function runs without panicking.
-    let status = bridge_install_status();
-    // Should be one of the three variants
-    assert!(matches!(
-        status,
-        BridgeInstallStatus::Running | BridgeInstallStatus::Installed | BridgeInstallStatus::NotInstalled
-    ));
+fn bridge_install_status_reads_this_machines_service_manager() {
+    // Whatever this machine has installed, an unprivileged account can read it.
+    bridge_install_status().expect("read the service manager");
 }
 
 #[skuld::test]
@@ -583,7 +577,7 @@ fn status_precedence_is_not_installed_then_running_then_disabled_then_installed(
     for installed in [false, true] {
         for running in [false, true] {
             for disabled in DISABLED_STATES {
-                let status = bridge_install_status_with(|| installed, || running, || disabled);
+                let status = bridge_install_status_with(|| Ok(installed), || Ok(running), || Ok(disabled)).unwrap();
                 // Written out from the rule, not from the code: a service that is not
                 // registered is not running or disabled; a running one works, whatever its
                 // start type says; a stopped one is disabled only if it says so.
@@ -612,30 +606,59 @@ fn status_probes_only_what_the_answer_before_leaves_open() {
     use std::cell::Cell;
     let (ran, disabled_read) = (Cell::new(false), Cell::new(false));
     bridge_install_status_with(
-        || false,
+        || Ok(false),
         || {
             ran.set(true);
-            false
+            Ok(false)
         },
         || {
             disabled_read.set(true);
-            DisabledState::NotDisabled
+            Ok(DisabledState::NotDisabled)
         },
-    );
+    )
+    .unwrap();
     assert!(
         !ran.get() && !disabled_read.get(),
         "nothing is asked about a service that is not there"
     );
 
     bridge_install_status_with(
-        || true,
-        || true,
+        || Ok(true),
+        || Ok(true),
         || {
             disabled_read.set(true);
-            DisabledState::NotDisabled
+            Ok(DisabledState::NotDisabled)
         },
-    );
+    )
+    .unwrap();
     assert!(!disabled_read.get(), "a running service's start type is never read");
+}
+
+/// A probe that cannot read the service manager says nothing about the service, so the status fails with its error
+/// rather than answer "not installed", "stopped" or "not disabled".
+#[skuld::test]
+fn status_fails_when_a_probe_it_asks_cannot_read_the_service_manager() {
+    fn failed<T>() -> std::io::Result<T> {
+        Err(std::io::Error::other("injected"))
+    }
+    let cases: [(&str, std::io::Result<BridgeInstallStatus>); 3] = [
+        (
+            "installed",
+            bridge_install_status_with(failed, || Ok(false), || Ok(DisabledState::NotDisabled)),
+        ),
+        (
+            "running",
+            bridge_install_status_with(|| Ok(true), failed, || Ok(DisabledState::NotDisabled)),
+        ),
+        (
+            "disabled",
+            bridge_install_status_with(|| Ok(true), || Ok(false), failed),
+        ),
+    ];
+    for (probe, status) in cases {
+        let error = status.expect_err(probe);
+        assert_eq!(error.to_string(), "injected", "{probe}");
+    }
 }
 
 #[skuld::test]
@@ -742,7 +765,7 @@ type StepLog = std::cell::RefCell<Vec<String>>;
 struct InstallScript {
     hold: std::io::Result<()>,
     disabled_by: std::io::Result<Option<DisabledBy>>,
-    installed: bool,
+    installed: std::io::Result<bool>,
     stop: Result<(), &'static str>,
     deregister: Result<(), &'static str>,
     repair: std::io::Result<RepairStep>,
@@ -756,7 +779,7 @@ impl Default for InstallScript {
         Self {
             hold: Ok(()),
             disabled_by: Ok(None),
-            installed: false,
+            installed: Ok(false),
             stop: Ok(()),
             deregister: Ok(()),
             repair: Ok(RepairStep::Nothing),
@@ -842,7 +865,7 @@ fn a_first_install_registers_automatic_repairs_and_starts() {
 #[skuld::test]
 fn a_reinstall_stops_and_deregisters_first_and_repairs_between_the_registration_and_the_start() {
     let (result, steps) = install_probe(InstallScript {
-        installed: true,
+        installed: Ok(true),
         ..InstallScript::default()
     });
     assert!(result.is_ok());
@@ -864,7 +887,7 @@ fn a_reinstall_stops_and_deregisters_first_and_repairs_between_the_registration_
 fn a_service_an_administrator_disabled_is_registered_disabled_not_started_and_the_install_succeeds() {
     let (result, steps) = install_probe(InstallScript {
         disabled_by: Ok(Some(DisabledBy::Elsewhere)),
-        installed: true,
+        installed: Ok(true),
         repair: Ok(RepairStep::LeaveDisabled),
         ..InstallScript::default()
     });
@@ -888,7 +911,7 @@ fn a_service_an_administrator_disabled_is_registered_disabled_not_started_and_th
 fn a_service_an_interrupted_uninstall_disabled_is_registered_automatic_and_started() {
     let (result, steps) = install_probe(InstallScript {
         disabled_by: Ok(Some(DisabledBy::InterruptedChange)),
-        installed: true,
+        installed: Ok(true),
         ..InstallScript::default()
     });
     assert!(result.is_ok());
@@ -900,7 +923,7 @@ fn a_service_an_interrupted_uninstall_disabled_is_registered_automatic_and_start
 fn a_start_type_that_cannot_be_read_fails_the_install_before_the_service_changes() {
     let (result, steps) = install_probe(InstallScript {
         disabled_by: Err(std::io::Error::other("injected")),
-        installed: true,
+        installed: Ok(true),
         ..InstallScript::default()
     });
     let message = result
@@ -914,9 +937,23 @@ fn a_start_type_that_cannot_be_read_fails_the_install_before_the_service_changes
 }
 
 #[skuld::test]
+fn a_registration_that_cannot_be_read_fails_the_install_before_the_service_changes() {
+    let (result, steps) = install_probe(InstallScript {
+        installed: Err(std::io::Error::other("injected")),
+        ..InstallScript::default()
+    });
+    let message = result
+        .expect_err("registering over a service it cannot see may fail half-way")
+        .to_string();
+    assert!(message.contains("injected"), "{message}");
+    assert!(message.contains("the service was not changed"), "{message}");
+    assert_eq!(steps, ["disabled_by", "is_installed"]);
+}
+
+#[skuld::test]
 fn the_install_holds_the_start_type_from_before_its_first_read_to_after_its_last_step() {
     let (result, steps) = install_probe_raw(InstallScript {
-        installed: true,
+        installed: Ok(true),
         ..InstallScript::default()
     });
     assert!(result.is_ok());
@@ -940,7 +977,7 @@ fn the_install_holds_the_start_type_from_before_its_first_read_to_after_its_last
 fn an_install_that_cannot_take_the_start_type_changes_nothing_and_says_why() {
     let (result, steps) = install_probe_raw(InstallScript {
         hold: Err(std::io::Error::other("injected hold failure")),
-        installed: true,
+        installed: Ok(true),
         ..InstallScript::default()
     });
     let message = result
@@ -985,7 +1022,7 @@ fn a_failed_stop_or_deregistration_before_a_reinstall_is_logged_with_its_cause()
         .finish();
     let _guard = garter::tracing_test::set_default_in_current_thread(subscriber);
     let (result, steps) = install_probe(InstallScript {
-        installed: true,
+        installed: Ok(true),
         stop: Err("stop refused: process 1234 is alive"),
         deregister: Err("deregister refused: marked"),
         register: Err("registration failed"),

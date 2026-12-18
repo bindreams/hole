@@ -263,7 +263,12 @@ fn held_for_another_thread() -> bool {
 }
 
 fn gui_status_from_another_thread() -> DisabledState {
-    std::thread::scope(|s| s.spawn(os::disabled_state).join().expect("the GUI read's thread"))
+    std::thread::scope(|s| {
+        s.spawn(os::disabled_state)
+            .join()
+            .expect("the GUI read's thread")
+            .expect("the GUI's read")
+    })
 }
 
 /// Proves: an open retirement session is a holder of the lock for every other

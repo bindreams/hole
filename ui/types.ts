@@ -130,6 +130,8 @@ export interface ProxyStatus {
   /// one. Non-null only on an out-of-band death (the path-free
   /// sentinel); drives the exactly-once death toast.
   error: string | null;
+  /// Names a bridge that did not answer; `null` when it answered.
+  bridge_notice: string | null;
   /// Filter rules the bridge rejected and is NOT enforcing. `null` when the
   /// bridge could not vouch this poll (a non-Status arm); the UI keeps the
   /// last-known list in that case.

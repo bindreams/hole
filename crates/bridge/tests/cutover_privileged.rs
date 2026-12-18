@@ -2751,7 +2751,10 @@ fn cutover_global_net_state_ensure_stopped_leaves_the_service_registered() {
 
     hole_bridge::platform::os::ensure_stopped().expect("stop a running service");
     left_behind::assert_none(&pid_log);
-    assert!(hole_bridge::platform::os::is_installed(), "stopped, not deregistered");
+    assert!(
+        hole_bridge::platform::os::is_installed().expect("read the registration"),
+        "stopped, not deregistered"
+    );
     assert_eq!(scm_probe::Probe::open().state(), 1, "the service is STOPPED");
 }
 

@@ -330,7 +330,7 @@ fn a_status_read_that_a_reinstall_straddles_reads_again() {
         reinstalled: false,
         reads: 0,
     };
-    assert_eq!(display(&mut reader), DisabledState::NotDisabled);
+    assert_eq!(display(&mut reader).unwrap(), DisabledState::NotDisabled);
     assert_eq!(
         reader.reads, 8,
         "the first pass is not accepted: two passes of four reads"

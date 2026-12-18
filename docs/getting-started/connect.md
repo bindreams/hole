@@ -86,5 +86,11 @@ The menu shows the status, a **Connect** or **Disconnect** item, **Start at Logi
 **Exit**. When a new version is found, an **Install Update (v...)** item with the version appears too, and while a block
 is in force, an **Unblock Network** item.
 
+The status, also shown when you point at the icon, is **Connected** or **Disconnected** while Hole can reach its
+{term}`bridge`. When it cannot, the status says why: **Bridge not installed**, **Bridge stopped**, **Bridge disabled**,
+**Bridge needs repair**, **Bridge being changed**, **Bridge not responding**, or **No access to the bridge** when your
+account is not allowed to use it. **Connect** then offers what Hole can do about it: install, repair or enable the
+bridge, or give your account access; each needs an administrator.
+
 **Lockdown** is the {term}`kill switch`. Click it to turn it on or off; it is off by default. The
 [settings page](settings.md#the-tray-menu) explains the menu item and how to lift a block.

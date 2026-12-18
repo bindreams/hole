@@ -60,9 +60,20 @@ block when called from any other, so calling it from a worker thread while holdi
 
 The menu renders the runtime truth, never persisted config:
 
-- **Running state** comes from `ProxyStateCell`, the app's single view of whether the proxy is running
+- **Bridge state** comes from `ProxyStateCell`, the app's single view of the bridge
   ({src}`crates/hole/src/state.rs`). `BridgeLink::send` commits what an exchange with the bridge reveals into it while it
-  still holds the client lock, so the cell cannot lag the exchange that produced it.
+  still holds the client lock, so the cell cannot lag the exchange that produced it. It commits only what the bridge
+  said: a request that was never sent, or a reply the app cannot use, changes nothing. The state is a `BridgeState`
+  ({src}`crates/hole/src/bridge_state.rs`): the bridge answered, and its proxy runs or not; it refused this account's
+  connection; or it could not be reached, and the service manager is asked at that moment what state the service is
+  in. A service manager that cannot be read names nothing, and the bridge reads as not responding. That question is
+  asked after the client lock is released, so other requests do not wait for it, and its answer is committed only if
+  no later exchange has sighted the bridge meanwhile: one it answered, one that showed something, or one during an
+  update. A pooled connection the bridge closed while it sat idle (a restart) is no
+  news of the bridge: a request it was never written to goes once over a fresh connection. So does a Status that was
+  written to it and got no answer, since the bridge may have closed the connection as the Status went out. No other
+  request is sent twice: Start and Stop may have been carried out. The status line, the tooltip and the dashboard
+  name each of these.
 - **Direction**, Connecting or Disconnecting, comes from the in-flight `TransitionSlot`. It admits one transition at a
   time, so a Cancel is never overtaken by a second Start queued behind the bridge lock.
 - Status and connect text are baked into the menu when it is built.
