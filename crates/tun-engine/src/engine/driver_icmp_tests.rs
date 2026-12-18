@@ -11,6 +11,7 @@ use std::io;
 use std::net::IpAddr;
 use std::time::Instant;
 
+use smoltcp::wire::Ipv4Packet;
 use tokio::sync::{mpsc, oneshot};
 
 use super::super::driver_sim_test_support::{start, start_answering, Harness};
@@ -495,6 +496,7 @@ async fn only_a_query_that_arrived_whole_leaves_unfragmented() {
         for mut fragment in fragment_to_mtu(large, MTU, &mut 7) {
             if host == HOST_V4 {
                 fragment[6] |= 0x40;
+                Ipv4Packet::new_unchecked(&mut fragment).fill_checksum();
             }
             h.wire.inject(fragment).await;
         }

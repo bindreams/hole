@@ -8,8 +8,7 @@
 //! - A query leaves by the upstream interface while a TUN holds the split routes (on Windows, also under the cover,
 //!   which permits it by the sending program's App-ID).
 //!
-//! The pinger's design rests on what these measure. A failure here is a finding about the platform, not a flake: report
-//! it, do not weaken the assertion.
+//! A failure here is a finding about the platform, not a flake: report it, do not weaken the assertion.
 //!
 //! COUPLED NAMES: `.config/nextest.toml`'s `global_net_state` filter matches `bypass_query_`. Renaming a test without
 //! updating that filter silently drops it from the group.
@@ -506,23 +505,23 @@ const TUN_MTU: u32 = 1500;
 // A path MTU below the interface's ====================================================================================
 
 /// What the kernel does with a Don't Fragment query that fits the upstream interface but not a path MTU a router
-/// reported for its destination, and the pinger's answer to it. The printed line is the measurement.
+/// reported for its destination, and the pinger's answer to it: [`KERNEL_REFUSES_AT_PATH_MTU`].
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
-fn bypass_query_after_a_routers_packet_too_big_is_measured() {
+fn bypass_query_over_a_reported_path_mtu_is_refused_locally_on_windows_and_sent_on_macos() {
     after_a_routers_packet_too_big(&BEHIND_V4);
 }
 
 /// The same over ICMPv6.
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
-fn bypass_query_v6_after_a_routers_packet_too_big_is_measured() {
+fn bypass_query_v6_over_a_reported_path_mtu_is_refused_locally_on_windows_and_sent_on_macos() {
     after_a_routers_packet_too_big(&BEHIND_V6);
 }
 
 /// Sends a Don't Fragment query sized between [`PATH_MTU`] and the TUN's MTU, and plays a router that answers it with
 /// a Fragmentation Needed or Packet Too Big carrying [`PATH_MTU`], then the peer's reply, and waits until the kernel
-/// has taken in the router's error ([`kernel_took_in_path_mtu`]). Then sends a second such query and prints whether
-/// the kernel refused it locally or sent it, asserting the pinger's answer either way: a refusal must carry
-/// [`PATH_MTU`].
+/// has taken in the router's error ([`kernel_took_in_path_mtu`]). Then sends a second such query, which the platform
+/// must refuse locally, answered with [`PATH_MTU`], or send, and the peer's reply answers it
+/// ([`KERNEL_REFUSES_AT_PATH_MTU`]).
 fn after_a_routers_packet_too_big(behind: &Behind) {
     /// The path MTU the router reports: IPv6's minimum is 1280 (RFC 8200 §5).
     const PATH_MTU: u32 = 1400;
@@ -573,9 +572,24 @@ fn after_a_routers_packet_too_big(behind: &Behind) {
             dont_fragment: true,
             ..echo(behind.peer, 2, &[0xa5; PAYLOAD])
         };
-        match pinger.send(&second).expect("the pinger must take the second query") {
+        let outcome = pinger.send(&second).expect("the pinger must take the second query");
+        assert_eq!(
+            matches!(outcome, SendOutcome::Answered(_)),
+            KERNEL_REFUSES_AT_PATH_MTU,
+            "{family}: measured: the kernel {} the second query; this platform {}",
+            if matches!(outcome, SendOutcome::Answered(_)) {
+                "refused"
+            } else {
+                "sent"
+            },
+            if KERNEL_REFUSES_AT_PATH_MTU {
+                "must refuse it locally"
+            } else {
+                "must send it"
+            },
+        );
+        match outcome {
             SendOutcome::Answered(answer) => {
-                println!("[path-mtu] {family}: refused locally after a Packet Too Big for {PATH_MTU}");
                 assert_eq!(
                     answer,
                     IcmpAnswer::Refused(Refusal::PacketTooBig { mtu: PATH_MTU }),
@@ -583,7 +597,6 @@ fn after_a_routers_packet_too_big(behind: &Behind) {
                 );
             }
             SendOutcome::Sent(pending) => {
-                println!("[path-mtu] {family}: sent after a Packet Too Big for {PATH_MTU}");
                 let (answer, ()) = tokio::join!(pending.answer(), async {
                     let sent = read_sent_query(&tun, &second, behind.source).await;
                     let mut reply = sent.query.message.clone();
@@ -601,6 +614,15 @@ fn after_a_routers_packet_too_big(behind: &Behind) {
     });
     cancel.cancel();
 }
+
+/// Whether the kernel refuses a Don't Fragment query above a path MTU a router reported: Windows does, at the cached
+/// path MTU; macOS sends it and refuses only above the interface's MTU.
+#[cfg(target_os = "windows")]
+const KERNEL_REFUSES_AT_PATH_MTU: bool = true;
+/// Whether the kernel refuses a Don't Fragment query above a path MTU a router reported: Windows does, at the cached
+/// path MTU; macOS sends it and refuses only above the interface's MTU.
+#[cfg(target_os = "macos")]
+const KERNEL_REFUSES_AT_PATH_MTU: bool = false;
 
 /// The router's Packet Too Big for `mtu`, relayed from `router`: XNU hands it to a raw ICMP socket.
 #[cfg(target_os = "macos")]
