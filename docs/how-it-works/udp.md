@@ -58,7 +58,7 @@ If an application has to work without a UDP-capable plugin, there are two ways:
   and only for the destinations you chose.
 
 ```{dropdown} Where in the code
-The cascade is `HoleRouter::resolve_endpoint` in {src}`crates/bridge/src/hole_router.rs`; the capability comes from the
+The cascade for UDP is `HoleRouter::resolve_udp` in {src}`crates/bridge/src/hole_router.rs`; the capability comes from the
 transports the plugin reports, read in `udp_available_from_chain` in {src}`crates/bridge/src/proxy_manager.rs`. The drop
 reasons are the methods of `DropSink` in {src}`crates/bridge/src/drop_sink.rs`.
 ```

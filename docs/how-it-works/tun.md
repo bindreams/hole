@@ -127,6 +127,6 @@ DNS is the exception: with the {term}`DNS forwarder` on (the default), a UDP loo
 
 ```{dropdown} Where in the code
 The decision loop is {src}`crates/bridge/src/filter/engine.rs`; the three outcomes and the UDP and IPv6 drop cases are
-in `HoleRouter::resolve_endpoint` ({src}`crates/bridge/src/hole_router.rs`). The packet loop is
+in the `HoleRouter::resolve_*` methods ({src}`crates/bridge/src/hole_router.rs`). The packet loop is
 {src}`crates/tun-engine/src/engine.rs`.
 ```

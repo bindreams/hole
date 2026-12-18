@@ -16,7 +16,7 @@
 //
 // Module layout:
 //
-// - [`config`] — `ProxyError`, `TUN_SUBNET`, `TUN_SUBNET6`, the
+// - [`config`] — `ProxyError`, `TUN_SUBNET`, `TUN_SUBNET6`, `TUN_GATEWAY`, `TUN_GATEWAY6`, the
 //   Windows-only `WINDOWS_TUN_ALIAS` (crate-private: macOS instead discovers
 //   its adapter name from the OS, see `crate::dispatcher::Dispatcher::new`),
 //   and the shadowsocks-service config builder. Not conceptually part of the
@@ -33,7 +33,10 @@ pub mod plugin_log;
 pub mod plugin_source;
 pub mod shadowsocks;
 
-pub use config::{build_ss_config, validate_proxy_config, KeyMaterialFault, ProxyError, TUN_SUBNET, TUN_SUBNET6};
+pub use config::{
+    build_ss_config, validate_proxy_config, KeyMaterialFault, ProxyError, TUN_GATEWAY, TUN_GATEWAY6, TUN_SUBNET,
+    TUN_SUBNET6,
+};
 pub use plugin_source::{BridgeExe, BundledPlugin, PluginResolveError, PluginSource};
 pub use shadowsocks::{ShadowsocksProxy, ShadowsocksRunning};
 

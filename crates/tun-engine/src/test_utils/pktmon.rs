@@ -1,5 +1,6 @@
-//! The wire oracle for an unconnected UDP `send_to`: an in-box `pktmon`
-//! capture keyed on a per-marker payload nonce.
+//! The wire oracle for a send whose return value cannot say what left (an
+//! unconnected UDP `send_to`, a raw ICMP send): an in-box `pktmon` capture
+//! keyed on a per-marker payload nonce.
 //!
 //! [`super::ProbeFate::Delivered`] is sound for a completed TCP handshake —
 //! no firewall drop can manufacture one — but not for `send_to` on a bound,
@@ -13,14 +14,14 @@
 //! `pf` later drops — an unsound proof on that platform by construction (see
 //! `crates/bridge/tests/cutover_nic_capture_privileged.rs`'s module doc).
 //!
-//! Shared by `tun-engine`'s own `dns_confine` privileged tests and
+//! Shared by `tun-engine`'s own `dns_confine` and `helpers::pinger` privileged tests and
 //! `hole-bridge`'s `cutover_nic_capture_privileged.rs` so the two crates
 //! cannot drift — see this crate's `test_utils` module doc.
 
 #![allow(clippy::disallowed_methods)] // attended test: bare-name host tools
 
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Run a `pktmon` subcommand, failing loud on a non-zero exit. `pktmon` is the
@@ -63,6 +64,32 @@ impl Drop for PktmonGuard {
     }
 }
 
+/// Run `body` inside a fresh pktmon capture of `transport` (`UDP`, `ICMP`, ...) scoped to `label` under `dir`,
+/// returning the resulting pcapng path. Every NIC component is captured — the real physical egress AND any live
+/// wintun adapter, since pktmon's component discovery is not limited to physical hardware — at full packet size,
+/// with `PktmonGuard` for teardown; the trace is converted to pcapng once the window closes.
+pub fn capture_window(dir: &Path, transport: &str, label: &str, body: impl FnOnce()) -> PathBuf {
+    let cap = dir.join(format!("{label}.etl"));
+    let pcap = dir.join(format!("{label}.pcapng"));
+    pktmon(&["filter", "remove"]);
+    pktmon(&["filter", "add", "hole-nic-capture", "-t", transport]);
+    let _guard = PktmonGuard;
+    pktmon(&[
+        "start",
+        "--capture",
+        "--comp",
+        "nics",
+        "--pkt-size",
+        "0",
+        "--file-name",
+        &cap.to_string_lossy(),
+    ]);
+    body();
+    pktmon(&["stop"]);
+    pktmon(&["etl2pcap", &cap.to_string_lossy(), "--out", &pcap.to_string_lossy()]);
+    pcap
+}
+
 /// Send `nonce` followed by 16 zero filler bytes (a 32-byte datagram) to `dst`
 /// from the bound `socket`. The nonce is the wire fingerprint matched in the
 /// capture.
@@ -83,7 +110,7 @@ pub fn send_marker(
 }
 
 /// Whether the pktmon capture contains `nonce` anywhere in its bytes. The pktmon
-/// filter scopes the capture to UDP, the nonce is the leading 16 bytes of our UDP
+/// filter scopes the capture to one transport, the nonce is in the marker's
 /// payload, and pktmon logs the full frame verbatim (`--pkt-size 0`), so the
 /// nonce appears contiguously in the file iff its packet was captured. A 16-byte
 /// random nonce cannot alias unrelated bytes, so a raw scan is sound — and it

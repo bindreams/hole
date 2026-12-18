@@ -63,7 +63,7 @@ impl Endpoint for Socks5Endpoint {
     }
 
     async fn serve_udp(&self, mut flow: UdpFlow, dst: SocketAddr) -> io::Result<()> {
-        // Precondition: the `HoleRouter::resolve_endpoint` cascade drops
+        // Precondition: `HoleRouter::resolve_udp` drops
         // `Proxy` + UDP when `!supports_udp()`, so this endpoint never
         // serves UDP on a TCP-only plugin. `udp_supported` is immutable, so
         // this is a true contract — assert it (zero-cost in release).

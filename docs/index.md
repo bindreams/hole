@@ -74,6 +74,7 @@ ECH and DoH <how-it-works/ech-and-doh.md>
 DNS through the tunnel <how-it-works/dns.md>
 The reachability check <how-it-works/reachability-check.md>
 UDP: dropped, never bypassed <how-it-works/udp.md>
+Ping and traceroute <how-it-works/ping.md>
 The kill switch <how-it-works/kill-switch.md>
 ```
 

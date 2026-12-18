@@ -22,6 +22,8 @@ use smoltcp::wire::{TcpControl, TcpSeqNumber};
 use tokio::io::{Empty, Join, Sink};
 use tokio::sync::{mpsc, oneshot};
 
+use super::super::icmp::IcmpQuery;
+use super::super::router::IcmpRoute;
 use super::super::tcp_test_support::*;
 use super::super::udp_flow::UdpFlow;
 use super::*;
@@ -42,6 +44,10 @@ impl Router for HoldingRouter {
     async fn route_udp(&self, _meta: UdpMeta, _flow: UdpFlow) -> io::Result<()> {
         std::future::pending().await
     }
+
+    fn route_icmp_query(&self, _query: IcmpQuery) -> IcmpRoute {
+        IcmpRoute::Forwarded(Box::pin(std::future::pending()))
+    }
 }
 
 /// A router that drops each TCP flow at once and reports that it has, so a
@@ -60,6 +66,10 @@ impl Router for DroppingRouter {
 
     async fn route_udp(&self, _meta: UdpMeta, _flow: UdpFlow) -> io::Result<()> {
         std::future::pending().await
+    }
+
+    fn route_icmp_query(&self, _query: IcmpQuery) -> IcmpRoute {
+        IcmpRoute::Forwarded(Box::pin(std::future::pending()))
     }
 }
 

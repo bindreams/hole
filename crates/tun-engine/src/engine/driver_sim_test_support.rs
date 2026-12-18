@@ -1,9 +1,9 @@
 //! `Engine::run` driven over an in-memory wire, shared by `driver_dns_tests.rs`,
-//! `driver_udp_tests.rs`, and `driver_lifecycle_tests.rs`.
+//! `driver_udp_tests.rs`, `driver_lifecycle_tests.rs` and `driver_icmp_tests.rs`.
 //!
 //! Not `tcp_test_support.rs`: that module drives a real smoltcp `Interface`
 //! over a `VirtualTunDevice` for `socket_stack_tests.rs`/`driver_tests.rs`.
-//! These three files instead drive the whole engine end to end over
+//! These four files instead drive the whole engine end to end over
 //! `sim::SimWire` and a `sim::recording_router`.
 
 #![allow(clippy::disallowed_methods)]
@@ -11,7 +11,9 @@
 // `Engine::run` driven directly has no cooperative-cancel chain to shadow
 // (that rule is about `crates/bridge/src/`). See clippy.toml.
 
-use std::net::SocketAddr;
+use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use tokio::sync::mpsc;
@@ -19,8 +21,8 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::device::MutDeviceConfig;
-use crate::sim::{packet_pair, recording_router, Dispatch, SimWire};
-use crate::{DeviceConfig, Engine, MutEngineConfig};
+use crate::sim::{packet_pair, recording_router_answering, Dispatch, SimWire};
+use crate::{DeviceConfig, Engine, IcmpAnswer, MutEngineConfig, Router};
 
 pub(crate) fn device_config() -> DeviceConfig {
     MutDeviceConfig {
@@ -47,13 +49,25 @@ pub(crate) fn v6(s: &str, port: u16) -> SocketAddr {
 pub(crate) struct Harness {
     pub(crate) wire: SimWire,
     pub(crate) dispatch: mpsc::Receiver<Dispatch>,
+    /// The engine's router. Weak, so it never keeps `dispatch` open: its strong count is the driver's own reference
+    /// plus one per router task still running.
+    pub(crate) router: Weak<dyn Router>,
     cancel: CancellationToken,
     handle: JoinHandle<()>,
 }
 
 pub(crate) fn start(init: impl FnOnce(&mut MutEngineConfig)) -> Harness {
+    start_answering(HashMap::new(), init)
+}
+
+/// [`start`] over a router that answers a query to a destination in `answers` itself, at once.
+pub(crate) fn start_answering(
+    answers: HashMap<IpAddr, IcmpAnswer>,
+    init: impl FnOnce(&mut MutEngineConfig),
+) -> Harness {
     let (tun, wire) = packet_pair(64);
-    let (router, dispatch) = recording_router();
+    let (router, dispatch) = recording_router_answering(answers);
+    let weak_router = Arc::downgrade(&router);
     let cancel = CancellationToken::new();
     let engine = Engine::from_io(tun, device_config(), router, |c: &mut MutEngineConfig| {
         c.udp_flow_idle_timeout = Duration::from_secs(24 * 3600);
@@ -64,6 +78,7 @@ pub(crate) fn start(init: impl FnOnce(&mut MutEngineConfig)) -> Harness {
     Harness {
         wire,
         dispatch,
+        router: weak_router,
         cancel,
         handle,
     }
@@ -88,9 +103,10 @@ impl Harness {
     }
 
     /// Join without cancelling first — for an exit the driver reaches on
-    /// its own (e.g. a live TUN read error).
-    pub(crate) async fn join(self) -> mpsc::Receiver<Dispatch> {
+    /// its own (e.g. a live TUN read error). The wire comes back holding
+    /// every packet the engine wrote, then ends.
+    pub(crate) async fn join(self) -> (SimWire, mpsc::Receiver<Dispatch>) {
         self.handle.await.expect("engine task panicked");
-        self.dispatch
+        (self.wire, self.dispatch)
     }
 }

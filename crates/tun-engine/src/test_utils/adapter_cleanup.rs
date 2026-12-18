@@ -1,5 +1,5 @@
 //! Removal of a test's own wintun adapter, for the privileged tests that create one and must not leave it behind
-//! when they fail.
+//! when they fail, and (Windows) the opening of a plain one.
 //!
 //! Production does not use it: it closes its adapter through wintun's own `Drop` when the engine's driver ends, and a
 //! name glob here could match an adapter another process owns.
@@ -82,6 +82,16 @@ pub fn remove_adapter(tun_name: &str) {
             );
         }
     }
+}
+
+/// A plain test adapter named `name`, holding `addr`/`netmask`. Unlike `Device::build` it requests no adapter GUID, so
+/// a test can hold several at once, beside one `Device::build` opened with Hole's.
+#[cfg(target_os = "windows")]
+pub fn open_adapter(name: &str, addr: &str, netmask: &str) -> tun::AsyncDevice {
+    crate::device::wintun::ensure_loaded().expect("HARNESS: ensure_loaded (wintun.dll)");
+    let mut cfg = tun::Configuration::default();
+    cfg.tun_name(name).mtu(1500).up().address(addr).netmask(netmask);
+    tun::create_as_async(&cfg).unwrap_or_else(|e| panic!("HARNESS: create_as_async({name}) failed: {e}"))
 }
 
 #[cfg(not(target_os = "windows"))]

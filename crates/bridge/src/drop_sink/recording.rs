@@ -9,9 +9,10 @@
 //! positive observable, and the completed `route_udp` call is the
 //! happens-after edge that makes the matching negatives sound.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use tokio::sync::mpsc;
+use tun_engine::helpers::PingerError;
 
 use super::DropSink;
 
@@ -20,23 +21,41 @@ use super::DropSink;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Dropped {
     RuleBlockTcp {
-        rule_index: u32,
+        rule_index: Option<u32>,
         dst: SocketAddr,
         domain: Option<String>,
     },
     RuleBlockUdp {
-        rule_index: u32,
+        rule_index: Option<u32>,
         dst: SocketAddr,
     },
     UdpProxyUnavailable {
-        rule_index: u32,
+        rule_index: Option<u32>,
         dst: SocketAddr,
         plugin: Option<String>,
     },
+    RuleBlockIcmp {
+        rule_index: Option<u32>,
+        dst: IpAddr,
+    },
+    IcmpProxyUnavailable {
+        rule_index: Option<u32>,
+        dst: IpAddr,
+    },
+    BypassIcmpFailed {
+        rule_index: Option<u32>,
+        dst: IpAddr,
+        /// The [`PingerError`]'s `Debug` text: the error is neither `Clone` nor `PartialEq`.
+        error: String,
+    },
     BypassUnreachable {
-        rule_index: u32,
+        rule_index: Option<u32>,
         dst: SocketAddr,
         l4: &'static str,
+    },
+    IcmpBypassUnreachable {
+        rule_index: Option<u32>,
+        dst: IpAddr,
     },
 }
 
@@ -55,7 +74,7 @@ impl RecordingDropSink {
 }
 
 impl DropSink for RecordingDropSink {
-    fn rule_block_tcp(&self, rule_index: u32, dst: SocketAddr, domain: Option<&str>) {
+    fn rule_block_tcp(&self, rule_index: Option<u32>, dst: SocketAddr, domain: Option<&str>) {
         // Send errors mean the test dropped its receiver; recording is
         // best-effort from the router's side either way.
         let _ = self.records.send(Dropped::RuleBlockTcp {
@@ -65,11 +84,11 @@ impl DropSink for RecordingDropSink {
         });
     }
 
-    fn rule_block_udp(&self, rule_index: u32, dst: SocketAddr) {
+    fn rule_block_udp(&self, rule_index: Option<u32>, dst: SocketAddr) {
         let _ = self.records.send(Dropped::RuleBlockUdp { rule_index, dst });
     }
 
-    fn udp_proxy_unavailable(&self, rule_index: u32, dst: SocketAddr, plugin: Option<&str>) {
+    fn udp_proxy_unavailable(&self, rule_index: Option<u32>, dst: SocketAddr, plugin: Option<&str>) {
         let _ = self.records.send(Dropped::UdpProxyUnavailable {
             rule_index,
             dst,
@@ -77,8 +96,28 @@ impl DropSink for RecordingDropSink {
         });
     }
 
-    fn bypass_unreachable(&self, rule_index: u32, dst: SocketAddr, l4: &'static str) {
+    fn rule_block_icmp(&self, rule_index: Option<u32>, dst: IpAddr) {
+        let _ = self.records.send(Dropped::RuleBlockIcmp { rule_index, dst });
+    }
+
+    fn icmp_proxy_unavailable(&self, rule_index: Option<u32>, dst: IpAddr) {
+        let _ = self.records.send(Dropped::IcmpProxyUnavailable { rule_index, dst });
+    }
+
+    fn bypass_icmp_failed(&self, rule_index: Option<u32>, dst: IpAddr, error: &PingerError) {
+        let _ = self.records.send(Dropped::BypassIcmpFailed {
+            rule_index,
+            dst,
+            error: format!("{error:?}"),
+        });
+    }
+
+    fn bypass_unreachable(&self, rule_index: Option<u32>, dst: SocketAddr, l4: &'static str) {
         let _ = self.records.send(Dropped::BypassUnreachable { rule_index, dst, l4 });
+    }
+
+    fn icmp_bypass_unreachable(&self, rule_index: Option<u32>, dst: IpAddr) {
+        let _ = self.records.send(Dropped::IcmpBypassUnreachable { rule_index, dst });
     }
 }
 
