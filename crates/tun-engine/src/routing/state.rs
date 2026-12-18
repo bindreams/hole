@@ -69,12 +69,13 @@ impl TunDescriptor {
         }
     }
 
-    /// What recovery does with a split route a group of this kind names.
+    /// What recovery does with a split route a group of this kind names. A utun's routes leave inside its last
+    /// close, and the last descriptor of a close-on-exec utun was the bridge's own.
     #[cfg(target_os = "macos")]
     pub fn split_recovery(self) -> RouteRecovery {
         match self {
             Self::MaybeInherited => RouteRecovery::Delete,
-            Self::CloseOnExec => RouteRecovery::Delete,
+            Self::CloseOnExec => RouteRecovery::WentWithTun,
         }
     }
 }

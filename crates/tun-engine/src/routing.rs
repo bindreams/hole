@@ -35,8 +35,9 @@ pub static ROUTING_SUBPROCESS_SPAWN_COUNT: AtomicU32 = AtomicU32::new(0);
 /// "only if it is ours" there (see
 /// docs/contributing/architecture/route-ownership.md). On Windows the split
 /// deletes name the TUN interface and the bypass delete is scoped by gateway
-/// when one is known. Provenance is also the only handle that outlives the
-/// interface a crashed or stopped run's utun took with it.
+/// when one is known. Crash recovery and the pre-install sweep act on each by
+/// [`RouteId::recovery`]: on macOS a close-on-exec run's splits left with its
+/// utun, so of that run they delete only the bypass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RouteId {
@@ -686,8 +687,9 @@ fn run_teardown_commands<R>(
 }
 
 /// Tear down every route-provenance group in `groups`, already reduced to
-/// canonical form by [`state::coalesce`], running every group's split deletes
-/// before any group's bypass delete. Each distinct split argv runs at most once
+/// canonical form by [`state::coalesce`] (which leaves out the splits of a
+/// macOS close-on-exec group), running every group's split deletes before any
+/// group's bypass delete. Each distinct split argv runs at most once
 /// and its confirmation narrows every group that named it: a split delete's argv
 /// depends on its prefix and `tun_name` alone, so distinct groups can name the identical
 /// command, and issuing it twice would re-delete whatever claimed the freed
@@ -781,9 +783,10 @@ where
 /// identity with an already-carried-forward group merges into it instead of
 /// growing the list, and a group whose ids all lack a teardown never reaches the runner.
 ///
-/// The new session's proxy already runs, yet a group's bypass is deleted after its splits even when a split delete
-/// did not confirm. That harms nothing: a leftover group belongs to an earlier session in this process whose stop
-/// closed its TUN, and closing the device removed its splits, so one still recorded carries no traffic.
+/// A leftover group belongs to an earlier session in this process whose stop closed its TUN, and closing the device
+/// removed its splits. On macOS a close-on-exec group therefore gets only its bypass delete. Any other group's bypass
+/// is deleted after its splits even when a split delete did not confirm, while the new session's proxy runs; that
+/// harms nothing, since a split still recorded carries no traffic.
 ///
 /// Fails with [`RoutingError::StateUnreadable`], before anything is swept or
 /// written, over a record that cannot be read: an install over it would leave
@@ -1067,7 +1070,9 @@ pub(crate) fn run_capturing<P: Phase>(
 ///
 /// Routes: only what `bridge-routes.json` records is deleted (see
 /// `docs/contributing/architecture/route-ownership.md`), split routes before the
-/// server bypass. With no record, or an unreadable one, no route command runs.
+/// server bypass. On macOS a close-on-exec run's splits left with its utun, so
+/// only its bypass is deleted. With no record, or an unreadable one, no route
+/// command runs.
 /// Route errors are best-effort and logged at `warn`; the record is cleared only
 /// once nothing it names remains.
 ///
@@ -1339,9 +1344,10 @@ where
         // into one canonical set before anything runs. `state::coalesce`
         // merges groups sharing an identity (so a stale group matching the
         // primary's own emits no duplicate command), drops each id whose
-        // `RouteId::recovery` does not stay recorded (one with no delete could
-        // never drain, so it would pin the state file open forever), and drops
-        // an empty survivor.
+        // `RouteId::recovery` does not stay recorded (a macOS close-on-exec
+        // group's splits, which left with its utun, and any id with no delete,
+        // which could never drain and would pin the state file open forever),
+        // and drops an empty survivor.
         let primary_group = state::StaleRecord {
             tun_name: tun_name.clone(),
             server_ip,
