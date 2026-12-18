@@ -567,7 +567,7 @@ fn after_a_routers_packet_too_big(behind: &Behind) {
             ),
         }
 
-        kernel_took_in_path_mtu(behind.peer, iface_index, PATH_MTU).await;
+        kernel_took_in_path_mtu(behind.source, behind.peer, iface_index, PATH_MTU).await;
 
         let second = IcmpQuery {
             dont_fragment: true,
@@ -620,13 +620,13 @@ fn relayed_packet_too_big(_router: IpAddr, _mtu: u32) -> Option<IcmpAnswer> {
 /// Nothing to wait for: XNU relays the router's error to the raw socket only after taking it in, and the first query's
 /// answer was that relay.
 #[cfg(target_os = "macos")]
-async fn kernel_took_in_path_mtu(_dst: IpAddr, _iface_index: u32, _mtu: u32) {}
+async fn kernel_took_in_path_mtu(_src: IpAddr, _dst: IpAddr, _iface_index: u32, _mtu: u32) {}
 
-/// Waits until the kernel's path entry for `dst` on the interface at `iface_index` holds `mtu`. Windows offers no
+/// Waits until the kernel's path entry from `src` to `dst` on the interface at `iface_index` holds `mtu`. Windows offers no
 /// notification of a path MTU change, so this re-reads the entry. Windows may never take in the router's error, so
 /// `PATH_ENTRY_FAILURE_BOUND` is the failure bound that says so.
 #[cfg(target_os = "windows")]
-async fn kernel_took_in_path_mtu(dst: IpAddr, iface_index: u32, mtu: u32) {
+async fn kernel_took_in_path_mtu(src: IpAddr, dst: IpAddr, iface_index: u32, mtu: u32) {
     use windows::Win32::Foundation::{ERROR_NOT_FOUND, NO_ERROR};
     use windows::Win32::NetworkManagement::IpHelper::{GetIpPathEntry, MIB_IPPATH_ROW};
     use windows::Win32::Networking::WinSock::SOCKADDR_INET;
@@ -641,6 +641,7 @@ async fn kernel_took_in_path_mtu(dst: IpAddr, iface_index: u32, mtu: u32) {
              error arriving on this interface"
         );
         let mut row = MIB_IPPATH_ROW {
+            Source: SOCKADDR_INET::from(std::net::SocketAddr::new(src, 0)),
             Destination: SOCKADDR_INET::from(std::net::SocketAddr::new(dst, 0)),
             InterfaceIndex: iface_index,
             ..Default::default()

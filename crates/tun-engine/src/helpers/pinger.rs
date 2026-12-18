@@ -226,8 +226,10 @@ impl RawSocket {
             socket
         };
         platform::bind_local(&socket, v6)?;
-        // XNU reserves 8192 bytes for a raw socket's sends and refuses a larger datagram with EMSGSIZE.
+        // XNU reserves 8192 bytes each way for a raw socket: it refuses a larger send with EMSGSIZE and drops a larger
+        // arrival. An arrival also carries its source address and ancillary data.
         socket.set_send_buffer_size(largest_datagram(v6))?;
+        socket.set_recv_buffer_size(largest_datagram(v6) + ARRIVAL_METADATA)?;
         Self::over(socket, iface_index, v6, stop)
     }
 
@@ -324,6 +326,8 @@ fn received_message(v6: bool, datagram: &[u8]) -> Option<&[u8]> {
 const IPV4_HEADER: usize = 20;
 const IPV6_HEADER: usize = 40;
 const ICMP_HEADER: usize = 8;
+/// Room beside an arrival's datagram for its source address and ancillary data.
+const ARRIVAL_METADATA: usize = 1024;
 const ICMP: u8 = 1;
 const ICMPV6: u8 = 58;
 
