@@ -4,6 +4,7 @@
 package tls_test
 
 import (
+	"bytes"
 	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -213,7 +214,7 @@ func TestDialClientWithECHRetryRejectThenAccept(t *testing.T) {
 	common.Must(err)
 
 	dial, handshakes := srv.listenAndServe(t)
-	conn, err := DialClientWithECHRetry(engine, c, dial,
+	conn, err := DialClientWithECHRetry(engine, dial,
 		security.OptionWithDestination{Dest: commonnet.TCPDestination(commonnet.DomainAddress(srv.secretName), 443)})
 	if err != nil {
 		t.Fatalf("reject-then-accept must succeed after one retry: %v", err)
@@ -247,7 +248,7 @@ func TestDialClientWithECHRetryNonECHErrorIsTerminal(t *testing.T) {
 		return client, nil
 	}
 
-	conn, err := DialClientWithECHRetry(engine, c, dial,
+	conn, err := DialClientWithECHRetry(engine, dial,
 		security.OptionWithDestination{Dest: commonnet.TCPDestination(commonnet.DomainAddress("example.com"), 443)})
 	if err == nil {
 		conn.Close()
@@ -261,5 +262,55 @@ func TestDialClientWithECHRetryNonECHErrorIsTerminal(t *testing.T) {
 	defer mu.Unlock()
 	if dials != 1 {
 		t.Fatalf("non-ECH error must not trigger a retry dial, got %d dials", dials)
+	}
+}
+
+// After an ECH rejection the cache holds the server's retry_configs for the name
+// the dial used, whichever engine dialed and wherever the name came from: the
+// config's server name, or only the destination.
+func TestDialClientWithECHRetryRefreshesTheCacheForTheDialedName(t *testing.T) {
+	engines := map[string]func(*testing.T, *Config) security.Engine{
+		"standard TLS": func(t *testing.T, c *Config) security.Engine {
+			engine, err := NewTLSSecurityEngineFromConfig(c)
+			common.Must(err)
+			return engine
+		},
+		"uTLS": newUTLSEngine,
+	}
+	names := map[string]bool{"server name configured": true, "destination only": false}
+	for engineName, newEngine := range engines {
+		for nameSource, configured := range names {
+			t.Run(engineName+", "+nameSource, func(t *testing.T) {
+				srv := newECHTestServer(t)
+				t.Cleanup(func() { DeleteECHCacheEntryForTest(srv.secretName) })
+
+				wrongKey, err := ecdh.X25519().GenerateKey(rand.Reader)
+				common.Must(err)
+				wrongList := marshalECHConfigList(t, marshalECHConfig(99, wrongKey.PublicKey().Bytes(), srv.publicName, 32))
+				const resolver = "https://127.0.0.1:1/dns-query" // never dialed: the cache entry is live
+				SeedECHCacheEntryForTest(srv.secretName, wrongList)
+
+				c := srv.engineConfig(nil)
+				c.Ech_DOHserver = resolver
+				if !configured {
+					c.ServerName = ""
+				}
+				dial, _ := srv.listenAndServe(t)
+				conn, err := DialClientWithECHRetry(newEngine(t, c), dial,
+					security.OptionWithDestination{Dest: commonnet.TCPDestination(commonnet.DomainAddress(srv.secretName), 443)})
+				if err != nil {
+					t.Fatalf("reject-then-accept must succeed after one retry: %v", err)
+				}
+				conn.Close()
+
+				got, err := QueryRecord(srv.secretName, resolver)
+				if err != nil {
+					t.Fatalf("QueryRecord() error = %v", err)
+				}
+				if !bytes.Equal(got, srv.echConfigList) {
+					t.Fatalf("cache holds %x after the rejection, want the server's retry_configs %x", got, srv.echConfigList)
+				}
+			})
+		}
 	}
 }

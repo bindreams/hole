@@ -62,7 +62,7 @@ func dialWebsocket(ctx context.Context, dest net.Destination, streamSettings *in
 			// Retry once on an ECH rejection with the server's retry_configs
 			// (RFC 9849); the handshake is forced here, before gorilla writes the
 			// WS upgrade, so the retry resolves before any payload.
-			conn, err := tls.DialClientWithECHRetry(securityEngine, tls.TLSConfigFromStreamSettings(streamSettings),
+			conn, err := tls.DialClientWithECHRetry(securityEngine,
 				func() (net.Conn, error) { return dialer.NetDial(network, addr) },
 				security.OptionWithDestination{Dest: dest},
 				security.OptionWithALPN{ALPNs: []string{"http/1.1"}})

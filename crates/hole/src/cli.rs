@@ -411,6 +411,28 @@ pub(crate) fn status_report(status: crate::setup::BridgeInstallStatus) -> (&'sta
     }
 }
 
+/// The exit code of `hole bridge status` when it cannot read the service manager: outside every status's code.
+const STATUS_UNREADABLE_EXIT_CODE: i32 = 5;
+
+/// `hole bridge status`: print `status` on `out`, or why it could not be read on `err`, and return the exit code.
+pub(crate) fn bridge_status(
+    status: std::io::Result<crate::setup::BridgeInstallStatus>,
+    out: &mut dyn std::io::Write,
+    err: &mut dyn std::io::Write,
+) -> i32 {
+    match status {
+        Ok(status) => {
+            let (line, code) = status_report(status);
+            let _ = writeln!(out, "{line}");
+            code
+        }
+        Err(e) => {
+            let _ = writeln!(err, "could not read the service manager: {e}");
+            STATUS_UNREADABLE_EXIT_CODE
+        }
+    }
+}
+
 /// Resolve the directory where `dispatch` should install the `gui-cli.log`
 /// guard for `command`. `None` means "don't install a guard" — see
 /// [`should_install_cli_log_guard`]. A `Some` result means "install in this
@@ -971,11 +993,11 @@ fn handle_bridge(action: BridgeAction) -> i32 {
             }
             0
         }
-        BridgeAction::Status => {
-            let (line, code) = status_report(crate::setup::bridge_install_status());
-            println!("{line}");
-            code
-        }
+        BridgeAction::Status => bridge_status(
+            crate::setup::bridge_install_status(),
+            &mut std::io::stdout(),
+            &mut std::io::stderr(),
+        ),
         BridgeAction::Log { log_dir, action } => handle_bridge_log(log_dir, action),
         BridgeAction::GrantAccess {
             then_send,

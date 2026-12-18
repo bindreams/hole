@@ -15,6 +15,7 @@ import (
 	"syscall"
 
 	core "github.com/v2fly/v2ray-core/v5"
+	v2net "github.com/v2fly/v2ray-core/v5/common/net"
 	"github.com/v2fly/v2ray-core/v5/transport/internet/tls"
 )
 
@@ -302,9 +303,10 @@ func main() {
 	}()
 
 	// The first ECH lookup, the only one a dial waits on. It reaches the resolver
-	// directly, outside the tunnel, unless a lockdown cover blocks it (#753).
+	// directly, outside the tunnel, unless a lockdown cover blocks it. Every
+	// dial goes to remoteAddr, which names the lookup when host leaves no name.
 	if clientTLS != nil {
-		stopped, err := lookupUnlessStopped(func() error { return tls.PrefetchECH(clientTLS) }, osSignals)
+		stopped, err := lookupUnlessStopped(func() error { return tls.PrefetchECH(clientTLS, v2net.ParseAddress(*remoteAddr)) }, osSignals)
 		if stopped {
 			logInfo("stopped during the startup ECH lookup")
 			return
@@ -313,7 +315,7 @@ func main() {
 			logWarn("ECH lookup failed:", err.Error())
 			if clientTLS.RequireEch {
 				if errors.Is(err, tls.ErrECHLookupNameNotADomain) {
-					failFatal(errors.New("ech=always needs the server name (host) to be a domain"))
+					failFatal(errors.New("ech=always needs the server name (host), or the server address when host leaves no name, to be a domain"))
 				}
 				const detail = "could not obtain the ECH config required by ech=always"
 				// A failed lookup is not a config error, so it exits as a Start failure does.

@@ -63,7 +63,7 @@ func TestUTLSComposesECHConcealsSNI(t *testing.T) {
 		return recordingConn{Conn: raw, mu: &mu, buf: buf}, nil
 	}
 
-	conn, err := DialClientWithECHRetry(engine, c, dial,
+	conn, err := DialClientWithECHRetry(engine, dial,
 		security.OptionWithDestination{Dest: commonnet.TCPDestination(commonnet.DomainAddress(srv.secretName), 443)})
 	if err != nil {
 		t.Fatalf("uTLS+ECH handshake must succeed: %v", err)
@@ -96,7 +96,7 @@ func TestUTLSECHRetryRejectThenAccept(t *testing.T) {
 	engine := newUTLSEngine(t, c)
 
 	dial, handshakes := srv.listenAndServe(t)
-	conn, err := DialClientWithECHRetry(engine, c, dial,
+	conn, err := DialClientWithECHRetry(engine, dial,
 		security.OptionWithDestination{Dest: commonnet.TCPDestination(commonnet.DomainAddress(srv.secretName), 443)})
 	if err != nil {
 		t.Fatalf("uTLS reject-then-accept must succeed after one retry: %v", err)

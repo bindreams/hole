@@ -116,7 +116,7 @@ impl ChangeMark {
 /// What the GUI's status read finds about the service being disabled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisabledState {
-    /// The service is not disabled, or its start type could not be read.
+    /// The service is not disabled.
     NotDisabled,
     /// The service is disabled, by the one the record names.
     By(DisabledBy),
@@ -132,18 +132,25 @@ impl DisabledState {
     /// or changer is a change in progress whatever the start type says, since
     /// the start type is being changed.
     pub fn of(holder: Option<Changer>, changer: Option<Changer>, disabled_by: Option<DisabledBy>) -> DisabledState {
-        let running = |who: Option<Changer>| match who {
-            Some(Changer::Running) => true,
-            Some(Changer::NotRunning) => false,
-            None => false,
-        };
-        if running(holder) || running(changer) {
+        if Self::changing(holder, changer) {
             return DisabledState::InChange;
         }
         match disabled_by {
             Some(by) => DisabledState::By(by),
             None => DisabledState::NotDisabled,
         }
+    }
+}
+
+impl DisabledState {
+    /// Whether the lock holder or the record's writer still runs: a change is in progress, whatever the start type.
+    pub fn changing(holder: Option<Changer>, changer: Option<Changer>) -> bool {
+        let running = |who: Option<Changer>| match who {
+            Some(Changer::Running) => true,
+            Some(Changer::NotRunning) => false,
+            None => false,
+        };
+        running(holder) || running(changer)
     }
 }
 

@@ -11,6 +11,9 @@ type Engine struct {
 	config *Config
 }
 
+// TLSConfig is the config the engine's dials are built from.
+func (e *Engine) TLSConfig() *Config { return e.config }
+
 func (e *Engine) Client(conn net.Conn, opts ...security.Option) (security.Conn, error) {
 	var options []Option
 	var echOverride []byte
