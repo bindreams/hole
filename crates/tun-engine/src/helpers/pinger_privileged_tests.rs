@@ -623,14 +623,23 @@ fn relayed_packet_too_big(_router: IpAddr, _mtu: u32) -> Option<IcmpAnswer> {
 async fn kernel_took_in_path_mtu(_dst: IpAddr, _iface_index: u32, _mtu: u32) {}
 
 /// Waits until the kernel's path entry for `dst` on the interface at `iface_index` holds `mtu`. Windows offers no
-/// notification of a path MTU change, so this re-reads the entry until it does, with no cap.
+/// notification of a path MTU change, so this re-reads the entry. Windows may never take in the router's error, so
+/// `PATH_ENTRY_FAILURE_BOUND` is the failure bound that says so.
 #[cfg(target_os = "windows")]
 async fn kernel_took_in_path_mtu(dst: IpAddr, iface_index: u32, mtu: u32) {
     use windows::Win32::Foundation::{ERROR_NOT_FOUND, NO_ERROR};
     use windows::Win32::NetworkManagement::IpHelper::{GetIpPathEntry, MIB_IPPATH_ROW};
     use windows::Win32::Networking::WinSock::SOCKADDR_INET;
 
+    /// The external-event exception: the kernel may never record the router's error.
+    const PATH_ENTRY_FAILURE_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+    let started = std::time::Instant::now();
     loop {
+        assert!(
+            started.elapsed() < PATH_ENTRY_FAILURE_BOUND,
+            "[path-mtu] Windows recorded no path MTU {mtu} for {dst} within {PATH_ENTRY_FAILURE_BOUND:?} of a router's \
+             error arriving on this interface"
+        );
         let mut row = MIB_IPPATH_ROW {
             Destination: SOCKADDR_INET::from(std::net::SocketAddr::new(dst, 0)),
             InterfaceIndex: iface_index,
@@ -639,7 +648,7 @@ async fn kernel_took_in_path_mtu(dst: IpAddr, iface_index: u32, mtu: u32) {
         // SAFETY: `row` is a live out-parameter with its lookup keys set.
         match unsafe { GetIpPathEntry(&mut row) } {
             NO_ERROR if row.PathMtu == mtu => return,
-            NO_ERROR | ERROR_NOT_FOUND => tokio::task::yield_now().await,
+            NO_ERROR | ERROR_NOT_FOUND => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
             other => panic!("HARNESS: GetIpPathEntry({dst}): {other:?}"),
         }
     }
