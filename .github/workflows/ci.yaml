@@ -349,10 +349,29 @@ jobs:
           SKULD_LABELS: "!windows_console"
         run: |
           mkdir -p target/debug
+          # #1156: on windows/arm64 git-subrepo sometimes exits 0 having done nothing; trace every
+          # git and bash process so a sighting carries its own evidence.
+          if [[ "${{ matrix.os }}/${{ matrix.arch }}" == windows/arm64 ]]; then
+            trace_dir=$(cygpath -m "$RUNNER_TEMP/subrepo-trace")
+            mkdir -p "$trace_dir"
+            export SUBREPO_TRACE_DIR="$trace_dir"
+            export GIT_TRACE="$trace_dir/git-trace.log"
+            export BASH_ENV="$(cygpath -m "$PWD/.github/scripts/subrepo-trace-env.sh")"
+          fi
           cargo nextest run \
             --archive-file ci-artifacts/tests.tar.zst \
             --workspace-remap "${{ github.workspace }}" \
             -E 'package(stepstool) + package(dev-console) + package(xtask) + package(xtask-lib) + package(payload-archive) + package(util) + package(file-lock)'
+
+      - id: upload-subrepo-trace
+        name: Upload git-subrepo traces (windows/arm64, #1156)
+        if: ${{ !cancelled() && steps.test-tooling.outcome == 'failure' && matrix.os == 'windows' && matrix.arch == 'arm64' }}
+        timeout-minutes: 10
+        uses: actions/upload-artifact@v7
+        with:
+          name: subrepo-trace-windows-arm64
+          path: ${{ runner.temp }}/subrepo-trace
+          retention-days: 30
 
       # Loopback users that precede the Hole build ======================================================================
 

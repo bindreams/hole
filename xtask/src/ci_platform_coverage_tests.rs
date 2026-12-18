@@ -736,10 +736,11 @@ fn golden() -> BTreeMap<&'static str, Vec<&'static str>> {
     g
 }
 
-const FAILURE_ONLY: [&str; 3] = [
+const FAILURE_ONLY: [&str; 4] = [
     "installer-upload-bridge-logs",
     "dmg-diagnostics",
     "dmg-upload-diagnostics",
+    "upload-subrepo-trace",
 ];
 
 /// Steps only a release call runs (`inputs.release-tag` set). The mapping above models an ordinary run, where
