@@ -328,3 +328,49 @@ fn tcp_options_are_skipped() {
     assert_eq!(parsed.payload, PAYLOAD);
     assert_eq!(parse_ip_dst(&with_options), Some((DST_PORT, IpProto::Tcp)));
 }
+
+// Link scope ==========================================================================================================
+
+/// The directed broadcast address follows the TUN's own prefix, and a /31, a /32 or an IPv6-only TUN has none.
+#[skuld::test]
+fn the_directed_broadcast_address_is_the_tuns_own() {
+    let cidr = |s: &str| Some(s.parse::<Ipv4Cidr>().unwrap());
+    let to = |tun: Option<Ipv4Cidr>, dst: &str| is_addressed_to_the_link(dst.parse().unwrap(), tun);
+
+    assert!(to(cidr("10.255.0.1/22"), "10.255.3.255"));
+    assert!(!to(cidr("10.255.0.1/22"), "10.255.0.255"));
+    assert!(!to(cidr("10.255.0.1/22"), "10.255.2.255"));
+    assert!(!to(cidr("10.255.0.1/24"), "10.255.0.0"));
+    assert!(to(cidr("192.168.7.9/16"), "192.168.255.255"));
+    assert!(!to(cidr("10.255.0.1/31"), "10.255.0.1"));
+    assert!(!to(cidr("10.255.0.1/32"), "10.255.0.1"));
+    assert!(!to(None, "10.255.0.255"));
+    let tun = cidr("10.255.0.1/24");
+    for dst in [
+        "223.255.255.255",
+        "10.255.0.254",
+        "10.255.1.255",
+        "8.8.8.8",
+        "169.253.255.255",
+        "169.255.0.0",
+        "fe7f:ffff::1",
+        "fec0::1",
+        "2001:db8::1",
+    ] {
+        assert!(!to(tun, dst), "{dst} is not addressed to the link");
+    }
+    // Not tied to the TUN: multicast, the limited broadcast and link-local addresses are addressed to the link
+    // whatever the prefix.
+    for dst in [
+        "224.0.0.252",
+        "255.255.255.255",
+        "169.254.0.0",
+        "169.254.255.255",
+        "ff02::1:3",
+        "fe80::1",
+        "febf:ffff::1",
+    ] {
+        assert!(to(None, dst), "{dst} is addressed to the link");
+        assert!(to(tun, dst), "{dst} is addressed to the link");
+    }
+}

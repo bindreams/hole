@@ -7,9 +7,9 @@ The Windows and macOS installer suites install the product their own way (`msi-i
   server and the target are on this host.
 - `full_tunnel_journey` starts it as `hole proxy start` does by default, a full tunnel, and fetches pages from outside
   the machine by address and by name, and for a plugin that carries UDP sends a datagram, resent until answered, that
-  draws a QUIC Version Negotiation reply. After the stop it looks up a name no cache holds. The far side says what it
-  relayed, and the platform suite hands the journey a `MachineView`: what the operating system says of its routes,
-  adapters and DNS, and a `curl` and a Python run as the person.
+  draws a QUIC Version Negotiation reply, and pings an address outside the machine. After the stop it looks up a name
+  no cache holds. The far side says what it relayed, and the platform suite hands the journey a `MachineView`: what
+  the operating system says of its routes, adapters and DNS, and a `curl`, a `ping` and a Python run as the person.
 """
 
 import difflib
@@ -92,6 +92,15 @@ LOOKUP_SENDER = Path(__file__).with_name("lookup_probe.py")
 LOOKUP_SECONDS = 60
 # The plugins whose connection carries UDP; `v2ray-plugin` is TCP-only, and the product drops a UDP flow for it.
 UDP_PLUGINS = (None, "galoshes")
+# The person's ping. With the default rules it is proxied, and the proxy carries no ICMP, so the bridge answers it
+# Protocol Unreachable from the tunnel's gateway (`hole_bridge::proxy::config::TUN_GATEWAY`), an address only on the
+# tunnel's link. Both platforms' ping print the two on one line: Windows `Reply from 10.255.0.2: Destination protocol
+# unreachable.`, macOS `... from 10.255.0.2: Destination Protocol Unreachable`.
+PING_TARGET = "1.1.1.1"
+TUN_GATEWAY = "10.255.0.2"
+_PROTOCOL_UNREACHABLE = re.compile(rf"from {re.escape(TUN_GATEWAY)}\b.*destination protocol unreachable", re.IGNORECASE)
+# Failure bound on the answer to that ping.
+PING_SECONDS = 60
 
 
 def _bundled_plugins() -> list[tuple[str, str]]:
@@ -542,6 +551,13 @@ class MachineView(Protocol):
         """Run the system's `curl` as the person whose journey this is."""
         ...
 
+    def run_ping(self, address: str) -> subprocess.CompletedProcess[str]:
+        """Run the system's `ping` of `address`, one echo, as the person whose journey this is.
+
+        Returns once an answer to the echo arrives, an ICMP error too, or after `PING_SECONDS` with none.
+        """
+        ...
+
     def run_python(self, script: Path, *args: str) -> subprocess.CompletedProcess[str]:
         """Run `script` with the interpreter that runs this test, as the person whose journey this is."""
         ...
@@ -694,6 +710,23 @@ def udp_problems(machine: MachineView, server: SsServer) -> list[str]:
     if problems:
         problems[0] += f"; {counts}"
     return problems
+
+
+def ping_problems(machine: MachineView) -> list[str]:
+    """The person pings `PING_TARGET` once; the answer must be Protocol Unreachable from `TUN_GATEWAY`.
+
+    That address is only on the tunnel's link, so the answer shows the echo went into the tunnel's device and was
+    refused there, not let out of the machine. ping's exit status is not read: Windows ping exits 0 on an ICMP error,
+    and the macOS view ends ping once the answer arrives.
+    """
+    pinged = machine.run_ping(PING_TARGET)
+    if _PROTOCOL_UNREACHABLE.search(pinged.stdout):
+        return []
+    return [
+        f"the person's ping of {PING_TARGET} was not answered protocol unreachable from the tunnel's gateway "
+        f"{TUN_GATEWAY} in {PING_SECONDS} s: exit {pinged.returncode}, stdout {pinged.stdout!r}, "
+        f"stderr {pinged.stderr.strip()!r}"
+    ]
 
 
 def lookup_problems(machine: MachineView) -> list[str]:
@@ -952,9 +985,10 @@ def full_tunnel_journey(
     `server` must come from `run_far_side`, whose own dials leave by the machine's default interface. Fails if the
     start does not succeed, and then for each of these that does not hold: a page by address and one by name arrive
     through the far side (`page_problems`), for a plugin that carries UDP a datagram of the person's, resent until
-    answered, is answered through the far side (`udp_problems`), the system holds the tunnel's resolver (`dns_problems`)
-    and its device and routes (`device_problems`), and after the stop the machine is as it was and the person's lookups
-    work (`stop_problems`).
+    answered, is answered through the far side (`udp_problems`), the person's ping is answered protocol unreachable
+    from the tunnel's gateway (`ping_problems`), the system holds the tunnel's resolver (`dns_problems`) and its device
+    and routes (`device_problems`), and after the stop the machine is as it was and the person's lookups work
+    (`stop_problems`).
 
     For a server that is not on loopback it also checks the route that keeps the product's connection to the server out
     of the tunnel (`bypass_problems`). On loopback the product installs none, and the journey does not see that route.
@@ -1004,6 +1038,7 @@ def full_tunnel_journey(
         )
         if plugin in UDP_PLUGINS:
             run_check(problems, "the person's datagram", lambda: udp_problems(machine, server))
+        run_check(problems, "the person's ping", lambda: ping_problems(machine))
         if settled is not None:
             problems += tunnel_problems(machine, before, settled.reading, address)
     except BaseException:

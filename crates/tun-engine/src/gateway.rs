@@ -20,6 +20,9 @@ pub use error::GatewayError;
 /// path does not have `default-net`'s interface-type blind spot.
 #[cfg(target_os = "windows")]
 pub use platform::best_route;
+/// The source the kernel picks for a destination on one interface: the key of the path MTU it enforces.
+#[cfg(target_os = "windows")]
+pub(crate) use platform::best_source_on;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
