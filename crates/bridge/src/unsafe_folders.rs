@@ -1,6 +1,6 @@
 //! Folders root's service relies on that Hole refuses because someone other than root can change them, and the commands
-//! that fix them. The system's folders are not Hole's to change. In Hole's own, what another account put there would
-//! come along.
+//! that fix them. Hole changes none of them itself: the system's are not its to change, and whoever can change one of
+//! Hole's own could undo each step of a repair.
 
 use std::path::PathBuf;
 

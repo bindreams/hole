@@ -87,7 +87,7 @@ fn holes_own_folder_that_others_can_change_is_refused_and_left_as_it_is() {
 
     let expected = UnsafeFolder {
         path: own.clone(),
-        causes: vec![Cause::AccessList],
+        causes: vec![Cause::Mode { mode: 0o777 }, Cause::AccessList],
     };
     assert_eq!(refusal, UnsafeFolders(vec![expected]));
     assert_eq!(fs::metadata(&own).unwrap().mode() & 0o7777, 0o777);
@@ -95,7 +95,7 @@ fn holes_own_folder_that_others_can_change_is_refused_and_left_as_it_is() {
 
 #[skuld::test]
 fn holes_own_folder_gets_its_mode_and_is_made_if_missing() {
-    for before in [None, Some(0o777), Some(0o755)] {
+    for before in [None, Some(0o755)] {
         let tmp = tempfile::tempdir().unwrap();
         let own = tmp.path().join("state");
         if let Some(mode) = before {
