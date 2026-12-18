@@ -2567,6 +2567,10 @@ fn platform_bypass_teardown_command(
 mod routing_tests;
 
 #[cfg(test)]
+#[path = "routing/recovery_policy_tests.rs"]
+mod recovery_policy_tests;
+
+#[cfg(test)]
 #[path = "routing_unreadable_tests.rs"]
 mod routing_unreadable_tests;
 
