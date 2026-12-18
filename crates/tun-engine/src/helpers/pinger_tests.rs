@@ -625,6 +625,27 @@ fn a_failed_send_ends_only_its_own_query() {
     });
 }
 
+/// A send refused as too big is answered as Packet Too Big only for a query that must leave unfragmented: one the
+/// kernel may fragment was refused for another reason, which is returned. A full send buffer is silence either way.
+#[skuld::test]
+fn only_a_dont_fragment_query_refused_as_too_big_is_answered_as_too_big() {
+    for dst in [DST_V4, DST_V6] {
+        let fragmentable = echo(dst, 1, 1, b"big");
+        let refused = answer_unsent(io::Error::from_raw_os_error(platform::EMSGSIZE), &fragmentable, 0)
+            .expect_err("a fragmentable query's EMSGSIZE is returned");
+        assert_eq!(refused.raw_os_error(), Some(platform::EMSGSIZE), "{dst}");
+
+        for dont_fragment in [false, true] {
+            let query = IcmpQuery {
+                dont_fragment,
+                ..echo(dst, 1, 2, b"full")
+            };
+            let answer = answer_unsent(io::ErrorKind::WouldBlock.into(), &query, 0).expect("a full buffer");
+            assert_eq!(answer, IcmpAnswer::Silence, "{dst}, Don't Fragment {dont_fragment}");
+        }
+    }
+}
+
 /// Each send refuses fragmentation as its query says, so the kernel never fragments what must leave whole, and
 /// fragments what the host allowed.
 #[skuld::test]

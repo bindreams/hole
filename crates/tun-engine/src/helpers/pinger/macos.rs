@@ -18,15 +18,90 @@ pub(super) fn bind_local(socket: &Socket, v6: bool) -> io::Result<()> {
 /// The error a send refused as larger than the interface's MTU fails with.
 pub(super) const EMSGSIZE: i32 = libc::EMSGSIZE;
 
-/// The MTU the kernel enforces for the family on the interface at `iface_index`: its MTU, or for IPv6 its ND link MTU
-/// (`SIOCGIFINFO_IN6`), which a router advertisement may have lowered; the interface's MTU when that reads 0.
+/// The MTU the kernel enforces for the family on the interface at `iface_index`, as `ip_output` and `ip6_output`
+/// compute it: for IPv6 the IPv6 link MTU; for IPv4 the interface's MTU, or on a CLAT46 interface the IPv6 link MTU less
+/// the larger header each packet is translated into.
 pub(super) fn interface_mtu(iface_index: u32, v6: bool) -> io::Result<u32> {
     let link = link_entry(iface_index)?;
-    if !v6 {
+    if v6 {
+        return in6_link_mtu(&link);
+    }
+    if !is_clat46(&link.name)? {
         return Ok(link.mtu);
     }
+    Ok(in6_link_mtu(&link)?.saturating_sub(CLAT46_HDR_EXPANSION_OVERHD))
+}
+
+/// XNU's `CLAT46_HDR_EXPANSION_OVERHD` (`bsd/netinet/in_private.h`): an IPv6 header less an IPv4 one.
+const CLAT46_HDR_EXPANSION_OVERHD: u32 = 40 - 20;
+
+/// The interface's IPv6 link MTU (`SIOCGIFINFO_IN6`), which a router advertisement may have lowered; its MTU when
+/// that reads 0.
+fn in6_link_mtu(link: &LinkEntry) -> io::Result<u32> {
     let nd_mtu = nd_link_mtu(&link.name)?;
     Ok(if nd_mtu == 0 { link.mtu } else { nd_mtu })
+}
+
+/// XNU's `IFEF_CLAT46` (`bsd/net/if_private.h`).
+const IFEF_CLAT46: u64 = 0x1000;
+
+/// Whether `ip_output` treats the interface `name` as CLAT46: it, or the interface it delegates to, carries
+/// `IFEF_CLAT46` (`INTF_ADJUST_MTU_FOR_CLAT46`, `bsd/net/if_private.h`, xnu-12377).
+fn is_clat46(name: &[libc::c_char; libc::IFNAMSIZ]) -> io::Result<bool> {
+    if extended_flags(name)? & IFEF_CLAT46 != 0 {
+        return Ok(true);
+    }
+    let delegated = delegated_index(name)?;
+    if delegated == 0 {
+        return Ok(false);
+    }
+    Ok(extended_flags(&link_entry(delegated)?.name)? & IFEF_CLAT46 != 0)
+}
+
+/// XNU's `struct ifreq` (`bsd/net/if_private.h`): a name, then a 16-byte union of which these requests read the start.
+#[repr(C, align(8))]
+struct IfReq {
+    name: [libc::c_char; libc::IFNAMSIZ],
+    value: [u8; 16],
+}
+
+const _: () = assert!(size_of::<IfReq>() == 32);
+
+/// `_IOWR('i', 142, struct ifreq)` (`bsd/sys/sockio_private.h`): the interface's `if_eflags` in `ifru_eflags`.
+const SIOCGIFEFLAGS: libc::c_ulong = iowr(142, size_of::<IfReq>());
+/// `_IOWR('i', 157, struct ifreq)` (`bsd/sys/sockio_private.h`): the index of the interface it delegates to, or 0, in
+/// `ifru_delegated`.
+const SIOCGIFDELEGATE: libc::c_ulong = iowr(157, size_of::<IfReq>());
+
+/// The interface's extended flags (`if_eflags`).
+fn extended_flags(name: &[libc::c_char; libc::IFNAMSIZ]) -> io::Result<u64> {
+    let value = ifreq_ioctl(name, SIOCGIFEFLAGS)?;
+    Ok(u64::from_ne_bytes(value[..8].try_into().expect("8 bytes")))
+}
+
+/// The index of the interface `name` delegates to, or 0.
+fn delegated_index(name: &[libc::c_char; libc::IFNAMSIZ]) -> io::Result<u32> {
+    let value = ifreq_ioctl(name, SIOCGIFDELEGATE)?;
+    Ok(u32::from_ne_bytes(value[..4].try_into().expect("4 bytes")))
+}
+
+/// The union `request`, an `ifreq` read about the interface `name`, returns.
+fn ifreq_ioctl(name: &[libc::c_char; libc::IFNAMSIZ], request: libc::c_ulong) -> io::Result<[u8; 16]> {
+    let socket = Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None)?;
+    let mut req = IfReq {
+        name: *name,
+        value: [0; 16],
+    };
+    // SAFETY: `req` is a live `struct ifreq`, the size the request number encodes.
+    if unsafe { libc::ioctl(socket.as_raw_fd(), request, &mut req) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(req.value)
+}
+
+/// `_IOWR('i', number, size)` (`bsd/sys/ioccom.h`).
+const fn iowr(number: u8, size: usize) -> libc::c_ulong {
+    0xc000_0000 | ((size as libc::c_ulong & 0x1fff) << 16) | ((b'i' as libc::c_ulong) << 8) | number as libc::c_ulong
 }
 
 /// An interface's name, as `ioctl` requests take it, and its MTU.
@@ -91,8 +166,7 @@ const _: () = assert!(size_of::<In6Ondireq>() == 48);
 
 /// `_IOWR('i', 76, struct in6_ondireq)` (`bsd/netinet6/in6_var.h`): XNU encodes it with `in6_ondireq`, not the
 /// `in6_ndireq` its name suggests (xnu-12377), and fills `linkmtu` with `IN6_LINKMTU`.
-const SIOCGIFINFO_IN6: libc::c_ulong =
-    0xc000_0000 | ((size_of::<In6Ondireq>() as libc::c_ulong & 0x1fff) << 16) | ((b'i' as libc::c_ulong) << 8) | 76;
+const SIOCGIFINFO_IN6: libc::c_ulong = iowr(76, size_of::<In6Ondireq>());
 
 /// The IPv6 link MTU XNU sends by on the interface `name`.
 fn nd_link_mtu(name: &[libc::c_char; libc::IFNAMSIZ]) -> io::Result<u32> {

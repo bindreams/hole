@@ -27,7 +27,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::{BypassPinger, SendOutcome};
 use crate::device::{Assigned, Device, TunName};
-use crate::engine::fragment::{icmp_protocol_of, Arrival, IcmpReassembler};
+use crate::engine::fragment::{fragment_to_mtu, icmp_protocol_of, Arrival, IcmpReassembler};
 use crate::engine::icmp::{build_icmp_error, build_reply, classify_icmp, IcmpInbound};
 use crate::engine::{IcmpAnswer, IcmpQuery, QueryKind, Refusal};
 use crate::gateway::BypassUpstream;
@@ -390,7 +390,7 @@ fn bypass_query_v6_leaves_unfragmented_only_when_it_must() {
         };
         let _pending = pinger.send(&query).expect("the pinger must send the echo");
         assert_eq!(
-            read_sent_arrival(&tun, &query).await,
+            read_sent_datagram(&tun, &query).await.1,
             Arrival::Fragmented,
             "a query allowed to be fragmented leaves in fragments"
         );
@@ -398,9 +398,83 @@ fn bypass_query_v6_leaves_unfragmented_only_when_it_must() {
     cancel.cancel();
 }
 
-/// Reads `tun` until the query the pinger sent for `query` is whole (other frames are the OS's own), and returns how it
-/// arrived.
-async fn read_sent_arrival(tun: &tun::AsyncDevice, query: &IcmpQuery) -> Arrival {
+/// A query the host allows to be fragmented, larger than the 8192 bytes XNU reserves for a raw socket's sends, leaves
+/// in fragments and gets its reply.
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+fn bypass_query_larger_than_a_raw_sockets_default_send_buffer_gets_its_reply() {
+    larger_than_the_default_send_buffer(&BEHIND_V4);
+}
+
+/// The same over ICMPv6.
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+fn bypass_query_v6_larger_than_a_raw_sockets_default_send_buffer_gets_its_reply() {
+    larger_than_the_default_send_buffer(&BEHIND_V6);
+}
+
+/// Sends an echo of [`LARGE_PAYLOAD`] bytes to `behind.peer`, reads its fragments off the TUN, and writes the peer's
+/// reply back in fragments of the TUN's MTU.
+fn larger_than_the_default_send_buffer(behind: &Behind) {
+    /// Past XNU's `rip_sendspace` (8192) by more than any header.
+    const LARGE_PAYLOAD: usize = 9000;
+
+    let rt = runtime();
+    let _remove = RemoveAdapter("pinger-big-tun");
+    let (tun, alias) = open_tun(&rt, "pinger-big-tun", "10.255.237.1/24", Some("fd45:1457::1/64"));
+    let route = OwnedRoute::add(behind.prefix, &alias, None);
+    route.assert_wins_for(behind.peer);
+    let iface_index = crate::gateway::interface_index_by_name(&alias)
+        .unwrap_or_else(|e| panic!("HARNESS: the index of {alias}: {e}"));
+    let cancel = CancellationToken::new();
+    let pinger = BypassPinger::new(upstream_of(behind, iface_index), cancel.clone());
+    rt.block_on(async {
+        let query = echo(behind.peer, 1, &rand::random::<[u8; 32]>().repeat(LARGE_PAYLOAD / 32));
+        let (answer, ()) = tokio::join!(pinger.forward(&query), async {
+            let (datagram, arrival) = read_sent_datagram(&tun, &query).await;
+            assert_eq!(arrival, Arrival::Fragmented, "the query leaves in fragments");
+            let Some(IcmpInbound::Query(sent)) = classify_icmp(&datagram, arrival, None) else {
+                unreachable!("read_sent_datagram returns a query");
+            };
+            let mut reply = sent.message.clone();
+            reply[0] = behind.echo_reply;
+            let reply = build_reply(&datagram, &reply).expect("HARNESS: frame the reply");
+            let mut next_id = 1;
+            for fragment in fragment_to_mtu(reply, TUN_MTU as usize, &mut next_id) {
+                tun.send(&fragment)
+                    .await
+                    .expect("HARNESS: write a fragment of the reply into the TUN");
+            }
+        });
+        let answer = answer.expect("the pinger must send the query, larger than the default send buffer");
+        let IcmpAnswer::Reply { message } = answer else {
+            panic!("the peer's reply must answer the query, got {answer:?}");
+        };
+        assert_eq!(message[0], behind.echo_reply, "an echo reply");
+        assert_eq!(
+            message[4..],
+            query.message[4..],
+            "the host's identifier and sequence number, and the payload"
+        );
+    });
+    cancel.cancel();
+}
+
+/// The pinger's upstream: the TUN at `iface_index` for `behind`'s family, none for the other.
+fn upstream_of(behind: &Behind, iface_index: u32) -> BypassUpstream {
+    match behind.peer {
+        IpAddr::V4(_) => BypassUpstream {
+            ipv4_index: Some(iface_index),
+            ipv6_index: None,
+        },
+        IpAddr::V6(_) => BypassUpstream {
+            ipv4_index: None,
+            ipv6_index: Some(iface_index),
+        },
+    }
+}
+
+/// Reads `tun` until the query the pinger sent for `query` is whole (other frames are the OS's own), and returns it,
+/// reassembled, and how it arrived.
+async fn read_sent_datagram(tun: &tun::AsyncDevice, query: &IcmpQuery) -> (Vec<u8>, Arrival) {
     let mut buf = vec![0u8; 1 << 16];
     let mut reassembler = IcmpReassembler::new();
     let read = async {
@@ -417,7 +491,7 @@ async fn read_sent_arrival(tun: &tun::AsyncDevice, query: &IcmpQuery) -> Arrival
                 continue;
             };
             if sent.dst == query.dst && sent.message.get(8..) == query.message.get(8..) {
-                return arrival;
+                return (datagram, arrival);
             }
         }
     };
@@ -445,9 +519,10 @@ fn bypass_query_v6_after_a_routers_packet_too_big_is_measured() {
 }
 
 /// Sends a Don't Fragment query sized between [`PATH_MTU`] and the TUN's MTU, and plays a router that answers it with
-/// a Fragmentation Needed or Packet Too Big carrying [`PATH_MTU`], then the peer's reply. The reply completing the
-/// query shows the kernel has taken in the router's error, which the TUN carried in before it. Then sends a second such
-/// query and prints whether the kernel refused it locally or sent it, asserting the pinger's answer either way.
+/// a Fragmentation Needed or Packet Too Big carrying [`PATH_MTU`], then the peer's reply, and waits until the kernel
+/// has taken in the router's error ([`kernel_took_in_path_mtu`]). Then sends a second such query and prints whether
+/// the kernel refused it locally or sent it, asserting the pinger's answer either way: a refusal must carry
+/// [`PATH_MTU`].
 fn after_a_routers_packet_too_big(behind: &Behind) {
     /// The path MTU the router reports: IPv6's minimum is 1280 (RFC 8200 §5).
     const PATH_MTU: u32 = 1400;
@@ -461,18 +536,8 @@ fn after_a_routers_packet_too_big(behind: &Behind) {
     route.assert_wins_for(behind.peer);
     let iface_index = crate::gateway::interface_index_by_name(&alias)
         .unwrap_or_else(|e| panic!("HARNESS: the index of {alias}: {e}"));
-    let upstream = match behind.peer {
-        IpAddr::V4(_) => BypassUpstream {
-            ipv4_index: Some(iface_index),
-            ipv6_index: None,
-        },
-        IpAddr::V6(_) => BypassUpstream {
-            ipv4_index: None,
-            ipv6_index: Some(iface_index),
-        },
-    };
     let cancel = CancellationToken::new();
-    let pinger = BypassPinger::new(upstream, cancel.clone());
+    let pinger = BypassPinger::new(upstream_of(behind, iface_index), cancel.clone());
     let family = if behind.peer.is_ipv6() { "IPv6" } else { "IPv4" };
     rt.block_on(async {
         let first = IcmpQuery {
@@ -502,6 +567,8 @@ fn after_a_routers_packet_too_big(behind: &Behind) {
             ),
         }
 
+        kernel_took_in_path_mtu(behind.peer, iface_index, PATH_MTU).await;
+
         let second = IcmpQuery {
             dont_fragment: true,
             ..echo(behind.peer, 2, &[0xa5; PAYLOAD])
@@ -511,8 +578,8 @@ fn after_a_routers_packet_too_big(behind: &Behind) {
                 println!("[path-mtu] {family}: refused locally after a Packet Too Big for {PATH_MTU}");
                 assert_eq!(
                     answer,
-                    IcmpAnswer::Refused(Refusal::PacketTooBig { mtu: TUN_MTU }),
-                    "a query the kernel refused as too big is answered with the interface's MTU"
+                    IcmpAnswer::Refused(Refusal::PacketTooBig { mtu: PATH_MTU }),
+                    "a query the kernel refused as too big for the path is answered with the path's MTU"
                 );
             }
             SendOutcome::Sent(pending) => {
@@ -548,6 +615,34 @@ fn relayed_packet_too_big(router: IpAddr, mtu: u32) -> Option<IcmpAnswer> {
 #[cfg(target_os = "windows")]
 fn relayed_packet_too_big(_router: IpAddr, _mtu: u32) -> Option<IcmpAnswer> {
     None
+}
+
+/// Nothing to wait for: XNU relays the router's error to the raw socket only after taking it in, and the first query's
+/// answer was that relay.
+#[cfg(target_os = "macos")]
+async fn kernel_took_in_path_mtu(_dst: IpAddr, _iface_index: u32, _mtu: u32) {}
+
+/// Waits until the kernel's path entry for `dst` on the interface at `iface_index` holds `mtu`. Windows offers no
+/// notification of a path MTU change, so this re-reads the entry until it does, with no cap.
+#[cfg(target_os = "windows")]
+async fn kernel_took_in_path_mtu(dst: IpAddr, iface_index: u32, mtu: u32) {
+    use windows::Win32::Foundation::{ERROR_NOT_FOUND, NO_ERROR};
+    use windows::Win32::NetworkManagement::IpHelper::{GetIpPathEntry, MIB_IPPATH_ROW};
+    use windows::Win32::Networking::WinSock::SOCKADDR_INET;
+
+    loop {
+        let mut row = MIB_IPPATH_ROW {
+            Destination: SOCKADDR_INET::from(std::net::SocketAddr::new(dst, 0)),
+            InterfaceIndex: iface_index,
+            ..Default::default()
+        };
+        // SAFETY: `row` is a live out-parameter with its lookup keys set.
+        match unsafe { GetIpPathEntry(&mut row) } {
+            NO_ERROR if row.PathMtu == mtu => return,
+            NO_ERROR | ERROR_NOT_FOUND => tokio::task::yield_now().await,
+            other => panic!("HARNESS: GetIpPathEntry({dst}): {other:?}"),
+        }
+    }
 }
 
 /// What the pinger answers a query that `router`'s Time Exceeded ended: the error, relayed from `router`.

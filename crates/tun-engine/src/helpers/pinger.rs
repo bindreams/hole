@@ -88,10 +88,10 @@ impl BypassPinger {
 
     /// Sends `query` to its destination with its TTL and returns the remote's answer: its reply, or the error a router
     /// on the path sent about it. [`Refusal::PacketTooBig`] with the upstream interface's MTU when the query must
-    /// leave unfragmented and the kernel refuses it as larger than that. [`IcmpAnswer::Silence`] when no answer arrives
-    /// within [`QUERY_FAILURE_BOUND`], when the socket's send buffer is full, or when the router's error is one the
-    /// host cannot be told. `Err` when the socket cannot be opened or sent on, when the interface's MTU cannot be read,
-    /// when the socket stops receiving, and when the cancel token fires ([`PingerError`]).
+    /// leave unfragmented (Don't Fragment) and the kernel refuses it as larger than that. [`IcmpAnswer::Silence`] when
+    /// no answer arrives within [`QUERY_FAILURE_BOUND`], when the socket's send buffer is full, or when the router's
+    /// error is one the host cannot be told. `Err` when the socket cannot be opened or sent on, when the interface's MTU
+    /// cannot be read, when the socket stops receiving, and when the cancel token fires ([`PingerError`]).
     ///
     /// Precondition: `upstream` has an interface of `query.dst`'s family. The caller refuses a query it has none for.
     pub async fn forward(&self, query: &IcmpQuery) -> io::Result<IcmpAnswer> {
@@ -102,8 +102,8 @@ impl BypassPinger {
     }
 
     /// Sends `query` before returning, and returns the wait for its answer, or the answer when the send settles it:
-    /// [`IcmpAnswer::Silence`] if the send buffer is full, [`Refusal::PacketTooBig`] if the kernel refuses the query as
-    /// larger than the upstream interface's MTU.
+    /// [`IcmpAnswer::Silence`] if the send buffer is full, [`Refusal::PacketTooBig`] if the query must leave
+    /// unfragmented (Don't Fragment) and the kernel refuses it as larger than the upstream interface's MTU.
     pub(crate) fn send(&self, query: &IcmpQuery) -> io::Result<SendOutcome> {
         if self.cancel.is_cancelled() {
             return Err(io::Error::other(PingerError::Cancelled));
@@ -126,21 +126,22 @@ impl BypassPinger {
         let Err(error) = raw.send(&registration.message, query) else {
             return Ok(SendOutcome::Sent(pending));
         };
-        Ok(SendOutcome::Answered(answer_unsent(error, raw.iface_index, v6)?))
+        Ok(SendOutcome::Answered(answer_unsent(error, query, raw.iface_index)?))
     }
 }
 
-/// The answer to a query whose send on the interface at `iface_index` failed with `error`: [`IcmpAnswer::Silence`] if
-/// the send buffer is full, [`Refusal::PacketTooBig`] with the interface's MTU if the kernel refused the query as larger
-/// than that. Any other error, and a failure to read the MTU, is returned.
-fn answer_unsent(error: io::Error, iface_index: u32, v6: bool) -> io::Result<IcmpAnswer> {
+/// The answer to `query`, whose send on the interface at `iface_index` failed with `error`: [`IcmpAnswer::Silence`] if
+/// the send buffer is full, [`Refusal::PacketTooBig`] with the interface's MTU if the query must leave unfragmented
+/// (Don't Fragment) and the kernel refused it as larger than that. Any other error, an `EMSGSIZE` for a query that may
+/// be fragmented among them, and a failure to read the MTU, is returned.
+fn answer_unsent(error: io::Error, query: &IcmpQuery, iface_index: u32) -> io::Result<IcmpAnswer> {
     if error.kind() == io::ErrorKind::WouldBlock {
         return Ok(IcmpAnswer::Silence);
     }
-    if error.raw_os_error() != Some(platform::EMSGSIZE) {
+    if !query.dont_fragment || error.raw_os_error() != Some(platform::EMSGSIZE) {
         return Err(error);
     }
-    let mtu = platform::interface_mtu(iface_index, v6)?;
+    let mtu = platform::interface_mtu(iface_index, query.dst.is_ipv6())?;
     Ok(IcmpAnswer::Refused(Refusal::PacketTooBig { mtu }))
 }
 
@@ -225,6 +226,8 @@ impl RawSocket {
             socket
         };
         platform::bind_local(&socket, v6)?;
+        // XNU reserves 8192 bytes for a raw socket's sends and refuses a larger datagram with EMSGSIZE.
+        socket.set_send_buffer_size(largest_datagram(v6))?;
         Self::over(socket, iface_index, v6, stop)
     }
 
@@ -319,9 +322,20 @@ fn received_message(v6: bool, datagram: &[u8]) -> Option<&[u8]> {
 }
 
 const IPV4_HEADER: usize = 20;
+const IPV6_HEADER: usize = 40;
 const ICMP_HEADER: usize = 8;
 const ICMP: u8 = 1;
 const ICMPV6: u8 = 58;
+
+/// The largest datagram a query leaves in: IPv4's 16-bit total length, or IPv6's fixed header and its 16-bit payload
+/// length.
+fn largest_datagram(v6: bool) -> usize {
+    if v6 {
+        IPV6_HEADER + usize::from(u16::MAX)
+    } else {
+        usize::from(u16::MAX)
+    }
+}
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().expect("no code panics while holding a pinger lock")
