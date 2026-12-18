@@ -1,5 +1,6 @@
 // System tray icon and menu.
 
+use crate::bridge_state::BridgeState;
 use crate::commands::build_proxy_config;
 use crate::setup::{InstallGate, CHANGE_IN_PROGRESS_ERROR};
 use crate::state::AppState;
@@ -231,12 +232,22 @@ pub(crate) fn persist_intended_enabled(
 /// for one whose start type is being changed.
 pub(crate) fn install_gate_for(
     externally_supervised: bool,
-    status_fn: impl FnOnce() -> crate::setup::BridgeInstallStatus,
+    status_fn: impl FnOnce() -> std::io::Result<crate::setup::BridgeInstallStatus>,
 ) -> InstallGate {
     if externally_supervised {
         return InstallGate::Proceed;
     }
-    status_fn().install_gate()
+    match status_fn() {
+        Ok(status) => status.install_gate(),
+        // Nothing says the service is missing: the connect goes on, and the bridge's own answer says what is wrong.
+        Err(e) => {
+            tracing::warn!(
+                error = &e as &dyn std::error::Error,
+                "could not read the bridge service's state; connecting without the install check"
+            );
+            InstallGate::Proceed
+        }
+    }
 }
 
 // Menu IDs ============================================================================================================
@@ -322,7 +333,8 @@ struct TrayActions {
     show_go_offline: bool,
 }
 
-fn tray_actions(running: bool, transition: Option<bool>, blocked: bool) -> TrayActions {
+fn tray_actions(bridge: BridgeState, transition: Option<bool>, blocked: bool) -> TrayActions {
+    let running = bridge.running();
     if blocked && !running && transition.is_none() {
         return TrayActions {
             status: "Blocked — connect failed",
@@ -334,8 +346,7 @@ fn tray_actions(running: bool, transition: Option<bool>, blocked: bool) -> TrayA
     let status = match (transition, running) {
         (Some(true), _) => "Connecting...",
         (Some(false), _) => "Disconnecting...",
-        (None, true) => "Connected",
-        (None, false) => "Disconnected",
+        (None, _) => bridge.status_text(),
     };
     let (action_id, action_text) = if running {
         (ID_DISCONNECT, "Disconnect")
@@ -348,6 +359,11 @@ fn tray_actions(running: bool, transition: Option<bool>, blocked: bool) -> TrayA
         action_text,
         show_go_offline: false,
     }
+}
+
+/// The tray icon's tooltip: the app's name and the menu's status line.
+fn tray_tooltip(acts: &TrayActions) -> String {
+    format!("Hole: {}", acts.status)
 }
 
 /// Which escape items from a fail-closed cover the menu should render — both
@@ -468,9 +484,9 @@ fn whats_new_target(shown: &ReleaseVersion, stored: &hole::update::UpdateCheck) 
     }
 }
 
-/// Build the tray menu, including an "Install Update" item when `update` carries an offer.
+/// Build the tray menu, including an "Install Update" item when `update` carries an offer, and the icon's tooltip.
 ///
-/// `running` is the bridge's actual state (from the `ProxyStateCell`,
+/// `bridge` is the bridge's actual state (from the `ProxyStateCell`,
 /// never persisted config); `transition` is an in-flight
 /// connect/disconnect target, rendered as Connecting…/Disconnecting…
 /// with the action item disabled. `lockdown_enabled`/`cover_presence` render
@@ -478,15 +494,15 @@ fn whats_new_target(shown: &ReleaseVersion, stored: &hole::update::UpdateCheck) 
 fn build_tray_menu(
     app: &AppHandle,
     update: &hole::update::UpdateCheck,
-    running: bool,
+    bridge: BridgeState,
     transition: Option<bool>,
     lockdown_enabled: bool,
     cover_presence: CoverPresence,
     blocked: bool,
-) -> Result<tauri::menu::Menu<tauri::Wry>, tauri::Error> {
+) -> Result<(tauri::menu::Menu<tauri::Wry>, String), tauri::Error> {
     // The action item carries the intent its label displays: a click dispatches
     // on the item ID, with no state read at click time.
-    let acts = tray_actions(running, transition, blocked);
+    let acts = tray_actions(bridge, transition, blocked);
 
     let status = MenuItem::with_id(app, ID_STATUS, acts.status, false, None::<&str>)?;
     let connect = MenuItem::with_id(
@@ -562,7 +578,7 @@ fn build_tray_menu(
         items.push(&sep3);
     }
     items.push(&exit);
-    tauri::menu::Menu::with_items(app, &items)
+    Ok((tauri::menu::Menu::with_items(app, &items)?, tray_tooltip(&acts)))
 }
 
 /// Sync the autostart checkbox from the OS autostart registration. Status
@@ -604,21 +620,21 @@ fn sync_autostart_state(app: &AppHandle, menu: &tauri::menu::Menu<tauri::Wry>) {
 /// bridge-survived-a-GUI-crash case.
 pub fn create_tray(app: &tauri::App) -> Result<TrayIcon, tauri::Error> {
     let snap = app.state::<AppState>().proxy_snapshot();
-    let menu = build_tray_menu(
+    let (menu, tooltip) = build_tray_menu(
         app.handle(),
         &hole::update::UpdateCheck::default(),
-        snap.running,
+        snap.bridge,
         None,
         snap.lockdown_enabled,
         snap.cover_presence,
         snap.blocked_until_connected,
     )?;
-    let icon = tray_icons::tray_image(snap.running.into());
+    let icon = tray_icons::tray_image(snap.running().into());
 
     #[allow(unused_mut)]
     let mut builder = TrayIconBuilder::with_id("main")
         .menu(&menu)
-        .tooltip("Hole")
+        .tooltip(tooltip)
         .icon(icon)
         .show_menu_on_left_click(false)
         .on_menu_event(handle_tray_event)
@@ -663,14 +679,17 @@ pub fn rebuild_tray_menu(app: &AppHandle) {
         match build_tray_menu(
             &handle,
             &update,
-            snap.running,
+            snap.bridge,
             transition,
             snap.lockdown_enabled,
             snap.cover_presence,
             snap.blocked_until_connected,
         ) {
-            Ok(menu) => {
+            Ok((menu, tooltip)) => {
                 sync_autostart_state(&handle, &menu);
+                if let Err(e) = tray.set_tooltip(Some(tooltip)) {
+                    warn!(error = &e as &dyn std::error::Error, "failed to set tray tooltip");
+                }
                 // Sanctioned `set_menu` site: the one ordered commit point
                 // (clippy.toml bans it everywhere else).
                 #[allow(clippy::disallowed_methods)]
@@ -682,7 +701,7 @@ pub fn rebuild_tray_menu(app: &AppHandle) {
         }
         // `true` mirrors the build-time `icon_as_template(true)`; on
         // non-macOS this falls back to plain `set_icon`.
-        if let Err(e) = tray.set_icon_with_as_template(Some(tray_icons::tray_image(snap.running.into())), true) {
+        if let Err(e) = tray.set_icon_with_as_template(Some(tray_icons::tray_image(snap.running().into())), true) {
             warn!(error = &e as &dyn std::error::Error, "failed to set tray icon");
         }
     });
@@ -748,7 +767,7 @@ async fn elevate_and_confirm(app: &AppHandle, request: BridgeRequest) -> Result<
         ElevationResult::Success => {
             let state = app.state::<AppState>();
             let _ = state.bridge_send(BridgeRequest::Status).await;
-            Ok(if state.proxy_snapshot().running {
+            Ok(if state.proxy_snapshot().running() {
                 ToggleOutcome::Running
             } else {
                 ToggleOutcome::Stopped

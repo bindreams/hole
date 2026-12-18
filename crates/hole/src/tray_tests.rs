@@ -17,7 +17,7 @@ use std::sync::Mutex;
 fn tray_actions_blocked_offers_retry_and_go_offline() {
     // A covered start failed → host fail-closed while not running: a distinct
     // blocked state (never silent Disconnected), Retry + Go Offline.
-    let a = tray_actions(false, None, true);
+    let a = tray_actions(BridgeState::Answered { running: false }, None, true);
     assert_eq!(a.status, "Blocked — connect failed");
     assert_eq!(a.action_id, ID_BLOCKED_RETRY);
     assert_eq!(a.action_text, "Retry");
@@ -28,20 +28,32 @@ fn tray_actions_blocked_offers_retry_and_go_offline() {
 fn tray_actions_running_and_transition_take_precedence_over_blocked() {
     // A live transition or a running proxy is never overridden by a stale blocked
     // flag (blocked applies only when not running and not mid-transition).
-    let running = tray_actions(true, None, true);
+    let running = tray_actions(BridgeState::Answered { running: true }, None, true);
     assert_eq!(running.action_id, ID_DISCONNECT);
     assert!(!running.show_go_offline);
-    let connecting = tray_actions(false, Some(true), true);
+    let connecting = tray_actions(BridgeState::Answered { running: false }, Some(true), true);
     assert_eq!(connecting.status, "Connecting...");
     assert!(!connecting.show_go_offline);
 }
 
 #[skuld::test]
 fn tray_actions_normal_states_unchanged() {
-    assert_eq!(tray_actions(false, None, false).action_id, ID_CONNECT);
-    assert_eq!(tray_actions(false, None, false).status, "Disconnected");
-    assert_eq!(tray_actions(true, None, false).action_id, ID_DISCONNECT);
-    assert_eq!(tray_actions(true, None, false).status, "Connected");
+    assert_eq!(
+        tray_actions(BridgeState::Answered { running: false }, None, false).action_id,
+        ID_CONNECT
+    );
+    assert_eq!(
+        tray_actions(BridgeState::Answered { running: false }, None, false).status,
+        "Disconnected"
+    );
+    assert_eq!(
+        tray_actions(BridgeState::Answered { running: true }, None, false).action_id,
+        ID_DISCONNECT
+    );
+    assert_eq!(
+        tray_actions(BridgeState::Answered { running: true }, None, false).status,
+        "Connected"
+    );
 }
 
 #[skuld::test]
@@ -509,7 +521,7 @@ fn install_gate_skips_externally_supervised_bridge() {
     assert_eq!(
         install_gate_for(true, || {
             probed = true;
-            NotInstalled
+            Ok(NotInstalled)
         }),
         InstallGate::Proceed
     );
@@ -525,23 +537,31 @@ fn install_gate_offers_what_the_production_service_needs() {
     // enable for a disabled one, nothing for one that is there, and a wait for
     // one whose start type is being changed.
     assert_eq!(
-        install_gate_for(false, || NotInstalled),
+        install_gate_for(false, || Ok(NotInstalled)),
         InstallGate::Prompt(InstallPrompt::Install)
     );
     assert_eq!(
-        install_gate_for(false, || Disabled(DisabledBy::InterruptedChange)),
+        install_gate_for(false, || Ok(Disabled(DisabledBy::InterruptedChange))),
         InstallGate::Prompt(InstallPrompt::Repair)
     );
     assert_eq!(
-        install_gate_for(false, || Disabled(DisabledBy::Elsewhere)),
+        install_gate_for(false, || Ok(Disabled(DisabledBy::Elsewhere))),
         InstallGate::Prompt(InstallPrompt::Enable)
     );
-    assert_eq!(install_gate_for(false, || Installed), InstallGate::Proceed);
-    assert_eq!(install_gate_for(false, || Running), InstallGate::Proceed);
+    assert_eq!(install_gate_for(false, || Ok(Installed)), InstallGate::Proceed);
+    assert_eq!(install_gate_for(false, || Ok(Running)), InstallGate::Proceed);
     assert_eq!(
-        install_gate_for(false, || ChangeInProgress),
+        install_gate_for(false, || Ok(ChangeInProgress)),
         InstallGate::ChangeInProgress
     );
+}
+
+/// A service manager that cannot be read says nothing about the service, so the connect goes on: the bridge's own
+/// answer then says what is wrong, not an Install dialog for a service that may be there.
+#[skuld::test]
+fn install_gate_proceeds_when_the_service_manager_cannot_be_read() {
+    let gate = install_gate_for(false, || Err(std::io::Error::other("injected")));
+    assert_eq!(gate, InstallGate::Proceed);
 }
 
 // decide_elevation ====================================================================================================
@@ -624,4 +644,87 @@ fn the_gui_no_longer_decides() {
             .map(|(file, line_no, line)| format!("  {file}:{line_no}: {line}\n"))
             .collect::<String>()
     );
+}
+
+#[skuld::test]
+fn tray_names_a_bridge_that_did_not_answer() {
+    use crate::bridge_state::{NoAnswer, ServiceState};
+    use crate::setup::BridgeInstallStatus;
+    let table = [
+        (NoAnswer::NoAccess, "No access to the bridge"),
+        (
+            NoAnswer::Unreachable(ServiceState::Managed(BridgeInstallStatus::NotInstalled)),
+            "Bridge not installed",
+        ),
+        (
+            NoAnswer::Unreachable(ServiceState::Managed(BridgeInstallStatus::Installed)),
+            "Bridge stopped",
+        ),
+    ];
+    for (why, status) in table {
+        let a = tray_actions(BridgeState::Unanswered(why), None, false);
+        assert_eq!(a.status, status, "{why:?}");
+        // Connect is the existing route to the install, repair and access prompts.
+        assert_eq!(a.action_id, ID_CONNECT, "{why:?}");
+        assert_eq!(tray_tooltip(&a), format!("Hole: {status}"), "{why:?}");
+    }
+}
+
+#[skuld::test]
+fn tray_tooltip_names_the_connection_state() {
+    let a = tray_actions(BridgeState::Answered { running: true }, None, false);
+    assert_eq!(tray_tooltip(&a), "Hole: Connected");
+    let a = tray_actions(BridgeState::Answered { running: false }, Some(true), false);
+    assert_eq!(tray_tooltip(&a), "Hole: Connecting...");
+}
+
+/// Every state of a bridge that did not answer.
+fn every_no_answer() -> Vec<crate::bridge_state::NoAnswer> {
+    use crate::bridge_state::{NoAnswer, ServiceState};
+    use crate::setup::BridgeInstallStatus::*;
+    use hole_bridge::disable_record::DisabledBy;
+    let mut all = vec![
+        NoAnswer::NoAccess,
+        NoAnswer::Unreachable(ServiceState::Unmanaged),
+        NoAnswer::Unreachable(ServiceState::Unreadable),
+    ];
+    all.extend(
+        [
+            Running,
+            Installed,
+            Disabled(DisabledBy::InterruptedChange),
+            Disabled(DisabledBy::Elsewhere),
+            ChangeInProgress,
+            NotInstalled,
+        ]
+        .map(|status| NoAnswer::Unreachable(ServiceState::Managed(status))),
+    );
+    all
+}
+
+#[skuld::test]
+fn a_blocked_host_is_named_over_a_bridge_that_did_not_answer() {
+    // The host is fail-closed whatever this account can learn of the bridge: Retry and Go Offline stay offered.
+    for why in every_no_answer() {
+        let a = tray_actions(BridgeState::Unanswered(why), None, true);
+        assert_eq!(a.status, "Blocked — connect failed", "{why:?}");
+        assert_eq!(a.action_id, ID_BLOCKED_RETRY, "{why:?}");
+        assert!(a.show_go_offline, "{why:?}");
+        assert_eq!(tray_tooltip(&a), "Hole: Blocked — connect failed", "{why:?}");
+    }
+}
+
+#[skuld::test]
+fn a_transition_is_named_over_a_bridge_that_did_not_answer() {
+    for why in every_no_answer() {
+        for blocked in [false, true] {
+            for (target, status) in [(true, "Connecting..."), (false, "Disconnecting...")] {
+                let a = tray_actions(BridgeState::Unanswered(why), Some(target), blocked);
+                let case = format!("{why:?} blocked={blocked} target={target}");
+                assert_eq!(a.status, status, "{case}");
+                assert_eq!(a.action_id, ID_CONNECT, "{case}");
+                assert!(!a.show_go_offline, "{case}");
+            }
+        }
+    }
 }

@@ -26,7 +26,7 @@ func DialWithSecuritySettings(ctx context.Context, dest net.Destination, streamS
 	var conn net.Conn
 	if securityEngine != nil {
 		// Retry once on an ECH rejection with the server's retry_configs (RFC 9849).
-		conn, err = tls.DialClientWithECHRetry(securityEngine, tls.TLSConfigFromStreamSettings(streamSettings), dialRaw,
+		conn, err = tls.DialClientWithECHRetry(securityEngine, dialRaw,
 			security.OptionWithDestination{Dest: dest})
 		if err != nil {
 			return nil, newError("unable to create security protocol client from security engine").Base(err)

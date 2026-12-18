@@ -1,0 +1,107 @@
+// What the app knows about the bridge, as the tray, its tooltip and the dashboard show it.
+
+use crate::setup::BridgeInstallStatus;
+use hole_bridge::disable_record::DisabledBy;
+
+/// What the last tracked exchange with the bridge showed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BridgeState {
+    /// The bridge answered; `running` is whether its proxy runs.
+    Answered { running: bool },
+    /// The bridge did not answer this account.
+    Unanswered(NoAnswer),
+}
+
+/// Why the bridge did not answer, from the refusal or from the service manager asked at that moment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoAnswer {
+    /// The bridge refused the connection: this account is not admitted to it.
+    NoAccess,
+    /// The bridge could not be reached.
+    Unreachable(ServiceState),
+}
+
+/// What is known of a bridge that could not be reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServiceState {
+    /// The service manager's state of the bridge service, asked at that moment.
+    Managed(BridgeInstallStatus),
+    /// The bridge is no service (`HOLE_BRIDGE_SOCKET`), so nothing names its state.
+    Unmanaged,
+    /// The service manager could not be read, so nothing names the service's state.
+    Unreadable,
+}
+
+impl BridgeState {
+    /// Whether the proxy runs, as far as this account can tell.
+    pub fn running(self) -> bool {
+        match self {
+            BridgeState::Answered { running } => running,
+            BridgeState::Unanswered(_) => false,
+        }
+    }
+
+    /// The status line the tray and its tooltip show when no connect or disconnect is under way.
+    pub fn status_text(self) -> &'static str {
+        match self {
+            BridgeState::Answered { running: true } => "Connected",
+            BridgeState::Answered { running: false } => "Disconnected",
+            BridgeState::Unanswered(why) => why.status_text(),
+        }
+    }
+
+    /// The text that names this state on the dashboard in place of "Disconnected", or `None` when the bridge
+    /// answered and the connection state says it all.
+    pub fn notice(self) -> Option<&'static str> {
+        match self {
+            BridgeState::Answered { .. } => None,
+            BridgeState::Unanswered(why) => Some(why.status_text()),
+        }
+    }
+}
+
+impl NoAnswer {
+    /// The status line the tray and its tooltip show.
+    pub fn status_text(self) -> &'static str {
+        match self {
+            NoAnswer::NoAccess => "No access to the bridge",
+            NoAnswer::Unreachable(service) => service.status_text(),
+        }
+    }
+}
+
+impl ServiceState {
+    /// The state for what the service manager answered. A failed read is logged here.
+    pub fn of(status: std::io::Result<BridgeInstallStatus>) -> ServiceState {
+        match status {
+            Ok(status) => ServiceState::Managed(status),
+            Err(e) => {
+                tracing::warn!(
+                    error = &e as &dyn std::error::Error,
+                    "could not read the bridge service's state from the service manager"
+                );
+                ServiceState::Unreadable
+            }
+        }
+    }
+
+    fn status_text(self) -> &'static str {
+        use BridgeInstallStatus as S;
+        match self {
+            ServiceState::Managed(S::NotInstalled) => "Bridge not installed",
+            ServiceState::Managed(S::Installed) => "Bridge stopped",
+            ServiceState::Managed(S::Disabled(DisabledBy::InterruptedChange)) => "Bridge needs repair",
+            ServiceState::Managed(S::Disabled(DisabledBy::Elsewhere)) => "Bridge disabled",
+            ServiceState::Managed(S::ChangeInProgress) => "Bridge being changed",
+            // The service runs, but its socket did not answer: it is starting, or it is stuck.
+            ServiceState::Managed(S::Running) => "Bridge not responding",
+            // Nothing says whether the process runs.
+            ServiceState::Unmanaged => "Bridge not responding",
+            ServiceState::Unreadable => "Bridge not responding",
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "bridge_state_tests.rs"]
+mod bridge_state_tests;

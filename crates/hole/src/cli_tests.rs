@@ -1299,6 +1299,29 @@ fn bridge_status_prints_disabled_with_its_own_exit_code() {
     assert_eq!(status_report(ChangeInProgress), ("installed (being changed)", 4));
 }
 
+/// A service manager that cannot be read is no status: the command says why on stderr and exits with a code no
+/// status has, so a script cannot read it as "not installed".
+#[skuld::test]
+fn bridge_status_that_cannot_read_the_service_manager_prints_why_with_its_own_exit_code() {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = bridge_status(Err(std::io::Error::other("injected")), &mut out, &mut err);
+    assert_eq!(code, 5);
+    assert!(out.is_empty(), "{}", String::from_utf8_lossy(&out));
+    let err = String::from_utf8(err).unwrap();
+    assert!(err.contains("injected"), "{err}");
+}
+
+#[skuld::test]
+fn bridge_status_prints_the_status_on_stdout() {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = bridge_status(Ok(crate::setup::BridgeInstallStatus::Installed), &mut out, &mut err);
+    assert_eq!(
+        (String::from_utf8(out).unwrap().trim_end(), code),
+        ("installed (stopped)", 1)
+    );
+    assert!(err.is_empty());
+}
+
 // The state directory the privileged walk judges ======================================================================
 
 /// The walk of `util::dir` refuses a link in the path because the user can plant one. A path resolved before the walk

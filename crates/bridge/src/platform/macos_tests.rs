@@ -132,6 +132,15 @@ fn an_unanswerable_probe_is_never_a_stopped_bridge() {
     assert!(ensure_stopped_verdict(Registration::Loaded).is_err());
 }
 
+#[skuld::test]
+fn a_running_probe_answers_only_from_launchds_own_words() {
+    assert!(running_verdict(Registration::Loaded).unwrap());
+    assert!(!running_verdict(Registration::Absent).unwrap());
+    let err = running_verdict(Registration::Unknown("launchctl not found".into()))
+        .expect_err("a probe launchd did not answer says nothing about the job");
+    assert!(format!("{err}").contains("launchctl not found"), "{err}");
+}
+
 /// launchd's answer to `bootout` for a service target it does not have, read
 /// off the running OS. The system domain needs root, so the measurement uses
 /// the per-user domain, which is the same launchctl code path with a domain
