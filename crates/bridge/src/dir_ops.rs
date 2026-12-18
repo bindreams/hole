@@ -6,7 +6,7 @@ use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use util::dir::{Dir, ReadDir};
+use util::dir::{Dir, EntryKind, FileId, ReadDir};
 
 use crate::unsafe_folders::{Cause, FolderAccess, UnsafeFolder, UnsafeFolders};
 
@@ -31,11 +31,12 @@ pub(crate) struct OwnedFile {
 }
 
 impl OwnedFile {
-    /// The names at `paths`, each in a folder only root and `owner` can change, and Hole's own folders `own`, each with
-    /// its mode. A missing folder is made so. The error for folders someone else can change is an [`UnsafeFolders`]
-    /// naming every one, with every cause, and then nothing about a folder that was there has changed. A folder in `own`
-    /// gets its mode once none is refused. Nothing is made under a refused folder, and what cannot be opened there is
-    /// skipped: whoever can change the folder above may have put it there.
+    /// The names at `paths`, each in a system folder only root and `owner` can change, once Hole's own folders `own`
+    /// (parents before children) are `owner`'s with their modes. A missing folder is made so.
+    ///
+    /// The error for folders someone else can change is an [`UnsafeFolders`] naming every one, with every cause. A system
+    /// folder is never changed, and while one is refused nothing in `own` is touched. A folder in `own` is repaired
+    /// ([`repair`]), and refused only if that did not hold or its name is not a folder.
     pub fn open<const N: usize>(
         paths: [&Path; N],
         own: &[(PathBuf, u32)],
@@ -53,24 +54,18 @@ impl OwnedFile {
                 owner,
             });
         }
-        let mut own_folders = Vec::with_capacity(own.len());
-        for (path, mode) in own {
-            let folder = if refused.iter().any(|above| path.starts_with(&above.path)) {
-                match Dir::open(path, false, None) {
-                    Ok(folder) => folder,
-                    Err(_) => continue,
-                }
-            } else {
-                open_or_make_folder(path, *mode, owner)?
-            };
-            refused.extend(refusal(path, access_to(&folder, owner.0)?.causes(owner.0)));
-            own_folders.push((folder, *mode));
-        }
         if !refused.is_empty() {
             return Err(io::Error::other(UnsafeFolders(refused)));
         }
-        for (folder, mode) in own_folders {
-            folder.secure(Some(owner), Some(mode))?;
+        for (path, mode) in own {
+            // Whoever can change a refused folder decides what is below it.
+            if refused.iter().any(|above| path.starts_with(&above.path)) {
+                continue;
+            }
+            refused.extend(refusal(path, make_own_folder(path, *mode, owner)?));
+        }
+        if !refused.is_empty() {
+            return Err(io::Error::other(UnsafeFolders(refused)));
         }
         Ok(files.try_into().unwrap_or_else(|_| unreachable!("one file per path")))
     }
@@ -101,6 +96,48 @@ fn open_or_make_folder(path: &Path, mode: u32, owner: (u32, u32)) -> io::Result<
         }
         opened => opened,
     }
+}
+
+/// Makes the folder at `path`, one of Hole's own, `owner`'s at `mode` ([`repair`]), and returns what is still wrong with
+/// it. A link at the name is never followed: the repair would give `owner` whatever folder it leads to.
+fn make_own_folder(path: &Path, mode: u32, owner: (u32, u32)) -> io::Result<Vec<Cause>> {
+    let (above, name) = split_file_path(path)?;
+    let above = Dir::open(above, true, None)?;
+    if !matches!(above.kind_of(name)?, None | Some(EntryKind::Directory)) {
+        return Ok(vec![Cause::NotAFolder]);
+    }
+    let folder = open_or_make_folder(path, mode, owner)?;
+    // The name may have become a link since it was looked at.
+    if above.id_of(name)? != Some(FileId::of(folder.file())?) {
+        return Ok(vec![Cause::NotAFolder]);
+    }
+    repair(&folder, path, mode, owner)
+}
+
+/// Makes `folder`, at `path`, `owner`'s at `mode` with no access list, and returns what is still wrong with it.
+///
+/// Until the last step someone who could change the folder can undo an earlier one, so it is judged afterwards. The list
+/// is read before the owner and the mode, as in [`access_to`].
+fn repair(folder: &Dir, path: &Path, mode: u32, owner: (u32, u32)) -> io::Result<Vec<Cause>> {
+    let found = access_to(folder, owner.0)?.causes(owner.0);
+    if !found.is_empty() {
+        let found: Vec<String> = found.iter().map(Cause::to_string).collect();
+        tracing::warn!(
+            "someone else could change {}, one of Hole's own folders ({}); repairing it",
+            path.display(),
+            found.join(", ")
+        );
+    }
+    folder.secure(Some(owner), None)?;
+    access_list::clear(folder.file())?;
+    folder.secure(Some(owner), Some(mode))?;
+
+    let list_is_back = access_list::has_an_entry(folder.file())?;
+    let mut left = access_to(folder, owner.0)?.causes(owner.0);
+    if list_is_back && !left.contains(&Cause::AccessList) {
+        left.push(Cause::AccessList);
+    }
+    Ok(left)
 }
 
 /// Who may change `folder`; root and `owner` (a uid) are not "others".

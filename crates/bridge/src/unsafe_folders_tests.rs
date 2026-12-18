@@ -46,6 +46,7 @@ fn each_cause_has_the_command_that_removes_it() {
         (Cause::Owner { uid: SOMEONE }, "sudo chown root:wheel '/Library/A B'"),
         (Cause::Mode { mode: 0o777 }, "sudo chmod go-w '/Library/A B'"),
         (Cause::AccessList, "sudo chmod -N '/Library/A B'"),
+        (Cause::NotAFolder, "sudo rm '/Library/A B'"),
     ] {
         assert_eq!(unsafe_folder("/Library/A B", &[cause]).remedies(), [command]);
     }

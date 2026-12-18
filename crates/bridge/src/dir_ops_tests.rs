@@ -76,67 +76,80 @@ fn open_with_own(root: &Path, own: &Path) -> io::Result<[OwnedFile; 1]> {
 }
 
 #[skuld::test]
-fn holes_own_folder_that_others_can_change_is_refused_and_left_as_it_is() {
-    let tmp = tempfile::tempdir().unwrap();
-    let own = tmp.path().join("state");
-    fs::create_dir(&own).unwrap();
-    fs::set_permissions(&own, fs::Permissions::from_mode(0o777)).unwrap();
-    add_to_access_list(&own, "everyone allow add_file,delete_child");
-
-    let refusal = refused(open_with_own(tmp.path(), &own));
-
-    let expected = UnsafeFolder {
-        path: own.clone(),
-        causes: vec![Cause::Mode { mode: 0o777 }, Cause::AccessList],
-    };
-    assert_eq!(refusal, UnsafeFolders(vec![expected]));
-    assert_eq!(fs::metadata(&own).unwrap().mode() & 0o7777, 0o777);
-}
-
-#[skuld::test]
-fn holes_own_folder_gets_its_mode_and_is_made_if_missing() {
-    for before in [None, Some(0o755)] {
+fn holes_own_folder_is_made_or_repaired() {
+    for before in [None, Some(0o777), Some(0o755)] {
         let tmp = tempfile::tempdir().unwrap();
         let own = tmp.path().join("state");
         if let Some(mode) = before {
             fs::create_dir(&own).unwrap();
             fs::set_permissions(&own, fs::Permissions::from_mode(mode)).unwrap();
+            add_to_access_list(&own, "everyone allow list");
+            add_to_access_list(&own, "everyone allow add_file,delete_child");
         }
 
         open_with_own(tmp.path(), &own).unwrap();
 
         assert_eq!(fs::metadata(&own).unwrap().mode() & 0o7777, 0o700, "{before:?}");
+        let folder = fs::File::open(&own).unwrap();
+        assert!(!access_list::has_an_entry(&folder).unwrap(), "{before:?}");
     }
 }
 
 #[skuld::test]
-fn under_a_refused_folder_nothing_is_made_and_only_a_folder_is_reported() {
-    let unsafe_folder = |path: &Path| {
-        fs::create_dir(path).unwrap();
-        fs::set_permissions(path, fs::Permissions::from_mode(0o777)).unwrap();
-        UnsafeFolder {
-            path: path.to_path_buf(),
-            causes: vec![Cause::Mode { mode: 0o777 }],
-        }
-    };
-    for child_is in ["missing", "a file", "a folder"] {
+fn while_a_system_folder_is_refused_holes_own_is_not_touched() {
+    let tmp = tempfile::tempdir().unwrap();
+    let system = folder_with_mode(tmp.path(), 0o777);
+    let there = tmp.path().join("there");
+    fs::create_dir(&there).unwrap();
+    fs::set_permissions(&there, fs::Permissions::from_mode(0o777)).unwrap();
+    let missing = tmp.path().join("missing");
+
+    let own = [(there.clone(), 0o700), (missing.clone(), 0o700)];
+    let refusal = refused(OwnedFile::open([&system.join(NAME)], &own, me()));
+
+    assert_eq!(refusal.0.len(), 1);
+    assert_eq!(refusal.0[0].path, system);
+    assert_eq!(fs::metadata(&there).unwrap().mode() & 0o7777, 0o777);
+    assert!(!missing.exists());
+}
+
+/// The target is not Hole's, whoever made the link.
+#[skuld::test]
+fn a_link_or_a_file_where_holes_own_folder_goes_is_refused_and_a_links_target_is_not_changed() {
+    for is_link in [true, false] {
         let tmp = tempfile::tempdir().unwrap();
-        let system = folder_with_mode(tmp.path(), 0o755);
-        let parent = tmp.path().join("hole");
-        let child = parent.join("state");
-        let mut expected = vec![unsafe_folder(&parent)];
-        match child_is {
-            "a file" => fs::write(&child, "not a folder").unwrap(),
-            "a folder" => expected.push(unsafe_folder(&child)),
-            _ => {}
+        let own = tmp.path().join("state");
+        let target = tmp.path().join("target");
+        fs::create_dir(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        if is_link {
+            std::os::unix::fs::symlink(&target, &own).unwrap();
+        } else {
+            fs::write(&own, "not a folder").unwrap();
         }
 
-        let own = [(parent, 0o755), (child.clone(), 0o700)];
-        let refusal = refused(OwnedFile::open([&system.join(NAME)], &own, me()));
+        let refusal = refused(open_with_own(tmp.path(), &own));
 
-        assert_eq!(refusal, UnsafeFolders(expected), "{child_is}");
-        assert_eq!(child.exists(), child_is != "missing", "{child_is}");
+        let expected = UnsafeFolder {
+            path: own,
+            causes: vec![Cause::NotAFolder],
+        };
+        assert_eq!(refusal, UnsafeFolders(vec![expected]));
+        assert_eq!(fs::metadata(&target).unwrap().mode() & 0o7777, 0o755);
     }
+}
+
+/// Only root can give a folder away, so for anyone else the change of owner fails as it would if it were undone.
+#[skuld::test]
+fn a_repair_that_does_not_hold_says_what_is_left() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (uid, gid) = me();
+    let folder = Dir::open(tmp.path(), false, None).unwrap();
+
+    let left = repair(&folder, tmp.path(), 0o700, (uid + 1, gid)).unwrap();
+
+    let expected = if uid == 0 { vec![] } else { vec![Cause::Owner { uid }] };
+    assert_eq!(left, expected);
 }
 
 /// The commands are run as they are given, without the `sudo`: after them the folders are written in.

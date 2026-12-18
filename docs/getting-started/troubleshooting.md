@@ -79,6 +79,7 @@ in Terminal, then try again. Until you do, a Hole that was already installed kee
 | `sudo chown root:wheel ...` | The folder belongs to another account. It gives it back to the system. |
 | `sudo chmod go-w ...`       | The folder's permissions let other accounts write in it.               |
 | `sudo chmod -N ...`         | The folder's access list lets other accounts change it. It is removed. |
+| `sudo rm ...`               | A link or a file is where one of Hole's folders goes. It is removed.   |
 
 ## Restoring internet access
 

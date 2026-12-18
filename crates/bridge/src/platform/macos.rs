@@ -217,8 +217,8 @@ impl ServiceFiles {
         }
     }
 
-    /// Checks every folder an install relies on, before the installed bridge is stopped: the two system folders, and
-    /// the ones the service writes in, which get their mode.
+    /// Everything that can refuse an install for a folder, done before the installed bridge is stopped: checks the two
+    /// system folders, then makes or repairs the ones the service writes in, which are Hole's own.
     pub(crate) fn open_target(&self) -> std::io::Result<InstallTarget> {
         let [helper, plist] = OwnedFile::open([&self.helper, &self.plist], &self.dirs, self.owner)?;
         Ok(InstallTarget { helper, plist })

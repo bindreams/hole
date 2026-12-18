@@ -100,8 +100,10 @@ can change. They are the system's, so Hole never changes their owner, mode or ac
   install then writes through the handles the check opened.
 - **An update's refusal** reaches the app as the same text, the one update error that names a path
   (`extraction_failure`, {src}`crates/bridge/src/ipc.rs`).
-- **Hole's own log and state folders get the same check.** They are not repaired either: whoever can change one could undo
-  each step of a repair.
+- **Hole's own log and state folders are repaired** (`repair`), once no system folder is refused and also before the stop:
+  root becomes the owner, the access list is removed and the mode is set, with a warning in the log if someone else could
+  change the folder. Whoever could may undo a step while the repair runs, so the same check follows it, and a folder that
+  fails it is refused. A link at the name of one is refused, never followed: its target is not Hole's.
 - **A removal checks none of this** (`remove_owned_file`): an uninstall finishes whoever owns the folder.
 
 ## Reading a file the user might have planted

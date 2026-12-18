@@ -1,10 +1,10 @@
 //! Folders root's service relies on that Hole refuses because someone other than root can change them, and the commands
-//! that fix them. Hole changes none of them itself: the system's are not its to change, and whoever can change one of
-//! Hole's own could undo each step of a repair.
+//! that fix them. The system's folders are not Hole's to change. Hole's own are repaired first, and refused only if that
+//! did not hold or the name is not a folder.
 
 use std::path::PathBuf;
 
-/// What lets someone other than root change a folder.
+/// What lets someone other than root decide what is in a folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Cause {
     #[error("it is owned by uid {uid}")]
@@ -13,6 +13,9 @@ pub enum Cause {
     Mode { mode: u32 },
     #[error("its access list lets others change it")]
     AccessList,
+    /// A link, or a file, where one of Hole's own folders goes.
+    #[error("it is not itself a folder")]
+    NotAFolder,
 }
 
 impl Cause {
@@ -22,6 +25,7 @@ impl Cause {
             Cause::Owner { .. } => format!("sudo chown root:wheel {folder}"),
             Cause::Mode { .. } => format!("sudo chmod go-w {folder}"),
             Cause::AccessList => format!("sudo chmod -N {folder}"),
+            Cause::NotAFolder => format!("sudo rm {folder}"),
         }
     }
 }
