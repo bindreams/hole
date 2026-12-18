@@ -37,3 +37,28 @@ fn tunnel_metric_is_the_minimum() {
         "the tunnel's metric must be the minimum possible value"
     );
 }
+
+/// The kernel enforces the smallest of the interface's MTU and every path MTU it holds for the destination on that
+/// interface; a path entry on another interface does not apply.
+#[skuld::test]
+fn the_smallest_mtu_on_the_interface_wins() {
+    let entry = |interface_index, mtu| PathEntry {
+        interface_index,
+        mtu,
+        source: None,
+    };
+    let cases: [(&str, &[PathEntry], u32); 5] = [
+        ("no path entry", &[], 1500),
+        ("a smaller path MTU", &[entry(7, 1400)], 1400),
+        ("a larger path MTU", &[entry(7, 9000)], 1500),
+        (
+            "the smallest of several",
+            &[entry(7, 1450), entry(7, 1300), entry(7, 1400)],
+            1300,
+        ),
+        ("a smaller path MTU on another interface", &[entry(8, 1280)], 1500),
+    ];
+    for (what, paths, expected) in cases {
+        assert_eq!(smallest_mtu(1500, 7, paths), expected, "{what}");
+    }
+}

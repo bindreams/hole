@@ -87,11 +87,12 @@ impl BypassPinger {
     }
 
     /// Sends `query` to its destination with its TTL and returns the remote's answer: its reply, or the error a router
-    /// on the path sent about it. [`Refusal::PacketTooBig`] with the upstream interface's MTU when the query must
-    /// leave unfragmented (Don't Fragment) and the kernel refuses it as larger than that. [`IcmpAnswer::Silence`] when
-    /// no answer arrives within [`QUERY_FAILURE_BOUND`], when the socket's send buffer is full, or when the router's
-    /// error is one the host cannot be told. `Err` when the socket cannot be opened or sent on, when the interface's MTU
-    /// cannot be read, when the socket stops receiving, and when the cancel token fires ([`PingerError`]).
+    /// on the path sent about it. [`Refusal::PacketTooBig`] with the MTU the kernel enforces for the destination when
+    /// the query must leave unfragmented (Don't Fragment) and the kernel refuses it as larger than that: the upstream
+    /// interface's MTU, or on Windows a smaller path MTU it holds for the destination. [`IcmpAnswer::Silence`] when no
+    /// answer arrives within [`QUERY_FAILURE_BOUND`], when the socket's send buffer is full, or when the router's error
+    /// is one the host cannot be told. `Err` when the socket cannot be opened or sent on, when that MTU cannot be read,
+    /// when the socket stops receiving, and when the cancel token fires ([`PingerError`]).
     ///
     /// Precondition: `upstream` has an interface of `query.dst`'s family. The caller refuses a query it has none for.
     pub async fn forward(&self, query: &IcmpQuery) -> io::Result<IcmpAnswer> {
@@ -103,7 +104,7 @@ impl BypassPinger {
 
     /// Sends `query` before returning, and returns the wait for its answer, or the answer when the send settles it:
     /// [`IcmpAnswer::Silence`] if the send buffer is full, [`Refusal::PacketTooBig`] if the query must leave
-    /// unfragmented (Don't Fragment) and the kernel refuses it as larger than the upstream interface's MTU.
+    /// unfragmented (Don't Fragment) and the kernel refuses it as larger than the MTU it enforces for the destination.
     pub(crate) fn send(&self, query: &IcmpQuery) -> io::Result<SendOutcome> {
         if self.cancel.is_cancelled() {
             return Err(io::Error::other(PingerError::Cancelled));
@@ -131,8 +132,8 @@ impl BypassPinger {
 }
 
 /// The answer to `query`, whose send on the interface at `iface_index` failed with `error`: [`IcmpAnswer::Silence`] if
-/// the send buffer is full, [`Refusal::PacketTooBig`] with the interface's MTU if the query must leave unfragmented
-/// (Don't Fragment) and the kernel refused it as larger than that. Any other error, an `EMSGSIZE` for a query that may
+/// the send buffer is full, [`Refusal::PacketTooBig`] with the MTU the kernel enforces for its destination if the query
+/// must leave unfragmented (Don't Fragment) and the kernel refused it as larger than that. Any other error, an `EMSGSIZE` for a query that may
 /// be fragmented among them, and a failure to read the MTU, is returned.
 fn answer_unsent(error: io::Error, query: &IcmpQuery, iface_index: u32) -> io::Result<IcmpAnswer> {
     if error.kind() == io::ErrorKind::WouldBlock {
@@ -141,7 +142,7 @@ fn answer_unsent(error: io::Error, query: &IcmpQuery, iface_index: u32) -> io::R
     if !query.dont_fragment || error.raw_os_error() != Some(platform::EMSGSIZE) {
         return Err(error);
     }
-    let mtu = platform::interface_mtu(iface_index, query.dst.is_ipv6())?;
+    let mtu = platform::enforced_mtu(iface_index, query.dst)?;
     Ok(IcmpAnswer::Refused(Refusal::PacketTooBig { mtu }))
 }
 

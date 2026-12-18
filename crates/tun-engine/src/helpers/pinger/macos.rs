@@ -3,6 +3,7 @@
 
 use std::io;
 use std::mem::offset_of;
+use std::net::IpAddr;
 use std::os::fd::AsRawFd;
 
 use socket2::{SockAddr, Socket};
@@ -18,12 +19,14 @@ pub(super) fn bind_local(socket: &Socket, v6: bool) -> io::Result<()> {
 /// The error a send refused as larger than the interface's MTU fails with.
 pub(super) const EMSGSIZE: i32 = libc::EMSGSIZE;
 
-/// The MTU the kernel enforces for the family on the interface at `iface_index`, as `ip_output` and `ip6_output`
-/// compute it: for IPv6 the IPv6 link MTU; for IPv4 the interface's MTU, or on a CLAT46 interface the IPv6 link MTU less
-/// the larger header each packet is translated into.
-pub(super) fn interface_mtu(iface_index: u32, v6: bool) -> io::Result<u32> {
+/// The largest datagram the kernel sends to `dst` out of the interface at `iface_index` with fragmentation refused, as
+/// `ip_output` and `ip6_output` compute it: for IPv6 the IPv6 link MTU; for IPv4 the interface's MTU, or on a CLAT46
+/// interface the IPv6 link MTU less the larger header each packet is translated into.
+pub(super) fn enforced_mtu(iface_index: u32, dst: IpAddr) -> io::Result<u32> {
+    // Only `dst`'s family: XNU refuses Don't Fragment only above the link MTU (measured: a query past a router's path
+    // MTU was sent).
     let link = link_entry(iface_index)?;
-    if v6 {
+    if dst.is_ipv6() {
         return in6_link_mtu(&link);
     }
     if !is_clat46(&link.name)? {

@@ -1,7 +1,8 @@
 //! Give `hole-tun` the lowest interface metric, per address family, so
 //! Windows prefers whatever resolver Hole advertises over the physical
 //! adapter's (the negative half is `crate::dns_confine`). Also reads an
-//! interface's MTU ([`interface_mtu`]) from the same interface row.
+//! interface's MTU ([`interface_mtu`]) from the same interface row, and the
+//! path MTUs the kernel holds for a destination ([`path_entries`]).
 //!
 //! The metric is set here rather than through `tun::Configuration::metric`:
 //! `tun` swallows `ERROR_NOT_FOUND` on the IPv6 call into a `log` record Hole
@@ -16,11 +17,14 @@
 //! `docs/contributing/architecture/tun-device.md`.
 
 use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use windows::Win32::Foundation::{ERROR_NOT_FOUND, ERROR_SUCCESS};
-use windows::Win32::NetworkManagement::IpHelper::{GetIpInterfaceEntry, SetIpInterfaceEntry, MIB_IPINTERFACE_ROW};
+use windows::Win32::NetworkManagement::IpHelper::{
+    FreeMibTable, GetIpInterfaceEntry, GetIpPathTable, SetIpInterfaceEntry, MIB_IPINTERFACE_ROW, MIB_IPPATH_TABLE,
+};
 use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
-use windows::Win32::Networking::WinSock::{ADDRESS_FAMILY, AF_INET, AF_INET6};
+use windows::Win32::Networking::WinSock::{ADDRESS_FAMILY, AF_INET, AF_INET6, SOCKADDR_INET};
 
 /// The metric `Dispatcher::new` requests for `hole-tun`, both families: the
 /// lowest value the OS accepts, not a tuned rank.
@@ -116,6 +120,61 @@ pub fn interface_mtu(index: u32, family: Family) -> io::Result<u32> {
         return Err(io::Error::from_raw_os_error(rc.0 as i32));
     }
     Ok(row.NlMtu)
+}
+
+/// One entry of the kernel's path table: the MTU it holds for a destination on an interface, from a source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PathEntry {
+    pub interface_index: u32,
+    pub mtu: u32,
+    pub source: Option<IpAddr>,
+}
+
+/// Every entry of the kernel's path table whose destination is `dst`. Read from the whole table (`GetIpPathTable`):
+/// `GetIpPathEntry` does not find an entry the table lists.
+pub fn path_entries(dst: IpAddr) -> io::Result<Vec<PathEntry>> {
+    let family = if dst.is_ipv6() { Family::V6 } else { Family::V4 };
+    let mut table: *mut MIB_IPPATH_TABLE = std::ptr::null_mut();
+    // SAFETY: `table` is an out-pointer the call fills with a table freed below.
+    let rc = unsafe { GetIpPathTable(family.address_family(), &mut table) };
+    if rc != ERROR_SUCCESS {
+        return Err(io::Error::from_raw_os_error(rc.0 as i32));
+    }
+    // SAFETY: on success `table` points at a table of `NumEntries` rows, live until it is freed.
+    let rows = unsafe { std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize) };
+    let entries = rows
+        .iter()
+        .filter(|row| address(&row.Destination) == Some(dst))
+        .map(|row| PathEntry {
+            interface_index: row.InterfaceIndex,
+            mtu: row.PathMtu,
+            source: address(&row.Source),
+        })
+        .collect();
+    // SAFETY: `table` came from `GetIpPathTable` and is freed once, after its last read.
+    unsafe { FreeMibTable(table.cast()) };
+    Ok(entries)
+}
+
+/// The smallest of `interface_mtu` and the MTU of every entry of `paths` on the interface at `iface_index`.
+pub fn smallest_mtu(interface_mtu: u32, iface_index: u32, paths: &[PathEntry]) -> u32 {
+    paths
+        .iter()
+        .filter(|path| path.interface_index == iface_index)
+        .map(|path| path.mtu)
+        .fold(interface_mtu, u32::min)
+}
+
+/// The address in `a`; `None` for a family other than IPv4 and IPv6.
+fn address(a: &SOCKADDR_INET) -> Option<IpAddr> {
+    // SAFETY: `si_family` is the union's tag, readable from every member; each arm reads the member it names.
+    unsafe {
+        match a.si_family {
+            AF_INET => Some(IpAddr::V4(Ipv4Addr::from(a.Ipv4.sin_addr))),
+            AF_INET6 => Some(IpAddr::V6(Ipv6Addr::from(a.Ipv6.sin6_addr))),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]

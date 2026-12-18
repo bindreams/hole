@@ -20,9 +20,16 @@ use crate::net::metric::{self, Family};
 /// The error a send refused as larger than the interface's MTU fails with.
 pub(super) const EMSGSIZE: i32 = WSAEMSGSIZE.0;
 
-/// The IP MTU of the interface at `iface_index`, for IPv6 if `v6`, else IPv4.
-pub(super) fn interface_mtu(iface_index: u32, v6: bool) -> io::Result<u32> {
-    metric::interface_mtu(iface_index, if v6 { Family::V6 } else { Family::V4 })
+/// The largest datagram the kernel sends to `dst` out of the interface at `iface_index` with fragmentation refused: the
+/// smallest of the interface's MTU and every path MTU it holds for `dst` on that interface.
+pub(super) fn enforced_mtu(iface_index: u32, dst: IpAddr) -> io::Result<u32> {
+    let family = if dst.is_ipv6() { Family::V6 } else { Family::V4 };
+    let interface_mtu = metric::interface_mtu(iface_index, family)?;
+    Ok(metric::smallest_mtu(
+        interface_mtu,
+        iface_index,
+        &metric::path_entries(dst)?,
+    ))
 }
 
 /// Binds `socket` to its family's unspecified address. It then receives, and the kernel picks each query's source for
