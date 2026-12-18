@@ -334,7 +334,7 @@ mod imp_macos {
         // Outside the `.app`: its swap deletes the staged tree. Written as a fresh `owner`-owned 0755 file, so only the
         // binary's bytes reach what root runs.
         let binary = read_vouched_file(&app.join(HELPER_IN_APP))?;
-        let [helper] = OwnedFile::open([&stage.path], stage.owner)?;
+        let [helper] = OwnedFile::open([&stage.path], &[], stage.owner)?;
         helper.write(&binary, 0o755)?;
         Ok(ExtractedImages {
             staging_dir,

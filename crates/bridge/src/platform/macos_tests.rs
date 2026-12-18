@@ -668,9 +668,9 @@ mod service_files {
     /// helper keeps that owner.
     mod as_root {
         use super::*;
-        use crate::dir_ops::OwnedFile;
-        use crate::test_support::macos_files::{add_to_access_list, USER};
+        use crate::test_support::macos_files::USER;
         use crate::test_support::skuld_fixtures::TUN;
+        use crate::unsafe_folders::{Cause, UnsafeFolder, UnsafeFolders};
 
         #[skuld::test(labels = [TUN], serial = TUN)]
         fn the_removal_finishes_in_folders_someone_else_owns() {
@@ -689,6 +689,28 @@ mod service_files {
         }
 
         #[skuld::test(labels = [TUN], serial = TUN)]
+        fn a_folder_the_service_writes_in_that_someone_else_owns_is_refused() {
+            assert_eq!(me().0, 0, "the elevated lane runs as root");
+            let tmp = tempfile::tempdir().unwrap();
+            let files = files_in(&tmp.path().join("system"), (0, 0));
+            let state = files.dirs.last().unwrap().0.clone();
+            fs::create_dir_all(&state).unwrap();
+            std::os::unix::fs::chown(&state, Some(USER), Some(USER)).unwrap();
+
+            let err = files.open_target().err().expect("the folder is refused");
+
+            let expected = UnsafeFolder {
+                path: state.clone(),
+                causes: vec![Cause::Owner { uid: USER }],
+            };
+            assert_eq!(
+                util::error::find::<UnsafeFolders>(&err),
+                Some(&UnsafeFolders(vec![expected]))
+            );
+            assert_eq!(fs::metadata(&state).unwrap().uid(), USER);
+        }
+
+        #[skuld::test(labels = [TUN], serial = TUN)]
         fn root_owns_everything_install_writes_whoever_owned_the_app_and_what_was_there() {
             assert_eq!(me().0, 0, "the elevated lane runs as root");
             let tmp = tempfile::tempdir().unwrap();
@@ -704,12 +726,6 @@ mod service_files {
                 std::os::unix::fs::chown(path, Some(USER), Some(USER)).unwrap();
             }
             let files = files_in(&tmp.path().join("system"), (0, 0));
-            // The folders the service writes in are Hole's own: taken back, whoever's they became.
-            for (dir, _) in &files.dirs {
-                fs::create_dir_all(dir).unwrap();
-                add_to_access_list(dir, "everyone allow add_file,delete_child,writesecurity");
-                std::os::unix::fs::chown(dir, Some(USER), Some(USER)).unwrap();
-            }
             // What an earlier install left: a helper and a plist the user owns, writable by all.
             for path in [&files.helper, &files.plist] {
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -735,7 +751,6 @@ mod service_files {
                     (0, 0, *dir_mode),
                     "{dir:?}"
                 );
-                OwnedFile::open([&dir.join("a file")], (0, 0)).expect("no one else can change the folder");
             }
         }
     }

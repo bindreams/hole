@@ -4,15 +4,15 @@
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use util::dir::{Dir, ReadDir};
 
-use crate::unsafe_folders::{FolderAccess, UnsafeFolder, UnsafeFolders};
+use crate::unsafe_folders::{Cause, FolderAccess, UnsafeFolder, UnsafeFolders};
 
 mod access_list;
 
-/// The mode of a folder [`OwnedFile::open`] makes.
+/// The mode of a system folder [`OwnedFile::open`] makes.
 const FOLDER_MODE: u32 = 0o755;
 
 /// The bytes of the file at `path`, read through a handle on its folder, and only if that folder's owner vouches for
@@ -31,30 +31,41 @@ pub(crate) struct OwnedFile {
 }
 
 impl OwnedFile {
-    /// The names at `paths`, each in a folder only root and `owner` can change. A missing folder is made so, at mode
-    /// 0755; nothing about one that exists is changed. The error for folders someone else can change is an
-    /// [`UnsafeFolders`] naming every one, with every cause.
-    pub fn open<const N: usize>(paths: [&Path; N], owner: (u32, u32)) -> io::Result<[OwnedFile; N]> {
+    /// The names at `paths`, each in a folder only root and `owner` can change, and Hole's own folders `own`, each with
+    /// its mode. A missing folder is made so. The error for folders someone else can change is an [`UnsafeFolders`]
+    /// naming every one, with every cause, and then nothing about a folder that was there has changed.
+    ///
+    /// The mode of a folder in `own` is no cause: it is set here, once no folder is refused.
+    pub fn open<const N: usize>(
+        paths: [&Path; N],
+        own: &[(PathBuf, u32)],
+        owner: (u32, u32),
+    ) -> io::Result<[OwnedFile; N]> {
         let mut files = Vec::with_capacity(N);
         let mut refused = Vec::new();
         for path in paths {
             let (path, name) = split_file_path(path)?;
-            let folder = open_or_make_folder(path, owner)?;
-            let causes = access_to(&folder, owner.0)?.causes(owner.0);
-            if !causes.is_empty() {
-                refused.push(UnsafeFolder {
-                    path: path.to_path_buf(),
-                    causes,
-                });
-            }
+            let folder = open_or_make_folder(path, FOLDER_MODE, owner)?;
+            refused.extend(refusal(path, access_to(&folder, owner.0)?.causes(owner.0)));
             files.push(OwnedFile {
                 folder,
                 name: name.to_os_string(),
                 owner,
             });
         }
+        let mut own_folders = Vec::with_capacity(own.len());
+        for (path, mode) in own {
+            let folder = open_or_make_folder(path, *mode, owner)?;
+            let mut causes = access_to(&folder, owner.0)?.causes(owner.0);
+            causes.retain(|cause| !matches!(cause, Cause::Mode { .. }));
+            refused.extend(refusal(path, causes));
+            own_folders.push((folder, *mode));
+        }
         if !refused.is_empty() {
             return Err(io::Error::other(UnsafeFolders(refused)));
+        }
+        for (folder, mode) in own_folders {
+            folder.secure(Some(owner), Some(mode))?;
         }
         Ok(files.try_into().unwrap_or_else(|_| unreachable!("one file per path")))
     }
@@ -69,54 +80,35 @@ impl OwnedFile {
     }
 }
 
-fn open_or_make_folder(path: &Path, owner: (u32, u32)) -> io::Result<Dir> {
+fn refusal(path: &Path, causes: Vec<Cause>) -> Option<UnsafeFolder> {
+    (!causes.is_empty()).then(|| UnsafeFolder {
+        path: path.to_path_buf(),
+        causes,
+    })
+}
+
+fn open_or_make_folder(path: &Path, mode: u32, owner: (u32, u32)) -> io::Result<Dir> {
     match Dir::open(path, false, None) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let made = Dir::open(path, true, None)?;
-            made.secure(Some(owner), Some(FOLDER_MODE))?;
+            made.secure(Some(owner), Some(mode))?;
             Ok(made)
         }
         opened => opened,
     }
 }
 
-/// Makes the folder at `path`, one of Hole's own, `owner`'s at `mode` with no access list, whoever's it was; a missing
-/// one is made. Not for a system folder, which Hole never changes ([`OwnedFile::open`] refuses one instead).
-///
-/// The owner goes first and the mode last: until the list is gone, whom it names could change either back.
-pub(crate) fn take_over_folder(path: &Path, mode: u32, owner: (u32, u32)) -> io::Result<()> {
-    let folder = Dir::open(path, true, None)?;
-    folder.secure(Some(owner), None)?;
-    access_list::clear(folder.file())?;
-    folder.secure(Some(owner), Some(mode))?;
-    // Someone the old list allowed to take the folder back may have raced the steps above. The list before the owner:
-    // once it lets no one else change the folder, only an owner can, and the owner read after it is still the owner.
-    if access_list::lets_others_change(folder.file(), &[0, owner.0])? {
-        return Err(io::Error::other(format!(
-            "the access list of {} still lets others change it",
-            path.display()
-        )));
-    }
-    // `secure` logs a failed change of owner and goes on.
-    let meta = folder.file().metadata()?;
-    if (meta.uid(), meta.gid()) != owner {
-        return Err(io::Error::other(format!(
-            "could not change the owner of {}: it is still {}:{}",
-            path.display(),
-            meta.uid(),
-            meta.gid()
-        )));
-    }
-    Ok(())
-}
-
 /// Who may change `folder`; root and `owner` (a uid) are not "others".
+///
+/// The list is read before the owner and the mode. Once it lets no one else change the folder, only its owner can, and
+/// an owner who is not root cannot make root the owner: what is read next cannot have been put there to pass.
 fn access_to(folder: &Dir, owner: u32) -> io::Result<FolderAccess> {
+    let list_lets_others_change = access_list::lets_others_change(folder.file(), &[0, owner])?;
     let meta = folder.file().metadata()?;
     Ok(FolderAccess {
         uid: meta.uid(),
         mode: meta.mode() & 0o7777,
-        list_lets_others_change: access_list::lets_others_change(folder.file(), &[0, owner])?,
+        list_lets_others_change,
     })
 }
 

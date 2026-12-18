@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use tracing::info;
 
-use crate::dir_ops::{read_vouched_file, take_over_folder, OwnedFile};
+use crate::dir_ops::{read_vouched_file, OwnedFile};
 use crate::plugin_repair::{EmbeddedPlugin, PluginDirLayout, Prepared, RepairOutcome, RepairVerdict};
 use crate::proxy::PluginSource;
 use crate::service_start::InstallStart;
@@ -217,13 +217,10 @@ impl ServiceFiles {
         }
     }
 
-    /// Everything that can refuse an install, done before the installed bridge is stopped: checks the two system
-    /// folders, then makes the folders the service writes in, which are Hole's own, `owner`'s whoever's they were.
+    /// Checks every folder an install relies on, before the installed bridge is stopped: the two system folders, and
+    /// the ones the service writes in, which get their mode.
     pub(crate) fn open_target(&self) -> std::io::Result<InstallTarget> {
-        let [helper, plist] = OwnedFile::open([&self.helper, &self.plist], self.owner)?;
-        for (dir, mode) in &self.dirs {
-            take_over_folder(dir, *mode, self.owner)?;
-        }
+        let [helper, plist] = OwnedFile::open([&self.helper, &self.plist], &self.dirs, self.owner)?;
         Ok(InstallTarget { helper, plist })
     }
 }

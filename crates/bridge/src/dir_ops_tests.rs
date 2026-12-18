@@ -17,7 +17,7 @@ fn folder_with_mode(root: &Path, mode: u32) -> PathBuf {
 
 /// Writes [`NAME`] in `folder`, as an install and an update do.
 fn write_in(folder: &Path) -> io::Result<()> {
-    let [file] = OwnedFile::open([&folder.join(NAME)], me())?;
+    let [file] = OwnedFile::open([&folder.join(NAME)], &[], me())?;
     file.write(b"helper", 0o755)
 }
 
@@ -64,36 +64,49 @@ fn a_folder_someone_else_owns_is_refused() {
     }
     let uid = fs::metadata(&folder).unwrap().uid();
 
-    let refusal = refused(OwnedFile::open([&folder.join(NAME)], (uid + 1, me().1)));
+    let refusal = refused(OwnedFile::open([&folder.join(NAME)], &[], (uid + 1, me().1)));
 
     assert_eq!(refusal.0[0].causes, [Cause::Owner { uid }]);
 }
 
-#[skuld::test]
-fn a_folder_taken_over_has_the_mode_and_no_access_list() {
-    let tmp = tempfile::tempdir().unwrap();
-    let folder = folder_with_mode(tmp.path(), 0o777);
-    add_to_access_list(&folder, "everyone allow list,add_file,delete_child,writesecurity");
-
-    take_over_folder(&folder, 0o700, me()).unwrap();
-
-    let access = access_to(&Dir::open(&folder, false, None).unwrap(), me().0).unwrap();
-    assert_eq!((access.uid, access.mode), (me().0, 0o700));
-    assert!(!access.list_lets_others_change);
+/// Opens [`NAME`] in a sound folder under `root`, with `own` as Hole's own folder at mode 0700.
+fn open_with_own(root: &Path, own: &Path) -> io::Result<[OwnedFile; 1]> {
+    let system = folder_with_mode(root, 0o755);
+    OwnedFile::open([&system.join(NAME)], &[(own.to_path_buf(), 0o700)], me())
 }
 
-/// Only root can give a folder away, so the owner asked for is one the test cannot set.
 #[skuld::test]
-fn a_folder_whose_owner_cannot_be_changed_is_not_taken_over() {
-    if me().0 == 0 {
-        return; // root changes any owner; `macos_tests::as_root` covers that
-    }
+fn holes_own_folder_that_others_can_change_is_refused_and_left_as_it_is() {
     let tmp = tempfile::tempdir().unwrap();
-    let folder = folder_with_mode(tmp.path(), 0o755);
+    let own = tmp.path().join("state");
+    fs::create_dir(&own).unwrap();
+    fs::set_permissions(&own, fs::Permissions::from_mode(0o777)).unwrap();
+    add_to_access_list(&own, "everyone allow add_file,delete_child");
 
-    let err = take_over_folder(&folder, 0o755, (0, 0)).expect_err("the folder is still the test's");
+    let refusal = refused(open_with_own(tmp.path(), &own));
 
-    assert!(err.to_string().contains("could not change the owner"), "{err}");
+    let expected = UnsafeFolder {
+        path: own.clone(),
+        causes: vec![Cause::AccessList],
+    };
+    assert_eq!(refusal, UnsafeFolders(vec![expected]));
+    assert_eq!(fs::metadata(&own).unwrap().mode() & 0o7777, 0o777);
+}
+
+#[skuld::test]
+fn holes_own_folder_gets_its_mode_and_is_made_if_missing() {
+    for before in [None, Some(0o777), Some(0o755)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let own = tmp.path().join("state");
+        if let Some(mode) = before {
+            fs::create_dir(&own).unwrap();
+            fs::set_permissions(&own, fs::Permissions::from_mode(mode)).unwrap();
+        }
+
+        open_with_own(tmp.path(), &own).unwrap();
+
+        assert_eq!(fs::metadata(&own).unwrap().mode() & 0o7777, 0o700, "{before:?}");
+    }
 }
 
 /// The commands are run as they are given, without the `sudo`: after them the folders are written in.
@@ -105,7 +118,7 @@ fn every_cause_of_every_folder_is_reported_at_once_and_the_commands_given_fix_th
     let daemons = tmp.path().join("Launch Daemons");
     fs::create_dir(&daemons).unwrap();
     add_to_access_list(&daemons, "everyone allow add_file");
-    let open = || OwnedFile::open([&helpers.join(NAME), &daemons.join(NAME)], me());
+    let open = || OwnedFile::open([&helpers.join(NAME), &daemons.join(NAME)], &[], me());
 
     let refusal = refused(open());
 
@@ -137,7 +150,7 @@ fn every_cause_of_every_folder_is_reported_at_once_and_the_commands_given_fix_th
 fn a_folder_swapped_after_the_check_is_not_written_in() {
     let tmp = tempfile::tempdir().unwrap();
     let folder = folder_with_mode(tmp.path(), 0o755);
-    let [file] = OwnedFile::open([&folder.join(NAME)], me()).unwrap();
+    let [file] = OwnedFile::open([&folder.join(NAME)], &[], me()).unwrap();
     let checked = tmp.path().join("checked");
     fs::rename(&folder, &checked).unwrap();
     fs::create_dir(&folder).unwrap();

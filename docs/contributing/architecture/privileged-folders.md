@@ -100,9 +100,8 @@ can change. They are the system's, so Hole never changes their owner, mode or ac
   install then writes through the handles the check opened.
 - **An update's refusal** reaches the app as the same text, the one update error that names a path
   (`extraction_failure`, {src}`crates/bridge/src/ipc.rs`).
-- **Hole's own log and state folders are taken over instead** (`take_over_folder`), also before the stop: root becomes the
-  owner, the access list is removed and the mode is set, whoever's they were. An owner that cannot be changed fails the
-  install.
+- **Hole's own log and state folders get the same check**, except for the mode, which the install sets. Taking over a
+  folder another account owned would also take what that account put in it.
 - **A removal checks none of this** (`remove_owned_file`): an uninstall finishes whoever owns the folder.
 
 ## Reading a file the user might have planted

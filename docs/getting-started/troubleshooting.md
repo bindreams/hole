@@ -70,10 +70,9 @@ A message that is not here, or one that keeps coming back, is a reason to [colle
 ## A folder someone other than root can change
 
 On a Mac, setup or an update can stop with a message that begins "Hole does not put its service where someone other than
-root can change it". Hole's service runs with administrator rights, so Hole installs it only in system folders that nobody
-else can change. The message names the folder, `/Library/PrivilegedHelperTools` or `/Library/LaunchDaemons`, and the
-commands that fix it. Run them in Terminal, then try again. Until you do, a Hole that was already installed keeps running as
-it was.
+root can change it". Hole's service runs with administrator rights, so every folder it is installed in or keeps its logs
+and state in must be one that nobody else can change. The message names the folder and the commands that fix it. Run them
+in Terminal, then try again. Until you do, a Hole that was already installed keeps running as it was.
 
 | Command in the message      | What it fixes                                                          |
 | --------------------------- | ---------------------------------------------------------------------- |
