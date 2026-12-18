@@ -249,6 +249,16 @@ impl IcmpAnswer {
         }
     }
 
+    /// What the answer is, for a log; `None` for [`IcmpAnswer::Silence`], which decides nothing to write.
+    pub(crate) fn decided_kind(&self) -> Option<&'static str> {
+        match self {
+            IcmpAnswer::Reply { .. } => Some("reply"),
+            IcmpAnswer::Refused(_) => Some("refusal"),
+            IcmpAnswer::Relayed { .. } => Some("relayed router error"),
+            IcmpAnswer::Silence => None,
+        }
+    }
+
     /// The answer to a query a router's error ended: `error` relayed from `from`, or nothing when the host cannot be
     /// told it.
     pub(crate) fn ended_by(from: IpAddr, error: Option<RemoteError>) -> IcmpAnswer {
@@ -458,6 +468,11 @@ pub(crate) fn classify_icmp(packet: &[u8], arrival: Arrival, tun_ipv4: Option<Ip
     } else {
         IcmpInbound::Informational
     })
+}
+
+/// The destination of `query_packet`, a query [`classify_icmp`] accepted.
+pub(crate) fn query_destination(query_packet: &[u8]) -> Option<IpAddr> {
+    read_icmp(query_packet).map(|query| query.dst)
 }
 
 /// The reply to `query_packet`, a query [`classify_icmp`] accepted: `reply_message` from the query's destination to its

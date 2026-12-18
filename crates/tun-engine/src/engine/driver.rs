@@ -25,7 +25,7 @@ use super::dns::{self, DnsInterceptor};
 use super::egress::{self, Flush};
 use super::emit::build_udp_packet;
 use super::fragment::{fragment_to_mtu, icmp_protocol_of, IcmpReassembler};
-use super::icmp::{classify_icmp, IcmpAnswer, IcmpGateways, IcmpInbound, IcmpQuery};
+use super::icmp::{classify_icmp, query_destination, IcmpAnswer, IcmpGateways, IcmpInbound, IcmpQuery};
 use super::parse::{is_addressed_to_the_link, parse_ip_dst, parse_ip_packet_full, IpProto};
 use super::router::{IcmpAdmission, Router, TcpMeta, UdpMeta};
 use super::socket_stack::{decide_disposal, Disposal, Handshake, SocketStack};
@@ -554,7 +554,15 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
 
     /// Queue `answer` to the query read as `query_packet` for the TUN, fragmented to its MTU.
     fn write_icmp_answer(&mut self, query_packet: &[u8], answer: IcmpAnswer) {
+        let kind = answer.decided_kind();
         let Some(packet) = answer.into_packet(query_packet, self.icmp_gateways, self.tun_ipv4) else {
+            if let Some(kind) = kind {
+                debug!(
+                    kind,
+                    query_dst = ?query_destination(query_packet),
+                    "ICMP answer dropped: no packet could be written for it"
+                );
+            }
             return;
         };
         let fragments = fragment_to_mtu(packet, self.mtu, &mut self.next_fragment_id);
