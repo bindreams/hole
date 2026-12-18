@@ -261,6 +261,54 @@ mod staged_helper {
         assert!(!staged.exists(), "a helper was staged");
     }
 
+    #[skuld::test]
+    fn discarding_removes_the_staged_helper_and_leaves_what_else_is_in_its_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let targz = payload_with_open_helper(tmp.path());
+        let staged = staged_helper_in(tmp.path());
+        imp_macos::extract_to(&targz, &tmp.path().join("state"), &staged, me()).unwrap();
+        let installed = staged.with_file_name("com.hole.bridge");
+        fs::write(&installed, b"the installed helper").unwrap();
+
+        imp_macos::discard_staged_helper_of(&staged, me());
+
+        assert!(
+            fs::symlink_metadata(&staged).is_err(),
+            "the staged helper is still there"
+        );
+        assert_eq!(fs::read(&installed).unwrap(), b"the installed helper");
+    }
+
+    #[skuld::test]
+    fn discarding_where_nothing_was_staged_is_not_an_error_and_makes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("PrivilegedHelperTools");
+
+        // The folder is not there.
+        imp_macos::discard_staged_helper_of(&folder.join("com.hole.bridge.staged"), me());
+        assert!(!folder.exists(), "the folder was made");
+
+        // The folder is there and the name is not.
+        fs::create_dir(&folder).unwrap();
+        imp_macos::discard_staged_helper_of(&folder.join("com.hole.bridge.staged"), me());
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
+    }
+
+    #[skuld::test]
+    fn discarding_a_link_at_the_name_removes_the_link_and_not_its_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target");
+        fs::write(&target, b"not the helper").unwrap();
+        let staged = staged_helper_in(tmp.path());
+        fs::create_dir_all(staged.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&target, &staged).unwrap();
+
+        imp_macos::discard_staged_helper_of(&staged, me());
+
+        assert!(fs::symlink_metadata(&staged).is_err(), "the link is still there");
+        assert_eq!(fs::read(&target).unwrap(), b"not the helper");
+    }
+
     /// As root, on the elevated lane (the `TUN` label): only root can leave a staged helper someone else owns.
     mod as_root {
         use super::*;

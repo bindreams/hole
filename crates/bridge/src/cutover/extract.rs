@@ -118,6 +118,13 @@ pub fn extract(payload_path: &Path, staging_parent: &Path) -> std::io::Result<Ex
     }
 }
 
+/// Removes the helper [`extract`] staged, for a cutover that is not going to swap it in. A failure is logged and no
+/// more: the next update's `extract` replaces what is left, and an uninstall removes it.
+#[cfg(target_os = "macos")]
+pub fn discard_staged_helper(helper: &Path) {
+    imp_macos::discard_staged_helper_of(helper, (0, 0));
+}
+
 #[cfg(target_os = "windows")]
 pub use imp_windows::{find_staged, find_staged_exe};
 
@@ -237,7 +244,7 @@ mod imp_macos {
     use std::path::Path;
 
     use super::ExtractedImages;
-    use crate::platform::os::{read_vouched_file, write_owned_file, STAGED_HELPER_PATH};
+    use crate::platform::os::{read_vouched_file, remove_owned_file, write_owned_file, STAGED_HELPER_PATH};
 
     /// Subdirectory on the destination volume where the bundle is staged.
     const STAGING_NAME: &str = ".update-staging";
@@ -246,6 +253,16 @@ mod imp_macos {
 
     pub fn extract(payload_path: &Path, staging_parent: &Path) -> std::io::Result<ExtractedImages> {
         extract_to(payload_path, staging_parent, Path::new(STAGED_HELPER_PATH), (0, 0))
+    }
+
+    /// [`super::discard_staged_helper`] for a helper `owner` staged.
+    pub(crate) fn discard_staged_helper_of(helper: &Path, owner: (u32, u32)) {
+        if let Err(e) = remove_owned_file(helper, owner) {
+            tracing::warn!(
+                error = &e as &dyn std::error::Error,
+                "could not remove the helper an update staged"
+            );
+        }
     }
 
     /// [`extract`], staging the helper at `staged_helper` as `owner`'s.

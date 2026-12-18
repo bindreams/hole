@@ -242,6 +242,20 @@ pub(crate) fn write_owned_file(path: &Path, bytes: &[u8], mode: u32, owner: (u32
     })
 }
 
+/// Removes the file or link at `path`, never what a link points at, through a handle on its folder, a folder of
+/// `owner`'s. Nothing to do if the folder or the name is not there.
+pub(crate) fn remove_owned_file(path: &Path, owner: (u32, u32)) -> std::io::Result<()> {
+    let (dir, name) = split_file_path(path)?;
+    let dir = match util::dir::Dir::open(dir, false, Some(owner)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        opened => opened?,
+    };
+    match dir.unlink(name) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        removed => removed,
+    }
+}
+
 /// The folder and the file name of `path`.
 fn split_file_path(path: &Path) -> std::io::Result<(&Path, &std::ffi::OsStr)> {
     match (path.parent(), path.file_name()) {
@@ -369,6 +383,14 @@ fn ensure_stopped_verdict(registration: Registration) -> std::io::Result<()> {
     }
 }
 
+/// The files `uninstall` removes, each with what to say when it cannot. [`has_anything_to_uninstall`] looks at this
+/// same list, so a file removed here is a file a retry looks for.
+const UNINSTALLED_FILES: [(&str, &str); 3] = [
+    ("remove the launchd plist", PLIST_PATH),
+    ("remove the helper", HELPER_PATH),
+    ("remove an update's staged helper", STAGED_HELPER_PATH),
+];
+
 /// Stop, unload, and remove the bridge.
 ///
 /// The stop is FATAL here, not best-effort. The removals below delete the plist, the registration, over whatever
@@ -380,22 +402,24 @@ pub fn uninstall() -> std::io::Result<()> {
     // Every removal is attempted: one that always fails (an immutable folder, a mount point) must not keep the
     // registration from going, or the uninstall could never finish.
     let layout = plugin_dir_layout();
-    remove_all([
-        (
-            "remove the plugin folder",
-            crate::plugin_repair::apply::remove_folder(&layout.dir, layout.owner),
+    remove_all(
+        [
+            (
+                "remove the plugin folder",
+                crate::plugin_repair::apply::remove_folder(&layout.dir, layout.owner),
+            ),
+            (
+                "remove the plugin runtime folder",
+                crate::plugin_repair::apply::remove_folder(Path::new(SERVICE_RUNTIME_DIR), layout.owner),
+            ),
+        ]
+        .into_iter()
+        .chain(
+            UNINSTALLED_FILES
+                .iter()
+                .map(|(what, path)| (*what, remove_if_present(path))),
         ),
-        (
-            "remove the plugin runtime folder",
-            crate::plugin_repair::apply::remove_folder(Path::new(SERVICE_RUNTIME_DIR), layout.owner),
-        ),
-        ("remove the launchd plist", remove_if_present(PLIST_PATH)),
-        ("remove the helper", remove_if_present(HELPER_PATH)),
-        (
-            "remove an update's staged helper",
-            remove_if_present(STAGED_HELPER_PATH),
-        ),
-    ])?;
+    )?;
 
     info!("launchd bridge uninstalled");
     Ok(())
@@ -449,12 +473,16 @@ pub fn is_installed() -> bool {
 /// failed part-way left. Gates the uninstall's removals, so one that failed after the plist went can be retried; a
 /// status readout asks [`is_installed`], which a leftover folder must not turn into "installed".
 pub fn has_anything_to_uninstall() -> bool {
-    any_present(&[
-        Path::new(PLIST_PATH),
-        Path::new(HELPER_PATH),
-        Path::new(PLUGIN_DIR),
-        Path::new(SERVICE_RUNTIME_DIR),
-    ])
+    any_present(&uninstall_targets())
+}
+
+/// Everything `uninstall` removes: its folders, then [`UNINSTALLED_FILES`].
+fn uninstall_targets() -> Vec<&'static Path> {
+    [PLUGIN_DIR, SERVICE_RUNTIME_DIR]
+        .into_iter()
+        .chain(UNINSTALLED_FILES.iter().map(|(_, path)| *path))
+        .map(Path::new)
+        .collect()
 }
 
 /// Whether something is at any of `paths`, a link as itself. A path that cannot be looked at counts: the removal is

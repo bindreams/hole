@@ -356,6 +356,21 @@ fn anything_left_at_a_path_counts_as_installed_for_the_uninstall_and_nothing_doe
     }
 }
 
+/// An uninstall retry is gated on these: one left out is a file the retry skips when only it is left.
+#[skuld::test]
+fn the_uninstall_looks_for_everything_it_removes() {
+    let targets = uninstall_targets();
+    for removed in [
+        PLIST_PATH,
+        HELPER_PATH,
+        STAGED_HELPER_PATH,
+        PLUGIN_DIR,
+        SERVICE_RUNTIME_DIR,
+    ] {
+        assert!(targets.contains(&Path::new(removed)), "{removed}");
+    }
+}
+
 #[skuld::test]
 fn every_removal_that_failed_is_named_in_the_error_and_none_is_an_ok() {
     assert!(remove_all([("one", Ok(())), ("two", Ok(()))]).is_ok());
