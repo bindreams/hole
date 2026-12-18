@@ -27,6 +27,26 @@ fn service_never_gets_an_owner() {
 }
 
 #[skuld::test]
+fn an_elevated_run_never_gives_the_services_folders_away() {
+    let person = Some((501, 20));
+    let log = hole_common::update_marker::service_log_dir();
+    let state = hole_bridge::cutover::service_state_dir();
+    for dir in [&log, &state, &log.join("sub"), state.parent().unwrap()] {
+        assert_eq!(super::owner_of(dir, person), None, "{}", dir.display());
+    }
+    #[cfg(target_os = "macos")]
+    assert_eq!(
+        super::owner_of(std::path::Path::new("/private/var/log/hole"), person),
+        None
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    for dir in [tmp.path().to_path_buf(), tmp.path().join("not there yet")] {
+        assert_eq!(super::owner_of(&dir, person), person, "{}", dir.display());
+    }
+}
+
+#[skuld::test]
 fn no_args_shows_the_dashboard() {
     // The point of the feature: a bare launch is an explicit user launch.
     let cli = Cli::try_parse_from(["hole"]).unwrap();

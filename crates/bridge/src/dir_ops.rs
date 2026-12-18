@@ -34,14 +34,15 @@ impl OwnedFile {
     /// The names at `paths`, each in a folder only root and `owner` can change, and Hole's own folders `own`, each with
     /// its mode. A missing folder is made so. The error for folders someone else can change is an [`UnsafeFolders`]
     /// naming every one, with every cause, and then nothing about a folder that was there has changed. A folder in `own`
-    /// gets its mode once none is refused.
+    /// gets its mode once none is refused. One under a refused folder is not looked at: what is there is for whoever can
+    /// change the folder above to say.
     pub fn open<const N: usize>(
         paths: [&Path; N],
         own: &[(PathBuf, u32)],
         owner: (u32, u32),
     ) -> io::Result<[OwnedFile; N]> {
         let mut files = Vec::with_capacity(N);
-        let mut refused = Vec::new();
+        let mut refused: Vec<UnsafeFolder> = Vec::new();
         for path in paths {
             let (path, name) = split_file_path(path)?;
             let folder = open_or_make_folder(path, FOLDER_MODE, owner)?;
@@ -54,6 +55,9 @@ impl OwnedFile {
         }
         let mut own_folders = Vec::with_capacity(own.len());
         for (path, mode) in own {
+            if refused.iter().any(|folder| path.starts_with(&folder.path)) {
+                continue;
+            }
             let folder = open_or_make_folder(path, *mode, owner)?;
             refused.extend(refusal(path, access_to(&folder, owner.0)?.causes(owner.0)));
             own_folders.push((folder, *mode));

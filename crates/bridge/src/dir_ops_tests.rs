@@ -109,6 +109,31 @@ fn holes_own_folder_gets_its_mode_and_is_made_if_missing() {
     }
 }
 
+#[skuld::test]
+fn nothing_is_opened_or_made_under_a_refused_folder() {
+    for planted in [false, true] {
+        let tmp = tempfile::tempdir().unwrap();
+        let system = folder_with_mode(tmp.path(), 0o755);
+        let parent = tmp.path().join("hole");
+        fs::create_dir(&parent).unwrap();
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o777)).unwrap();
+        let child = parent.join("state");
+        if planted {
+            fs::write(&child, "not a folder").unwrap();
+        }
+
+        let own = [(parent.clone(), 0o755), (child.clone(), 0o700)];
+        let refusal = refused(OwnedFile::open([&system.join(NAME)], &own, me()));
+
+        let expected = UnsafeFolder {
+            path: parent,
+            causes: vec![Cause::Mode { mode: 0o777 }],
+        };
+        assert_eq!(refusal, UnsafeFolders(vec![expected]));
+        assert_eq!(child.exists(), planted);
+    }
+}
+
 /// The commands are run as they are given, without the `sudo`: after them the folders are written in.
 #[skuld::test]
 fn every_cause_of_every_folder_is_reported_at_once_and_the_commands_given_fix_them() {
