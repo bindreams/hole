@@ -867,6 +867,28 @@ fn coalesce_keeps_groups_of_different_tun_descriptors_apart() {
     assert_eq!(merged, vec![migrated, fresh]);
 }
 
+/// A close-on-exec utun took its splits with it, so a group keeps only its bypass; a migrated group keeps its splits.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn coalesce_drops_a_close_on_exec_split() {
+    let server_ip = IpAddr::V4(Ipv4Addr::new(9, 9, 9, 9));
+    let close_on_exec = |installed| StaleRecord {
+        tun_descriptor: TunDescriptor::CloseOnExec,
+        ..group(server_ip, installed)
+    };
+    let mixed = vec![V4_LOW, a_split_no_install_here_plans(), RouteId::ServerBypass];
+
+    let merged = coalesce(vec![close_on_exec(mixed.clone())]);
+    assert_eq!(merged.len(), 1, "{merged:?}");
+    assert_eq!(merged[0].installed, vec![RouteId::ServerBypass]);
+
+    let split_only = coalesce(vec![close_on_exec(vec![V4_LOW, a_split_no_install_here_plans()])]);
+    assert!(split_only.is_empty(), "{split_only:?}");
+
+    let migrated = group(server_ip, mixed);
+    assert_eq!(coalesce(vec![migrated.clone()]), vec![migrated]);
+}
+
 /// Pin `installed`'s and `tun_descriptor`'s wire form: a newer binary must read
 /// them back from an older run's leftover file, so changing either's serialized
 /// shape is a schema break needing a version bump and a migration arm.

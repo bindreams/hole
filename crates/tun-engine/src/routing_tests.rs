@@ -2637,6 +2637,278 @@ fn recover_keeps_the_file_when_only_the_stale_group_fails_to_confirm_gone() {
     );
 }
 
+// Splits of a close-on-exec run =======================================================================================
+//
+// A split goes through the TUN, so it leaves the table when the TUN's last descriptor closes. On macOS a close-on-exec
+// utun's last descriptor is the bridge's own, so recovery and the sweep delete only the bypass of such a run. A record
+// migrated from schema 5 may have had its utun held by a child, so its splits are deleted as before.
+
+/// A record of `planned_routes` for `server_ip`, as a bridge whose TUN descriptor was `tun` writes it.
+fn planned_record(server_ip: IpAddr, tun: state::TunDescriptor) -> RouteState {
+    RouteState {
+        server_ip,
+        tun_descriptor: tun,
+        ..session_state(planned_routes(server_ip))
+    }
+}
+
+/// Each split of this platform is deleted once, and the bypass of `server` once.
+#[skuld::test]
+fn a_record_migrated_from_schema_5_keeps_its_split_deletes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let [first, second] = [split_prefixes()[0], split_prefixes()[1]];
+    let v5 = format!(
+        r#"{{"version": 5, "tun_name": "hole-tun", "server_ip": "203.0.113.42", "interface_name": "en0",
+            "original_gateway": "203.0.113.1", "route_form": "via",
+            "installed": ["server-bypass", {{"split": "{first}"}}, {{"split": "{second}"}}], "stale": []}}"#
+    );
+    std::fs::write(tmp.path().join(STATE_FILE_NAME), v5).unwrap();
+
+    let log = recover_capturing(tmp.path());
+
+    let splits = commands_in_phase(&log, BestEffortPhase::RecoverSplit);
+    assert_eq!(splits.len(), 2, "{log:?}");
+    for prefix in [first, second] {
+        assert!(
+            splits.iter().any(|argv| names_prefix(argv, prefix)),
+            "no delete of {prefix}: {log:?}"
+        );
+    }
+    let bypass = commands_in_phase(&log, BestEffortPhase::RecoverBypass);
+    assert_eq!(bypass.len(), 1, "{log:?}");
+    assert!(mentions_addr(&bypass, "203.0.113.42"), "{bypass:?}");
+    assert!(!tmp.path().join(STATE_FILE_NAME).exists(), "nothing is left recorded");
+}
+
+/// A wintun adapter's routes do not leave with the bridge's handle, so Windows deletes them whatever the record says.
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn windows_recovery_deletes_the_splits_of_a_close_on_exec_record() {
+    let tmp = tempfile::tempdir().unwrap();
+    save_record(
+        tmp.path(),
+        &planned_record(ipv4_server(), state::TunDescriptor::CloseOnExec),
+        None,
+    )
+    .unwrap();
+
+    let log = recover_capturing(tmp.path());
+
+    let splits = commands_in_phase(&log, BestEffortPhase::RecoverSplit);
+    assert_eq!(splits.len(), split_prefixes().len(), "{log:?}");
+    for &prefix in split_prefixes() {
+        assert!(
+            splits.iter().any(|argv| names_prefix(argv, prefix)),
+            "no delete of {prefix}: {log:?}"
+        );
+    }
+    let bypass = commands_in_phase(&log, BestEffortPhase::RecoverBypass);
+    assert_eq!(bypass.len(), 1, "{log:?}");
+    assert!(mentions_addr(&bypass, "1.2.3.4"), "{bypass:?}");
+    assert!(!tmp.path().join(STATE_FILE_NAME).exists(), "nothing is left recorded");
+}
+
+#[cfg(target_os = "macos")]
+mod macos_close_on_exec_recovery {
+    use super::*;
+
+    /// `true` when `argv` names a prefix any release splits off, on either platform.
+    fn names_a_split(argv: &[String]) -> bool {
+        split::HALVES
+            .into_iter()
+            .chain(split::SUB_RANGES)
+            .any(|prefix| names_prefix(argv, prefix))
+    }
+
+    /// A group carried forward from a close-on-exec run to `server_ip` on `utun9`.
+    fn close_on_exec_group(server_ip: &str, installed: Vec<RouteId>) -> state::StaleRecord {
+        state::StaleRecord {
+            tun_name: "utun9".into(),
+            server_ip: server_ip.parse().unwrap(),
+            interface_name: "en1".into(),
+            original_gateway: Some("9.9.9.1".parse().unwrap()),
+            route_form: state::RouteForm::Via,
+            tun_descriptor: state::TunDescriptor::CloseOnExec,
+            installed,
+        }
+    }
+
+    /// Recovery over `dir`'s record with every command failing to confirm.
+    fn recover_failing(dir: &Path) {
+        recover_routes_with(
+            dir,
+            None,
+            Some("hole-tun"),
+            |_, _, _| Err(CommandFailure::Exit(1)),
+            |_, _| {},
+            || failclosed::lockdown_state::Intent::Off,
+            || CoverPresence::Absent,
+            |_lock, _, _| {},
+        );
+    }
+
+    #[skuld::test]
+    fn macos_recovery_of_a_close_on_exec_record_deletes_the_bypass_and_no_split() {
+        let tmp = tempfile::tempdir().unwrap();
+        let record = RouteState {
+            stale: vec![close_on_exec_group("9.9.9.9", vec![V4_LOW, RouteId::ServerBypass])],
+            ..planned_record(ipv4_server(), state::TunDescriptor::CloseOnExec)
+        };
+        save_record(tmp.path(), &record, None).unwrap();
+
+        let log = recover_capturing(tmp.path());
+
+        assert!(
+            commands_in_phase(&log, BestEffortPhase::RecoverSplit).is_empty(),
+            "{log:?}"
+        );
+        assert!(!log.iter().any(|(_, argv)| names_a_split(argv)), "{log:?}");
+        let bypass = commands_in_phase(&log, BestEffortPhase::RecoverBypass);
+        for server in ["1.2.3.4", "9.9.9.9"] {
+            let deletes = bypass
+                .iter()
+                .filter(|argv| mentions_addr(std::slice::from_ref(*argv), server))
+                .count();
+            assert_eq!(deletes, 1, "bypass deletes of {server}: {log:?}");
+        }
+        assert!(!tmp.path().join(STATE_FILE_NAME).exists(), "nothing is left recorded");
+
+        let again = recover_capturing(tmp.path());
+        assert!(again.is_empty(), "{again:?}");
+    }
+
+    #[skuld::test]
+    fn macos_recovery_whose_bypass_delete_fails_keeps_only_the_bypass() {
+        let tmp = tempfile::tempdir().unwrap();
+        save_record(
+            tmp.path(),
+            &planned_record(ipv4_server(), state::TunDescriptor::CloseOnExec),
+            None,
+        )
+        .unwrap();
+
+        recover_failing(tmp.path());
+
+        let kept = load_record(tmp.path()).expect("the unconfirmed bypass keeps the record");
+        assert_eq!(kept.installed, vec![RouteId::ServerBypass]);
+        assert!(kept.stale.is_empty(), "{:?}", kept.stale);
+
+        let log = recover_capturing(tmp.path());
+        assert_eq!(log.len(), 1, "{log:?}");
+        let bypass = commands_in_phase(&log, BestEffortPhase::RecoverBypass);
+        assert!(mentions_addr(&bypass, "1.2.3.4"), "{log:?}");
+        assert!(!tmp.path().join(STATE_FILE_NAME).exists(), "nothing is left recorded");
+    }
+
+    #[skuld::test]
+    fn macos_recovery_of_a_split_only_record_runs_nothing_and_clears_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+        let mut record = planned_record(loopback, state::TunDescriptor::CloseOnExec);
+        record.installed.push(a_split_no_install_here_plans());
+        save_record(tmp.path(), &record, None).unwrap();
+
+        let log = recover_capturing(tmp.path());
+
+        assert!(log.is_empty(), "{log:?}");
+        assert!(!tmp.path().join(STATE_FILE_NAME).exists(), "nothing is left recorded");
+    }
+
+    /// The record a close-on-exec run to `9.9.9.9` left, carrying an older group to `5.5.5.5`, saved in `dir`, and the
+    /// template of the install about to sweep it.
+    fn close_on_exec_leftovers(dir: &Path) -> RouteState {
+        let leftover = RouteState {
+            tun_name: "utun9".into(),
+            server_ip: "9.9.9.9".parse().unwrap(),
+            tun_descriptor: state::TunDescriptor::CloseOnExec,
+            installed: vec![V4_LOW, V6_HIGH, RouteId::ServerBypass],
+            stale: vec![close_on_exec_group(
+                "5.5.5.5",
+                vec![RouteId::Split(split::SUB_RANGES[0]), RouteId::ServerBypass],
+            )],
+            ..session_state(Vec::new())
+        };
+        save_record(dir, &leftover, None).unwrap();
+        RouteState {
+            tun_name: "utun3".into(),
+            tun_descriptor: state::TunDescriptor::CloseOnExec,
+            ..session_state(Vec::new())
+        }
+    }
+
+    #[skuld::test]
+    fn macos_sweep_of_close_on_exec_leftovers_deletes_the_bypass_and_no_split() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut persisted = close_on_exec_leftovers(tmp.path());
+
+        let attempted: RefCell<Vec<Vec<String>>> = RefCell::new(Vec::new());
+        sweep_leftover_before_install(&state::file(tmp.path()), None, &mut persisted, |tool, argv, _| {
+            attempted.borrow_mut().push(argv_of(tool, argv));
+            Err(CommandFailure::Exit(1))
+        })
+        .unwrap();
+
+        let attempted = attempted.into_inner();
+        assert!(!attempted.iter().any(|argv| names_a_split(argv)), "{attempted:?}");
+        let on_disk = load_record(tmp.path()).expect("the unconfirmed bypasses keep the record");
+        for stale in [&persisted.stale, &on_disk.stale] {
+            assert_eq!(stale.len(), 2, "{stale:?}");
+            assert!(
+                stale.iter().all(|g| g.installed == [RouteId::ServerBypass]),
+                "{stale:?}"
+            );
+        }
+
+        let confirmed = tempfile::tempdir().unwrap();
+        let mut persisted = close_on_exec_leftovers(confirmed.path());
+        sweep_leftover_before_install(&state::file(confirmed.path()), None, &mut persisted, |_, _, _| Ok(())).unwrap();
+        assert!(persisted.stale.is_empty(), "{:?}", persisted.stale);
+    }
+
+    /// A migrated group and a close-on-exec one that share every other identity field stay apart, so only the
+    /// migrated group's splits are deleted.
+    #[skuld::test]
+    fn macos_recovery_deletes_only_the_migrated_groups_splits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let record = RouteState {
+            tun_descriptor: state::TunDescriptor::CloseOnExec,
+            stale: vec![state::StaleRecord {
+                tun_name: "hole-tun".into(),
+                server_ip: ipv4_server(),
+                interface_name: "en0".into(),
+                original_gateway: Some(ipv4_gateway()),
+                route_form: state::RouteForm::Via,
+                tun_descriptor: state::TunDescriptor::MaybeInherited,
+                installed: vec![V4_LOW, V6_LOW],
+            }],
+            ..session_state(vec![V4_LOW, RouteId::ServerBypass])
+        };
+        save_record(tmp.path(), &record, None).unwrap();
+
+        // With nothing confirmed, the record shows whose split is still owed a delete.
+        recover_failing(tmp.path());
+        let kept = load_record(tmp.path()).expect("nothing confirmed, so the record stays");
+        assert_eq!(kept.installed, vec![RouteId::ServerBypass]);
+        assert_eq!(kept.stale.len(), 1, "{:?}", kept.stale);
+        assert_eq!(kept.stale[0].installed, vec![V4_LOW, V6_LOW]);
+
+        let log = recover_capturing(tmp.path());
+
+        let splits = commands_in_phase(&log, BestEffortPhase::RecoverSplit);
+        for half in ["0.0.0.0/1", "::/1"] {
+            let deletes = splits.iter().filter(|argv| argv.iter().any(|a| a == half)).count();
+            assert_eq!(deletes, 1, "deletes of {half}: {log:?}");
+        }
+        assert_eq!(splits.len(), 2, "{log:?}");
+        assert_eq!(
+            commands_in_phase(&log, BestEffortPhase::RecoverBypass).len(),
+            1,
+            "{log:?}"
+        );
+        assert!(!tmp.path().join(STATE_FILE_NAME).exists(), "nothing is left recorded");
+    }
+}
+
 // Per-command checkpoint producer =====================================================================================
 //
 // The tests above validate the CONSUMER half: handed a finished `installed`
