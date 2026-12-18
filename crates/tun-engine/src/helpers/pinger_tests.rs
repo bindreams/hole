@@ -448,13 +448,12 @@ fn a_closed_table_takes_no_query_and_ends_those_it_held() {
     let query = echo(DST_V4, 0x1234, 7, b"ping");
     let mut held = in_flight.register(&query).unwrap();
 
-    in_flight.close(PingerError::Cancelled);
-    in_flight.close(PingerError::ReaderStopped);
+    in_flight.close(CloseReason::Cancelled);
+    in_flight.close(CloseReason::ReaderStopped);
 
     assert_eq!(answer(&mut held.answer), Err(TryRecvError::Closed));
-    assert_eq!(
-        in_flight.register(&query).err(),
-        Some(PingerError::Cancelled),
+    assert!(
+        matches!(in_flight.register(&query), Err(PingerError::Cancelled)),
         "the first reason to close stands"
     );
 }
@@ -562,9 +561,12 @@ fn as_raw_datagram(v6: bool, message: &[u8]) -> Vec<u8> {
     datagram
 }
 
-/// The pinger's reason inside `error`.
-fn reason(error: &io::Error) -> Option<PingerError> {
-    PingerError::of(error)
+/// The OS error a failed open or send carries; panics on any other failure.
+fn os_error(error: PingerError) -> io::Error {
+    match error {
+        PingerError::Io(error) => error,
+        other => panic!("expected the OS's error, got {other:?}"),
+    }
 }
 
 fn current_thread() -> tokio::runtime::Runtime {
@@ -593,12 +595,13 @@ fn a_failed_send_ends_only_its_own_query() {
             answer: held.answer,
         };
 
-        let failed = pinger
-            .send(&echo(DST_V6, 1, 2, b"fails"))
-            .err()
-            .expect("HARNESS: the send must fail");
+        let failed = os_error(
+            pinger
+                .send(&echo(DST_V6, 1, 2, b"fails"))
+                .err()
+                .expect("HARNESS: the send must fail"),
+        );
         assert_ne!(failed.kind(), io::ErrorKind::WouldBlock, "HARNESS: not a full buffer");
-        assert_eq!(reason(&failed), None, "the OS's error, returned as it is");
 
         {
             let in_flight = lock(&raw.in_flight);
@@ -647,12 +650,19 @@ fn a_dont_fragment_query_is_answered_as_too_big_only_by_an_mtu_below_its_datagra
         for mtu in [size, size + 1000] {
             let error = answer_unsent(too_big(), &query, || Ok(mtu))
                 .expect_err("an MTU that holds the datagram does not explain the refusal");
-            assert_eq!(error.raw_os_error(), Some(platform::EMSGSIZE), "{dst}, MTU {mtu}");
+            assert_eq!(
+                os_error(error).raw_os_error(),
+                Some(platform::EMSGSIZE),
+                "{dst}, MTU {mtu}"
+            );
         }
 
-        let unreadable = answer_unsent(too_big(), &query, || Err(io::Error::other("no path entry")))
+        let unreadable = answer_unsent(too_big(), &query, || Err(MtuReadError::NoRoute))
             .expect_err("a failure to read the MTU is returned");
-        assert_eq!(unreadable.kind(), io::ErrorKind::Other, "{dst}");
+        assert!(
+            matches!(unreadable, PingerError::MtuUnreadable(MtuReadError::NoRoute)),
+            "{dst}: {unreadable:?}"
+        );
     }
 }
 
@@ -666,7 +676,7 @@ fn a_fragmentable_querys_emsgsize_is_returned_and_a_full_buffer_is_silence() {
             panic!("the MTU is read only for a Don't Fragment query")
         })
         .expect_err("a fragmentable query's EMSGSIZE is returned");
-        assert_eq!(refused.raw_os_error(), Some(platform::EMSGSIZE), "{dst}");
+        assert_eq!(os_error(refused).raw_os_error(), Some(platform::EMSGSIZE), "{dst}");
 
         for dont_fragment in [false, true] {
             let query = IcmpQuery {
@@ -720,7 +730,7 @@ fn a_query_registers_on_an_open_socket_and_never_on_a_closed_one() {
         assert!(Arc::ptr_eq(&on, &open));
 
         // The reader closed the table before the query reached it.
-        lock(&open.in_flight).close(PingerError::ReaderStopped);
+        lock(&open.in_flight).close(CloseReason::ReaderStopped);
         let reopened = stand_in(false, 0, CancellationToken::new());
         let (on, registration) = register_in(&mut slot, &echo(DST_V4, 1, 2, b"b"), || Ok(reopened.clone()))
             .expect("a closed table must be replaced, not fail the query");
@@ -746,7 +756,7 @@ fn cancellation_ends_a_query_as_cancelled() {
         cancel.cancel();
 
         let ended = held.answer().await.expect_err("the held query must end");
-        assert_eq!(reason(&ended), Some(PingerError::Cancelled), "in flight");
+        assert!(matches!(ended, PingerError::Cancelled), "in flight: {ended:?}");
         reader.await.expect("the reader stops");
 
         let pinger = BypassPinger::new(ANY_UPSTREAM, cancel.clone());
@@ -754,7 +764,7 @@ fn cancellation_ends_a_query_as_cancelled() {
             .send(&echo(DST_V4, 1, 2, b"late"))
             .err()
             .expect("a query after cancellation must be refused");
-        assert_eq!(reason(&refused), Some(PingerError::Cancelled), "after");
+        assert!(matches!(refused, PingerError::Cancelled), "after: {refused:?}");
     });
 }
 
@@ -923,13 +933,25 @@ fn only_a_cancelled_pinger_ends_a_query_by_shutting_down() {
     assert!(!PingerError::NoCorrelation.is_shutdown());
     assert!(!PingerError::IdentifiersExhausted.is_shutdown());
     assert!(!PingerError::ReaderStopped.is_shutdown());
+    assert!(!PingerError::Io(io::ErrorKind::PermissionDenied.into()).is_shutdown());
+    assert!(!PingerError::MtuUnreadable(MtuReadError::NoRoute).is_shutdown());
 }
 
+/// A log line renders the failure with its `source()` chain, so each cause must be in it.
 #[skuld::test]
-fn the_pingers_reason_is_read_back_out_of_its_io_error() {
-    assert_eq!(
-        PingerError::of(&io::Error::other(PingerError::Cancelled)),
-        Some(PingerError::Cancelled)
-    );
-    assert_eq!(PingerError::of(&io::Error::from(io::ErrorKind::PermissionDenied)), None);
+fn a_failure_chains_its_cause() {
+    use std::error::Error;
+
+    let denied = || io::Error::from(io::ErrorKind::PermissionDenied);
+    let cause = |error: &dyn Error| error.source().expect("a cause").to_string();
+
+    assert_eq!(cause(&PingerError::Io(denied())), denied().to_string());
+
+    let unreadable = PingerError::MtuUnreadable(denied().into());
+    assert_eq!(cause(&unreadable), MtuReadError::Io(denied()).to_string());
+    assert_eq!(cause(unreadable.source().unwrap()), denied().to_string());
+
+    let no_route = || GatewayError::NoDefaultRoute;
+    let unreadable = PingerError::MtuUnreadable(MtuReadError::Route(no_route()));
+    assert_eq!(cause(unreadable.source().unwrap()), no_route().to_string());
 }

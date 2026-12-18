@@ -109,7 +109,7 @@ struct FakePinger {
 
 #[async_trait]
 impl Pinger for FakePinger {
-    async fn forward(&self, query: &IcmpQuery) -> io::Result<IcmpAnswer> {
+    async fn forward(&self, query: &IcmpQuery) -> Result<IcmpAnswer, PingerError> {
         let _ = self.asked.send(query.clone());
         match self
             .answer
@@ -117,7 +117,7 @@ impl Pinger for FakePinger {
             .expect("the pinger was asked a query the test stated no answer for")
         {
             Ok(answer) => Ok(answer),
-            Err(kind) => Err(io::Error::from(kind)),
+            Err(kind) => Err(PingerError::Io(kind.into())),
         }
     }
 }
@@ -752,7 +752,7 @@ async fn a_pinger_failure_is_answered_with_silence_and_recorded() {
         vec![Dropped::BypassIcmpFailed {
             rule_index: Some(0),
             dst,
-            error: io::ErrorKind::PermissionDenied,
+            error: format!("{:?}", PingerError::Io(io::ErrorKind::PermissionDenied.into())),
         }]
     );
 }

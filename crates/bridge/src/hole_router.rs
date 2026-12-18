@@ -54,7 +54,7 @@ use std::sync::Arc;
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use tun_engine::helpers::BypassPinger;
+use tun_engine::helpers::{BypassPinger, PingerError};
 use tun_engine::{IcmpAnswer, IcmpQuery, IcmpRoute, Router, TcpFlow, TcpMeta, UdpFlow, UdpMeta};
 
 use crate::drop_sink::{DropSink, LoggingDropSink};
@@ -81,12 +81,12 @@ const PEEK_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
 /// Carries a Bypass ICMP query out of the upstream interface and returns the remote's answer.
 #[async_trait]
 pub(crate) trait Pinger: Send + Sync {
-    async fn forward(&self, query: &IcmpQuery) -> io::Result<IcmpAnswer>;
+    async fn forward(&self, query: &IcmpQuery) -> Result<IcmpAnswer, PingerError>;
 }
 
 #[async_trait]
 impl Pinger for BypassPinger {
-    async fn forward(&self, query: &IcmpQuery) -> io::Result<IcmpAnswer> {
+    async fn forward(&self, query: &IcmpQuery) -> Result<IcmpAnswer, PingerError> {
         BypassPinger::forward(self, query).await
     }
 }

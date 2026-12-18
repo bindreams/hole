@@ -516,14 +516,13 @@ async fn bypass_icmp_failures_log_once_per_window_per_destination() {
     tokio::time::pause();
     let (log, _guard) = capture(LevelFilter::WARN);
     let drops = LoggingDropSink::new();
-    let stopped = || io::Error::other(PingerError::ReaderStopped);
 
     for _ in 0..8 {
-        drops.bypass_icmp_failed(Some(3), ip("198.51.100.7"), &stopped());
+        drops.bypass_icmp_failed(Some(3), ip("198.51.100.7"), &PingerError::ReaderStopped);
     }
-    drops.bypass_icmp_failed(Some(3), ip("198.51.100.8"), &stopped());
+    drops.bypass_icmp_failed(Some(3), ip("198.51.100.8"), &PingerError::ReaderStopped);
     tokio::time::advance(SUPPRESS_DURATION).await;
-    drops.bypass_icmp_failed(Some(3), ip("198.51.100.7"), &stopped());
+    drops.bypass_icmp_failed(Some(3), ip("198.51.100.7"), &PingerError::ReaderStopped);
 
     let log = log.snapshot_string();
     assert_eq!(
@@ -548,16 +547,12 @@ fn a_query_ended_by_the_pingers_shutdown_logs_at_debug_and_a_failure_at_warn() {
     let (log, _guard) = capture(LevelFilter::DEBUG);
     let drops = LoggingDropSink::new();
 
-    drops.bypass_icmp_failed(Some(0), ip("198.51.100.1"), &io::Error::other(PingerError::Cancelled));
-    drops.bypass_icmp_failed(
-        Some(0),
-        ip("198.51.100.2"),
-        &io::Error::other(PingerError::ReaderStopped),
-    );
+    drops.bypass_icmp_failed(Some(0), ip("198.51.100.1"), &PingerError::Cancelled);
+    drops.bypass_icmp_failed(Some(0), ip("198.51.100.2"), &PingerError::ReaderStopped);
     drops.bypass_icmp_failed(
         Some(0),
         ip("198.51.100.3"),
-        &io::Error::from(io::ErrorKind::PermissionDenied),
+        &PingerError::Io(io::ErrorKind::PermissionDenied.into()),
     );
 
     let text = log.snapshot_string();
@@ -578,6 +573,11 @@ fn a_query_ended_by_the_pingers_shutdown_logs_at_debug_and_a_failure_at_warn() {
     assert_eq!(level_of("198.51.100.1"), "debug", "shutdown is teardown, not a failure");
     assert_eq!(level_of("198.51.100.2"), "warn");
     assert_eq!(level_of("198.51.100.3"), "warn", "an OS error is a failure");
+    let denied = io::Error::from(io::ErrorKind::PermissionDenied).to_string();
+    assert!(
+        text.contains(&denied),
+        "the line renders the OS error behind the failure:\n{text}"
+    );
 }
 
 /// Whether a pinger failure is its shutdown is decided by `PingerError::is_shutdown`, never by a bridge site matching
@@ -588,7 +588,7 @@ fn pinger_error_policy_lives_on_the_type_not_at_call_sites() {
         std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/drop_sink/logging.rs"))
             .expect("failed to read drop_sink/logging.rs");
     assert!(
-        logging.contains("PingerError::is_shutdown"),
+        logging.contains("error.is_shutdown()"),
         "the drop sink no longer asks `PingerError::is_shutdown` how to log a pinger failure"
     );
 

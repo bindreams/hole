@@ -7,7 +7,6 @@
 //! family covers the bypass-unreachable `warn!`, which describes the upstream
 //! interface rather than any one flow.
 
-use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
@@ -103,13 +102,13 @@ impl DropSink for LoggingDropSink {
         }
     }
 
-    fn bypass_icmp_failed(&self, rule_index: Option<u32>, dst: IpAddr, error: &io::Error) {
+    fn bypass_icmp_failed(&self, rule_index: Option<u32>, dst: IpAddr, error: &PingerError) {
         let should_log = self.block_log.lock().unwrap().should_log(rule_index, dst);
         if !should_log {
             return;
         }
         let error_ref = error as &dyn std::error::Error;
-        if PingerError::of(error).is_some_and(PingerError::is_shutdown) {
+        if error.is_shutdown() {
             debug!(%dst, error = error_ref, "bypass ICMP query ended: the pinger is stopping");
         } else {
             warn!(%dst, error = error_ref, "bypass ICMP query failed");

@@ -14,7 +14,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::engine::parse::ipv6_chain_of_prefix;
 use crate::engine::{Correlation, IcmpAnswer, IcmpQuery, QueryKind, Refusal, RemoteError};
-use crate::gateway::BypassUpstream;
+use crate::gateway::{BypassUpstream, GatewayError};
 use crate::net::{bind_to_interface_v4, bind_to_interface_v6};
 
 #[cfg(target_os = "macos")]
@@ -27,8 +27,8 @@ mod platform;
 /// How long [`BypassPinger::forward`] waits for the remote's answer before answering [`IcmpAnswer::Silence`].
 pub const QUERY_FAILURE_BOUND: Duration = Duration::from_secs(30);
 
-/// Why [`BypassPinger::forward`] failed, carried inside its [`io::Error`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+/// Why [`BypassPinger::forward`] failed.
+#[derive(Debug, thiserror::Error)]
 pub enum PingerError {
     #[error("the query's message is cut short of its correlation")]
     NoCorrelation,
@@ -38,21 +38,42 @@ pub enum PingerError {
     ReaderStopped,
     #[error("the pinger's cancel token has fired")]
     Cancelled,
+    #[error("the raw ICMP socket could not be opened or sent on")]
+    Io(#[source] io::Error),
+    /// The kernel refused a Don't Fragment query as too large, and the MTU to answer it with could not be read.
+    #[error("the MTU the kernel enforces for the destination could not be read")]
+    MtuUnreadable(#[source] MtuReadError),
+}
+
+/// Why the MTU the kernel enforces for a destination could not be read.
+#[derive(Debug, thiserror::Error)]
+pub enum MtuReadError {
+    #[error("the route to the destination could not be looked up")]
+    Route(#[source] GatewayError),
+    #[error("no route reaches the destination on the interface")]
+    NoRoute,
+    #[error("the interface or path MTU could not be read")]
+    Io(#[from] io::Error),
 }
 
 impl PingerError {
-    /// The pinger's reason inside `error`, an error from [`BypassPinger::forward`]; `None` for an OS error.
-    pub fn of(error: &io::Error) -> Option<PingerError> {
-        error.get_ref()?.downcast_ref::<PingerError>().copied()
+    /// The failure of a query on a table closed for `reason`.
+    fn closed_by(reason: CloseReason) -> PingerError {
+        match reason {
+            CloseReason::ReaderStopped => PingerError::ReaderStopped,
+            CloseReason::Cancelled => PingerError::Cancelled,
+        }
     }
 
     /// Whether the query ended because the pinger is shutting down rather than because something failed.
-    pub fn is_shutdown(self) -> bool {
+    pub fn is_shutdown(&self) -> bool {
         match self {
             PingerError::NoCorrelation => false,
             PingerError::IdentifiersExhausted => false,
             PingerError::ReaderStopped => false,
             PingerError::Cancelled => true,
+            PingerError::Io(_) => false,
+            PingerError::MtuUnreadable(_) => false,
         }
     }
 }
@@ -95,7 +116,7 @@ impl BypassPinger {
     /// when the socket stops receiving, and when the cancel token fires ([`PingerError`]).
     ///
     /// Precondition: `upstream` has an interface of `query.dst`'s family. The caller refuses a query it has none for.
-    pub async fn forward(&self, query: &IcmpQuery) -> io::Result<IcmpAnswer> {
+    pub async fn forward(&self, query: &IcmpQuery) -> Result<IcmpAnswer, PingerError> {
         match self.send(query)? {
             SendOutcome::Sent(pending) => pending.answer().await,
             SendOutcome::Answered(answer) => Ok(answer),
@@ -105,9 +126,9 @@ impl BypassPinger {
     /// Sends `query` before returning, and returns the wait for its answer, or the answer when the send settles it:
     /// [`IcmpAnswer::Silence`] if the send buffer is full, [`Refusal::PacketTooBig`] if the query must leave
     /// unfragmented (Don't Fragment) and the kernel refuses it as larger than the MTU it enforces for the destination.
-    pub(crate) fn send(&self, query: &IcmpQuery) -> io::Result<SendOutcome> {
+    pub(crate) fn send(&self, query: &IcmpQuery) -> Result<SendOutcome, PingerError> {
         if self.cancel.is_cancelled() {
-            return Err(io::Error::other(PingerError::Cancelled));
+            return Err(PingerError::Cancelled);
         }
         let v6 = query.dst.is_ipv6();
         let (raw, registration) = register_in(&mut lock(if v6 { &self.v6 } else { &self.v4 }), query, || {
@@ -115,7 +136,8 @@ impl BypassPinger {
                 .upstream
                 .interface_for(query.dst)
                 .expect("the caller refuses a query whose family has no upstream interface");
-            let raw = Arc::new(RawSocket::open(iface_index, v6, self.cancel.child_token())?);
+            let raw = RawSocket::open(iface_index, v6, self.cancel.child_token()).map_err(PingerError::Io)?;
+            let raw = Arc::new(raw);
             tokio::spawn(read(raw.clone()));
             Ok(raw)
         })?;
@@ -138,17 +160,21 @@ impl BypassPinger {
 /// and the MTU `mtu` reads is below the datagram's size. Any other error, an `EMSGSIZE` that `mtu` does not explain
 /// (the path entry may have expired) or that a query which may be fragmented got, and a failure to read the MTU, is
 /// returned. `mtu` is read only for a Don't Fragment `EMSGSIZE`.
-fn answer_unsent(error: io::Error, query: &IcmpQuery, mtu: impl FnOnce() -> io::Result<u32>) -> io::Result<IcmpAnswer> {
+fn answer_unsent(
+    error: io::Error,
+    query: &IcmpQuery,
+    mtu: impl FnOnce() -> Result<u32, MtuReadError>,
+) -> Result<IcmpAnswer, PingerError> {
     if error.kind() == io::ErrorKind::WouldBlock {
         return Ok(IcmpAnswer::Silence);
     }
     if !query.dont_fragment || error.raw_os_error() != Some(platform::EMSGSIZE) {
-        return Err(error);
+        return Err(PingerError::Io(error));
     }
-    let mtu = mtu()?;
+    let mtu = mtu().map_err(PingerError::MtuUnreadable)?;
     let ip_header = if query.dst.is_ipv6() { 40 } else { 20 };
     if u64::from(mtu) >= (ip_header + query.message.len()) as u64 {
-        return Err(error);
+        return Err(PingerError::Io(error));
     }
     Ok(IcmpAnswer::Refused(Refusal::PacketTooBig { mtu }))
 }
@@ -167,18 +193,18 @@ pub(crate) enum SendOutcome {
 fn register_in(
     slot: &mut Option<Arc<RawSocket>>,
     query: &IcmpQuery,
-    open: impl FnOnce() -> io::Result<Arc<RawSocket>>,
-) -> io::Result<(Arc<RawSocket>, Registration)> {
+    open: impl FnOnce() -> Result<Arc<RawSocket>, PingerError>,
+) -> Result<(Arc<RawSocket>, Registration), PingerError> {
     if let Some(raw) = slot.as_ref() {
         let mut in_flight = lock(&raw.in_flight);
         if in_flight.closed.is_none() {
-            let registration = in_flight.register(query).map_err(io::Error::other)?;
+            let registration = in_flight.register(query)?;
             return Ok((raw.clone(), registration));
         }
     }
     let raw = open()?;
     *slot = Some(raw.clone());
-    let registration = lock(&raw.in_flight).register(query).map_err(io::Error::other)?;
+    let registration = lock(&raw.in_flight).register(query)?;
     Ok((raw, registration))
 }
 
@@ -190,14 +216,14 @@ pub(crate) struct Pending {
 }
 
 impl Pending {
-    pub(crate) async fn answer(mut self) -> io::Result<IcmpAnswer> {
+    pub(crate) async fn answer(mut self) -> Result<IcmpAnswer, PingerError> {
         // The external-event exception: the remote may never answer.
         let Ok(answered) = tokio::time::timeout(QUERY_FAILURE_BOUND, &mut self.answer).await else {
             return Ok(IcmpAnswer::Silence);
         };
         answered.map_err(|_| {
             let closed = lock(&self.raw.in_flight).closed;
-            io::Error::other(closed.expect("only closing the table drops an unanswered query's sender"))
+            PingerError::closed_by(closed.expect("only closing the table drops an unanswered query's sender"))
         })
     }
 }
@@ -315,7 +341,7 @@ async fn read(raw: Arc<RawSocket>) {
         let received = tokio::select! {
             // Dropping `async_io` owns no cleanup: a receive either completed inside it or did not start.
             _ = raw.stop.cancelled() => {
-                break PingerError::Cancelled;
+                break CloseReason::Cancelled;
             }
             received = raw.socket.async_io(Interest::READABLE, || raw.arrival.recv(&raw.socket, &mut buf)) => received,
         };
@@ -323,7 +349,7 @@ async fn read(raw: Arc<RawSocket>) {
             Ok(received) => raw.take(&received, &buf),
             Err(error) => {
                 tracing::warn!(%error, v6, "the raw ICMP socket stopped receiving");
-                break PingerError::ReaderStopped;
+                break CloseReason::ReaderStopped;
             }
         }
     };
@@ -379,8 +405,17 @@ struct InFlight {
     v6: bool,
     next_ident: u16,
     entries: HashMap<Tag, Entry>,
-    /// Why the table closed, once it has: its socket stopped receiving, or the pinger was cancelled.
-    closed: Option<PingerError>,
+    /// Why the table closed, once it has.
+    closed: Option<CloseReason>,
+}
+
+/// Why a socket's table takes no more queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseReason {
+    /// The socket stopped receiving.
+    ReaderStopped,
+    /// The pinger was cancelled.
+    Cancelled,
 }
 
 struct Entry {
@@ -417,7 +452,7 @@ impl InFlight {
     /// ICMP checksum is recomputed; the ICMPv6 one is the kernel's to write.
     fn register(&mut self, query: &IcmpQuery) -> Result<Registration, PingerError> {
         if let Some(reason) = self.closed {
-            return Err(reason);
+            return Err(PingerError::closed_by(reason));
         }
         let original = query
             .kind
@@ -540,7 +575,7 @@ impl InFlight {
     }
 
     /// Takes no more queries, and ends those in flight. The first `reason` stands.
-    fn close(&mut self, reason: PingerError) {
+    fn close(&mut self, reason: CloseReason) {
         self.closed.get_or_insert(reason);
         self.entries.clear();
     }

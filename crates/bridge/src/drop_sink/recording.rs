@@ -9,10 +9,10 @@
 //! positive observable, and the completed `route_udp` call is the
 //! happens-after edge that makes the matching negatives sound.
 
-use std::io;
 use std::net::{IpAddr, SocketAddr};
 
 use tokio::sync::mpsc;
+use tun_engine::helpers::PingerError;
 
 use super::DropSink;
 
@@ -45,7 +45,8 @@ pub enum Dropped {
     BypassIcmpFailed {
         rule_index: Option<u32>,
         dst: IpAddr,
-        error: io::ErrorKind,
+        /// The [`PingerError`]'s `Debug` text: the error is neither `Clone` nor `PartialEq`.
+        error: String,
     },
     BypassUnreachable {
         rule_index: Option<u32>,
@@ -103,11 +104,11 @@ impl DropSink for RecordingDropSink {
         let _ = self.records.send(Dropped::IcmpProxyUnavailable { rule_index, dst });
     }
 
-    fn bypass_icmp_failed(&self, rule_index: Option<u32>, dst: IpAddr, error: &io::Error) {
+    fn bypass_icmp_failed(&self, rule_index: Option<u32>, dst: IpAddr, error: &PingerError) {
         let _ = self.records.send(Dropped::BypassIcmpFailed {
             rule_index,
             dst,
-            error: error.kind(),
+            error: format!("{error:?}"),
         });
     }
 

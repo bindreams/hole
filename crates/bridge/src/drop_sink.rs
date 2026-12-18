@@ -25,10 +25,10 @@ pub mod logging;
 #[cfg(test)]
 pub mod recording;
 
-use std::io;
 use std::net::{IpAddr, SocketAddr};
 
 pub use logging::LoggingDropSink;
+use tun_engine::helpers::PingerError;
 
 /// Records why the cascade dropped a flow, and a bypassed ICMP query the
 /// pinger failed to carry. One method per reason, so an explicit rule block,
@@ -54,7 +54,7 @@ pub trait DropSink: Send + Sync {
     fn icmp_proxy_unavailable(&self, rule_index: Option<u32>, dst: IpAddr);
 
     /// `FilterAction::Bypass` on an ICMP query to `dst` that the pinger failed to carry with `error`.
-    fn bypass_icmp_failed(&self, rule_index: Option<u32>, dst: IpAddr, error: &io::Error);
+    fn bypass_icmp_failed(&self, rule_index: Option<u32>, dst: IpAddr, error: &PingerError);
 
     /// `FilterAction::Bypass` to a destination whose address family no
     /// upstream interface reaches. `l4` is `"tcp"` or `"udp"`.
