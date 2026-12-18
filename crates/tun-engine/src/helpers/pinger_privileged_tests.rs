@@ -622,39 +622,26 @@ fn relayed_packet_too_big(_router: IpAddr, _mtu: u32) -> Option<IcmpAnswer> {
 #[cfg(target_os = "macos")]
 async fn kernel_took_in_path_mtu(_src: IpAddr, _dst: IpAddr, _iface_index: u32, _mtu: u32) {}
 
-/// Waits until the kernel's path entry from `src` to `dst` on the interface at `iface_index` holds `mtu`. Windows offers no
-/// notification of a path MTU change, so this re-reads the entry. Windows may never take in the router's error, so
-/// `PATH_ENTRY_FAILURE_BOUND` is the failure bound that says so.
+/// Waits until the kernel's path table holds `mtu` for `dst` from `src` on the interface at `iface_index`. Windows
+/// offers no notification of a path MTU change, so this re-reads the table; `GetIpPathEntry` does not find the entry
+/// the table lists. Windows may never take in the router's error, so `PATH_ENTRY_FAILURE_BOUND` is the failure bound
+/// that says so.
 #[cfg(target_os = "windows")]
 async fn kernel_took_in_path_mtu(src: IpAddr, dst: IpAddr, iface_index: u32, mtu: u32) {
-    use windows::Win32::Foundation::{ERROR_NOT_FOUND, NO_ERROR};
-    use windows::Win32::NetworkManagement::IpHelper::{GetIpPathEntry, MIB_IPPATH_ROW};
-    use windows::Win32::Networking::WinSock::SOCKADDR_INET;
-
     /// The external-event exception: the kernel may never record the router's error.
     const PATH_ENTRY_FAILURE_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+    let wanted = (iface_index, mtu, Some(std::net::SocketAddr::new(src, 0)));
     let started = std::time::Instant::now();
-    let mut last = String::from("never read");
     loop {
+        let entries = path_entries_for(dst);
+        if entries.contains(&wanted) {
+            return;
+        }
         assert!(
             started.elapsed() < PATH_ENTRY_FAILURE_BOUND,
             "[path-mtu] Windows recorded no path MTU {mtu} for {dst} within {PATH_ENTRY_FAILURE_BOUND:?} of a router's \
-             error arriving on this interface (index {iface_index}). Last lookup: {last}. Every path entry for {dst}: {:?}",
-            path_entries_for(dst)
+             error arriving on this interface (index {iface_index}). Every path entry for {dst}: {entries:?}"
         );
-        let mut row = MIB_IPPATH_ROW {
-            Source: SOCKADDR_INET::from(std::net::SocketAddr::new(src, 0)),
-            Destination: SOCKADDR_INET::from(std::net::SocketAddr::new(dst, 0)),
-            InterfaceIndex: iface_index,
-            ..Default::default()
-        };
-        // SAFETY: `row` is a live out-parameter with its lookup keys set.
-        match unsafe { GetIpPathEntry(&mut row) } {
-            NO_ERROR if row.PathMtu == mtu => return,
-            NO_ERROR => last = format!("PathMtu {}", row.PathMtu),
-            ERROR_NOT_FOUND => last = String::from("not found"),
-            other => panic!("HARNESS: GetIpPathEntry({dst}): {other:?}"),
-        }
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 }
