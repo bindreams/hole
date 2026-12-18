@@ -68,7 +68,7 @@ The menu renders the runtime truth, never persisted config:
   connection; or it could not be reached, and the service manager is asked at that moment what state the service is
   in. A service manager that cannot be read names nothing, and the bridge reads as not responding. That question is
   asked after the client lock is released, so other requests do not wait for it, and its answer is committed only if
-  no later exchange has finished meanwhile. A pooled connection the bridge closed while it sat idle (a restart) is no
+  no later exchange has shown anything about the bridge meanwhile. A pooled connection the bridge closed while it sat idle (a restart) is no
   news of the bridge: a request it was never written to goes once over a fresh connection. So does a Status that was
   written to it and got no answer, since the bridge may have closed the connection as the Status went out. No other
   request is sent twice: Start and Stop may have been carried out. The status line, the tooltip and the dashboard

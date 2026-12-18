@@ -2268,3 +2268,30 @@ async fn an_answer_that_arrives_while_the_service_manager_is_asked_is_not_overwr
     );
     assert_eq!(link.cell().snapshot().bridge, BridgeState::Answered { running: true });
 }
+
+#[skuld::test]
+async fn an_exchange_that_shows_nothing_does_not_discard_the_service_managers_answer() {
+    // A Metrics poll that fails while the service manager is asked says nothing about the bridge, so it is no later
+    // sighting: the unreachable answer still commits.
+    let path = test_socket_path("probe-not-superseded");
+    let _ = std::fs::remove_file(&path);
+    let marker_dir = tempfile::tempdir().unwrap();
+    let (link, mut entered, release) = link_with_held_probe(path, marker_dir.path());
+    link.cell().commit(true); // believed Connected before the bridge died
+    let first = link.send(BridgeRequest::Status);
+    let meanwhile = async {
+        entered.recv().await.unwrap();
+        let metrics = link.send(BridgeRequest::Metrics).await;
+        release.send(()).unwrap();
+        metrics
+    };
+    let (first, metrics) = tokio::join!(first, meanwhile);
+    assert!(first.is_err(), "{first:?}");
+    assert!(metrics.is_err(), "{metrics:?}");
+    assert_eq!(
+        link.cell().snapshot().bridge,
+        BridgeState::Unanswered(NoAnswer::Unreachable(ServiceState::Managed(
+            BridgeInstallStatus::Running
+        )))
+    );
+}

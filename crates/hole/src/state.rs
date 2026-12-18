@@ -158,7 +158,7 @@ fn production_driver_liveness() -> DriverLiveness {
 /// All pooled requests flow through `send`, which commits what the exchange showed ([`observe`]) before releasing
 /// the client lock, so commits follow the order the bridge processed the exchanges. The one exception is a bridge
 /// that could not be reached: the service manager is asked after the lock is released, and the answer is committed
-/// only if no later exchange has finished meanwhile.
+/// only if no later exchange has shown anything meanwhile.
 pub struct BridgeLink {
     socket_path: PathBuf,
     /// SERVICE log dir where the privileged bridge writes the update-in-progress
@@ -172,7 +172,7 @@ pub struct BridgeLink {
     /// `production_driver_liveness`; tests inject a stub.
     driver_liveness: DriverLiveness,
     service_status: ServiceStatusProbe,
-    /// How many pooled exchanges have finished; held while one commits.
+    /// How many pooled exchanges have shown something about the bridge; held while one commits.
     exchanges: std::sync::Mutex<u64>,
 }
 
@@ -297,8 +297,10 @@ impl BridgeLink {
         result: &Result<BridgeResponse, ClientError>,
     ) -> Option<Unreached> {
         let mut exchanges = self.exchanges.lock().expect("no commit panics");
+        let observation = observe(kind, result, matches!(decision, CutoverDecision::Mask))?;
+        // Only an exchange that showed something is a later sighting for `finish_unreached`.
         *exchanges += 1;
-        let resolved = match observe(kind, result, matches!(decision, CutoverDecision::Mask))? {
+        let resolved = match observation {
             Observation::Answered { running: true } => Resolved::Running,
             Observation::Answered { running: false } => Resolved::Stopped(Stopped::Answered),
             // A refusal says nothing about the tunnel: no wedge, and the bridge's last report stands.
@@ -319,7 +321,7 @@ impl BridgeLink {
     }
 
     /// Name a bridge that could not be reached by asking the service manager, on a blocking thread (the probe
-    /// spawns processes and waits on them), and commit the answer unless a later exchange has finished meanwhile:
+    /// spawns processes and waits on them), and commit the answer unless a later exchange has shown something meanwhile:
     /// that one saw the bridge more recently.
     async fn finish_unreached(&self, unreached: Unreached) {
         let probe = self.service_status.clone();
