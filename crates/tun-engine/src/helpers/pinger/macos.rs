@@ -18,19 +18,34 @@ pub(super) fn bind_local(socket: &Socket, v6: bool) -> io::Result<()> {
 /// The error a send refused as larger than the interface's MTU fails with.
 pub(super) const EMSGSIZE: i32 = libc::EMSGSIZE;
 
-/// The MTU of the interface at `iface_index`, from its link-layer entry in `getifaddrs`, for either family: `v6` is
-/// unused, and an IPv6 link MTU a router advertisement lowered is not read.
+/// The MTU the kernel enforces for the family on the interface at `iface_index`: its MTU, or for IPv6 its ND link MTU
+/// (`SIOCGIFINFO_IN6`), which a router advertisement may have lowered; the interface's MTU when that reads 0.
 pub(super) fn interface_mtu(iface_index: u32, v6: bool) -> io::Result<u32> {
-    let _ = v6;
+    let link = link_entry(iface_index)?;
+    if !v6 {
+        return Ok(link.mtu);
+    }
+    let nd_mtu = nd_link_mtu(&link.name)?;
+    Ok(if nd_mtu == 0 { link.mtu } else { nd_mtu })
+}
+
+/// An interface's name, as `ioctl` requests take it, and its MTU.
+struct LinkEntry {
+    name: [libc::c_char; libc::IFNAMSIZ],
+    mtu: u32,
+}
+
+/// The link-layer entry `getifaddrs` lists for the interface at `iface_index`.
+fn link_entry(iface_index: u32) -> io::Result<LinkEntry> {
     let mut addrs: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: `addrs` is a live out-parameter; a successful call hands over a list freed below.
     if unsafe { libc::getifaddrs(&mut addrs) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    let mut mtu = None;
+    let mut found = None;
     let mut at = addrs;
     // SAFETY: walks the list `getifaddrs` returned, before freeing it. An `AF_LINK` entry's address is a `sockaddr_dl`
-    // and its data an `if_data`; each field is read unaligned.
+    // and its data an `if_data`; each field is read unaligned, and the name is a NUL-terminated string.
     unsafe {
         while let Some(entry) = at.as_ref() {
             at = entry.ifa_next;
@@ -39,16 +54,57 @@ pub(super) fn interface_mtu(iface_index: u32, v6: bool) -> io::Result<u32> {
                 continue;
             }
             let index = std::ptr::read_unaligned(addr.add(offset_of!(libc::sockaddr_dl, sdl_index)).cast::<u16>());
-            if u32::from(index) == iface_index {
-                mtu = Some(std::ptr::read_unaligned(
-                    data.add(offset_of!(libc::if_data, ifi_mtu)).cast::<u32>(),
-                ));
-                break;
+            if u32::from(index) != iface_index {
+                continue;
             }
+            let mut name = [0; libc::IFNAMSIZ];
+            let bytes = std::ffi::CStr::from_ptr(entry.ifa_name).to_bytes();
+            for (to, from) in name.iter_mut().zip(bytes.iter().take(libc::IFNAMSIZ - 1)) {
+                *to = *from as libc::c_char;
+            }
+            let mtu = std::ptr::read_unaligned(data.add(offset_of!(libc::if_data, ifi_mtu)).cast::<u32>());
+            found = Some(LinkEntry { name, mtu });
+            break;
         }
         libc::freeifaddrs(addrs);
     }
-    mtu.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no link-layer entry names the interface"))
+    found.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no link-layer entry names the interface"))
+}
+
+/// XNU's `struct in6_ondireq` (`bsd/netinet6/nd6.h`), the argument `SIOCGIFINFO_IN6` is encoded with.
+#[repr(C)]
+struct In6Ondireq {
+    ifname: [libc::c_char; libc::IFNAMSIZ],
+    linkmtu: u32,
+    maxmtu: u32,
+    basereachable: u32,
+    reachable: u32,
+    retrans: u32,
+    flags: u32,
+    recalctm: libc::c_int,
+    chlim: u8,
+    receivedra: u8,
+    collision_count: u8,
+}
+
+const _: () = assert!(size_of::<In6Ondireq>() == 48);
+
+/// `_IOWR('i', 76, struct in6_ondireq)` (`bsd/netinet6/in6_var.h`): XNU encodes it with `in6_ondireq`, not the
+/// `in6_ndireq` its name suggests (xnu-12377), and fills `linkmtu` with `IN6_LINKMTU`.
+const SIOCGIFINFO_IN6: libc::c_ulong =
+    0xc000_0000 | ((size_of::<In6Ondireq>() as libc::c_ulong & 0x1fff) << 16) | ((b'i' as libc::c_ulong) << 8) | 76;
+
+/// The IPv6 link MTU XNU sends by on the interface `name`.
+fn nd_link_mtu(name: &[libc::c_char; libc::IFNAMSIZ]) -> io::Result<u32> {
+    let socket = Socket::new(socket2::Domain::IPV6, socket2::Type::DGRAM, None)?;
+    // SAFETY: an all-zero `In6Ondireq` is a valid value of plain integers.
+    let mut request: In6Ondireq = unsafe { std::mem::zeroed() };
+    request.ifname = *name;
+    // SAFETY: `request` is a live `in6_ondireq`, the size the request number encodes.
+    if unsafe { libc::ioctl(socket.as_raw_fd(), SIOCGIFINFO_IN6, &mut request) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(request.linkmtu)
 }
 
 /// XNU's `IPV6_DONTFRAG` (`netinet6/in6.h`), which `libc` does not define for Apple targets.
