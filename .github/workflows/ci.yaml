@@ -331,6 +331,35 @@ jobs:
             --workspace-remap "${{ github.workspace }}" \
             -E 'package(galoshes)'
 
+      # Pin for #1156 (git-for-windows/git#6595): the image's x64 MSYS bash (msys2-runtime 3.6.12) sometimes dies silently
+      # under arm64 emulation, which git reports as exit 0, so git-subrepo "succeeds" having done nothing. Git for
+      # Windows 2.50.1 ships msys2-runtime 3.6.3, which predates the bug. Remove this step, and the PATH block in
+      # `test-tooling`, once the image's Git for Windows ships a runtime with the #6595 fix for arm64.
+      # Not tracked by Renovate: the pin is deliberately old, and a bump would drop the property it exists for.
+      - id: pin-git-for-windows
+        name: Pin Git for Windows 2.50.1 (windows/arm64, #1156)
+        if: ${{ !cancelled() && steps.archive.outcome == 'success' && matrix.os == 'windows' && matrix.arch == 'arm64' }}
+        timeout-minutes: 10
+        shell: bash
+        env:
+          GFW_URL: https://github.com/git-for-windows/git/releases/download/v2.50.1.windows.1/Git-2.50.1-arm64.tar.bz2
+          GFW_SHA256: 1edc852521562483eebcf9fcb016ffe5936a93099088de52fcd9b082d289396c
+        run: |
+          archive=$(cygpath -m "$RUNNER_TEMP/git-for-windows.tar.bz2")
+          dest=$(cygpath -m "$RUNNER_TEMP/git-for-windows")
+          .github/scripts/retry.sh curl -X GET -fsSL -o "$archive" "$GFW_URL"
+          python -I - "$archive" "$dest" "$GFW_SHA256" <<'PY'
+          import hashlib, sys, tarfile
+
+          archive, dest, expected = sys.argv[1:]
+          with open(archive, "rb") as f:
+              actual = hashlib.sha256(f.read()).hexdigest()
+          if actual != expected:
+              sys.exit(f"SHA-256 mismatch for {archive}: expected {expected}, got {actual}")
+          with tarfile.open(archive) as t:
+              t.extractall(dest, filter="tar")
+          PY
+
       # `!windows_console` excludes dev-console's labeled console-corruption
       # test: it panics loudly on a non-interactive console, so it only runs
       # manually from an interactive Windows terminal:
@@ -357,6 +386,12 @@ jobs:
             export SUBREPO_TRACE_DIR="$trace_dir"
             export GIT_TRACE="$trace_dir/git-trace.log"
             export BASH_ENV="$(cygpath -m "$PWD/.github/scripts/subrepo-trace-env.sh")"
+            # Git and the bash that runs git-subrepo both come from the pin (see `pin-git-for-windows`).
+            pin=$(cygpath -u "$RUNNER_TEMP/git-for-windows")
+            [[ -x "$pin/cmd/git.exe" ]] || { echo "::error::the pinned Git for Windows is missing"; exit 1; }
+            export PATH="$pin/clangarm64/bin:$pin/usr/bin:$pin/cmd:$PATH"
+            git --version
+            uname -r
           fi
           cargo nextest run \
             --archive-file ci-artifacts/tests.tar.zst \
