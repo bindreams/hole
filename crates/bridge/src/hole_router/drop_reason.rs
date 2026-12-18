@@ -1,78 +1,88 @@
-//! [`DropReason`]: why the cascade refused a flow or an ICMP query, and what each reason does with it.
+//! Why the cascade refused a flow or an ICMP query, one enum per protocol, and what each reason does with it.
 //!
-//! Every per-reason decision is one exhaustive match here; `hole_router_tests` holds the scan that keeps it so.
+//! Every per-reason decision is one exhaustive match here; `hole_router_tests` holds the scan that keeps it so. Each
+//! reason's `rule_index` is the rule that decided; `None` is the default action.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 
 use tun_engine::Refusal;
 
 use crate::drop_sink::DropSink;
-use crate::filter::engine::L4Proto;
 
-/// A flow or query whose cascade resolved to a drop, tagged with the reason.
+/// Why a TCP flow was dropped.
 #[derive(Debug, Clone, Copy)]
-pub(super) enum DropReason {
-    /// The user's rule explicitly said `Block`.
-    RuleBlock { rule_index: u32 },
-    /// `FilterAction::Proxy` + UDP + the plugin cannot carry UDP.
-    /// Privacy invariant — we refuse to leak UDP to the bypass.
-    UdpProxyUnavailable { rule_index: u32 },
-    /// `FilterAction::Proxy` + an ICMP query, which no plugin carries.
-    /// Refused, never bypassed, for the same reason as `UdpProxyUnavailable`.
-    IcmpProxyUnavailable { rule_index: u32 },
+pub(super) enum TcpDrop {
+    /// `FilterAction::Block`.
+    RuleBlock { rule_index: Option<u32> },
     /// `FilterAction::Bypass` + no upstream interface of the destination's address family.
-    BypassUnreachable { rule_index: u32 },
+    BypassUnreachable { rule_index: Option<u32> },
 }
 
-impl DropReason {
-    /// The refusal an ICMP query dropped for this reason is answered with.
-    pub(super) fn icmp_refusal(self) -> Refusal {
+impl TcpDrop {
+    /// Records this drop of a flow to `dst` on `drops`. `domain` is the sniffed name.
+    pub(super) fn record(self, drops: &dyn DropSink, dst: SocketAddr, domain: Option<&str>) {
         match self {
-            DropReason::RuleBlock { .. } => Refusal::AdministrativelyProhibited,
-            DropReason::IcmpProxyUnavailable { .. } => Refusal::CannotCarry,
-            DropReason::BypassUnreachable { .. } => Refusal::NoRoute,
-            DropReason::UdpProxyUnavailable { .. } => {
-                debug_assert!(false, "UdpProxyUnavailable produced for an ICMP query");
-                Refusal::CannotCarry
+            TcpDrop::RuleBlock { rule_index } => drops.rule_block_tcp(rule_index, dst, domain),
+            TcpDrop::BypassUnreachable { rule_index } => {
+                drops.bypass_unreachable(rule_index, dst, "tcp");
             }
         }
     }
+}
 
-    /// Records this drop of an `l4` flow or query to `dst` on `drops`. `domain` is a TCP flow's sniffed name; `plugin`
-    /// is the proxy's plugin, named in the UDP privacy drop. An ICMP query's `dst` carries port 0.
-    pub(super) fn record(
-        self,
-        drops: &dyn DropSink,
-        dst: SocketAddr,
-        domain: Option<&str>,
-        l4: L4Proto,
-        plugin: Option<&str>,
-    ) {
-        match (self, l4) {
-            (DropReason::RuleBlock { rule_index }, L4Proto::Tcp) => drops.rule_block_tcp(rule_index, dst, domain),
-            (DropReason::RuleBlock { rule_index }, L4Proto::Udp) => drops.rule_block_udp(rule_index, dst),
-            (DropReason::RuleBlock { rule_index }, L4Proto::Icmp) => drops.rule_block_icmp(rule_index, dst.ip()),
-            (DropReason::UdpProxyUnavailable { rule_index }, L4Proto::Udp) => {
-                drops.udp_proxy_unavailable(rule_index, dst, plugin);
+/// Why a UDP flow was dropped.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum UdpDrop {
+    /// `FilterAction::Block`.
+    RuleBlock { rule_index: Option<u32> },
+    /// `FilterAction::Proxy` + a plugin that cannot carry UDP.
+    /// Privacy invariant — we refuse to leak UDP to the bypass.
+    ProxyUnavailable { rule_index: Option<u32> },
+    /// `FilterAction::Bypass` + no upstream interface of the destination's address family.
+    BypassUnreachable { rule_index: Option<u32> },
+}
+
+impl UdpDrop {
+    /// Records this drop of a flow to `dst` on `drops`. `plugin` is the proxy's plugin, named in the privacy drop.
+    pub(super) fn record(self, drops: &dyn DropSink, dst: SocketAddr, plugin: Option<&str>) {
+        match self {
+            UdpDrop::RuleBlock { rule_index } => drops.rule_block_udp(rule_index, dst),
+            UdpDrop::ProxyUnavailable { rule_index } => drops.udp_proxy_unavailable(rule_index, dst, plugin),
+            UdpDrop::BypassUnreachable { rule_index } => {
+                drops.bypass_unreachable(rule_index, dst, "udp");
             }
-            (DropReason::UdpProxyUnavailable { .. }, L4Proto::Tcp) => {
-                debug_assert!(false, "UdpProxyUnavailable produced for a TCP flow");
-            }
-            (DropReason::UdpProxyUnavailable { .. }, L4Proto::Icmp) => {
-                debug_assert!(false, "UdpProxyUnavailable produced for an ICMP query");
-            }
-            (DropReason::IcmpProxyUnavailable { rule_index }, L4Proto::Icmp) => {
-                drops.icmp_proxy_unavailable(rule_index, dst.ip());
-            }
-            (DropReason::IcmpProxyUnavailable { .. }, L4Proto::Tcp) => {
-                debug_assert!(false, "IcmpProxyUnavailable produced for a TCP flow");
-            }
-            (DropReason::IcmpProxyUnavailable { .. }, L4Proto::Udp) => {
-                debug_assert!(false, "IcmpProxyUnavailable produced for a UDP flow");
-            }
-            (DropReason::BypassUnreachable { rule_index }, l4) => {
-                drops.bypass_unreachable(rule_index, dst, l4.label());
-            }
+        }
+    }
+}
+
+/// Why an ICMP query was refused.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum IcmpDrop {
+    /// `FilterAction::Block`.
+    RuleBlock { rule_index: Option<u32> },
+    /// `FilterAction::Proxy`: no plugin carries ICMP.
+    /// Refused, never bypassed, for the same reason as [`UdpDrop::ProxyUnavailable`].
+    ProxyUnavailable { rule_index: Option<u32> },
+    /// `FilterAction::Bypass` + no upstream interface of the destination's address family.
+    BypassUnreachable { rule_index: Option<u32> },
+}
+
+impl IcmpDrop {
+    /// The refusal the query is answered with.
+    pub(super) fn refusal(self) -> Refusal {
+        match self {
+            IcmpDrop::RuleBlock { .. } => Refusal::AdministrativelyProhibited,
+            IcmpDrop::ProxyUnavailable { .. } => Refusal::CannotCarry,
+            IcmpDrop::BypassUnreachable { .. } => Refusal::NoRoute,
+        }
+    }
+
+    /// Records this drop of a query to `dst` on `drops`.
+    pub(super) fn record(self, drops: &dyn DropSink, dst: IpAddr) {
+        match self {
+            IcmpDrop::RuleBlock { rule_index } => drops.rule_block_icmp(rule_index, dst),
+            IcmpDrop::ProxyUnavailable { rule_index } => drops.icmp_proxy_unavailable(rule_index, dst),
+            IcmpDrop::BypassUnreachable { rule_index } => drops.icmp_bypass_unreachable(rule_index, dst),
         }
     }
 }

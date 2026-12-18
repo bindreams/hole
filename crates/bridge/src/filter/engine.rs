@@ -20,17 +20,6 @@ pub enum L4Proto {
     Icmp,
 }
 
-impl L4Proto {
-    /// The protocol's name in drop records and logs.
-    pub fn label(self) -> &'static str {
-        match self {
-            L4Proto::Tcp => "tcp",
-            L4Proto::Udp => "udp",
-            L4Proto::Icmp => "icmp",
-        }
-    }
-}
-
 /// Snapshot of the connection-level info the filter engine sees. The
 /// dispatcher fills this in immediately before calling `decide`.
 #[derive(Debug, Clone)]

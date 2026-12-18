@@ -47,21 +47,24 @@ HTTP `Host` header. UDP is never peeked and always matches on the address. It th
 
 ## The cascade
 
-`HoleRouter::resolve_endpoint` maps the {term}`filter` decision plus the shape of the flow to an endpoint or to a drop.
-It is the only place that does, and it reads top to bottom:
+`HoleRouter` has one resolve per protocol: `resolve_tcp` and `resolve_udp` map the {term}`filter` decision plus the shape
+of the flow to an endpoint or to a drop, and `resolve_icmp` maps it to the pinger or to a drop. They are the only places
+that do. Together they read top to bottom:
 
 | Flow                                                                           | Result                                     |
 | ------------------------------------------------------------------------------ | ------------------------------------------ |
 | UDP to port 53, and a `local_dns` endpoint is present                          | `LocalDnsEndpoint`, whatever the rules say |
-| `Proxy`, UDP, and the proxy endpoint cannot carry UDP                          | drop: `UdpProxyUnavailable`                |
-| `Proxy`, an ICMP query                                                         | drop: `IcmpProxyUnavailable`               |
+| `Proxy`, UDP, and the proxy endpoint cannot carry UDP                          | drop: `UdpDrop::ProxyUnavailable`          |
+| `Proxy`, an ICMP query                                                         | drop: `IcmpDrop::ProxyUnavailable`         |
 | `Proxy`                                                                        | `Socks5Endpoint`                           |
 | `Bypass`, and the bypass endpoint has no interface of the destination's family | drop: `BypassUnreachable`                  |
-| `Bypass`                                                                       | `InterfaceEndpoint`                        |
+| `Bypass`                                                                       | `InterfaceEndpoint`; for ICMP, the pinger  |
 | `Block`                                                                        | drop: `RuleBlock`                          |
 
-A drop is not a dispatch: `resolve_endpoint` returns a drop reason in place of an endpoint, and the router closes the
-flow itself. `DropSink` has one method per reason (the rule block has a TCP, a UDP and an ICMP form), so a test can tell an explicit
+A drop is not a dispatch: the resolve returns a drop reason in place of an endpoint, and the router closes the
+flow itself. The reasons are one enum per protocol, `TcpDrop`, `UdpDrop` and `IcmpDrop`
+({src}`crates/bridge/src/hole_router/drop_reason.rs`), each holding only what that protocol can be dropped for and the
+index of the rule that decided, or none for the default action. `DropSink` has one method per reason (the rule block has a TCP, a UDP and an ICMP form, and the unreachable bypass one for flows and one for ICMP), so a test can tell an explicit
 rule block from a privacy drop from an unreachable destination. Production wires `LoggingDropSink`
 ({src}`crates/bridge/src/drop_sink/logging.rs`), which logs them; tests wire a recording sink, which is what makes the
 invariant below assertable.
@@ -149,7 +152,7 @@ Prohibited reports. A proxied query is an inability: no plugin carries ICMP, so 
 Protocol Unreachable, and in ICMPv6, whose Destination Unreachable has no code for a protocol
 ([RFC 4443, section 3.1](https://www.rfc-editor.org/rfc/rfc4443#section-3.1)), as No Route. A proxied query is never
 sent by the bypass instead, for [the reason UDP is not](#udp-is-dropped-never-bypassed). The answer for each drop reason
-is one match, `DropReason::icmp_refusal` ({src}`crates/bridge/src/hole_router/drop_reason.rs`).
+is one match, `IcmpDrop::refusal` ({src}`crates/bridge/src/hole_router/drop_reason.rs`).
 
 Hole's refusals come from the tunnel's gateway, `10.255.0.2` and `fdf8:f6d5:536e::2` (`TUN_GATEWAY` and
 `TUN_GATEWAY6` in {src}`crates/bridge/src/proxy/config.rs`), which `Dispatcher::new` hands the engine. The gateway is an

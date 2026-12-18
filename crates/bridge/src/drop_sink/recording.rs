@@ -21,36 +21,40 @@ use super::DropSink;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Dropped {
     RuleBlockTcp {
-        rule_index: u32,
+        rule_index: Option<u32>,
         dst: SocketAddr,
         domain: Option<String>,
     },
     RuleBlockUdp {
-        rule_index: u32,
+        rule_index: Option<u32>,
         dst: SocketAddr,
     },
     UdpProxyUnavailable {
-        rule_index: u32,
+        rule_index: Option<u32>,
         dst: SocketAddr,
         plugin: Option<String>,
     },
     RuleBlockIcmp {
-        rule_index: u32,
+        rule_index: Option<u32>,
         dst: IpAddr,
     },
     IcmpProxyUnavailable {
-        rule_index: u32,
+        rule_index: Option<u32>,
         dst: IpAddr,
     },
     BypassIcmpFailed {
-        rule_index: u32,
+        rule_index: Option<u32>,
         dst: IpAddr,
         error: io::ErrorKind,
     },
     BypassUnreachable {
-        rule_index: u32,
+        rule_index: Option<u32>,
         dst: SocketAddr,
         l4: &'static str,
+    },
+    IcmpBypassUnreachable {
+        rule_index: Option<u32>,
+        dst: IpAddr,
     },
 }
 
@@ -69,7 +73,7 @@ impl RecordingDropSink {
 }
 
 impl DropSink for RecordingDropSink {
-    fn rule_block_tcp(&self, rule_index: u32, dst: SocketAddr, domain: Option<&str>) {
+    fn rule_block_tcp(&self, rule_index: Option<u32>, dst: SocketAddr, domain: Option<&str>) {
         // Send errors mean the test dropped its receiver; recording is
         // best-effort from the router's side either way.
         let _ = self.records.send(Dropped::RuleBlockTcp {
@@ -79,11 +83,11 @@ impl DropSink for RecordingDropSink {
         });
     }
 
-    fn rule_block_udp(&self, rule_index: u32, dst: SocketAddr) {
+    fn rule_block_udp(&self, rule_index: Option<u32>, dst: SocketAddr) {
         let _ = self.records.send(Dropped::RuleBlockUdp { rule_index, dst });
     }
 
-    fn udp_proxy_unavailable(&self, rule_index: u32, dst: SocketAddr, plugin: Option<&str>) {
+    fn udp_proxy_unavailable(&self, rule_index: Option<u32>, dst: SocketAddr, plugin: Option<&str>) {
         let _ = self.records.send(Dropped::UdpProxyUnavailable {
             rule_index,
             dst,
@@ -91,15 +95,15 @@ impl DropSink for RecordingDropSink {
         });
     }
 
-    fn rule_block_icmp(&self, rule_index: u32, dst: IpAddr) {
+    fn rule_block_icmp(&self, rule_index: Option<u32>, dst: IpAddr) {
         let _ = self.records.send(Dropped::RuleBlockIcmp { rule_index, dst });
     }
 
-    fn icmp_proxy_unavailable(&self, rule_index: u32, dst: IpAddr) {
+    fn icmp_proxy_unavailable(&self, rule_index: Option<u32>, dst: IpAddr) {
         let _ = self.records.send(Dropped::IcmpProxyUnavailable { rule_index, dst });
     }
 
-    fn bypass_icmp_failed(&self, rule_index: u32, dst: IpAddr, error: &io::Error) {
+    fn bypass_icmp_failed(&self, rule_index: Option<u32>, dst: IpAddr, error: &io::Error) {
         let _ = self.records.send(Dropped::BypassIcmpFailed {
             rule_index,
             dst,
@@ -107,8 +111,12 @@ impl DropSink for RecordingDropSink {
         });
     }
 
-    fn bypass_unreachable(&self, rule_index: u32, dst: SocketAddr, l4: &'static str) {
+    fn bypass_unreachable(&self, rule_index: Option<u32>, dst: SocketAddr, l4: &'static str) {
         let _ = self.records.send(Dropped::BypassUnreachable { rule_index, dst, l4 });
+    }
+
+    fn icmp_bypass_unreachable(&self, rule_index: Option<u32>, dst: IpAddr) {
+        let _ = self.records.send(Dropped::IcmpBypassUnreachable { rule_index, dst });
     }
 }
 

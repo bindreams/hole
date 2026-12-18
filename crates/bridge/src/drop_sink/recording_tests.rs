@@ -26,47 +26,52 @@ fn a_recording_drop_sink_reports_each_reason_with_its_fields() {
     let privacy_dst = v4("9.10.11.12", 51820);
     let v6_dst = v6("2001:db8::1", 80);
 
-    sink.rule_block_tcp(1, tcp_dst, Some("example.com"));
-    sink.rule_block_tcp(2, tcp_dst, None);
-    sink.rule_block_udp(3, udp_dst);
-    sink.udp_proxy_unavailable(4, privacy_dst, Some("v2ray-plugin"));
-    sink.udp_proxy_unavailable(5, privacy_dst, None);
-    sink.bypass_unreachable(6, v6_dst, "tcp");
+    sink.rule_block_tcp(Some(1), tcp_dst, Some("example.com"));
+    sink.rule_block_tcp(Some(2), tcp_dst, None);
+    sink.rule_block_udp(Some(3), udp_dst);
+    sink.udp_proxy_unavailable(Some(4), privacy_dst, Some("v2ray-plugin"));
+    sink.udp_proxy_unavailable(Some(5), privacy_dst, None);
+    sink.bypass_unreachable(Some(6), v6_dst, "tcp");
+    sink.icmp_bypass_unreachable(None, v6_dst.ip());
 
     // Rendezvous: each record was sent before its `sink.*` call returned,
-    // so the six reads below are ordered after all six sends.
+    // so the reads below are ordered after every send.
     let got: Vec<Dropped> = std::iter::from_fn(|| records.try_recv().ok()).collect();
     assert_eq!(
         got,
         vec![
             Dropped::RuleBlockTcp {
-                rule_index: 1,
+                rule_index: Some(1),
                 dst: tcp_dst,
                 domain: Some("example.com".to_string()),
             },
             Dropped::RuleBlockTcp {
-                rule_index: 2,
+                rule_index: Some(2),
                 dst: tcp_dst,
                 domain: None,
             },
             Dropped::RuleBlockUdp {
-                rule_index: 3,
+                rule_index: Some(3),
                 dst: udp_dst,
             },
             Dropped::UdpProxyUnavailable {
-                rule_index: 4,
+                rule_index: Some(4),
                 dst: privacy_dst,
                 plugin: Some("v2ray-plugin".to_string()),
             },
             Dropped::UdpProxyUnavailable {
-                rule_index: 5,
+                rule_index: Some(5),
                 dst: privacy_dst,
                 plugin: None,
             },
             Dropped::BypassUnreachable {
-                rule_index: 6,
+                rule_index: Some(6),
                 dst: v6_dst,
                 l4: "tcp",
+            },
+            Dropped::IcmpBypassUnreachable {
+                rule_index: None,
+                dst: v6_dst.ip(),
             },
         ]
     );

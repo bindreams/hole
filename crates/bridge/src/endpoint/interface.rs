@@ -35,12 +35,12 @@ impl InterfaceEndpoint {
         }
     }
 
-    /// The interface a flow to `dst` leaves by. Precondition: `HoleRouter::resolve_endpoint` drops a `Bypass` flow
-    /// when `!supports_dst_family(dst)`.
+    /// The interface a flow to `dst` leaves by. Precondition: the `HoleRouter` cascade drops a `Bypass` flow when
+    /// `!supports_dst_family(dst)`.
     fn interface_for(&self, dst: SocketAddr) -> u32 {
         self.upstream
             .interface_for(dst.ip())
-            .expect("HoleRouter::resolve_endpoint drops a Bypass flow whose family has no upstream interface")
+            .expect("the HoleRouter cascade drops a Bypass flow whose family has no upstream interface")
     }
 }
 

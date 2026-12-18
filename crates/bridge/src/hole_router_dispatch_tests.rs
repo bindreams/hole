@@ -1,6 +1,6 @@
 //! What the cascade's decision actually *does* to a flow.
 //!
-//! `hole_router_tests.rs` drives [`HoleRouter::resolve_endpoint`] over a
+//! `hole_router_tests.rs` drives the cascade's `HoleRouter::resolve_*` over a
 //! table and asserts which output it chose. That is the decision. This
 //! file asserts the consequence: which mechanism received the flow, and
 //! which reason was recorded when none did — the two questions the
@@ -217,11 +217,50 @@ async fn udp_to_proxy_on_a_tcp_only_plugin_is_recorded_as_a_privacy_drop() {
     assert_eq!(
         w.drained_drops(),
         vec![Dropped::UdpProxyUnavailable {
-            rule_index: 0,
+            rule_index: None,
             dst,
             plugin: Some("v2ray-plugin".to_string()),
         }]
     );
+}
+
+#[skuld::test]
+async fn a_drop_by_the_default_action_is_recorded_apart_from_one_by_rule_0() {
+    let dst = v4("8.8.8.8", 443);
+    for (rules, rule_index) in [
+        (RuleSet::default(), None),
+        (
+            rules(&[("8.8.8.8/32", MatchType::Subnet, FilterAction::Proxy)]),
+            Some(0),
+        ),
+    ] {
+        let mut w = wire(
+            Slots {
+                proxy_supports_udp: false,
+                ..Slots::default()
+            },
+            rules,
+        );
+        let (meta, flow, _peer) = udp_flow(v4("10.255.0.2", 51000), dst);
+
+        w.router.route_udp(meta, flow).await.unwrap();
+        answered(w.router.route_icmp_query(echo(dst.ip())));
+
+        assert_eq!(
+            w.drained_drops(),
+            vec![
+                Dropped::UdpProxyUnavailable {
+                    rule_index,
+                    dst,
+                    plugin: None,
+                },
+                Dropped::IcmpProxyUnavailable {
+                    rule_index,
+                    dst: dst.ip(),
+                },
+            ]
+        );
+    }
 }
 
 #[skuld::test]
@@ -327,7 +366,13 @@ async fn a_rule_block_is_recorded_and_no_slot_is_served() {
 
     w.router.route_udp(meta, flow).await.unwrap();
 
-    assert_eq!(w.drained_drops(), vec![Dropped::RuleBlockUdp { rule_index: 0, dst }]);
+    assert_eq!(
+        w.drained_drops(),
+        vec![Dropped::RuleBlockUdp {
+            rule_index: Some(0),
+            dst
+        }]
+    );
     w.assert_no_slot_served();
 }
 
@@ -352,7 +397,7 @@ async fn an_ipv6_bypass_without_upstream_ipv6_is_recorded_and_no_slot_is_served(
     assert_eq!(
         w.drained_drops(),
         vec![Dropped::BypassUnreachable {
-            rule_index: 0,
+            rule_index: Some(0),
             dst,
             l4: "udp",
         }]
@@ -381,7 +426,7 @@ async fn an_ipv4_bypass_without_upstream_ipv4_is_recorded_and_no_slot_is_served(
     assert_eq!(
         w.drained_drops(),
         vec![Dropped::BypassUnreachable {
-            rule_index: 0,
+            rule_index: Some(0),
             dst,
             l4: "udp",
         }]
@@ -419,7 +464,7 @@ async fn a_tcp_rule_block_is_recorded_and_no_slot_is_served() {
     assert_eq!(
         w.drained_drops(),
         vec![Dropped::RuleBlockTcp {
-            rule_index: 0,
+            rule_index: Some(0),
             dst,
             domain: Some("example.com".to_string()),
         }]
@@ -481,7 +526,13 @@ async fn icmp_block_rule_is_refused_prohibited_and_recorded() {
     let answer = answered(w.router.route_icmp_query(echo(dst)));
 
     assert_eq!(answer, IcmpAnswer::Refused(Refusal::AdministrativelyProhibited));
-    assert_eq!(w.drained_drops(), vec![Dropped::RuleBlockIcmp { rule_index: 0, dst }]);
+    assert_eq!(
+        w.drained_drops(),
+        vec![Dropped::RuleBlockIcmp {
+            rule_index: Some(0),
+            dst
+        }]
+    );
     assert_eq!(w.asked_pinger(), vec![]);
     w.assert_no_slot_served();
 }
@@ -505,7 +556,7 @@ async fn icmp_proxied_is_refused_cannot_carry_and_never_reaches_the_pinger() {
         assert_eq!(answer, IcmpAnswer::Refused(Refusal::CannotCarry), "{dst}");
         assert_eq!(
             w.drained_drops(),
-            vec![Dropped::IcmpProxyUnavailable { rule_index: 0, dst }],
+            vec![Dropped::IcmpProxyUnavailable { rule_index: None, dst }],
             "{dst}"
         );
         assert_eq!(
@@ -577,10 +628,9 @@ async fn icmp_bypass_v6_without_upstream_v6_is_refused_no_route() {
     assert_eq!(answer, IcmpAnswer::Refused(Refusal::NoRoute));
     assert_eq!(
         w.drained_drops(),
-        vec![Dropped::BypassUnreachable {
-            rule_index: 0,
-            dst: SocketAddr::new(dst, 0),
-            l4: "icmp",
+        vec![Dropped::IcmpBypassUnreachable {
+            rule_index: Some(0),
+            dst,
         }]
     );
     assert_eq!(w.asked_pinger(), vec![]);
@@ -606,10 +656,9 @@ async fn icmp_bypass_v4_without_upstream_v4_is_refused_no_route() {
     assert_eq!(answer, IcmpAnswer::Refused(Refusal::NoRoute));
     assert_eq!(
         w.drained_drops(),
-        vec![Dropped::BypassUnreachable {
-            rule_index: 0,
-            dst: SocketAddr::new(dst, 0),
-            l4: "icmp",
+        vec![Dropped::IcmpBypassUnreachable {
+            rule_index: Some(0),
+            dst,
         }]
     );
     assert_eq!(w.asked_pinger(), vec![]);
@@ -701,7 +750,7 @@ async fn a_pinger_failure_is_answered_with_silence_and_recorded() {
     assert_eq!(
         w.drained_drops(),
         vec![Dropped::BypassIcmpFailed {
-            rule_index: 0,
+            rule_index: Some(0),
             dst,
             error: io::ErrorKind::PermissionDenied,
         }]

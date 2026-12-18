@@ -895,7 +895,7 @@ const DISPATCH_ARMS: [&str; 3] = [
 ];
 
 /// Whether `line` decides from a value named by `token` ([`line_decides`]). A match arm whose pattern does not name
-/// it only constructs one in its body (`Block => Dispatch::Drop(DropReason::RuleBlock { .. })`), unless that body
+/// it only constructs one in its body (`Block => Err(TcpDrop::RuleBlock { .. })`), unless that body
 /// decides from it itself.
 fn decides_from(line: &str, token: &str) -> bool {
     match line.split_once("=>") {
