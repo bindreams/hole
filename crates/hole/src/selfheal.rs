@@ -8,6 +8,8 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::single_instance::LaunchIntake;
+
 /// What the GUI should do about an observed version mismatch.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 pub enum SelfHealAction {
@@ -97,8 +99,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// `None` ⇒ a dev build that never self-heals.
 static STARTUP: std::sync::OnceLock<Option<StartupIdentity>> = std::sync::OnceLock::new();
 
-/// Snapshot the startup image identity. Called once at GUI launch, while
-/// `current_exe` is still the installed path (before any update renames it).
+/// Snapshot the startup image identity. Called once, as the first step of a GUI
+/// launch: the launch may then wait for another app to exit, and an update in
+/// that time replaces the file at `current_exe`.
 pub fn init_startup() {
     let _ = STARTUP.set(capture_startup_identity());
 }
@@ -133,6 +136,31 @@ fn dispatch(action: SelfHealAction, os: &mut impl SelfHealOs) {
     }
 }
 
+/// Spawns the successor with the dashboard as it is, so that no forwarded launch is lost: one taken before the handoff
+/// has queued its window work ahead of the read, and one after it waits for the outcome. Once this returns `Ok`, the
+/// app is leaving; after an error or a panic it takes launches again.
+///
+/// `dashboard_open` runs through `on_main_thread`, which must run its jobs in the order they were queued.
+fn hand_off(
+    intake: &LaunchIntake,
+    on_main_thread: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+    dashboard_open: impl FnOnce() -> bool + Send + 'static,
+    spawn: impl FnOnce(bool) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let handoff = intake
+        .begin_handoff()
+        .ok_or_else(|| std::io::Error::other("the app is leaving"))?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    on_main_thread(Box::new(move || {
+        let _ = tx.send(dashboard_open());
+    }))?;
+    // Fails once the job is dropped without having run.
+    let show_dashboard = rx.recv().map_err(std::io::Error::other)?;
+    spawn(show_dashboard)?;
+    handoff.complete();
+    Ok(())
+}
+
 /// Production effects: relaunch via the exit-wait primitive, the blocking
 /// reinstall dialog, and `app.exit`. `exited` records whether a terminal
 /// action ran, so the caller knows whether to release the single-flight latch.
@@ -145,43 +173,32 @@ struct ProdOs {
 impl SelfHealOs for ProdOs {
     fn spawn_successor(&mut self) -> std::io::Result<()> {
         use tauri::Manager;
-        // Read at the spawn, not earlier: the dashboard is mutated on the main
-        // thread while we run on a tokio worker, so a snapshot taken before the
-        // thread hop would discard a window opened in between. `current_label` is
-        // authoritative — `webview_windows` still lists a window between
-        // `CloseRequested` and the destroy, and not yet one between `allocate`
-        // and `build`.
-        let show_dashboard = self
-            .app
-            .state::<hole::dashboard::DashboardWindow>()
-            .current_label()
-            .is_some();
-        // A launch during the handoff waits for the successor instead of forwarding to us. Held until this
-        // process ends, or dropped if the spawn fails. A launch that already holds the gate is blocked on our
-        // instance lock, so we do not wait for it: it and the successor contend for the lock once we exit.
-        let gate = match crate::single_instance::AppFolder::current().and_then(|folder| folder.hold_launches()) {
-            Ok(gate) => {
-                if gate.is_none() {
-                    tracing::debug!("self-heal: a launch holds the launch gate; handing off without it");
-                }
-                gate
-            }
-            Err(e) => {
-                tracing::warn!(
-                    error = &e as &dyn std::error::Error,
-                    "self-heal: could not hold the launch gate"
-                );
-                None
-            }
-        };
-        crate::relaunch::spawn_successor(&self.exe, show_dashboard)?;
-        std::mem::forget(gate);
-        Ok(())
+        let app = self.app.clone();
+        hand_off(
+            &self.app.state::<LaunchIntake>(),
+            |job| self.app.run_on_main_thread(job).map_err(std::io::Error::other),
+            // `current_label` is authoritative: `webview_windows` still lists a window between `CloseRequested` and
+            // the destroy, and not yet one between `allocate` and `build`.
+            move || {
+                app.state::<hole::dashboard::DashboardWindow>()
+                    .current_label()
+                    .is_some()
+            },
+            |show_dashboard| crate::relaunch::spawn_successor(&self.exe, show_dashboard),
+        )
+        .inspect_err(|e| {
+            tracing::warn!(
+                error = e as &dyn std::error::Error,
+                "self-heal: the version handoff failed"
+            )
+        })
     }
     fn show_reinstall_dialog(&mut self) {
         show_reinstall_dialog(&self.app);
     }
     fn request_exit(&mut self) {
+        use tauri::Manager;
+        self.app.state::<LaunchIntake>().leave();
         self.app.exit(0);
         self.exited = true;
     }

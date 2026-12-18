@@ -344,6 +344,16 @@ pub(crate) fn show_dashboard_from_argv(argv: &[String]) -> bool {
     }
 }
 
+/// The argv this launch forwards if an app is already running. `show_dashboard` is what the launch resolved
+/// ([`resolve_show_dashboard`]). The env var does not travel with the argv, so a suppression it caused becomes the flag.
+/// The running app knows the flag: every build that takes forwards this way parses it.
+pub(crate) fn forwarded_argv(mut argv: Vec<String>, show_dashboard: bool) -> Vec<String> {
+    if !show_dashboard && show_dashboard_from_argv(&argv) {
+        argv.push(hole::launch::NO_SHOW_DASHBOARD.to_owned());
+    }
+    argv
+}
+
 /// Whether this invocation writes to a console. A GUI launch must not attach:
 /// the console sends `CTRL_CLOSE_EVENT` to every attached process when its
 /// window closes, which would kill a tray-resident Hole along with the shell.

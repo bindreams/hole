@@ -13,8 +13,8 @@
 //! holder ever removes a stale socket), binds and listens, and only then drops the gate. Otherwise it forwards its
 //! argv and waits for a one-byte ack, which the owner writes after its callback took the launch (an owner that is
 //! exiting declines it, and writes none). Because the owner listens before it drops the gate and keeps the listener
-//! until its process ends, a forward that fails or goes unacknowledged means the owner is gone or going: the launch, still holding the gate, blocks on the instance lock
-//! and becomes the owner. No wait here is bounded by time.
+//! until its process ends, a forward that fails or goes unacknowledged means the owner is gone or going: the launch,
+//! still holding the gate, blocks on the instance lock and becomes the owner. No wait here is bounded by time.
 //!
 //! The message is each argument followed by `\0`. A message cut short gets no ack and no callback.
 
@@ -23,6 +23,9 @@ use std::path::{Path, PathBuf};
 
 use file_lock::Exclusive;
 use hole_bridge::socket::Address;
+
+mod intake;
+pub use intake::{Handoff, LaunchIntake};
 
 #[cfg_attr(target_os = "windows", path = "single_instance/windows.rs")]
 #[cfg_attr(target_os = "macos", path = "single_instance/macos.rs")]
@@ -95,14 +98,6 @@ impl AppFolder {
             cwd_not_restored: previous.and_then(std::env::set_current_dir).err(),
         }
     }
-
-    /// Holds the launch gate without waiting: until it is dropped, no launch decides. A predecessor holds it across a
-    /// version handoff so that a launch in between waits for the successor instead of forwarding to a copy about to
-    /// exit. `Ok(None)` means a launch holds the gate now. That launch may be blocked on the instance lock of the
-    /// caller's own process, so the caller must not wait for it.
-    pub fn hold_launches(&self) -> io::Result<Option<Exclusive>> {
-        Exclusive::try_acquire(&self.path(GATE), None)
-    }
 }
 
 /// A claim's outcome, and whether the working directory it borrowed was given back.
@@ -125,6 +120,7 @@ pub enum ClaimOutcome {
 }
 
 /// What the running app did with a forwarded launch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Forward {
     /// The app took the launch: it is acknowledged and its process exits.
     Taken,
@@ -171,7 +167,8 @@ fn forward(address: &Address, argv: &[String]) -> bool {
 
 impl Instance {
     /// Serves later launches for the rest of the process on a thread of its own: `on_forward` gets each one's argv,
-    /// and the launch gets its ack if it answers [`Forward::Taken`]. `on_forward` must not block.
+    /// and the launch gets its ack if it answers [`Forward::Taken`]. Launches are answered one at a time, so
+    /// `on_forward` may wait for nothing but the end of a version handoff, as [`LaunchIntake::admit`] does.
     pub fn serve(self, on_forward: impl Fn(Vec<String>) -> Forward + Send + 'static) {
         std::thread::Builder::new()
             .name("single-instance".into())

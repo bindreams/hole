@@ -34,6 +34,10 @@ for no dashboard, which is how a login-autostart entry that lands on a running a
 the single-instance thread, so UI work goes through `AppHandle::run_on_main_thread`, and the ack is written after it.
 An app that is exiting declines the launch and writes no ack.
 
+One state, `LaunchIntake` ({src}`crates/hole/src/single_instance/intake.rs`), decides whether the app takes a launch.
+Exit marks the app as leaving before it asks the bridge to stop, so a launch during the disconnect is declined. While a
+[version handoff](#the-bridge-and-the-app-agree-on-a-version) runs, the callback waits for it to end.
+
 A forward that fails or gets no ack means the running app is exiting, since it listens until its process ends. The
 launch, still holding the gate, waits for the instance lock and becomes the app. A forward sent before the running app
 starts serving waits in the socket's backlog. No step waits on a clock.
@@ -130,14 +134,27 @@ contract has no version negotiation.
    | The file is the one running, bridge still differs | `Reinstall`: show a dialog that carries no path      |
    | The file is absent                                | `Transient`: the swap is mid-flight, try again later |
 
-The relaunch ({src}`crates/hole/src/relaunch.rs`) is an exit-wait handoff: the old app takes the launch gate, spawns
-the new image with `HOLE_AWAIT_EXIT_PID` set and blocks on a `READY` line. The successor reads the old process's
-identity while that process is provably alive, prints `READY`, and waits for it to exit. Only then does it claim the
-app folder, which finds the instance lock free, or forwards to a launch that won it. The gate is released only when
-the old process ends, so a launch in between waits instead of forwarding to a copy about to exit. The old app takes the
-gate without waiting: a launch that holds it is blocked on the old app's instance lock, so the old app hands off
-without the gate, and that launch and the successor contend for the lock once the old app exits. Reading the identity before `READY`, plus the start token inside it, is what closes the window in
-which a process id could be reused. `relaunch.rs` has no platform `#[cfg]` (only `#[cfg(test)]`), and the policy and wiring are table-tested.
+The relaunch ({src}`crates/hole/src/relaunch.rs`) is an exit-wait handoff: the old app spawns the new image with
+`HOLE_AWAIT_EXIT_PID` set and blocks on a `READY` line. The successor reads the old process's identity while that
+process is provably alive, prints `READY`, and waits for it to exit. Only then does it claim the app folder, which
+finds the instance lock free, or forwards to a launch that won it. Reading the identity before `READY`, plus the start
+token inside it, is what closes the window in which a process id could be reused. `relaunch.rs` has no platform
+`#[cfg]` (only `#[cfg(test)]`), and the policy and wiring are table-tested.
+
+No launch is lost to the handoff. The old app first makes forwarded launches wait, then asks the main thread whether the
+dashboard is open. A launch taken earlier has already queued its window there, so the answer counts it, and the
+successor opens the dashboard again. When the successor is up, the old app declines the waiting launch. That launch
+holds the gate, so it gets the instance lock when the old app exits, and the successor forwards to it. When the handoff
+fails, the old app takes the launch.
+
+The old app tells the successor to open no dashboard through the `HOLE_NO_DASHBOARD` variable, which an older image
+ignores where it would reject an unknown flag. The variable does not travel with a forwarded argv, so a launch that
+it kept quiet forwards `--no-show-dashboard` (`forwarded_argv` in {src}`crates/hole/src/cli.rs`). Otherwise the app that
+got the lock would open a dashboard nobody asked for.
+
+The image's identity is read as the first step of `launch_gui`, before the launch waits for a predecessor or for the
+lock. Read later, it could be that of an update installed during the wait, and the app would ask for a reinstall
+instead of relaunching.
 
 Self-heal is **inert** until an update produces a mismatch, and off for development and snapshot builds, which are built
 in lockstep. The swap that produces the mismatch is [the update cutover](update-cutover.md).

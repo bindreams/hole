@@ -719,6 +719,8 @@ pub fn rebuild_tray_menu(app: &AppHandle) {
 /// the last honored intent; the startup-connect decision is the bridge's own,
 /// and the tray renders from bridge Status, never from that flag.
 pub(crate) async fn exit_app(app: AppHandle) {
+    // First: a launch during the disconnect waits for the exit and becomes the next app.
+    app.state::<hole::single_instance::LaunchIntake>().leave();
     let state = app.state::<AppState>();
     let _ = state.bridge_send(BridgeRequest::Stop).await;
     app.exit(0);

@@ -85,6 +85,9 @@ fn main() {
 }
 
 fn launch_gui(show_dashboard: bool) {
+    // Before anything that waits: both steps below can block across an update.
+    hole::selfheal::init_startup();
+
     // BEFORE logging redirects stdout into the (lossy) log relay: if we were
     // relaunched to take over a stale predecessor (version self-heal, or
     // post-update), signal READY over the inherited stdout pipe and wait for
@@ -99,7 +102,10 @@ fn launch_gui(show_dashboard: bool) {
 
     // One app per session, decided before any startup work: a duplicate launch
     // forwards its argv and exits here, before it touches the log folder.
-    let argv: Vec<String> = std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect();
+    let argv = cli::forwarded_argv(
+        std::env::args_os().map(|a| a.to_string_lossy().into_owned()).collect(),
+        show_dashboard,
+    );
     // Also before any other thread: the claim borrows the process's working directory.
     let (outcome, cwd_not_restored) = match hole::single_instance::AppFolder::current() {
         Ok(folder) => {
@@ -138,10 +144,6 @@ fn launch_gui(show_dashboard: bool) {
     // GUI startup is synchronous and pre-event-loop, so sweep inline (no
     // spawn_blocking — there is no runtime worker to protect yet).
     tombstone::sweep(&log_dir);
-
-    // Snapshot the installed image identity now, before any later update can
-    // rename it — the self-heal compares against it on a version mismatch.
-    hole::selfheal::init_startup();
 
     tauri::Builder::default()
         // On macOS the builder's default launcher is a LaunchAgent.
@@ -186,6 +188,7 @@ fn launch_gui(show_dashboard: bool) {
         .menu(window_menu::build)
         .on_menu_event(window_menu::handle_event)
         .setup(move |app| {
+            app.manage(hole::single_instance::LaunchIntake::default());
             // The forwards that waited in the backlog are served from here on. The
             // callback runs on the single-instance thread; window work needs the main
             // thread. `argv` decides whether to reveal: an autostart entry landing on a
@@ -193,23 +196,21 @@ fn launch_gui(show_dashboard: bool) {
             if let Some(instance) = instance {
                 let handle = app.handle().clone();
                 instance.serve(move |args| {
-                    // An exiting app takes no launch: the launch waits for the exit and becomes the next app.
-                    if EXITING.load(Ordering::SeqCst) {
-                        return hole::single_instance::Forward::Declined;
-                    }
-                    if !cli::show_dashboard_from_argv(&args) {
-                        return hole::single_instance::Forward::Taken;
-                    }
-                    let app = handle.clone();
-                    if let Err(e) = handle.run_on_main_thread(move || tray::open_settings_window(&app)) {
-                        tracing::warn!(
-                            error = &e as &dyn std::error::Error,
-                            "single-instance: failed to dispatch to main thread"
-                        );
-                        // The event loop is gone: the launch must not be told it was taken.
-                        return hole::single_instance::Forward::Declined;
-                    }
-                    hole::single_instance::Forward::Taken
+                    handle.state::<hole::single_instance::LaunchIntake>().admit(|| {
+                        if !cli::show_dashboard_from_argv(&args) {
+                            return hole::single_instance::Forward::Taken;
+                        }
+                        let app = handle.clone();
+                        if let Err(e) = handle.run_on_main_thread(move || tray::open_settings_window(&app)) {
+                            tracing::warn!(
+                                error = &e as &dyn std::error::Error,
+                                "single-instance: failed to dispatch to main thread"
+                            );
+                            // The event loop is gone: the launch must not be told it was taken.
+                            return hole::single_instance::Forward::Declined;
+                        }
+                        hole::single_instance::Forward::Taken
+                    })
                 });
             }
             // Manage shared state here (instead of pre-`.setup()`) so that

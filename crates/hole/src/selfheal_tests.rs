@@ -102,3 +102,129 @@ fn dispatch_relaunch_spawn_failure_does_not_exit() {
     dispatch(SelfHealAction::Relaunch, &mut spy);
     assert!(spy.spawned && !spy.exited);
 }
+
+// hand_off: the relaunch's order, against launches forwarded around it.
+
+use crate::single_instance::Forward;
+use std::sync::{mpsc, Arc};
+
+type Job = Box<dyn FnOnce() + Send>;
+
+/// What reaches the test, which plays the main thread.
+enum Step {
+    Job(Job),
+    Spawned { show_dashboard: bool },
+}
+
+fn run_at_once(job: Job) -> std::io::Result<()> {
+    job();
+    Ok(())
+}
+
+#[skuld::test]
+fn a_launch_taken_before_the_handoff_is_seen_by_the_dashboard_read() {
+    let intake = Arc::new(LaunchIntake::default());
+    let open = Arc::new(AtomicBool::new(false));
+    let (tx, main_thread) = mpsc::channel();
+
+    let (window, queue) = (open.clone(), tx.clone());
+    let taken = intake.admit(|| {
+        let job: Job = Box::new(move || window.store(true, Ordering::SeqCst));
+        queue.send(Step::Job(job)).unwrap();
+        Forward::Taken
+    });
+    assert_eq!(taken, Forward::Taken);
+
+    let healer = {
+        let intake = intake.clone();
+        std::thread::spawn(move || {
+            hand_off(
+                &intake,
+                |job| {
+                    tx.send(Step::Job(job)).unwrap();
+                    Ok(())
+                },
+                move || open.load(Ordering::SeqCst),
+                |show_dashboard| {
+                    tx.send(Step::Spawned { show_dashboard }).unwrap();
+                    Ok(())
+                },
+            )
+        })
+    };
+
+    // The main thread is busy until the handoff has done something: the launch's window job has not run yet.
+    let Step::Job(open_window) = main_thread.recv().unwrap() else {
+        panic!("the launch's window job is queued first")
+    };
+    let Step::Job(read) = main_thread.recv().unwrap() else {
+        panic!("the successor was spawned without asking the main thread about the dashboard")
+    };
+    open_window();
+    read();
+    let Step::Spawned { show_dashboard } = main_thread.recv().unwrap() else {
+        panic!("the read is the handoff's only main-thread job")
+    };
+    assert!(show_dashboard, "the successor reopens the dashboard the launch opened");
+    healer.join().unwrap().unwrap();
+    assert_eq!(
+        intake.admit(|| Forward::Taken),
+        Forward::Declined,
+        "handed off: the app is leaving"
+    );
+}
+
+// A launch taken after the read would open its window in an app that goes.
+#[skuld::test]
+fn the_handoff_has_begun_when_the_dashboard_is_read() {
+    let intake = Arc::new(LaunchIntake::default());
+    let reading = intake.clone();
+    let dashboard_open = move || {
+        assert!(reading.begin_handoff().is_none(), "a handoff is under way");
+        false
+    };
+    hand_off(&intake, run_at_once, dashboard_open, |_| Ok(())).unwrap();
+}
+
+#[skuld::test]
+fn a_failed_spawn_leaves_the_app_taking_launches() {
+    let intake = LaunchIntake::default();
+    let spawn = |_| Err(std::io::Error::other("spawn failed"));
+    hand_off(&intake, run_at_once, || false, spawn).unwrap_err();
+    assert_eq!(intake.admit(|| Forward::Taken), Forward::Taken);
+}
+
+#[skuld::test]
+fn a_failed_main_thread_hop_spawns_nothing_and_leaves_the_app_taking_launches() {
+    let no_event_loop = |_: Job| Err(std::io::Error::other("no event loop"));
+    let drop_the_job = |job: Job| {
+        drop(job);
+        Ok(())
+    };
+    let spawn = |_| panic!("no successor without the dashboard's state");
+    let intake = LaunchIntake::default();
+
+    hand_off(&intake, no_event_loop, || false, spawn).unwrap_err();
+    assert_eq!(intake.admit(|| Forward::Taken), Forward::Taken, "the dispatch failed");
+
+    hand_off(&intake, drop_the_job, || false, spawn).unwrap_err();
+    assert_eq!(intake.admit(|| Forward::Taken), Forward::Taken, "the job never ran");
+}
+
+#[skuld::test]
+fn a_panic_in_the_spawn_leaves_the_app_taking_launches() {
+    let intake = LaunchIntake::default();
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = hand_off(&intake, run_at_once, || false, |_| panic!("the spawn panicked"));
+    }))
+    .unwrap_err();
+    assert_eq!(intake.admit(|| Forward::Taken), Forward::Taken);
+}
+
+#[skuld::test]
+fn an_app_that_is_leaving_spawns_no_successor() {
+    let intake = LaunchIntake::default();
+    intake.leave();
+    let spawn = |_| panic!("the person asked the app to exit");
+    hand_off(&intake, run_at_once, || false, spawn).unwrap_err();
+}

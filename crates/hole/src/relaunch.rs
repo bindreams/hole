@@ -3,13 +3,12 @@
 //! When the GUI must replace itself with a new on-disk image (self-heal, or
 //! post-update), it can't just spawn-and-exit: the new instance would find the
 //! old one still holding the account's instance lock and forward-and-exit
-//! ([`crate::single_instance`]). Instead the old GUI holds the launch gate and
-//! spawns the new image with [`spawn_successor`], blocking on a `READY` line;
-//! the new image's [`await_predecessor`] prints it and then waits for the old
-//! process to exit, after which its claim finds the instance lock free, or
-//! forwards to a launch that won it. The gate, released only when the old
-//! process ends, keeps any launch in between from forwarding to it. The exit
-//! wait is what a predecessor from before the instance lock existed offers.
+//! ([`crate::single_instance`]). Instead the old GUI spawns the new image with
+//! [`spawn_successor`], blocking on a `READY` line; the new image's
+//! [`await_predecessor`] prints it and then waits for the old process to exit,
+//! after which its claim finds the instance lock free, or forwards to a launch
+//! that won it. A launch made during the handoff gets its answer when the
+//! handoff ends ([`crate::single_instance::LaunchIntake`]).
 //!
 //! The successor reads the predecessor's identity — pid plus the kernel's start
 //! token — while the predecessor is provably alive, because the predecessor

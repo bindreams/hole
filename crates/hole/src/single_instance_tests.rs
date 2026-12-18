@@ -138,22 +138,6 @@ fn an_unacknowledged_forward_makes_the_launch_the_owner() {
 }
 
 #[skuld::test(serial)]
-fn a_launch_waits_out_a_handoff() {
-    let dir = tempfile::tempdir().unwrap();
-    let old = expect_owner(claim(dir.path(), &argv(&["hole"])));
-    let gate = folder(dir.path())
-        .hold_launches()
-        .unwrap()
-        .expect("nobody else holds the gate");
-
-    let launch = claim_on_thread(dir.path(), argv(&["hole"]));
-    drop(old);
-    drop(gate);
-
-    let _new = expect_owner(launch.join().unwrap());
-}
-
-#[skuld::test(serial)]
 fn a_folder_longer_than_sun_path_is_guarded() {
     let base = tempfile::tempdir().unwrap();
     // Longer than any platform's sun_path, short of Windows' MAX_PATH for a working directory.
@@ -231,26 +215,6 @@ fn a_partial_message_gets_no_ack() {
     conn.read_to_end(&mut reply).unwrap();
     assert!(reply.is_empty(), "no ack for a message without its terminator");
     assert!(rx.try_recv().is_err(), "and no callback");
-}
-
-// A held gate is a launch deciding, possibly blocked on the instance lock this very process holds: the caller must
-// get "held" back at once, not wait.
-#[skuld::test(serial)]
-fn hold_launches_does_not_wait_for_a_launch_that_holds_the_gate() {
-    let dir = tempfile::tempdir().unwrap();
-    let held = folder(dir.path()).hold_launches().unwrap();
-    assert!(held.is_some(), "an idle gate is taken");
-
-    assert!(
-        folder(dir.path()).hold_launches().unwrap().is_none(),
-        "a held gate is reported, not waited for"
-    );
-
-    drop(held);
-    assert!(
-        folder(dir.path()).hold_launches().unwrap().is_some(),
-        "and free again once released"
-    );
 }
 
 // The test plays an owner that is exiting: it declines the forward, so the launch gets no ack and, once the owner's
