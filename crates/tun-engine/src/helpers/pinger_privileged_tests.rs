@@ -634,11 +634,13 @@ async fn kernel_took_in_path_mtu(src: IpAddr, dst: IpAddr, iface_index: u32, mtu
     /// The external-event exception: the kernel may never record the router's error.
     const PATH_ENTRY_FAILURE_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
     let started = std::time::Instant::now();
+    let mut last = String::from("never read");
     loop {
         assert!(
             started.elapsed() < PATH_ENTRY_FAILURE_BOUND,
             "[path-mtu] Windows recorded no path MTU {mtu} for {dst} within {PATH_ENTRY_FAILURE_BOUND:?} of a router's \
-             error arriving on this interface"
+             error arriving on this interface (index {iface_index}). Last lookup: {last}. Every path entry for {dst}: {:?}",
+            path_entries_for(dst)
         );
         let mut row = MIB_IPPATH_ROW {
             Source: SOCKADDR_INET::from(std::net::SocketAddr::new(src, 0)),
@@ -649,10 +651,55 @@ async fn kernel_took_in_path_mtu(src: IpAddr, dst: IpAddr, iface_index: u32, mtu
         // SAFETY: `row` is a live out-parameter with its lookup keys set.
         match unsafe { GetIpPathEntry(&mut row) } {
             NO_ERROR if row.PathMtu == mtu => return,
-            NO_ERROR | ERROR_NOT_FOUND => tokio::time::sleep(std::time::Duration::from_millis(10)).await,
+            NO_ERROR => last = format!("PathMtu {}", row.PathMtu),
+            ERROR_NOT_FOUND => last = String::from("not found"),
             other => panic!("HARNESS: GetIpPathEntry({dst}): {other:?}"),
         }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
+}
+
+/// Every entry of the kernel's path table whose destination is `dst`, as (interface index, path MTU, source).
+#[cfg(target_os = "windows")]
+fn path_entries_for(dst: IpAddr) -> Vec<(u32, u32, Option<std::net::SocketAddr>)> {
+    use windows::Win32::Foundation::NO_ERROR;
+    use windows::Win32::NetworkManagement::IpHelper::{FreeMibTable, GetIpPathTable, MIB_IPPATH_TABLE};
+    use windows::Win32::Networking::WinSock::{AF_INET, AF_INET6, SOCKADDR_INET};
+
+    fn addr(a: &SOCKADDR_INET) -> Option<std::net::SocketAddr> {
+        // SAFETY: `si_family` is the union's tag; each arm reads the member it names.
+        unsafe {
+            match a.si_family {
+                AF_INET => Some(std::net::SocketAddr::from((
+                    std::net::Ipv4Addr::from(u32::from_be(a.Ipv4.sin_addr.S_un.S_addr)),
+                    0,
+                ))),
+                AF_INET6 => Some(std::net::SocketAddr::from((
+                    std::net::Ipv6Addr::from(a.Ipv6.sin6_addr.u.Byte),
+                    0,
+                ))),
+                _ => None,
+            }
+        }
+    }
+
+    let family = if dst.is_ipv6() { AF_INET6 } else { AF_INET };
+    let mut table: *mut MIB_IPPATH_TABLE = std::ptr::null_mut();
+    // SAFETY: `table` is an out-pointer the call fills with a table freed below.
+    let status = unsafe { GetIpPathTable(family, &mut table) };
+    if status != NO_ERROR {
+        panic!("HARNESS: GetIpPathTable: {status:?}");
+    }
+    // SAFETY: on success `table` points at `NumEntries` rows.
+    let rows = unsafe { std::slice::from_raw_parts((*table).Table.as_ptr(), (*table).NumEntries as usize) };
+    let entries = rows
+        .iter()
+        .filter(|row| addr(&row.Destination).map(|a| a.ip()) == Some(dst))
+        .map(|row| (row.InterfaceIndex, row.PathMtu, addr(&row.Source)))
+        .collect();
+    // SAFETY: `table` came from GetIpPathTable and is freed once.
+    unsafe { FreeMibTable(table.cast()) };
+    entries
 }
 
 /// What the pinger answers a query that `router`'s Time Exceeded ended: the error, relayed from `router`.
