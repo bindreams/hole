@@ -127,22 +127,29 @@ impl BypassPinger {
         let Err(error) = raw.send(&registration.message, query) else {
             return Ok(SendOutcome::Sent(pending));
         };
-        Ok(SendOutcome::Answered(answer_unsent(error, query, raw.iface_index)?))
+        Ok(SendOutcome::Answered(answer_unsent(error, query, || {
+            platform::enforced_mtu(raw.iface_index, query.dst)
+        })?))
     }
 }
 
-/// The answer to `query`, whose send on the interface at `iface_index` failed with `error`: [`IcmpAnswer::Silence`] if
-/// the send buffer is full, [`Refusal::PacketTooBig`] with the MTU the kernel enforces for its destination if the query
-/// must leave unfragmented (Don't Fragment) and the kernel refused it as larger than that. Any other error, an `EMSGSIZE` for a query that may
-/// be fragmented among them, and a failure to read the MTU, is returned.
-fn answer_unsent(error: io::Error, query: &IcmpQuery, iface_index: u32) -> io::Result<IcmpAnswer> {
+/// The answer to `query`, whose send failed with `error`: [`IcmpAnswer::Silence`] if the send buffer is full,
+/// [`Refusal::PacketTooBig`] if the query must leave unfragmented (Don't Fragment), the kernel refused it as too large
+/// and the MTU `mtu` reads is below the datagram's size. Any other error, an `EMSGSIZE` that `mtu` does not explain
+/// (the path entry may have expired) or that a query which may be fragmented got, and a failure to read the MTU, is
+/// returned. `mtu` is read only for a Don't Fragment `EMSGSIZE`.
+fn answer_unsent(error: io::Error, query: &IcmpQuery, mtu: impl FnOnce() -> io::Result<u32>) -> io::Result<IcmpAnswer> {
     if error.kind() == io::ErrorKind::WouldBlock {
         return Ok(IcmpAnswer::Silence);
     }
     if !query.dont_fragment || error.raw_os_error() != Some(platform::EMSGSIZE) {
         return Err(error);
     }
-    let mtu = platform::enforced_mtu(iface_index, query.dst)?;
+    let mtu = mtu()?;
+    let ip_header = if query.dst.is_ipv6() { 40 } else { 20 };
+    if u64::from(mtu) >= (ip_header + query.message.len()) as u64 {
+        return Err(error);
+    }
     Ok(IcmpAnswer::Refused(Refusal::PacketTooBig { mtu }))
 }
 
@@ -267,10 +274,22 @@ impl RawSocket {
     /// Hands `buf`'s datagram to the queries if it arrived on the upstream interface. The socket, bound to no address,
     /// hears every interface: Hole's own TUN carries ICMP the engine wrote, with the host's correlations.
     fn take(&self, received: &Received, buf: &[u8]) {
-        if received.arrival != Some(self.iface_index) {
-            return;
+        match received.arrival {
+            Some(arrival) if arrival == self.iface_index => {}
+            Some(_) => return,
+            None => {
+                tracing::debug!(
+                    iface_index = self.iface_index,
+                    "dropped a datagram the kernel gave no arrival interface"
+                );
+                return;
+            }
         }
         let Some(from) = received.from else {
+            tracing::debug!(
+                iface_index = self.iface_index,
+                "dropped a datagram the kernel gave no source"
+            );
             return;
         };
         let mut in_flight = lock(&self.in_flight);
@@ -503,9 +522,9 @@ impl InFlight {
             return;
         };
         let mut reply = message.to_vec();
-        if kind.with_correlation(&mut reply, entry.original).is_some() {
-            entry.complete(IcmpAnswer::Reply { message: reply });
-        }
+        kind.with_correlation(&mut reply, entry.original)
+            .expect("the entry was found by this kind's correlation in `message`, and holds that kind's original");
+        entry.complete(IcmpAnswer::Reply { message: reply });
     }
 
     /// The query in flight of `kind` to `dst` whose correlation `message` carries.

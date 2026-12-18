@@ -132,7 +132,9 @@ no name, so a domain rule never matches it. The [cascade](#the-cascade) then giv
 | `Bypass`                                                                                                           | The destination's reply or a router's error, through `BypassPinger`                                                         | The destination's reply or a router's error, through `BypassPinger`                                                   |
 | `Bypass`, and the query must leave unfragmented and is larger than the MTU the kernel enforces for its destination | Destination Unreachable, Fragmentation Needed (3/4), carrying that MTU ([RFC 1191](https://www.rfc-editor.org/rfc/rfc1191)) | Packet Too Big (2/0), carrying that MTU ([RFC 4443, section 3.2](https://www.rfc-editor.org/rfc/rfc4443#section-3.2)) |
 
-The MTU a too-big query is answered with is the one the kernel refused it by. On Windows that is the smaller of the
+The MTU a too-big query is answered with is read from the kernel after it refuses the query, and is used only if it is
+below the query's datagram (IP header and message); otherwise the refusal is logged as a bypass failure and the host gets
+no answer. On Windows the MTU is the smaller of the
 upstream interface's MTU and the path MTU the kernel holds for the destination on that interface, such as one a
 router's earlier Packet Too Big set. On macOS it is the upstream interface's MTU: macOS still sends a query larger than the
 path MTU a router reported, and refuses one only above the interface's MTU.

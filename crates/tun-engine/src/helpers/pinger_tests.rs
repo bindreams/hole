@@ -625,14 +625,47 @@ fn a_failed_send_ends_only_its_own_query() {
     });
 }
 
-/// A send refused as too big is answered as Packet Too Big only for a query that must leave unfragmented: one the
-/// kernel may fragment was refused for another reason, which is returned. A full send buffer is silence either way.
+/// A Don't Fragment query refused as too large is answered as Packet Too Big, with the MTU read after the refusal, only
+/// if that MTU is below its datagram: otherwise the read does not explain the refusal, and the error is returned.
 #[skuld::test]
-fn only_a_dont_fragment_query_refused_as_too_big_is_answered_as_too_big() {
+fn a_dont_fragment_query_is_answered_as_too_big_only_by_an_mtu_below_its_datagram() {
+    for (dst, ip_header) in [(DST_V4, 20), (DST_V6, 40)] {
+        let query = IcmpQuery {
+            dont_fragment: true,
+            ..echo(dst, 1, 1, b"big")
+        };
+        let size = u32::try_from(ip_header + query.message.len()).unwrap();
+        let too_big = || io::Error::from_raw_os_error(platform::EMSGSIZE);
+
+        let answer = answer_unsent(too_big(), &query, || Ok(size - 1)).expect("an MTU below the datagram");
+        assert_eq!(
+            answer,
+            IcmpAnswer::Refused(Refusal::PacketTooBig { mtu: size - 1 }),
+            "{dst}"
+        );
+
+        for mtu in [size, size + 1000] {
+            let error = answer_unsent(too_big(), &query, || Ok(mtu))
+                .expect_err("an MTU that holds the datagram does not explain the refusal");
+            assert_eq!(error.raw_os_error(), Some(platform::EMSGSIZE), "{dst}, MTU {mtu}");
+        }
+
+        let unreadable = answer_unsent(too_big(), &query, || Err(io::Error::other("no path entry")))
+            .expect_err("a failure to read the MTU is returned");
+        assert_eq!(unreadable.kind(), io::ErrorKind::Other, "{dst}");
+    }
+}
+
+/// A query the kernel may fragment was refused for another reason, which is returned without reading an MTU. A full
+/// send buffer is silence either way.
+#[skuld::test]
+fn a_fragmentable_querys_emsgsize_is_returned_and_a_full_buffer_is_silence() {
     for dst in [DST_V4, DST_V6] {
         let fragmentable = echo(dst, 1, 1, b"big");
-        let refused = answer_unsent(io::Error::from_raw_os_error(platform::EMSGSIZE), &fragmentable, 0)
-            .expect_err("a fragmentable query's EMSGSIZE is returned");
+        let refused = answer_unsent(io::Error::from_raw_os_error(platform::EMSGSIZE), &fragmentable, || {
+            panic!("the MTU is read only for a Don't Fragment query")
+        })
+        .expect_err("a fragmentable query's EMSGSIZE is returned");
         assert_eq!(refused.raw_os_error(), Some(platform::EMSGSIZE), "{dst}");
 
         for dont_fragment in [false, true] {
@@ -640,7 +673,10 @@ fn only_a_dont_fragment_query_refused_as_too_big_is_answered_as_too_big() {
                 dont_fragment,
                 ..echo(dst, 1, 2, b"full")
             };
-            let answer = answer_unsent(io::ErrorKind::WouldBlock.into(), &query, 0).expect("a full buffer");
+            let answer = answer_unsent(io::ErrorKind::WouldBlock.into(), &query, || {
+                panic!("a full buffer reads no MTU")
+            })
+            .expect("a full buffer");
             assert_eq!(answer, IcmpAnswer::Silence, "{dst}, Don't Fragment {dont_fragment}");
         }
     }
