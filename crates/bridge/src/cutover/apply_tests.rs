@@ -70,7 +70,7 @@ fn macos_actor_failure_clears_the_injected_log_dir() {
     macos::clean_up_after_actor_failure(
         Err(std::io::Error::other("swap failed")),
         dir.path(),
-        &dir.path().join("com.hole.bridge.staged"),
+        staged_images(dir.path()).helper,
     );
     assert!(
         !hole_common::update_marker::is_present(dir.path()),
@@ -78,7 +78,7 @@ fn macos_actor_failure_clears_the_injected_log_dir() {
     );
 }
 
-/// A staged helper at a name in a fresh folder, and the images that name it.
+/// `ExtractedImages` whose helper is a file in `dir`.
 #[cfg(target_os = "macos")]
 fn staged_images(dir: &std::path::Path) -> ExtractedImages {
     let helper = dir.join("com.hole.bridge.staged");
@@ -86,7 +86,10 @@ fn staged_images(dir: &std::path::Path) -> ExtractedImages {
     ExtractedImages {
         staging_dir: dir.join(".update-staging"),
         app: dir.join("Hole.app"),
-        helper,
+        helper: crate::cutover::extract::StagedHelper::new(crate::cutover::extract::HelperStage {
+            path: helper,
+            owner: crate::test_support::macos_files::me(),
+        }),
     }
 }
 
@@ -97,9 +100,10 @@ fn macos_actor_failure_removes_the_helper_the_update_staged() {
     // /Library/PrivilegedHelperTools until the next update or the uninstall.
     let dir = tempfile::tempdir().unwrap();
     let staged = staged_images(dir.path());
-    macos::clean_up_after_actor_failure(Err(std::io::Error::other("swap failed")), dir.path(), &staged.helper);
+    let helper = staged.helper.path().to_path_buf();
+    macos::clean_up_after_actor_failure(Err(std::io::Error::other("swap failed")), dir.path(), staged.helper);
     assert!(
-        std::fs::symlink_metadata(&staged.helper).is_err(),
+        std::fs::symlink_metadata(&helper).is_err(),
         "the staged helper outlived the failed cutover"
     );
 }
@@ -109,8 +113,9 @@ fn macos_actor_failure_removes_the_helper_the_update_staged() {
 fn macos_actor_success_leaves_the_helper_alone() {
     let dir = tempfile::tempdir().unwrap();
     let staged = staged_images(dir.path());
-    macos::clean_up_after_actor_failure(Ok(()), dir.path(), &staged.helper);
-    assert!(staged.helper.exists());
+    let helper = staged.helper.path().to_path_buf();
+    macos::clean_up_after_actor_failure(Ok(()), dir.path(), staged.helper);
+    assert!(helper.exists());
 }
 
 #[cfg(target_os = "macos")]
@@ -119,7 +124,7 @@ fn macos_cutover_that_cannot_start_removes_the_helper_the_update_staged() {
     // Without a validated app bundle the actor is never built, and the handler returns the error.
     let dir = tempfile::tempdir().unwrap();
     let staged = staged_images(dir.path());
-    let helper = staged.helper.clone();
+    let helper = staged.helper.path().to_path_buf();
     let err = spawn_actor(staged, "9.9.9", None, dir.path()).unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     assert!(

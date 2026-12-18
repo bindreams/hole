@@ -153,64 +153,31 @@ fn extract_finds_app_and_stages_helper() {
     let targz = dir.path().join("payload.tar.gz");
     write_app_targz(&targz);
     let staged_helper = dir.path().join("PrivilegedHelperTools").join("com.hole.bridge.staged");
+    let stage = HelperStage {
+        path: staged_helper.clone(),
+        owner: crate::test_support::macos_files::me(),
+    };
 
-    let images = imp_macos::extract_to(&targz, dir.path(), &staged_helper, staged_helper::me()).unwrap();
+    let images = imp_macos::extract_to(&targz, dir.path(), stage).unwrap();
     assert!(images.app.ends_with("Hole.app"));
-    assert_eq!(images.helper, staged_helper);
-    assert_eq!(std::fs::read(&images.helper).unwrap(), b"MACHO");
+    assert_eq!(images.helper.path(), staged_helper);
+    assert_eq!(std::fs::read(images.helper.path()).unwrap(), b"MACHO");
 }
 
 /// What the update stages for root to run: a new file, given to the owner with mode 0755, whatever the archive's
 /// entry or an earlier stage left.
 #[cfg(target_os = "macos")]
 mod staged_helper {
-    use std::ffi::CString;
     use std::fs;
-    use std::io;
-    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::{Path, PathBuf};
 
-    use super::imp_macos;
+    use super::{imp_macos, HelperStage};
+    use crate::test_support::macos_files::{me, quarantine, xattr_list_len};
 
     const HELPER_BYTES: &[u8] = b"the next hole binary";
 
-    pub(super) fn me() -> (u32, u32) {
-        // SAFETY: geteuid and getegid take no arguments and cannot fail.
-        unsafe { (libc::geteuid(), libc::getegid()) }
-    }
-
-    fn c_path(path: &Path) -> CString {
-        CString::new(path.as_os_str().as_bytes()).unwrap()
-    }
-
-    /// Gives `path` the quarantine mark a download carries.
-    fn quarantine(path: &Path) {
-        let name = CString::new("com.apple.quarantine").unwrap();
-        let value = b"0081;00000000;Safari;";
-        // SAFETY: both strings are NUL-terminated and `value` is valid for its length.
-        let rc = unsafe {
-            libc::setxattr(
-                c_path(path).as_ptr(),
-                name.as_ptr(),
-                value.as_ptr().cast(),
-                value.len(),
-                0,
-                0,
-            )
-        };
-        assert_eq!(rc, 0, "set the quarantine mark: {}", io::Error::last_os_error());
-    }
-
-    /// The length of the list of extended attribute names on `path`: 0 for none.
-    fn xattr_list_len(path: &Path) -> isize {
-        // SAFETY: a null buffer of size 0 asks only for the length.
-        let len = unsafe { libc::listxattr(c_path(path).as_ptr(), std::ptr::null_mut(), 0, libc::XATTR_NOFOLLOW) };
-        assert!(len >= 0, "list the attributes: {}", io::Error::last_os_error());
-        len
-    }
-
-    /// A payload under `root` whose `Hole.app` holds `entry` as its helper, made by `make(entry)`.
+    /// A payload whose `Hole.app` holds the helper `make` creates.
     fn payload_with_helper(root: &Path, make: impl FnOnce(&Path)) -> PathBuf {
         let app = root.join("built").join("Hole.app");
         let macos = app.join("Contents").join("MacOS");
@@ -233,13 +200,21 @@ mod staged_helper {
         root.join("PrivilegedHelperTools").join("com.hole.bridge.staged")
     }
 
+    /// The test's own stage at `path`.
+    fn stage_at(path: &Path) -> HelperStage {
+        HelperStage {
+            path: path.to_path_buf(),
+            owner: me(),
+        }
+    }
+
     #[skuld::test]
     fn the_staged_helper_is_0755_whatever_mode_the_archive_gives() {
         let tmp = tempfile::tempdir().unwrap();
         let targz = payload_with_open_helper(tmp.path());
         let staged = staged_helper_in(tmp.path());
 
-        imp_macos::extract_to(&targz, &tmp.path().join("state"), &staged, me()).unwrap();
+        let _images = imp_macos::extract_to(&targz, &tmp.path().join("state"), stage_at(&staged)).unwrap();
 
         assert_eq!(fs::symlink_metadata(&staged).unwrap().mode() & 0o7777, 0o755);
         assert_eq!(fs::read(&staged).unwrap(), HELPER_BYTES);
@@ -255,7 +230,7 @@ mod staged_helper {
         });
         let staged = staged_helper_in(tmp.path());
 
-        let err = imp_macos::extract_to(&targz, &tmp.path().join("state"), &staged, me()).unwrap_err();
+        let err = imp_macos::extract_to(&targz, &tmp.path().join("state"), stage_at(&staged)).unwrap_err();
 
         assert!(util::dir::Refusal::from_error(&err).is_some(), "{err:?}");
         assert!(!staged.exists(), "a helper was staged");
@@ -266,11 +241,11 @@ mod staged_helper {
         let tmp = tempfile::tempdir().unwrap();
         let targz = payload_with_open_helper(tmp.path());
         let staged = staged_helper_in(tmp.path());
-        imp_macos::extract_to(&targz, &tmp.path().join("state"), &staged, me()).unwrap();
+        let _images = imp_macos::extract_to(&targz, &tmp.path().join("state"), stage_at(&staged)).unwrap();
         let installed = staged.with_file_name("com.hole.bridge");
         fs::write(&installed, b"the installed helper").unwrap();
 
-        imp_macos::discard_staged_helper_of(&staged, me());
+        super::discard_staged_helper(&stage_at(&staged));
 
         assert!(
             fs::symlink_metadata(&staged).is_err(),
@@ -285,12 +260,12 @@ mod staged_helper {
         let folder = tmp.path().join("PrivilegedHelperTools");
 
         // The folder is not there.
-        imp_macos::discard_staged_helper_of(&folder.join("com.hole.bridge.staged"), me());
+        super::discard_staged_helper(&stage_at(&folder.join("com.hole.bridge.staged")));
         assert!(!folder.exists(), "the folder was made");
 
         // The folder is there and the name is not.
         fs::create_dir(&folder).unwrap();
-        imp_macos::discard_staged_helper_of(&folder.join("com.hole.bridge.staged"), me());
+        super::discard_staged_helper(&stage_at(&folder.join("com.hole.bridge.staged")));
         assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
     }
 
@@ -303,19 +278,79 @@ mod staged_helper {
         fs::create_dir_all(staged.parent().unwrap()).unwrap();
         std::os::unix::fs::symlink(&target, &staged).unwrap();
 
-        imp_macos::discard_staged_helper_of(&staged, me());
+        super::discard_staged_helper(&stage_at(&staged));
 
         assert!(fs::symlink_metadata(&staged).is_err(), "the link is still there");
         assert_eq!(fs::read(&target).unwrap(), b"not the helper");
     }
 
+    #[skuld::test]
+    fn images_dropped_before_a_swap_leave_no_staged_helper() {
+        let tmp = tempfile::tempdir().unwrap();
+        let targz = payload_with_open_helper(tmp.path());
+        let staged = staged_helper_in(tmp.path());
+        let images = imp_macos::extract_to(&targz, &tmp.path().join("state"), stage_at(&staged)).unwrap();
+        assert!(staged.exists());
+
+        drop(images);
+
+        assert!(
+            fs::symlink_metadata(&staged).is_err(),
+            "the staged helper outlived its images"
+        );
+    }
+
+    #[skuld::test]
+    fn a_helper_the_swap_took_is_not_removed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let targz = payload_with_open_helper(tmp.path());
+        let staged = staged_helper_in(tmp.path());
+        let images = imp_macos::extract_to(&targz, &tmp.path().join("state"), stage_at(&staged)).unwrap();
+
+        images.helper.swapped_in();
+
+        assert_eq!(fs::read(&staged).unwrap(), HELPER_BYTES);
+    }
+
+    /// The IPC handler awaits the extract on a blocking task; a client that goes away drops the handler, and the
+    /// extract runs to its end with nobody to take its images.
+    #[skuld::test]
+    fn an_extract_nobody_waits_for_any_more_leaves_no_staged_helper() {
+        let tmp = tempfile::tempdir().unwrap();
+        let targz = payload_with_open_helper(tmp.path());
+        let staged = staged_helper_in(tmp.path());
+        let state = tmp.path().join("state");
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (go, go_rx) = std::sync::mpsc::channel::<()>();
+        let (extracted_tx, extracted) = std::sync::mpsc::channel();
+        let rt = crate::test_support::rt();
+
+        let stage = stage_at(&staged);
+        let task = rt.spawn_blocking(move || {
+            started_tx.send(()).unwrap();
+            go_rx.recv().unwrap();
+            let images = imp_macos::extract_to(&targz, &state, stage);
+            extracted_tx.send(images.is_ok()).unwrap();
+            images
+        });
+        started.recv().unwrap();
+        drop(task);
+        go.send(()).unwrap();
+        // Waits for the blocking task to end.
+        drop(rt);
+
+        assert!(extracted.recv().unwrap(), "the extract failed");
+        assert!(
+            fs::symlink_metadata(&staged).is_err(),
+            "the staged helper outlived the extract"
+        );
+    }
+
     /// As root, on the elevated lane (the `TUN` label): only root can leave a staged helper someone else owns.
     mod as_root {
         use super::*;
+        use crate::test_support::macos_files::USER;
         use crate::test_support::skuld_fixtures::TUN;
-
-        /// A user that is not root.
-        const USER: u32 = 4242;
 
         #[skuld::test(labels = [TUN], serial = TUN)]
         fn root_owns_the_staged_helper_whoever_owned_what_was_there() {
@@ -330,7 +365,11 @@ mod staged_helper {
             quarantine(&staged);
             std::os::unix::fs::chown(&staged, Some(USER), Some(USER)).unwrap();
 
-            imp_macos::extract_to(&targz, &tmp.path().join("state"), &staged, (0, 0)).unwrap();
+            let root = HelperStage {
+                path: staged.clone(),
+                owner: (0, 0),
+            };
+            let _images = imp_macos::extract_to(&targz, &tmp.path().join("state"), root).unwrap();
 
             let meta = fs::symlink_metadata(&staged).unwrap();
             assert_eq!((meta.uid(), meta.gid()), (0, 0));

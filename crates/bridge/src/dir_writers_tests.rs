@@ -297,6 +297,29 @@ fn macos_writers() -> Vec<Writer> {
                 crate::platform::os::write_service_files(&files, &source)
             },
         },
+        Writer {
+            name: "the helper an update stages",
+            sources: &["crates/bridge/src/dir_ops.rs"],
+            names: &["com.hole.bridge.staged"],
+            at_a_planted_name: AtAPlantedName::Replaces,
+            runs_here: true,
+            run: |dir, owner| {
+                let payload = tempfile::tempdir()?;
+                let app = payload.path().join("Hole.app");
+                std::fs::create_dir_all(app.join("Contents/MacOS"))?;
+                std::fs::write(app.join("Contents/MacOS/hole"), b"hole fixture")?;
+                let targz = payload.path().join("payload.tar.gz");
+                payload_archive::pack_targz(&app, &targz)?;
+                let stage = crate::cutover::extract::HelperStage {
+                    path: dir.join("com.hole.bridge.staged"),
+                    owner: owner.expect("the unix owner is always given"),
+                };
+                let images = crate::cutover::extract::extract_to(&targz, &payload.path().join("state"), stage)?;
+                // Kept, as the swap keeps it.
+                images.helper.swapped_in();
+                Ok(())
+            },
+        },
     ]
 }
 
@@ -307,6 +330,7 @@ fn macos_writers() -> Vec<Writer> {
         sources: &[
             "crates/tun-engine/src/routing/failclosed/pf_record.rs",
             "crates/bridge/src/platform/macos.rs",
+            "crates/bridge/src/dir_ops.rs",
         ],
         names: &[],
         at_a_planted_name: AtAPlantedName::Replaces,
@@ -2055,12 +2079,6 @@ const BY_NAME_ALLOWED: &[(&str, &str, usize, &str)] = &[
         "std::fs::remove_dir_all",
         7,
         "open owner question: the macOS update cutover stages and extracts by path in the state dir (the private payload dir); on Windows, the install folder: %ProgramFiles%\\hole, which users cannot add names to, or wherever 0.7.1 or earlier installed it",
-    ),
-    (
-        "crates/bridge/src/platform/macos.rs",
-        "std::fs::remove_file",
-        1,
-        "the install and uninstall run as root, in /Library/PrivilegedHelperTools, /Library/LaunchDaemons, /var/log/hole and /var/db/hole/state, which only root can add names to",
     ),
     (
         "crates/bridge/src/platform/swap.rs",

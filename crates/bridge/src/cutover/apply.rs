@@ -98,8 +98,8 @@ pub fn spawn_actor(
     }
     #[cfg(target_os = "macos")]
     {
+        // Dropping `staged` removes the helper it staged.
         let Some(dest) = app_dest else {
-            crate::cutover::extract::discard_staged_helper(&staged.helper);
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "macOS cutover requires a validated app_dest",
@@ -345,7 +345,7 @@ mod windows {
 mod macos {
     use std::path::{Path, PathBuf};
 
-    use crate::cutover::extract::ExtractedImages;
+    use crate::cutover::extract::{ExtractedImages, StagedHelper};
     use crate::cutover::os::macos::MacosCutoverOs;
     use crate::cutover::os::run_cutover;
     use crate::platform::os::HELPER_PATH;
@@ -361,7 +361,12 @@ mod macos {
         app_dest: &Path,
         log_dir: PathBuf,
     ) -> std::io::Result<()> {
-        let plan = plan_swap(&staged.app, app_dest, &staged.helper, std::path::Path::new(HELPER_PATH));
+        let plan = plan_swap(
+            &staged.app,
+            app_dest,
+            staged.helper.path(),
+            std::path::Path::new(HELPER_PATH),
+        );
         let staged_helper = staged.helper;
         let mut os = MacosCutoverOs { plan };
         // The handler already wrote the cutover marker before the 200 — that
@@ -380,7 +385,7 @@ mod macos {
                 Ok(r) => r,
                 Err(e) => Err(std::io::Error::other(format!("cutover actor panicked: {e}"))),
             };
-            clean_up_after_actor_failure(result, &log_dir, &staged_helper);
+            clean_up_after_actor_failure(result, &log_dir, staged_helper);
         });
         Ok(())
     }
@@ -388,18 +393,23 @@ mod macos {
     /// On a pre-SIGTERM cutover failure, clear the marker the handler wrote into
     /// `log_dir` so the GUI stops masking Disconnected (no new bridge will start
     /// to clear it), and remove the helper the update staged, which no swap will
-    /// take. On success this is unreachable in practice (the actor SIGTERMs this
-    /// process), so it is a no-op. Extracted so the failure path is table-testable
-    /// without driving the real swap/launchctl.
-    pub(super) fn clean_up_after_actor_failure(result: std::io::Result<()>, log_dir: &Path, staged_helper: &Path) {
+    /// take. On success the swap took the helper, and the actor SIGTERMs this
+    /// process. Extracted so the failure path is table-testable without driving
+    /// the real swap/launchctl.
+    pub(super) fn clean_up_after_actor_failure(
+        result: std::io::Result<()>,
+        log_dir: &Path,
+        staged_helper: StagedHelper,
+    ) {
         let Err(e) = result else {
+            staged_helper.swapped_in();
             return;
         };
         tracing::error!(
             error = &e as &dyn std::error::Error,
             "macOS cutover failed before restart; clearing marker"
         );
-        crate::cutover::extract::discard_staged_helper(staged_helper);
+        drop(staged_helper);
         if let Err(ce) = hole_common::update_marker::clear(log_dir) {
             tracing::warn!(
                 error = &ce as &dyn std::error::Error,

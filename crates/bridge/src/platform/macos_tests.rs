@@ -244,6 +244,38 @@ fn post_bind_sweep_clears_marker() {
     sweep_marker(dir.path()); // idempotent: absent marker is a no-op
 }
 
+/// A bridge stopped between an update's extract and its swap: the next one's start leaves neither the marker nor the
+/// helper the update staged.
+#[skuld::test]
+fn the_start_clears_what_a_cutover_cut_short_left() {
+    let tmp = tempfile::tempdir().unwrap();
+    let log_dir = tmp.path().join("log");
+    std::fs::create_dir(&log_dir).unwrap();
+    hole_common::update_marker::claim(&log_dir, &super::test_marker(), None).unwrap();
+    let folder = tmp.path().join("PrivilegedHelperTools");
+    std::fs::create_dir(&folder).unwrap();
+    for left in [
+        "com.hole.bridge.staged",
+        ".com.hole.bridge.staged.4242.0.tmp",
+        "com.hole.bridge",
+    ] {
+        std::fs::write(folder.join(left), b"x").unwrap();
+    }
+    let stage = crate::cutover::extract::HelperStage {
+        path: folder.join("com.hole.bridge.staged"),
+        owner: crate::test_support::macos_files::me(),
+    };
+
+    sweep_cutover_leftovers(&log_dir, &stage);
+
+    assert!(!hole_common::update_marker::is_present(&log_dir));
+    let left: Vec<_> = std::fs::read_dir(&folder)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(left, ["com.hole.bridge"]);
+}
+
 #[skuld::test]
 fn plist_does_not_set_standard_paths() {
     // The FD-level stdio redirect in hole_common::logging::init captures
@@ -356,19 +388,113 @@ fn anything_left_at_a_path_counts_as_installed_for_the_uninstall_and_nothing_doe
     }
 }
 
-/// An uninstall retry is gated on these: one left out is a file the retry skips when only it is left.
-#[skuld::test]
-fn the_uninstall_looks_for_everything_it_removes() {
-    let targets = uninstall_targets();
-    for removed in [
-        PLIST_PATH,
-        HELPER_PATH,
-        STAGED_HELPER_PATH,
-        PLUGIN_DIR,
-        SERVICE_RUNTIME_DIR,
-    ] {
-        assert!(targets.contains(&Path::new(removed)), "{removed}");
+/// [`InstalledFiles`] under `root`, as `system()` lays them out under `/`.
+fn installed_files_in(root: &Path) -> InstalledFiles {
+    InstalledFiles {
+        folders: vec![
+            (
+                "remove the plugin folder",
+                root.join("Library/Application Support/Hole"),
+            ),
+            ("remove the plugin runtime folder", root.join("var/run/hole")),
+        ],
+        files: vec![
+            (
+                "remove the launchd plist",
+                root.join("Library/LaunchDaemons/com.hole.bridge.plist"),
+            ),
+            (
+                "remove the helper",
+                root.join("Library/PrivilegedHelperTools/com.hole.bridge"),
+            ),
+            (
+                "remove an update's staged helper",
+                root.join("Library/PrivilegedHelperTools/com.hole.bridge.staged"),
+            ),
+        ],
+        owner: crate::test_support::macos_files::me(),
     }
+}
+
+/// What a write of `path` cut short leaves beside it.
+fn left_temp_of(path: &Path) -> PathBuf {
+    let name = path.file_name().unwrap().to_str().unwrap();
+    path.with_file_name(format!(".{name}.4242.0.tmp"))
+}
+
+/// Puts each of `installed`'s files and folders in place, the folders with something in them.
+fn lay_out(installed: &InstalledFiles) {
+    for (_, dir) in &installed.folders {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("ex-ray"), b"x").unwrap();
+    }
+    for (_, path) in &installed.files {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, b"x").unwrap();
+        std::fs::write(left_temp_of(path), b"half").unwrap();
+    }
+}
+
+/// An uninstall retry is gated on the presence check: whatever the removal takes, the check looks for.
+#[skuld::test]
+fn after_the_removal_nothing_is_left_for_a_retry_to_find() {
+    let tmp = tempfile::tempdir().unwrap();
+    let installed = installed_files_in(tmp.path());
+    lay_out(&installed);
+    assert!(installed.any_present());
+
+    installed.remove().unwrap();
+
+    assert!(!installed.any_present());
+    for (_, dir) in &installed.folders {
+        assert!(std::fs::symlink_metadata(dir).is_err(), "{dir:?}");
+    }
+    for (_, path) in &installed.files {
+        for left in [path.clone(), left_temp_of(path)] {
+            assert!(std::fs::symlink_metadata(&left).is_err(), "{left:?}");
+        }
+    }
+}
+
+/// Each leftover alone is enough for a retry to run the removal.
+#[skuld::test]
+fn any_one_leftover_is_found() {
+    let tmp = tempfile::tempdir().unwrap();
+    let installed = installed_files_in(tmp.path());
+    assert!(!installed.any_present());
+    let leftovers: Vec<PathBuf> = installed
+        .folders
+        .iter()
+        .map(|(_, dir)| dir.clone())
+        .chain(
+            installed
+                .files
+                .iter()
+                .flat_map(|(_, path)| [path.clone(), left_temp_of(path)]),
+        )
+        .collect();
+    for left in leftovers {
+        std::fs::create_dir_all(left.parent().unwrap()).unwrap();
+        std::fs::write(&left, b"x").unwrap();
+        assert!(installed.any_present(), "{left:?}");
+        std::fs::remove_file(&left).unwrap();
+    }
+}
+
+/// The update stages the helper where the swap's plain rename can take it, in the installed helper's folder, as the
+/// owner the install gives it; and the uninstall removes it.
+#[skuld::test]
+fn the_service_stages_its_helper_beside_the_one_it_runs() {
+    let stage = crate::cutover::extract::HelperStage::system();
+    let service = ServiceFiles::system();
+
+    assert_eq!(stage.path.parent(), service.helper.parent());
+    assert_ne!(stage.path, service.helper);
+    assert_eq!(stage.owner, service.owner);
+    assert!(InstalledFiles::system()
+        .files
+        .iter()
+        .any(|(_, path)| *path == stage.path));
 }
 
 #[skuld::test]
@@ -416,43 +542,11 @@ fn a_plugin_runtime_folder_that_cannot_be_made_leaves_a_verdict_that_refuses_plu
 
 mod service_files {
     use super::*;
-    use std::ffi::CString;
+    use crate::test_support::macos_files::{me, quarantine, xattr_list_len};
     use std::fs;
-    use std::io;
-    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     const SOURCE_BYTES: &[u8] = b"the hole binary, as the person's app carries it";
-
-    fn c_path(path: &Path) -> CString {
-        CString::new(path.as_os_str().as_bytes()).unwrap()
-    }
-
-    /// Gives `path` the quarantine mark a download carries.
-    fn quarantine(path: &Path) {
-        let name = CString::new("com.apple.quarantine").unwrap();
-        let value = b"0081;00000000;Safari;";
-        // SAFETY: both strings are NUL-terminated and `value` is valid for its length.
-        let rc = unsafe {
-            libc::setxattr(
-                c_path(path).as_ptr(),
-                name.as_ptr(),
-                value.as_ptr().cast(),
-                value.len(),
-                0,
-                0,
-            )
-        };
-        assert_eq!(rc, 0, "set the quarantine mark: {}", io::Error::last_os_error());
-    }
-
-    /// The length of the list of extended attribute names on `path`: 0 for none.
-    fn xattr_list_len(path: &Path) -> isize {
-        // SAFETY: a null buffer of size 0 asks only for the length.
-        let len = unsafe { libc::listxattr(c_path(path).as_ptr(), std::ptr::null_mut(), 0, libc::XATTR_NOFOLLOW) };
-        assert!(len >= 0, "list the attributes: {}", io::Error::last_os_error());
-        len
-    }
 
     /// The person's app under `root`, holding the binary, writable by all as a careless copy leaves it.
     fn app_with_binary(root: &Path) -> PathBuf {
@@ -475,11 +569,6 @@ mod service_files {
             ],
             owner,
         }
-    }
-
-    fn me() -> (u32, u32) {
-        // SAFETY: geteuid and getegid take no arguments and cannot fail.
-        unsafe { (libc::geteuid(), libc::getegid()) }
     }
 
     fn mode(path: &Path) -> u32 {
@@ -545,10 +634,8 @@ mod service_files {
     /// helper keeps that owner.
     mod as_root {
         use super::*;
+        use crate::test_support::macos_files::USER;
         use crate::test_support::skuld_fixtures::TUN;
-
-        /// A user that is not root.
-        const USER: u32 = 4242;
 
         #[skuld::test(labels = [TUN], serial = TUN)]
         fn root_owns_everything_install_writes_whoever_owned_the_app_and_what_was_there() {

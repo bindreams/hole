@@ -130,8 +130,9 @@ environment the bridge was started with.
 ## Uninstall
 
 `uninstall` ({src}`crates/bridge/src/platform/macos.rs`) removes the plugin folder, the runtime folder, the launchd
-property list, the helper and the helper an update staged, attempting every removal and naming each that failed, so one
-that cannot be removed never keeps the registration from going. `has_anything_to_uninstall` gates the removals, and it
-is true while any of the five is still present, so a retry reaches the leftovers of an uninstall whose folder removal
-failed after the property list went. `is_installed` is only the property list, and a leftover folder must not make it read as installed. The rest of
-the uninstall is in [uninstall and the service](kill-switch-uninstall.md).
+property list, the helper and the helper an update staged, with the temp files a write of any of the three cut short
+left. It attempts every removal and names each that failed, so one that cannot be removed never keeps the registration
+from going. `has_anything_to_uninstall` gates the removals, and it is true while any of them is still present, so a
+retry reaches the leftovers of an uninstall whose folder removal failed after the property list went. `is_installed` is
+only the property list, and a leftover folder must not make it read as installed. The rest of the uninstall is in
+[uninstall and the service](kill-switch-uninstall.md).

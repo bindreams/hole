@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use tracing::info;
 
+use crate::dir_ops::{read_vouched_file, write_owned_file};
 use crate::plugin_repair::{EmbeddedPlugin, PluginDirLayout, Prepared, RepairOutcome, RepairVerdict};
 use crate::proxy::PluginSource;
 
@@ -182,7 +183,6 @@ pub(crate) struct ServiceFiles {
 }
 
 impl ServiceFiles {
-    /// The system's: root's, at the paths launchd and the service use.
     fn system() -> ServiceFiles {
         let state_parent = Path::new(SERVICE_STATE_DIR)
             .parent()
@@ -204,9 +204,8 @@ impl ServiceFiles {
 /// Writes the helper and the plist as new files given to `files.owner` before they take their names, and makes the
 /// folders `files.owner`'s, writable by no one else.
 ///
-/// The source sits in the installing person's app, which they own: it is read through a handle and only if its
-/// folder's owner vouches for it, and the helper is a fresh file, so neither the source's owner nor its extended
-/// attributes reach what root runs.
+/// The source is in the installing person's app, so only its bytes are taken ([`read_vouched_file`]) and written to a
+/// fresh file; its owner and extended attributes never reach what root runs.
 pub(crate) fn write_service_files(files: &ServiceFiles, source_binary: &Path) -> std::io::Result<()> {
     let owner = Some(files.owner);
     let binary = read_vouched_file(source_binary)?;
@@ -222,49 +221,6 @@ pub(crate) fn write_service_files(files: &ServiceFiles, source_binary: &Path) ->
     let plist = generate_plist(helper_path);
     write_owned_file(&files.helper, &binary, 0o755, files.owner)?;
     write_owned_file(&files.plist, plist.as_bytes(), 0o644, files.owner)
-}
-
-/// The bytes of the file at `path`, read through a handle on its folder, and only if that folder's owner vouches for
-/// the file: a link at the name, or a second name of a file the owner did not make, is a [`util::dir::Refusal`].
-pub(crate) fn read_vouched_file(path: &Path) -> std::io::Result<Vec<u8>> {
-    let (dir, name) = split_file_path(path)?;
-    util::dir::ReadDir::open(dir)?.read_vouched(name)
-}
-
-/// Writes `bytes` to `path` as a new file given to `owner` with `mode` before it takes the name, in a folder of
-/// `owner`'s opened through handles (made if missing). Nothing of a file already at the name is kept.
-pub(crate) fn write_owned_file(path: &Path, bytes: &[u8], mode: u32, owner: (u32, u32)) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
-    let (dir, name) = split_file_path(path)?;
-    util::dir::Dir::open(dir, true, Some(owner))?.write_atomic(name, bytes, Some(owner), |temp| {
-        temp.set_permissions(std::fs::Permissions::from_mode(mode))
-    })
-}
-
-/// Removes the file or link at `path`, never what a link points at, through a handle on its folder, a folder of
-/// `owner`'s. Nothing to do if the folder or the name is not there.
-pub(crate) fn remove_owned_file(path: &Path, owner: (u32, u32)) -> std::io::Result<()> {
-    let (dir, name) = split_file_path(path)?;
-    let dir = match util::dir::Dir::open(dir, false, Some(owner)) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        opened => opened?,
-    };
-    match dir.unlink(name) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        removed => removed,
-    }
-}
-
-/// The folder and the file name of `path`.
-fn split_file_path(path: &Path) -> std::io::Result<(&Path, &std::ffi::OsStr)> {
-    match (path.parent(), path.file_name()) {
-        (Some(dir), Some(name)) => Ok((dir, name)),
-        _ => Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "the path does not name a file in a folder",
-        )),
-    }
 }
 
 /// launchd's "could not find the specified service" status, as `launchctl`
@@ -383,13 +339,57 @@ fn ensure_stopped_verdict(registration: Registration) -> std::io::Result<()> {
     }
 }
 
-/// The files `uninstall` removes, each with what to say when it cannot. [`has_anything_to_uninstall`] looks at this
-/// same list, so a file removed here is a file a retry looks for.
-const UNINSTALLED_FILES: [(&str, &str); 3] = [
-    ("remove the launchd plist", PLIST_PATH),
-    ("remove the helper", HELPER_PATH),
-    ("remove an update's staged helper", STAGED_HELPER_PATH),
-];
+/// What `uninstall` removes, and so what a retry looks for: one list drives both.
+pub(crate) struct InstalledFiles {
+    /// Folders removed with everything in them, each with what to say when it cannot go.
+    pub folders: Vec<(&'static str, PathBuf)>,
+    /// Files removed with the temp files a write of them cut short left, each with what to say when it cannot go.
+    pub files: Vec<(&'static str, PathBuf)>,
+    /// `(uid, gid)` of the folders all of them are in.
+    pub owner: (u32, u32),
+}
+
+impl InstalledFiles {
+    fn system() -> InstalledFiles {
+        let plugins = plugin_dir_layout();
+        InstalledFiles {
+            folders: vec![
+                ("remove the plugin folder", plugins.dir),
+                ("remove the plugin runtime folder", PathBuf::from(SERVICE_RUNTIME_DIR)),
+            ],
+            files: vec![
+                ("remove the launchd plist", PathBuf::from(PLIST_PATH)),
+                ("remove the helper", PathBuf::from(HELPER_PATH)),
+                ("remove an update's staged helper", PathBuf::from(STAGED_HELPER_PATH)),
+            ],
+            owner: plugins.owner,
+        }
+    }
+
+    /// Attempts every removal: one that always fails (an immutable folder, a mount point) must not keep the others,
+    /// the registration among them, from going, or the uninstall could never finish.
+    pub(crate) fn remove(&self) -> std::io::Result<()> {
+        let folders = self
+            .folders
+            .iter()
+            .map(|(what, dir)| (*what, crate::plugin_repair::apply::remove_folder(dir, self.owner)));
+        let files = self
+            .files
+            .iter()
+            .map(|(what, path)| (*what, crate::dir_ops::remove_owned_file(path, self.owner)));
+        remove_all(folders.chain(files))
+    }
+
+    /// Whether anything [`Self::remove`] removes is still there.
+    pub(crate) fn any_present(&self) -> bool {
+        let folders: Vec<&Path> = self.folders.iter().map(|(_, dir)| dir.as_path()).collect();
+        any_present(&folders)
+            || self
+                .files
+                .iter()
+                .any(|(_, path)| crate::dir_ops::owned_file_present(path))
+    }
+}
 
 /// Stop, unload, and remove the bridge.
 ///
@@ -398,39 +398,9 @@ const UNINSTALLED_FILES: [(&str, &str); 3] = [
 /// `has_anything_to_uninstall()` gates only those removals, never the stop.
 pub fn uninstall() -> std::io::Result<()> {
     ensure_stopped()?;
-
-    // Every removal is attempted: one that always fails (an immutable folder, a mount point) must not keep the
-    // registration from going, or the uninstall could never finish.
-    let layout = plugin_dir_layout();
-    remove_all(
-        [
-            (
-                "remove the plugin folder",
-                crate::plugin_repair::apply::remove_folder(&layout.dir, layout.owner),
-            ),
-            (
-                "remove the plugin runtime folder",
-                crate::plugin_repair::apply::remove_folder(Path::new(SERVICE_RUNTIME_DIR), layout.owner),
-            ),
-        ]
-        .into_iter()
-        .chain(
-            UNINSTALLED_FILES
-                .iter()
-                .map(|(what, path)| (*what, remove_if_present(path))),
-        ),
-    )?;
-
+    InstalledFiles::system().remove()?;
     info!("launchd bridge uninstalled");
     Ok(())
-}
-
-/// Removes `path` if it is there.
-fn remove_if_present(path: &str) -> std::io::Result<()> {
-    match std::fs::remove_file(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        result => result,
-    }
 }
 
 /// Ok if every removal went, else one error naming each that did not.
@@ -473,16 +443,7 @@ pub fn is_installed() -> bool {
 /// failed part-way left. Gates the uninstall's removals, so one that failed after the plist went can be retried; a
 /// status readout asks [`is_installed`], which a leftover folder must not turn into "installed".
 pub fn has_anything_to_uninstall() -> bool {
-    any_present(&uninstall_targets())
-}
-
-/// Everything `uninstall` removes: its folders, then [`UNINSTALLED_FILES`].
-fn uninstall_targets() -> Vec<&'static Path> {
-    [PLUGIN_DIR, SERVICE_RUNTIME_DIR]
-        .into_iter()
-        .chain(UNINSTALLED_FILES.iter().map(|(_, path)| *path))
-        .map(Path::new)
-        .collect()
+    InstalledFiles::system().any_present()
 }
 
 /// Whether something is at any of `paths`, a link as itself. A path that cannot be looked at counts: the removal is
@@ -632,7 +593,11 @@ pub fn run(
         // The new bridge is authoritative once it has bound: any update marker is
         // a completed cutover, so clear it unconditionally (remove-by-path).
         let log_dir_marker = log_dir.to_path_buf();
-        if let Err(e) = tokio::task::spawn_blocking(move || sweep_marker(&log_dir_marker)).await {
+        if let Err(e) = tokio::task::spawn_blocking(move || {
+            sweep_cutover_leftovers(&log_dir_marker, &crate::cutover::extract::HelperStage::system())
+        })
+        .await
+        {
             tracing::warn!(error = &e as &dyn std::error::Error, "marker sweep task panicked");
         }
 
@@ -716,6 +681,13 @@ pub(crate) fn sweep_marker(log_dir: &std::path::Path) {
             "failed to clear update-in-progress marker"
         );
     }
+}
+
+/// Clears what an earlier bridge's cutover left: the update marker ([`sweep_marker`]) and a helper it staged at
+/// `stage` and never swapped in, which a bridge stopped or killed between the extract and the swap leaves.
+pub(crate) fn sweep_cutover_leftovers(log_dir: &std::path::Path, stage: &crate::cutover::extract::HelperStage) {
+    sweep_marker(log_dir);
+    crate::cutover::extract::discard_staged_helper(stage);
 }
 
 /// Drive the IPC server until it finishes or a shutdown signal arrives,

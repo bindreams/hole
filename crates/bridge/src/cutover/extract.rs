@@ -84,7 +84,7 @@ pub fn reverify(
 /// Windows carries only the staging dir: the detached cutover child re-finds
 /// every bundled binary by name under it, so individual staged paths aren't
 /// threaded here.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ExtractedImages {
     /// Directory on the destination volume holding the extracted binaries.
     pub staging_dir: PathBuf,
@@ -93,7 +93,7 @@ pub struct ExtractedImages {
     pub app: PathBuf,
     /// The staged helper Mach-O, beside the installed one.
     #[cfg(target_os = "macos")]
-    pub helper: PathBuf,
+    pub helper: StagedHelper,
 }
 
 /// Extract the bare binaries onto the destination volume.
@@ -118,12 +118,11 @@ pub fn extract(payload_path: &Path, staging_parent: &Path) -> std::io::Result<Ex
     }
 }
 
-/// Removes the helper [`extract`] staged, for a cutover that is not going to swap it in. A failure is logged and no
-/// more: the next update's `extract` replaces what is left, and an uninstall removes it.
 #[cfg(target_os = "macos")]
-pub fn discard_staged_helper(helper: &Path) {
-    imp_macos::discard_staged_helper_of(helper, (0, 0));
-}
+pub use imp_macos::{discard_staged_helper, HelperStage, StagedHelper};
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use imp_macos::extract_to;
 
 #[cfg(target_os = "windows")]
 pub use imp_windows::{find_staged, find_staged_exe};
@@ -241,10 +240,11 @@ mod imp_macos {
     //! assumed away: `swap_one`'s `same_volume` check fails closed (EXDEV) before
     //! any irreversible step.
 
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     use super::ExtractedImages;
-    use crate::platform::os::{read_vouched_file, remove_owned_file, write_owned_file, STAGED_HELPER_PATH};
+    use crate::dir_ops::{read_vouched_file, remove_owned_file, write_owned_file};
+    use crate::platform::os::STAGED_HELPER_PATH;
 
     /// Subdirectory on the destination volume where the bundle is staged.
     const STAGING_NAME: &str = ".update-staging";
@@ -252,12 +252,62 @@ mod imp_macos {
     const HELPER_IN_APP: &str = "Contents/MacOS/hole";
 
     pub fn extract(payload_path: &Path, staging_parent: &Path) -> std::io::Result<ExtractedImages> {
-        extract_to(payload_path, staging_parent, Path::new(STAGED_HELPER_PATH), (0, 0))
+        extract_to(payload_path, staging_parent, HelperStage::system())
     }
 
-    /// [`super::discard_staged_helper`] for a helper `owner` staged.
-    pub(crate) fn discard_staged_helper_of(helper: &Path, owner: (u32, u32)) {
-        if let Err(e) = remove_owned_file(helper, owner) {
+    /// Where an update stages the next helper, and whose it is.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct HelperStage {
+        pub path: PathBuf,
+        pub owner: (u32, u32),
+    }
+
+    impl HelperStage {
+        /// The service's: [`STAGED_HELPER_PATH`], root's.
+        pub fn system() -> HelperStage {
+            HelperStage {
+                path: PathBuf::from(STAGED_HELPER_PATH),
+                owner: (0, 0),
+            }
+        }
+    }
+
+    /// The helper an update staged. Dropped, it is removed, unless [`Self::swapped_in`] says the swap took it: a
+    /// cutover that fails, never starts or is cut short leaves no helper behind.
+    #[derive(Debug)]
+    pub struct StagedHelper {
+        /// `None` once the swap took it.
+        stage: Option<HelperStage>,
+    }
+
+    impl StagedHelper {
+        /// Takes charge of the helper staged at `stage`.
+        pub fn new(stage: HelperStage) -> StagedHelper {
+            StagedHelper { stage: Some(stage) }
+        }
+
+        pub fn path(&self) -> &Path {
+            &self.stage.as_ref().expect("held until dropped or swapped in").path
+        }
+
+        /// The swap moved it onto the installed helper: nothing at its name is its to remove.
+        pub fn swapped_in(mut self) {
+            self.stage = None;
+        }
+    }
+
+    impl Drop for StagedHelper {
+        fn drop(&mut self) {
+            if let Some(stage) = &self.stage {
+                discard_staged_helper(stage);
+            }
+        }
+    }
+
+    /// Removes the helper staged at `stage` and what a write of it cut short left. A failure is logged and no more:
+    /// the next update's `extract` replaces what is left, and an uninstall removes it.
+    pub fn discard_staged_helper(stage: &HelperStage) {
+        if let Err(e) = remove_owned_file(&stage.path, stage.owner) {
             tracing::warn!(
                 error = &e as &dyn std::error::Error,
                 "could not remove the helper an update staged"
@@ -265,12 +315,11 @@ mod imp_macos {
         }
     }
 
-    /// [`extract`], staging the helper at `staged_helper` as `owner`'s.
+    /// [`extract`], staging the helper at `stage`.
     pub(crate) fn extract_to(
         payload_path: &Path,
         staging_parent: &Path,
-        staged_helper: &Path,
-        owner: (u32, u32),
+        stage: HelperStage,
     ) -> std::io::Result<ExtractedImages> {
         let staging_dir = staging_parent.join(STAGING_NAME);
         if staging_dir.exists() {
@@ -281,14 +330,14 @@ mod imp_macos {
         payload_archive::unpack_targz(payload_path, &staging_dir)?;
         let app = payload_archive::find_single_app(&staging_dir)?;
 
-        // Staged outside the `.app`, whose swap deletes the staged tree, as a new file given to `owner` at 0755: only
-        // the unpacked binary's bytes reach what root runs, never its owner, mode or attributes.
+        // Outside the `.app`: its swap deletes the staged tree. Written as a fresh `owner`-owned 0755 file, so only the
+        // binary's bytes reach what root runs.
         let binary = read_vouched_file(&app.join(HELPER_IN_APP))?;
-        write_owned_file(staged_helper, &binary, 0o755, owner)?;
+        write_owned_file(&stage.path, &binary, 0o755, stage.owner)?;
         Ok(ExtractedImages {
             staging_dir,
             app,
-            helper: staged_helper.to_path_buf(),
+            helper: StagedHelper::new(stage),
         })
     }
 }
