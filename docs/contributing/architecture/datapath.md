@@ -133,11 +133,16 @@ no name, so a domain rule never matches it. The [cascade](#the-cascade) then giv
 | `Bypass`, and the query must leave unfragmented and is larger than the MTU the kernel enforces for its destination | Destination Unreachable, Fragmentation Needed (3/4), carrying that MTU ([RFC 1191](https://www.rfc-editor.org/rfc/rfc1191)) | Packet Too Big (2/0), carrying that MTU ([RFC 4443, section 3.2](https://www.rfc-editor.org/rfc/rfc4443#section-3.2)) |
 
 The MTU a too-big query is answered with is read from the kernel after it refuses the query, and is used only if it is
-below the query's datagram (IP header and message); otherwise the refusal is logged as a bypass failure and the host gets
-no answer. On Windows the MTU is the smaller of the
-upstream interface's MTU and the path MTU the kernel holds for the destination on that interface, such as one a
-router's earlier Packet Too Big set. On macOS it is the upstream interface's MTU: macOS still sends a query larger than the
-path MTU a router reported, and refuses one only above the interface's MTU.
+below the size of the query's datagram (IP header and message). Otherwise the refusal is logged as a bypass failure and
+the host gets no answer.
+
+On Windows the MTU is the smaller of the upstream interface's MTU and the path MTU the kernel holds for the destination
+on that interface, such as one a router's earlier Packet Too Big set. On macOS it is the upstream interface's MTU: macOS
+still sends a query larger than the path MTU a router reported, and refuses one only above the interface's MTU.
+
+Two macOS cases follow the source of XNU's `ip_output` and `ip6_output` (xnu-12377) and have not been run on a network
+that has them ([#1491](https://github.com/bindreams/hole/issues/1491)): an IPv6 MTU lowered by a router advertisement,
+and IPv4 on an IPv6-only network that translates it (CLAT46), where the MTU is the IPv6 one less 20 bytes.
 
 A rule block is a refusal: Hole could carry the query and a rule says it will not, which is what Administratively
 Prohibited reports. A proxied query is an inability: no plugin carries ICMP, so the tunnel cannot. That is reported as
