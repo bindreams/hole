@@ -199,6 +199,7 @@ fn route_record() -> route_state::RouteState {
         interface_name: "eth0".to_owned(),
         original_gateway: Some("192.0.2.254".parse().unwrap()),
         route_form: route_state::RouteForm::Via,
+        tun_descriptor: route_state::TunDescriptor::MaybeInherited,
         installed: Vec::new(),
         stale: Vec::new(),
     }

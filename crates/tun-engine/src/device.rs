@@ -24,6 +24,7 @@ use tracing::warn;
 use tun::{AbstractDevice, AsyncDevice};
 
 use crate::error::DeviceError;
+use crate::routing::state::TunDescriptor;
 
 /// Bridges the real driver into [`identity::resolve_identity`]'s seam.
 /// `tun::AbstractDevice::tun_name` is itself cross-platform, so this impl is
@@ -138,6 +139,7 @@ impl Device {
         let tun_config = build_tun_configuration(&config);
 
         let tun = tun::create_as_async(&tun_config).map_err(|e| DeviceError::TunOpen(std::io::Error::other(e)))?;
+        let descriptor = close_on_exec(&tun);
 
         // Nothing is verified after the open (see the module doc on
         // `identity`). The LUID comes from the concrete device this call just
@@ -149,7 +151,7 @@ impl Device {
         };
         #[cfg(not(target_os = "windows"))]
         let luid = 0u64;
-        let identity = identity::resolve_identity(&config.tun_name, &tun, luid)?;
+        let identity = identity::resolve_identity(&config.tun_name, &tun, luid, descriptor)?;
 
         let (interface_index, ipv6_assigned) = match config.ipv6 {
             // Read the index from the CREATED device, never from the requested
@@ -250,6 +252,38 @@ fn build_tun_configuration(config: &DeviceConfig) -> tun::Configuration {
     tun_config.platform_config(|pc| pc.device_guid(identity::HOLE_ADAPTER_GUID));
 
     tun_config
+}
+
+/// Keeps `tun`'s descriptor out of every child spawned after it opens. A child
+/// holding it keeps the utun, and with it every route through the utun, alive
+/// after the bridge is gone. macOS has no `SOCK_CLOEXEC`, so a fork between
+/// the open and this call still inherits it.
+#[cfg(target_os = "macos")]
+fn close_on_exec(tun: &AsyncDevice) -> TunDescriptor {
+    use std::os::fd::AsRawFd;
+    let fd = AsRawFd::as_raw_fd(&**tun);
+    // SAFETY: `fd` is the open descriptor `tun` owns for the whole call;
+    // F_GETFD/F_SETFD read and set only its descriptor flags.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    assert!(
+        flags >= 0,
+        "F_GETFD on the open utun descriptor: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: as above.
+    let set = unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) };
+    assert!(
+        set >= 0,
+        "F_SETFD on the open utun descriptor: {}",
+        std::io::Error::last_os_error()
+    );
+    TunDescriptor::CloseOnExec
+}
+
+/// Sets nothing, so it claims nothing about the wintun handle.
+#[cfg(target_os = "windows")]
+fn close_on_exec(_tun: &AsyncDevice) -> TunDescriptor {
+    TunDescriptor::MaybeInherited
 }
 
 fn v4_mask(prefix_len: u8) -> [u8; 4] {

@@ -2,8 +2,8 @@
 //! (docs/contributing/architecture/kill-switch.md#the-decisions): every line of a production source that decides from
 //! one of a type's variants outside the type's own `impl`.
 //!
-//! Shared by `stale_key_policy_tests` and `icmp_policy_tests`. The fixtures that pin what it sees and what it misses
-//! live in `stale_key_policy_tests`.
+//! Shared by `stale_key_policy_tests`, `icmp_policy_tests` and `recovery_policy_tests`. The fixtures that pin what it
+//! sees and what it misses live in `stale_key_policy_tests`.
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};

@@ -35,8 +35,9 @@ pub static ROUTING_SUBPROCESS_SPAWN_COUNT: AtomicU32 = AtomicU32::new(0);
 /// "only if it is ours" there (see
 /// docs/contributing/architecture/route-ownership.md). On Windows the split
 /// deletes name the TUN interface and the bypass delete is scoped by gateway
-/// when one is known. Provenance is also the only handle that outlives the
-/// interface a crashed or stopped run's utun took with it.
+/// when one is known. Crash recovery and the pre-install sweep act on each by
+/// [`RouteId::recovery`]: on macOS a close-on-exec run's splits left with its
+/// utun, so of that run they delete only the bypass.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RouteId {
@@ -48,15 +49,57 @@ pub enum RouteId {
 }
 
 impl RouteId {
-    /// Whether a delete of this route exists for a record whose server is `server_ip`. An id without one could never
-    /// leave the record.
-    pub fn has_teardown(self, server_ip: IpAddr) -> bool {
+    /// What crash recovery and the pre-install sweep do with this route, recorded by a group whose server is
+    /// `server_ip` and whose TUN descriptor was `tun`.
+    pub fn recovery(self, server_ip: IpAddr, tun: state::TunDescriptor) -> RouteRecovery {
         match self {
-            Self::Split(_) => true,
-            // A loopback server gets no bypass: see `build_setup_commands`.
-            Self::ServerBypass => !server_ip.to_canonical().is_loopback(),
+            Self::Split(_) => tun.split_recovery(),
+            Self::ServerBypass => {
+                if bypass_planned_for(server_ip) {
+                    RouteRecovery::Delete
+                } else {
+                    RouteRecovery::NeverInstalled
+                }
+            }
         }
     }
+}
+
+/// What crash recovery and the pre-install sweep do with a recorded route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RouteRecovery {
+    /// Delete it; it stays recorded until the delete confirms.
+    Delete,
+    /// It left with its TUN's last close, so there is nothing to delete.
+    WentWithTun,
+    /// No install for the record's server puts it in, so no delete exists for it.
+    NeverInstalled,
+}
+
+impl RouteRecovery {
+    /// Whether the route stays in the record for a delete.
+    pub fn stays_recorded(self) -> bool {
+        match self {
+            Self::Delete => true,
+            Self::WentWithTun => false,
+            Self::NeverInstalled => false,
+        }
+    }
+
+    /// Whether leaving the route out of the record is the ordinary course, not a sign of a record no install writes.
+    pub fn drop_is_expected(self) -> bool {
+        match self {
+            Self::Delete => false,
+            Self::WentWithTun => true,
+            Self::NeverInstalled => false,
+        }
+    }
+}
+
+/// Whether an install for `server_ip` puts in a server bypass: a loopback server gets none (see
+/// [`build_setup_commands`]).
+pub fn bypass_planned_for(server_ip: IpAddr) -> bool {
+    !server_ip.to_canonical().is_loopback()
 }
 
 /// A prefix some release installs, [`split::HALVES`] or [`split::SUB_RANGES`] on either platform. Any other fails the
@@ -99,9 +142,10 @@ fn union_ids(a: &[RouteId], b: &[RouteId]) -> Vec<RouteId> {
 /// server bypass, then the [`split_prefixes`]. The bypass is omitted for a
 /// loopback server — see [`build_setup_commands`].
 pub fn planned_routes(server_ip: IpAddr) -> Vec<RouteId> {
-    std::iter::once(RouteId::ServerBypass)
+    bypass_planned_for(server_ip)
+        .then_some(RouteId::ServerBypass)
+        .into_iter()
         .chain(split_prefixes().iter().copied().map(RouteId::Split))
-        .filter(|id| id.has_teardown(server_ip))
         .collect()
 }
 
@@ -643,8 +687,9 @@ fn run_teardown_commands<R>(
 }
 
 /// Tear down every route-provenance group in `groups`, already reduced to
-/// canonical form by [`state::coalesce`], running every group's split deletes
-/// before any group's bypass delete. Each distinct split argv runs at most once
+/// canonical form by [`state::coalesce`] (which leaves out the splits of a
+/// macOS close-on-exec group), running every group's split deletes before any
+/// group's bypass delete. Each distinct split argv runs at most once
 /// and its confirmation narrows every group that named it: a split delete's argv
 /// depends on its prefix and `tun_name` alone, so distinct groups can name the identical
 /// command, and issuing it twice would re-delete whatever claimed the freed
@@ -738,9 +783,10 @@ where
 /// identity with an already-carried-forward group merges into it instead of
 /// growing the list, and a group whose ids all lack a teardown never reaches the runner.
 ///
-/// The new session's proxy already runs, yet a group's bypass is deleted after its splits even when a split delete
-/// did not confirm. That harms nothing: a leftover group belongs to an earlier session in this process whose stop
-/// closed its TUN, and closing the device removed its splits, so one still recorded carries no traffic.
+/// A leftover group belongs to an earlier session in this process whose stop closed its TUN, and closing the device
+/// removed its splits. On macOS a close-on-exec group therefore gets only its bypass delete. Any other group's bypass
+/// is deleted after its splits even when a split delete did not confirm, while the new session's proxy runs; that
+/// harms nothing, since a split still recorded carries no traffic.
 ///
 /// Fails with [`RoutingError::StateUnreadable`], before anything is swept or
 /// written, over a record that cannot be read: an install over it would leave
@@ -770,6 +816,7 @@ where
             interface_name: leftover.interface_name,
             original_gateway: leftover.original_gateway,
             route_form: leftover.route_form,
+            tun_descriptor: leftover.tun_descriptor,
             installed: leftover.installed,
         });
     }
@@ -1023,7 +1070,9 @@ pub(crate) fn run_capturing<P: Phase>(
 ///
 /// Routes: only what `bridge-routes.json` records is deleted (see
 /// `docs/contributing/architecture/route-ownership.md`), split routes before the
-/// server bypass. With no record, or an unreadable one, no route command runs.
+/// server bypass. On macOS a close-on-exec run's splits left with its utun, so
+/// only its bypass is deleted. With no record, or an unreadable one, no route
+/// command runs.
 /// Route errors are best-effort and logged at `warn`; the record is cleared only
 /// once nothing it names remains.
 ///
@@ -1289,19 +1338,21 @@ where
         let interface_name = loaded.interface_name.clone();
         let original_gateway = loaded.original_gateway;
         let route_form = loaded.route_form;
+        let tun_descriptor = loaded.tun_descriptor;
 
         // Merge the primary record and every carried-forward `stale` group
         // into one canonical set before anything runs. `state::coalesce`
         // merges groups sharing an identity (so a stale group matching the
-        // primary's own emits no duplicate command), drops each id without
-        // a teardown (`RouteId::has_teardown`: it could never drain, so it
-        // would pin the state file open forever), and drops an empty survivor.
+        // primary's own emits no duplicate command), drops each id whose
+        // `RouteId::recovery` does not stay recorded, and drops an empty
+        // survivor.
         let primary_group = state::StaleRecord {
             tun_name: tun_name.clone(),
             server_ip,
             interface_name: interface_name.clone(),
             original_gateway,
             route_form,
+            tun_descriptor,
             installed: loaded.installed,
         };
         let mut all_groups = loaded.stale;
@@ -1327,6 +1378,7 @@ where
                 && g.interface_name == interface_name
                 && g.original_gateway == original_gateway
                 && g.route_form == route_form
+                && g.tun_descriptor == tun_descriptor
         };
 
         let mut persisted = state::RouteState {
@@ -1335,6 +1387,7 @@ where
             interface_name: interface_name.clone(),
             original_gateway,
             route_form,
+            tun_descriptor,
             installed: Vec::new(),
             stale: Vec::new(),
         };
@@ -1786,7 +1839,7 @@ impl Routing for SystemRouting {
     ) -> InstallResult<Self::Splits, Self::Bypass> {
         #[allow(clippy::disallowed_methods)] // we ARE the Routing impl
         self.install_with(
-            tun.alias(),
+            tun,
             server_ip,
             gateway,
             exec_one::<FatalPhase>,
@@ -1897,7 +1950,7 @@ impl SystemRouting {
     ///    report the tunnel up.
     fn install_with<Rs, Rt>(
         &self,
-        tun_name: &str,
+        tun: &crate::device::TunIdentity,
         server_ip: IpAddr,
         gateway: &GatewayInfo,
         setup_runner: Rs,
@@ -1907,6 +1960,7 @@ impl SystemRouting {
         Rs: Fn(SystemTool, &[String], FatalPhase) -> Result<(), CommandFailure>,
         Rt: Fn(SystemTool, &[String], BestEffortPhase) -> Result<(), CommandFailure> + Copy,
     {
+        let tun_name = tun.alias();
         let interface_name = gateway.interface_name.as_str();
         // Checkpoint template: `setup_routes` calls `checkpoint(ids)` before
         // AND after every route command, so `persisted.installed` — and the
@@ -1922,6 +1976,7 @@ impl SystemRouting {
             interface_name: interface_name.to_owned(),
             original_gateway: Some(gateway.gateway_ip),
             route_form: route_form_of(gateway),
+            tun_descriptor: tun.descriptor(),
             installed: Vec::new(),
             stale: Vec::new(),
         };
@@ -2509,6 +2564,10 @@ fn platform_bypass_teardown_command(
 #[cfg(test)]
 #[path = "routing_tests.rs"]
 mod routing_tests;
+
+#[cfg(test)]
+#[path = "routing/recovery_policy_tests.rs"]
+mod recovery_policy_tests;
 
 #[cfg(test)]
 #[path = "routing_unreadable_tests.rs"]
