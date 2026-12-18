@@ -27,13 +27,13 @@ a later delete that names the closed device then fails and the route stays recor
 
 On macOS the routes leave inside the last close of the utun's descriptor, unless [a packet is in
 flight](#a-connect-right-after-a-crash):
-[`utun_ctl_disconnect`](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/net/if_utun.c#L2300) detaches each protocol the interface has, and the last release of a protocol deletes every route of its family
-through the interface
-([`if_proto_free`](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/net/dlil_subr.c#L517)). A utun with no IPv6 has no IPv6 routes to remove: the kernel refuses to add one
-(`tun_device_ipv6_route_is_refused_on_a_utun_without_ipv6` measures it). The kernel closes the descriptors of a
-process that dies, so a crash removes
-them too. The descriptor is close-on-exec, so no program the bridge starts keeps the utun open after it
-([one exception](#a-program-started-while-the-tun-opens)).
+[`utun_ctl_disconnect`](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/net/if_utun.c#L2300)
+detaches each protocol the interface has, and the last release of a protocol deletes every route of its family through
+the interface
+([`if_proto_free`](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/net/dlil_subr.c#L517)). A
+utun with no IPv6 has no IPv6 routes to remove: the kernel refuses to add one. The kernel closes the descriptors of a
+process that dies, so a crash removes them too. The descriptor is close-on-exec, so no program the bridge starts keeps
+the utun open after it ([one exception](#a-program-started-while-the-tun-opens)).
 
 A macOS split delete names no interface, so after that close it could only remove another program's route to the same
 prefix. Recovery and the sweep before an install therefore issue no split delete for a record whose descriptor was
@@ -91,9 +91,9 @@ The rollback of a failed install also runs while the proxy still runs. It delete
 bypass, and hands the bypass's guard back with the error (`InstallFailure`). The session holds it like a stop's, and its
 teardown releases it after the proxy has stopped. Crash recovery and the sweep before an install run with no proxy of
 the recorded session, and delete its bypass after its splits regardless. On macOS the bypass is all they delete of a
-record whose descriptor was close-on-exec. The sweep runs while the new session's proxy
-does, but a split still recorded from an earlier session of the same process carries no traffic: that session's stop closed its TUN, which
-removed the split.
+record whose descriptor was close-on-exec. The sweep runs while the new session's proxy does, but a split still recorded
+from an earlier session of the same process carries no traffic: that session's stop closed its TUN, which removed the
+split.
 
 ## The record
 
@@ -113,11 +113,11 @@ replaced, removed or acted on, and a connect is refused over it.
 `route_form` is a field of its own, apart from `original_gateway`, because "no gateway was ever recorded" (a migrated
 record) and "the route was on-link" are different facts. A migrated record is read as `Via`.
 
-The current schema is 6. It added `tun_descriptor`, and every older record is read as `maybe-inherited`. Schemas 2 to 4 named the four halves (`RouteIdV4`), and a schema-1 record, which names no
+The current schema is 6. Schemas 2 to 4 named the four halves (`RouteIdV4`), and a schema-1 record, which names no
 routes, is read as naming every route its install planned. The migration turns each half into the `Split` of its own
-prefix ({src}`crates/tun-engine/src/routing/state.rs`). A split is deleted by the prefix its record
-names, whether or not `split_prefixes()` still holds it, so recovery on macOS still deletes the halves an older release
-recorded although no install there plans them now. A record may name only a prefix of `HALVES` or `SUB_RANGES`
+prefix ({src}`crates/tun-engine/src/routing/state.rs`). A split is deleted by the prefix its record names, whether or
+not `split_prefixes()` still holds it, so recovery on macOS still deletes the halves an older release recorded although
+no install there plans them now. A record may name only a prefix of `HALVES` or `SUB_RANGES`
 ({src}`crates/tun-engine/src/routing/split.rs`); one naming any other is unreadable, because the record's folder may be
 the user's and the bridge would otherwise delete any route a planted record named.
 
@@ -126,16 +126,18 @@ the user's and the bridge would otherwise delete any route a planted record name
 Install rewrites the record before and after every single route command, not once per phase. At any instant, including
 in a crash, `installed` names at most one route more than the table confirms: the command in flight. A pre-command write
 that fails stops the install before the command runs, since a mutation Hole could not record is not run. Teardown and
-recovery have no pre-write: they rewrite the record after each command, narrowing it. A route that needs a delete is dropped from the record only once it is confirmed gone
-([what counts as gone](#what-counts-as-gone)); one that is not confirmed, or whose
-command fails to spawn, stays recorded so the next start retries it, and nothing after it is skipped.
+recovery have no pre-write: they rewrite the record after each command, narrowing it. A route that needs a delete is
+dropped from the record only once it is confirmed gone ([what counts as gone](#what-counts-as-gone)); one that is not
+confirmed, or whose command fails to spawn, stays recorded so the next start retries it, and nothing after it is
+skipped.
 
 A setup command that fails to spawn is the one case where the record is left naming a route Hole never installed. The
 pre-command write has already named the id, and `setup_routes` corrects the record after a failed command only when the
-program ran and exited non-zero (`CommandFailure::Exit`); on `CommandFailure::Spawn` it leaves the id, and `install_with`
-keeps it recorded as `uncertain` after the rollback. The next recovery then treats it like any other recorded route. On
-macOS that means a delete for the bypass, and for a split only in a `maybe-inherited` record. Those deletes are unscoped,
-so if another VPN holds that prefix by then, the delete takes its route down. A spawn failure means the `route` or `netsh` binary could not be started at all.
+program ran and exited non-zero (`CommandFailure::Exit`); on `CommandFailure::Spawn` it leaves the id, and
+`install_with` keeps it recorded as `uncertain` after the rollback. The next recovery then treats it like any other
+recorded route. On macOS that means a delete for the bypass, and for a split only in a `maybe-inherited` record. Those
+deletes are unscoped, so if another VPN holds that prefix by then, the delete takes its route down. A spawn failure
+means the `route` or `netsh` binary could not be started at all.
 
 "Next start" means the next `install`, not only the next process. `recover_routes` runs once per bridge process, but one
 process can install several times (a reconnect, a server switch), so `install` itself sweeps a record a previous install
@@ -159,8 +161,8 @@ with each id, as a `RouteRecovery`:
 | `WentWithTun`    | The splits of a macOS `close-on-exec` record                                                   | No: they left with their utun |
 | `NeverInstalled` | The bypass of a loopback server                                                                | No: no install puts it in     |
 
-An id with no delete can never drain and would keep `stale` non-empty for ever, so `coalesce` drops it, and drops a group
-left empty.
+An id with no delete can never drain and would keep `stale` non-empty for ever, so `coalesce` drops it, and drops a
+group left empty.
 
 Without that, a reconnect to the same server, which shares `tun_name` and often `server_ip` with a carried-forward
 group, would issue a byte-identical delete twice. On Windows the first delete removes the route, the second finds it
@@ -206,22 +208,28 @@ replaced Hole's.
 Closing that needs a different mechanism, not a different flag. Windows has no equivalent: the takeover's route has a
 different gateway and Hole's scoped delete does not match it.
 
-Crash recovery and the sweep before an install still delete the splits of a macOS record from an older release. Such a delete can remove a route another program has since put on the same prefix. Those records name halves, and
-sing-box puts routes on two of them, `128.0.0.0/1` and `8000::/1` ([another TUN on the same
+Crash recovery and the sweep before an install still delete the splits of a macOS record from an older release. Such a
+delete can remove a route another program has since put on the same prefix. Those records name halves, and sing-box puts
+routes on two of them, `128.0.0.0/1` and `8000::/1` ([another TUN on the same
 prefixes](route-failure-policy.md#another-tun-on-the-same-prefixes)).
 
 ### A connect right after a crash
 
-On macOS a connect made the instant after the bridge crashed can fail with a route-setup error. A packet in flight on the old utun delays the removal of its routes until that
-packet is done, which can be after the close returned. Until then the new install's add of the same prefix fails and the install rolls back. A retry after that works.
+On macOS a connect made the instant after the bridge crashed can fail with a route-setup error. A packet in flight on
+the old utun delays the removal of its routes until that packet is done, which can be after the close returned. Until
+then the new install's add of the same prefix fails and the install rolls back.
+
+The connect this can hit is the bridge's own: launchd restarts a crashed bridge, which connects again if the startup
+setting says so. It tries once ([#1471](https://github.com/bindreams/hole/issues/1471)). If that attempt fails, the
+tunnel stays down until the person connects again, and traffic leaves outside it unless the kill switch is on.
 
 ### A program started while the TUN opens
 
 macOS cannot open a utun that is close-on-exec from the start, so the bridge sets the flag in a second call. A program
-the bridge starts between the two calls, such as the plugin of a server test, inherits the descriptor. If the bridge then
-crashes while that program runs, the old utun and its split routes stay, and traffic keeps going into a tunnel no bridge reads.
-Connecting again fails with a route-setup error until that program exits. Closing inherited descriptors in the started
-program needs support in the process library ([cosca#248](https://github.com/bindreams/cosca/issues/248)).
+the bridge starts between the two calls, such as the plugin of a server test, inherits the descriptor. If the bridge
+then crashes while that program runs, the old utun and its split routes stay, and traffic keeps going into a tunnel no
+bridge reads. Connecting again fails with a route-setup error until that program exits. Closing inherited descriptors in
+the started program needs support in the process library ([cosca#248](https://github.com/bindreams/cosca/issues/248)).
 
 ## The escape
 
