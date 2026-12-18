@@ -26,23 +26,47 @@ fn service_never_gets_an_owner() {
     );
 }
 
+#[cfg(target_os = "macos")]
 #[skuld::test]
-fn an_elevated_run_never_gives_the_services_folders_away() {
-    let person = Some((501, 20));
-    let log = hole_common::update_marker::service_log_dir();
-    let state = hole_bridge::cutover::service_state_dir();
-    for dir in [&log, &state, &log.join("sub"), state.parent().unwrap()] {
-        assert_eq!(super::owner_of(dir, person), None, "{}", dir.display());
+fn an_elevated_run_gives_away_only_folders_the_person_could_have_made() {
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+
+    const SOMEONE: u32 = 4242;
+    let given = |dir: &Path, uid| {
+        let person = hole_bridge::group::RealUser {
+            name: "alice".into(),
+            uid,
+            gid: 20,
+            home: "/Users/nobody-of-this-name".into(),
+        };
+        super::owner_of(dir, Some(&person)).is_some()
+    };
+
+    for dir in [
+        "/var/log",
+        "/private/var/log",
+        "/var/log/not-there-yet",
+        "/var/log/not-there-yet/../hole",
+        "/var/db",
+        "/Library/LaunchDaemons",
+        "/tmp",
+        "/Users/nobody-of-this-name/../../var/log",
+    ] {
+        assert!(!given(Path::new(dir), SOMEONE), "{dir}");
     }
-    #[cfg(target_os = "macos")]
-    assert_eq!(
-        super::owner_of(std::path::Path::new("/private/var/log/hole"), person),
-        None
-    );
+    for dir in [
+        "/Users/nobody-of-this-name/Library/logs",
+        "/tmp/hole-not-there-yet/logs",
+    ] {
+        assert!(given(Path::new(dir), SOMEONE), "{dir}");
+    }
 
     let tmp = tempfile::tempdir().unwrap();
+    let uid = std::fs::metadata(tmp.path()).unwrap().uid();
     for dir in [tmp.path().to_path_buf(), tmp.path().join("not there yet")] {
-        assert_eq!(super::owner_of(&dir, person), person, "{}", dir.display());
+        assert!(given(&dir, uid), "{}", dir.display());
+        assert!(!given(&dir, uid + 1), "{}", dir.display());
     }
 }
 

@@ -492,42 +492,37 @@ fn resolved_owner(service: bool) -> Option<hole_bridge::group::RealUser> {
 
 /// Non-macOS twin: the elevated-run owner concept is macOS-only (the
 /// osascript-admin elevation is what leaves user-home files root-owned), so
-/// every other platform always gets `None`. Returns `Option<()>` and is only
-/// referenced inside `#[cfg(target_os = "macos")]` blocks.
+/// every other platform always gets `None`.
 #[cfg(not(target_os = "macos"))]
-#[allow(dead_code)] // exercised by the cross-platform `service_never_gets_an_owner` test; its only lib call sites are macOS-gated
 fn resolved_owner(_service: bool) -> Option<()> {
     None
 }
 
-/// Extract `(uid, gid)` from a resolved [`hole_bridge::group::RealUser`].
+/// Whom an elevated run gives the folder at `dir` and its files to: `person`, if it is in their home, theirs already, or
+/// missing from a place where they could have made it themselves. Any other folder is the system's or the installed
+/// service's and stays root's: an install refuses one that a person owns.
 #[cfg(target_os = "macos")]
-fn to_ids(u: &hole_bridge::group::RealUser) -> (u32, u32) {
-    (u.uid, u.gid)
+fn owner_of(dir: &std::path::Path, person: Option<&hole_bridge::group::RealUser>) -> Option<(u32, u32)> {
+    use std::os::unix::fs::MetadataExt;
+
+    let person = person?;
+    let ids = Some((person.uid, person.gid));
+    let dir = std::path::absolute(dir).ok()?;
+    let goes_up = dir.components().any(|part| part == std::path::Component::ParentDir);
+    if dir.starts_with(&person.home) && !goes_up {
+        return ids;
+    }
+    let (existing, meta) = dir
+        .ancestors()
+        .find_map(|folder| Some((folder, std::fs::metadata(folder).ok()?)))?;
+    let anyone_can_make_it = existing != dir && meta.mode() & 0o002 != 0;
+    ids.filter(|_| meta.uid() == person.uid || anyone_can_make_it)
 }
 
-/// Whom an elevated run gives the folder at `dir` and its files to: `owner`, unless the folder is the installed
-/// service's. That one stays root's, or the next install would refuse it.
-fn owner_of(dir: &std::path::Path, owner: Option<(u32, u32)>) -> Option<(u32, u32)> {
-    let state = hole_bridge::cutover::service_state_dir();
-    let state_parent = state.parent().expect("the service's state folder is not the root");
-    let service = [
-        hole_common::update_marker::service_log_dir(),
-        state_parent.to_path_buf(),
-    ];
-    let dir = real_path(dir);
-    owner.filter(|_| !service.iter().any(|folder| dir.starts_with(real_path(folder))))
-}
-
-/// `path` with the links in the part of it that exists resolved, only to compare it: on macOS `/var` is a link.
-fn real_path(path: &std::path::Path) -> std::path::PathBuf {
-    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
-    path.ancestors()
-        .find_map(|existing| {
-            let rest = path.strip_prefix(existing).ok()?;
-            Some(existing.canonicalize().ok()?.join(rest))
-        })
-        .unwrap_or_else(|| path.clone())
+/// Non-macOS twin: no run there has a person to give a folder to ([`resolved_owner`]).
+#[cfg(not(target_os = "macos"))]
+fn owner_of(_dir: &std::path::Path, _person: Option<&()>) -> Option<(u32, u32)> {
+    None
 }
 
 /// `state_dir` as an absolute path, so a service whose cwd is `C:\Windows\System32` or `/` does not read it relative
@@ -605,13 +600,13 @@ pub(crate) fn dispatch(command: Command) -> ! {
     // (`should_install_cli_log_guard` excludes `Bridge::Run`, so the daemon
     // is never touched) and only when this process is privileged.
     #[cfg(target_os = "macos")]
-    let cli_owner: Option<(u32, u32)> = if should_install_cli_log_guard(&command) && stepstool::is_privileged() {
-        hole_bridge::group::resolve_real_user().ok().map(|u| (u.uid, u.gid))
+    let cli_owner = if should_install_cli_log_guard(&command) && stepstool::is_privileged() {
+        hole_bridge::group::resolve_real_user().ok()
     } else {
         None
     };
     #[cfg(not(target_os = "macos"))]
-    let cli_owner: Option<(u32, u32)> = None;
+    let cli_owner: Option<()> = None;
     // `process::exit` skips destructors: the guard is dropped at the end of this block so its drain runs first.
     let code = {
         let _cli_log_guard = resolve_cli_log_dir(&command).map(|d| {
@@ -620,7 +615,7 @@ pub(crate) fn dispatch(command: Command) -> ! {
                 hole_common::logging::ProcessKind::Command,
                 "gui-cli.log",
                 "hole=info",
-                owner_of(&d, cli_owner),
+                owner_of(&d, cli_owner.as_ref()),
             )
         });
         match command {
@@ -894,32 +889,26 @@ fn handle_bridge(action: BridgeAction) -> i32 {
             // privileged, non-`--service` run (the daemon and the
             // unprivileged GUI both get `None`). The owner picks the
             // user-home log/state dirs and chowns the files we write.
-            #[cfg(target_os = "macos")]
             let owner = resolved_owner(service);
-            #[cfg(target_os = "macos")]
-            let owner_ids: Option<(u32, u32)> = owner.as_ref().map(to_ids);
-            #[cfg(not(target_os = "macos"))]
-            let owner_ids: Option<(u32, u32)> = None;
 
             // Precedence: explicit `--log-dir` or the resolved-user home (for an
-            // elevated user-scoped run) → `HOLE_LOG_DIR` env → default. The chown
-            // happens whichever dir wins, except for the installed service's
-            // own (`owner_of`).
+            // elevated user-scoped run) → `HOLE_LOG_DIR` env → default. `owner_of`
+            // says whether the one that wins is given to the person.
             #[cfg(target_os = "macos")]
             let log_dir = hole_common::logging::resolve_log_dir(
                 log_dir.or_else(|| owner.as_ref().map(|u| user_log_dir(&u.home))),
             );
             #[cfg(not(target_os = "macos"))]
             let log_dir = hole_common::logging::resolve_log_dir(log_dir);
-            let _guard = hole_bridge::logging::init(&log_dir, owner_of(&log_dir, owner_ids));
+            let _guard = hole_bridge::logging::init(&log_dir, owner_of(&log_dir, owner.as_ref()));
             tracing::info!("hole bridge starting");
 
             // Reclaim ownership of an already-existing user data tree that an
             // earlier elevated run left root-owned. Best-effort; the walk is
             // hardened (lchown, refuse symlink top, skip nlink>1).
             #[cfg(target_os = "macos")]
-            if let (Some(u), Some((uid, gid))) = (owner.as_ref(), owner_ids) {
-                crate::setup::repair_user_data_tree(&u.home.join("Library/Application Support/hole"), uid, gid);
+            if let Some(u) = owner.as_ref() {
+                crate::setup::repair_user_data_tree(&u.home.join("Library/Application Support/hole"), u.uid, u.gid);
             }
 
             if service && ready_notify.is_some() {
@@ -963,7 +952,7 @@ fn handle_bridge(action: BridgeAction) -> i32 {
                         &log_dir,
                         ready_notify.as_deref(),
                         hole::version::VERSION,
-                        owner_of(&state_dir, owner_ids),
+                        owner_of(&state_dir, owner.as_ref()),
                         plugin_source,
                     ),
                     Err(e) => Err(format!("cannot use the --plugin-dir folder: {e}").into()),

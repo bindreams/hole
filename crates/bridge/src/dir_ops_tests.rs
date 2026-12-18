@@ -110,27 +110,32 @@ fn holes_own_folder_gets_its_mode_and_is_made_if_missing() {
 }
 
 #[skuld::test]
-fn nothing_is_opened_or_made_under_a_refused_folder() {
-    for planted in [false, true] {
+fn under_a_refused_folder_nothing_is_made_and_only_a_folder_is_reported() {
+    let unsafe_folder = |path: &Path| {
+        fs::create_dir(path).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o777)).unwrap();
+        UnsafeFolder {
+            path: path.to_path_buf(),
+            causes: vec![Cause::Mode { mode: 0o777 }],
+        }
+    };
+    for child_is in ["missing", "a file", "a folder"] {
         let tmp = tempfile::tempdir().unwrap();
         let system = folder_with_mode(tmp.path(), 0o755);
         let parent = tmp.path().join("hole");
-        fs::create_dir(&parent).unwrap();
-        fs::set_permissions(&parent, fs::Permissions::from_mode(0o777)).unwrap();
         let child = parent.join("state");
-        if planted {
-            fs::write(&child, "not a folder").unwrap();
+        let mut expected = vec![unsafe_folder(&parent)];
+        match child_is {
+            "a file" => fs::write(&child, "not a folder").unwrap(),
+            "a folder" => expected.push(unsafe_folder(&child)),
+            _ => {}
         }
 
-        let own = [(parent.clone(), 0o755), (child.clone(), 0o700)];
+        let own = [(parent, 0o755), (child.clone(), 0o700)];
         let refusal = refused(OwnedFile::open([&system.join(NAME)], &own, me()));
 
-        let expected = UnsafeFolder {
-            path: parent,
-            causes: vec![Cause::Mode { mode: 0o777 }],
-        };
-        assert_eq!(refusal, UnsafeFolders(vec![expected]));
-        assert_eq!(child.exists(), planted);
+        assert_eq!(refusal, UnsafeFolders(expected), "{child_is}");
+        assert_eq!(child.exists(), child_is != "missing", "{child_is}");
     }
 }
 
