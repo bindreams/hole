@@ -61,6 +61,26 @@ pub enum ClientError {
     ConcurrentStart,
 }
 
+impl ClientError {
+    /// Whether the bridge took part in the exchange: it accepted the connection and the request reached it.
+    pub fn reached_bridge(&self) -> bool {
+        match self {
+            Self::PermissionDenied => false,
+            Self::Connection(_) => false,
+            Self::NotSent(_) => false,
+            Self::Closed(_) => false,
+            Self::Transport(_) => false,
+            Self::UnusableReply(_) => true,
+            Self::VersionMismatch { .. } => true,
+            Self::ConsentRequired { .. } => true,
+            Self::CutoverInProgress { .. } => true,
+            Self::PayloadVerificationFailed { .. } => true,
+            Self::InvalidUpdateDestination { .. } => true,
+            Self::ConcurrentStart => true,
+        }
+    }
+}
+
 /// Why a request could not be built.
 #[derive(Debug, Error)]
 pub enum RequestError {

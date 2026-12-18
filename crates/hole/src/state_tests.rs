@@ -2203,10 +2203,12 @@ fn link_with_held_probe(
     let (entered_tx, entered_rx) = tokio::sync::mpsc::unbounded_channel();
     let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let release_rx = Mutex::new(release_rx);
-    let link = BridgeLink::with_service_log_dir(
+    // A cutover driver reads alive, so a marker the test writes masks the exchanges after it.
+    let link = BridgeLink::with_service_log_dir_and_liveness(
         path,
         marker_dir.to_path_buf(),
         noop_hook(),
+        liveness_stub(cosca::identity::Liveness::Alive),
         std::sync::Arc::new(move || {
             entered_tx.send(()).unwrap();
             release_rx.lock().unwrap().recv().unwrap();
@@ -2294,4 +2296,61 @@ async fn an_exchange_that_shows_nothing_does_not_discard_the_service_managers_an
             BridgeInstallStatus::Running
         )))
     );
+}
+
+#[skuld::test]
+async fn a_reply_that_shows_nothing_still_discards_the_service_managers_older_answer() {
+    // The bridge came back and answered a Metrics poll while the service manager was asked about its silence.
+    let path = test_socket_path("probe-metrics-superseded");
+    let _ = std::fs::remove_file(&path);
+    let marker_dir = tempfile::tempdir().unwrap();
+    let (link, mut entered, release) = link_with_held_probe(path.clone(), marker_dir.path());
+    link.cell().commit(true);
+    let first = link.send(BridgeRequest::Status);
+    let meanwhile = async {
+        entered.recv().await.unwrap();
+        let router = axum::Router::new().route(
+            hole_common::protocol::ROUTE_METRICS,
+            get(|| async {
+                Json(hole_common::protocol::MetricsResponse {
+                    bytes_in: 0,
+                    bytes_out: 0,
+                    speed_in_bps: 0,
+                    speed_out_bps: 0,
+                    uptime_secs: 0,
+                    filter: None,
+                })
+            }),
+        );
+        let mock = serve_router(&path, router).await;
+        let metrics = link.send(BridgeRequest::Metrics).await;
+        release.send(()).unwrap();
+        (metrics, mock)
+    };
+    let (first, (metrics, _mock)) = tokio::join!(first, meanwhile);
+    assert!(first.is_err(), "{first:?}");
+    assert!(matches!(metrics, Ok(BridgeResponse::Metrics { .. })), "{metrics:?}");
+    assert_eq!(link.cell().snapshot().bridge, BridgeState::Answered { running: true });
+}
+
+#[skuld::test]
+async fn an_exchange_under_the_cutover_mask_discards_the_service_managers_older_answer() {
+    // An update began while the service manager was asked; the masked exchange after it is the newer sighting.
+    let path = test_socket_path("probe-masked-superseded");
+    let _ = std::fs::remove_file(&path);
+    let marker_dir = tempfile::tempdir().unwrap();
+    let (link, mut entered, release) = link_with_held_probe(path, marker_dir.path());
+    link.cell().commit(true);
+    let first = link.send(BridgeRequest::Status);
+    let meanwhile = async {
+        entered.recv().await.unwrap();
+        marker_in(marker_dir.path());
+        let masked = link.send(BridgeRequest::Status).await;
+        release.send(()).unwrap();
+        masked
+    };
+    let (first, masked) = tokio::join!(first, meanwhile);
+    assert!(first.is_err(), "{first:?}");
+    assert!(masked.is_err(), "{masked:?}");
+    assert_eq!(link.cell().snapshot().bridge, BridgeState::Answered { running: true });
 }
