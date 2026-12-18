@@ -90,3 +90,11 @@ fn suppressing_sets_the_env_var() {
 fn showing_sets_no_env_var() {
     assert!(super::successor_env(true).is_none());
 }
+
+#[skuld::test(serial)]
+fn the_suppression_is_taken_once_and_not_inherited_by_what_the_app_starts() {
+    std::env::set_var(crate::launch::NO_DASHBOARD_ENV, "1");
+    assert!(crate::launch::take_dashboard_suppression());
+    assert!(std::env::var_os(crate::launch::NO_DASHBOARD_ENV).is_none());
+    assert!(!crate::launch::take_dashboard_suppression());
+}

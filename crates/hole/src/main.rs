@@ -59,7 +59,7 @@ fn main() {
     let show_dashboard = cli::resolve_show_dashboard(
         dashboard_flag_present,
         cli.show_dashboard(),
-        std::env::var_os(hole::launch::NO_DASHBOARD_ENV).is_some(),
+        hole::launch::take_dashboard_suppression(),
     );
     match cli.command {
         Some(cmd) => {
