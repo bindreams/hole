@@ -10,7 +10,7 @@ import (
 
 // DialClientWithECHRetry without go1.23 has no *tls.ECHRejectionError to observe,
 // so it just dials and wraps through the engine (no retry).
-func DialClientWithECHRetry(engine security.Engine, c *Config, dial func() (net.Conn, error), opts ...security.Option) (security.Conn, error) {
+func DialClientWithECHRetry(engine security.Engine, dial func() (net.Conn, error), opts ...security.Option) (security.Conn, error) {
 	raw, err := dial()
 	if err != nil {
 		return nil, err

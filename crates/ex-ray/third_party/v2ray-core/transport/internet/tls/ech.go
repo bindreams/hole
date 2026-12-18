@@ -8,6 +8,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
@@ -37,6 +38,14 @@ func echCacheDomain(echQueryDomain, serverName string) string {
 	return ""
 }
 
+// dialServerName is the server name a dial to dest handshakes with: the
+// configured name, else dest's address (WithDestination).
+func (c *Config) dialServerName(dest net.Destination) string {
+	config := &tls.Config{ServerName: c.parseServerName()}
+	WithDestination(dest)(config)
+	return config.ServerName
+}
+
 func ApplyECH(c *Config, config *tls.Config) error {
 	var ECHConfig []byte
 	var err error
@@ -46,7 +55,7 @@ func ApplyECH(c *Config, config *tls.Config) error {
 	} else { // ECH config > DOH lookup
 		domain := echCacheDomain(c.EchQueryDomain, config.ServerName)
 		if domain == "" {
-			return newError("Using DOH for ECH needs SNI")
+			return errNoECHName
 		}
 		ECHConfig, err = QueryRecord(domain, c.Ech_DOHserver)
 		if err != nil {
@@ -57,7 +66,7 @@ func ApplyECH(c *Config, config *tls.Config) error {
 	// No config (the domain publishes none, or an empty one): leave the list empty
 	// so the dial-path require-ECH gate fires instead of handshaking ECH-less.
 	if len(ECHConfig) == 0 {
-		return newError("no ECH config available")
+		return errNoECHConfig
 	}
 
 	config.EncryptedClientHelloConfigList = ECHConfig
@@ -66,21 +75,21 @@ func ApplyECH(c *Config, config *tls.Config) error {
 
 // ErrECHLookupNameNotADomain is PrefetchECH's error under ech=always when the
 // configured lookup name is not a domain: a config error, unlike a failed lookup.
-var ErrECHLookupNameNotADomain = errors.New("the ECH lookup name (the ECH query domain, else the server name) is not a domain, so ech=always cannot look up an ECH config")
+var ErrECHLookupNameNotADomain = errors.New("the ECH lookup name (the ECH query domain, else the server name, else the server address) is not a domain, so ech=always cannot look up an ECH config")
 
 // PrefetchECH makes the first ECH lookup for c, the only one a dial waits on, so
 // it runs before the tunnel's routes exist. Under ech=always an answer with no
 // config is an error too, as is a configured name that is not a domain
-// (ErrECHLookupNameNotADomain): no dial could succeed. A no-op unless c looks up
-// ECH over DoH for a domain.
-func PrefetchECH(c *Config) error {
+// (ErrECHLookupNameNotADomain): no dial could succeed. server is the address
+// every dial goes to, which names the lookup when c has no server name. A no-op
+// unless c looks up ECH over DoH for a domain.
+func PrefetchECH(c *Config, server net.Address) error {
 	if len(c.EchConfig) > 0 || c.Ech_DOHserver == "" {
 		return nil
 	}
-	domain := echCacheDomain(c.EchQueryDomain, c.parseServerName())
+	domain := echCacheDomain(c.EchQueryDomain, c.dialServerName(net.Destination{Address: server}))
 	if domain == "" {
-		// With no name configured, each dial takes it from its destination, unknown here.
-		if c.RequireEch && (c.EchQueryDomain != "" || c.parseServerName() != "") {
+		if c.RequireEch {
 			return ErrECHLookupNameNotADomain
 		}
 		return nil
@@ -134,11 +143,25 @@ func RefreshECHCache(c *Config, serverName string, retryConfigs []byte) {
 // record is a cached echAnswer; an empty record means the domain publishes no
 // ECH config. It is served until a later lookup replaces it. The TTL sets only
 // refresh (half the TTL, RFC 2131's T1), from which a dial starts a new lookup. A
-// failed first lookup leaves a marker: empty, with a zero refresh point.
+// failed first lookup leaves a marker: empty, with a zero refresh point. failing
+// is set while the latest lookup failed, so a log line is written when that
+// changes, not at every attempt.
 type record struct {
 	record  []byte
 	refresh time.Time
+	failing bool
 }
+
+// isFailureMarker reports whether the entry only records that no lookup has
+// succeeded yet. An answer, even one without a config, always has a refresh point.
+func (r record) isFailureMarker() bool {
+	return len(r.record) == 0 && r.refresh.IsZero()
+}
+
+// errECHLookupFailed is QueryRecord's error when no lookup for the domain has
+// succeeded, unlike a nil error with no config, which is an answer. Each failed
+// attempt is logged where it is made, so a caller does not log it again.
+var errECHLookupFailed = errors.New("ECH lookup failed")
 
 var (
 	dnsCache = make(map[string]record)
@@ -182,24 +205,32 @@ func cachedEntry(domain string) (record, bool) {
 // QueryRecord returns domain's ECH config, empty when it publishes none. With a
 // cache entry it returns at once, starting a background lookup once the entry is
 // due for refresh, so a dial never waits on a lookup routed through the tunnel.
-// Only the first lookup is waited on, and its failure is returned.
+// Only the first lookup is waited on. While no lookup has succeeded, the error is
+// errECHLookupFailed.
 func QueryRecord(domain string, server string) ([]byte, error) {
 	if rec, found := cachedEntry(domain); found {
 		if !time.Now().Before(rec.refresh) {
 			startLookup(domain, server, dohClient)
 		}
+		if rec.isFailureMarker() {
+			return nil, errECHLookupFailed
+		}
 		return rec.record, nil
 	}
 	res := <-startLookup(domain, server, dohClient)
 	if res.Err != nil {
-		return nil, res.Err
+		return nil, fmt.Errorf("%w: %w", errECHLookupFailed, res.Err)
 	}
 	return res.Val.([]byte), nil
 }
 
 // startLookup starts a DoH lookup for domain, or joins the one in flight, and
 // caches its answer until a later lookup replaces it, due for refresh at half the
-// answer's TTL. A failure keeps the last answer, or leaves a marker when there is none.
+// answer's TTL. A failure keeps the last answer, or leaves a marker when there is
+// none. Each attempt retries on the next dial, so what is logged is the change: a
+// first failure (or one after a success) at Error, a failure while failing at
+// Debug, the first success after failures at Warning (the default log level then
+// shows where an outage ends).
 func startLookup(domain string, server string, client *http.Client) <-chan lookupResult {
 	return echLookups.DoChan(domain, func() (interface{}, error) {
 		if rec, found := cachedEntry(domain); found && time.Now().Before(rec.refresh) {
@@ -211,10 +242,19 @@ func startLookup(domain string, server string, client *http.Client) <-chan looku
 		mutex.Lock()
 		defer mutex.Unlock()
 		if err != nil {
-			if _, found := dnsCache[domain]; !found {
-				dnsCache[domain] = record{}
+			rec := dnsCache[domain] // the last answer, or the zero marker
+			if rec.failing {
+				// Not Base(err): a wrapped error's severity is the more severe of the two.
+				newError("ECH lookup for ", domain, " still failing: ", err).AtDebug().WriteToLog()
+			} else {
+				newError("ECH lookup for ", domain, " failed").Base(err).AtError().WriteToLog()
 			}
+			rec.failing = true
+			dnsCache[domain] = rec
 			return nil, err
+		}
+		if dnsCache[domain].failing {
+			newError("ECH lookup for ", domain, " recovered").AtWarning().WriteToLog()
 		}
 		dnsCache[domain] = record{record: answer.config, refresh: now.Add(answer.ttl / 2)}
 		return answer.config, nil
@@ -261,7 +301,11 @@ func dohQuery(client *http.Client, server string, domain string) (echAnswer, err
 	if err != nil {
 		return echAnswer{}, err
 	}
-	newError("ECH answer: config of ", len(answer.config), " bytes, TTL ", answer.ttl).AtDebug().WriteToLog()
+	if len(answer.config) == 0 {
+		newError("ECH answer: ", domain, " publishes no ECH config, TTL ", answer.ttl).AtDebug().WriteToLog()
+	} else {
+		newError("ECH answer: config of ", len(answer.config), " bytes, TTL ", answer.ttl).AtDebug().WriteToLog()
+	}
 	return answer, nil
 }
 

@@ -26,6 +26,9 @@ type Engine struct {
 	config *Config
 }
 
+// TLSConfig is the config the engine's dials are built from.
+func (e Engine) TLSConfig() *tls.Config { return e.config.TlsConfig }
+
 // clientTLSConfig builds the *crypto/tls.Config for a uTLS client dial. An
 // ECH-capable preset routes through the fail-closed gate, or carries a retry
 // override directly (provably non-empty, so the gate would pass). A preset whose
