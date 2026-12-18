@@ -326,7 +326,7 @@ pub(crate) fn resolve_show_dashboard(flag_present: bool, flag_value: bool, env_s
 }
 
 /// Resolve whether a duplicate launch asked for the dashboard, from the argv
-/// `tauri-plugin-single-instance` forwarded (including `argv[0]`).
+/// [`hole::single_instance`] forwarded (including `argv[0]`).
 ///
 /// Reuses the real parser so last-wins resolution lives in one place. A parse
 /// failure should not happen — the forwarding process parsed the same argv
@@ -342,6 +342,16 @@ pub(crate) fn show_dashboard_from_argv(argv: &[String]) -> bool {
             true
         }
     }
+}
+
+/// The argv this launch forwards if an app is already running. `show_dashboard` is what the launch resolved
+/// ([`resolve_show_dashboard`]). The env var does not travel with the argv, so a suppression it caused becomes the flag.
+/// The running app knows the flag: every build that takes forwards this way parses it.
+pub(crate) fn forwarded_argv(mut argv: Vec<String>, show_dashboard: bool) -> Vec<String> {
+    if !show_dashboard && show_dashboard_from_argv(&argv) {
+        argv.push(hole::launch::NO_SHOW_DASHBOARD.to_owned());
+    }
+    argv
 }
 
 /// Whether this invocation writes to a console. A GUI launch must not attach:

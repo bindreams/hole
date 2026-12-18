@@ -719,8 +719,18 @@ pub fn rebuild_tray_menu(app: &AppHandle) {
 /// the last honored intent; the startup-connect decision is the bridge's own,
 /// and the tray renders from bridge Status, never from that flag.
 pub(crate) async fn exit_app(app: AppHandle) {
-    let state = app.state::<AppState>();
-    let _ = state.bridge_send(BridgeRequest::Stop).await;
+    // First: a launch during the disconnect waits for the exit and becomes the next app.
+    app.state::<hole::single_instance::LaunchIntake>().leave();
+    // A task of its own: a panic in it must not keep an app that takes no more launches from exiting.
+    let sender = app.clone();
+    let stop =
+        tauri::async_runtime::spawn(async move { sender.state::<AppState>().bridge_send(BridgeRequest::Stop).await });
+    if let Err(e) = stop.await {
+        error!(
+            error = &e as &dyn std::error::Error,
+            "the Stop before the exit did not finish"
+        );
+    }
     app.exit(0);
 }
 
