@@ -589,7 +589,8 @@ func TestListenAddrFatalDetailKeepsTheReason(t *testing.T) {
 // server name; under ech=auto ex-ray reports ready and dials without ECH. Only a
 // lookup name that is not a domain is a config error (23); a failed lookup exits 1.
 func TestStartupECHLookupIsFatalOnlyUnderAlways(t *testing.T) {
-	// An empty host leaves the server address as the lookup name; the SIP003 host option cannot be empty, so it is passed as the -host flag.
+	// An empty host leaves the server address as the lookup name; the SIP003 host
+	// option cannot be empty, so it is passed as the -host flag.
 	const noDomainDetail = "ech=always needs the server name (host), or the server address when host leaves no name, to be a domain"
 	cases := []struct {
 		desc, ech, host, remote, want, wantDetail string
