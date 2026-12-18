@@ -69,6 +69,33 @@ fn a_folder_someone_else_owns_is_refused() {
     assert_eq!(refusal.0[0].causes, [Cause::Owner { uid }]);
 }
 
+#[skuld::test]
+fn a_folder_taken_over_has_the_mode_and_no_access_list() {
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = folder_with_mode(tmp.path(), 0o777);
+    add_to_access_list(&folder, "everyone allow list,add_file,delete_child,writesecurity");
+
+    take_over_folder(&folder, 0o700, me()).unwrap();
+
+    let access = access_to(&Dir::open(&folder, false, None).unwrap(), me().0).unwrap();
+    assert_eq!((access.uid, access.mode), (me().0, 0o700));
+    assert!(!access.list_lets_others_change);
+}
+
+/// Only root can give a folder away, so the owner asked for is one the test cannot set.
+#[skuld::test]
+fn a_folder_whose_owner_cannot_be_changed_is_not_taken_over() {
+    if me().0 == 0 {
+        return; // root changes any owner; `macos_tests::as_root` covers that
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = folder_with_mode(tmp.path(), 0o755);
+
+    let err = take_over_folder(&folder, 0o755, (0, 0)).expect_err("the folder is still the test's");
+
+    assert!(err.to_string().contains("could not change the owner"), "{err}");
+}
+
 /// The commands are run as they are given, without the `sudo`: after them the folders are written in.
 #[skuld::test]
 fn every_cause_of_every_folder_is_reported_at_once_and_the_commands_given_fix_them() {

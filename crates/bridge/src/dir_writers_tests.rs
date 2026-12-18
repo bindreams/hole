@@ -280,7 +280,7 @@ fn macos_writers() -> Vec<Writer> {
         },
         Writer {
             name: "the service's helper and plist, installed",
-            sources: &["crates/bridge/src/platform/macos.rs"],
+            sources: &["crates/bridge/src/dir_ops.rs"],
             names: &["com.hole.bridge", "com.hole.bridge.plist"],
             at_a_planted_name: AtAPlantedName::Replaces,
             runs_here: true,
@@ -329,7 +329,6 @@ fn macos_writers() -> Vec<Writer> {
         name: "the pf states and the service's files (macOS)",
         sources: &[
             "crates/tun-engine/src/routing/failclosed/pf_record.rs",
-            "crates/bridge/src/platform/macos.rs",
             "crates/bridge/src/dir_ops.rs",
         ],
         names: &[],

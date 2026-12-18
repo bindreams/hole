@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use tracing::info;
 
-use crate::dir_ops::{read_vouched_file, OwnedFile};
+use crate::dir_ops::{read_vouched_file, take_over_folder, OwnedFile};
 use crate::plugin_repair::{EmbeddedPlugin, PluginDirLayout, Prepared, RepairOutcome, RepairVerdict};
 use crate::proxy::PluginSource;
 use crate::service_start::InstallStart;
@@ -217,15 +217,19 @@ impl ServiceFiles {
         }
     }
 
+    /// Everything that can refuse an install, done before the installed bridge is stopped: checks the two system
+    /// folders, then makes the folders the service writes in, which are Hole's own, `owner`'s whoever's they were.
     pub(crate) fn open_target(&self) -> std::io::Result<InstallTarget> {
         let [helper, plist] = OwnedFile::open([&self.helper, &self.plist], self.owner)?;
+        for (dir, mode) in &self.dirs {
+            take_over_folder(dir, *mode, self.owner)?;
+        }
         Ok(InstallTarget { helper, plist })
     }
 }
 
 /// Writes the helper and the plist to `target` ([`ServiceFiles::open_target`]) as new files given to `files.owner`
-/// before they take their names, and makes the folders the service writes in, which are Hole's own, `files.owner`'s
-/// whoever's they were.
+/// before they take their names.
 ///
 /// The source is in the installing person's app, so only its bytes are taken ([`read_vouched_file`]) and written to a
 /// fresh file; its owner and extended attributes never reach what root runs.
@@ -234,13 +238,7 @@ pub(crate) fn write_service_files(
     target: &InstallTarget,
     source_binary: &Path,
 ) -> std::io::Result<()> {
-    let owner = Some(files.owner);
     let binary = read_vouched_file(source_binary)?;
-
-    for (dir, mode) in &files.dirs {
-        util::dir::Dir::open(dir, true, None)?.secure(owner, Some(*mode))?;
-    }
-
     let helper_path = files
         .helper
         .to_str()

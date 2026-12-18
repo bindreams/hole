@@ -668,7 +668,8 @@ mod service_files {
     /// helper keeps that owner.
     mod as_root {
         use super::*;
-        use crate::test_support::macos_files::USER;
+        use crate::dir_ops::OwnedFile;
+        use crate::test_support::macos_files::{add_to_access_list, USER};
         use crate::test_support::skuld_fixtures::TUN;
 
         #[skuld::test(labels = [TUN], serial = TUN)]
@@ -703,10 +704,12 @@ mod service_files {
                 std::os::unix::fs::chown(path, Some(USER), Some(USER)).unwrap();
             }
             let files = files_in(&tmp.path().join("system"), (0, 0));
-            // The log folder is Hole's own: taken back, whoever's it became.
-            let log = &files.dirs[0].0;
-            fs::create_dir_all(log).unwrap();
-            std::os::unix::fs::chown(log, Some(USER), Some(USER)).unwrap();
+            // The folders the service writes in are Hole's own: taken back, whoever's they became.
+            for (dir, _) in &files.dirs {
+                fs::create_dir_all(dir).unwrap();
+                add_to_access_list(dir, &format!("user:{USER} allow add_file,delete_child,writesecurity"));
+                std::os::unix::fs::chown(dir, Some(USER), Some(USER)).unwrap();
+            }
             // What an earlier install left: a helper and a plist the user owns, writable by all.
             for path in [&files.helper, &files.plist] {
                 fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -732,6 +735,7 @@ mod service_files {
                     (0, 0, *dir_mode),
                     "{dir:?}"
                 );
+                OwnedFile::open([&dir.join("a file")], (0, 0)).expect("no one else can change the folder");
             }
         }
     }

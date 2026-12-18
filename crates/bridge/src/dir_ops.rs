@@ -80,6 +80,28 @@ fn open_or_make_folder(path: &Path, owner: (u32, u32)) -> io::Result<Dir> {
     }
 }
 
+/// Makes the folder at `path`, one of Hole's own, `owner`'s at `mode` with no access list, whoever's it was; a missing
+/// one is made. Not for a system folder, which Hole never changes ([`OwnedFile::open`] refuses one instead).
+///
+/// The owner goes first and the mode last: until the list is gone, whom it names could change either back.
+pub(crate) fn take_over_folder(path: &Path, mode: u32, owner: (u32, u32)) -> io::Result<()> {
+    let folder = Dir::open(path, true, None)?;
+    folder.secure(Some(owner), None)?;
+    access_list::clear(folder.file())?;
+    folder.secure(Some(owner), Some(mode))?;
+    // `secure` logs a failed change of owner and goes on.
+    let meta = folder.file().metadata()?;
+    if (meta.uid(), meta.gid()) != owner {
+        return Err(io::Error::other(format!(
+            "could not change the owner of {}: it is still {}:{}",
+            path.display(),
+            meta.uid(),
+            meta.gid()
+        )));
+    }
+    Ok(())
+}
+
 /// Who may change `folder`; root and `owner` (a uid) are not "others".
 fn access_to(folder: &Dir, owner: u32) -> io::Result<FolderAccess> {
     let meta = folder.file().metadata()?;

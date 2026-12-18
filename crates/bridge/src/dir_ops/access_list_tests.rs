@@ -46,6 +46,33 @@ fn what_is_allowed_to_root_is_no_change_by_others() {
 }
 
 #[skuld::test]
+fn a_cleared_list_has_no_entry_left() {
+    for entries in [
+        &[][..],
+        &["everyone allow list", "everyone allow add_file", "everyone deny delete"],
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        for entry in entries {
+            add_to_access_list(tmp.path(), entry);
+        }
+        let folder = File::open(tmp.path()).unwrap();
+        assert_eq!(has_an_entry(&folder), !entries.is_empty(), "before: {entries:?}");
+
+        clear(&folder).unwrap();
+
+        assert!(!has_an_entry(&folder), "after: {entries:?}");
+    }
+}
+
+fn has_an_entry(folder: &File) -> bool {
+    let mut entry = std::ptr::null_mut();
+    // SAFETY: the list is live for the call and `entry` is a valid out-pointer.
+    read(folder)
+        .unwrap()
+        .is_some_and(|list| unsafe { acl_get_entry(list.0, ACL_FIRST_ENTRY, &mut entry) } == 0)
+}
+
+#[skuld::test]
 fn every_entry_is_read() {
     assert!(verdict(&[
         "user:root allow add_file",
