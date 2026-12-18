@@ -26,9 +26,9 @@
 //! add new ones there.
 //!
 //! COUPLED NAMES: the test names below contain the substrings
-//! `opens_a_kernel_assigned` and `tun_device_close_`, which `.config/nextest.toml`'s `global_net_state`
-//! filter matches. Renaming one without updating that filter silently drops it
-//! from the group. NOT the bare `kernel_assigned` substring — that also
+//! `opens_a_kernel_assigned`, `tun_device_close_` and `tun_device_ipv6_`, which
+//! `.config/nextest.toml`'s `global_net_state` filter matches. Renaming one
+//! without updating that filter silently drops it from the group. NOT the bare `kernel_assigned` substring — that also
 //! matches this crate's unlabelled unprivileged unit tests
 //! (`identity_tests.rs`), which must stay out of the group.
 
@@ -41,6 +41,7 @@ use std::process::{Command, Stdio};
 use tun::AbstractDevice;
 
 use super::{Assigned, Device, MutDeviceConfig, TunName};
+use crate::test_utils::command::describe_output;
 use crate::test_utils::route::{lookup_route, OwnedRoute, RouteLookup};
 use crate::{GLOBAL_NET_STATE, TUN};
 
@@ -254,12 +255,12 @@ fn tun_device_close_removes_its_ipv4_and_ipv6_routes() {
     });
 }
 
-/// A measurement: an IPv6 route on a utun that holds no IPv6 address, which is
-/// the state a failed `ifconfig inet6 alias` leaves (it only warns). Whether
-/// the close removes the route decides whether macOS recovery may leave such a
-/// split to the closed utun.
+/// A utun without IPv6, the state a failed `ifconfig inet6 alias` leaves (it
+/// only warns), takes no IPv6 route. So no record names an IPv6 split that
+/// would outlive the utun's close, and macOS recovery may leave every split of
+/// a close-on-exec run to the closed utun.
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
-fn tun_device_close_removes_an_ipv6_route_on_a_utun_without_ipv6() {
+fn tun_device_ipv6_route_is_refused_on_a_utun_without_ipv6() {
     runtime().block_on(async move {
         let device = Device::build(|c: &mut MutDeviceConfig| {
             c.tun_name = TunName::KernelAssigned;
@@ -274,10 +275,13 @@ fn tun_device_close_removes_an_ipv6_route_on_a_utun_without_ipv6() {
             "precondition: nothing configured IPv6 on {alias}, yet it holds {addresses:?}"
         );
 
-        let route = OwnedRoute::add(V6_PREFIX, &alias, None);
-        route.assert_wins_for(V6_PROBE);
-        drop(device);
-
-        assert_gone_with_the_device(&alias, vec![(route, V6_PROBE)]);
+        match OwnedRoute::try_add(V6_PREFIX, &alias, None) {
+            Err(out) => println!("refused as expected: {}", describe_output(&out)),
+            // The route's `Drop` deletes it on the unwind.
+            Ok(route) => panic!(
+                "{V6_PREFIX} went in on {alias}, which holds no IPv6; {V6_PROBE} resolves to {:?}",
+                route.winner_for(V6_PROBE)
+            ),
+        }
     });
 }

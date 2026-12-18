@@ -116,6 +116,16 @@ impl OwnedRoute {
     /// when the route is not on-link), after refusing to double up on a
     /// pre-existing route to the same prefix. `nexthop` is Windows-only.
     pub fn add(prefix: &str, interface: &str, nexthop: Option<IpAddr>) -> Self {
+        Self::try_add(prefix, interface, nexthop).unwrap_or_else(|out| {
+            panic!(
+                "HARNESS: adding route {prefix} on '{interface}' failed: {}",
+                describe_output(&out)
+            )
+        })
+    }
+
+    /// [`add`](Self::add), handing back the command's output when the OS refuses the route.
+    pub fn try_add(prefix: &str, interface: &str, nexthop: Option<IpAddr>) -> Result<Self, std::process::Output> {
         let v6 = is_v6(prefix);
         assert_no_pre_existing(prefix, v6);
         let out = if cfg!(target_os = "windows") {
@@ -148,17 +158,14 @@ impl OwnedRoute {
         };
         let out = out.unwrap_or_else(|e| panic!("HARNESS: failed to spawn the route-add command: {e}"));
         if !route_added(&out) {
-            panic!(
-                "HARNESS: adding route {prefix} on '{interface}' failed: {}",
-                describe_output(&out)
-            );
+            return Err(out);
         }
 
-        Self {
+        Ok(Self {
             prefix: prefix.to_string(),
             interface: interface.to_string(),
             v6,
-        }
+        })
     }
 
     /// Assert the kernel's OWN lookup for `dest` now leaves via this route's
