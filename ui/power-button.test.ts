@@ -15,6 +15,7 @@ function fullStatus(o: Partial<ProxyStatus> & { running: boolean; state_seq: num
   return {
     uptime_secs: 0,
     error: null,
+    bridge_notice: null,
     invalid_filters: [],
     udp_proxy_available: null,
     ipv6_bypass_available: null,
@@ -121,6 +122,88 @@ describe("power-button state machine", () => {
     expect(state).toBe("connected");
     expect(changed).toBe(true);
     expect(getConnectionState()).toBe("connected");
+  });
+
+  it("names a bridge that did not answer, and drops the name once it answers", async () => {
+    const { initPowerButton, updateProxyStatus } = await import("./power-button");
+    initPowerButton();
+    const word = document.getElementById("status-word")!;
+    updateProxyStatus(fullStatus({ running: true, state_seq: 1 }));
+    expect(word.textContent).toBe("Connected");
+    const refused = updateProxyStatus(
+      fullStatus({ running: false, state_seq: 2, bridge_notice: "No access to the bridge" }),
+    );
+    expect(refused.changed).toBe(true);
+    expect(word.textContent).toBe("No access to the bridge");
+    updateProxyStatus(fullStatus({ running: false, state_seq: 3, bridge_notice: "Bridge stopped" }));
+    expect(word.textContent).toBe("Bridge stopped");
+    updateProxyStatus(fullStatus({ running: false, state_seq: 4 }));
+    expect(word.textContent).toBe("Disconnected");
+  });
+
+  it("names a bridge that did not answer when the event reports it", async () => {
+    const { initPowerButton, applyProxyStateObservation } = await import("./power-button");
+    initPowerButton();
+    applyProxyStateObservation(1, false, null, "Bridge not installed");
+    expect(document.getElementById("status-word")!.textContent).toBe("Bridge not installed");
+  });
+
+  it("a change of the name alone is no change of the connection, so the public IP is not looked up again", async () => {
+    const { initPowerButton, applyProxyStateObservation } = await import("./power-button");
+    initPowerButton();
+    const word = document.getElementById("status-word")!;
+    applyProxyStateObservation(1, false);
+    const named = applyProxyStateObservation(2, false, null, "Bridge stopped");
+    expect(named).toEqual({ state: "disconnected", changed: false });
+    expect(word.textContent).toBe("Bridge stopped");
+    const answered = applyProxyStateObservation(3, false);
+    expect(answered).toEqual({ state: "disconnected", changed: false });
+    expect(word.textContent).toBe("Disconnected");
+  });
+
+  it("names a bridge that did not answer after a failed connect", async () => {
+    let rejectStart!: (reason: unknown) => void;
+    const start = new Promise<never>((_, reject) => {
+      rejectStart = reject;
+    });
+    invokeMock.mockReturnValueOnce(start);
+    const { initPowerButton, applyProxyStateObservation, getConnectionState } = await import("./power-button");
+    initPowerButton();
+    document.getElementById("power-btn")!.click();
+    await flush();
+    expect(getConnectionState()).toBe("connecting");
+    // The connect's own exchange found the bridge silent; the observation lands mid-connect.
+    applyProxyStateObservation(4, false, null, "Bridge not responding");
+    expect(getConnectionState()).toBe("connecting");
+    rejectStart("bridge not responding");
+    await start.catch(() => {});
+    await flush();
+    expect(getConnectionState()).toBe("connection-failed");
+    // The poll after the connect settles re-reports it.
+    const { changed } = applyProxyStateObservation(4, false, null, "Bridge not responding");
+    expect(changed).toBe(true);
+    expect(getConnectionState()).toBe("disconnected");
+    expect(document.getElementById("status-word")!.textContent).toBe("Bridge not responding");
+  });
+
+  it("names a bridge that did not answer after a failed disconnect", async () => {
+    let rejectStop!: (reason: unknown) => void;
+    const stop = new Promise<never>((_, reject) => {
+      rejectStop = reject;
+    });
+    const { initPowerButton, applyProxyStateObservation, getConnectionState } = await import("./power-button");
+    initPowerButton();
+    applyProxyStateObservation(1, true);
+    invokeMock.mockReturnValueOnce(stop);
+    document.getElementById("power-btn")!.click();
+    await flush();
+    rejectStop("transport error");
+    await stop.catch(() => {});
+    await flush();
+    expect(getConnectionState()).toBe("disconnection-failed");
+    applyProxyStateObservation(2, false, null, "Bridge stopped");
+    expect(getConnectionState()).toBe("disconnected");
+    expect(document.getElementById("status-word")!.textContent).toBe("Bridge stopped");
   });
 
   it("updateProxyStatus is a no-op when current state is a transition", async () => {

@@ -267,13 +267,19 @@ function setupEventListeners(): Promise<unknown> {
     seq: number;
     running: boolean;
     error: string | null;
+    bridge_notice: string | null;
   }>("proxy-state-changed", (event) => {
     // The event also carries lockdown and blocked-state fields that the
     // dashboard ignores: it has no blocked state (bindreams/hole#625).
     // Pass `error` so a death observed first (or only) via the event still
     // surfaces the exactly-once toast — the tray reconciler can be the poller
     // that commits the death.
-    const result = applyProxyStateObservation(event.payload.seq, event.payload.running, event.payload.error);
+    const result = applyProxyStateObservation(
+      event.payload.seq,
+      event.payload.running,
+      event.payload.error,
+      event.payload.bridge_notice,
+    );
     if (result.changed) {
       updatePublicIp();
     }

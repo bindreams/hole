@@ -221,6 +221,101 @@ fn other_io_error_maps_to_connection() {
     );
 }
 
+/// Read one request's header block from `stream`.
+async fn read_request_head(stream: &mut hole_bridge::socket::LocalStream) {
+    use tokio::io::AsyncReadExt;
+    let mut head = Vec::new();
+    while !head.ends_with(b"\r\n\r\n") {
+        let mut byte = [0u8; 1];
+        assert_eq!(
+            stream.read(&mut byte).await.unwrap(),
+            1,
+            "the request ends with its header block"
+        );
+        head.push(byte[0]);
+    }
+}
+
+#[skuld::test]
+fn a_connection_closed_before_the_answer_is_a_transport_error() {
+    rt().block_on(async {
+        let path = test_socket_path("closes");
+        let listener = hole_bridge::socket::LocalListener::bind(&path).unwrap();
+        let _server = tokio::spawn(async move {
+            let mut stream = listener.accept().await.unwrap();
+            read_request_head(&mut stream).await;
+            drop(stream);
+        });
+        let mut client = BridgeClient::connect(&path).await.unwrap();
+        let result = client.send(BridgeRequest::Status).await;
+        assert!(matches!(result, Err(ClientError::Transport(_))), "got {result:?}");
+    });
+}
+
+#[skuld::test]
+fn a_request_on_a_connection_the_bridge_closed_is_not_sent() {
+    rt().block_on(async {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let path = test_socket_path("closed-idle");
+        let listener = hole_bridge::socket::LocalListener::bind(&path).unwrap();
+        let (closed_tx, closed_rx) = tokio::sync::oneshot::channel();
+        let _server = tokio::spawn(async move {
+            let mut stream = listener.accept().await.unwrap();
+            stream.shutdown().await.unwrap();
+            let mut rest = Vec::new();
+            stream.read_to_end(&mut rest).await.unwrap();
+            closed_tx.send(rest).unwrap();
+        });
+        let mut client = BridgeClient::connect(&path).await.unwrap();
+        // The client's end has closed too: nothing it sends from now on can reach the bridge.
+        assert_eq!(closed_rx.await.unwrap(), b"");
+        let result = client.send(BridgeRequest::Status).await;
+        assert!(matches!(result, Err(ClientError::Closed(_))), "got {result:?}");
+    });
+}
+
+#[skuld::test]
+fn a_status_body_over_the_limit_is_an_unusable_reply() {
+    rt().block_on(async {
+        let path = test_socket_path("status-big");
+        let listener = hole_bridge::socket::LocalListener::bind(&path).unwrap();
+        let body = "x".repeat(MAX_RESPONSE_SIZE + 1);
+        let router = stamp_version(axum::Router::new().route(
+            hole_common::protocol::ROUTE_STATUS,
+            axum::routing::get(move || async move { body }),
+        ));
+        let _m = serve_one(listener, router);
+        let mut client = BridgeClient::connect(&path).await.unwrap();
+        let result = client.send(BridgeRequest::Status).await;
+        assert!(
+            matches!(result, Err(ClientError::UnusableReply(ReplyError::OverLimit(_)))),
+            "got {result:?}"
+        );
+    });
+}
+
+#[skuld::test]
+fn a_status_body_cut_off_by_a_closed_connection_is_a_transport_error() {
+    rt().block_on(async {
+        use tokio::io::AsyncWriteExt;
+        let path = test_socket_path("status-cut");
+        let listener = hole_bridge::socket::LocalListener::bind(&path).unwrap();
+        let _server = tokio::spawn(async move {
+            let mut stream = listener.accept().await.unwrap();
+            read_request_head(&mut stream).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\nx-hole-bridge-version: {}\r\ncontent-length: 100\r\n\r\n{{\"running\"",
+                hole::version::VERSION
+            );
+            stream.write_all(head.as_bytes()).await.unwrap();
+            drop(stream);
+        });
+        let mut client = BridgeClient::connect(&path).await.unwrap();
+        let result = client.send(BridgeRequest::Status).await;
+        assert!(matches!(result, Err(ClientError::Transport(_))), "got {result:?}");
+    });
+}
+
 #[skuld::test]
 fn send_cancel_receives_ack() {
     rt().block_on(async {
@@ -679,7 +774,7 @@ fn absent_version_header_is_version_mismatch() {
 /// Mock serving GET /v1/status with a mismatched version header AND a body
 /// missing `cover_presence` — a field this client's `StatusResponse` requires.
 /// An older bridge's body can lack a required field, so if decoding ran before
-/// (or instead of) the version check it would surface as `ClientError::Protocol`
+/// (or instead of) the version check it would surface as `ReplyError::Undecodable`
 /// (a decode failure) and never trigger the version-mismatch self-heal; this
 /// pins that the version check runs first.
 async fn spawn_version_skewed_incompatible_status_mock(path: &std::path::Path) -> tokio::task::JoinHandle<()> {
@@ -875,11 +970,19 @@ fn bad_request_maps_to_invalid_update_destination() {
 }
 
 #[skuld::test]
-fn update_other_4xx_maps_to_protocol() {
+fn update_other_4xx_is_an_unusable_reply() {
     rt().block_on(async {
         let result =
             update_against_status(&test_socket_path("err404"), axum::http::StatusCode::NOT_FOUND, "nope").await;
-        assert!(matches!(result, Err(ClientError::Protocol(_))), "got {result:?}");
+        assert!(
+            matches!(
+                result,
+                Err(ClientError::UnusableReply(ReplyError::UnexpectedStatus(
+                    axum::http::StatusCode::NOT_FOUND
+                )))
+            ),
+            "got {result:?}"
+        );
     });
 }
 
@@ -901,11 +1004,19 @@ fn generic_route_5xx_maps_to_error() {
 }
 
 #[skuld::test]
-fn generic_route_4xx_maps_to_protocol() {
+fn generic_route_4xx_is_an_unusable_reply() {
     rt().block_on(async {
         // A non-Start, non-update route must NOT inherit the update 4xx mappings.
         let result = stop_against_status(&test_socket_path("stop409"), axum::http::StatusCode::CONFLICT, "nope").await;
-        assert!(matches!(result, Err(ClientError::Protocol(_))), "got {result:?}");
+        assert!(
+            matches!(
+                result,
+                Err(ClientError::UnusableReply(ReplyError::UnexpectedStatus(
+                    axum::http::StatusCode::CONFLICT
+                )))
+            ),
+            "got {result:?}"
+        );
     });
 }
 
@@ -918,7 +1029,7 @@ fn unblock_200_maps_to_ack() {
 }
 
 #[skuld::test]
-fn unblock_409_maps_to_protocol() {
+fn unblock_409_is_an_unusable_reply() {
     rt().block_on(async {
         // The handler reads no session posture, so the bridge
         // never answers Unblock with a 409 in the first place; but if it
@@ -929,7 +1040,15 @@ fn unblock_409_maps_to_protocol() {
             "nope",
         )
         .await;
-        assert!(matches!(result, Err(ClientError::Protocol(_))), "got {result:?}");
+        assert!(
+            matches!(
+                result,
+                Err(ClientError::UnusableReply(ReplyError::UnexpectedStatus(
+                    axum::http::StatusCode::CONFLICT
+                )))
+            ),
+            "got {result:?}"
+        );
     });
 }
 
@@ -1087,7 +1206,7 @@ fn start_500_oversized_body_is_read_failure() {
 }
 
 #[skuld::test]
-fn start_unexpected_status_is_protocol_error() {
+fn start_unexpected_status_is_an_unusable_reply() {
     rt().block_on(async {
         // A framework status (e.g. a body-limit 413) is NOT a typed StartError.
         let r = start_raw(
@@ -1096,7 +1215,15 @@ fn start_unexpected_status_is_protocol_error() {
             "length limit exceeded",
         )
         .await;
-        assert!(matches!(r, Err(ClientError::Protocol(_))), "got {r:?}");
+        assert!(
+            matches!(
+                r,
+                Err(ClientError::UnusableReply(ReplyError::UnexpectedStatus(
+                    axum::http::StatusCode::PAYLOAD_TOO_LARGE
+                )))
+            ),
+            "got {r:?}"
+        );
     });
 }
 

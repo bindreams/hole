@@ -5,6 +5,7 @@ package tls
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -112,9 +113,21 @@ func (l *allLogs) all() []string {
 	return append([]string(nil), l.msgs...)
 }
 
+// cleanCache empties domain's cache entry now and when the test ends, after any
+// lookup for domain the test started in the background, so none outlives the test
+// to log into a later one's sink.
 func cleanCache(t *testing.T, domain string) {
 	DeleteECHCacheEntryForTest(domain)
-	t.Cleanup(func() { DeleteECHCacheEntryForTest(domain) })
+	t.Cleanup(func() {
+		awaitLookups(domain)
+		DeleteECHCacheEntryForTest(domain)
+	})
+}
+
+// awaitLookups returns once no lookup for domain is in flight: it joins the one in
+// flight, or runs an empty call when there is none.
+func awaitLookups(domain string) {
+	<-echLookups.DoChan(domain, func() (interface{}, error) { return nil, nil })
 }
 
 func seedEntry(domain string, rec record) {
@@ -253,7 +266,7 @@ func TestQueryRecordFailedRefreshKeepsLastAnswer(t *testing.T) {
 }
 
 // After a failed first lookup, dials stop waiting on the resolver: the next one
-// gets no config at once while a new lookup runs behind it.
+// gets the failure at once, with no config, while a new lookup runs behind it.
 func TestQueryRecordColdFailureLeavesMarker(t *testing.T) {
 	const domain = "cold-failure.example"
 	cleanCache(t, domain)
@@ -264,8 +277,8 @@ func TestQueryRecordColdFailureLeavesMarker(t *testing.T) {
 	}
 	doh.hold.Store(true)
 	config, err := QueryRecord(domain, doh.url)
-	if err != nil || len(config) != 0 {
-		t.Fatalf("QueryRecord() = %x, %v; want no config, no error", config, err)
+	if !errors.Is(err, errECHLookupFailed) || len(config) != 0 {
+		t.Fatalf("QueryRecord() = %x, %v; want no config, errECHLookupFailed", config, err)
 	}
 	if res := joinHeldLookup(t, doh, domain); res.Err == nil {
 		t.Fatal("the background lookup must fail")

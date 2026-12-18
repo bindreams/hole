@@ -68,7 +68,7 @@ func getHTTPClient(ctx context.Context, dest net.Destination, securityEngine *se
 			// Retry once on an ECH rejection with the server's retry_configs
 			// (RFC 9849); the handshake is forced here, before http2 writes the
 			// request, so the retry resolves before any payload.
-			cn, err := tls.DialClientWithECHRetry(*securityEngine, tls.TLSConfigFromStreamSettings(streamSettings), dialRaw,
+			cn, err := tls.DialClientWithECHRetry(*securityEngine, dialRaw,
 				security.OptionWithDestination{Dest: dest})
 			if err != nil {
 				return nil, err

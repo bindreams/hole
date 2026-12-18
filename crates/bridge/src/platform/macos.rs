@@ -461,9 +461,9 @@ pub fn stop() -> std::io::Result<()> {
 
 // Query ===============================================================================================================
 
-/// Check whether the bridge plist is installed.
-pub fn is_installed() -> bool {
-    Path::new(PLIST_PATH).exists()
+/// Whether the bridge plist is installed.
+pub fn is_installed() -> std::io::Result<bool> {
+    Path::new(PLIST_PATH).try_exists()
 }
 
 /// Whether anything Hole installed is still on this machine: the registration, or a file or folder an uninstall that
@@ -501,8 +501,8 @@ pub fn disabled_by() -> std::io::Result<Option<crate::disable_record::DisabledBy
 }
 
 /// [`disabled_by`] for the GUI's status.
-pub fn disabled_state() -> crate::disable_record::DisabledState {
-    crate::disable_record::DisabledState::NotDisabled
+pub fn disabled_state() -> std::io::Result<crate::disable_record::DisabledState> {
+    Ok(crate::disable_record::DisabledState::NotDisabled)
 }
 
 /// launchd has no disabled start type to undo, so `hole bridge enable` has no
@@ -514,19 +514,21 @@ pub fn enable() -> std::io::Result<()> {
     ))
 }
 
-/// Check whether the bridge is currently running.
-///
-/// Its one caller is `setup::bridge_install_status`, a cosmetic status
-/// readout, so an unanswerable probe collapses to `false` here, with a warning.
-/// [`ensure_stopped`], which acts on the answer, does not come through here.
-pub fn is_running() -> bool {
-    match probe_registration() {
-        Registration::Loaded => true,
-        Registration::Absent => false,
-        Registration::Unknown(why) => {
-            tracing::warn!(%why, "could not ask launchd whether the bridge is running; reporting it as not running");
-            false
-        }
+/// Whether launchd has the bridge's job loaded. The plist sets `RunAtLoad` and `KeepAlive`, so launchd runs a loaded
+/// job: loaded is how launchd reports the service started, as `SERVICE_RUNNING` is on Windows. It does not say a
+/// bridge process exists at this moment; launchd may be restarting it.
+pub fn is_running() -> std::io::Result<bool> {
+    running_verdict(probe_registration())
+}
+
+/// [`is_running`]'s answer from a [`Registration`]. Pure, so the arm that must not answer is testable without launchd.
+fn running_verdict(registration: Registration) -> std::io::Result<bool> {
+    match registration {
+        Registration::Loaded => Ok(true),
+        Registration::Absent => Ok(false),
+        Registration::Unknown(why) => Err(std::io::Error::other(format!(
+            "could not ask launchd whether {LAUNCHD_LABEL} is loaded ({why})"
+        ))),
     }
 }
 

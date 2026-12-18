@@ -859,26 +859,17 @@ pub fn disabled_by() -> std::io::Result<Option<DisabledBy>> {
     Ok(step.disabled_by())
 }
 
-/// [`disabled_by`] for a reader that must never fail (the GUI's status, which
-/// runs unprivileged). It never touches the start-type lock: a record whose
-/// writer is still running, or a change mark whose holder is, means a
-/// retirement, repair, enable or install is changing the start type, and the
-/// answer is [`DisabledState::InChange`], neither of the two it would give. A
-/// service it cannot open or read is "not disabled", and the reason is logged,
-/// the convention of [`is_installed`].
-pub fn disabled_state() -> DisabledState {
-    let mut session = match StatusSession::open() {
-        Ok(Some(session)) => session,
-        Ok(None) => return DisabledState::NotDisabled,
-        Err(e) => {
-            warn!(
-                error = &e as &dyn std::error::Error,
-                "could not open the service to read whether it is disabled"
-            );
-            return DisabledState::NotDisabled;
-        }
-    };
-    repair::display(&mut session)
+/// [`disabled_by`] for the GUI's status, which runs unprivileged. It never
+/// touches the start-type lock: a record whose writer is still running, or a
+/// change mark whose holder is, means a retirement, repair, enable or install
+/// is changing the start type, and the answer is [`DisabledState::InChange`],
+/// neither of the two it would give. A service the SCM has no entry for is not
+/// disabled; one it cannot open or read is an error.
+pub fn disabled_state() -> std::io::Result<DisabledState> {
+    match StatusSession::open()? {
+        Some(mut session) => repair::display(&mut session),
+        None => Ok(DisabledState::NotDisabled),
+    }
 }
 
 /// Sets the service's start type to automatic, clears the record, and starts
@@ -916,31 +907,37 @@ pub fn start() -> std::io::Result<()> {
 
 // Query ===============================================================================================================
 
-/// Check whether the service is registered in SCM.
-pub fn is_installed() -> bool {
-    let Ok(manager) = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT) else {
-        return false;
-    };
-    manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS).is_ok()
+/// Whether the SCM has the service registered.
+pub fn is_installed() -> std::io::Result<bool> {
+    Ok(open_for_query()?.is_some())
 }
 
-/// Whether anything is left for an uninstall to remove: the registration is all that is (the MSI owns the files).
+/// Whether anything is left for an uninstall to remove: the registration is all that is (the MSI owns the files). A
+/// registration that cannot be looked up counts: the removal is attempted and says why it cannot.
 pub fn has_anything_to_uninstall() -> bool {
-    is_installed()
+    is_installed().unwrap_or(true)
 }
 
-/// Check whether the service is registered and currently running.
-pub fn is_running() -> bool {
-    let Ok(manager) = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT) else {
-        return false;
+/// Whether the service is registered and the SCM reports it running.
+pub fn is_running() -> std::io::Result<bool> {
+    let Some(service) = open_for_query()? else {
+        return Ok(false);
     };
-    let Ok(service) = manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS) else {
-        return false;
-    };
-    let Ok(status) = service.query_status() else {
-        return false;
-    };
-    status.current_state == ServiceState::Running
+    let status = service
+        .query_status()
+        .map_err(|e| scm_failure(ScmCall::QueryServiceStatusEx, e))?;
+    Ok(status.current_state == ServiceState::Running)
+}
+
+/// The service opened to query its status, or `None` when the SCM has no entry for it.
+fn open_for_query() -> std::io::Result<Option<windows_service::service::Service>> {
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+        .map_err(|e| scm_failure(ScmCall::OpenScManager, e))?;
+    match manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS) {
+        Ok(service) => Ok(Some(service)),
+        Err(e) if open_error_is_absent(&e) => Ok(None),
+        Err(e) => Err(scm_failure(ScmCall::OpenService, e)),
+    }
 }
 
 /// A valid marker for the post-bind-sweep test.

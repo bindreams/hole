@@ -6,7 +6,7 @@
 # run `provision-e2e-tools`, and copy the sha256 from the mismatch error (after checking it against the release).
 [tauri-driver]
 version = "2.0.6"
-sha256 = "9c207f120daf1963d3c3972fac6690c371debcecee8cc511220a22e83617c402"
+sha256 = "8a72d65bc73812c74a3c5054b7366be7b7c7fda3dc40a6e6f713884f18ea1bd1"
 
 [gsudo]
 version = "2.6.1"

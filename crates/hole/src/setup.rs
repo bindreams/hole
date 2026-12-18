@@ -26,8 +26,8 @@ pub enum BridgeInstallStatus {
     NotInstalled,
 }
 
-/// Query the current bridge installation status.
-pub fn bridge_install_status() -> BridgeInstallStatus {
+/// Query the current bridge installation status. Fails when the service manager cannot be read.
+pub fn bridge_install_status() -> std::io::Result<BridgeInstallStatus> {
     bridge_install_status_with(
         hole_bridge::platform::os::is_installed,
         hole_bridge::platform::os::is_running,
@@ -39,21 +39,21 @@ pub fn bridge_install_status() -> BridgeInstallStatus {
 /// before it leaves the question open. A running service is not "disabled": it
 /// works, whatever its start type says.
 pub fn bridge_install_status_with(
-    installed: impl FnOnce() -> bool,
-    running: impl FnOnce() -> bool,
-    disabled: impl FnOnce() -> DisabledState,
-) -> BridgeInstallStatus {
-    if !installed() {
-        return BridgeInstallStatus::NotInstalled;
+    installed: impl FnOnce() -> std::io::Result<bool>,
+    running: impl FnOnce() -> std::io::Result<bool>,
+    disabled: impl FnOnce() -> std::io::Result<DisabledState>,
+) -> std::io::Result<BridgeInstallStatus> {
+    if !installed()? {
+        return Ok(BridgeInstallStatus::NotInstalled);
     }
-    if running() {
-        return BridgeInstallStatus::Running;
+    if running()? {
+        return Ok(BridgeInstallStatus::Running);
     }
-    match disabled() {
+    Ok(match disabled()? {
         DisabledState::By(by) => BridgeInstallStatus::Disabled(by),
         DisabledState::InChange => BridgeInstallStatus::ChangeInProgress,
         DisabledState::NotDisabled => BridgeInstallStatus::Installed,
-    }
+    })
 }
 
 /// What the GUI offers to do about the bridge before it connects.
@@ -561,7 +561,7 @@ fn install_bridge_with<Hold, Target>(
     hold: impl FnOnce() -> std::io::Result<Hold>,
     disabled_by: impl FnOnce() -> std::io::Result<Option<DisabledBy>>,
     open_target: impl FnOnce() -> std::io::Result<Target>,
-    is_installed: impl FnOnce() -> bool,
+    is_installed: impl FnOnce() -> std::io::Result<bool>,
     ensure_stopped: impl FnOnce() -> Result<(), Box<dyn std::error::Error>>,
     deregister: impl FnOnce() -> Result<(), Box<dyn std::error::Error>>,
     register: impl FnOnce(InstallStart, Target) -> Result<(), Box<dyn std::error::Error>>,
@@ -584,7 +584,9 @@ fn install_bridge_with<Hold, Target>(
     let target = open_target()?;
 
     // Idempotent: if already installed, stop and uninstall first
-    if is_installed() {
+    let installed = is_installed()
+        .map_err(|e| format!("could not tell whether the service is installed, so the service was not changed: {e}"))?;
+    if installed {
         cli_log!(info, "bridge already installed, reinstalling...");
         // Neither failure ends the reinstall: `register` follows and reports
         // what is left. The cause is what `register`'s generic failure hides.

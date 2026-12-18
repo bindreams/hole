@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
+	"errors"
 	"os"
 	"strings"
 	"sync"
@@ -298,7 +299,7 @@ func (c *Config) GetTLSConfig(opts ...Option) *tls.Config {
 		// GetTLSConfigForClient gate then aborts an ech=always dial (require_ech)
 		// or proceeds in cleartext (auto).
 		if err := ApplyECH(c, config); err != nil {
-			newError("unable to set ECH").AtError().Base(err).WriteToLog()
+			c.logApplyECHError(err)
 		}
 	}
 
@@ -310,6 +311,33 @@ func (c *Config) GetTLSConfig(opts ...Option) *tls.Config {
 	}
 
 	return config
+}
+
+// errNoECHConfig is ApplyECH's error for a name that publishes no ECH config.
+var errNoECHConfig = errors.New("no ECH config available")
+
+// errNoECHName is ApplyECH's error when the lookup has no domain to ask about.
+var errNoECHName = errors.New("Using DOH for ECH needs SNI")
+
+// logApplyECHError logs why ApplyECH applied no ECH config. A failed lookup was
+// logged by the attempt, so it is not logged again here. Under ech=auto a name ECH
+// cannot apply to is the normal case: a domain without a config is already logged
+// at Debug once, with its answer, and a name that is not a domain is logged at
+// Debug per dial. Anything else, and everything under ech=always, is an Error.
+func (c *Config) logApplyECHError(err error) {
+	if errors.Is(err, errECHLookupFailed) {
+		return
+	}
+	if !c.RequireEch {
+		switch {
+		case errors.Is(err, errNoECHConfig):
+			return
+		case errors.Is(err, errNoECHName):
+			newError("not applying ECH").AtDebug().Base(err).WriteToLog()
+			return
+		}
+	}
+	newError("unable to set ECH").AtError().Base(err).WriteToLog()
 }
 
 // RequireEchSatisfied reports an error when ech=always (RequireEch) was set but
@@ -401,18 +429,5 @@ func ConfigFromStreamSettings(settings *internet.MemoryStreamConfig) *Config {
 	// Fail close for unknown TLS settings type.
 	// For TLS Clients, Security Engine should be used, instead of this.
 	config := settings.SecuritySettings.(*Config)
-	return config
-}
-
-// TLSConfigFromStreamSettings returns the TLS Config when the security settings
-// are TLS, else nil — without the fail-closed panic of ConfigFromStreamSettings.
-// A client dial path uses this to pass the proto config to the ECH-retry helper
-// even when a non-TLS engine (e.g. uTLS) is selected; the helper uses it only for
-// the best-effort cache refresh, which a non-TLS engine never reaches.
-func TLSConfigFromStreamSettings(settings *internet.MemoryStreamConfig) *Config {
-	if settings == nil {
-		return nil
-	}
-	config, _ := settings.SecuritySettings.(*Config)
 	return config
 }
