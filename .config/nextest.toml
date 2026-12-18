@@ -96,6 +96,12 @@ slow-timeout = { period = "60s", terminate-after = 5 }
 filter = 'test(/cutover_global_net_state_/)'
 slow-timeout = { period = "60s", terminate-after = 2 }
 
+# Repeats the kernel's route lookup until the closed utun's routes are gone, so a route that never
+# leaves is bounded here. macOS only; inert elsewhere.
+[[profile.default.overrides]]
+filter = 'test(/tun_device_close_removes_its_ipv4_and_ipv6_routes$/)'
+slow-timeout = { period = "30s", terminate-after = 2 }
+
 # `driver_dns_tests.rs` / `driver_udp_tests.rs` / `driver_lifecycle_tests.rs`
 # (crates/tun-engine/src/engine/) drive the whole engine over an in-memory
 # `sim::SimWire` — no real TUN device, no real network, no real timer besides
