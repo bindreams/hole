@@ -11,9 +11,9 @@
 //!
 //! A launch takes the gate, then tries the instance lock. If it gets it, it frees the socket name (only the lock
 //! holder ever removes a stale socket), binds and listens, and only then drops the gate. Otherwise it forwards its
-//! argv and waits for a one-byte ack, which the owner writes after its callback ran. Because the owner listens
-//! before it drops the gate and keeps the listener until its process ends, a forward that fails or goes
-//! unacknowledged means the owner is gone or going: the launch, still holding the gate, blocks on the instance lock
+//! argv and waits for a one-byte ack, which the owner writes after its callback took the launch (an owner that is
+//! exiting declines it, and writes none). Because the owner listens before it drops the gate and keeps the listener
+//! until its process ends, a forward that fails or goes unacknowledged means the owner is gone or going: the launch, still holding the gate, blocks on the instance lock
 //! and becomes the owner. No wait here is bounded by time.
 //!
 //! The message is each argument followed by `\0`. A message cut short gets no ack and no callback.
@@ -96,10 +96,12 @@ impl AppFolder {
         }
     }
 
-    /// Holds the launch gate: until it is dropped, no launch decides. A predecessor holds it across a version handoff
-    /// so that a launch in between waits for the successor instead of forwarding to a copy about to exit.
-    pub fn hold_launches(&self) -> io::Result<Exclusive> {
-        Exclusive::acquire(&self.path(GATE), None)
+    /// Holds the launch gate without waiting: until it is dropped, no launch decides. A predecessor holds it across a
+    /// version handoff so that a launch in between waits for the successor instead of forwarding to a copy about to
+    /// exit. `Ok(None)` means a launch holds the gate now. That launch may be blocked on the instance lock of the
+    /// caller's own process, so the caller must not wait for it.
+    pub fn hold_launches(&self) -> io::Result<Option<Exclusive>> {
+        Exclusive::try_acquire(&self.path(GATE), None)
     }
 }
 
@@ -122,6 +124,15 @@ pub enum ClaimOutcome {
     Unguarded(io::Error),
 }
 
+/// What the running app did with a forwarded launch.
+pub enum Forward {
+    /// The app took the launch: it is acknowledged and its process exits.
+    Taken,
+    /// The app is going and cannot take the launch: no ack, so the launch waits for the app's exit and becomes the
+    /// next app.
+    Declined,
+}
+
 /// The running app's hold on its folder: the instance lock and the listener.
 pub struct Instance {
     lock: Exclusive,
@@ -129,7 +140,7 @@ pub struct Instance {
 }
 
 fn try_claim(folder: &AppFolder, argv: &[String]) -> io::Result<Option<Instance>> {
-    let _gate = folder.hold_launches()?; // makes the folder
+    let _gate = Exclusive::acquire(&folder.path(GATE), None)?; // makes the folder
     std::env::set_current_dir(&folder.dir)?;
     let address = Address::new(Path::new(&folder.scope.name(SOCKET)))?;
     let lock = match Exclusive::try_acquire(&folder.path(LOCK), None)? {
@@ -160,8 +171,8 @@ fn forward(address: &Address, argv: &[String]) -> bool {
 
 impl Instance {
     /// Serves later launches for the rest of the process on a thread of its own: `on_forward` gets each one's argv,
-    /// then the launch gets its ack. `on_forward` must not block.
-    pub fn serve(self, on_forward: impl Fn(Vec<String>) + Send + 'static) {
+    /// and the launch gets its ack if it answers [`Forward::Taken`]. `on_forward` must not block.
+    pub fn serve(self, on_forward: impl Fn(Vec<String>) -> Forward + Send + 'static) {
         std::thread::Builder::new()
             .name("single-instance".into())
             .spawn(move || {
@@ -198,7 +209,7 @@ fn accept_error_is_transient(kind: io::ErrorKind) -> bool {
     )
 }
 
-fn receive(mut conn: socket2::Socket, on_forward: &impl Fn(Vec<String>)) {
+fn receive(mut conn: socket2::Socket, on_forward: &impl Fn(Vec<String>) -> Forward) {
     let mut message = Vec::new();
     if let Err(e) = conn.read_to_end(&mut message) {
         tracing::warn!(
@@ -211,7 +222,9 @@ fn receive(mut conn: socket2::Socket, on_forward: &impl Fn(Vec<String>)) {
         tracing::warn!("single-instance: a launch's message was cut short");
         return;
     }
-    on_forward(decode(&message));
+    if let Forward::Declined = on_forward(decode(&message)) {
+        return;
+    }
     // A launch that is gone no longer needs the ack.
     let _ = conn.write_all(&[ACK]);
 }

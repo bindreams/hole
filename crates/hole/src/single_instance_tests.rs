@@ -41,7 +41,10 @@ fn is_forwarded(outcome: &ClaimOutcome) -> bool {
 /// Serves `instance`, sending each forwarded argv to the returned receiver.
 fn serve_into_channel(instance: Instance) -> mpsc::Receiver<Vec<String>> {
     let (tx, rx) = mpsc::channel();
-    instance.serve(move |argv| tx.send(argv).unwrap());
+    instance.serve(move |argv| {
+        tx.send(argv).unwrap();
+        Forward::Taken
+    });
     rx
 }
 
@@ -138,7 +141,10 @@ fn an_unacknowledged_forward_makes_the_launch_the_owner() {
 fn a_launch_waits_out_a_handoff() {
     let dir = tempfile::tempdir().unwrap();
     let old = expect_owner(claim(dir.path(), &argv(&["hole"])));
-    let gate = folder(dir.path()).hold_launches().unwrap();
+    let gate = folder(dir.path())
+        .hold_launches()
+        .unwrap()
+        .expect("nobody else holds the gate");
 
     let launch = claim_on_thread(dir.path(), argv(&["hole"]));
     drop(old);
@@ -225,4 +231,73 @@ fn a_partial_message_gets_no_ack() {
     conn.read_to_end(&mut reply).unwrap();
     assert!(reply.is_empty(), "no ack for a message without its terminator");
     assert!(rx.try_recv().is_err(), "and no callback");
+}
+
+// A held gate is a launch deciding, possibly blocked on the instance lock this very process holds: the caller must
+// get "held" back at once, not wait.
+#[skuld::test(serial)]
+fn hold_launches_does_not_wait_for_a_launch_that_holds_the_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let held = folder(dir.path()).hold_launches().unwrap();
+    assert!(held.is_some(), "an idle gate is taken");
+
+    assert!(
+        folder(dir.path()).hold_launches().unwrap().is_none(),
+        "a held gate is reported, not waited for"
+    );
+
+    drop(held);
+    assert!(
+        folder(dir.path()).hold_launches().unwrap().is_some(),
+        "and free again once released"
+    );
+}
+
+// The test plays an owner that is exiting: it declines the forward, so the launch gets no ack and, once the owner's
+// lock goes, becomes the owner.
+#[skuld::test(serial)]
+fn a_declined_forward_gets_no_ack_and_the_launch_becomes_the_owner() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock = file_lock::Exclusive::try_acquire(&folder(dir.path()).path(LOCK), None)
+        .unwrap()
+        .unwrap();
+    let listener = Address::new(&folder(dir.path()).path(SOCKET)).unwrap().bind().unwrap();
+
+    let launch = claim_on_thread(dir.path(), argv(&["hole", "while exiting"]));
+
+    let (conn, _) = listener.accept().unwrap();
+    let seen = std::cell::RefCell::new(None);
+    receive(conn, &|argv| {
+        *seen.borrow_mut() = Some(argv);
+        Forward::Declined
+    });
+    assert_eq!(
+        seen.into_inner(),
+        Some(argv(&["hole", "while exiting"])),
+        "the owner was asked"
+    );
+    drop(listener);
+    drop(lock);
+
+    let rx = serve_into_channel(expect_owner(launch.join().unwrap()));
+    assert!(is_forwarded(&claim(dir.path(), &argv(&["hole", "later"]))));
+    assert_eq!(rx.try_recv().unwrap(), argv(&["hole", "later"]));
+}
+
+#[skuld::test(serial)]
+fn a_declined_forward_is_not_acknowledged() {
+    let dir = tempfile::tempdir().unwrap();
+    let instance = expect_owner(claim(dir.path(), &argv(&["hole"])));
+    let (tx, rx) = mpsc::channel();
+    instance.serve(move |argv| {
+        tx.send(argv).unwrap();
+        Forward::Declined
+    });
+
+    let address = Address::new(&folder(dir.path()).path(SOCKET)).unwrap();
+    assert!(
+        !forward(&address, &argv(&["hole", "x"])),
+        "a declined launch is not acknowledged"
+    );
+    assert_eq!(rx.try_recv().unwrap(), argv(&["hole", "x"]), "but the owner was asked");
 }

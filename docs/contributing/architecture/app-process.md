@@ -32,6 +32,7 @@ finds the lock held always finds a listener. Otherwise it forwards its argv and 
 app's callback (in `launch_gui`, {src}`crates/hole/src/main.rs`) reveals the dashboard, unless the forwarded argv asks
 for no dashboard, which is how a login-autostart entry that lands on a running app stays quiet. The callback runs on
 the single-instance thread, so UI work goes through `AppHandle::run_on_main_thread`, and the ack is written after it.
+An app that is exiting declines the launch and writes no ack.
 
 A forward that fails or gets no ack means the running app is exiting, since it listens until its process ends. The
 launch, still holding the gate, waits for the instance lock and becomes the app. A forward sent before the running app
@@ -133,7 +134,9 @@ The relaunch ({src}`crates/hole/src/relaunch.rs`) is an exit-wait handoff: the o
 the new image with `HOLE_AWAIT_EXIT_PID` set and blocks on a `READY` line. The successor reads the old process's
 identity while that process is provably alive, prints `READY`, and waits for it to exit. Only then does it claim the
 app folder, which finds the instance lock free, or forwards to a launch that won it. The gate is released only when
-the old process ends, so a launch in between waits instead of forwarding to a copy about to exit. Reading the identity before `READY`, plus the start token inside it, is what closes the window in
+the old process ends, so a launch in between waits instead of forwarding to a copy about to exit. The old app takes the
+gate without waiting: a launch that holds it is blocked on the old app's instance lock, so the old app hands off
+without the gate, and that launch and the successor contend for the lock once the old app exits. Reading the identity before `READY`, plus the start token inside it, is what closes the window in
 which a process id could be reused. `relaunch.rs` has no platform `#[cfg]` (only `#[cfg(test)]`), and the policy and wiring are table-tested.
 
 Self-heal is **inert** until an update produces a mismatch, and off for development and snapshot builds, which are built

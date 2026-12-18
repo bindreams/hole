@@ -157,14 +157,23 @@ impl SelfHealOs for ProdOs {
             .current_label()
             .is_some();
         // A launch during the handoff waits for the successor instead of forwarding to us. Held until this
-        // process ends, or dropped if the spawn fails.
-        let gate = crate::single_instance::AppFolder::current().and_then(|folder| folder.hold_launches());
-        if let Err(e) = &gate {
-            tracing::warn!(
-                error = e as &dyn std::error::Error,
-                "self-heal: could not hold the launch gate"
-            );
-        }
+        // process ends, or dropped if the spawn fails. A launch that already holds the gate is blocked on our
+        // instance lock, so we do not wait for it: it and the successor contend for the lock once we exit.
+        let gate = match crate::single_instance::AppFolder::current().and_then(|folder| folder.hold_launches()) {
+            Ok(gate) => {
+                if gate.is_none() {
+                    tracing::debug!("self-heal: a launch holds the launch gate; handing off without it");
+                }
+                gate
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = &e as &dyn std::error::Error,
+                    "self-heal: could not hold the launch gate"
+                );
+                None
+            }
+        };
         crate::relaunch::spawn_successor(&self.exe, show_dashboard)?;
         std::mem::forget(gate);
         Ok(())

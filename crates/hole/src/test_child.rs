@@ -68,6 +68,7 @@ fn run_claim() -> ! {
                     .unwrap()
                     .write_all(line.as_bytes())
                     .expect("write forwarded tag");
+                crate::single_instance::Forward::Taken
             });
             let mut sink = Vec::new();
             let _ = conn.read_to_end(&mut sink);

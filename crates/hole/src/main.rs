@@ -193,8 +193,12 @@ fn launch_gui(show_dashboard: bool) {
             if let Some(instance) = instance {
                 let handle = app.handle().clone();
                 instance.serve(move |args| {
+                    // An exiting app takes no launch: the launch waits for the exit and becomes the next app.
+                    if EXITING.load(Ordering::SeqCst) {
+                        return hole::single_instance::Forward::Declined;
+                    }
                     if !cli::show_dashboard_from_argv(&args) {
-                        return;
+                        return hole::single_instance::Forward::Taken;
                     }
                     let app = handle.clone();
                     if let Err(e) = handle.run_on_main_thread(move || tray::open_settings_window(&app)) {
@@ -202,7 +206,10 @@ fn launch_gui(show_dashboard: bool) {
                             error = &e as &dyn std::error::Error,
                             "single-instance: failed to dispatch to main thread"
                         );
+                        // The event loop is gone: the launch must not be told it was taken.
+                        return hole::single_instance::Forward::Declined;
                     }
+                    hole::single_instance::Forward::Taken
                 });
             }
             // Manage shared state here (instead of pre-`.setup()`) so that
