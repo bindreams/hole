@@ -5,6 +5,8 @@
 //!   another principal can write.
 //! - [`error`] — walks over an error's causes (`chain`, `links`) and
 //!   predicates over them (`find`, `raw_os_error`).
+//! - [`layout`] — a folder's layout number, and the chain of steps that brings a
+//!   folder an older release left forward to the newest layout.
 //! - [`ownership`] — generic `lchown(2)` primitive (macOS; a no-op elsewhere).
 //! - [`parse_error`] — content-safe classification of a `serde_json` parse
 //!   failure, so an error that quotes its input never reaches a log.
@@ -30,6 +32,7 @@
 
 pub mod dir;
 pub mod error;
+pub mod layout;
 pub mod ownership;
 pub mod parse_error;
 pub mod port_alloc;
