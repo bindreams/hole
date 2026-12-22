@@ -28,11 +28,12 @@ fn launch(intake: &Arc<LaunchIntake>) -> mpsc::Receiver<LaunchEvent> {
     rx
 }
 
-/// Starts a real successor in `handoff`.
+/// Starts a real successor in `handoff` and waits for its READY: until then it needs the pipe it writes to.
 fn start_successor(handoff: &Handoff) -> crate::test_child::SuccessorProbe {
     handoff
         .start(|| {
-            let (process, successor, _) = crate::test_child::spawn_successor(false)?;
+            let (process, successor, wait_until_ready) = crate::test_child::spawn_successor(false)?;
+            wait_until_ready()?;
             Ok((successor, process))
         })
         .unwrap()
