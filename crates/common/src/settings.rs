@@ -1,0 +1,536 @@
+//! The system-wide settings, and the one change at a time that a client asks the bridge to make to them.
+
+use crate::config::{
+    is_valid_plugin_name, DnsConfig, DnsProtocol, FilterAction, FilterRule, MatchType, ServerAddress, ServerEntry,
+    StartupBehavior, ValidationState,
+};
+use dump::{Dump, DumpValue};
+use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
+use thiserror::Error;
+use uuid::Uuid;
+
+// Settings ============================================================================================================
+
+/// The settings that decide what the tunnel does, shared by every account on the machine.
+///
+/// `S` is the form a server takes: [`ServerEntry`] in the bridge, [`ServerView`] outside it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SystemSettings<S = ServerEntry> {
+    pub servers: Vec<S>,
+    /// The `id` of the server the tunnel connects to.
+    pub selected_server: Option<String>,
+    /// The SOCKS5 listener's port.
+    pub local_port: u16,
+    /// The HTTP CONNECT listener's port. Must differ from `local_port` when both listeners are on, which the start
+    /// checks.
+    pub local_port_http: u16,
+    /// Master switch for both local listeners. Off, `proxy_socks5` and `proxy_http` keep their values and nothing
+    /// listens.
+    pub proxy_server_enabled: bool,
+    pub proxy_socks5: bool,
+    pub proxy_http: bool,
+    pub filters: Vec<StoredRule>,
+    pub dns: DnsConfig,
+    pub on_startup: StartupBehavior,
+    /// Logs each connection's traffic through the plugin to `bridge.log`, at the cost of a loopback round-trip.
+    pub diagnostic_plugin_tap: bool,
+}
+
+impl Default for SystemSettings {
+    fn default() -> Self {
+        Self {
+            servers: Vec::new(),
+            selected_server: None,
+            local_port: 4073,
+            local_port_http: 4074,
+            proxy_server_enabled: true,
+            proxy_socks5: true,
+            proxy_http: false,
+            filters: Vec::new(),
+            dns: DnsConfig::default(),
+            on_startup: StartupBehavior::default(),
+            diagnostic_plugin_tap: false,
+        }
+    }
+}
+
+impl SystemSettings {
+    fn has_server(&self, id: &str) -> bool {
+        self.servers.iter().any(|s| s.id == id)
+    }
+
+    /// Selects the first server unless the selection names a listed one.
+    fn heal_selection(&mut self) {
+        let valid = self.selected_server.as_deref().is_some_and(|id| self.has_server(id));
+        if !valid {
+            self.selected_server = self.servers.first().map(|s| s.id.clone());
+        }
+    }
+
+    fn rule_position(&self, id: &RuleId) -> Option<usize> {
+        self.filters.iter().position(|r| r.id == *id)
+    }
+
+    fn rule_mut(&mut self, id: &RuleId) -> Option<&mut FilterRule> {
+        self.filters.iter_mut().find(|r| r.id == *id).map(|r| &mut r.rule)
+    }
+}
+
+/// Destructured, so that a new field does not compile until someone decides whether it is a secret.
+impl<S: Dump> Dump for SystemSettings<S> {
+    fn dump(&self) -> DumpValue {
+        let SystemSettings {
+            servers,
+            selected_server,
+            local_port,
+            local_port_http,
+            proxy_server_enabled,
+            proxy_socks5,
+            proxy_http,
+            filters,
+            dns,
+            on_startup,
+            diagnostic_plugin_tap,
+        } = self;
+        DumpValue::Map(vec![
+            field("servers", DumpValue::Seq(servers.iter().map(S::dump).collect())),
+            field("selected_server", dump::from_serialize(selected_server)),
+            field("local_port", dump::from_serialize(local_port)),
+            field("local_port_http", dump::from_serialize(local_port_http)),
+            field("proxy_server_enabled", dump::from_serialize(proxy_server_enabled)),
+            field("proxy_socks5", dump::from_serialize(proxy_socks5)),
+            field("proxy_http", dump::from_serialize(proxy_http)),
+            field("filters", dump::from_serialize(filters)),
+            field("dns", dump::from_serialize(dns)),
+            field("on_startup", dump::from_serialize(on_startup)),
+            field("diagnostic_plugin_tap", dump::from_serialize(diagnostic_plugin_tap)),
+        ])
+    }
+}
+
+fn field(name: &str, value: DumpValue) -> (DumpValue, DumpValue) {
+    (DumpValue::String(name.to_string()), value)
+}
+
+/// Names a filter rule for as long as it exists, wherever it moves. Picked by the sender of
+/// [`SettingsChange::AddRule`], so that a change sent again names the same rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct RuleId(pub String);
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StoredRule {
+    pub id: RuleId,
+    pub rule: FilterRule,
+}
+
+/// Names one written state of the settings. Two equal revisions mean the same settings; there is no order.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Revision(String);
+
+impl Revision {
+    /// A revision no earlier write had, also when the file it goes into was lost or replaced.
+    pub fn fresh() -> Self {
+        Self(Uuid::new_v4().to_string())
+    }
+
+    /// Nothing was ever written: the settings are the defaults.
+    pub fn absent() -> Self {
+        Self("absent".to_string())
+    }
+
+    /// There is a file, and this release cannot read it.
+    pub fn unreadable() -> Self {
+        Self("unreadable".to_string())
+    }
+}
+
+// Changes =============================================================================================================
+
+/// One change to the system-wide settings, as one control makes it.
+///
+/// A change can be sent again after a lost answer: applied twice in a row, it does what it does once.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsChange {
+    /// Skips an entry whose id is taken, or whose address, port, method and password are those of a listed server.
+    /// An entry's `validation` is dropped: only the bridge records one.
+    AddServers(Vec<ServerEntry>),
+    DeleteServer {
+        id: String,
+    },
+    SelectServer {
+        id: String,
+    },
+    /// Adds the rule after all others.
+    AddRule {
+        id: RuleId,
+        rule: FilterRule,
+    },
+    SetRuleAddress {
+        id: RuleId,
+        value: String,
+    },
+    SetRuleMatching {
+        id: RuleId,
+        value: MatchType,
+    },
+    SetRuleAction {
+        id: RuleId,
+        value: FilterAction,
+    },
+    /// Puts the rule right before `before`, or last when that is `None`.
+    MoveRule {
+        id: RuleId,
+        before: Option<RuleId>,
+    },
+    DeleteRule {
+        id: RuleId,
+    },
+    SetLocalPort(u16),
+    SetLocalPortHttp(u16),
+    SetProxyServerEnabled(bool),
+    SetProxySocks5(bool),
+    SetProxyHttp(bool),
+    SetDnsEnabled(bool),
+    SetDnsServers(Vec<IpAddr>),
+    SetDnsProtocol(DnsProtocol),
+    SetDnsAllowInsecureBootstrap(bool),
+    SetOnStartup(StartupBehavior),
+    SetDiagnosticPluginTap(bool),
+}
+
+/// Why the bridge refused a change. Neither message repeats the value: a password can be mistyped into any field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum Rejected {
+    #[error("a port must be between 1 and 65535")]
+    PortZero,
+    #[error("a plugin name must be a simple identifier (letters, digits, underscores, hyphens, periods)")]
+    PluginName,
+}
+
+/// When a running session sees a change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiveEffect {
+    /// At once: the session's filter rules are replaced.
+    SwapFilters,
+    /// At its next connect.
+    NextConnect,
+}
+
+impl SettingsChange {
+    /// Applies this change and nothing else. A change that names an id no longer there does nothing and succeeds; a
+    /// rejected one leaves `s` as it was.
+    pub fn apply(self, s: &mut SystemSettings) -> Result<(), Rejected> {
+        match self {
+            Self::AddServers(entries) => {
+                let bad_plugin = |e: &ServerEntry| e.plugin.as_deref().is_some_and(|p| !is_valid_plugin_name(p));
+                if entries.iter().any(bad_plugin) {
+                    return Err(Rejected::PluginName);
+                }
+                for entry in entries {
+                    let listed = s.servers.iter().any(|l| l.id == entry.id || is_same_server(l, &entry));
+                    if !listed {
+                        s.servers.push(ServerEntry {
+                            validation: None,
+                            ..entry
+                        });
+                    }
+                }
+                s.heal_selection();
+            }
+            Self::DeleteServer { id } => {
+                s.servers.retain(|l| l.id != id);
+                s.heal_selection();
+            }
+            Self::SelectServer { id } => {
+                if s.has_server(&id) {
+                    s.selected_server = Some(id);
+                }
+            }
+            Self::AddRule { id, rule } => {
+                if s.rule_position(&id).is_none() {
+                    s.filters.push(StoredRule { id, rule });
+                }
+            }
+            Self::SetRuleAddress { id, value } => {
+                if let Some(rule) = s.rule_mut(&id) {
+                    rule.address = value;
+                }
+            }
+            Self::SetRuleMatching { id, value } => {
+                if let Some(rule) = s.rule_mut(&id) {
+                    rule.matching = value;
+                }
+            }
+            Self::SetRuleAction { id, value } => {
+                if let Some(rule) = s.rule_mut(&id) {
+                    rule.action = value;
+                }
+            }
+            Self::MoveRule { id, before } => move_rule(s, &id, before.as_ref()),
+            Self::DeleteRule { id } => s.filters.retain(|r| r.id != id),
+            Self::SetLocalPort(port) => s.local_port = valid_port(port)?,
+            Self::SetLocalPortHttp(port) => s.local_port_http = valid_port(port)?,
+            Self::SetProxyServerEnabled(on) => s.proxy_server_enabled = on,
+            Self::SetProxySocks5(on) => s.proxy_socks5 = on,
+            Self::SetProxyHttp(on) => s.proxy_http = on,
+            Self::SetDnsEnabled(on) => s.dns.enabled = on,
+            Self::SetDnsServers(servers) => s.dns.servers = servers,
+            Self::SetDnsProtocol(protocol) => s.dns.protocol = protocol,
+            Self::SetDnsAllowInsecureBootstrap(on) => s.dns.allow_insecure_bootstrap = on,
+            Self::SetOnStartup(behavior) => s.on_startup = behavior,
+            Self::SetDiagnosticPluginTap(on) => s.diagnostic_plugin_tap = on,
+        }
+        Ok(())
+    }
+
+    pub fn live_effect(&self) -> LiveEffect {
+        match self {
+            Self::AddServers(_) => LiveEffect::NextConnect,
+            Self::DeleteServer { .. } => LiveEffect::NextConnect,
+            Self::SelectServer { .. } => LiveEffect::NextConnect,
+            Self::AddRule { .. } => LiveEffect::SwapFilters,
+            Self::SetRuleAddress { .. } => LiveEffect::SwapFilters,
+            Self::SetRuleMatching { .. } => LiveEffect::SwapFilters,
+            Self::SetRuleAction { .. } => LiveEffect::SwapFilters,
+            Self::MoveRule { .. } => LiveEffect::SwapFilters,
+            Self::DeleteRule { .. } => LiveEffect::SwapFilters,
+            Self::SetLocalPort(_) => LiveEffect::NextConnect,
+            Self::SetLocalPortHttp(_) => LiveEffect::NextConnect,
+            Self::SetProxyServerEnabled(_) => LiveEffect::NextConnect,
+            Self::SetProxySocks5(_) => LiveEffect::NextConnect,
+            Self::SetProxyHttp(_) => LiveEffect::NextConnect,
+            Self::SetDnsEnabled(_) => LiveEffect::NextConnect,
+            Self::SetDnsServers(_) => LiveEffect::NextConnect,
+            Self::SetDnsProtocol(_) => LiveEffect::NextConnect,
+            Self::SetDnsAllowInsecureBootstrap(_) => LiveEffect::NextConnect,
+            Self::SetOnStartup(_) => LiveEffect::NextConnect,
+            Self::SetDiagnosticPluginTap(_) => LiveEffect::NextConnect,
+        }
+    }
+}
+
+fn is_same_server(a: &ServerEntry, b: &ServerEntry) -> bool {
+    a.server == b.server && a.server_port == b.server_port && a.method == b.method && a.password == b.password
+}
+
+fn valid_port(port: u16) -> Result<u16, Rejected> {
+    if port == 0 {
+        return Err(Rejected::PortZero);
+    }
+    Ok(port)
+}
+
+fn move_rule(s: &mut SystemSettings, id: &RuleId, before: Option<&RuleId>) {
+    if before == Some(id) {
+        return;
+    }
+    let Some(from) = s.rule_position(id) else { return };
+    let to = match before {
+        Some(before) => match s.rule_position(before) {
+            Some(to) => to,
+            None => return,
+        },
+        None => s.filters.len(),
+    };
+    let rule = s.filters.remove(from);
+    // Removing the rule moved everything after it up by one.
+    s.filters.insert(if from < to { to - 1 } else { to }, rule);
+}
+
+impl Dump for SettingsChange {
+    fn dump(&self) -> DumpValue {
+        match self {
+            Self::AddServers(entries) => DumpValue::Map(vec![field(
+                "add_servers",
+                DumpValue::Seq(entries.iter().map(ServerEntry::dump).collect()),
+            )]),
+            // No `ServerEntry` in any of these: the serde tree holds no secret.
+            Self::DeleteServer { .. }
+            | Self::SelectServer { .. }
+            | Self::AddRule { .. }
+            | Self::SetRuleAddress { .. }
+            | Self::SetRuleMatching { .. }
+            | Self::SetRuleAction { .. }
+            | Self::MoveRule { .. }
+            | Self::DeleteRule { .. }
+            | Self::SetLocalPort(_)
+            | Self::SetLocalPortHttp(_)
+            | Self::SetProxyServerEnabled(_)
+            | Self::SetProxySocks5(_)
+            | Self::SetProxyHttp(_)
+            | Self::SetDnsEnabled(_)
+            | Self::SetDnsServers(_)
+            | Self::SetDnsProtocol(_)
+            | Self::SetDnsAllowInsecureBootstrap(_)
+            | Self::SetOnStartup(_)
+            | Self::SetDiagnosticPluginTap(_) => dump::from_serialize(self),
+        }
+    }
+}
+
+// The view ============================================================================================================
+
+/// What the bridge tells a client about the settings. It never holds a password.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SettingsView {
+    Read {
+        revision: Revision,
+        settings: SystemSettings<ServerView>,
+    },
+    /// The bridge has a settings file that it cannot read.
+    Unreadable { unreadable: True, revision: Revision },
+}
+
+impl SettingsView {
+    pub fn of(revision: &Revision, s: &SystemSettings) -> Self {
+        // Destructured, so that a new field does not compile until someone decides whether a client may see it.
+        let SystemSettings {
+            servers,
+            selected_server,
+            local_port,
+            local_port_http,
+            proxy_server_enabled,
+            proxy_socks5,
+            proxy_http,
+            filters,
+            dns,
+            on_startup,
+            diagnostic_plugin_tap,
+        } = s;
+        Self::Read {
+            revision: revision.clone(),
+            settings: SystemSettings {
+                servers: servers.iter().map(ServerView::of).collect(),
+                selected_server: selected_server.clone(),
+                local_port: *local_port,
+                local_port_http: *local_port_http,
+                proxy_server_enabled: *proxy_server_enabled,
+                proxy_socks5: *proxy_socks5,
+                proxy_http: *proxy_http,
+                filters: filters.clone(),
+                dns: dns.clone(),
+                on_startup: *on_startup,
+                diagnostic_plugin_tap: *diagnostic_plugin_tap,
+            },
+        }
+    }
+
+    pub fn unreadable() -> Self {
+        Self::Unreadable {
+            unreadable: True,
+            revision: Revision::unreadable(),
+        }
+    }
+}
+
+impl Dump for SettingsView {
+    fn dump(&self) -> DumpValue {
+        match self {
+            Self::Read { revision, settings } => DumpValue::Map(vec![
+                field("revision", dump::from_serialize(revision)),
+                field("settings", settings.dump()),
+            ]),
+            Self::Unreadable { .. } => dump::from_serialize(self),
+        }
+    }
+}
+
+/// A [`ServerEntry`] as a client sees it: whether there is a password, not which.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ServerView {
+    pub id: String,
+    pub name: String,
+    pub server: ServerAddress,
+    pub server_port: u16,
+    pub method: String,
+    pub has_password: bool,
+    pub plugin: Option<String>,
+    pub plugin_opts: Option<String>,
+    pub validation: Option<ValidationState>,
+}
+
+impl ServerView {
+    fn of(entry: &ServerEntry) -> Self {
+        let ServerEntry {
+            id,
+            name,
+            server,
+            server_port,
+            method,
+            password,
+            plugin,
+            plugin_opts,
+            validation,
+        } = entry;
+        Self {
+            id: id.clone(),
+            name: name.clone(),
+            server: server.clone(),
+            server_port: *server_port,
+            method: method.clone(),
+            has_password: !password.expose().is_empty(),
+            plugin: plugin.clone(),
+            plugin_opts: plugin_opts.clone(),
+            validation: validation.clone(),
+        }
+    }
+}
+
+impl Dump for ServerView {
+    fn dump(&self) -> DumpValue {
+        let ServerView {
+            id,
+            name,
+            server,
+            server_port,
+            method,
+            has_password,
+            plugin,
+            plugin_opts,
+            validation,
+        } = self;
+        DumpValue::Map(vec![
+            field("id", dump::from_serialize(id)),
+            field("name", dump::from_serialize(name)),
+            field("server", server.dump()),
+            field("server_port", dump::from_serialize(server_port)),
+            field("method", dump::from_serialize(method)),
+            field("has_password", dump::from_serialize(has_password)),
+            field("plugin", dump::from_serialize(plugin)),
+            field("plugin_opts", dump::from_serialize(plugin_opts)),
+            field("validation", dump::from_serialize(validation)),
+        ])
+    }
+}
+
+/// The JSON value `true`, and no other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "bool", into = "bool")]
+pub struct True;
+
+impl TryFrom<bool> for True {
+    type Error = &'static str;
+
+    fn try_from(value: bool) -> Result<Self, Self::Error> {
+        if value {
+            Ok(Self)
+        } else {
+            Err("expected `true`")
+        }
+    }
+}
+
+impl From<True> for bool {
+    fn from(True: True) -> Self {
+        true
+    }
+}
+
+#[cfg(test)]
+#[path = "settings_tests.rs"]
+mod settings_tests;
