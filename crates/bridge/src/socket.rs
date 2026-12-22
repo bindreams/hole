@@ -290,8 +290,7 @@ pub async fn connect(path: &Path) -> io::Result<LocalStream> {
 /// before any async runtime exists. The sockets are not inherited by child processes.
 ///
 /// A relative path is resolved against the process's working directory at each [`bind`](Self::bind) and
-/// [`connect`](Self::connect). The working directory is shared by every thread, so a caller that changes it to reach
-/// a folder by a short relative name does so before the process starts any other thread.
+/// [`connect`](Self::connect).
 pub struct Address {
     path: std::path::PathBuf,
     addr: socket2::SockAddr,

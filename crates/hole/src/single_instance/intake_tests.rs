@@ -1,38 +1,41 @@
 use std::sync::{mpsc, Arc};
 
 use super::*;
+use cosca::identity::Liveness;
 
 /// What a launch on another thread reports, in the order it happens.
 #[derive(Debug, PartialEq, Eq)]
 enum LaunchEvent {
-    /// It is about to wait, still holding the intake's lock: whoever gets the lock next finds it waiting.
+    /// It waits, holding the intake's lock until the wait has begun: whoever gets the lock next finds it waiting.
     Waits,
     Answered(Forward),
 }
 
-/// Reports the event the intake logs before it waits.
-struct WaitReporter(mpsc::Sender<LaunchEvent>);
-
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for WaitReporter {
-    fn on_event(&self, event: &tracing::Event<'_>, _: tracing_subscriber::layer::Context<'_, S>) {
-        if event.metadata().target().ends_with("::intake") {
-            let _ = self.0.send(LaunchEvent::Waits);
-        }
-    }
-}
-
 /// Offers a launch on another thread, as the single-instance thread does.
 fn launch(intake: &Arc<LaunchIntake>) -> mpsc::Receiver<LaunchEvent> {
-    use tracing_subscriber::layer::SubscriberExt as _;
     let (tx, rx) = mpsc::channel();
     let intake = intake.clone();
     std::thread::spawn(move || {
-        let subscriber = tracing_subscriber::registry().with(WaitReporter(tx.clone()));
-        let _guard = garter::tracing_test::set_default_in_current_thread(subscriber);
-        let answer = intake.admit(|| Forward::Taken);
+        let answer = intake.admit_with(
+            || Forward::Taken,
+            |phase| {
+                tx.send(LaunchEvent::Waits).unwrap();
+                intake.changed.wait(phase).unwrap()
+            },
+        );
         tx.send(LaunchEvent::Answered(answer)).unwrap();
     });
     rx
+}
+
+/// Starts a real successor in `handoff`.
+fn start_successor(handoff: &Handoff) -> crate::test_child::SuccessorProbe {
+    handoff
+        .start(|| {
+            let (process, successor, _) = crate::test_child::spawn_successor(false)?;
+            Ok((successor, process))
+        })
+        .unwrap()
 }
 
 /// The launch's answer, after any number of waits.
@@ -60,9 +63,12 @@ fn a_launch_during_a_handoff_waits_and_is_declined_when_it_succeeds() {
     let events = launch(&intake);
     assert_eq!(events.recv().unwrap(), LaunchEvent::Waits);
 
-    handoff.complete();
+    let successor = start_successor(&handoff);
+    handoff.complete().unwrap();
 
     assert_eq!(answer(&events), Forward::Declined);
+    assert_eq!(successor.is_alive(), Liveness::Alive, "the successor takes over");
+    intake.leave();
 }
 
 #[skuld::test]
@@ -72,9 +78,11 @@ fn a_launch_during_a_handoff_waits_and_is_taken_when_it_fails() {
     let events = launch(&intake);
     assert_eq!(events.recv().unwrap(), LaunchEvent::Waits);
 
+    let successor = start_successor(&handoff);
     drop(handoff);
 
     assert_eq!(answer(&events), Forward::Taken);
+    assert_eq!(successor.is_alive(), Liveness::Dead, "the app stays");
 }
 
 #[skuld::test]
@@ -94,5 +102,31 @@ fn a_failed_handoff_does_not_bring_back_an_app_that_is_leaving() {
     let handoff = intake.begin_handoff().expect("the app is running");
     intake.leave();
     drop(handoff);
+    assert_eq!(intake.admit(|| Forward::Taken), Forward::Declined);
+}
+
+// An exit that came between the check and the successor's registration would miss the successor.
+#[skuld::test]
+fn no_exit_comes_between_the_decision_to_start_a_successor_and_the_start() {
+    let intake = LaunchIntake::default();
+    let handoff = intake.begin_handoff().expect("the app is running");
+    let failed = handoff.start(|| -> io::Result<(Successor, ())> {
+        assert!(intake.phase.try_lock().is_err(), "`leave` has to wait for the spawn");
+        Err(io::Error::other("spawn failed"))
+    });
+    assert_eq!(failed.unwrap_err().to_string(), "spawn failed");
+}
+
+#[skuld::test]
+fn a_panic_in_a_launchs_window_work_changes_nothing_for_later_ones() {
+    let intake = LaunchIntake::default();
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        intake.admit(|| panic!("the window work panicked"))
+    }))
+    .unwrap_err();
+
+    assert_eq!(intake.admit(|| Forward::Taken), Forward::Taken);
+    drop(intake.begin_handoff().expect("the app is running"));
+    intake.leave();
     assert_eq!(intake.admit(|| Forward::Taken), Forward::Declined);
 }

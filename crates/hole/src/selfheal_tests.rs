@@ -32,81 +32,126 @@ fn canonical_absent_is_transient() {
     assert_eq!(decide("6", Some("7"), 1u8, None::<u8>), SelfHealAction::Transient);
 }
 
-// run_with: action dispatch via the injected seam (no real relaunch/dialog/exit).
+// dispatch, with the production handoff around a real successor, and no dialog or exit.
 
-#[derive(Default)]
-struct Spy {
-    spawned: bool,
+use crate::relaunch::Successor;
+use crate::single_instance::Forward;
+use crate::test_child::{spawn_successor, SuccessorProbe};
+use cosca::identity::Liveness;
+use std::sync::{mpsc, Arc};
+
+struct Spy<'a> {
+    intake: &'a LaunchIntake,
+    spawn_ok: bool,
+    successor: Option<SuccessorProbe>,
     dialoged: bool,
     exited: bool,
-    spawn_ok: bool,
 }
 
-impl Spy {
-    fn ok() -> Self {
+impl<'a> Spy<'a> {
+    fn new(intake: &'a LaunchIntake) -> Self {
         Self {
+            intake,
             spawn_ok: true,
-            ..Self::default()
+            successor: None,
+            dialoged: false,
+            exited: false,
         }
     }
 }
 
-impl SelfHealOs for Spy {
+impl SelfHealOs for Spy<'_> {
     fn spawn_successor(&mut self) -> std::io::Result<()> {
-        self.spawned = true;
-        if self.spawn_ok {
-            Ok(())
-        } else {
-            Err(std::io::Error::other("spawn failed"))
-        }
+        let spawn_ok = self.spawn_ok;
+        let seen = &mut self.successor;
+        hand_off(
+            self.intake,
+            run_at_once,
+            || false,
+            |show_dashboard| {
+                if !spawn_ok {
+                    return Err(std::io::Error::other("spawn failed"));
+                }
+                let (process, successor, wait_until_ready) = spawn_successor(show_dashboard)?;
+                *seen = Some(process);
+                Ok((successor, wait_until_ready))
+            },
+        )
     }
     fn show_reinstall_dialog(&mut self) {
         self.dialoged = true;
     }
     fn request_exit(&mut self) {
+        assert_eq!(
+            self.intake.admit(|| Forward::Taken),
+            Forward::Declined,
+            "launches are declined before the exit"
+        );
         self.exited = true;
     }
 }
 
 #[skuld::test]
-fn dispatch_relaunch_spawns_then_exits() {
-    let mut spy = Spy::ok();
-    dispatch(SelfHealAction::Relaunch, &mut spy);
-    assert!(spy.spawned && spy.exited && !spy.dialoged);
+fn dispatch_relaunch_exits_and_leaves_the_successor() {
+    let intake = LaunchIntake::default();
+    let mut spy = Spy::new(&intake);
+    dispatch(SelfHealAction::Relaunch, &intake, &mut spy);
+    assert!(spy.exited && !spy.dialoged);
+    let successor = spy.successor.expect("a successor was spawned");
+    assert_eq!(successor.is_alive(), Liveness::Alive);
+    intake.leave();
 }
 
 #[skuld::test]
 fn dispatch_reinstall_dialogs_then_exits() {
-    let mut spy = Spy::ok();
-    dispatch(SelfHealAction::Reinstall, &mut spy);
-    assert!(spy.dialoged && spy.exited && !spy.spawned);
+    let intake = LaunchIntake::default();
+    let mut spy = Spy::new(&intake);
+    dispatch(SelfHealAction::Reinstall, &intake, &mut spy);
+    assert!(spy.dialoged && spy.exited && spy.successor.is_none());
 }
 
 #[skuld::test]
-fn dispatch_operate_does_nothing() {
-    let mut spy = Spy::ok();
-    dispatch(SelfHealAction::Operate, &mut spy);
-    assert!(!spy.spawned && !spy.dialoged && !spy.exited);
-}
-
-#[skuld::test]
-fn dispatch_transient_does_nothing() {
-    let mut spy = Spy::ok();
-    dispatch(SelfHealAction::Transient, &mut spy);
-    assert!(!spy.spawned && !spy.dialoged && !spy.exited);
+fn dispatch_operate_and_transient_do_nothing() {
+    for action in [SelfHealAction::Operate, SelfHealAction::Transient] {
+        let intake = LaunchIntake::default();
+        let mut spy = Spy::new(&intake);
+        dispatch(action, &intake, &mut spy);
+        assert!(spy.successor.is_none() && !spy.dialoged && !spy.exited, "{action:?}");
+        assert_eq!(intake.admit(|| Forward::Taken), Forward::Taken, "{action:?}");
+    }
 }
 
 #[skuld::test]
 fn dispatch_relaunch_spawn_failure_does_not_exit() {
-    let mut spy = Spy::default(); // spawn_ok = false
-    dispatch(SelfHealAction::Relaunch, &mut spy);
-    assert!(spy.spawned && !spy.exited);
+    let intake = LaunchIntake::default();
+    let mut spy = Spy::new(&intake);
+    spy.spawn_ok = false;
+    dispatch(SelfHealAction::Relaunch, &intake, &mut spy);
+    assert!(!spy.exited);
+}
+
+#[skuld::test]
+fn a_chosen_exit_declines_launches_at_once_and_exits_after_the_stop() {
+    let intake = LaunchIntake::default();
+    let steps = std::cell::RefCell::new(Vec::new());
+
+    let exit = exit_by_choice(&intake, async { steps.borrow_mut().push("stop") }, || {
+        steps.borrow_mut().push("exit")
+    });
+    assert_eq!(
+        intake.admit(|| Forward::Taken),
+        Forward::Declined,
+        "before the future is first polled"
+    );
+
+    tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap()
+        .block_on(exit);
+    assert_eq!(steps.into_inner(), ["stop", "exit"]);
 }
 
 // hand_off: the relaunch's order, against launches forwarded around it.
-
-use crate::single_instance::Forward;
-use std::sync::{mpsc, Arc};
 
 type Job = Box<dyn FnOnce() + Send>;
 
@@ -114,6 +159,16 @@ type Job = Box<dyn FnOnce() + Send>;
 enum Step {
     Job(Job),
     Spawned { show_dashboard: bool },
+}
+
+type Ready = fn() -> std::io::Result<()>;
+
+fn no_successor(_: bool) -> std::io::Result<(Successor, Ready)> {
+    Err(std::io::Error::other("spawn failed"))
+}
+
+fn spawn_after_exit(_: bool) -> std::io::Result<(Successor, Ready)> {
+    panic!("the person asked the app to exit")
 }
 
 fn run_at_once(job: Job) -> std::io::Result<()> {
@@ -138,7 +193,8 @@ fn a_launch_taken_before_the_handoff_is_seen_by_the_dashboard_read() {
     let healer = {
         let intake = intake.clone();
         std::thread::spawn(move || {
-            hand_off(
+            let mut probe = None;
+            let outcome = hand_off(
                 &intake,
                 |job| {
                     tx.send(Step::Job(job)).unwrap();
@@ -147,9 +203,12 @@ fn a_launch_taken_before_the_handoff_is_seen_by_the_dashboard_read() {
                 move || open.load(Ordering::SeqCst),
                 |show_dashboard| {
                     tx.send(Step::Spawned { show_dashboard }).unwrap();
-                    Ok(())
+                    let (process, successor, wait_until_ready) = spawn_successor(show_dashboard)?;
+                    probe = Some(process);
+                    Ok((successor, wait_until_ready))
                 },
-            )
+            );
+            (outcome, probe)
         })
     };
 
@@ -166,12 +225,14 @@ fn a_launch_taken_before_the_handoff_is_seen_by_the_dashboard_read() {
         panic!("the read is the handoff's only main-thread job")
     };
     assert!(show_dashboard, "the successor reopens the dashboard the launch opened");
-    healer.join().unwrap().unwrap();
+    let (outcome, _successor) = healer.join().unwrap();
+    outcome.unwrap();
     assert_eq!(
         intake.admit(|| Forward::Taken),
         Forward::Declined,
-        "handed off: the app is leaving"
+        "handed off: the app is going"
     );
+    intake.leave();
 }
 
 // A launch taken after the read would open its window in an app that goes.
@@ -183,14 +244,13 @@ fn the_handoff_has_begun_when_the_dashboard_is_read() {
         assert!(reading.begin_handoff().is_none(), "a handoff is under way");
         false
     };
-    hand_off(&intake, run_at_once, dashboard_open, |_| Ok(())).unwrap();
+    hand_off(&intake, run_at_once, dashboard_open, no_successor).unwrap_err();
 }
 
 #[skuld::test]
 fn a_failed_spawn_leaves_the_app_taking_launches() {
     let intake = LaunchIntake::default();
-    let spawn = |_| Err(std::io::Error::other("spawn failed"));
-    hand_off(&intake, run_at_once, || false, spawn).unwrap_err();
+    hand_off(&intake, run_at_once, || false, no_successor).unwrap_err();
     assert_eq!(intake.admit(|| Forward::Taken), Forward::Taken);
 }
 
@@ -201,7 +261,7 @@ fn a_failed_main_thread_hop_spawns_nothing_and_leaves_the_app_taking_launches() 
         drop(job);
         Ok(())
     };
-    let spawn = |_| panic!("no successor without the dashboard's state");
+    let spawn = |_| -> std::io::Result<(Successor, Ready)> { panic!("no successor without the dashboard's state") };
     let intake = LaunchIntake::default();
 
     hand_off(&intake, no_event_loop, || false, spawn).unwrap_err();
@@ -215,7 +275,8 @@ fn a_failed_main_thread_hop_spawns_nothing_and_leaves_the_app_taking_launches() 
 fn a_panic_in_the_spawn_leaves_the_app_taking_launches() {
     let intake = LaunchIntake::default();
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _ = hand_off(&intake, run_at_once, || false, |_| panic!("the spawn panicked"));
+        let spawn = |_| -> std::io::Result<(Successor, Ready)> { panic!("the spawn panicked") };
+        let _ = hand_off(&intake, run_at_once, || false, spawn);
     }))
     .unwrap_err();
     assert_eq!(intake.admit(|| Forward::Taken), Forward::Taken);
@@ -225,6 +286,89 @@ fn a_panic_in_the_spawn_leaves_the_app_taking_launches() {
 fn an_app_that_is_leaving_spawns_no_successor() {
     let intake = LaunchIntake::default();
     intake.leave();
-    let spawn = |_| panic!("the person asked the app to exit");
-    hand_off(&intake, run_at_once, || false, spawn).unwrap_err();
+    hand_off(&intake, run_at_once, || false, spawn_after_exit).unwrap_err();
+}
+
+#[skuld::test]
+fn an_exit_during_the_dashboard_read_spawns_no_successor() {
+    let intake = Arc::new(LaunchIntake::default());
+    let exiting = intake.clone();
+    let dashboard_open = move || {
+        exiting.leave();
+        false
+    };
+    hand_off(&intake, run_at_once, dashboard_open, spawn_after_exit).unwrap_err();
+    assert_eq!(intake.admit(|| Forward::Taken), Forward::Declined);
+}
+
+/// Runs the handoff with a real successor. `until_ready` gets the wait for its answer, and runs in that wait's place.
+fn hand_off_with(
+    intake: &LaunchIntake,
+    until_ready: impl FnOnce(&mut dyn FnMut()) -> std::io::Result<()>,
+) -> (std::io::Result<()>, SuccessorProbe) {
+    let mut seen = None;
+    let outcome = hand_off(
+        intake,
+        run_at_once,
+        || false,
+        |show_dashboard| {
+            let (process, successor, wait_until_ready) = spawn_successor(show_dashboard)?;
+            seen = Some(process);
+            Ok((successor, move || {
+                let mut wait_until_ready = Some(wait_until_ready);
+                until_ready(&mut || wait_until_ready.take().expect("one wait")().expect("READY"))
+            }))
+        },
+    );
+    (outcome, seen.expect("a successor was spawned"))
+}
+
+fn assert_an_exit_ended_it(intake: &LaunchIntake, (outcome, successor): (std::io::Result<()>, SuccessorProbe)) {
+    outcome.expect_err("the app was told to exit");
+    assert_eq!(successor.is_alive(), Liveness::Dead);
+    assert_eq!(intake.admit(|| Forward::Taken), Forward::Declined);
+}
+
+#[skuld::test]
+fn an_exit_while_the_successor_starts_ends_it() {
+    let intake = LaunchIntake::default();
+    let handoff = hand_off_with(&intake, |_| {
+        intake.leave();
+        Err(std::io::Error::other("the successor ended without READY"))
+    });
+    assert_an_exit_ended_it(&intake, handoff);
+}
+
+#[skuld::test]
+fn an_exit_between_the_successors_answer_and_the_end_of_the_handoff_ends_it() {
+    let intake = LaunchIntake::default();
+    let handoff = hand_off_with(&intake, |wait_until_ready| {
+        wait_until_ready();
+        intake.leave();
+        Ok(())
+    });
+    assert_an_exit_ended_it(&intake, handoff);
+}
+
+#[skuld::test]
+fn a_successor_outlives_the_handoff_unless_an_exit_is_chosen() {
+    let intake = LaunchIntake::default();
+    let (outcome, successor) = hand_off_with(&intake, |wait_until_ready| {
+        wait_until_ready();
+        Ok(())
+    });
+    outcome.unwrap();
+    assert_eq!(successor.is_alive(), Liveness::Alive, "the handoff's own exit keeps it");
+
+    intake.leave();
+    assert_eq!(successor.is_alive(), Liveness::Dead, "a chosen exit ends it");
+}
+
+#[skuld::test]
+fn a_successor_that_does_not_come_up_is_ended_and_the_app_takes_launches() {
+    let intake = LaunchIntake::default();
+    let (outcome, successor) = hand_off_with(&intake, |_| Err(std::io::Error::other("no READY")));
+    outcome.unwrap_err();
+    assert_eq!(successor.is_alive(), Liveness::Dead);
+    assert_eq!(intake.admit(|| Forward::Taken), Forward::Taken);
 }

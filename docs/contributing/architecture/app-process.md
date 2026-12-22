@@ -15,7 +15,7 @@ is the exception: `beforeDevCommand` starts Vite's dev server and the window loa
 
 ## One app per session
 
-Each login session runs one app. The lock is Hole's own, the same on every platform ({src}`crates/hole/src/single_instance.rs`).
+Each login session runs one app ({src}`crates/hole/src/single_instance.rs`, whose module docs hold the algorithm).
 The account's app folder, `hole/app` under the local data folder (`%LOCALAPPDATA%` on Windows,
 `~/Library/Application Support` on macOS), holds three names per session:
 
@@ -26,34 +26,27 @@ The account's app folder, `hole/app` under the local data folder (`%LOCALAPPDATA
 On Windows each name carries the session id (`instance-2.lock`), so the console and a Remote Desktop session of one
 account each run an app. macOS gives an account one GUI session, and the names carry nothing.
 
-A launch takes the gate, then tries the instance lock. If it gets the lock, it removes a stale socket from a crashed
-copy, binds and listens, and only then drops the gate: only the lock holder ever replaces the socket, and a launch that
-finds the lock held always finds a listener. Otherwise it forwards its argv and waits for a one-byte ack. The running
-app's callback (in `launch_gui`, {src}`crates/hole/src/main.rs`) reveals the dashboard, unless the forwarded argv asks
-for no dashboard, which is how a login-autostart entry that lands on a running app stays quiet. The callback runs on
-the single-instance thread, so UI work goes through `AppHandle::run_on_main_thread`, and the ack is written after it.
-An app that is exiting declines the launch and writes no ack.
+A launch that finds an app running forwards its argv to it, waits for a one-byte ack, and exits. The running app
+reveals the dashboard, unless the forwarded argv asks for no dashboard, which is how a login-autostart entry that lands
+on a running app stays quiet (`answer` in {src}`crates/hole/src/forwarded_launch.rs`). It declines a launch while it is
+exiting, and when its event loop is gone.
 
 One state, `LaunchIntake` ({src}`crates/hole/src/single_instance/intake.rs`), decides whether the app takes a launch.
-Exit marks the app as leaving before it asks the bridge to stop, so a launch during the disconnect is declined. While a
-[version handoff](#the-bridge-and-the-app-agree-on-a-version) runs, the callback waits for it to end.
+Exit marks the app as leaving before it asks the bridge to stop, so a launch during the disconnect is declined. An exit
+that comes from outside (Dock > Quit on macOS, the end of the Windows session) marks it when the event loop ends. While
+a [version handoff](#the-bridge-and-the-app-agree-on-a-version) runs, a launch waits for it to end.
 
-A forward that fails or gets no ack means the running app is exiting, since it listens until its process ends. The
-launch, still holding the gate, waits for the instance lock and becomes the app. A forward sent before the running app
-starts serving waits in the socket's backlog. No step waits on a clock.
-
-The socket is bound and dialled by its bare name, with the working directory set to the app folder for the length of
-the claim, so a long home folder never meets the `sun_path` limit. The working directory is shared by the whole
-process, so the claim runs before the app starts any other thread, and sets the directory back before it returns.
+A forward that fails or is declined means the running app is exiting, since it listens until its process ends. The
+launch, still holding the gate, waits for the instance lock and becomes the app. It logs a failure, and not a decline,
+once logging starts.
 
 If the running app's socket is gone (someone deleted it), a later launch finds the lock held and no listener, takes
 that for an app that is exiting, and waits until the running app exits; then it becomes the app. A self-heal relaunch
 waits the same way, behind its predecessor's exit. The running app stops listening on an accept error that is not one
-connection's own (anything but an aborted, reset or interrupted connection), logs it, and keeps the lock: later
-launches then wait the same way.
+connection's own (anything but an aborted, reset or interrupted connection), and after a panic in its answer to a
+launch. It logs either and keeps the lock: later launches then wait the same way.
 
-Two accounts each have their own folder, so each runs its own app, on every platform. Any error taking the locks or
-binding leaves the launch running without the guarantee, logged at warn.
+Any error taking the locks or binding leaves the launch running without the guarantee, logged at warn.
 
 Two things follow from where the claim runs.
 
@@ -145,7 +138,11 @@ No launch is lost to the handoff. The old app first makes forwarded launches wai
 dashboard is open. A launch taken earlier has already queued its window there, so the answer counts it, and the
 successor opens the dashboard again. When the successor is up, the old app declines the waiting launch. That launch
 holds the gate, so it gets the instance lock when the old app exits, and the successor forwards to it. When the handoff
-fails, the old app takes the launch.
+fails, the old app takes the launch, and no successor is left.
+
+An exit the person chooses during or after the handoff ends the successor, so Hole does not come back. The intake holds
+the successor's process from its start until the old app's process ends, and starting it is one step against that exit.
+The successor only waits until then, so ending it loses nothing. The handoff's own exit keeps it.
 
 The old app tells the successor to open no dashboard through the `HOLE_NO_DASHBOARD` variable, which an older image
 ignores where it would reject an unknown flag. The variable does not travel with a forwarded argv, so a launch that

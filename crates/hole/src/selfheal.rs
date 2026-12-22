@@ -8,6 +8,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::relaunch::Successor;
 use crate::single_instance::LaunchIntake;
 
 /// What the GUI should do about an observed version mismatch.
@@ -114,6 +115,7 @@ static EVALUATING: AtomicBool = AtomicBool::new(false);
 /// Effects seam, so the dispatch shipped in production is exactly the one the
 /// tests drive (via a recording stub). Each method may block.
 trait SelfHealOs {
+    /// Hands off to a successor. Once it returns `Ok`, the app is going.
     fn spawn_successor(&mut self) -> std::io::Result<()>;
     fn show_reinstall_dialog(&mut self);
     fn request_exit(&mut self);
@@ -121,44 +123,62 @@ trait SelfHealOs {
 
 /// Perform `action` via the seam. Shared by [`trigger`] (production) and the
 /// unit tests, so the shipped dispatch IS the tested one.
-fn dispatch(action: SelfHealAction, os: &mut impl SelfHealOs) {
+fn dispatch(action: SelfHealAction, intake: &LaunchIntake, os: &mut impl SelfHealOs) {
     match action {
         SelfHealAction::Relaunch => {
             if os.spawn_successor().is_ok() {
+                // Not `leave`, which would end the successor.
                 os.request_exit();
             }
         }
         SelfHealAction::Reinstall => {
             os.show_reinstall_dialog();
+            intake.leave();
             os.request_exit();
         }
         SelfHealAction::Operate | SelfHealAction::Transient => {}
     }
 }
 
-/// Spawns the successor with the dashboard as it is, so that no forwarded launch is lost: one taken before the handoff
-/// has queued its window work ahead of the read, and one after it waits for the outcome. Once this returns `Ok`, the
-/// app is leaving; after an error or a panic it takes launches again.
+/// The exit a person chose. The app takes no more launches, and a successor is gone, when this returns; call it in the
+/// handler of the choice, since an exit already under way may end the process before a task runs. The future it returns
+/// waits for `stop` and then calls `request_exit`.
+pub fn exit_by_choice(
+    intake: &LaunchIntake,
+    stop: impl std::future::Future<Output = ()>,
+    request_exit: impl FnOnce(),
+) -> impl std::future::Future<Output = ()> {
+    intake.leave();
+    async move {
+        stop.await;
+        request_exit();
+    }
+}
+
+/// Spawns the successor with the dashboard state read on the main thread, after launches have started to wait for the
+/// handoff. Once this returns `Ok`, the app is going and the successor takes over. After an error or a panic no
+/// successor is left, and the app takes launches again unless it was told to exit.
 ///
-/// `dashboard_open` runs through `on_main_thread`, which must run its jobs in the order they were queued.
-fn hand_off(
+/// `on_main_thread` must run its jobs in the order they were queued. `spawn` gets whether to show the dashboard and
+/// returns what [`crate::relaunch::spawn_successor`] does.
+fn hand_off<R: FnOnce() -> std::io::Result<()>>(
     intake: &LaunchIntake,
     on_main_thread: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
     dashboard_open: impl FnOnce() -> bool + Send + 'static,
-    spawn: impl FnOnce(bool) -> std::io::Result<()>,
+    spawn: impl FnOnce(bool) -> std::io::Result<(Successor, R)>,
 ) -> std::io::Result<()> {
     let handoff = intake
         .begin_handoff()
-        .ok_or_else(|| std::io::Error::other("the app is leaving"))?;
+        .ok_or_else(|| std::io::Error::other("the app is going or already handing off"))?;
     let (tx, rx) = std::sync::mpsc::channel();
     on_main_thread(Box::new(move || {
         let _ = tx.send(dashboard_open());
     }))?;
     // Fails once the job is dropped without having run.
     let show_dashboard = rx.recv().map_err(std::io::Error::other)?;
-    spawn(show_dashboard)?;
-    handoff.complete();
-    Ok(())
+    let wait_until_ready = handoff.start(|| spawn(show_dashboard))?;
+    wait_until_ready()?;
+    handoff.complete()
 }
 
 /// Production effects: relaunch via the exit-wait primitive, the blocking
@@ -197,8 +217,6 @@ impl SelfHealOs for ProdOs {
         show_reinstall_dialog(&self.app);
     }
     fn request_exit(&mut self) {
-        use tauri::Manager;
-        self.app.state::<LaunchIntake>().leave();
         self.app.exit(0);
         self.exited = true;
     }
@@ -233,8 +251,10 @@ pub fn trigger(app: &tauri::AppHandle, bridge: Option<String>) {
         exe: startup.exe.clone(),
         exited: false,
     };
+    let app = app.clone();
     std::thread::spawn(move || {
-        dispatch(action, &mut os);
+        use tauri::Manager;
+        dispatch(action, &app.state::<LaunchIntake>(), &mut os);
         if !os.exited {
             // Relaunch's spawn_successor failed — release the latch so the
             // next status poll retries.

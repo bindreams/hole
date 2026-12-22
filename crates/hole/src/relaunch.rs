@@ -4,7 +4,7 @@
 //! post-update), it can't just spawn-and-exit: the new instance would find the
 //! old one still holding the account's instance lock and forward-and-exit
 //! ([`crate::single_instance`]). Instead the old GUI spawns the new image with
-//! [`spawn_successor`], blocking on a `READY` line; the new image's
+//! [`spawn_successor`] and blocks on a `READY` line; the new image's
 //! [`await_predecessor`] prints it and then waits for the old process to exit,
 //! after which its claim finds the instance lock free, or forwards to a launch
 //! that won it. A launch made during the handoff gets its answer when the
@@ -19,14 +19,14 @@
 //! alone — `wait` takes an identity as input and cannot manufacture one.
 //!
 //! `READY` also proves the successor viable before the predecessor commits to
-//! exiting.
+//! exiting. An app that is told to exit meanwhile ends the [`Successor`].
 //!
-//! Nothing here may log through `tracing` or `log`: this runs before the
-//! subscriber exists, and stdout carries the handshake.
+//! Nothing on the successor's side may log through `tracing` or `log`: it runs
+//! before the subscriber exists, and stdout carries the handshake.
 
 use std::path::Path;
 
-const AWAIT_ENV: &str = "HOLE_AWAIT_EXIT_PID";
+pub(crate) const AWAIT_ENV: &str = "HOLE_AWAIT_EXIT_PID";
 const READY: &str = "READY";
 
 /// argv the successor needs to reproduce an open dashboard. Explicit rather than
@@ -52,15 +52,44 @@ fn successor_env(show_dashboard: bool) -> Option<&'static str> {
     }
 }
 
-/// Spawn the canonical image to take over after we exit, blocking until it has
-/// read our identity (the `READY` line). The caller exits next, at which point
-/// the successor's wait fires.
+/// The process started to take over from this one. Dropping it leaves the process running.
+///
+/// Until this process ends, the successor only waits for that and holds nothing, so ending it is safe.
+pub struct Successor(std::process::Child);
+
+impl Successor {
+    /// Ends the process and returns once it is gone.
+    pub fn end(mut self) {
+        // No wait after a failed kill: the successor waits for this process, so each would wait for the other.
+        if let Err(e) = self.0.kill().and_then(|()| self.0.wait()) {
+            tracing::error!(
+                error = &e as &dyn std::error::Error,
+                "relaunch: could not end the successor; Hole starts again after this app exits"
+            );
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pid(&self) -> u32 {
+        self.0.id()
+    }
+}
+
+/// Start the canonical image to take over after we exit. An error leaves no
+/// process behind.
+///
+/// The second value blocks until the successor has read our identity (the
+/// `READY` line), and fails if the successor ends or answers anything else.
+/// Only after it succeeds may the caller exit, at which point the successor's
+/// wait fires.
 ///
 /// The wire protocol must not change: `spawn_successor` can spawn
 /// an OLDER image (a rollback), so `HOLE_AWAIT_EXIT_PID` keeps its name and its
 /// bare-decimal-pid value and the successor still writes the literal `READY`.
-pub fn spawn_successor(canonical: &Path, show_dashboard: bool) -> std::io::Result<()> {
-    use std::io::BufRead;
+pub fn spawn_successor(
+    canonical: &Path,
+    show_dashboard: bool,
+) -> std::io::Result<(Successor, impl FnOnce() -> std::io::Result<()>)> {
     #[allow(clippy::disallowed_methods)]
     // spawns Hole's own canonical image (an absolute path), not an OS tool
     let mut command = std::process::Command::new(canonical);
@@ -73,6 +102,11 @@ pub fn spawn_successor(canonical: &Path, show_dashboard: bool) -> std::io::Resul
     }
     let mut child = command.spawn()?;
     let stdout = child.stdout.take().expect("stdout was piped");
+    Ok((Successor(child), move || read_ready(stdout)))
+}
+
+fn read_ready(stdout: impl std::io::Read) -> std::io::Result<()> {
+    use std::io::BufRead;
     let mut line = String::new();
     std::io::BufReader::new(stdout).read_line(&mut line)?;
     if line.trim_end() != READY {

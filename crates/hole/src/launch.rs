@@ -22,7 +22,6 @@ pub const NO_DASHBOARD_ENV: &str = "HOLE_NO_DASHBOARD";
 /// only, and a process Hole starts would pass it on to a launch of its own. Call it before any other thread starts.
 pub fn take_dashboard_suppression() -> bool {
     let suppressed = std::env::var_os(NO_DASHBOARD_ENV).is_some();
-    // edition 2021: env mutation is still safe-callable.
     std::env::remove_var(NO_DASHBOARD_ENV);
     suppressed
 }

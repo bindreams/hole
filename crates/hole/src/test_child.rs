@@ -1,7 +1,8 @@
 //! Self-reinvoke child modes for this crate's own tests.
 //!
-//! When `HOLE_TEST_CHILD` is set, `maybe_run` takes over the process and never
-//! returns. Two modes:
+//! A child that [`crate::relaunch::spawn_successor`] started runs the successor's side of the relaunch and exits after
+//! its predecessor. Otherwise, when `HOLE_TEST_CHILD` is set, `maybe_run` takes over the process and never returns. Two
+//! modes:
 //!
 //! - `claim` — a launch of the app: dial `HOLE_TEST_CHILD_CONTROL`, write a readiness byte, wait for the go byte,
 //!   claim `HOLE_TEST_CHILD_DIR` with the argv `["hole", HOLE_TEST_CHILD_TAG]` and write a line: `O`, `F` or `U` for
@@ -29,6 +30,10 @@ pub const TAG_ENV: &str = "HOLE_TEST_CHILD_TAG";
 /// Child-side entry, dispatched from `lib.rs`'s test `main` before skuld
 /// initializes. An unknown mode exits 2 so a plumbing bug is loud.
 pub fn maybe_run() {
+    if std::env::var_os(crate::relaunch::AWAIT_ENV).is_some() {
+        crate::relaunch::await_predecessor().expect("await the predecessor");
+        std::process::exit(0);
+    }
     let Ok(mode) = std::env::var(MODE_ENV) else { return };
     match mode.as_str() {
         "claim" => run_claim(),
@@ -72,8 +77,7 @@ fn run_claim() -> ! {
             });
             let mut sink = Vec::new();
             let _ = conn.read_to_end(&mut sink);
-            // Every tag is written: end the stream, then live until the test kills this process. Exiting here would
-            // close the socket with the process, which can reset it before the test has read the tags.
+            // Exiting would close the socket with the process and can reset it before the test reads the tags.
             conn.shutdown(std::net::Shutdown::Write).expect("end the tags");
             loop {
                 std::thread::park();
@@ -85,7 +89,6 @@ fn run_claim() -> ! {
             conn.write_all(format!("U{tag}\n").as_bytes()).expect("write outcome");
         }
     }
-    // Exit once the test has read the line and closed its end, for the reason above.
     conn.shutdown(std::net::Shutdown::Write).expect("end the outcome");
     let mut sink = Vec::new();
     let _ = conn.read_to_end(&mut sink);
@@ -102,6 +105,38 @@ fn run_hold() -> ! {
     let mut sink = Vec::new();
     let _ = conn.read_to_end(&mut sink);
     std::process::exit(0)
+}
+
+/// A successor's process, to tell whether it runs. Ends it when dropped: one that a failed test left running would hold
+/// the runner's captured stderr open, and the runner would wait for it.
+pub struct SuccessorProbe(cosca::Process);
+
+impl SuccessorProbe {
+    pub fn is_alive(&self) -> cosca::identity::Liveness {
+        self.0.is_alive()
+    }
+}
+
+impl Drop for SuccessorProbe {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+    }
+}
+
+/// Runs the production [`spawn_successor`](crate::relaunch::spawn_successor) on this test binary.
+pub fn spawn_successor(
+    show_dashboard: bool,
+) -> std::io::Result<(
+    SuccessorProbe,
+    crate::relaunch::Successor,
+    impl FnOnce() -> std::io::Result<()>,
+)> {
+    let exe = std::env::current_exe().expect("current_exe");
+    let (successor, wait_until_ready) = crate::relaunch::spawn_successor(&exe, show_dashboard)?;
+    let process = cosca::Process::open_pid(successor.pid())
+        .expect("open the successor")
+        .expect("the successor waits for this process to exit");
+    Ok((SuccessorProbe(process), successor, wait_until_ready))
 }
 
 /// A live child of this test binary that holds until released.

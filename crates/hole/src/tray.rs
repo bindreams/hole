@@ -718,20 +718,24 @@ pub fn rebuild_tray_menu(app: &AppHandle) {
 /// Persisted `config.enabled` is deliberately untouched: it is the record of
 /// the last honored intent; the startup-connect decision is the bridge's own,
 /// and the tray renders from bridge Status, never from that flag.
-pub(crate) async fn exit_app(app: AppHandle) {
-    // First: a launch during the disconnect waits for the exit and becomes the next app.
-    app.state::<hole::single_instance::LaunchIntake>().leave();
-    // A task of its own: a panic in it must not keep an app that takes no more launches from exiting.
+pub(crate) fn exit_app(app: &AppHandle) {
     let sender = app.clone();
-    let stop =
-        tauri::async_runtime::spawn(async move { sender.state::<AppState>().bridge_send(BridgeRequest::Stop).await });
-    if let Err(e) = stop.await {
-        error!(
-            error = &e as &dyn std::error::Error,
-            "the Stop before the exit did not finish"
-        );
-    }
-    app.exit(0);
+    let stop = async move {
+        // A task of its own: a panic in it must not keep an app that takes no more launches from exiting.
+        let stop =
+            tauri::async_runtime::spawn(
+                async move { sender.state::<AppState>().bridge_send(BridgeRequest::Stop).await },
+            );
+        if let Err(e) = stop.await {
+            error!(
+                error = &e as &dyn std::error::Error,
+                "the Stop before the exit did not finish"
+            );
+        }
+    };
+    let intake = app.state::<hole::single_instance::LaunchIntake>();
+    let exiting = app.clone();
+    tauri::async_runtime::spawn(hole::selfheal::exit_by_choice(&intake, stop, move || exiting.exit(0)));
 }
 
 /// RAII transition marker: registers the target so the tray renders
@@ -1064,8 +1068,7 @@ fn handle_tray_event(app: &AppHandle, event: MenuEvent) {
         }
         ID_EXIT => {
             info!("tray: exit requested");
-            let app_handle = app.clone();
-            tauri::async_runtime::spawn(async move { exit_app(app_handle).await });
+            exit_app(app);
         }
         ID_VERSION_WITHDRAWN => {
             let withdrawal = app

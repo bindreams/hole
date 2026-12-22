@@ -6,9 +6,6 @@ fn argv(args: &[&str]) -> Vec<String> {
     args.iter().map(|s| s.to_string()).collect()
 }
 
-// A test that claims changes the process's working directory: `serial` keeps an in-process runner from running another
-// test beside it.
-
 fn folder(dir: &Path) -> AppFolder {
     AppFolder::new(dir.to_path_buf(), Scope::Account)
 }
@@ -49,9 +46,9 @@ fn serve_into_channel(instance: Instance) -> mpsc::Receiver<Vec<String>> {
 }
 
 /// A claim on another thread, as a second launch is another process.
-fn claim_on_thread(dir: &Path, args: Vec<String>) -> std::thread::JoinHandle<ClaimOutcome> {
-    let dir = dir.to_path_buf();
-    std::thread::spawn(move || claim(&dir, &args))
+fn claim_on_thread(dir: &Path, args: Vec<String>) -> std::thread::JoinHandle<Claim> {
+    let folder = folder(dir);
+    std::thread::spawn(move || folder.claim(&args))
 }
 
 #[skuld::test(serial)]
@@ -63,7 +60,10 @@ fn a_second_launch_forwards_its_argv() {
     let second = claim_on_thread(dir.path(), argv(&["hole", "--no-show-dashboard"]));
     let rx = serve_into_channel(first);
 
-    assert!(is_forwarded(&second.join().unwrap()), "the second launch must forward");
+    assert!(
+        is_forwarded(&second.join().unwrap().outcome),
+        "the second launch must forward"
+    );
     // The ack is written after the callback ran, so the argv is already here.
     assert_eq!(rx.try_recv().unwrap(), argv(&["hole", "--no-show-dashboard"]));
 }
@@ -132,7 +132,7 @@ fn an_unacknowledged_forward_makes_the_launch_the_owner() {
     drop(listener);
     drop(lock);
 
-    let rx = serve_into_channel(expect_owner(launch.join().unwrap()));
+    let rx = serve_into_channel(expect_owner(launch.join().unwrap().outcome));
     assert!(is_forwarded(&claim(dir.path(), &argv(&["hole", "later"]))));
     assert_eq!(rx.try_recv().unwrap(), argv(&["hole", "later"]));
 }
@@ -174,23 +174,63 @@ fn two_sessions_of_one_account_each_get_an_owner() {
     assert_eq!(rx.try_recv().unwrap(), argv(&["hole", "x"]));
 }
 
-// A transient error is one connection's; any other would fail every accept after it.
-#[skuld::test]
-fn only_one_connections_accept_errors_are_transient() {
+#[skuld::test(serial)]
+fn serving_goes_on_after_one_connections_error_and_ends_with_the_lock_held_after_any_other() {
     use std::io::ErrorKind::*;
-    let table = [
-        (ConnectionAborted, true),
-        (ConnectionReset, true),
-        (Interrupted, true),
-        (OutOfMemory, false),
-        (InvalidInput, false),
-        (NotConnected, false),
-        (PermissionDenied, false),
-        (Other, false),
-    ];
-    for (kind, transient) in table {
-        assert_eq!(accept_error_is_transient(kind), transient, "{kind:?}");
-    }
+    let dir = tempfile::tempdir().unwrap();
+    let owner = expect_owner(claim(dir.path(), &argv(&["hole"])));
+    let (tx, rx) = mpsc::channel();
+    let accepted_again = tx.clone();
+    let mut accepts = 0;
+    owner.serve_from(
+        move |listener| {
+            accepts += 1;
+            match accepts {
+                1 => Err(ConnectionAborted.into()),
+                2 => Err(ConnectionReset.into()),
+                3 => Err(Interrupted.into()),
+                4 => listener.accept().map(|(conn, _)| conn),
+                5 => Err(OutOfMemory.into()),
+                _ => {
+                    accepted_again.send(argv(&["accepted again"])).unwrap();
+                    panic!("serving went on after an error that is not one connection's")
+                }
+            }
+        },
+        move |argv| {
+            tx.send(argv).unwrap();
+            Forward::Taken
+        },
+    );
+
+    let address = Address::new(&folder(dir.path()).path(SOCKET)).unwrap();
+    assert_eq!(forward(&address, &argv(&["hole", "x"])).unwrap(), Forward::Taken);
+    assert_eq!(rx.recv().unwrap(), argv(&["hole", "x"]));
+    rx.recv().expect_err("the thread has ended, and dropped its callback");
+    forward(&address, &argv(&["hole", "later"])).expect_err("nothing listens");
+    assert_lock_is_held(dir.path());
+}
+
+#[skuld::test(serial)]
+fn a_panic_in_the_callback_ends_the_serving_with_the_lock_held() {
+    let dir = tempfile::tempdir().unwrap();
+    let (tx, rx) = mpsc::channel::<()>();
+    expect_owner(claim(dir.path(), &argv(&["hole"]))).serve(move |_| {
+        let _dropped_with_the_thread = &tx;
+        panic!("the callback panicked")
+    });
+
+    // The owner unwinds out of the exchange: no ack, whether it ends in a close or a reset.
+    let address = Address::new(&folder(dir.path()).path(SOCKET)).unwrap();
+    let answer = forward(&address, &argv(&["hole", "x"]));
+    assert!(!matches!(answer, Ok(Forward::Taken)), "{answer:?}");
+    rx.recv().expect_err("the thread has ended, and dropped its callback");
+    assert_lock_is_held(dir.path());
+}
+
+fn assert_lock_is_held(dir: &Path) {
+    let lock = file_lock::Exclusive::try_acquire(&folder(dir).path(LOCK), None).unwrap();
+    assert!(lock.is_none(), "the lock is held until the process ends");
 }
 
 #[skuld::test]
@@ -243,7 +283,9 @@ fn a_declined_forward_gets_no_ack_and_the_launch_becomes_the_owner() {
     drop(listener);
     drop(lock);
 
-    let rx = serve_into_channel(expect_owner(launch.join().unwrap()));
+    let launch = launch.join().unwrap();
+    assert!(launch.forward_failed.is_none(), "a decline is no error");
+    let rx = serve_into_channel(expect_owner(launch.outcome));
     assert!(is_forwarded(&claim(dir.path(), &argv(&["hole", "later"]))));
     assert_eq!(rx.try_recv().unwrap(), argv(&["hole", "later"]));
 }
@@ -259,9 +301,30 @@ fn a_declined_forward_is_not_acknowledged() {
     });
 
     let address = Address::new(&folder(dir.path()).path(SOCKET)).unwrap();
-    assert!(
-        !forward(&address, &argv(&["hole", "x"])),
-        "a declined launch is not acknowledged"
-    );
+    assert_eq!(forward(&address, &argv(&["hole", "x"])).unwrap(), Forward::Declined);
     assert_eq!(rx.try_recv().unwrap(), argv(&["hole", "x"]), "but the owner was asked");
+}
+
+// The test plays an owner whose answer is garbage, then goes.
+#[skuld::test(serial)]
+fn a_forward_that_failed_is_reported_by_the_claim() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock = file_lock::Exclusive::try_acquire(&folder(dir.path()).path(LOCK), None)
+        .unwrap()
+        .unwrap();
+    let listener = Address::new(&folder(dir.path()).path(SOCKET)).unwrap().bind().unwrap();
+
+    let launch = claim_on_thread(dir.path(), argv(&["hole"]));
+
+    let (mut conn, _) = listener.accept().unwrap();
+    conn.read_to_end(&mut Vec::new()).unwrap();
+    conn.write_all(&[ACK + 1]).unwrap();
+    drop(conn);
+    drop(listener);
+    drop(lock);
+
+    let launch = launch.join().unwrap();
+    let error = launch.forward_failed.expect("the claim carries the error");
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    expect_owner(launch.outcome);
 }

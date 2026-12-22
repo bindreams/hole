@@ -1,20 +1,17 @@
 //! One app per session.
 //!
-//! The account's app folder ([`hole_common::paths::default_app_dir`]) holds three names per [`Scope`]:
+//! The names below are files in the account's app folder ([`hole_common::paths::default_app_dir`]), one set per
+//! [`Scope`]. The socket is bound and dialled by its bare name from inside the folder, so the folder's path never meets
+//! the `sun_path` limit.
 //!
-//! - `instance.lock`, held by the running app (the owner) for its whole life;
-//! - `launch.lock`, the launch gate: every launch holds it while it decides;
-//! - `instance.sock`, where the owner listens for later launches' argv.
-//!
-//! The socket is bound and dialled by its bare name from inside the folder, so the folder's path never meets the
-//! `sun_path` limit.
-//!
-//! A launch takes the gate, then tries the instance lock. If it gets it, it frees the socket name (only the lock
-//! holder ever removes a stale socket), binds and listens, and only then drops the gate. Otherwise it forwards its
-//! argv and waits for a one-byte ack, which the owner writes after its callback took the launch (an owner that is
+//! A launch takes the gate (`launch.lock`), then tries the instance lock (`instance.lock`), which the running app (the
+//! owner) holds until its process ends. If it gets it, it frees the socket name (only the lock holder ever removes a
+//! stale socket), binds and listens on `instance.sock`, and only then drops the gate. Otherwise it forwards its argv
+//! there and waits for a one-byte ack, which the owner writes after its callback took the launch (an owner that is
 //! exiting declines it, and writes none). Because the owner listens before it drops the gate and keeps the listener
-//! until its process ends, a forward that fails or goes unacknowledged means the owner is gone or going: the launch,
-//! still holding the gate, blocks on the instance lock and becomes the owner. No wait here is bounded by time.
+//! until its process ends, a forward that fails or is declined means the owner is gone or going: the launch, still
+//! holding the gate, blocks on the instance lock and becomes the owner. That holds for an owner that stopped listening
+//! early too: later launches wait, by design, until it exits. No wait here is bounded by time.
 //!
 //! The message is each argument followed by `\0`. A message cut short gets no ack and no callback.
 
@@ -88,24 +85,40 @@ impl AppFolder {
     /// returns. The working directory is shared by every thread: call this before the process starts any other.
     pub fn claim(&self, argv: &[String]) -> Claim {
         let previous = std::env::current_dir();
-        let outcome = match try_claim(self, argv) {
+        let mut forward_failed = None;
+        let outcome = match try_claim(self, argv, &mut forward_failed) {
             Ok(Some(instance)) => ClaimOutcome::Owner(instance),
             Ok(None) => ClaimOutcome::Forwarded,
             Err(e) => ClaimOutcome::Unguarded(e),
         };
         Claim {
             outcome,
+            forward_failed,
             cwd_not_restored: previous.and_then(std::env::set_current_dir).err(),
         }
     }
 }
 
-/// A claim's outcome, and whether the working directory it borrowed was given back.
+/// A claim's outcome, and what went wrong on the way to it. Claims run before logging starts: the caller logs the
+/// errors.
 pub struct Claim {
     pub outcome: ClaimOutcome,
-    /// The claim works inside the folder and then returns to the working directory it started in; this is why it
-    /// could not. The outcome stands either way.
+    /// Why the argv did not reach the running app. The launch then waited for that app to exit, as it does when the app
+    /// declines, which is no error.
+    pub forward_failed: Option<io::Error>,
+    /// Why the working directory could not be set back; the outcome stands either way.
     pub cwd_not_restored: Option<io::Error>,
+}
+
+impl Claim {
+    /// The claim of a launch that could not even name its folder.
+    pub fn unguarded(error: io::Error) -> Self {
+        Self {
+            outcome: ClaimOutcome::Unguarded(error),
+            forward_failed: None,
+            cwd_not_restored: None,
+        }
+    }
 }
 
 /// How a launch's claim on its account's app folder went.
@@ -114,15 +127,14 @@ pub enum ClaimOutcome {
     Owner(Instance),
     /// A running app took this launch's argv; this process exits.
     Forwarded,
-    /// The folder could not be used; the launch runs without a single-instance guarantee. Not a path in the error:
-    /// the caller logs it.
+    /// The folder could not be used; the launch runs without a single-instance guarantee.
     Unguarded(io::Error),
 }
 
 /// What the running app did with a forwarded launch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Forward {
-    /// The app took the launch: it is acknowledged and its process exits.
+    /// The launch is acknowledged.
     Taken,
     /// The app is going and cannot take the launch: no ack, so the launch waits for the app's exit and becomes the
     /// next app.
@@ -135,15 +147,22 @@ pub struct Instance {
     listener: socket2::Socket,
 }
 
-fn try_claim(folder: &AppFolder, argv: &[String]) -> io::Result<Option<Instance>> {
+/// `None` if the running app took the launch.
+fn try_claim(
+    folder: &AppFolder,
+    argv: &[String],
+    forward_failed: &mut Option<io::Error>,
+) -> io::Result<Option<Instance>> {
     let _gate = Exclusive::acquire(&folder.path(GATE), None)?; // makes the folder
     std::env::set_current_dir(&folder.dir)?;
     let address = Address::new(Path::new(&folder.scope.name(SOCKET)))?;
     let lock = match Exclusive::try_acquire(&folder.path(LOCK), None)? {
         Some(lock) => lock,
         None => {
-            if forward(&address, argv) {
-                return Ok(None);
+            match forward(&address, argv) {
+                Ok(Forward::Taken) => return Ok(None),
+                Ok(Forward::Declined) => {}
+                Err(e) => *forward_failed = Some(e),
             }
             Exclusive::acquire(&folder.path(LOCK), None)?
         }
@@ -152,17 +171,20 @@ fn try_claim(folder: &AppFolder, argv: &[String]) -> io::Result<Option<Instance>
     Ok(Some(Instance { lock, listener }))
 }
 
-/// Whether the owner acknowledged `argv`. Any failure means the owner is gone or going.
-fn forward(address: &Address, argv: &[String]) -> bool {
-    let exchange = || -> io::Result<bool> {
-        let mut conn = address.connect()?;
-        conn.write_all(&encode(argv))?;
-        conn.shutdown(std::net::Shutdown::Write)?;
-        let mut ack = [0u8; 1];
-        let read = conn.read(&mut ack)?;
-        Ok(read == 1 && ack[0] == ACK)
-    };
-    exchange().unwrap_or(false)
+/// The owner's answer to `argv`: an end of stream in place of the ack is a decline.
+fn forward(address: &Address, argv: &[String]) -> io::Result<Forward> {
+    let mut conn = address.connect()?;
+    conn.write_all(&encode(argv))?;
+    conn.shutdown(std::net::Shutdown::Write)?;
+    let mut answer = [0u8; 1];
+    match (conn.read(&mut answer)?, answer) {
+        (0, _) => Ok(Forward::Declined),
+        (_, [ACK]) => Ok(Forward::Taken),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the running app's answer is not an ack",
+        )),
+    }
 }
 
 impl Instance {
@@ -170,14 +192,24 @@ impl Instance {
     /// and the launch gets its ack if it answers [`Forward::Taken`]. Launches are answered one at a time, so
     /// `on_forward` may wait for nothing but the end of a version handoff, as [`LaunchIntake::admit`] does.
     pub fn serve(self, on_forward: impl Fn(Vec<String>) -> Forward + Send + 'static) {
+        self.serve_from(|listener| listener.accept().map(|(conn, _)| conn), on_forward)
+    }
+
+    /// [`serve`](Self::serve) with the listener's `accept` handed in.
+    fn serve_from(
+        self,
+        mut accept: impl FnMut(&socket2::Socket) -> io::Result<socket2::Socket> + Send + 'static,
+        on_forward: impl Fn(Vec<String>) -> Forward + Send + 'static,
+    ) {
+        let Instance { lock, listener } = self;
+        // Held until the process ends, however the thread does: without a listener a launch waits for the lock.
+        std::mem::forget(lock);
         std::thread::Builder::new()
             .name("single-instance".into())
             .spawn(move || {
-                // Both fields move into the thread: a closure that named only the listener would drop the lock.
-                let Instance { lock, listener } = self;
                 loop {
-                    match listener.accept() {
-                        Ok((conn, _)) => receive(conn, &on_forward),
+                    match accept(&listener) {
+                        Ok(conn) => receive(conn, &on_forward),
                         Err(e) if accept_error_is_transient(e.kind()) => {
                             tracing::warn!(error = &e as &dyn std::error::Error, "single-instance: accept failed")
                         }
@@ -190,9 +222,8 @@ impl Instance {
                         }
                     }
                 }
-                // A forward now fails, and its launch waits for the lock: held until the process ends.
+                // A forward now fails, and its launch waits for the lock.
                 drop(listener);
-                std::mem::forget(lock);
             })
             .expect("spawning the single-instance thread");
     }

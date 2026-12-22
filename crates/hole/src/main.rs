@@ -24,6 +24,7 @@ mod commands;
 mod elevation;
 #[cfg(target_os = "macos")]
 mod embedded_plugins;
+mod forwarded_launch;
 mod import_dialog;
 mod log_collector;
 mod logging;
@@ -107,14 +108,11 @@ fn launch_gui(show_dashboard: bool) {
         show_dashboard,
     );
     // Also before any other thread: the claim borrows the process's working directory.
-    let (outcome, cwd_not_restored) = match hole::single_instance::AppFolder::current() {
-        Ok(folder) => {
-            let claim = folder.claim(&argv);
-            (claim.outcome, claim.cwd_not_restored)
-        }
-        Err(e) => (hole::single_instance::ClaimOutcome::Unguarded(e), None),
+    let claim = match hole::single_instance::AppFolder::current() {
+        Ok(folder) => folder.claim(&argv),
+        Err(e) => hole::single_instance::Claim::unguarded(e),
     };
-    let (instance, unguarded) = match outcome {
+    let (instance, unguarded) = match claim.outcome {
         hole::single_instance::ClaimOutcome::Owner(instance) => (Some(instance), None),
         hole::single_instance::ClaimOutcome::Forwarded => return,
         hole::single_instance::ClaimOutcome::Unguarded(e) => (None, Some(e)),
@@ -132,7 +130,13 @@ fn launch_gui(show_dashboard: bool) {
             "single-instance: the app folder is unusable; running without the one-app-per-session guarantee"
         );
     }
-    if let Some(e) = cwd_not_restored {
+    if let Some(e) = claim.forward_failed {
+        tracing::warn!(
+            error = &e as &dyn std::error::Error,
+            "single-instance: could not forward this launch to the running app; waited for that app to exit"
+        );
+    }
+    if let Some(e) = claim.cwd_not_restored {
         tracing::warn!(
             error = &e as &dyn std::error::Error,
             "single-instance: could not return to the working directory the app started in"
@@ -189,27 +193,16 @@ fn launch_gui(show_dashboard: bool) {
         .on_menu_event(window_menu::handle_event)
         .setup(move |app| {
             app.manage(hole::single_instance::LaunchIntake::default());
-            // The forwards that waited in the backlog are served from here on. The
-            // callback runs on the single-instance thread; window work needs the main
-            // thread. `argv` decides whether to reveal: an autostart entry landing on a
-            // running app forwards `--no-show-dashboard` and must stay quiet.
             if let Some(instance) = instance {
                 let handle = app.handle().clone();
                 instance.serve(move |args| {
                     handle.state::<hole::single_instance::LaunchIntake>().admit(|| {
-                        if !cli::show_dashboard_from_argv(&args) {
-                            return hole::single_instance::Forward::Taken;
-                        }
                         let app = handle.clone();
-                        if let Err(e) = handle.run_on_main_thread(move || tray::open_settings_window(&app)) {
-                            tracing::warn!(
-                                error = &e as &dyn std::error::Error,
-                                "single-instance: failed to dispatch to main thread"
-                            );
-                            // The event loop is gone: the launch must not be told it was taken.
-                            return hole::single_instance::Forward::Declined;
-                        }
-                        hole::single_instance::Forward::Taken
+                        forwarded_launch::answer(
+                            &args,
+                            |job| handle.run_on_main_thread(job).map_err(std::io::Error::other),
+                            move || tray::open_settings_window(&app),
+                        )
                     })
                 });
             }
@@ -286,6 +279,14 @@ fn handle_run_event(app: &tauri::AppHandle, event: tauri::RunEvent) {
 
         tauri::RunEvent::ExitRequested { code: None, api, .. } => keep_running_for_tray(app, &api),
         tauri::RunEvent::ExitRequested { code: Some(_), .. } => destroy_windows_before_exit(app),
+
+        // Told to go from outside, with no `ExitRequested`: macOS terminate (Dock > Quit), or Windows ending the
+        // session. An exit the app requested itself has settled this before `AppHandle::exit`, and that of a version
+        // handoff must keep its successor.
+        tauri::RunEvent::Exit if !EXITING.load(Ordering::SeqCst) => {
+            app.state::<hole::single_instance::LaunchIntake>().leave()
+        }
+        tauri::RunEvent::Exit => {}
 
         _ => {}
     }
