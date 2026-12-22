@@ -46,29 +46,6 @@ fn what_is_allowed_to_root_is_no_change_by_others() {
 }
 
 #[skuld::test]
-fn a_cleared_list_has_no_entry_left() {
-    for entries in [
-        &[][..],
-        &["everyone allow list", "everyone allow add_file", "everyone deny delete"],
-    ] {
-        let tmp = tempfile::tempdir().unwrap();
-        for entry in entries {
-            add_to_access_list(tmp.path(), entry);
-        }
-        let folder = File::open(tmp.path()).unwrap();
-        assert_eq!(
-            has_an_entry(&folder).unwrap(),
-            !entries.is_empty(),
-            "before: {entries:?}"
-        );
-
-        clear(&folder).unwrap();
-
-        assert!(!has_an_entry(&folder).unwrap(), "after: {entries:?}");
-    }
-}
-
-#[skuld::test]
 fn every_entry_is_read() {
     assert!(verdict(&[
         "user:root allow add_file",

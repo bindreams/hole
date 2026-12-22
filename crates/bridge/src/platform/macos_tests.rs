@@ -668,8 +668,9 @@ mod service_files {
     /// helper keeps that owner.
     mod as_root {
         use super::*;
-        use crate::test_support::macos_files::{add_to_access_list, USER};
+        use crate::test_support::macos_files::{access_list_of, add_to_access_list, run, USER};
         use crate::test_support::skuld_fixtures::TUN;
+        use crate::unsafe_folders::{Cause, FolderKind, UnsafeFolder, UnsafeFolders};
 
         #[skuld::test(labels = [TUN], serial = TUN)]
         fn the_removal_finishes_in_folders_someone_else_owns() {
@@ -688,6 +689,71 @@ mod service_files {
         }
 
         #[skuld::test(labels = [TUN], serial = TUN)]
+        fn a_folder_the_service_writes_in_is_refused_until_the_commands_given_are_run() {
+            assert_eq!(me().0, 0, "the elevated lane runs as root");
+            let tmp = tempfile::tempdir().unwrap();
+            let source = app_with_binary(&tmp.path().join("Applications"));
+            let files = files_in(&tmp.path().join("system"), (0, 0));
+            let [log, db, state] = [0, 1, 2].map(|i| files.dirs[i].0.clone());
+            // The log folder is reached by a link root made.
+            let moved_log = tmp.path().join("moved log");
+            fs::create_dir(&moved_log).unwrap();
+            fs::create_dir_all(&state).unwrap();
+            std::os::unix::fs::symlink(&moved_log, &log).unwrap();
+            // A file of someone else's, and in the state folder their link to a file that is not Hole's.
+            let record = state.join("bridge-dns.json");
+            fs::write(&record, b"record").unwrap();
+            let outside = tmp.path().join("outside");
+            fs::write(&outside, b"not Hole's").unwrap();
+            add_to_access_list(&outside, "everyone allow read");
+            let link = state.join("link");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            std::os::unix::fs::lchown(&link, Some(USER), Some(USER)).unwrap();
+            for path in [&record, &outside] {
+                std::os::unix::fs::chown(path, Some(USER), Some(USER)).unwrap();
+            }
+            for dir in [&moved_log, &db, &state] {
+                fs::set_permissions(dir, fs::Permissions::from_mode(0o777)).unwrap();
+                add_to_access_list(dir, "everyone allow add_file,delete_child,writesecurity");
+                std::os::unix::fs::chown(dir, Some(USER), Some(USER)).unwrap();
+            }
+
+            let err = files.open_target().err().expect("the folders are refused");
+
+            let refused = |path: &Path, at_link| UnsafeFolder {
+                path: path.to_path_buf(),
+                kind: FolderKind::Own { at_link },
+                causes: vec![
+                    Cause::Owner { uid: USER },
+                    Cause::Mode { mode: 0o777 },
+                    Cause::AccessList,
+                ],
+            };
+            let refusal = util::error::find::<UnsafeFolders>(&err).unwrap();
+            assert_eq!(
+                refusal.0,
+                [refused(&log, true), refused(&db, false), refused(&state, false)]
+            );
+            for dir in [&moved_log, &db, &state] {
+                assert_eq!((fs::metadata(dir).unwrap().uid(), mode(dir)), (USER, 0o777), "{dir:?}");
+                assert!(!access_list_of(dir).is_empty(), "{dir:?}");
+            }
+            let outside_list = access_list_of(&outside);
+
+            for line in refusal.instructions().lines() {
+                if let Some(command) = line.strip_prefix("sudo ") {
+                    run("/bin/sh", &["-c".as_ref(), command.as_ref()]);
+                }
+            }
+            install_files(&files, &source).unwrap();
+
+            assert_eq!(crate::dir_ops::read_vouched_file(&record).unwrap(), b"record");
+            assert_eq!(fs::symlink_metadata(&link).unwrap().uid(), USER, "the link");
+            assert_eq!(fs::metadata(&outside).unwrap().uid(), USER, "the link's target");
+            assert_eq!(access_list_of(&outside), outside_list, "the link's target");
+        }
+
+        #[skuld::test(labels = [TUN], serial = TUN)]
         fn root_owns_everything_install_writes_whoever_owned_the_app_and_what_was_there() {
             assert_eq!(me().0, 0, "the elevated lane runs as root");
             let tmp = tempfile::tempdir().unwrap();
@@ -703,12 +769,6 @@ mod service_files {
                 std::os::unix::fs::chown(path, Some(USER), Some(USER)).unwrap();
             }
             let files = files_in(&tmp.path().join("system"), (0, 0));
-            // The folders the service writes in are Hole's own: taken back, whoever's they became.
-            for (dir, _) in &files.dirs {
-                fs::create_dir_all(dir).unwrap();
-                add_to_access_list(dir, "everyone allow add_file,delete_child,writesecurity");
-                std::os::unix::fs::chown(dir, Some(USER), Some(USER)).unwrap();
-            }
             // What an earlier install left: a helper and a plist the user owns, writable by all.
             for path in [&files.helper, &files.plist] {
                 fs::create_dir_all(path.parent().unwrap()).unwrap();

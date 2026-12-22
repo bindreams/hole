@@ -48,9 +48,21 @@ pub(crate) fn add_to_access_list(path: &Path, entry: &str) {
     run("/bin/chmod", &["+a".as_ref(), entry.as_ref(), path.as_os_str()]);
 }
 
-/// Runs `program`, which must succeed.
-pub(crate) fn run(program: &str, args: &[&OsStr]) {
+/// The entries of `path`'s access list, as `ls -le` prints them.
+pub(crate) fn access_list_of(path: &Path) -> Vec<String> {
+    let listing = run("/bin/ls", &["-lde".as_ref(), path.as_os_str()]);
+    String::from_utf8(listing)
+        .unwrap()
+        .lines()
+        .skip(1)
+        .map(str::to_string)
+        .collect()
+}
+
+/// Runs `program`, which must succeed, and returns what it printed.
+pub(crate) fn run(program: &str, args: &[&OsStr]) -> Vec<u8> {
     #[allow(clippy::disallowed_methods)] // a test fixture, at an absolute path
     let output = std::process::Command::new(program).args(args).output().unwrap();
     assert!(output.status.success(), "{program} {args:?}: {output:?}");
+    output.stdout
 }

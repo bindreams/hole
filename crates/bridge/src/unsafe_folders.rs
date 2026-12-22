@@ -1,10 +1,14 @@
 //! Folders root's service relies on that Hole refuses because someone other than root can change them, and the commands
-//! that fix them. The system's folders are not Hole's to change. Hole's own are repaired first, and refused only if that
-//! did not hold or the name is not a folder.
+//! that fix them. Hole changes nothing in a refused folder: the person runs the commands. For a system folder they change
+//! the folder alone, since much in it is not Hole's. For one of Hole's own they change the folder and everything in it
+//! but links, and always give it all to root.
 
 use std::path::PathBuf;
 
-/// What lets someone other than root decide what is in a folder.
+/// The change that makes root the owner.
+const GIVE_TO_ROOT: &str = "chown root:wheel";
+
+/// What lets someone other than root change a folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum Cause {
     #[error("it is owned by uid {uid}")]
@@ -13,19 +17,15 @@ pub enum Cause {
     Mode { mode: u32 },
     #[error("its access list lets others change it")]
     AccessList,
-    /// A link, or a file, where one of Hole's own folders goes.
-    #[error("it is not itself a folder")]
-    NotAFolder,
 }
 
 impl Cause {
-    /// The command that removes this cause from `folder`, a path quoted for the shell.
-    fn remedy(self, folder: &str) -> String {
+    /// The command, with its arguments but no path, that removes this cause.
+    fn change(self) -> &'static str {
         match self {
-            Cause::Owner { .. } => format!("sudo chown root:wheel {folder}"),
-            Cause::Mode { .. } => format!("sudo chmod go-w {folder}"),
-            Cause::AccessList => format!("sudo chmod -N {folder}"),
-            Cause::NotAFolder => format!("sudo rm {folder}"),
+            Cause::Owner { .. } => GIVE_TO_ROOT,
+            Cause::Mode { .. } => "chmod go-w",
+            Cause::AccessList => "chmod -N",
         }
     }
 }
@@ -57,18 +57,71 @@ impl FolderAccess {
     }
 }
 
+/// Whose a folder is, which decides what the commands that fix it reach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FolderKind {
+    /// The system's: much in it is not Hole's.
+    System,
+    /// Hole's, with all that is in it. `at_link` if its name is a link, where a command for the folder above stops.
+    Own { at_link: bool },
+}
+
+impl FolderKind {
+    /// What fixes a folder of this kind that has `causes`, in order.
+    fn changes(self, causes: &[Cause]) -> Vec<&'static str> {
+        let of_causes = causes.iter().map(|cause| cause.change());
+        match self {
+            FolderKind::System => of_causes.collect(),
+            // Whatever is wrong with the folder, another account's files may be in it, and in root's folder they are
+            // not read (`util::dir`).
+            FolderKind::Own { .. } => std::iter::once(GIVE_TO_ROOT)
+                .chain(of_causes.filter(|change| *change != GIVE_TO_ROOT))
+                .collect(),
+        }
+    }
+
+    /// The command that makes `change` to a folder of this kind, its path quoted for the shell.
+    ///
+    /// In Hole's own folder no link is changed, since `util::dir` follows a link root owns. `-H` still follows one at `folder`
+    /// itself.
+    fn command(self, change: &str, folder: &str) -> String {
+        match self {
+            FolderKind::System => format!("sudo {change} {folder}"),
+            FolderKind::Own { .. } => format!("sudo find -H {folder} ! -type l -exec {change} {{}} +"),
+        }
+    }
+}
+
 /// A folder someone other than root can change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnsafeFolder {
     pub path: PathBuf,
+    pub kind: FolderKind,
     /// All of them, so that one round of fixing is enough.
     pub causes: Vec<Cause>,
 }
 
 impl UnsafeFolder {
-    fn remedies(&self) -> Vec<String> {
+    fn changes(&self) -> Vec<&'static str> {
+        self.kind.changes(&self.causes)
+    }
+
+    /// Whether the commands for this folder change `below` too.
+    fn covers(&self, below: &UnsafeFolder) -> bool {
+        matches!(self.kind, FolderKind::Own { .. })
+            && below.kind == (FolderKind::Own { at_link: false })
+            && below.path.parent() == Some(self.path.as_path())
+    }
+
+    /// The commands for this folder, without those that `above`, a folder that covers it, has.
+    fn remedies(&self, above: Option<&UnsafeFolder>) -> Vec<String> {
+        let made = above.map(UnsafeFolder::changes).unwrap_or_default();
         let folder = util::shell::quote(&self.path.to_string_lossy());
-        self.causes.iter().map(|cause| cause.remedy(&folder)).collect()
+        self.changes()
+            .into_iter()
+            .filter(|change| !made.contains(change))
+            .map(|change| self.kind.command(change, &folder))
+            .collect()
     }
 }
 
@@ -92,7 +145,11 @@ impl UnsafeFolders {
     /// What to tell the person: the folders, and every command that fixes them.
     pub fn instructions(&self) -> String {
         let folders: Vec<String> = self.0.iter().map(|folder| folder.path.display().to_string()).collect();
-        let commands: Vec<String> = self.0.iter().flat_map(UnsafeFolder::remedies).collect();
+        let commands: Vec<String> = self
+            .0
+            .iter()
+            .flat_map(|folder| folder.remedies(self.0.iter().find(|above| above.covers(folder))))
+            .collect();
         format!(
             "Hole does not put its service where someone other than root can change it, and someone can change {}. \
              Run this in Terminal, then try again:\n\n{}",

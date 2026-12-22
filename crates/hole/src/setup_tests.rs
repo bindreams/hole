@@ -955,9 +955,10 @@ fn a_start_type_that_cannot_be_read_fails_the_install_before_the_service_changes
 /// The installed bridge keeps running: nothing after the refusal is called.
 #[skuld::test]
 fn a_target_that_is_refused_fails_a_reinstall_before_the_stop_and_the_deregistration() {
-    use hole_bridge::unsafe_folders::{Cause, UnsafeFolder, UnsafeFolders};
+    use hole_bridge::unsafe_folders::{Cause, FolderKind, UnsafeFolder, UnsafeFolders};
     let refusal = UnsafeFolders(vec![UnsafeFolder {
         path: "/Library/LaunchDaemons".into(),
+        kind: FolderKind::System,
         causes: vec![Cause::Mode { mode: 0o777 }],
     }]);
     let instructions = refusal.instructions();

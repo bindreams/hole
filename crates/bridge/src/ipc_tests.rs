@@ -3406,9 +3406,10 @@ fn extraction_failure_omits_the_path() {
 
 #[skuld::test]
 fn an_extraction_refused_by_a_folder_answers_with_the_folder_and_its_fix() {
-    use crate::unsafe_folders::{Cause, UnsafeFolder, UnsafeFolders};
+    use crate::unsafe_folders::{Cause, FolderKind, UnsafeFolder, UnsafeFolders};
     let e = io::Error::other(UnsafeFolders(vec![UnsafeFolder {
         path: "/Library/PrivilegedHelperTools".into(),
+        kind: FolderKind::System,
         causes: vec![Cause::Mode { mode: 0o777 }, Cause::AccessList],
     }]));
 

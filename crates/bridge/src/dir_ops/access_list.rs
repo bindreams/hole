@@ -23,9 +23,6 @@ type Uuid = [u8; 16];
 unsafe extern "C" {
     /// Null with `ENOENT` when the file has no access list.
     fn acl_get_fd_np(fd: c_int, acl_type: c_uint) -> *mut c_void;
-    fn acl_set_fd_np(fd: c_int, acl: *mut c_void, acl_type: c_uint) -> c_int;
-    /// An empty list with room for `count` entries, to free with `acl_free`, or null.
-    fn acl_init(count: c_int) -> *mut c_void;
     /// 0, or -1 with `EINVAL` past the last entry.
     fn acl_get_entry(acl: *mut c_void, entry_id: c_int, entry: *mut *mut c_void) -> c_int;
     fn acl_get_tag_type(entry: *mut c_void, tag: *mut c_uint) -> c_int;
@@ -37,7 +34,7 @@ unsafe extern "C" {
     fn mbr_uid_to_uuid(uid: uid_t, uuid: *mut u8) -> c_int;
 }
 
-/// What an `acl_get_*` call or `acl_init` allocated.
+/// What an `acl_get_*` call allocated.
 struct Allocated(*mut c_void);
 
 impl Allocated {
@@ -51,7 +48,7 @@ impl Allocated {
 
 impl Drop for Allocated {
     fn drop(&mut self) {
-        // SAFETY: `self.0` came from an `acl_get_*` call or `acl_init`, and is freed once.
+        // SAFETY: `self.0` came from an `acl_get_*` call that allocates, and is freed once.
         unsafe { acl_free(self.0) };
     }
 }
@@ -63,47 +60,18 @@ fn check(rc: c_int) -> io::Result<()> {
     }
 }
 
-/// `folder`'s access list. `None` when it has none or is on a volume that keeps none (`acl_get(3)`).
-fn read(folder: &File) -> io::Result<Option<Allocated>> {
-    // SAFETY: the descriptor is open for the call.
-    match Allocated::new(unsafe { acl_get_fd_np(folder.as_raw_fd(), ACL_TYPE_EXTENDED) }) {
-        Ok(list) => Ok(Some(list)),
-        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTSUP | libc::EOPNOTSUPP)) => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
-/// Removes every entry of `folder`'s access list.
-pub(super) fn clear(folder: &File) -> io::Result<()> {
-    if read(folder)?.is_none() {
-        return Ok(());
-    }
-    // SAFETY: `acl_init` takes no pointer.
-    let empty = Allocated::new(unsafe { acl_init(1) })?;
-    // SAFETY: the descriptor is open and `empty` is live for the call.
-    check(unsafe { acl_set_fd_np(folder.as_raw_fd(), empty.0, ACL_TYPE_EXTENDED) })
-}
-
-/// Whether `folder`'s access list has an entry, whatever it allows.
-pub(super) fn has_an_entry(folder: &File) -> io::Result<bool> {
-    let Some(list) = read(folder)? else {
-        return Ok(false);
-    };
-    let mut entry = std::ptr::null_mut();
-    // SAFETY: `list` is live and `entry` is a valid out-pointer.
-    match check(unsafe { acl_get_entry(list.0, ACL_FIRST_ENTRY, &mut entry) }) {
-        Ok(()) => Ok(true),
-        Err(e) if e.raw_os_error() == Some(libc::EINVAL) => Ok(false),
-        Err(e) => Err(e),
-    }
-}
-
 /// Whether an entry of `folder`'s access list allows anyone but `trusted` (uids) anything other than to read it. An entry
 /// that only what is made in the folder inherits counts too: the files written there would carry it. A list that cannot
 /// be read is an error.
 pub(super) fn lets_others_change(folder: &File, trusted: &[uid_t]) -> io::Result<bool> {
-    let Some(list) = read(folder)? else {
-        return Ok(false);
+    // SAFETY: the descriptor is open for the call.
+    let list = match Allocated::new(unsafe { acl_get_fd_np(folder.as_raw_fd(), ACL_TYPE_EXTENDED) }) {
+        Ok(list) => list,
+        // `acl_get(3)`: no list, or a volume that keeps none.
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTSUP | libc::EOPNOTSUPP)) => {
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
     };
     let trusted = trusted
         .iter()

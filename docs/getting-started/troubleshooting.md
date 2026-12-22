@@ -74,12 +74,15 @@ root can change it". Hole's service runs with administrator rights, so every fol
 and state in must be one that nobody else can change. The message names the folder and the commands that fix it. Run them
 in Terminal, then try again. Until you do, a Hole that was already installed keeps running as it was.
 
-| Command in the message      | What it fixes                                                          |
-| --------------------------- | ---------------------------------------------------------------------- |
-| `sudo chown root:wheel ...` | The folder belongs to another account. It gives it back to the system. |
-| `sudo chmod go-w ...`       | The folder's permissions let other accounts write in it.               |
-| `sudo chmod -N ...`         | The folder's access list lets other accounts change it. It is removed. |
-| `sudo rm ...`               | A link or a file is where one of Hole's folders goes. It is removed.   |
+| The command contains | What it does                                                                    |
+| -------------------- | ------------------------------------------------------------------------------- |
+| `chown root:wheel`   | Gives back to the system what belongs to another account.                       |
+| `chmod go-w`         | Stops other accounts writing where the permissions let them.                    |
+| `chmod -N`           | Removes the access list, which can let other accounts change what it is set on. |
+
+For a folder Hole keeps its logs or state in, each command starts with `sudo find` and applies to the folder and
+everything in it except links. The system becomes the owner of all of it, even if only the permissions or the access
+list were wrong.
 
 ## Restoring internet access
 
