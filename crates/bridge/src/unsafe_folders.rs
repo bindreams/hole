@@ -1,4 +1,4 @@
-//! System folders Hole does not write what root runs into, because someone other than root can change them, and the
+//! System folders someone other than root can change, so Hole writes nothing root runs in or below them, and the
 //! commands that fix them. The folders belong to the system, so Hole changes nothing about them itself.
 
 use std::path::PathBuf;

@@ -66,7 +66,12 @@ fn a_folder_someone_else_owns_is_refused() {
 
     let refusal = refused(OwnedFile::open([&folder.join(NAME)], (uid + 1, me().1)));
 
-    assert_eq!(refusal.0[0].causes, [Cause::Owner { uid }]);
+    let found = refusal
+        .0
+        .iter()
+        .find(|found| found.path == folder)
+        .expect("the folder is named");
+    assert_eq!(found.causes, [Cause::Owner { uid }]);
 }
 
 /// The owner, mode, access list and names of `folder`: what a refusal leaves as it was.
@@ -106,6 +111,86 @@ fn a_folder_others_can_change_is_refused_and_left_as_it_is() {
         assert_eq!(refusal, UnsafeFolders(vec![expected]), "{cause:?}");
         assert_eq!(as_found(&folder), before, "{cause:?}");
     }
+}
+
+/// `Library` under `root`, the folder the system folders are in.
+fn library_with_mode(root: &Path, mode: u32) -> PathBuf {
+    let library = root.join("Library");
+    fs::create_dir(&library).unwrap();
+    fs::set_permissions(&library, fs::Permissions::from_mode(mode)).unwrap();
+    library
+}
+
+fn unsafe_by_mode(path: &Path, mode: u32) -> UnsafeFolder {
+    UnsafeFolder {
+        path: path.to_path_buf(),
+        causes: vec![Cause::Mode { mode }],
+    }
+}
+
+#[skuld::test]
+fn a_folder_above_that_others_can_change_is_refused_and_left_as_it_is() {
+    for (mode, entry, cause) in [
+        (0o777, None, Cause::Mode { mode: 0o777 }),
+        (0o755, Some("everyone allow add_file,delete_child"), Cause::AccessList),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = library_with_mode(tmp.path(), mode);
+        let folder = folder_with_mode(&library, 0o755);
+        if let Some(entry) = entry {
+            add_to_access_list(&library, entry);
+        }
+        let before = (as_found(&library), as_found(&folder));
+
+        let refusal = refused(OwnedFile::open([&folder.join(NAME)], me()));
+
+        let expected = UnsafeFolder {
+            path: library.clone(),
+            causes: vec![cause],
+        };
+        assert_eq!(refusal, UnsafeFolders(vec![expected]), "{cause:?}");
+        assert_eq!((as_found(&library), as_found(&folder)), before, "{cause:?}");
+    }
+}
+
+#[skuld::test]
+fn nothing_is_made_below_a_refused_folder_and_it_is_named_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let library = library_with_mode(tmp.path(), 0o777);
+    let helper = library.join("PrivilegedHelperTools").join(NAME);
+    let plist = library.join("LaunchDaemons").join(NAME);
+
+    let refusal = refused(OwnedFile::open([&helper, &plist], me()));
+
+    assert_eq!(refusal, UnsafeFolders(vec![unsafe_by_mode(&library, 0o777)]));
+    assert!(names(&library).is_empty(), "{:?}", names(&library));
+}
+
+#[skuld::test]
+fn the_folders_below_a_refused_one_are_reported_with_it_when_they_are_there() {
+    let tmp = tempfile::tempdir().unwrap();
+    let library = library_with_mode(tmp.path(), 0o777);
+    let helpers = folder_with_mode(&library, 0o775);
+    let daemons = library.join("LaunchDaemons");
+
+    let refusal = refused(OwnedFile::open([&helpers.join(NAME), &daemons.join(NAME)], me()));
+
+    let expected = [unsafe_by_mode(&library, 0o777), unsafe_by_mode(&helpers, 0o775)];
+    assert_eq!(refusal, UnsafeFolders(expected.to_vec()));
+    assert!(!daemons.exists(), "a folder was made");
+}
+
+#[skuld::test]
+fn nothing_higher_than_the_folder_above_is_checked() {
+    let tmp = tempfile::tempdir().unwrap();
+    let top = tmp.path().join("top");
+    fs::create_dir(&top).unwrap();
+    fs::set_permissions(&top, fs::Permissions::from_mode(0o777)).unwrap();
+    let folder = folder_with_mode(&library_with_mode(&top, 0o755), 0o755);
+
+    write_in(&folder).unwrap();
+
+    assert_eq!(names(&folder), [NAME]);
 }
 
 /// The commands are run as they are given, without the `sudo`: after them the folders are written in.

@@ -1,6 +1,7 @@
 //! Files root runs or reads, in folders only root may write, read, written and removed through a handle on their folder
 //! (`util::dir`): the helper, the helper an update stages and the launchd plist.
 
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -31,22 +32,38 @@ pub(crate) struct OwnedFile {
 }
 
 impl OwnedFile {
-    /// The names at `paths`, each in a folder only root and `owner` can change. A missing folder is made so, at mode
-    /// 0755; nothing about one that exists is changed. The error for folders someone else can change is an
+    /// The names at `paths`, each in a folder only root and `owner` can change, directly below a folder that is so
+    /// too; nothing higher is checked. A missing folder is made so, at mode 0755, but none below a refused one.
+    /// Nothing about one that exists is changed. The error for folders someone else can change is an
     /// [`UnsafeFolders`] naming every one, with every cause.
     pub fn open<const N: usize>(paths: [&Path; N], owner: (u32, u32)) -> io::Result<[OwnedFile; N]> {
-        let mut files = Vec::with_capacity(N);
-        let mut refused = Vec::new();
+        let mut split = Vec::with_capacity(N);
         for path in paths {
-            let (path, name) = split_file_path(path)?;
-            let folder = open_or_make_folder(path, owner)?;
-            let causes = access_to(&folder, owner.0)?.causes(owner.0);
-            if !causes.is_empty() {
-                refused.push(UnsafeFolder {
-                    path: path.to_path_buf(),
-                    causes,
-                });
+            split.push(split_file_path(path)?);
+        }
+        let mut refused = Vec::new();
+        // The folders above first: nothing is made before they have passed.
+        for path in split
+            .iter()
+            .filter_map(|(folder, _)| folder.parent())
+            .collect::<BTreeSet<_>>()
+        {
+            if let Some(folder) = folder_if_there(path)? {
+                refused.extend(refusal_of(&folder, path, owner.0)?);
             }
+        }
+        let mut files = Vec::with_capacity(N);
+        for (path, name) in split {
+            let folder = if refused.iter().any(|above| path.parent() == Some(above.path.as_path())) {
+                // Looked at only to be named in the same refusal.
+                match folder_if_there(path)? {
+                    Some(folder) => folder,
+                    None => continue,
+                }
+            } else {
+                open_or_make_folder(path, owner)?
+            };
+            refused.extend(refusal_of(&folder, path, owner.0)?);
             files.push(OwnedFile {
                 folder,
                 name: name.to_os_string(),
@@ -69,15 +86,30 @@ impl OwnedFile {
     }
 }
 
-fn open_or_make_folder(path: &Path, owner: (u32, u32)) -> io::Result<Dir> {
+/// The folder at `path`, or `None` if there is none.
+fn folder_if_there(path: &Path) -> io::Result<Option<Dir>> {
     match Dir::open(path, false, None) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let made = Dir::open(path, true, None)?;
-            made.secure(Some(owner), Some(FOLDER_MODE))?;
-            Ok(made)
-        }
-        opened => opened,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        opened => opened.map(Some),
     }
+}
+
+fn open_or_make_folder(path: &Path, owner: (u32, u32)) -> io::Result<Dir> {
+    if let Some(folder) = folder_if_there(path)? {
+        return Ok(folder);
+    }
+    let made = Dir::open(path, true, None)?;
+    made.secure(Some(owner), Some(FOLDER_MODE))?;
+    Ok(made)
+}
+
+/// What a refusal says of `folder`, at `path`: `None` if only root and `owner` can change it.
+fn refusal_of(folder: &Dir, path: &Path, owner: u32) -> io::Result<Option<UnsafeFolder>> {
+    let causes = access_to(folder, owner)?.causes(owner);
+    Ok((!causes.is_empty()).then(|| UnsafeFolder {
+        path: path.to_path_buf(),
+        causes,
+    }))
 }
 
 /// Who may change `folder`; root and `owner` (a uid) are not "others".

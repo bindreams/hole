@@ -87,12 +87,13 @@ hands the final folder over in `Dir::secure`; Windows has no counterpart (`secur
 ## System folders Hole writes in (macOS)
 
 The install puts the helper in `/Library/PrivilegedHelperTools` and the property list in `/Library/LaunchDaemons`, and an
-update stages the next helper beside the first. What root runs is read from there, so both folders must be ones only root
-can change. They are the system's, so Hole never changes their owner, mode or access list: it refuses to write
+update stages the next helper beside the first. What root runs is read from there, so both folders, and `/Library` which
+holds them, must be ones only root can change. They are the system's, so Hole never changes their owner, mode or access list: it refuses to write
 (`UnsafeFolders`, {src}`crates/bridge/src/unsafe_folders.rs`) and tells the person which commands to run.
 
-- **The check** is `OwnedFile::open` ({src}`crates/bridge/src/dir_ops.rs`). It reads three things through the folder's open
-  handle: the owner, the mode, and the extended access list. An entry that allows anyone but root more than reading
+- **The check** is `OwnedFile::open` ({src}`crates/bridge/src/dir_ops.rs`). It checks `/Library` first, then the folders
+  below it; nothing above `/Library` is checked, and below a refused `/Library` no missing folder is made. Of each it reads
+  three things through the folder's open handle: the owner, the mode, and the extended access list. An entry that allows anyone but root more than reading
   refuses the folder; a deny entry does not. An access list that cannot be read is an error. A missing folder is made,
   root's at mode 0755.
 - **Every cause in every folder is reported at once**, each with its command (`Cause::remedy`).
