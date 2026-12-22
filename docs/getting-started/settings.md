@@ -173,5 +173,6 @@ engaged)** means the switch is on but no block is in force right now. Connect to
 while connected, disconnect and connect again.
 
 While a block is in force, the menu offers **Unblock Network (disconnects, turns Lockdown off)**. It removes the block
-and turns Lockdown off; despite its label, a running connection stays up. If Hole cannot reach its bridge, [Troubleshooting](troubleshooting.md) has the
-command-line route.
+and turns Lockdown off; despite its label, a running connection stays up. It is a last resort:
+[Restoring internet access](troubleshooting.md#restoring-internet-access) says when to choose it rather than
+**Disconnect**, and what to run if Hole cannot reach its bridge.
