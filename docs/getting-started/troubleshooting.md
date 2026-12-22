@@ -84,7 +84,7 @@ For a folder Hole keeps its logs or state in, each command starts with `sudo fin
 everything in it except links. The system becomes the owner of all of it, even if only the permissions or the access
 list were wrong.
 
-If the message says that something is a link made by someone other than root, delete that link, not the folder it leads
+If the message says that something is a link made by someone other than root, delete that link with `sudo rm`, not the folder it leads
 to, then try again.
 
 ## Restoring internet access

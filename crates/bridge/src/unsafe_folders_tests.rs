@@ -86,7 +86,7 @@ fn the_instructions_for_a_link_name_it_and_print_no_command() {
     assert_eq!(
         refusal.instructions(),
         "Hole does not put its service where someone other than root can change it, and /var/db/hole/state is a link \
-         made by someone other than root. Remove each such link, then try again."
+         made by someone other than root. Remove each such link with sudo rm, then try again."
     );
 }
 
@@ -101,7 +101,7 @@ fn the_instructions_for_a_folder_and_a_link_give_both() {
         refusal.instructions(),
         format!(
             "Hole does not put its service where someone other than root can change it, and someone can change \
-             /var/log/hole, and /var/db/hole is a link made by someone other than root. Remove each such link, run this \
+             /var/log/hole, and /var/db/hole is a link made by someone other than root. Remove each such link with sudo rm, run this \
              in Terminal, then try again:\n\n{}\n{}",
             in_all_of("/var/log/hole", "chown root:wheel"),
             in_all_of("/var/log/hole", "chmod -N"),

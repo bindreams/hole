@@ -157,8 +157,10 @@ impl UnsafeFolders {
         let commands = commands.join("\n");
         let next = match (links.is_empty(), folders.is_empty()) {
             (true, _) => format!("Run this in Terminal, then try again:\n\n{commands}"),
-            (false, true) => "Remove each such link, then try again.".to_string(),
-            (false, false) => format!("Remove each such link, run this in Terminal, then try again:\n\n{commands}"),
+            (false, true) => "Remove each such link with sudo rm, then try again.".to_string(),
+            (false, false) => {
+                format!("Remove each such link with sudo rm, run this in Terminal, then try again:\n\n{commands}")
+            }
         };
         format!(
             "Hole does not put its service where someone other than root can change it, and {}. {next}",
