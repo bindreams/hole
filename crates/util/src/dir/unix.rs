@@ -454,14 +454,6 @@ pub(super) fn ids_of(dir: &File, name: &OsStr) -> io::Result<Option<(u32, u32)>>
     }
 }
 
-pub(super) fn link_owner(dir: &File, name: &OsStr) -> io::Result<Option<u32>> {
-    match fstatat_nofollow(dir.as_raw_fd(), &cstr(name)?) {
-        Ok(meta) => Ok((meta.kind() == EntryKind::Symlink).then_some(meta.uid)),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err),
-    }
-}
-
 pub(super) fn kind_of(dir: &File, name: &OsStr) -> io::Result<Option<EntryKind>> {
     match fstatat_nofollow(dir.as_raw_fd(), &cstr(name)?) {
         Ok(meta) => Ok(Some(meta.kind())),

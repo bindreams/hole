@@ -571,11 +571,7 @@ mod service_files {
         ServiceFiles {
             helper: root.join("PrivilegedHelperTools").join("com.hole.bridge"),
             plist: root.join("LaunchDaemons").join("com.hole.bridge.plist"),
-            dirs: vec![
-                (root.join("log"), 0o755),
-                (root.join("db"), 0o755),
-                (root.join("db").join("state"), 0o700),
-            ],
+            dirs: vec![root.join("log"), root.join("db").join("state")],
             owner,
         }
     }
@@ -607,8 +603,8 @@ mod service_files {
             generate_plist(files.helper.to_str().unwrap())
         );
         assert_eq!(mode(&files.plist), 0o644);
-        for (dir, dir_mode) in &files.dirs {
-            assert_eq!(mode(dir), *dir_mode, "{dir:?}");
+        for dir in &files.dirs {
+            assert!(dir.is_dir(), "{dir:?}");
         }
     }
 
@@ -668,9 +664,8 @@ mod service_files {
     /// helper keeps that owner.
     mod as_root {
         use super::*;
-        use crate::test_support::macos_files::{access_list_of, add_to_access_list, run, USER};
+        use crate::test_support::macos_files::{access_list_of, add_to_access_list, USER};
         use crate::test_support::skuld_fixtures::TUN;
-        use crate::unsafe_folders::{Cause, FolderKind, UnsafeFolder, UnsafeFolders};
 
         #[skuld::test(labels = [TUN], serial = TUN)]
         fn the_removal_finishes_in_folders_someone_else_owns() {
@@ -689,125 +684,32 @@ mod service_files {
         }
 
         #[skuld::test(labels = [TUN], serial = TUN)]
-        fn a_folder_the_service_writes_in_is_refused_until_the_commands_given_are_run() {
+        fn an_install_leaves_holes_folders_a_person_owns_as_they_are_and_makes_the_missing_one() {
             assert_eq!(me().0, 0, "the elevated lane runs as root");
             let tmp = tempfile::tempdir().unwrap();
             let source = app_with_binary(&tmp.path().join("Applications"));
             let files = files_in(&tmp.path().join("system"), (0, 0));
-            let [log, db, state] = [0, 1, 2].map(|i| files.dirs[i].0.clone());
-            // The log folder is reached by a link root made.
-            let moved_log = tmp.path().join("moved log");
-            fs::create_dir(&moved_log).unwrap();
-            fs::create_dir_all(&state).unwrap();
-            std::os::unix::fs::symlink(&moved_log, &log).unwrap();
-            // A file of someone else's, and in the state folder their link to a file that is not Hole's.
-            let record = state.join("bridge-dns.json");
-            fs::write(&record, b"record").unwrap();
-            let outside = tmp.path().join("outside");
-            fs::write(&outside, b"not Hole's").unwrap();
-            add_to_access_list(&outside, "everyone allow read");
-            let link = state.join("link");
-            std::os::unix::fs::symlink(&outside, &link).unwrap();
-            std::os::unix::fs::lchown(&link, Some(USER), Some(USER)).unwrap();
-            for path in [&record, &outside] {
-                std::os::unix::fs::chown(path, Some(USER), Some(USER)).unwrap();
-            }
-            for dir in [&moved_log, &db, &state] {
+            let [log, state] = [0, 1].map(|i| files.dirs[i].clone());
+            let theirs = [log.as_path(), state.parent().unwrap()];
+            for dir in theirs {
+                fs::create_dir_all(dir).unwrap();
                 fs::set_permissions(dir, fs::Permissions::from_mode(0o777)).unwrap();
-                add_to_access_list(dir, "everyone allow add_file,delete_child,writesecurity");
+                add_to_access_list(dir, "everyone allow add_file,delete_child");
                 std::os::unix::fs::chown(dir, Some(USER), Some(USER)).unwrap();
             }
-
-            let err = files.open_target().err().expect("the folders are refused");
-
-            let refused = |path: &Path| UnsafeFolder {
-                path: path.to_path_buf(),
-                kind: FolderKind::Own,
-                causes: vec![
-                    Cause::Owner { uid: USER },
-                    Cause::Mode { mode: 0o777 },
-                    Cause::AccessList,
-                ],
+            let as_found = || {
+                theirs.map(|dir| {
+                    let meta = fs::metadata(dir).unwrap();
+                    (meta.uid(), meta.gid(), meta.mode(), access_list_of(dir))
+                })
             };
-            let refusal = util::error::find::<UnsafeFolders>(&err).unwrap();
-            // `state` is not looked at while the folder it is in is refused.
-            assert_eq!(refusal.0, [refused(&log), refused(&db)]);
-            for dir in [&moved_log, &db, &state] {
-                assert_eq!((fs::metadata(dir).unwrap().uid(), mode(dir)), (USER, 0o777), "{dir:?}");
-                assert!(!access_list_of(dir).is_empty(), "{dir:?}");
-            }
-            let outside_list = access_list_of(&outside);
+            let before = as_found();
 
-            for line in refusal.instructions().lines() {
-                if let Some(command) = line.strip_prefix("sudo ") {
-                    run("/bin/sh", &["-c".as_ref(), command.as_ref()]);
-                }
-            }
             install_files(&files, &source).unwrap();
 
-            assert_eq!(crate::dir_ops::read_vouched_file(&record).unwrap(), b"record");
-            assert_eq!(fs::symlink_metadata(&link).unwrap().uid(), USER, "the link");
-            assert_eq!(fs::metadata(&outside).unwrap().uid(), USER, "the link's target");
-            assert_eq!(access_list_of(&outside), outside_list, "the link's target");
-        }
-
-        /// The commands given for `db` leave the link and where it leads alone; with `db` sound, the link is what is
-        /// refused.
-        #[skuld::test(labels = [TUN], serial = TUN)]
-        fn a_link_someone_else_left_where_the_state_folder_goes_is_never_followed_and_is_refused_by_name() {
-            assert_eq!(me().0, 0, "the elevated lane runs as root");
-            // To a folder of root's, and to one of the link maker's own.
-            for target_owner in [0, USER] {
-                let tmp = tempfile::tempdir().unwrap();
-                let source = app_with_binary(&tmp.path().join("Applications"));
-                let files = files_in(&tmp.path().join("system"), (0, 0));
-                let [db, state] = [1, 2].map(|i| files.dirs[i].0.clone());
-                let target = tmp.path().join("target");
-                let kept = target.join("kept");
-                fs::create_dir(&target).unwrap();
-                fs::write(&kept, b"kept").unwrap();
-                fs::create_dir_all(&db).unwrap();
-                std::os::unix::fs::symlink(&target, &state).unwrap();
-                std::os::unix::fs::lchown(&state, Some(USER), Some(USER)).unwrap();
-                for path in [&target, &kept] {
-                    std::os::unix::fs::chown(path, Some(target_owner), Some(target_owner)).unwrap();
-                }
-                std::os::unix::fs::chown(&db, Some(USER), Some(USER)).unwrap();
-                fs::set_permissions(&db, fs::Permissions::from_mode(0o777)).unwrap();
-                let as_found = || [&target, &kept].map(|path| (fs::metadata(path).unwrap().uid(), mode(path)));
-                let before = as_found();
-                let refusal = || {
-                    let err = files.open_target().err().expect("the folders are refused");
-                    util::error::find::<UnsafeFolders>(&err).unwrap().clone()
-                };
-
-                let first = refusal();
-
-                let paths: Vec<&Path> = first.0.iter().map(|folder| folder.path.as_path()).collect();
-                assert_eq!(paths, [db.as_path()]);
-                for line in first.instructions().lines() {
-                    if let Some(command) = line.strip_prefix("sudo ") {
-                        run("/bin/sh", &["-c".as_ref(), command.as_ref()]);
-                    }
-                }
-                assert_eq!(as_found(), before, "{target_owner}");
-                assert_eq!(fs::symlink_metadata(&state).unwrap().uid(), USER, "the link");
-
-                let second = refusal();
-
-                let expected = UnsafeFolder {
-                    path: state.clone(),
-                    kind: FolderKind::Own,
-                    causes: vec![Cause::Link { uid: USER }],
-                };
-                assert_eq!(second.0, [expected]);
-                let named = format!("{} is a link made by someone other than root", state.display());
-                assert!(second.instructions().contains(&named), "{}", second.instructions());
-                assert_eq!(as_found(), before, "{target_owner}");
-
-                fs::remove_file(&state).unwrap();
-                install_files(&files, &source).unwrap();
-            }
+            assert_eq!(as_found(), before);
+            assert!(state.is_dir(), "{state:?}");
+            assert_eq!(fs::read(&files.helper).unwrap(), SOURCE_BYTES);
         }
 
         #[skuld::test(labels = [TUN], serial = TUN)]
@@ -844,14 +746,6 @@ mod service_files {
             }
             assert_eq!(xattr_list_len(&files.helper), 0, "the helper has extended attributes");
             assert_eq!(fs::read(&files.helper).unwrap(), SOURCE_BYTES);
-            for (dir, dir_mode) in &files.dirs {
-                let meta = fs::symlink_metadata(dir).unwrap();
-                assert_eq!(
-                    (meta.uid(), meta.gid(), meta.mode() & 0o7777),
-                    (0, 0, *dir_mode),
-                    "{dir:?}"
-                );
-            }
         }
     }
 }

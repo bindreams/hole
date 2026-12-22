@@ -193,40 +193,31 @@ pub(crate) struct ServiceFiles {
     pub helper: PathBuf,
     /// The job's plist, naming [`Self::helper`].
     pub plist: PathBuf,
-    /// Folders the service writes in, each with its mode, parents before children.
-    pub dirs: Vec<(PathBuf, u32)>,
-    /// `(uid, gid)` of every file and folder above.
+    /// Folders the service writes in.
+    pub dirs: Vec<PathBuf>,
+    /// `(uid, gid)` of the files above, and of a folder made to hold one.
     pub owner: (u32, u32),
 }
 
 impl ServiceFiles {
     fn system() -> ServiceFiles {
-        let state_parent = Path::new(SERVICE_STATE_DIR)
-            .parent()
-            .expect("the state folder is not the root");
         ServiceFiles {
             helper: PathBuf::from(HELPER_PATH),
             plist: PathBuf::from(PLIST_PATH),
-            // The log folder holds the update marker the person's app reads, so others may read and list it.
-            dirs: vec![
-                (PathBuf::from(SERVICE_LOG_DIR), 0o755),
-                (state_parent.to_path_buf(), 0o755),
-                (PathBuf::from(SERVICE_STATE_DIR), 0o700),
-            ],
+            dirs: vec![PathBuf::from(SERVICE_LOG_DIR), PathBuf::from(SERVICE_STATE_DIR)],
             owner: (0, 0),
         }
     }
 
-    /// Checks every folder an install relies on, before the installed bridge is stopped: the two system folders, and
-    /// the ones the service writes in, which get their mode.
     pub(crate) fn open_target(&self) -> std::io::Result<InstallTarget> {
-        let [helper, plist] = OwnedFile::open([&self.helper, &self.plist], &self.dirs, self.owner)?;
+        let [helper, plist] = OwnedFile::open([&self.helper, &self.plist], self.owner)?;
         Ok(InstallTarget { helper, plist })
     }
 }
 
 /// Writes the helper and the plist to `target` ([`ServiceFiles::open_target`]) as new files given to `files.owner`
-/// before they take their names.
+/// before they take their names, and makes the folders the service writes in that are missing. One that is there is left
+/// as it is.
 ///
 /// The source is in the installing person's app, so only its bytes are taken ([`read_vouched_file`]) and written to a
 /// fresh file; its owner and extended attributes never reach what root runs.
@@ -236,6 +227,11 @@ pub(crate) fn write_service_files(
     source_binary: &Path,
 ) -> std::io::Result<()> {
     let binary = read_vouched_file(source_binary)?;
+
+    for dir in &files.dirs {
+        std::fs::create_dir_all(dir)?;
+    }
+
     let helper_path = files
         .helper
         .to_str()

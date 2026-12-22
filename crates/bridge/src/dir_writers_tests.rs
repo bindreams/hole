@@ -291,7 +291,7 @@ fn macos_writers() -> Vec<Writer> {
                 let files = crate::platform::os::ServiceFiles {
                     helper: dir.join("com.hole.bridge"),
                     plist: dir.join("com.hole.bridge.plist"),
-                    dirs: vec![(dir.join("log"), 0o755)],
+                    dirs: vec![dir.join("log")],
                     owner: owner.expect("the unix owner is always given"),
                 };
                 crate::platform::os::write_service_files(&files, &files.open_target()?, &source)
@@ -2078,6 +2078,12 @@ const BY_NAME_ALLOWED: &[(&str, &str, usize, &str)] = &[
         "std::fs::remove_dir_all",
         7,
         "open owner question: the macOS update cutover stages and extracts by path in the state dir (the private payload dir); on Windows, the install folder: %ProgramFiles%\\hole, which users cannot add names to, or wherever 0.7.1 or earlier installed it",
+    ),
+    (
+        "crates/bridge/src/platform/macos.rs",
+        "std::fs::create_dir_all",
+        1,
+        "open owner question: the install makes Hole's log and state folders by path when they are missing, whoever owns the folder above them",
     ),
     (
         "crates/bridge/src/platform/swap.rs",

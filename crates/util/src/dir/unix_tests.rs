@@ -45,22 +45,6 @@ fn a_link_the_system_owns_in_a_folder_the_system_owns_is_followed() {
 }
 
 #[skuld::test]
-fn only_a_link_has_a_link_owner() {
-    let tmp = tempfile::tempdir().unwrap();
-    let target = tmp.path().join("target");
-    std::fs::create_dir(&target).unwrap();
-    let link = tmp.path().join("link");
-    plant(&target, &link);
-    let dir = Dir::open(tmp.path(), false, None).unwrap();
-
-    let uid = std::fs::symlink_metadata(&link).unwrap().uid();
-    assert_eq!(dir.link_owner("link".as_ref()).unwrap(), Some(uid));
-    for name in ["target", "absent"] {
-        assert_eq!(dir.link_owner(name.as_ref()).unwrap(), None, "{name}");
-    }
-}
-
-#[skuld::test]
 fn root_is_the_system_and_every_other_uid_a_user() {
     let meta = |uid| Meta {
         dev: 1,

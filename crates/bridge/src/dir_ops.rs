@@ -4,15 +4,15 @@
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use util::dir::{Dir, ReadDir};
 
-use crate::unsafe_folders::{Cause, FolderAccess, FolderKind, UnsafeFolder, UnsafeFolders};
+use crate::unsafe_folders::{FolderAccess, UnsafeFolder, UnsafeFolders};
 
 mod access_list;
 
-/// The mode of a system folder [`OwnedFile::open`] makes.
+/// The mode of a folder [`OwnedFile::open`] makes.
 const FOLDER_MODE: u32 = 0o755;
 
 /// The bytes of the file at `path`, read through a handle on its folder, and only if that folder's owner vouches for
@@ -31,28 +31,22 @@ pub(crate) struct OwnedFile {
 }
 
 impl OwnedFile {
-    /// The names at `paths`, each in a system folder only root and `owner` can change, once Hole's own folders `own`
-    /// (parents before children) are so too. A missing folder is made so.
-    ///
-    /// The error for folders someone else can change is an [`UnsafeFolders`] naming every one, with every cause, and then
-    /// nothing in them has changed. A folder in `own` gets its mode once none is refused. A link someone other than root
-    /// and `owner` made at the name of one is refused too, wherever it leads.
-    ///
-    /// Whoever can change a folder decides what is in it, so below a refused folder nothing of `own` is looked at, opened
-    /// or made, and while a system folder is refused nothing of `own` is at all. What else is wrong there is reported
-    /// once the folders above are sound.
-    pub fn open<const N: usize>(
-        paths: [&Path; N],
-        own: &[(PathBuf, u32)],
-        owner: (u32, u32),
-    ) -> io::Result<[OwnedFile; N]> {
+    /// The names at `paths`, each in a folder only root and `owner` can change. A missing folder is made so, at mode
+    /// 0755; nothing about one that exists is changed. The error for folders someone else can change is an
+    /// [`UnsafeFolders`] naming every one, with every cause.
+    pub fn open<const N: usize>(paths: [&Path; N], owner: (u32, u32)) -> io::Result<[OwnedFile; N]> {
         let mut files = Vec::with_capacity(N);
         let mut refused = Vec::new();
         for path in paths {
             let (path, name) = split_file_path(path)?;
-            let folder = open_or_make_folder(path, FOLDER_MODE, owner)?;
+            let folder = open_or_make_folder(path, owner)?;
             let causes = access_to(&folder, owner.0)?.causes(owner.0);
-            refused.extend(refusal(path, FolderKind::System, causes));
+            if !causes.is_empty() {
+                refused.push(UnsafeFolder {
+                    path: path.to_path_buf(),
+                    causes,
+                });
+            }
             files.push(OwnedFile {
                 folder,
                 name: name.to_os_string(),
@@ -61,27 +55,6 @@ impl OwnedFile {
         }
         if !refused.is_empty() {
             return Err(io::Error::other(UnsafeFolders(refused)));
-        }
-        let mut own_folders = Vec::with_capacity(own.len());
-        for (path, mode) in own {
-            if refused.iter().any(|above| path.starts_with(&above.path)) {
-                continue;
-            }
-            // Asked before the walk, which follows a person's link to that person's own folder.
-            if let Some(uid) = link_made_by_another(path, owner.0)? {
-                refused.extend(refusal(path, FolderKind::Own, vec![Cause::Link { uid }]));
-                continue;
-            }
-            let folder = open_or_make_folder(path, *mode, owner)?;
-            let causes = access_to(&folder, owner.0)?.causes(owner.0);
-            refused.extend(refusal(path, FolderKind::Own, causes));
-            own_folders.push((folder, *mode));
-        }
-        if !refused.is_empty() {
-            return Err(io::Error::other(UnsafeFolders(refused)));
-        }
-        for (folder, mode) in own_folders {
-            folder.secure(Some(owner), Some(mode))?;
         }
         Ok(files.try_into().unwrap_or_else(|_| unreachable!("one file per path")))
     }
@@ -96,29 +69,11 @@ impl OwnedFile {
     }
 }
 
-fn refusal(path: &Path, kind: FolderKind, causes: Vec<Cause>) -> Option<UnsafeFolder> {
-    (!causes.is_empty()).then(|| UnsafeFolder {
-        path: path.to_path_buf(),
-        kind,
-        causes,
-    })
-}
-
-/// The uid that made the link at `path`, if `path` is a link and neither root nor `owner` made it.
-fn link_made_by_another(path: &Path, owner: u32) -> io::Result<Option<u32>> {
-    let (above, name) = split_file_path(path)?;
-    let above = match Dir::open(above, false, None) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        opened => opened?,
-    };
-    Ok(above.link_owner(name)?.filter(|uid| *uid != 0 && *uid != owner))
-}
-
-fn open_or_make_folder(path: &Path, mode: u32, owner: (u32, u32)) -> io::Result<Dir> {
+fn open_or_make_folder(path: &Path, owner: (u32, u32)) -> io::Result<Dir> {
     match Dir::open(path, false, None) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let made = Dir::open(path, true, None)?;
-            made.secure(Some(owner), Some(mode))?;
+            made.secure(Some(owner), Some(FOLDER_MODE))?;
             Ok(made)
         }
         opened => opened,
