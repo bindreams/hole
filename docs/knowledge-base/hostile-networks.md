@@ -62,8 +62,9 @@ A passing Test shows that the server answers and the config works. Connecting al
 
 ```{note}
 While {term}`Lockdown <lockdown>` is blocking traffic, it lets through only the server it was set up for. A Test of any
-other server then fails on Hole's own block and can read as a network block. Choose **Unblock Network** in the tray menu
-first. That also turns Lockdown off.
+other server then fails on Hole's own block and can read as a network block. Click **Disconnect** first: while a
+connection is running, that lifts the block and leaves Lockdown on. With nothing connected, untick **Lockdown** in the
+tray menu instead.
 ```
 
 ## Settings to leave at their defaults

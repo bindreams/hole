@@ -174,6 +174,7 @@ state directory
   [crash recovery](../contributing/architecture/crash-recovery.md).
 
 Unblock Network
-  The tray action, shown while Hole is blocking traffic, that lifts the {term}`kill switch`'s block and turns Lockdown
-  off, so Hole will not reconnect by itself at the next start. It does not end a running connection.
+  The last-resort tray action, shown while Hole is blocking traffic, for when disconnecting and connecting again do not
+  work. It lifts the {term}`kill switch`'s block and turns Lockdown off, but does not end a running connection. See
+  [Restoring internet access](../getting-started/troubleshooting.md#restoring-internet-access).
 ```

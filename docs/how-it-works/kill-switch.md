@@ -70,8 +70,9 @@ only TCP to the server's address. When the server is given by name the lookup ca
 block stays until you choose **Unblock Network**.
 
 ``````{important}
-If you are left with a block, choose **Unblock Network** in the tray. When the app cannot reach the bridge, stop the
-bridge service and run [`hole bridge unlock`](../reference/cli.md#hole-bridge-unlock) as an administrator:
+If you are left with a block that disconnecting and connecting again do not lift, choose **Unblock Network** in the
+tray. When the app cannot reach the bridge, stop the bridge service and run
+[`hole bridge unlock`](../reference/cli.md#hole-bridge-unlock) as an administrator:
 
 `````{tab-set}
 ---
