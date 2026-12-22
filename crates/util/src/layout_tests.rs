@@ -2,15 +2,22 @@
 //! them share [`STAMP`], so running two in one folder is updating from one release to the other.
 
 use std::cell::{Cell, RefCell};
+use std::ffi::OsStr;
 use std::io;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
+
+use garter::test_utils::WaitableWriter;
+use garter::tracing_test::set_default_in_current_thread;
 
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
-use super::{migrate, FolderLayout, LayoutStamp, Migrated, Step, StepFolder};
-use crate::dir::Dir;
-use crate::versioned_file::{DefaultPlacement, Loaded, Obsolete, Placement, Role, Schema, StoreError, VersionedState};
+use super::{migrate, migrate_with, FolderLayout, LayoutStamp, Migrated, Step, StepFolder};
+use crate::dir::{Dir, ReadDir};
+use crate::versioned_file::{
+    DefaultPlacement, Fs, Loaded, Obsolete, Placement, Role, Schema, StoreError, VersionedFile, VersionedState,
+};
 
 const STAMP: &str = "stamp.json";
 const STAMP_BACKUP: &str = "stamp.json.unreadable.bak";
@@ -72,12 +79,13 @@ fn make_second(folder: &StepFolder<'_>) -> Result<(), StoreError> {
     Ok(())
 }
 
-/// Copies the value out of step 2's file.
+/// Copies the value out of step 2's file, or an empty one where there is none to copy.
 fn make_third(folder: &StepFolder<'_>) -> Result<(), StoreError> {
-    let Loaded::Current { value: second, .. } = folder.read::<Second>() else {
-        panic!("step 3 runs after step 2");
+    let value = match folder.read::<Second>()? {
+        Loaded::Current { value: second, .. } => second.value,
+        _ => String::new(),
     };
-    folder.create(&Third { value: second.value })?;
+    folder.create(&Third { value })?;
     Ok(())
 }
 
@@ -87,6 +95,10 @@ fn make_nothing(_folder: &StepFolder<'_>) -> Result<(), StoreError> {
 
 fn fail(_folder: &StepFolder<'_>) -> Result<(), StoreError> {
     Err(io::Error::other("the step fails").into())
+}
+
+fn need_what_the_volume_lacks(_folder: &StepFolder<'_>) -> Result<(), StoreError> {
+    Err(io::Error::from(io::ErrorKind::Unsupported).into())
 }
 
 fn make_first_then_fail(folder: &StepFolder<'_>) -> Result<(), StoreError> {
@@ -117,6 +129,7 @@ layout!(SecondFails, &[make_first, fail]);
 layout!(CutOff, &[make_first_then_fail]);
 layout!(Whole, &[make_first_and_second]);
 layout!(NothingThenFirst, &[make_nothing, make_first]);
+layout!(Lacking, &[need_what_the_volume_lacks]);
 
 crate::assert_contiguous!(LayoutStamp<OneStep>);
 
@@ -174,6 +187,7 @@ fn a_fresh_folder_runs_every_step_and_records_the_top() {
     );
     assert_eq!(names(&dir), ["first.json", "second.json", STAMP, "third.json"]);
     assert_stamp(&dir, 3);
+    assert!(migrated.may_write_newest_layout());
 }
 
 #[skuld::test]
@@ -184,6 +198,7 @@ fn a_folder_at_the_top_runs_nothing() {
     let migrated = run::<ThreeSteps>(&dir);
 
     assert!(matches!(migrated, Migrated::AtTop { layout: 3 }), "{migrated:?}");
+    assert!(migrated.may_write_newest_layout());
     assert_eq!(names(&dir), [STAMP]);
     assert_stamp(&dir, 3);
 }
@@ -218,6 +233,7 @@ fn a_newer_stamp_runs_nothing() {
     );
     assert_eq!(names(&dir), [STAMP]);
     assert_stamp(&dir, 5);
+    assert!(migrated.may_write_newest_layout());
 }
 
 fn assert_reruns_and_backs_up(old_stamp: &str) {
@@ -255,6 +271,7 @@ fn a_stamp_whose_read_fails_runs_nothing() {
     let migrated = run::<TwoSteps>(&dir);
 
     assert!(matches!(migrated, Migrated::StampUnreadable), "{migrated:?}");
+    assert!(!migrated.may_write_newest_layout());
     assert_eq!(names(&dir), [STAMP]);
 }
 
@@ -287,10 +304,13 @@ fn an_interrupted_step_is_finished_by_the_next_run() {
 fn a_failed_step_keeps_the_layout_reached() {
     let dir = dir();
 
-    match run::<SecondFails>(&dir) {
+    let stopped = run::<SecondFails>(&dir);
+
+    match &stopped {
         Migrated::Stopped { reached: 1, error } => assert_eq!(error.to_string(), "the step fails"),
         other => panic!("{other:?}"),
     }
+    assert!(!stopped.may_write_newest_layout());
     assert_stamp(&dir, 1);
 
     let finished = run::<TwoSteps>(&dir);
@@ -301,6 +321,100 @@ fn a_failed_step_keeps_the_layout_reached() {
     );
     assert_eq!(names(&dir), ["first.json", "second.json", STAMP]);
     assert_stamp(&dir, 2);
+}
+
+#[skuld::test]
+fn a_step_reads_a_missing_file_as_absent() {
+    let dir = dir();
+    put_stamp(&dir, 2);
+
+    let migrated = run::<ThreeSteps>(&dir);
+
+    assert!(
+        matches!(migrated, Migrated::Advanced { from: 2, to: 3 }),
+        "{migrated:?}"
+    );
+    assert_eq!(json(&dir, "third.json")["value"], "");
+}
+
+#[skuld::test]
+fn a_step_whose_read_fails_stops_the_chain() {
+    let dir = dir();
+    std::fs::create_dir(dir.path().join("second.json")).expect("a folder where step 3 reads a file");
+
+    let migrated = run::<ThreeSteps>(&dir);
+
+    match &migrated {
+        Migrated::Stopped {
+            reached: 2,
+            error: StoreError::ReadFailed { file, .. },
+        } => assert_eq!(file, "second.json"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(names(&dir), ["first.json", "second.json", STAMP]);
+    assert_stamp(&dir, 2);
+}
+
+/// Every read but the first fails.
+#[derive(Default)]
+struct OnlyTheFirstRead {
+    reads: AtomicUsize,
+}
+
+impl Fs for OnlyTheFirstRead {
+    fn read(&self, dir: &ReadDir, name: &OsStr) -> io::Result<Vec<u8>> {
+        match self.reads.fetch_add(1, Ordering::SeqCst) {
+            0 => dir.read_vouched(name),
+            _ => Err(io::ErrorKind::PermissionDenied.into()),
+        }
+    }
+}
+
+/// The stamp was read at the start and cannot be read when step 2 is to be recorded.
+#[skuld::test]
+fn a_stamp_that_cannot_be_read_again_is_left_as_it_is() {
+    let dir = dir();
+    put_stamp(&dir, 1);
+    let stamp = VersionedFile::with_fs(dir.path(), Arc::new(OnlyTheFirstRead::default()));
+
+    let migrated = migrate_with::<TwoSteps>(&stamp, dir.path(), &DefaultPlacement::default());
+
+    match &migrated {
+        Migrated::Stopped {
+            reached: 1,
+            error: StoreError::ReadFailed { file, kind },
+        } => {
+            assert_eq!(file, STAMP);
+            assert_eq!(*kind, io::ErrorKind::PermissionDenied);
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(names(&dir), ["second.json", STAMP]);
+    assert_stamp(&dir, 1);
+}
+
+/// What the run of `L` over a fresh folder logs when it stops.
+fn log_of_a_stop<L: FolderLayout>() -> String {
+    let writer = WaitableWriter::new();
+    let _guard = set_default_in_current_thread(
+        tracing_subscriber::fmt()
+            .with_writer(writer.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    let migrated = run::<L>(&dir());
+    assert!(matches!(migrated, Migrated::Stopped { .. }), "{migrated:?}");
+    writer.snapshot()
+}
+
+#[skuld::test]
+fn a_retry_is_promised_only_where_it_can_help() {
+    let may_pass = log_of_a_stop::<SecondFails>();
+    assert!(may_pass.contains("the next start retries it"), "{may_pass}");
+
+    let cannot_pass = log_of_a_stop::<Lacking>();
+    assert!(cannot_pass.contains("migration stopped"), "{cannot_pass}");
+    assert!(!cannot_pass.contains("retries"), "{cannot_pass}");
 }
 
 /// A folder that refuses every write.
@@ -342,7 +456,11 @@ fn a_step_never_replaces_a_file() {
 #[skuld::test]
 fn a_lost_stamp_replaces_nothing() {
     let dir = dir();
-    run::<ThreeSteps>(&dir);
+    let first_run = run::<ThreeSteps>(&dir);
+    assert!(
+        matches!(first_run, Migrated::Advanced { from: 0, to: 3 }),
+        "{first_run:?}"
+    );
     for name in ["first.json", "second.json", "third.json"] {
         put(&dir, name, EDITED);
     }
@@ -367,7 +485,8 @@ fn a_lost_stamp_replaces_nothing() {
 fn overtake<Slow: FolderLayout>(dir: &TempDir) -> (Migrated, Migrated) {
     let (created, on_created) = mpsc::channel();
     let (release, on_release) = mpsc::channel();
-    std::thread::scope(|scope| {
+    // `move`: a failed assertion below drops `release`, which the held thread then sees.
+    std::thread::scope(move |scope| {
         let slow = scope.spawn(move || {
             AUTHOR.set("slow");
             HOLD.set(Some((created, on_release)));
@@ -402,7 +521,9 @@ fn two_migrators_at_once_end_at_the_top() {
 fn an_overtaken_migrator_does_not_lower_the_stamp() {
     let dir = dir();
 
-    overtake::<OneStep>(&dir);
+    let (slow, fast) = overtake::<OneStep>(&dir);
 
+    assert!(matches!(slow, Migrated::Advanced { from: 0, to: 1 }), "{slow:?}");
+    assert!(matches!(fast, Migrated::Advanced { from: 0, to: 3 }), "{fast:?}");
     assert_stamp(&dir, 3);
 }

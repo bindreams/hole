@@ -28,10 +28,11 @@ use tun_engine::routing::failclosed::CoverLock;
 use tun_engine::routing::state as route_state;
 use util::dir::testing::{plant_link, user_dir};
 use util::dir::{Dir, Refusal};
+use util::layout::{FolderLayout, Migrated, Step, StepFolder};
 
 use crate::target::{self, Target};
 use crate::test_support::target_records;
-use util::versioned_file::{CreateOutcome, StoreError};
+use util::versioned_file::{CreateOutcome, DefaultPlacement, Obsolete, Role, Schema, StoreError, VersionedState};
 
 mod scan;
 
@@ -170,6 +171,55 @@ const LOG_FALLBACK_NAME: &str = "bridge.log.1.fallback";
 const SOCKET_NAME: &str = "hole-bridge.sock";
 const CRASH_PID: u32 = 4242;
 const CRASH_MARKER_NAME: &str = "crash-bridge-4242.marker";
+const LAYOUT_STAMP_NAME: &str = "writers-layout.json";
+const LAYOUT_FILE_NAME: &str = "writers-layout-file.json";
+
+/// A chain of one step that makes one file.
+struct OneFileLayout;
+
+impl FolderLayout for OneFileLayout {
+    const STAMP_FILE: &'static str = LAYOUT_STAMP_NAME;
+    const STEPS: &'static [Step] = &[make_layout_file];
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LayoutFile {}
+
+impl Schema for LayoutFile {
+    const VERSION: u32 = 1;
+    type Prev = Obsolete<0>;
+    fn upgrade(prev: Obsolete<0>) -> Self {
+        match prev {}
+    }
+}
+
+impl VersionedState for LayoutFile {
+    const FILE_NAME: &'static str = LAYOUT_FILE_NAME;
+    const ROLE: Role = Role::Decision;
+}
+
+/// Reports a taken name, which a step of the product passes over.
+fn make_layout_file(folder: &StepFolder<'_>) -> Result<(), StoreError> {
+    match folder.create(&LayoutFile {})? {
+        CreateOutcome::Created => Ok(()),
+        CreateOutcome::Taken => Err(io::Error::from(io::ErrorKind::AlreadyExists).into()),
+    }
+}
+
+/// Migrates `dir`, giving what `migrate` reports as the writer's result.
+fn migrate_one_file(dir: &Path, owner: Owner) -> io::Result<()> {
+    match util::layout::migrate::<OneFileLayout>(dir, &DefaultPlacement { owner }) {
+        Migrated::AtTop { .. } => Ok(()),
+        Migrated::Advanced { .. } => Ok(()),
+        Migrated::Newer { .. } => Ok(()),
+        Migrated::Stopped {
+            error: StoreError::Io(err),
+            ..
+        } => Err(err),
+        Migrated::Stopped { error, .. } => Err(io::Error::other(error)),
+        Migrated::StampUnreadable => Err(io::Error::other(LeftAsItIs)),
+    }
+}
 
 /// Of this host, so `update_marker::read` restores its driver and answers `Present`.
 fn marker_info() -> MarkerInfo {
@@ -458,6 +508,22 @@ fn writers() -> Vec<Writer> {
             at_a_planted_name: AtAPlantedName::Replaces,
             runs_here: true,
             run: |dir, owner| target_records::save(dir, &Target::Off, owner).map_err(io::Error::other),
+        },
+        Writer {
+            name: "the layout stamp",
+            sources: &["crates/util/src/layout.rs"],
+            names: &[LAYOUT_STAMP_NAME],
+            at_a_planted_name: AtAPlantedName::Replaces,
+            runs_here: true,
+            run: migrate_one_file,
+        },
+        Writer {
+            name: "a file a layout step creates",
+            sources: &[],
+            names: &[LAYOUT_FILE_NAME],
+            at_a_planted_name: AtAPlantedName::ClaimedElsewhere,
+            runs_here: true,
+            run: migrate_one_file,
         },
         Writer {
             name: "the update marker, claimed",
@@ -900,6 +966,16 @@ fn readings() -> Vec<Reading> {
                 target_records::save_startup_preference(dir, &preference, None).unwrap();
             },
             reads_it: |dir| target::load_startup_preference(dir).on_startup == StartupBehavior::AlwaysConnect,
+        },
+        Reading {
+            name: "layout::migrate, the stamp",
+            file: LAYOUT_STAMP_NAME,
+            write_valid: |dir| migrate_one_file(dir, None).unwrap(),
+            // It answers `AtTop` only for a stamp it read.
+            reads_it: |dir| {
+                let migrated = util::layout::migrate::<OneFileLayout>(dir, &DefaultPlacement::default());
+                matches!(migrated, Migrated::AtTop { .. })
+            },
         },
         Reading {
             name: "update_marker::read",
@@ -1653,6 +1729,7 @@ const STATE_MODULES: &[&str] = &[
     "crates/tun-engine/src/routing/failclosed/lockdown_pf_state.rs",
     "crates/tun-engine/src/routing/failclosed/lockdown_state.rs",
     "crates/tun-engine/src/routing/failclosed/pf_record.rs",
+    "crates/util/src/layout.rs",
 ];
 
 #[skuld::test]
