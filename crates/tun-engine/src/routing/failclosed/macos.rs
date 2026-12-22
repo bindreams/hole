@@ -804,9 +804,9 @@ pub fn engage_lockdown(
 }
 
 /// Fail-loud disengage of the standing cover: restore the host ([`restore_standing`]: the captured snapshot, else
-/// `/etc/pf.conf`), clear the record, drop our pf refcount ([`release`]). Every release of the standing cover that is
-/// not `release_all` comes here: `bridge unlock`, the startup sweep when the intent is off, the standing guard's `Drop`
-/// and the back-out of a failed engage.
+/// `/etc/pf.conf`), clear the record, drop our pf refcount ([`release`]). `bridge unlock`, the startup sweep when the
+/// intent is off, the standing guard's `Drop` and the back-out of a failed engage come here; `release_all` shares the
+/// sequencing ([`disengage_lockdown_with`]).
 ///
 /// Gates on [`lockdown_cover_presence`] (pf's own answer folded with the state file), not on the file alone: pf's label
 /// can outlive a lost or corrupted file. Only a presence of
@@ -828,9 +828,9 @@ pub(super) fn disengage_lockdown(lock: &CoverLock, _witness: super::ArmingWitnes
     SweepOutcome::per_kind(Clearance::proven(), [(CoverKind::Lockdown, error)])
 }
 
-/// `disengage_lockdown`'s sequencing, with presence and the [`PfOps`] seam
-/// injected so the gate (and the "nothing to restore from" fallback) is
-/// table-tested without shelling out to `pfctl`.
+/// The one release of the standing cover, for `disengage_lockdown` and `release_all`, with presence and the [`PfOps`]
+/// seam injected so the gate (and the "nothing to restore from" fallback) is table-tested without shelling out to
+/// `pfctl`.
 fn disengage_lockdown_with(
     presence: crate::routing::CoverPresence,
     st: StateFile<lockdown_state::LockdownPfState>,
@@ -844,7 +844,7 @@ fn disengage_lockdown_with(
         // recovery command.
         CoverPresence::Unreachable | CoverPresence::Indeterminate => {
             return Err(RoutingError::RouteSetup(
-                "could not determine whether a lockdown cover is present; nothing was done — \
+                "could not determine whether a lockdown cover is present, so it was left alone — \
                  run `sudo pfctl -f /etc/pf.conf` to restore the system firewall manually"
                     .to_string(),
             ));
@@ -1013,8 +1013,7 @@ fn release(
 }
 
 /// The standing cover's restore: its captured snapshot, else `/etc/pf.conf`. Every release of the standing cover
-/// goes through it: `release_all`, and `disengage_lockdown_with` for all its callers (the standing guard's `Drop`,
-/// the back-out of a failed engage, the startup sweep when the intent is off, and `bridge unlock`).
+/// goes through it, by way of [`disengage_lockdown_with`].
 ///
 /// [`StateFile::restore_choice`] chooses: only a record with a captured baseline has a snapshot to load, and every
 /// other record reloads `/etc/pf.conf` (loading an empty snapshot would leave a pass-all host; see
@@ -1057,17 +1056,20 @@ fn restore_standing(
 /// Two blocks, one error per cover, no `?`: a `?` would short-circuit the block that had not run yet. Each block's
 /// failure decides only its own cover's release, which is restore, then clear the record, then drop the token if the
 /// clear took the record ([`release`]).
+///
+/// The standing block is [`disengage_lockdown_with`]: a record that is gone does not hide a cover whose label pf still
+/// carries, and a pf that could not be asked, with no record either, is an error. `presence` is measured before block 1,
+/// so a transient restore that already lifted a labelled cover makes block 2 restore again, which changes nothing. The
+/// transient ruleset carries no label, so that cover is found by its record alone.
 pub(crate) fn release_all_with(
     transient: StateFile<state::FailClosedState>,
+    presence: crate::routing::CoverPresence,
     standing: StateFile<lockdown_state::LockdownPfState>,
     ops: &mut dyn PfOps,
 ) -> SweepOutcome {
-    // Each cover's release after its restore.
+    // The transient cover's release after its restore.
     let release_transient = |ops: &mut dyn PfOps, restored: Result<(), RoutingError>| {
         release(ops, CoverKind::Transient, transient.release_token(), restored).err()
-    };
-    let release_standing = |ops: &mut dyn PfOps, restored: Result<(), RoutingError>| {
-        release(ops, CoverKind::Lockdown, standing.release_token(), restored).err()
     };
 
     // Block 1, transient cover. A failure here does not stop block 2: the standing cover blocks indefinitely and is
@@ -1089,22 +1091,8 @@ pub(crate) fn release_all_with(
         }
     };
 
-    // Block 2 — standing cover.
-    let standing_err = match &standing {
-        StateFile::Absent => None,
-        StateFile::Present(_) => {
-            let restored = restore_standing(&standing, ops);
-            release_standing(ops, restored)
-        }
-        StateFile::Unusable { .. } => {
-            let restored = restore_standing(&standing, ops);
-            release_standing(ops, restored)
-        }
-        StateFile::Unreadable => {
-            let restored = restore_standing(&standing, ops);
-            release_standing(ops, restored)
-        }
-    };
+    // Block 2, standing cover.
+    let standing_err = disengage_lockdown_with(presence, standing, ops).err();
 
     SweepOutcome::per_kind(
         Clearance::proven(),
@@ -1256,17 +1244,16 @@ impl PfOps for RealPfOps<'_> {
     }
 }
 
-/// Clear every fail-closed cover macOS can install, without asking whether either is present. See
-/// `failclosed::release_all` for the contract; this reads both records and delegates the sequencing to
-/// [`release_all_with`].
+/// Clear every fail-closed cover macOS can install. See `failclosed::release_all` for the contract; this reads both
+/// records and pf's answer about the standing cover's label, and delegates the sequencing to [`release_all_with`].
 ///
 /// The clearance is always [`Clearance::proven`]: pf has no boot-time analogue, so there is nothing a release can leave
-/// unproven. macOS's `Ok` over a still-blocked host (promise 1, an entirely absent state file) is a different residual
-/// and is not what the clearance tracks.
+/// unproven. macOS's `Ok` over a host a transient cover still blocks (promise 1, its record gone) is a different
+/// residual and is not what the clearance tracks.
 pub(super) fn release_all(lock: &CoverLock, _witness: super::ArmingWitness) -> SweepOutcome {
     let transient = pf_record::read::<state::FailClosedState>(lock.state_dir());
-    let standing = pf_record::read::<lockdown_state::LockdownPfState>(lock.state_dir());
-    release_all_with(transient, standing, &mut RealPfOps { lock })
+    let (presence, standing) = lockdown_presence_and_state(lock.state_dir());
+    release_all_with(transient, presence, standing, &mut RealPfOps { lock })
 }
 
 #[cfg(test)]

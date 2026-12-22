@@ -150,8 +150,10 @@ the unconditional cover release (`release_all_covers` and the free `release_all`
 - **macOS: an unusable state file.** A corrupt record, or one at a version this release cannot read, costs the captured
   pre-cover rules (the release falls back to `/etc/pf.conf`) and, when no token can be read out of it, leaks a pf enable
   refcount until reboot. A record that cannot be read at all is left in place, and every later release answers an error
-  until it reads again. A *missing* record reads as "no cover of this kind", and `release_all` answers `Ok` over a
-  labelled cover that has no record, because it has no snapshot to restore.
+  until it reads again.
+- **macOS: a missing state file.** The standing cover is still found by its pf label and released, at the same cost as a
+  corrupt record: the captured rules are lost, and the pf enable refcount stays until reboot. The transient cover has no
+  label, so with its record gone `release_all` answers `Ok` over it.
 - **An unreadable `bridge-lockdown.json` has two folds.** `reads_armed` (`On` or `Unreadable`) drives the status reply,
   which the tray reads for the Lockdown checkbox and label and the CLI's update-consent check reads as "lockdown on". `installs_standing_cover` (`On` only) drives the connect path, so the same record installs nothing at
   connect, and the tray can read `Lockdown: On (warning: not engaged)`. The tray's Unblock item does not depend on either:

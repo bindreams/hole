@@ -1545,6 +1545,16 @@ fn standing_state() -> lockdown_state::LockdownPfState {
     }
 }
 
+/// `release_all_with` where pf answers that Hole's label is not loaded, so the records alone decide.
+fn release_all_unlabelled(
+    transient: StateFile<state::FailClosedState>,
+    standing: StateFile<lockdown_state::LockdownPfState>,
+    ops: &mut dyn PfOps,
+) -> SweepOutcome {
+    let presence = fold_presence(Some(false), &standing);
+    release_all_with(transient, presence, standing, ops)
+}
+
 #[skuld::test(labels = [GLOBAL_NET_STATE])]
 fn release_all_attempts_the_standing_cover_after_a_transient_failure() {
     // The short-circuit that would strand the standing cover — the cover that
@@ -1553,7 +1563,7 @@ fn release_all_attempts_the_standing_cover_after_a_transient_failure() {
         fail_reload_default: true,
         ..Default::default()
     };
-    let result = release_all_with(
+    let result = release_all_unlabelled(
         StateFile::Present(transient_state()),
         StateFile::Present(standing_state()),
         &mut ops,
@@ -1581,7 +1591,7 @@ fn release_all_whose_standing_block_failed_still_releases_the_transient_kind() {
         reload_default_ok_calls: Some(1),
         ..Default::default()
     };
-    let outcome = release_all_with(
+    let outcome = release_all_unlabelled(
         StateFile::Present(transient_state()),
         StateFile::Present(standing_state()),
         &mut ops,
@@ -1597,7 +1607,7 @@ fn release_all_whose_transient_block_failed_still_releases_the_lockdown_kind() {
         fail_reload_default: true,
         ..Default::default()
     };
-    let outcome = release_all_with(
+    let outcome = release_all_unlabelled(
         StateFile::Present(transient_state()),
         StateFile::Present(standing_state()),
         &mut ops,
@@ -1613,7 +1623,7 @@ fn release_all_whose_both_blocks_failed_releases_neither_kind() {
         fail_reload_default: true,
         ..Default::default()
     };
-    let outcome = release_all_with(
+    let outcome = release_all_unlabelled(
         StateFile::Present(transient_state()),
         StateFile::Present(standing_state()),
         &mut ops,
@@ -1624,7 +1634,7 @@ fn release_all_whose_both_blocks_failed_releases_neither_kind() {
 #[skuld::test(labels = [GLOBAL_NET_STATE])]
 fn release_all_that_cleared_both_covers_releases_both_kinds() {
     let mut ops = RecordingPfOps::default();
-    let outcome = release_all_with(
+    let outcome = release_all_unlabelled(
         StateFile::Present(transient_state()),
         StateFile::Present(standing_state()),
         &mut ops,
@@ -1640,7 +1650,7 @@ fn release_all_keeps_the_transient_state_file_when_the_restore_fails() {
         fail_reload_default: true,
         ..Default::default()
     };
-    let _ = release_all_with(StateFile::Present(transient_state()), StateFile::Absent, &mut ops);
+    let _ = release_all_unlabelled(StateFile::Present(transient_state()), StateFile::Absent, &mut ops);
     assert!(
         !ops.log.contains(&"clear_transient"),
         "must not clear the state file over an unconfirmed restore: {:?}",
@@ -1660,7 +1670,8 @@ fn release_all_keeps_the_standing_state_file_when_restore_and_fallback_both_fail
         fail_reload_default: true,
         ..Default::default()
     };
-    let result = release_all_with(StateFile::Absent, StateFile::Present(standing_state()), &mut ops).into_result();
+    let result =
+        release_all_unlabelled(StateFile::Absent, StateFile::Present(standing_state()), &mut ops).into_result();
     assert!(
         !ops.log.contains(&"clear_standing"),
         "must not clear the state file when both the snapshot restore and the fallback failed: {:?}",
@@ -1680,7 +1691,8 @@ fn release_all_falls_back_to_the_default_ruleset_when_the_snapshot_will_not_load
         fail_load_ruleset: true,
         ..Default::default()
     };
-    let result = release_all_with(StateFile::Absent, StateFile::Present(standing_state()), &mut ops).into_result();
+    let result =
+        release_all_unlabelled(StateFile::Absent, StateFile::Present(standing_state()), &mut ops).into_result();
     assert!(result.is_ok(), "a successful fallback is not an error: {result:?}");
     assert!(
         ops.log.contains(&"clear_standing"),
@@ -1693,7 +1705,7 @@ fn release_all_falls_back_to_the_default_ruleset_when_the_snapshot_will_not_load
 fn release_all_treats_an_unusable_state_file_as_a_cover_to_clear() {
     // A corrupt or version-skewed file must never be read as "nothing to clear".
     let mut ops = RecordingPfOps::default();
-    let _ = release_all_with(StateFile::Absent, unusable(), &mut ops);
+    let _ = release_all_unlabelled(StateFile::Absent, unusable(), &mut ops);
     assert!(
         ops.log.contains(&"reload_default"),
         "an Unusable standing state must still trigger the default-ruleset fallback: {:?}",
@@ -1706,9 +1718,101 @@ fn release_all_touches_nothing_when_both_state_files_are_absent() {
     // A blanket /etc/pf.conf reload here would destroy a healthy host's live
     // third-party ruleset.
     let mut ops = RecordingPfOps::default();
-    let result = release_all_with(StateFile::Absent, StateFile::Absent, &mut ops).into_result();
+    let result = release_all_unlabelled(StateFile::Absent, StateFile::Absent, &mut ops).into_result();
     assert!(ops.log.is_empty(), "must touch nothing on a clean host: {:?}", ops.log);
     assert!(result.is_ok());
+}
+
+/// What the escape owes its caller for each answer pf gives about Hole's label, with and without a record: the calls it
+/// makes, the answer Unblock and the other callers get, and whether the session's own guard still retries its delete
+/// (its stamp is current until a sweep released the cover).
+#[skuld::test]
+fn release_all_lifts_a_labelled_cover_whatever_became_of_its_record() {
+    struct Case {
+        what: &'static str,
+        pf_label: Option<bool>,
+        record: fn() -> StateFile<lockdown_state::LockdownPfState>,
+        calls: &'static [&'static str],
+        ok: bool,
+        guard_retries: bool,
+    }
+    let mut wrong = Vec::new();
+    for case in [
+        Case {
+            what: "the label is live and the record is gone",
+            pf_label: Some(true),
+            record: || StateFile::Absent,
+            calls: &["reload_default", "clear_standing"],
+            ok: true,
+            guard_retries: false,
+        },
+        Case {
+            what: "the label is live and the record is corrupt",
+            pf_label: Some(true),
+            record: unusable,
+            calls: &["reload_default", "clear_standing"],
+            ok: true,
+            guard_retries: false,
+        },
+        Case {
+            what: "the label is live and the record cannot be read: lifted, but the record stays, so not confirmed",
+            pf_label: Some(true),
+            record: unreadable,
+            calls: &["reload_default"],
+            ok: false,
+            guard_retries: true,
+        },
+        Case {
+            what: "pf cannot be asked and there is no record",
+            pf_label: None,
+            record: || StateFile::Absent,
+            calls: &[],
+            ok: false,
+            guard_retries: true,
+        },
+        Case {
+            what: "pf cannot be asked and there is a record",
+            pf_label: None,
+            record: || StateFile::Present(standing_state()),
+            calls: &["load_ruleset", "clear_standing", "drop_token"],
+            ok: true,
+            guard_retries: false,
+        },
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let lock = CoverLock::acquire(tmp.path());
+        let guard = lock.stamp_install(CoverKind::Lockdown);
+        let record = (case.record)();
+        let presence = fold_presence(case.pf_label, &record);
+        let mut ops = RecordingPfOps::default();
+
+        let result = super::super::sweep_with_witness(&lock, |_| {
+            release_all_with(StateFile::Absent, presence, record, &mut ops)
+        });
+
+        let got = (ops.log.as_slice(), result.is_ok(), guard.is_current());
+        let expected = (case.calls, case.ok, case.guard_retries);
+        if got != expected {
+            wrong.push(format!(
+                "{}: (calls, ok, guard retries) is {got:?}, expected {expected:?}",
+                case.what
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A lost record names no snapshot, so the restore is `/etc/pf.conf`; when that fails the host is still blocked, and
+/// the escape says so.
+#[skuld::test]
+fn release_all_reports_a_labelled_cover_it_could_not_lift() {
+    let mut ops = RecordingPfOps {
+        fail_reload_default: true,
+        ..Default::default()
+    };
+    let outcome = release_all_with(StateFile::Absent, CoverPresence::Live, StateFile::Absent, &mut ops);
+    assert_eq!(outcome.released(), [CoverKind::Transient]);
+    assert!(outcome.into_result().is_err(), "{:?}", ops.log);
 }
 
 #[skuld::test(labels = [GLOBAL_NET_STATE])]
@@ -1718,7 +1822,7 @@ fn release_all_treats_an_unusable_transient_state_file_as_a_cover_to_clear() {
     // reloads the default ruleset rather than trying a restore first) — the
     // standing-side counterpart above does not exercise it.
     let mut ops = RecordingPfOps::default();
-    let result = release_all_with(unusable(), StateFile::Absent, &mut ops).into_result();
+    let result = release_all_unlabelled(unusable(), StateFile::Absent, &mut ops).into_result();
     assert!(
         ops.log.contains(&"reload_default"),
         "an Unusable transient state must still trigger the default-ruleset reload: {:?}",
@@ -1746,7 +1850,7 @@ fn release_all_drops_the_token_salvaged_from_an_unusable_record_on_both_arms() {
     }
 
     let mut ops = RecordingPfOps::default();
-    let _ = release_all_with(with_token("111"), StateFile::Absent, &mut ops)
+    let _ = release_all_unlabelled(with_token("111"), StateFile::Absent, &mut ops)
         .into_result()
         .expect("a clean transient release");
     assert_eq!(
@@ -1757,7 +1861,7 @@ fn release_all_drops_the_token_salvaged_from_an_unusable_record_on_both_arms() {
     );
 
     let mut ops = RecordingPfOps::default();
-    let _ = release_all_with(StateFile::Absent, with_token("222"), &mut ops)
+    let _ = release_all_unlabelled(StateFile::Absent, with_token("222"), &mut ops)
         .into_result()
         .expect("a clean standing release");
     assert_eq!(
@@ -1774,7 +1878,7 @@ fn release_all_clears_both_covers_end_to_end_on_a_clean_run() {
     // stranded, nothing fails — asserted at the sequencer level (not just the
     // slow, real-firewall privileged test), pinning the full call sequence.
     let mut ops = RecordingPfOps::default();
-    let result = release_all_with(
+    let result = release_all_unlabelled(
         StateFile::Present(transient_state()),
         StateFile::Present(standing_state()),
         &mut ops,
@@ -1802,7 +1906,8 @@ fn release_all_reports_a_transient_clear_failure() {
         fail_clear_transient: true,
         ..Default::default()
     };
-    let result = release_all_with(StateFile::Present(transient_state()), StateFile::Absent, &mut ops).into_result();
+    let result =
+        release_all_unlabelled(StateFile::Present(transient_state()), StateFile::Absent, &mut ops).into_result();
     assert!(
         result.is_err(),
         "a record left over a restored host is the cover's error, not a success: {result:?}"
@@ -1815,7 +1920,8 @@ fn release_all_reports_a_standing_clear_failure() {
         fail_clear_standing: true,
         ..Default::default()
     };
-    let result = release_all_with(StateFile::Absent, StateFile::Present(standing_state()), &mut ops).into_result();
+    let result =
+        release_all_unlabelled(StateFile::Absent, StateFile::Present(standing_state()), &mut ops).into_result();
     assert!(
         result.is_err(),
         "a record left over a restored host is the cover's error, not a success: {result:?}"
@@ -1846,7 +1952,7 @@ fn release_all_logs_every_failed_token_drop_instead_of_discarding_it() {
             fail_drop_token: true,
             ..Default::default()
         };
-        let _ = release_all_with(
+        let _ = release_all_unlabelled(
             StateFile::Present(transient_state()),
             StateFile::Present(standing_state()),
             &mut ops,
@@ -1856,7 +1962,7 @@ fn release_all_logs_every_failed_token_drop_instead_of_discarding_it() {
             fail_drop_token: true,
             ..Default::default()
         };
-        let _ = release_all_with(
+        let _ = release_all_unlabelled(
             StateFile::Absent,
             StateFile::Present(lockdown_state::LockdownPfState {
                 main_snapshot_captured: false,
@@ -2128,7 +2234,7 @@ fn an_uncaptured_baseline_restores_the_default_ruleset() {
     st.main_snapshot_captured = false;
     st.main_snapshot = String::new();
     let mut ops = RecordingPfOps::default();
-    let _ = release_all_with(StateFile::Absent, StateFile::Present(st), &mut ops)
+    let _ = release_all_unlabelled(StateFile::Absent, StateFile::Present(st), &mut ops)
         .into_result()
         .unwrap();
 
@@ -2154,7 +2260,7 @@ fn an_empty_but_captured_baseline_still_restores_the_snapshot() {
     st.main_snapshot = String::new();
     assert!(st.main_snapshot_captured, "sample state is a captured baseline");
     let mut ops = RecordingPfOps::default();
-    let _ = release_all_with(StateFile::Absent, StateFile::Present(st), &mut ops)
+    let _ = release_all_unlabelled(StateFile::Absent, StateFile::Present(st), &mut ops)
         .into_result()
         .unwrap();
 

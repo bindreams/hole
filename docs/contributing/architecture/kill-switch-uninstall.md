@@ -226,13 +226,13 @@ next cutover, `bridge install` or the GUI's Repair resets it.
 
 - **The live-bridge refusal probes a known set of directories.** `unlock` probes the service's alone, so a bridge started
   by hand is not seen by it. For `release-covers`, a bridge given an explicit `--state-dir` outside `peer_state_dirs`, or running under a different account than the uninstaller (the MSI's actions run as SYSTEM), holds a
-  lock nothing here can see. On Windows the consequence is the desync the refusal exists to prevent: `release_all` sweeps by
-  GUID and deletes that bridge's machine-wide filters while its session runs (T14 in
+  lock nothing here can see. The consequence is the desync the refusal exists to prevent: `release_all` finds the standing
+  cover by GUID on Windows and by its pf label on macOS, and removes that bridge's cover while its session runs (T14 in
   [Transitions](kill-switch.md#transitions)). `release-covers` is hidden and uninstall-only for this reason.
-- **Uninstall proves it issued the deletes, not that no filter remains.** On macOS `release_all` reads its own state files,
-  so a cover engaged under a non-default `--state-dir` reads as absent against the fixed service directory and answers `Ok`
-  over a blocked host. The recorded `Target::Off` limits the damage, since a later start reconciles toward it, and pf does
-  not survive a reboot.
+- **Uninstall proves it issued the deletes, not that no filter remains.** On macOS `release_all`
+  finds the transient cover by its state file only, so one engaged under a non-default `--state-dir` reads as absent
+  against the fixed service directory and answers `Ok` over a blocked host. The recorded `Target::Off` limits the damage,
+  since a later start reconciles toward it, and pf does not survive a reboot.
 - **A stop that never returns is not covered.** The Windows stop wait has no bound, and neither does `ProxyManager`'s
   teardown, so against a hung stop the release never runs.
 - **A release that succeeds while the trailing bookkeeping fails** leaves a stale auto-connect candidate or a stale legacy
