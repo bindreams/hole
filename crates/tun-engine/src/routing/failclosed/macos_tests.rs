@@ -1726,7 +1726,7 @@ fn release_all_touches_nothing_when_both_state_files_are_absent() {
 /// What the escape owes its caller for each answer pf gives about Hole's label, with and without a record: the calls it
 /// makes, the answer Unblock and the other callers get, and whether the session's own guard still retries its delete
 /// (its stamp is current until a sweep released the cover).
-#[skuld::test]
+#[skuld::test(labels = [GLOBAL_NET_STATE])]
 fn release_all_lifts_a_labelled_cover_whatever_became_of_its_record() {
     struct Case {
         what: &'static str,
@@ -1804,7 +1804,7 @@ fn release_all_lifts_a_labelled_cover_whatever_became_of_its_record() {
 
 /// A lost record names no snapshot, so the restore is `/etc/pf.conf`; when that fails the host is still blocked, and
 /// the escape says so.
-#[skuld::test]
+#[skuld::test(labels = [GLOBAL_NET_STATE])]
 fn release_all_reports_a_labelled_cover_it_could_not_lift() {
     let mut ops = RecordingPfOps {
         fail_reload_default: true,
