@@ -174,7 +174,7 @@ state directory
   [crash recovery](../contributing/architecture/crash-recovery.md).
 
 Unblock Network
-  The last-resort tray action, shown while Hole is blocking traffic, for when disconnecting and connecting again do not
+  The last-resort tray action, shown while a block is in force, for when disconnecting and connecting again do not
   work. It lifts the {term}`kill switch`'s block and turns Lockdown off, but does not end a running connection. See
   [Restoring internet access](../getting-started/troubleshooting.md#restoring-internet-access).
 ```

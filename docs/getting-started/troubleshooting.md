@@ -73,19 +73,16 @@ Hole changes the computer's routes and DNS settings to send traffic through the 
 disconnects. If it is stopped in the middle, or the {term}`kill switch` is holding traffic back, the computer can be left
 without internet. Work down this list and stop when the internet is back. The first three steps need no terminal.
 
-1. **Disconnect.** If Hole is connected or connecting, click the power button, or choose **Disconnect** in the
-   {term}`tray` menu. While a connection is running, this also lifts the {term}`kill switch`'s block and leaves Lockdown
+1. **Disconnect.** If Hole is connected, click the power button, or choose **Disconnect** in the {term}`tray` menu. The power button also cancels a connection you started from the dashboard. While a connection is running, this also lifts the {term}`kill switch`'s block and leaves Lockdown
    on. If there is still no internet, connect again and then disconnect again. **Disconnect** is also the way out of a bad
    server: once disconnected, pick another one.
 
 1. **Unblock Network.** This is the last resort, for when Hole itself is so broken that disconnecting and connecting
    again do not work, and you have no internet to find out why. If the tray menu shows **Unblock Network (disconnects,
-   turns Lockdown off)**, choose it. The item is in the menu while a block is in force; if it is missing, go to the next
-   step.
+   turns Lockdown off)**, choose it. The item is in the menu while a block is in force. If it is missing or greyed out, or choosing it changes nothing, go to the next step.
 
    It removes the block and turns Lockdown off until you turn it on again. It also records that Hole should not be
-   connected, so **Restore last state** under [On system startup](settings.md#on-system-startup) does not connect at the
-   next start. It leaves these alone:
+   connected, so **Restore last state** under [On system startup](settings.md#on-system-startup) does not connect at the next start unless you connect again first. It leaves these alone:
 
    - a running connection, despite the menu label ([#1282](https://github.com/bindreams/hole/issues/1282));
      **Disconnect** ends it;

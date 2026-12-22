@@ -66,8 +66,7 @@ connect** lifts it. Hole does all four today. Open issues track the last three:
 [#1294](https://github.com/bindreams/hole/issues/1294).
 
 On macOS, a connection that restarts under the block has to look the server up again, and the block there lets through
-only TCP to the server's address. When the server is given by name the lookup can fail, the restart then fails, and the
-block stays until you choose **Unblock Network**.
+only TCP to the server's address. When the server is given by name the lookup can fail, the restart then fails, and the block stays until you untick **Lockdown** or choose **Unblock Network**.
 
 ``````{important}
 If you are left with a block that disconnecting and connecting again do not lift, choose **Unblock Network** in the
