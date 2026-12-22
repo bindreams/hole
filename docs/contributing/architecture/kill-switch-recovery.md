@@ -138,10 +138,18 @@ the unconditional cover release (`release_all_covers` and the free `release_all`
 
 ## Disclosed residuals
 
-- **A second bridge with an explicit `Off` still sweeps machine-wide.** The Windows lockdown GUIDs are compile-time
-  constants, and the presence probe ignores the state directory, so it answers "is *a* Hole cover present" and never "is
-  it mine". An adopted second bridge's own next connect can also replace the first one's permits. Both need a per-install
-  cover identity ([#878](https://github.com/bindreams/hole/issues/878)).
+- **A second bridge on the same machine can lift the first one's block.** Another elevated bridge with its own state
+  directory, such as a dev bridge beside an installed Hole, shares the cover with the first one: Windows uses
+  compile-time filter GUIDs, macOS uses one pf ruleset, and the presence probe answers "is *a* Hole cover present",
+  never "is it mine". So on both platforms, where [Transitions](kill-switch.md#transitions) has the second bridge
+  release a cover, it releases the first one's. It does so, for example, when it starts with its target `Off`, which a
+  new state directory has (T16), when it is disconnected while its session runs, whatever its own Lockdown setting (T7),
+  and when its proxy or plugin dies (T9). A lifted block stays lifted until the first bridge connects again with Lockdown
+  on: disconnect it, then connect. On Windows its tray reads `Lockdown: On (warning: not engaged)`. On macOS its tray
+  still reads `Lockdown: On`, because the first bridge's own record makes the presence `Recorded`. A connect in the
+  second bridge that installs a cover (T1) replaces the first one's permits, which leaves the first one's tunnel without
+  traffic. Telling the covers apart needs a per-install cover identity
+  ([#878](https://github.com/bindreams/hole/issues/878)).
 - **`Unset` over `Unreachable` adopts nothing.** The routes in are the Base Filtering Engine not running or an RPC
   failure. Unblock is still offered, because `Unreachable` counts as present. What is left unset is the claim: the
   Lockdown checkbox reads unchecked and `standing_cover_expected` answers no, so a connect before the next start installs
