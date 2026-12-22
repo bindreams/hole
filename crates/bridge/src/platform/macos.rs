@@ -160,25 +160,28 @@ fn launchctl_status(label: &str, args: &[&str]) -> std::io::Result<Option<i32>> 
 
 // Install/uninstall ===================================================================================================
 
-/// Where [`install_as`] writes the helper and the plist: folders only root can change, held open since the check.
+/// What [`install_as`] writes: the new binary, already read, and the helper's and the plist's places, in folders only
+/// root can change, held open since the check.
 pub struct InstallTarget {
+    binary: Vec<u8>,
     helper: OwnedFile,
     plist: OwnedFile,
 }
 
-/// The [`InstallTarget`], checked before a reinstall stops the installed bridge. The error for a folder someone other
-/// than root can change is an [`UnsafeFolders`](crate::unsafe_folders::UnsafeFolders).
-pub fn open_install_target() -> std::io::Result<InstallTarget> {
-    ServiceFiles::system().open_target()
+/// The [`InstallTarget`] for `source_binary`, made before a reinstall stops the installed bridge. The error for a
+/// folder someone other than root can change is an [`UnsafeFolders`](crate::unsafe_folders::UnsafeFolders), and comes
+/// before any about `source_binary`.
+pub fn open_install_target(source_binary: &Path) -> std::io::Result<InstallTarget> {
+    ServiceFiles::system().open_target(source_binary)
 }
 
 /// Install the bridge: write the helper and its plist to `target` as root, then register with launchd.
-pub fn install_as(source_binary: &Path, start: InstallStart, target: InstallTarget) -> std::io::Result<()> {
+pub fn install_as(start: InstallStart, target: InstallTarget) -> std::io::Result<()> {
     match start {
         InstallStart::Automatic => {}
         InstallStart::LeaveDisabled => unreachable!("only the Windows bridge reports a disabled service"),
     }
-    write_service_files(&ServiceFiles::system(), &target, source_binary)?;
+    write_service_files(&ServiceFiles::system(), &target)?;
 
     // Use modern launchctl bootstrap (replaces deprecated `load -w`)
     run_launchctl("bootstrap", &["bootstrap", "system", PLIST_PATH])?;
@@ -209,25 +212,20 @@ impl ServiceFiles {
         }
     }
 
-    pub(crate) fn open_target(&self) -> std::io::Result<InstallTarget> {
+    /// The source is in the installing person's app, so only its bytes are taken ([`read_vouched_file`]), and
+    /// [`write_service_files`] writes them to a fresh file: its owner and extended attributes never reach what root
+    /// runs.
+    pub(crate) fn open_target(&self, source_binary: &Path) -> std::io::Result<InstallTarget> {
         let [helper, plist] = OwnedFile::open([&self.helper, &self.plist], self.owner)?;
-        Ok(InstallTarget { helper, plist })
+        let binary = read_vouched_file(source_binary)?;
+        Ok(InstallTarget { binary, helper, plist })
     }
 }
 
 /// Writes the helper and the plist to `target` ([`ServiceFiles::open_target`]) as new files given to `files.owner`
 /// before they take their names, and makes the folders the service writes in that are missing. One that is there is left
 /// as it is.
-///
-/// The source is in the installing person's app, so only its bytes are taken ([`read_vouched_file`]) and written to a
-/// fresh file; its owner and extended attributes never reach what root runs.
-pub(crate) fn write_service_files(
-    files: &ServiceFiles,
-    target: &InstallTarget,
-    source_binary: &Path,
-) -> std::io::Result<()> {
-    let binary = read_vouched_file(source_binary)?;
-
+pub(crate) fn write_service_files(files: &ServiceFiles, target: &InstallTarget) -> std::io::Result<()> {
     for dir in &files.dirs {
         std::fs::create_dir_all(dir)?;
     }
@@ -237,7 +235,7 @@ pub(crate) fn write_service_files(
         .to_str()
         .expect("the helper path is UTF-8: a constant outside tests");
     let plist = generate_plist(helper_path);
-    target.helper.write(&binary, 0o755)?;
+    target.helper.write(&target.binary, 0o755)?;
     target.plist.write(plist.as_bytes(), 0o644)
 }
 

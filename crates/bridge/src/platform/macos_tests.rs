@@ -578,7 +578,7 @@ mod service_files {
 
     /// What `install_as` does before it registers the job.
     fn install_files(files: &ServiceFiles, source: &Path) -> std::io::Result<()> {
-        write_service_files(files, &files.open_target()?, source)
+        write_service_files(files, &files.open_target(source)?)
     }
 
     fn mode(path: &Path) -> u32 {
@@ -623,21 +623,45 @@ mod service_files {
         assert_eq!(mode(&files.helper), 0o755);
     }
 
+    /// The bridge being replaced is stopped between the two, so nothing may be left to read after the first.
     #[skuld::test]
-    fn a_source_that_is_a_link_is_not_read() {
+    fn the_helper_is_written_from_the_bytes_read_when_the_target_was_opened() {
         let tmp = tempfile::tempdir().unwrap();
-        let secret = tmp.path().join("secret");
+        let source = app_with_binary(&tmp.path().join("Applications"));
+        let files = files_in(&tmp.path().join("system"), me());
+        let target = files.open_target(&source).unwrap();
+        fs::remove_file(&source).unwrap();
+
+        write_service_files(&files, &target).unwrap();
+
+        assert_eq!(fs::read(&files.helper).unwrap(), SOURCE_BYTES);
+    }
+
+    /// A link at the source's name, in `root`'s apps folder, to a file that is not the app's.
+    fn linked_source(root: &Path) -> PathBuf {
+        let secret = root.join("secret");
         fs::write(&secret, b"not the person's to read").unwrap();
-        let apps = tmp.path().join("Applications");
+        let apps = root.join("Applications");
         fs::create_dir_all(&apps).unwrap();
         let source = apps.join("hole");
         std::os::unix::fs::symlink(&secret, &source).unwrap();
+        source
+    }
+
+    #[skuld::test]
+    fn a_source_that_is_a_link_is_refused_when_the_target_is_opened() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = linked_source(tmp.path());
         let files = files_in(&tmp.path().join("system"), me());
 
-        let err = install_files(&files, &source).unwrap_err();
+        let err = files.open_target(&source).err().expect("the source is refused");
 
         assert!(util::dir::Refusal::from_error(&err).is_some(), "{err:?}");
         assert!(!files.helper.exists(), "a helper was written");
+        assert!(!files.plist.exists(), "a plist was written");
+        for dir in &files.dirs {
+            assert!(!dir.exists(), "{dir:?} was made");
+        }
     }
 
     #[skuld::test]
@@ -650,7 +674,10 @@ mod service_files {
             fs::set_permissions(folder, fs::Permissions::from_mode(0o777)).unwrap();
         }
 
-        let err = files.open_target().err().expect("the folders are refused");
+        // A source that would be refused too: the folders are reported first.
+        let source = linked_source(&tmp.path().join("source"));
+
+        let err = files.open_target(&source).err().expect("the folders are refused");
 
         let refusal = util::error::find::<crate::unsafe_folders::UnsafeFolders>(&err).unwrap();
         let refused: Vec<&Path> = refusal.0.iter().map(|folder| folder.path.as_path()).collect();

@@ -504,7 +504,7 @@ pub fn install_bridge(repair_user_data_dir: Option<&Path>) -> Result<(), Box<dyn
     install_bridge_with(
         hole_bridge::platform::os::hold_start_type,
         hole_bridge::platform::os::disabled_by,
-        hole_bridge::platform::os::open_install_target,
+        || hole_bridge::platform::os::open_install_target(&binary_path),
         hole_bridge::platform::os::is_installed,
         || {
             hole_bridge::platform::os::ensure_stopped()?;
@@ -515,7 +515,7 @@ pub fn install_bridge(repair_user_data_dir: Option<&Path>) -> Result<(), Box<dyn
             Ok(())
         },
         |start, target| {
-            hole_bridge::platform::os::install_as(&binary_path, start, target)?;
+            hole_bridge::platform::os::install_as(start, target)?;
             Ok(())
         },
         hole_bridge::platform::os::repair_interrupted_change,
@@ -548,9 +548,9 @@ pub fn install_bridge(repair_user_data_dir: Option<&Path>) -> Result<(), Box<dyn
 /// that cannot be taken fails the install before anything changes.
 ///
 /// **The install target is opened before the installed bridge is stopped**, and
-/// `register` writes to what `open_target` opened. A target it refuses (on macOS
-/// a system folder others can change) fails the install with the installed
-/// bridge untouched and running.
+/// `register` installs what `open_target` returned. A refusal there (on macOS a
+/// system folder others can change, or a new binary that will not be read) fails
+/// the install with the installed bridge untouched and running.
 ///
 /// **The repair follows the registration.** A record an interrupted uninstall
 /// left is cleared by the stop's restore, or, if the stop fails, dies with the

@@ -96,8 +96,9 @@ can change. They are the system's, so Hole never changes their owner, mode or ac
   refuses the folder; a deny entry does not. An access list that cannot be read is an error. A missing folder is made,
   root's at mode 0755.
 - **Every cause in every folder is reported at once**, each with its command (`Cause::remedy`).
-- **A reinstall checks before it stops the installed bridge** (`open_install_target`), so a refusal leaves it running. The
-  install then writes through the handles the check opened.
+- **A reinstall checks the folders and reads the new binary before it stops the installed bridge**
+  (`open_install_target`), so a refusal of either leaves it running. The install then writes those bytes through the
+  handles the check opened.
 - **An update's refusal** reaches the app as the same text, the one update error that names a path
   (`extraction_failure`, {src}`crates/bridge/src/ipc.rs`).
 - **A removal checks none of this** (`remove_owned_file`): an uninstall finishes whoever owns the folder.
