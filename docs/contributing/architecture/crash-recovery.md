@@ -30,21 +30,21 @@ path's steps and before the crash-marker sweep on the foreground path.
 The state directory is described in [the architecture overview](overview.md). Its default is `default_state_dir` in
 {src}`crates/common/src/paths.rs`; the service uses a system location.
 
-| Record                                                                       | Holds                                                              | The replay                                                                                                           | Gone when                     |
-| ---------------------------------------------------------------------------- | ------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------- | ----------------------------- |
-| `bridge-routes.json`                                                         | The routes this run installed, and the identity they went in under | `routing::recover_routes` deletes the routes in `installed`, and nothing else: [route ownership](route-ownership.md) | Every route is confirmed gone |
-| `bridge-plugins.json`                                                        | The identity of each running plugin process                        | `plugin_recovery::reap_recorded_plugins` kills each by exact identity                                                | Every record is accounted for |
-| `bridge-dns.json`                                                            | What an older build's crashed run changed on an adapter            | `dns::recovery::recover_dns_config`, described below                                                                 | Always evaluated once         |
-| The cover's records                                                          | Intent, pf state, the boot-time witness                            | [Recovery, adoption and the cover lock](kill-switch-recovery.md#what-a-startup-measures-and-reads)                   | Per that page                 |
-| ETW sessions (Windows; no file)                                              | The `hole-bridge-etw-<pid>` trace session                          | `etw_sweep::sweep_sessions_with_prefix`, run when the bridge starts its ETW consumer                                 | Always                        |
-| `HoleDisabledByHole` (Windows; a registry value under the service's own key) | That an uninstall's Disabled start type is in force                | [The Disabled service and its record](kill-switch-uninstall.md#the-disabled-service-and-its-record)                  | The service's key goes        |
+| Record                                                                       | Holds                                                              | The replay                                                                                                                                    | Gone when                                         |
+| ---------------------------------------------------------------------------- | ------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------- |
+| `bridge-routes.json`                                                         | The routes this run installed, and the identity they went in under | `routing::recover_routes` deletes the routes in `installed` that still need a delete, and nothing else: [route ownership](route-ownership.md) | Every route that needs a delete is confirmed gone |
+| `bridge-plugins.json`                                                        | The identity of each running plugin process                        | `plugin_recovery::reap_recorded_plugins` kills each by exact identity                                                                         | Every record is accounted for                     |
+| `bridge-dns.json`                                                            | What an older build's crashed run changed on an adapter            | `dns::recovery::recover_dns_config`, described below                                                                                          | Always evaluated once                             |
+| The cover's records                                                          | Intent, pf state, the boot-time witness                            | [Recovery, adoption and the cover lock](kill-switch-recovery.md#what-a-startup-measures-and-reads)                                            | Per that page                                     |
+| ETW sessions (Windows; no file)                                              | The `hole-bridge-etw-<pid>` trace session                          | `etw_sweep::sweep_sessions_with_prefix`, run when the bridge starts its ETW consumer                                                          | Always                                            |
+| `HoleDisabledByHole` (Windows; a registry value under the service's own key) | That an uninstall's Disabled start type is in force                | [The Disabled service and its record](kill-switch-uninstall.md#the-disabled-service-and-its-record)                                           | The service's key goes                            |
 
 ### Routes
 
 Route recovery is driven by the record and by nothing else. A bridge that finds no `bridge-routes.json` deletes no route:
 a bridge that unconditionally deleted the split routes on start would tear down those of another bridge running at the
 same time. The checkpointing that keeps the record accurate, and what recovery does with a group it cannot clear, are in
-[route ownership](route-ownership.md#checkpointing).
+[route ownership](route-ownership.md#updates-to-the-route-record).
 
 ### Plugins
 
@@ -103,4 +103,4 @@ adoption](kill-switch-recovery.md).
 
 When in-bridge recovery cannot run, {src}`scripts/network-reset.py` does an equivalent clean-up from outside. It reads both
 DNS record names, so the escape survives the rename above. It does not honour the route record: see [route
-ownership](route-ownership.md#the-escape).
+ownership](route-ownership.md#deleting-routes-with-the-network-reset-script).

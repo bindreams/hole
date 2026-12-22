@@ -282,6 +282,7 @@ impl Routing for MockRouting {
                 NextHop::Via(_) => route_state::RouteForm::Via,
                 NextHop::OnLink => route_state::RouteForm::OnLink,
             },
+            tun_descriptor: route_state::TunDescriptor::MaybeInherited,
             installed: routing::planned_routes(server_ip),
             stale: Vec::new(),
         };

@@ -79,7 +79,7 @@ sub-ranges, when it has an IPv6 address (`BuildAutoRouteRanges` and `setRoutes` 
 ### Connect and stop times on macOS
 
 A macOS install runs 25 route commands, the bypass and 24 splits, where Windows runs five, and the record is rewritten
-around each ([checkpointing](route-ownership.md#checkpointing)). In December 2026, on GitHub's macOS runners,
+around each ([updates to the route record](route-ownership.md#updates-to-the-route-record)). In December 2026, on GitHub's macOS runners,
 `e2e_full_tunnel_bypass_rule_reaches_an_internet_address`
 ({src}`crates/bridge/src/proxy_manager_bypass_rule_e2e_tests.rs`) measured the time from sending `Start` and `Stop` to
 the bridge's answer, one run each:
@@ -124,7 +124,7 @@ That is the second half of the guarantee: the cleanup path has no way to stop ea
 The runner reports a command as confirmed when the route's state is now what the phase wanted: *it went in* for the fatal
 phase, *it is gone* for every best-effort phase. The two questions are separate functions (`route_command_installed` and
 `route_confirmed_absent`), and they read different evidence per platform. The evidence, and why a best-effort delete that
-fails stays recorded, is under [what counts as gone](route-ownership.md#what-counts-as-gone).
+fails stays recorded, is under [confirming that a route was deleted](route-ownership.md#confirming-that-a-route-was-deleted).
 
 ## Fatality is per command
 
@@ -153,11 +153,11 @@ things and nothing else; its doc comment is the source of truth.
 1. It issues no further setup commands.
 1. It deletes the split routes that the per-command checkpointing confirmed installed, never the planned set. The bypass
    stays for the session to release after its proxy: see
-   [the bypass goes in first and comes out last](route-ownership.md#the-bypass-goes-in-first-and-comes-out-last).
+   [order of adding and deleting routes](route-ownership.md#order-of-adding-and-deleting-routes).
 1. It clears the persisted record only once nothing is left unconfirmed, and while the bypass is in, leaves the record to
    the bypass's guard. A command whose fate is unknown stays recorded for the next start to retry. That includes a
    command that could not be spawned, even though it certainly did not run: see
-   [checkpointing](route-ownership.md#checkpointing).
+   [updates to the route record](route-ownership.md#updates-to-the-route-record).
 1. It returns `Err(InstallFailure)`, carrying `RoutingError::RouteSetup` and the bypass's guard if the bypass went in. No
    split guard is built, so no caller can report the tunnel up.
 

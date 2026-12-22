@@ -55,7 +55,7 @@ The field order of `Session` is the release order.
 
 1. `dns`: the resolver steering, undone first so queries still in flight leave by the restored path.
 1. `splits`: the split routes, removed by RAII while the TUN device they name is still open ([route
-   ownership](route-ownership.md#why-only-the-record-can-say-ours)). A connection that uses the TUN's address cannot
+   ownership](route-ownership.md#order-of-adding-and-deleting-routes)). A connection that uses the TUN's address cannot
    then leave by another interface: Windows sends strong-host by default, and macOS limits the route lookup to the
    interface that owns the source address, finds no route there, and fails the send.
 1. `dispatcher`: closes the TUN device and cancels the connection handlers.
@@ -63,7 +63,7 @@ The field order of `Session` is the release order.
 1. `proxy`: the Shadowsocks client, stopped with `stop().await`.
 1. `bypass`: the server's host route, removed once the proxy dials the server no more, so a split that outlived its
    delete cannot carry the proxy's connections back into the TUN ([route
-   ownership](route-ownership.md#the-bypass-goes-in-first-and-comes-out-last)).
+   ownership](route-ownership.md#order-of-adding-and-deleting-routes)).
 1. `lockdown`: the [standing kill-switch cover](kill-switch.md). `Session::teardown` does not release it: it hands the
    cover back still in force, after the routes are gone, and the caller releases it or lets go of it, so the cover's
    persistent filters can outlive the routes.
