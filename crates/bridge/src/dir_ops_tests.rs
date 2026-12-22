@@ -94,7 +94,7 @@ fn a_folder_others_can_change_is_refused_and_left_as_it_is_whether_the_systems_o
         (0o777, None, Cause::Mode { mode: 0o777 }),
         (0o755, Some("everyone allow add_file,delete_child"), Cause::AccessList),
     ] {
-        for kind in [FolderKind::System, FolderKind::Own { at_link: false }] {
+        for kind in [FolderKind::System, FolderKind::Own] {
             let tmp = tempfile::tempdir().unwrap();
             let folder = tmp.path().join("folder");
             fs::create_dir(&folder).unwrap();
@@ -107,7 +107,7 @@ fn a_folder_others_can_change_is_refused_and_left_as_it_is_whether_the_systems_o
 
             let refusal = refused(match kind {
                 FolderKind::System => OwnedFile::open([&folder.join(NAME)], &[], me()),
-                FolderKind::Own { .. } => open_with_own(tmp.path(), &folder),
+                FolderKind::Own => open_with_own(tmp.path(), &folder),
             });
 
             let expected = UnsafeFolder {
@@ -128,11 +128,11 @@ fn open_with_db_and_state(root: &Path, db: &Path) -> io::Result<[OwnedFile; 1]> 
     OwnedFile::open([&system.join(NAME)], &own, me())
 }
 
-fn own_refused(path: PathBuf, at_link: bool) -> UnsafeFolder {
+fn own_refused(path: PathBuf, cause: Cause) -> UnsafeFolder {
     UnsafeFolder {
         path,
-        kind: FolderKind::Own { at_link },
-        causes: vec![Cause::Mode { mode: 0o777 }],
+        kind: FolderKind::Own,
+        causes: vec![cause],
     }
 }
 
@@ -143,19 +143,18 @@ fn open_to_all(path: &Path) {
 }
 
 #[skuld::test]
-fn a_refused_folder_of_holes_and_the_refused_one_in_it_are_both_reported_and_left_as_they_are() {
+fn nothing_below_a_refused_folder_of_holes_is_looked_at() {
     let tmp = tempfile::tempdir().unwrap();
     let db = tmp.path().join("db");
     let state = db.join("state");
     open_to_all(&db);
     open_to_all(&state);
-    let before = [as_found(&db), as_found(&state)];
+    let before = as_found(&state);
 
     let refusal = refused(open_with_db_and_state(tmp.path(), &db));
 
-    let expected = [own_refused(db.clone(), false), own_refused(state.clone(), false)];
-    assert_eq!(refusal.0, expected);
-    assert_eq!([as_found(&db), as_found(&state)], before);
+    assert_eq!(refusal.0, [own_refused(db, Cause::Mode { mode: 0o777 })]);
+    assert_eq!(as_found(&state), before);
 }
 
 #[skuld::test]
@@ -166,23 +165,53 @@ fn nothing_is_made_in_a_refused_folder_of_holes() {
 
     let refusal = refused(open_with_db_and_state(tmp.path(), &db));
 
-    assert_eq!(refusal.0, [own_refused(db.clone(), false)]);
+    assert_eq!(refusal.0, [own_refused(db.clone(), Cause::Mode { mode: 0o777 })]);
     assert!(names(&db).is_empty(), "{:?}", names(&db));
 }
 
+/// A link the walk would refuse, to a folder of root's, does not take the place of the refused folder's commands.
 #[skuld::test]
-fn a_refused_folder_of_holes_reached_by_a_link_is_said_to_be_one() {
+fn a_link_to_a_folder_of_roots_in_a_refused_folder_leaves_that_folders_commands_to_be_given() {
     let tmp = tempfile::tempdir().unwrap();
     let db = tmp.path().join("db");
     open_to_all(&db);
-    let target = tmp.path().join("target");
-    open_to_all(&target);
-    std::os::unix::fs::symlink(&target, db.join("state")).unwrap();
+    // Root's folder, on every Mac.
+    let target = Path::new("/private/etc");
+    util::dir::testing::plant_link(target, &db.join("state"));
+    let mode_before = fs::metadata(target).unwrap().mode();
 
     let refusal = refused(open_with_db_and_state(tmp.path(), &db));
 
-    let expected = [own_refused(db.clone(), false), own_refused(db.join("state"), true)];
-    assert_eq!(refusal.0, expected);
+    assert_eq!(refusal.0, [own_refused(db.clone(), Cause::Mode { mode: 0o777 })]);
+    assert!(refusal.instructions().contains("\nsudo "), "{}", refusal.instructions());
+    assert_eq!(fs::metadata(target).unwrap().mode(), mode_before);
+}
+
+/// The walk follows such a link to its maker's own folder; here it is refused wherever it leads.
+#[skuld::test]
+fn a_link_someone_else_made_where_holes_own_folder_goes_is_refused_by_name() {
+    for to_their_own in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = if to_their_own {
+            let theirs = tmp.path().join("theirs");
+            util::dir::testing::user_dir(&theirs);
+            theirs
+        } else {
+            PathBuf::from("/private/etc")
+        };
+        let link = tmp.path().join("state");
+        util::dir::testing::plant_link(&target, &link);
+        let maker = fs::symlink_metadata(&link).unwrap().uid();
+        let mode_before = fs::metadata(&target).unwrap().mode();
+
+        // Neither root nor the expected owner made the link.
+        let refusal = refused(OwnedFile::open([], &[(link.clone(), 0o700)], (maker + 1, me().1)));
+
+        assert_eq!(refusal.0, [own_refused(link.clone(), Cause::Link { uid: maker })]);
+        let named = format!("{} is a link made by someone other than root", link.display());
+        assert!(refusal.instructions().contains(&named), "{}", refusal.instructions());
+        assert_eq!(fs::metadata(&target).unwrap().mode(), mode_before, "{target:?}");
+    }
 }
 
 #[skuld::test]

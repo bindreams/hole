@@ -300,6 +300,13 @@ impl Dir {
         platform::ids_of(&self.file, name)
     }
 
+    /// The uid that owns the link `name` is right now, or `None` if `name` is no link.
+    #[cfg(unix)]
+    pub fn link_owner(&self, name: &OsStr) -> io::Result<Option<u32>> {
+        single_component(name)?;
+        platform::link_owner(&self.file, name)
+    }
+
     /// What `name` is right now, or `None` if there is nothing.
     pub fn kind_of(&self, name: &OsStr) -> io::Result<Option<EntryKind>> {
         single_component(name)?;

@@ -84,6 +84,9 @@ For a folder Hole keeps its logs or state in, each command starts with `sudo fin
 everything in it except links. The system becomes the owner of all of it, even if only the permissions or the access
 list were wrong.
 
+If the message says that something is a link made by someone other than root, delete that link, not the folder it leads
+to, then try again.
+
 ## Restoring internet access
 
 Hole changes the computer's routes and DNS settings to send traffic through the tunnel, and it puts them back when it

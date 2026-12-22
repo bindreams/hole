@@ -11,9 +11,6 @@ fn access(uid: u32, mode: u32, list_lets_others_change: bool) -> FolderAccess {
     }
 }
 
-const OWN: FolderKind = FolderKind::Own { at_link: false };
-const LINKED: FolderKind = FolderKind::Own { at_link: true };
-
 fn unsafe_folder(path: &str, kind: FolderKind, causes: &[Cause]) -> UnsafeFolder {
     UnsafeFolder {
         path: PathBuf::from(path),
@@ -25,16 +22,6 @@ fn unsafe_folder(path: &str, kind: FolderKind, causes: &[Cause]) -> UnsafeFolder
 /// The command that makes `change` to everything in `folder` but the links in it.
 fn in_all_of(folder: &str, change: &str) -> String {
     format!("sudo find -H '{folder}' ! -type l -exec {change} {{}} +")
-}
-
-/// The lines of the instructions that are commands.
-fn commands(folders: Vec<UnsafeFolder>) -> Vec<String> {
-    UnsafeFolders(folders)
-        .instructions()
-        .lines()
-        .filter(|line| line.starts_with("sudo "))
-        .map(str::to_string)
-        .collect()
 }
 
 #[skuld::test]
@@ -67,7 +54,7 @@ fn each_cause_of_a_system_folder_has_the_command_that_removes_it_from_the_folder
         (Cause::AccessList, "sudo chmod -N '/Library/A B'"),
     ] {
         let folder = unsafe_folder("/Library/A B", FolderKind::System, &[cause]);
-        assert_eq!(folder.remedies(None), [command], "{cause:?}");
+        assert_eq!(folder.remedies(), [command], "{cause:?}");
     }
 }
 
@@ -83,66 +70,42 @@ fn each_cause_of_holes_own_folder_has_the_commands_for_everything_in_it() {
         ),
         (Cause::AccessList, vec![own("chown root:wheel"), own("chmod -N")]),
     ] {
-        for kind in [OWN, LINKED] {
-            let folder = unsafe_folder("/var/A B", kind, &[cause]);
-            assert_eq!(folder.remedies(None), expected, "{cause:?} {kind:?}");
-        }
+        let folder = unsafe_folder("/var/A B", FolderKind::Own, &[cause]);
+        assert_eq!(folder.remedies(), expected, "{cause:?}");
     }
 }
 
 #[skuld::test]
-fn the_instructions_print_no_command_twice_for_a_folder_inside_another() {
-    let parent = unsafe_folder("/var/db/hole", OWN, &[Cause::Mode { mode: 0o777 }]);
-    let child = unsafe_folder(
+fn the_instructions_for_a_link_name_it_and_print_no_command() {
+    let refusal = UnsafeFolders(vec![unsafe_folder(
         "/var/db/hole/state",
-        OWN,
-        &[
-            Cause::Owner { uid: SOMEONE },
-            Cause::Mode { mode: 0o777 },
-            Cause::AccessList,
-        ],
-    );
+        FolderKind::Own,
+        &[Cause::Link { uid: SOMEONE }],
+    )]);
 
     assert_eq!(
-        commands(vec![parent, child]),
-        [
-            in_all_of("/var/db/hole", "chown root:wheel"),
-            in_all_of("/var/db/hole", "chmod go-w"),
-            in_all_of("/var/db/hole/state", "chmod -N"),
-        ]
-    );
-}
-
-/// The command for the folder above stops at the link.
-#[skuld::test]
-fn the_instructions_keep_every_command_for_a_folder_reached_by_a_link() {
-    let parent = unsafe_folder("/var/db/hole", OWN, &[Cause::Mode { mode: 0o777 }]);
-    let child = unsafe_folder("/var/db/hole/state", LINKED, &[Cause::Mode { mode: 0o777 }]);
-
-    assert_eq!(
-        commands(vec![parent, child]),
-        [
-            in_all_of("/var/db/hole", "chown root:wheel"),
-            in_all_of("/var/db/hole", "chmod go-w"),
-            in_all_of("/var/db/hole/state", "chown root:wheel"),
-            in_all_of("/var/db/hole/state", "chmod go-w"),
-        ]
+        refusal.instructions(),
+        "Hole does not put its service where someone other than root can change it, and /var/db/hole/state is a link \
+         made by someone other than root. Remove each such link, then try again."
     );
 }
 
 #[skuld::test]
-fn the_instructions_keep_the_commands_of_each_folder_side_by_side() {
-    let log = unsafe_folder("/var/log/hole", OWN, &[Cause::AccessList]);
-    let db = unsafe_folder("/var/db/hole", OWN, &[Cause::AccessList]);
+fn the_instructions_for_a_folder_and_a_link_give_both() {
+    let refusal = UnsafeFolders(vec![
+        unsafe_folder("/var/log/hole", FolderKind::Own, &[Cause::AccessList]),
+        unsafe_folder("/var/db/hole", FolderKind::Own, &[Cause::Link { uid: SOMEONE }]),
+    ]);
 
     assert_eq!(
-        commands(vec![log, db]),
-        [
+        refusal.instructions(),
+        format!(
+            "Hole does not put its service where someone other than root can change it, and someone can change \
+             /var/log/hole, and /var/db/hole is a link made by someone other than root. Remove each such link, run this \
+             in Terminal, then try again:\n\n{}\n{}",
             in_all_of("/var/log/hole", "chown root:wheel"),
             in_all_of("/var/log/hole", "chmod -N"),
-            in_all_of("/var/db/hole", "chown root:wheel"),
-            in_all_of("/var/db/hole", "chmod -N"),
-        ]
+        )
     );
 }
 

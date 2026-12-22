@@ -101,11 +101,13 @@ can change. They are the system's, so Hole never changes their owner, mode or ac
 - **An update's refusal** reaches the app as the same text, the one update error that names a path
   (`extraction_failure`, {src}`crates/bridge/src/ipc.rs`).
 - **Hole's own log and state folders get the same check**, once no system folder is refused: while one is, they are
-  neither made nor looked at. Hole changes and makes nothing in a refused one.
+  neither made nor looked at. Hole changes nothing in a refused folder, and below one it looks at, opens and makes nothing
+  of its own, since whoever can change a folder decides what is in it. What else is wrong there is reported on a later run.
 - **The commands for Hole's own folders reach everything in them** (`FolderKind`) and always make root the owner, because
-  a file another account owns is not read in root's folder. They leave links alone: the walk follows a link root owns. A
-  folder that is itself a link is followed, and keeps its own commands when the folder above it is refused too. Commands
-  for a system folder change the folder alone.
+  a file another account owns is not read in root's folder. They leave links alone: the walk follows a link root owns.
+  Commands for a system folder change the folder alone.
+- **A link someone other than root made where one of Hole's own folders goes is refused by name** (`Cause::Link`), wherever
+  it leads, with no command. A link root made is followed.
 - **A removal checks none of this** (`remove_owned_file`): an uninstall finishes whoever owns the folder.
 
 ## Reading a file the user might have planted

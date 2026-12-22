@@ -1,7 +1,8 @@
 //! Folders root's service relies on that Hole refuses because someone other than root can change them, and the commands
 //! that fix them. Hole changes nothing in a refused folder: the person runs the commands. For a system folder they change
 //! the folder alone, since much in it is not Hole's. For one of Hole's own they change the folder and everything in it
-//! but links, and always give it all to root.
+//! but links, and always give it all to root. A link someone other than root made where one of Hole's own folders goes
+//! is named, with no command.
 
 use std::path::PathBuf;
 
@@ -17,15 +18,20 @@ pub enum Cause {
     Mode { mode: u32 },
     #[error("its access list lets others change it")]
     AccessList,
+    /// A link someone other than root made, where one of Hole's own folders goes.
+    #[error("it is a link made by uid {uid}, not by root")]
+    Link { uid: u32 },
 }
 
 impl Cause {
-    /// The command, with its arguments but no path, that removes this cause.
-    fn change(self) -> &'static str {
+    /// The command, with its arguments but no path, that removes this cause. A link has none: removing it is left to
+    /// the person.
+    fn change(self) -> Option<&'static str> {
         match self {
-            Cause::Owner { .. } => GIVE_TO_ROOT,
-            Cause::Mode { .. } => "chmod go-w",
-            Cause::AccessList => "chmod -N",
+            Cause::Owner { .. } => Some(GIVE_TO_ROOT),
+            Cause::Mode { .. } => Some("chmod go-w"),
+            Cause::AccessList => Some("chmod -N"),
+            Cause::Link { .. } => None,
         }
     }
 }
@@ -62,20 +68,22 @@ impl FolderAccess {
 pub enum FolderKind {
     /// The system's: much in it is not Hole's.
     System,
-    /// Hole's, with all that is in it. `at_link` if its name is a link, where a command for the folder above stops.
-    Own { at_link: bool },
+    /// Hole's, with all that is in it.
+    Own,
 }
 
 impl FolderKind {
     /// What fixes a folder of this kind that has `causes`, in order.
     fn changes(self, causes: &[Cause]) -> Vec<&'static str> {
-        let of_causes = causes.iter().map(|cause| cause.change());
+        let of_causes: Vec<_> = causes.iter().filter_map(|cause| cause.change()).collect();
         match self {
-            FolderKind::System => of_causes.collect(),
+            FolderKind::System => of_causes,
+            // A link: no command at all.
+            FolderKind::Own if of_causes.is_empty() => of_causes,
             // Whatever is wrong with the folder, another account's files may be in it, and in root's folder they are
             // not read (`util::dir`).
-            FolderKind::Own { .. } => std::iter::once(GIVE_TO_ROOT)
-                .chain(of_causes.filter(|change| *change != GIVE_TO_ROOT))
+            FolderKind::Own => std::iter::once(GIVE_TO_ROOT)
+                .chain(of_causes.into_iter().filter(|change| *change != GIVE_TO_ROOT))
                 .collect(),
         }
     }
@@ -87,12 +95,12 @@ impl FolderKind {
     fn command(self, change: &str, folder: &str) -> String {
         match self {
             FolderKind::System => format!("sudo {change} {folder}"),
-            FolderKind::Own { .. } => format!("sudo find -H {folder} ! -type l -exec {change} {{}} +"),
+            FolderKind::Own => format!("sudo find -H {folder} ! -type l -exec {change} {{}} +"),
         }
     }
 }
 
-/// A folder someone other than root can change.
+/// A folder someone other than root can change, or a link such an account made where one of Hole's own folders goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnsafeFolder {
     pub path: PathBuf,
@@ -102,24 +110,15 @@ pub struct UnsafeFolder {
 }
 
 impl UnsafeFolder {
-    fn changes(&self) -> Vec<&'static str> {
-        self.kind.changes(&self.causes)
+    fn is_link(&self) -> bool {
+        self.causes.iter().any(|cause| matches!(cause, Cause::Link { .. }))
     }
 
-    /// Whether the commands for this folder change `below` too.
-    fn covers(&self, below: &UnsafeFolder) -> bool {
-        matches!(self.kind, FolderKind::Own { .. })
-            && below.kind == (FolderKind::Own { at_link: false })
-            && below.path.parent() == Some(self.path.as_path())
-    }
-
-    /// The commands for this folder, without those that `above`, a folder that covers it, has.
-    fn remedies(&self, above: Option<&UnsafeFolder>) -> Vec<String> {
-        let made = above.map(UnsafeFolder::changes).unwrap_or_default();
+    fn remedies(&self) -> Vec<String> {
         let folder = util::shell::quote(&self.path.to_string_lossy());
-        self.changes()
+        self.kind
+            .changes(&self.causes)
             .into_iter()
-            .filter(|change| !made.contains(change))
             .map(|change| self.kind.command(change, &folder))
             .collect()
     }
@@ -142,19 +141,28 @@ fn describe(folders: &[UnsafeFolder]) -> String {
 }
 
 impl UnsafeFolders {
-    /// What to tell the person: the folders, and every command that fixes them.
+    /// What to tell the person: the folders, every command that fixes them, and the links to remove.
     pub fn instructions(&self) -> String {
-        let folders: Vec<String> = self.0.iter().map(|folder| folder.path.display().to_string()).collect();
-        let commands: Vec<String> = self
-            .0
-            .iter()
-            .flat_map(|folder| folder.remedies(self.0.iter().find(|above| above.covers(folder))))
-            .collect();
+        let (links, folders): (Vec<_>, Vec<_>) = self.0.iter().partition(|folder| folder.is_link());
+        let mut found = Vec::new();
+        if !folders.is_empty() {
+            let paths: Vec<String> = folders.iter().map(|folder| folder.path.display().to_string()).collect();
+            found.push(format!("someone can change {}", paths.join(" and ")));
+        }
+        found.extend(links.iter().map(|link| {
+            let path = link.path.display();
+            format!("{path} is a link made by someone other than root")
+        }));
+        let commands: Vec<String> = folders.iter().flat_map(|folder| folder.remedies()).collect();
+        let commands = commands.join("\n");
+        let next = match (links.is_empty(), folders.is_empty()) {
+            (true, _) => format!("Run this in Terminal, then try again:\n\n{commands}"),
+            (false, true) => "Remove each such link, then try again.".to_string(),
+            (false, false) => format!("Remove each such link, run this in Terminal, then try again:\n\n{commands}"),
+        };
         format!(
-            "Hole does not put its service where someone other than root can change it, and someone can change {}. \
-             Run this in Terminal, then try again:\n\n{}",
-            folders.join(" and "),
-            commands.join("\n")
+            "Hole does not put its service where someone other than root can change it, and {}. {next}",
+            found.join(", and ")
         )
     }
 
