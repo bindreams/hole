@@ -1,0 +1,30 @@
+//! The running app's answer to a launch forwarded to it.
+
+use hole::single_instance::Forward;
+
+/// Answers the launch whose argv is `argv`: queues `open_dashboard` through `on_main_thread`, or does nothing for a
+/// launch that asked for no dashboard (an autostart entry landing on a running app). Declines the launch when the job
+/// cannot be queued, since the event loop is then gone.
+pub(crate) fn answer(
+    argv: &[String],
+    on_main_thread: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+    open_dashboard: impl FnOnce() + Send + 'static,
+) -> Forward {
+    if !crate::cli::show_dashboard_from_argv(argv) {
+        return Forward::Taken;
+    }
+    match on_main_thread(Box::new(open_dashboard)) {
+        Ok(()) => Forward::Taken,
+        Err(e) => {
+            tracing::warn!(
+                error = &e as &dyn std::error::Error,
+                "single-instance: failed to dispatch to main thread"
+            );
+            Forward::Declined
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "forwarded_launch_tests.rs"]
+mod forwarded_launch_tests;

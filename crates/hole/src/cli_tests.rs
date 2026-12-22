@@ -1785,3 +1785,31 @@ fn remove_autostart_logs_where_the_msi_says() {
         Some(std::path::PathBuf::from(r"C:\ProgramData\hole\logs"))
     );
 }
+
+// The running app knows only the argv: it must read there what the launch resolved for its own window.
+#[skuld::test]
+fn a_forwarded_argv_says_what_the_launch_resolved() {
+    const SHOW: &str = hole::launch::SHOW_DASHBOARD;
+    const HIDE: &str = hole::launch::NO_SHOW_DASHBOARD;
+    // (argv, suppressed by the env var, forwarded argv, the running app reveals the dashboard)
+    let table: [(&[&str], bool, &[&str], bool); 6] = [
+        (&["hole"], false, &["hole"], true),
+        (&["hole"], true, &["hole", HIDE], false),
+        (&["hole", SHOW], false, &["hole", SHOW], true),
+        (&["hole", SHOW], true, &["hole", SHOW], true),
+        (&["hole", HIDE], false, &["hole", HIDE], false),
+        (&["hole", HIDE], true, &["hole", HIDE], false),
+    ];
+    for (argv, suppressed, forwarded, reveals) in table {
+        let cli = Cli::try_parse_from(argv).unwrap();
+        let show = resolve_show_dashboard(cli.show_dashboard_flag_present(), cli.show_dashboard(), suppressed);
+        let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+        let sent = forwarded_argv(argv.clone(), show);
+        assert_eq!(sent, forwarded, "{argv:?}, suppressed: {suppressed}");
+        assert_eq!(
+            show_dashboard_from_argv(&sent),
+            reveals,
+            "{argv:?}, suppressed: {suppressed}"
+        );
+    }
+}

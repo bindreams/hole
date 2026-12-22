@@ -27,6 +27,11 @@ pub fn default_state_dir() -> PathBuf {
     default_user_subdir("state")
 }
 
+/// The app's single-instance folder: `<data_local>/hole/app`, one per account.
+pub fn default_app_dir() -> PathBuf {
+    default_user_subdir("app")
+}
+
 /// State directory for a named user's home, rather than for whoever the
 /// process's effective user happens to be.
 ///

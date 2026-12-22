@@ -378,8 +378,7 @@ pub(crate) fn handle_event(app: &AppHandle, event: MenuEvent) {
         }
         Action::Exit => {
             info!("menu: exit requested");
-            let app_handle = app.clone();
-            tauri::async_runtime::spawn(async move { exit_app(app_handle).await });
+            exit_app(app);
         }
         Action::CheckUpdate => {
             info!("menu: check for updates");

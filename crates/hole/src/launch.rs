@@ -18,6 +18,14 @@ pub const NO_SHOW_DASHBOARD: &str = "--no-show-dashboard";
 /// would stop the successor ever arming its exit-wait.
 pub const NO_DASHBOARD_ENV: &str = "HOLE_NO_DASHBOARD";
 
+/// Whether a relaunching predecessor suppressed this launch's dashboard. Removes the variable: it is about this launch
+/// only, and a process Hole starts would pass it on to a launch of its own. Call it before any other thread starts.
+pub fn take_dashboard_suppression() -> bool {
+    let suppressed = std::env::var_os(NO_DASHBOARD_ENV).is_some();
+    std::env::remove_var(NO_DASHBOARD_ENV);
+    suppressed
+}
+
 /// The name of Hole's OS autostart registration: the `Run` and
 /// `StartupApproved\Run` value on Windows, the LaunchAgent plist on macOS. It is
 /// the product name, which every installed release registered under, so the

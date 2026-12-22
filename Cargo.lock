@@ -3273,6 +3273,7 @@ dependencies = [
  "contracts",
  "cosca",
  "dirs 7.0.0",
+ "file-lock",
  "filetime",
  "garter",
  "hole-bridge",
@@ -3299,6 +3300,7 @@ dependencies = [
  "serde_json",
  "sha2 0.11.0",
  "skuld",
+ "socket2",
  "stepstool",
  "tauri",
  "tauri-build",
@@ -3306,7 +3308,6 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-log",
  "tauri-plugin-opener",
- "tauri-plugin-single-instance",
  "tauri-utils",
  "tempfile",
  "thiserror 2.0.18",
@@ -7979,22 +7980,6 @@ dependencies = [
  "thiserror 2.0.18",
  "url",
  "windows 0.62.2",
- "zbus",
-]
-
-[[package]]
-name = "tauri-plugin-single-instance"
-version = "2.5.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "726b6da0dd5bd1344f84f4108a622c07d01923baacb5c803a605189672c5352f"
-dependencies = [
- "serde",
- "serde_json",
- "tauri",
- "thiserror 2.0.18",
- "tokio",
- "tracing",
- "windows-sys 0.61.2",
  "zbus",
 ]
 

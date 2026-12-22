@@ -66,6 +66,25 @@ fn an_open_that_failed_otherwise_is_returned_after_the_handshake() {
     );
 }
 
+#[skuld::test]
+fn only_the_ready_line_is_ready() {
+    super::read_ready(&b"READY\r\n"[..]).expect("the handshake");
+    super::read_ready(&b"error: unexpected argument\n"[..]).expect_err("another answer");
+    super::read_ready(&b""[..]).expect_err("a successor that ended without an answer");
+}
+
+#[skuld::test]
+fn a_successor_waits_for_this_process_until_it_is_ended() {
+    use cosca::identity::Liveness;
+    let (process, successor, wait_until_ready) = crate::test_child::spawn_successor(false).unwrap();
+    wait_until_ready().expect("the successor answers");
+    assert_eq!(process.is_alive(), Liveness::Alive);
+
+    successor.end();
+
+    assert_eq!(process.is_alive(), Liveness::Dead);
+}
+
 // Successor handoff: a relaunch reproduces the predecessor's window state using
 // signals every shipped build handles — an argv flag all versions accept, and an
 // env var older versions ignore.
@@ -89,4 +108,12 @@ fn suppressing_sets_the_env_var() {
 #[skuld::test]
 fn showing_sets_no_env_var() {
     assert!(super::successor_env(true).is_none());
+}
+
+#[skuld::test(serial)]
+fn the_suppression_is_taken_once_and_not_inherited_by_what_the_app_starts() {
+    std::env::set_var(crate::launch::NO_DASHBOARD_ENV, "1");
+    assert!(crate::launch::take_dashboard_suppression());
+    assert!(std::env::var_os(crate::launch::NO_DASHBOARD_ENV).is_none());
+    assert!(!crate::launch::take_dashboard_suppression());
 }

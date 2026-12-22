@@ -14,8 +14,8 @@ holds it. Product and install: [README.md](README.md). Everything else: [docs/in
 
 - **Single binary, two modes.** The app and the bridge, chosen by CLI args, talking HTTP/1.1 REST over an AF_UNIX socket. →
   [overview](docs/contributing/architecture/overview.md#two-modes-one-binary)
-- **Single-instance app.** One app instance per `com.hole.app` lock; the lock's scope differs by platform. →
-  [app process](docs/contributing/architecture/app-process.md#one-instance-per-session)
+- **Single-instance app.** One app per session: a file lock and an AF_UNIX socket in the account's app folder. →
+  [app process](docs/contributing/architecture/app-process.md#one-app-per-session)
 - **UDP drop policy.** A UDP flow that resolves to `Proxy` on a TCP-only plugin is dropped, never bypassed:
   bypassing leaks it outside the encrypted tunnel. →
   [datapath](docs/contributing/architecture/datapath.md#udp-is-dropped-never-bypassed)

@@ -41,13 +41,14 @@ cosca = { workspace = true }
 hole-common = { path = "../common" }
 tombstone = { path = "../tombstone" }
 hole-bridge = { path = "../bridge" }
+file-lock = { path = "../file-lock" }
+socket2 = "0.6"
 stepstool = { path = "../stepstool" }
 tauri = { version = "2", features = ["tray-icon", "devtools"] }
 tauri-plugin-autostart = "2"
 tauri-plugin-dialog = "2"
 tauri-plugin-log = "2"
 tauri-plugin-opener = "2"
-tauri-plugin-single-instance = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
@@ -81,6 +82,7 @@ windows = { version = "0.62", features = [
     "Win32_System_Console",
     "Win32_System_Threading",
     "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
     "Win32_Foundation",
     "Win32_UI_WindowsAndMessaging",
 ] }
