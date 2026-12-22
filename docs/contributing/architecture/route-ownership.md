@@ -1,241 +1,181 @@
 # Route ownership
 
-When Hole stops, or recovers from a crash, it deletes routes. It must delete only the routes it put in, because the
-route table is shared: if another VPN has taken over a prefix Hole failed to install, deleting that prefix takes the
-other VPN's tunnel down. What a failed route command means is in [route commands and what failing
-means](route-failure-policy.md).
+While Hole is connected, the machine's route table holds routes that Hole added. Hole deletes them when it disconnects,
+and deletes what is left of them after a crash. The route table is shared with every other program on the machine, so a
+route to the same addresses may belong to another VPN, and deleting that one would break the other VPN's tunnel.
 
-## The rule
+Hole tells the two apart by *route provenance*: a record on disk of which routes Hole itself added. It deletes a route
+only if the record names it.
 
-Teardown and recovery delete **only** the routes in the `installed` list of `bridge-routes.json`. A route whose install
-failed is not recorded once the install knows it failed, so it is never deleted: it belongs to whoever holds it now. The one
-exception is a setup command that could not be spawned ([checkpointing](#checkpointing)).
+## Routes added by Hole
 
-The routes are the values of `RouteId` ({src}`crates/tun-engine/src/routing.rs`): `Split`, which carries its prefix, one
-per prefix of [the split routes](route-failure-policy.md#the-split-routes), and `ServerBypass`, which keeps traffic to the
-proxy server out of the tunnel. A loopback server has no bypass, and `planned_routes` leaves it out.
+| Route             | Purpose                                                                                                                                              | How many                                   |
+| ----------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------ |
+| **Split routes**  | Send the machine's traffic into the {term}`TUN` device. Each one covers part of the address space ([list](route-failure-policy.md#the-split-routes)) | 4 on Windows, 24 on macOS                  |
+| **Server bypass** | Sends traffic for the {term}`Shadowsocks` server out through the real network, so that the tunnel's own connection does not enter the tunnel         | 1, or 0 for a server at a loopback address |
 
-## Why only the record can say "ours"
+In the code both are values of `RouteId` ({src}`crates/tun-engine/src/routing.rs`): `Split`, which holds its prefix, and
+`ServerBypass`.
 
-A delete command could in principle say "delete this route only if it is mine". No macOS command can, and a Windows
-delete can only narrow itself (see the tabs), so *provenance*, the record of what this run installed, is the handle the
-code relies on. It also outlives the interface: the device of a crashed run is gone.
+## Why route provenance is needed
 
-A stop deletes the split routes before it closes the {term}`TUN` device that carries them (see [what one connect
-holds](overview.md#what-one-connect-holds)). Closing the device removes its routes with it on both platforms. On Windows
-a later delete that names the closed device then fails and the route stays recorded.
+The commands that delete a route have no way to say "only if Hole added it". They describe the route, and the
+description may fit another program's route too:
 
-On macOS the routes leave inside the last close of the utun's descriptor, unless [a packet is in
-flight](#a-connect-right-after-a-crash):
-[`utun_ctl_disconnect`](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/net/if_utun.c#L2300)
-detaches each protocol the interface has, and the last release of a protocol deletes every route of its family through
-the interface
-([`if_proto_free`](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/net/dlil_subr.c#L517)). A
-utun with no IPv6 has no IPv6 routes to remove: the kernel refuses to add one. The kernel closes the descriptors of a
-process that dies, so a crash removes them too. The descriptor is close-on-exec, so no program the bridge starts keeps
-the utun open after it ([one exception](#a-program-started-while-the-tun-opens)).
+| Platform | Command that deletes a split route                    | Command that deletes the server bypass                 | What the commands match                                                       |
+| -------- | ----------------------------------------------------- | ------------------------------------------------------ | ----------------------------------------------------------------------------- |
+| Windows  | `netsh interface ip delete route <prefix> <tun name>` | `route delete <server> mask 255.255.255.255 <gateway>` | A route to that destination through the named TUN device or the named gateway |
+| macOS    | `route -n delete -net <prefix>`                       | `route -n delete -host <server>`                       | A route to that destination, whichever program added it                       |
 
-A macOS split delete names no interface, so after that close it could only remove another program's route to the same
-prefix. Recovery and the sweep before an install therefore issue no split delete for a record whose descriptor was
-close-on-exec. A record from an older release gives no such guarantee: a plugin could have inherited the descriptor and
-kept the utun and its routes. Its splits are still deleted.
+IPv6 routes use the `ipv6` and `-inet6` forms of these commands. On Windows a server bypass that has no gateway, and
+every IPv6 one, is deleted with `netsh` and names the network interface instead.
 
-````{tab-set}
----
-sync-group: os
----
-```{tab-item} Windows
-:sync: windows
+On macOS the kernel looks up the route to delete by its
+[destination and netmask](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/net/route.c#L2018).
+Three apparent ways to narrow the macOS commands do not work:
 
-`route delete <server> mask 255.255.255.255 <gateway>` accepts a gateway, and it scopes which entry is deleted. The
-install knows the gateway, so the record carries it as `original_gateway` and the bypass teardown uses it. A takeover
-VPN's route to the same destination has a different gateway, so Hole's delete fails to match it and is a no-op. That
-scoping is from `route.exe`'s documented syntax; nothing in the tree measures a takeover.
+- **Adding `-interface <name>`** does not change which route is deleted. If the interface no longer exists, `route`
+  exits before it deletes anything.
+- **Adding `-ifscope <name>`** matches only routes that were added with it. Hole cannot add the split routes that way,
+  because ordinary traffic ignores such routes and would not enter the tunnel.
+- **Reading the route table before the delete** leaves a moment in which another program can replace the route.
 
-The split-route deletes name the TUN interface (`netsh interface ip delete route 0.0.0.0/1 <tun name>`, and the `ipv6`
-form for `::/1` and `8000::/1`), so they match an entry on that interface only. That is from `netsh`'s syntax; nothing in the tree
-measures a delete against a route another VPN placed on the same prefix.
+## When Hole runs the delete commands
 
-A record from an old schema has no gateway. Schemas 1 and 2 never stored one, so `original_gateway` is `None` and the
-bypass delete falls back to the unscoped form. That is a disclosed residual.
-```
-```{tab-item} macOS
-:sync: macos
+| Event                                                    | Split routes on Windows | Split routes on macOS              | Server bypass        |
+| -------------------------------------------------------- | ----------------------- | ---------------------------------- | -------------------- |
+| Disconnecting                                            | Yes                     | Yes                                | Yes                  |
+| A connect that fails while adding routes                 | For those added         | For those added                    | Yes, if it was added |
+| The bridge starts after a crash                          | Yes                     | No: macOS has already removed them | Yes                  |
+| A connect finds routes recorded by an earlier connection | Yes                     | No: macOS has already removed them | Yes                  |
 
-No qualifier on `route delete` can express "only if it is ours", and the code deliberately names no interface and no
-gateway in any macOS delete (`split_teardown_command`, `platform_bypass_teardown_command`): a split delete
-carries only the prefix, and the bypass delete only the server address.
+macOS removes the split routes itself because they go through the TUN device, and the device disappears when the last
+program holding it open closes it. The {term}`bridge` marks the device's file descriptor close-on-exec, so the programs
+it starts do not hold the device open, and a crash closes the bridge's own descriptor. A delete at that point could only
+remove another program's route. The exceptions are [records written by older releases](#records-written-by-older-releases)
+and [programs started while the TUN device opens](#programs-started-while-the-tun-device-opens-on-macos).
 
-- `route delete` is read, from the sources of `route(8)` and the kernel, as choosing its victim by destination and
-  netmask alone. `-interface <name>` would then scope nothing, and with a name that no longer resolves the command exits
-  before it reaches the kernel, so the delete never happens.
-- `-ifscope` does scope, but a route carrying it is skipped by unscoped lookups. Scoping the install would leave the
-  tunnel capturing nothing.
-- Reading the table back before deleting is check-then-act: it narrows the window, not the race.
+## Order of adding and deleting routes
 
-These are conclusions from reading source. Nothing in the tree measures them on a Mac, and the tests that touch the
-oracle below use fixed `route(8)` output as their fixture.
-```
-````
+The Shadowsocks client is already running when Hole adds routes, and is still running when Hole deletes the split
+routes. If a split route were present without the server bypass, the client's connection to the server would enter the
+tunnel it is supposed to carry. The order prevents that:
 
-## The bypass goes in first and comes out last
+1. Connecting adds the server bypass, then the split routes. If the server bypass cannot be added, no split route is.
+1. Disconnecting deletes the split routes, closes the TUN device, stops the Shadowsocks client, and then deletes the
+   server bypass.
+1. A connect that fails deletes the split routes it added. The server bypass is deleted after the client has stopped.
 
-The proxy already runs when the routes go in, and still runs while the splits come out. A split in the table without the
-bypass would capture the proxy's own connections to the server and send them back into the TUN. So `install` adds the
-bypass first, and a bypass that fails to go in fails the install before any split is added. A successful install returns
-one guard per kind (`InstalledRoutes`): the splits' guard, dropped while the TUN is still open, and the bypass's, dropped
-after the proxy has stopped. The stop always attempts the bypass delete then, whatever became of the splits. Both guards
-narrow one record, and the one that empties it removes the file.
+The split routes are deleted before the TUN device closes because closing it removes them. On Windows a delete after
+that fails, and the routes stay in the record. On macOS it could remove another program's route.
 
-The rollback of a failed install also runs while the proxy still runs. It deletes the splits that went in, never the
-bypass, and hands the bypass's guard back with the error (`InstallFailure`). The session holds it like a stop's, and its
-teardown releases it after the proxy has stopped. Crash recovery and the sweep before an install run with no proxy of
-the recorded session, and delete its bypass after its splits regardless. On macOS the bypass is all they delete of a
-record whose descriptor was close-on-exec. The sweep runs while the new session's proxy does, but a split still recorded
-from an earlier session of the same process carries no traffic: that session's stop closed its TUN, which removed the
-split.
+In the code, a successful `install` returns `InstalledRoutes`, which holds one guard for the split routes and one for the
+server bypass. Dropping a guard deletes its routes. The [session](overview.md#what-one-connect-holds) sets the order in
+which they are dropped.
 
-## The record
+## The route record
 
-`bridge-routes.json` is a {src}`RouteState <crates/tun-engine/src/routing/state.rs>` in a `VersionedFile` of role
-`OsRecord`: it is the only evidence of what a run left in the route table, so a record this release cannot read is never
-replaced, removed or acted on, and a connect is refused over it.
+Route provenance is stored in `bridge-routes.json`, one of the [bridge's records](crash-recovery.md#what-is-recorded).
+The type is {src}`RouteState <crates/tun-engine/src/routing/state.rs>`.
 
-| Field                                     | Holds                                                                                                                                                      |
-| ----------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `tun_name`, `server_ip`, `interface_name` | What the run installed against                                                                                                                             |
-| `original_gateway`                        | The gateway the bypass went through; `None` only for a record migrated from schema 1 or 2                                                                  |
-| `route_form`                              | `Via` or `OnLink`: which shape of bypass command was used                                                                                                  |
-| `tun_descriptor`                          | `close-on-exec` in every record a macOS bridge writes. `maybe-inherited` in every record a Windows bridge writes, and in one migrated from an older schema |
-| `installed`                               | The `RouteId`s this run got into the table, each split by its prefix: the only routes a delete may touch                                                   |
-| `stale`                                   | Groups an earlier `install` or recovery could not confirm gone, each with its own copy of the identity fields                                              |
+| Field              | Contents                                                                                                                                                                                     |
+| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `installed`        | The routes Hole added in this connection                                                                                                                                                     |
+| `tun_name`         | The name of the TUN device the split routes go through                                                                                                                                       |
+| `server_ip`        | The destination of the server bypass                                                                                                                                                         |
+| `interface_name`   | The network interface the server bypass goes through                                                                                                                                         |
+| `original_gateway` | The gateway on the way to the server, or `0.0.0.0` or `::` if there is none. Empty in a record converted from schema 1 or 2, which did not store it                                          |
+| `route_form`       | `via` if there is a gateway on the way to the server, `on-link` if there is none. Decides which command deletes an IPv4 server bypass on Windows                                             |
+| `tun_descriptor`   | `close-on-exec` if programs started by the bridge do not hold the TUN device open, which is the case on macOS. `maybe-inherited` on Windows and in a record converted from schema 5 or older |
+| `stale`            | Routes from earlier connections that Hole has not yet confirmed deleted, with the fields above for each connection                                                                           |
 
-`route_form` is a field of its own, apart from `original_gateway`, because "no gateway was ever recorded" (a migrated
-record) and "the route was on-link" are different facts. A migrated record is read as `Via`.
+A split route in the record must have a prefix that some release of Hole has used. The folder that holds the record can
+belong to an ordinary user, while the bridge runs with full privileges. Without this check, an edited record could make
+the bridge delete a route to any network.
 
-The current schema is 6. Schemas 2 to 4 named the four halves (`RouteIdV4`), and a schema-1 record, which names no
-routes, is read as naming every route its install planned. The migration turns each half into the `Split` of its own
-prefix ({src}`crates/tun-engine/src/routing/state.rs`). A split is deleted by the prefix its record names, whether or
-not `split_prefixes()` still holds it, so recovery on macOS still deletes the halves an older release recorded although
-no install there plans them now. A record may name only a prefix of `HALVES` or `SUB_RANGES`
-({src}`crates/tun-engine/src/routing/split.rs`); one naming any other is unreadable, because the record's folder may be
-the user's and the bridge would otherwise delete any route a planted record named.
+If the record cannot be read, Hole deletes nothing and refuses to connect
+([records that cannot be read](crash-recovery.md#records-that-cannot-be-read)).
 
-## Checkpointing
+### Updates to the route record
 
-Install rewrites the record before and after every single route command, not once per phase. At any instant, including
-in a crash, `installed` names at most one route more than the table confirms: the command in flight. A pre-command write
-that fails stops the install before the command runs, since a mutation Hole could not record is not run. Teardown and
-recovery have no pre-write: they rewrite the record after each command, narrowing it. A route that needs a delete is
-dropped from the record only once it is confirmed gone ([what counts as gone](#what-counts-as-gone)); one that is not
-confirmed, or whose command fails to spawn, stays recorded so the next start retries it, and nothing after it is
-skipped.
+Hole writes the record around every command, so that a crash does not leave behind a route the record does not name:
 
-A setup command that fails to spawn is the one case where the record is left naming a route Hole never installed. The
-pre-command write has already named the id, and `setup_routes` corrects the record after a failed command only when the
-program ran and exited non-zero (`CommandFailure::Exit`); on `CommandFailure::Spawn` it leaves the id, and
-`install_with` keeps it recorded as `uncertain` after the rollback. The next recovery then treats it like any other
-recorded route. On macOS that means a delete for the bypass, and for a split only in a `maybe-inherited` record. Those
-deletes are unscoped, so if another VPN holds that prefix by then, the delete takes its route down. A spawn failure
-means the `route` or `netsh` binary could not be started at all.
+- **Adding a route.** The route is recorded before the command runs, and removed from the record if the command reports
+  failure. If the record cannot be written, the command is not run.
+- **Deleting a route.** The route is removed from the record after the delete is
+  [confirmed](#confirming-that-a-route-was-deleted). Otherwise it stays recorded, and is handled at the next connect or start of the bridge
+  [like any route left by an earlier connection](#when-hole-runs-the-delete-commands).
 
-"Next start" means the next `install`, not only the next process. `recover_routes` runs once per bridge process, but one
-process can install several times (a reconnect, a server switch), so `install` itself sweeps a record a previous install
-left (`sweep_leftover_before_install`). Whatever that sweep cannot confirm gone is carried forward in `stale`. The new
-session's checkpoints touch only `installed`, never `stale`, so a leak from an earlier session survives being overwritten;
-`recover_routes` tries every `stale` group as well as the primary one, and clears the file only when all are empty.
+A new connection moves routes left by an earlier one to `stale`, so they are not forgotten when the record is rewritten.
 
-A record that cannot be read stops this: install refuses to run over it (`RoutingError::StateUnreadable`), and recovery
-leaves it as it is and deletes no route, because what it names cannot be told apart from routes another VPN now holds.
+### Confirming that a route was deleted
 
-## One command, issued once
+| Platform | The delete is confirmed when                                                                                                      |
+| -------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| Windows  | The command exits with 0                                                                                                          |
+| macOS    | The command exits with 0, and its error output either has no `writing to routing socket` line or has one that says `not in table` |
 
-`state::coalesce` is the one place that folds groups together. Groups with the same identity (`tun_name`, `server_ip`,
-`interface_name`, `original_gateway` and `route_form`, which decide the argv, and `tun_descriptor`, which decides whether
-the splits are deleted) merge into one whose `installed` is the union. `RouteId::recovery` then says what recovery does
-with each id, as a `RouteRecovery`:
+On macOS the exit code is not enough: when the kernel refuses a delete, `route` prints the error and
+[still exits with 0](https://github.com/apple-oss-distributions/network_cmds/blob/network_cmds-741.100.2/route.tproj/route.c#L326-L330).
+`not in table` means the route was already gone.
 
-| `RouteRecovery`  | Which routes                                                                                   | Stays recorded                |
-| ---------------- | ---------------------------------------------------------------------------------------------- | ----------------------------- |
-| `Delete`         | The bypass of any other server, and every split except those of a macOS `close-on-exec` record | Until its delete is confirmed |
-| `WentWithTun`    | The splits of a macOS `close-on-exec` record                                                   | No: they left with their utun |
-| `NeverInstalled` | The bypass of a loopback server                                                                | No: no install puts it in     |
+### Routes recorded more than once
 
-An id with no delete can never drain and would keep `stale` non-empty for ever, so `coalesce` drops it, and drops a
-group left empty.
+Two recorded connections can name the same route, for example after reconnecting to the same server. On macOS running
+the same delete twice could remove a route that another program added after the first one. Crash recovery and the cleanup
+before a connect therefore run each distinct command once, and apply the result to every connection that named the route.
+The lookup of the gateway at the start of a connect also deletes a leftover server bypass, and can still run that command
+twice ([#1498](https://github.com/bindreams/hole/issues/1498)).
 
-Without that, a reconnect to the same server, which shares `tun_name` and often `server_ip` with a carried-forward
-group, would issue a byte-identical delete twice. On Windows the first delete removes the route, the second finds it
-absent and exits non-zero, which Windows never counts as confirmed ([what counts as gone](#what-counts-as-gone)), so the
-group stays recorded. On macOS the split deletes are unscoped, so the second one removes whatever a third party claimed
-after the first freed the prefix, which is the harm route ownership exists to prevent. `recover_groups` also runs every
-group's split deletes before any bypass delete, and issues each distinct argv once across all groups: a split delete's
-argv depends only on its prefix and, on Windows, `tun_name`, so two groups with different servers can still produce the
-same command.
+## Known limitations
 
-## What counts as gone
+### Another VPN replacing Hole's routes on macOS
 
-`exec_one` decides from the process result whether the route's state is confirmed. The fatal phase asks whether the add
-worked; every best-effort phase asks whether the route is gone.
-
-- **macOS** `route(8)` is read as exiting 0 whenever it gets as far as the routing socket, so a zero exit is no evidence
-  of success. A non-zero exit is: the command never reached the kernel, so neither oracle confirms anything. Past that,
-  the signal is text on stderr: `macos_route_command_succeeded` treats `writing to routing socket` as a failed add, and
-  `macos_route_confirmed_absent` accepts a delete only if that text is absent or says `not in table` (already gone). Any
-  other failure text keeps the route recorded. Parsing a tool's diagnostics is fragile. Like the reading of `route(8)`
-  above, the oracle rests on source reading, not on a measurement in the tree.
-- **Windows** `route.exe` and `netsh` exit non-zero on a failed add, so the exit code is enough there. For a delete it is
-  not: the code records that an absent route and one that needed elevation both exited 1 with no distinguishing text. So
-  `route_confirmed_absent` trusts only exit 0, and a delete that fails for any reason stays recorded rather than risk
-  forgetting a route that is still there. That is a second disclosed residual. No test in the tree pins the observation
-  itself.
-
-## The on-link bypass
-
-When the route to the server has no gateway (`NextHop::OnLink`), Windows has no address to scope the delete by, so the
-bypass is added and deleted with `netsh interface ip ... route <server>/32 <interface>`, as the IPv6 bypass always is.
-`route_form` says which argv to rebuild. macOS has no interface-scoped IPv4 bypass form, so `reject_macos_on_link`
-refuses an on-link default route there before `install` is reached.
-
-## What is not covered
-
-A VPN that takes a prefix over *mid-session*, necessarily by deleting Hole's entry first, is still torn down by Hole's
-stop on macOS, because macOS has no compare-and-delete. sing-box does this when its add is refused: it deletes the route
-holding the prefix and adds its own (`setRoutes` in
+If another VPN deletes one of Hole's split routes while Hole is connected and adds its own in the same place, Hole
+deletes that route when it disconnects. The record still names the route, and the macOS command cannot tell the two
+apart. sing-box replaces routes this way when it finds them taken (`setRoutes` in
 [`tun_darwin.go`](https://github.com/SagerNet/sing-tun/blob/5ecc80f39d21a450778c3ed461c70c947e7e01e4/tun_darwin.go)).
-Each of its up to 16 automatic routes is one of Hole's split prefixes, so a stop deletes every one of them that
-replaced Hole's.
-Closing that needs a different mechanism, not a different flag. Windows has no equivalent: the takeover's route has a
-different gateway and Hole's scoped delete does not match it.
 
-Crash recovery and the sweep before an install still delete the splits of a macOS record from an older release. Such a
-delete can remove a route another program has since put on the same prefix. Those records name halves, and sing-box puts
-routes on two of them, `128.0.0.0/1` and `8000::/1` ([another TUN on the same
-prefixes](route-failure-policy.md#another-tun-on-the-same-prefixes)).
+### Records written by older releases
 
-### A connect right after a crash
+Older releases did not mark the TUN device's descriptor close-on-exec on macOS, so a program started by the bridge could
+still hold the device open after a crash. When Hole finds a record from such a release, it deletes the split routes named
+there, and can delete another VPN's route to the same addresses.
 
-On macOS a connect made the instant after the bridge crashed can fail with a route-setup error. A packet in flight on
-the old utun delays the removal of its routes until that packet is done, which can be after the close returned. Until
-then the new install's add of the same prefix fails and the install rolls back.
+On Windows, a record from schema 1 or 2 has no gateway. Hole then deletes an IPv4 server bypass by destination only.
 
-The connect this can hit is the bridge's own: launchd restarts a crashed bridge, which connects again if the startup
-setting says so. It tries once ([#1471](https://github.com/bindreams/hole/issues/1471)). If that attempt fails, the
-tunnel stays down until the person connects again, and traffic leaves outside it unless the kill switch is on.
+### Connecting right after a crash on macOS
 
-### A program started while the TUN opens
+macOS can take a moment to remove the crashed bridge's split routes, because it first finishes with any packet still in
+the TUN device. A connect during that moment fails with a route-setup error.
 
-macOS cannot open a utun that is close-on-exec from the start, so the bridge sets the flag in a second call. A program
-the bridge starts between the two calls, such as the plugin of a server test, inherits the descriptor. If the bridge
-then crashes while that program runs, the old utun and its split routes stay, and traffic keeps going into a tunnel no
-bridge reads. Connecting again fails with a route-setup error until that program exits. Closing inherited descriptors in
-the started program needs support in the process library ([cosca#248](https://github.com/bindreams/cosca/issues/248)).
+This affects the bridge's automatic reconnect. After a crash the system restarts the bridge, and the bridge connects
+again if the startup setting says so. It tries once ([#1471](https://github.com/bindreams/hole/issues/1471)). If that
+fails, the machine stays disconnected until the user connects, and its traffic leaves outside the tunnel unless the
+[kill switch](kill-switch.md) is on.
 
-## The escape
+### Programs started while the TUN device opens on macOS
 
-`scripts/network-reset.py` deliberately does not honour the record's `installed` list. It reads only `server_ip` from it,
-for the bypass, and stops the bridge and `ex-ray` processes. On macOS it deletes every prefix of both split tables
-unconditionally and names no interface, so it also removes another program's route on any of them, a running sing-box
-TUN's included. On Windows it removes the halves only on an interface whose alias starts with `hole-tun`, and the bypass
-by destination prefix. It is the escape for when the in-bridge recovery cannot run; see [crash
-recovery](crash-recovery.md#the-escape).
+macOS cannot open a TUN device with close-on-exec already set, so the bridge sets it immediately afterwards. A program
+the bridge starts between the two steps, such as the plugin of a server test, holds the device open too. If the bridge
+crashes while that program is running, the split routes stay and send traffic into a tunnel that nothing reads.
+Connecting fails with a route-setup error until the program exits. The fix needs a change in the library Hole starts
+programs with ([cosca#248](https://github.com/bindreams/cosca/issues/248)).
+
+### Route commands that cannot be started
+
+If the `route` or `netsh` program itself fails to start while Hole is adding a route, the route stays in the record
+although it was never added, and is handled like any route left by an earlier connection. On macOS the delete of a server
+bypass recorded this way can remove another program's route to the same server.
+
+## Deleting routes with the network reset script
+
+`scripts/network-reset.py` is the manual way out when the bridge cannot clean up after itself. It does not use route
+provenance beyond reading the server's address from the record:
+
+- On macOS it deletes every route to a prefix Hole uses for split routes, including those of another VPN, and then runs
+  `route -n flush`.
+- On Windows it deletes the split routes only on devices whose name starts with `hole-tun`.
+- On both it deletes the server bypass by its destination.
+
+[Crash recovery](crash-recovery.md#the-escape) describes the rest of what the script does.

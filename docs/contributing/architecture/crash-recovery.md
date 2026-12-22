@@ -44,7 +44,7 @@ The state directory is described in [the architecture overview](overview.md). It
 Route recovery is driven by the record and by nothing else. A bridge that finds no `bridge-routes.json` deletes no route:
 a bridge that unconditionally deleted the split routes on start would tear down those of another bridge running at the
 same time. The checkpointing that keeps the record accurate, and what recovery does with a group it cannot clear, are in
-[route ownership](route-ownership.md#checkpointing).
+[route ownership](route-ownership.md#updates-to-the-route-record).
 
 ### Plugins
 
@@ -103,4 +103,4 @@ adoption](kill-switch-recovery.md).
 
 When in-bridge recovery cannot run, {src}`scripts/network-reset.py` does an equivalent clean-up from outside. It reads both
 DNS record names, so the escape survives the rename above. It does not honour the route record: see [route
-ownership](route-ownership.md#the-escape).
+ownership](route-ownership.md#deleting-routes-with-the-network-reset-script).
