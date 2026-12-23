@@ -1867,14 +1867,15 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         // session's teardown releases the routes — the opposite of the transient
         // cover's fail-open.
         if standing_cover_expected {
-            // Another program that changes the firewall rules at this moment costs another try. Each try takes the
-            // cover lock afresh, so an Unblock does not wait for the last one.
+            // Another program that changes the firewall rules at this moment costs another try. A paced re-check: each
+            // try reads the rules again, and in the pause an Unblock that waits for the cover lock gets it.
             let cover = loop {
                 match install_standing_cover(routing, server_ip, &tun_identity, &app_ids) {
-                    Err(tun_engine::RoutingError::RulesChanged) if cancel.is_cancelled() => {
-                        return Err(ProxyError::Cancelled)
-                    }
-                    Err(tun_engine::RoutingError::RulesChanged) => tokio::task::yield_now().await,
+                    Err(tun_engine::RoutingError::RulesChanged) => tokio::select! {
+                        biased;
+                        () = cancel.cancelled() => return Err(ProxyError::Cancelled),
+                        () = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+                    },
                     done => break done?,
                 }
             };
