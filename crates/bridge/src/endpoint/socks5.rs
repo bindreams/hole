@@ -6,14 +6,14 @@
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::pin::pin;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use tokio::io::{copy, copy_buf, split, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tun_engine::helpers::{socks5_connect, Socks5UdpRelay};
 use tun_engine::{TcpFlow, UdpFlow, UdpSender};
 
+use super::relay::{relay, EndForwarding};
 use super::Endpoint;
 
 pub struct Socks5Endpoint {
@@ -56,58 +56,17 @@ impl Socks5Endpoint {
         self.addr
     }
 
-    /// Copy both ways until both sides have ended. Like `copy_bidirectional`, except that the app's end is passed on
-    /// only where the answer survives it; where it does not, the relay also ends once the app's connection is gone.
-    async fn relay<U>(&self, flow: &mut TcpFlow, upstream: U) -> io::Result<()>
+    pub(super) async fn relay<U>(&self, flow: &mut TcpFlow, upstream: U) -> io::Result<()>
     where
         U: AsyncRead + AsyncWrite + Unpin,
     {
-        let (from_server, mut to_server) = split(upstream);
-        // Outside the futures below, so that dropping one of them loses no byte of the answer.
-        let mut from_server = BufReader::new(from_server);
-
-        {
-            // Bytes a `peek` left inside `flow` are read first.
-            let (mut from_app, mut to_app) = split(&mut *flow);
-            let mut request = pin!(async {
-                let sent = copy(&mut from_app, &mut to_server).await?;
-                // `sslocal` drops a connection that ends before its first byte.
-                let pass_end_on = self.carries_half_close && sent > 0;
-                if pass_end_on {
-                    to_server.shutdown().await?;
-                }
-                io::Result::Ok(pass_end_on)
-            });
-            let mut answer = pin!(async {
-                copy_buf(&mut from_server, &mut to_app).await?;
-                to_app.shutdown().await
-            });
-            tokio::select! {
-                end_passed_on = &mut request => {
-                    if end_passed_on? {
-                        return answer.await;
-                    }
-                }
-                ended = &mut answer => {
-                    ended?;
-                    request.await?;
-                    return Ok(());
-                }
-            }
-        }
-
-        // The app has finished sending, and the server is not told.
-        loop {
-            let chunk = tokio::select! {
-                chunk = from_server.fill_buf() => chunk?,
-                () = flow.client_gone() => return Ok(()),
-            };
-            if chunk.is_empty() {
-                return flow.shutdown().await;
-            }
-            let written = flow.write(chunk).await?;
-            from_server.consume(written);
-        }
+        let end_forwarding = if self.carries_half_close {
+            // `sslocal` drops a connection that ends before its first byte.
+            EndForwarding::AfterFirstByte
+        } else {
+            EndForwarding::Never
+        };
+        relay(flow, upstream, end_forwarding).await
     }
 }
 

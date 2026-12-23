@@ -27,6 +27,7 @@ pub mod interface;
 pub mod local_dns;
 #[cfg(test)]
 pub mod mock;
+mod relay;
 pub mod socks5;
 
 use std::io;
@@ -51,8 +52,8 @@ pub use socks5::Socks5Endpoint;
 /// [`supports_dst_family`]: Endpoint::supports_dst_family
 #[async_trait]
 pub trait Endpoint: Send + Sync {
-    /// Carry a TCP flow to `dst`. Returns when either end closes the
-    /// stream.
+    /// Carry a TCP flow to `dst`. Returns when both sides have ended the
+    /// stream, or the client's connection is gone.
     async fn serve_tcp(&self, flow: &mut TcpFlow, dst: SocketAddr) -> io::Result<()>;
 
     /// Carry a UDP flow to `dst`. Returns when the flow's idle sweep

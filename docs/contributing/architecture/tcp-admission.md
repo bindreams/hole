@@ -88,20 +88,24 @@ and would kill the very connection it is retransmitting for. Superseding follows
 A client's FIN closes one half of the connection: the client sends no more, and may still wait for the answer. The stack
 cannot tell that from a client that closed both halves. `Driver::relay_tcp_data` therefore ends only the flow's reads,
 once the Router has been sent every byte before the FIN, and goes on writing the Router's answer to the client. The
-connection leaves when the Router closes its half in turn, which both endpoints do when the upstream ends.
+connection leaves when the Router closes its half in turn.
 
-`InterfaceEndpoint` passes the end on to the destination. `Socks5Endpoint` passes it on only if both hold:
+Both endpoints copy the bytes with one relay ({src}`crates/bridge/src/endpoint/relay.rs`). It ends when both sides have
+ended, or when the app's connection is gone (`TcpFlow::client_gone`), even if the server stays silent. What the app sent
+before it went away still reaches the server first. The endpoints differ in when they tell the server that the app has
+finished sending (`EndForwarding`):
 
-- the way to the server carries a half close (`PluginDescriptor::carries_half_close`): galoshes and a connection without
-  a plugin do, ex-ray does not;
-- the app has sent at least one byte, because `sslocal` drops a connection that ends before its first byte.
-
-Otherwise it keeps the upstream open and goes on copying the answer until the upstream ends or the app's connection is
-gone (`TcpFlow::client_gone`), and then drops both.
+| Way to the server                                    | The server is told                    | Why                                                              |
+| ---------------------------------------------------- | ------------------------------------- | ---------------------------------------------------------------- |
+| `InterfaceEndpoint`                                  | always                                | an end before the first byte is ordinary TCP                     |
+| `Socks5Endpoint`, through galoshes or with no plugin | if the app has sent at least one byte | `sslocal` drops a connection that ends before its first byte     |
+| `Socks5Endpoint`, through ex-ray                     | never                                 | ex-ray loses the answer (`PluginDescriptor::carries_half_close`) |
 
 Through ex-ray, Hole cannot tell the server that an app has finished sending. A server that answers only after that gives
-no answer. A connection the app has closed is kept until the server ends it or the app's system forgets it: about two
-minutes on Windows and Linux, about one minute on macOS.
+no answer.
+
+A connection the app has closed is kept until the server ends it or the app's system forgets it: about two minutes on
+Windows and Linux, about one minute on macOS.
 
 If the socket reaches a state with a disposal while the Router is still behind, the driver takes the bytes left in it and
 sends them on their own task (`deliver_rest`), so the socket goes at once and the Router still reads everything.
