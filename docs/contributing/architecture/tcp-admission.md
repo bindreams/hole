@@ -100,8 +100,8 @@ too. Through ex-ray it ends within about a second.
 
 What the app sent before it went away still reaches the destination, unless part of the answer is left with nobody to
 take it: the destination sends after the app is gone, or the app goes while the answer still waits for it to read. Then
-Hole ends the connection at once, with the rest of the app's bytes unsent. The destination sees an ordinary end there,
-not a reset.
+Hole ends the connection at once, with the rest of the app's bytes unsent. The destination may see an ordinary end
+there, not a reset, and take a part for the whole.
 
 The endpoints differ in when they tell the destination that the app has finished sending (`EndForwarding`):
 

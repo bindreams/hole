@@ -1,10 +1,13 @@
 //! The relay between a TCP flow and the connection an endpoint opened for it.
 
+use std::future::{poll_fn, Future as _};
 use std::io;
 use std::ops::ControlFlow;
 use std::pin::pin;
+use std::task::Poll;
 
 use tokio::io::{copy, split, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::task::unconstrained;
 use tun_engine::TcpFlow;
 
 /// When the upstream is told that the app has finished sending.
@@ -36,7 +39,7 @@ enum AnswerEnd {
 ///
 /// What the app sent before it went away is still passed on, however long the upstream takes to accept it, as long as the
 /// upstream sends no answer. An answer that finds the app gone ends the relay at once: what the upstream has no room for
-/// is dropped, and the upstream sees an ordinary end.
+/// is dropped.
 pub(super) async fn relay<U>(flow: &mut TcpFlow, upstream: U, end_forwarding: EndForwarding) -> io::Result<()>
 where
     U: AsyncRead + AsyncWrite + Unpin,
@@ -65,12 +68,15 @@ where
             }
         });
         tokio::select! {
-            // The request first: what the upstream has room for is sent before an answer can end the relay.
-            biased;
             sent = &mut request => sent?,
             end = &mut answer => return match end? {
                 AnswerEnd::Complete => request.await,
-                AnswerEnd::AppGone => Ok(()),
+                AnswerEnd::AppGone => {
+                    // One last turn, outside the task's budget: the upstream gets what it has room for.
+                    let mut last_turn = pin!(unconstrained(request));
+                    let _ = poll_fn(|cx| Poll::Ready(last_turn.as_mut().poll(cx))).await;
+                    Ok(())
+                }
             },
         }
     }
