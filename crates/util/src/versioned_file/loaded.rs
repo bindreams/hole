@@ -1,5 +1,7 @@
 //! The outcome of reading a versioned file.
 
+use std::sync::Arc;
+
 use super::{frame, Chain, ChainError, VersionedState};
 use crate::parse_error::ParseFailure;
 
@@ -34,9 +36,10 @@ pub enum Loaded<S> {
     /// is not [`CannotRead`]: no rule that moves or refuses a file by what it
     /// holds may fire on it. A store and a remove give it a cell of its own
     /// per role (`Role::on_store_io_failure`, `Role::on_remove_io_failure`),
-    /// and none of them destroys the file. `kind` says where the read failed.
+    /// and none of them destroys the file. `kind` says where the read failed. `error` is shared so that `decide` of an
+    /// `update`, which only borrows this, can report it.
     Unreadable {
-        error: std::io::Error,
+        error: Arc<std::io::Error>,
         kind: UnreadableKind,
     },
     /// Not JSON, a bad `version`, or the wrong shape for that version.
@@ -67,11 +70,12 @@ pub enum UnreadableKind {
 }
 
 impl UnreadableKind {
-    /// Whether what is at the name was refused, as every later read will refuse it, and not a read that failed.
+    /// Whether what is at the name was refused (every later read refuses it too), as opposed to a read that failed.
     pub fn is_refusal(self) -> bool {
         match self {
             UnreadableKind::NotAFile => true,
-            UnreadableKind::ForeignFile => true,
+            // It is read again once its other name is gone.
+            UnreadableKind::ForeignFile => false,
             UnreadableKind::Directory => false,
             UnreadableKind::File => false,
             UnreadableKind::Unprobed => false,
@@ -167,7 +171,10 @@ impl<S: VersionedState> Loaded<S> {
             Err(e) => {
                 tracing::warn!(file, kind = ?e.kind(), error = &e as &dyn std::error::Error, "state file could not be read");
                 return match at(&e) {
-                    Some(kind) => Loaded::Unreadable { error: e, kind },
+                    Some(kind) => Loaded::Unreadable {
+                        error: Arc::new(e),
+                        kind,
+                    },
                     None => Loaded::Absent,
                 };
             }

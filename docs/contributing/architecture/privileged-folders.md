@@ -95,12 +95,14 @@ link, and is read. What the user could learn from it is limited by the readers, 
 and never echo it: each turns its `serde_json::Error` into a `util::parse_error::ParseFailure` (a category and a position)
 where the parse happens, because the error's own text quotes the file.
 
-The rule is for files published by rename, which therefore have one name. `ReadDir::read` skips it and is for a file that has a
-second name by design. One exception: a write that fails to publish makes a backup link first, and if taking the backup back
-also fails the original has two names, so it reads as `ForeignFile` until the backup is removed
-(`take_back_backup` in {src}`crates/util/src/versioned_file/store.rs`). A filesystem with no rename that refuses to
-replace fails a claim, and the move-aside of an unreadable record, with an `Unsupported` error naming the file; neither falls
-back to a hard link, which would leave the file under two names.
+The rule is for files published by rename, which therefore have one name. `ReadDir::read` skips it and is for a file that has
+a second name by design. One exception: a write over a file it cannot read makes a backup link before it publishes. If the
+process dies in between, or the publish fails and so does taking the backup back (`take_back_backup` in
+{src}`crates/util/src/versioned_file/store.rs`), the original has two names and reads as `ForeignFile`. The next
+`hole_common::layout::migrate` of the folder removes a backup name that is still a second name of its live file, under the
+folder's lock and before it reads anything. The read stays as strict as before: a second name of any other kind is still
+refused. A filesystem with no rename that refuses to replace fails a claim, and the move-aside of an unreadable record, with
+an `Unsupported` error naming the file; neither falls back to a hard link, which would leave the file under two names.
 
 ## What keeps the rules in force
 

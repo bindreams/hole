@@ -231,7 +231,7 @@ fn a_marker_with_a_second_name_is_an_unreadable_claim() {
 #[skuld::test]
 fn a_failed_read_is_a_claim_only_when_the_name_is_known_to_hold_a_file() {
     let unreadable = |kind| Loaded::Unreadable {
-        error: io::Error::from(io::ErrorKind::PermissionDenied),
+        error: std::sync::Arc::new(io::ErrorKind::PermissionDenied.into()),
         kind,
     };
 

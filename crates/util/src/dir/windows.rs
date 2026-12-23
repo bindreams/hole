@@ -743,17 +743,26 @@ pub(super) fn ids_of(_dir: &File, _name: &OsStr) -> io::Result<Option<(u32, u32)
     Ok(None)
 }
 
-/// Every name in `dir`, listed through a handle opened again from it with `FILE_LIST_DIRECTORY`: an open of the empty
-/// name relative to a handle opens the same file.
-pub(super) fn names(dir: &File) -> io::Result<Vec<OsString>> {
-    let listing = nt_open(
+/// `dir` opened again with `rights`: an open of the empty name relative to a handle opens the same file.
+fn reopen(dir: &File, rights: FILE_ACCESS_RIGHTS) -> io::Result<File> {
+    nt_open(
         Some(dir),
         &[],
-        FILE_LIST_DIRECTORY,
+        rights,
         SHARE_ALL,
         FILE_OPEN,
         options(&[FILE_DIRECTORY_FILE, FILE_OPEN_FOR_BACKUP_INTENT]),
-    )?;
+    )
+}
+
+/// `dir` opened again for use and with [`ACL_RIGHTS`].
+pub(super) fn reopen_for_acl(dir: &File) -> io::Result<File> {
+    reopen(dir, access(&[dir_rights(true), ACL_RIGHTS]))
+}
+
+/// Every name in `dir`, listed through a handle opened again from it with `FILE_LIST_DIRECTORY`.
+pub(super) fn names(dir: &File) -> io::Result<Vec<OsString>> {
+    let listing = reopen(dir, FILE_LIST_DIRECTORY)?;
     names_listed_by(|buffer| {
         // SAFETY: `listing` is an open directory with the list right, synchronous; `buffer` is writable for its size.
         unsafe {

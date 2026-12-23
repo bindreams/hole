@@ -245,7 +245,7 @@ pub enum EntryKind {
 }
 
 /// Which file a name or an open handle denotes: equal when both are the same file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FileId(platform::FileId);
 
 impl FileId {
@@ -273,6 +273,13 @@ impl Dir {
     #[doc(hidden)]
     pub fn open_as(path: &Path, create: bool, owner: Option<(u32, u32)>, caller: Caller) -> io::Result<Dir> {
         platform::open_dir(path, create, owner, caller).map(|file| Dir { file })
+    }
+
+    /// The same directory through a second handle, whatever its path names by now.
+    pub fn try_clone(&self) -> io::Result<Dir> {
+        Ok(Dir {
+            file: self.file.try_clone()?,
+        })
     }
 
     /// The directory's own handle, for an operation on the directory itself (an ACL on Windows).
@@ -452,6 +459,13 @@ impl Dir {
     #[cfg(windows)]
     pub fn open_for_acl(path: &Path, create: bool) -> io::Result<Dir> {
         platform::open_dir_with(path, create, platform::ACL_RIGHTS).map(|file| Dir { file })
+    }
+
+    /// [`Self::try_clone`] with the right [`Self::open_for_acl`] asks for. Opened from this handle, so no path is
+    /// resolved again.
+    #[cfg(windows)]
+    pub fn reopen_for_acl(&self) -> io::Result<Dir> {
+        platform::reopen_for_acl(&self.file).map(|file| Dir { file })
     }
 
     /// Hands the directory itself to `owner` and, if given, sets its mode (unix; `0o700` for a state

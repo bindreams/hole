@@ -356,10 +356,10 @@ fn a_directory_where_the_file_should_be_is_unreadable_not_absent() {
 // is_refusal ==========================================================================================================
 
 #[skuld::test]
-fn only_a_name_whose_file_is_not_one_to_read_is_a_refusal() {
+fn only_what_is_not_a_file_is_a_refusal() {
     for (kind, refusal) in [
         (UnreadableKind::NotAFile, true),
-        (UnreadableKind::ForeignFile, true),
+        (UnreadableKind::ForeignFile, false),
         (UnreadableKind::Directory, false),
         (UnreadableKind::File, false),
         (UnreadableKind::Unprobed, false),
@@ -377,7 +377,7 @@ fn cannot_read_covers_exactly_newer_and_corrupt() {
         (Loaded::Absent, None),
         (
             Loaded::Unreadable {
-                error: io::Error::from(io::ErrorKind::PermissionDenied),
+                error: Arc::new(io::ErrorKind::PermissionDenied.into()),
                 kind: UnreadableKind::File,
             },
             None,
@@ -425,7 +425,7 @@ fn into_actionable_names_why_a_file_that_exists_is_not_one_to_act_on() {
         raw: raw(),
     };
     let unreadable = || Loaded::<NoteV3>::Unreadable {
-        error: io::Error::from(io::ErrorKind::PermissionDenied),
+        error: Arc::new(io::ErrorKind::PermissionDenied.into()),
         kind: UnreadableKind::File,
     };
 

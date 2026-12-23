@@ -3,6 +3,7 @@ use std::io;
 use std::path::Path;
 use std::sync::mpsc;
 use util::dir::testing::{plant_link, user_dir, SystemScratch};
+use util::dir::FileId;
 
 // try_acquire =========================================================================================================
 
@@ -33,8 +34,10 @@ fn both_entries_keep_the_folder_of_the_lock_file() {
         .unwrap();
     let waited = Exclusive::acquire(&folder.join("waited.lock"), None).unwrap();
 
-    assert_eq!(tried.dir(), folder);
-    assert_eq!(waited.dir(), folder);
+    let id = |dir: &Dir| FileId::of(dir.file()).unwrap();
+    let made = id(&Dir::open(&folder, false, None).unwrap());
+    assert_eq!(id(tried.dir()), made);
+    assert_eq!(id(waited.dir()), made);
 }
 
 #[skuld::test]

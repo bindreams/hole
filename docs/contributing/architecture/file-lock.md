@@ -30,10 +30,10 @@ single-named file the owner owns, is re-permissioned. Windows opens without `FIL
 the name can be neither removed nor renamed.
 
 The directory above the lock is as attacker-writable as the name. `Exclusive` opens it first as a `Dir`, one component at a
-time, and every later step on the lock file goes through that handle; see [the walk and the ownership-transition
-rule](privileged-folders.md#the-ownership-transition-rule). With an `owner`, the final directory must be owned by it or by
-this process. Windows has no unix ids and does not check. Missing directories above the file are created relative to their
-parent's handle, never by `create_dir_all` on a path.
+time, and every later step on the lock file goes through that handle, which `Exclusive::dir` lends to code that works in the
+locked folder; see [the walk and the ownership-transition rule](privileged-folders.md#the-ownership-transition-rule). With an
+`owner`, the final directory must be owned by it or by this process. Windows has no unix ids and does not check. Missing
+directories above the file are created relative to their parent's handle, never by `create_dir_all` on a path.
 
 ### What is refused
 
@@ -78,9 +78,10 @@ Three more properties follow from the contract:
   not.
 - **An error names the file, never its directory** (`StoreError::Unreadable`, `ReadFailed`).
 
-Exclusion is in two parts. `observe` and `update` take an in-process lock keyed by the file's path, so two threads never
-interleave a read with the write that depends on it. It does not exclude another process; for the bridge's state files that
-is the liveness lock above, held by the running bridge and by every command that writes state. The update marker is outside
-it: the Windows cutover child writes it, and its claim is a create-new. `create_new` takes no lock,
-since the rename that publishes the file refuses to replace and is atomic across processes. The cover has a separate lock
-for its own changes ([the cover lock](kill-switch-recovery.md#the-cover-lock)).
+Exclusion is in two parts. `observe` and `update` take an in-process lock keyed by the file's path (by the directory's
+identity for a file opened with `VersionedFile::in_dir`), so two threads never interleave a read with the write that depends
+on it. It does not exclude another process; for the bridge's state files that is the liveness lock above, held by the running
+bridge and by every command that writes state. The update marker is outside it: the Windows cutover child writes it, and its
+claim is a create-new. `create_new` takes no lock, since the rename that publishes the file refuses to replace and is atomic
+across processes. The cover has a separate lock for its own changes ([the cover
+lock](kill-switch-recovery.md#the-cover-lock)).

@@ -30,6 +30,11 @@ fn main() {
         logging::logging_test_helpers::run_child(&kind);
         std::process::exit(0);
     }
+    // Likewise a layout test whose child changes the working directory.
+    if let Some(folder) = std::env::var_os(layout::layout_tests::CHILD_LOCKS) {
+        layout::layout_tests::migrate_after_a_chdir(folder.as_ref());
+        return;
+    }
     skuld::run_all();
 }
 

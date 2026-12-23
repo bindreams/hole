@@ -388,3 +388,46 @@ fn a_placement_asking_for_acl_gets_a_directory_that_can_be_protected() {
         CreateOutcome::Created
     );
 }
+
+// In an open directory ================================================================================================
+
+#[skuld::test]
+fn a_file_in_an_open_directory_is_stored_read_and_moved_aside_there() {
+    let dir = dir();
+    let open = crate::dir::Dir::open(dir.path(), false, None).unwrap();
+    let file = VersionedFile::<DecisionFile>::in_dir(&open).unwrap();
+    drop(open);
+
+    file.update(&plain(), |now| {
+        assert!(matches!(now.loaded, Loaded::Absent), "{now:?}");
+        (Change::Store(DecisionFile { value: "v".into() }), ())
+    })
+    .unwrap();
+
+    assert!(matches!(file.observe().loaded, Loaded::Current { value, .. } if value.value == "v"));
+    let (_, outcome) = file.update(&plain(), |_| (Change::MoveAside, ())).unwrap();
+    assert_eq!(
+        outcome,
+        UpdateOutcome::MovedAside("decision.json.unreadable.bak".into())
+    );
+    assert!(dir.path().join("decision.json.unreadable.bak").is_file());
+}
+
+/// The handle it is given was opened without the right.
+#[cfg(windows)]
+#[skuld::test]
+fn a_placement_asking_for_acl_can_protect_an_open_directory() {
+    let dir = dir();
+    let open = crate::dir::Dir::open(dir.path(), false, None).unwrap();
+    let file = VersionedFile::<ClaimFile>::in_dir(&open).unwrap();
+    let store = |wants_acl| {
+        file.update(&ProtectsDir { wants_acl }, |_| {
+            (Change::Store(ClaimFile { value: "v".into() }), ())
+        })
+    };
+
+    assert!(store(false).is_err(), "guard: the handle as given cannot protect it");
+
+    store(true).unwrap();
+    assert!(dir.path().join("claim.json").is_file());
+}

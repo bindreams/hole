@@ -2,22 +2,25 @@
 //! them share [`STAMP`], so running two in one folder is updating from one release to the other.
 
 use std::cell::Cell;
+use std::error::Error;
 use std::ffi::OsStr;
 use std::io;
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use file_lock::Exclusive;
 use garter::test_utils::WaitableWriter;
 use garter::tracing_test::set_default_in_current_thread;
 
 use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
-use super::{migrate, migrate_with, FolderLayout, LayoutStamp, Migrated, Step, StepError, StepFolder};
+use super::{migrate, migrate_with, FolderLayout, FolderLock, LayoutStamp, Migrated, Step, StepError, StepFolder};
+use util::dir::testing::runner_is_the_system;
 use util::dir::{Dir, ReadDir, Refusal};
 use util::versioned_file::{
-    DefaultPlacement, Fs, Loaded, Obsolete, Placement, Role, Schema, VersionedFile, VersionedState,
+    remove_leftover_backups, remove_leftover_backups_with, DefaultPlacement, Fs, Loaded, Obsolete, Placement, Role,
+    Schema, VersionedFile, VersionedState,
 };
 
 const STAMP: &str = "stamp.json";
@@ -111,6 +114,7 @@ macro_rules! layout {
 
         impl FolderLayout for $name {
             const STAMP_FILE: &'static str = STAMP;
+            const LOCK_FILE: &'static str = LOCK;
             const STEPS: &'static [Step] = $steps;
         }
     };
@@ -132,13 +136,23 @@ fn dir() -> TempDir {
     tempfile::tempdir().expect("tempdir")
 }
 
-/// The folder's lock, held.
-fn lock(dir: &TempDir) -> Exclusive {
-    Exclusive::acquire(&dir.path().join(LOCK), None).expect("the folder's lock")
+fn lock<L: FolderLayout>(dir: &TempDir) -> FolderLock<L> {
+    FolderLock::acquire(dir.path(), None).expect("the folder's lock")
 }
 
 fn run<L: FolderLayout>(dir: &TempDir) -> Migrated {
-    migrate::<L>(&lock(dir), &DefaultPlacement::default())
+    migrate(&lock::<L>(dir), &DefaultPlacement::default())
+}
+
+/// [`run`] with the file calls of the stamp's file going through `fs`.
+fn run_with_stamp_fs<L: FolderLayout>(dir: &TempDir, fs: impl Fs + 'static) -> Migrated {
+    let stamp = VersionedFile::with_fs(dir.path(), Arc::new(fs));
+    migrate_with(
+        &stamp,
+        &lock::<L>(dir),
+        &DefaultPlacement::default(),
+        remove_leftover_backups,
+    )
 }
 
 fn put(dir: &TempDir, name: &str, bytes: &str) {
@@ -169,16 +183,36 @@ fn assert_write_failed(error: &StepError, name: &str, why: &str) {
     }
 }
 
-/// `migrated` stopped at layout `at` because `name` could not be read.
-fn assert_stopped_by_a_read(migrated: &Migrated, at: u32, name: &str) {
+/// `migrated` stopped at layout `at` because `name` could not be read. The cause of the failed read.
+fn assert_stopped_by_a_read<'a>(migrated: &'a Migrated, at: u32, name: &str) -> &'a io::Error {
+    assert!(!migrated.may_write_newest_layout());
     match migrated {
         Migrated::Stopped {
             reached,
-            error: StepError::Read { file, .. },
-        } => assert_eq!((*reached, *file), (at, name)),
+            error: error @ StepError::Read { file, .. },
+        } => {
+            assert_eq!((*reached, *file), (at, name));
+            error
+                .source()
+                .and_then(|source| source.downcast_ref())
+                .expect("the error beneath is the failed read's")
+        }
         other => panic!("{other:?}"),
     }
-    assert!(!migrated.may_write_newest_layout());
+}
+
+/// `migrated` stopped at layout `at` because the folder's owner cannot vouch for `name`.
+fn assert_stopped_by_a_foreign_file(migrated: &Migrated, at: u32, name: &str) {
+    let cause = assert_stopped_by_a_read(migrated, at, name);
+    assert_eq!(Refusal::from_error(cause), Some(&Refusal::ForeignFile), "{cause:?}");
+}
+
+/// What a denied read of [`run_denied_reads`] fails with.
+fn assert_denied(cause: &io::Error) {
+    #[cfg(windows)]
+    assert!(cause.to_string().contains("NTSTATUS 0xC0000043"), "{cause}");
+    #[cfg(unix)]
+    assert_eq!(cause.raw_os_error(), Some(libc::EACCES), "{cause}");
 }
 
 /// [`run`] while no read of `name` succeeds, but for Unix root's (see [`reads_anyway`]).
@@ -204,15 +238,99 @@ fn reads_anyway(dir: &TempDir, name: &str) -> bool {
     std::fs::File::open(dir.path().join(name)).is_ok()
 }
 
-/// The names in the folder, but for the lock every run takes.
 fn names(dir: &TempDir) -> Vec<String> {
-    let mut names: Vec<String> = std::fs::read_dir(dir.path())
+    names_in(dir.path())
+}
+
+/// The names in the folder, but for the lock every run takes.
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
         .expect("read_dir")
         .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
         .filter(|name| name != LOCK)
         .collect();
     names.sort();
     names
+}
+
+/// Gives the file `name` the further name `other`, as a hard link.
+fn link(dir: &TempDir, name: &str, other: &str) {
+    std::fs::hard_link(dir.path().join(name), dir.path().join(other)).expect("a second name");
+}
+
+/// Records what is logged on this thread until the guard drops.
+fn capture_log() -> (WaitableWriter, tracing::subscriber::DefaultGuard) {
+    let writer = WaitableWriter::new();
+    let guard = set_default_in_current_thread(
+        tracing_subscriber::fmt()
+            .with_writer(writer.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    (writer, guard)
+}
+
+// The folder migrated is the one the lock is in =======================================================================
+
+/// Set for a child of this test binary: the folder it locks. `lib.rs::main` then calls [`migrate_after_a_chdir`].
+pub(crate) const CHILD_LOCKS: &str = "HOLE_LAYOUT_TEST_LOCKS";
+/// The working directory that child changes to once it has the lock.
+const CHILD_THEN_IN: &str = "HOLE_LAYOUT_TEST_THEN_IN";
+
+pub(crate) fn migrate_after_a_chdir(folder: &Path) {
+    let lock = FolderLock::<OneStep>::acquire(folder, None).expect("the folder's lock");
+    std::env::set_current_dir(std::env::var_os(CHILD_THEN_IN).expect("set with the folder")).expect("chdir");
+
+    let migrated = migrate(&lock, &DefaultPlacement::default());
+
+    assert!(
+        matches!(migrated, Migrated::Advanced { from: 0, to: 1 }),
+        "{migrated:?}"
+    );
+}
+
+/// In a child: the working directory belongs to the whole process.
+#[skuld::test]
+#[allow(clippy::disallowed_methods)] // starts this test binary
+fn a_change_of_the_working_directory_after_the_lock_does_not_change_the_folder() {
+    for (locks, starts_in) in [("state", ""), ("", "state")] {
+        let dir = dir();
+        let [here, there] = ["here", "there"].map(|name| dir.path().join(name));
+        for root in [&here, &there] {
+            std::fs::create_dir_all(root.join("state")).expect("fixture folder");
+        }
+
+        let child = std::process::Command::new(std::env::current_exe().expect("current_exe"))
+            .current_dir(here.join(starts_in))
+            .env(CHILD_LOCKS, locks)
+            .env(CHILD_THEN_IN, there.join(starts_in))
+            .output()
+            .expect("spawn child");
+
+        assert!(child.status.success(), "locks {locks:?}: {child:?}");
+        assert_eq!(names_in(&here.join("state")), ["first.json", STAMP], "locks {locks:?}");
+        assert!(names_in(&there.join("state")).is_empty(), "locks {locks:?}");
+    }
+}
+
+/// Windows renames no folder that holds an open file, and the lock is one.
+#[cfg(unix)]
+#[skuld::test]
+fn a_folder_renamed_after_the_lock_is_the_one_migrated() {
+    let dir = dir();
+    let [state, moved] = ["state", "moved"].map(|name| dir.path().join(name));
+    let lock = FolderLock::<OneStep>::acquire(&state, None).expect("the folder's lock");
+    std::fs::rename(&state, &moved).expect("rename the locked folder");
+    std::fs::create_dir(&state).expect("a new folder at its name");
+
+    let migrated = migrate(&lock, &DefaultPlacement::default());
+
+    assert!(
+        matches!(migrated, Migrated::Advanced { from: 0, to: 1 }),
+        "{migrated:?}"
+    );
+    assert_eq!(names_in(&moved), ["first.json", STAMP]);
+    assert!(names_in(&state).is_empty());
 }
 
 // What each stamp runs ================================================================================================
@@ -305,6 +423,12 @@ fn a_stamp_of_a_newer_schema_reruns_and_is_backed_up() {
     assert_reruns_and_backs_up(r#"{"version":2,"layout":2}"#);
 }
 
+/// Corrupt: a version is a positive integer.
+#[skuld::test]
+fn a_stamp_of_version_0_reruns_and_is_backed_up() {
+    assert_reruns_and_backs_up(r#"{"version":0,"layout":2}"#);
+}
+
 /// Every read is refused as one of a file the folder's owner cannot vouch for.
 struct NotVouchedFor;
 
@@ -315,26 +439,45 @@ impl Fs for NotVouchedFor {
 }
 
 #[skuld::test]
-fn a_refused_stamp_reruns_and_is_backed_up() {
+fn a_stamp_the_folders_owner_cannot_vouch_for_runs_nothing() {
     let dir = dir();
     put_stamp(&dir, 1);
-    let old_stamp = text(&dir, STAMP);
-    let stamp = VersionedFile::with_fs(dir.path(), Arc::new(NotVouchedFor));
 
-    let migrated = migrate_with::<OneStep>(&stamp, &lock(&dir), &DefaultPlacement::default());
+    let migrated = run_with_stamp_fs::<TwoSteps>(&dir, NotVouchedFor);
+
+    assert!(matches!(migrated, Migrated::StampUnreadable), "{migrated:?}");
+    assert_eq!(names(&dir), [STAMP]);
+    assert_stamp(&dir, 1);
+}
+
+#[skuld::test]
+fn a_link_at_the_stamps_name_reruns_and_is_backed_up() {
+    let (dir, elsewhere) = (dir(), dir());
+    put_stamp(&elsewhere, 1);
+    let target = elsewhere.path().join(STAMP);
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, dir.path().join(STAMP)).expect("symlink");
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(&target, dir.path().join(STAMP)).expect("symlink");
+
+    let migrated = run::<TwoSteps>(&dir);
 
     assert!(
-        matches!(migrated, Migrated::Advanced { from: 0, to: 1 }),
+        matches!(migrated, Migrated::Advanced { from: 0, to: 2 }),
         "{migrated:?}"
     );
-    assert_eq!(names(&dir), ["first.json", STAMP, STAMP_BACKUP]);
-    assert_stamp(&dir, 1);
-    assert_eq!(text(&dir, STAMP_BACKUP), old_stamp);
+    assert_eq!(names(&dir), ["first.json", "second.json", STAMP, STAMP_BACKUP]);
+    assert_stamp(&dir, 2);
+    assert_eq!(
+        std::fs::read_link(dir.path().join(STAMP_BACKUP)).expect("the link"),
+        target
+    );
+    assert_stamp(&elsewhere, 1);
 }
 
 /// A folder at the stamp's name has no backup: a folder takes no second name.
 #[skuld::test]
-fn a_refused_stamp_that_cannot_be_backed_up_stops_the_chain() {
+fn a_folder_at_the_stamps_name_stops_the_chain() {
     let dir = dir();
     std::fs::create_dir(dir.path().join(STAMP)).expect("a folder at the stamp's name");
 
@@ -453,23 +596,39 @@ fn a_step_whose_read_fails_stops_the_chain() {
             return;
         }
     }
-    assert_stopped_by_a_read(&migrated, 2, "second.json");
+    assert_denied(assert_stopped_by_a_read(&migrated, 2, "second.json"));
     assert_eq!(names(&dir), ["second.json", STAMP]);
     assert_stamp(&dir, 2);
 }
 
+/// Or the step counts as done with a file nobody has read.
 #[skuld::test]
-fn a_refused_file_is_left_in_place_and_does_not_stop_the_chain() {
+fn a_new_file_that_is_there_and_cannot_be_read_stops_the_chain() {
+    let dir = dir();
+    put(&dir, "first.json", EDITED);
+
+    let migrated = run_denied_reads::<OneStep>(&dir, "first.json");
+
+    #[cfg(unix)]
+    {
+        if reads_anyway(&dir, "first.json") {
+            assert!(
+                matches!(migrated, Migrated::Advanced { from: 0, to: 1 }),
+                "{migrated:?}"
+            );
+            return;
+        }
+    }
+    assert_denied(assert_stopped_by_a_read(&migrated, 0, "first.json"));
+    assert_eq!(names(&dir), ["first.json"]);
+}
+
+#[skuld::test]
+fn what_is_not_a_file_is_left_in_place_and_does_not_stop_the_chain() {
     let dir = dir();
     put_stamp(&dir, 2);
     std::fs::create_dir(dir.path().join("second.json")).expect("a folder where step 3 reads a file");
-    let writer = WaitableWriter::new();
-    let _guard = set_default_in_current_thread(
-        tracing_subscriber::fmt()
-            .with_writer(writer.clone())
-            .with_ansi(false)
-            .finish(),
-    );
+    let (writer, _guard) = capture_log();
 
     let migrated = run::<ThreeSteps>(&dir);
 
@@ -487,13 +646,23 @@ fn a_refused_file_is_left_in_place_and_does_not_stop_the_chain() {
 }
 
 #[skuld::test]
-fn a_refused_thing_at_a_new_files_name_stops_the_chain() {
+fn what_is_not_a_file_at_a_new_files_name_stops_the_chain() {
     let dir = dir();
     std::fs::create_dir(dir.path().join("first.json")).expect("a folder where step 1 makes a file");
 
     let migrated = run::<OneStep>(&dir);
 
-    assert_stopped_by_a_read(&migrated, 0, "first.json");
+    match &migrated {
+        Migrated::Stopped { reached: 0, error } => {
+            assert!(matches!(error, StepError::NotAFile { file: "first.json" }), "{error:?}");
+            assert_eq!(
+                error.to_string(),
+                "what is at `first.json` is not a file and has to be removed"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!migrated.may_write_newest_layout());
     assert_eq!(names(&dir), ["first.json"]);
 }
 
@@ -517,17 +686,11 @@ impl Fs for OnlyTheFirstRead {
 fn a_stamp_that_cannot_be_read_again_is_left_as_it_is() {
     let dir = dir();
     put_stamp(&dir, 1);
-    let stamp = VersionedFile::with_fs(dir.path(), Arc::new(OnlyTheFirstRead::default()));
 
-    let migrated = migrate_with::<TwoSteps>(&stamp, &lock(&dir), &DefaultPlacement::default());
+    let migrated = run_with_stamp_fs::<TwoSteps>(&dir, OnlyTheFirstRead::default());
 
-    match &migrated {
-        Migrated::Stopped {
-            reached: 1,
-            error: StepError::Read { file, kind },
-        } => assert_eq!((*file, *kind), (STAMP, io::ErrorKind::PermissionDenied)),
-        other => panic!("{other:?}"),
-    }
+    let cause = assert_stopped_by_a_read(&migrated, 1, STAMP);
+    assert_eq!(cause.kind(), io::ErrorKind::PermissionDenied);
     assert_eq!(names(&dir), ["second.json", STAMP]);
     assert_stamp(&dir, 1);
 }
@@ -541,12 +704,11 @@ impl Placement for NoWrites {
     }
 }
 
-/// Step 1 ran but is not recorded, so the next start begins with it again.
 #[skuld::test]
 fn a_stamp_that_cannot_be_stored_stops_the_chain() {
     let dir = dir();
 
-    match migrate::<NothingThenFirst>(&lock(&dir), &NoWrites) {
+    match migrate(&lock::<NothingThenFirst>(&dir), &NoWrites) {
         Migrated::Stopped { reached: 0, error } => assert_write_failed(&error, STAMP, "no writes here"),
         other => panic!("{other:?}"),
     }
@@ -556,7 +718,7 @@ fn a_stamp_that_cannot_be_stored_stops_the_chain() {
 fn a_file_that_cannot_be_stored_stops_the_chain() {
     let dir = dir();
 
-    match migrate::<OneStep>(&lock(&dir), &NoWrites) {
+    match migrate(&lock::<OneStep>(&dir), &NoWrites) {
         Migrated::Stopped { reached: 0, error } => assert_write_failed(&error, "first.json", "no writes here"),
         other => panic!("{other:?}"),
     }
@@ -602,4 +764,141 @@ fn a_lost_stamp_replaces_nothing() {
         assert_eq!(text(&dir, name), EDITED, "{name}");
     }
     assert_stamp(&dir, 3);
+}
+
+// An old file with a second name ======================================================================================
+//
+// Only a system-owned file with two names is refused, so a runner who is a user sees the old file read all the same.
+
+/// Step 3's old file, at layout 2.
+fn put_old_file(dir: &TempDir) {
+    put_stamp(dir, 2);
+    put(dir, "second.json", EDITED);
+}
+
+/// Step 3 ran and copied the value of [`put_old_file`].
+fn assert_the_old_value_arrived(dir: &TempDir, migrated: &Migrated) {
+    assert!(
+        matches!(migrated, Migrated::Advanced { from: 2, to: 3 }),
+        "{migrated:?}"
+    );
+    assert_eq!(json(dir, "third.json")["value"], "edited");
+    assert_stamp(dir, 3);
+}
+
+#[skuld::test]
+fn backup_names_a_cut_off_store_left_are_removed_and_the_old_value_arrives() {
+    let dir = dir();
+    put_old_file(&dir);
+    link(&dir, "second.json", "second.json.unreadable.bak");
+    link(&dir, "second.json", "second.json.unreadable.2.bak");
+
+    let migrated = run::<ThreeSteps>(&dir);
+
+    assert_the_old_value_arrived(&dir, &migrated);
+    assert_eq!(names(&dir), ["second.json", STAMP, "third.json"]);
+}
+
+#[skuld::test]
+fn backup_names_a_cut_off_store_left_are_removed_at_the_newest_layout_too() {
+    let dir = dir();
+    put_stamp(&dir, 3);
+    put(&dir, "second.json", EDITED);
+    link(&dir, "second.json", "second.json.unreadable.bak");
+
+    let migrated = run::<ThreeSteps>(&dir);
+
+    assert!(matches!(migrated, Migrated::AtTop { layout: 3 }), "{migrated:?}");
+    assert_eq!(names(&dir), ["second.json", STAMP]);
+    assert_eq!(text(&dir, "second.json"), EDITED);
+}
+
+/// Both names are planted. What vouches for a file is its link count, not that a name looks like Hole's.
+#[skuld::test]
+fn an_outside_file_at_the_live_and_the_backup_name_is_still_refused() {
+    let (dir, outside) = (dir(), dir());
+    put_stamp(&dir, 2);
+    put(&outside, "theirs", EDITED);
+    for name in ["second.json", "second.json.unreadable.bak"] {
+        std::fs::hard_link(outside.path().join("theirs"), dir.path().join(name)).expect("plant");
+    }
+
+    let migrated = run::<ThreeSteps>(&dir);
+
+    assert_eq!(text(&outside, "theirs"), EDITED);
+    if !runner_is_the_system() {
+        assert_the_old_value_arrived(&dir, &migrated);
+        return;
+    }
+    assert_stopped_by_a_foreign_file(&migrated, 2, "second.json");
+    assert_eq!(names(&dir), ["second.json", STAMP]);
+    assert_stamp(&dir, 2);
+}
+
+#[skuld::test]
+fn a_second_name_that_is_not_holes_stops_the_chain_until_it_is_removed() {
+    let dir = dir();
+    put_old_file(&dir);
+    link(&dir, "second.json", "copy.json");
+
+    let mut migrated = run::<ThreeSteps>(&dir);
+
+    if runner_is_the_system() {
+        assert_stopped_by_a_foreign_file(&migrated, 2, "second.json");
+        assert_eq!(names(&dir), ["copy.json", "second.json", STAMP]);
+        assert_stamp(&dir, 2);
+        std::fs::remove_file(dir.path().join("copy.json")).expect("remove the second name");
+        migrated = run::<ThreeSteps>(&dir);
+    }
+    assert_the_old_value_arrived(&dir, &migrated);
+}
+
+#[skuld::test]
+fn a_backup_that_is_a_file_of_its_own_stays() {
+    let dir = dir();
+    put_old_file(&dir);
+    put(&dir, "second.json.unreadable.bak", "an earlier file");
+
+    let migrated = run::<ThreeSteps>(&dir);
+
+    assert_the_old_value_arrived(&dir, &migrated);
+    assert_eq!(text(&dir, "second.json.unreadable.bak"), "an earlier file");
+}
+
+/// No name can be unlinked.
+struct NoUnlinks;
+
+impl Fs for NoUnlinks {
+    fn remove_file(&self, _dir: &Dir, _name: &OsStr) -> io::Result<()> {
+        Err(io::Error::other("no unlinks here"))
+    }
+}
+
+#[skuld::test]
+fn a_backup_name_that_cannot_be_removed_is_logged_and_the_old_file_stays_refused() {
+    let dir = dir();
+    put_old_file(&dir);
+    link(&dir, "second.json", "second.json.unreadable.bak");
+    let (writer, _guard) = capture_log();
+
+    let migrated = migrate_with(
+        &VersionedFile::new(dir.path()),
+        &lock::<ThreeSteps>(&dir),
+        &DefaultPlacement::default(),
+        |dir| remove_leftover_backups_with(dir, &NoUnlinks),
+    );
+
+    let log = writer.snapshot();
+    assert!(
+        log.lines()
+            .any(|line| line.contains("second.json.unreadable.bak") && line.contains("no unlinks here")),
+        "{log}"
+    );
+    if !runner_is_the_system() {
+        assert_the_old_value_arrived(&dir, &migrated);
+        return;
+    }
+    assert_stopped_by_a_foreign_file(&migrated, 2, "second.json");
+    assert_eq!(names(&dir), ["second.json", "second.json.unreadable.bak", STAMP]);
+    assert_stamp(&dir, 2);
 }

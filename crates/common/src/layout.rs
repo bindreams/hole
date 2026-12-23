@@ -16,10 +16,11 @@
 //! - **At the newest layout**: nothing runs.
 //! - **Above it**: a newer release migrated the folder and this older one came back. Nothing runs, and the process
 //!   reads each file by that file's own [`Role`].
-//! - **Corrupt, written by a newer stamp schema, or refused** (`UnreadableKind::is_refusal`): every step runs, and the
-//!   first store over the stamp backs it up. That is safe because a step only creates and no file a step made is ever
-//!   removed (a step that ran before finds its names taken), and because every store holds the folder's lock.
-//! - **Any other failed read**: nothing runs.
+//! - **Corrupt, written by a newer stamp schema, or not a file** (`UnreadableKind::is_refusal`): every step runs, and
+//!   the first store over the stamp backs it up. That is safe because a step only creates and no file a step made is
+//!   ever removed (a step that ran before finds its names taken), and because every store holds the folder's lock.
+//! - **Any other failed read**, that of a file the folder's owner cannot vouch for (`UnreadableKind::ForeignFile`)
+//!   included: nothing runs.
 //!
 //! A change an older release makes after a rollback, to a file a step has already copied from, is not carried forward
 //! when the newer release returns: the stamp still holds the newer layout, so that step does not run again.
@@ -28,13 +29,19 @@
 //! again, which finds its finished files taken. A step that fails, or whose stamp cannot be read again or stored, stops
 //! the chain in the same state. `migrate` reports and logs all of this and never fails the process.
 //!
+//! # A file with a second name
+//!
+//! A system-owned file with a second name is not read (`ReadDir::read_vouched`), whoever gave it that name. Its content
+//! is intact, so the chain stops instead of going on without it, and runs once the second name is gone. One such name
+//! is Hole's own: a store that ended between its backup link and its publish leaves the live file under its backup name
+//! too. [`migrate`] removes those before it reads anything, whatever the stamp says.
+//!
 //! # Rules for the process that owns the folder
 //!
-//! 1. Below the newest layout, it creates or stores no file of a layout above the one reached: the step still to make
-//!    that file would find the name taken, and the old data would be left behind. It asks
-//!    [`Migrated::may_write_newest_layout`]. Below the newest layout it stores only to a file this release still reads
-//!    at the newest layout. A change to a file that only a step reads is refused and reported as not saved, because the
-//!    step may already have copied it.
+//! 1. Below the newest layout ([`Migrated::may_write_newest_layout`]), it creates or stores no file of a layout above
+//!    the one reached: the step still to make that file would find the name taken, and the old data would be left
+//!    behind. It stores only to a file this release still reads at the newest layout. A change to a file that only a
+//!    step reads is refused and reported as not saved, because the step may already have copied it.
 //! 2. It never removes, or moves away, a file a step made; "nothing" is stored in the file as a value. A step that runs
 //!    again would make a missing file from the old data.
 //!
@@ -43,7 +50,8 @@
 //! 1. It reads only names of the layout it starts from and creates only names of the layout it produces.
 //! 2. A name, once retired, is never used again with another meaning.
 //! 3. It decides in a pure function (what the old files [`Loaded`] as in, the new values out), which gets the table
-//!    test. The step itself only reads and creates. A refused file ([`Loaded::Unreadable`]) decides as a corrupt one.
+//!    test. The step itself only reads and creates. What is not a file ([`Loaded::Unreadable`]) decides as a corrupt
+//!    one.
 //! 4. It works on an empty folder and on every older release's files: it reads them through frozen schemas of its own,
 //!    with `#[serde(default)]` on each field an older release did not write.
 //! 5. It creates nothing from a file it read as [`Loaded::Absent`] while another process may be replacing that file: on
@@ -59,34 +67,62 @@ use std::cmp::Ordering;
 use std::io;
 use std::marker::PhantomData;
 use std::path::Path;
+use std::sync::Arc;
 
 use file_lock::Exclusive;
 use serde::{Deserialize, Serialize};
+use util::dir::Dir;
 use util::versioned_file::{
-    Change, Loaded, Obsolete, Placement, Role, Schema, StoreError, UpdateOutcome, VersionedFile, VersionedState,
+    remove_leftover_backups, Change, Loaded, Obsolete, Placement, Role, Schema, StoreError, UpdateOutcome,
+    VersionedFile, VersionedState,
 };
 
 /// Takes a folder from one layout to the next. See the module doc for its rules.
 pub type Step = fn(&StepFolder<'_>) -> Result<(), StepError>;
 
 /// Why a [`Step`], or the record that it ran, failed. `file` is the file's name in the folder.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug)]
 pub enum StepError {
-    #[error("{file} could not be read ({kind})")]
-    Read { file: &'static str, kind: io::ErrorKind },
-    #[error("{file} could not be stored")]
+    Read {
+        file: &'static str,
+        error: Arc<io::Error>,
+    },
+    /// The name of a file to create holds a link, a folder or a device. Every later run stops here too.
+    NotAFile {
+        file: &'static str,
+    },
     Write {
         file: &'static str,
-        #[source]
         error: StoreError,
     },
 }
 
+impl std::fmt::Display for StepError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            StepError::Read { file, .. } => write!(f, "{file} could not be read"),
+            StepError::NotAFile { file } => write!(f, "what is at `{file}` is not a file and has to be removed"),
+            StepError::Write { file, .. } => write!(f, "{file} could not be stored"),
+        }
+    }
+}
+
+// Not derived: the source is the `io::Error`, not the `Arc` around it, which `util::error` cannot see into.
+impl std::error::Error for StepError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            StepError::Read { error, .. } => Some(&**error),
+            StepError::NotAFile { .. } => None,
+            StepError::Write { error, .. } => Some(error),
+        }
+    }
+}
+
 impl StepError {
-    fn read<S: VersionedState>(error: &io::Error) -> Self {
+    fn read<S: VersionedState>(error: Arc<io::Error>) -> Self {
         StepError::Read {
             file: S::FILE_NAME,
-            kind: error.kind(),
+            error,
         }
     }
 
@@ -103,28 +139,56 @@ pub trait FolderLayout: 'static {
     /// The file that holds the folder's layout number.
     const STAMP_FILE: &'static str;
 
+    /// The folder's lock file. This is the only definition of its name.
+    const LOCK_FILE: &'static str;
+
     /// `STEPS[i]` takes layout `i` to `i + 1`, so the newest layout is `STEPS.len()`. Not empty.
     const STEPS: &'static [Step];
 }
 
+/// The lock of one folder of layout `L`, held.
+///
+/// Every process that stores a file of the folder's newest layout holds it from its read to its store. A store outside
+/// it can be replaced by a step that read the name as absent.
+pub struct FolderLock<L> {
+    file: Exclusive,
+    owner: Option<(u32, u32)>,
+    _layout: PhantomData<fn() -> L>,
+}
+
+impl<L: FolderLayout> FolderLock<L> {
+    /// Waits for the lock of the folder `dir`, which is made if it is missing. `owner`: see [`Exclusive::try_acquire`].
+    pub fn acquire(dir: &Path, owner: Option<(u32, u32)>) -> io::Result<Self> {
+        Ok(Self {
+            file: Exclusive::acquire(&dir.join(L::LOCK_FILE), owner)?,
+            owner,
+            _layout: PhantomData,
+        })
+    }
+}
+
 /// All a [`Step`] can do with the folder's files.
 pub struct StepFolder<'a> {
-    dir: &'a Path,
+    dir: &'a Dir,
     place: &'a dyn Placement,
 }
 
 impl StepFolder<'_> {
-    /// `S`'s file as it is. A refused one (`UnreadableKind::is_refusal`) is logged and left in place. Any other
+    fn file<S: VersionedState>(&self) -> Result<VersionedFile<S>, StepError> {
+        VersionedFile::in_dir(self.dir).map_err(|error| StepError::read::<S>(Arc::new(error)))
+    }
+
+    /// `S`'s file as it is. What is not a file (`UnreadableKind::is_refusal`) is logged and left in place. Any other
     /// failed read is the error, so that no step takes the file for one that is not there.
     pub fn read<S: VersionedState>(&self) -> Result<Loaded<S>, StepError> {
-        let loaded = VersionedFile::<S>::new(self.dir).observe().loaded;
+        let loaded = self.file::<S>()?.observe().loaded;
         if let Loaded::Unreadable { error, kind } = &loaded {
             if !kind.is_refusal() {
-                return Err(StepError::read::<S>(error));
+                return Err(StepError::read::<S>(error.clone()));
             }
             tracing::error!(
                 file = S::FILE_NAME,
-                error = error as &dyn std::error::Error,
+                error = &**error as &dyn std::error::Error,
                 "the folder's migration does not use this file; it is left in place"
             );
         }
@@ -132,12 +196,16 @@ impl StepFolder<'_> {
     }
 
     /// Stores the file if its name is free. A file there, whatever it holds, is left as it is
-    /// ([`UpdateOutcome::Unchanged`]); one that cannot be read is the error.
+    /// ([`UpdateOutcome::Unchanged`]); one that cannot be read, and anything that is not a file, is the error.
     pub fn create<S: VersionedState>(&self, value: S) -> Result<UpdateOutcome, StepError> {
-        let (read, outcome) = VersionedFile::<S>::new(self.dir)
+        let (read, outcome) = self
+            .file::<S>()?
             .update(self.place, |now| match &now.loaded {
                 Loaded::Absent => (Change::Store(value), Ok(())),
-                Loaded::Unreadable { error, .. } => (Change::Keep, Err(StepError::read::<S>(error))),
+                Loaded::Unreadable { kind, .. } if kind.is_refusal() => {
+                    (Change::Keep, Err(StepError::NotAFile { file: S::FILE_NAME }))
+                }
+                Loaded::Unreadable { error, .. } => (Change::Keep, Err(StepError::read::<S>(error.clone()))),
                 _ => (Change::Keep, Ok(())),
             })
             .map_err(StepError::write::<S>)?;
@@ -146,9 +214,6 @@ impl StepFolder<'_> {
 }
 
 /// How one [`migrate`] went. `migrate` has logged every outcome but [`AtTop`](Self::AtTop).
-///
-/// Below the newest layout, rule 1 for the process that owns the folder (see the module doc) limits what the caller
-/// writes: ask [`may_write_newest_layout`](Self::may_write_newest_layout).
 #[derive(Debug)]
 #[must_use = "below the newest layout, files of that layout must not be written"]
 pub enum Migrated {
@@ -160,7 +225,7 @@ pub enum Migrated {
     Newer { found: u32, known: u32 },
     /// The step after `reached` failed, or its stamp could not be read again or stored. The next run starts there.
     Stopped { reached: u32, error: StepError },
-    /// The read of the stamp failed, other than by a refusal.
+    /// What the stamp says could not be read.
     StampUnreadable,
 }
 
@@ -200,23 +265,41 @@ impl<L: FolderLayout> VersionedState for LayoutStamp<L> {
     const ROLE: Role = Role::Decision;
 }
 
-/// Brings the folder `lock` is in to the newest layout of `L`. The files it makes get their owner and ACL from `place`.
-///
-/// `lock` is the folder's lock, the same file in every process that migrates the folder. Every process that stores a
-/// file of the folder's newest layout holds this same lock from its read to its store. A store outside it can be
-/// replaced by a step that read the name as absent.
-pub fn migrate<L: FolderLayout>(lock: &Exclusive, place: &dyn Placement) -> Migrated {
-    migrate_with::<L>(&VersionedFile::new(lock.dir()), lock, place)
+/// Brings the folder of `lock` to the newest layout of `L`. The files it makes get their owner and ACL from `place`,
+/// whose owner is the one `lock` was acquired for.
+pub fn migrate<L: FolderLayout>(lock: &FolderLock<L>, place: &dyn Placement) -> Migrated {
+    match VersionedFile::in_dir(lock.file.dir()) {
+        Ok(stamp) => migrate_with(&stamp, lock, place, remove_leftover_backups),
+        Err(error) => stamp_unreadable::<L>(&error),
+    }
 }
 
-/// [`migrate`] with the stamp's file handed in.
+fn stamp_unreadable<L: FolderLayout>(error: &io::Error) -> Migrated {
+    tracing::error!(
+        stamp = L::STAMP_FILE,
+        error = error as &dyn std::error::Error,
+        "the folder's layout could not be read; nothing was migrated"
+    );
+    Migrated::StampUnreadable
+}
+
+/// [`migrate`] with the stamp's file and the removal of Hole's leftover backup names handed in.
 fn migrate_with<L: FolderLayout>(
     stamp: &VersionedFile<LayoutStamp<L>>,
-    lock: &Exclusive,
+    lock: &FolderLock<L>,
     place: &dyn Placement,
+    remove_leftover_backups: impl FnOnce(&Dir),
 ) -> Migrated {
     const { assert!(!L::STEPS.is_empty(), "a layout chain has at least one step") };
     let known = u32::try_from(L::STEPS.len()).expect("a chain of steps written by hand fits in a u32");
+
+    debug_assert_eq!(
+        place.owner(),
+        lock.owner,
+        "the folder's owner was judged when its lock was taken"
+    );
+
+    remove_leftover_backups(lock.file.dir());
 
     let from = match stamp.observe().loaded {
         Loaded::Current { value: stamp, .. } => match stamp.layout.cmp(&known) {
@@ -233,26 +316,20 @@ fn migrate_with<L: FolderLayout>(
                 return Migrated::Newer { found, known };
             }
         },
-        // A fresh install, or a release from before the stamp.
         Loaded::Absent => 0,
-        // Which layout the folder is at is unknown. Running every step is safe: each file a step made is still there.
+        // Which layout the folder is at is unknown.
         Loaded::Corrupt { .. } => 0,
         // `Newer` is the stamp's schema, not the folder's layout.
         Loaded::Newer { .. } => 0,
-        // A stamp the schema's floor drops on purpose.
         Loaded::Obsolete { .. } => 0,
         Loaded::Unreadable { kind, .. } if kind.is_refusal() => 0,
-        Loaded::Unreadable { error, .. } => {
-            tracing::error!(
-                stamp = L::STAMP_FILE,
-                error = &error as &dyn std::error::Error,
-                "the folder's layout could not be read; nothing was migrated"
-            );
-            return Migrated::StampUnreadable;
-        }
+        Loaded::Unreadable { error, .. } => return stamp_unreadable::<L>(&error),
     };
 
-    let folder = StepFolder { dir: lock.dir(), place };
+    let folder = StepFolder {
+        dir: lock.file.dir(),
+        place,
+    };
     let mut reached = from;
     for step in &L::STEPS[from as usize..] {
         if let Err(error) = step(&folder).and_then(|()| record(stamp, place, reached + 1)) {
@@ -261,7 +338,7 @@ fn migrate_with<L: FolderLayout>(
                 reached,
                 known,
                 error = &error as &dyn std::error::Error,
-                "the folder's migration stopped; the next start retries it"
+                "the folder's migration stopped"
             );
             return Migrated::Stopped { reached, error };
         }
@@ -271,8 +348,8 @@ fn migrate_with<L: FolderLayout>(
     Migrated::Advanced { from, to: reached }
 }
 
-/// Stores `layout` in the stamp. A stamp whose read failed, other than by a refusal, is left as it is: it may hold a
-/// higher layout.
+/// Stores `layout` in the stamp. A stamp that is a file and could not be read is left as it is: it may hold a higher
+/// layout.
 fn record<L: FolderLayout>(
     stamp: &VersionedFile<LayoutStamp<L>>,
     place: &dyn Placement,
@@ -281,7 +358,7 @@ fn record<L: FolderLayout>(
     let (read, _) = stamp
         .update(place, |now| match &now.loaded {
             Loaded::Unreadable { error, kind } if !kind.is_refusal() => {
-                (Change::Keep, Err(StepError::read::<LayoutStamp<L>>(error)))
+                (Change::Keep, Err(StepError::read::<LayoutStamp<L>>(error.clone())))
             }
             _ => {
                 let _folder = PhantomData;
@@ -294,4 +371,4 @@ fn record<L: FolderLayout>(
 
 #[cfg(test)]
 #[path = "layout_tests.rs"]
-mod layout_tests;
+pub(crate) mod layout_tests;

@@ -3,8 +3,7 @@
 //! is testable by opening the same path twice.
 //!
 //! `Exclusive` is the shared core: a bare acquired-lock token with no
-//! knowledge of what path means or who wraps it; it keeps only the folder the
-//! path names ([`Exclusive::dir`]). Callers wrap it with their own
+//! knowledge of what path means or who wraps it. Callers wrap it with their own
 //! keyed path and `Send`-ness. `Exclusive` stays `Send`; a newtype opts out via
 //! `PhantomData<*const ()>` when its contract needs it.
 //!
@@ -204,7 +203,7 @@ pub struct Exclusive {
     // Never read: closing it on drop releases the lock.
     #[allow(dead_code)]
     file: File,
-    dir: PathBuf,
+    dir: Dir,
 }
 
 impl Exclusive {
@@ -232,9 +231,7 @@ impl Exclusive {
     /// real caller owns through the owner rule, which an unprivileged test cannot
     /// otherwise make fail.
     fn try_acquire_as(path: &Path, owner: Option<(u32, u32)>, caller: platform::Caller) -> io::Result<Option<Self>> {
-        platform::open_locked(path, false, owner, caller)?
-            .map(|file| Self::held(file, path))
-            .transpose()
+        platform::open_locked(path, false, owner, caller)
     }
 
     /// Acquire the lock, blocking until it is available. See [`Self::try_acquire`]
@@ -248,21 +245,12 @@ impl Exclusive {
 
     /// [`Self::acquire`] as `caller`; see [`Self::try_acquire_as`].
     fn acquire_as(path: &Path, owner: Option<(u32, u32)>, caller: platform::Caller) -> io::Result<Self> {
-        let file = platform::open_locked(path, true, owner, caller)?.expect("blocking open_locked always returns Some");
-        Self::held(file, path)
+        Ok(platform::open_locked(path, true, owner, caller)?.expect("blocking open_locked always returns Some"))
     }
 
-    /// The token for `file`, locked at `path`.
-    fn held(file: File, path: &Path) -> io::Result<Self> {
-        let (dir, _) = split(path)?;
-        Ok(Exclusive {
-            file,
-            dir: dir.to_path_buf(),
-        })
-    }
-
-    /// The folder the lock file is in, as the path it was acquired at names it (`.` for a bare file name).
-    pub fn dir(&self) -> &Path {
+    /// The folder the lock file is in: the handle the file was opened through, so it stays that folder whatever the
+    /// path names later.
+    pub fn dir(&self) -> &Dir {
         &self.dir
     }
 }

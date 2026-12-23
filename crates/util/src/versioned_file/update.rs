@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use super::generation::{self, Generation};
 use super::loaded::{CannotRead, Loaded, UnreadableKind};
-use super::store::encode;
+use super::store::{encode, Folder};
 use super::{Placement, RemoveOver, StoreError, StoreOver, VersionedFile, VersionedState};
 use crate::dir::{Dir, EntryKind, ReadDir, Refusal};
 
@@ -44,7 +44,7 @@ pub enum UpdateOutcome {
     Absent,
     /// A file the role does not remove when it cannot read it, and it could not.
     Kept,
-    /// Moved to this path instead.
+    /// Moved to this path instead (of a file in an open directory, the name there).
     MovedAside(PathBuf),
 }
 
@@ -144,8 +144,12 @@ impl<S: VersionedState> VersionedFile<S> {
     /// A reader in another process must not act on [`Loaded::Absent`] for a file a writer replaces in place: on
     /// Windows a read inside the replace can answer it for a file that exists (see the module doc).
     pub fn observe(&self) -> Observed<S> {
-        let held = generation::lock(&self.path);
-        let loaded = match ReadDir::open(&self.dir) {
+        let held = generation::lock(&self.key);
+        let opened = match &self.folder {
+            Folder::At(path) => ReadDir::open(path),
+            Folder::Open(dir) => dir.reader(),
+        };
+        let loaded = match opened {
             Ok(dir) => self.read_through(&dir),
             Err(err) => Loaded::from_read(Err(err), |_| Some(UnreadableKind::Directory)),
         };
@@ -196,8 +200,8 @@ impl<S: VersionedState> VersionedFile<S> {
     /// On Windows the replace and its failure modes are described in the module doc. A non-finite `Option<f64>` is
     /// stored, and read back, as `None`; a plain float is refused with [`StoreError::Encode`].
     ///
-    /// Where another process may write the file, both hold one cross-process lock around this call: on Windows a read
-    /// inside the other's replace answers `Absent`, and a store decided on that replaces the whole file.
+    /// Where another process may write the file, both hold one cross-process lock around this call: a store decided on
+    /// the `Absent` a read can answer inside the other's replace (see the module doc) replaces the whole file.
     ///
     /// Blocks the calling thread on file I/O: from async code call it where blocking is allowed.
     pub fn update<R>(
@@ -205,7 +209,7 @@ impl<S: VersionedState> VersionedFile<S> {
         place: &dyn Placement,
         decide: impl FnOnce(&Observed<S>) -> (Change<S>, R),
     ) -> Result<(R, UpdateOutcome), StoreError> {
-        let mut held = generation::lock(&self.path);
+        let mut held = generation::lock(&self.key);
         let dir = match self.open_dir(place, false) {
             Ok(dir) => Some(dir),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
@@ -328,11 +332,14 @@ impl<S: VersionedState> VersionedFile<S> {
 
     /// The directory, opened for what `place` asks of it.
     fn open_dir(&self, place: &dyn Placement, create: bool) -> io::Result<Dir> {
-        #[cfg(windows)]
-        if place.open_for_acl() {
-            return Dir::open_for_acl(&self.dir, create);
+        match &self.folder {
+            #[cfg(windows)]
+            Folder::At(path) if place.open_for_acl() => Dir::open_for_acl(path, create),
+            #[cfg(windows)]
+            Folder::Open(dir) if place.open_for_acl() => dir.reopen_for_acl(),
+            Folder::At(path) => Dir::open(path, create, place.owner()),
+            Folder::Open(dir) => dir.try_clone(),
         }
-        Dir::open(&self.dir, create, place.owner())
     }
 }
 
