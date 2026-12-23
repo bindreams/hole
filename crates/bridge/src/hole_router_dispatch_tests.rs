@@ -35,9 +35,11 @@ use tun_engine::engine::FlowKey;
 use tun_engine::{IcmpAnswer, IcmpQuery, IcmpRoute, QueryKind, Refusal, Router, TcpFlow, TcpMeta, UdpMeta};
 
 use crate::drop_sink::recording::{Dropped, RecordingDropSink};
+use crate::drop_sink::{FlowProto, LoggingDropSink};
 use crate::endpoint::mock::{MockEndpoint, Served, BOTH_FAMILIES};
 use crate::filter::rules::RuleSet;
 use hole_common::config::{FilterAction, FilterRule, MatchType};
+use tracing_subscriber::filter::LevelFilter;
 use tun_engine::gateway::BypassUpstream;
 
 // Fixtures ============================================================================================================
@@ -85,6 +87,8 @@ struct Slots {
     proxy_plugin: Option<&'static str>,
     bypass_reach: BypassUpstream,
     with_local_dns: bool,
+    /// The server the session is connected to.
+    own_server: SocketAddr,
     /// What the pinger answers every query with; `None` fails the test on any query.
     pinger_answer: Option<Result<IcmpAnswer, io::ErrorKind>>,
 }
@@ -96,6 +100,7 @@ impl Default for Slots {
             proxy_plugin: None,
             bypass_reach: BOTH_FAMILIES,
             with_local_dns: false,
+            own_server: v4(OWN_SERVER, 8388),
             pinger_answer: None,
         }
     }
@@ -147,6 +152,7 @@ fn wire(slots: Slots, rules: RuleSet) -> Wired {
         Box::new(pinger),
         Box::new(drops),
         local_dns_slot,
+        slots.own_server,
         rules,
     );
 
@@ -195,6 +201,235 @@ impl Wired {
 fn udp_flow(src: SocketAddr, dst: SocketAddr) -> (UdpMeta, tun_engine::UdpFlow, tun_engine::sim::UdpFlowPeer) {
     let (flow, peer) = tun_engine::sim::udp_flow(FlowKey { src, dst });
     (UdpMeta { src, dst }, flow, peer)
+}
+
+// Hole's own server ===================================================================================================
+
+/// The server's address wherever a test states no other. No flow that must be proxied goes to it.
+const OWN_SERVER: &str = "203.0.113.7";
+
+/// A `TcpFlow` whose client has sent `payload` and closed its side. The driver's receiving end is returned so it
+/// outlives the call.
+async fn tcp_flow(payload: &[u8]) -> (TcpFlow, mpsc::Receiver<Vec<u8>>) {
+    let (flow, to_handler, from_handler) = TcpFlow::new(Arc::new(Semaphore::new(1)));
+    if !payload.is_empty() {
+        to_handler.send(payload.to_vec()).await.unwrap();
+    }
+    (flow, from_handler)
+}
+
+async fn route_tcp_and_udp(router: &HoleRouter, dst: SocketAddr) {
+    let src = v4("10.255.0.2", 51000);
+    let (flow, _from_handler) = tcp_flow(b"").await;
+    router.route_tcp(TcpMeta { src, dst }, flow).await.unwrap();
+    let (meta, flow, _peer) = udp_flow(src, dst);
+    router.route_udp(meta, flow).await.unwrap();
+}
+
+/// `(the server as the start resolved it, a flow's destination)`: each family, on the server's port and on another, and
+/// each side IPv4-mapped; then the server on port 53, where `local_dns` would take the flow.
+fn own_server_flows() -> [(SocketAddr, SocketAddr); 9] {
+    [
+        (v4("203.0.113.7", 8388), v4("203.0.113.7", 8388)),
+        (v4("203.0.113.7", 8388), v4("203.0.113.7", 22)),
+        (v6("2001:db8:5::7", 8388), v6("2001:db8:5::7", 8388)),
+        (v6("2001:db8:5::7", 8388), v6("2001:db8:5::7", 22)),
+        (v4("203.0.113.7", 8388), v6("::ffff:203.0.113.7", 8388)),
+        (v6("::ffff:203.0.113.7", 8388), v4("203.0.113.7", 8388)),
+        (v4("203.0.113.7", 53), v4("203.0.113.7", 53)),
+        (v6("2001:db8:5::7", 53), v6("2001:db8:5::7", 53)),
+        (v4("203.0.113.7", 53), v6("::ffff:203.0.113.7", 53)),
+    ]
+}
+
+#[skuld::test]
+async fn a_proxied_tcp_flow_to_the_own_server_reaches_no_endpoint() {
+    for (own_server, dst) in own_server_flows() {
+        let mut w = wire(
+            Slots {
+                own_server,
+                with_local_dns: true,
+                ..Slots::default()
+            },
+            RuleSet::default(),
+        );
+        let (flow, _from_handler) = tcp_flow(b"").await;
+        let meta = TcpMeta {
+            src: v4("10.255.0.2", 51000),
+            dst,
+        };
+
+        w.router.route_tcp(meta, flow).await.unwrap();
+
+        w.assert_no_slot_served();
+        assert_eq!(
+            w.drained_drops(),
+            vec![Dropped::OwnServer {
+                rule_index: None,
+                port: dst.port(),
+                proto: FlowProto::Tcp,
+            }],
+            "server {own_server}, flow to {dst}"
+        );
+    }
+}
+
+#[skuld::test]
+async fn a_proxied_udp_flow_to_the_own_server_reaches_no_endpoint() {
+    for (own_server, dst) in own_server_flows() {
+        let mut w = wire(
+            Slots {
+                own_server,
+                proxy_supports_udp: true,
+                with_local_dns: true,
+                ..Slots::default()
+            },
+            RuleSet::default(),
+        );
+        let (meta, flow, _peer) = udp_flow(v4("10.255.0.2", 51000), dst);
+
+        w.router.route_udp(meta, flow).await.unwrap();
+
+        w.assert_no_slot_served();
+        assert_eq!(
+            w.drained_drops(),
+            vec![Dropped::OwnServer {
+                rule_index: None,
+                port: dst.port(),
+                proto: FlowProto::Udp,
+            }],
+            "server {own_server}, flow to {dst}"
+        );
+    }
+}
+
+#[skuld::test]
+async fn an_address_beside_the_own_server_is_proxied() {
+    for (own_server, dst) in [
+        (v4("203.0.113.7", 8388), v4("203.0.113.8", 8388)),
+        (v6("2001:db8:5::7", 8388), v6("2001:db8:5::8", 8388)),
+        (v4("203.0.113.7", 8388), v6("::ffff:203.0.113.8", 8388)),
+    ] {
+        let mut w = wire(
+            Slots {
+                own_server,
+                ..Slots::default()
+            },
+            RuleSet::default(),
+        );
+
+        route_tcp_and_udp(&w.router, dst).await;
+
+        assert_eq!(w.proxy.try_recv(), Ok(Served::Tcp(dst)));
+        assert_eq!(w.proxy.try_recv(), Ok(Served::Udp(dst)));
+        assert_eq!(w.drained_drops(), vec![]);
+    }
+}
+
+#[skuld::test]
+async fn a_bypass_rule_for_the_own_server_still_bypasses_it() {
+    for dst in [v4(OWN_SERVER, 8388), v4(OWN_SERVER, 53)] {
+        let mut w = wire(
+            Slots {
+                own_server: dst,
+                with_local_dns: true,
+                ..Slots::default()
+            },
+            rules(&[(OWN_SERVER, MatchType::Exactly, FilterAction::Bypass)]),
+        );
+
+        route_tcp_and_udp(&w.router, dst).await;
+
+        assert_eq!(w.bypass.try_recv(), Ok(Served::Tcp(dst)), "server {dst}");
+        assert_eq!(w.bypass.try_recv(), Ok(Served::Udp(dst)), "server {dst}");
+        assert_eq!(w.drained_drops(), vec![], "server {dst}");
+    }
+}
+
+#[skuld::test]
+async fn a_block_rule_for_the_own_server_is_recorded_as_a_rule_block() {
+    for dst in [v4(OWN_SERVER, 8388), v4(OWN_SERVER, 53)] {
+        let mut w = wire(
+            Slots {
+                own_server: dst,
+                with_local_dns: true,
+                ..Slots::default()
+            },
+            rules(&[(OWN_SERVER, MatchType::Exactly, FilterAction::Block)]),
+        );
+
+        route_tcp_and_udp(&w.router, dst).await;
+
+        assert_eq!(
+            w.drained_drops(),
+            vec![
+                Dropped::RuleBlockTcp {
+                    rule_index: Some(0),
+                    dst,
+                    domain: None,
+                },
+                Dropped::RuleBlockUdp {
+                    rule_index: Some(0),
+                    dst,
+                },
+            ],
+            "server {dst}"
+        );
+        w.assert_no_slot_served();
+    }
+}
+
+#[skuld::test]
+async fn udp_53_to_an_own_server_on_another_port_is_served_by_the_local_dns_slot() {
+    let dst = v4(OWN_SERVER, 53);
+    let mut w = wire(
+        Slots {
+            own_server: v4(OWN_SERVER, 443),
+            with_local_dns: true,
+            ..Slots::default()
+        },
+        RuleSet::default(),
+    );
+    let (meta, flow, _peer) = udp_flow(v4("10.255.0.2", 51000), dst);
+
+    w.router.route_udp(meta, flow).await.unwrap();
+
+    assert_eq!(w.local_dns.as_mut().unwrap().try_recv(), Ok(Served::Udp(dst)));
+    assert_eq!(w.drained_drops(), vec![]);
+}
+
+/// The flow carries a sniffed name, the other way the server could be identified in the log.
+#[skuld::test]
+async fn the_own_server_record_holds_no_address() {
+    let (log, _guard) = super::hole_router_tests::capture(LevelFilter::TRACE);
+    let (proxy, _proxy_rx) = MockEndpoint::new("proxy", true, BOTH_FAMILIES);
+    let (bypass, _bypass_rx) = MockEndpoint::new("bypass", true, BOTH_FAMILIES);
+    let (asked, _pinger_rx) = mpsc::unbounded_channel();
+    let router = HoleRouter::with_endpoints(
+        Box::new(proxy),
+        Box::new(bypass),
+        Box::new(FakePinger { answer: None, asked }),
+        Box::new(LoggingDropSink::new()),
+        None,
+        v4(OWN_SERVER, 8388),
+        rules(&[("server.example", MatchType::Exactly, FilterAction::Proxy)]),
+    );
+    let (flow, _from_handler) = tcp_flow(b"GET / HTTP/1.1\r\nHost: server.example\r\n\r\n").await;
+    let meta = TcpMeta {
+        src: v4("10.255.0.2", 51000),
+        dst: v4(OWN_SERVER, 8388),
+    };
+
+    router.route_tcp(meta, flow).await.unwrap();
+
+    let log = log.snapshot_string();
+    let line = log
+        .lines()
+        .find(|l| l.contains("Hole's own server"))
+        .unwrap_or_else(|| panic!("the drop is not logged:\n{log}"));
+    assert!(line.contains("port=8388"), "{line}");
+    assert!(!log.contains(OWN_SERVER), "{log}");
+    assert!(!log.contains("server.example"), "{log}");
 }
 
 // UDP-drop privacy invariant ==========================================================================================
@@ -399,7 +634,7 @@ async fn an_ipv6_bypass_without_upstream_ipv6_is_recorded_and_no_slot_is_served(
         vec![Dropped::BypassUnreachable {
             rule_index: Some(0),
             dst,
-            l4: "udp",
+            proto: FlowProto::Udp,
         }]
     );
     w.assert_no_slot_served();
@@ -428,7 +663,7 @@ async fn an_ipv4_bypass_without_upstream_ipv4_is_recorded_and_no_slot_is_served(
         vec![Dropped::BypassUnreachable {
             rule_index: Some(0),
             dst,
-            l4: "udp",
+            proto: FlowProto::Udp,
         }]
     );
     w.assert_no_slot_served();

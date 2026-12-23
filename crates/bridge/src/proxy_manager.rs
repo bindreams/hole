@@ -1801,6 +1801,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         {
             session.dispatcher = match crate::dispatcher::Dispatcher::new(
                 socks5_port,
+                std::net::SocketAddr::new(server_ip, config.server.server_port),
                 bypass,
                 plugin.as_ref().map(|p| p.descriptor().name.to_string()),
                 udp_proxy_available,
@@ -2322,3 +2323,7 @@ mod proxy_manager_listener_e2e_tests;
 #[cfg(test)]
 #[path = "proxy_manager_bypass_rule_e2e_tests.rs"]
 mod proxy_manager_bypass_rule_e2e_tests;
+
+#[cfg(test)]
+#[path = "proxy_manager_lost_server_route_e2e_tests.rs"]
+mod proxy_manager_lost_server_route_e2e_tests;
