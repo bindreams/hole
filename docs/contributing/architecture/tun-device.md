@@ -111,8 +111,9 @@ whether the alias created a prefix route, and logs the answer.
 
 The whole path is unproven on a real macOS run: no test asserts that the assignment succeeds, which is why a failure only
 warns while Windows fails the start. The module doc names the condition for making macOS fatal too: the path has run
-green on the darwin TUN lane. Two behaviours stay unmeasured even then: how long duplicate address detection keeps the
-address tentative, and whether the alias creates a prefix route in every case.
+green on the darwin TUN lane. Whether the alias creates a prefix route in every case stays unmeasured even then. XNU
+runs no duplicate address detection on a utun interface (`in6if_do_dad`, `bsd/netinet6/in6.c`), so the address is never
+tentative.
 
 ### What is fatal
 

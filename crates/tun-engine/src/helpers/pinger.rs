@@ -302,7 +302,14 @@ impl RawSocket {
     fn take(&self, received: &Received, buf: &[u8]) {
         match received.arrival {
             Some(arrival) if arrival == self.iface_index => {}
-            Some(_) => return,
+            Some(arrival) => {
+                tracing::debug!(
+                    iface_index = self.iface_index,
+                    arrival_index = arrival,
+                    "dropped a datagram that arrived on another interface"
+                );
+                return;
+            }
             None => {
                 tracing::debug!(
                     iface_index = self.iface_index,
@@ -319,8 +326,13 @@ impl RawSocket {
             return;
         };
         let mut in_flight = lock(&self.in_flight);
-        if let Some(message) = received_message(in_flight.v6, &buf[..received.len]) {
-            in_flight.deliver(from, message);
+        match received_message(in_flight.v6, &buf[..received.len]) {
+            Some(message) => in_flight.deliver(from, message),
+            None => tracing::debug!(
+                iface_index = self.iface_index,
+                len = received.len,
+                "dropped a datagram with no whole IPv4 header"
+            ),
         }
     }
 }
