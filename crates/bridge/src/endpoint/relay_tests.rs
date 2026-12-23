@@ -361,6 +361,23 @@ fn an_answer_left_waiting_by_the_app_ends_the_connection_with_the_request_half_s
     }
 }
 
+/// The app's last bytes and the answer that finds it gone are both waiting when the relay runs.
+#[skuld::test]
+fn last_bytes_the_server_has_room_for_are_sent_before_an_answer_ends_the_connection() {
+    // Many times, because a relay that picks one of the two at random gets it right in some runs.
+    for _ in 0..64 {
+        for way in EVERY_WAY {
+            let mut relay = Relay::new(way);
+            relay.assert_running();
+            relay.app_sends(REQUEST);
+            relay.app_goes_away();
+            relay.server_sends(b"answer");
+            assert_eq!(relay.at_server(), (REQUEST.to_vec(), true), "{way:?}");
+            relay.assert_ended();
+        }
+    }
+}
+
 // The server ends first ===============================================================================================
 
 #[skuld::test]

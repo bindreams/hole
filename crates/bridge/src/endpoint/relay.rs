@@ -35,8 +35,8 @@ enum AnswerEnd {
 /// Copy both ways until both sides have ended or the app's connection is gone, whichever comes first.
 ///
 /// What the app sent before it went away is still passed on, however long the upstream takes to accept it, as long as the
-/// upstream sends no answer. An answer that finds the app gone ends the relay at once, and the rest of what the app sent
-/// is dropped.
+/// upstream sends no answer. An answer that finds the app gone ends the relay at once: what the upstream has no room for
+/// is dropped, and the upstream sees an ordinary end.
 pub(super) async fn relay<U>(flow: &mut TcpFlow, upstream: U, end_forwarding: EndForwarding) -> io::Result<()>
 where
     U: AsyncRead + AsyncWrite + Unpin,
@@ -65,6 +65,8 @@ where
             }
         });
         tokio::select! {
+            // The request first: what the upstream has room for is sent before an answer can end the relay.
+            biased;
             sent = &mut request => sent?,
             end = &mut answer => return match end? {
                 AnswerEnd::Complete => request.await,
