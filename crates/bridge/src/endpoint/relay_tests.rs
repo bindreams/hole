@@ -44,6 +44,11 @@ fn answer() -> Vec<u8> {
     (0..100_000u32).map(|i| (i % 251) as u8).collect()
 }
 
+/// Longer than the pipe, so part of it stays in Hole until the server reads.
+fn long_request() -> Vec<u8> {
+    (0..2 * PIPE).map(|i| (i % 251) as u8).collect()
+}
+
 /// An app and a server joined by the relay, with the test in the place of both.
 struct Relay {
     pool: LocalPool,
@@ -303,17 +308,55 @@ fn what_the_app_sent_before_it_went_away_reaches_the_server() {
     }
 }
 
-/// The request is longer than the pipe, so part of it is still in Hole when the answer finds the app gone.
 #[skuld::test]
-fn an_answer_nobody_takes_does_not_cut_off_what_the_app_sent() {
+fn an_app_that_goes_away_leaves_its_whole_request_to_a_silent_server() {
     for way in EVERY_WAY {
-        let request = vec![7; 2 * PIPE];
+        let request = long_request();
         let mut relay = Relay::new(way);
         relay.app_sends(&request);
         relay.app_goes_away();
-        relay.server_sends(b"answer");
+        relay.assert_running();
+
         let (received, ended) = relay.at_server();
-        assert_eq!((received.len(), ended), (request.len(), true), "{way:?}");
+        assert!(ended, "the end follows the request: {way:?}");
+        assert!(
+            received == request,
+            "{} of {} bytes: {way:?}",
+            received.len(),
+            request.len()
+        );
+        relay.assert_ended();
+    }
+}
+
+#[skuld::test]
+fn an_answer_that_finds_the_app_gone_ends_the_connection_with_the_request_half_sent() {
+    for way in EVERY_WAY {
+        let request = long_request();
+        let mut relay = Relay::new(way);
+        relay.app_sends(&request);
+        relay.app_goes_away();
+        relay.assert_running();
+
+        relay.server_sends(b"answer");
+        relay.assert_ended();
+        assert!(
+            relay.at_server() == (request[..PIPE].to_vec(), true),
+            "what was on its way, then the end: {way:?}"
+        );
+    }
+}
+
+/// The answer is already waiting for the app to read when the app goes away.
+#[skuld::test]
+fn an_answer_left_waiting_by_the_app_ends_the_connection_with_the_request_half_sent() {
+    for way in EVERY_WAY {
+        let mut relay = Relay::new(way);
+        relay.app_sends(&long_request());
+        relay.server_fills_the_way_to_the_app();
+        relay.assert_running();
+
+        relay.app_goes_away();
         relay.assert_ended();
     }
 }

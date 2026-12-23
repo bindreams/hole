@@ -91,9 +91,15 @@ once the Router has been sent every byte before the FIN, and goes on writing the
 connection leaves when the Router closes its half in turn.
 
 Both endpoints copy the bytes with one relay ({src}`crates/bridge/src/endpoint/relay.rs`). It ends when both sides have
-ended, or when the app's connection is gone (`TcpFlow::client_gone`), even if the server stays silent. What the app sent
-before it went away still reaches the server first. The endpoints differ in when they tell the server that the app has
-finished sending (`EndForwarding`):
+ended, or when the app's connection is gone (`TcpFlow::client_gone`), even if the server stays silent. What ends is
+Hole's relay and its own connection. Through a proxy, the connection to the server is `sslocal`'s, and it can stay until
+the server ends it.
+
+What the app sent before it went away still reaches the server, unless part of the answer is left with nobody to take
+it: the server sends after the app is gone, or the app goes while the answer still waits for it to read. Then Hole ends
+the connection at once, with the rest of the app's bytes unsent.
+
+The endpoints differ in when they tell the server that the app has finished sending (`EndForwarding`):
 
 | Way to the server                                    | The server is told                    | Why                                                              |
 | ---------------------------------------------------- | ------------------------------------- | ---------------------------------------------------------------- |
@@ -106,6 +112,10 @@ no answer.
 
 A connection the app has closed is kept until the server ends it or the app's system forgets it: about two minutes on
 Windows and Linux, about one minute on macOS.
+
+If the app is gone and the server sends no answer and does not read the app's last bytes, Hole keeps the connection until
+the server reads them or closes, or until you disconnect. Hole does not cut the bytes off, because the server would take
+a part for the whole.
 
 If the socket reaches a state with a disposal while the Router is still behind, the driver takes the bytes left in it and
 sends them on their own task (`deliver_rest`), so the socket goes at once and the Router still reads everything.

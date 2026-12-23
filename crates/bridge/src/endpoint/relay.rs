@@ -1,6 +1,7 @@
 //! The relay between a TCP flow and the connection an endpoint opened for it.
 
 use std::io;
+use std::ops::ControlFlow;
 use std::pin::pin;
 
 use tokio::io::{copy, split, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -25,8 +26,17 @@ impl EndForwarding {
     }
 }
 
-/// Copy both ways until both sides have ended or the app's connection is gone, whichever comes first. What the app sent
-/// before it went away is passed on first, however long the upstream takes to accept it.
+/// Why the app gets no more of the answer.
+enum AnswerEnd {
+    Complete,
+    AppGone,
+}
+
+/// Copy both ways until both sides have ended or the app's connection is gone, whichever comes first.
+///
+/// What the app sent before it went away is still passed on, however long the upstream takes to accept it, as long as the
+/// upstream sends no answer. An answer that finds the app gone ends the relay at once, and the rest of what the app sent
+/// is dropped.
 pub(super) async fn relay<U>(flow: &mut TcpFlow, upstream: U, end_forwarding: EndForwarding) -> io::Result<()>
 where
     U: AsyncRead + AsyncWrite + Unpin,
@@ -48,18 +58,18 @@ where
         let mut answer = pin!(async {
             loop {
                 let chunk = from_server.fill_buf().await?;
-                let Some(written) = write_answer(&mut to_app, chunk).await? else {
-                    return io::Result::Ok(());
-                };
-                from_server.consume(written);
+                match write_answer(&mut to_app, chunk).await? {
+                    ControlFlow::Continue(written) => from_server.consume(written),
+                    ControlFlow::Break(end) => return io::Result::Ok(end),
+                }
             }
         });
         tokio::select! {
             sent = &mut request => sent?,
-            ended = &mut answer => {
-                ended?;
-                return request.await;
-            }
+            end = &mut answer => return match end? {
+                AnswerEnd::Complete => request.await,
+                AnswerEnd::AppGone => Ok(()),
+            },
         }
     }
 
@@ -69,22 +79,29 @@ where
             chunk = from_server.fill_buf() => chunk?,
             () = flow.client_gone() => return Ok(()),
         };
-        let Some(written) = write_answer(flow, chunk).await? else {
-            return Ok(());
-        };
-        from_server.consume(written);
+        match write_answer(flow, chunk).await? {
+            ControlFlow::Continue(written) => from_server.consume(written),
+            // The request has been passed on, so nothing is left to do.
+            ControlFlow::Break(_) => return Ok(()),
+        }
     }
 }
 
 /// Write a chunk of the answer to the app, or end the app's side if the chunk is empty, which is the answer's end.
-/// Returns how much was written, or `None` when there is no more to write: the answer has ended, or the app is gone.
-async fn write_answer(to_app: &mut (impl AsyncWrite + Unpin), chunk: &[u8]) -> io::Result<Option<usize>> {
+/// Continues with how much was written, or breaks with why there is no more to write.
+async fn write_answer(
+    to_app: &mut (impl AsyncWrite + Unpin),
+    chunk: &[u8],
+) -> io::Result<ControlFlow<AnswerEnd, usize>> {
     if chunk.is_empty() {
         to_app.shutdown().await?;
-        return Ok(None);
+        return Ok(ControlFlow::Break(AnswerEnd::Complete));
     }
     // A flow refuses a write only when the client's connection is gone.
-    Ok(to_app.write(chunk).await.ok())
+    Ok(match to_app.write(chunk).await {
+        Ok(written) => ControlFlow::Continue(written),
+        Err(_) => ControlFlow::Break(AnswerEnd::AppGone),
+    })
 }
 
 #[cfg(test)]
