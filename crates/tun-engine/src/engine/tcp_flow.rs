@@ -95,6 +95,17 @@ impl TcpFlow {
         let up_to = n.min(self.read_buf.len());
         Ok(&self.read_buf[..up_to])
     }
+
+    /// Wait until the client's connection is gone: reset, or closed on both sides. A client that closed only its
+    /// sending half is still there. Cancel-safe.
+    ///
+    /// Bytes the client sent before may still be unread, so ask once the flow's reads have ended. After the flow's
+    /// writes have been shut down it returns at once.
+    pub async fn client_gone(&self) {
+        if let Some(to_driver) = self.tx.get_ref() {
+            to_driver.closed().await;
+        }
+    }
 }
 
 impl AsyncRead for TcpFlow {

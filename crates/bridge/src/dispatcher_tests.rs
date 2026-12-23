@@ -31,7 +31,7 @@ pub(crate) fn build_dispatcher_over_cancel<F: Future<Output = ()> + Send + 'stat
         ipv6_index: None,
     };
     let router = Arc::new(HoleRouter::new(
-        Socks5Endpoint::new(addr, None, false),
+        Socks5Endpoint::new(addr, None, false, true),
         InterfaceEndpoint::new(upstream),
         BypassPinger::new(upstream, cancel.clone()),
         LoggingDropSink::new(),

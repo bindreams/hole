@@ -82,6 +82,7 @@ async fn open_dispatcher_the_production_way() -> Dispatcher {
         },
         None,
         false,
+        true,
         RuleSet::default(),
         None,
         &cancel,

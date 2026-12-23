@@ -6,10 +6,11 @@
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::pin;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use tokio::io::copy_bidirectional;
+use tokio::io::{copy, copy_buf, split, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tun_engine::helpers::{socks5_connect, Socks5UdpRelay};
 use tun_engine::{TcpFlow, UdpFlow, UdpSender};
 
@@ -28,12 +29,15 @@ pub struct Socks5Endpoint {
     /// live sitrep `transports` via `udp_available_from_chain` in
     /// `proxy_manager.rs`.
     udp_supported: bool,
+    /// Whether the way to the server carries a half close:
+    /// `PluginDescriptor::carries_half_close`, or `true` without a plugin.
+    carries_half_close: bool,
     /// Static label for [`Endpoint::name`].
     label: String,
 }
 
 impl Socks5Endpoint {
-    pub fn new(addr: SocketAddr, plugin_name: Option<String>, udp_supported: bool) -> Self {
+    pub fn new(addr: SocketAddr, plugin_name: Option<String>, udp_supported: bool, carries_half_close: bool) -> Self {
         let label = match &plugin_name {
             Some(name) => format!("socks5({name})"),
             None => "socks5".to_string(),
@@ -42,6 +46,7 @@ impl Socks5Endpoint {
             addr,
             plugin_name,
             udp_supported,
+            carries_half_close,
             label,
         }
     }
@@ -50,16 +55,67 @@ impl Socks5Endpoint {
     pub fn addr(&self) -> SocketAddr {
         self.addr
     }
+
+    /// Copy both ways until both sides have ended. Like `copy_bidirectional`, except that the app's end is passed on
+    /// only where the answer survives it; where it does not, the relay also ends once the app's connection is gone.
+    async fn relay<U>(&self, flow: &mut TcpFlow, upstream: U) -> io::Result<()>
+    where
+        U: AsyncRead + AsyncWrite + Unpin,
+    {
+        let (from_server, mut to_server) = split(upstream);
+        // Outside the futures below, so that dropping one of them loses no byte of the answer.
+        let mut from_server = BufReader::new(from_server);
+
+        {
+            // Bytes a `peek` left inside `flow` are read first.
+            let (mut from_app, mut to_app) = split(&mut *flow);
+            let mut request = pin!(async {
+                let sent = copy(&mut from_app, &mut to_server).await?;
+                // `sslocal` drops a connection that ends before its first byte.
+                let pass_end_on = self.carries_half_close && sent > 0;
+                if pass_end_on {
+                    to_server.shutdown().await?;
+                }
+                io::Result::Ok(pass_end_on)
+            });
+            let mut answer = pin!(async {
+                copy_buf(&mut from_server, &mut to_app).await?;
+                to_app.shutdown().await
+            });
+            tokio::select! {
+                end_passed_on = &mut request => {
+                    if end_passed_on? {
+                        return answer.await;
+                    }
+                }
+                ended = &mut answer => {
+                    ended?;
+                    request.await?;
+                    return Ok(());
+                }
+            }
+        }
+
+        // The app has finished sending, and the server is not told.
+        loop {
+            let chunk = tokio::select! {
+                chunk = from_server.fill_buf() => chunk?,
+                () = flow.client_gone() => return Ok(()),
+            };
+            if chunk.is_empty() {
+                return flow.shutdown().await;
+            }
+            let written = flow.write(chunk).await?;
+            from_server.consume(written);
+        }
+    }
 }
 
 #[async_trait]
 impl Endpoint for Socks5Endpoint {
     async fn serve_tcp(&self, flow: &mut TcpFlow, dst: SocketAddr) -> io::Result<()> {
-        let mut upstream = socks5_connect(self.addr, dst).await?;
-        // Peeked bytes are still buffered inside `flow` — copy_bidirectional
-        // will include them naturally.
-        copy_bidirectional(flow, &mut upstream).await?;
-        Ok(())
+        let upstream = socks5_connect(self.addr, dst).await?;
+        self.relay(flow, upstream).await
     }
 
     async fn serve_udp(&self, mut flow: UdpFlow, dst: SocketAddr) -> io::Result<()> {
@@ -114,3 +170,7 @@ impl Endpoint for Socks5Endpoint {
         self.plugin_name.as_deref()
     }
 }
+
+#[cfg(test)]
+#[path = "socks5_tests.rs"]
+mod socks5_tests;

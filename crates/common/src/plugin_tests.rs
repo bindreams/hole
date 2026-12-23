@@ -81,3 +81,10 @@ fn alloc_protocols_galoshes_is_tcp_and_udp() {
         Protocols::TCP | Protocols::UDP
     );
 }
+
+#[skuld::test]
+fn only_galoshes_carries_a_half_close() {
+    assert!(!plugin::lookup("v2ray-plugin").unwrap().carries_half_close);
+    assert!(!plugin::lookup("ex-ray").unwrap().carries_half_close);
+    assert!(plugin::lookup("galoshes").unwrap().carries_half_close);
+}

@@ -1,4 +1,7 @@
+use std::future::Future;
+use std::pin::pin;
 use std::sync::Arc;
+use std::task::{Context, Waker};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -79,6 +82,22 @@ fn shutdown_closes_write_channel() {
         // The driver_rx should see channel closure.
         assert!(driver_rx.recv().await.is_none());
     });
+}
+
+// client_gone =========================================================================================================
+
+#[skuld::test]
+fn client_gone_waits_for_the_driver_to_drop_the_connection() {
+    let (stream, driver_tx, driver_rx) = TcpFlow::new(sem());
+    let mut gone = pin!(stream.client_gone());
+    let mut cx = Context::from_waker(Waker::noop());
+
+    // The client closed only its sending half.
+    drop(driver_tx);
+    assert!(gone.as_mut().poll(&mut cx).is_pending());
+
+    drop(driver_rx);
+    assert!(gone.as_mut().poll(&mut cx).is_ready());
 }
 
 // peek ================================================================================================================

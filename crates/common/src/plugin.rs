@@ -26,6 +26,11 @@ pub struct PluginDescriptor {
     /// resolver a derived `ech-doh` names. A plugin that does not understand
     /// these keys is left its options untouched.
     pub takes_hole_directives: bool,
+    /// Whether an app's half close reaches the server through this plugin with the answer still coming back.
+    ///
+    /// Through `ex-ray` the answer is lost: Mux.Cool's End frame closes both directions, and with `mux=0` v2ray ends
+    /// the connection after 1 s of silence.
+    pub carries_half_close: bool,
 }
 
 static KNOWN_PLUGINS: &[PluginDescriptor] = &[
@@ -37,6 +42,7 @@ static KNOWN_PLUGINS: &[PluginDescriptor] = &[
         user_visible: true,
         alloc_protocols: util::port_alloc::Protocols::TCP,
         takes_hole_directives: true,
+        carries_half_close: false,
     },
     // Impl detail, hidden from the UI list — `ex-ray` is the binary that
     // `v2ray-plugin` resolves to, exposed here only so a config that names
@@ -47,6 +53,7 @@ static KNOWN_PLUGINS: &[PluginDescriptor] = &[
         user_visible: false,
         alloc_protocols: util::port_alloc::Protocols::TCP,
         takes_hole_directives: true,
+        carries_half_close: false,
     },
     PluginDescriptor {
         name: "galoshes",
@@ -54,6 +61,7 @@ static KNOWN_PLUGINS: &[PluginDescriptor] = &[
         user_visible: true,
         alloc_protocols: util::port_alloc::Protocols::TCP.union(util::port_alloc::Protocols::UDP),
         takes_hole_directives: true,
+        carries_half_close: true,
     },
 ];
 

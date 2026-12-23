@@ -226,6 +226,8 @@ plugin-e2e = { path = "../plugin-e2e" }
 # `certs` only issues a DNS-SAN cert), and the quinn server fixture in
 # reachability_tests needs a self-signed cert. Declared directly to name `rcgen::`.
 rcgen = "0.14"
+# `LocalPool::run_until_stalled`: runs a relay until nothing in it can go on, which shows what it did not do.
+futures = "0.3"
 rand = "0.10"
 # Used by `test_support::net_discovery` for primary IPv4 detection in TUN tests.
 default-net = "0.22"
