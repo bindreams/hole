@@ -15,6 +15,9 @@
 //! the state dir the caller probes. A foreground `hole bridge run` defaults to
 //! the per-user state dir, which `unlock` does not probe (bindreams/hole#1214).
 //!
+//! The macOS stop (`platform::os::ensure_stopped`) blocks on the same lock to
+//! learn that the bridge has let go of it.
+//!
 //! Unlike the in-process lock of a `VersionedFile` (a leaf), this lock is meant to
 //! be held for a whole process's lifetime, across other locks (the state files' own,
 //! taken and released inside that span) and across `.await` points, so it carries no
@@ -33,10 +36,10 @@ const LOCK_FILE_NAME: &str = "bridge-liveness.lock";
 pub struct BridgeLiveness(#[allow(dead_code)] Exclusive);
 
 impl BridgeLiveness {
-    /// Acquire for the running bridge's own lifetime: call once, early in
-    /// boot, and hold the returned value until process exit. Blocks, but a
-    /// second real bridge instance never reaches this call — the IPC socket
-    /// bind already refuses it first.
+    /// Blocks until the lock is free. The running bridge calls it once, early
+    /// in boot, and holds the value for the rest of its run; a second real
+    /// bridge instance never gets this far, as the IPC socket bind refuses it
+    /// first. The macOS stop takes it and drops it, to wait for that run to end.
     pub fn acquire(state_dir: &Path, owner: Option<(u32, u32)>) -> io::Result<Self> {
         Ok(Self(Exclusive::acquire(&state_dir.join(LOCK_FILE_NAME), owner)?))
     }

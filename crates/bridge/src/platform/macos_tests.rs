@@ -193,6 +193,7 @@ fn the_bootout_is_issued_before_launchd_is_asked_anything() {
             );
             Registration::Absent
         },
+        || Ok(()),
     );
     assert!(result.is_ok(), "{result:?}");
 }
@@ -205,7 +206,7 @@ fn a_failed_bootout_over_a_job_launchd_no_longer_has_is_a_stopped_bridge() {
     // read as stopped: `uninstall_bridge_with` refuses to deregister on an
     // unconfirmed stop, so the uninstall would otherwise fail.
     for code in [Some(3), Some(LAUNCHD_NO_SUCH_SERVICE), Some(1), None] {
-        let result = ensure_stopped_with(|| Ok(code), || Registration::Absent);
+        let result = ensure_stopped_with(|| Ok(code), || Registration::Absent, || Ok(()));
         assert!(
             result.is_ok(),
             "a bootout that exits {code:?} over a label launchd no longer has must read as \
@@ -217,18 +218,26 @@ fn a_failed_bootout_over_a_job_launchd_no_longer_has_is_a_stopped_bridge() {
     let result = ensure_stopped_with(
         || Err(std::io::Error::other("launchctl not found")),
         || Registration::Absent,
+        || Ok(()),
     );
     assert!(result.is_ok(), "{result:?}");
 }
 
 #[skuld::test]
-fn a_failed_bootout_over_a_still_loaded_job_fails_loud() {
-    let err = ensure_stopped_with(|| Ok(Some(1)), || Registration::Loaded)
+fn a_job_still_loaded_is_reported_and_not_waited_for() {
+    // A job launchd kept may never end.
+    let not_waited_for = || -> std::io::Result<()> { panic!("a job not stopped must not be waited for") };
+
+    let err = ensure_stopped_with(|| Ok(Some(1)), || Registration::Loaded, not_waited_for)
         .expect_err("a job launchd still has is never a stopped bridge");
     assert!(format!("{err}").contains(LAUNCHD_LABEL), "{err}");
 
-    let err = ensure_stopped_with(|| Ok(Some(1)), || Registration::Unknown("launchctl not found".into()))
-        .expect_err("an unanswerable probe must fail loud");
+    let err = ensure_stopped_with(
+        || Ok(Some(1)),
+        || Registration::Unknown("launchctl not found".into()),
+        not_waited_for,
+    )
+    .expect_err("an unanswerable probe must fail loud");
     assert!(format!("{err}").contains("launchctl not found"), "{err}");
 }
 
@@ -240,8 +249,74 @@ fn a_bootout_that_succeeded_asks_launchd_nothing() {
     let result = ensure_stopped_with(
         || Ok(Some(0)),
         || panic!("a bootout launchd accepted needs no second opinion"),
+        || Ok(()),
     );
     assert!(result.is_ok(), "{result:?}");
+}
+
+#[skuld::test]
+fn the_stop_waits_for_the_bridge_after_a_bootout() {
+    let booted = std::cell::Cell::new(false);
+    let err = ensure_stopped_with(
+        || {
+            booted.set(true);
+            Ok(Some(0))
+        },
+        || panic!("a bootout launchd accepted needs no second opinion"),
+        || {
+            // A wait ahead of the bootout would wait on a bridge nobody has told to end.
+            assert!(booted.get(), "the wait must follow the bootout");
+            Err(std::io::Error::other("the wait's answer"))
+        },
+    )
+    .expect_err("a bootout returns before the bridge has ended: the stop answers what the wait does");
+    assert_eq!(err.to_string(), "the wait's answer");
+}
+
+#[skuld::test]
+fn the_stop_waits_when_launchd_has_no_job() {
+    // A second attempt after one cut off between the bootout and the bridge's end finds no job.
+    let err = ensure_stopped_with(
+        || Ok(Some(3)),
+        || Registration::Absent,
+        || Err(std::io::Error::other("the wait's answer")),
+    )
+    .expect_err("no job does not say the process has ended: the stop answers what the wait does");
+    assert_eq!(err.to_string(), "the wait's answer");
+}
+
+#[skuld::test]
+fn a_missing_state_folder_is_a_stopped_bridge() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state_dir = tmp.path().join("state");
+
+    wait_for_bridge_end(&state_dir).expect("no bridge has run over a folder that is not there");
+
+    assert!(!state_dir.try_exists().unwrap(), "the wait must not make the folder");
+}
+
+#[skuld::test]
+fn the_stop_takes_the_bridges_liveness_lock() {
+    // A folder at the lock's name makes the lock refuse, which only a wait that takes it can meet. That taking it
+    // blocks while it is held is `file-lock`'s `acquire_blocks_until_the_holder_releases`.
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir(tmp.path().join("bridge-liveness.lock")).unwrap();
+
+    let err = wait_for_bridge_end(tmp.path()).expect_err("a lock that cannot be taken says nothing about the bridge");
+
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+}
+
+#[skuld::test]
+fn the_stop_leaves_the_liveness_lock_free() {
+    // `release_covers` takes it next, in this process, and the lock contends per handle.
+    let tmp = tempfile::tempdir().unwrap();
+
+    wait_for_bridge_end(tmp.path()).expect("nothing holds the lock");
+
+    assert!(crate::liveness::BridgeLiveness::try_acquire(tmp.path(), None)
+        .unwrap()
+        .is_some());
 }
 
 #[skuld::test]

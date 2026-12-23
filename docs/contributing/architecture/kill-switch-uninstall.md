@@ -43,6 +43,7 @@ so the error names every failure:
 
 1. **Take the start-type lock** (Windows; see below). If it cannot be taken, the stop and the deregistration are skipped,
    the uninstall fails, and the release still runs, since it never touches the start type.
+
 1. **Stop the bridge.** It is gated on nothing. Whether a bridge runs and whether a registration record names it are
    independent facts, and the covers are held by the live process, not by the record. Gating the stop on the record made an
    uninstall a dead end: `DeleteService` on a live service *succeeds* by marking the row for deletion, after which the
@@ -54,8 +55,16 @@ so the error names every failure:
    deletion still opens, and a stop reaches it through its handle; on macOS the analogue is a plist already gone (removed
    out of band) while the job is still loaded, so the stop is a `bootout` by label and reaches a job whose plist is
    missing.
+
+   On macOS `bootout` also returns while the bridge is still tearing down, and launchd's answer is about the job, not the
+   process. So a stop that succeeds, whether `bootout` worked or launchd had no job (as on a second attempt after one that
+   was cut off), then takes the service directory's liveness lock, which the bridge holds until its teardown is over, and
+   drops it at once. The deregistration, the removal of the helper, the release and a reinstall all follow that wait. A job
+   that is still loaded after a refused `bootout` is an error and is not waited for.
+
 1. **Deregister the service**, only after a *confirmed* stop and only when something is registered. An unconfirmed stop
    leaves the registration alone, because it is the only handle a later attempt has.
+
 1. **Release the covers**, unconditionally unless `--keep-covers` is passed. It is never gated on registration and never
    skipped because an earlier step failed. Cover existence is independent of service registration: the Windows filters
    are keyed on compile-time GUIDs and are machine-wide, so a lost registration (a failed install, `sc delete`, an aborted
@@ -234,7 +243,9 @@ next cutover, `bridge install` or the GUI's Repair resets it.
   over a blocked host. The recorded `Target::Off` limits the damage, since a later start reconciles toward it, and pf does
   not survive a reboot.
 - **A stop that never returns is not covered.** The Windows stop wait has no bound, and neither does `ProxyManager`'s
-  teardown, so against a hung stop the release never runs.
+  teardown, so against a hung stop the release never runs. The macOS wait has no bound either: launchd kills a service
+  bridge that does not end after its SIGTERM, but a bridge started by hand with `--state-dir` on the service's directory
+  is waited for until someone ends it.
 - **A release that succeeds while the trailing bookkeeping fails** leaves a stale auto-connect candidate or a stale legacy
   `bridge-lockdown.json` label. The target is already `Off`, so reconciliation still converges.
 - **A persistent filter from a later Hole build under an unknown key** survives unlock and uninstall

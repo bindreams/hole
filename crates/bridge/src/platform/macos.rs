@@ -293,7 +293,9 @@ fn probe_registration() -> Registration {
 }
 
 /// Stop the bridge *without* removing its plist, tolerating a host where
-/// launchd has no job to stop.
+/// launchd has no job to stop, and return once no bridge holds the liveness lock
+/// of [`SERVICE_STATE_DIR`]. The caller must not hold that lock: the call would
+/// wait for itself.
 ///
 /// The uninstall orchestration calls this unconditionally, before it consults
 /// any registration record — see `setup::uninstall_bridge_with` for why the
@@ -311,20 +313,42 @@ pub fn ensure_stopped() -> std::io::Result<()> {
     ensure_stopped_with(
         || launchctl_status("bootout", &["bootout", &system_label]),
         probe_registration,
+        || wait_for_bridge_end(Path::new(SERVICE_STATE_DIR)),
     )
 }
 
-/// [`ensure_stopped`]'s ordering, with the act and the post-act probe injected
-/// so the sequence is testable without launchd.
+/// [`ensure_stopped`]'s ordering, with the act, the post-act probe and the wait
+/// injected so the sequence is testable without launchd.
+///
+/// launchd's answer is about the job, the wait about the process: `bootout`
+/// returns while the bridge is still tearing down, and a job launchd no longer
+/// has can be one an earlier, cut-off stop booted out. So both successes end in
+/// the wait.
 fn ensure_stopped_with(
     bootout: impl FnOnce() -> std::io::Result<Option<i32>>,
     registration: impl FnOnce() -> Registration,
+    bridge_end: impl FnOnce() -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     if let Ok(Some(0)) = bootout() {
         info!("launchd booted out the bridge job");
+    } else {
+        ensure_stopped_verdict(registration())?;
+    }
+    bridge_end()
+}
+
+/// Returns once no bridge holds the liveness lock of `state_dir`, holding nothing.
+///
+/// A bridge holds it until its teardown is over. There is no bound: launchd kills
+/// a job that does not end after its SIGTERM, and a bridge started by hand on
+/// this folder is waited for until it ends.
+fn wait_for_bridge_end(state_dir: &Path) -> std::io::Result<()> {
+    // No folder, no bridge has run here; taking the lock would make it.
+    if !state_dir.try_exists()? {
         return Ok(());
     }
-    ensure_stopped_verdict(registration())
+    info!("waiting for the bridge to release its liveness lock");
+    crate::liveness::BridgeLiveness::acquire(state_dir, None).map(drop)
 }
 
 /// Whether a [`Registration`] lets the stop report success. Pure, so the arm
