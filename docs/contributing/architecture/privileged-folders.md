@@ -104,6 +104,8 @@ Any other file is refused, for one of two reasons:
   state name, and macOS has no `protected_hardlinks`. The content is intact and is read again once the other name is gone, so
   a folder's migration (`hole_common::layout::migrate`) stops until then.
 - `Refusal::ForeignFile`: a file of another account. It is not used and stays where it is. A migration goes on without it.
+  A file that the process may not open or replace stops the migration instead, whoever owns it; nothing is changed, and the
+  next start tries again.
 
 A system-owned file the user *moved* into the folder keeps its owner and its one link, and is read. What the user could learn
 from it is limited by the readers, which parse a file as that state's schema and never echo it: each turns its

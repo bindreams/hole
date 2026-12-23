@@ -17,9 +17,9 @@
 //! - **Above it**: a newer release migrated the folder and this older one came back. Nothing runs, and the process
 //!   reads each file by that file's own [`Role`].
 //! - **Corrupt, written by a newer stamp schema, or refused** (`UnreadableKind::is_refusal`: not a file, or a file of
-//!   another account): every step runs, and the first store over the stamp backs it up. That is safe because a step only
-//!   creates and no file a step made is ever removed (a step that ran before finds its names taken), and because every
-//!   store holds the folder's lock.
+//!   another account that this process can open): every step runs, and the first store over the stamp backs it up. That
+//!   is safe because a step only creates and no file a step made is ever removed (a step that ran before finds its names
+//!   taken), and because every store holds the folder's lock.
 //! - **Any other failed read**, that of a file with a second name (`UnreadableKind::SecondName`) included: nothing runs.
 //!
 //! A change an older release makes after a rollback, to a file a step has already copied from, is not carried forward
@@ -35,6 +35,12 @@
 //! is intact, so the chain stops instead of going on without it, and runs once the second name is gone. One such name
 //! is Hole's own: a store that ended between its backup link and its publish leaves the live file under its backup name
 //! too. [`migrate`] removes those before it reads anything, whatever the stamp says.
+//!
+//! # A file this process may not open or replace
+//!
+//! It stops the chain, whoever owns it. Nothing in the folder is changed, and the next start tries again. In an account's
+//! folder this is a stated limit: until the file is moved out or given back to the account, its theme and the note that
+//! the permission explanation was shown are not saved.
 //!
 //! # Rules for the process that owns the folder
 //!
