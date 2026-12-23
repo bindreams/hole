@@ -1,4 +1,5 @@
 use super::*;
+use crate::boot_session::ThisBoot;
 use hole_common::config::ServerEntry;
 use hole_common::protocol::TunnelMode;
 use std::sync::mpsc;
@@ -254,14 +255,50 @@ fn the_bridge_owns_the_startup_connect_decision() {
 #[skuld::test]
 fn always_connect_overrides_a_persisted_off_target() {
     let config = test_config();
-    let candidate = Some(Box::new(config.clone()));
-    assert_eq!(
-        resolve_startup_target(Target::Off, StartupBehavior::AlwaysConnect, candidate),
-        Target::Connected {
-            config: Box::new(config)
-        },
-        "AlwaysConnect must write Connected before the first reconcile"
-    );
+    for persisted in [Target::Off, Target::Unreadable] {
+        for boot in [ThisBoot::FirstStart, ThisBoot::Unknown] {
+            assert_eq!(
+                resolve_startup_target(
+                    persisted.clone(),
+                    StartupBehavior::AlwaysConnect,
+                    Some(Box::new(config.clone())),
+                    boot
+                ),
+                Target::Connected {
+                    config: Box::new(config.clone())
+                },
+                "AlwaysConnect must write Connected before the first reconcile: {persisted:?}, {boot:?}"
+            );
+        }
+    }
+}
+
+#[skuld::test]
+fn an_unknown_boot_keeps_the_persisted_target_unless_always_connect_applies() {
+    let persisted_config = test_config();
+    let mut candidate_config = test_config();
+    candidate_config.local_port = 9999;
+    let candidate = Some(Box::new(candidate_config));
+    let connected = Target::Connected {
+        config: Box::new(persisted_config),
+    };
+    for (behavior, persisted, candidate) in [
+        (StartupBehavior::DoNotConnect, Target::Off, candidate.clone()),
+        (StartupBehavior::DoNotConnect, connected.clone(), candidate.clone()),
+        (StartupBehavior::DoNotConnect, Target::Unreadable, candidate.clone()),
+        (StartupBehavior::RestoreLastState, Target::Off, candidate.clone()),
+        (StartupBehavior::RestoreLastState, connected.clone(), candidate.clone()),
+        (StartupBehavior::RestoreLastState, Target::Unreadable, candidate.clone()),
+        (StartupBehavior::AlwaysConnect, connected.clone(), candidate.clone()),
+        (StartupBehavior::AlwaysConnect, Target::Off, None),
+        (StartupBehavior::AlwaysConnect, Target::Unreadable, None),
+    ] {
+        assert_eq!(
+            resolve_startup_target(persisted.clone(), behavior, candidate, ThisBoot::Unknown),
+            persisted,
+            "{behavior:?}"
+        );
+    }
 }
 
 #[skuld::test]
@@ -275,7 +312,12 @@ fn restore_last_state_leaves_the_persisted_target_unchanged() {
         Target::Unreadable,
     ] {
         assert_eq!(
-            resolve_startup_target(persisted.clone(), StartupBehavior::RestoreLastState, None),
+            resolve_startup_target(
+                persisted.clone(),
+                StartupBehavior::RestoreLastState,
+                None,
+                ThisBoot::FirstStart
+            ),
             persisted,
             "RestoreLastState must leave the persisted target as-is"
         );
@@ -293,7 +335,12 @@ fn do_not_connect_always_writes_off() {
         Target::Unreadable,
     ] {
         assert_eq!(
-            resolve_startup_target(persisted, StartupBehavior::DoNotConnect, Some(Box::new(config.clone()))),
+            resolve_startup_target(
+                persisted,
+                StartupBehavior::DoNotConnect,
+                Some(Box::new(config.clone())),
+                ThisBoot::FirstStart
+            ),
             Target::Off,
             "DoNotConnect must write Off regardless of what was persisted"
         );
@@ -312,7 +359,8 @@ fn always_connect_keeps_an_already_connected_target_over_the_candidate() {
         resolve_startup_target(
             persisted,
             StartupBehavior::AlwaysConnect,
-            Some(Box::new(candidate_config))
+            Some(Box::new(candidate_config)),
+            ThisBoot::FirstStart
         ),
         Target::Connected {
             config: Box::new(persisted_config)
@@ -324,15 +372,48 @@ fn always_connect_keeps_an_already_connected_target_over_the_candidate() {
 #[skuld::test]
 fn always_connect_with_no_candidate_and_no_persisted_target_stays_unchanged() {
     assert_eq!(
-        resolve_startup_target(Target::Off, StartupBehavior::AlwaysConnect, None),
+        resolve_startup_target(Target::Off, StartupBehavior::AlwaysConnect, None, ThisBoot::FirstStart),
         Target::Off,
         "there is nothing to fabricate a connection from"
     );
     assert_eq!(
-        resolve_startup_target(Target::Unreadable, StartupBehavior::AlwaysConnect, None),
+        resolve_startup_target(
+            Target::Unreadable,
+            StartupBehavior::AlwaysConnect,
+            None,
+            ThisBoot::FirstStart
+        ),
         Target::Unreadable,
         "there is nothing to fabricate a connection from"
     );
+}
+
+#[skuld::test]
+fn a_restart_keeps_the_persisted_target() {
+    let mut candidate = test_config();
+    candidate.local_port = 9999;
+    for behavior in [
+        StartupBehavior::DoNotConnect,
+        StartupBehavior::RestoreLastState,
+        StartupBehavior::AlwaysConnect,
+    ] {
+        for persisted in [
+            Target::Off,
+            Target::Unreadable,
+            Target::Connected {
+                config: Box::new(test_config()),
+            },
+        ] {
+            for candidate in [None, Some(Box::new(candidate.clone()))] {
+                let had_candidate = candidate.is_some();
+                assert_eq!(
+                    resolve_startup_target(persisted.clone(), behavior, candidate, ThisBoot::Restart),
+                    persisted,
+                    "{behavior:?}, candidate: {had_candidate}"
+                );
+            }
+        }
+    }
 }
 
 #[skuld::test]

@@ -1,4 +1,5 @@
 pub mod boot;
+pub mod boot_session;
 pub mod coverage;
 pub mod cutover;
 pub mod diagnostics;

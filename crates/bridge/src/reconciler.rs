@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 use tun_engine::routing::failclosed::lockdown_state::Intent;
 use tun_engine::routing::{CoverPresence, Routing};
 
+use crate::boot_session::ThisBoot;
 use crate::coverage::Coverage;
 use crate::dns::system::Dns;
 use crate::proxy::Proxy;
@@ -319,7 +320,8 @@ where
         let lock = routing.lock_covers();
         let pref = target::load_startup_preference(lock.state_dir());
         target::apply(lock.state_dir(), owner, move |current| {
-            target::resolve_startup_target(current, pref.on_startup, pref.candidate)
+            // Nothing records earlier starts, so every start counts as the boot's first.
+            target::resolve_startup_target(current, pref.on_startup, pref.candidate, ThisBoot::FirstStart)
         })
     })
     .await
