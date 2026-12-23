@@ -3,14 +3,19 @@
 use std::path::{Path, PathBuf};
 use tracing::info;
 
+use crate::dir_ops::{read_vouched_file, OwnedFile};
 use crate::plugin_repair::{EmbeddedPlugin, PluginDirLayout, Prepared, RepairOutcome, RepairVerdict};
 use crate::proxy::PluginSource;
+use crate::service_start::InstallStart;
 
 // Constants ===========================================================================================================
 
 pub const LAUNCHD_LABEL: &str = "com.hole.bridge";
 pub const PLIST_PATH: &str = "/Library/LaunchDaemons/com.hole.bridge.plist";
 pub const HELPER_PATH: &str = "/Library/PrivilegedHelperTools/com.hole.bridge";
+/// Where an update stages the next helper: beside [`HELPER_PATH`], so the swap is a rename inside a folder only root
+/// can write.
+pub const STAGED_HELPER_PATH: &str = "/Library/PrivilegedHelperTools/com.hole.bridge.staged";
 pub const SERVICE_LOG_DIR: &str = "/var/log/hole";
 /// System state directory for the launchd daemon (Apple convention:
 /// `/var/db/<daemon>`). Holds the bridge crash-recovery state files
@@ -155,37 +160,83 @@ fn launchctl_status(label: &str, args: &[&str]) -> std::io::Result<Option<i32>> 
 
 // Install/uninstall ===================================================================================================
 
-/// Install the bridge: copy binary to a stable location and register with launchd.
-///
-/// The binary is copied atomically to `/Library/PrivilegedHelperTools/com.hole.bridge`
-/// and the plist references that stable path.
-pub fn install(source_binary: &Path) -> std::io::Result<()> {
-    let helper_dir = Path::new("/Library/PrivilegedHelperTools");
-    std::fs::create_dir_all(helper_dir)?;
+/// What [`install_as`] writes: the new binary, already read, and the helper's and the plist's places, in folders only
+/// root can change, held open since the check.
+pub struct InstallTarget {
+    binary: Vec<u8>,
+    helper: OwnedFile,
+    plist: OwnedFile,
+}
 
-    // Create the service log + state dirs (running elevated here, so
-    // LaunchDaemons can write to them later).
-    std::fs::create_dir_all(SERVICE_LOG_DIR)?;
-    std::fs::create_dir_all(SERVICE_STATE_DIR)?;
+/// The [`InstallTarget`] for `source_binary`, made before a reinstall stops the installed bridge. The error for a
+/// system folder Hole cannot use is an [`UnsafeFolders`](crate::unsafe_folders::UnsafeFolders), and comes before any
+/// about `source_binary`.
+pub fn open_install_target(source_binary: &Path) -> std::io::Result<InstallTarget> {
+    ServiceFiles::system().open_target(source_binary)
+}
 
-    // Atomic copy: write to temp file, then rename
-    let tmp_path = helper_dir.join("com.hole.bridge.tmp");
-    std::fs::copy(source_binary, &tmp_path)?;
-
-    // Preserve executable permissions
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755))?;
-
-    std::fs::rename(&tmp_path, HELPER_PATH)?;
-
-    let plist = generate_plist(HELPER_PATH);
-    std::fs::write(PLIST_PATH, plist)?;
+/// Install the bridge: write the helper and its plist to `target` as root, then register with launchd.
+pub fn install_as(start: InstallStart, target: InstallTarget) -> std::io::Result<()> {
+    match start {
+        InstallStart::Automatic => {}
+        InstallStart::LeaveDisabled => unreachable!("only the Windows bridge reports a disabled service"),
+    }
+    write_service_files(&ServiceFiles::system(), &target)?;
 
     // Use modern launchctl bootstrap (replaces deprecated `load -w`)
     run_launchctl("bootstrap", &["bootstrap", "system", PLIST_PATH])?;
 
     info!("launchd bridge installed and loaded");
     Ok(())
+}
+
+/// What `install_as` writes, and whom it all belongs to.
+pub(crate) struct ServiceFiles {
+    /// The program launchd runs as root.
+    pub helper: PathBuf,
+    /// The job's plist, naming [`Self::helper`].
+    pub plist: PathBuf,
+    /// Folders the service writes in.
+    pub dirs: Vec<PathBuf>,
+    /// `(uid, gid)` of the files above, and of a folder made to hold one.
+    pub owner: (u32, u32),
+}
+
+impl ServiceFiles {
+    fn system() -> ServiceFiles {
+        ServiceFiles {
+            helper: PathBuf::from(HELPER_PATH),
+            plist: PathBuf::from(PLIST_PATH),
+            dirs: vec![PathBuf::from(SERVICE_LOG_DIR), PathBuf::from(SERVICE_STATE_DIR)],
+            owner: (0, 0),
+        }
+    }
+
+    /// The source is in the installing person's app, so only its bytes are taken ([`read_vouched_file`]), and
+    /// [`write_service_files`] writes them to a fresh file: its owner and extended attributes never reach what root
+    /// runs.
+    pub(crate) fn open_target(&self, source_binary: &Path) -> std::io::Result<InstallTarget> {
+        let [helper, plist] = OwnedFile::open([&self.helper, &self.plist], self.owner)?;
+        let binary = read_vouched_file(source_binary)?;
+        Ok(InstallTarget { binary, helper, plist })
+    }
+}
+
+/// Writes the helper and the plist to `target` ([`ServiceFiles::open_target`]) as new files given to `files.owner`
+/// before they take their names, and makes the folders the service writes in that are missing. One that is there is left
+/// as it is.
+pub(crate) fn write_service_files(files: &ServiceFiles, target: &InstallTarget) -> std::io::Result<()> {
+    for dir in &files.dirs {
+        std::fs::create_dir_all(dir)?;
+    }
+
+    let helper_path = files
+        .helper
+        .to_str()
+        .expect("the helper path is UTF-8: a constant outside tests");
+    let plist = generate_plist(helper_path);
+    target.helper.write(&target.binary, 0o755)?;
+    target.plist.write(plist.as_bytes(), 0o644)
 }
 
 /// launchd's "could not find the specified service" status, as `launchctl`
@@ -304,6 +355,58 @@ fn ensure_stopped_verdict(registration: Registration) -> std::io::Result<()> {
     }
 }
 
+/// What `uninstall` removes, and so what a retry looks for: one list drives both.
+pub(crate) struct InstalledFiles {
+    /// Folders removed with everything in them, each with what to say when it cannot go.
+    pub folders: Vec<(&'static str, PathBuf)>,
+    /// Files removed with the temp files a write of them cut short left, each with what to say when it cannot go.
+    pub files: Vec<(&'static str, PathBuf)>,
+    /// `(uid, gid)` of the folders [`Self::folders`] are in.
+    pub owner: (u32, u32),
+}
+
+impl InstalledFiles {
+    fn system() -> InstalledFiles {
+        let plugins = plugin_dir_layout();
+        InstalledFiles {
+            folders: vec![
+                ("remove the plugin folder", plugins.dir),
+                ("remove the plugin runtime folder", PathBuf::from(SERVICE_RUNTIME_DIR)),
+            ],
+            files: vec![
+                ("remove the launchd plist", PathBuf::from(PLIST_PATH)),
+                ("remove the helper", PathBuf::from(HELPER_PATH)),
+                ("remove an update's staged helper", PathBuf::from(STAGED_HELPER_PATH)),
+            ],
+            owner: plugins.owner,
+        }
+    }
+
+    /// Attempts every removal: one that always fails (an immutable folder, a mount point) must not keep the others,
+    /// the registration among them, from going, or the uninstall could never finish.
+    pub(crate) fn remove(&self) -> std::io::Result<()> {
+        let folders = self
+            .folders
+            .iter()
+            .map(|(what, dir)| (*what, crate::plugin_repair::apply::remove_folder(dir, self.owner)));
+        let files = self
+            .files
+            .iter()
+            .map(|(what, path)| (*what, crate::dir_ops::remove_owned_file(path)));
+        remove_all(folders.chain(files))
+    }
+
+    /// Whether anything [`Self::remove`] removes is still there.
+    pub(crate) fn any_present(&self) -> bool {
+        let folders: Vec<&Path> = self.folders.iter().map(|(_, dir)| dir.as_path()).collect();
+        any_present(&folders)
+            || self
+                .files
+                .iter()
+                .any(|(_, path)| crate::dir_ops::owned_file_present(path))
+    }
+}
+
 /// Stop, unload, and remove the bridge.
 ///
 /// The stop is FATAL here, not best-effort. The removals below delete the plist, the registration, over whatever
@@ -311,33 +414,9 @@ fn ensure_stopped_verdict(registration: Registration) -> std::io::Result<()> {
 /// `has_anything_to_uninstall()` gates only those removals, never the stop.
 pub fn uninstall() -> std::io::Result<()> {
     ensure_stopped()?;
-
-    // Every removal is attempted: one that always fails (an immutable folder, a mount point) must not keep the
-    // registration from going, or the uninstall could never finish.
-    let layout = plugin_dir_layout();
-    remove_all([
-        (
-            "remove the plugin folder",
-            crate::plugin_repair::apply::remove_folder(&layout.dir, layout.owner),
-        ),
-        (
-            "remove the plugin runtime folder",
-            crate::plugin_repair::apply::remove_folder(Path::new(SERVICE_RUNTIME_DIR), layout.owner),
-        ),
-        ("remove the launchd plist", remove_if_present(PLIST_PATH)),
-        ("remove the helper", remove_if_present(HELPER_PATH)),
-    ])?;
-
+    InstalledFiles::system().remove()?;
     info!("launchd bridge uninstalled");
     Ok(())
-}
-
-/// Removes `path` if it is there.
-fn remove_if_present(path: &str) -> std::io::Result<()> {
-    match std::fs::remove_file(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        result => result,
-    }
 }
 
 /// Ok if every removal went, else one error naming each that did not.
@@ -380,12 +459,7 @@ pub fn is_installed() -> std::io::Result<bool> {
 /// failed part-way left. Gates the uninstall's removals, so one that failed after the plist went can be retried; a
 /// status readout asks [`is_installed`], which a leftover folder must not turn into "installed".
 pub fn has_anything_to_uninstall() -> bool {
-    any_present(&[
-        Path::new(PLIST_PATH),
-        Path::new(HELPER_PATH),
-        Path::new(PLUGIN_DIR),
-        Path::new(SERVICE_RUNTIME_DIR),
-    ])
+    InstalledFiles::system().any_present()
 }
 
 /// Whether something is at any of `paths`, a link as itself. A path that cannot be looked at counts: the removal is
@@ -537,7 +611,11 @@ pub fn run(
         // The new bridge is authoritative once it has bound: any update marker is
         // a completed cutover, so clear it unconditionally (remove-by-path).
         let log_dir_marker = log_dir.to_path_buf();
-        if let Err(e) = tokio::task::spawn_blocking(move || sweep_marker(&log_dir_marker)).await {
+        if let Err(e) = tokio::task::spawn_blocking(move || {
+            sweep_cutover_leftovers(&log_dir_marker, &crate::cutover::extract::HelperStage::system())
+        })
+        .await
+        {
             tracing::warn!(error = &e as &dyn std::error::Error, "marker sweep task panicked");
         }
 
@@ -621,6 +699,13 @@ pub(crate) fn sweep_marker(log_dir: &std::path::Path) {
             "failed to clear update-in-progress marker"
         );
     }
+}
+
+/// Clears what an earlier bridge's cutover left: the update marker ([`sweep_marker`]) and a helper it staged at
+/// `stage` and never swapped in, which a bridge stopped or killed between the extract and the swap leaves.
+pub(crate) fn sweep_cutover_leftovers(log_dir: &std::path::Path, stage: &crate::cutover::extract::HelperStage) {
+    sweep_marker(log_dir);
+    crate::cutover::extract::discard_staged_helper(stage);
 }
 
 /// Drive the IPC server until it finishes or a shutdown signal arrives,

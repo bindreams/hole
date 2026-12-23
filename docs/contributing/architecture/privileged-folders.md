@@ -84,6 +84,37 @@ Administrators-owned, and if a user later puts a link they own above it, the wal
 hands the final folder over in `Dir::secure`; Windows has no counterpart (`secure_dir` there does nothing).
 ```
 
+## System folders Hole writes in (macOS)
+
+The install puts the helper in `/Library/PrivilegedHelperTools` and the property list in `/Library/LaunchDaemons`, and an
+update stages the next helper beside the first. What root runs is read from there, so both folders, and `/Library` which
+holds them, must be ones only root can change. They are the system's, so Hole never changes their owner, mode or access list: it refuses to write
+(`UnsafeFolders`, {src}`crates/bridge/src/unsafe_folders.rs`) and tells the person what to do.
+
+- **The check** is `OwnedFile::open` ({src}`crates/bridge/src/dir_ops.rs`). It looks at `/Library` first, then at the
+  folders below it; nothing above `/Library` is checked. Looking at a folder does not fail: whatever is wrong with it is
+  recorded with its path (`Cause`). A cause is one of:
+  - another account owns it, its mode lets others write, or its access list does (an entry that allows anyone but root
+    more than reading refuses the folder; a deny entry does not);
+  - a link is at its name, root's own too: the folder it leads to is not below the checked one;
+  - something there is not a folder;
+  - it cannot be opened, or its owner, mode or access list cannot be read;
+  - it is missing and cannot be made.
+- **Below a `/Library` that is a link or not a folder, or that cannot be opened or checked, nothing is looked at**
+  (`Cause::hides_what_is_below`). Below one whose owner, mode or access list is wrong, the folders are looked at too.
+- **Nothing is made until every folder looked at has passed.** A missing folder is then made, `/Library` before the
+  folders below it, root's at mode 0755, and judged like one that was there. After one with a cause, none is made.
+  It is made by `Dir::create_dir` at that mode, so no one else can change it before it is root's. What has taken its
+  name by then is judged as it is and not changed.
+- **Everything wrong in every folder looked at is reported at once**, each cause with its command or with what to do
+  (`Cause::explain`). No remedy weakens a folder or deletes what is there.
+- **A reinstall checks the folders and reads the new binary before it stops the installed bridge**
+  (`open_install_target`), so a refusal of either leaves it running. The install then writes those bytes through the
+  handles the check opened.
+- **An update's refusal** reaches the app as the same text, the one update error that names a path
+  (`extraction_failure`, {src}`crates/bridge/src/ipc.rs`).
+- **A removal checks none of this** (`remove_owned_file`): an uninstall finishes whoever owns the folder.
+
 ## Reading a file the user might have planted
 
 `ReadDir::read_vouched` is what a state-file read uses. It refuses (`Refusal::ForeignFile`) a file the folder's owner cannot

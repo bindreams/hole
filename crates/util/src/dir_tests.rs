@@ -440,12 +440,61 @@ fn a_name_that_is_not_one_file_name_is_refused_by_every_operation() {
         assert_eq!(kind(dir.id_of(&bad)), Some(io::ErrorKind::InvalidInput), "{bad:?}");
         assert_eq!(kind(dir.owner_of(&bad)), Some(io::ErrorKind::InvalidInput), "{bad:?}");
         assert_eq!(kind(dir.unlink(&bad)), Some(io::ErrorKind::InvalidInput), "{bad:?}");
+        #[cfg(unix)]
+        assert_eq!(
+            kind(dir.create_dir(&bad, 0o700)),
+            Some(io::ErrorKind::InvalidInput),
+            "{bad:?}"
+        );
         assert_eq!(
             kind(dir.write_atomic(&bad, b"", None, |_| Ok(())).map(|_| ())),
             Some(io::ErrorKind::InvalidInput),
             "{bad:?}"
         );
     }
+}
+
+// create_dir ==========================================================================================================
+
+#[cfg(unix)]
+#[skuld::test]
+fn create_dir_makes_the_directory_with_the_mode_asked_and_opens_it() {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = Dir::open(tmp.path(), false, None).unwrap();
+
+    let made = dir.create_dir(&name("new"), 0o700).unwrap();
+
+    let found = std::fs::symlink_metadata(tmp.path().join("new")).unwrap();
+    assert!(found.is_dir());
+    assert_eq!(found.mode() & 0o777, 0o700);
+    assert_eq!(Some(FileId::of(made.file()).unwrap()), dir.id_of(&name("new")).unwrap());
+}
+
+#[cfg(unix)]
+#[skuld::test]
+fn create_dir_takes_nothing_that_is_at_the_name() {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = Dir::open(tmp.path(), false, None).unwrap();
+    std::fs::create_dir(tmp.path().join("folder")).unwrap();
+    std::fs::write(tmp.path().join("file"), b"x").unwrap();
+    plant_link(&tmp.path().join("folder"), &tmp.path().join("link"));
+    plant_link(&tmp.path().join("nowhere"), &tmp.path().join("dangling"));
+    let as_found = |taken: &str| {
+        let meta = std::fs::symlink_metadata(tmp.path().join(taken)).unwrap();
+        (meta.ino(), meta.mode(), meta.uid())
+    };
+
+    for taken in ["folder", "file", "link", "dangling"] {
+        let before = as_found(taken);
+
+        let made = dir.create_dir(&name(taken), 0o700);
+
+        assert_eq!(kind(made), Some(io::ErrorKind::AlreadyExists), "{taken}");
+        assert_eq!(as_found(taken), before, "{taken}");
+    }
+    assert!(!tmp.path().join("nowhere").exists(), "made through a link");
 }
 
 // write_atomic ========================================================================================================
@@ -1306,6 +1355,89 @@ fn unlink_frees_the_name_at_once_even_while_a_reader_holds_the_file() {
 
     assert!(recreated.is_ok(), "the name is still taken: {:?}", recreated.err());
     drop(reader);
+}
+
+// Temp files a stage left =============================================================================================
+
+#[skuld::test]
+fn the_temp_of_a_stage_is_a_temp_of_its_name_and_of_no_other() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = Dir::open(tmp.path(), false, None).unwrap();
+
+    let staged = dir.stage(&name("state.json"), b"new", None, |_| Ok(())).unwrap();
+    let listed = names(tmp.path());
+    drop(staged);
+
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert!(is_temp_of(&listed[0], &name("state.json")), "{listed:?}");
+    assert!(!is_temp_of(&listed[0], &name("state")), "{listed:?}");
+}
+
+#[skuld::test]
+fn only_a_name_shaped_like_a_stages_temp_is_a_temp_of_the_name() {
+    for (candidate, is_temp) in [
+        (".state.json.4242.0.tmp", true),
+        (".state.json.1.123456789.tmp", true),
+        ("state.json", false),
+        ("state.json.4242.0.tmp", false),
+        (".state.json.tmp", false),
+        (".state.json.4242.tmp", false),
+        (".state.json.4242.0.1.tmp", false),
+        (".state.json.x.0.tmp", false),
+        (".state.json.4242..tmp", false),
+        (".state.json.4242.0.tmp.bak", false),
+        (".other.json.4242.0.tmp", false),
+        (".state.json.other.4242.0.tmp", false),
+    ] {
+        assert_eq!(
+            is_temp_of(&name(candidate), &name("state.json")),
+            is_temp,
+            "{candidate}"
+        );
+    }
+}
+
+#[skuld::test]
+fn removing_the_temps_of_a_name_leaves_the_name_and_everything_else() {
+    let tmp = tempfile::tempdir().unwrap();
+    for left in [
+        "state.json",
+        ".state.json.4242.0.tmp",
+        ".state.json.4243.7.tmp",
+        ".other.json.4242.0.tmp",
+        ".state.json.x.0.tmp",
+    ] {
+        std::fs::write(tmp.path().join(left), b"x").unwrap();
+    }
+    let dir = Dir::open(tmp.path(), false, None).unwrap();
+
+    dir.remove_temps_of(&name("state.json")).unwrap();
+
+    assert_eq!(
+        names(tmp.path()),
+        vec![
+            name(".other.json.4242.0.tmp"),
+            name(".state.json.x.0.tmp"),
+            name("state.json")
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[skuld::test]
+fn a_link_shaped_like_a_temp_is_removed_as_itself() {
+    let tmp = tempfile::tempdir().unwrap();
+    let target = tmp.path().join("target");
+    std::fs::write(&target, b"not a temp").unwrap();
+    let held = tmp.path().join("held");
+    std::fs::create_dir(&held).unwrap();
+    std::os::unix::fs::symlink(&target, held.join(".state.json.1.0.tmp")).unwrap();
+    let dir = Dir::open(&held, false, None).unwrap();
+
+    dir.remove_temps_of(&name("state.json")).unwrap();
+
+    assert!(names(&held).is_empty());
+    assert_eq!(std::fs::read(&target).unwrap(), b"not a temp");
 }
 
 // A file replaced under a reader ======================================================================================

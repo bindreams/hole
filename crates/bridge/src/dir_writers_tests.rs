@@ -278,14 +278,59 @@ fn macos_writers() -> Vec<Writer> {
                 _ => Ok(()),
             },
         },
+        Writer {
+            name: "the service's helper and plist, installed",
+            sources: &["crates/bridge/src/dir_ops.rs"],
+            names: &["com.hole.bridge", "com.hole.bridge.plist"],
+            at_a_planted_name: AtAPlantedName::Replaces,
+            runs_here: true,
+            run: |dir, owner| {
+                let app = tempfile::tempdir()?;
+                let source = app.path().join("hole");
+                std::fs::write(&source, b"hole fixture")?;
+                let files = crate::platform::os::ServiceFiles {
+                    helper: dir.join("com.hole.bridge"),
+                    plist: dir.join("com.hole.bridge.plist"),
+                    dirs: vec![dir.join("log")],
+                    owner: owner.expect("the unix owner is always given"),
+                };
+                crate::platform::os::write_service_files(&files, &files.open_target(&source)?)
+            },
+        },
+        Writer {
+            name: "the helper an update stages",
+            sources: &["crates/bridge/src/dir_ops.rs"],
+            names: &["com.hole.bridge.staged"],
+            at_a_planted_name: AtAPlantedName::Replaces,
+            runs_here: true,
+            run: |dir, owner| {
+                let payload = tempfile::tempdir()?;
+                let app = payload.path().join("Hole.app");
+                std::fs::create_dir_all(app.join("Contents/MacOS"))?;
+                std::fs::write(app.join("Contents/MacOS/hole"), b"hole fixture")?;
+                let targz = payload.path().join("payload.tar.gz");
+                payload_archive::pack_targz(&app, &targz)?;
+                let stage = crate::cutover::extract::HelperStage {
+                    path: dir.join("com.hole.bridge.staged"),
+                    owner: owner.expect("the unix owner is always given"),
+                };
+                let images = crate::cutover::extract::extract_to(&targz, &payload.path().join("state"), stage)?;
+                // Kept, as the swap keeps it.
+                images.helper.swapped_in();
+                Ok(())
+            },
+        },
     ]
 }
 
 #[cfg(not(target_os = "macos"))]
 fn macos_writers() -> Vec<Writer> {
     vec![Writer {
-        name: "the pf states (macOS)",
-        sources: &["crates/tun-engine/src/routing/failclosed/pf_record.rs"],
+        name: "the pf states and the service's files (macOS)",
+        sources: &[
+            "crates/tun-engine/src/routing/failclosed/pf_record.rs",
+            "crates/bridge/src/dir_ops.rs",
+        ],
         names: &[],
         at_a_planted_name: AtAPlantedName::Replaces,
         runs_here: false,
@@ -1963,12 +2008,6 @@ const BY_NAME_ALLOWED: &[(&str, &str, usize, &str)] = &[
         "open owner question: socket folder (the mode of the socket file, by path)",
     ),
     (
-        "crates/bridge/src/platform/macos.rs",
-        "std::fs::set_permissions",
-        1,
-        "the install runs once as root, on a file in /Library/PrivilegedHelperTools, which only root can add names to",
-    ),
-    (
         "crates/common/src/config.rs",
         "std::fs::set_permissions",
         1,
@@ -2007,7 +2046,7 @@ const BY_NAME_ALLOWED: &[(&str, &str, usize, &str)] = &[
     (
         "crates/bridge/src/cutover/extract.rs",
         "std::fs::copy",
-        2,
+        1,
         "open owner question: the macOS update cutover stages and extracts by path in the state dir; on Windows, the install folder: %ProgramFiles%\\hole, which users cannot add names to, or wherever 0.7.1 or earlier installed it",
     ),
     (
@@ -2042,33 +2081,9 @@ const BY_NAME_ALLOWED: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "crates/bridge/src/platform/macos.rs",
-        "std::fs::copy",
-        1,
-        "the install and uninstall run as root, in /Library/PrivilegedHelperTools, /Library/LaunchDaemons, /var/log/hole and /var/db/hole/state, which only root can add names to",
-    ),
-    (
-        "crates/bridge/src/platform/macos.rs",
         "std::fs::create_dir_all",
-        3,
-        "the install and uninstall run as root, in /Library/PrivilegedHelperTools, /Library/LaunchDaemons, /var/log/hole and /var/db/hole/state, which only root can add names to",
-    ),
-    (
-        "crates/bridge/src/platform/macos.rs",
-        "std::fs::remove_file",
         1,
-        "the install and uninstall run as root, in /Library/PrivilegedHelperTools, /Library/LaunchDaemons, /var/log/hole and /var/db/hole/state, which only root can add names to",
-    ),
-    (
-        "crates/bridge/src/platform/macos.rs",
-        "std::fs::rename",
-        1,
-        "the install and uninstall run as root, in /Library/PrivilegedHelperTools, /Library/LaunchDaemons, /var/log/hole and /var/db/hole/state, which only root can add names to",
-    ),
-    (
-        "crates/bridge/src/platform/macos.rs",
-        "std::fs::write",
-        1,
-        "the install and uninstall run as root, in /Library/PrivilegedHelperTools, /Library/LaunchDaemons, /var/log/hole and /var/db/hole/state, which only root can add names to",
+        "open owner question: the install makes Hole's log and state folders by path when they are missing, whoever owns the folder above them",
     ),
     (
         "crates/bridge/src/platform/swap.rs",
@@ -2080,7 +2095,7 @@ const BY_NAME_ALLOWED: &[(&str, &str, usize, &str)] = &[
         "crates/bridge/src/platform/swap.rs",
         "std::fs::rename",
         1,
-        "open owner question: the macOS update cutover stages and extracts by path in the state dir (the swap moves the staged images out of it and removes what is left)",
+        "the swap of the staged helper onto the installed one, both in /Library/PrivilegedHelperTools, which only root can add names to",
     ),
     (
         "crates/bridge/src/platform/windows.rs",

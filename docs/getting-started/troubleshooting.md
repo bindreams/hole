@@ -67,6 +67,35 @@ Where a message contains "(1234ms)", the number is how long the attempt ran, in 
 
 A message that is not here, or one that keeps coming back, is a reason to [collect the logs](#collecting-the-logs).
 
+## A system folder Hole cannot use
+
+On a Mac, setup or an update can stop with a message that begins "Hole does not put its service where someone other than
+root can change it". Hole's service runs with administrator rights, so Hole installs it only in system folders that nobody
+else can change and that it can check. The message names each folder to fix (`/Library`,
+`/Library/PrivilegedHelperTools` or `/Library/LaunchDaemons`), what is wrong with it and what to do. Fix them all, then
+try again. Until you do, a Hole that was already installed keeps running as it was. If `/Library` itself is a link, is
+not a folder or cannot be checked, the folders in it are not looked at yet, and the next try can name them.
+
+Where the message gives commands, run them in Terminal:
+
+| Command in the message      | What it fixes                                                          |
+| --------------------------- | ---------------------------------------------------------------------- |
+| `sudo chown root:wheel ...` | The folder belongs to another account. It gives it back to the system. |
+| `sudo chmod go-w ...`       | The folder's permissions let other accounts write in it.               |
+| `sudo chmod -N ...`         | The folder's access list lets other accounts change it. It is removed. |
+
+The other problems have no command:
+
+| What the message says               | What to do                                                                 |
+| ----------------------------------- | -------------------------------------------------------------------------- |
+| it is a link                        | Hole does not install through a link. Replace the link with a real folder. |
+| it is not a folder                  | Move what is there out of the way.                                         |
+| it could not be opened or checked   | The message includes the error from macOS. Try again.                      |
+| it is missing and could not be made | The message includes the error from macOS. Try again.                      |
+
+If one of the last two stays when you try again, [collect the logs](#collecting-the-logs) and report it as described in
+[Getting help](#getting-help).
+
 ## Restoring internet access
 
 Hole changes the computer's routes and DNS settings to send traffic through the tunnel, and it puts them back when it
