@@ -314,6 +314,19 @@ const _: () = assert!(<BestEffortPhase as Phase>::BEST_EFFORT);
 // only reliable signal is the stderr text `rtmsg()` prints. Windows' `route.exe`/`netsh` exit non-zero on failure, so
 // no parsing is needed there.
 
+/// What macOS `route(8)` prints on stderr ahead of the kernel's reason when the kernel refuses its request.
+#[cfg(any(target_os = "macos", test, feature = "test-utils"))]
+const ROUTE_REFUSED: &str = "writing to routing socket";
+
+/// The kernel's reason, as `route` printed it, for refusing the request; `None` when `route` reports no refusal.
+#[cfg(any(target_os = "macos", test, feature = "test-utils"))]
+fn macos_route_refusal(output: &std::process::Output) -> Option<String> {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let (_, rest) = stderr.split_once(ROUTE_REFUSED)?;
+    let reason = rest.lines().next().unwrap_or_default();
+    Some(reason.trim_start_matches(':').trim().to_string())
+}
+
 /// True if macOS `route(8)`'s own text confirms the mutation went through —
 /// used by [`exec_one`] to decide whether a route actually went into the
 /// table, and by `test_utils::route::OwnedRoute` (same route(8) exit-0
@@ -323,7 +336,7 @@ const _: () = assert!(<BestEffortPhase as Phase>::BEST_EFFORT);
 /// cross-platform `cfg!()` branch — not only where it is actually wired up.
 #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
 pub(crate) fn macos_route_command_succeeded(output: &std::process::Output) -> bool {
-    output.status.success() && !String::from_utf8_lossy(&output.stderr).contains("writing to routing socket")
+    output.status.success() && macos_route_refusal(output).is_none()
 }
 
 /// True if macOS `route(8)`'s own text confirms the route is now gone — used
@@ -345,11 +358,10 @@ pub(crate) fn macos_route_confirmed_absent(output: &std::process::Output) -> boo
         // reached the kernel, so the route's fate is unchanged.
         return false;
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if !stderr.contains("writing to routing socket") {
-        return true; // no failure signal at all -> genuinely deleted
+    match macos_route_refusal(output) {
+        None => true, // no failure signal at all -> genuinely deleted
+        Some(reason) => reason.starts_with("not in table"),
     }
-    stderr.contains("writing to routing socket: not in table")
 }
 
 #[cfg(target_os = "macos")]
@@ -359,6 +371,29 @@ fn route_command_installed(output: &std::process::Output) -> bool {
 #[cfg(not(target_os = "macos"))]
 fn route_command_installed(output: &std::process::Output) -> bool {
     output.status.success()
+}
+
+/// Why a macOS route command that did not confirm failed.
+#[cfg(any(target_os = "macos", test))]
+fn macos_route_command_failure(output: &std::process::Output) -> CommandFailure {
+    match macos_route_refusal(output) {
+        Some(reason) if output.status.success() => CommandFailure::Refused { reason },
+        _ => CommandFailure::Exit(exit_code(output)),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn route_command_failure(output: &std::process::Output) -> CommandFailure {
+    macos_route_command_failure(output)
+}
+#[cfg(not(target_os = "macos"))]
+fn route_command_failure(output: &std::process::Output) -> CommandFailure {
+    CommandFailure::Exit(exit_code(output))
+}
+
+/// The exit code, or `-1` for a child a signal ended.
+fn exit_code(output: &std::process::Output) -> i32 {
+    output.status.code().unwrap_or(-1)
 }
 
 #[cfg(target_os = "macos")]
@@ -440,7 +475,7 @@ fn run_command<P: Phase>(mut command: Command, cmd: String, phase: P) -> Result<
         Ok(output) => output,
         Err(e) => return Err(spawn_failed(phase_name, &cmd, e)),
     };
-    let exit_code = output.status.code().unwrap_or(-1);
+    let exit_code = exit_code(&output);
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stdout = String::from_utf8_lossy(&output.stdout);
 
@@ -478,7 +513,7 @@ fn run_command<P: Phase>(mut command: Command, cmd: String, phase: P) -> Result<
               stdout = %stdout.trim(), stderr = %stderr.trim(),
               "route command not confirmed — investigate (setup phase only)");
     }
-    Err(CommandFailure::Exit(exit_code))
+    Err(route_command_failure(&output))
 }
 
 // Execute (checkpointed) ==============================================================================================
@@ -507,7 +542,7 @@ fn run_command<P: Phase>(mut command: Command, cmd: String, phase: P) -> Result<
 ///
 /// On a runner `Err` for a FATAL command, the in-flight command's id is popped
 /// back out of `installed` before the error propagates, so the caller does not
-/// roll back a route that never confirmed. After [`CommandFailure::Exit`] the
+/// roll back a route that never confirmed. After a failure the OS answered the
 /// record is narrowed like any confirmed-absent route. After
 /// [`CommandFailure::Spawn`] the command's fate is unknown, so the checkpoint
 /// from just before it is deliberately left naming the speculative id, for
@@ -564,9 +599,9 @@ where
                 continue;
             }
             // The phase aborts either way, but the checkpoint narrowing
-            // differs by *why* the command failed. `CommandFailure::Exit`
-            // means it genuinely spawned and the OS gave a confident
-            // negative — narrow the checkpoint like any other
+            // differs by *why* the command failed. Any failure but
+            // `CommandFailure::Spawn` means it genuinely spawned and the OS
+            // gave a confident negative — narrow the checkpoint like any other
             // confirmed-not-installed route, so `install`'s `uncertain` calc
             // does not also treat it as fate-unknown. `CommandFailure::Spawn`
             // means the command never ran at all — its fate is genuinely

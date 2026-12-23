@@ -121,7 +121,8 @@ command fails to spawn, stays recorded so the next start retries it, and nothing
 
 A setup command that fails to spawn is the one case where the record is left naming a route Hole never installed. The
 pre-command write has already named the id, and `setup_routes` corrects the record after a failed command only when the
-program ran and exited non-zero (`CommandFailure::Exit`); on `CommandFailure::Spawn` it leaves the id, and `install_with`
+program ran: it exited non-zero (`CommandFailure::Exit`), or macOS `route(8)` printed the kernel's refusal
+(`CommandFailure::Refused`). On `CommandFailure::Spawn` it leaves the id, and `install_with`
 keeps it recorded as `uncertain` after the rollback. The next recovery then deletes it like any other recorded route. On
 macOS the split and bypass deletes are unscoped, so if another VPN holds that prefix by then, the delete takes its route
 down. A spawn failure means the `route` or `netsh` binary could not be started at all.
@@ -161,7 +162,9 @@ worked; every best-effort phase asks whether the route is gone.
   of success. A non-zero exit is: the command never reached the kernel, so neither oracle confirms anything. Past that,
   the signal is text on stderr: `macos_route_command_succeeded` treats `writing to routing socket` as a failed add, and
   `macos_route_confirmed_absent` accepts a delete only if that text is absent or says `not in table` (already gone). Any
-  other failure text keeps the route recorded. Parsing a tool's diagnostics is fragile. Like the reading of `route(8)`
+  other failure text keeps the route recorded. A failed add that exited 0 becomes `CommandFailure::Refused`, which
+  carries the kernel's reason to the error a person reads ("reported: Can't assign requested address"); the reason
+  names no address. Parsing a tool's diagnostics is fragile. Like the reading of `route(8)`
   above, the oracle rests on source reading, not on a measurement in the tree.
 - **Windows** `route.exe` and `netsh` exit non-zero on a failed add, so the exit code is enough there. For a delete it is
   not: the code records that an absent route and one that needed elevation both exited 1 with no distinguishing text. So

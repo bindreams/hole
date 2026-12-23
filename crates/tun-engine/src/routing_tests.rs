@@ -350,6 +350,65 @@ fn macos_route_confirmed_absent_false_on_a_real_delete_failure() {
     assert!(!macos_route_confirmed_absent(&out));
 }
 
+/// What macOS 27.2.1's `route -n add -host <server> <server>` printed when `<server>` was the default gateway. It
+/// exited 0.
+fn refused_add() -> std::process::Output {
+    output_with(
+        true,
+        "add host 192.168.64.1: gateway 192.168.64.1: Can't assign requested address\n",
+        "route: writing to routing socket: Can't assign requested address\n",
+    )
+}
+
+/// The error a person sees for a route command that failed as `output` says.
+fn shown(output: &std::process::Output) -> String {
+    RouteCommandError {
+        program: "route".into(),
+        index: 0,
+        total: 25,
+        failure: macos_route_command_failure(output),
+    }
+    .to_string()
+}
+
+#[skuld::test]
+fn a_refused_route_says_what_route_said() {
+    assert_eq!(
+        shown(&refused_add()),
+        "`route` (command 1 of 25) reported: Can't assign requested address"
+    );
+}
+
+/// `route` prints the address on stdout, and this text reaches a toast.
+#[skuld::test]
+fn the_refusal_names_no_address() {
+    let shown = shown(&refused_add());
+    assert!(!shown.contains("192.168.64.1"), "address leaked into: {shown}");
+}
+
+/// A non-zero exit means `route` stopped before it asked the kernel, and what it then prints can name an operand.
+#[skuld::test]
+fn a_route_command_that_exits_non_zero_shows_its_code() {
+    assert_eq!(
+        shown(&output_with(false, "", "route: bad address: 192.168.64.1\n")),
+        "`route` (command 1 of 25) exited with code 1"
+    );
+}
+
+/// The same through the runner, from a process that prints and exits as `route` did.
+#[cfg(target_os = "macos")]
+#[allow(clippy::disallowed_methods)] // a shell that only prints is not an OS route tool
+#[skuld::test]
+fn the_runner_reports_what_a_refused_route_said() {
+    let mut command = Command::new("sh");
+    command.args([
+        "-c",
+        "echo \"route: writing to routing socket: Can't assign requested address\" >&2",
+    ]);
+    let failure = run_command(command, "route add".into(), FatalPhase::Setup).unwrap_err();
+    assert_eq!(failure.to_string(), "reported: Can't assign requested address");
+}
+
 /// Windows has no text oracle — `route_confirmed_absent`'s non-macOS arm
 /// must key on exit status alone, not unconditionally return `true`. A
 /// route delete that genuinely failed (e.g. "requires elevation", measured
@@ -993,6 +1052,29 @@ fn setup_stops_at_the_first_failing_command() {
         vec!["route cmd0", "route cmd1"],
         "no command after the failure may be issued"
     );
+}
+
+/// The kernel answered, so the route is not in the table and no longer recorded.
+#[skuld::test]
+fn a_refused_route_is_not_recorded_as_installed() {
+    let mut installed = Vec::new();
+    let mut recorded = Vec::new();
+    run_setup_commands(
+        &[fatal_exits(0)],
+        &mut installed,
+        |_, _, _| {
+            Err(CommandFailure::Refused {
+                reason: "File exists".into(),
+            })
+        },
+        |ids| {
+            recorded = ids.to_vec();
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(installed.is_empty(), "{installed:?}");
+    assert!(recorded.is_empty(), "{recorded:?}");
 }
 
 // `SystemRouting::install_with` failure path ==========================================================================

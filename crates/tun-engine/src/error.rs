@@ -119,12 +119,12 @@ impl From<SetupFailure> for RoutingError {
     }
 }
 
-/// A route command that did not succeed: the spawn failed, or the child exited
-/// non-zero. Only the FATAL (install) phase produces one — best-effort cleanup
+/// A route command that did not succeed: the spawn failed, the child exited
+/// non-zero, or macOS `route(8)` reported a refusal. Only the FATAL (install) phase produces one — best-effort cleanup
 /// has no error channel at all. See `routing`'s "Execution" section.
 ///
 /// `Display` is PII-free by construction — program name (`netsh` / `route`),
-/// position within the phase, exit code. A [`RoutingError::RouteSetup`] built
+/// position within the phase, and the exit code or the kernel's error text. A [`RoutingError::RouteSetup`] built
 /// from this reaches a GUI toast verbatim (`StartError::Failed`), so the argv
 /// (which carries the server IP and the upstream interface name) and the
 /// child's stdout/stderr are logged at `warn` by the runner instead.
@@ -147,6 +147,11 @@ pub(crate) enum CommandFailure {
     Spawn(std::io::Error),
     #[error("exited with code {0}")]
     Exit(i32),
+    /// macOS `route(8)` exited 0 although the kernel refused the request. `reason` is the kernel's error text as
+    /// `route` printed it, which holds no address.
+    #[cfg(any(target_os = "macos", test))]
+    #[error("reported: {reason}")]
+    Refused { reason: String },
 }
 
 /// Errors surfaced by the `device` module: TUN lifecycle and platform
