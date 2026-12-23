@@ -35,7 +35,8 @@ paths:
       description: |
         The answer is a stream of JSON lines. The first is a `Hello`, which
         names the bridge's process; nothing follows it. The attachment is open
-        until the client closes the connection.
+        until the client closes the connection. The connection carries nothing
+        after this request: the bridge discards what the client sends.
       operationId: attach
       responses:
         "200":

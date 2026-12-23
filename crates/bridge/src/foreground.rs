@@ -2,11 +2,12 @@
 
 use std::path::Path;
 
-use tun_engine::routing::SystemRouting;
+use tun_engine::routing::{Routing, SystemRouting};
 
 use tokio_util::sync::CancellationToken;
 
-use crate::proxy::{PluginSource, ShadowsocksProxy};
+use crate::ipc::IpcServer;
+use crate::proxy::{PluginSource, Proxy, ShadowsocksProxy};
 use crate::proxy_manager::ProxyManager;
 
 /// Run the bridge in foreground mode (for development).
@@ -133,8 +134,9 @@ async fn notify_ready(spec: &str) {
 /// means a clean machine shutdown (`SessionEvent::ProcessExiting`) — neither
 /// is `UserStopped`, which is reserved for an actual user-initiated
 /// disconnect. Pure so the decision is table-testable. Shared by all three
-/// entry points (this module, `platform::macos`, `platform::windows`) so the
-/// same shutdown-tail bug can't recur independently in one of them.
+/// entry points (`serve_until_shutdown` for this module and `platform::macos`,
+/// `platform::windows`) so the same shutdown-tail bug can't recur
+/// independently in one of them.
 pub(crate) fn shutdown_reason(marker_present: bool) -> crate::target::SessionEvent {
     if marker_present {
         crate::target::SessionEvent::CutoverRestart
@@ -189,8 +191,7 @@ async fn run_inner(
     // matching crate::liveness's documented invariant (BridgeLiveness::acquire's
     // doc: "a second real bridge instance never reaches this call — the IPC
     // socket bind already refuses it first").
-    let server =
-        crate::ipc::IpcServer::bind_with_log_dir(socket_path, proxy, version, log_dir.to_path_buf(), lifecycle)?;
+    let server = IpcServer::bind_with_log_dir(socket_path, proxy, version, log_dir.to_path_buf(), lifecycle)?;
 
     // Held for this bridge's entire run, from just after the socket bind to
     // process exit — see crate::liveness's module doc. Blocks (in
@@ -282,13 +283,21 @@ async fn run_inner(
         tracing::warn!(error = &e as &dyn std::error::Error, "marker sweep task panicked");
     }
 
-    tokio::select! {
-        result = server.run() => {
-            if let Err(e) = result {
-                tracing::error!(error = &e as &dyn std::error::Error, "IPC server error");
-            }
-        }
-        _ = shutdown.cancelled() => {}
+    serve_until_shutdown(server, &shutdown, &proxy_shutdown, log_dir).await;
+
+    Ok(())
+}
+
+/// Serves until `shutdown`, waits for the detached work the server has taken on (an accepted Disconnect or update), then
+/// stops the proxy: the last step of the foreground bridge and of the launchd daemon.
+pub(crate) async fn serve_until_shutdown<P: Proxy, R: Routing>(
+    server: IpcServer,
+    shutdown: &CancellationToken,
+    proxy: &tokio::sync::Mutex<ProxyManager<P, R>>,
+    log_dir: &Path,
+) {
+    if let Err(e) = server.run_until(shutdown.cancelled(), |_| {}).await {
+        tracing::error!(error = &e as &dyn std::error::Error, "IPC server error");
     }
 
     // Neither event `shutdown_reason` can produce is a user disconnect, so
@@ -296,7 +305,7 @@ async fn run_inner(
     // which is `SessionEvent::UserStopped` and would wrongly move the
     // target to `Off`, releasing a standing lockdown cover on a plain
     // SIGTERM/Ctrl+C — e.g. from a machine shutdown or dev-console relay).
-    let mut pm = proxy_shutdown.lock().await;
+    let mut pm = proxy.lock().await;
     let event = shutdown_reason(hole_common::update_marker::is_present(log_dir));
     if let Err(e) = pm.stop_with(event).await {
         tracing::error!(
@@ -304,8 +313,6 @@ async fn run_inner(
             "error stopping proxy during shutdown"
         );
     }
-
-    Ok(())
 }
 
 #[cfg(test)]

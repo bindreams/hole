@@ -49,21 +49,6 @@ fn service_log_dir_const_matches_shared_resolver() {
     );
 }
 
-#[skuld::test]
-async fn serve_until_signal_returns_when_signal_fires() {
-    // A server future that never completes, and a shutdown future we control.
-    // Firing the shutdown must return control so the daemon's pm.stop()
-    // teardown runs — the SIGTERM-graceful behavior under test.
-    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-    let server = std::future::pending::<std::io::Result<()>>();
-    let shutdown = async move {
-        let _ = rx.await;
-    };
-    let join = tokio::spawn(serve_until_signal(server, shutdown));
-    tx.send(()).unwrap();
-    join.await.unwrap();
-}
-
 // `ensure_stopped`'s absent-job classification ========================================================================
 //
 // The macOS half of the "stop, then deregister" rule, and the mirror of

@@ -514,8 +514,8 @@ pub fn run(
         {
             tracing::warn!(error = &e as &dyn std::error::Error, "recover_dns_config task panicked");
         }
-        // The root token is wired to the same SIGINT/SIGTERM source
-        // `serve_until_signal` consumes below, before reconciliation, so a stop
+        // The root token is wired to the SIGINT/SIGTERM source
+        // before reconciliation, so a stop
         // arriving mid-boot abandons the auto-connect rather than racing it.
         {
             // Called on the current task, not inside the spawn: registration is
@@ -548,21 +548,7 @@ pub fn run(
         // launchd stops the daemon with SIGTERM; awaiting only ctrl_c (SIGINT)
         // here would skip the pm.stop() teardown below and leak routes/DNS.
         // `shutdown_signal()` handles SIGINT *and* SIGTERM (foreground.rs).
-        let shutdown_wait = shutdown.clone();
-        serve_until_signal(server.run(), async move { shutdown_wait.cancelled().await }).await;
-
-        // Clean shutdown: stop proxy before exiting. Neither event is a user
-        // disconnect, so the target is left unchanged either way; only the
-        // event differs, distinguishing an update cutover from a plain
-        // machine shutdown for anyone reading the log/history.
-        let mut pm = proxy_shutdown.lock().await;
-        let event = crate::foreground::shutdown_reason(hole_common::update_marker::is_present(log_dir));
-        if let Err(e) = pm.stop_with(event).await {
-            tracing::error!(
-                error = &e as &dyn std::error::Error,
-                "error stopping proxy during shutdown"
-            );
-        }
+        crate::foreground::serve_until_shutdown(server, &shutdown, &proxy_shutdown, log_dir).await;
 
         Ok::<(), Box<dyn std::error::Error>>(())
     })?;
@@ -624,25 +610,6 @@ pub(crate) fn sweep_marker(log_dir: &std::path::Path) {
             error = &e as &dyn std::error::Error,
             "failed to clear update-in-progress marker"
         );
-    }
-}
-
-/// Drive the IPC server until it finishes or a shutdown signal arrives,
-/// whichever comes first. Extracted from `run` so the select can be
-/// unit-tested without delivering real OS signals.
-pub(crate) async fn serve_until_signal(
-    server: impl std::future::Future<Output = std::io::Result<()>>,
-    shutdown: impl std::future::Future<Output = ()>,
-) {
-    tokio::select! {
-        result = server => {
-            if let Err(e) = result {
-                tracing::error!(error = &e as &dyn std::error::Error, "IPC server error");
-            }
-        }
-        _ = shutdown => {
-            info!("received shutdown signal");
-        }
     }
 }
 

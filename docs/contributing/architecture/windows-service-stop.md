@@ -19,6 +19,7 @@ identifies the step that is stuck.
 | Phase             | The work it announces                                                            |
 | ----------------- | -------------------------------------------------------------------------------- |
 | `StopRequested`   | The Stop (or Shutdown) control arrived                                           |
+| `FinishUpdate`    | Wait for an accepted update to be staged and handed to its cutover               |
 | `AcquireProxy`    | Wait for the proxy-manager lock                                                  |
 | `PersistTarget`   | Record the session event in the target file                                      |
 | `RestoreDns`      | Restore the operating system's DNS configuration                                 |
@@ -34,8 +35,12 @@ identifies the step that is stuck.
 
 The proxy-side phases are entered by `ProxyManager::stop_with_progress`, each just before the work it names, and only when
 that work exists in the session: a SOCKS-only start has no TUN engine, a start with no plugin has no plugin chain, and a
-bridge whose ETW consumer did not start has no `CloseEtw`. A path that fails before teardown, such as a failed bind, skips
+bridge whose ETW consumer did not start has no `CloseEtw`. `FinishUpdate` is entered only when an update is under way. A path that fails before teardown, such as a failed bind, skips
 every phase between the stop report and `ShutdownRuntime`, `AcquireProxy` and `DropResources` included.
+
+A Disconnect or an update that the bridge accepted before the stop runs to its end first (`DetachedWork`,
+{src}`crates/bridge/src/detached.rs`), and the phases of that Disconnect are reported as it enters them. The stop's own
+teardown then finds no session, and the phases it enters again are not reported a second time.
 
 Each phase has a wait hint (`StopPhase::wait_hint`). It is advisory: the SCM or a service control program *may* treat a
 checkpoint stuck past it as a failed stop, so the hints err long.

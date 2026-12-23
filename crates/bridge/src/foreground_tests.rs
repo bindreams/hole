@@ -1,3 +1,4 @@
+use super::{serve_until_shutdown, IpcServer};
 use crate::proxy::{Proxy, ProxyError, RunningProxy, TrafficTotals};
 use crate::proxy_manager::ProxyManager;
 use bytes::Bytes;
@@ -22,7 +23,7 @@ fn sweep_wiring_reports_and_deletes_bridge_marker() {
     // windows.rs actually CALL sweep at the right point in the startup sequence;
     // that PLACEMENT is verified by code review, exactly as the sibling
     // recover_dns_config call placement is likewise untested (the entry-point
-    // bodies block on server.run()).
+    // bodies block on serving).
     //
     // Route recovery, the plugin reap and the boot reconcile are not in that
     // cohort: boot_tests.rs guards their callership and the
@@ -251,41 +252,30 @@ fn foreground_run_accepts_ipc_and_shuts_down() {
         let path = test_socket_path("fg-ipc");
         let state_dir = tempfile::tempdir().unwrap().keep();
 
-        // Use a channel to trigger graceful shutdown (simulates Ctrl+C)
-        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        // Cancelled by the shutdown signal in production.
+        #[allow(clippy::disallowed_methods)]
+        // Test-side root token; production roots live at the three entry points.
+        let shutdown = tokio_util::sync::CancellationToken::new();
         // Signaled once IpcServer::bind has returned Ok — i.e. the socket
         // is listening and connects will succeed. No poll-retry needed.
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
 
         let path_clone = path.clone();
+        let server_shutdown = shutdown.clone();
         let server_handle = tokio::spawn(async move {
             let proxy = std::sync::Arc::new(tokio::sync::Mutex::new(ProxyManager::new(
                 StubProxy,
                 StubRouting::new(state_dir),
             )));
             let proxy_shutdown = std::sync::Arc::clone(&proxy);
+            let log_dir = tempfile::tempdir().unwrap();
 
-            #[allow(clippy::disallowed_methods)]
-            // Test-side root token; production roots live at the three entry points.
-            let lifecycle = crate::lifecycle::Lifecycle::new(tokio_util::sync::CancellationToken::new());
-            let server = crate::ipc::IpcServer::bind(&path_clone, proxy, "test", lifecycle).unwrap();
+            let lifecycle = crate::lifecycle::Lifecycle::new(server_shutdown.clone());
+            let server = IpcServer::bind(&path_clone, proxy, "test", lifecycle).unwrap();
             // Server is bound; let the test side connect.
             let _ = ready_tx.send(());
 
-            tokio::select! {
-                result = server.run() => {
-                    if let Err(e) = result {
-                        tracing::error!(error = &e as &dyn std::error::Error, "IPC server error");
-                    }
-                }
-                _ = shutdown_rx => {
-                    tracing::info!("test shutdown signal received");
-                }
-            }
-
-            // This is the graceful shutdown path we want to verify runs
-            let mut pm = proxy_shutdown.lock().await;
-            pm.stop().await.unwrap();
+            serve_until_shutdown(server, &server_shutdown, &proxy_shutdown, log_dir.path()).await;
         });
 
         // Park until the server task signals the IPC socket is bound.
@@ -321,7 +311,7 @@ fn foreground_run_accepts_ipc_and_shuts_down() {
         assert!(!status.running);
 
         // Trigger graceful shutdown and verify the task completes cleanly
-        shutdown_tx.send(()).unwrap();
+        shutdown.cancel();
         // Await the server task directly; deterministic, the framework
         // timeout surfaces a hang as "test took too long".
         server_handle.await.expect("server task panicked");

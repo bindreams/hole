@@ -1,6 +1,7 @@
 pub mod boot;
 pub mod coverage;
 pub mod cutover;
+pub(crate) mod detached;
 pub mod diagnostics;
 pub mod disable_record;
 pub mod dispatcher;

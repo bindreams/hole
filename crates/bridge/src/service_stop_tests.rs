@@ -49,22 +49,23 @@ fn all_lists_every_phase_in_teardown_order() {
     fn position(p: StopPhase) -> usize {
         match p {
             StopPhase::StopRequested => 0,
-            StopPhase::AcquireProxy => 1,
-            StopPhase::PersistTarget => 2,
-            StopPhase::RestoreDns => 3,
-            StopPhase::TearDownSplits => 4,
-            StopPhase::StopEngine => 5,
-            StopPhase::ReapPlugins => 6,
-            StopPhase::StopProxy => 7,
-            StopPhase::TearDownBypass => 8,
-            StopPhase::SettleCover => 9,
-            StopPhase::CloseEtw => 10,
-            StopPhase::DropResources => 11,
-            StopPhase::ShutdownRuntime => 12,
+            StopPhase::FinishUpdate => 1,
+            StopPhase::AcquireProxy => 2,
+            StopPhase::PersistTarget => 3,
+            StopPhase::RestoreDns => 4,
+            StopPhase::TearDownSplits => 5,
+            StopPhase::StopEngine => 6,
+            StopPhase::ReapPlugins => 7,
+            StopPhase::StopProxy => 8,
+            StopPhase::TearDownBypass => 9,
+            StopPhase::SettleCover => 10,
+            StopPhase::CloseEtw => 11,
+            StopPhase::DropResources => 12,
+            StopPhase::ShutdownRuntime => 13,
         }
     }
     let positions: Vec<usize> = StopPhase::ALL.iter().map(|p| position(*p)).collect();
-    assert_eq!(positions, (0..13).collect::<Vec<_>>());
+    assert_eq!(positions, (0..14).collect::<Vec<_>>());
 }
 
 #[skuld::test]

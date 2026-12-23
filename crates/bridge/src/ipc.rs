@@ -4,12 +4,14 @@ use tun_engine::routing::failclosed::lockdown_state;
 use tun_engine::routing::{CoverPresence, Routing};
 
 use crate::coverage::Coverage;
+use crate::detached::DetachedWork;
 use crate::lifecycle::{Attachment, Lifecycle};
 use crate::proxy::{Proxy, ProxyError};
 use crate::proxy_manager::{LockdownOffError, ProxyManager, ProxyState};
 use crate::server_test::{run_server_test, TestConfig};
+use crate::service_stop::StopPhase;
 use crate::socket::LocalListener;
-use crate::target::{self, Target};
+use crate::target::{self, SessionEvent, Target};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
@@ -25,10 +27,12 @@ use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
-use tokio_util::task::TaskTracker;
 use tower::ServiceExt;
 #[allow(unused_imports)]
 use tracing::warn;
@@ -107,7 +111,7 @@ pub(crate) struct IpcState<P: Proxy, R: Routing> {
     pub(crate) lifecycle: Lifecycle,
     /// Work that outlives the request that asked for it. The server waits for it when it stops
     /// ([`IpcServer::run_until`]).
-    pub(crate) detached: TaskTracker,
+    pub(crate) detached: DetachedWork,
     /// The SAME `Arc<R>` `proxy`'s `ProxyManager` holds internally, cloned
     /// once at bind time via `ProxyManager::routing_handle`. Lets
     /// `handle_unblock` act on routing (read presence, release covers)
@@ -175,7 +179,7 @@ impl<P: Proxy, R: Routing> IpcState<P, R> {
         Self {
             proxy,
             lifecycle,
-            detached: TaskTracker::new(),
+            detached: DetachedWork::default(),
             routing,
             unblock_generation,
             start_cancel: Arc::new(std::sync::Mutex::new(StartCancelState::default())),
@@ -203,7 +207,7 @@ pub struct IpcServer {
     router: axum::Router,
     socket_path: PathBuf,
     /// The handlers' [`IpcState::detached`].
-    detached: TaskTracker,
+    detached: DetachedWork,
 }
 
 impl IpcServer {
@@ -282,19 +286,18 @@ impl IpcServer {
         Ok(())
     }
 
-    /// Run the server loop, accepting connections indefinitely.
-    /// Each connection is handled in a separate task.
-    pub async fn run(self) -> std::io::Result<()> {
-        self.run_until(std::future::pending()).await
-    }
-
-    /// [`Self::run`] until `stop` completes, then abort the connection tasks
-    /// and wait for them to finish, and for the detached work too (a
-    /// Disconnect under way). On return nothing holds this server's state (the
+    /// Accept connections, each handled in a task of its own, until `stop`
+    /// completes. Then abort the connection tasks and wait for them to finish,
+    /// and for the detached work too (an accepted Disconnect or update), whose
+    /// steps go to `on_phase`. On return nothing holds this server's state (the
     /// proxy manager among it), so the caller can drop the last handle itself
     /// instead of leaving the drop to a task the runtime has not yet polled
     /// again.
-    pub async fn run_until(self, stop: impl std::future::Future<Output = ()>) -> std::io::Result<()> {
+    pub async fn run_until(
+        self,
+        stop: impl std::future::Future<Output = ()>,
+        on_phase: impl FnMut(StopPhase),
+    ) -> std::io::Result<()> {
         info!("IPC server listening");
         let mut tasks = tokio::task::JoinSet::new();
         tokio::pin!(stop);
@@ -327,8 +330,7 @@ impl IpcServer {
             }
         }
         tasks.shutdown().await;
-        self.detached.close();
-        self.detached.wait().await;
+        self.detached.finish(on_phase).await;
         Ok(())
     }
 }
@@ -339,13 +341,55 @@ impl Drop for IpcServer {
     }
 }
 
+/// A connection's stream, shared by hyper and the [`AttachmentBody`] it carries. Both run in the connection's one task,
+/// so neither ever waits for the lock.
+struct ClientStream<I: ?Sized>(Arc<std::sync::Mutex<I>>);
+
+impl<I: ?Sized> ClientStream<I> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, I> {
+        self.0.lock().expect("client stream poisoned")
+    }
+}
+
+impl<I: ?Sized> Clone for ClientStream<I> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<I: AsyncRead + Unpin + ?Sized> AsyncRead for ClientStream<I> {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.lock()).poll_read(cx, buf)
+    }
+}
+
+impl<I: AsyncWrite + Unpin + ?Sized> AsyncWrite for ClientStream<I> {
+    fn poll_write(self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut *self.lock()).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.lock()).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut *self.lock()).poll_shutdown(cx)
+    }
+}
+
+/// The read side of a request's connection, as a request extension.
+type ClientReader = ClientStream<dyn AsyncRead + Send + Unpin>;
+
 /// Serve HTTP/1.1 on a single connection using the given axum router.
 async fn serve_connection<I>(io: TokioIo<I>, router: axum::Router) -> Result<(), hyper::Error>
 where
-    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + 'static,
+    I: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
-    let service = hyper::service::service_fn(move |req: http::Request<Incoming>| {
+    let stream = Arc::new(std::sync::Mutex::new(io.into_inner()));
+    let reader: ClientReader = ClientStream(Arc::clone(&stream) as _);
+    let service = hyper::service::service_fn(move |mut req: http::Request<Incoming>| {
         let router = router.clone();
+        req.extensions_mut().insert(reader.clone());
         async move {
             let resp = match router.oneshot(req.map(axum::body::Body::new)).await {
                 Ok(resp) => resp,
@@ -355,7 +399,7 @@ where
         }
     });
     hyper::server::conn::http1::Builder::new()
-        .serve_connection(io, service)
+        .serve_connection(TokioIo::new(ClientStream(stream)), service)
         .await
 }
 
@@ -479,10 +523,13 @@ fn wire_cover_presence(p: tun_engine::routing::CoverPresence) -> hole_common::pr
     }
 }
 
-/// The body of an attachment: one [`Hello`] line, then nothing. It holds the [`Attachment`], so the attachment is open
-/// for as long as the connection carries this body: hyper drops the body when the client closes.
+/// The body of an attachment: one [`Hello`] line, then nothing until the client closes. It holds the [`Attachment`], so
+/// the attachment is open for as long as the connection carries this body.
+///
+/// It watches for the close itself. Hyper does so only while it has read nothing beyond the request.
 struct AttachmentBody {
     hello: Option<bytes::Bytes>,
+    client: ClientReader,
     _attachment: Attachment,
 }
 
@@ -491,12 +538,27 @@ impl hyper::body::Body for AttachmentBody {
     type Error = Infallible;
 
     fn poll_frame(
-        mut self: std::pin::Pin<&mut Self>,
-        _cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Result<hyper::body::Frame<bytes::Bytes>, Infallible>>> {
-        match self.hello.take() {
-            Some(line) => std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(line)))),
-            None => std::task::Poll::Pending,
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<bytes::Bytes>, Infallible>>> {
+        if let Some(line) = self.hello.take() {
+            return Poll::Ready(Some(Ok(hyper::body::Frame::data(line))));
+        }
+        loop {
+            let mut discarded = [0; 256];
+            let mut buf = ReadBuf::new(&mut discarded);
+            match Pin::new(&mut self.client).poll_read(cx, &mut buf) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(())) if !buf.filled().is_empty() => {}
+                Poll::Ready(Ok(())) => return Poll::Ready(None),
+                Poll::Ready(Err(e)) => {
+                    debug!(
+                        error = &e as &dyn std::error::Error,
+                        "an attached client's connection failed"
+                    );
+                    return Poll::Ready(None);
+                }
+            }
         }
     }
 }
@@ -508,6 +570,7 @@ const PROCESS_NOT_NAMED: &str = "the bridge could not name its own process";
 /// attached to.
 async fn handle_attach<P: Proxy + 'static, R: Routing + 'static>(
     State(state): State<Arc<IpcState<P, R>>>,
+    axum::Extension(client): axum::Extension<ClientReader>,
 ) -> axum::response::Response {
     let not_named = |e: &(dyn std::error::Error + 'static)| {
         error!(error = e, "attach failed");
@@ -528,6 +591,7 @@ async fn handle_attach<P: Proxy + 'static, R: Routing + 'static>(
             [(http::header::CONTENT_TYPE, "application/x-ndjson")],
             axum::body::Body::new(AttachmentBody {
                 hello: Some(hello.into()),
+                client,
                 _attachment: attachment,
             }),
         )
@@ -1153,6 +1217,36 @@ async fn handle_update_apply<P: Proxy + 'static, R: Routing + 'static>(
         }
     }
 
+    // In a task of its own: a client that goes away drops this handler, which ends the waiting, not the update. The
+    // marker names this living process, so an update dropped half-way would refuse every later update and Exit.
+    let detached = state.detached.clone();
+    match detached.spawn(finish_claimed_update(state, req, app_dest)).await {
+        Ok(answer) => answer,
+        Err(e) => {
+            error!(error = &e as &dyn std::error::Error, "the update task panicked");
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    message: UPDATE_PANICKED.to_owned(),
+                }),
+            ))
+        }
+    }
+}
+
+/// The 500 body of an update whose task panicked. The panic goes to bridge.log.
+const UPDATE_PANICKED: &str = "the update did not finish";
+
+/// Stages, verifies and extracts the payload of an update whose marker is claimed, and starts its cutover. Every
+/// failure clears the marker.
+async fn finish_claimed_update<P: Proxy + 'static, R: Routing + 'static>(
+    state: Arc<IpcState<P, R>>,
+    req: UpdateApplyRequest,
+    app_dest: Option<PathBuf>,
+) -> Result<Json<EmptyResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let _step = state.detached.update();
+    let log_dir = &state.log_dir;
+
     // Stage the caller-supplied payload into a bridge-private, non-attacker-
     // writable directory, then verify and extract ONLY that copy — never
     // `req.payload_path` again. This closes the verify/extract TOCTOU: a
@@ -1290,14 +1384,22 @@ async fn handle_update_apply<P: Proxy + 'static, R: Routing + 'static>(
     info!(target_version = %req.target_version, "update payload extracted");
 
     // Kick off the actor and return 200 BEFORE any self-restart. Windows spawns
-    // a detached child (returns naturally); macOS runs the actor on a detached
-    // task that SIGTERMs THIS process only after this 200 is on the wire.
+    // a detached child (returns naturally); macOS runs the actor as detached work
+    // of its own, which SIGTERMs THIS process.
     //
     // Under the lifecycle's lock: on Windows it replaces the marker, and an Exit that read inside the replace could
     // find no marker and begin.
     let spawned = state
         .lifecycle
-        .claim_update(|| crate::cutover::apply::spawn_actor(staged, &req.target_version, app_dest.as_deref(), log_dir))
+        .claim_update(|| {
+            crate::cutover::apply::spawn_actor(
+                staged,
+                &req.target_version,
+                app_dest.as_deref(),
+                log_dir,
+                &state.detached,
+            )
+        })
         .map_err(update_refused)
         .and_then(|spawned| {
             spawned.map_err(|e| {
@@ -1368,13 +1470,16 @@ const DISCONNECT_PANICKED: &str = "the disconnect did not finish";
 
 /// Ends every start under way, then the session, and saves `Off`. Logs its own failure, since the client may be gone.
 async fn disconnect<P: Proxy + 'static, R: Routing + 'static>(state: Arc<IpcState<P, R>>) -> Result<(), ProxyError> {
+    state.detached.disconnect_waits();
     // The place in the lock's queue is taken first: a start admitted after the cancel then runs after this
     // Disconnect, never ahead of it, uncancelled.
     let (mut pm, ()) = tokio::join!(biased; state.proxy.lock(), async { state.lifecycle.stop_starts() });
-    // `stop()` persists `Target::Off` internally (`stop_with`'s
-    // `persist_session_event`) before it tears anything down, so there is
-    // nothing left to persist afterward.
-    let result = pm.stop().await;
+    let steps = state.detached.disconnect();
+    // `UserStopped` persists `Target::Off` before anything is torn down, so
+    // there is nothing left to persist afterward.
+    let result = pm
+        .stop_with_progress(SessionEvent::UserStopped, |phase| steps.enter(phase))
+        .await;
     if let Err(e) = &result {
         error!(error = e as &dyn std::error::Error, "proxy stop failed");
     }

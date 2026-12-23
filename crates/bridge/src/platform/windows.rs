@@ -320,7 +320,10 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
 
         // Returns once the connection tasks are gone, so the proxy manager's
         // last handle is the one dropped in `DropResources`.
-        if let Err(e) = server.run_until(shutdown.cancelled()).await {
+        if let Err(e) = server
+            .run_until(shutdown.cancelled(), |phase| stop_progress.enter(phase))
+            .await
+        {
             error!(error = &e as &dyn std::error::Error, "IPC server error");
         }
         info!("shutdown signal received");

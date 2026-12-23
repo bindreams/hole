@@ -740,9 +740,12 @@ fn run_until_returns_only_after_every_connection_has_released_the_proxy() {
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
         let run = tokio::spawn(async move {
             server
-                .run_until(async {
-                    let _ = stop_rx.await;
-                })
+                .run_until(
+                    async {
+                        let _ = stop_rx.await;
+                    },
+                    |_| {},
+                )
                 .await
         });
 
@@ -1310,7 +1313,12 @@ fn make_valid_app_dest(parent: &std::path::Path) -> std::path::PathBuf {
     app
 }
 
-#[skuld::test]
+/// Tests that stage an update payload. On Windows every test process stages in the one folder beside the test
+/// executable, so they take turns.
+#[skuld::label]
+const UPDATE_PAYLOAD: skuld::Label;
+
+#[skuld::test(labels = [UPDATE_PAYLOAD], serial = UPDATE_PAYLOAD)]
 fn update_apply_unverifiable_payload_is_422_and_clears_the_marker() {
     // The bridge re-verifies the payload offline before anything irreversible.
     // A present payload whose manifest is not signed by the production key (the
@@ -1952,24 +1960,27 @@ async fn reload_persists_the_new_config_on_the_stop_start_path() {
 }
 
 #[skuld::test]
-fn run_cancellation_aborts_connection_handlers() {
+fn a_stopped_server_answers_no_open_connection() {
     rt().block_on(async {
         let path = test_socket_path("run-cancel");
         let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
-        let handle = tokio::spawn(async move {
-            server.run().await.unwrap();
-        });
+        let (stop, stopped) = oneshot::channel::<()>();
+        let handle = tokio::spawn(server.run_until(
+            async {
+                let _ = stopped.await;
+            },
+            |_| {},
+        ));
 
         // Connect a client so there's an active connection handler task
         let mut client = TestClient::connect(&path).await;
         let status = get_status(&mut client).await;
         assert!(!status.running);
 
-        // Cancel the server (simulates shutdown via select!)
-        handle.abort();
-        let _ = handle.await;
+        stop.send(()).unwrap();
+        handle.await.unwrap().unwrap();
 
-        // The connection handler should have been aborted by JoinSet::drop.
+        // The connection handler should have been aborted by the stop.
         // A subsequent request must fail — the hyper client observes the
         // FIN/RST on the closed connection and errors. If a regression
         // makes send_request hang on a dead connection, the test
@@ -4020,11 +4031,47 @@ async fn a_disconnect_outlives_the_client_that_asked_for_it() {
 
     persist_gate.notify_one();
     assert!(start.await.unwrap().is_ok(), "the start was past its last cancel point");
-    state.detached.close();
-    state.detached.wait().await;
+    state.detached.finish(|_| {}).await;
 
     assert_eq!(target::load(&dir), Target::Off);
     assert_eq!(state.proxy.lock().await.state(), ProxyState::Stopped);
+}
+
+/// What a stopping server learns from a Disconnect: first that it waits for the proxy, then the teardown's own phases.
+#[skuld::test]
+fn a_disconnect_says_which_phase_it_is_in() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let state = ipc_state(mock_proxy());
+        // Saving the target needs the runtime's one blocking thread, and this holds it.
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let held = tokio::task::spawn_blocking(move || released.recv());
+        let (end, ended) = oneshot::channel::<()>();
+        state.detached.spawn(ended);
+        let phases = std::cell::RefCell::new(Vec::new());
+        let mut finish = Box::pin(state.detached.finish(|phase| phases.borrow_mut().push(phase)));
+
+        let start = state.proxy.lock().await;
+        let mut disconnect = Box::pin(super::disconnect(Arc::clone(&state)));
+        assert!(poll_once(disconnect.as_mut()).is_pending());
+        assert!(poll_once(finish.as_mut()).is_pending());
+        assert_eq!(*phases.borrow(), [StopPhase::AcquireProxy]);
+
+        drop(start);
+        assert!(poll_once(disconnect.as_mut()).is_pending());
+        assert!(poll_once(finish.as_mut()).is_pending());
+        assert_eq!(*phases.borrow(), [StopPhase::AcquireProxy, StopPhase::PersistTarget]);
+
+        release.send(()).unwrap();
+        held.await.unwrap().unwrap();
+        disconnect.await.unwrap();
+        end.send(()).unwrap();
+        finish.await;
+    });
 }
 
 /// A Disconnect under way holds the proxy, so the server's stop waits for it.
@@ -4035,7 +4082,7 @@ async fn a_stopping_server_waits_for_its_detached_work() {
     let (finish_tx, finish_rx) = oneshot::channel::<()>();
     server.detached.spawn(finish_rx);
 
-    let mut run = Box::pin(server.run_until(std::future::ready(())));
+    let mut run = Box::pin(server.run_until(std::future::ready(()), |_| {}));
     assert!(
         poll_once(run.as_mut()).is_pending(),
         "the server stopped over unfinished work"
@@ -4073,6 +4120,183 @@ fn an_attachment_is_open_until_its_client_closes() {
         // Returns once the server has seen the close.
         handle.await.unwrap().unwrap();
         assert_eq!(lifecycle.attachments(), 0);
+    });
+}
+
+/// The client of a real socket sends a byte beyond its request, then closes.
+#[skuld::test]
+fn an_attachment_whose_client_sent_more_than_its_request_closes_with_it() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    rt().block_on(async {
+        let path = test_socket_path("attach-extra");
+        let lifecycle = lifecycle();
+        let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle.clone()).unwrap();
+        let handle = tokio::spawn(async move { server.run_once().await });
+
+        let mut client = LocalStream::connect(&path).await.unwrap();
+        client.write_all(ATTACH_REQUEST).await.unwrap();
+        client.write_all(b"x").await.unwrap();
+        let mut answer = Vec::new();
+        while !answer.ends_with(b"}\n\r\n") {
+            assert_ne!(
+                client.read_buf(&mut answer).await.unwrap(),
+                0,
+                "closed before the Hello"
+            );
+        }
+        assert_eq!(lifecycle.attachments(), 1);
+
+        drop(client);
+
+        // Returns once the server has seen the close.
+        handle.await.unwrap().unwrap();
+        assert_eq!(lifecycle.attachments(), 0);
+    });
+}
+
+const ATTACH_REQUEST: &[u8] = b"POST /v1/attach HTTP/1.1\r\nhost: localhost\r\n\r\n";
+
+/// Whatever a client sends with or after its attach request, its close ends the attachment. In memory, so the end of
+/// all progress is seen, not waited for.
+#[skuld::test]
+async fn an_attachment_closes_with_its_client_whatever_the_client_sent() {
+    use tokio::io::AsyncWriteExt;
+
+    #[derive(Default)]
+    struct Woken(AtomicBool);
+    impl std::task::Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let with_unsent_body: &[u8] = b"POST /v1/attach HTTP/1.1\r\nhost: localhost\r\ncontent-length: 5\r\n\r\n";
+    for (case, request, later) in [
+        ("nothing more", ATTACH_REQUEST.to_vec(), &b""[..]),
+        ("a byte with the request", [ATTACH_REQUEST, b"x"].concat(), b""),
+        ("a byte after the answer", ATTACH_REQUEST.to_vec(), b"x"),
+        ("a second attach", [ATTACH_REQUEST, ATTACH_REQUEST].concat(), b""),
+        ("a body announced and not sent", with_unsent_body.to_vec(), b""),
+        ("a body sent in part", with_unsent_body.to_vec(), b"x"),
+    ] {
+        let state = ipc_state(mock_proxy());
+        let (mut client, server_end) = tokio::io::duplex(4096);
+        let mut connection = Box::pin(serve_connection(
+            TokioIo::new(server_end),
+            build_router(Arc::clone(&state), "test"),
+        ));
+        let woken = Arc::new(Woken::default());
+        let waker = std::task::Waker::from(Arc::clone(&woken));
+        let mut ended = false;
+        // Polls the connection until nothing more can happen on it.
+        let mut run = || {
+            woken.0.store(true, Ordering::SeqCst);
+            while !ended && woken.0.swap(false, Ordering::SeqCst) {
+                let mut cx = std::task::Context::from_waker(&waker);
+                ended = std::future::Future::poll(connection.as_mut(), &mut cx).is_ready();
+            }
+        };
+
+        client.write_all(&request).await.unwrap();
+        run();
+        assert_eq!(state.lifecycle.attachments(), 1, "{case}: attached");
+        client.write_all(later).await.unwrap();
+        run();
+        assert_eq!(state.lifecycle.attachments(), 1, "{case}: still attached");
+
+        drop(client);
+        run();
+        assert_eq!(state.lifecycle.attachments(), 0, "{case}: the client is gone");
+    }
+}
+
+/// The Disconnect is accepted, and its task has not run when the shutdown comes.
+#[skuld::test]
+async fn a_disconnect_accepted_just_before_the_shutdown_saves_off() {
+    let path = test_socket_path("disconnect-then-shutdown");
+    let dir = tempfile::tempdir().unwrap().keep();
+    target::apply(&dir, None, |_| Target::Connected {
+        config: Box::new(sample_config()),
+    })
+    .unwrap();
+    let proxy = mock_proxy_in(dir.clone());
+    #[allow(clippy::disallowed_methods)]
+    // Test-side root token; production roots live at the three entry points.
+    let shutdown = CancellationToken::new();
+    let server = IpcServer::bind(&path, Arc::clone(&proxy), "test", Lifecycle::new(shutdown.clone())).unwrap();
+    let request = http::Request::post(ROUTE_STOP).body(axum::body::Body::empty()).unwrap();
+    let mut accepted = Box::pin(server.router.clone().oneshot(request));
+    assert!(poll_once(accepted.as_mut()).is_pending());
+    assert_ne!(target::load(&dir), Target::Off, "the Disconnect has not run yet");
+
+    // The connection task and its request end with the server.
+    drop(accepted);
+    shutdown.cancel();
+    crate::foreground::serve_until_shutdown(server, &shutdown, &proxy, &dir).await;
+
+    assert_eq!(target::load(&dir), Target::Off);
+}
+
+/// The marker names this living process, so nothing but the update itself clears it. The update goes on to its end,
+/// which here is a payload that is not there.
+#[skuld::test(labels = [UPDATE_PAYLOAD], serial = UPDATE_PAYLOAD)]
+fn an_update_whose_client_goes_away_while_it_is_staged_leaves_no_marker() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let state = ipc_state(mock_proxy());
+        #[cfg(target_os = "macos")]
+        let app_dest_dir = tempfile::tempdir().unwrap();
+        #[cfg(target_os = "macos")]
+        let app_dest = Some(make_valid_app_dest(app_dest_dir.path()).to_string_lossy().into_owned());
+        #[cfg(not(target_os = "macos"))]
+        let app_dest: Option<String> = None;
+        // Staging needs the runtime's one blocking thread, and this holds it.
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let held = tokio::task::spawn_blocking(move || released.recv());
+
+        let missing = tempfile::tempdir().unwrap().path().join("missing");
+        let mut update = Box::pin(super::handle_update_apply(
+            axum::extract::State(Arc::clone(&state)),
+            Json(hole_common::protocol::UpdateApplyRequest {
+                payload_path: missing.to_string_lossy().into_owned(),
+                target_version: "0.3.0".into(),
+                consent: true,
+                sha256sums: String::new(),
+                sha256sums_minisig: String::new(),
+                asset_name: "hole.zip".into(),
+                app_dest,
+            }),
+        ));
+        assert!(poll_once(update.as_mut()).is_pending());
+        assert!(
+            crate::lifecycle::update_is_live(&state.log_dir),
+            "the update is claimed"
+        );
+
+        // What hyper does with the handler of a connection that closed.
+        drop(update);
+        // The update's own task runs until it needs the blocking thread.
+        tokio::task::yield_now().await;
+        let phases = std::cell::RefCell::new(Vec::new());
+        let mut finish = Box::pin(state.detached.finish(|phase| phases.borrow_mut().push(phase)));
+        assert!(
+            poll_once(finish.as_mut()).is_pending(),
+            "a stopping server waits for it"
+        );
+        assert_eq!(*phases.borrow(), [StopPhase::FinishUpdate]);
+        release.send(()).unwrap();
+        held.await.unwrap().unwrap();
+        finish.await;
+
+        assert!(!hole_common::update_marker::is_present(&state.log_dir));
+        assert!(
+            !crate::lifecycle::update_is_live(&state.log_dir),
+            "an Exit is refused as updating"
+        );
     });
 }
 

@@ -47,6 +47,8 @@ pub enum StopPhase {
     /// left whatever it was awaiting, shut the IPC server's connection tasks
     /// down, and probed the update marker. Reported from the control handler.
     StopRequested,
+    /// Wait for an update the bridge has accepted to be staged and handed to its cutover.
+    FinishUpdate,
     /// Wait for the proxy-manager lock.
     AcquireProxy,
     /// Persist the session event to the target file.
@@ -77,8 +79,9 @@ pub enum StopPhase {
 }
 
 impl StopPhase {
-    pub const ALL: [StopPhase; 13] = [
+    pub const ALL: [StopPhase; 14] = [
         StopPhase::StopRequested,
+        StopPhase::FinishUpdate,
         StopPhase::AcquireProxy,
         StopPhase::PersistTarget,
         StopPhase::RestoreDns,
@@ -98,18 +101,19 @@ impl StopPhase {
     pub const fn checkpoint(self) -> u32 {
         match self {
             StopPhase::StopRequested => 1,
-            StopPhase::AcquireProxy => 2,
-            StopPhase::PersistTarget => 3,
-            StopPhase::RestoreDns => 4,
-            StopPhase::TearDownSplits => 5,
-            StopPhase::StopEngine => 6,
-            StopPhase::ReapPlugins => 7,
-            StopPhase::StopProxy => 8,
-            StopPhase::TearDownBypass => 9,
-            StopPhase::SettleCover => 10,
-            StopPhase::CloseEtw => 11,
-            StopPhase::DropResources => 12,
-            StopPhase::ShutdownRuntime => 13,
+            StopPhase::FinishUpdate => 2,
+            StopPhase::AcquireProxy => 3,
+            StopPhase::PersistTarget => 4,
+            StopPhase::RestoreDns => 5,
+            StopPhase::TearDownSplits => 6,
+            StopPhase::StopEngine => 7,
+            StopPhase::ReapPlugins => 8,
+            StopPhase::StopProxy => 9,
+            StopPhase::TearDownBypass => 10,
+            StopPhase::SettleCover => 11,
+            StopPhase::CloseEtw => 12,
+            StopPhase::DropResources => 13,
+            StopPhase::ShutdownRuntime => 14,
         }
     }
 
@@ -120,9 +124,11 @@ impl StopPhase {
             // A startup recovery step that shells out (`netsh`, `route`) can
             // hold the main task for seconds; so can joining connection tasks.
             StopPhase::StopRequested => Duration::from_secs(10),
-            // Normally immediate: the IPC connection tasks, the lock's holders,
-            // are aborted and joined before this phase. The long hint is headroom
-            // for a holder that outlives them.
+            // Copies, verifies and unpacks an archive of tens of MB.
+            StopPhase::FinishUpdate => Duration::from_secs(30),
+            // Normally immediate: the IPC connection tasks, which hold the lock
+            // for a request, are aborted and joined before this phase. The long
+            // hint is headroom for a holder that outlives them.
             StopPhase::AcquireProxy => Duration::from_secs(30),
             StopPhase::PersistTarget => Duration::from_secs(10),
             // External-command DNS restore.

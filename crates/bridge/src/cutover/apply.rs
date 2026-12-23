@@ -9,6 +9,7 @@
 use std::path::Path;
 
 use crate::cutover::extract::ExtractedImages;
+use crate::detached::DetachedWork;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ConsentError {
@@ -70,20 +71,22 @@ pub fn preflight_app_dest(app_dest: Option<&Path>) -> std::io::Result<std::path:
 ///   start. Returns once the child is running. `app_dest` is unused (the SCM
 ///   install dir is canonical); the marker is left for the next bridge's post-bind
 ///   sweep.
-/// - macOS: build the inline actor and run it on a DETACHED tokio task so the
-///   200 flushes before the actor SIGTERMs this very process. The task is never
-///   joined — the process is about to be killed and the new bridge takes over.
+/// - macOS: build the inline actor and run it as a task of `detached`, so the
+///   200 can flush before the actor SIGTERMs this very process. The shutdown that
+///   follows waits for the task, as does one that comes first: the swap is made
+///   whole before the process ends and the new bridge takes over.
 ///   `app_dest` is the bundle path already validated by `preflight_app_dest`;
 ///   `log_dir` is where the actor clears the marker on a pre-SIGTERM failure.
-pub fn spawn_actor(
+pub(crate) fn spawn_actor(
     staged: ExtractedImages,
     target_version: &str,
     app_dest: Option<&Path>,
     log_dir: &Path,
+    detached: &DetachedWork,
 ) -> std::io::Result<()> {
     #[cfg(target_os = "windows")]
     {
-        let _ = app_dest;
+        let _ = (app_dest, detached);
         // Spawn the detached child SUSPENDED, stamp the frozen child's identity
         // into the marker, then resume it — the marker names the driver before the
         // child can act. Any pre-resume failure kills the child (logged) and
@@ -104,11 +107,11 @@ pub fn spawn_actor(
                 "macOS cutover requires a validated app_dest",
             )
         })?;
-        macos::spawn_inline_task(staged, target_version, dest, log_dir.to_path_buf())
+        macos::spawn_inline_task(staged, target_version, dest, log_dir.to_path_buf(), detached)
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        let _ = (staged, target_version, app_dest, log_dir);
+        let _ = (staged, target_version, app_dest, log_dir, detached);
         Err(std::io::Error::other("cutover unsupported on this platform"))
     }
 }
@@ -347,6 +350,7 @@ mod macos {
     use crate::cutover::extract::ExtractedImages;
     use crate::cutover::os::macos::MacosCutoverOs;
     use crate::cutover::os::run_cutover;
+    use crate::detached::DetachedWork;
     use crate::platform::os::HELPER_PATH;
     use crate::platform::swap::plan_swap;
 
@@ -359,20 +363,21 @@ mod macos {
         _target_version: &str,
         app_dest: &Path,
         log_dir: PathBuf,
+        detached: &DetachedWork,
     ) -> std::io::Result<()> {
         let plan = plan_swap(&staged.app, app_dest, &staged.helper, std::path::Path::new(HELPER_PATH));
         let mut os = MacosCutoverOs { plan };
         // The handler already wrote the cutover marker before the 200 — that
         // marker, not flush ordering, is the GUI's source of truth: it masks the
         // restart gap (`HoleAppState::update_in_progress`, state.rs) and the
-        // version flip drives self-heal (`note_mismatch`). The detached
-        // `tokio::spawn` only lets the 200 flush for a clean UX; correctness does
+        // version flip drives self-heal (`note_mismatch`). The task of
+        // its own only lets the 200 flush for a clean UX; correctness does
         // NOT depend on the actor running after the response.
-        // Never joined — on success the actor SIGTERMs this process, so control
-        // never returns here. The ONLY way past `run_cutover` is a swap failure
-        // BEFORE the SIGTERM; clear the marker so the GUI stops masking
-        // Disconnected (no new bridge will start to clear it).
-        tokio::spawn(async move {
+        // On success the actor SIGTERMs this process, whose shutdown waits for
+        // this task. A failure is a swap that failed BEFORE the SIGTERM; clear the
+        // marker so the GUI stops masking Disconnected (no new bridge will start
+        // to clear it).
+        detached.spawn(async move {
             let outcome = tokio::task::spawn_blocking(move || run_cutover(&mut os).map(|_| ())).await;
             let result = match outcome {
                 Ok(r) => r,
