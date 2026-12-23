@@ -27,6 +27,8 @@ use util::versioned_file::{
     Change, Loaded, Obsolete, Placement, Role, Schema, StoreError, VersionedFile, VersionedState,
 };
 
+use crate::boot_session::ThisBoot;
+
 // Schema ==============================================================================================================
 
 /// Filename under the bridge's root-owned state directory.
@@ -377,10 +379,14 @@ pub fn startup_should_connect(behavior: StartupBehavior, last_enabled: bool) -> 
     }
 }
 
-/// What the bridge should reconcile toward at its own boot, given the
+/// What the bridge should reconcile toward when it starts, given the
 /// persisted target and the GUI's pushed startup preference: one decider,
 /// not two — the startup behaviour is applied first, to produce the
 /// target, so reconciliation afterward has exactly one input.
+///
+/// The startup behaviour applies to the boot's first start only. A
+/// [`ThisBoot::Restart`] returns `persisted`. On a
+/// [`ThisBoot::FirstStart`]:
 ///
 /// - `DoNotConnect` always writes `Off`, regardless of what was persisted.
 /// - `RestoreLastState` leaves the persisted target exactly as read —
@@ -394,15 +400,19 @@ pub fn resolve_startup_target(
     persisted: Target,
     behavior: StartupBehavior,
     candidate: Option<Box<ProxyConfig>>,
+    boot: ThisBoot,
 ) -> Target {
-    match behavior {
-        StartupBehavior::DoNotConnect => Target::Off,
-        StartupBehavior::RestoreLastState => persisted,
-        StartupBehavior::AlwaysConnect => match persisted {
-            Target::Connected { .. } => persisted,
-            Target::Off | Target::Unreadable => match candidate {
-                Some(config) => Target::Connected { config },
-                None => persisted,
+    match boot {
+        ThisBoot::Restart => persisted,
+        ThisBoot::FirstStart => match behavior {
+            StartupBehavior::DoNotConnect => Target::Off,
+            StartupBehavior::RestoreLastState => persisted,
+            StartupBehavior::AlwaysConnect => match persisted {
+                Target::Connected { .. } => persisted,
+                Target::Off | Target::Unreadable => match candidate {
+                    Some(config) => Target::Connected { config },
+                    None => persisted,
+                },
             },
         },
     }
