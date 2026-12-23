@@ -293,7 +293,7 @@ fn observe_applies_the_vouched_file_rule() {
                     crate::dir::Refusal::from_error(&error),
                     Some(&crate::dir::Refusal::ForeignFile)
                 );
-                assert_eq!(kind, crate::versioned_file::UnreadableKind::File);
+                assert_eq!(kind, crate::versioned_file::UnreadableKind::ForeignFile);
             }
             other => panic!("the system never made a file with two names: {other:?}"),
         },

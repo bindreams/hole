@@ -353,6 +353,21 @@ fn a_directory_where_the_file_should_be_is_unreadable_not_absent() {
     ));
 }
 
+// is_refusal ==========================================================================================================
+
+#[skuld::test]
+fn only_a_name_whose_file_is_not_one_to_read_is_a_refusal() {
+    for (kind, refusal) in [
+        (UnreadableKind::NotAFile, true),
+        (UnreadableKind::ForeignFile, true),
+        (UnreadableKind::Directory, false),
+        (UnreadableKind::File, false),
+        (UnreadableKind::Unprobed, false),
+    ] {
+        assert_eq!(kind.is_refusal(), refusal, "{kind:?}");
+    }
+}
+
 // cannot_read =========================================================================================================
 
 #[skuld::test]

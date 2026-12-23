@@ -58,10 +58,25 @@ pub enum UnreadableKind {
     Directory,
     /// The name holds something that is not a regular file (a link, a directory, a FIFO).
     NotAFile,
+    /// A regular file the folder's owner cannot vouch for ([`Refusal::ForeignFile`](crate::dir::Refusal::ForeignFile)).
+    ForeignFile,
     /// A regular file whose read failed.
     File,
     /// The read failed and the name could not be examined afterwards.
     Unprobed,
+}
+
+impl UnreadableKind {
+    /// Whether what is at the name was refused, as every later read will refuse it, and not a read that failed.
+    pub fn is_refusal(self) -> bool {
+        match self {
+            UnreadableKind::NotAFile => true,
+            UnreadableKind::ForeignFile => true,
+            UnreadableKind::Directory => false,
+            UnreadableKind::File => false,
+            UnreadableKind::Unprobed => false,
+        }
+    }
 }
 
 /// The two reasons a release cannot read a file that exists: it is newer than
@@ -136,8 +151,11 @@ impl<S: VersionedState> Loaded<S> {
     /// Classifies one read of `S`'s file. Logs a `warn!` for each unusual
     /// outcome and a `debug!` for a migrated one or one read as absent: name, versions and cause,
     /// never a value. `at` says where a read that failed (other than by a
-    /// missing file) failed, or `None` when the name turned out not to be there; it is asked only then.
-    pub(crate) fn from_read(read: std::io::Result<Vec<u8>>, at: impl FnOnce() -> Option<UnreadableKind>) -> Self {
+    /// missing file) failed, or `None` when the name turned out not to be there; it is asked only then, with the error.
+    pub(crate) fn from_read(
+        read: std::io::Result<Vec<u8>>,
+        at: impl FnOnce(&std::io::Error) -> Option<UnreadableKind>,
+    ) -> Self {
         let file = S::FILE_NAME;
         let bytes = match read {
             Ok(bytes) => bytes,
@@ -148,7 +166,7 @@ impl<S: VersionedState> Loaded<S> {
             }
             Err(e) => {
                 tracing::warn!(file, kind = ?e.kind(), error = &e as &dyn std::error::Error, "state file could not be read");
-                return match at() {
+                return match at(&e) {
                     Some(kind) => Loaded::Unreadable { error: e, kind },
                     None => Loaded::Absent,
                 };

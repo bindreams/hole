@@ -173,6 +173,8 @@ fn marker_of(loaded: Loaded<MarkerInfo>) -> Marker {
                 );
                 Marker::Indeterminate
             }
+            // The file is there and is not one to read: a claim.
+            UnreadableKind::ForeignFile => Marker::Unreadable,
             // The file is there and could not be read (a Windows sharing violation): a claim.
             UnreadableKind::File => Marker::Unreadable,
             // The read failed and the name could not be examined: no evidence a marker is there.

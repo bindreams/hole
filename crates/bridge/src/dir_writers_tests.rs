@@ -28,11 +28,13 @@ use tun_engine::routing::failclosed::CoverLock;
 use tun_engine::routing::state as route_state;
 use util::dir::testing::{plant_link, user_dir};
 use util::dir::{Dir, Refusal};
-use util::layout::{FolderLayout, Migrated, Step, StepFolder};
+use util::layout::{FolderLayout, Migrated, Step, StepError, StepFolder};
 
 use crate::target::{self, Target};
 use crate::test_support::target_records;
-use util::versioned_file::{CreateOutcome, DefaultPlacement, Obsolete, Role, Schema, StoreError, VersionedState};
+use util::versioned_file::{
+    CreateOutcome, DefaultPlacement, Obsolete, Role, Schema, StoreError, UpdateOutcome, VersionedState,
+};
 
 mod scan;
 
@@ -199,10 +201,13 @@ impl VersionedState for LayoutFile {
 }
 
 /// Reports a taken name, which a step of the product passes over.
-fn make_layout_file(folder: &StepFolder<'_>) -> Result<(), StoreError> {
-    match folder.create(&LayoutFile {})? {
-        CreateOutcome::Created => Ok(()),
-        CreateOutcome::Taken => Err(io::Error::from(io::ErrorKind::AlreadyExists).into()),
+fn make_layout_file(folder: &StepFolder<'_>) -> Result<(), StepError> {
+    match folder.create(LayoutFile {})? {
+        UpdateOutcome::Unchanged => Err(StepError::Write {
+            file: LAYOUT_FILE_NAME,
+            error: io::Error::from(io::ErrorKind::AlreadyExists).into(),
+        }),
+        _ => Ok(()),
     }
 }
 
@@ -212,11 +217,14 @@ fn migrate_one_file(dir: &Path, owner: Owner) -> io::Result<()> {
         Migrated::AtTop { .. } => Ok(()),
         Migrated::Advanced { .. } => Ok(()),
         Migrated::Newer { .. } => Ok(()),
-        Migrated::Stopped {
-            error: StoreError::Io(err),
-            ..
-        } => Err(err),
-        Migrated::Stopped { error, .. } => Err(io::Error::other(error)),
+        Migrated::Stopped { error, .. } => Err(match error {
+            StepError::Read { .. } => io::Error::other(LeftAsItIs),
+            StepError::Write {
+                error: StoreError::Io(err),
+                ..
+            } => err,
+            StepError::Write { error, .. } => io::Error::other(error),
+        }),
         Migrated::StampUnreadable => Err(io::Error::other(LeftAsItIs)),
     }
 }

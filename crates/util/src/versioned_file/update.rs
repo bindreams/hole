@@ -8,7 +8,7 @@ use super::generation::{self, Generation};
 use super::loaded::{CannotRead, Loaded, UnreadableKind};
 use super::store::encode;
 use super::{Placement, RemoveOver, StoreError, StoreOver, VersionedFile, VersionedState};
-use crate::dir::{Dir, EntryKind, ReadDir};
+use crate::dir::{Dir, EntryKind, ReadDir, Refusal};
 
 /// One read of the file plus the generation it was taken at.
 #[derive(Debug)]
@@ -147,7 +147,7 @@ impl<S: VersionedState> VersionedFile<S> {
         let held = generation::lock(&self.path);
         let loaded = match ReadDir::open(&self.dir) {
             Ok(dir) => self.read_through(&dir),
-            Err(err) => Loaded::from_read(Err(err), || Some(UnreadableKind::Directory)),
+            Err(err) => Loaded::from_read(Err(err), |_| Some(UnreadableKind::Directory)),
         };
         Observed {
             loaded,
@@ -159,9 +159,12 @@ impl<S: VersionedState> VersionedFile<S> {
     /// (the file is [`Loaded::Absent`]), or could not be examined.
     pub(super) fn read_through(&self, dir: &ReadDir) -> Loaded<S> {
         let name = self.file_name();
-        Loaded::from_read(self.fs.read(dir, name), || match self.fs.kind_of(dir, name) {
+        Loaded::from_read(self.fs.read(dir, name), |err| match self.fs.kind_of(dir, name) {
             Ok(Some(EntryKind::Symlink | EntryKind::Directory | EntryKind::Other)) => Some(UnreadableKind::NotAFile),
-            Ok(Some(EntryKind::File)) => Some(UnreadableKind::File),
+            Ok(Some(EntryKind::File)) => match Refusal::from_error(err) {
+                Some(Refusal::ForeignFile) => Some(UnreadableKind::ForeignFile),
+                _ => Some(UnreadableKind::File),
+            },
             // The name is gone: the read failed on a file that was removed meanwhile.
             Ok(None) => None,
             Err(err) => {
@@ -212,7 +215,7 @@ impl<S: VersionedState> VersionedFile<S> {
             None => Loaded::Absent,
             Some(dir) => match dir.reader() {
                 Ok(reader) => self.read_through(&reader),
-                Err(err) => Loaded::from_read(Err(err), || Some(UnreadableKind::Directory)),
+                Err(err) => Loaded::from_read(Err(err), |_| Some(UnreadableKind::Directory)),
             },
         };
         let observed = Observed {
