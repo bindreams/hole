@@ -24,6 +24,20 @@ fn try_acquire_creates_the_file_if_absent() {
 }
 
 #[skuld::test]
+fn both_entries_keep_the_folder_of_the_lock_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = tmp.path().join("made");
+
+    let tried = Exclusive::try_acquire(&folder.join("tried.lock"), None)
+        .unwrap()
+        .unwrap();
+    let waited = Exclusive::acquire(&folder.join("waited.lock"), None).unwrap();
+
+    assert_eq!(tried.dir(), folder);
+    assert_eq!(waited.dir(), folder);
+}
+
+#[skuld::test]
 fn try_acquire_reports_contention_without_blocking_or_erroring() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("target.json.lock");

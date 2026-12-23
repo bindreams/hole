@@ -1,6 +1,6 @@
 //! A folder's layout number, and the chain of steps that brings a folder an older release left forward.
 //!
-//! A change inside one file is a new version of its [`versioned_file`](crate::versioned_file) schema. A change across
+//! A change inside one file is a new version of its [`versioned_file`](util::versioned_file) schema. A change across
 //! files (one renamed, moved, split, merged, or first built from others) is a [`Step`] of the folder's
 //! [`FolderLayout`]. The two do not overlap: where a release does both, the step creates the new file and the old
 //! file's own chain changes its shape.
@@ -17,8 +17,8 @@
 //! - **Above it**: a newer release migrated the folder and this older one came back. Nothing runs, and the process
 //!   reads each file by that file's own [`Role`].
 //! - **Corrupt, written by a newer stamp schema, or refused** (`UnreadableKind::is_refusal`): every step runs, and the
-//!   first store over the stamp backs it up. That is safe because a step only creates, and no file a step made is ever
-//!   removed: a step that ran before finds its names taken.
+//!   first store over the stamp backs it up. That is safe because a step only creates and no file a step made is ever
+//!   removed (a step that ran before finds its names taken), and because every store holds the folder's lock.
 //! - **Any other failed read**: nothing runs.
 //!
 //! A change an older release makes after a rollback, to a file a step has already copied from, is not carried forward
@@ -47,7 +47,7 @@
 //! 4. It works on an empty folder and on every older release's files: it reads them through frozen schemas of its own,
 //!    with `#[serde(default)]` on each field an older release did not write.
 //! 5. It creates nothing from a file it read as [`Loaded::Absent`] while another process may be replacing that file: on
-//!    Windows a read inside a replace answers `Absent` (see [`versioned_file`](crate::versioned_file)).
+//!    Windows a read inside a replace answers `Absent` (see [`versioned_file`](util::versioned_file)).
 //! 6. It never replaces, edits or removes a file of the folder. The one thing it may remove is an operating-system
 //!    entry (a registry value, a launch agent) that only an older release wrote, by its exact name written out in the
 //!    step; an entry already gone is success.
@@ -60,9 +60,9 @@ use std::io;
 use std::marker::PhantomData;
 use std::path::Path;
 
+use file_lock::Exclusive;
 use serde::{Deserialize, Serialize};
-
-use crate::versioned_file::{
+use util::versioned_file::{
     Change, Loaded, Obsolete, Placement, Role, Schema, StoreError, UpdateOutcome, VersionedFile, VersionedState,
 };
 
@@ -200,16 +200,21 @@ impl<L: FolderLayout> VersionedState for LayoutStamp<L> {
     const ROLE: Role = Role::Decision;
 }
 
-/// Brings the folder at `dir` to the newest layout of `L`. The files it makes get their owner and ACL from `place`.
+/// Brings the folder `lock` is in to the newest layout of `L`. The files it makes get their owner and ACL from `place`.
 ///
-/// The caller holds a cross-process lock on the folder for the whole call, the same one in every process that migrates
-/// it: a step looks at a name and then stores to it, and the stamp is stored without regard to another migrator's.
-pub fn migrate<L: FolderLayout>(dir: &Path, place: &dyn Placement) -> Migrated {
-    migrate_with::<L>(&VersionedFile::new(dir), dir, place)
+/// `lock` is the folder's lock, the same file in every process that migrates the folder. Every process that stores a
+/// file of the folder's newest layout holds this same lock from its read to its store. A store outside it can be
+/// replaced by a step that read the name as absent.
+pub fn migrate<L: FolderLayout>(lock: &Exclusive, place: &dyn Placement) -> Migrated {
+    migrate_with::<L>(&VersionedFile::new(lock.dir()), lock, place)
 }
 
 /// [`migrate`] with the stamp's file handed in.
-fn migrate_with<L: FolderLayout>(stamp: &VersionedFile<LayoutStamp<L>>, dir: &Path, place: &dyn Placement) -> Migrated {
+fn migrate_with<L: FolderLayout>(
+    stamp: &VersionedFile<LayoutStamp<L>>,
+    lock: &Exclusive,
+    place: &dyn Placement,
+) -> Migrated {
     const { assert!(!L::STEPS.is_empty(), "a layout chain has at least one step") };
     let known = u32::try_from(L::STEPS.len()).expect("a chain of steps written by hand fits in a u32");
 
@@ -247,7 +252,7 @@ fn migrate_with<L: FolderLayout>(stamp: &VersionedFile<LayoutStamp<L>>, dir: &Pa
         }
     };
 
-    let folder = StepFolder { dir, place };
+    let folder = StepFolder { dir: lock.dir(), place };
     let mut reached = from;
     for step in &L::STEPS[from as usize..] {
         if let Err(error) = step(&folder).and_then(|()| record(stamp, place, reached + 1)) {

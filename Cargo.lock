@@ -3409,6 +3409,7 @@ dependencies = [
  "cosca",
  "dirs 7.0.0",
  "dump",
+ "file-lock",
  "garter",
  "hole-test-observability",
  "http",

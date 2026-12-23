@@ -66,7 +66,7 @@ pub use chain::{Chain, ChainError, Obsolete, Schema};
 pub use generation::Generation;
 pub use loaded::{CannotRead, Loaded, Raw, UnreadableKind, WhyUnreadable};
 pub use role::{RemoveOver, Role, StoreOver};
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 pub use store::Fs;
 pub use store::{DefaultPlacement, KeepOwner, Placement, StoreError, VersionedFile};
 pub use update::{Change, CreateOutcome, Observed, UpdateOutcome};

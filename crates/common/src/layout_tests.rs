@@ -7,6 +7,7 @@ use std::io;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use file_lock::Exclusive;
 use garter::test_utils::WaitableWriter;
 use garter::tracing_test::set_default_in_current_thread;
 
@@ -14,14 +15,15 @@ use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
 use super::{migrate, migrate_with, FolderLayout, LayoutStamp, Migrated, Step, StepError, StepFolder};
-use crate::dir::{Dir, ReadDir, Refusal};
-use crate::versioned_file::{
+use util::dir::{Dir, ReadDir, Refusal};
+use util::versioned_file::{
     DefaultPlacement, Fs, Loaded, Obsolete, Placement, Role, Schema, VersionedFile, VersionedState,
 };
 
 const STAMP: &str = "stamp.json";
 const STAMP_BACKUP: &str = "stamp.json.unreadable.bak";
 const EDITED: &str = r#"{"version":1,"value":"edited"}"#;
+const LOCK: &str = "layout.lock";
 
 // The files the steps make ============================================================================================
 
@@ -122,7 +124,7 @@ layout!(CutOff, &[make_first_then_fail]);
 layout!(Whole, &[make_first_and_second]);
 layout!(NothingThenFirst, &[make_nothing, make_first]);
 
-crate::assert_contiguous!(LayoutStamp<OneStep>);
+util::assert_contiguous!(LayoutStamp<OneStep>);
 
 // Helpers =============================================================================================================
 
@@ -130,8 +132,13 @@ fn dir() -> TempDir {
     tempfile::tempdir().expect("tempdir")
 }
 
+/// The folder's lock, held.
+fn lock(dir: &TempDir) -> Exclusive {
+    Exclusive::acquire(&dir.path().join(LOCK), None).expect("the folder's lock")
+}
+
 fn run<L: FolderLayout>(dir: &TempDir) -> Migrated {
-    migrate::<L>(dir.path(), &DefaultPlacement::default())
+    migrate::<L>(&lock(dir), &DefaultPlacement::default())
 }
 
 fn put(dir: &TempDir, name: &str, bytes: &str) {
@@ -174,31 +181,35 @@ fn assert_stopped_by_a_read(migrated: &Migrated, at: u32, name: &str) {
     assert!(!migrated.may_write_newest_layout());
 }
 
-/// Makes every read of the file fail while the answer lives, except for root, who reads a file of any mode.
-fn deny_reads(dir: &TempDir, name: &str) -> impl Sized {
+/// [`run`] while no read of `name` succeeds, but for Unix root's (see [`reads_anyway`]).
+fn run_denied_reads<L: FolderLayout>(dir: &TempDir, name: &str) -> Migrated {
     let path = dir.path().join(name);
     #[cfg(windows)]
     {
-        use std::os::windows::fs::OpenOptionsExt;
-        let open = std::fs::OpenOptions::new().read(true).share_mode(0).open(path);
-        open.expect("hold the file for this handle alone")
+        let _held = util::dir::testing::held_without_sharing(&path);
+        // Backup rights, which an elevated runner has, read through the holder.
+        util::dir::testing::as_unprivileged_thread(|| run::<L>(dir))
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).expect("chmod")
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        run::<L>(dir)
     }
 }
 
-/// Whether [`deny_reads`] left the file readable, as it does for root.
+/// Whether the file [`run_denied_reads`] denied is readable all the same, as it is to root.
+#[cfg(unix)]
 fn reads_anyway(dir: &TempDir, name: &str) -> bool {
     std::fs::File::open(dir.path().join(name)).is_ok()
 }
 
+/// The names in the folder, but for the lock every run takes.
 fn names(dir: &TempDir) -> Vec<String> {
     let mut names: Vec<String> = std::fs::read_dir(dir.path())
         .expect("read_dir")
         .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .filter(|name| name != LOCK)
         .collect();
     names.sort();
     names
@@ -299,7 +310,7 @@ struct NotVouchedFor;
 
 impl Fs for NotVouchedFor {
     fn read(&self, _dir: &ReadDir, _name: &OsStr) -> io::Result<Vec<u8>> {
-        Err(Refusal::ForeignFile.into_io_error())
+        Err(io::Error::new(io::ErrorKind::InvalidData, Refusal::ForeignFile))
     }
 }
 
@@ -310,7 +321,7 @@ fn a_refused_stamp_reruns_and_is_backed_up() {
     let old_stamp = text(&dir, STAMP);
     let stamp = VersionedFile::with_fs(dir.path(), Arc::new(NotVouchedFor));
 
-    let migrated = migrate_with::<OneStep>(&stamp, dir.path(), &DefaultPlacement::default());
+    let migrated = migrate_with::<OneStep>(&stamp, &lock(&dir), &DefaultPlacement::default());
 
     assert!(
         matches!(migrated, Migrated::Advanced { from: 0, to: 1 }),
@@ -344,16 +355,18 @@ fn a_refused_stamp_that_cannot_be_backed_up_stops_the_chain() {
 fn a_stamp_whose_read_fails_runs_nothing() {
     let dir = dir();
     put_stamp(&dir, 1);
-    let _denied = deny_reads(&dir, STAMP);
 
-    let migrated = run::<TwoSteps>(&dir);
+    let migrated = run_denied_reads::<TwoSteps>(&dir, STAMP);
 
-    if reads_anyway(&dir, STAMP) {
-        assert!(
-            matches!(migrated, Migrated::Advanced { from: 1, to: 2 }),
-            "{migrated:?}"
-        );
-        return;
+    #[cfg(unix)]
+    {
+        if reads_anyway(&dir, STAMP) {
+            assert!(
+                matches!(migrated, Migrated::Advanced { from: 1, to: 2 }),
+                "{migrated:?}"
+            );
+            return;
+        }
     }
     assert!(matches!(migrated, Migrated::StampUnreadable), "{migrated:?}");
     assert!(!migrated.may_write_newest_layout());
@@ -427,16 +440,18 @@ fn a_step_whose_read_fails_stops_the_chain() {
     let dir = dir();
     put_stamp(&dir, 2);
     put(&dir, "second.json", EDITED);
-    let _denied = deny_reads(&dir, "second.json");
 
-    let migrated = run::<ThreeSteps>(&dir);
+    let migrated = run_denied_reads::<ThreeSteps>(&dir, "second.json");
 
-    if reads_anyway(&dir, "second.json") {
-        assert!(
-            matches!(migrated, Migrated::Advanced { from: 2, to: 3 }),
-            "{migrated:?}"
-        );
-        return;
+    #[cfg(unix)]
+    {
+        if reads_anyway(&dir, "second.json") {
+            assert!(
+                matches!(migrated, Migrated::Advanced { from: 2, to: 3 }),
+                "{migrated:?}"
+            );
+            return;
+        }
     }
     assert_stopped_by_a_read(&migrated, 2, "second.json");
     assert_eq!(names(&dir), ["second.json", STAMP]);
@@ -504,7 +519,7 @@ fn a_stamp_that_cannot_be_read_again_is_left_as_it_is() {
     put_stamp(&dir, 1);
     let stamp = VersionedFile::with_fs(dir.path(), Arc::new(OnlyTheFirstRead::default()));
 
-    let migrated = migrate_with::<TwoSteps>(&stamp, dir.path(), &DefaultPlacement::default());
+    let migrated = migrate_with::<TwoSteps>(&stamp, &lock(&dir), &DefaultPlacement::default());
 
     match &migrated {
         Migrated::Stopped {
@@ -531,7 +546,7 @@ impl Placement for NoWrites {
 fn a_stamp_that_cannot_be_stored_stops_the_chain() {
     let dir = dir();
 
-    match migrate::<NothingThenFirst>(dir.path(), &NoWrites) {
+    match migrate::<NothingThenFirst>(&lock(&dir), &NoWrites) {
         Migrated::Stopped { reached: 0, error } => assert_write_failed(&error, STAMP, "no writes here"),
         other => panic!("{other:?}"),
     }
@@ -541,7 +556,7 @@ fn a_stamp_that_cannot_be_stored_stops_the_chain() {
 fn a_file_that_cannot_be_stored_stops_the_chain() {
     let dir = dir();
 
-    match migrate::<OneStep>(dir.path(), &NoWrites) {
+    match migrate::<OneStep>(&lock(&dir), &NoWrites) {
         Migrated::Stopped { reached: 0, error } => assert_write_failed(&error, "first.json", "no writes here"),
         other => panic!("{other:?}"),
     }

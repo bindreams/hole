@@ -196,6 +196,9 @@ impl<S: VersionedState> VersionedFile<S> {
     /// On Windows the replace and its failure modes are described in the module doc. A non-finite `Option<f64>` is
     /// stored, and read back, as `None`; a plain float is refused with [`StoreError::Encode`].
     ///
+    /// Where another process may write the file, both hold one cross-process lock around this call: on Windows a read
+    /// inside the other's replace answers `Absent`, and a store decided on that replaces the whole file.
+    ///
     /// Blocks the calling thread on file I/O: from async code call it where blocking is allowed.
     pub fn update<R>(
         &self,

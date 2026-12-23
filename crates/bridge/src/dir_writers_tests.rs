@@ -22,13 +22,13 @@ use std::ffi::OsStr;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use hole_common::layout::{FolderLayout, Migrated, Step, StepError, StepFolder};
 use hole_common::logging::dir_rotate::DirRotate;
 use hole_common::update_marker::{self, MarkerInfo, MARKER_FILE};
 use tun_engine::routing::failclosed::CoverLock;
 use tun_engine::routing::state as route_state;
 use util::dir::testing::{plant_link, user_dir};
 use util::dir::{Dir, Refusal};
-use util::layout::{FolderLayout, Migrated, Step, StepError, StepFolder};
 
 use crate::target::{self, Target};
 use crate::test_support::target_records;
@@ -211,9 +211,16 @@ fn make_layout_file(folder: &StepFolder<'_>) -> Result<(), StepError> {
     }
 }
 
-/// Migrates `dir`, giving what `migrate` reports as the writer's result.
+/// Migrates `dir` under its lock.
+fn migrate_locked(dir: &Path, owner: Owner) -> io::Result<Migrated> {
+    let lock = file_lock::Exclusive::acquire(&dir.join(LOCK_NAME), owner)?;
+    let place = DefaultPlacement { owner };
+    Ok(hole_common::layout::migrate::<OneFileLayout>(&lock, &place))
+}
+
+/// [`migrate_locked`], giving what `migrate` reports as the writer's result.
 fn migrate_one_file(dir: &Path, owner: Owner) -> io::Result<()> {
-    match util::layout::migrate::<OneFileLayout>(dir, &DefaultPlacement { owner }) {
+    match migrate_locked(dir, owner)? {
         Migrated::AtTop { .. } => Ok(()),
         Migrated::Advanced { .. } => Ok(()),
         Migrated::Newer { .. } => Ok(()),
@@ -519,7 +526,7 @@ fn writers() -> Vec<Writer> {
         },
         Writer {
             name: "the layout stamp",
-            sources: &["crates/util/src/layout.rs"],
+            sources: &["crates/common/src/layout.rs"],
             names: &[LAYOUT_STAMP_NAME],
             at_a_planted_name: AtAPlantedName::Replaces,
             runs_here: true,
@@ -980,10 +987,7 @@ fn readings() -> Vec<Reading> {
             file: LAYOUT_STAMP_NAME,
             write_valid: |dir| migrate_one_file(dir, None).unwrap(),
             // It answers `AtTop` only for a stamp it read.
-            reads_it: |dir| {
-                let migrated = util::layout::migrate::<OneFileLayout>(dir, &DefaultPlacement::default());
-                matches!(migrated, Migrated::AtTop { .. })
-            },
+            reads_it: |dir| matches!(migrate_locked(dir, None).unwrap(), Migrated::AtTop { .. }),
         },
         Reading {
             name: "update_marker::read",
@@ -1731,13 +1735,13 @@ const STATE_MODULES: &[&str] = &[
     "crates/bridge/src/plugin_state.rs",
     "crates/bridge/src/plugin_recovery.rs",
     "crates/bridge/src/target.rs",
+    "crates/common/src/layout.rs",
     "crates/common/src/update_marker.rs",
     "crates/tun-engine/src/routing/failclosed/boottime_witness.rs",
     "crates/tun-engine/src/routing/failclosed/failclosed_state.rs",
     "crates/tun-engine/src/routing/failclosed/lockdown_pf_state.rs",
     "crates/tun-engine/src/routing/failclosed/lockdown_state.rs",
     "crates/tun-engine/src/routing/failclosed/pf_record.rs",
-    "crates/util/src/layout.rs",
 ];
 
 #[skuld::test]
