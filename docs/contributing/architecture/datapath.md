@@ -54,6 +54,7 @@ that do. Together they read top to bottom:
 | Flow                                                                           | Result                                     |
 | ------------------------------------------------------------------------------ | ------------------------------------------ |
 | UDP to port 53, and a `local_dns` endpoint is present                          | `LocalDnsEndpoint`, whatever the rules say |
+| `Proxy`, TCP or UDP, to the address of the server                              | drop: `OwnServer`                          |
 | `Proxy`, UDP, and the proxy endpoint cannot carry UDP                          | drop: `UdpDrop::ProxyUnavailable`          |
 | `Proxy`, an ICMP query                                                         | drop: `IcmpDrop::ProxyUnavailable`         |
 | `Proxy`                                                                        | `Socks5Endpoint`                           |
@@ -68,6 +69,22 @@ index of the rule that decided, or none for the default action. `DropSink` has o
 rule block from a privacy drop from an unreachable destination. Production wires `LoggingDropSink`
 ({src}`crates/bridge/src/drop_sink/logging.rs`), which logs them; tests wire a recording sink, which is what makes the
 invariant below assertable.
+
+## The connection to the server is never proxied
+
+The routes send the address of the server around the {term}`TUN` device, so Hole's own connections to the server do not
+enter the tunnel. Where that route is missing, as after macOS deletes it when the network interface goes down, such a
+connection arrives on the TUN. Proxying it would open another connection to the server, which arrives the same way,
+until the bridge runs out of file descriptors.
+
+`HoleRouter` therefore drops a TCP or UDP flow to the address of the server that resolves to `Proxy`, on any port. A TCP
+connection is accepted and then closed. An IPv4-mapped IPv6 address counts as the IPv4 address it holds. `Bypass` and
+`Block` rules apply to the address as to any other, since a bypass socket is bound to the real interface and does not
+enter the tunnel. UDP port 53 goes to `local_dns` first.
+
+The guard ends the loop and does not bring the route back: the server stays unreachable for new connections until the
+next connect ([#1506](https://github.com/bindreams/hole/issues/1506)). The log line for the drop holds the port and not
+the address.
 
 ## UDP is dropped, never bypassed
 

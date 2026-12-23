@@ -33,6 +33,7 @@ fn a_recording_drop_sink_reports_each_reason_with_its_fields() {
     sink.udp_proxy_unavailable(Some(5), privacy_dst, None);
     sink.bypass_unreachable(Some(6), v6_dst, "tcp");
     sink.icmp_bypass_unreachable(None, v6_dst.ip());
+    sink.own_server(Some(7), 8388, "udp");
 
     // Rendezvous: each record was sent before its `sink.*` call returned,
     // so the reads below are ordered after every send.
@@ -72,6 +73,11 @@ fn a_recording_drop_sink_reports_each_reason_with_its_fields() {
             Dropped::IcmpBypassUnreachable {
                 rule_index: None,
                 dst: v6_dst.ip(),
+            },
+            Dropped::OwnServer {
+                rule_index: Some(7),
+                port: 8388,
+                l4: "udp",
             },
         ]
     );

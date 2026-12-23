@@ -15,6 +15,8 @@ pub enum Destination {
     Flow(SocketAddr),
     /// An ICMP query's, which has no port.
     Query(IpAddr),
+    /// The server's own address, which the log does not hold.
+    OwnServer { port: u16 },
 }
 
 impl From<SocketAddr> for Destination {

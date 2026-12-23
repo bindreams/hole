@@ -35,6 +35,7 @@ pub(crate) fn build_dispatcher_over_cancel<F: Future<Output = ()> + Send + 'stat
         InterfaceEndpoint::new(upstream),
         BypassPinger::new(upstream, cancel.clone()),
         LoggingDropSink::new(),
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
         RuleSet::default(),
     ));
     let driver_handle = tokio::spawn(driver_body(cancel.clone()));

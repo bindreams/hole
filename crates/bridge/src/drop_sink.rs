@@ -8,7 +8,7 @@
 //! recording sink whose records make the drop assertable — including the
 //! UDP-drop privacy invariant.
 //!
-//! The four drop reasons ([`crate::hole_router`] holds the cascade):
+//! The five drop reasons ([`crate::hole_router`] holds the cascade):
 //!
 //! 1. `FilterAction::Block` — the user's rules asked to block.
 //! 2. **Privacy invariant** — `FilterAction::Proxy` + UDP + the plugin
@@ -19,6 +19,8 @@
 //!    No plugin carries ICMP, and the bypass would leak it as in 2.
 //! 4. **Reachability** — `FilterAction::Bypass` + no upstream interface
 //!    of the destination's address family.
+//! 5. **Own server** — `FilterAction::Proxy` + a TCP or UDP flow to the
+//!    server's own address, which would loop through the tunnel.
 
 pub mod block_log;
 pub mod logging;
@@ -63,4 +65,8 @@ pub trait DropSink: Send + Sync {
     /// `FilterAction::Bypass` on an ICMP query to `dst`, whose address family
     /// no upstream interface reaches.
     fn icmp_bypass_unreachable(&self, rule_index: Option<u32>, dst: IpAddr);
+
+    /// `FilterAction::Proxy` on a flow to the server's own address. The address
+    /// is not handed over, so no record can hold it. `l4` is `"tcp"` or `"udp"`.
+    fn own_server(&self, rule_index: Option<u32>, port: u16, l4: &'static str);
 }

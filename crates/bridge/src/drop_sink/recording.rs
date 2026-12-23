@@ -57,6 +57,11 @@ pub enum Dropped {
         rule_index: Option<u32>,
         dst: IpAddr,
     },
+    OwnServer {
+        rule_index: Option<u32>,
+        port: u16,
+        l4: &'static str,
+    },
 }
 
 pub struct RecordingDropSink {
@@ -118,6 +123,10 @@ impl DropSink for RecordingDropSink {
 
     fn icmp_bypass_unreachable(&self, rule_index: Option<u32>, dst: IpAddr) {
         let _ = self.records.send(Dropped::IcmpBypassUnreachable { rule_index, dst });
+    }
+
+    fn own_server(&self, rule_index: Option<u32>, port: u16, l4: &'static str) {
+        let _ = self.records.send(Dropped::OwnServer { rule_index, port, l4 });
     }
 }
 

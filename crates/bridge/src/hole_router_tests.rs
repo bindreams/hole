@@ -51,6 +51,9 @@ fn bypass_upstream(bypass_v4: bool, bypass_v6: bool) -> BypassUpstream {
     }
 }
 
+/// The server every router here is connected to.
+const OWN_SERVER: &str = "203.0.113.7";
+
 fn router_with(proxy_udp: bool, bypass_v6: bool) -> HoleRouter {
     router_with_bypass(proxy_udp, bypass_upstream(true, bypass_v6))
 }
@@ -60,7 +63,7 @@ fn router_with_bypass(proxy_udp: bool, bypass: BypassUpstream) -> HoleRouter {
     let pinger = BypassPinger::new(bypass, CancellationToken::new());
     let bypass = InterfaceEndpoint::new(bypass);
     let drops = LoggingDropSink::new();
-    HoleRouter::new(proxy, bypass, pinger, drops, RuleSet::default())
+    HoleRouter::new(proxy, bypass, pinger, drops, ip(OWN_SERVER), RuleSet::default())
 }
 
 // Lifecycle smoke =====================================================================================================
@@ -154,12 +157,14 @@ fn resolve(router: &HoleRouter, action: FilterAction, l4: L4Proto, dst: SocketAd
             Ok(endpoint) => return slot_of(endpoint, router),
             Err(TcpDrop::RuleBlock { .. }) => "rule_block",
             Err(TcpDrop::BypassUnreachable { .. }) => "bypass_unreachable",
+            Err(TcpDrop::OwnServer { .. }) => "own_server",
         },
         L4Proto::Udp => match router.resolve_udp(action, dst, rule_index) {
             Ok(endpoint) => return slot_of(endpoint, router),
             Err(UdpDrop::RuleBlock { .. }) => "rule_block",
             Err(UdpDrop::ProxyUnavailable { .. }) => "proxy_unavailable",
             Err(UdpDrop::BypassUnreachable { .. }) => "bypass_unreachable",
+            Err(UdpDrop::OwnServer { .. }) => "own_server",
         },
         L4Proto::Icmp => match router.resolve_icmp(action, dst.ip(), rule_index) {
             Ok(_) => return Expected::Pinger,
@@ -188,7 +193,15 @@ fn router_with_local_dns(proxy_udp: bool, bypass_v6: bool) -> HoleRouter {
     let drops = LoggingDropSink::new();
     let fwd = Arc::new(DnsForwarder::new(sample_dns_cfg(), Arc::new(DirectConnector), true));
     let local_dns = LocalDnsEndpoint::new(fwd);
-    HoleRouter::with_local_dns(proxy, bypass, pinger, drops, Some(local_dns), RuleSet::default())
+    HoleRouter::with_local_dns(
+        proxy,
+        bypass,
+        pinger,
+        drops,
+        Some(local_dns),
+        ip(OWN_SERVER),
+        RuleSet::default(),
+    )
 }
 
 #[skuld::test]
@@ -197,6 +210,8 @@ fn cascade_table() {
     let ipv6 = v6("2001:db8::1", 443);
     let ipv4_icmp = v4("1.2.3.4", 0);
     let ipv6_icmp = v6("2001:db8::1", 0);
+    let own = v4(OWN_SERVER, 8388);
+    let own_icmp = v4(OWN_SERVER, 0);
 
     use Expected as E;
     use FilterAction::{Block, Bypass, Proxy};
@@ -309,6 +324,22 @@ fn cascade_table() {
         ),
         (Block, Icmp, ipv4_icmp, true, true, E::Drop { reason: "rule_block" }),
         (Block, Icmp, ipv6_icmp, true, true, E::Drop { reason: "rule_block" }),
+        // Hole's own server is never proxied, and that reason wins over the privacy drop.
+        (Proxy, Tcp, own, true, true, E::Drop { reason: "own_server" }),
+        (Proxy, Udp, own, true, true, E::Drop { reason: "own_server" }),
+        (Proxy, Udp, own, false, true, E::Drop { reason: "own_server" }),
+        (Bypass, Tcp, own, true, true, E::Bypass),
+        (Block, Tcp, own, true, true, E::Drop { reason: "rule_block" }),
+        (
+            Proxy,
+            Icmp,
+            own_icmp,
+            true,
+            true,
+            E::Drop {
+                reason: "proxy_unavailable",
+            },
+        ),
     ];
 
     for (action, l4, dst, proxy_udp, bypass_v6, expected) in rows {
@@ -420,7 +451,7 @@ fn udp_non53_not_intercepted_by_local_dns() {
 
 /// Collect every event at or above `level`. Bind the guard — it uninstalls
 /// the subscriber on drop, and a `_` binding drops it immediately.
-fn capture(level: LevelFilter) -> (VecWriter, tracing::subscriber::DefaultGuard) {
+pub(super) fn capture(level: LevelFilter) -> (VecWriter, tracing::subscriber::DefaultGuard) {
     let writer = VecWriter::new();
     let subscriber = tracing_subscriber::registry().with(
         fmt::layer()
@@ -490,6 +521,26 @@ async fn logging_drop_sink_rate_limits_rule_block_logs() {
         1,
         "rule 7 suppressed, rule 8 logged:\n{log}"
     );
+}
+
+#[skuld::test]
+async fn logging_drop_sink_rate_limits_own_server_logs_per_port() {
+    // A lost server route makes the plugin re-dial the same port without end. The paused clock keeps the repeats
+    // inside the window.
+    tokio::time::pause();
+    let (log, _guard) = capture(LevelFilter::WARN);
+    let drops = LoggingDropSink::new();
+
+    for _ in 0..8 {
+        drops.own_server(None, 8388, "tcp");
+    }
+    drops.own_server(None, 22, "tcp");
+    tokio::time::advance(SUPPRESS_DURATION).await;
+    drops.own_server(None, 8388, "tcp");
+
+    let log = log.snapshot_string();
+    assert_eq!(log.matches("port=8388").count(), 2, "one line per window:\n{log}");
+    assert_eq!(log.matches("port=22").count(), 1, "another port still logs:\n{log}");
 }
 
 #[skuld::test]

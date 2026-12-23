@@ -16,6 +16,8 @@ pub(super) enum TcpDrop {
     RuleBlock { rule_index: Option<u32> },
     /// `FilterAction::Bypass` + no upstream interface of the destination's address family.
     BypassUnreachable { rule_index: Option<u32> },
+    /// `FilterAction::Proxy` to the server's own address. Proxying it would loop.
+    OwnServer { rule_index: Option<u32> },
 }
 
 impl TcpDrop {
@@ -26,6 +28,7 @@ impl TcpDrop {
             TcpDrop::BypassUnreachable { rule_index } => {
                 drops.bypass_unreachable(rule_index, dst, "tcp");
             }
+            TcpDrop::OwnServer { rule_index } => drops.own_server(rule_index, dst.port(), "tcp"),
         }
     }
 }
@@ -40,6 +43,8 @@ pub(super) enum UdpDrop {
     ProxyUnavailable { rule_index: Option<u32> },
     /// `FilterAction::Bypass` + no upstream interface of the destination's address family.
     BypassUnreachable { rule_index: Option<u32> },
+    /// `FilterAction::Proxy` to the server's own address. Proxying it would loop.
+    OwnServer { rule_index: Option<u32> },
 }
 
 impl UdpDrop {
@@ -51,6 +56,7 @@ impl UdpDrop {
             UdpDrop::BypassUnreachable { rule_index } => {
                 drops.bypass_unreachable(rule_index, dst, "udp");
             }
+            UdpDrop::OwnServer { rule_index } => drops.own_server(rule_index, dst.port(), "udp"),
         }
     }
 }

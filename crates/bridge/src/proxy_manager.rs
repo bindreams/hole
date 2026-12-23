@@ -1801,6 +1801,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         {
             session.dispatcher = match crate::dispatcher::Dispatcher::new(
                 socks5_port,
+                server_ip,
                 bypass,
                 plugin.as_ref().map(|p| p.descriptor().name.to_string()),
                 udp_proxy_available,

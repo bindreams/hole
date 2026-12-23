@@ -40,6 +40,12 @@
 //! brings back. The proxy never carries ICMP, and a proxied query is
 //! refused rather than bypassed, as UDP is below.
 //!
+//! ## The server's own address
+//!
+//! A TCP or UDP flow to the address of the server the session is connected to is never proxied. The host route keeps
+//! Hole's own connections to the server off the TUN; where it is missing, proxying such a connection opens another one
+//! that arrives the same way, without end.
+//!
 //! ## UDP-drop privacy invariant
 //!
 //! `FilterAction::Proxy` + UDP + `!proxy.supports_udp()` resolves to a
@@ -103,6 +109,8 @@ pub struct HoleRouter {
     /// UDP/53 flows to this endpoint instead of the proxy; `is_some()` is the
     /// sole gate. `None` disables interception (DNS disabled or SocksOnly mode).
     local_dns: Option<Box<dyn Endpoint>>,
+    /// The address of the server the session is connected to, in canonical form.
+    own_server: IpAddr,
     rules: Arc<ArcSwap<RuleSet>>,
 }
 
@@ -112,6 +120,7 @@ impl HoleRouter {
         bypass: InterfaceEndpoint,
         pinger: BypassPinger,
         drops: LoggingDropSink,
+        own_server: IpAddr,
         rules: RuleSet,
     ) -> Self {
         Self::with_endpoints(
@@ -120,6 +129,7 @@ impl HoleRouter {
             Box::new(pinger),
             Box::new(drops),
             None,
+            own_server,
             rules,
         )
     }
@@ -133,6 +143,7 @@ impl HoleRouter {
         pinger: BypassPinger,
         drops: LoggingDropSink,
         local_dns: Option<LocalDnsEndpoint>,
+        own_server: IpAddr,
         rules: RuleSet,
     ) -> Self {
         Self::with_endpoints(
@@ -141,6 +152,7 @@ impl HoleRouter {
             Box::new(pinger),
             Box::new(drops),
             local_dns.map(|e| Box::new(e) as Box<dyn Endpoint>),
+            own_server,
             rules,
         )
     }
@@ -161,6 +173,7 @@ impl HoleRouter {
         pinger: Box<dyn Pinger>,
         drops: Box<dyn DropSink>,
         local_dns: Option<Box<dyn Endpoint>>,
+        own_server: IpAddr,
         rules: RuleSet,
     ) -> Self {
         Self {
@@ -169,6 +182,7 @@ impl HoleRouter {
             pinger: Arc::from(pinger),
             drops: Arc::from(drops),
             local_dns,
+            own_server: own_server.to_canonical(),
             rules: Arc::new(ArcSwap::from_pointee(rules)),
         }
     }
@@ -187,6 +201,12 @@ impl HoleRouter {
 // Cascade =============================================================================================================
 
 impl HoleRouter {
+    /// Whether `dst` is the server's address, an IPv4-mapped form of either included. The port does not matter: the
+    /// host route that should keep the connection off the TUN is per address.
+    fn is_own_server(&self, dst: IpAddr) -> bool {
+        dst.to_canonical() == self.own_server
+    }
+
     /// The endpoint that serves a TCP flow to `dst` under `action`, or why none does.
     fn resolve_tcp(
         &self,
@@ -195,6 +215,7 @@ impl HoleRouter {
         rule_index: Option<u32>,
     ) -> Result<&dyn Endpoint, TcpDrop> {
         match action {
+            FilterAction::Proxy if self.is_own_server(dst) => Err(TcpDrop::OwnServer { rule_index }),
             FilterAction::Proxy => Ok(self.proxy.as_ref()),
             FilterAction::Bypass if !self.bypass.supports_dst_family(dst) => {
                 Err(TcpDrop::BypassUnreachable { rule_index })
@@ -220,6 +241,7 @@ impl HoleRouter {
             }
         }
         match action {
+            FilterAction::Proxy if self.is_own_server(dst.ip()) => Err(UdpDrop::OwnServer { rule_index }),
             // Privacy invariant: if proxy can't carry this UDP flow,
             // drop it. Do NOT fall back to the clear-text bypass.
             FilterAction::Proxy if !self.proxy.supports_udp() => Err(UdpDrop::ProxyUnavailable { rule_index }),

@@ -94,6 +94,8 @@ impl Dispatcher {
     /// Create and start the dispatcher.
     ///
     /// - `local_port`: SS SOCKS5 listen port on 127.0.0.1.
+    /// - `own_server`: the address of the server the session is connected to.
+    ///   A flow to it is never proxied.
     /// - `bypass`: the interfaces bypass sockets bind to, one per address family.
     /// - `plugin_name`: optional human-readable plugin identifier, for
     ///   diagnostic logs. Kept adjacent to `plugin_supports_udp` — both
@@ -114,6 +116,7 @@ impl Dispatcher {
     #[allow(clippy::too_many_arguments)]
     pub async fn new(
         local_port: u16,
+        own_server: IpAddr,
         bypass: BypassUpstream,
         plugin_name: Option<String>,
         plugin_supports_udp: bool,
@@ -224,6 +227,7 @@ impl Dispatcher {
             pinger,
             drops,
             local_dns_endpoint,
+            own_server,
             rules,
         ));
 
