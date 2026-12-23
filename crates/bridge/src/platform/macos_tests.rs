@@ -383,15 +383,16 @@ fn a_stop_that_cannot_tell_whether_a_bridge_ended_fails() {
     );
     assert_eq!(refused.unwrap_err().raw_os_error(), Some(libc::EMFILE));
 
-    // A folder at a name too long for the system: an error that says nothing about the lock.
-    let tmp = tempfile::tempdir().unwrap();
-    let unreachable = tmp.path().join("x".repeat(300));
-    let err = wait_for_bridge_end(&unreachable).unwrap_err();
-    assert_eq!(err.raw_os_error(), Some(libc::ENAMETOOLONG), "{err:?}");
+    for errno in [libc::EMFILE, libc::ENFILE, libc::ENOMEM, libc::EINTR] {
+        assert!(may_pass(&std::io::Error::from_raw_os_error(errno)), "{errno}");
+    }
+    for errno in [libc::EPERM, libc::EACCES, libc::EROFS, libc::ENOSPC, libc::EIO] {
+        assert!(!may_pass(&std::io::Error::from_raw_os_error(errno)), "{errno}");
+    }
 }
 
 #[skuld::test]
-fn a_refused_lock_does_not_stop_the_uninstall() {
+fn a_lock_that_cannot_be_opened_does_not_stop_the_uninstall() {
     use std::os::unix::fs::symlink;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -409,6 +410,7 @@ fn a_refused_lock_does_not_stop_the_uninstall() {
         (directory, "the lock file is not a regular file"),
         (link, "the lock file is a symbolic link"),
         (looped, "a directory in the path is a symbolic link"),
+        (tmp.path().join("x".repeat(300)), "os error"),
     ] {
         let log = VecWriter::new();
 
@@ -420,7 +422,7 @@ fn a_refused_lock_does_not_stop_the_uninstall() {
             )
         });
 
-        stopped.expect("no bridge can take a refused lock");
+        stopped.expect("the uninstall could never finish");
         let log = log.snapshot_string();
         let lock = state_dir.join("bridge-liveness.lock");
         assert!(

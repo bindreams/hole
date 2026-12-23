@@ -294,7 +294,7 @@ fn probe_registration() -> Registration {
 
 /// Stop the bridge *without* removing its plist, tolerating a host where
 /// launchd has no job to stop, and return once no bridge holds the liveness lock
-/// of [`SERVICE_STATE_DIR`], or that lock is refused. The caller must not
+/// of [`SERVICE_STATE_DIR`], or that lock cannot be opened. The caller must not
 /// hold it: the call would wait for itself.
 ///
 /// The uninstall orchestration calls this unconditionally, before it consults
@@ -341,10 +341,10 @@ fn ensure_stopped_with(
 ///
 /// A bridge holds it until its teardown is over. There is no bound: launchd kills
 /// a job that does not end after its SIGTERM, and a bridge started by hand on
-/// this folder is waited for until it ends. No bridge can take a lock that is
-/// [`Refused`](file_lock::Refused), so that is warned about and not waited for: an
-/// error here would keep every uninstall from deregistering. Any other error says
-/// nothing about a bridge, and leaves the stop unconfirmed.
+/// this folder is waited for until it ends. A lock that cannot be opened now or
+/// later is warned about and not waited for: an error here would keep every
+/// uninstall from deregistering. One that a retry may open ([`may_pass`]), or that
+/// a bridge is known to hold, leaves the stop unconfirmed.
 fn wait_for_bridge_end(state_dir: &Path) -> std::io::Result<()> {
     // No folder, no bridge has run here; taking the lock would make it.
     if matches!(state_dir.try_exists(), Ok(false)) {
@@ -352,7 +352,8 @@ fn wait_for_bridge_end(state_dir: &Path) -> std::io::Result<()> {
     }
     let free = match crate::liveness::BridgeLiveness::try_acquire(state_dir, None) {
         Ok(taken) => taken.is_some(),
-        Err(e) if file_lock::Refused::from_error(&e).is_some() => {
+        Err(e) if may_pass(&e) => return Err(e),
+        Err(e) => {
             warn!(
                 error = &e as &dyn std::error::Error,
                 path = %crate::liveness::BridgeLiveness::lock_path(state_dir).display(),
@@ -360,7 +361,6 @@ fn wait_for_bridge_end(state_dir: &Path) -> std::io::Result<()> {
             );
             return Ok(());
         }
-        Err(e) => return Err(e),
     };
     if !free {
         info!(
@@ -370,6 +370,14 @@ fn wait_for_bridge_end(state_dir: &Path) -> std::io::Result<()> {
         drop(crate::liveness::BridgeLiveness::acquire(state_dir, None)?);
     }
     Ok(())
+}
+
+/// Whether `err` is about this process or the machine at this moment, so that the same call may succeed later.
+fn may_pass(err: &std::io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM | libc::EINTR | libc::EAGAIN | libc::ENOLCK)
+    )
 }
 
 /// Whether a [`Registration`] lets the stop report success. Pure, so the arm
