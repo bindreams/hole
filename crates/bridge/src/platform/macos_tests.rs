@@ -196,7 +196,7 @@ fn the_bootout_is_issued_before_launchd_is_asked_anything() {
             );
             Registration::Absent
         },
-        || {},
+        || Ok(()),
     );
     assert!(result.is_ok(), "{result:?}");
 }
@@ -209,7 +209,7 @@ fn a_failed_bootout_over_a_job_launchd_no_longer_has_is_a_stopped_bridge() {
     // read as stopped: `uninstall_bridge_with` refuses to deregister on an
     // unconfirmed stop, so the uninstall would otherwise fail.
     for code in [Some(3), Some(LAUNCHD_NO_SUCH_SERVICE), Some(1), None] {
-        let result = ensure_stopped_with(|| Ok(code), || Registration::Absent, || {});
+        let result = ensure_stopped_with(|| Ok(code), || Registration::Absent, || Ok(()));
         assert!(
             result.is_ok(),
             "a bootout that exits {code:?} over a label launchd no longer has must read as \
@@ -221,7 +221,7 @@ fn a_failed_bootout_over_a_job_launchd_no_longer_has_is_a_stopped_bridge() {
     let result = ensure_stopped_with(
         || Err(std::io::Error::other("launchctl not found")),
         || Registration::Absent,
-        || {},
+        || Ok(()),
     );
     assert!(result.is_ok(), "{result:?}");
 }
@@ -252,7 +252,7 @@ fn a_bootout_that_succeeded_asks_launchd_nothing() {
     let result = ensure_stopped_with(
         || Ok(Some(0)),
         || panic!("a bootout launchd accepted needs no second opinion"),
-        || {},
+        || Ok(()),
     );
     assert!(result.is_ok(), "{result:?}");
 }
@@ -271,6 +271,7 @@ fn the_stop_waits_for_the_bridge_after_a_bootout() {
             // A wait ahead of the bootout would wait on a bridge nobody has told to end.
             assert!(booted.get(), "the wait must follow the bootout");
             waited.set(true);
+            Ok(())
         },
     )
     .expect("a bootout launchd accepted stops the bridge");
@@ -281,8 +282,15 @@ fn the_stop_waits_for_the_bridge_after_a_bootout() {
 fn the_stop_waits_when_launchd_has_no_job() {
     // A second attempt after one cut off between the bootout and the bridge's end finds no job.
     let waited = std::cell::Cell::new(false);
-    ensure_stopped_with(|| Ok(Some(3)), || Registration::Absent, || waited.set(true))
-        .expect("a label launchd does not have is a stopped job");
+    ensure_stopped_with(
+        || Ok(Some(3)),
+        || Registration::Absent,
+        || {
+            waited.set(true);
+            Ok(())
+        },
+    )
+    .expect("a label launchd does not have is a stopped job");
     assert!(waited.get(), "no job does not say the process has ended");
 }
 
@@ -291,7 +299,7 @@ fn a_missing_state_folder_is_a_stopped_bridge() {
     let tmp = tempfile::tempdir().unwrap();
     let state_dir = tmp.path().join("state");
 
-    wait_for_bridge_end(&state_dir);
+    wait_for_bridge_end(&state_dir).unwrap();
 
     assert!(!state_dir.try_exists().unwrap(), "the wait must not make the folder");
 }
@@ -340,7 +348,7 @@ fn the_stop_waits_for_a_bridge_holding_the_lock_and_says_who_must_end() {
         lock: tmp.path().join("bridge-liveness.lock"),
     };
 
-    logged(bridge.clone(), || wait_for_bridge_end(tmp.path()));
+    logged(bridge.clone(), || wait_for_bridge_end(tmp.path())).unwrap();
 
     let log = bridge.log.snapshot_string();
     let line = format!(
@@ -360,14 +368,30 @@ fn the_stop_speaks_of_no_wait_when_the_lock_is_free() {
     let tmp = tempfile::tempdir().unwrap();
     let log = VecWriter::new();
 
-    logged(log.clone(), || wait_for_bridge_end(tmp.path()));
+    logged(log.clone(), || wait_for_bridge_end(tmp.path())).unwrap();
 
     let log = log.snapshot_string();
     assert!(!log.contains("waiting"), "{log}");
 }
 
 #[skuld::test]
-fn a_lock_that_cannot_be_opened_does_not_stop_the_uninstall() {
+fn a_stop_that_cannot_tell_whether_a_bridge_ended_fails() {
+    let refused = ensure_stopped_with(
+        || Ok(Some(0)),
+        || panic!("a bootout launchd accepted needs no second opinion"),
+        || Err(std::io::Error::from_raw_os_error(libc::EMFILE)),
+    );
+    assert_eq!(refused.unwrap_err().raw_os_error(), Some(libc::EMFILE));
+
+    // A folder at a name too long for the system: an error that says nothing about the lock.
+    let tmp = tempfile::tempdir().unwrap();
+    let unreachable = tmp.path().join("x".repeat(300));
+    let err = wait_for_bridge_end(&unreachable).unwrap_err();
+    assert_eq!(err.raw_os_error(), Some(libc::ENAMETOOLONG), "{err:?}");
+}
+
+#[skuld::test]
+fn a_refused_lock_does_not_stop_the_uninstall() {
     use std::os::unix::fs::symlink;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -380,12 +404,11 @@ fn a_lock_that_cannot_be_opened_does_not_stop_the_uninstall() {
     // A folder that cannot even be looked up.
     let looped = tmp.path().join("looped");
     symlink(&looped, &looped).unwrap();
-    let lookup = std::fs::metadata(&looped).unwrap_err().to_string();
 
     for (state_dir, why) in [
         (directory, "the lock file is not a regular file"),
         (link, "the lock file is a symbolic link"),
-        (looped, lookup.as_str()),
+        (looped, "a directory in the path is a symbolic link"),
     ] {
         let log = VecWriter::new();
 
@@ -397,7 +420,7 @@ fn a_lock_that_cannot_be_opened_does_not_stop_the_uninstall() {
             )
         });
 
-        stopped.expect("no bridge can hold a lock that cannot be opened");
+        stopped.expect("no bridge can take a refused lock");
         let log = log.snapshot_string();
         let lock = state_dir.join("bridge-liveness.lock");
         assert!(
@@ -412,7 +435,7 @@ fn the_stop_leaves_the_liveness_lock_free() {
     // `release_covers` takes it next, in this process, and the lock contends per handle.
     let tmp = tempfile::tempdir().unwrap();
 
-    wait_for_bridge_end(tmp.path());
+    wait_for_bridge_end(tmp.path()).unwrap();
 
     assert!(crate::liveness::BridgeLiveness::try_acquire(tmp.path(), None)
         .unwrap()

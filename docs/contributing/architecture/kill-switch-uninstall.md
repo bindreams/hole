@@ -59,9 +59,10 @@ so the error names every failure:
    On macOS `bootout` also returns while the bridge is still tearing down, and launchd's answer is about the job, not the
    process. So a stop that succeeds, whether `bootout` worked or launchd had no job (as on a second attempt after one that
    was cut off), then takes the service directory's liveness lock, which the bridge holds until its teardown is over, and
-   drops it at once. The deregistration, the removal of the helper, the release and a reinstall all follow that wait. A lock
-   that cannot be opened is held by no bridge, so the stop warns, naming the file, and goes on; the release then fails on
-   that file and names it too. A job that is still loaded after a refused `bootout` is an error and is not waited for.
+   drops it at once. The deregistration, the removal of the helper, the release and a reinstall all follow that wait. No
+   bridge can take a lock that is refused (a link or a folder at its name), so the stop warns, naming the file, and goes
+   on; the release then fails on that file and names it too. Any other error says nothing about a bridge, and fails the
+   stop. A job that is still loaded after a refused `bootout` is an error and is not waited for.
 
 1. **Deregister the service**, only after a *confirmed* stop and only when something is registered. An unconfirmed stop
    leaves the registration alone, because it is the only handle a later attempt has.

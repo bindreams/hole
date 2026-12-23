@@ -294,7 +294,7 @@ fn probe_registration() -> Registration {
 
 /// Stop the bridge *without* removing its plist, tolerating a host where
 /// launchd has no job to stop, and return once no bridge holds the liveness lock
-/// of [`SERVICE_STATE_DIR`], or that lock cannot be opened. The caller must not
+/// of [`SERVICE_STATE_DIR`], or that lock is refused. The caller must not
 /// hold it: the call would wait for itself.
 ///
 /// The uninstall orchestration calls this unconditionally, before it consults
@@ -327,41 +327,42 @@ pub fn ensure_stopped() -> std::io::Result<()> {
 fn ensure_stopped_with(
     bootout: impl FnOnce() -> std::io::Result<Option<i32>>,
     registration: impl FnOnce() -> Registration,
-    bridge_end: impl FnOnce(),
+    bridge_end: impl FnOnce() -> std::io::Result<()>,
 ) -> std::io::Result<()> {
     if let Ok(Some(0)) = bootout() {
         info!("launchd booted out the bridge job");
     } else {
         ensure_stopped_verdict(registration())?;
     }
-    bridge_end();
-    Ok(())
+    bridge_end()
 }
 
 /// Returns once no bridge holds the liveness lock of `state_dir`, holding nothing.
 ///
 /// A bridge holds it until its teardown is over. There is no bound: launchd kills
 /// a job that does not end after its SIGTERM, and a bridge started by hand on
-/// this folder is waited for until it ends. No bridge can hold a lock that cannot
-/// be opened, so that is warned about and not waited for: an error here would
-/// keep every uninstall from deregistering.
-fn wait_for_bridge_end(state_dir: &Path) {
-    if let Err(e) = wait_for_liveness_lock(state_dir) {
-        warn!(
-            error = &e as &dyn std::error::Error,
-            path = %crate::liveness::BridgeLiveness::lock_path(state_dir).display(),
-            "could not open the bridge's lock file, so no bridge is waited for"
-        );
-    }
-}
-
-/// Waits until the liveness lock of `state_dir` is free, and leaves it free.
-fn wait_for_liveness_lock(state_dir: &Path) -> std::io::Result<()> {
+/// this folder is waited for until it ends. No bridge can take a lock that is
+/// [`Refused`](file_lock::Refused), so that is warned about and not waited for: an
+/// error here would keep every uninstall from deregistering. Any other error says
+/// nothing about a bridge, and leaves the stop unconfirmed.
+fn wait_for_bridge_end(state_dir: &Path) -> std::io::Result<()> {
     // No folder, no bridge has run here; taking the lock would make it.
-    if !state_dir.try_exists()? {
+    if matches!(state_dir.try_exists(), Ok(false)) {
         return Ok(());
     }
-    if crate::liveness::BridgeLiveness::try_acquire(state_dir, None)?.is_none() {
+    let free = match crate::liveness::BridgeLiveness::try_acquire(state_dir, None) {
+        Ok(taken) => taken.is_some(),
+        Err(e) if file_lock::Refused::from_error(&e).is_some() => {
+            warn!(
+                error = &e as &dyn std::error::Error,
+                path = %crate::liveness::BridgeLiveness::lock_path(state_dir).display(),
+                "could not open the bridge's lock file, so no bridge is waited for"
+            );
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
+    if !free {
         info!(
             "waiting for the bridge using {} to end; one started by hand must be ended by hand",
             state_dir.display()
