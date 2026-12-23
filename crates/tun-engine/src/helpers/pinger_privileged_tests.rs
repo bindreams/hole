@@ -440,12 +440,30 @@ fn larger_than_the_default_send_buffer(behind: &Behind) {
         let seed = rand::random::<[u8; 32]>();
         let query = echo(behind.peer, 1, &seed.repeat(LARGE_PAYLOAD / 32));
         let before = netstat_reports(&counters);
-        let (answer, wire_identifier) = tokio::join!(pinger.forward(&query), async {
+        // Stays `None` if the query is not read off the TUN.
+        let wire_identifier = std::cell::Cell::new(None);
+        // Judged as soon as `forward` returns: a failed send leaves the other arm waiting for a query that never left.
+        let answered = async {
+            match pinger.forward(&query).await {
+                Ok(IcmpAnswer::Reply { message }) => message,
+                answer => {
+                    let after = netstat_reports(&counters);
+                    panic!(
+                        "the peer's reply must answer the query, got {answer:?}\n\
+                         payload: {seed:02x?}, repeated; identifier on the wire, in hex: {:x?}\n\
+                         before the query:\n{before}after the answer:\n{after}",
+                        wire_identifier.get()
+                    )
+                }
+            }
+        };
+        let (message, ()) = tokio::join!(answered, async {
             let (datagram, arrival) = read_sent_datagram(&tun, &query).await;
             assert_eq!(arrival, Arrival::Fragmented, "the query leaves in fragments");
             let Some(IcmpInbound::Query(sent)) = classify_icmp(&datagram, arrival, None) else {
                 unreachable!("read_sent_datagram returns a query");
             };
+            wire_identifier.set(Some(u16::from_be_bytes([sent.message[4], sent.message[5]])));
             assert_eq!(
                 sent.src, behind.source,
                 "the kernel sources the query from the upstream interface's own address"
@@ -459,16 +477,7 @@ fn larger_than_the_default_send_buffer(behind: &Behind) {
                     .await
                     .expect("HARNESS: write a fragment of the reply into the TUN");
             }
-            u16::from_be_bytes([sent.message[4], sent.message[5]])
         });
-        let Ok(IcmpAnswer::Reply { message }) = answer else {
-            let after = netstat_reports(&counters);
-            panic!(
-                "the peer's reply must answer the query, got {answer:?}\n\
-                 payload: {seed:02x?}, repeated; identifier on the wire: {wire_identifier:#06x}\n\
-                 before the query:\n{before}after the answer:\n{after}"
-            );
-        };
         assert_eq!(message[0], behind.echo_reply, "an echo reply");
         assert_eq!(
             message[4..],
