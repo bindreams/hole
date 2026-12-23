@@ -37,8 +37,9 @@ enum Remedy {
 
 /// The next step where Hole cannot say what is wrong beyond the error.
 const IF_IT_STAYS: &str =
-    "if this stays when you try again, choose Help → Collect Logs... in the dashboard and attach \
-                           the zip to a report on Hole's issue tracker.";
+    "if this stays when you try again, choose Help → Collect Logs... in the dashboard and report it \
+                           on Hole's issue tracker. Read the logs before you post them anywhere public, and attach the \
+                           zip if you are comfortable with it.";
 
 impl Cause {
     /// Whether the folders below a folder with this cause are not to be looked at: they cannot be reached, or what is

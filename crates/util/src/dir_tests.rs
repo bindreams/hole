@@ -440,12 +440,61 @@ fn a_name_that_is_not_one_file_name_is_refused_by_every_operation() {
         assert_eq!(kind(dir.id_of(&bad)), Some(io::ErrorKind::InvalidInput), "{bad:?}");
         assert_eq!(kind(dir.owner_of(&bad)), Some(io::ErrorKind::InvalidInput), "{bad:?}");
         assert_eq!(kind(dir.unlink(&bad)), Some(io::ErrorKind::InvalidInput), "{bad:?}");
+        #[cfg(unix)]
+        assert_eq!(
+            kind(dir.create_dir(&bad, 0o700)),
+            Some(io::ErrorKind::InvalidInput),
+            "{bad:?}"
+        );
         assert_eq!(
             kind(dir.write_atomic(&bad, b"", None, |_| Ok(())).map(|_| ())),
             Some(io::ErrorKind::InvalidInput),
             "{bad:?}"
         );
     }
+}
+
+// create_dir ==========================================================================================================
+
+#[cfg(unix)]
+#[skuld::test]
+fn create_dir_makes_the_directory_with_the_mode_asked_and_opens_it() {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = Dir::open(tmp.path(), false, None).unwrap();
+
+    let made = dir.create_dir(&name("new"), 0o700).unwrap();
+
+    let found = std::fs::symlink_metadata(tmp.path().join("new")).unwrap();
+    assert!(found.is_dir());
+    assert_eq!(found.mode() & 0o777, 0o700);
+    assert_eq!(Some(FileId::of(made.file()).unwrap()), dir.id_of(&name("new")).unwrap());
+}
+
+#[cfg(unix)]
+#[skuld::test]
+fn create_dir_takes_nothing_that_is_at_the_name() {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = Dir::open(tmp.path(), false, None).unwrap();
+    std::fs::create_dir(tmp.path().join("folder")).unwrap();
+    std::fs::write(tmp.path().join("file"), b"x").unwrap();
+    plant_link(&tmp.path().join("folder"), &tmp.path().join("link"));
+    plant_link(&tmp.path().join("nowhere"), &tmp.path().join("dangling"));
+    let as_found = |taken: &str| {
+        let meta = std::fs::symlink_metadata(tmp.path().join(taken)).unwrap();
+        (meta.ino(), meta.mode(), meta.uid())
+    };
+
+    for taken in ["folder", "file", "link", "dangling"] {
+        let before = as_found(taken);
+
+        let made = dir.create_dir(&name(taken), 0o700);
+
+        assert_eq!(kind(made), Some(io::ErrorKind::AlreadyExists), "{taken}");
+        assert_eq!(as_found(taken), before, "{taken}");
+    }
+    assert!(!tmp.path().join("nowhere").exists(), "made through a link");
 }
 
 // write_atomic ========================================================================================================

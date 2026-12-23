@@ -401,6 +401,41 @@ fn a_folder_above_that_is_made_is_judged_before_anything_is_made_below_it() {
     assert!(names(&library).is_empty(), "{:?}", names(&library));
 }
 
+/// What appears at a missing folder's name between the look and the making reaches [`make`] as a name that is taken.
+#[skuld::test]
+fn a_folder_that_has_taken_the_name_is_judged_and_left_as_it_is() {
+    for (mode, causes) in [(0o777, Some(vec![Cause::Mode { mode: 0o777 }])), (0o700, None)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = folder_with_mode(tmp.path(), mode);
+        let before = as_found(&folder);
+
+        let made = make(&folder, me());
+
+        assert_eq!(made.err(), causes, "{mode:o}");
+        assert_eq!(as_found(&folder), before, "{mode:o}");
+    }
+}
+
+#[skuld::test]
+fn a_link_that_has_taken_the_name_is_refused_and_not_followed() {
+    for target_is_there in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("elsewhere");
+        if target_is_there {
+            fs::create_dir(&target).unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let folder = tmp.path().join("PrivilegedHelperTools");
+        std::os::unix::fs::symlink(&target, &folder).unwrap();
+        let before = target_is_there.then(|| as_found(&target));
+
+        let made = make(&folder, me());
+
+        assert_eq!(made.err(), Some(vec![Cause::Link]), "{target_is_there}");
+        assert_eq!(target.exists().then(|| as_found(&target)), before, "{target_is_there}");
+    }
+}
+
 /// Names the `Library` that the second process of the test below writes in.
 const UMASK_0_LIBRARY: &str = "HOLE_BRIDGE_TEST_UMASK_0_LIBRARY";
 
@@ -408,7 +443,12 @@ const UMASK_0_LIBRARY: &str = "HOLE_BRIDGE_TEST_UMASK_0_LIBRARY";
 #[skuld::test]
 fn each_folder_made_is_its_owners_alone_whatever_the_umask() {
     if let Some(library) = std::env::var_os(UMASK_0_LIBRARY) {
-        write_in(&Path::new(&library).join("PrivilegedHelperTools")).unwrap();
+        let library = Path::new(&library);
+        write_in(&library.join("PrivilegedHelperTools")).unwrap();
+        // As the folder is made, before it is given its owner and mode.
+        let closed = library.join("closed");
+        make_closed(&closed).unwrap();
+        assert_eq!(fs::metadata(&closed).unwrap().mode() & 0o7777, 0o700);
         return;
     }
     let tmp = tempfile::tempdir().unwrap();

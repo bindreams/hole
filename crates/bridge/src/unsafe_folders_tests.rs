@@ -114,13 +114,15 @@ fn each_cause_says_what_is_wrong_and_what_to_do_about_it() {
         (
             Cause::Unreadable(denied()),
             "it could not be opened or checked: Permission denied; if this stays when you try again, choose Help → \
-             Collect Logs... in the dashboard and attach the zip to a report on Hole's issue tracker.",
+             Collect Logs... in the dashboard and report it on Hole's issue tracker. Read the logs before you post \
+             them anywhere public, and attach the zip if you are comfortable with it.",
             None,
         ),
         (
             Cause::NotMade(denied()),
             "it is missing and could not be made: Permission denied; if this stays when you try again, choose Help → \
-             Collect Logs... in the dashboard and attach the zip to a report on Hole's issue tracker.",
+             Collect Logs... in the dashboard and report it on Hole's issue tracker. Read the logs before you post \
+             them anywhere public, and attach the zip if you are comfortable with it.",
             None,
         ),
     ] {

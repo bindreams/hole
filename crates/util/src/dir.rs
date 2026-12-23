@@ -275,6 +275,15 @@ impl Dir {
         platform::open_dir(path, create, owner, caller).map(|file| Dir { file })
     }
 
+    /// Makes the directory `name` here, with `mode` before the umask, and opens it. `AlreadyExists` if the name is
+    /// taken, by anything, a link included: nothing that was there is opened, followed or changed. The new directory is
+    /// this process's; one of another owner found at the name right after the make is [`Refusal::ForeignOwner`].
+    #[cfg(unix)]
+    pub fn create_dir(&self, name: &OsStr, mode: u32) -> io::Result<Dir> {
+        single_component(name)?;
+        platform::create_dir(&self.file, name, mode).map(|file| Dir { file })
+    }
+
     /// The directory's own handle, for an operation on the directory itself (an ACL on Windows).
     pub fn file(&self) -> &File {
         &self.file

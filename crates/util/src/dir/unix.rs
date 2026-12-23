@@ -201,14 +201,10 @@ struct Walk {
     trail: Trail<u32>,
 }
 
-/// Hands the folder `name` in `dir`, which the walk just made as the process of uid `maker`, to `uid` (the group is
-/// left as it is). The name is opened once, and it is that handle that is judged and handed over: the user who owns
-/// `dir` can swap the name between the `mkdirat` and here, and a swapped-in directory is theirs, a hard link is not a
-/// directory, and a link is never followed. Only a directory `maker` owns is the one the walk made.
-fn give_made_folder(dir: RawFd, name: &CString, maker: u32, uid: u32) -> io::Result<()> {
-    if uid == maker {
-        return Ok(());
-    }
+/// Opens the folder `name` in `dir`, which the process of uid `maker` just made. A user who can write in `dir` can swap
+/// the name between the `mkdirat` and here, and a swapped-in directory is theirs, a hard link is not a directory, and a
+/// link is never followed. Only a directory `maker` owns is taken for the one it made.
+fn open_made_folder(dir: RawFd, name: &CString, maker: u32) -> io::Result<OwnedFd> {
     let made = match open_fd(
         dir,
         name,
@@ -228,6 +224,16 @@ fn give_made_folder(dir: RawFd, name: &CString, maker: u32, uid: u32) -> io::Res
     if found != maker {
         return Err(Refusal::ForeignOwner { uid: found }.into_io_error());
     }
+    Ok(made)
+}
+
+/// Hands the folder `name` in `dir`, which the walk just made as the process of uid `maker`, to `uid` (the group is
+/// left as it is). The handle that [`open_made_folder`] judged is the one handed over.
+fn give_made_folder(dir: RawFd, name: &CString, maker: u32, uid: u32) -> io::Result<()> {
+    if uid == maker {
+        return Ok(());
+    }
+    let made = open_made_folder(dir, name, maker)?;
     // SAFETY: the descriptor is open for the call; a group of `-1` leaves the group alone.
     check(unsafe { libc::fchown(made.as_raw_fd(), uid, libc::gid_t::MAX) }).map(|_| ())
 }
@@ -321,6 +327,15 @@ pub(super) fn open_dir(path: &Path, create: bool, owner: Option<(u32, u32)>, cal
 }
 
 // Operations relative to a directory ----------------------------------------------------------------------------------
+
+/// `mkdirat`, then [`open_made_folder`].
+#[allow(clippy::unnecessary_cast)] // `mode_t` is `u16` on macOS, `u32` on Linux
+pub(super) fn create_dir(dir: &File, name: &OsStr, mode: u32) -> io::Result<File> {
+    let cname = cstr(name)?;
+    // SAFETY: `cname` is a valid NUL-terminated string and `dir` an open directory.
+    check(unsafe { libc::mkdirat(dir.as_raw_fd(), cname.as_ptr(), mode as libc::mode_t) })?;
+    Ok(File::from(open_made_folder(dir.as_raw_fd(), &cname, caller())?))
+}
 
 /// What [`open_file`] asks of the system for one [`OpenFile`].
 struct Opening {

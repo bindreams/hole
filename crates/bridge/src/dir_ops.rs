@@ -16,6 +16,9 @@ mod access_list;
 
 /// The mode of a folder [`OwnedFile::open`] makes.
 const FOLDER_MODE: u32 = 0o755;
+/// What the folder is made with, so that it is closed to others until it is its owner's at [`FOLDER_MODE`], whatever
+/// the umask says.
+const MODE_WHILE_MADE: u32 = 0o700;
 
 /// The bytes of the file at `path`, read through a handle on its folder, and only if that folder's owner vouches for
 /// the file: a link at the name, or a second name of a file the owner did not make, is a [`util::dir::Refusal`].
@@ -40,7 +43,8 @@ impl OwnedFile {
     /// each folder with all that was found.
     ///
     /// Only when there is no cause is each missing folder made, from the top down: `owner`'s at mode 0755, and judged
-    /// like one that was there. After one with a cause, none is made. Nothing about a folder that exists is changed.
+    /// like one that was there. After one with a cause, none is made. Nothing about a folder that exists is changed,
+    /// one that appears at a missing folder's name before it is made included.
     pub fn open<const N: usize>(paths: [&Path; N], owner: (u32, u32)) -> io::Result<[OwnedFile; N]> {
         let mut split = Vec::with_capacity(N);
         for path in paths {
@@ -155,13 +159,31 @@ fn look(path: &Path, owner: u32) -> io::Result<Judged> {
     })
 }
 
-/// Makes the missing folder at `path`, `owner`'s at [`FOLDER_MODE`], or says what is wrong with it.
+/// Makes the folder at `path`, at [`MODE_WHILE_MADE`], in the folder above, which is there. `AlreadyExists` if the name
+/// is taken, by anything.
+fn make_closed(path: &Path) -> io::Result<Dir> {
+    let (above, name) = split_file_path(path)?;
+    Dir::open(above, false, None)?.create_dir(name, MODE_WHILE_MADE)
+}
+
+/// Makes the missing folder at `path`, `owner`'s at [`FOLDER_MODE`], or says what is wrong with it. What has taken the
+/// name by now is judged as [`judge`] finds it and not changed.
 fn make(path: &Path, owner: (u32, u32)) -> Result<Dir, Vec<Cause>> {
-    let made = Dir::open(path, true, None).and_then(|made| {
-        made.secure(Some(owner), Some(FOLDER_MODE))?;
-        Ok(made)
-    });
-    let made = made.map_err(|e| vec![Cause::NotMade(e.into())])?;
+    let made = loop {
+        match make_closed(path) {
+            Ok(made) => break made,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(vec![Cause::NotMade(e.into())]),
+        }
+        match judge(path, owner.0) {
+            Judged::Passed(found) => return Ok(found),
+            Judged::Refused(causes) => return Err(causes),
+            // Gone since the making found it there: another pass takes someone putting it back and removing it again.
+            Judged::Missing => {}
+        }
+    };
+    made.secure(Some(owner), Some(FOLDER_MODE))
+        .map_err(|e| vec![Cause::NotMade(e.into())])?;
     // What a volume makes of a new folder is its own: it is judged like any other.
     let causes = access_to(&made, owner.0)
         .map_err(|e| vec![Cause::Unreadable(e.into())])?
