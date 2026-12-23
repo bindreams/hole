@@ -396,6 +396,8 @@ const OUTSIDE: &str = "198.51.100.1";
 const CONNECTIONS: usize = 20;
 /// How `EMFILE` reads in the bridge's log.
 const OUT_OF_FILES: &str = "Too many open files";
+/// What the bridge logs once a Stop has taken the session down.
+const STOPPED: &str = "proxy stopped";
 
 /// Caps the bridge at the 256 open files launchd gives it. The hard limit too, so that the bridge cannot raise its own.
 fn limit_open_files(command: &mut Command) {
@@ -547,15 +549,6 @@ async fn run_macos_lost_server_route_e2e(dist: &Path) {
         () = out_of_files => panic!("the bridge ran out of files: its own connections to the server loop"),
         () = all_ended => {}
     }
-    let text = read_log(&log);
-    assert!(
-        !text.contains(OUT_OF_FILES),
-        "the bridge ran out of files: its own connections to the server loop"
-    );
-    assert!(
-        text.contains("Hole's own server"),
-        "no connection to the server was refused, so none arrived on the tunnel:\n{text}"
-    );
 
     let resp = harness.send(BridgeRequest::Status).await.expect("send Status");
     assert!(
@@ -566,6 +559,23 @@ async fn run_macos_lost_server_route_e2e(dist: &Path) {
     assert!(
         matches!(resp, BridgeResponse::Ack),
         "expected Ack from Stop, got {resp:?}"
+    );
+
+    // The bridge writes its log from a queue, in order: once the Stop's line is there, so is every earlier one.
+    let text = loop {
+        let text = read_log(&log);
+        if text.contains(STOPPED) {
+            break text;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    assert!(
+        !text.contains(OUT_OF_FILES),
+        "the bridge ran out of files: its own connections to the server loop"
+    );
+    assert!(
+        text.contains("Hole's own server"),
+        "no connection to the server was refused, so none arrived on the tunnel:\n{text}"
     );
 
     assert_eq!(split_routes_held(), None, "a split route is left after Stop");
