@@ -119,13 +119,7 @@ impl ProcessSource for ServiceProbe<'_> {
     type Process = std::os::windows::io::OwnedHandle;
 
     fn read(&mut self) -> io::Result<Reading> {
-        let (state, pid) = self.query()?;
-        let observed = observed_from_state(state).ok_or_else(|| {
-            io::Error::other(format!(
-                "the service reported state {state}, which is not one it can be stopped from"
-            ))
-        })?;
-        Ok(Reading { observed, pid })
+        read_service(self.service)
     }
 
     fn open(&mut self, pid: u32, basis: Basis) -> io::Result<Opened<Self::Process>> {
@@ -137,33 +131,40 @@ impl ProcessSource for ServiceProbe<'_> {
     }
 }
 
-impl ServiceProbe<'_> {
-    /// The service's state and process id, in one query. The id is 0 when
-    /// there is no process.
-    fn query(&self) -> io::Result<(u32, u32)> {
-        let mut status = MaybeUninit::<SERVICE_STATUS_PROCESS>::zeroed();
-        let mut needed = 0u32;
-        // SAFETY: the buffer is `status`'s own storage, of exactly its size.
-        let queried = unsafe {
-            QueryServiceStatusEx(
-                SC_HANDLE(self.service.raw_handle()),
-                SC_STATUS_PROCESS_INFO,
-                Some(std::slice::from_raw_parts_mut(
-                    status.as_mut_ptr().cast::<u8>(),
-                    std::mem::size_of::<SERVICE_STATUS_PROCESS>(),
-                )),
-                &mut needed,
-            )
-        };
-        queried.map_err(|e| {
-            ScmCallError {
-                call: ScmCall::QueryServiceStatusEx,
-                code: win32_code_of_hresult(e.code().0),
-            }
-            .into_io()
-        })?;
-        // SAFETY: the SCM filled the buffer, and a zeroed one is valid too.
-        let status = unsafe { status.assume_init() };
-        Ok((status.dwCurrentState.0, status.dwProcessId))
-    }
+/// The state of `service` and the id of its process, in one query. The id is 0 when there is no process. Needs
+/// `QUERY_STATUS`.
+pub(super) fn read_service(service: &Service) -> io::Result<Reading> {
+    let mut status = MaybeUninit::<SERVICE_STATUS_PROCESS>::zeroed();
+    let mut needed = 0u32;
+    // SAFETY: the buffer is `status`'s own storage, of exactly its size.
+    let queried = unsafe {
+        QueryServiceStatusEx(
+            SC_HANDLE(service.raw_handle()),
+            SC_STATUS_PROCESS_INFO,
+            Some(std::slice::from_raw_parts_mut(
+                status.as_mut_ptr().cast::<u8>(),
+                std::mem::size_of::<SERVICE_STATUS_PROCESS>(),
+            )),
+            &mut needed,
+        )
+    };
+    queried.map_err(|e| {
+        ScmCallError {
+            call: ScmCall::QueryServiceStatusEx,
+            code: win32_code_of_hresult(e.code().0),
+        }
+        .into_io()
+    })?;
+    // SAFETY: the SCM filled the buffer, and a zeroed one is valid too.
+    let status = unsafe { status.assume_init() };
+    let state = status.dwCurrentState.0;
+    let observed = observed_from_state(state).ok_or_else(|| {
+        io::Error::other(format!(
+            "the service reported state {state}, which is not one it can be stopped from"
+        ))
+    })?;
+    Ok(Reading {
+        observed,
+        pid: status.dwProcessId,
+    })
 }

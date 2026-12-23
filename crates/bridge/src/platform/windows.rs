@@ -17,8 +17,10 @@ use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use crate::disable_record::{DisabledBy, DisabledState};
 use crate::service_ctrl::{self, Control, ControlResult, StatusHandle};
 use crate::service_scm::call_error::{ScmCall, ServiceGone};
+use crate::service_scm::hold::Reading;
 use crate::service_scm::repair;
 use crate::service_scm::retire::{retire_over, Disposition};
+use crate::service_scm::Observed;
 use crate::service_start::{InstallStart, RepairStep};
 use crate::service_stop::{self, StopPhase, StopProgress};
 
@@ -28,6 +30,7 @@ pub use crate::service_scm::retire::Opening;
 pub use retire_session::{GoneSession, RetireSession};
 #[path = "windows/stop_session.rs"]
 mod stop_session;
+use stop_session::read_service;
 pub use stop_session::StopSession;
 #[path = "windows/start_type_lock.rs"]
 mod start_type_lock;
@@ -48,7 +51,7 @@ mod image_processes;
 #[path = "windows/leftovers.rs"]
 mod leftovers;
 #[cfg(test)]
-pub(crate) use image_processes::image_processes_tests::{hole_exe, listing_of};
+pub(crate) use image_processes::image_processes_tests::{hole_exe, listing_of, no_service_process};
 pub use image_processes::{
     end_processes_running, processes_running_image, EndFailure, EndProcessesError, EndReport, ProcessFailure,
     EXIT_LIMIT,
@@ -922,6 +925,17 @@ pub fn is_running() -> std::io::Result<bool> {
         .query_status()
         .map_err(|e| scm_failure(ScmCall::QueryServiceStatusEx, e))?;
     Ok(status.current_state == ServiceState::Running)
+}
+
+/// The service's state and the process the SCM names for it; stopped, with none, when the SCM has no entry for it.
+pub(crate) fn service_reading() -> std::io::Result<Reading> {
+    let Some(service) = open_for_query()? else {
+        return Ok(Reading {
+            observed: Observed::Stopped,
+            pid: 0,
+        });
+    };
+    read_service(&service)
 }
 
 /// The service opened to query its status, or `None` when the SCM has no entry for it.

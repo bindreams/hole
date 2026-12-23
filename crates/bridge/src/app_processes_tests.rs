@@ -1,9 +1,11 @@
-//! Real processes running real copies of this test binary, installed as Hole is on each platform.
+//! Real processes running real programs, installed (on Windows) or signed (on macOS) as Hole is.
 
 #![allow(clippy::disallowed_methods)] // attended test: spawns a copy of this binary
 
 use std::io;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
+use std::process::{Child, Command, Stdio};
 
 use cosca::identity::{Liveness, ProcessId};
 
@@ -22,14 +24,49 @@ fn install(folder: &Path) -> PathBuf {
 
 #[cfg(target_os = "macos")]
 fn install(folder: &Path) -> PathBuf {
-    let app = crate::cutover::app_dest::app_dest_tests::make_bundle(folder, "Hole.app", "com.hole.app");
-    copy_of_this_binary(&app.join("Contents/MacOS/hole"))
+    signed_copy(
+        &this_binary(),
+        &folder.join("Hole.app/Contents/MacOS/hole"),
+        "com.hole.app",
+    )
 }
 
 #[cfg(target_os = "macos")]
-fn copy_of_this_binary(to: &Path) -> PathBuf {
-    std::fs::copy(std::env::current_exe().expect("current_exe"), to).expect("copy the test binary");
+fn this_binary() -> PathBuf {
+    std::env::current_exe().expect("current_exe")
+}
+
+/// Copies `program` to `to` and signs the copy as `identifier`, with no certificate.
+#[cfg(target_os = "macos")]
+fn signed_copy(program: &Path, to: &Path, identifier: &str) -> PathBuf {
+    let folder = to.parent().expect("a file in a folder");
+    std::fs::create_dir_all(folder).expect("create the folder");
+    // Signed outside the bundle: `codesign` signs the whole bundle when given its executable.
+    let scratch = tempfile::tempdir().expect("create a scratch folder");
+    let unsigned = scratch.path().join("program");
+    std::fs::copy(program, &unsigned).expect("copy the program");
+    run(
+        "/usr/bin/codesign",
+        &["--force", "--sign", "-", "--identifier", identifier],
+        &[&unsigned],
+    );
+    std::fs::rename(&unsigned, to).expect("move the signed copy into place");
     to.to_owned()
+}
+
+/// Runs a macOS tool to its end, which must be a success.
+#[cfg(target_os = "macos")]
+fn run(tool: &str, options: &[&str], paths: &[&Path]) {
+    let output = Command::new(tool)
+        .args(options)
+        .args(paths)
+        .output()
+        .expect("run the tool");
+    assert!(
+        output.status.success(),
+        "{tool} {options:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 /// Programs under `folder` that a person could take for the Hole installed at `image`, and that are not.
@@ -39,12 +76,15 @@ fn lookalikes(folder: &Path, _image: &Path) -> Vec<PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
-fn lookalikes(folder: &Path, image: &Path) -> Vec<PathBuf> {
-    let foreign = crate::cutover::app_dest::app_dest_tests::make_bundle(folder, "Other.app", "com.example.other");
+fn lookalikes(folder: &Path, _image: &Path) -> Vec<PathBuf> {
     vec![
-        copy_of_this_binary(&foreign.join("Contents/MacOS/hole")),
-        copy_of_this_binary(&folder.join("hole")),
-        copy_of_this_binary(&image.with_file_name("hole-helper")),
+        signed_copy(
+            &this_binary(),
+            &folder.join("Other.app/Contents/MacOS/hole"),
+            "com.example.other",
+        ),
+        // The helper is the same binary as the app, with the same signature.
+        signed_copy(&this_binary(), &folder.join("com.hole.bridge"), "com.hole.app"),
     ]
 }
 
@@ -52,8 +92,9 @@ fn lookalikes(folder: &Path, image: &Path) -> Vec<PathBuf> {
 /// machine may run a Hole of its own, which an unelevated test cannot ask.
 #[cfg(target_os = "windows")]
 fn listed(image: &Path, pids: &[u32]) -> io::Result<Vec<cosca::Process>> {
-    use crate::platform::os::{listing_of, processes_running_image, ServiceSid, SERVICE_NAME};
-    processes_running_image(image, &ServiceSid::of(SERVICE_NAME), || listing_of(pids))
+    use crate::platform::os::{listing_of, no_service_process, processes_running_image, ServiceSid, SERVICE_NAME};
+    let service = ServiceSid::of(SERVICE_NAME);
+    processes_running_image(image, &service, || listing_of(pids), no_service_process)
 }
 
 #[cfg(target_os = "macos")]
@@ -115,7 +156,7 @@ fn another_program_of_the_same_name_is_not_listed() {
 #[skuld::test]
 fn the_calling_process_is_not_listed() {
     use crate::disable_record::{ProcessListEntry, Stamp};
-    use crate::platform::os::{listing_of, processes_running_image, ServiceSid, SERVICE_NAME};
+    use crate::platform::os::{listing_of, no_service_process, processes_running_image, ServiceSid, SERVICE_NAME};
 
     let image = std::env::current_exe().expect("current_exe");
     let mut other = EchoChild::spawn();
@@ -126,7 +167,8 @@ fn the_calling_process_is_not_listed() {
         name: "hole.exe".into(),
     });
 
-    let apps = processes_running_image(&image, &ServiceSid::of(SERVICE_NAME), || Ok(list.to_vec()))
+    let service = ServiceSid::of(SERVICE_NAME);
+    let apps = processes_running_image(&image, &service, || Ok(list.to_vec()), no_service_process)
         .expect("list the running apps");
 
     assert_eq!(ids(&apps), [other.identity()]);
@@ -158,7 +200,7 @@ fn the_calling_process_is_not_listed() {
     let mut other = EchoChild::spawn_from(&image);
     let report = dir.path().join("report");
 
-    let status = std::process::Command::new(&image)
+    let status = Command::new(&image)
         .env(REPORT_ENV, &report)
         .status()
         .expect("run the listing app");
@@ -172,58 +214,96 @@ fn the_calling_process_is_not_listed() {
         "precondition: the caller lists Hole's apps"
     );
     assert!(!apps.contains(caller), "the calling process is listed");
+    assert!(!apps.contains(&0), "the kernel is listed");
     assert!(other.release_and_wait().success());
 }
 
-/// Gatekeeper runs a downloaded app opened from its disk image from a folder under `/private/var/folders/`.
 #[cfg(target_os = "macos")]
 #[skuld::test(labels = [HOLE_PROCESSES], serial = HOLE_PROCESSES)]
-fn a_bundle_run_from_app_translocation_is_listed() {
+fn an_app_whose_bundle_was_deleted_is_listed() {
     let dir = tempfile::tempdir().unwrap();
-    let image = install(&dir.path().join("AppTranslocation/0000/d"));
-    let under = image.canonicalize().expect("canonicalize");
-    assert!(
-        under.starts_with("/private/var/folders/"),
-        "precondition: {} is not under the translocation root",
-        under.display()
-    );
-    let mut app = EchoChild::spawn_from(&image);
+    let mut app = EchoChild::spawn_from(&install(dir.path()));
+    std::fs::remove_dir_all(dir.path().join("Hole.app")).expect("delete the running app's bundle");
 
     let apps = super::running_apps().expect("list the running apps");
 
-    assert!(
-        ids(&apps).contains(&app.identity()),
-        "the translocated app is not listed"
+    assert!(ids(&apps).contains(&app.identity()), "the app is not listed");
+    assert!(app.release_and_wait().success());
+}
+
+/// The kernel no longer vouches for a program whose volume was detached by force, and the program runs on. `cat` reads its
+/// stdin, which this process holds open, and needs no more of its file.
+#[cfg(target_os = "macos")]
+#[skuld::test(labels = [HOLE_PROCESSES], serial = HOLE_PROCESSES)]
+fn a_program_with_no_valid_signature_fails_the_listing_only_under_hole_s_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let [contents, volume, image] = ["contents", "volume", "image.dmg"].map(|name| dir.path().join(name));
+    std::fs::create_dir(&volume).unwrap();
+    for name in ["hole", "program"] {
+        signed_copy(Path::new("/bin/cat"), &contents.join(name), "com.hole.app");
+    }
+    let hdiutil = "/usr/bin/hdiutil";
+    run(hdiutil, &["create", "-quiet", "-srcfolder"], &[&contents, &image]);
+    run(
+        hdiutil,
+        &["attach", "-quiet", "-nobrowse", "-readonly", "-mountpoint"],
+        &[&volume, &image],
     );
-    assert!(app.release_and_wait().success());
-}
+    let [mut hole, mut program] = ["hole", "program"].map(|name| {
+        Command::new(volume.join(name))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("run a program from the volume")
+    });
+    run(hdiutil, &["detach", "-quiet", "-force"], &[&volume]);
 
-#[cfg(target_os = "macos")]
-#[skuld::test(labels = [HOLE_PROCESSES], serial = HOLE_PROCESSES)]
-fn an_app_whose_bundle_cannot_be_read_is_an_error() {
-    let dir = tempfile::tempdir().unwrap();
-    let image = install(dir.path());
-    let mut app = EchoChild::spawn_from(&image);
-    std::fs::write(dir.path().join("Hole.app/Contents/Info.plist"), "not a property list").unwrap();
+    let with_hole = super::running_apps();
+    end(&mut hole);
+    let without_hole = super::running_apps();
+    let program_ran_on = program.try_wait().expect("ask for the program's exit").is_none();
+    end(&mut program);
 
-    let got = super::running_apps();
-
-    let error = got.expect_err("an app that could not be told was left out");
-    let told = format!("whether process {} runs Hole could not be told", app.pid());
+    assert!(program_ran_on, "precondition: the program outlives its volume");
+    let error = with_hole.expect_err("a program that could not be told was listed or left out");
+    let told = format!("whether process {} runs Hole could not be told", hole.id());
     assert!(error.to_string().starts_with(&told), "{error}");
-    assert!(app.release_and_wait().success());
+    without_hole.expect("a program of another name fails the listing");
 }
 
-/// Some other program on the machine may run a file that an update removed.
 #[cfg(target_os = "macos")]
-#[skuld::test(labels = [HOLE_PROCESSES], serial = HOLE_PROCESSES)]
-fn a_program_whose_file_was_removed_does_not_fail_the_listing() {
-    let dir = tempfile::tempdir().unwrap();
-    let program = copy_of_this_binary(&dir.path().join("program"));
-    let mut running = EchoChild::spawn_from(&program);
-    std::fs::remove_file(&program).expect("remove the running program's file");
+fn end(child: &mut Child) {
+    child.kill().expect("end the program");
+    child.wait().expect("wait for the program");
+}
 
-    super::running_apps().expect("a removed file fails the listing");
-
-    assert!(running.release_and_wait().success());
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn a_process_is_told_by_its_signature_and_the_name_it_was_started_by() {
+    type Answer = Result<&'static str, i32>;
+    let raw = |answer: Answer| match answer {
+        Ok(text) => Ok(text.as_bytes().to_vec()),
+        Err(code) => Err(io::Error::from_raw_os_error(code)),
+    };
+    let rows: [(Answer, Answer, Result<bool, i32>); 13] = [
+        (Ok("com.hole.app"), Ok("hole"), Ok(true)),
+        (Ok("com.hole.app"), Ok("renamed"), Ok(true)),
+        (Ok("com.hole.app"), Ok("com.hole.bridge"), Ok(false)),
+        (Ok("com.hole.app"), Err(libc::ESRCH), Ok(false)),
+        (Ok("com.hole.app"), Err(libc::EPERM), Err(libc::EPERM)),
+        (Ok("com.example.other"), Ok("hole"), Ok(false)),
+        (Err(libc::ESRCH), Ok("hole"), Ok(false)),
+        (Err(libc::ERANGE), Ok("hole"), Ok(false)),
+        // No signature that is valid: macOS 27.2 answers ENOENT, and XNU's published source also EINVAL.
+        (Err(libc::ENOENT), Ok("hole"), Err(libc::ENOENT)),
+        (Err(libc::EINVAL), Ok("hole"), Err(libc::EINVAL)),
+        (Err(libc::ENOENT), Ok("program"), Ok(false)),
+        (Err(libc::EINVAL), Ok("program"), Ok(false)),
+        (Err(libc::ENOENT), Err(libc::EPERM), Ok(false)),
+    ];
+    for (identity, name, expected) in rows {
+        let got = super::os::is_app(raw(identity), || raw(name));
+        let got = got.map_err(|error| error.raw_os_error().expect("an OS error"));
+        assert_eq!(got, expected, "signed as {identity:?}, started as {name:?}");
+    }
 }

@@ -13,7 +13,9 @@
 //! pass registered the service with its SID, so the token alone identifies it. An exiting process keeps its token (measured
 //! on Windows 11 26100).
 //!
-//! [`processes_running_image`] lists the same processes and ends none: an Exit waits for them.
+//! [`processes_running_image`] lists the same processes and ends none: an Exit waits for them. It also runs right after an
+//! update from a release that never set the service's SID, when the service's token has none until its next start, so it
+//! asks the service manager too.
 //!
 //! [`old_name`]: crate::cutover::os::windows::old_name
 
@@ -39,6 +41,8 @@ use super::service_sid::ServiceSid;
 use super::{LIVE_BINARY, SERVICE_NAME};
 use crate::disable_record::{creation_time_of, has_exited, ProcessListEntry, Stamp};
 use crate::service_scm::call_error::{ScmCall, ScmCallError};
+use crate::service_scm::hold::Reading;
+use crate::service_scm::ReportedPid;
 
 /// The failure limit on all the waits of one pass together.
 pub const EXIT_LIMIT: Duration = Duration::from_secs(30);
@@ -129,34 +133,87 @@ pub fn end_processes_running(image: &Path, limit: Duration) -> Result<EndReport,
 /// Opens each process `list` names `hole.exe` that runs `image`, or an image an update renamed aside from it, other
 /// than the calling one and those of `service`. An exiting namesake is among them: it has not gone, and may no longer say
 /// which file it ran. A leftover, or a process still there, that cannot be told fails the whole listing.
+///
+/// A process is `service`'s if its token has that SID, or if it is the process `service_reading` names or a child of it.
+/// The child of a service process that has exited is known by the SID alone.
 pub fn processes_running_image(
     image: &Path,
     service: &ServiceSid,
     list: impl FnOnce() -> io::Result<Vec<ProcessListEntry>>,
+    service_reading: impl FnOnce() -> io::Result<Reading>,
 ) -> io::Result<Vec<cosca::Process>> {
+    // Before the files are opened: whatever image a listed process runs is then in place already, or renamed aside.
+    let listed = list()?;
+    // After the list: a service that started before it is named now.
+    let named = NamedService::of(service_reading()?)?;
     let (files, failures) = image_files(image)?;
     if let Some(failure) = failures.into_iter().next() {
         return Err(io::Error::other(failure));
     }
     let mut running = Vec::new();
-    for stamp in namesakes(&list()?, &[Stamp::current()]) {
-        let looked = look(stamp, &files, service).map_err(|failure| {
+    for stamp in namesakes(&listed, &[Stamp::current()]) {
+        let failed = |failure| {
             io::Error::other(EndFailure::Process {
                 pid: stamp.pid,
                 failure,
             })
-        })?;
+        };
+        let looked = look(stamp, &files, service).map_err(failed)?;
         let handle = match looked {
             Looked::Settled(Found::NotRunning) => continue,
             Looked::Settled(Found::Service) => continue,
             Looked::Settled(Found::Exiting { process, .. }) => process,
             Looked::RunsImage(process) => process,
         };
+        if let Some(named) = &named {
+            if named.has(stamp, &handle).map_err(failed)? {
+                continue;
+            }
+        }
         // `handle` keeps the id from being given to another process while it is opened again.
         running.extend(cosca::Process::open_pid(stamp.pid).map_err(io::Error::other)?);
         drop(handle);
     }
     Ok(running)
+}
+
+/// The process the service manager names as the service's.
+struct NamedService {
+    process: Stamp,
+    /// How far the service manager's word for it goes.
+    trust: ReportedPid,
+}
+
+impl NamedService {
+    /// The process `reading` names, if it names one that is still there.
+    fn of(reading: Reading) -> io::Result<Option<Self>> {
+        let Some(pid) = reading.process_to_hold() else {
+            return Ok(None);
+        };
+        let trust = reading.observed.reported_pid();
+        Ok(Stamp::of_listed_process(pid)?.map(|process| Self { process, trust }))
+    }
+
+    /// Whether the process `stamp`, held open as `process`, is the service's process or a child of it. A failure if the
+    /// service manager may have named another program's process.
+    fn has(&self, stamp: Stamp, process: &OwnedHandle) -> Result<bool, ProcessFailure> {
+        let info = extended_basic_information(process).map_err(ProcessFailure::AskService)?;
+        if !self.is_or_started(stamp, info.BasicInfo.InheritedFromUniqueProcessId) {
+            return Ok(false);
+        }
+        if self.trust.is_a_claim_about_the_service() {
+            return Ok(true);
+        }
+        Err(ProcessFailure::AskService(io::Error::other(
+            "the service is starting or stopping, and the id reported for it may be another process's",
+        )))
+    }
+
+    /// Whether `stamp` is the named process, or its child by `parent`, the id of the process that started it. The id may
+    /// have passed to the named process since, which then started after `stamp`.
+    fn is_or_started(&self, stamp: Stamp, parent: usize) -> bool {
+        stamp == self.process || (parent == self.process.pid as usize && self.process.created <= stamp.created)
+    }
 }
 
 /// The processes in `listed` whose name starts with `hole.exe`, other than those in `seen`.
@@ -502,6 +559,13 @@ const IS_PROCESS_DELETING: u32 = 1 << 2;
 /// Whether the exit of `process`, opened with [`HOLD_ACCESS`], has begun. The flag is set before the process stops
 /// answering for its file, and stays set (measured on Windows 11 26100).
 fn exit_has_begun(process: &OwnedHandle) -> io::Result<bool> {
+    let info = extended_basic_information(process)?;
+    // SAFETY: the kernel wrote the flags, and every bit pattern is a `u32`.
+    Ok(unsafe { info.Anonymous.Flags } & IS_PROCESS_DELETING != 0)
+}
+
+/// What the kernel says of `process`, opened with [`HOLD_ACCESS`].
+fn extended_basic_information(process: &OwnedHandle) -> io::Result<PROCESS_EXTENDED_BASIC_INFORMATION> {
     let mut info = PROCESS_EXTENDED_BASIC_INFORMATION {
         Size: size_of::<PROCESS_EXTENDED_BASIC_INFORMATION>(),
         ..Default::default()
@@ -519,8 +583,7 @@ fn exit_has_begun(process: &OwnedHandle) -> io::Result<bool> {
     if status != STATUS_SUCCESS {
         return Err(query_failed(status));
     }
-    // SAFETY: the kernel wrote the flags, and every bit pattern is a `u32`.
-    Ok(unsafe { info.Anonymous.Flags } & IS_PROCESS_DELETING != 0)
+    Ok(info)
 }
 
 fn query_failed(status: NTSTATUS) -> io::Error {
