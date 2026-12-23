@@ -180,6 +180,57 @@ fn the_folders_below_a_refused_one_are_reported_with_it_when_they_are_there() {
     assert!(!daemons.exists(), "a folder was made");
 }
 
+/// A file, or a link, where a folder below a refused one belongs is an error of its own: the refusal is still what is
+/// reported, with the folders after it.
+#[skuld::test]
+fn an_error_below_a_refused_folder_does_not_take_the_refusals_place() {
+    for at_the_name in ["a file", "a link"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = library_with_mode(tmp.path(), 0o777);
+        let helpers = library.join("PrivilegedHelperTools");
+        match at_the_name {
+            "a file" => fs::write(&helpers, b"x").unwrap(),
+            _ => std::os::unix::fs::symlink(folder_with_mode(tmp.path(), 0o755), &helpers).unwrap(),
+        }
+        let daemons = library.join("LaunchDaemons");
+        fs::create_dir(&daemons).unwrap();
+        fs::set_permissions(&daemons, fs::Permissions::from_mode(0o775)).unwrap();
+
+        let refusal = refused(OwnedFile::open([&helpers.join(NAME), &daemons.join(NAME)], me()));
+
+        let expected = [unsafe_by_mode(&library, 0o777), unsafe_by_mode(&daemons, 0o775)];
+        assert_eq!(refusal, UnsafeFolders(expected.to_vec()), "{at_the_name}");
+        let command = format!("sudo chmod go-w '{}'", library.display());
+        assert!(refusal.instructions().contains(&command), "{at_the_name}: {refusal:?}");
+    }
+}
+
+/// What a link at a folder's own name leads to is not in the folder above that was checked.
+#[skuld::test]
+fn a_link_at_a_folders_name_is_refused_and_nothing_is_written_through_it() {
+    for target_is_there in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = library_with_mode(tmp.path(), 0o755);
+        let target = tmp.path().join("elsewhere");
+        if target_is_there {
+            fs::create_dir(&target).unwrap();
+        }
+        let folder = library.join("PrivilegedHelperTools");
+        std::os::unix::fs::symlink(&target, &folder).unwrap();
+
+        let err = write_in(&folder).expect_err("the link is refused");
+        assert_eq!(
+            util::dir::Refusal::from_error(&err),
+            Some(&util::dir::Refusal::Symlink),
+            "{target_is_there}: {err:?}"
+        );
+        match target_is_there {
+            true => assert!(names(&target).is_empty(), "{:?}", names(&target)),
+            false => assert!(!target.exists(), "a folder was made through the link"),
+        }
+    }
+}
+
 #[skuld::test]
 fn nothing_higher_than_the_folder_above_is_checked() {
     let tmp = tempfile::tempdir().unwrap();

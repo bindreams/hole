@@ -639,10 +639,10 @@ mod service_files {
 
     /// A link at the source's name, in `root`'s apps folder, to a file that is not the app's.
     fn linked_source(root: &Path) -> PathBuf {
-        let secret = root.join("secret");
-        fs::write(&secret, b"not the person's to read").unwrap();
         let apps = root.join("Applications");
         fs::create_dir_all(&apps).unwrap();
+        let secret = root.join("secret");
+        fs::write(&secret, b"not the person's to read").unwrap();
         let source = apps.join("hole");
         std::os::unix::fs::symlink(&secret, &source).unwrap();
         source

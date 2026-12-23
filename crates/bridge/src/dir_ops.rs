@@ -1,13 +1,13 @@
 //! Files root runs or reads, in folders only root may write, read, written and removed through a handle on their folder
 //! (`util::dir`): the helper, the helper an update stages and the launchd plist.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
-use util::dir::{Dir, ReadDir};
+use util::dir::{Dir, EntryKind, ReadDir, Refusal};
 
 use crate::unsafe_folders::{FolderAccess, UnsafeFolder, UnsafeFolders};
 
@@ -33,9 +33,10 @@ pub(crate) struct OwnedFile {
 
 impl OwnedFile {
     /// The names at `paths`, each in a folder only root and `owner` can change, directly below a folder that is so
-    /// too; nothing higher is checked. A missing folder is made so, at mode 0755, but none below a refused one.
-    /// Nothing about one that exists is changed. The error for folders someone else can change is an
-    /// [`UnsafeFolders`] naming every one, with every cause.
+    /// too; nothing higher is checked. A link at the name of the folder a file goes in is [`Refusal::Symlink`]: the
+    /// folder it leads to is not below the one checked. A missing folder is made so, at mode 0755, but none below a
+    /// refused one. Nothing about one that exists is changed. The error for folders someone else can change is an
+    /// [`UnsafeFolders`] naming each with every cause, and once one is found no later error takes its place.
     pub fn open<const N: usize>(paths: [&Path; N], owner: (u32, u32)) -> io::Result<[OwnedFile; N]> {
         let mut split = Vec::with_capacity(N);
         for path in paths {
@@ -43,27 +44,25 @@ impl OwnedFile {
         }
         let mut refused = Vec::new();
         // The folders above first: nothing is made before they have passed.
+        let mut above = BTreeMap::new();
         for path in split
             .iter()
             .filter_map(|(folder, _)| folder.parent())
             .collect::<BTreeSet<_>>()
         {
-            if let Some(folder) = folder_if_there(path)? {
-                refused.extend(refusal_of(&folder, path, owner.0)?);
+            if let Some(folder) = judged(folder_if_there(path), path, owner.0, &mut refused)? {
+                above.insert(path, folder);
             }
         }
         let mut files = Vec::with_capacity(N);
         for (path, name) in split {
-            let folder = if refused.iter().any(|above| path.parent() == Some(above.path.as_path())) {
-                // Looked at only to be named in the same refusal.
-                match folder_if_there(path)? {
-                    Some(folder) => folder,
-                    None => continue,
-                }
-            } else {
-                open_or_make_folder(path, owner)?
+            // Below a refused folder, looked at only to be named in the same refusal.
+            let make = !refused.iter().any(|found| path.parent() == Some(found.path.as_path()));
+            let parent = path.parent().and_then(|parent| above.get(parent));
+            let folder = folder_of_a_file(path, parent, make, owner);
+            let Some(folder) = judged(folder, path, owner.0, &mut refused)? else {
+                continue;
             };
-            refused.extend(refusal_of(&folder, path, owner.0)?);
             files.push(OwnedFile {
                 folder,
                 name: name.to_os_string(),
@@ -101,6 +100,49 @@ fn open_or_make_folder(path: &Path, owner: (u32, u32)) -> io::Result<Dir> {
     let made = Dir::open(path, true, None)?;
     made.secure(Some(owner), Some(FOLDER_MODE))?;
     Ok(made)
+}
+
+/// The folder a file goes in, at `path`: `None` if it is missing and `make` is false, and made if it is missing and
+/// `make` is true. A link at its name in `above` is [`Refusal::Symlink`], whoever made it: the walk would follow one
+/// that root or the folder's owner made. Once `above` has passed, only they can swap the name between look and open.
+fn folder_of_a_file(path: &Path, above: Option<&Dir>, make: bool, owner: (u32, u32)) -> io::Result<Option<Dir>> {
+    if let (Some(above), Some(name)) = (above, path.file_name()) {
+        match above.kind_of(name)? {
+            Some(EntryKind::Symlink) => return Err(Refusal::Symlink.into_io_error()),
+            None | Some(EntryKind::Directory | EntryKind::File | EntryKind::Other) => {}
+        }
+    }
+    if make {
+        open_or_make_folder(path, owner).map(Some)
+    } else {
+        folder_if_there(path)
+    }
+}
+
+/// The folder `found` at `path`, with what a refusal says of it added to `refused`. Once `refused` holds one, an error
+/// is only logged and the folder is `None`: the refusal is what the person acts on.
+fn judged(
+    found: io::Result<Option<Dir>>,
+    path: &Path,
+    owner: u32,
+    refused: &mut Vec<UnsafeFolder>,
+) -> io::Result<Option<Dir>> {
+    let looked = found.and_then(|folder| {
+        if let Some(folder) = &folder {
+            refused.extend(refusal_of(folder, path, owner)?);
+        }
+        Ok(folder)
+    });
+    match looked {
+        Err(e) if !refused.is_empty() => {
+            tracing::warn!(
+                error = &e as &dyn std::error::Error,
+                "could not look at a folder after refusing one"
+            );
+            Ok(None)
+        }
+        looked => looked,
+    }
 }
 
 /// What a refusal says of `folder`, at `path`: `None` if only root and `owner` can change it.

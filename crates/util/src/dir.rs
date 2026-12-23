@@ -113,7 +113,8 @@ impl Refusal {
         err.get_ref()?.downcast_ref()
     }
 
-    pub(crate) fn into_io_error(self) -> io::Error {
+    /// The error that carries this refusal, which [`Self::from_error`] finds again.
+    pub fn into_io_error(self) -> io::Error {
         io::Error::new(io::ErrorKind::InvalidData, self)
     }
 }

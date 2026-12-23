@@ -95,7 +95,8 @@ holds them, must be ones only root can change. They are the system's, so Hole ne
   below it; nothing above `/Library` is checked, and below a refused `/Library` no missing folder is made. Of each it reads
   three things through the folder's open handle: the owner, the mode, and the extended access list. An entry that allows anyone but root more than reading
   refuses the folder; a deny entry does not. An access list that cannot be read is an error. A missing folder is made,
-  root's at mode 0755.
+  root's at mode 0755. A link at the name of a folder below `/Library` that Hole writes in is refused, root's own too: the
+  folder it leads to is not below the checked one.
 - **Every cause in every folder is reported at once**, each with its command (`Cause::remedy`).
 - **A reinstall checks the folders and reads the new binary before it stops the installed bridge**
   (`open_install_target`), so a refusal of either leaves it running. The install then writes those bytes through the
