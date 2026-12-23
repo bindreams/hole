@@ -85,7 +85,7 @@ pub fn user_visible_plugin_names() -> impl Iterator<Item = &'static str> {
 }
 
 /// The user-visible plugin set, pre-joined with `", "` for use in the
-/// `UnsupportedPlugin` error message ("Bundled plugins: …"). Filtered to
+/// `PluginNameError::NotBundled` message ("Bundled plugins: …"). Filtered to
 /// [`user_visible_plugin_names`] — the message tells a user which plugins
 /// they may switch to, and `ex-ray` (an impl detail of `v2ray-plugin`) is
 /// not one of them.

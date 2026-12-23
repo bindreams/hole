@@ -46,6 +46,22 @@ pub enum ConfigError {
 /// use this instead of `{e}`.
 pub use util::parse_error::{describe_parse_error, parse_kind, ParseFailure};
 
+/// Why a server's plugin name is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum PluginNameError {
+    /// Does not repeat the input: a password can be mistyped into the plugin field, and one that fails the shape check
+    /// must not reach a dialog or a log.
+    #[error("plugin name must be a simple identifier (letters, digits, underscores, hyphens, periods)")]
+    Malformed,
+    /// The "bundled list" comes from [`crate::plugin::known_plugin_names_joined`], which lists only the user-visible
+    /// plugins of `crate::plugin::KNOWN_PLUGINS`, so it cannot drift from that table.
+    #[error(
+        "plugin \"{name}\" is not bundled with Hole. Bundled plugins: {}",
+        crate::plugin::known_plugin_names_joined()
+    )]
+    NotBundled { name: String },
+}
+
 // Types ===============================================================================================================
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -427,11 +443,25 @@ pub struct ValidationState {
 
 // Validation ==========================================================================================================
 
+/// Accepts the name of a plugin Hole ships.
+///
+/// The shape is checked first, so that a path such as `/usr/bin/evil` is not reported (and repeated) as an unknown
+/// plugin.
+pub fn check_plugin_name(name: &str) -> Result<(), PluginNameError> {
+    if !is_valid_plugin_name(name) {
+        return Err(PluginNameError::Malformed);
+    }
+    if !crate::plugin::is_known(name) {
+        return Err(PluginNameError::NotBundled { name: name.to_string() });
+    }
+    Ok(())
+}
+
 /// Check whether a plugin name is a simple identifier (not a path).
 ///
 /// Only allows ASCII alphanumerics, dots, underscores, and hyphens (`[a-zA-Z0-9._-]+`).
 /// Rejects path separators, null bytes, spaces, shell metacharacters, and empty strings.
-pub fn is_valid_plugin_name(name: &str) -> bool {
+fn is_valid_plugin_name(name: &str) -> bool {
     !name.is_empty()
         && !name.bytes().all(|b| b == b'.')
         && name
