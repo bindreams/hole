@@ -436,25 +436,21 @@ fn larger_than_the_default_send_buffer(behind: &Behind) {
         &["-s", "-p", icmp],
         &["-I", &alias, "-n", "-b", "-d"],
     ];
+    let _counters = CountersOfAFailure::from_now(&counters);
     rt.block_on(async {
         let seed = rand::random::<[u8; 32]>();
         let query = echo(behind.peer, 1, &seed.repeat(LARGE_PAYLOAD / 32));
-        let before = netstat_reports(&counters);
         // Stays `None` if the query is not read off the TUN.
         let wire_identifier = std::cell::Cell::new(None);
         // Judged as soon as `forward` returns: a failed send leaves the other arm waiting for a query that never left.
         let answered = async {
             match pinger.forward(&query).await {
                 Ok(IcmpAnswer::Reply { message }) => message,
-                answer => {
-                    let after = netstat_reports(&counters);
-                    panic!(
-                        "the peer's reply must answer the query, got {answer:?}\n\
-                         payload: {seed:02x?}, repeated; identifier on the wire, in hex: {:x?}\n\
-                         before the query:\n{before}after the answer:\n{after}",
-                        wire_identifier.get()
-                    )
-                }
+                answer => panic!(
+                    "the peer's reply must answer the query, got {answer:?}\n\
+                     payload: {seed:02x?}, repeated; identifier on the wire, in hex: {:x?}",
+                    wire_identifier.get()
+                ),
             }
         };
         let (message, ()) = tokio::join!(answered, async {
@@ -534,6 +530,33 @@ async fn read_sent_datagram(tun: &tun::AsyncDevice, query: &IcmpQuery) -> (Vec<u
 const TUN_MTU: u32 = 1500;
 
 // Evidence of a failure ===============================================================================================
+
+/// Prints what `netstat` says for each of its commands when a test fails, wherever it fails: as it was at first, and now.
+struct CountersOfAFailure<'a> {
+    commands: &'a [&'a [&'a str]],
+    before: String,
+}
+
+impl<'a> CountersOfAFailure<'a> {
+    fn from_now(commands: &'a [&'a [&'a str]]) -> Self {
+        Self {
+            commands,
+            before: netstat_reports(commands),
+        }
+    }
+}
+
+impl Drop for CountersOfAFailure<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!(
+                "counters before:\n{}counters at the failure:\n{}",
+                self.before,
+                netstat_reports(self.commands)
+            );
+        }
+    }
+}
 
 /// What `netstat` prints for each of `commands`, or why it printed nothing. Never panics, so it cannot replace the
 /// failure it documents. Empty on Windows.
@@ -977,7 +1000,7 @@ fn bypass_query_leaves_by_the_upstream_interface() {
     );
     let probe = rand::random::<[u8; 16]>();
     let counters: [&[&str]; 2] = [&["-s", "-p", "ip"], &["-s", "-p", "arp"]];
-    let before = netstat_reports(&counters);
+    let _counters = CountersOfAFailure::from_now(&counters);
     let sent = rt.block_on(async {
         pinger
             .send(&echo(OFF_BOX.into(), 1, &probe))
@@ -990,13 +1013,11 @@ fn bypass_query_leaves_by_the_upstream_interface() {
         let table = netstat_routes(false);
         let scoped = lookup_route(OFF_BOX.into(), Some(&gateway.interface_name));
         let unscoped = lookup_route(OFF_BOX.into(), None);
-        let after = netstat_reports(&counters);
         panic!(
             "the echo must be sent: {error:?}\n\
              {table}\n\
              lookup of {OFF_BOX} scoped to {}: {scoped:?}\n\
-             lookup of {OFF_BOX} unscoped: {unscoped:?}\n\
-             before the send:\n{before}after the failure:\n{after}",
+             lookup of {OFF_BOX} unscoped: {unscoped:?}",
             gateway.interface_name
         )
     });
