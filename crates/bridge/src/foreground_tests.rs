@@ -282,15 +282,11 @@ impl tun_engine::routing::CoverGuard for StubCover {
     }
 }
 
-fn test_socket_path(suffix: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("hole-fg-test-{}-{suffix}.sock", std::process::id()))
-}
-
 #[skuld::test]
 fn foreground_run_accepts_ipc_and_shuts_down() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
-        let path = test_socket_path("fg-ipc");
+        let path = crate::test_support::socket_path::test_socket_path("fg-ipc");
         let state_dir = tempfile::tempdir().unwrap().keep();
 
         // Cancelled by the shutdown signal in production.

@@ -2,6 +2,7 @@ use super::*;
 use crate::proxy::{Proxy, ProxyError, RunningProxy, TrafficTotals};
 use crate::proxy_manager::ProxyManager;
 use crate::socket::LocalStream;
+use crate::test_support::socket_path::test_socket_path;
 use bytes::Bytes;
 use hole_common::config::ServerEntry;
 use hole_common::protocol::{DiagnosticsResponse, MetricsResponse, ProxyConfig};
@@ -533,10 +534,6 @@ fn sample_config() -> ProxyConfig {
         local_port_http: 4074,
         diagnostic_plugin_tap: false,
     }
-}
-
-fn test_socket_path(suffix: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("hole-ipc-test-{}-{suffix}.sock", std::process::id()))
 }
 
 /// Test HTTP client that enforces the tower::Service `ready()` contract.
@@ -3375,34 +3372,46 @@ fn bind_status_query() {
 
 // Socket lifecycle tests ==============================================================================================
 
+/// The name stays, for the next bind to replace.
 #[skuld::test]
-fn socket_recreated_on_bind() {
-    rt().block_on(async {
-        let path = test_socket_path("recreate");
+async fn a_dropped_server_refuses_connections_and_its_path_can_be_bound_again() {
+    let path = test_socket_path("bound-again");
+    drop(IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap());
+    assert!(path.exists(), "the name was removed");
+    let refused = LocalStream::connect(&path).await.err().expect("nothing listens");
+    assert_eq!(refused.kind(), io::ErrorKind::ConnectionRefused, "{refused}");
 
-        // First bind
-        let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
-        assert!(path.exists(), "socket file should exist after bind");
-        drop(server); // Drop removes the file
-        assert!(!path.exists(), "socket file should be removed after drop");
-
-        // Second bind (recreates the socket)
-        let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
-        assert!(path.exists(), "socket file should exist after second bind");
-        drop(server);
-    });
+    let _server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
+    LocalStream::connect(&path).await.unwrap();
 }
 
+/// The server waits for a client when the stop comes, and the runtime has no blocking thread to give.
 #[skuld::test]
-fn socket_removed_on_drop() {
-    rt().block_on(async {
-        let path = test_socket_path("drop-cleanup");
-
+fn a_stopped_server_refuses_connections_while_the_blocking_threads_are_busy() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let path = test_socket_path("busy-threads");
         let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
-        assert!(path.exists(), "socket file should exist after bind");
+        let (release, held) = hold_blocking_thread();
+        held.await.unwrap();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let mut serve = Box::pin(server.run_until(async { stopped.await.unwrap() }, |_| {}));
+        assert!(poll_once(serve.as_mut()).is_pending());
 
-        drop(server);
-        assert!(!path.exists(), "socket file should be removed after drop");
+        stop.send(()).unwrap();
+        serve.await.unwrap();
+
+        // Not `LocalStream::connect`, which needs the held thread.
+        let refused = crate::socket::Address::new(&path)
+            .unwrap()
+            .connect()
+            .expect_err("the stopped server still listens");
+        assert_eq!(refused.kind(), io::ErrorKind::ConnectionRefused, "{refused}");
+        release.send(()).unwrap();
     });
 }
 
@@ -3870,6 +3879,17 @@ async fn post_attach(client: &mut TestClient) -> http::Response<hyper::body::Inc
 /// Polls `future` once. A future that is not done stays where it is.
 fn poll_once<F: std::future::Future>(future: std::pin::Pin<&mut F>) -> std::task::Poll<F::Output> {
     future.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+}
+
+/// Holds a blocking thread of the runtime until the sender fires or is dropped. The receiver fires once it is held.
+fn hold_blocking_thread() -> (std::sync::mpsc::Sender<()>, oneshot::Receiver<()>) {
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (entered_tx, entered) = oneshot::channel::<()>();
+    tokio::task::spawn_blocking(move || {
+        let _ = entered_tx.send(());
+        let _ = released.recv();
+    });
+    (release, entered)
 }
 
 #[skuld::test]
@@ -4373,7 +4393,10 @@ async fn a_stopping_server_leaves_the_socket_of_another_bridge() {
         .await
         .expect("the new bridge's socket is gone");
     drop(new);
-    assert!(LocalStream::connect(&path).await.is_err(), "its own socket is left");
+    assert!(
+        LocalStream::connect(&path).await.is_err(),
+        "its own socket still listens"
+    );
 }
 
 /// The stop comes while the payload is copied. The runtime's one blocking thread takes its work in order, so each step
@@ -4386,16 +4409,6 @@ fn a_shutdown_stops_the_proxy_first_and_ends_an_update_that_is_being_staged() {
         .build()
         .unwrap();
     rt.block_on(async {
-        // Holds the thread until the sender fires. The receiver fires once it is held.
-        let hold = || {
-            let (release, released) = std::sync::mpsc::channel::<()>();
-            let (entered_tx, entered) = oneshot::channel::<()>();
-            tokio::task::spawn_blocking(move || {
-                let _ = entered_tx.send(());
-                let _ = released.recv();
-            });
-            (release, entered)
-        };
         let path = test_socket_path("shutdown-ends-update");
         let state_dir = tempfile::tempdir().unwrap();
         let log_dir = tempfile::tempdir().unwrap();
@@ -4423,13 +4436,13 @@ fn a_shutdown_stops_the_proxy_first_and_ends_an_update_that_is_being_staged() {
         // What the request does on the thread before the claim comes ahead of the hold.
         let mut accepted = Box::pin(server.router.clone().oneshot(request));
         assert!(poll_once(accepted.as_mut()).is_pending());
-        let (release_copy, held) = hold();
+        let (release_copy, held) = hold_blocking_thread();
         held.await.unwrap();
         assert!(poll_once(accepted.as_mut()).is_pending());
         assert!(hole_common::update_marker::is_present(log_dir.path()), "claimed");
         // The update's own task runs until it needs the thread.
         tokio::task::yield_now().await;
-        let (release_rest, copied) = hold();
+        let (release_rest, copied) = hold_blocking_thread();
 
         shutdown.cancel();
         let phases = std::cell::RefCell::new(Vec::new());

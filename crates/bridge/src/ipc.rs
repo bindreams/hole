@@ -202,7 +202,7 @@ impl<P: Proxy, R: Routing> IpcState<P, R> {
 ///
 /// Stale socket files from previous runs are removed before binding.
 pub struct IpcServer {
-    socket: BoundSocket,
+    listener: LocalListener,
     router: axum::Router,
     /// The handlers' [`IpcState::lifecycle`].
     pub(crate) lifecycle: Lifecycle,
@@ -233,7 +233,6 @@ impl IpcServer {
         if let Err(e) = apply_socket_permissions(path) {
             warn!(error = &e as &dyn std::error::Error, "failed to set socket permissions");
         }
-        let socket = BoundSocket::new(listener, path);
 
         let state = Arc::new(IpcState::new(
             proxy,
@@ -245,7 +244,7 @@ impl IpcServer {
         let detached = state.detached.clone();
         let router = build_router(state, version);
         Ok(Self {
-            socket,
+            listener,
             router,
             lifecycle,
             detached,
@@ -268,7 +267,7 @@ impl IpcServer {
     /// Accept and handle one client connection, then return.
     /// Useful for testing.
     pub async fn run_once(self) -> std::io::Result<()> {
-        let stream = self.socket.listener.accept().await?;
+        let stream = self.listener.accept().await?;
         // Connection errors (client disconnect, shutdown) are non-fatal.
         let _ = serve_connection(TokioIo::new(stream), self.router.clone()).await;
         Ok(())
@@ -277,13 +276,13 @@ impl IpcServer {
     /// Accept exactly `n` client connections (in parallel), then return when
     /// all have finished. Test-only helper used by the cancellation tests
     /// that need multiple concurrent connections — using `run()` indefinitely
-    /// adds noticeable accept-poll churn on Windows (50 ms `spawn_blocking`
+    /// adds noticeable accept-poll churn on Windows (a 50 ms
     /// loop) which can starve other parallel tests on slow CI runners.
     #[cfg(test)]
     pub async fn run_n(self, n: usize) -> std::io::Result<()> {
         let mut tasks = tokio::task::JoinSet::new();
         for _ in 0..n {
-            let stream = self.socket.listener.accept().await?;
+            let stream = self.listener.accept().await?;
             let router = self.router.clone();
             tasks.spawn(async move {
                 let _ = serve_connection(TokioIo::new(stream), router).await;
@@ -294,8 +293,8 @@ impl IpcServer {
     }
 
     /// Accept connections, each handled in a task of its own, until `stop`
-    /// completes. Then, in this order: close the socket and remove its name, so
-    /// that a new client gets an error and not a wait; abort the connection
+    /// completes. Then, in this order: close the socket, so that a new client
+    /// gets an error and not a wait (its file stays); abort the connection
     /// tasks and wait for them to finish; wait for an accepted Disconnect,
     /// whose steps go to `on_phase`. On return only an update under way
     /// ([`DetachedWork::end_update`]) still holds this server's state (the
@@ -306,7 +305,7 @@ impl IpcServer {
         on_phase: impl FnMut(StopPhase),
     ) -> std::io::Result<()> {
         let Self {
-            socket,
+            listener,
             router,
             lifecycle: _,
             detached,
@@ -325,7 +324,7 @@ impl IpcServer {
             tokio::select! {
                 biased;
                 () = &mut stop => break,
-                accepted = socket.listener.accept() => match accepted {
+                accepted = listener.accept() => match accepted {
                     Ok(stream) => {
                         info!("IPC client connected");
                         let router = router.clone();
@@ -343,49 +342,11 @@ impl IpcServer {
             }
         }
         info!("IPC server stopping");
-        drop(socket);
+        drop(listener);
         drop(router);
         tasks.shutdown().await;
         detached.finish_disconnects(on_phase).await;
         Ok(())
-    }
-}
-
-/// A listening socket and its name. Dropped, it removes the name, if that is still its own, and closes.
-struct BoundSocket {
-    listener: LocalListener,
-    path: PathBuf,
-    /// The file the bind made. `None` if this process may not look at it; then it may not remove it either.
-    id: Option<util::dir::FileId>,
-}
-
-impl BoundSocket {
-    /// `listener` is bound to `path`, and its permissions are final.
-    fn new(listener: LocalListener, path: &Path) -> Self {
-        let id = crate::socket::id_of(path).unwrap_or_else(|e| {
-            warn!(
-                error = &e as &dyn std::error::Error,
-                "failed to identify the bound socket"
-            );
-            None
-        });
-        Self {
-            listener,
-            path: path.to_owned(),
-            id,
-        }
-    }
-}
-
-impl Drop for BoundSocket {
-    fn drop(&mut self) {
-        let Some(id) = self.id else { return };
-        if let Err(e) = crate::socket::remove_own(&self.path, id) {
-            warn!(
-                error = &e as &dyn std::error::Error,
-                "failed to remove the socket's name"
-            );
-        }
     }
 }
 

@@ -40,7 +40,8 @@ A path that fails before teardown, such as a failed bind, skips every phase betw
 
 The order of a stop is the same on every platform (`serve_until_shutdown`, {src}`crates/bridge/src/foreground.rs`):
 
-1. The socket is closed and its name removed, so a new client gets an error and does not wait.
+1. The socket is closed, so a new client gets an error and does not wait. Its file stays until the next bind replaces it or
+   an uninstall removes it.
 1. A Disconnect that the bridge accepted before the stop runs to its end (`DetachedWork`,
    {src}`crates/bridge/src/detached.rs`). Its phases are reported as it enters them. The stop's own teardown then finds no
    session, and the phases it enters again are not reported a second time.
