@@ -359,23 +359,21 @@ fn bad_values_are_rejected() {
     let mut unknown_plugin = server("e", "203.0.113.5");
     unknown_plugin.plugin = Some("kcptun".to_string());
 
-    let not_bundled = PluginNameError::NotBundled {
-        name: "kcptun".to_string(),
-    };
     let cases = [
         // The good entry ahead of the bad one is not added either.
         (
             SettingsChange::AddServers(vec![server("c", "203.0.113.3"), bad_plugin]),
-            Rejected::PluginName(PluginNameError::Malformed),
+            Rejected::MalformedPluginName,
         ),
         (
             SettingsChange::AddServers(vec![server("c", "203.0.113.3"), unknown_plugin]),
-            Rejected::PluginName(not_bundled),
+            Rejected::PluginNotBundled,
         ),
     ];
     for (change, expected) in cases {
         let mut settings = base();
         assert_eq!(change.clone().apply(&mut settings), Err(expected), "{change:?}");
+        assert!(!format!("{expected} {expected:?}").contains("kcptun"));
         assert_eq!(settings, base(), "{change:?}");
     }
 }

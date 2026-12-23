@@ -204,11 +204,26 @@ pub enum SettingsChange {
     SetDiagnosticPluginTap(bool),
 }
 
-/// Why the bridge refused a change.
-#[derive(Debug, Clone, PartialEq, Eq, Error)]
+/// Why the bridge refused a change. No variant holds the refused value: a password can be mistyped into the plugin
+/// field, and the bridge logs this error and sends it on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum Rejected {
-    #[error(transparent)]
-    PluginName(#[from] PluginNameError),
+    #[error("plugin name must be a simple identifier (letters, digits, underscores, hyphens, periods)")]
+    MalformedPluginName,
+    #[error(
+        "the plugin is not bundled with Hole. Bundled plugins: {}",
+        crate::plugin::known_plugin_names_joined()
+    )]
+    PluginNotBundled,
+}
+
+impl From<PluginNameError> for Rejected {
+    fn from(error: PluginNameError) -> Self {
+        match error {
+            PluginNameError::Malformed => Self::MalformedPluginName,
+            PluginNameError::NotBundled { name: _ } => Self::PluginNotBundled,
+        }
+    }
 }
 
 /// When a running session sees a change.
