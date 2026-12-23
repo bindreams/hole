@@ -1111,9 +1111,9 @@ fn to_import_failure_missing_field_becomes_unrecognized_format() {
 
 #[skuld::test]
 fn to_import_failure_unsupported_plugin_carries_name_and_list() {
-    let err = hole_common::import::ImportError::UnsupportedPlugin {
+    let err = hole_common::import::ImportError::Plugin(hole_common::config::PluginNameError::NotBundled {
         name: "kcptun".to_string(),
-    };
+    });
     let failure = to_import_failure(err);
     match failure {
         ImportFailure::UnsupportedPlugin { plugin, supported } => {

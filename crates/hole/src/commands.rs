@@ -3,7 +3,7 @@
 use crate::bridge_client::ClientError;
 use crate::state::AppState;
 use hole_bridge::filter::{decide_test, RuleSet, TestInput};
-use hole_common::config::{AppConfig, FilterAction, FilterRule, ServerEntry, ValidationState};
+use hole_common::config::{AppConfig, FilterAction, FilterRule, PluginNameError, ServerEntry, ValidationState};
 use hole_common::import;
 use hole_common::protocol::{
     BridgeRequest, BridgeResponse, ProxyConfig, ServerTestOutcome, LATENCY_VALIDATED_ON_CONNECT,
@@ -73,7 +73,7 @@ fn to_import_failure(err: import::ImportError) -> ImportFailure {
         import::ImportError::MissingField(name) => ImportFailure::UnrecognizedFormat {
             missing_field: name.to_string(),
         },
-        import::ImportError::UnsupportedPlugin { name } => ImportFailure::UnsupportedPlugin {
+        import::ImportError::Plugin(PluginNameError::NotBundled { name }) => ImportFailure::UnsupportedPlugin {
             plugin: name,
             // Only user-visible plugins — `ex-ray` is an impl detail of
             // `v2ray-plugin` and must not appear in the GUI's supported
@@ -82,6 +82,9 @@ fn to_import_failure(err: import::ImportError) -> ImportFailure {
                 .map(String::from)
                 .collect(),
         },
+        import::ImportError::Plugin(e @ PluginNameError::Malformed) => {
+            ImportFailure::InvalidValue { detail: e.to_string() }
+        }
         import::ImportError::InvalidValue(detail) => ImportFailure::InvalidValue { detail },
     }
 }

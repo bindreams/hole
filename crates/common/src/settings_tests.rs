@@ -1,5 +1,5 @@
 use super::*;
-use crate::config::Password;
+use crate::config::{AppConfig, Password};
 use crate::protocol::ServerTestOutcome;
 use std::slice::from_ref;
 
@@ -7,6 +7,10 @@ const SECRET_ADDR: &str = "vpn.secret.example";
 const SECRET_PW: &str = "hunter2-secret";
 
 // Fixtures ============================================================================================================
+
+fn port(port: u16) -> NonZeroU16 {
+    NonZeroU16::new(port).unwrap()
+}
 
 fn server(id: &str, address: &str) -> ServerEntry {
     ServerEntry {
@@ -46,8 +50,8 @@ fn base() -> SystemSettings {
     SystemSettings {
         servers: vec![server("a", "203.0.113.1"), server("b", "203.0.113.2")],
         selected_server: Some("a".to_string()),
-        local_port: 4073,
-        local_port_http: 4074,
+        local_port: port(4073),
+        local_port_http: port(4074),
         proxy_server_enabled: true,
         proxy_socks5: true,
         proxy_http: false,
@@ -144,8 +148,10 @@ fn rows() -> Vec<Row> {
         row(DeleteRule { id: rule_id("2") }, SwapFilters, |s| {
             s.filters = vec![stored("1", "one"), stored("3", "three")];
         }),
-        row(SetLocalPort(5000), NextConnect, |s| s.local_port = 5000),
-        row(SetLocalPortHttp(5001), NextConnect, |s| s.local_port_http = 5001),
+        row(SetLocalPort(port(5000)), NextConnect, |s| s.local_port = port(5000)),
+        row(SetLocalPortHttp(port(5001)), NextConnect, |s| {
+            s.local_port_http = port(5001)
+        }),
         row(SetProxyServerEnabled(false), NextConnect, |s| {
             s.proxy_server_enabled = false;
         }),
@@ -203,16 +209,22 @@ fn an_import_skips_a_server_already_listed() {
     let mut twice_in_the_import = other_password.clone();
     twice_in_the_import.id = "e".to_string();
     let taken_id = server("b", "203.0.113.9");
+    let mut other_port = server("f", "203.0.113.1");
+    other_port.server_port = 8389;
+    let mut other_method = server("g", "203.0.113.1");
+    other_method.method = "aes-128-gcm".to_string();
 
     let import = SettingsChange::AddServers(vec![
         listed_under_another_id,
         other_password.clone(),
         twice_in_the_import,
         taken_id,
+        other_port.clone(),
+        other_method.clone(),
     ]);
 
     let mut expected = base();
-    expected.servers.push(other_password);
+    expected.servers.extend([other_password, other_port, other_method]);
     assert_eq!(after(&[import], base()), expected);
 }
 
@@ -252,6 +264,40 @@ fn a_change_to_a_missing_id_changes_nothing() {
     for change in changes {
         assert_eq!(after(from_ref(&change), base()), base(), "{change:?}");
     }
+}
+
+#[skuld::test]
+fn a_rule_with_a_taken_id_is_not_added() {
+    let resent = SettingsChange::AddRule {
+        id: rule_id("2"),
+        rule: rule("other"),
+    };
+    assert_eq!(after(&[resent], base()), base());
+}
+
+#[skuld::test]
+fn the_defaults_are_those_of_app_config() {
+    let app = AppConfig::default();
+    let numbered = app.filters.into_iter().zip(1..).map(|(rule, n)| StoredRule {
+        id: rule_id(&n.to_string()),
+        rule,
+    });
+    assert_eq!(
+        SystemSettings::default(),
+        SystemSettings {
+            servers: app.servers,
+            selected_server: app.selected_server,
+            local_port: port(app.local_port),
+            local_port_http: port(app.local_port_http),
+            proxy_server_enabled: app.proxy_server_enabled,
+            proxy_socks5: app.proxy_socks5,
+            proxy_http: app.proxy_http,
+            filters: numbered.collect(),
+            dns: app.dns,
+            on_startup: app.on_startup,
+            diagnostic_plugin_tap: app.diagnostic_plugin_tap,
+        }
+    );
 }
 
 #[skuld::test]
@@ -296,6 +342,9 @@ fn delete_or_add_heals_the_selection() {
         (listed(None, &[]), add("a"), Some("a")),
         (listed(Some("b"), &["a", "b"]), add("c"), Some("b")),
         (listed(Some("gone"), &["a", "b"]), add("c"), Some("a")),
+        // Nothing is removed and nothing added, so the stale selection stays.
+        (listed(Some("gone"), &["a", "b"]), delete("missing"), Some("gone")),
+        (listed(Some("gone"), &["a", "b"]), add("a"), Some("gone")),
     ];
     for (before, change, expected) in cases {
         let settings = after(from_ref(&change), before);
@@ -307,20 +356,120 @@ fn delete_or_add_heals_the_selection() {
 fn bad_values_are_rejected() {
     let mut bad_plugin = server("d", "203.0.113.4");
     bad_plugin.plugin = Some("../x".to_string());
+    let mut unknown_plugin = server("e", "203.0.113.5");
+    unknown_plugin.plugin = Some("kcptun".to_string());
 
+    let not_bundled = PluginNameError::NotBundled {
+        name: "kcptun".to_string(),
+    };
     let cases = [
-        (SettingsChange::SetLocalPort(0), Rejected::PortZero),
-        (SettingsChange::SetLocalPortHttp(0), Rejected::PortZero),
         // The good entry ahead of the bad one is not added either.
         (
             SettingsChange::AddServers(vec![server("c", "203.0.113.3"), bad_plugin]),
-            Rejected::PluginName,
+            Rejected::PluginName(PluginNameError::Malformed),
+        ),
+        (
+            SettingsChange::AddServers(vec![server("c", "203.0.113.3"), unknown_plugin]),
+            Rejected::PluginName(not_bundled),
         ),
     ];
     for (change, expected) in cases {
         let mut settings = base();
         assert_eq!(change.clone().apply(&mut settings), Err(expected), "{change:?}");
         assert_eq!(settings, base(), "{change:?}");
+    }
+}
+
+#[skuld::test]
+fn port_zero_is_no_port() {
+    for json in [r#"{"set_local_port":0}"#, r#"{"set_local_port_http":0}"#] {
+        assert!(serde_json::from_str::<SettingsChange>(json).is_err(), "{json}");
+    }
+    for field in ["local_port", "local_port_http"] {
+        let mut json = serde_json::to_value(base()).unwrap();
+        json[field] = 0.into();
+        assert!(serde_json::from_value::<SystemSettings>(json).is_err(), "{field}");
+    }
+}
+
+/// What applying `change` to [`base`] logs, at debug and above.
+fn logged(change: SettingsChange) -> String {
+    let writer = garter::test_utils::WaitableWriter::new();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(writer.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::DEBUG)
+        .finish();
+    {
+        let _guard = garter::tracing_test::set_default_in_current_thread(subscriber);
+        change.apply(&mut base()).unwrap();
+    }
+    writer.snapshot()
+}
+
+#[skuld::test]
+fn a_discarded_change_is_logged_without_its_values() {
+    use SettingsChange::*;
+    let gone = || rule_id("gone");
+    let discarded = [
+        DeleteServer { id: "gone".to_string() },
+        SelectServer { id: "gone".to_string() },
+        AddRule {
+            id: rule_id("2"),
+            rule: rule("gone"),
+        },
+        SetRuleAddress {
+            id: gone(),
+            value: "gone".to_string(),
+        },
+        SetRuleMatching {
+            id: gone(),
+            value: MatchType::Subnet,
+        },
+        SetRuleAction {
+            id: gone(),
+            value: FilterAction::Block,
+        },
+        MoveRule {
+            id: gone(),
+            before: None,
+        },
+        MoveRule {
+            id: rule_id("1"),
+            before: Some(gone()),
+        },
+        DeleteRule { id: gone() },
+    ];
+    for change in discarded {
+        let log = logged(change.clone());
+        assert_eq!(log.lines().count(), 1, "{change:?}: {log}");
+        assert!(
+            log.contains("DEBUG") && log.contains("missing or taken"),
+            "{change:?}: {log}"
+        );
+        assert!(!log.contains("gone"), "{change:?}: {log}");
+    }
+
+    for Row { change, .. } in rows() {
+        if !matches!(change, AddServers(_)) {
+            assert_eq!(logged(change.clone()), "", "{change:?}");
+        }
+    }
+}
+
+#[skuld::test]
+fn an_import_logs_how_many_servers_it_added_and_skipped() {
+    let log = logged(SettingsChange::AddServers(vec![
+        server("c", SECRET_ADDR),
+        server("d", SECRET_ADDR),
+        server("a", "203.0.113.9"),
+    ]));
+
+    assert_eq!(log.lines().count(), 1, "{log}");
+    assert!(log.contains("DEBUG"), "{log}");
+    assert!(log.contains("added=1 skipped=2"), "{log}");
+    for value in [SECRET_ADDR, SECRET_PW, "server c"] {
+        assert!(!log.contains(value), "{log}");
     }
 }
 
@@ -349,6 +498,73 @@ fn a_view_carries_no_password() {
 }
 
 #[skuld::test]
+fn a_view_carries_every_value_but_the_password() {
+    let validation = ValidationState {
+        tested_at: time::macros::datetime!(2026-06-10 14:23:05 UTC),
+        outcome: ServerTestOutcome::Reachable { latency_ms: 5 },
+    };
+    let entry = ServerEntry {
+        server_port: 443,
+        method: "chacha20-ietf-poly1305".to_string(),
+        plugin: Some("galoshes".to_string()),
+        plugin_opts: Some("tls".to_string()),
+        validation: Some(validation.clone()),
+        ..server("a", "203.0.113.1")
+    };
+    // No setting here has its default.
+    let settings = SystemSettings {
+        servers: vec![entry],
+        selected_server: Some("a".to_string()),
+        local_port: port(5000),
+        local_port_http: port(5001),
+        proxy_server_enabled: false,
+        proxy_socks5: false,
+        proxy_http: true,
+        filters: vec![stored("1", "one")],
+        dns: DnsConfig {
+            enabled: false,
+            servers: vec!["9.9.9.9".parse().unwrap()],
+            protocol: DnsProtocol::Tls,
+            allow_insecure_bootstrap: true,
+        },
+        on_startup: StartupBehavior::AlwaysConnect,
+        diagnostic_plugin_tap: true,
+    };
+    let revision = Revision::fresh();
+
+    let expected = SystemSettings {
+        servers: vec![ServerView {
+            id: "a".to_string(),
+            name: "server a".to_string(),
+            server: ServerAddress::new("203.0.113.1"),
+            server_port: 443,
+            method: "chacha20-ietf-poly1305".to_string(),
+            has_password: true,
+            plugin: Some("galoshes".to_string()),
+            plugin_opts: Some("tls".to_string()),
+            validation: Some(validation),
+        }],
+        selected_server: Some("a".to_string()),
+        local_port: port(5000),
+        local_port_http: port(5001),
+        proxy_server_enabled: false,
+        proxy_socks5: false,
+        proxy_http: true,
+        filters: vec![stored("1", "one")],
+        dns: settings.dns.clone(),
+        on_startup: StartupBehavior::AlwaysConnect,
+        diagnostic_plugin_tap: true,
+    };
+    assert_eq!(
+        SettingsView::of(&revision, &settings),
+        SettingsView::Read {
+            revision,
+            settings: expected,
+        }
+    );
+}
+
+#[skuld::test]
 fn a_view_reads_back_as_sent() {
     let unreadable = SettingsView::unreadable();
     assert_eq!(
@@ -359,9 +575,33 @@ fn a_view_reads_back_as_sent() {
         let json = serde_json::to_string(&view).unwrap();
         assert_eq!(serde_json::from_str::<SettingsView>(&json).unwrap(), view, "{json}");
     }
+    let not_unreadable = serde_json::json!({ "unreadable": false, "revision": "unreadable" });
+    assert!(serde_json::from_value::<SettingsView>(not_unreadable).is_err());
 }
 
-/// Each of these is `Serialize`: without its own `Dump` impl, `dump!` renders the inner strings.
+#[skuld::test]
+fn a_change_reads_back_as_sent() {
+    for Row { change, .. } in rows() {
+        let json = serde_json::to_string(&change).unwrap();
+        assert_eq!(serde_json::from_str::<SettingsChange>(&json).unwrap(), change, "{json}");
+    }
+}
+
+#[skuld::test]
+fn revisions_of_different_states_differ() {
+    let states = [
+        Revision::fresh(),
+        Revision::fresh(),
+        Revision::absent(),
+        Revision::unreadable(),
+    ];
+    for (i, state) in states.iter().enumerate() {
+        assert!(!states[i + 1..].contains(state), "{state:?} in {states:?}");
+    }
+}
+
+/// `SystemSettings`, `SettingsChange` and `SettingsView` are `Serialize`: without their own `Dump` impls, `dump!`
+/// renders the inner strings.
 #[skuld::test]
 fn no_dump_or_debug_carries_the_address_or_password() {
     let settings = SystemSettings {

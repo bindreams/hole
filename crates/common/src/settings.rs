@@ -1,12 +1,13 @@
-//! The system-wide settings, and the one change at a time that a client asks the bridge to make to them.
+//! The system-wide settings, and the changes a client asks the bridge to make to them.
 
 use crate::config::{
-    is_valid_plugin_name, DnsConfig, DnsProtocol, FilterAction, FilterRule, MatchType, ServerAddress, ServerEntry,
-    StartupBehavior, ValidationState,
+    check_plugin_name, DnsConfig, DnsProtocol, FilterAction, FilterRule, MatchType, PluginNameError, ServerAddress,
+    ServerEntry, StartupBehavior, ValidationState,
 };
 use dump::{Dump, DumpValue};
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
+use std::num::NonZeroU16;
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -21,10 +22,10 @@ pub struct SystemSettings<S = ServerEntry> {
     /// The `id` of the server the tunnel connects to.
     pub selected_server: Option<String>,
     /// The SOCKS5 listener's port.
-    pub local_port: u16,
+    pub local_port: NonZeroU16,
     /// The HTTP CONNECT listener's port. Must differ from `local_port` when both listeners are on, which the start
     /// checks.
-    pub local_port_http: u16,
+    pub local_port_http: NonZeroU16,
     /// Master switch for both local listeners. Off, `proxy_socks5` and `proxy_http` keep their values and nothing
     /// listens.
     pub proxy_server_enabled: bool,
@@ -33,7 +34,7 @@ pub struct SystemSettings<S = ServerEntry> {
     pub filters: Vec<StoredRule>,
     pub dns: DnsConfig,
     pub on_startup: StartupBehavior,
-    /// Logs each connection's traffic through the plugin to `bridge.log`, at the cost of a loopback round-trip.
+    /// Logs each plugin TCP connection's byte counts and close kind to `bridge.log`, at the cost of a loopback hop.
     pub diagnostic_plugin_tap: bool,
 }
 
@@ -42,8 +43,8 @@ impl Default for SystemSettings {
         Self {
             servers: Vec::new(),
             selected_server: None,
-            local_port: 4073,
-            local_port_http: 4074,
+            local_port: const { NonZeroU16::new(4073).unwrap() },
+            local_port_http: const { NonZeroU16::new(4074).unwrap() },
             proxy_server_enabled: true,
             proxy_socks5: true,
             proxy_http: false,
@@ -77,9 +78,9 @@ impl SystemSettings {
     }
 }
 
-/// Destructured, so that a new field does not compile until someone decides whether it is a secret.
 impl<S: Dump> Dump for SystemSettings<S> {
     fn dump(&self) -> DumpValue {
+        // Destructured, so that a new field does not compile until someone decides whether it is a secret.
         let SystemSettings {
             servers,
             selected_server,
@@ -125,7 +126,8 @@ pub struct StoredRule {
     pub rule: FilterRule,
 }
 
-/// Names one written state of the settings. Two equal revisions mean the same settings; there is no order.
+/// Names a state of the settings file. There is no order. Equal revisions from `fresh` or `absent` mean the same
+/// settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Revision(String);
@@ -189,8 +191,8 @@ pub enum SettingsChange {
     DeleteRule {
         id: RuleId,
     },
-    SetLocalPort(u16),
-    SetLocalPortHttp(u16),
+    SetLocalPort(NonZeroU16),
+    SetLocalPortHttp(NonZeroU16),
     SetProxyServerEnabled(bool),
     SetProxySocks5(bool),
     SetProxyHttp(bool),
@@ -202,13 +204,11 @@ pub enum SettingsChange {
     SetDiagnosticPluginTap(bool),
 }
 
-/// Why the bridge refused a change. Neither message repeats the value: a password can be mistyped into any field.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+/// Why the bridge refused a change.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum Rejected {
-    #[error("a port must be between 1 and 65535")]
-    PortZero,
-    #[error("a plugin name must be a simple identifier (letters, digits, underscores, hyphens, periods)")]
-    PluginName,
+    #[error(transparent)]
+    PluginName(#[from] PluginNameError),
 }
 
 /// When a running session sees a change.
@@ -221,15 +221,17 @@ pub enum LiveEffect {
 }
 
 impl SettingsChange {
-    /// Applies this change and nothing else. A change that names an id no longer there does nothing and succeeds; a
-    /// rejected one leaves `s` as it was.
+    /// Applies this change. A change that names a missing or taken id does nothing and succeeds; a rejected one leaves
+    /// `s` as it was. One that adds or removes a server then selects the first listed, unless the selection already
+    /// names a listed one.
     pub fn apply(self, s: &mut SystemSettings) -> Result<(), Rejected> {
         match self {
             Self::AddServers(entries) => {
-                let bad_plugin = |e: &ServerEntry| e.plugin.as_deref().is_some_and(|p| !is_valid_plugin_name(p));
-                if entries.iter().any(bad_plugin) {
-                    return Err(Rejected::PluginName);
+                for name in entries.iter().filter_map(|e| e.plugin.as_deref()) {
+                    check_plugin_name(name)?;
                 }
+                let offered = entries.len();
+                let listed_before = s.servers.len();
                 for entry in entries {
                     let listed = s.servers.iter().any(|l| l.id == entry.id || is_same_server(l, &entry));
                     if !listed {
@@ -239,41 +241,61 @@ impl SettingsChange {
                         });
                     }
                 }
-                s.heal_selection();
+                let added = s.servers.len() - listed_before;
+                if added > 0 {
+                    s.heal_selection();
+                }
+                tracing::debug!(added, skipped = offered - added, "servers imported");
             }
             Self::DeleteServer { id } => {
+                let listed_before = s.servers.len();
                 s.servers.retain(|l| l.id != id);
-                s.heal_selection();
+                if s.servers.len() < listed_before {
+                    s.heal_selection();
+                } else {
+                    log_discarded();
+                }
             }
             Self::SelectServer { id } => {
                 if s.has_server(&id) {
                     s.selected_server = Some(id);
+                } else {
+                    log_discarded();
                 }
             }
             Self::AddRule { id, rule } => {
                 if s.rule_position(&id).is_none() {
                     s.filters.push(StoredRule { id, rule });
+                } else {
+                    log_discarded();
                 }
             }
-            Self::SetRuleAddress { id, value } => {
-                if let Some(rule) = s.rule_mut(&id) {
-                    rule.address = value;
+            Self::SetRuleAddress { id, value } => match s.rule_mut(&id) {
+                Some(rule) => rule.address = value,
+                None => log_discarded(),
+            },
+            Self::SetRuleMatching { id, value } => match s.rule_mut(&id) {
+                Some(rule) => rule.matching = value,
+                None => log_discarded(),
+            },
+            Self::SetRuleAction { id, value } => match s.rule_mut(&id) {
+                Some(rule) => rule.action = value,
+                None => log_discarded(),
+            },
+            Self::MoveRule { id, before } => {
+                if move_rule(s, &id, before.as_ref()).is_none() {
+                    log_discarded();
                 }
             }
-            Self::SetRuleMatching { id, value } => {
-                if let Some(rule) = s.rule_mut(&id) {
-                    rule.matching = value;
+            Self::DeleteRule { id } => {
+                let listed_before = s.filters.len();
+                s.filters.retain(|r| r.id != id);
+                if s.filters.len() == listed_before {
+                    log_discarded();
                 }
             }
-            Self::SetRuleAction { id, value } => {
-                if let Some(rule) = s.rule_mut(&id) {
-                    rule.action = value;
-                }
-            }
-            Self::MoveRule { id, before } => move_rule(s, &id, before.as_ref()),
-            Self::DeleteRule { id } => s.filters.retain(|r| r.id != id),
-            Self::SetLocalPort(port) => s.local_port = valid_port(port)?,
-            Self::SetLocalPortHttp(port) => s.local_port_http = valid_port(port)?,
+            Self::SetLocalPort(port) => s.local_port = port,
+            Self::SetLocalPortHttp(port) => s.local_port_http = port,
             Self::SetProxyServerEnabled(on) => s.proxy_server_enabled = on,
             Self::SetProxySocks5(on) => s.proxy_socks5 = on,
             Self::SetProxyHttp(on) => s.proxy_http = on,
@@ -317,28 +339,22 @@ fn is_same_server(a: &ServerEntry, b: &ServerEntry) -> bool {
     a.server == b.server && a.server_port == b.server_port && a.method == b.method && a.password == b.password
 }
 
-fn valid_port(port: u16) -> Result<u16, Rejected> {
-    if port == 0 {
-        return Err(Rejected::PortZero);
-    }
-    Ok(port)
+/// Without the change's values: a password can be mistyped into any field.
+fn log_discarded() {
+    tracing::debug!("settings change discarded: an id it names is missing or taken");
 }
 
-fn move_rule(s: &mut SystemSettings, id: &RuleId, before: Option<&RuleId>) {
-    if before == Some(id) {
-        return;
-    }
-    let Some(from) = s.rule_position(id) else { return };
+/// `None`, with nothing moved, when an id it names is missing.
+fn move_rule(s: &mut SystemSettings, id: &RuleId, before: Option<&RuleId>) -> Option<()> {
+    let from = s.rule_position(id)?;
     let to = match before {
-        Some(before) => match s.rule_position(before) {
-            Some(to) => to,
-            None => return,
-        },
+        Some(before) => s.rule_position(before)?,
         None => s.filters.len(),
     };
     let rule = s.filters.remove(from);
     // Removing the rule moved everything after it up by one.
     s.filters.insert(if from < to { to - 1 } else { to }, rule);
+    Some(())
 }
 
 impl Dump for SettingsChange {
