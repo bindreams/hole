@@ -666,8 +666,14 @@ fn capture_and_persist(
     lock: &CoverLock,
     owner: Option<(u32, u32)>,
 ) -> Result<(String, Option<String>), RoutingError> {
-    let main_snapshot = pfctl_stdout(pfctl(&["-sr"], None, FatalPhase::CoverEngage), "pfctl -sr")?;
-    let nat_snapshot = pfctl_stdout(pfctl(&["-sn"], None, FatalPhase::CoverEngage), "pfctl -sn")?;
+    let main_snapshot = pfctl_stdout(
+        whole_listing(|| pfctl(&["-sr"], None, FatalPhase::CoverEngage)),
+        "pfctl -sr",
+    )?;
+    let nat_snapshot = pfctl_stdout(
+        whole_listing(|| pfctl(&["-sn"], None, FatalPhase::CoverEngage)),
+        "pfctl -sn",
+    )?;
     persist_baseline(token, lock, owner, main_snapshot, nat_snapshot)
 }
 
@@ -862,7 +868,9 @@ pub fn lockdown_cover_presence(state_dir: &Path) -> crate::routing::CoverPresenc
 /// same file, where a `Recorded` presence paired with a record that vanished in between would skip `pfctl -X` for a
 /// cover it just confirmed.
 fn standing_evidence(state_dir: &Path) -> StandingEvidence {
-    let pf_label = pf_label_answer(pfctl(&["-s", "labels"], None, BestEffortPhase::RecoverCover));
+    let pf_label = pf_label_answer(whole_listing(|| {
+        pfctl(&["-s", "labels"], None, BestEffortPhase::RecoverCover)
+    }));
     fold_presence(pf_label, pf_record::read::<lockdown_state::LockdownPfState>(state_dir))
 }
 
@@ -1150,6 +1158,23 @@ impl CoverRulesetOps for RealCoverRulesetOps {
 
     fn drop_token(&mut self, token: &str) -> Result<(), RoutingError> {
         real_drop_token(token)
+    }
+}
+
+/// Runs a listing again for as long as pf answers `EBUSY` to it: another program replaced the rules between two of the
+/// listing's reads, so what was printed is cut off and a new listing starts from the new rules.
+fn whole_listing(
+    mut run: impl FnMut() -> Result<std::process::Output, RoutingError>,
+) -> Result<std::process::Output, RoutingError> {
+    loop {
+        let out = run()?;
+        let stale = String::from_utf8_lossy(&out.stderr)
+            .lines()
+            .any(|l| l.contains("DIOCGET") && l.ends_with("Resource busy"));
+        if !stale {
+            return Ok(out);
+        }
+        tracing::debug!("the pf rules changed while pfctl listed them; listing them again");
     }
 }
 

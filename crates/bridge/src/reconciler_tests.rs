@@ -344,6 +344,8 @@ fn a_start_over_an_empty_state_folder_releases_a_live_cover() {
 
         let recovered =
             tun_engine::routing::decide_cover_recovery(lockdown_state::load_intent(dir.path()), CoverPresence::Live);
+        assert!(recovered.record_intent_on);
+        lockdown_state::promote_unrecorded(&CoverLock::acquire(dir.path()), None).unwrap();
         crate::route_recovery::record_recovery_outcome(Ok(recovered), &proxy).await;
         reconcile_once(&proxy, &never_cancelled()).await;
 
@@ -351,8 +353,8 @@ fn a_start_over_an_empty_state_folder_releases_a_live_cover() {
         assert_eq!(state.release_all_calls.load(Ordering::SeqCst), 1);
         assert_eq!(pm.cover_presence(), CoverPresence::Absent, "the host must be open");
         assert!(
-            !pm.standing_cover_expected(),
-            "the next connect must not bring the block back"
+            pm.standing_cover_expected(),
+            "the block was evidence that Lockdown was on, and it stays on for the next connect"
         );
     });
 }

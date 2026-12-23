@@ -509,6 +509,29 @@ fn pfctl_stdout_errs_on_a_read_that_failed_with_exit_zero() {
     }
 }
 
+/// Another program replacing the rules during a listing cuts it off. That is no failure: the listing is made again until
+/// it is whole. Any other failed read is handed on after one run.
+#[skuld::test]
+fn a_listing_that_the_rules_changed_under_is_made_again() {
+    let busy = |ioctl: &str| exit_output(0, "cut off\n", &format!("{ALTQ_LINES}pfctl: {ioctl}: Resource busy\n"));
+    let mut runs = vec![
+        exit_output(0, "whole\n", ALTQ_LINES),
+        busy("DIOCGETADDRS"),
+        busy("DIOCGETRULE"),
+    ];
+    let out = whole_listing(|| Ok(runs.pop().expect("a whole listing is not made again")));
+    assert_eq!(pfctl_stdout(out, "pfctl -sr").unwrap(), "whole\n");
+    assert!(runs.is_empty());
+
+    let mut count = 0;
+    let out = whole_listing(|| {
+        count += 1;
+        Ok(exit_output(0, "", "pfctl: DIOCGETRULES: Invalid argument\n"))
+    });
+    assert!(pfctl_stdout(out, "pfctl -sr").is_err());
+    assert_eq!(count, 1);
+}
+
 // engage_pf_action (idempotent-enable decision) =======================================================================
 
 #[skuld::test]
