@@ -63,6 +63,18 @@ struct MockProxy {
     fail_stop: Arc<AtomicBool>,
     /// `RunningProxy::is_alive` reports a dead session.
     crashed: Arc<AtomicBool>,
+    /// The next `start` panics.
+    panic_next_start: AtomicBool,
+    /// If Some, every `RunningProxy::stop` is held on it.
+    held_stop: Option<Arc<HeldStop>>,
+}
+
+/// An awaited `RunningProxy::stop`, held by the test. A dropped `MockRunning` touches none of it.
+#[derive(Default)]
+struct HeldStop {
+    entered: tokio::sync::Notify,
+    gate: tokio::sync::Notify,
+    finished: AtomicBool,
 }
 
 impl MockProxy {
@@ -77,6 +89,8 @@ impl MockProxy {
             fail_message: "mock failure".to_string(),
             fail_stop: Arc::new(AtomicBool::new(false)),
             crashed: Arc::new(AtomicBool::new(false)),
+            panic_next_start: AtomicBool::new(false),
+            held_stop: None,
         }
     }
 
@@ -131,6 +145,7 @@ impl Proxy for MockProxy {
         if let Some(gate) = self.start_gate.as_ref() {
             gate.notified().await;
         }
+        assert!(!self.panic_next_start.swap(false, Ordering::SeqCst), "a mock panic");
         let call_index = self.start_calls.fetch_add(1, Ordering::SeqCst);
         let fails_this_call =
             self.fail_start.load(Ordering::SeqCst) || self.fail_from_call.is_some_and(|n| call_index >= n);
@@ -150,6 +165,7 @@ impl Proxy for MockProxy {
             traffic: Arc::clone(&self.traffic),
             fail_stop: Arc::clone(&self.fail_stop),
             crashed: Arc::clone(&self.crashed),
+            held_stop: self.held_stop.clone(),
         })
     }
 }
@@ -159,6 +175,7 @@ struct MockRunning {
     traffic: Arc<MockTraffic>,
     fail_stop: Arc<AtomicBool>,
     crashed: Arc<AtomicBool>,
+    held_stop: Option<Arc<HeldStop>>,
 }
 
 impl RunningProxy for MockRunning {
@@ -168,6 +185,11 @@ impl RunningProxy for MockRunning {
     async fn stop(mut self) -> Result<(), ProxyError> {
         if let Some(h) = self.handle.take() {
             h.abort();
+        }
+        if let Some(held) = &self.held_stop {
+            held.entered.notify_one();
+            held.gate.notified().await;
+            held.finished.store(true, Ordering::SeqCst);
         }
         if self.fail_stop.load(Ordering::SeqCst) {
             return Err(ProxyError::Runtime(crate::test_support::io_error_hiding(
@@ -218,6 +240,8 @@ struct MockRouting {
     /// The state dir of the cover lock `release_all_covers` was handed: the Unblock releases under the lock of its
     /// own state dir.
     released_under: Arc<std::sync::Mutex<Option<PathBuf>>>,
+    /// Set once a standing cover this routing installed is gone: its guard was released, or dropped while armed.
+    standing_cover_gone: Arc<AtomicBool>,
 }
 
 impl MockRouting {
@@ -230,6 +254,7 @@ impl MockRouting {
             fail_release: Arc::new(AtomicBool::new(false)),
             cover_presence: std::sync::Mutex::new(tun_engine::routing::CoverPresence::Absent),
             released_under: Arc::new(std::sync::Mutex::new(None)),
+            standing_cover_gone: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -249,6 +274,7 @@ impl MockRouting {
             fail_release: Arc::new(AtomicBool::new(false)),
             cover_presence: std::sync::Mutex::new(tun_engine::routing::CoverPresence::Absent),
             released_under: Arc::new(std::sync::Mutex::new(None)),
+            standing_cover_gone: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -261,6 +287,7 @@ impl MockRouting {
             fail_release: Arc::new(AtomicBool::new(false)),
             cover_presence: std::sync::Mutex::new(tun_engine::routing::CoverPresence::Absent),
             released_under: Arc::new(std::sync::Mutex::new(None)),
+            standing_cover_gone: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -344,7 +371,7 @@ impl Routing for MockRouting {
         _server_ip: IpAddr,
         _resolver_ip: Option<IpAddr>,
     ) -> Result<MockCover, RoutingError> {
-        Ok(MockCover)
+        Ok(MockCover { gone: None })
     }
 
     fn install_lockdown(
@@ -354,7 +381,9 @@ impl Routing for MockRouting {
         _tun: &TunIdentity,
         _app_ids: &[PathBuf],
     ) -> Result<MockCover, RoutingError> {
-        Ok(MockCover)
+        Ok(MockCover {
+            gone: Some(Arc::clone(&self.standing_cover_gone)),
+        })
     }
 
     fn lock_covers(&self) -> tun_engine::routing::failclosed::CoverLock {
@@ -383,14 +412,23 @@ impl Routing for MockRouting {
     }
 }
 
-struct MockCover;
+struct MockCover {
+    /// [`MockRouting::standing_cover_gone`], until the guard is disarmed.
+    gone: Option<Arc<AtomicBool>>,
+}
 
 impl Drop for MockCover {
-    fn drop(&mut self) {}
+    fn drop(&mut self) {
+        if let Some(gone) = &self.gone {
+            gone.store(true, Ordering::SeqCst);
+        }
+    }
 }
 
 impl tun_engine::routing::CoverGuard for MockCover {
-    fn disarm(self) {}
+    fn disarm(mut self) {
+        self.gone = None;
+    }
     fn release(self, _lock: &tun_engine::routing::failclosed::CoverLock) {}
     fn is_current(&self) -> bool {
         true
@@ -3886,7 +3924,7 @@ fn the_unblock_and_the_start_persist_run_under_the_cover_lock() {
 // Status probe placement ==============================================================================================
 
 /// `handle_status` must not reach cover presence through `pm.cover_presence()`
-/// while holding `state.proxy.lock()`. On macOS that probe forks
+/// under the proxy lock. On macOS that probe forks
 /// `pfctl -s labels`, and the GUI polls status periodically for the life of the
 /// app, so every poll would run a subprocess inside the same critical section
 /// `handle_start` and `stop_with` need.
@@ -3932,7 +3970,7 @@ async fn post_attach(client: &mut TestClient) -> http::Response<hyper::body::Inc
 }
 
 /// Polls `future` once. A future that is not done stays where it is.
-fn poll_once<F: std::future::Future>(future: std::pin::Pin<&mut F>) -> std::task::Poll<F::Output> {
+fn poll_once<F: std::future::Future + ?Sized>(future: std::pin::Pin<&mut F>) -> std::task::Poll<F::Output> {
     future.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
 }
 
@@ -4036,8 +4074,9 @@ fn an_update_during_exit_is_refused_and_claims_no_marker() {
 /// The start is admitted, then waits for the proxy lock; the Exit comes before it gets the lock.
 #[skuld::test]
 async fn a_start_that_waits_for_the_proxy_is_cancelled_by_an_exit() {
-    let state = ipc_state(mock_proxy());
-    let held = state.proxy.lock().await;
+    let proxy = mock_proxy();
+    let state = ipc_state(Arc::clone(&proxy));
+    let held = proxy.lock().await;
     let mut start = Box::pin(handle_start(
         axum::extract::State(Arc::clone(&state)),
         axum::http::HeaderMap::new(),
@@ -4052,14 +4091,15 @@ async fn a_start_that_waits_for_the_proxy_is_cancelled_by_an_exit() {
         panic!("the start outlived the Exit");
     };
     assert_eq!(error, StartError::Cancelled);
-    assert_eq!(state.proxy.lock().await.state(), ProxyState::Stopped);
+    assert_eq!(proxy.lock().await.state(), ProxyState::Stopped);
 }
 
 /// As [`a_start_that_waits_for_the_proxy_is_cancelled_by_an_exit`], for the start a reload makes.
 #[skuld::test]
 async fn a_reload_that_waits_for_the_proxy_is_cancelled_by_an_exit() {
-    let state = ipc_state(mock_proxy());
-    let held = state.proxy.lock().await;
+    let proxy = mock_proxy();
+    let state = ipc_state(Arc::clone(&proxy));
+    let held = proxy.lock().await;
     let mut reload = Box::pin(handle_reload(
         axum::extract::State(Arc::clone(&state)),
         Json(sample_config()),
@@ -4070,7 +4110,7 @@ async fn a_reload_that_waits_for_the_proxy_is_cancelled_by_an_exit() {
     drop(held);
 
     assert!(reload.await.is_err(), "the reload's start outlived the Exit");
-    assert_eq!(state.proxy.lock().await.state(), ProxyState::Stopped);
+    assert_eq!(proxy.lock().await.state(), ProxyState::Stopped);
 }
 
 #[skuld::test]
@@ -4078,7 +4118,8 @@ async fn a_disconnect_ends_a_running_start() {
     // The mock holds the start until its token is cancelled: nothing opens this gate.
     let gate = Arc::new(tokio::sync::Notify::new());
     let (entered_tx, entered_rx) = oneshot::channel();
-    let state = ipc_state(gated_proxy(gate, entered_tx));
+    let proxy = gated_proxy(gate, entered_tx);
+    let state = ipc_state(Arc::clone(&proxy));
     let other_start = state.lifecycle.admit_start().unwrap();
     let start = tokio::spawn(handle_start(
         axum::extract::State(Arc::clone(&state)),
@@ -4087,19 +4128,21 @@ async fn a_disconnect_ends_a_running_start() {
     ));
     entered_rx.await.expect("MockProxy::start never entered");
 
-    let mut stop = Box::pin(super::disconnect(Arc::clone(&state)));
+    let mut stop = Box::pin(super::handle_stop(axum::extract::State(Arc::clone(&state))));
     assert!(poll_once(stop.as_mut()).is_pending(), "the start holds the proxy lock");
-    // Asserted before anything is awaited: a start that is not cancelled never lets go of the lock.
+    // The Disconnect's own task runs until it needs the proxy.
+    tokio::task::yield_now().await;
+    // Asserted before the Disconnect is awaited: a start that is not cancelled never lets go of the lock.
     assert!(other_start.is_cancelled(), "the Disconnect cancelled no start");
 
-    stop.await.unwrap();
+    assert!(stop.await.is_ok());
     let Err(super::StartHandlerError::Failed(error)) = start.await.unwrap() else {
         panic!("the start outlived the Disconnect");
     };
     assert_eq!(error, StartError::Cancelled);
     let state_dir = state.routing.state_dir().to_path_buf();
     assert_eq!(target::load(&state_dir), Target::Off);
-    assert_eq!(state.proxy.lock().await.state(), ProxyState::Stopped);
+    assert_eq!(proxy.lock().await.state(), ProxyState::Stopped);
 }
 
 /// The client sends `/v1/stop` and closes its connection while a start still holds the proxy lock.
@@ -4139,10 +4182,11 @@ async fn a_disconnect_outlives_the_client_that_asked_for_it() {
 
     persist_gate.notify_one();
     assert!(start.await.unwrap().is_ok(), "the start was past its last cancel point");
-    state.detached.finish_disconnects(|_| {}).await;
+    state.detached.finish_proxy_work(|_| {}).await;
 
     assert_eq!(target::load(&dir), Target::Off);
-    assert_eq!(state.proxy.lock().await.state(), ProxyState::Stopped);
+    let proxy = state.proxy.run(|pm| async move { pm.state() });
+    assert_eq!(proxy.await.unwrap(), ProxyState::Stopped);
 }
 
 /// What a stopping server learns from a Disconnect: first that it waits for the proxy, then the teardown's own phases.
@@ -4154,33 +4198,36 @@ fn a_disconnect_says_which_phase_it_is_in() {
         .build()
         .unwrap();
     rt.block_on(async {
-        let state = ipc_state(mock_proxy());
+        let proxy = mock_proxy();
+        let state = ipc_state(Arc::clone(&proxy));
         // Saving the target needs the runtime's one blocking thread, and this holds it.
         let (release, released) = std::sync::mpsc::channel::<()>();
         let held = tokio::task::spawn_blocking(move || released.recv());
         let (end, ended) = oneshot::channel::<()>();
-        state.detached.spawn_disconnect(ended);
+        state.detached.spawn_proxy_work(ended);
         let phases = std::cell::RefCell::new(Vec::new());
         let mut finish = Box::pin(
             state
                 .detached
-                .finish_disconnects(|phase| phases.borrow_mut().push(phase)),
+                .finish_proxy_work(|phase| phases.borrow_mut().push(phase)),
         );
 
-        let start = state.proxy.lock().await;
-        let mut disconnect = Box::pin(super::disconnect(Arc::clone(&state)));
+        let start = proxy.lock().await;
+        let mut disconnect = Box::pin(super::handle_stop(axum::extract::State(Arc::clone(&state))));
         assert!(poll_once(disconnect.as_mut()).is_pending());
+        // The Disconnect's own task runs until it needs the proxy, and after the drop until it needs the thread.
+        tokio::task::yield_now().await;
         assert!(poll_once(finish.as_mut()).is_pending());
         assert_eq!(*phases.borrow(), [StopPhase::AcquireProxy]);
 
         drop(start);
-        assert!(poll_once(disconnect.as_mut()).is_pending());
+        tokio::task::yield_now().await;
         assert!(poll_once(finish.as_mut()).is_pending());
         assert_eq!(*phases.borrow(), [StopPhase::AcquireProxy, StopPhase::PersistTarget]);
 
         release.send(()).unwrap();
         held.await.unwrap().unwrap();
-        disconnect.await.unwrap();
+        assert!(disconnect.await.is_ok());
         end.send(()).unwrap();
         finish.await;
     });
@@ -4192,7 +4239,7 @@ async fn a_stopping_server_waits_for_an_accepted_disconnect() {
     let path = test_socket_path("detached-work");
     let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
     let (finish_tx, finish_rx) = oneshot::channel::<()>();
-    server.detached.spawn_disconnect(finish_rx);
+    server.detached.spawn_proxy_work(finish_rx);
 
     let mut run = Box::pin(server.run_until(std::future::ready(()), |_| {}));
     assert!(
@@ -4361,7 +4408,7 @@ async fn requests_that_follow_an_attach_never_run() {
     client.shutdown().await.unwrap();
     connection.run();
     assert_eq!(state.lifecycle.attachments(), 0);
-    state.detached.finish_disconnects(|_| {}).await;
+    state.detached.finish_proxy_work(|_| {}).await;
     connection.run();
 
     assert_ne!(target::load(&dir), Target::Off, "the Disconnect ran");
@@ -4664,7 +4711,7 @@ fn an_attach_during_exit_is_refused_with_the_process_that_refused() {
         assert_eq!(
             serde_json::from_slice::<Refused>(&body).unwrap(),
             Refused {
-                reason: Refusal::Exiting,
+                reason: hole_common::protocol::Refusal::Exiting,
                 bridge: cosca::identity::ProcessId::current().to_record().unwrap(),
             }
         );
@@ -4673,3 +4720,6 @@ fn an_attach_during_exit_is_refused_with_the_process_that_refused() {
         handle.await.unwrap().unwrap();
     });
 }
+
+#[path = "ipc_tests/ownership_tests.rs"]
+mod ownership_tests;

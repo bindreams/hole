@@ -225,17 +225,6 @@ impl Refusal {
     }
 }
 
-impl From<Refusal> for StartError {
-    fn from(refusal: Refusal) -> Self {
-        match refusal {
-            Refusal::Exiting => StartError::Exiting,
-            Refusal::Updating => StartError::Failed {
-                message: refusal.message().to_owned(),
-            },
-        }
-    }
-}
-
 /// The body of a 409 on `POST /v1/attach`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Refused {

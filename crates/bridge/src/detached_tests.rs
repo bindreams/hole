@@ -25,11 +25,11 @@ async fn a_stop_that_waits_reports_each_step_of_the_disconnect() {
 
     let work = DetachedWork::default();
     let (end, ended) = oneshot::channel::<()>();
-    let task = work.spawn_disconnect(ended);
+    let task = work.spawn_proxy_work(ended);
     let steps = work.disconnect();
     steps.enter(StopPhase::RestoreDns);
 
-    let mut finish = pin!(work.finish_disconnects(|phase| progress.enter(phase)));
+    let mut finish = pin!(work.finish_proxy_work(|phase| progress.enter(phase)));
     assert!(poll_once(finish.as_mut()).is_pending());
     assert_eq!(*reported.borrow(), [StopPhase::StopRequested, StopPhase::RestoreDns]);
 
@@ -53,10 +53,10 @@ async fn a_stop_names_work_whose_task_has_not_run() {
     let work = DetachedWork::default();
     let (end_disconnect, disconnect) = oneshot::channel::<()>();
     let (end_update, update) = oneshot::channel::<()>();
-    work.spawn_disconnect(disconnect);
+    work.spawn_proxy_work(disconnect);
     work.spawn_update(update);
 
-    let mut finish = pin!(work.finish_disconnects(|phase| reported.borrow_mut().push(phase)));
+    let mut finish = pin!(work.finish_proxy_work(|phase| reported.borrow_mut().push(phase)));
     assert!(poll_once(finish.as_mut()).is_pending());
     assert_eq!(*reported.borrow(), [StopPhase::AcquireProxy]);
     end_disconnect.send(()).unwrap();
@@ -72,6 +72,6 @@ async fn a_stop_names_work_whose_task_has_not_run() {
 #[skuld::test]
 async fn a_stop_with_nothing_to_wait_for_names_nothing() {
     let work = DetachedWork::default();
-    work.finish_disconnects(|phase| panic!("{phase:?}")).await;
+    work.finish_proxy_work(|phase| panic!("{phase:?}")).await;
     work.end_update(|phase| panic!("{phase:?}")).await;
 }

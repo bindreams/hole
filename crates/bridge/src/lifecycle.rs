@@ -1,5 +1,5 @@
-//! The one owner of what the bridge takes on: whether it is serving, exiting or ending, which starts are admitted, and
-//! which apps are attached.
+//! The one owner of what the bridge takes on: whether it is serving or exiting, which starts are admitted, and which apps
+//! are attached.
 //!
 //! One lock covers all of it, so a start, an attach, an update and an Exit are ordered: each comes wholly before or
 //! wholly after the others. It is a leaf lock, never held across an `.await`.
@@ -8,7 +8,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use cosca::identity::Liveness;
-use hole_common::protocol::Refusal;
+use hole_common::protocol::{Refusal, StartError};
 use hole_common::update_marker::{self, Marker};
 use tokio_util::sync::CancellationToken;
 use tracing::info;
@@ -21,8 +21,6 @@ pub enum BridgePhase {
     Serving,
     /// An Exit is tearing down. It may still fail, and then the bridge serves again.
     Exiting,
-    /// Final: the process is going.
-    Ending,
 }
 
 impl BridgePhase {
@@ -31,8 +29,24 @@ impl BridgePhase {
         match self {
             BridgePhase::Serving => true,
             BridgePhase::Exiting => false,
-            BridgePhase::Ending => false,
         }
+    }
+}
+
+/// The bridge takes on nothing new: an Exit is under way, or the process has been asked to stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("{}", Refusal::Exiting.message())]
+pub struct AdmissionError;
+
+impl From<AdmissionError> for Refusal {
+    fn from(_: AdmissionError) -> Self {
+        Refusal::Exiting
+    }
+}
+
+impl From<AdmissionError> for StartError {
+    fn from(_: AdmissionError) -> Self {
+        StartError::Exiting
     }
 }
 
@@ -58,21 +72,20 @@ struct State {
     cutover_launched: bool,
 }
 
-impl State {
-    fn admit(&self) -> Result<(), Refusal> {
-        if self.phase.admits_work() {
-            Ok(())
-        } else {
-            Err(Refusal::Exiting)
-        }
-    }
-}
-
 impl Inner {
     /// The state is whole at every step of every critical section, so a panic inside one (in a caller's closure) does
     /// not spoil it for the rest.
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The state, for a caller that takes on new work.
+    fn admit(&self) -> Result<MutexGuard<'_, State>, AdmissionError> {
+        let state = self.lock();
+        if self.root.is_cancelled() || !state.phase.admits_work() {
+            return Err(AdmissionError);
+        }
+        Ok(state)
     }
 
     fn cancel_starts(&self, state: &mut State) {
@@ -95,10 +108,8 @@ impl Lifecycle {
     }
 
     /// Admits one start and gives it the token it must obey. Cancelling that token touches no other start.
-    pub fn admit_start(&self) -> Result<CancellationToken, Refusal> {
-        let state = self.inner.lock();
-        state.admit()?;
-        Ok(state.starts.child_token())
+    pub fn admit_start(&self) -> Result<CancellationToken, AdmissionError> {
+        Ok(self.inner.admit()?.starts.child_token())
     }
 
     /// Cancels every start admitted so far. A start admitted after this is not affected.
@@ -107,10 +118,9 @@ impl Lifecycle {
     }
 
     /// Opens an attachment: an app that is running and wants the bridge to stay. It is open until it is dropped.
-    pub fn attach(&self) -> Result<Attachment, Refusal> {
+    pub fn attach(&self) -> Result<Attachment, AdmissionError> {
         let open = {
-            let mut state = self.inner.lock();
-            state.admit()?;
+            let mut state = self.inner.admit()?;
             state.attachments += 1;
             state.attachments
         };
@@ -126,9 +136,9 @@ impl Lifecycle {
     }
 
     /// Whether an update that has not launched its cutover goes on: refused once the process has been asked to stop.
-    pub fn update_may_go_on(&self) -> Result<(), Refusal> {
+    pub fn update_may_go_on(&self) -> Result<(), AdmissionError> {
         if self.inner.root.is_cancelled() {
-            return Err(Refusal::Exiting);
+            return Err(AdmissionError);
         }
         Ok(())
     }
@@ -138,10 +148,8 @@ impl Lifecycle {
     pub fn claim_update<E>(
         &self,
         claim: impl FnOnce() -> Result<CreateOutcome, E>,
-    ) -> Result<Result<CreateOutcome, E>, Refusal> {
-        let mut state = self.inner.lock();
-        self.update_may_go_on()?;
-        state.admit()?;
+    ) -> Result<Result<CreateOutcome, E>, AdmissionError> {
+        let mut state = self.inner.admit()?;
         let claimed = claim();
         if let Ok(CreateOutcome::Created) = claimed {
             state.cutover_launched = false;
@@ -152,10 +160,11 @@ impl Lifecycle {
     /// Runs `launch`, which starts the cutover of the update that holds the marker, unless an Exit or the process's
     /// stop has begun. No Exit begins while it runs: on Windows it replaces the marker with one that names the
     /// cutover's driver, and a read inside the replace may find none.
-    pub fn launch_cutover(&self, launch: impl FnOnce() -> std::io::Result<()>) -> Result<std::io::Result<()>, Refusal> {
-        let mut state = self.inner.lock();
-        self.update_may_go_on()?;
-        state.admit()?;
+    pub fn launch_cutover(
+        &self,
+        launch: impl FnOnce() -> std::io::Result<()>,
+    ) -> Result<std::io::Result<()>, AdmissionError> {
+        let mut state = self.inner.admit()?;
         let launched = launch();
         state.cutover_launched = launched.is_ok();
         Ok(launched)
@@ -168,11 +177,10 @@ impl Lifecycle {
     }
 
     /// Begins an Exit: cancels every admitted start and refuses new work until [`Self::abort_exit`]. Refused when
-    /// `updating` answers that an update is under way ([`update_is_live`]), or when the bridge is already going.
+    /// `updating` answers that an update is under way ([`update_is_live`]), or when the bridge takes on nothing new.
     /// `updating` runs under the lock.
     pub fn begin_exit(&self, updating: impl FnOnce() -> bool) -> Result<(), Refusal> {
-        let mut state = self.inner.lock();
-        state.admit()?;
+        let mut state = self.inner.admit()?;
         if updating() {
             return Err(Refusal::Updating);
         }
@@ -190,11 +198,7 @@ impl Lifecycle {
             BridgePhase::Exiting,
             "only an Exit under way can be aborted"
         );
-        state.phase = match state.phase {
-            BridgePhase::Serving => BridgePhase::Serving,
-            BridgePhase::Exiting => BridgePhase::Serving,
-            BridgePhase::Ending => BridgePhase::Ending,
-        };
+        state.phase = BridgePhase::Serving;
     }
 }
 

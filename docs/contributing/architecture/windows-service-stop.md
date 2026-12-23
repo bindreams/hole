@@ -19,7 +19,7 @@ identifies the step that is stuck.
 | Phase             | The work it announces                                                            |
 | ----------------- | -------------------------------------------------------------------------------- |
 | `StopRequested`   | The Stop (or Shutdown) control arrived                                           |
-| `AcquireProxy`    | Wait for the proxy-manager lock                                                  |
+| `AcquireProxy`    | Wait for the proxy: for the work that has it to end, and for its lock            |
 | `PersistTarget`   | Record the session event in the target file                                      |
 | `RestoreDns`      | Restore the operating system's DNS configuration                                 |
 | `TearDownSplits`  | Delete the split routes, while the TUN device is still open                      |
@@ -42,9 +42,11 @@ The order of a stop is the same on every platform (`serve_until_shutdown`, {src}
 
 1. The socket is closed, so a new client gets an error and does not wait. Its file stays until the next bind replaces it or
    an uninstall removes it.
-1. A Disconnect that the bridge accepted before the stop runs to its end (`DetachedWork`,
-   {src}`crates/bridge/src/detached.rs`). Its phases are reported as it enters them. The stop's own teardown then finds no
-   session, and the phases it enters again are not reported a second time.
+1. Every request that has the proxy, or waits for it, runs to its end (`DetachedWork`,
+   {src}`crates/bridge/src/detached.rs`). The stop has cancelled every start, so a start or a reload under way tears down
+   what it set up. All of that is one phase, `AcquireProxy`, whose wait hint covers a whole teardown. Only a Disconnect
+   reports its phases as it enters them; the stop's own teardown then finds no session, and the phases it enters again are
+   not reported a second time.
 1. The proxy is stopped, which puts the routes and DNS back.
 1. An update ends. It looks at the shutdown between its steps and before it launches its cutover. If a stop was asked for, it
    launches nothing and removes its staged files and its marker, so the stop waits only for the step the update is in. An

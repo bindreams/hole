@@ -20,11 +20,7 @@ fn lock_is_free(lifecycle: &Lifecycle) -> bool {
 
 #[skuld::test]
 fn bridge_phase_table() {
-    for (phase, admits) in [
-        (BridgePhase::Serving, true),
-        (BridgePhase::Exiting, false),
-        (BridgePhase::Ending, false),
-    ] {
+    for (phase, admits) in [(BridgePhase::Serving, true), (BridgePhase::Exiting, false)] {
         assert_eq!(phase.admits_work(), admits, "{phase:?}");
 
         let lifecycle = lifecycle();
@@ -62,8 +58,8 @@ fn a_start_admitted_before_an_exit_is_cancelled_and_one_after_it_is_refused() {
     });
 
     assert!(before.is_cancelled());
-    assert_eq!(during, Err(Refusal::Exiting));
-    assert_eq!(lifecycle.admit_start().err(), Some(Refusal::Exiting));
+    assert_eq!(during, Err(AdmissionError));
+    assert_eq!(lifecycle.admit_start().err(), Some(AdmissionError));
 }
 
 #[skuld::test]
@@ -103,7 +99,7 @@ fn the_process_root_cancels_every_start() {
 fn an_aborted_exit_admits_work_again() {
     let lifecycle = lifecycle();
     lifecycle.begin_exit(|| false).unwrap();
-    assert_eq!(lifecycle.attach().err(), Some(Refusal::Exiting));
+    assert_eq!(lifecycle.attach().err(), Some(AdmissionError));
 
     lifecycle.abort_exit();
 
@@ -183,13 +179,25 @@ fn an_exit_that_begins_first_refuses_the_update() {
         update.join().unwrap()
     });
 
-    assert_eq!(update, Err(Refusal::Exiting));
+    assert_eq!(update, Err(AdmissionError));
     assert!(!claimed.load(Ordering::SeqCst));
 }
 
 /// A claim of the marker that wins.
 fn created() -> Result<CreateOutcome, std::convert::Infallible> {
     Ok(CreateOutcome::Created)
+}
+
+/// From the process's stop on, nothing new is taken on.
+#[skuld::test]
+fn a_shutdown_refuses_a_start_an_attachment_and_an_exit() {
+    let root = CancellationToken::new();
+    let lifecycle = Lifecycle::new(root.clone());
+    root.cancel();
+
+    assert_eq!(lifecycle.admit_start().err(), Some(AdmissionError));
+    assert_eq!(lifecycle.attach().err(), Some(AdmissionError));
+    assert_eq!(lifecycle.begin_exit(|| false), Err(Refusal::Exiting));
 }
 
 /// From the shutdown on, no update is claimed and no cutover is launched.
@@ -202,9 +210,9 @@ fn a_shutdown_refuses_an_update_at_its_claim_and_at_its_launch() {
     root.cancel();
 
     let claim = lifecycle.claim_update::<std::io::Error>(|| panic!("claimed"));
-    assert_eq!(claim.unwrap_err(), Refusal::Exiting);
+    assert_eq!(claim.unwrap_err(), AdmissionError);
     let launch = lifecycle.launch_cutover(|| panic!("launched"));
-    assert_eq!(launch.unwrap_err(), Refusal::Exiting);
+    assert_eq!(launch.unwrap_err(), AdmissionError);
 }
 
 fn claim_marker(log_dir: &Path, driver: cosca::identity::ProcessIdRecord) {

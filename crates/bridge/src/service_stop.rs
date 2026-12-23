@@ -42,7 +42,7 @@ pub enum StopPhase {
     /// left whatever it was awaiting, shut the IPC server's connection tasks
     /// down, and probed the update marker. Reported from the control handler.
     StopRequested,
-    /// Wait for the proxy-manager lock.
+    /// Wait for the proxy: for the work that has it to end, and for its lock.
     AcquireProxy,
     /// Persist the session event to the target file.
     PersistTarget,
@@ -119,10 +119,10 @@ impl StopPhase {
             // A startup recovery step that shells out (`netsh`, `route`) can
             // hold the main task for seconds; so can joining connection tasks.
             StopPhase::StopRequested => Duration::from_secs(10),
-            // Normally immediate: the IPC connection tasks, which hold the lock
-            // for a request, are aborted and joined before this phase. The long
-            // hint is headroom for a holder that outlives them.
-            StopPhase::AcquireProxy => Duration::from_secs(30),
+            // The holder can be a start or a reload, which tears down all it
+            // set up before it ends: the phases from `PersistTarget` to
+            // `SettleCover`, none of them reported.
+            StopPhase::AcquireProxy => Duration::from_secs(150),
             StopPhase::PersistTarget => Duration::from_secs(10),
             // External-command DNS restore.
             StopPhase::RestoreDns => Duration::from_secs(20),

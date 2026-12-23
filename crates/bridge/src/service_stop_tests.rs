@@ -83,6 +83,17 @@ fn every_phase_carries_a_nonzero_wait_hint() {
     }
 }
 
+/// The holder of the proxy lock can be a start that tears down everything it set up, which reports no phase.
+#[skuld::test]
+fn the_wait_for_the_proxy_allows_for_a_whole_teardown() {
+    let teardown: std::time::Duration = StopPhase::ALL
+        .into_iter()
+        .filter(|phase| (StopPhase::PersistTarget..=StopPhase::SettleCover).contains(phase))
+        .map(StopPhase::wait_hint)
+        .sum();
+    assert!(StopPhase::AcquireProxy.wait_hint() >= teardown, "{teardown:?}");
+}
+
 #[skuld::test]
 fn enter_reports_each_phase_once_in_the_order_entered() {
     let log = Log::default();

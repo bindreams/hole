@@ -229,17 +229,6 @@ fn a_hello_is_one_line_that_names_the_process() {
     assert_eq!(serde_json::from_str::<Hello>(&line).unwrap(), hello);
 }
 
-#[skuld::test]
-fn a_refused_start_says_why() {
-    assert_eq!(StartError::from(Refusal::Exiting), StartError::Exiting);
-    assert_eq!(
-        StartError::from(Refusal::Updating),
-        StartError::Failed {
-            message: "Hole is updating".into()
-        }
-    );
-}
-
 /// Ensure old clients that still send `plugin_path` in JSON don't break deserialization.
 /// Guards against a future `deny_unknown_fields` accidentally breaking backward compatibility.
 #[skuld::test]
