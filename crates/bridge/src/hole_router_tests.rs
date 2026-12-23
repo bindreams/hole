@@ -25,7 +25,7 @@ use tun_engine::helpers::{BypassPinger, PingerError};
 use crate::dns::connector::DirectConnector;
 use crate::dns::forwarder::DnsForwarder;
 use crate::drop_sink::block_log::SUPPRESS_DURATION;
-use crate::drop_sink::LoggingDropSink;
+use crate::drop_sink::{FlowProto, LoggingDropSink};
 use crate::endpoint::{InterfaceEndpoint, LocalDnsEndpoint, Socks5Endpoint};
 use crate::filter::rules::RuleSet;
 use crate::test_support::log_capture::VecWriter;
@@ -51,7 +51,7 @@ fn bypass_upstream(bypass_v4: bool, bypass_v6: bool) -> BypassUpstream {
     }
 }
 
-/// The server every router here is connected to.
+/// The address of the server every router here is connected to.
 const OWN_SERVER: &str = "203.0.113.7";
 
 fn router_with(proxy_udp: bool, bypass_v6: bool) -> HoleRouter {
@@ -63,7 +63,7 @@ fn router_with_bypass(proxy_udp: bool, bypass: BypassUpstream) -> HoleRouter {
     let pinger = BypassPinger::new(bypass, CancellationToken::new());
     let bypass = InterfaceEndpoint::new(bypass);
     let drops = LoggingDropSink::new();
-    HoleRouter::new(proxy, bypass, pinger, drops, ip(OWN_SERVER), RuleSet::default())
+    HoleRouter::new(proxy, bypass, pinger, drops, v4(OWN_SERVER, 8388), RuleSet::default())
 }
 
 // Lifecycle smoke =====================================================================================================
@@ -199,7 +199,7 @@ fn router_with_local_dns(proxy_udp: bool, bypass_v6: bool) -> HoleRouter {
         pinger,
         drops,
         Some(local_dns),
-        ip(OWN_SERVER),
+        v4(OWN_SERVER, 8388),
         RuleSet::default(),
     )
 }
@@ -467,12 +467,12 @@ fn bypass_unreachable_warn_is_one_shot_per_family() {
     let (log, _guard) = capture(LevelFilter::WARN);
     let drops = LoggingDropSink::new();
 
-    drops.bypass_unreachable(Some(0), v6("2001:db8::1", 443), "tcp");
+    drops.bypass_unreachable(Some(0), v6("2001:db8::1", 443), FlowProto::Tcp);
     // A different (rule_index, dst), so BlockLog's per-flow dedup is not
     // what holds the second warn back — only the one-shot flag can be.
-    drops.bypass_unreachable(Some(1), v6("2001:db8::2", 443), "udp");
-    drops.bypass_unreachable(Some(2), v4("198.51.100.1", 443), "tcp");
-    drops.bypass_unreachable(Some(3), v4("198.51.100.2", 443), "udp");
+    drops.bypass_unreachable(Some(1), v6("2001:db8::2", 443), FlowProto::Udp);
+    drops.bypass_unreachable(Some(2), v4("198.51.100.1", 443), FlowProto::Tcp);
+    drops.bypass_unreachable(Some(3), v4("198.51.100.2", 443), FlowProto::Udp);
 
     let log = log.snapshot_string();
     for family in ["IPv4", "IPv6"] {
@@ -525,18 +525,18 @@ async fn logging_drop_sink_rate_limits_rule_block_logs() {
 
 #[skuld::test]
 async fn logging_drop_sink_rate_limits_own_server_logs_per_port() {
-    // A lost server route makes the plugin re-dial the same port without end. The paused clock keeps the repeats
-    // inside the window.
+    // A lost server route repeats the drop on one port without end. The paused clock keeps the repeats inside the
+    // window.
     tokio::time::pause();
     let (log, _guard) = capture(LevelFilter::WARN);
     let drops = LoggingDropSink::new();
 
     for _ in 0..8 {
-        drops.own_server(None, 8388, "tcp");
+        drops.own_server(None, 8388, FlowProto::Tcp);
     }
-    drops.own_server(None, 22, "tcp");
+    drops.own_server(None, 22, FlowProto::Tcp);
     tokio::time::advance(SUPPRESS_DURATION).await;
-    drops.own_server(None, 8388, "tcp");
+    drops.own_server(None, 8388, FlowProto::Tcp);
 
     let log = log.snapshot_string();
     assert_eq!(log.matches("port=8388").count(), 2, "one line per window:\n{log}");

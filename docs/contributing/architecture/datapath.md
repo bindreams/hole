@@ -51,16 +51,16 @@ HTTP `Host` header. UDP is never peeked and always matches on the address. It th
 of the flow to an endpoint or to a drop, and `resolve_icmp` maps it to the pinger or to a drop. They are the only places
 that do. Together they read top to bottom:
 
-| Flow                                                                           | Result                                     |
-| ------------------------------------------------------------------------------ | ------------------------------------------ |
-| UDP to port 53, and a `local_dns` endpoint is present                          | `LocalDnsEndpoint`, whatever the rules say |
-| `Proxy`, TCP or UDP, to the address of the server                              | drop: `OwnServer`                          |
-| `Proxy`, UDP, and the proxy endpoint cannot carry UDP                          | drop: `UdpDrop::ProxyUnavailable`          |
-| `Proxy`, an ICMP query                                                         | drop: `IcmpDrop::ProxyUnavailable`         |
-| `Proxy`                                                                        | `Socks5Endpoint`                           |
-| `Bypass`, and the bypass endpoint has no interface of the destination's family | drop: `BypassUnreachable`                  |
-| `Bypass`                                                                       | `InterfaceEndpoint`; for ICMP, the pinger  |
-| `Block`                                                                        | drop: `RuleBlock`                          |
+| Flow                                                                                                            | Result                                     |
+| --------------------------------------------------------------------------------------------------------------- | ------------------------------------------ |
+| UDP to port 53, and a `local_dns` endpoint is present, unless the flow is to the address and port of the server | `LocalDnsEndpoint`, whatever the rules say |
+| `Proxy`, TCP or UDP, to the address of the server                                                               | drop: `OwnServer`                          |
+| `Proxy`, UDP, and the proxy endpoint cannot carry UDP                                                           | drop: `UdpDrop::ProxyUnavailable`          |
+| `Proxy`, an ICMP query                                                                                          | drop: `IcmpDrop::ProxyUnavailable`         |
+| `Proxy`                                                                                                         | `Socks5Endpoint`                           |
+| `Bypass`, and the bypass endpoint has no interface of the destination's family                                  | drop: `BypassUnreachable`                  |
+| `Bypass`                                                                                                        | `InterfaceEndpoint`; for ICMP, the pinger  |
+| `Block`                                                                                                         | drop: `RuleBlock`                          |
 
 A drop is not a dispatch: the resolve returns a drop reason in place of an endpoint, and the router closes the
 flow itself. The reasons are one enum per protocol, `TcpDrop`, `UdpDrop` and `IcmpDrop`
@@ -80,9 +80,13 @@ until the bridge runs out of file descriptors.
 `HoleRouter` therefore drops a TCP or UDP flow to the address of the server that resolves to `Proxy`, on any port. A TCP
 connection is accepted and then closed. An IPv4-mapped IPv6 address counts as the IPv4 address it holds. `Bypass` and
 `Block` rules apply to the address as to any other, since a bypass socket is bound to the real interface and does not
-enter the tunnel. UDP port 53 goes to `local_dns` first.
+enter the tunnel.
 
-The guard ends the loop and does not bring the route back: the server stays unreachable for new connections until the
+A UDP flow to port 53 of the address goes to `local_dns` when the server listens on another port, because it is an
+application's DNS query. When the server itself listens on port 53, the flow is Hole's own connection. The rules above then
+apply to it, and `local_dns` does not take it: the forwarder would send it back through the proxy.
+
+The drop does not bring the route back: the server stays unreachable for new connections until the
 next connect ([#1506](https://github.com/bindreams/hole/issues/1506)). The log line for the drop holds the port and not
 the address.
 

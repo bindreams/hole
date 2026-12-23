@@ -7,7 +7,7 @@ use std::net::{IpAddr, SocketAddr};
 
 use tun_engine::Refusal;
 
-use crate::drop_sink::DropSink;
+use crate::drop_sink::{DropSink, FlowProto};
 
 /// Why a TCP flow was dropped.
 #[derive(Debug, Clone, Copy)]
@@ -26,9 +26,9 @@ impl TcpDrop {
         match self {
             TcpDrop::RuleBlock { rule_index } => drops.rule_block_tcp(rule_index, dst, domain),
             TcpDrop::BypassUnreachable { rule_index } => {
-                drops.bypass_unreachable(rule_index, dst, "tcp");
+                drops.bypass_unreachable(rule_index, dst, FlowProto::Tcp);
             }
-            TcpDrop::OwnServer { rule_index } => drops.own_server(rule_index, dst.port(), "tcp"),
+            TcpDrop::OwnServer { rule_index } => drops.own_server(rule_index, dst.port(), FlowProto::Tcp),
         }
     }
 }
@@ -54,9 +54,9 @@ impl UdpDrop {
             UdpDrop::RuleBlock { rule_index } => drops.rule_block_udp(rule_index, dst),
             UdpDrop::ProxyUnavailable { rule_index } => drops.udp_proxy_unavailable(rule_index, dst, plugin),
             UdpDrop::BypassUnreachable { rule_index } => {
-                drops.bypass_unreachable(rule_index, dst, "udp");
+                drops.bypass_unreachable(rule_index, dst, FlowProto::Udp);
             }
-            UdpDrop::OwnServer { rule_index } => drops.own_server(rule_index, dst.port(), "udp"),
+            UdpDrop::OwnServer { rule_index } => drops.own_server(rule_index, dst.port(), FlowProto::Udp),
         }
     }
 }

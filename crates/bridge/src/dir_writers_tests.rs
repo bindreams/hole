@@ -1257,6 +1257,10 @@ const BY_PATH_ALLOWED: &[(&str, &str)] = &[
     ("crates/bridge/src/bin/test_plugin.rs", "a test binary"),
     ("crates/bridge/src/bin/test_service.rs", "a test binary"),
     (
+        "crates/bridge/src/test_support/bridge_log.rs",
+        "test support: reads the log of a process the test started",
+    ),
+    (
         "crates/bridge/src/test_support/dist_harness.rs",
         "test support: reads the log of a process the test started",
     ),

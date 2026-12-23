@@ -1,5 +1,4 @@
-//! macOS-only privileged tests of a real Full-mode session: what the start installs, and what a lost server route does
-//! to it.
+//! macOS-only privileged smoke test for a real Full-mode start.
 //!
 //! Every other Full-mode e2e in this crate (`proxy_manager_e2e_tests.rs`'s
 //! `mod tun`, `proxy_manager_live_tun_permit_e2e_tests.rs`) is driven through
@@ -8,7 +7,7 @@
 //! Full-mode start, do the OS's own interface list, routing table, and resolver configuration
 //! show what Hole claims to have done?
 //!
-//! Every fact that smoke test asserts is read from the OS — `ifconfig -l`,
+//! Every fact this test asserts is read from the OS — `ifconfig -l`,
 //! `netstat -rn -f inet`, `scutil --dns` — never from a `BridgeResponse`
 //! field. `BridgeResponse::Status` exposes no TUN device name/alias/interface
 //! (checked exhaustively against `hole_common::protocol::BridgeResponse`),
@@ -33,10 +32,11 @@
 //! routes as held, and a route it cannot read as held too, which makes that failure a defect at once
 //! and never a wait.
 //!
-//! The smoke test uses `DnsConfig::default()` (real Cloudflare resolvers, DoH) rather than a
-//! synthetic/unreachable address: the bridge's own start-time forwarder self-test
-//! (`docs/contributing/architecture/dns-forwarder.md`) would fail Start outright against a resolver
-//! nothing can actually answer through the tunnel. Using the default also sidesteps the macOS IPv6-assignment-fatality question —
+//! `DnsConfig::default()` (real Cloudflare resolvers, DoH) is used rather
+//! than a synthetic/unreachable address: the bridge's own start-time
+//! forwarder self-test (`docs/contributing/architecture/dns-forwarder.md`) would fail Start outright
+//! against a resolver nothing can actually answer through the tunnel. Using
+//! the default also sidesteps the macOS IPv6-assignment-fatality question —
 //! IPv6 assignment is warn-only there, so this test does not need it to
 //! succeed to pass; the assignment attempt itself still runs as a side
 //! effect of the device build inside `Start` (`Device::build` assigns
@@ -52,22 +52,18 @@
 //! Runs on the elevated `tun` lane only (`SKULD_LABELS=tun`) — NOT
 //! `#[ignore]`d, fails loud unelevated.
 //!
-//! COUPLED NAME: each test's name carries the literal substrings `e2e_` and
+//! COUPLED NAME: this test's name carries the literal substrings `e2e_` and
 //! `full_tunnel`, which `.config/nextest.toml`'s `global_net_state` filter's
-//! `test(/^e2e_.*full_tunnel/)` anchor matches.
+//! `test(/^e2e_.*full_tunnel/)` anchor already matches — no separate filter
+//! entry was needed, only the documentation list update alongside this file.
 
 #![cfg(target_os = "macos")]
 #![allow(clippy::disallowed_methods)] // attended test: bare-name host tools
 
 use std::net::IpAddr;
-use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::Command;
 use std::time::{Duration, Instant};
-
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
-use tokio::task::JoinSet;
 
 use crate::proxy::TUN_SUBNET;
 use crate::test_support::dist_fixture::*;
@@ -76,10 +72,9 @@ use crate::test_support::port_alloc::allocate_ephemeral_port;
 use crate::test_support::rt;
 use crate::test_support::skuld_fixtures::*;
 use crate::test_support::split_routes::{split_routes_held, utun_address_held, SPLIT_HIGH_PROBE, SPLIT_LOW_PROBE};
-use hole_common::config::{DnsConfig, FilterAction, FilterRule, MatchType, ServerEntry};
+use hole_common::config::{DnsConfig, ServerEntry};
 use hole_common::protocol::{BridgeRequest, BridgeResponse, ProxyConfig, TunnelMode};
 use hole_test_observability::egress;
-use plugin_e2e::ssserver::{TEST_METHOD_STR, TEST_PASSWORD};
 use tun_engine::test_utils::{
     held_covers, lookup_route, nameservers, resolver_set, DnsConfigNotify, RouteLookup, NETWORK_CONTROL,
 };
@@ -384,204 +379,5 @@ async fn run_macos_full_tunnel_os_state_e2e(dist: &Path, ss: &SsServerHandle) {
          resolver merged by configd: {merged}\n\
          resolver removal clean  : {unmerged}\n\
          ==================================================\n"
-    );
-}
-
-// A lost server route =================================================================================================
-
-/// TEST-NET-3. No server is there, and none has to be: once its host route is gone, no packet to it leaves the machine.
-const LOST_SERVER: &str = "203.0.113.1";
-/// TEST-NET-2: where the test's own connections go.
-const OUTSIDE: &str = "198.51.100.1";
-const CONNECTIONS: usize = 20;
-/// How `EMFILE` reads in the bridge's log.
-const OUT_OF_FILES: &str = "Too many open files";
-/// What the bridge logs once a Stop has taken the session down.
-const STOPPED: &str = "proxy stopped";
-
-/// Caps the bridge at the 256 open files launchd gives it. The hard limit too, so that the bridge cannot raise its own.
-fn limit_open_files(command: &mut Command) {
-    let limit = libc::rlimit {
-        rlim_cur: 256,
-        rlim_max: 256,
-    };
-    // SAFETY: between fork and exec the closure makes one async-signal-safe call and allocates nothing.
-    unsafe {
-        command.pre_exec(move || match libc::setrlimit(libc::RLIMIT_NOFILE, &limit) {
-            0 => Ok(()),
-            _ => Err(std::io::Error::last_os_error()),
-        });
-    }
-}
-
-fn read_log(path: &Path) -> String {
-    let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("HARNESS: read {}: {e}", path.display()));
-    String::from_utf8_lossy(&bytes).into_owned()
-}
-
-/// Deletes the server's host route from under a connected session, as macOS does when the interface goes down. The
-/// bridge's own connections to the server then arrive on its tunnel; refused there, each connection through Hole ends.
-/// Proxied, each would open another until the bridge is out of files and cannot be told to disconnect.
-///
-/// The filters bypass everything but the server and [`OUTSIDE`], so that a server that is not there does not cut the
-/// machine off its network.
-#[skuld::test(labels = [TUN, DIST_BIN, GLOBAL_NET_STATE], serial = TUN)]
-fn e2e_macos_full_tunnel_a_lost_server_route_does_not_loop(#[fixture(dist_dir)] dist: &Path) {
-    rt().block_on(run_macos_lost_server_route_e2e(dist));
-}
-
-async fn run_macos_lost_server_route_e2e(dist: &Path) {
-    let server: IpAddr = LOST_SERVER.parse().expect("a literal address");
-    let rule = |address: String, action| FilterRule {
-        address,
-        matching: MatchType::Subnet,
-        action,
-    };
-    let config = ProxyConfig {
-        server: ServerEntry {
-            id: "macos-lost-server-route-e2e".into(),
-            name: "macos-lost-server-route-e2e".into(),
-            server: LOST_SERVER.into(),
-            server_port: 8388,
-            method: TEST_METHOD_STR.into(),
-            password: TEST_PASSWORD.to_string().into(),
-            plugin: None,
-            plugin_opts: None,
-            validation: None,
-        },
-        local_port: allocate_ephemeral_port(Protocols::TCP | Protocols::UDP).await,
-        tunnel_mode: TunnelMode::Full,
-        // The last matching rule wins.
-        filters: vec![
-            rule("0.0.0.0/0".into(), FilterAction::Bypass),
-            rule("::/0".into(), FilterAction::Bypass),
-            rule(format!("{LOST_SERVER}/32"), FilterAction::Proxy),
-            rule(format!("{OUTSIDE}/32"), FilterAction::Proxy),
-        ],
-        // With DNS on, the start's self-test needs a server that answers.
-        dns: DnsConfig {
-            enabled: false,
-            ..DnsConfig::default()
-        },
-        proxy_socks5: true,
-        proxy_http: false,
-        local_port_http: 4074,
-        diagnostic_plugin_tap: false,
-    };
-
-    let mut harness = DistHarness::spawn_with(dist, limit_open_files)
-        .await
-        .expect("HARNESS: spawn DistHarness");
-    let state_dir = harness.state_dir.path().to_path_buf();
-    let held = || held_state(&state_dir);
-
-    egress::rerun_uncovered("macos lost server route: Start", NETWORK_CONTROL, &held, async || {
-        let resp = harness
-            .send(BridgeRequest::Start {
-                config: config.clone(),
-                attempt_id: "macos-lost-server-route-e2e".into(),
-                on_startup: Some(hole_common::config::StartupBehavior::default()),
-            })
-            .await
-            .expect("send Start");
-        match resp {
-            BridgeResponse::Ack => Ok(()),
-            other => Err(format!("expected Ack from Start, got {other:?}")),
-        }
-    })
-    .await
-    .unwrap_or_else(|why| panic!("{why}"));
-
-    let tun = route_get_interface(SPLIT_LOW_PROBE).expect("a route covers the split probe");
-    let tun_addr = TUN_SUBNET.split('/').next().expect("TUN_SUBNET has an address part");
-    assert!(
-        utun_holds_address(&tun, tun_addr),
-        "{tun} is not Hole's TUN:\n{}",
-        netstat_inet()
-    );
-    assert_ne!(
-        route_get_interface(server).as_deref(),
-        Some(tun.as_str()),
-        "the start routes the server around the tunnel:\n{}",
-        netstat_inet()
-    );
-
-    let deleted = Command::new("route")
-        .args(["-n", "delete", "-host", LOST_SERVER])
-        .output()
-        .expect("HARNESS: run `route delete`");
-    println!("[macos_lost_server_route] route delete: {deleted:?}");
-    assert_eq!(
-        route_get_interface(server).as_deref(),
-        Some(tun.as_str()),
-        "with its host route gone, the server is reached through the tunnel:\n{}",
-        netstat_inet()
-    );
-
-    let mut connections = JoinSet::new();
-    for _ in 0..CONNECTIONS {
-        connections.spawn(async {
-            let mut stream = TcpStream::connect((OUTSIDE, 80))
-                .await
-                .expect("connect into the tunnel");
-            // The client dials the server once it has bytes to send. Either call may find the connection already
-            // ended, by FIN or by reset, which is what the test waits for.
-            let _ = stream.write_all(b"GET / HTTP/1.1\r\n\r\n").await;
-            let _ = stream.read_to_end(&mut Vec::new()).await;
-        });
-    }
-
-    // Every connection ends, or the bridge runs out of files, which a loop does at once and which can leave
-    // connections open for good. The log is read again until one of the two has happened.
-    let log = harness.log_file();
-    let out_of_files = async {
-        while !read_log(&log).contains(OUT_OF_FILES) {
-            // Paced re-check: no event announces a line in another process's log.
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    };
-    let all_ended = async {
-        while let Some(joined) = connections.join_next().await {
-            joined.expect("connection task");
-        }
-    };
-    tokio::select! {
-        () = out_of_files => panic!("the bridge ran out of files: its own connections to the server loop"),
-        () = all_ended => {}
-    }
-
-    let resp = harness.send(BridgeRequest::Status).await.expect("send Status");
-    assert!(
-        matches!(resp, BridgeResponse::Status { running: true, .. }),
-        "expected a running Status, got {resp:?}"
-    );
-    let resp = harness.send(BridgeRequest::Stop).await.expect("send Stop");
-    assert!(
-        matches!(resp, BridgeResponse::Ack),
-        "expected Ack from Stop, got {resp:?}"
-    );
-
-    // The bridge writes its log from a queue, in order: once the Stop's line is there, so is every earlier one.
-    let text = loop {
-        let text = read_log(&log);
-        if text.contains(STOPPED) {
-            break text;
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
-    assert!(
-        !text.contains(OUT_OF_FILES),
-        "the bridge ran out of files: its own connections to the server loop"
-    );
-    assert!(
-        text.contains("Hole's own server"),
-        "no connection to the server was refused, so none arrived on the tunnel:\n{text}"
-    );
-
-    assert_eq!(split_routes_held(), None, "a split route is left after Stop");
-    let after_stop = ifconfig_list();
-    assert!(
-        !after_stop.contains(&tun),
-        "expected {tun} to be gone after Stop: {after_stop:?}"
     );
 }

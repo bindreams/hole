@@ -16,6 +16,7 @@
 //! `mod test_support;` declaration in `lib.rs`.
 #![allow(dead_code)]
 
+pub(crate) mod bridge_log;
 #[cfg(target_os = "windows")]
 pub(crate) mod dacl;
 pub(crate) mod dist_fixture;

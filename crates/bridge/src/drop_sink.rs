@@ -8,7 +8,7 @@
 //! recording sink whose records make the drop assertable — including the
 //! UDP-drop privacy invariant.
 //!
-//! The five drop reasons ([`crate::hole_router`] holds the cascade):
+//! The drop reasons ([`crate::hole_router`] holds the cascade):
 //!
 //! 1. `FilterAction::Block` — the user's rules asked to block.
 //! 2. **Privacy invariant** — `FilterAction::Proxy` + UDP + the plugin
@@ -31,6 +31,13 @@ use std::net::{IpAddr, SocketAddr};
 
 pub use logging::LoggingDropSink;
 use tun_engine::helpers::PingerError;
+
+/// The protocol of a dropped flow. An ICMP query is no flow and has methods of its own on [`DropSink`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlowProto {
+    Tcp,
+    Udp,
+}
 
 /// Records why the cascade dropped a flow, and a bypassed ICMP query the
 /// pinger failed to carry. One method per reason, so an explicit rule block,
@@ -59,14 +66,14 @@ pub trait DropSink: Send + Sync {
     fn bypass_icmp_failed(&self, rule_index: Option<u32>, dst: IpAddr, error: &PingerError);
 
     /// `FilterAction::Bypass` to a destination whose address family no
-    /// upstream interface reaches. `l4` is `"tcp"` or `"udp"`.
-    fn bypass_unreachable(&self, rule_index: Option<u32>, dst: SocketAddr, l4: &'static str);
+    /// upstream interface reaches.
+    fn bypass_unreachable(&self, rule_index: Option<u32>, dst: SocketAddr, proto: FlowProto);
 
     /// `FilterAction::Bypass` on an ICMP query to `dst`, whose address family
     /// no upstream interface reaches.
     fn icmp_bypass_unreachable(&self, rule_index: Option<u32>, dst: IpAddr);
 
     /// `FilterAction::Proxy` on a flow to the server's own address. The address
-    /// is not handed over, so no record can hold it. `l4` is `"tcp"` or `"udp"`.
-    fn own_server(&self, rule_index: Option<u32>, port: u16, l4: &'static str);
+    /// is not handed over, so no record can hold it.
+    fn own_server(&self, rule_index: Option<u32>, port: u16, proto: FlowProto);
 }

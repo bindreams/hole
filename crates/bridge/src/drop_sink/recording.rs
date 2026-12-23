@@ -14,7 +14,7 @@ use std::net::{IpAddr, SocketAddr};
 use tokio::sync::mpsc;
 use tun_engine::helpers::PingerError;
 
-use super::DropSink;
+use super::{DropSink, FlowProto};
 
 /// One recorded drop, with the fields the corresponding [`DropSink`]
 /// method carried. Owned `String`s so a record outlives the call.
@@ -51,7 +51,7 @@ pub enum Dropped {
     BypassUnreachable {
         rule_index: Option<u32>,
         dst: SocketAddr,
-        l4: &'static str,
+        proto: FlowProto,
     },
     IcmpBypassUnreachable {
         rule_index: Option<u32>,
@@ -60,7 +60,7 @@ pub enum Dropped {
     OwnServer {
         rule_index: Option<u32>,
         port: u16,
-        l4: &'static str,
+        proto: FlowProto,
     },
 }
 
@@ -117,16 +117,20 @@ impl DropSink for RecordingDropSink {
         });
     }
 
-    fn bypass_unreachable(&self, rule_index: Option<u32>, dst: SocketAddr, l4: &'static str) {
-        let _ = self.records.send(Dropped::BypassUnreachable { rule_index, dst, l4 });
+    fn bypass_unreachable(&self, rule_index: Option<u32>, dst: SocketAddr, proto: FlowProto) {
+        let _ = self.records.send(Dropped::BypassUnreachable { rule_index, dst, proto });
     }
 
     fn icmp_bypass_unreachable(&self, rule_index: Option<u32>, dst: IpAddr) {
         let _ = self.records.send(Dropped::IcmpBypassUnreachable { rule_index, dst });
     }
 
-    fn own_server(&self, rule_index: Option<u32>, port: u16, l4: &'static str) {
-        let _ = self.records.send(Dropped::OwnServer { rule_index, port, l4 });
+    fn own_server(&self, rule_index: Option<u32>, port: u16, proto: FlowProto) {
+        let _ = self.records.send(Dropped::OwnServer {
+            rule_index,
+            port,
+            proto,
+        });
     }
 }
 
