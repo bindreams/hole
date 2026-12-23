@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::Instant as StdInstant;
 
 use smoltcp::iface::SocketHandle;
+use smoltcp::socket::tcp;
 use smoltcp::time::Instant as SmoltcpInstant;
 use smoltcp::wire::Ipv4Cidr;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
@@ -38,8 +39,9 @@ use crate::device::DeviceConfig;
 /// Tracks a TCP connection that the driver is relaying data for between
 /// the smoltcp socket and the Router task.
 struct TcpConn {
-    /// Send data TO the Router (the Router reads via `flow.read()`).
-    to_handler: mpsc::Sender<Vec<u8>>,
+    /// Send data TO the Router (the Router reads via `flow.read()`). `None` once the client has closed its sending
+    /// half and the Router has been sent every byte before that, which ends the flow's reads.
+    to_handler: Option<mpsc::Sender<Vec<u8>>>,
     /// Receive data FROM the Router (the Router wrote via `flow.write()`).
     from_handler: mpsc::Receiver<Vec<u8>>,
     /// Buffered remainder from a partial `smoltcp::send_slice` call.
@@ -290,7 +292,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
             self.connections.insert(
                 handle,
                 TcpConn {
-                    to_handler,
+                    to_handler: Some(to_handler),
                     from_handler,
                     pending_send: Vec::new(),
                 },
@@ -329,17 +331,24 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
             let socket = self.stack.socket_mut(handle);
 
             // Direction: smoltcp → Router.
-            if socket.may_recv() {
-                let _ = socket.recv(|buf| {
+            if let Some(to_handler) = &conn.to_handler {
+                let received = socket.recv(|buf| {
                     if buf.is_empty() {
                         return (0, ());
                     }
-                    match conn.to_handler.try_send(buf.to_vec()) {
+                    match to_handler.try_send(buf.to_vec()) {
                         Ok(()) => (buf.len(), ()),
                         Err(mpsc::error::TrySendError::Full(_)) => (0, ()),
                         Err(mpsc::error::TrySendError::Closed(_)) => (0, ()),
                     }
                 });
+                match received {
+                    Ok(()) => {}
+                    // The client's FIN has arrived and the receive buffer is empty.
+                    Err(tcp::RecvError::Finished) => conn.to_handler = None,
+                    // The handshake is unfinished, or the connection was reset.
+                    Err(tcp::RecvError::InvalidState) => {}
+                }
             }
 
             // Direction: Router → smoltcp.
@@ -392,7 +401,10 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
         for (handle, disposal) in finished {
             // Dropping the entry closes the channels, which ends the router
             // task and releases its permit.
-            self.connections.remove(&handle);
+            let conn = self.connections.remove(&handle);
+            if let Some(to_handler) = conn.and_then(|conn| conn.to_handler) {
+                deliver_rest(self.stack.socket_mut(handle), to_handler);
+            }
             match disposal {
                 Disposal::Retire => self.stack.retire(handle),
                 Disposal::Remove => self.stack.remove(handle),
@@ -582,6 +594,24 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
         let replies = std::mem::take(&mut self.pending_tun_writes);
         egress::flush_all(&mut self.tun, tx_queue, replies, &self.cancel).await
     }
+}
+
+/// Send the Router what a finished connection's socket still holds, however long the Router takes to read it; its
+/// reads end after that. The client has these bytes acknowledged, and the socket is about to be dropped.
+fn deliver_rest(socket: &mut tcp::Socket<'_>, to_handler: mpsc::Sender<Vec<u8>>) {
+    let mut rest = vec![0; socket.recv_queue()];
+    if rest.is_empty() {
+        return;
+    }
+    let taken = socket
+        .recv_slice(&mut rest)
+        .expect("a socket whose receive buffer holds data can be read in every state");
+    debug_assert_eq!(taken, rest.len(), "recv_slice stops only at the end of the buffer");
+    // Ends when the Router reads or drops its flow, which the engine's cancellation makes it do.
+    tokio::spawn(async move {
+        // Fails only once the Router has dropped its flow, and then nobody wants the bytes.
+        let _ = to_handler.send(rest).await;
+    });
 }
 
 #[cfg(test)]

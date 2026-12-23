@@ -57,6 +57,9 @@ pub trait Router: Send + Sync + 'static {
     /// The flow is an `AsyncRead + AsyncWrite` with an extra
     /// [`TcpFlow::peek`] for sniffing the first bytes (SNI, HTTP Host).
     /// Dropping the flow closes the connection with a FIN.
+    ///
+    /// The flow's reads end once the client has closed its sending half and every byte before that has been read.
+    /// The client may still be waiting for the answer, so the flow's writes go on reaching it.
     async fn route_tcp(&self, meta: TcpMeta, flow: TcpFlow) -> io::Result<()>;
 
     /// Handle a new UDP flow (first datagram seen for this 5-tuple).

@@ -83,6 +83,16 @@ header, and it keeps the ISN each admitted connection was admitted with (`owner_
 A duplicate gets no reset, because the reset would acknowledge the client's SYN, which a client in `SYN-SENT` must accept,
 and would kill the very connection it is retransmitting for. Superseding follows RFC 9293 section 3.10.7.4.
 
+## When the client closes
+
+A client's FIN closes one half of the connection: the client sends no more, and may still wait for the answer. The stack
+cannot tell that from a client that closed both halves. `Driver::relay_tcp_data` therefore ends only the flow's reads,
+once the Router has been sent every byte before the FIN, and goes on writing the Router's answer to the client. The
+connection leaves when the Router closes its half in turn, which `copy_bidirectional` does when the upstream ends.
+
+If the socket reaches a state with a disposal while the Router is still behind, the driver takes the bytes left in it and
+sends them on their own task (`deliver_rest`), so the socket goes at once and the Router still reads everything.
+
 ## A client that never speaks again
 
 An admitted connection gets a keep-alive and a timeout (`EngineConfig::tcp_keep_alive_interval` and `tcp_peer_timeout`,

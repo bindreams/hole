@@ -16,10 +16,12 @@
 
 use std::io;
 use std::net::SocketAddr;
+use std::pin::Pin;
+use std::task::{Context, Poll, Waker};
 
 use smoltcp::socket::tcp;
 use smoltcp::wire::{TcpControl, TcpSeqNumber};
-use tokio::io::{Empty, Join, Sink};
+use tokio::io::{AsyncWriteExt, Empty, Join, ReadBuf, Sink};
 use tokio::sync::{mpsc, oneshot};
 
 use super::super::icmp::IcmpQuery;
@@ -28,6 +30,7 @@ use super::super::tcp_test_support::*;
 use super::super::udp_flow::UdpFlow;
 use super::*;
 use crate::engine::config::MutEngineConfig;
+use crate::sim::{recording_router, Dispatch};
 
 // Helpers =============================================================================================================
 
@@ -508,6 +511,219 @@ async fn a_connection_whose_client_never_answers_is_reclaimed() {
     d.cleanup_finished_connections();
 
     assert!(!d.connections.contains_key(&handle), "the stalled connection is gone");
+}
+
+// The app's close =====================================================================================================
+
+/// An app connected through the engine, with the test in the Router's place: it holds the flow.
+struct AppConnection {
+    d: TestDriver,
+    handle: SocketHandle,
+    flow: TcpFlow,
+    /// Keeps the router task, and so the connection's permit, until the test ends.
+    _release: oneshot::Sender<()>,
+    /// The next byte the app sends.
+    seq: u32,
+    /// The next byte the app expects.
+    ack: u32,
+    now: i64,
+}
+
+impl AppConnection {
+    async fn open() -> Self {
+        let (router, mut dispatch) = recording_router();
+        let mut d = driver_with(4, router);
+        let (handle, ack) = admit_one(&mut d, client(), dest(), 1000, 0);
+        let Some(Dispatch::Tcp { flow, release, .. }) = dispatch.recv().await else {
+            panic!("the engine dispatches the connection");
+        };
+        let mut app = Self {
+            d,
+            handle,
+            flow,
+            _release: release,
+            seq: 1001,
+            ack,
+            now: 1,
+        };
+        app.send(TcpControl::None, &[]);
+        assert_eq!(app.d.stack.socket(handle).state(), tcp::State::Established);
+        app
+    }
+
+    /// One pass of the engine over a segment from the app. Returns what the engine wrote back.
+    fn send(&mut self, control: TcpControl, payload: &[u8]) -> Vec<Segment> {
+        let packet = segment(client(), dest(), control, self.seq, Some(self.ack), payload);
+        self.seq += payload.len() as u32 + u32::from(control == TcpControl::Fin);
+        self.pass(Some(&packet))
+    }
+
+    /// One pass of the engine, with or without a packet.
+    fn pass(&mut self, packet: Option<&[u8]>) -> Vec<Segment> {
+        self.now += 1;
+        self.d.settle_packet(packet, t(self.now));
+        tcp_out(&mut self.d.stack)
+    }
+
+    /// Read what `out` carries as the app, in order: the bytes, and whether the connection's end came with them.
+    fn receive(&mut self, out: Vec<Segment>) -> (Vec<u8>, bool) {
+        let mut bytes = Vec::new();
+        for segment in out {
+            if segment.seq.0 as u32 != self.ack {
+                continue;
+            }
+            self.ack = self.ack.wrapping_add(segment.payload.len() as u32);
+            bytes.extend(segment.payload);
+            if segment.control == TcpControl::Fin {
+                self.ack = self.ack.wrapping_add(1);
+                return (bytes, true);
+            }
+        }
+        (bytes, false)
+    }
+
+    /// Send numbered chunks until the Router's channel is full and bytes wait in the socket. Returns everything sent.
+    fn send_more_than_the_router_took(&mut self) -> Vec<u8> {
+        let mut sent = Vec::new();
+        let mut chunk = 0u32;
+        while self.d.stack.socket(self.handle).recv_queue() == 0 {
+            let payload = chunk.to_be_bytes();
+            self.send(TcpControl::None, &payload);
+            sent.extend(payload);
+            chunk += 1;
+        }
+        sent
+    }
+}
+
+/// What a Router reads from `flow` without waiting: the bytes, and whether the flow's end follows them.
+fn read_now(flow: &mut TcpFlow) -> (Vec<u8>, bool) {
+    let mut bytes = Vec::new();
+    loop {
+        let mut chunk = [0u8; 2048];
+        let mut buf = ReadBuf::new(&mut chunk);
+        match Pin::new(&mut *flow).poll_read(&mut Context::from_waker(Waker::noop()), &mut buf) {
+            Poll::Pending => return (bytes, false),
+            Poll::Ready(result) => {
+                result.expect("a flow's read never fails");
+                if buf.filled().is_empty() {
+                    return (bytes, true);
+                }
+                bytes.extend_from_slice(buf.filled());
+            }
+        }
+    }
+}
+
+#[skuld::test]
+async fn a_connection_the_app_closed_ends_for_the_router_and_leaves_the_engine() {
+    let mut app = AppConnection::open().await;
+
+    app.send(TcpControl::Fin, &[]);
+    assert_eq!(
+        read_now(&mut app.flow),
+        (vec![], true),
+        "the Router reads the end of the connection its app closed"
+    );
+
+    // The Router ends with its upstream, and the app acknowledges the engine's own FIN.
+    app.flow.shutdown().await.unwrap();
+    let out = app.pass(None);
+    assert_eq!(app.receive(out), (vec![], true));
+    app.send(TcpControl::None, &[]);
+    assert!(app.d.connections.is_empty(), "the closed connection is gone");
+}
+
+#[skuld::test]
+async fn an_app_that_closes_only_its_sending_half_receives_the_whole_answer() {
+    let mut app = AppConnection::open().await;
+    app.send(TcpControl::Fin, b"request");
+    // The answer starts only after the engine has had a pass to act on the app's half close.
+    app.pass(None);
+
+    // Larger than the socket's transmit buffer, so it takes several passes.
+    let answer: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+    app.flow.write_all(&answer).await.unwrap();
+    app.flow.shutdown().await.unwrap();
+
+    let mut received = Vec::new();
+    let mut out = app.pass(None);
+    loop {
+        assert!(!out.is_empty(), "the answer stopped after {} bytes", received.len());
+        let (bytes, ended) = app.receive(out);
+        received.extend(bytes);
+        out = app.send(TcpControl::None, &[]);
+        if ended {
+            break;
+        }
+    }
+    assert!(
+        received == answer,
+        "{} of {} bytes, or altered",
+        received.len(),
+        answer.len()
+    );
+    assert!(app.d.connections.is_empty(), "the finished connection is gone");
+}
+
+#[skuld::test]
+async fn what_the_app_sent_before_its_close_reaches_a_slow_router_before_the_end() {
+    let mut app = AppConnection::open().await;
+    let mut sent = app.send_more_than_the_router_took();
+    app.send(TcpControl::Fin, b"last");
+    sent.extend(b"last");
+
+    let (mut received, mut ended) = read_now(&mut app.flow);
+    while !ended {
+        app.pass(None);
+        let (bytes, end) = read_now(&mut app.flow);
+        assert!(
+            end || !bytes.is_empty(),
+            "after {} of {} bytes the flow has neither bytes nor its end",
+            received.len(),
+            sent.len()
+        );
+        received.extend(bytes);
+        ended = end;
+    }
+    assert_eq!(received, sent);
+}
+
+/// The Router closed its half first, so the app's FIN finishes the connection while bytes still wait in the socket.
+#[skuld::test]
+async fn an_app_closing_last_does_not_lose_what_a_slow_router_has_not_read() {
+    let mut app = AppConnection::open().await;
+    app.flow.shutdown().await.unwrap();
+    let out = app.pass(None);
+    assert_eq!(app.receive(out), (vec![], true));
+
+    let mut sent = app.send_more_than_the_router_took();
+    app.send(TcpControl::Fin, b"last");
+    sent.extend(b"last");
+    assert!(app.d.connections.is_empty(), "the finished connection is gone");
+
+    let mut received = Vec::new();
+    app.flow.read_to_end(&mut received).await.unwrap();
+    assert_eq!(received, sent);
+}
+
+/// The app closed first, and the Router closed its half before it had read everything.
+#[skuld::test]
+async fn an_app_closing_first_does_not_lose_what_a_slow_router_has_not_read() {
+    let mut app = AppConnection::open().await;
+    let mut sent = app.send_more_than_the_router_took();
+    app.send(TcpControl::Fin, b"last");
+    sent.extend(b"last");
+
+    app.flow.shutdown().await.unwrap();
+    let out = app.pass(None);
+    assert_eq!(app.receive(out), (vec![], true));
+    app.send(TcpControl::None, &[]);
+    assert!(app.d.connections.is_empty(), "the finished connection is gone");
+
+    let mut received = Vec::new();
+    app.flow.read_to_end(&mut received).await.unwrap();
+    assert_eq!(received, sent);
 }
 
 // settle_packet ordering ==============================================================================================
