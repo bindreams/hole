@@ -381,11 +381,10 @@ pub fn startup_should_connect(behavior: StartupBehavior, last_enabled: bool) -> 
 
 /// What the bridge should reconcile toward when it starts, given the
 /// persisted target and the GUI's pushed startup preference: one decider,
-/// not two — the startup behaviour is applied first, to produce the
-/// target, so reconciliation afterward has exactly one input.
+/// not two — it produces the target before reconciliation, which
+/// therefore has exactly one input.
 ///
-/// The startup behaviour applies to the boot's first start only. A
-/// [`ThisBoot::Restart`] returns `persisted`. On a
+/// A [`ThisBoot::Restart`] returns `persisted`, ignoring `behavior`. On a
 /// [`ThisBoot::FirstStart`]:
 ///
 /// - `DoNotConnect` always writes `Off`, regardless of what was persisted.
@@ -402,19 +401,24 @@ pub fn resolve_startup_target(
     candidate: Option<Box<ProxyConfig>>,
     boot: ThisBoot,
 ) -> Target {
-    match boot {
-        ThisBoot::Restart => persisted,
-        ThisBoot::FirstStart => match behavior {
-            StartupBehavior::DoNotConnect => Target::Off,
-            StartupBehavior::RestoreLastState => persisted,
-            StartupBehavior::AlwaysConnect => match persisted {
-                Target::Connected { .. } => persisted,
-                Target::Off | Target::Unreadable => match candidate {
-                    Some(config) => Target::Connected { config },
-                    None => persisted,
-                },
-            },
-        },
+    match (boot, behavior) {
+        (ThisBoot::Restart, _) => persisted,
+        (ThisBoot::FirstStart, StartupBehavior::DoNotConnect) => Target::Off,
+        (ThisBoot::FirstStart, StartupBehavior::RestoreLastState) => persisted,
+        (ThisBoot::FirstStart, StartupBehavior::AlwaysConnect) => connected(persisted, candidate),
+        // An unknown boot takes the answer that leaves the person connected.
+        (ThisBoot::Unknown, StartupBehavior::DoNotConnect) => persisted,
+        (ThisBoot::Unknown, StartupBehavior::RestoreLastState) => persisted,
+        (ThisBoot::Unknown, StartupBehavior::AlwaysConnect) => connected(persisted, candidate),
+    }
+}
+
+/// `persisted` if it is connected, else a connection from `candidate` if there is one.
+fn connected(persisted: Target, candidate: Option<Box<ProxyConfig>>) -> Target {
+    match (persisted, candidate) {
+        (persisted @ Target::Connected { .. }, _) => persisted,
+        (Target::Off | Target::Unreadable, Some(config)) => Target::Connected { config },
+        (persisted @ (Target::Off | Target::Unreadable), None) => persisted,
     }
 }
 
