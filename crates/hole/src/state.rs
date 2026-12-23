@@ -966,6 +966,8 @@ pub(crate) fn observe(
         // A failed start is rolled back bridge-side.
         (Start, Ok(R::StartFailed(StartError::Cancelled))) => answered(false),
         (Start, Ok(R::StartFailed(StartError::NetworkBlocked))) => answered(false),
+        // An Exit ends the session.
+        (Start, Ok(R::StartFailed(StartError::Exiting))) => answered(false),
         (Start, Ok(R::StartFailed(StartError::Failed { .. }))) => answered(false),
         (Start, Ok(R::StartFailed(StartError::AlreadyRunning))) => answered(true),
         (Start, Ok(R::Status { .. })) => contract_breach(kind, result),

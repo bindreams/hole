@@ -257,6 +257,16 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
             .get()
             .cloned()
             .unwrap_or_else(hole_common::protocol::default_bridge_socket_path);
+        // Root cancellation token for the SCM service; the server's starts
+        // descend from it through the lifecycle. The `shutdown_rx` oneshot the
+        // control handler signals feeds it: the startup forwards the Stop to it
+        // before reconciling, so an SCM Stop arriving mid-boot abandons the
+        // auto-connect rather than racing it.
+        #[allow(clippy::disallowed_methods)]
+        // Service entry point — see clippy.toml's CancellationToken::new list.
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let lifecycle = crate::lifecycle::Lifecycle::new(shutdown.clone());
+
         // Bind BEFORE the liveness acquire and BEFORE recovery — a second
         // instance's bind() fails before it can touch routing state or contend
         // on the liveness lock, matching crate::liveness's documented invariant
@@ -266,7 +276,8 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
         // command cannot wedge the runtime while the IPC socket is bound but
         // not yet serving.
         let version = VERSION_OVERRIDE.get().cloned().unwrap_or_else(|| "unknown".to_string());
-        let server = crate::ipc::IpcServer::bind_with_log_dir(&socket_path, proxy, &version, log_dir.clone())?;
+        let server =
+            crate::ipc::IpcServer::bind_with_log_dir(&socket_path, proxy, &version, log_dir.clone(), lifecycle)?;
 
         // Held for this bridge's entire run — see crate::liveness's module
         // doc and foreground.rs's identical acquisition.
@@ -287,13 +298,6 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
             })
         })?;
         info!("Windows service started");
-        // Root cancellation token for the SCM service, fed by the same
-        // `shutdown_rx` oneshot the control handler signals; the startup forwards
-        // the Stop to it before reconciling, so an SCM Stop arriving mid-boot
-        // abandons the auto-connect rather than racing it.
-        #[allow(clippy::disallowed_methods)]
-        // Service entry point — see clippy.toml's CancellationToken::new list.
-        let shutdown = tokio_util::sync::CancellationToken::new();
         registration::run_startup_steps(&mut ServiceStartup {
             log_dir: log_dir.clone(),
             proxy: std::sync::Arc::clone(&proxy_shutdown),

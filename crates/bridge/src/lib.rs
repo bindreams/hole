@@ -13,6 +13,7 @@ pub mod foreground;
 pub mod group;
 pub mod hole_router;
 pub mod ipc;
+pub mod lifecycle;
 pub mod liveness;
 pub mod logging;
 pub mod platform;

@@ -4,6 +4,7 @@ use tun_engine::routing::failclosed::lockdown_state;
 use tun_engine::routing::{CoverPresence, Routing};
 
 use crate::coverage::Coverage;
+use crate::lifecycle::{Attachment, Lifecycle};
 use crate::proxy::{Proxy, ProxyError};
 use crate::proxy_manager::{LockdownOffError, ProxyManager, ProxyState};
 use crate::server_test::{run_server_test, TestConfig};
@@ -11,13 +12,14 @@ use crate::socket::LocalListener;
 use crate::target::{self, Target};
 use axum::extract::State;
 use axum::http::StatusCode;
+use axum::response::IntoResponse;
 use axum::Json;
 use hole_common::config::StartupBehavior;
 use hole_common::protocol::{
-    DiagnosticsResponse, EmptyResponse, ErrorResponse, LockdownRequest, MetricsResponse, ProxyConfig, StartError,
-    StatusResponse, TestServerRequest, TestServerResponse, UpdateApplyRequest, VersionResponse, ROUTE_CANCEL,
-    ROUTE_DIAGNOSTICS, ROUTE_LOCKDOWN, ROUTE_METRICS, ROUTE_REFRESH_ACCESS, ROUTE_RELOAD, ROUTE_START, ROUTE_STATUS,
-    ROUTE_STOP, ROUTE_TEST_SERVER, ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY, ROUTE_VERSION,
+    DiagnosticsResponse, EmptyResponse, ErrorResponse, Hello, LockdownRequest, MetricsResponse, ProxyConfig, Refusal,
+    Refused, StartError, StatusResponse, TestServerRequest, TestServerResponse, UpdateApplyRequest, VersionResponse,
+    ROUTE_ATTACH, ROUTE_CANCEL, ROUTE_DIAGNOSTICS, ROUTE_LOCKDOWN, ROUTE_METRICS, ROUTE_REFRESH_ACCESS, ROUTE_RELOAD,
+    ROUTE_START, ROUTE_STATUS, ROUTE_STOP, ROUTE_TEST_SERVER, ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY, ROUTE_VERSION,
 };
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
@@ -26,6 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 use tower::ServiceExt;
 #[allow(unused_imports)]
 use tracing::warn;
@@ -100,6 +103,11 @@ pub(crate) struct IpcState<P: Proxy, R: Routing> {
     /// section that does not hold it (`handle_unblock`) is not single-flight: concurrent requests could each park a
     /// worker, so it runs in `spawn_blocking`.
     pub(crate) proxy: Arc<Mutex<ProxyManager<P, R>>>,
+    /// Admits every start, attachment and update, and gives a start its token.
+    pub(crate) lifecycle: Lifecycle,
+    /// Work that outlives the request that asked for it. The server waits for it when it stops
+    /// ([`IpcServer::run_until`]).
+    pub(crate) detached: TaskTracker,
     /// The SAME `Arc<R>` `proxy`'s `ProxyManager` holds internally, cloned
     /// once at bind time via `ProxyManager::routing_handle`. Lets
     /// `handle_unblock` act on routing (read presence, release covers)
@@ -154,6 +162,7 @@ impl<P: Proxy, R: Routing> IpcState<P, R> {
         version: &str,
         log_dir: PathBuf,
         socket_path: PathBuf,
+        lifecycle: Lifecycle,
     ) -> Self {
         let (routing, unblock_generation, plugin_source) = {
             let pm = proxy.try_lock().expect("proxy mutex must be uncontended at bind time");
@@ -165,6 +174,8 @@ impl<P: Proxy, R: Routing> IpcState<P, R> {
         };
         Self {
             proxy,
+            lifecycle,
+            detached: TaskTracker::new(),
             routing,
             unblock_generation,
             start_cancel: Arc::new(std::sync::Mutex::new(StartCancelState::default())),
@@ -191,6 +202,8 @@ pub struct IpcServer {
     listener: LocalListener,
     router: axum::Router,
     socket_path: PathBuf,
+    /// The handlers' [`IpcState::detached`].
+    detached: TaskTracker,
 }
 
 impl IpcServer {
@@ -210,18 +223,21 @@ impl IpcServer {
         proxy: Arc<Mutex<ProxyManager<P, R>>>,
         version: &str,
         log_dir: PathBuf,
+        lifecycle: Lifecycle,
     ) -> std::io::Result<Self> {
         let listener = LocalListener::bind_restricted(path)?;
         if let Err(e) = apply_socket_permissions(path) {
             warn!(error = &e as &dyn std::error::Error, "failed to set socket permissions");
         }
 
-        let state = Arc::new(IpcState::new(proxy, version, log_dir, path.to_owned()));
+        let state = Arc::new(IpcState::new(proxy, version, log_dir, path.to_owned(), lifecycle));
+        let detached = state.detached.clone();
         let router = build_router(state, version);
         Ok(Self {
             listener,
             router,
             socket_path: path.to_owned(),
+            detached,
         })
     }
 
@@ -232,9 +248,10 @@ impl IpcServer {
         path: &Path,
         proxy: Arc<Mutex<ProxyManager<P, R>>>,
         version: &str,
+        lifecycle: Lifecycle,
     ) -> std::io::Result<Self> {
         let tmp = tempfile::tempdir()?.keep();
-        Self::bind_with_log_dir(path, proxy, version, tmp)
+        Self::bind_with_log_dir(path, proxy, version, tmp, lifecycle)
     }
 
     /// Accept and handle one client connection, then return.
@@ -272,10 +289,11 @@ impl IpcServer {
     }
 
     /// [`Self::run`] until `stop` completes, then abort the connection tasks
-    /// and wait for them to finish. On return nothing holds this server's
-    /// state (the proxy manager among it), so the caller can drop the last
-    /// handle itself instead of leaving the drop to a task the runtime has
-    /// not yet polled again.
+    /// and wait for them to finish, and for the detached work too (a
+    /// Disconnect under way). On return nothing holds this server's state (the
+    /// proxy manager among it), so the caller can drop the last handle itself
+    /// instead of leaving the drop to a task the runtime has not yet polled
+    /// again.
     pub async fn run_until(self, stop: impl std::future::Future<Output = ()>) -> std::io::Result<()> {
         info!("IPC server listening");
         let mut tasks = tokio::task::JoinSet::new();
@@ -309,6 +327,8 @@ impl IpcServer {
             }
         }
         tasks.shutdown().await;
+        self.detached.close();
+        self.detached.wait().await;
         Ok(())
     }
 }
@@ -348,6 +368,7 @@ fn build_router<P: Proxy + 'static, R: Routing + 'static>(state: Arc<IpcState<P,
         axum::http::HeaderValue::from_str(version).unwrap_or_else(|_| axum::http::HeaderValue::from_static("unknown"));
     axum::Router::new()
         .route(ROUTE_STATUS, axum::routing::get(handle_status::<P, R>))
+        .route(ROUTE_ATTACH, axum::routing::post(handle_attach::<P, R>))
         .route(ROUTE_START, axum::routing::post(handle_start::<P, R>))
         .route(ROUTE_STOP, axum::routing::post(handle_stop::<P, R>))
         .route(ROUTE_CANCEL, axum::routing::post(handle_cancel::<P, R>))
@@ -458,6 +479,63 @@ fn wire_cover_presence(p: tun_engine::routing::CoverPresence) -> hole_common::pr
     }
 }
 
+/// The body of an attachment: one [`Hello`] line, then nothing. It holds the [`Attachment`], so the attachment is open
+/// for as long as the connection carries this body: hyper drops the body when the client closes.
+struct AttachmentBody {
+    hello: Option<bytes::Bytes>,
+    _attachment: Attachment,
+}
+
+impl hyper::body::Body for AttachmentBody {
+    type Data = bytes::Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<bytes::Bytes>, Infallible>>> {
+        match self.hello.take() {
+            Some(line) => std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(line)))),
+            None => std::task::Poll::Pending,
+        }
+    }
+}
+
+/// The 500 body of an attach whose [`Hello`] could not be made. The error's chain goes to bridge.log.
+const PROCESS_NOT_NAMED: &str = "the bridge could not name its own process";
+
+/// Opens an attachment: the app stays connected for as long as it runs, and the stream says which process it is
+/// attached to.
+async fn handle_attach<P: Proxy + 'static, R: Routing + 'static>(
+    State(state): State<Arc<IpcState<P, R>>>,
+) -> axum::response::Response {
+    let not_named = |e: &(dyn std::error::Error + 'static)| {
+        error!(error = e, "attach failed");
+        let message = PROCESS_NOT_NAMED.to_owned();
+        (StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorResponse { message })).into_response()
+    };
+    let bridge = match cosca::identity::ProcessId::current().to_record() {
+        Ok(record) => record,
+        Err(e) => return not_named(&e),
+    };
+    let mut hello = match serde_json::to_vec(&Hello { bridge: bridge.clone() }) {
+        Ok(line) => line,
+        Err(e) => return not_named(&e),
+    };
+    hello.push(b'\n');
+    match state.lifecycle.attach() {
+        Ok(attachment) => (
+            [(http::header::CONTENT_TYPE, "application/x-ndjson")],
+            axum::body::Body::new(AttachmentBody {
+                hello: Some(hello.into()),
+                _attachment: attachment,
+            }),
+        )
+            .into_response(),
+        Err(reason) => (StatusCode::CONFLICT, Json(Refused { reason, bridge })).into_response(),
+    }
+}
+
 /// Enforce [`StartError::Failed`]'s "PII-free message" claim at the response
 /// boundary, where it is one call rather than an audit of every producer.
 ///
@@ -483,7 +561,7 @@ enum StartHandlerError {
     Failed(StartError),
 }
 
-impl axum::response::IntoResponse for StartHandlerError {
+impl IntoResponse for StartHandlerError {
     fn into_response(self) -> axum::response::Response {
         match self {
             StartHandlerError::Concurrent => (
@@ -516,9 +594,11 @@ async fn handle_start<P: Proxy + 'static, R: Routing + 'static>(
     // directly and starts `Uncovered` too, so no production path builds
     // `Coverage::Covered`.
     let coverage = Coverage::Uncovered;
-    #[allow(clippy::disallowed_methods)]
-    // IPC root: every bridge cancel scope descends from this token. See clippy.toml CancellationToken::new rule.
-    let token = CancellationToken::new();
+    // Before the cancel slot below: a refused start consumes no pre-armed cancel.
+    let token = state
+        .lifecycle
+        .admit_start()
+        .map_err(|refusal| StartHandlerError::Failed(refusal.into()))?;
     {
         let mut cs = state.start_cancel.lock().expect("start_cancel poisoned");
         // 1. Named consume: only a start carrying the exact armed id is
@@ -1048,7 +1128,12 @@ async fn handle_update_apply<P: Proxy + 'static, R: Routing + 'static>(
     };
     let marker = build_cutover_marker(driver);
     // The log dir belongs to the same user as the state dir.
-    match hole_common::update_marker::claim(log_dir, &marker, state.routing.owner()) {
+    // Under the lifecycle's lock, so an Exit and an update cannot both win.
+    let claimed = state
+        .lifecycle
+        .claim_update(|| hole_common::update_marker::claim(log_dir, &marker, state.routing.owner()))
+        .map_err(update_refused)?;
+    match claimed {
         Ok(CreateOutcome::Created) => {}
         Ok(CreateOutcome::Taken) => {
             return Err((
@@ -1207,7 +1292,24 @@ async fn handle_update_apply<P: Proxy + 'static, R: Routing + 'static>(
     // Kick off the actor and return 200 BEFORE any self-restart. Windows spawns
     // a detached child (returns naturally); macOS runs the actor on a detached
     // task that SIGTERMs THIS process only after this 200 is on the wire.
-    if let Err(e) = crate::cutover::apply::spawn_actor(staged, &req.target_version, app_dest.as_deref(), log_dir) {
+    //
+    // Under the lifecycle's lock: on Windows it replaces the marker, and an Exit that read inside the replace could
+    // find no marker and begin.
+    let spawned = state
+        .lifecycle
+        .claim_update(|| crate::cutover::apply::spawn_actor(staged, &req.target_version, app_dest.as_deref(), log_dir))
+        .map_err(update_refused)
+        .and_then(|spawned| {
+            spawned.map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse {
+                        message: format!("cutover failed to start: {e}"),
+                    }),
+                )
+            })
+        });
+    if let Err(answer) = spawned {
         if let Err(e) = hole_common::update_marker::clear(log_dir) {
             tracing::warn!(
                 error = &e as &dyn std::error::Error,
@@ -1215,12 +1317,7 @@ async fn handle_update_apply<P: Proxy + 'static, R: Routing + 'static>(
             );
         }
         let _ = std::fs::remove_dir_all(&private_dir);
-        return Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse {
-                message: format!("cutover failed to start: {e}"),
-            }),
-        ));
+        return Err(answer);
     }
 
     // Best-effort: the extracted images now live on the destination volume, so the
@@ -1230,6 +1327,16 @@ async fn handle_update_apply<P: Proxy + 'static, R: Routing + 'static>(
 
     info!(target_version = %req.target_version, "update cutover kicked off");
     Ok(Json(EmptyResponse {}))
+}
+
+/// The answer to an update the bridge does not take on.
+fn update_refused(refusal: Refusal) -> (StatusCode, Json<ErrorResponse>) {
+    (
+        StatusCode::CONFLICT,
+        Json(ErrorResponse {
+            message: refusal.message().to_owned(),
+        }),
+    )
 }
 
 /// Distinguishes a payload verify failure (422 — corruption/tamper) from a
@@ -1243,20 +1350,35 @@ enum StageError {
 async fn handle_stop<P: Proxy + 'static, R: Routing + 'static>(
     State(state): State<Arc<IpcState<P, R>>>,
 ) -> Result<Json<EmptyResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let mut pm = state.proxy.lock().await;
+    // In a task of its own: a client that goes away drops this handler, which ends the waiting, not the Disconnect.
+    let detached = state.detached.clone();
+    let message = match detached.spawn(disconnect(state)).await {
+        Ok(Ok(())) => return Ok(Json(EmptyResponse {})),
+        Ok(Err(e)) => e.to_string(),
+        Err(e) => {
+            error!(error = &e as &dyn std::error::Error, "the disconnect task panicked");
+            DISCONNECT_PANICKED.to_owned()
+        }
+    };
+    Err((StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorResponse { message })))
+}
+
+/// The 500 body of a Disconnect whose task panicked. The panic goes to bridge.log.
+const DISCONNECT_PANICKED: &str = "the disconnect did not finish";
+
+/// Ends every start under way, then the session, and saves `Off`. Logs its own failure, since the client may be gone.
+async fn disconnect<P: Proxy + 'static, R: Routing + 'static>(state: Arc<IpcState<P, R>>) -> Result<(), ProxyError> {
+    // The place in the lock's queue is taken first: a start admitted after the cancel then runs after this
+    // Disconnect, never ahead of it, uncancelled.
+    let (mut pm, ()) = tokio::join!(biased; state.proxy.lock(), async { state.lifecycle.stop_starts() });
     // `stop()` persists `Target::Off` internally (`stop_with`'s
     // `persist_session_event`) before it tears anything down, so there is
-    // nothing left for this handler to persist afterward.
-    match pm.stop().await {
-        Ok(()) => Ok(Json(EmptyResponse {})),
-        Err(e) => {
-            error!(error = &e as &dyn std::error::Error, "proxy stop failed");
-            Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse { message: e.to_string() }),
-            ))
-        }
+    // nothing left to persist afterward.
+    let result = pm.stop().await;
+    if let Err(e) = &result {
+        error!(error = e as &dyn std::error::Error, "proxy stop failed");
     }
+    result
 }
 
 async fn handle_reload<P: Proxy + 'static, R: Routing + 'static>(
@@ -1270,15 +1392,23 @@ async fn handle_reload<P: Proxy + 'static, R: Routing + 'static>(
     // would otherwise put the configured address in clear into both
     // `bridge.log` and this handler's error body.
     hole_common::logging::redact_arm::arm_server(&config.server);
+    let token = state.lifecycle.admit_start().map_err(|refusal| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(ErrorResponse {
+                message: refusal.message().to_owned(),
+            }),
+        )
+    })?;
     // The user's decision to be Off (`unblock_generation`), as in `handle_start`.
     let unblock_snapshot = state.unblock_generation.load(std::sync::atomic::Ordering::SeqCst);
     let mut pm = state.proxy.lock().await;
-    let result = pm.reload(&config).await;
+    let result = pm.reload(&config, token).await;
     // `ProxyManager::reload` never persists on either of its own paths — the
     // hot-swap fast path never calls `start_cancellable` at all, and the
-    // stop+start slow path calls `ProxyManager::start` directly, the same
+    // stop+start slow path calls `ProxyManager::start_cancellable`, the same
     // ProxyManager-level entry point `handle_start` calls before doing its
-    // own persist below. Reusing `persist_after_start` (no `on_startup`
+    // own persist. Reusing `persist_after_start` (no `on_startup`
     // header exists on a reload request, so `None` leaves the preference's
     // `on_startup` untouched, same as a Start with no header) keeps a
     // successful reload's config from silently reverting to the pre-reload

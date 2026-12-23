@@ -265,7 +265,10 @@ fn foreground_run_accepts_ipc_and_shuts_down() {
             )));
             let proxy_shutdown = std::sync::Arc::clone(&proxy);
 
-            let server = crate::ipc::IpcServer::bind(&path_clone, proxy, "test").unwrap();
+            #[allow(clippy::disallowed_methods)]
+            // Test-side root token; production roots live at the three entry points.
+            let lifecycle = crate::lifecycle::Lifecycle::new(tokio_util::sync::CancellationToken::new());
+            let server = crate::ipc::IpcServer::bind(&path_clone, proxy, "test", lifecycle).unwrap();
             // Server is bound; let the test side connect.
             let _ = ready_tx.send(());
 

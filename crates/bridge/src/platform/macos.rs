@@ -475,13 +475,21 @@ pub fn run(
         ));
         let proxy_shutdown = std::sync::Arc::clone(&proxy);
 
+        // Root cancellation token for the launchd service; the server's starts
+        // descend from it through the lifecycle.
+        #[allow(clippy::disallowed_methods)]
+        // Service entry point — see clippy.toml's CancellationToken::new list.
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let lifecycle = crate::lifecycle::Lifecycle::new(shutdown.clone());
+
         // Bind BEFORE the liveness acquire and BEFORE recovery — a second
         // instance's bind() fails before it can touch routing state or
         // contend on the liveness lock, matching crate::liveness's documented
         // invariant. Recovery that runs external commands is offloaded via
         // spawn_blocking so a hung command cannot wedge the runtime while the IPC
         // socket is bound but not yet serving.
-        let server = crate::ipc::IpcServer::bind_with_log_dir(socket_path, proxy, version, log_dir.to_path_buf())?;
+        let server =
+            crate::ipc::IpcServer::bind_with_log_dir(socket_path, proxy, version, log_dir.to_path_buf(), lifecycle)?;
 
         // Held for this bridge's entire run — see crate::liveness's module
         // doc and foreground.rs's identical acquisition.
@@ -506,13 +514,9 @@ pub fn run(
         {
             tracing::warn!(error = &e as &dyn std::error::Error, "recover_dns_config task panicked");
         }
-        // Root cancellation token for the launchd service, wired to the same
-        // SIGINT/SIGTERM source `serve_until_signal` consumes below. Created
-        // before reconciliation so a stop arriving mid-boot abandons the
-        // auto-connect rather than racing it.
-        #[allow(clippy::disallowed_methods)]
-        // Service entry point — see clippy.toml's CancellationToken::new list.
-        let shutdown = tokio_util::sync::CancellationToken::new();
+        // The root token is wired to the same SIGINT/SIGTERM source
+        // `serve_until_signal` consumes below, before reconciliation, so a stop
+        // arriving mid-boot abandons the auto-connect rather than racing it.
         {
             // Called on the current task, not inside the spawn: registration is
             // eager in `shutdown_signal()` itself, and `tokio::spawn` only

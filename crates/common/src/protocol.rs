@@ -184,6 +184,9 @@ pub const NETWORK_BLOCKED_MESSAGE: &str = "The network is blocking the connectio
      reset or got no response. This usually means a firewall or censorship; \
      try a different server.";
 
+/// Shown when a start is refused because Hole is exiting.
+pub const EXITING_MESSAGE: &str = "Hole is exiting.";
+
 /// Typed outcome of a failed `POST /v1/start` (the 500 body). The concurrent-start
 /// rejection is a `ClientError::ConcurrentStart`, not a variant here, so `Failed`
 /// is always a genuine `ProxyError`.
@@ -196,8 +199,56 @@ pub enum StartError {
     AlreadyRunning,
     /// The network reset/dropped the server handshake (DPI / censorship).
     NetworkBlocked,
+    /// Hole is exiting: the bridge took on no start.
+    Exiting,
     /// Any other `ProxyError`. `message` is the system-authored, PII-free reason.
     Failed { message: String },
+}
+
+/// Why the bridge does not take on what it was asked.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Refusal {
+    /// The bridge is exiting, or already ending.
+    Exiting,
+    /// An update is under way.
+    Updating,
+}
+
+impl Refusal {
+    /// The reason as the `message` of an [`ErrorResponse`].
+    pub fn message(self) -> &'static str {
+        match self {
+            Refusal::Exiting => "Hole is exiting",
+            Refusal::Updating => "Hole is updating",
+        }
+    }
+}
+
+impl From<Refusal> for StartError {
+    fn from(refusal: Refusal) -> Self {
+        match refusal {
+            Refusal::Exiting => StartError::Exiting,
+            Refusal::Updating => StartError::Failed {
+                message: refusal.message().to_owned(),
+            },
+        }
+    }
+}
+
+/// The body of a 409 on `POST /v1/attach`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Refused {
+    pub reason: Refusal,
+    /// The process that refused: a client that waits for the next bridge waits for this one to end.
+    pub bridge: cosca::identity::ProcessIdRecord,
+}
+
+/// The first line of an attachment's stream.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Hello {
+    /// The process the client is talking to.
+    pub bridge: cosca::identity::ProcessIdRecord,
 }
 
 /// Client-side response enum. Used by the GUI client API and elevation flow.

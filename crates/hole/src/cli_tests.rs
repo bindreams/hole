@@ -348,6 +348,10 @@ fn start_error_cli_disposition() {
         (1, Some(hole_common::protocol::NETWORK_BLOCKED_MESSAGE))
     );
     assert_eq!(
+        start_error_cli(&StartError::Exiting),
+        (1, Some("Hole is exiting.".to_string()))
+    );
+    assert_eq!(
         start_error_cli(&StartError::Failed { message: "x".into() }),
         (1, Some("bridge rejected start: x".to_string()))
     );
