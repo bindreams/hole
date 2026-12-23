@@ -25,7 +25,8 @@ pub fn this_boot(record: BootRecord) -> ThisBoot {
         BootRecord::ThisBoot => ThisBoot::Restart,
         BootRecord::AnotherBoot => ThisBoot::FirstStart,
         BootRecord::Absent => ThisBoot::FirstStart,
-        // Nothing may connect that the person did not leave connected.
+        // Unknown keeps the state the person left: "Always connect" does not undo a disconnect, and "Do not connect"
+        // does not drop a tunnel after a crash. At a real boot it can bring that tunnel back once.
         BootRecord::Unreadable => ThisBoot::Restart,
     }
 }
