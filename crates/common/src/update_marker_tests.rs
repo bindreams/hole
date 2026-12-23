@@ -235,7 +235,11 @@ fn a_failed_read_is_a_claim_only_when_the_name_is_known_to_hold_a_file() {
         kind,
     };
 
-    for kind in [UnreadableKind::File, UnreadableKind::ForeignFile] {
+    for kind in [
+        UnreadableKind::File,
+        UnreadableKind::ForeignFile,
+        UnreadableKind::SecondName,
+    ] {
         assert!(
             matches!(marker_of(unreadable(kind)), Marker::Unreadable),
             "{kind:?} is a claim"

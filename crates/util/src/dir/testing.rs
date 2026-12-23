@@ -19,6 +19,18 @@ pub fn own(path: &Path) {
     platform::own(path);
 }
 
+/// Gives the file `path` to the account this process runs as. Windows only: an elevated process's files belong to
+/// Administrators, and on unix a process's files are its account's.
+#[cfg(windows)]
+pub fn give_to_this_account(path: &Path) {
+    platform::give_to_this_account(path);
+}
+
+/// Whether `path` belongs to the system (unix: root; Windows: SYSTEM, Administrators or TrustedInstaller).
+pub fn is_the_systems(path: &Path) -> bool {
+    platform::is_the_systems(path)
+}
+
 /// Creates the directory `path` (and the folders above it) owned by an unprivileged principal.
 pub fn user_dir(path: &Path) {
     std::fs::create_dir_all(path).unwrap();
@@ -244,6 +256,11 @@ mod platform {
         }
     }
 
+    pub(super) fn is_the_systems(path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(path).unwrap().uid() == 0
+    }
+
     /// Gives `path` and everything below it to `nobody`, links included and not followed.
     fn give_tree(path: &Path) {
         std::os::unix::fs::lchown(path, Some(NOBODY), Some(NOBODY)).unwrap();
@@ -343,14 +360,29 @@ mod platform {
     /// `S-1-5-32-545`, the `Users` group: a principal that is not the system.
     const USERS: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 33, 2, 0, 0];
 
-    pub(super) fn own(path: &Path) {
-        // The link itself (not what it points at), with the rights to read and to change its owner.
-        let file = std::fs::OpenOptions::new()
-            .access_mode(READ_CONTROL.0 | WRITE_OWNER.0)
+    /// `path` itself (a link, not what it points at), open with `rights`.
+    fn open_itself(path: &Path, rights: u32) -> std::fs::File {
+        std::fs::OpenOptions::new()
+            .access_mode(rights)
             .share_mode(7)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_BACKUP_SEMANTICS.0)
             .open(path)
-            .unwrap_or_else(|err| panic!("open {path:?} to read and change its owner: {err}"));
+            .unwrap_or_else(|err| panic!("open {path:?} for its owner: {err}"))
+    }
+
+    pub(super) fn is_the_systems(path: &Path) -> bool {
+        let file = open_itself(path, READ_CONTROL.0);
+        matches!(super::super::windows::owner_of(&file).unwrap(), Owner::Privileged)
+    }
+
+    pub(super) fn give_to_this_account(path: &Path) {
+        let me = crate::account::current_user().unwrap();
+        super::super::windows::set_owner(&open_itself(path, WRITE_OWNER.0), &me)
+            .unwrap_or_else(|err| panic!("give {path:?} to this account: {err}"));
+    }
+
+    pub(super) fn own(path: &Path) {
+        let file = open_itself(path, READ_CONTROL.0 | WRITE_OWNER.0);
         if matches!(super::super::windows::owner_of(&file).unwrap(), Owner::User(_)) {
             return;
         }
@@ -364,9 +396,8 @@ mod platform {
     /// Whether the files this process makes belong to the system: an elevated token's belong to Administrators.
     pub(super) fn runner_is_the_system() -> bool {
         let path = std::env::temp_dir().join(format!("hole-dir-owner-probe-{}", std::process::id()));
-        let probe = std::fs::File::create(&path).expect("a file to read the owner of");
-        let system = matches!(super::super::windows::owner_of(&probe).unwrap(), Owner::Privileged);
-        drop(probe);
+        std::fs::File::create(&path).expect("a file to read the owner of");
+        let system = is_the_systems(&path);
         std::fs::remove_file(&path).expect("remove the probe");
         system
     }

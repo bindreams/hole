@@ -27,7 +27,7 @@ pub trait Fs: Send + Sync {
         dir.rename_noreplace(from, to)
     }
 
-    /// The vouched read: a file the folder's owner cannot vouch for is refused (`Refusal::ForeignFile`).
+    /// The vouched read ([`ReadDir::read_vouched`]).
     fn read(&self, dir: &ReadDir, name: &OsStr) -> io::Result<Vec<u8>> {
         dir.read_vouched(name)
     }
@@ -392,10 +392,12 @@ pub fn remove_leftover_backups_with(dir: &Dir, fs: &dyn Fs) {
     for name in &names {
         let Some(live) = live_name_of(name) else { continue };
         let backup = name.to_string_lossy();
-        match is_second_name(dir, live, name).and_then(|leftover| match leftover {
-            true => fs.remove_file(dir, name).map(|()| true),
-            false => Ok(false),
-        }) {
+        match dir
+            .are_one_file(OsStr::new(live), name)
+            .and_then(|leftover| match leftover {
+                true => fs.remove_file(dir, name).map(|()| true),
+                false => Ok(false),
+            }) {
             Ok(true) => tracing::warn!(file = live, %backup, "removed the backup name a cut-off store left"),
             Ok(false) => {}
             Err(e) => tracing::error!(
@@ -406,12 +408,6 @@ pub fn remove_leftover_backups_with(dir: &Dir, fs: &dyn Fs) {
             ),
         }
     }
-}
-
-/// Whether `live` and `name` are names of one file in `dir`.
-fn is_second_name(dir: &Dir, live: &str, name: &OsStr) -> io::Result<bool> {
-    let live = dir.id_of(OsStr::new(live))?;
-    Ok(live.is_some() && live == dir.id_of(name)?)
 }
 
 /// The value as one flat JSON object with `"version"` first, proven to read

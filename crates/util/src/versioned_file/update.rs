@@ -137,7 +137,7 @@ impl<S: VersionedState> VersionedFile<S> {
     /// generation is the one that goes with the bytes: a read outside the lock could pair old bytes with a generation
     /// bumped for a write not yet published.
     ///
-    /// A file the folder's owner cannot vouch for (a second name a user planted) is `Unreadable`. A directory that is
+    /// A file [`ReadDir::read_vouched`] refuses (another account's, a second name a user planted) is `Unreadable`. A directory that is
     /// not there is an absent file; one that cannot be opened (a link in its path that [`Dir`] does not follow) is a
     /// read that failed, as is a name that holds anything but a regular file.
     ///
@@ -167,6 +167,7 @@ impl<S: VersionedState> VersionedFile<S> {
             Ok(Some(EntryKind::Symlink | EntryKind::Directory | EntryKind::Other)) => Some(UnreadableKind::NotAFile),
             Ok(Some(EntryKind::File)) => match Refusal::from_error(err) {
                 Some(Refusal::ForeignFile) => Some(UnreadableKind::ForeignFile),
+                Some(Refusal::SecondName) => Some(UnreadableKind::SecondName),
                 _ => Some(UnreadableKind::File),
             },
             // The name is gone: the read failed on a file that was removed meanwhile.

@@ -356,10 +356,11 @@ fn a_directory_where_the_file_should_be_is_unreadable_not_absent() {
 // is_refusal ==========================================================================================================
 
 #[skuld::test]
-fn only_what_is_not_a_file_is_a_refusal() {
+fn a_name_with_nothing_of_the_readers_is_a_refusal_and_an_intact_file_is_not() {
     for (kind, refusal) in [
         (UnreadableKind::NotAFile, true),
-        (UnreadableKind::ForeignFile, false),
+        (UnreadableKind::ForeignFile, true),
+        (UnreadableKind::SecondName, false),
         (UnreadableKind::Directory, false),
         (UnreadableKind::File, false),
         (UnreadableKind::Unprobed, false),

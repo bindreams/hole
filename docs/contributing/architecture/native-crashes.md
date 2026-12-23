@@ -131,8 +131,8 @@ world-readable and left root-owned on purpose, since the signal-safe handler can
   the bridge.
 
 The sweep opens `log_dir` through `Dir` and reads each marker through a `ReadDir` by its name inside that handle. A symlink at a
-marker name is reported unreadable and unlinked as itself, a FIFO is never waited for, and a marker the directory's owner cannot
-vouch for (`ReadDir::read_vouched`) is reported unreadable too. The listing of names is by path, but it only supplies names.
+marker name is reported unreadable and unlinked as itself, a FIFO is never waited for, and a marker that
+`ReadDir::read_vouched` refuses is reported unreadable too. The listing of names is by path, but it only supplies names.
 
 ## Plugins and the known gap
 

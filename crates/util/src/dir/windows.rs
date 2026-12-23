@@ -53,12 +53,12 @@ mod status;
 pub(in crate::dir) use status::read_to_end;
 pub use status::{is_deleted, nt_status};
 
-/// Nothing on Windows depends on who is opening.
-pub struct Caller;
+/// Who is reading: the user this process runs as. The walk does not depend on it.
+pub struct Caller(Owner<Sid>);
 
 /// The running process as a [`Caller`].
-pub(super) fn caller() -> Caller {
-    Caller
+pub(super) fn caller() -> io::Result<Caller> {
+    Ok(Caller(link::classify(&crate::account::current_user()?)))
 }
 
 /// `(volume serial number, file index)`.
@@ -699,11 +699,10 @@ fn open_file_with(dir: &File, name: &OsStr, how: OpenFile, caller_rights: Option
     Ok(file)
 }
 
-/// Whether the folder's owner can vouch for `file`, a file read from `dir`: see [`super::trail::may_read`].
-pub(super) fn is_vouched_for(dir: &File, file: &File) -> io::Result<bool> {
-    super::trail::may_read(&owner_of(file)?, u64::from(info(file)?.nNumberOfLinks), || {
-        owner_of(dir)
-    })
+/// Refuses `file`, a file `reader` reads from `dir`, where [`super::trail::may_read`] does.
+pub(super) fn vouch_for(dir: &File, file: &File, reader: &Caller) -> io::Result<()> {
+    let links = u64::from(info(file)?.nNumberOfLinks);
+    super::trail::may_read(&owner_of(file)?, links, &reader.0, || owner_of(dir))
 }
 
 /// Whether a file found at a log's name is one a privileged writer may append to: one with no other name, as the
@@ -723,7 +722,8 @@ pub(super) fn create_temp(dir: &File, name: &OsStr) -> io::Result<File> {
     )
 }
 
-pub(super) fn id_of(dir: &File, name: &OsStr) -> io::Result<Option<FileId>> {
+/// The file at `name` and how many names it has, or `None` if there is nothing.
+pub(super) fn id_and_links_of(dir: &File, name: &OsStr) -> io::Result<Option<(FileId, u64)>> {
     match nt_open(
         Some(dir),
         &wide(name)?,
@@ -732,7 +732,10 @@ pub(super) fn id_of(dir: &File, name: &OsStr) -> io::Result<Option<FileId>> {
         FILE_OPEN,
         options(OPEN_AS_ITSELF),
     ) {
-        Ok(handle) => file_id(&handle).map(Some),
+        Ok(handle) => {
+            let info = info(&handle)?;
+            Ok(Some((id_in(&info), u64::from(info.nNumberOfLinks))))
+        }
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err),
     }
@@ -818,11 +821,14 @@ pub(super) fn kind_of(dir: &File, name: &OsStr) -> io::Result<Option<EntryKind>>
 }
 
 pub(super) fn file_id(file: &File) -> io::Result<FileId> {
-    let info = info(file)?;
-    Ok((
+    Ok(id_in(&info(file)?))
+}
+
+fn id_in(info: &BY_HANDLE_FILE_INFORMATION) -> FileId {
+    (
         u64::from(info.dwVolumeSerialNumber),
         u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
-    ))
+    )
 }
 
 pub(super) fn unlink(dir: &File, name: &OsStr) -> io::Result<()> {

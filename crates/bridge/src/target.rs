@@ -200,71 +200,12 @@ impl Placement for TargetPlacement {
     }
 }
 
-/// The SID of the user this process runs as, as an SDDL string.
-///
-/// Needed because `owner: Option<(u32, u32)>` carries unix ids, which say
-/// nothing about a Windows principal. Under the `--service` daemon this is
-/// SYSTEM (already in [`crate::ipc::SDDL_BASE`], so the extra ACE is
-/// redundant and harmless); under elevation it is the invoking user, whose
-/// access the unix arm preserves via `fchown` and which a bare
-/// SYSTEM+Administrators DACL would otherwise revoke on their own state dir.
-#[cfg(windows)]
-pub(crate) fn current_user_sid() -> std::io::Result<String> {
-    use windows::core::PWSTR;
-    use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
-    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
-    use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
-    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-    let mut token = HANDLE::default();
-    // SAFETY: `GetCurrentProcess` returns a pseudo-handle that needs no close;
-    // `token` is an out-param the call fills on success.
-    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
-        .map_err(|e| std::io::Error::other(format!("OpenProcessToken failed: {e}")))?;
-
-    // Size the buffer. This call is EXPECTED to fail with
-    // ERROR_INSUFFICIENT_BUFFER and only exists to populate `len`, so its
-    // result is deliberately discarded rather than checked.
-    let mut len = 0u32;
-    // SAFETY: passing a null buffer with zero length is the documented way to
-    // query the required size.
-    let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut len) };
-
-    // `Vec<u64>`, not `Vec<u8>`: `TOKEN_USER` has pointer alignment, and
-    // forming a reference to it out of a byte vector (alignment 1) is
-    // undefined behaviour even when the address happens to land aligned.
-    let words = (len as usize).div_ceil(std::mem::size_of::<u64>()).max(1);
-    let mut buf = vec![0u64; words];
-    // SAFETY: `buf` is at least `len` bytes, which is the size the call above
-    // reported for this token's `TOKEN_USER`.
-    let info = unsafe { GetTokenInformation(token, TokenUser, Some(buf.as_mut_ptr().cast()), len, &mut len) };
-    // SAFETY: `token` came from `OpenProcessToken` and is not used again.
-    unsafe {
-        let _ = CloseHandle(token);
-    }
-    info.map_err(|e| std::io::Error::other(format!("GetTokenInformation(TokenUser) failed: {e}")))?;
-
-    // SAFETY: on success the buffer holds a `TOKEN_USER` whose `Sid` points
-    // into that same allocation, which outlives this borrow.
-    let user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
-    let mut raw = PWSTR::null();
-    // SAFETY: `user.User.Sid` is a valid SID for the lifetime of `buf`; `raw`
-    // receives a LocalAlloc'd string freed below.
-    unsafe { ConvertSidToStringSidW(user.User.Sid, &mut raw) }
-        .map_err(|e| std::io::Error::other(format!("ConvertSidToStringSidW failed: {e}")))?;
-    // SAFETY: `raw` is a NUL-terminated wide string owned by us until LocalFree.
-    let sid = unsafe { raw.to_string() };
-    // Freed BEFORE propagating: an early `?` on the conversion would leak the
-    // allocation on the one path where the string turns out to be unusable.
-    // SAFETY: `raw` came from LocalAlloc inside `ConvertSidToStringSidW`.
-    unsafe {
-        let _ = LocalFree(Some(std::mem::transmute::<PWSTR, HLOCAL>(raw)));
-    }
-    sid.map_err(|e| std::io::Error::other(format!("SID was not valid UTF-16: {e}")))
-}
-
 /// SDDL for the state directory and its files: SYSTEM + Administrators (from
-/// [`crate::ipc::SDDL_BASE`]) plus this process's own user.
+/// [`crate::ipc::SDDL_BASE`]) plus this process's own user, since the unix ids of
+/// `owner` say nothing about a Windows principal. Under the `--service` daemon that is
+/// SYSTEM, so the extra ACE is redundant and harmless; under elevation it is the invoking
+/// user, whose access the unix arm preserves via `fchown` and which a bare
+/// SYSTEM+Administrators DACL would otherwise revoke on their own state dir.
 ///
 /// Deliberately NOT `crate::ipc::build_sddl`, which unconditionally grants the
 /// `hole` GROUP full control — that group exists so non-admin users can reach
@@ -277,7 +218,7 @@ pub(crate) fn current_user_sid() -> std::io::Result<String> {
 /// is not.
 #[cfg(windows)]
 fn state_sddl() -> String {
-    match current_user_sid() {
+    match util::account::current_user_sid() {
         Ok(sid) => format!("{}(A;;GA;;;{sid})", crate::ipc::SDDL_BASE),
         Err(e) => {
             tracing::warn!(

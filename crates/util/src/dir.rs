@@ -102,9 +102,12 @@ pub enum Refusal {
     ForeignOwner { uid: u32 },
     /// A file that is read or whose owner is asked for where it is not a regular file (a link, a FIFO, a device).
     NotRegular,
-    /// A file that is read where the folder's owner cannot vouch for it: another user's, or a second name of a file
-    /// the system owns (a hard link a user planted). Also a file whose owner is asked for that has a second name.
+    /// A file that is read and belongs to another account: neither the reader's, nor the folder's owner's, nor the
+    /// system's.
     ForeignFile,
+    /// A file of the system's that is read and has more than one name (a hard link a user planted). Also any file whose
+    /// owner is asked for that has.
+    SecondName,
 }
 
 impl Refusal {
@@ -126,7 +129,8 @@ impl fmt::Display for Refusal {
             #[cfg(unix)]
             Refusal::ForeignOwner { uid } => write!(f, "the directory is owned by uid {uid}"),
             Refusal::NotRegular => f.write_str("the file is not a regular file"),
-            Refusal::ForeignFile => f.write_str("the file is not one the folder's owner can vouch for"),
+            Refusal::ForeignFile => f.write_str("the file belongs to another account"),
+            Refusal::SecondName => f.write_str("the file has a second name, which has to be removed"),
         }
     }
 }
@@ -266,7 +270,7 @@ impl Dir {
     /// With `create`, a missing component is created relative to its parent's handle (unix: mode
     /// `0o777` before the umask, as `create_dir_all`). `owner`: see the module doc.
     pub fn open(path: &Path, create: bool, owner: Option<(u32, u32)>) -> io::Result<Dir> {
-        Self::open_as(path, create, owner, platform::caller())
+        Self::open_as(path, create, owner, platform::caller()?)
     }
 
     /// [`Self::open`] as `caller`; the seam lets a test claim to be another user.
@@ -296,12 +300,21 @@ impl Dir {
     /// The file `name` denotes right now, or `None`. A symlink is itself, not what it points at.
     pub fn id_of(&self, name: &OsStr) -> io::Result<Option<FileId>> {
         single_component(name)?;
-        platform::id_of(&self.file, name).map(|id| id.map(FileId))
+        Ok(platform::id_and_links_of(&self.file, name)?.map(|(id, _)| FileId(id)))
+    }
+
+    /// Whether `name` and `other` are two names of one file.
+    pub fn are_one_file(&self, name: &OsStr, other: &OsStr) -> io::Result<bool> {
+        single_component(name)?;
+        single_component(other)?;
+        let name = platform::id_and_links_of(&self.file, name)?;
+        let other = platform::id_and_links_of(&self.file, other)?;
+        Ok(is_one_file(name, other))
     }
 
     /// The `(uid, gid)` that owns the file `name` right now, or `None` if there is nothing there. Only a regular file
     /// with no other name has an owner worth keeping: a link is [`Refusal::NotRegular`] and a second name (a hard link
-    /// a user planted) is [`Refusal::ForeignFile`]. Windows has no such pair and answers `None`.
+    /// a user planted) is [`Refusal::SecondName`]. Windows has no such pair and answers `None`.
     pub fn owner_of(&self, name: &OsStr) -> io::Result<Option<(u32, u32)>> {
         single_component(name)?;
         platform::ids_of(&self.file, name)
@@ -611,15 +624,21 @@ fn read_whole(dir: &File, name: &OsStr) -> io::Result<Vec<u8>> {
     platform::read_to_end(platform::open_file(dir, name, OpenFile::Read)?)
 }
 
-/// [`read_whole`] for a file the folder's owner must vouch for ([`trail::may_read`]): refused with
-/// [`Refusal::ForeignFile`] before a byte is read.
+/// [`read_whole`] for a file this process may read by [`trail::may_read`]: any other is refused before a byte is read.
 fn read_whole_vouched(dir: &File, name: &OsStr) -> io::Result<Vec<u8>> {
     single_component(name)?;
     let file = platform::open_file(dir, name, OpenFile::Read)?;
-    if !platform::is_vouched_for(dir, &file)? {
-        return Err(Refusal::ForeignFile.into_io_error());
-    }
+    platform::vouch_for(dir, &file, &platform::caller()?)?;
     platform::read_to_end(file)
+}
+
+/// Whether two names are names of one file, given the id and the number of names of what each denotes. Equal ids alone
+/// do not say so: they are 64 bits, which on ReFS do not tell every two files apart.
+fn is_one_file(name: Option<(platform::FileId, u64)>, other: Option<(platform::FileId, u64)>) -> bool {
+    match (name, other) {
+        (Some((name, _)), Some((other, links))) => name == other && links >= 2,
+        _ => false,
+    }
 }
 
 /// `name` must be one ordinary file name: no separator, and not empty, `.` or `..`.

@@ -61,8 +61,10 @@ pub enum UnreadableKind {
     Directory,
     /// The name holds something that is not a regular file (a link, a directory, a FIFO).
     NotAFile,
-    /// A regular file the folder's owner cannot vouch for ([`Refusal::ForeignFile`](crate::dir::Refusal::ForeignFile)).
+    /// A regular file of another account ([`Refusal::ForeignFile`](crate::dir::Refusal::ForeignFile)).
     ForeignFile,
+    /// A regular file with a second name it must not have ([`Refusal::SecondName`](crate::dir::Refusal::SecondName)).
+    SecondName,
     /// A regular file whose read failed.
     File,
     /// The read failed and the name could not be examined afterwards.
@@ -74,8 +76,9 @@ impl UnreadableKind {
     pub fn is_refusal(self) -> bool {
         match self {
             UnreadableKind::NotAFile => true,
+            UnreadableKind::ForeignFile => true,
             // It is read again once its other name is gone.
-            UnreadableKind::ForeignFile => false,
+            UnreadableKind::SecondName => false,
             UnreadableKind::Directory => false,
             UnreadableKind::File => false,
             UnreadableKind::Unprobed => false,

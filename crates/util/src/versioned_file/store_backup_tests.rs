@@ -247,6 +247,8 @@ fn a_second_name_no_store_makes_is_not_removed() {
     let dir = dir();
     put(&dir, "live.json", b"{}");
     let not_holes = [
+        // 0.7.2's backup of a file it could not parse.
+        "live.json.2026-12-23T10-00-00Z.bak",
         "live.json.bak",
         "live.json.unreadable",
         "live.json.unreadable..bak",

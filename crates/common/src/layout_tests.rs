@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
 use super::{migrate, migrate_with, FolderLayout, FolderLock, LayoutStamp, Migrated, Step, StepError, StepFolder};
-use util::dir::testing::runner_is_the_system;
+use util::dir::testing::{own, runner_is_the_system};
 use util::dir::{Dir, ReadDir, Refusal};
 use util::versioned_file::{
     remove_leftover_backups, remove_leftover_backups_with, DefaultPlacement, Fs, Loaded, Obsolete, Placement, Role,
@@ -201,10 +201,10 @@ fn assert_stopped_by_a_read<'a>(migrated: &'a Migrated, at: u32, name: &str) -> 
     }
 }
 
-/// `migrated` stopped at layout `at` because the folder's owner cannot vouch for `name`.
-fn assert_stopped_by_a_foreign_file(migrated: &Migrated, at: u32, name: &str) {
+/// `migrated` stopped at layout `at` because the file `name` has a second name.
+fn assert_stopped_by_a_second_name(migrated: &Migrated, at: u32, name: &str) {
     let cause = assert_stopped_by_a_read(migrated, at, name);
-    assert_eq!(Refusal::from_error(cause), Some(&Refusal::ForeignFile), "{cause:?}");
+    assert_eq!(Refusal::from_error(cause), Some(&Refusal::SecondName), "{cause:?}");
 }
 
 /// What a denied read of [`run_denied_reads`] fails with.
@@ -429,21 +429,21 @@ fn a_stamp_of_version_0_reruns_and_is_backed_up() {
     assert_reruns_and_backs_up(r#"{"version":0,"layout":2}"#);
 }
 
-/// Every read is refused as one of a file the folder's owner cannot vouch for.
-struct NotVouchedFor;
+/// Every read is refused as one of a file with a second name.
+struct TwoNames;
 
-impl Fs for NotVouchedFor {
+impl Fs for TwoNames {
     fn read(&self, _dir: &ReadDir, _name: &OsStr) -> io::Result<Vec<u8>> {
-        Err(io::Error::new(io::ErrorKind::InvalidData, Refusal::ForeignFile))
+        Err(io::Error::new(io::ErrorKind::InvalidData, Refusal::SecondName))
     }
 }
 
 #[skuld::test]
-fn a_stamp_the_folders_owner_cannot_vouch_for_runs_nothing() {
+fn a_stamp_with_a_second_name_runs_nothing() {
     let dir = dir();
     put_stamp(&dir, 1);
 
-    let migrated = run_with_stamp_fs::<TwoSteps>(&dir, NotVouchedFor);
+    let migrated = run_with_stamp_fs::<TwoSteps>(&dir, TwoNames);
 
     assert!(matches!(migrated, Migrated::StampUnreadable), "{migrated:?}");
     assert_eq!(names(&dir), [STAMP]);
@@ -766,6 +766,125 @@ fn a_lost_stamp_replaces_nothing() {
     assert_stamp(&dir, 3);
 }
 
+// A file of another account ===========================================================================================
+//
+// Only a privileged runner can give a file to another account. An unprivileged one keeps it, and reads its own file.
+
+/// The lines of `log` that name `file` and say that another account owns it.
+fn lines_on_the_owner_of(log: &str, file: &str) -> usize {
+    log.lines()
+        .filter(|line| line.contains("ERROR") && line.contains(file) && line.contains("belongs to another account"))
+        .count()
+}
+
+#[skuld::test]
+fn an_old_file_of_another_account_is_left_in_place_and_does_not_stop_the_chain() {
+    let dir = dir();
+    put_old_file(&dir);
+    let old = dir.path().join("second.json");
+    own(&old);
+    let (writer, _guard) = capture_log();
+
+    let migrated = run::<ThreeSteps>(&dir);
+
+    assert_eq!(text(&dir, "second.json"), EDITED);
+    assert!(!util::dir::testing::is_the_systems(&old));
+    assert_eq!(names(&dir), ["second.json", STAMP, "third.json"]);
+    if !runner_is_the_system() {
+        assert_the_old_value_arrived(&dir, &migrated);
+        return;
+    }
+    assert!(
+        matches!(migrated, Migrated::Advanced { from: 2, to: 3 }),
+        "{migrated:?}"
+    );
+    assert_eq!(json(&dir, "third.json")["value"], "");
+    assert_stamp(&dir, 3);
+    let log = writer.snapshot();
+    assert_eq!(lines_on_the_owner_of(&log, "second.json"), 1, "{log}");
+}
+
+#[skuld::test]
+fn a_stamp_of_another_account_reruns_and_is_backed_up_once() {
+    let dir = dir();
+    put_stamp(&dir, 2);
+    own(&dir.path().join(STAMP));
+
+    let migrated = run::<TwoSteps>(&dir);
+
+    if !runner_is_the_system() {
+        assert!(matches!(migrated, Migrated::AtTop { layout: 2 }), "{migrated:?}");
+        return;
+    }
+    let made = ["first.json", "second.json", STAMP, STAMP_BACKUP];
+    assert!(
+        matches!(migrated, Migrated::Advanced { from: 0, to: 2 }),
+        "{migrated:?}"
+    );
+    assert_eq!(names(&dir), made);
+
+    let again = run::<TwoSteps>(&dir);
+
+    assert!(matches!(again, Migrated::AtTop { layout: 2 }), "{again:?}");
+    assert_eq!(names(&dir), made);
+}
+
+#[skuld::test]
+fn a_file_of_another_account_at_a_new_files_name_takes_the_name() {
+    let dir = dir();
+    put(&dir, "first.json", EDITED);
+    let taken = dir.path().join("first.json");
+    own(&taken);
+
+    let migrated = run::<TwoSteps>(&dir);
+
+    assert!(
+        matches!(migrated, Migrated::Advanced { from: 0, to: 2 }),
+        "{migrated:?}"
+    );
+    assert_eq!(names(&dir), ["first.json", "second.json", STAMP]);
+    assert_eq!(text(&dir, "first.json"), EDITED);
+    assert!(!util::dir::testing::is_the_systems(&taken));
+    assert_stamp(&dir, 2);
+}
+
+/// The app run once "as administrator" makes the folder as Administrators, and the person's own files are in it.
+/// Discriminates on an elevated runner; an unelevated one's folder is its own.
+#[cfg(windows)]
+#[skuld::test]
+fn the_persons_own_files_in_a_folder_of_administrators_are_read() {
+    use util::dir::testing::{give_to_this_account, is_the_systems};
+    let root = dir();
+    let folder = root.path().join("hole");
+    std::fs::create_dir(&folder).expect("the folder");
+    assert_eq!(
+        is_the_systems(&folder),
+        stepstool::is_elevated().expect("this token's elevation"),
+        "an elevated process's folder is Administrators'"
+    );
+    std::fs::write(folder.join("second.json"), EDITED).expect("the old file");
+    give_to_this_account(&folder.join("second.json"));
+    let migrate_it = || {
+        let lock = FolderLock::<ThreeSteps>::acquire(&folder, None).expect("the folder's lock");
+        migrate(&lock, &DefaultPlacement::default())
+    };
+
+    let first = migrate_it();
+
+    assert!(matches!(first, Migrated::Advanced { from: 0, to: 3 }), "{first:?}");
+    let third = std::fs::read(folder.join("third.json")).expect("third.json");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&third).expect("JSON")["value"],
+        "edited"
+    );
+
+    give_to_this_account(&folder.join(STAMP));
+    let again = migrate_it();
+
+    assert!(matches!(again, Migrated::AtTop { layout: 3 }), "{again:?}");
+    assert_eq!(names_in(&folder), ["first.json", "second.json", STAMP, "third.json"]);
+}
+
 // An old file with a second name ======================================================================================
 //
 // Only a system-owned file with two names is refused, so a runner who is a user sees the old file read all the same.
@@ -830,7 +949,7 @@ fn an_outside_file_at_the_live_and_the_backup_name_is_still_refused() {
         assert_the_old_value_arrived(&dir, &migrated);
         return;
     }
-    assert_stopped_by_a_foreign_file(&migrated, 2, "second.json");
+    assert_stopped_by_a_second_name(&migrated, 2, "second.json");
     assert_eq!(names(&dir), ["second.json", STAMP]);
     assert_stamp(&dir, 2);
 }
@@ -844,7 +963,7 @@ fn a_second_name_that_is_not_holes_stops_the_chain_until_it_is_removed() {
     let mut migrated = run::<ThreeSteps>(&dir);
 
     if runner_is_the_system() {
-        assert_stopped_by_a_foreign_file(&migrated, 2, "second.json");
+        assert_stopped_by_a_second_name(&migrated, 2, "second.json");
         assert_eq!(names(&dir), ["copy.json", "second.json", STAMP]);
         assert_stamp(&dir, 2);
         std::fs::remove_file(dir.path().join("copy.json")).expect("remove the second name");
@@ -898,7 +1017,7 @@ fn a_backup_name_that_cannot_be_removed_is_logged_and_the_old_file_stays_refused
         assert_the_old_value_arrived(&dir, &migrated);
         return;
     }
-    assert_stopped_by_a_foreign_file(&migrated, 2, "second.json");
+    assert_stopped_by_a_second_name(&migrated, 2, "second.json");
     assert_eq!(names(&dir), ["second.json", "second.json.unreadable.bak", STAMP]);
     assert_stamp(&dir, 2);
 }
