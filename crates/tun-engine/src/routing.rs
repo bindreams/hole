@@ -95,13 +95,14 @@ fn union_ids(a: &[RouteId], b: &[RouteId]) -> Vec<RouteId> {
     v
 }
 
-/// The routes an install for `server_ip` attempts, in command order: the
-/// server bypass, then the [`split_prefixes`]. The bypass is omitted for a
-/// loopback server — see [`build_setup_commands`].
-pub fn planned_routes(server_ip: IpAddr) -> Vec<RouteId> {
-    std::iter::once(RouteId::ServerBypass)
+/// The routes an install for `server_ip`, reached by the route `gateway`,
+/// attempts, in command order: the server bypass, then the [`split_prefixes`].
+/// [`build_setup_commands`] says which servers get no bypass.
+pub fn planned_routes(server_ip: IpAddr, gateway: &GatewayInfo) -> Vec<RouteId> {
+    platform_bypass_setup_command(server_ip, gateway)
+        .map(|bypass| bypass.id)
+        .into_iter()
         .chain(split_prefixes().iter().copied().map(RouteId::Split))
-        .filter(|id| id.has_teardown(server_ip))
         .collect()
 }
 
@@ -176,7 +177,7 @@ impl RouteCommand {
 /// Build the shell commands to set up split routing, in this order:
 /// 1. the server bypass — `<server_ip>` via `gateway.next_hop`'s gateway (IPv4
 ///    server, [`NextHop::Via`]), the interface (IPv4 server, on-link —
-///    [`NextHop::OnLink`], Windows only), or `gateway.interface_name` (IPv6
+///    [`NextHop::OnLink`], on Windows), or `gateway.interface_name` (IPv6
 ///    server);
 /// 2. one route via the TUN per entry of [`split_prefixes`], in its order.
 ///
@@ -192,6 +193,11 @@ impl RouteCommand {
 /// more specific than any split, so it needs no bypass — and a `/32` (or
 /// `/128`) gateway bypass for loopback would hijack all loopback traffic to a
 /// gateway that cannot reach it.
+///
+/// On macOS it is also omitted when the server is on-link ([`NextHop::OnLink`]), which there means it is the default
+/// gateway. The interface's own route to its network is more specific than any split, and macOS has no usable host
+/// route for such a server: one through itself is refused, and one naming the interface maps the address to this
+/// machine's own hardware address.
 ///
 /// When `server_ip` is IPv6, `gateway.gateway_ip`/`next_hop` is unused — the
 /// bypass route is interface-based because reliable IPv6 gateway detection is
@@ -211,7 +217,7 @@ pub fn build_setup_commands(
         .collect();
     debug_assert_eq!(
         cmds.iter().map(|c| c.id).collect::<Vec<_>>(),
-        planned_routes(server_ip),
+        planned_routes(server_ip, gateway),
         "setup commands must match planned_routes — the state file records the latter before the former runs"
     );
     cmds
@@ -1554,8 +1560,8 @@ pub trait Routing: Send + Sync {
     type Splits: Send + RoutesInstalled;
 
     /// RAII guard of the server bypass [`install`](Self::install) added, handed
-    /// back by a failed install too ([`InstallFailure`]); none for a loopback
-    /// server, which gets no bypass. Dropping it deletes the bypass, whatever
+    /// back by a failed install too ([`InstallFailure`]); none for a
+    /// server that gets no bypass ([`build_setup_commands`]). Dropping it deletes the bypass, whatever
     /// became of the splits. Both guards narrow one crash-recovery record, and
     /// the one whose release empties it removes the file.
     type Bypass: Send;
@@ -1565,7 +1571,7 @@ pub trait Routing: Send + Sync {
     /// split can capture the proxy's own connections to the server, and a
     /// bypass that fails to go in fails the install before any split is
     /// added. On success, returns one guard per route kind it added
-    /// ([`InstalledRoutes`]): a loopback server gets no bypass. On failure, the implementation deletes the
+    /// ([`InstalledRoutes`]). On failure, the implementation deletes the
     /// splits it added and hands back the bypass guard, if the bypass went
     /// in, inside the [`InstallFailure`]: the caller's proxy still runs, so
     /// the bypass is released after it stops, as a stop releases it. A route
@@ -2002,7 +2008,7 @@ impl SystemRouting {
         // no tunnel: the user believes traffic is captured when some of it is
         // not. Roll back and fail closed rather than return a partial connect
         // as success.
-        let planned = planned_routes(server_ip);
+        let planned = planned_routes(server_ip, gateway);
         if installed.len() != planned.len() {
             let missing: Vec<RouteId> = planned.iter().copied().filter(|id| !installed.contains(id)).collect();
             warn!(missing = ?missing, "route install incomplete — rolling back and failing closed");
@@ -2071,8 +2077,8 @@ pub trait RoutesInstalled {
     fn routed_families(&self) -> RoutedFamilies;
 }
 
-/// What a successful [`Routing::install`] hands back: one guard per release step; `bypass` is `None` for a loopback
-/// server, which gets no bypass. Release order: docs/contributing/architecture/route-ownership.md.
+/// What a successful [`Routing::install`] hands back: one guard per release step; `bypass` is `None` for a server that
+/// gets no bypass ([`build_setup_commands`]). Release order: docs/contributing/architecture/route-ownership.md.
 pub struct InstalledRoutes<S, B> {
     pub splits: S,
     pub bypass: Option<B>,
@@ -2106,7 +2112,7 @@ impl<B> std::fmt::Debug for InstallFailure<B> {
 
 impl InstalledRoutes<SystemSplitRoutes, SystemServerBypass> {
     /// The guards of the routes `state.installed` names, sharing `state` as their record in `file`. No bypass guard
-    /// when it names no bypass (a loopback server gets none).
+    /// when it names no bypass.
     fn over(file: Arc<state::RouteFile>, owner: Option<(u32, u32)>, state: state::RouteState) -> Self {
         let holds_bypass = state.installed.contains(&RouteId::ServerBypass);
         let splits = SystemSplitRoutes {
@@ -2467,25 +2473,17 @@ fn split_teardown_command(_tun_name: &str, prefix: SplitPrefix) -> RouteCommand 
     )
 }
 
-/// Server IP via the original gateway or interface. `None` for loopback (on-link, a gateway bypass would hijack it).
+/// Server IP via the original gateway or interface. `None` for a loopback or an on-link server
+/// ([`build_setup_commands`]).
 #[cfg(target_os = "macos")]
 fn platform_bypass_setup_command(server_ip: IpAddr, gateway: &GatewayInfo) -> Option<SetupCommand> {
-    // macOS has no interface-scoped IPv4 bypass form (unlike the Windows arm
-    // above): `gateway.gateway_ip`, read below, is meaningless for
-    // `NextHop::OnLink` (the unspecified address). `reject_macos_on_link`
-    // (gateway.rs) is the ONLY thing that keeps an on-link `GatewayInfo` from
-    // reaching this function — it runs once, in a different module, and
-    // nothing local re-checks its own precondition. If that call is ever
-    // skipped or reordered, this would silently build `route add -host
-    // <server> 0.0.0.0` instead of failing loudly.
-    debug_assert!(
-        !matches!(gateway.next_hop, NextHop::OnLink),
-        "on-link must never reach macOS's setup commands — reject_macos_on_link should have refused it upstream"
-    );
     if server_ip.to_canonical().is_loopback() {
         return None;
     }
-    let original_gateway = gateway.gateway_ip;
+    let original_gateway = match gateway.next_hop {
+        NextHop::Via(via) => via,
+        NextHop::OnLink => return None,
+    };
     let args = match server_ip {
         IpAddr::V4(_) => vec![
             "-n".into(),
@@ -2512,11 +2510,10 @@ fn platform_bypass_setup_command(server_ip: IpAddr, gateway: &GatewayInfo) -> Op
 /// Wi-Fi-to-Ethernet switch between connect and stop — and `route(8)` would
 /// abort on the stale name rather than delete the bypass. `original_gateway`
 /// is likewise unused: macOS `route delete` never reads the gateway, so it cannot scope anything here
-/// — unlike the Windows counterpart. `route_form` is always
-/// [`state::RouteForm::Via`] here: macOS has no interface-scoped IPv4 bypass
-/// form, so `reject_macos_on_link` refuses on-link before `install` is ever
-/// reached — kept as a parameter only so this shares one,
-/// platform-independent signature with the Windows arm above.
+/// — unlike the Windows counterpart. `route_form` is unused too: an on-link
+/// server gets no bypass, so its record names none to delete. All three are
+/// parameters only so this shares one, platform-independent signature with
+/// the Windows arm above.
 #[cfg(target_os = "macos")]
 fn platform_bypass_teardown_command(
     server_ip: IpAddr,

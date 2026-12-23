@@ -282,7 +282,7 @@ impl Routing for MockRouting {
                 NextHop::Via(_) => route_state::RouteForm::Via,
                 NextHop::OnLink => route_state::RouteForm::OnLink,
             },
-            installed: routing::planned_routes(server_ip),
+            installed: routing::planned_routes(server_ip, gateway),
             stale: Vec::new(),
         };
         route_state::write(&route_state::file(&self.state_dir), &persisted, None)

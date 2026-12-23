@@ -293,9 +293,8 @@ fn classify_hop_accepts_a_real_next_hop() {
 // macOS's on-link mapping =============================================================================================
 //
 // Pure and platform-independent, so it is testable on every host regardless
-// of which platform's `get_default_gateway_info` calls it. macOS has no
-// interface-scoped IPv4 bypass form (`routing.rs`), so on-link must stay a
-// refusal there even though Windows accepts it.
+// of which platform's `get_default_gateway_info` calls it. An on-link default
+// must stay a refusal there even though Windows accepts it.
 
 #[skuld::test]
 fn reject_macos_on_link_refuses_on_link_as_no_default_route() {
@@ -310,6 +309,30 @@ fn reject_macos_on_link_passes_a_real_gateway_through_unchanged() {
     let info = classify_hop(Some(hop(gateway)), true, true).unwrap();
     let passed = reject_macos_on_link(info.clone()).expect("a real gateway must not be refused");
     assert_eq!(passed, info);
+}
+
+/// The route to a server that is the default gateway names no gateway, whichever form the address has. Every other
+/// server goes through the gateway, on the same interface.
+#[skuld::test]
+fn a_server_that_is_the_gateway_is_on_link() {
+    let gateway: IpAddr = "192.168.64.1".parse().unwrap();
+    let default_route = classify_hop(Some(hop(gateway)), true, true).unwrap();
+    let on_link = GatewayInfo {
+        gateway_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        next_hop: NextHop::OnLink,
+        ..default_route.clone()
+    };
+    let cases = [
+        ("192.168.64.1", &on_link),
+        ("::ffff:192.168.64.1", &on_link),
+        ("192.168.64.2", &default_route),
+        ("203.0.113.7", &default_route),
+        ("2001:db8::1", &default_route),
+    ];
+    for (server, expected) in cases {
+        let found = on_link_when_gateway_is(server.parse().unwrap(), default_route.clone());
+        assert_eq!(&found, expected, "server {server}");
+    }
 }
 
 // macOS default-interface lookup ======================================================================================

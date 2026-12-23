@@ -27,11 +27,12 @@ use crate::helpers::{create_bypass_tcp, create_bypass_udp};
 use crate::routing::{InstalledRoutes, RoutedFamilies, RoutesInstalled, Routing, SystemRouting};
 use crate::routing::{SystemServerBypass, SystemSplitRoutes};
 use crate::test_utils::{
-    held_covers, hide_scoped_defaults, http_exchange, quic_exchange, HTTP_TARGET, NETWORK_CONTROL, QUIC_TARGET,
+    held_covers, hide_scoped_defaults, http_exchange, lookup_route, quic_exchange, RouteLookup, HTTP_TARGET,
+    NETWORK_CONTROL, QUIC_TARGET,
 };
 use crate::{GLOBAL_NET_STATE, TUN};
 
-/// TEST-NET-1: the install's server, whose bypass route nothing uses.
+/// TEST-NET-1: an install's server whose bypass route nothing uses.
 const SERVER_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
 
 /// Both distinct from production's `TUN_SUBNET`/`TUN_SUBNET6`, so a developer's running Hole does not collide.
@@ -84,12 +85,12 @@ fn open_test_tun() -> TestTun {
 /// What `install` added. Dropping it deletes the splits, then the server bypass.
 type Routes = InstalledRoutes<SystemSplitRoutes, SystemServerBypass>;
 
-/// `SystemRouting::install` on `tun`, which must route both families: a missing IPv6 split would leave the IPv6
-/// lookup nothing to fail on.
-fn install(routing: &SystemRouting, tun: &TestTun, gateway: &GatewayInfo) -> Result<Routes, String> {
+/// `SystemRouting::install` on `tun` for `server`, which must route both families: a missing IPv6 split would leave the
+/// IPv6 lookup nothing to fail on.
+fn install(routing: &SystemRouting, tun: &TestTun, server: IpAddr, gateway: &GatewayInfo) -> Result<Routes, String> {
     let routes = routing
-        .install(tun.device.identity(), SERVER_IP, gateway)
-        .map_err(|failure| format!("HARNESS: install failed: {:?}", failure.error))?;
+        .install(tun.device.identity(), server, gateway)
+        .map_err(|failure| format!("install failed: {:?}", failure.error))?;
     let families = routes.splits.routed_families();
     if families != (RoutedFamilies { v4: true, v6: true }) {
         return Err(format!(
@@ -156,7 +157,7 @@ fn routing_global_net_state_a_bound_socket_reaches_off_box_while_the_splits_are_
                 .await
                 .map_err(|why| format!("HARNESS/CONTROL: before anything was installed, {why}"))?;
             let tun = open_test_tun();
-            let routes = install(&routing, &tun, &gateway)?;
+            let routes = install(&routing, &tun, SERVER_IP, &gateway)?;
             let under_splits = bound_exchanges(gateway.interface_index).await;
             let still_hidden = hidden.assert_still_hidden(HTTP_TARGET.ip());
             drop(routes);
@@ -174,6 +175,49 @@ fn routing_global_net_state_a_bound_socket_reaches_off_box_while_the_splits_are_
     });
 }
 
+/// With the machine's default gateway as the server, the install succeeds. While it holds and after its teardown, the
+/// server is reached outside the TUN, and the internet still through that gateway.
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+fn routing_global_net_state_the_default_gateway_can_be_the_server() {
+    runtime().block_on(async {
+        let state_dir = tempfile::tempdir().expect("HARNESS: tempdir for the route record");
+        let held = || held_covers(state_dir.path());
+        let gateway = read_gateway(&held);
+        let _hidden = hide_scoped_defaults(&gateway.interface_name);
+        let server = gateway.gateway_ip;
+        let routing = SystemRouting::new(state_dir.path().to_path_buf(), None);
+        let reaches = async |when: &str| {
+            match lookup_route(server, None) {
+                RouteLookup::Interface(found) if found == gateway.interface_name => {}
+                other => {
+                    return Err(format!(
+                        "{when}, the route to the server is {other:?}, not interface {}",
+                        gateway.interface_name
+                    ))
+                }
+            }
+            bound_exchanges(gateway.interface_index)
+                .await
+                .map_err(|why| format!("{when}, {why}"))
+        };
+        rerun_uncovered("the gateway as the server", NETWORK_CONTROL, &held, async || {
+            reaches("HARNESS/CONTROL: before anything was installed").await?;
+            let server_route = routing
+                .default_gateway(server)
+                .map_err(|e| format!("the route to the server could not be read: {e}"))?;
+            let tun = open_test_tun();
+            let routes = install(&routing, &tun, server, &server_route)?;
+            let while_installed = reaches("while the routes were installed").await;
+            drop(routes);
+            drop(tun);
+            while_installed?;
+            reaches("after the teardown").await
+        })
+        .await
+        .unwrap_or_else(|why| panic!("{why}"));
+    });
+}
+
 // macOS: the scoped lookup ============================================================================================
 
 /// The kernel's own scoped lookup, read with `route -n get -ifscope`, which is macOS's alone.
@@ -181,7 +225,7 @@ fn routing_global_net_state_a_bound_socket_reaches_off_box_while_the_splits_are_
 mod scoped_lookup {
     use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 
-    use super::{install, open_test_tun, read_gateway, runtime, SystemRouting};
+    use super::{install, open_test_tun, read_gateway, runtime, SystemRouting, SERVER_IP};
     use crate::gateway::GatewayInfo;
     use crate::helpers::create_bypass_udp;
     use crate::test_utils::{
@@ -240,7 +284,7 @@ mod scoped_lookup {
             }
             let tun = open_test_tun();
             let routing = SystemRouting::new(state_dir.path().to_path_buf(), None);
-            let routes = install(&routing, &tun, &gateway).unwrap_or_else(|why| panic!("{why}"));
+            let routes = install(&routing, &tun, SERVER_IP, &gateway).unwrap_or_else(|why| panic!("{why}"));
             let under_splits = ipv6_scope_resolves(&gateway).await;
             let still_hidden = hidden.assert_still_hidden(IpAddr::V6(IPV6_TARGET));
             drop(routes);

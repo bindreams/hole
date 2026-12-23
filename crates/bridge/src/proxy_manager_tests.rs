@@ -471,7 +471,7 @@ impl Routing for MockRouting {
         // records the failed id, matching `SystemRouting::install`'s
         // per-command checkpointing.
         let fail_routes_for = self.state.fail_routes_for.lock().unwrap();
-        let planned = routing::planned_routes(server_ip);
+        let planned = routing::planned_routes(server_ip, gateway);
         let installed: Vec<RouteId> = planned
             .iter()
             .copied()

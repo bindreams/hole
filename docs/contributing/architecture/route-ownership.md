@@ -13,7 +13,8 @@ exception is a setup command that could not be spawned ([checkpointing](#checkpo
 
 The routes are the values of `RouteId` ({src}`crates/tun-engine/src/routing.rs`): `Split`, which carries its prefix, one
 per prefix of [the split routes](route-failure-policy.md#the-split-routes), and `ServerBypass`, which keeps traffic to the
-proxy server out of the tunnel. A loopback server has no bypass, and `planned_routes` leaves it out.
+proxy server out of the tunnel. A loopback server has no bypass, nor on macOS has [a server that is the default
+gateway](#the-on-link-bypass), and `planned_routes` leaves it out.
 
 ## Why only the record can say "ours"
 
@@ -176,8 +177,15 @@ worked; every best-effort phase asks whether the route is gone.
 
 When the route to the server has no gateway (`NextHop::OnLink`), Windows has no address to scope the delete by, so the
 bypass is added and deleted with `netsh interface ip ... route <server>/32 <interface>`, as the IPv6 bypass always is.
-`route_form` says which argv to rebuild. macOS has no interface-scoped IPv4 bypass form, so `reject_macos_on_link`
-refuses an on-link default route there before `install` is reached.
+`route_form` says which argv to rebuild.
+
+On macOS `upstream_route` answers `OnLink` for one server: the default gateway itself. Such a server gets no bypass.
+The interface's own route to its network is more specific than any split, so the connection stays outside the tunnel, and
+the record names no `ServerBypass` to delete. macOS cannot do what Windows does here. In December 2026, on macOS 27.2.1
+(arm64), `route add -host <gateway> <gateway>` was refused ("Can't assign requested address"), and
+`route add -host <gateway> -interface en0` was accepted but gave the address the Mac's own hardware address. With no
+other neighbour entry for the gateway, that cut the machine off its network. For the same reason `reject_macos_on_link`
+refuses an on-link default route on macOS before `install` is reached.
 
 ## What is not covered
 

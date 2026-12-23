@@ -53,7 +53,9 @@ loop back into the tunnel. Hole adds one more route, a host route for the server
 machine's real network, not the tunnel. It names the real gateway as the next hop, or the real network interface itself
 where there is no gateway to name: for an IPv6 server always, and on Windows for an IPv4 server whose route has no
 gateway. It is left out when the server is on the same machine, since the machine's loopback route is more specific
-than the routes into the tunnel.
+than the routes into the tunnel. On macOS it is also left out when the server is the real gateway itself, such as a home
+router that runs the server: the route to the local network is more specific too, and macOS refuses a host route
+through its own destination.
 
 ```{dropdown} Why Hole deletes only routes it recorded
 Hole writes down each route it installs, and teardown and crash recovery delete only those. A route that failed to
