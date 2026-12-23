@@ -2,7 +2,7 @@ use super::*;
 
 /// Build a fake `.app` bundle under `parent` with the given name and
 /// `CFBundleIdentifier`. Returns the bundle path.
-fn make_bundle(parent: &std::path::Path, app_name: &str, bundle_id: &str) -> std::path::PathBuf {
+pub(crate) fn make_bundle(parent: &std::path::Path, app_name: &str, bundle_id: &str) -> std::path::PathBuf {
     let app = parent.join(app_name);
     let contents = app.join("Contents");
     std::fs::create_dir_all(contents.join("MacOS")).unwrap();

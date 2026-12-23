@@ -1,3 +1,4 @@
+pub mod app_processes;
 pub mod boot;
 pub mod coverage;
 pub mod cutover;
@@ -71,6 +72,8 @@ fn main() {
         test_support::dist_harness_panic_hook_tests::run_child();
         std::process::exit(0);
     }
+    #[cfg(target_os = "macos")]
+    app_processes::app_processes_tests::maybe_run();
     foreground_child_hook::maybe_run();
     test_support::reap_child::maybe_run();
     skuld::run_all();

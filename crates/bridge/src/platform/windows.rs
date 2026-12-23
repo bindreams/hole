@@ -47,8 +47,11 @@ pub use autostart_entries::{
 mod image_processes;
 #[path = "windows/leftovers.rs"]
 mod leftovers;
+#[cfg(test)]
+pub(crate) use image_processes::image_processes_tests::{hole_exe, listing_of};
 pub use image_processes::{
-    end_processes_running, EndFailure, EndProcessesError, EndReport, ProcessFailure, EXIT_LIMIT,
+    end_processes_running, processes_running_image, EndFailure, EndProcessesError, EndReport, ProcessFailure,
+    EXIT_LIMIT,
 };
 pub use leftovers::LeftoverFailure;
 #[path = "windows/process_access.rs"]

@@ -10,7 +10,7 @@
 use std::path::{Path, PathBuf};
 
 /// The bundle identity the swap target must already carry to be trusted.
-const HOLE_BUNDLE_ID: &str = "com.hole.app";
+pub(crate) const HOLE_BUNDLE_ID: &str = "com.hole.app";
 
 /// Randomized App Translocation root: a quarantined/relocated copy runs from
 /// here, never the canonical install. A swap target under it is a tell of an
@@ -61,6 +61,20 @@ pub fn validate_app_dest(dest: &Path) -> std::io::Result<()> {
             format!("swap target does not exist: {dest:?}"),
         ));
     }
+    let id = bundle_identifier(dest)?;
+    if id != HOLE_BUNDLE_ID {
+        return Err(Error::new(
+            ErrorKind::PermissionDenied,
+            format!("swap target is not a Hole bundle (CFBundleIdentifier = {id:?}, expected {HOLE_BUNDLE_ID:?})"),
+        ));
+    }
+    Ok(())
+}
+
+/// The `CFBundleIdentifier` string that `dest`'s `Contents/Info.plist` declares.
+pub(crate) fn bundle_identifier(dest: &Path) -> std::io::Result<String> {
+    use std::io::{Error, ErrorKind};
+
     // Parse the bundle's `Info.plist` with the `plist` crate (handles both the XML
     // and binary plist forms a real `.app` can ship) — a security gate must not
     // hand-roll structured-data parsing.
@@ -81,15 +95,9 @@ pub fn validate_app_dest(dest: &Path) -> std::io::Result<()> {
                 format!("swap target's Info.plist has no string CFBundleIdentifier: {plist_path:?}"),
             )
         })?;
-    if id != HOLE_BUNDLE_ID {
-        return Err(Error::new(
-            ErrorKind::PermissionDenied,
-            format!("swap target is not a Hole bundle (CFBundleIdentifier = {id:?}, expected {HOLE_BUNDLE_ID:?})"),
-        ));
-    }
-    Ok(())
+    Ok(id.to_owned())
 }
 
 #[cfg(test)]
 #[path = "app_dest_tests.rs"]
-mod app_dest_tests;
+pub(crate) mod app_dest_tests;
