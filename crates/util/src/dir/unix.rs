@@ -328,13 +328,24 @@ pub(super) fn open_dir(path: &Path, create: bool, owner: Option<(u32, u32)>, cal
 
 // Operations relative to a directory ----------------------------------------------------------------------------------
 
-/// `mkdirat`, then [`open_made_folder`].
+/// `mkdirat`, then [`open_new_folder`].
 #[allow(clippy::unnecessary_cast)] // `mode_t` is `u16` on macOS, `u32` on Linux
 pub(super) fn create_dir(dir: &File, name: &OsStr, mode: u32) -> io::Result<File> {
     let cname = cstr(name)?;
     // SAFETY: `cname` is a valid NUL-terminated string and `dir` an open directory.
     check(unsafe { libc::mkdirat(dir.as_raw_fd(), cname.as_ptr(), mode as libc::mode_t) })?;
-    Ok(File::from(open_made_folder(dir.as_raw_fd(), &cname, caller())?))
+    open_new_folder(dir.as_raw_fd(), &cname, caller()).map(File::from)
+}
+
+/// [`open_made_folder`] for a caller that wants a new folder or none: a name that no longer holds the one made is a
+/// taken name, `AlreadyExists`.
+fn open_new_folder(dir: RawFd, name: &CString, maker: u32) -> io::Result<OwnedFd> {
+    open_made_folder(dir, name, maker).map_err(|err| {
+        if err.kind() == io::ErrorKind::NotFound || Refusal::from_error(&err).is_some() {
+            return io::Error::new(io::ErrorKind::AlreadyExists, err);
+        }
+        err
+    })
 }
 
 /// What [`open_file`] asks of the system for one [`OpenFile`].

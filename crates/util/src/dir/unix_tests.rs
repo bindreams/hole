@@ -626,6 +626,27 @@ fn give_as(maker: u32, parent: &Path) -> io::Result<()> {
 }
 
 #[skuld::test]
+fn a_new_folder_removed_or_replaced_before_it_is_opened_leaves_a_taken_name() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir(tmp.path().join("folder")).unwrap();
+    std::fs::write(tmp.path().join("file"), b"x").unwrap();
+    std::os::unix::fs::symlink("folder", tmp.path().join("link")).unwrap();
+    let dir = Dir::open(tmp.path(), false, None).unwrap();
+
+    // The last is another user's folder: `maker` is not the runner.
+    for (at_the_name, maker) in [
+        ("gone", mine()),
+        ("file", mine()),
+        ("link", mine()),
+        ("folder", mine() + 1),
+    ] {
+        let err = open_new_folder(dir.file().as_raw_fd(), &name(at_the_name), maker).expect_err(at_the_name);
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{at_the_name}: {err:?}");
+    }
+    open_new_folder(dir.file().as_raw_fd(), &name("folder"), mine()).expect("the folder made is opened");
+}
+
+#[skuld::test]
 fn a_hard_link_swapped_in_at_a_made_folders_name_is_refused_and_keeps_its_owner() {
     let tmp = tempfile::tempdir().unwrap();
     let victim = tmp.path().join("victim");

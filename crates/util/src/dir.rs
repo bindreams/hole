@@ -276,8 +276,10 @@ impl Dir {
     }
 
     /// Makes the directory `name` here, with `mode` before the umask, and opens it. `AlreadyExists` if the name is
-    /// taken, by anything, a link included: nothing that was there is opened, followed or changed. The new directory is
-    /// this process's; one of another owner found at the name right after the make is [`Refusal::ForeignOwner`].
+    /// taken, by anything, a link included, or if the new directory was removed or replaced before it was opened (then
+    /// the name may be free again). Nothing found at the name is followed or changed. Only this process's account and
+    /// root may be able to change this directory: another directory of the same owner, moved to the name before the
+    /// open, is taken for the new one.
     #[cfg(unix)]
     pub fn create_dir(&self, name: &OsStr, mode: u32) -> io::Result<Dir> {
         single_component(name)?;
