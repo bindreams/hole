@@ -2,6 +2,7 @@ pub mod boot;
 pub mod boot_session;
 pub mod coverage;
 pub mod cutover;
+pub mod descriptor_limit;
 pub mod diagnostics;
 #[cfg(target_os = "macos")]
 pub(crate) mod dir_ops;
@@ -77,6 +78,8 @@ fn main() {
     }
     foreground_child_hook::maybe_run();
     test_support::reap_child::maybe_run();
+    #[cfg(unix)]
+    descriptor_limit::unix::unix_tests::maybe_run();
     skuld::run_all();
 }
 
