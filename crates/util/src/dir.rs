@@ -276,8 +276,9 @@ impl Dir {
     }
 
     /// Makes the directory `name` here, with `mode` before the umask, and opens it. `AlreadyExists` if the name is
-    /// taken, by anything, a link included, and if the new directory could not be opened: something may have removed or
-    /// replaced it, so the name may be free again. Nothing found at the name is followed or changed.
+    /// taken, by anything, a link included, and if something removed or replaced the new directory before it was opened:
+    /// the name may be free again. Nothing found at the name is followed or changed. After any other error the new
+    /// directory may be there.
     ///
     /// Only this process's account and root may be able to change this directory: another directory of the same owner,
     /// moved to the name before the open, is taken for the new one.

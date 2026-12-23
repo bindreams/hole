@@ -337,10 +337,21 @@ pub(super) fn create_dir(dir: &File, name: &OsStr, mode: u32) -> io::Result<File
     open_new_folder(dir.as_raw_fd(), &cname, caller()).map(File::from)
 }
 
-/// [`open_made_folder`] for a caller that wants a new folder or none. Whatever keeps it from being opened, the name was
-/// taken by the make itself, so every error is `AlreadyExists` (with the cause inside).
+/// [`open_made_folder`] for a caller that wants a new folder or none: [`taken_if_replaced`] on its error.
 fn open_new_folder(dir: RawFd, name: &CString, maker: u32) -> io::Result<OwnedFd> {
-    open_made_folder(dir, name, maker).map_err(|err| io::Error::new(io::ErrorKind::AlreadyExists, err))
+    open_made_folder(dir, name, maker).map_err(taken_if_replaced)
+}
+
+/// `AlreadyExists` for an error that says the name no longer holds the folder just made there. Any other says nothing
+/// about the name and stays: the folder may be the one made.
+fn taken_if_replaced(err: io::Error) -> io::Error {
+    let replaced = Refusal::from_error(&err).is_some()
+        || matches!(err.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP));
+    if replaced {
+        io::Error::new(io::ErrorKind::AlreadyExists, err)
+    } else {
+        err
+    }
 }
 
 /// What [`open_file`] asks of the system for one [`OpenFile`].

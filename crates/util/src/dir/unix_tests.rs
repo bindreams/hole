@@ -647,6 +647,19 @@ fn a_new_folder_removed_or_replaced_before_it_is_opened_leaves_a_taken_name() {
 }
 
 #[skuld::test]
+fn only_an_error_about_the_name_makes_a_new_folders_name_a_taken_one() {
+    // These can come without a `Refusal`: the look that names the reason can find the name changed once more.
+    for errno in [libc::ENOENT, libc::ENOTDIR, libc::ELOOP] {
+        let err = taken_if_replaced(io::Error::from_raw_os_error(errno));
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{errno}");
+    }
+    for errno in [libc::EMFILE, libc::ENFILE, libc::ENOMEM, libc::EINTR, libc::EIO] {
+        let err = taken_if_replaced(io::Error::from_raw_os_error(errno));
+        assert_eq!(err.raw_os_error(), Some(errno));
+    }
+}
+
+#[skuld::test]
 fn a_hard_link_swapped_in_at_a_made_folders_name_is_refused_and_keeps_its_owner() {
     let tmp = tempfile::tempdir().unwrap();
     let victim = tmp.path().join("victim");
