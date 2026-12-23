@@ -1804,7 +1804,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
                 bypass,
                 plugin.as_ref().map(|p| p.descriptor().name.to_string()),
                 udp_proxy_available,
-                plugin.is_none_or(|p| p.descriptor().carries_half_close),
+                hole_common::plugin::HalfClose::through(plugin.as_ref().map(|p| p.descriptor())),
                 ruleset,
                 local_dns_endpoint,
                 cancel,

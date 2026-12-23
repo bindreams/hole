@@ -4,6 +4,7 @@ use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::Duration;
 
+use hole_common::plugin::HalfClose;
 use tokio::sync::oneshot;
 use tun_engine::helpers::BypassPinger;
 
@@ -31,7 +32,7 @@ pub(crate) fn build_dispatcher_over_cancel<F: Future<Output = ()> + Send + 'stat
         ipv6_index: None,
     };
     let router = Arc::new(HoleRouter::new(
-        Socks5Endpoint::new(addr, None, false, true),
+        Socks5Endpoint::new(addr, None, false, HalfClose::Carried),
         InterfaceEndpoint::new(upstream),
         BypassPinger::new(upstream, cancel.clone()),
         LoggingDropSink::new(),

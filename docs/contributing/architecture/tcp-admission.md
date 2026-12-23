@@ -90,38 +90,44 @@ cannot tell that from a client that closed both halves. `Driver::relay_tcp_data`
 once the Router has been sent every byte before the FIN, and goes on writing the Router's answer to the client. The
 connection leaves when the Router closes its half in turn.
 
-Both endpoints copy the bytes with one relay ({src}`crates/bridge/src/endpoint/relay.rs`). It ends when both sides have
-ended, or when the app's connection is gone (`TcpFlow::client_gone`), even if the server stays silent. What ends is
-Hole's relay and its own connection.
+When the connection is gone, the driver tells the flow how the client left it (`TcpFlow::client_end`) and hands over the
+bytes still in the socket, in one message, so the socket goes at once and the Router still reads everything. What counts
+is whether the client's FIN had arrived:
+
+- `Finished`: it had. An app that closed cleanly often ends in a reset too, when an answer or a keep-alive reaches its
+  system afterwards.
+- `Reset`: it had not. The app reset its connection, fell silent until the peer timeout, or opened a new connection from
+  the same address.
+
+Both endpoints serve a flow with one function ({src}`crates/bridge/src/endpoint/relay.rs`). It ends when both sides have
+ended, or when the app's connection is gone, even if the server stays silent:
+
+- If the app finished sending and is gone, and the destination does not read its last bytes, Hole keeps the connection
+  until the destination reads or closes, or until you disconnect. The destination may be sending meanwhile: Hole reads its
+  answer and discards it.
+- If the app reset its connection, Hole passes on what the destination takes at once and drops the rest. The destination
+  may see an ordinary end.
+- If the app closes while its answer is still arriving, closing the connection to the destination can destroy the
+  request's last bytes that the other end has not read.
+- If the app goes while Hole is still connecting to the destination, Hole stops connecting. If the app has sent something
+  that is still unread, Hole goes on until the connect succeeds or the system's own connect timeout ends it.
 
 Through galoshes or without a plugin, the connection beyond Hole's relay stays until the destination closes it or you
 disconnect. A destination that neither answers nor closes keeps two sockets in the bridge, and galoshes keeps its part
 too. Through ex-ray it ends within about a second.
 
-What the app sent before it went away still reaches the destination, unless part of the answer is left with nobody to
-take it: the destination sends after the app is gone, or the app goes while the answer still waits for it to read. Then
-Hole ends the connection at once, with the rest of the app's bytes unsent. The destination may see an ordinary end
-there, not a reset, and take a part for the whole.
-
 The endpoints differ in when they tell the destination that the app has finished sending (`EndForwarding`):
 
-| Way to the server                                    | The destination is told               | Why                                                              |
-| ---------------------------------------------------- | ------------------------------------- | ---------------------------------------------------------------- |
-| `InterfaceEndpoint`                                  | always                                | an end before the first byte is ordinary TCP                     |
-| `Socks5Endpoint`, through galoshes or with no plugin | if the app has sent at least one byte | `sslocal` drops a connection that ends before its first byte     |
-| `Socks5Endpoint`, through ex-ray                     | never                                 | ex-ray loses the answer (`PluginDescriptor::carries_half_close`) |
+| Way to the server                                    | The destination is told               | Why                                                          |
+| ---------------------------------------------------- | ------------------------------------- | ------------------------------------------------------------ |
+| `InterfaceEndpoint`                                  | always                                | an end before the first byte is ordinary TCP                 |
+| `Socks5Endpoint`, through galoshes or with no plugin | if the app has sent at least one byte | `sslocal` drops a connection that ends before its first byte |
+| `Socks5Endpoint`, through ex-ray                     | never                                 | ex-ray loses the answer (`HalfClose::Lost`)                  |
 
-Through ex-ray, Hole cannot tell the destination that an app has finished sending. A destination that answers only after
-that gives no answer.
+So through ex-ray, a destination that answers only after the app has finished sending gives no answer.
 
 A connection the app has closed is kept until the destination ends it or the app's system forgets it: about two minutes on
-Windows and Linux, about one minute on macOS.
-
-If the app is gone and the destination sends no answer and does not read the app's last bytes, Hole keeps the connection
-until the destination reads them or closes, or until you disconnect. The app's own system would go on sending them too.
-
-If the socket reaches a state with a disposal while the Router is still behind, the driver takes the bytes left in it and
-sends them on their own task (`deliver_rest`), so the socket goes at once and the Router still reads everything.
+Windows, about one minute on macOS.
 
 ## A client that never speaks again
 

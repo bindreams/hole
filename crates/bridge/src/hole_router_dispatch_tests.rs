@@ -450,14 +450,13 @@ async fn a_tcp_rule_block_is_recorded_and_no_slot_is_served() {
         rules(&[("example.com", MatchType::Exactly, FilterAction::Block)]),
     );
 
-    let (flow, to_handler, _from_handler) = TcpFlow::new(Arc::new(Semaphore::new(1)));
-    to_handler
-        .send(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n".to_vec())
-        .await
+    let (flow, mut client) = TcpFlow::new(Arc::new(Semaphore::new(1)));
+    client
+        .try_send(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n".to_vec())
         .unwrap();
     // Closing the write half ends the peek at EOF rather than at its
     // deadline: the sniffer has everything the client will ever send.
-    drop(to_handler);
+    client.finish_sending();
 
     w.router.route_tcp(TcpMeta { src, dst }, flow).await.unwrap();
 

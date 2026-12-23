@@ -55,7 +55,7 @@ async fn start_sizes_the_handoff_port_by_the_descriptors_protocols() {
         user_visible: false,
         alloc_protocols: util::port_alloc::Protocols::empty(),
         takes_hole_directives: false,
-        carries_half_close: false,
+        half_close: hole_common::plugin::HalfClose::Lost,
     };
     let dir = tempfile::tempdir().unwrap();
     let plugin = BundledPlugin::for_test_descriptor(&NO_PROTOCOLS, dir.path().join("absent-binary"));

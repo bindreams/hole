@@ -30,7 +30,7 @@ use super::icmp::{classify_icmp, query_destination, IcmpAnswer, IcmpGateways, Ic
 use super::parse::{is_addressed_to_the_link, parse_ip_dst, parse_ip_packet_full, IpProto};
 use super::router::{IcmpAdmission, Router, TcpMeta, UdpMeta};
 use super::socket_stack::{decide_disposal, Disposal, Handshake, SocketStack};
-use super::tcp_flow::TcpFlow;
+use super::tcp_flow::{ClientEnd, ClientSide, TcpFlow};
 use super::udp_flow::{FlowKey, FlowTable, UdpReply};
 use crate::device::DeviceConfig;
 
@@ -39,11 +39,9 @@ use crate::device::DeviceConfig;
 /// Tracks a TCP connection that the driver is relaying data for between
 /// the smoltcp socket and the Router task.
 struct TcpConn {
-    /// Send data TO the Router (the Router reads via `flow.read()`). `None` once the client has closed its sending
-    /// half and the Router has been sent every byte before that, which ends the flow's reads.
-    to_handler: Option<mpsc::Sender<Vec<u8>>>,
-    /// Receive data FROM the Router (the Router wrote via `flow.write()`).
-    from_handler: mpsc::Receiver<Vec<u8>>,
+    /// The other side of the Router's flow. Handed the client's end by [`end_connection`], whichever way the connection
+    /// leaves the map.
+    client: ClientSide,
     /// Buffered remainder from a partial `smoltcp::send_slice` call.
     /// Drained on the next relay pass before reading new data from the channel.
     pending_send: Vec<u8>,
@@ -266,7 +264,10 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
 
             if let Some(stale) = supersedes {
                 warn!("new SYN on port {port} carries an ISN its tuple's owner never sent; the stale connection is torn down");
-                self.connections.remove(&stale);
+                // The stale owner may already have left the map, with its socket still parked.
+                if let Some(conn) = self.connections.remove(&stale) {
+                    end_connection(conn, self.stack.socket_mut(stale));
+                }
                 self.stack.remove(stale);
             }
 
@@ -287,13 +288,12 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
             let (src, dst) = peer.expect("decide_admission admits only a handshake with a peer");
             let (dst_ip, dst_port) = (dst.ip(), dst.port());
 
-            let (flow, to_handler, from_handler) = TcpFlow::new(Arc::clone(&self.sniffer_semaphore));
+            let (flow, client) = TcpFlow::new(Arc::clone(&self.sniffer_semaphore));
 
             self.connections.insert(
                 handle,
                 TcpConn {
-                    to_handler: Some(to_handler),
-                    from_handler,
+                    client,
                     pending_send: Vec::new(),
                 },
             );
@@ -331,12 +331,12 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
             let socket = self.stack.socket_mut(handle);
 
             // Direction: smoltcp → Router.
-            if let Some(to_handler) = &conn.to_handler {
+            if !conn.client.has_finished_sending() {
                 let received = socket.recv(|buf| {
                     if buf.is_empty() {
                         return (0, ());
                     }
-                    match to_handler.try_send(buf.to_vec()) {
+                    match conn.client.try_send(buf.to_vec()) {
                         Ok(()) => (buf.len(), ()),
                         Err(mpsc::error::TrySendError::Full(_)) => (0, ()),
                         Err(mpsc::error::TrySendError::Closed(_)) => (0, ()),
@@ -345,7 +345,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
                 match received {
                     Ok(()) => {}
                     // The client's FIN has arrived and the receive buffer is empty.
-                    Err(tcp::RecvError::Finished) => conn.to_handler = None,
+                    Err(tcp::RecvError::Finished) => conn.client.finish_sending(),
                     // The handshake is unfinished, or the connection was reset.
                     Err(tcp::RecvError::InvalidState) => {}
                 }
@@ -367,7 +367,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
                 }
 
                 while conn.pending_send.is_empty() && socket.can_send() {
-                    match conn.from_handler.try_recv() {
+                    match conn.client.try_recv() {
                         Ok(data) => {
                             let sent = socket.send_slice(&data).expect(
                                 "send_slice's only error is SendError::InvalidState (!may_send()); \
@@ -399,12 +399,11 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
             .collect();
 
         for (handle, disposal) in finished {
-            // Dropping the entry closes the channels, which ends the router
-            // task and releases its permit.
-            let conn = self.connections.remove(&handle);
-            if let Some(to_handler) = conn.and_then(|conn| conn.to_handler) {
-                deliver_rest(self.stack.socket_mut(handle), to_handler);
-            }
+            let conn = self
+                .connections
+                .remove(&handle)
+                .expect("`finished` lists each connection in the map once");
+            end_connection(conn, self.stack.socket_mut(handle));
             match disposal {
                 Disposal::Retire => self.stack.retire(handle),
                 Disposal::Remove => self.stack.remove(handle),
@@ -596,22 +595,28 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
     }
 }
 
-/// Send the Router what a finished connection's socket still holds, however long the Router takes to read it; its
-/// reads end after that. The client has these bytes acknowledged, and the socket is about to be dropped.
-fn deliver_rest(socket: &mut tcp::Socket<'_>, to_handler: mpsc::Sender<Vec<u8>>) {
+/// Hand the end of `conn`'s client to the Router, with what `socket` still holds: the client has these bytes acknowledged,
+/// and the caller is about to drop the socket.
+fn end_connection(conn: TcpConn, socket: &mut tcp::Socket<'_>) {
     let mut rest = vec![0; socket.recv_queue()];
-    if rest.is_empty() {
-        return;
+    if !rest.is_empty() {
+        let taken = socket
+            .recv_slice(&mut rest)
+            .expect("a socket whose receive buffer holds data can be read in every state");
+        debug_assert_eq!(
+            taken,
+            rest.len(),
+            "recv_slice takes both halves of a wrapped receive buffer"
+        );
     }
-    let taken = socket
-        .recv_slice(&mut rest)
-        .expect("a socket whose receive buffer holds data can be read in every state");
-    debug_assert_eq!(taken, rest.len(), "recv_slice stops only at the end of the buffer");
-    // Ends when the Router reads or drops its flow, which the engine's cancellation makes it do.
-    tokio::spawn(async move {
-        // Fails only once the Router has dropped its flow, and then nobody wants the bytes.
-        let _ = to_handler.send(rest).await;
-    });
+    // The buffer is empty now, so the answer says whether the client's FIN has arrived, in every state.
+    let end = match socket.recv(|_| (0, ())) {
+        Err(tcp::RecvError::Finished) => ClientEnd::Finished,
+        // Still open, as when a new SYN supersedes the connection.
+        Ok(()) => ClientEnd::Reset,
+        Err(tcp::RecvError::InvalidState) => ClientEnd::Reset,
+    };
+    conn.client.end(end, rest);
 }
 
 #[cfg(test)]

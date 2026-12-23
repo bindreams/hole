@@ -5,6 +5,7 @@
 //! flows that egress to the real internet without going through the SS
 //! tunnel.
 
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -15,7 +16,7 @@ use tun_engine::gateway::BypassUpstream;
 use tun_engine::helpers::{create_bypass_tcp, create_bypass_udp};
 use tun_engine::{TcpFlow, UdpFlow, UdpSender};
 
-use super::relay::{relay, EndForwarding};
+use super::relay::{serve, EndForwarding};
 use super::Endpoint;
 
 pub struct InterfaceEndpoint {
@@ -44,19 +45,22 @@ impl InterfaceEndpoint {
             .expect("the HoleRouter cascade drops a Bypass flow whose family has no upstream interface")
     }
 
-    pub(super) async fn relay<U>(flow: &mut TcpFlow, upstream: U) -> io::Result<()>
+    /// [`serve_tcp`](Endpoint::serve_tcp) over what `connect` opens.
+    pub(super) async fn serve_over<U>(
+        flow: &mut TcpFlow,
+        connect: impl Future<Output = io::Result<U>>,
+    ) -> io::Result<()>
     where
         U: AsyncRead + AsyncWrite + Unpin,
     {
-        relay(flow, upstream, EndForwarding::Always).await
+        serve(flow, connect, EndForwarding::Always).await
     }
 }
 
 #[async_trait]
 impl Endpoint for InterfaceEndpoint {
     async fn serve_tcp(&self, flow: &mut TcpFlow, dst: SocketAddr) -> io::Result<()> {
-        let upstream = create_bypass_tcp(dst, self.interface_for(dst)).await?;
-        Self::relay(flow, upstream).await
+        Self::serve_over(flow, create_bypass_tcp(dst, self.interface_for(dst))).await
     }
 
     async fn serve_udp(&self, mut flow: UdpFlow, dst: SocketAddr) -> io::Result<()> {

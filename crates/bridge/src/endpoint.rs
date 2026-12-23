@@ -29,6 +29,8 @@ pub mod local_dns;
 pub mod mock;
 mod relay;
 pub mod socks5;
+#[cfg(test)]
+mod test_support;
 
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -53,7 +55,8 @@ pub use socks5::Socks5Endpoint;
 #[async_trait]
 pub trait Endpoint: Send + Sync {
     /// Carry a TCP flow to `dst`. Returns when both sides have ended the
-    /// stream, or the client's connection is gone.
+    /// stream, or when the client's connection is gone and nothing it sent
+    /// is still to be passed on; `relay::serve` has the exact rules.
     async fn serve_tcp(&self, flow: &mut TcpFlow, dst: SocketAddr) -> io::Result<()>;
 
     /// Carry a UDP flow to `dst`. Returns when the flow's idle sweep
@@ -84,3 +87,7 @@ pub trait Endpoint: Send + Sync {
         None
     }
 }
+
+#[cfg(test)]
+#[path = "endpoint_tests.rs"]
+mod endpoint_tests;

@@ -4,6 +4,7 @@
 //! relay that has NOT ended: over a real socket, either may still be on its way.
 
 use std::cell::RefCell;
+use std::future::ready;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::rc::Rc;
@@ -12,14 +13,16 @@ use std::task::{Context, Poll, Waker};
 
 use futures::executor::LocalPool;
 use futures::task::LocalSpawnExt as _;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
+use hole_common::plugin::HalfClose;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::sync::mpsc::error::TryRecvError;
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::Semaphore;
+use tokio::task::{consume_budget, yield_now};
+use tun_engine::ClientSide;
 
+use super::super::test_support::{answer, REQUEST};
 use super::super::{InterfaceEndpoint, Socks5Endpoint};
 use super::*;
-
-const REQUEST: &[u8] = b"request";
 
 /// What the pipe between the relay and the server holds, each way.
 const PIPE: usize = 256 * 1024;
@@ -27,21 +30,28 @@ const PIPE: usize = 256 * 1024;
 /// The way a flow leaves Hole.
 #[derive(Clone, Copy, Debug)]
 enum Way {
-    Proxy { carries_half_close: bool },
+    Proxy(HalfClose),
     Bypass,
 }
 
-const HOLDING_PROXY: Way = Way::Proxy {
-    carries_half_close: false,
-};
-const CARRYING_PROXY: Way = Way::Proxy {
-    carries_half_close: true,
-};
+const HOLDING_PROXY: Way = Way::Proxy(HalfClose::Lost);
+const CARRYING_PROXY: Way = Way::Proxy(HalfClose::Carried);
 const EVERY_WAY: [Way; 3] = [HOLDING_PROXY, CARRYING_PROXY, Way::Bypass];
 
-/// Longer than one read of the relay.
-fn answer() -> Vec<u8> {
-    (0..100_000u32).map(|i| (i % 251) as u8).collect()
+impl Way {
+    /// Serve `flow` as the endpoint does, with the upstream connected at once.
+    async fn serve(self, flow: &mut TcpFlow, upstream: DuplexStream) -> io::Result<()> {
+        let connect = ready(Ok(upstream));
+        match self {
+            Way::Proxy(half_close) => {
+                let sslocal = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 1080);
+                Socks5Endpoint::new(sslocal, Some("test-plugin".into()), true, half_close)
+                    .serve_over(flow, connect)
+                    .await
+            }
+            Way::Bypass => InterfaceEndpoint::serve_over(flow, connect).await,
+        }
+    }
 }
 
 /// Longer than the pipe, so part of it stays in Hole until the server reads.
@@ -52,10 +62,8 @@ fn long_request() -> Vec<u8> {
 /// An app and a server joined by the relay, with the test in the place of both.
 struct Relay {
     pool: LocalPool,
-    /// `None` once the app has finished sending.
-    from_app: Option<mpsc::Sender<Vec<u8>>>,
     /// `None` once the app's connection is gone.
-    to_app: Option<mpsc::Receiver<Vec<u8>>>,
+    app: Option<ClientSide>,
     server: DuplexStream,
     /// What the relay returned, once it did.
     result: Rc<RefCell<Option<io::Result<()>>>>,
@@ -64,45 +72,39 @@ struct Relay {
 impl Relay {
     fn new(way: Way) -> Self {
         let (upstream, server) = tokio::io::duplex(PIPE);
-        let (mut flow, from_app, to_app) = TcpFlow::new(Arc::new(Semaphore::new(1)));
+        let (mut flow, app) = TcpFlow::new(Arc::new(Semaphore::new(1)));
         let result = Rc::new(RefCell::new(None));
         let slot = Rc::clone(&result);
         let pool = LocalPool::new();
         pool.spawner()
             .spawn_local(async move {
-                let outcome = match way {
-                    Way::Proxy { carries_half_close } => {
-                        let sslocal = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 1080);
-                        Socks5Endpoint::new(sslocal, Some("test-plugin".into()), true, carries_half_close)
-                            .relay(&mut flow, upstream)
-                            .await
-                    }
-                    Way::Bypass => InterfaceEndpoint::relay(&mut flow, upstream).await,
-                };
+                let outcome = way.serve(&mut flow, upstream).await;
                 *slot.borrow_mut() = Some(outcome);
             })
             .unwrap();
         Self {
             pool,
-            from_app: Some(from_app),
-            to_app: Some(to_app),
+            app: Some(app),
             server,
             result,
         }
     }
 
+    fn app(&mut self) -> &mut ClientSide {
+        self.app.as_mut().expect("the app is still there")
+    }
+
     fn app_sends(&mut self, bytes: &[u8]) {
-        let from_app = self.from_app.as_ref().expect("the app is still sending");
-        from_app.try_send(bytes.to_vec()).unwrap();
+        self.app().try_send(bytes.to_vec()).unwrap();
     }
 
     fn app_finishes_sending(&mut self) {
-        self.from_app = None;
+        self.app().finish_sending();
     }
 
-    fn app_goes_away(&mut self) {
-        self.from_app = None;
-        self.to_app = None;
+    /// The app's connection is gone, after its FIN or without one. `rest` is what its socket still held.
+    fn app_goes(&mut self, end: ClientEnd, rest: &[u8]) {
+        self.app.take().expect("the app is still there").end(end, rest.to_vec());
     }
 
     fn server_sends(&mut self, bytes: &[u8]) {
@@ -111,12 +113,15 @@ impl Relay {
 
     /// Send until the relay takes no more.
     fn server_fills_the_way_to_the_app(&mut self) {
-        loop {
-            self.pool.run_until_stalled();
-            match Pin::new(&mut self.server).poll_write(&mut Context::from_waker(Waker::noop()), &[7; 8192]) {
-                Poll::Pending => return,
-                Poll::Ready(written) => assert!(written.unwrap() > 0),
-            }
+        while self.server_offers(&[7; 8192]) > 0 {}
+    }
+
+    /// Send as much of `bytes` as the way takes now. Returns how much that was.
+    fn server_offers(&mut self, bytes: &[u8]) -> usize {
+        self.pool.run_until_stalled();
+        match Pin::new(&mut self.server).poll_write(&mut Context::from_waker(Waker::noop()), bytes) {
+            Poll::Pending => 0,
+            Poll::Ready(written) => written.unwrap(),
         }
     }
 
@@ -150,7 +155,7 @@ impl Relay {
         let mut bytes = Vec::new();
         loop {
             self.pool.run_until_stalled();
-            match self.to_app.as_mut().expect("the app is still there").try_recv() {
+            match self.app().try_recv() {
                 Ok(chunk) => bytes.extend(chunk),
                 Err(TryRecvError::Empty) => return (bytes, false),
                 Err(TryRecvError::Disconnected) => return (bytes, true),
@@ -170,6 +175,16 @@ impl Relay {
         assert!(
             matches!(*result, Some(Ok(()))),
             "the relay has not ended well: {result:?}"
+        );
+    }
+
+    /// Ended because the app reset, with bytes the server did not take.
+    fn assert_cut_off(&mut self) {
+        self.pool.run_until_stalled();
+        let result = self.result.borrow();
+        assert!(
+            matches!(&*result, Some(Err(e)) if e.kind() == io::ErrorKind::ConnectionReset),
+            "the relay was not cut off: {result:?}"
         );
     }
 }
@@ -246,6 +261,32 @@ fn an_end_before_the_first_byte_is_passed_on_by_the_bypass() {
     relay.assert_ended();
 }
 
+/// The app finishes sending while the relay waits for it to read, and reads everything after that.
+#[skuld::test]
+fn an_answer_the_app_is_slow_to_read_loses_no_byte_when_the_app_finishes_sending() {
+    for way in EVERY_WAY {
+        let mut relay = Relay::new(way);
+        relay.app_sends(REQUEST);
+        let mut sent = Vec::new();
+        loop {
+            let chunk: Vec<u8> = (sent.len()..sent.len() + 8192).map(|i| (i % 251) as u8).collect();
+            let taken = relay.server_offers(&chunk);
+            if taken == 0 {
+                break;
+            }
+            sent.extend_from_slice(&chunk[..taken]);
+        }
+        relay.app_finishes_sending();
+        relay.assert_running();
+        relay.server_ends();
+
+        let (received, ended) = relay.at_app();
+        assert!(ended, "{way:?}");
+        assert!(received == sent, "{} of {} bytes: {way:?}", received.len(), sent.len());
+        relay.assert_ended();
+    }
+}
+
 // The app is gone =====================================================================================================
 
 /// The app finishes sending, after its first byte or before it, and goes away later. The server stays silent.
@@ -259,7 +300,7 @@ fn assert_a_silent_server_does_not_keep_the_connection(way: Way) {
         assert_eq!(relay.at_server().0, request);
         relay.assert_running();
 
-        relay.app_goes_away();
+        relay.app_goes(ClientEnd::Finished, b"");
         relay.assert_ended();
         assert_eq!(relay.at_server(), (vec![], true));
     }
@@ -291,7 +332,7 @@ fn an_app_that_goes_away_with_its_answer_unread_ends_the_connection() {
         relay.server_fills_the_way_to_the_app();
         relay.assert_running();
 
-        relay.app_goes_away();
+        relay.app_goes(ClientEnd::Finished, b"");
         relay.assert_ended();
     }
 }
@@ -299,82 +340,156 @@ fn an_app_that_goes_away_with_its_answer_unread_ends_the_connection() {
 #[skuld::test]
 fn what_the_app_sent_before_it_went_away_reaches_the_server() {
     for way in EVERY_WAY {
-        let mut relay = Relay::new(way);
-        relay.app_sends(REQUEST);
-        relay.app_sends(b" and its rest");
-        relay.app_goes_away();
-        assert_eq!(relay.at_server(), (b"request and its rest".to_vec(), true), "{way:?}");
-        relay.assert_ended();
+        for end in [ClientEnd::Finished, ClientEnd::Reset] {
+            let mut relay = Relay::new(way);
+            relay.app_sends(REQUEST);
+            relay.app_goes(end, b" and its rest");
+            assert_eq!(
+                relay.at_server(),
+                (b"request and its rest".to_vec(), true),
+                "{way:?}, {end:?}"
+            );
+            relay.assert_ended();
+        }
     }
 }
 
 #[skuld::test]
-fn an_app_that_goes_away_leaves_its_whole_request_to_a_silent_server() {
+fn an_app_that_finished_leaves_its_whole_request_to_a_server_that_reads_late() {
     for way in EVERY_WAY {
         let request = long_request();
         let mut relay = Relay::new(way);
         relay.app_sends(&request);
-        relay.app_goes_away();
+        relay.app_goes(ClientEnd::Finished, b"");
+        // The server has not read a byte.
         relay.assert_running();
 
-        let (received, ended) = relay.at_server();
-        assert!(ended, "the end follows the request: {way:?}");
         assert!(
-            received == request,
-            "{} of {} bytes: {way:?}",
-            received.len(),
-            request.len()
+            relay.at_server() == (request, true),
+            "the whole request, then the end: {way:?}"
         );
         relay.assert_ended();
     }
 }
 
 #[skuld::test]
-fn an_answer_that_finds_the_app_gone_ends_the_connection_with_the_request_half_sent() {
+fn an_app_that_finished_leaves_its_whole_request_to_a_server_that_writes_before_it_reads() {
     for way in EVERY_WAY {
         let request = long_request();
         let mut relay = Relay::new(way);
         relay.app_sends(&request);
-        relay.app_goes_away();
+        relay.app_goes(ClientEnd::Finished, b"");
+
+        let mut answer = vec![7; 3 * PIPE];
+        while !answer.is_empty() {
+            let taken = relay.server_offers(&answer);
+            assert!(taken > 0, "{} bytes of the answer are stuck: {way:?}", answer.len());
+            answer.drain(..taken);
+        }
         relay.assert_running();
 
-        relay.server_sends(b"answer");
-        relay.assert_ended();
         assert!(
-            relay.at_server() == (request[..PIPE].to_vec(), true),
-            "what was on its way, then the end: {way:?}"
+            relay.at_server() == (request, true),
+            "the whole request, then the end: {way:?}"
         );
+        relay.assert_ended();
     }
 }
 
-/// The answer is already waiting for the app to read when the app goes away.
-#[skuld::test]
-fn an_answer_left_waiting_by_the_app_ends_the_connection_with_the_request_half_sent() {
-    for way in EVERY_WAY {
-        let mut relay = Relay::new(way);
-        relay.app_sends(&long_request());
-        relay.server_fills_the_way_to_the_app();
-        relay.assert_running();
+#[derive(Clone, Copy, Debug)]
+enum Server {
+    Silent,
+    /// Its answer fills everything between it and the app.
+    Sending,
+    EndedItsAnswer,
+}
 
-        relay.app_goes_away();
-        relay.assert_ended();
+/// The app resets with part of a long request unsent. The server never reads.
+#[skuld::test]
+fn an_app_that_resets_does_not_wait_for_a_server_that_never_reads() {
+    for way in EVERY_WAY {
+        for server in [Server::Silent, Server::Sending, Server::EndedItsAnswer] {
+            let request = long_request();
+            let mut relay = Relay::new(way);
+            relay.app_sends(&request);
+            match server {
+                Server::Silent => {}
+                Server::Sending => relay.server_fills_the_way_to_the_app(),
+                Server::EndedItsAnswer => {
+                    relay.server_ends();
+                    assert_eq!(relay.at_app(), (vec![], true));
+                }
+            }
+            relay.assert_running();
+
+            relay.app_goes(ClientEnd::Reset, b"");
+            relay.assert_cut_off();
+            assert!(
+                relay.at_server() == (request[..PIPE].to_vec(), true),
+                "what was on its way, then the end: {way:?}, {server:?}"
+            );
+        }
     }
 }
 
 /// The app's last bytes and the answer that finds it gone are both waiting when the relay runs.
 #[skuld::test]
-fn last_bytes_the_server_has_room_for_are_sent_before_an_answer_ends_the_connection() {
-    // Many times, because a relay that picks one of the two at random gets it right in some runs.
-    for _ in 0..64 {
+fn last_bytes_the_server_has_room_for_are_sent_although_an_answer_arrives_too() {
+    for way in EVERY_WAY {
+        let mut relay = Relay::new(way);
+        relay.assert_running();
+        relay.app_sends(REQUEST);
+        relay.app_goes(ClientEnd::Reset, b"");
+        relay.server_sends(b"answer");
+        assert_eq!(relay.at_server(), (REQUEST.to_vec(), true), "{way:?}");
+        relay.assert_ended();
+    }
+}
+
+/// Tokio lets a task do only so much before it must yield, and makes its sockets and channels look busy after that. The
+/// relay meets the reset at every point of that budget.
+#[skuld::test]
+async fn last_bytes_the_server_has_room_for_are_sent_on_a_used_up_budget() {
+    const CHUNKS: usize = 8;
+    // Tokio's budget is 128 steps, so some of these runs start in the next one.
+    for used in 0..=128 {
         for way in EVERY_WAY {
-            let mut relay = Relay::new(way);
-            relay.assert_running();
-            relay.app_sends(REQUEST);
-            relay.app_goes_away();
-            relay.server_sends(b"answer");
-            assert_eq!(relay.at_server(), (REQUEST.to_vec(), true), "{way:?}");
-            relay.assert_ended();
+            let (upstream, mut server) = tokio::io::duplex(PIPE);
+            let (mut flow, app) = TcpFlow::new(Arc::new(Semaphore::new(1)));
+            for _ in 0..CHUNKS {
+                app.try_send(REQUEST.to_vec()).unwrap();
+            }
+            app.end(ClientEnd::Reset, vec![]);
+            server.write_all(b"answer").await.unwrap();
+
+            yield_now().await;
+            for _ in 0..used {
+                consume_budget().await;
+            }
+            let served = way.serve(&mut flow, upstream).await;
+            let mut received = Vec::new();
+            server.read_to_end(&mut received).await.unwrap();
+            assert_eq!(
+                received,
+                REQUEST.repeat(CHUNKS),
+                "{way:?} after {used} steps: {served:?}"
+            );
+            served.unwrap();
         }
+    }
+}
+
+/// Only the server's reading ends this wait: the request is whole at the app's side, so cutting it would lose data.
+#[skuld::test]
+fn an_app_that_finished_waits_for_a_server_that_never_reads() {
+    for way in EVERY_WAY {
+        let mut relay = Relay::new(way);
+        relay.app_sends(&long_request());
+        relay.server_fills_the_way_to_the_app();
+        relay.app_goes(ClientEnd::Finished, b"");
+        relay.assert_running();
+        relay.server_ends();
+        relay.assert_running();
     }
 }
 

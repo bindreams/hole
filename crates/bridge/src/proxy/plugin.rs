@@ -1278,7 +1278,7 @@ mod inject_tests {
         user_visible: false,
         alloc_protocols: util::port_alloc::Protocols::TCP,
         takes_hole_directives: false,
-        carries_half_close: false,
+        half_close: hole_common::plugin::HalfClose::Lost,
     };
 
     /// The IP `url`'s authority names, per `EchDoh::resolver`'s contract

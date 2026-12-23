@@ -1,14 +1,13 @@
-//! The relay between a TCP flow and the connection an endpoint opened for it.
+//! Serving a TCP flow over the connection an endpoint opens for it.
 
-use std::future::{poll_fn, Future as _};
+use std::future::{pending, poll_fn, Future};
 use std::io;
-use std::ops::ControlFlow;
 use std::pin::pin;
 use std::task::Poll;
 
-use tokio::io::{copy, split, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{copy, copy_buf, sink, split, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::task::unconstrained;
-use tun_engine::TcpFlow;
+use tun_engine::{ClientEnd, TcpFlow};
 
 /// When the upstream is told that the app has finished sending.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,87 +28,119 @@ impl EndForwarding {
     }
 }
 
-/// Why the app gets no more of the answer.
-enum AnswerEnd {
-    Complete,
-    AppGone,
-}
-
-/// Copy both ways until both sides have ended or the app's connection is gone, whichever comes first.
+/// Open the upstream with `connect` and copy both ways until both sides have ended or the app's connection is gone.
 ///
-/// What the app sent before it went away is still passed on, however long the upstream takes to accept it, as long as the
-/// upstream sends no answer. An answer that finds the app gone ends the relay at once: what the upstream has no room for
-/// is dropped.
-pub(super) async fn relay<U>(flow: &mut TcpFlow, upstream: U, end_forwarding: EndForwarding) -> io::Result<()>
+/// What happens to the bytes of an app that is gone depends on how it ended:
+/// - [`ClientEnd::Finished`]: all of them are passed on, however long the upstream takes to accept them. The answer is
+///   read and discarded meanwhile.
+/// - [`ClientEnd::Reset`]: the upstream gets what it takes at once. If it does not take all of them, the rest is dropped and
+///   the error is `ConnectionReset`.
+///
+/// An app that goes while `connect` still runs stops it, unless some of its bytes are still to be passed on. Then only
+/// `connect`'s own failure, such as the system's connect timeout, ends it early.
+pub(super) async fn serve<U>(
+    flow: &mut TcpFlow,
+    connect: impl Future<Output = io::Result<U>>,
+    end_forwarding: EndForwarding,
+) -> io::Result<()>
 where
     U: AsyncRead + AsyncWrite + Unpin,
 {
+    let gone_without_a_word = async {
+        flow.client_end().await;
+        if flow.has_unread() {
+            pending::<()>().await;
+        }
+    };
+    let upstream = tokio::select! {
+        biased;
+        () = gone_without_a_word => return Ok(()),
+        upstream = connect => upstream?,
+    };
+    relay(flow, upstream, end_forwarding).await
+}
+
+async fn relay<U>(flow: &mut TcpFlow, upstream: U, end_forwarding: EndForwarding) -> io::Result<()>
+where
+    U: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut client_end = pin!(flow.client_end());
+    // Bytes a `peek` left inside `flow` are read first.
+    let (mut from_app, mut to_app) = split(flow);
     let (from_server, mut to_server) = split(upstream);
-    // Outside the futures below, so that dropping one of them loses no byte of the answer.
     let mut from_server = BufReader::new(from_server);
 
-    {
-        // Bytes a `peek` left inside `flow` are read first.
-        let (mut from_app, mut to_app) = split(&mut *flow);
-        let mut request = pin!(async {
-            let sent = copy(&mut from_app, &mut to_server).await?;
-            if end_forwarding.applies_after(sent) {
-                to_server.shutdown().await?;
-            }
-            io::Result::Ok(())
-        });
+    let mut request = pin!(async {
+        let sent = copy(&mut from_app, &mut to_server).await?;
+        if end_forwarding.applies_after(sent) {
+            to_server.shutdown().await?;
+        }
+        io::Result::Ok(())
+    });
+    let mut request_done = false;
+
+    let end = {
         let mut answer = pin!(async {
             loop {
                 let chunk = from_server.fill_buf().await?;
-                match write_answer(&mut to_app, chunk).await? {
-                    ControlFlow::Continue(written) => from_server.consume(written),
-                    ControlFlow::Break(end) => return io::Result::Ok(end),
+                if chunk.is_empty() {
+                    return to_app.shutdown().await;
+                }
+                match to_app.write(chunk).await {
+                    Ok(written) => from_server.consume(written),
+                    // A flow refuses a write only once its client is gone, and `client_end` says how.
+                    Err(_) => pending().await,
                 }
             }
         });
-        tokio::select! {
-            sent = &mut request => sent?,
-            end = &mut answer => return match end? {
-                AnswerEnd::Complete => request.await,
-                AnswerEnd::AppGone => {
-                    // One last turn, outside the task's budget: the upstream gets what it has room for.
-                    let mut last_turn = pin!(unconstrained(request));
-                    let _ = poll_fn(|cx| Poll::Ready(last_turn.as_mut().poll(cx))).await;
-                    Ok(())
+        let mut answer_done = false;
+        loop {
+            tokio::select! {
+                biased;
+                end = &mut client_end => break end,
+                sent = &mut request, if !request_done => {
+                    sent?;
+                    request_done = true;
                 }
-            },
+                answered = &mut answer, if !answer_done => {
+                    answered?;
+                    answer_done = true;
+                }
+            }
+            if request_done && answer_done {
+                return Ok(());
+            }
+        }
+    };
+
+    if request_done {
+        return Ok(());
+    }
+    match end {
+        ClientEnd::Finished => {
+            // A server that writes before it reads needs its answer taken, or neither side moves.
+            let discard = async {
+                copy_buf(&mut from_server, &mut sink()).await?;
+                pending().await
+            };
+            tokio::select! {
+                biased;
+                sent = request => sent,
+                failed = discard => failed,
+            }
+        }
+        ClientEnd::Reset => {
+            // Outside the task's budget, so that only the upstream decides how much it takes.
+            let mut request = pin!(unconstrained(request));
+            match poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx))).await {
+                Poll::Ready(sent) => sent,
+                Poll::Pending => Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "the app reset its connection before the upstream had taken everything it sent",
+                )),
+            }
         }
     }
-
-    // The app has finished sending. It may still wait for the answer, or be gone.
-    loop {
-        let chunk = tokio::select! {
-            chunk = from_server.fill_buf() => chunk?,
-            () = flow.client_gone() => return Ok(()),
-        };
-        match write_answer(flow, chunk).await? {
-            ControlFlow::Continue(written) => from_server.consume(written),
-            // The request has been passed on, so nothing is left to do.
-            ControlFlow::Break(_) => return Ok(()),
-        }
-    }
-}
-
-/// Write a chunk of the answer to the app, or end the app's side if the chunk is empty, which is the answer's end.
-/// Continues with how much was written, or breaks with why there is no more to write.
-async fn write_answer(
-    to_app: &mut (impl AsyncWrite + Unpin),
-    chunk: &[u8],
-) -> io::Result<ControlFlow<AnswerEnd, usize>> {
-    if chunk.is_empty() {
-        to_app.shutdown().await?;
-        return Ok(ControlFlow::Break(AnswerEnd::Complete));
-    }
-    // A flow refuses a write only when the client's connection is gone.
-    Ok(match to_app.write(chunk).await {
-        Ok(written) => ControlFlow::Continue(written),
-        Err(_) => ControlFlow::Break(AnswerEnd::AppGone),
-    })
 }
 
 #[cfg(test)]
