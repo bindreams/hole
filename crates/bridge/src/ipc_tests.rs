@@ -1373,6 +1373,61 @@ fn update_apply_unverifiable_payload_is_422_and_clears_the_marker() {
     });
 }
 
+/// The published `SHA256SUMS` of Hole 0.7.2 and its signature: a manifest the release key signed.
+const RELEASED_SHA256SUMS: &str = "\
+3e1f4856c15836a7ad3c61c331f4d83b7f0320dc97e0b19098a3e985eb1b679a  hole-0.7.2-darwin-amd64.dmg\n\
+1ce993eca7d279837da07d271ba9f1d811de70b142b4b63c74cf83ce7e7cc88f  hole-0.7.2-darwin-amd64.tar.gz\n\
+a68637a196c7908dfafe6251aa8d9cdd7a7c253a9b10321af258e0a6b26b4f58  hole-0.7.2-darwin-arm64.dmg\n\
+abce203a15d3b60b99ff28efdbe6ca62791dfc0c329d30d902509c01a13748dc  hole-0.7.2-darwin-arm64.tar.gz\n\
+6204aa3c0b3dd273f9d7c61dfe19dc5a9db86228ebcdbe5b00820b87d28f9493  hole-0.7.2-windows-amd64.msi\n\
+feafb86ca6e326f52e422c8e3125a2c254eeff19dd6299ce99ba87aa51eca27b  hole-0.7.2-windows-amd64.zip\n\
+";
+const RELEASED_SHA256SUMS_MINISIG: &str = "\
+untrusted comment: signature from minisign secret key\n\
+RUR/A9sHYSwUIUsDKbkkGvtBM4GmvkqIFW31eBua4nTd+C0syDZPYuZB5Hviy6nt/Hu5s2steJoleIQs9ENuVQYlYCMUSzZLnAs=\n\
+trusted comment: timestamp:1796498343	file:SHA256SUMS	hashed\n\
+nPK7xm0K8BQLVcbfZisyf0UEkg5AkrcYooGBT+hMuHIAjUXcIldA3yPa/o8OeqwL2pdANjv3Hx15fPxbm9xMAg==\n\
+";
+
+#[skuld::test(labels = [UPDATE_PAYLOAD], serial = UPDATE_PAYLOAD)]
+fn a_payload_that_does_not_match_the_manifest_is_refused_without_its_hash() {
+    /// The SHA-256 of `hello world`.
+    const PAYLOAD_HASH: &str = "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9";
+
+    let writer = garter::test_utils::WaitableWriter::new();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(writer.clone())
+        .with_ansi(false)
+        .finish();
+    let _g = garter::tracing_test::set_default_in_current_thread(subscriber);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let folder = tempfile::tempdir().unwrap();
+        let payload = folder.path().join("payload");
+        std::fs::write(&payload, b"hello world").unwrap();
+        let request = UpdateApplyRequest {
+            sha256sums: RELEASED_SHA256SUMS.into(),
+            sha256sums_minisig: RELEASED_SHA256SUMS_MINISIG.into(),
+            asset_name: "hole-0.7.2-windows-amd64.zip".into(),
+            ..update_request(&payload, folder.path())
+        };
+
+        let state = ipc_state(mock_proxy());
+        let refused = super::handle_update_apply(axum::extract::State(state), Json(request)).await;
+
+        let (status, Json(ErrorResponse { message })) = refused.unwrap_err();
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{message}");
+        assert_eq!(message, "payload verification failed: SHA-256 hash mismatch");
+        let log = writer.snapshot();
+        assert!(log.contains(&message), "the refusal is logged: {log}");
+        assert!(!log.contains(PAYLOAD_HASH), "{log}");
+    });
+}
+
 /// A post-marker failure must clear the marker (else the GUI masks Disconnected
 /// and a later shutdown wrongly disarms the cover). A non-existent payload passes
 /// consent/409/app_dest, the marker is claimed, then `stage_payload` fails to copy

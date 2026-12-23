@@ -20,7 +20,7 @@ steps in order:
    stages a payload. A loser never touches the shared staging directory, where a loser's stage could clobber the winner's
    verified copy.
 1. **Copy the payload into a bridge-private directory and verify that copy again**, offline, with minisign and the SHA-256
-   list. Only a regular file is copied. The handler never reads the caller's path a second time, so the bytes verified are the bytes extracted, and a group
+   list. Only a regular file on a disk is copied. The handler never reads the caller's path a second time, so the bytes verified are the bytes extracted, and a group
    member who can pass a genuinely signed file cannot swap it between the check and the use. A failed verify is HTTP 422, a
    corruption or tamper event the user must see as such.
 1. **Extract the bare binaries** from the copy and spawn the OS actor.

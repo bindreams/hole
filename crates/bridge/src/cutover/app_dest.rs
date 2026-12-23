@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 /// The bundle identity the swap target must already carry to be trusted.
 const HOLE_BUNDLE_ID: &str = "com.hole.app";
 
+/// The answer for a destination that is not a Hole bundle the bridge can read.
+const NOT_HOLE: &str = "the swap target is not a readable Hole bundle";
+
 /// Randomized App Translocation root: a quarantined/relocated copy runs from
 /// here, never the canonical install. A swap target under it is a tell of an
 /// attacker-staged copy, not the real `/Applications` bundle.
@@ -37,12 +40,9 @@ pub fn resolve_app_dest_from_exe(exe: &Path) -> Option<PathBuf> {
 /// swap onto: it exists, is a `.app`, is not an App-Translocation copy, and its
 /// `Contents/Info.plist` declares `CFBundleIdentifier == com.hole.app`.
 ///
-/// Bounded TOCTOU: the canonical install lives under `/Applications`, which is
-/// admin-writable only, so a non-admin caller cannot swap the bundle for a
-/// foreign one between this check and the privileged swap.
+/// A destination that is missing, cannot be read or is not Hole gets one answer, [`NOT_HOLE`].
 ///
-/// Blocks on the caller's file and holds all it parses to. Nothing bounds that, the file's size included: a binary
-/// plist can name one object many times. Call it off the async runtime.
+/// Call it off the async runtime.
 pub fn validate_app_dest(dest: &Path) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind};
 
@@ -58,41 +58,19 @@ pub fn validate_app_dest(dest: &Path) -> std::io::Result<()> {
             format!("swap target is not a `.app` bundle: {dest:?}"),
         ));
     }
-    if !dest.exists() {
-        return Err(Error::new(
-            ErrorKind::NotFound,
-            format!("swap target does not exist: {dest:?}"),
-        ));
-    }
-    // Parse the bundle's `Info.plist` with the `plist` crate (handles both the XML
-    // and binary plist forms a real `.app` can ship) — a security gate must not
-    // hand-roll structured-data parsing.
-    let plist_path = dest.join("Contents").join("Info.plist");
-    let unreadable = |e: &dyn std::fmt::Display| {
-        Error::new(
-            ErrorKind::InvalidData,
-            format!("cannot read the swap target's Info.plist ({plist_path:?}): {e}"),
-        )
-    };
-    let file = super::caller_file::open_regular(&plist_path).map_err(|e| unreadable(&e))?;
-    let value = plist::Value::from_reader(std::io::BufReader::new(file)).map_err(|e| unreadable(&e))?;
-    let id = value
-        .as_dictionary()
-        .and_then(|d| d.get("CFBundleIdentifier"))
-        .and_then(|v| v.as_string())
-        .ok_or_else(|| {
-            Error::new(
-                ErrorKind::InvalidData,
-                format!("swap target's Info.plist has no string CFBundleIdentifier: {plist_path:?}"),
-            )
-        })?;
-    if id != HOLE_BUNDLE_ID {
-        return Err(Error::new(
-            ErrorKind::PermissionDenied,
-            format!("swap target is not a Hole bundle (CFBundleIdentifier = {id:?}, expected {HOLE_BUNDLE_ID:?})"),
-        ));
+    if bundle_id(dest).as_deref() != Some(HOLE_BUNDLE_ID) {
+        return Err(Error::new(ErrorKind::InvalidInput, NOT_HOLE));
     }
     Ok(())
+}
+
+/// The `CFBundleIdentifier` of the bundle at `bundle`, if its `Info.plist` can be read and has one.
+fn bundle_id(bundle: &Path) -> Option<String> {
+    let file = super::caller_file::open_regular(&bundle.join("Contents").join("Info.plist")).ok()?;
+    // The `plist` crate reads both the XML and the binary form a real `.app` can ship.
+    let plist = plist::Value::from_reader(std::io::BufReader::new(file)).ok()?;
+    let id = plist.as_dictionary()?.get("CFBundleIdentifier")?.as_string()?;
+    Some(id.to_owned())
 }
 
 #[cfg(test)]

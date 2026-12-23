@@ -86,7 +86,7 @@ use windows as platform;
 
 pub use platform::Caller;
 #[cfg(windows)]
-pub use platform::{is_deleted, nt_status};
+pub use platform::{is_deleted, is_on_disk, nt_status};
 pub use read_dir::ReadDir;
 
 /// Why a path was not opened as a directory.

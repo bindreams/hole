@@ -147,9 +147,14 @@ pub(super) fn info(handle: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     Ok(info)
 }
 
-fn kind_from(handle: &File) -> io::Result<EntryKind> {
+/// Whether `file` is open on a file or folder of a disk, and not on a pipe or a device.
+pub fn is_on_disk(file: &File) -> bool {
     // SAFETY: the handle is open for the call.
-    if unsafe { GetFileType(HANDLE(handle.as_raw_handle())) } != FILE_TYPE_DISK {
+    unsafe { GetFileType(HANDLE(file.as_raw_handle())) == FILE_TYPE_DISK }
+}
+
+fn kind_from(handle: &File) -> io::Result<EntryKind> {
+    if !is_on_disk(handle) {
         return Ok(EntryKind::Other);
     }
     let attributes = info(handle)?.dwFileAttributes;

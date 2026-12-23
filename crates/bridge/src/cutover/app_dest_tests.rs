@@ -69,11 +69,8 @@ fn validate_app_dest_follows_the_links_of_a_bundle() {
     let app = make_bundle(tmp.path(), "Hole.app", "com.hole.app");
     let plist = app.join("Contents").join("Info.plist");
     let elsewhere = tmp.path().join("elsewhere.plist");
-    std::fs::rename(&plist, &elsewhere).unwrap();
-    #[cfg(unix)]
-    std::os::unix::fs::symlink(&elsewhere, &plist).unwrap();
-    #[cfg(windows)]
-    std::os::windows::fs::symlink_file(&elsewhere, &plist).unwrap();
+    std::fs::copy(&plist, &elsewhere).unwrap();
+    link_info_plist(&app, &elsewhere);
 
     validate_app_dest(&app).unwrap();
 }
@@ -121,14 +118,6 @@ fn make_sparse(file: &std::fs::File) {
 }
 
 #[skuld::test]
-fn validate_app_dest_rejects_a_missing_destination() {
-    let tmp = tempfile::tempdir().unwrap();
-    let missing = tmp.path().join("Hole.app");
-    let err = validate_app_dest(&missing).expect_err("a missing bundle must be rejected");
-    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
-}
-
-#[skuld::test]
 fn validate_app_dest_rejects_a_non_app_extension() {
     let tmp = tempfile::tempdir().unwrap();
     // A genuine-looking bundle whose name does not end in `.app`.
@@ -136,16 +125,46 @@ fn validate_app_dest_rejects_a_non_app_extension() {
     validate_app_dest(&bundle).expect_err("the destination must be a `.app`");
 }
 
+/// The identity, not the path, is the trust anchor: swapping onto a foreign bundle would let a non-admin caller make
+/// root destroy it.
 #[skuld::test]
-fn validate_app_dest_rejects_a_spoofed_bundle_identity() {
-    // THE security case: an attacker-controlled `Evil.app` whose inner Mach-O is
-    // named `hole` but whose CFBundleIdentifier is not com.hole.app. Swapping
-    // onto it would let a non-admin caller make root destroy/replace an arbitrary
-    // bundle. The identity, not the path, is the trust anchor.
+fn validate_app_dest_gives_one_answer_for_every_bundle_that_is_not_hole() {
     let tmp = tempfile::tempdir().unwrap();
-    let evil = make_bundle(tmp.path(), "Evil.app", "com.evil.app");
-    let err = validate_app_dest(&evil).expect_err("a foreign bundle identity must be rejected");
-    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    let folder = |name: &str| {
+        let folder = tmp.path().join(name);
+        std::fs::create_dir(&folder).unwrap();
+        folder
+    };
+    let answer = |dest: &Path| {
+        let err = validate_app_dest(dest).expect_err("not Hole");
+        (err.kind(), err.to_string())
+    };
+    let missing = answer(&tmp.path().join("Hole.app"));
+
+    let foreign = make_bundle(&folder("foreign"), "Evil.app", "com.evil.app");
+    assert_eq!(answer(&foreign), missing);
+
+    let linked = make_bundle(&folder("linked"), "Hole.app", "com.hole.app");
+    link_info_plist(&linked, &foreign.join("Contents").join("Info.plist"));
+    assert_eq!(answer(&linked), missing);
+
+    let unparsable = make_bundle(&folder("unparsable"), "Hole.app", "com.hole.app");
+    std::fs::write(unparsable.join("Contents").join("Info.plist"), "not a plist").unwrap();
+    assert_eq!(answer(&unparsable), missing);
+
+    let without_plist = make_bundle(&folder("without-plist"), "Hole.app", "com.hole.app");
+    std::fs::remove_file(without_plist.join("Contents").join("Info.plist")).unwrap();
+    assert_eq!(answer(&without_plist), missing);
+}
+
+/// Replaces the bundle's `Info.plist` with a link to `target`.
+fn link_info_plist(app: &Path, target: &Path) {
+    let plist = app.join("Contents").join("Info.plist");
+    std::fs::remove_file(&plist).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, &plist).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(target, &plist).unwrap();
 }
 
 #[skuld::test]
@@ -156,14 +175,6 @@ fn validate_app_dest_rejects_a_translocation_path() {
     let dest = std::path::Path::new("/private/var/folders/ab/cd/T/AppTranslocation/XYZ/d/Hole.app");
     let err = validate_app_dest(dest).expect_err("a translocation path must be rejected");
     assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
-}
-
-#[skuld::test]
-fn validate_app_dest_rejects_a_bundle_without_info_plist() {
-    let tmp = tempfile::tempdir().unwrap();
-    let app = tmp.path().join("Hole.app");
-    std::fs::create_dir_all(app.join("Contents").join("MacOS")).unwrap();
-    validate_app_dest(&app).expect_err("a bundle missing Info.plist cannot be identity-checked");
 }
 
 /// The caller names the bundle, and the check runs on the request's own task: an `Info.plist` that is a FIFO must not
@@ -180,14 +191,13 @@ fn validate_app_dest_refuses_an_info_plist_that_is_a_fifo() {
     let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
     // SAFETY: `c_path` is a valid C string.
     assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
-    let not_regular = util::dir::Refusal::NotRegular.to_string();
 
     // Open for both ends, which waits for nobody.
     let writer = std::fs::OpenOptions::new().read(true).write(true).open(&fifo).unwrap();
     let err = validate_app_dest(&tmp.path().join("Hole.app")).unwrap_err();
-    assert!(err.to_string().contains(&not_regular), "{err}");
+    assert_eq!(err.to_string(), NOT_HOLE);
 
     drop(writer);
     let err = validate_app_dest(&tmp.path().join("Hole.app")).unwrap_err();
-    assert!(err.to_string().contains(&not_regular), "{err}");
+    assert_eq!(err.to_string(), NOT_HOLE);
 }

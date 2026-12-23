@@ -1,6 +1,5 @@
 use super::*;
 
-#[cfg(unix)]
 use util::dir::Refusal;
 
 #[cfg(target_os = "windows")]
@@ -161,6 +160,32 @@ fn stage_payload_refuses_a_folder_and_a_device() {
 
         assert!(!private_dir.path().join(PAYLOAD_FILE).exists(), "{source:?}");
     }
+}
+
+/// `Metadata::is_file` is true of a pipe. This one's server writes and closes, so a copy of it would end.
+#[cfg(windows)]
+#[skuld::test]
+fn stage_payload_refuses_a_named_pipe() {
+    use tokio::io::AsyncWriteExt;
+
+    let name = format!(r"\\.\pipe\hole-extract-test-{}", std::process::id());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _entered = rt.enter();
+    let mut server = tokio::net::windows::named_pipe::ServerOptions::new()
+        .first_pipe_instance(true)
+        .create(&name)
+        .unwrap();
+    rt.spawn(async move {
+        server.connect().await.unwrap();
+        // Fails if the client has already gone.
+        let _ = server.write_all(b"payload").await;
+    });
+    let private_dir = tempfile::tempdir().unwrap();
+
+    let err = stage_payload(Path::new(&name), private_dir.path()).unwrap_err();
+
+    assert_eq!(Refusal::from_error(&err), Some(&Refusal::NotRegular), "{err}");
+    assert!(!private_dir.path().join(PAYLOAD_FILE).exists());
 }
 
 /// Opening a FIFO to read waits for a writer. The first call has one and the second does not, and both return.
