@@ -426,8 +426,8 @@ fn release_covers_refuses_against_a_live_bridge() {
     result.expect_err("release-covers must refuse while a bridge instance is running");
 }
 
-/// The covers `release_all` sweeps are machine-wide (Windows keys them on
-/// compile-time GUIDs), but the liveness lock is per-state-dir. A bridge run
+/// The standing cover `release_all` sweeps is machine-wide, but the liveness
+/// lock is per-state-dir. A bridge run
 /// with a different `--state-dir` — which is what `cli.rs` gives every
 /// foreground and elevated non-`--service` run — holds a lock the service dir
 /// knows nothing about, and clearing its filters out from under it leaves its
@@ -448,7 +448,7 @@ fn release_covers_refuses_against_a_bridge_live_in_a_peer_state_dir() {
 
 /// The exclusion is what this function IS, so it is taken over every peer
 /// unconditionally — a peer whose dir is not there yet is the one an absent
-/// lock hurts most. `release_all` sweeps Windows' covers machine-wide, so a
+/// lock hurts most. `release_all` finds the standing cover machine-wide, so a
 /// bridge that starts under that account mid-release engages a cover, records
 /// the posture, has the filters deleted underneath it, and skips
 /// re-engagement on its next covered start: a VPN running uncovered.

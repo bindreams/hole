@@ -1635,8 +1635,10 @@ pub trait Routing: Send + Sync {
     ) -> Result<Self::Cover, RoutingError>;
 
     /// Clear every fail-closed cover this provider can install, the transient
-    /// block-until-connected cover and the standing lockdown cover, without
-    /// asking whether either is present. See [`failclosed::release_all`] for the
+    /// block-until-connected cover and the standing lockdown cover. The caller
+    /// asks nothing about presence first. The call itself may look for evidence
+    /// of a cover (macOS does): it does nothing where there is none, and answers
+    /// an error when it cannot tell. See [`failclosed::release_all`] for the
     /// full contract. This is the escape from a stranded cover; a required
     /// method (no default) so every `Routing` implementation, including every
     /// test mock, commits to one.

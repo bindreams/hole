@@ -13,7 +13,7 @@ use super::*;
 fn a_release_restores_then_clears_then_drops_each_cover_by_its_token() {
     let mut ops = RecordingPfOps::default();
 
-    let result = release_all_with(
+    let result = release_all_unlabelled(
         StateFile::Present(transient_state()),
         StateFile::Present(standing_state()),
         &mut ops,
@@ -45,7 +45,7 @@ fn a_token_that_will_not_drop_is_warned_and_its_record_still_clears() {
         ..Default::default()
     };
 
-    let result = release_all_with(
+    let result = release_all_unlabelled(
         StateFile::Present(transient_state()),
         StateFile::Present(standing_state()),
         &mut ops,
@@ -67,7 +67,7 @@ fn a_failed_restore_keeps_the_record_and_the_token() {
         ..Default::default()
     };
 
-    let result = release_all_with(
+    let result = release_all_unlabelled(
         StateFile::Present(transient_state()),
         StateFile::Present(standing_state()),
         &mut ops,
@@ -112,7 +112,8 @@ fn a_token_that_will_not_drop_is_logged_with_what_was_being_released() {
             fail_drop_token: true,
             ..Default::default()
         };
-        let result = release_all_with(StateFile::Present(transient_state()), StateFile::Absent, &mut ops).into_result();
+        let result =
+            release_all_unlabelled(StateFile::Present(transient_state()), StateFile::Absent, &mut ops).into_result();
         assert!(result.is_ok(), "{result:?}");
     }
 
@@ -157,7 +158,7 @@ fn an_escape_returns_a_failed_restore_as_it_came() {
             ..Default::default()
         };
 
-        let text = release_all_with(transient, standing, &mut ops)
+        let text = release_all_unlabelled(transient, standing, &mut ops)
             .into_result()
             .expect_err("the restore failed")
             .to_string();
@@ -169,7 +170,7 @@ fn an_escape_returns_a_failed_restore_as_it_came() {
         fail_reload_default: true,
         ..Default::default()
     };
-    let text = disengage_lockdown_with(CoverPresence::Live, StateFile::Absent, &mut ops)
+    let text = disengage_lockdown_with(fold_presence(Some(true), StateFile::Absent), &mut ops)
         .expect_err("the reload failed")
         .to_string();
     assert_eq!(
@@ -187,7 +188,10 @@ fn an_escape_whose_snapshot_failed_falls_back_to_pf_conf() {
         ..Default::default()
     };
 
-    let result = disengage_lockdown_with(CoverPresence::Recorded, StateFile::Present(standing_state()), &mut ops);
+    let result = disengage_lockdown_with(
+        fold_presence(Some(false), StateFile::Present(standing_state())),
+        &mut ops,
+    );
 
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(
@@ -201,7 +205,8 @@ fn an_escape_whose_snapshot_failed_falls_back_to_pf_conf() {
         ..Default::default()
     };
 
-    let result = release_all_with(StateFile::Absent, StateFile::Present(standing_state()), &mut ops).into_result();
+    let result =
+        release_all_unlabelled(StateFile::Absent, StateFile::Present(standing_state()), &mut ops).into_result();
 
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(
@@ -232,9 +237,11 @@ fn an_escape_whose_snapshot_and_fallback_both_failed_returns_the_fallbacks_error
     };
 
     let mut ops = failing();
-    let from_disengage =
-        disengage_lockdown_with(CoverPresence::Recorded, StateFile::Present(standing_state()), &mut ops)
-            .expect_err("both restores failed");
+    let from_disengage = disengage_lockdown_with(
+        fold_presence(Some(false), StateFile::Present(standing_state())),
+        &mut ops,
+    )
+    .expect_err("both restores failed");
     assert_eq!(ops.log, vec!["load_ruleset", "reload_default"]);
     assert!(
         ops.dropped.is_empty() && ops.cleared.is_empty(),
@@ -244,7 +251,7 @@ fn an_escape_whose_snapshot_and_fallback_both_failed_returns_the_fallbacks_error
     );
 
     let mut ops = failing();
-    let from_release_all = release_all_with(StateFile::Absent, StateFile::Present(standing_state()), &mut ops)
+    let from_release_all = release_all_unlabelled(StateFile::Absent, StateFile::Present(standing_state()), &mut ops)
         .into_result()
         .expect_err("both restores failed");
     assert_eq!(ops.log, vec!["load_ruleset", "reload_default"]);
@@ -277,9 +284,12 @@ fn an_escape_whose_clear_failed_after_a_good_restore_returns_the_clears_error() 
         ..Default::default()
     };
 
-    let text = disengage_lockdown_with(CoverPresence::Recorded, StateFile::Present(standing_state()), &mut ops)
-        .expect_err("the clear failed")
-        .to_string();
+    let text = disengage_lockdown_with(
+        fold_presence(Some(false), StateFile::Present(standing_state())),
+        &mut ops,
+    )
+    .expect_err("the clear failed")
+    .to_string();
 
     assert_eq!(text, "route setup failed: mock clear_standing failure");
 }
@@ -310,7 +320,7 @@ fn a_clear_that_errors_after_a_good_restore_is_the_covers_error() {
             ..Default::default()
         };
 
-        let result = release_all_with(
+        let result = release_all_unlabelled(
             StateFile::Present(transient_state()),
             StateFile::Present(standing_state()),
             &mut ops,
@@ -376,7 +386,7 @@ fn a_cover_record_that_could_not_be_read_is_an_error_not_a_success() {
         ..Default::default()
     };
 
-    let result = release_all_with(
+    let result = release_all_unlabelled(
         StateFile::Present(transient_state()),
         StateFile::Present(standing_state()),
         &mut ops,
@@ -399,7 +409,7 @@ fn a_cover_record_that_could_not_be_read_is_an_error_not_a_success() {
 fn a_release_over_records_that_could_not_be_read_restores_the_host_and_reports_them() {
     let mut ops = RecordingPfOps::default();
 
-    let result = release_all_with(unreadable(), unreadable(), &mut ops).into_result();
+    let result = release_all_unlabelled(unreadable(), unreadable(), &mut ops).into_result();
 
     assert!(result.is_err());
     assert_eq!(ops.log, vec!["reload_default", "reload_default"]);
@@ -471,7 +481,11 @@ fn a_disengage_whose_token_will_not_drop_still_clears_its_record() {
 fn a_lockdown_disengage_clears_by_the_token_and_then_drops_it() {
     let mut ops = RecordingPfOps::default();
 
-    disengage_lockdown_with(CoverPresence::Recorded, StateFile::Present(standing_state()), &mut ops).unwrap();
+    disengage_lockdown_with(
+        fold_presence(Some(false), StateFile::Present(standing_state())),
+        &mut ops,
+    )
+    .unwrap();
 
     assert_eq!(ops.log, vec!["load_ruleset", "clear_standing", "drop_token"]);
     assert_eq!(ops.cleared, vec![Some("222".to_owned())]);
@@ -486,7 +500,10 @@ fn a_lockdown_disengage_whose_token_will_not_drop_is_still_a_clean_release() {
         ..Default::default()
     };
 
-    let result = disengage_lockdown_with(CoverPresence::Recorded, StateFile::Present(standing_state()), &mut ops);
+    let result = disengage_lockdown_with(
+        fold_presence(Some(false), StateFile::Present(standing_state())),
+        &mut ops,
+    );
 
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(ops.log, vec!["load_ruleset", "clear_standing", "drop_token"]);
@@ -501,7 +518,10 @@ fn a_lockdown_disengage_whose_record_cannot_be_cleared_is_an_error() {
         ..Default::default()
     };
 
-    let result = disengage_lockdown_with(CoverPresence::Recorded, StateFile::Present(standing_state()), &mut ops);
+    let result = disengage_lockdown_with(
+        fold_presence(Some(false), StateFile::Present(standing_state())),
+        &mut ops,
+    );
 
     assert!(result.unwrap_err().to_string().contains("mock clear_standing failure"));
     assert_eq!(ops.log, vec!["load_ruleset", "clear_standing"]);
@@ -519,7 +539,7 @@ fn the_retry_of_a_failed_lockdown_disengage_releases_the_record_and_token_it_kep
         fail_reload_default: true,
         ..RecordingPfOps::over_records(&lock)
     };
-    let failed = disengage_lockdown_with(CoverPresence::Recorded, pf_record::read(tmp.path()), &mut first);
+    let failed = disengage_lockdown_with(fold_presence(Some(false), pf_record::read(tmp.path())), &mut first);
     assert!(failed.is_err());
     assert_eq!(first.log, vec!["load_ruleset", "reload_default"]);
     assert_eq!(
@@ -529,7 +549,7 @@ fn the_retry_of_a_failed_lockdown_disengage_releases_the_record_and_token_it_kep
     );
 
     let mut retry = RecordingPfOps::over_records(&lock);
-    let retried = disengage_lockdown_with(CoverPresence::Recorded, pf_record::read(tmp.path()), &mut retry);
+    let retried = disengage_lockdown_with(fold_presence(Some(false), pf_record::read(tmp.path())), &mut retry);
 
     assert!(retried.is_ok(), "{retried:?}");
     assert_eq!(retry.log, vec!["load_ruleset", "clear_standing", "drop_token"]);
@@ -546,7 +566,7 @@ fn the_retry_of_a_failed_lockdown_disengage_releases_the_record_and_token_it_kep
 fn a_lockdown_disengage_over_a_record_it_cannot_read_restores_the_host_and_reports_it() {
     let mut ops = RecordingPfOps::default();
 
-    let result = disengage_lockdown_with(CoverPresence::Recorded, unreadable(), &mut ops);
+    let result = disengage_lockdown_with(fold_presence(Some(false), unreadable()), &mut ops);
 
     assert!(result.is_err(), "{result:?}");
     assert_eq!(ops.log, vec!["reload_default"]);
@@ -582,14 +602,16 @@ fn a_release_never_drops_a_token_a_record_still_names() {
             name: "release_all",
             standing: true,
             run: |dir, ops| {
-                let released = release_all_with(StateFile::Absent, pf_record::read(dir), ops).into_result();
+                let released = release_all_unlabelled(StateFile::Absent, pf_record::read(dir), ops).into_result();
                 Some(released.is_ok())
             },
         },
         Caller {
             name: "disengage_lockdown",
             standing: true,
-            run: |dir, ops| Some(disengage_lockdown_with(CoverPresence::Recorded, pf_record::read(dir), ops).is_ok()),
+            run: |dir, ops| {
+                Some(disengage_lockdown_with(fold_presence(Some(false), pf_record::read(dir)), ops).is_ok())
+            },
         },
         Caller {
             name: "recover_cover",
@@ -761,8 +783,7 @@ fn a_baseline_persisted_over_a_record_names_the_token_it_replaced() {
             std::fs::write(tmp.path().join(lockdown_state::STATE_FILE_NAME), existing).unwrap();
         }
 
-        let (_, displaced) =
-            persist_baseline("new", &lock, None, CoverPresence::Absent, String::new(), String::new()).unwrap();
+        let (_, displaced) = persist_baseline("new", &lock, None, String::new(), String::new()).unwrap();
 
         assert_eq!(displaced.as_deref(), expected, "{what}");
     }
@@ -892,7 +913,7 @@ fn a_failed_restore_over_an_unusable_record_leaves_its_bytes_and_drops_nothing()
         ..RecordingPfOps::over_records(&lock)
     };
 
-    let result = disengage_lockdown_with(CoverPresence::Recorded, pf_record::read(tmp.path()), &mut ops);
+    let result = disengage_lockdown_with(fold_presence(Some(false), pf_record::read(tmp.path())), &mut ops);
 
     assert!(result.is_err());
     assert_eq!(ops.log, vec!["reload_default"]);
@@ -901,8 +922,8 @@ fn a_failed_restore_over_an_unusable_record_leaves_its_bytes_and_drops_nothing()
 
 /// Which release a standing record gets is the record's one decision: only a captured baseline loads a snapshot, every
 /// other record reloads `/etc/pf.conf`, an unreadable record is left alone and answers an error, and one that is
-/// unusable or unreadable says it has no snapshot to restore. Every escape that releases the standing cover runs the
-/// same pf calls and logs the same.
+/// gone, unusable or unreadable says it has no snapshot to restore. Every escape that releases the standing cover runs
+/// the same pf calls and logs the same.
 #[skuld::test]
 fn every_standing_release_runs_the_records_whole_sequence_and_logs_it_the_same() {
     use tracing_subscriber::layer::{Layer, SubscriberExt};
@@ -938,7 +959,7 @@ fn every_standing_release_runs_the_records_whole_sequence_and_logs_it_the_same()
             "no record",
             || StateFile::Absent,
             &["reload_default", "clear_standing"],
-            None,
+            Some("lockdown-pf-state file is gone; no snapshot to restore"),
         ),
         (
             "an unusable record",
@@ -957,17 +978,13 @@ fn every_standing_release_runs_the_records_whole_sequence_and_logs_it_the_same()
     for (record, make, calls, warning) in cases {
         let callers: [Caller; 2] = [
             ("release_all", |standing, ops| {
-                let _ = release_all_with(StateFile::Absent, standing, ops);
+                let _ = release_all_with(StateFile::Absent, fold_presence(Some(true), standing), ops);
             }),
             ("disengage_lockdown", |standing, ops| {
-                let _ = disengage_lockdown_with(CoverPresence::Live, standing, ops);
+                let _ = disengage_lockdown_with(fold_presence(Some(true), standing), ops);
             }),
         ];
         for (caller, run) in callers {
-            // `release_all` does nothing for a cover that has no record.
-            if caller == "release_all" && make() == StateFile::Absent {
-                continue;
-            }
             let writer = garter::test_utils::WaitableWriter::new();
             let subscriber = tracing_subscriber::registry().with(
                 tracing_subscriber::fmt::layer()
@@ -984,6 +1001,7 @@ fn every_standing_release_runs_the_records_whole_sequence_and_logs_it_the_same()
             assert_eq!(ops.log, calls, "{caller} over {record}");
             let log = writer.snapshot();
             for text in [
+                "lockdown-pf-state file is gone; no snapshot to restore",
                 "lockdown-pf-state file is unusable; no snapshot to restore",
                 "lockdown-pf-state file could not be read; no snapshot to restore",
             ] {
@@ -1029,7 +1047,7 @@ fn every_transient_release_logs_an_unusable_or_unreadable_record_the_same() {
     ];
     let callers: [Caller; 2] = [
         ("release_all", |transient, ops| {
-            let _ = release_all_with(transient, StateFile::Absent, ops);
+            let _ = release_all_unlabelled(transient, StateFile::Absent, ops);
         }),
         ("recover_cover", |transient, ops| {
             let _ = recover_cover_with(transient, false, ops);
