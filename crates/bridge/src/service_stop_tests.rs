@@ -49,16 +49,16 @@ fn all_lists_every_phase_in_teardown_order() {
     fn position(p: StopPhase) -> usize {
         match p {
             StopPhase::StopRequested => 0,
-            StopPhase::FinishUpdate => 1,
-            StopPhase::AcquireProxy => 2,
-            StopPhase::PersistTarget => 3,
-            StopPhase::RestoreDns => 4,
-            StopPhase::TearDownSplits => 5,
-            StopPhase::StopEngine => 6,
-            StopPhase::ReapPlugins => 7,
-            StopPhase::StopProxy => 8,
-            StopPhase::TearDownBypass => 9,
-            StopPhase::SettleCover => 10,
+            StopPhase::AcquireProxy => 1,
+            StopPhase::PersistTarget => 2,
+            StopPhase::RestoreDns => 3,
+            StopPhase::TearDownSplits => 4,
+            StopPhase::StopEngine => 5,
+            StopPhase::ReapPlugins => 6,
+            StopPhase::StopProxy => 7,
+            StopPhase::TearDownBypass => 8,
+            StopPhase::SettleCover => 9,
+            StopPhase::EndUpdate => 10,
             StopPhase::CloseEtw => 11,
             StopPhase::DropResources => 12,
             StopPhase::ShutdownRuntime => 13,
@@ -164,41 +164,6 @@ fn a_stop_control_is_reported_before_the_main_task_is_signalled() {
     assert_eq!(
         log.events(),
         vec![Event::Reported(StopPhase::StopRequested), Event::Step("signal")]
-    );
-}
-
-#[skuld::test]
-fn teardown_enters_the_proxy_phases_through_the_progress_it_hands_the_stop_work() {
-    // The proxy stop reports its own sub-phases; `tear_down` only brackets them
-    // with AcquireProxy before and CloseEtw / DropResources after.
-    let log = Log::default();
-    let progress = Arc::new(log.progress());
-    block_on(tear_down(
-        &progress,
-        |progress| {
-            let log = log.clone();
-            async move {
-                log.step("stop_proxy_begin");
-                progress.enter(StopPhase::RestoreDns);
-                log.step("stop_proxy_end");
-            }
-        },
-        Some(()),
-        |()| log.step("close_etw"),
-        || log.step("drop_resources"),
-    ));
-    assert_eq!(
-        log.events(),
-        vec![
-            Event::Reported(StopPhase::AcquireProxy),
-            Event::Step("stop_proxy_begin"),
-            Event::Reported(StopPhase::RestoreDns),
-            Event::Step("stop_proxy_end"),
-            Event::Reported(StopPhase::CloseEtw),
-            Event::Step("close_etw"),
-            Event::Reported(StopPhase::DropResources),
-            Event::Step("drop_resources"),
-        ]
     );
 }
 
@@ -776,10 +741,6 @@ fn a_surviving_clone_is_logged_and_keeps_the_value_alive() {
 
 // tear_down_service ---------------------------------------------------------------------------------------------------
 
-use crate::proxy_manager::proxy_manager_tests::{MockProxy, MockRouting};
-use crate::proxy_manager::ProxyManager;
-use crate::target::SessionEvent;
-
 /// Records its own drop as a step in the shared log.
 struct StepOnDrop(Log, &'static str);
 
@@ -789,87 +750,45 @@ impl Drop for StepOnDrop {
     }
 }
 
-fn idle_manager() -> (
-    Arc<tokio::sync::Mutex<ProxyManager<MockProxy, MockRouting>>>,
-    tempfile::TempDir,
-) {
-    let dir = tempfile::tempdir().unwrap();
-    let routing = MockRouting::new(dir.path().to_path_buf());
-    let pm = ProxyManager::new(MockProxy::new(), routing);
-    (Arc::new(tokio::sync::Mutex::new(pm)), dir)
-}
-
 #[skuld::test]
-fn service_teardown_probes_the_event_before_waiting_on_the_proxy_and_drops_in_phase_order() {
+fn service_teardown_drops_in_phase_order() {
     let log = Log::default();
-    let progress = Arc::new(log.progress());
-    let (proxy, _dir) = idle_manager();
-    let weak = Arc::downgrade(&proxy);
     block_on(tear_down_service(
-        &progress,
-        proxy,
-        || {
-            log.step("event");
-            SessionEvent::ProcessExiting
-        },
+        &log.progress(),
+        Arc::new(StepOnDrop(log.clone(), "proxy dropped")),
         Some(StepOnDrop(log.clone(), "etw dropped")),
         StepOnDrop(log.clone(), "held dropped"),
     ));
     assert_eq!(
         log.events(),
         vec![
-            Event::Step("event"),
-            Event::Reported(StopPhase::AcquireProxy),
-            Event::Reported(StopPhase::PersistTarget),
             Event::Reported(StopPhase::CloseEtw),
             Event::Step("etw dropped"),
             Event::Reported(StopPhase::DropResources),
             Event::Step("held dropped"),
+            Event::Step("proxy dropped"),
         ]
     );
-    assert!(weak.upgrade().is_none(), "the proxy manager outlived the teardown");
 }
 
 #[skuld::test]
 fn service_teardown_without_an_etw_consumer_does_not_enter_close_etw() {
     // The ETW consumer can fail to start; CloseEtw names work that then does not exist.
     let log = Log::default();
-    let progress = Arc::new(log.progress());
-    let (proxy, _dir) = idle_manager();
-    block_on(tear_down_service(
-        &progress,
-        proxy,
-        || SessionEvent::ProcessExiting,
-        None::<()>,
-        (),
-    ));
-    assert_eq!(
-        log.events(),
-        vec![
-            Event::Reported(StopPhase::AcquireProxy),
-            Event::Reported(StopPhase::PersistTarget),
-            Event::Reported(StopPhase::DropResources),
-        ]
-    );
+    block_on(tear_down_service(&log.progress(), Arc::new(()), None::<()>, ()));
+    assert_eq!(log.events(), vec![Event::Reported(StopPhase::DropResources)]);
 }
 
 #[skuld::test]
 fn service_teardown_names_a_proxy_handle_that_outlives_it() {
-    // A connection task still holding a router clone would drop the manager on
+    // A task still holding a router clone would drop the manager on
     // whatever thread released it, outside DropResources.
     let writer = VecWriter::new();
     let _guard = garter::tracing_test::set_default_in_current_thread(capture_info(&writer));
     let log = Log::default();
-    let progress = Arc::new(log.progress());
-    let (proxy, _dir) = idle_manager();
+    let proxy = Arc::new(());
     let straggler = Arc::clone(&proxy);
-    block_on(tear_down_service(
-        &progress,
-        proxy,
-        || SessionEvent::ProcessExiting,
-        Some(()),
-        (),
-    ));
+    block_on(tear_down_service(&log.progress(), proxy, Some(()), ()));
     assert!(writer.snapshot_string().contains("outlived the teardown"));
     assert_eq!(Arc::strong_count(&straggler), 1);
 }

@@ -377,7 +377,7 @@ mod macos {
         // this task. A failure is a swap that failed BEFORE the SIGTERM; clear the
         // marker so the GUI stops masking Disconnected (no new bridge will start
         // to clear it).
-        detached.spawn(async move {
+        detached.spawn_update(async move {
             let outcome = tokio::task::spawn_blocking(move || run_cutover(&mut os).map(|_| ())).await;
             let result = match outcome {
                 Ok(r) => r,

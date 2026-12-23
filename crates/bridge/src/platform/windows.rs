@@ -318,28 +318,13 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
             }
         };
 
-        // Returns once the connection tasks are gone, so the proxy manager's
-        // last handle is the one dropped in `DropResources`.
-        if let Err(e) = server
-            .run_until(shutdown.cancelled(), |phase| stop_progress.enter(phase))
-            .await
-        {
-            error!(error = &e as &dyn std::error::Error, "IPC server error");
-        }
-        info!("shutdown signal received");
-
-        // Clean shutdown: stop proxy before exiting. Neither event is a user
-        // disconnect, so the target is left unchanged either way; only the
-        // event differs, distinguishing an update cutover from a plain
-        // machine shutdown for anyone reading the log/history.
-        service_stop::tear_down_service(
-            &stop_progress,
-            proxy_shutdown,
-            || crate::foreground::shutdown_reason(hole_common::update_marker::is_present(&log_dir)),
-            etw_guard,
-            (_liveness, shutdown),
-        )
+        // Returns once the connection tasks and the detached work are gone, so
+        // the proxy manager's last handle is the one dropped in `DropResources`.
+        crate::foreground::serve_until_shutdown(server, &shutdown, &proxy_shutdown, &log_dir, |phase| {
+            stop_progress.enter(phase)
+        })
         .await;
+        service_stop::tear_down_service(&stop_progress, proxy_shutdown, etw_guard, (_liveness, shutdown)).await;
 
         Ok(())
     });

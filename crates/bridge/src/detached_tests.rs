@@ -12,19 +12,6 @@ fn poll_once<F: Future>(future: Pin<&mut F>) -> Poll<F::Output> {
     future.poll(&mut Context::from_waker(Waker::noop()))
 }
 
-#[skuld::test]
-fn the_step_that_is_waited_for() {
-    let steps = |update, disconnect| Steps { update, disconnect };
-    for (under_way, awaited) in [
-        (steps(false, None), None),
-        (steps(true, None), Some(StopPhase::FinishUpdate)),
-        (steps(false, Some(StopPhase::RestoreDns)), Some(StopPhase::RestoreDns)),
-        (steps(true, Some(StopPhase::RestoreDns)), Some(StopPhase::FinishUpdate)),
-    ] {
-        assert_eq!(under_way.awaited(), awaited, "{under_way:?}");
-    }
-}
-
 /// The service's stop, reported through [`StopProgress`]: the checkpoint names the step the Disconnect is in when the
 /// stop arrives, and moves with each later one.
 #[skuld::test]
@@ -38,12 +25,11 @@ async fn a_stop_that_waits_reports_each_step_of_the_disconnect() {
 
     let work = DetachedWork::default();
     let (end, ended) = oneshot::channel::<()>();
-    let task = work.spawn(ended);
-    work.disconnect_waits();
+    let task = work.spawn_disconnect(ended);
     let steps = work.disconnect();
     steps.enter(StopPhase::RestoreDns);
 
-    let mut finish = pin!(work.finish(|phase| progress.enter(phase)));
+    let mut finish = pin!(work.finish_disconnects(|phase| progress.enter(phase)));
     assert!(poll_once(finish.as_mut()).is_pending());
     assert_eq!(*reported.borrow(), [StopPhase::StopRequested, StopPhase::RestoreDns]);
 
@@ -60,38 +46,32 @@ async fn a_stop_that_waits_reports_each_step_of_the_disconnect() {
     finish.await;
 }
 
+/// The stop looks before either task is first polled. It waits for the Disconnect alone, and then for the update.
 #[skuld::test]
-async fn a_stop_that_waits_names_the_update_and_then_the_disconnect() {
+async fn a_stop_names_work_whose_task_has_not_run() {
     let reported = RefCell::new(Vec::new());
     let work = DetachedWork::default();
-    let (end, ended) = oneshot::channel::<()>();
-    let task = work.spawn(ended);
-    let update = work.update();
-    work.disconnect_waits();
+    let (end_disconnect, disconnect) = oneshot::channel::<()>();
+    let (end_update, update) = oneshot::channel::<()>();
+    work.spawn_disconnect(disconnect);
+    work.spawn_update(update);
 
-    let mut finish = pin!(work.finish(|phase| reported.borrow_mut().push(phase)));
+    let mut finish = pin!(work.finish_disconnects(|phase| reported.borrow_mut().push(phase)));
     assert!(poll_once(finish.as_mut()).is_pending());
-    assert_eq!(*reported.borrow(), [StopPhase::FinishUpdate]);
-
-    drop(update);
-    assert!(poll_once(finish.as_mut()).is_pending());
-    assert_eq!(*reported.borrow(), [StopPhase::FinishUpdate, StopPhase::AcquireProxy]);
-
-    end.send(()).unwrap();
-    task.await.unwrap().unwrap();
+    assert_eq!(*reported.borrow(), [StopPhase::AcquireProxy]);
+    end_disconnect.send(()).unwrap();
     finish.await;
+
+    let mut end = pin!(work.end_update(|phase| reported.borrow_mut().push(phase)));
+    assert!(poll_once(end.as_mut()).is_pending());
+    assert_eq!(*reported.borrow(), [StopPhase::AcquireProxy, StopPhase::EndUpdate]);
+    end_update.send(()).unwrap();
+    end.await;
 }
 
-/// A second Disconnect waits while the first hangs: the step to name is the first one's.
 #[skuld::test]
-fn a_waiting_disconnect_does_not_hide_the_step_of_the_one_under_way() {
+async fn a_stop_with_nothing_to_wait_for_names_nothing() {
     let work = DetachedWork::default();
-    let first = work.disconnect();
-    first.enter(StopPhase::ReapPlugins);
-
-    work.disconnect_waits();
-
-    assert_eq!(work.steps.borrow().awaited(), Some(StopPhase::ReapPlugins));
-    drop(first);
-    assert_eq!(work.steps.borrow().awaited(), None);
+    work.finish_disconnects(|phase| panic!("{phase:?}")).await;
+    work.end_update(|phase| panic!("{phase:?}")).await;
 }

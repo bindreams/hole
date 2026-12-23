@@ -12,6 +12,7 @@ use hole_common::protocol::Refusal;
 use hole_common::update_marker::{self, Marker};
 use tokio_util::sync::CancellationToken;
 use tracing::info;
+use util::versioned_file::CreateOutcome;
 
 /// What the bridge is doing with its own life. A current state, never persisted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +54,8 @@ struct State {
     starts: CancellationToken,
     /// How many [`Attachment`]s are open.
     attachments: usize,
+    /// Whether the update claimed last has launched its cutover.
+    cutover_launched: bool,
 }
 
 impl State {
@@ -84,6 +87,7 @@ impl Lifecycle {
             phase: BridgePhase::Serving,
             starts: root.child_token(),
             attachments: 0,
+            cutover_launched: false,
         });
         Self {
             inner: Arc::new(Inner { root, state }),
@@ -121,14 +125,46 @@ impl Lifecycle {
         self.inner.lock().attachments
     }
 
-    /// Runs `claim`, a write of the update marker, unless an Exit has begun. No Exit begins while it runs.
-    ///
-    /// Every marker write that [`Self::begin_exit`] must not miss goes through here: the claim, and the replace that
-    /// names the cutover's driver, inside which a read on Windows may find no marker.
-    pub fn claim_update<T>(&self, claim: impl FnOnce() -> T) -> Result<T, Refusal> {
-        let state = self.inner.lock();
+    /// Whether an update that has not launched its cutover goes on: refused once the process has been asked to stop.
+    pub fn update_may_go_on(&self) -> Result<(), Refusal> {
+        if self.inner.root.is_cancelled() {
+            return Err(Refusal::Exiting);
+        }
+        Ok(())
+    }
+
+    /// Runs `claim`, which claims the update marker, unless an Exit or the process's stop has begun. No Exit begins
+    /// while it runs.
+    pub fn claim_update<E>(
+        &self,
+        claim: impl FnOnce() -> Result<CreateOutcome, E>,
+    ) -> Result<Result<CreateOutcome, E>, Refusal> {
+        let mut state = self.inner.lock();
+        self.update_may_go_on()?;
         state.admit()?;
-        Ok(claim())
+        let claimed = claim();
+        if let Ok(CreateOutcome::Created) = claimed {
+            state.cutover_launched = false;
+        }
+        Ok(claimed)
+    }
+
+    /// Runs `launch`, which starts the cutover of the update that holds the marker, unless an Exit or the process's
+    /// stop has begun. No Exit begins while it runs: on Windows it replaces the marker with one that names the
+    /// cutover's driver, and a read inside the replace may find none.
+    pub fn launch_cutover(&self, launch: impl FnOnce() -> std::io::Result<()>) -> Result<std::io::Result<()>, Refusal> {
+        let mut state = self.inner.lock();
+        self.update_may_go_on()?;
+        state.admit()?;
+        let launched = launch();
+        state.cutover_launched = launched.is_ok();
+        Ok(launched)
+    }
+
+    /// Whether the update claimed last has launched its cutover. Once the process's root token is cancelled, a `false`
+    /// is final.
+    pub fn cutover_launched(&self) -> bool {
+        self.inner.lock().cutover_launched
     }
 
     /// Begins an Exit: cancels every admitted start and refuses new work until [`Self::abort_exit`]. Refused when

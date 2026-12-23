@@ -1,5 +1,8 @@
 use super::*;
 
+#[cfg(unix)]
+use util::dir::Refusal;
+
 #[cfg(target_os = "windows")]
 #[skuld::test]
 fn extract_into_unzips_and_wipes_leftover_staging() {
@@ -25,6 +28,19 @@ fn extract_into_unzips_and_wipes_leftover_staging() {
     assert!(!staging.join("stale.txt").exists(), "leftover staging must be wiped");
     assert!(find_staged_exe(&images.staging_dir).is_ok());
     assert!(find_staged(&images.staging_dir, "ex-ray.exe").is_ok());
+}
+
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn an_archive_that_does_not_extract_leaves_no_staging_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let zip = dir.path().join("payload.zip");
+    // Extracts, and then holds no hole.exe.
+    payload_archive::pack_zip(&[(write_tmp(&dir, "other", b"OTHER"), "other.exe".to_string())], &zip).unwrap();
+
+    extract_into(dir.path(), &zip).unwrap_err();
+
+    assert!(!dir.path().join(".update-staging").exists());
 }
 
 #[cfg(target_os = "windows")]
@@ -118,6 +134,40 @@ fn stage_payload_names_the_copy_itself() {
     assert_eq!(copy, private_dir.path().join(PAYLOAD_FILE));
 }
 
+/// The caller names the payload, so anything can be there. Only the bytes of a regular file are copied.
+#[skuld::test]
+fn stage_payload_refuses_a_folder() {
+    let folder = tempfile::tempdir().unwrap();
+    let private_dir = tempfile::tempdir().unwrap();
+
+    stage_payload(folder.path(), private_dir.path()).unwrap_err();
+
+    assert!(!private_dir.path().join(PAYLOAD_FILE).exists());
+}
+
+/// Opening a FIFO to read waits for a writer. The first call has one and the second does not, and both return.
+#[cfg(unix)]
+#[skuld::test]
+fn stage_payload_refuses_a_fifo_and_does_not_wait_for_it() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let src_dir = tempfile::tempdir().unwrap();
+    let fifo = src_dir.path().join("payload.bin");
+    let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `c_path` is a valid C string.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    let private_dir = tempfile::tempdir().unwrap();
+
+    // Open for both ends, which waits for nobody.
+    let writer = std::fs::OpenOptions::new().read(true).write(true).open(&fifo).unwrap();
+    let err = stage_payload(&fifo, private_dir.path()).unwrap_err();
+    assert_eq!(Refusal::from_error(&err), Some(&Refusal::NotRegular), "{err}");
+
+    drop(writer);
+    let err = stage_payload(&fifo, private_dir.path()).unwrap_err();
+    assert_eq!(Refusal::from_error(&err), Some(&Refusal::NotRegular), "{err}");
+}
+
 #[cfg(unix)]
 #[skuld::test]
 fn stage_payload_private_dir_is_owner_only() {
@@ -179,4 +229,5 @@ fn extract_surfaces_the_app_count_error() {
     }
     let err = imp_macos::extract(&targz, dir.path()).unwrap_err();
     assert!(err.to_string().contains("exactly one .app"), "got: {err}");
+    assert!(!dir.path().join(".update-staging").exists());
 }

@@ -31,7 +31,7 @@ fn bridge_phase_table() {
         lifecycle.inner.lock().phase = phase;
         assert_eq!(lifecycle.admit_start().is_ok(), admits, "start in {phase:?}");
         assert_eq!(lifecycle.attach().is_ok(), admits, "attach in {phase:?}");
-        assert_eq!(lifecycle.claim_update(|| ()).is_ok(), admits, "update in {phase:?}");
+        assert_eq!(lifecycle.claim_update(created).is_ok(), admits, "update in {phase:?}");
         assert_eq!(lifecycle.begin_exit(|| false).is_ok(), admits, "exit in {phase:?}");
     }
 }
@@ -109,7 +109,7 @@ fn an_aborted_exit_admits_work_again() {
 
     let _attachment = lifecycle.attach().unwrap();
     assert!(!lifecycle.admit_start().unwrap().is_cancelled());
-    assert_eq!(lifecycle.claim_update(|| "claimed"), Ok("claimed"));
+    assert_eq!(lifecycle.claim_update(created), Ok(Ok(CreateOutcome::Created)));
     lifecycle.begin_exit(|| false).unwrap();
 }
 
@@ -143,7 +143,9 @@ fn an_update_and_an_exit_cannot_both_begin() {
                 asking_rx.recv().unwrap();
                 assert!(!lock_is_free(&lifecycle), "no Exit begins while the marker is written");
                 marker.store(true, Ordering::SeqCst);
+                created()
             })
+            .unwrap()
             .unwrap();
         exit.join().unwrap()
     });
@@ -165,7 +167,10 @@ fn an_exit_that_begins_first_refuses_the_update() {
             let reading_rx = reading_rx;
             reading_rx.recv().unwrap();
             asking_tx.send(()).unwrap();
-            lifecycle.claim_update(|| claimed.store(true, Ordering::SeqCst))
+            lifecycle.claim_update(|| {
+                claimed.store(true, Ordering::SeqCst);
+                created()
+            })
         });
         lifecycle
             .begin_exit(|| {
@@ -180,6 +185,26 @@ fn an_exit_that_begins_first_refuses_the_update() {
 
     assert_eq!(update, Err(Refusal::Exiting));
     assert!(!claimed.load(Ordering::SeqCst));
+}
+
+/// A claim of the marker that wins.
+fn created() -> Result<CreateOutcome, std::convert::Infallible> {
+    Ok(CreateOutcome::Created)
+}
+
+/// From the shutdown on, no update is claimed and no cutover is launched.
+#[skuld::test]
+fn a_shutdown_refuses_an_update_at_its_claim_and_at_its_launch() {
+    #[allow(clippy::disallowed_methods)]
+    // Test-side root token; production roots live at the three entry points.
+    let root = CancellationToken::new();
+    let lifecycle = Lifecycle::new(root.clone());
+    root.cancel();
+
+    let claim = lifecycle.claim_update::<std::io::Error>(|| panic!("claimed"));
+    assert_eq!(claim.unwrap_err(), Refusal::Exiting);
+    let launch = lifecycle.launch_cutover(|| panic!("launched"));
+    assert_eq!(launch.unwrap_err(), Refusal::Exiting);
 }
 
 fn claim_marker(log_dir: &Path, driver: cosca::identity::ProcessIdRecord) {

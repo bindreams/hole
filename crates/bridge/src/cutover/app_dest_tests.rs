@@ -108,3 +108,29 @@ fn validate_app_dest_rejects_a_bundle_without_info_plist() {
     std::fs::create_dir_all(app.join("Contents").join("MacOS")).unwrap();
     validate_app_dest(&app).expect_err("a bundle missing Info.plist cannot be identity-checked");
 }
+
+/// The caller names the bundle, and the check runs on the request's own task: an `Info.plist` that is a FIFO must not
+/// be waited for. The first call has a writer and the second does not, and both return.
+#[cfg(unix)]
+#[skuld::test]
+fn validate_app_dest_refuses_an_info_plist_that_is_a_fifo() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let contents = tmp.path().join("Hole.app").join("Contents");
+    std::fs::create_dir_all(&contents).unwrap();
+    let fifo = contents.join("Info.plist");
+    let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `c_path` is a valid C string.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+    let not_regular = util::dir::Refusal::NotRegular.to_string();
+
+    // Open for both ends, which waits for nobody.
+    let writer = std::fs::OpenOptions::new().read(true).write(true).open(&fifo).unwrap();
+    let err = validate_app_dest(&tmp.path().join("Hole.app")).unwrap_err();
+    assert!(err.to_string().contains(&not_regular), "{err}");
+
+    drop(writer);
+    let err = validate_app_dest(&tmp.path().join("Hole.app")).unwrap_err();
+    assert!(err.to_string().contains(&not_regular), "{err}");
+}

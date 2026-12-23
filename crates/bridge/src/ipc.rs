@@ -109,8 +109,8 @@ pub(crate) struct IpcState<P: Proxy, R: Routing> {
     pub(crate) proxy: Arc<Mutex<ProxyManager<P, R>>>,
     /// Admits every start, attachment and update, and gives a start its token.
     pub(crate) lifecycle: Lifecycle,
-    /// Work that outlives the request that asked for it. The server waits for it when it stops
-    /// ([`IpcServer::run_until`]).
+    /// Work that outlives the request that asked for it. A shutdown waits for it
+    /// ([`serve_until_shutdown`](crate::foreground::serve_until_shutdown)).
     pub(crate) detached: DetachedWork,
     /// The SAME `Arc<R>` `proxy`'s `ProxyManager` holds internally, cloned
     /// once at bind time via `ProxyManager::routing_handle`. Lets
@@ -200,14 +200,14 @@ impl<P: Proxy, R: Routing> IpcState<P, R> {
 
 /// HTTP/1.1 REST server over a local Unix domain socket.
 ///
-/// The socket file is removed when the server is dropped (best-effort cleanup).
 /// Stale socket files from previous runs are removed before binding.
 pub struct IpcServer {
-    listener: LocalListener,
+    socket: BoundSocket,
     router: axum::Router,
-    socket_path: PathBuf,
+    /// The handlers' [`IpcState::lifecycle`].
+    pub(crate) lifecycle: Lifecycle,
     /// The handlers' [`IpcState::detached`].
-    detached: DetachedWork,
+    pub(crate) detached: DetachedWork,
 }
 
 impl IpcServer {
@@ -233,14 +233,21 @@ impl IpcServer {
         if let Err(e) = apply_socket_permissions(path) {
             warn!(error = &e as &dyn std::error::Error, "failed to set socket permissions");
         }
+        let socket = BoundSocket::new(listener, path);
 
-        let state = Arc::new(IpcState::new(proxy, version, log_dir, path.to_owned(), lifecycle));
+        let state = Arc::new(IpcState::new(
+            proxy,
+            version,
+            log_dir,
+            path.to_owned(),
+            lifecycle.clone(),
+        ));
         let detached = state.detached.clone();
         let router = build_router(state, version);
         Ok(Self {
-            listener,
+            socket,
             router,
-            socket_path: path.to_owned(),
+            lifecycle,
             detached,
         })
     }
@@ -261,7 +268,7 @@ impl IpcServer {
     /// Accept and handle one client connection, then return.
     /// Useful for testing.
     pub async fn run_once(self) -> std::io::Result<()> {
-        let stream = self.listener.accept().await?;
+        let stream = self.socket.listener.accept().await?;
         // Connection errors (client disconnect, shutdown) are non-fatal.
         let _ = serve_connection(TokioIo::new(stream), self.router.clone()).await;
         Ok(())
@@ -276,7 +283,7 @@ impl IpcServer {
     pub async fn run_n(self, n: usize) -> std::io::Result<()> {
         let mut tasks = tokio::task::JoinSet::new();
         for _ in 0..n {
-            let stream = self.listener.accept().await?;
+            let stream = self.socket.listener.accept().await?;
             let router = self.router.clone();
             tasks.spawn(async move {
                 let _ = serve_connection(TokioIo::new(stream), router).await;
@@ -287,17 +294,23 @@ impl IpcServer {
     }
 
     /// Accept connections, each handled in a task of its own, until `stop`
-    /// completes. Then abort the connection tasks and wait for them to finish,
-    /// and for the detached work too (an accepted Disconnect or update), whose
-    /// steps go to `on_phase`. On return nothing holds this server's state (the
-    /// proxy manager among it), so the caller can drop the last handle itself
-    /// instead of leaving the drop to a task the runtime has not yet polled
-    /// again.
+    /// completes. Then, in this order: close the socket and remove its name, so
+    /// that a new client gets an error and not a wait; abort the connection
+    /// tasks and wait for them to finish; wait for an accepted Disconnect,
+    /// whose steps go to `on_phase`. On return only an update under way
+    /// ([`DetachedWork::end_update`]) still holds this server's state (the
+    /// proxy manager among it).
     pub async fn run_until(
         self,
         stop: impl std::future::Future<Output = ()>,
         on_phase: impl FnMut(StopPhase),
     ) -> std::io::Result<()> {
+        let Self {
+            socket,
+            router,
+            lifecycle: _,
+            detached,
+        } = self;
         info!("IPC server listening");
         let mut tasks = tokio::task::JoinSet::new();
         tokio::pin!(stop);
@@ -312,10 +325,10 @@ impl IpcServer {
             tokio::select! {
                 biased;
                 () = &mut stop => break,
-                accepted = self.listener.accept() => match accepted {
+                accepted = socket.listener.accept() => match accepted {
                     Ok(stream) => {
                         info!("IPC client connected");
-                        let router = self.router.clone();
+                        let router = router.clone();
                         tasks.spawn(async move {
                             if let Err(e) = serve_connection(TokioIo::new(stream), router).await {
                                 debug!(error = &e as &dyn std::error::Error, "HTTP connection ended");
@@ -329,15 +342,50 @@ impl IpcServer {
                 },
             }
         }
+        info!("IPC server stopping");
+        drop(socket);
+        drop(router);
         tasks.shutdown().await;
-        self.detached.finish(on_phase).await;
+        detached.finish_disconnects(on_phase).await;
         Ok(())
     }
 }
 
-impl Drop for IpcServer {
+/// A listening socket and its name. Dropped, it removes the name, if that is still its own, and closes.
+struct BoundSocket {
+    listener: LocalListener,
+    path: PathBuf,
+    /// The file the bind made. `None` if this process may not look at it; then it may not remove it either.
+    id: Option<util::dir::FileId>,
+}
+
+impl BoundSocket {
+    /// `listener` is bound to `path`, and its permissions are final.
+    fn new(listener: LocalListener, path: &Path) -> Self {
+        let id = crate::socket::id_of(path).unwrap_or_else(|e| {
+            warn!(
+                error = &e as &dyn std::error::Error,
+                "failed to identify the bound socket"
+            );
+            None
+        });
+        Self {
+            listener,
+            path: path.to_owned(),
+            id,
+        }
+    }
+}
+
+impl Drop for BoundSocket {
     fn drop(&mut self) {
-        let _ = crate::socket::remove(&self.socket_path);
+        let Some(id) = self.id else { return };
+        if let Err(e) = crate::socket::remove_own(&self.path, id) {
+            warn!(
+                error = &e as &dyn std::error::Error,
+                "failed to remove the socket's name"
+            );
+        }
     }
 }
 
@@ -526,7 +574,9 @@ fn wire_cover_presence(p: tun_engine::routing::CoverPresence) -> hole_common::pr
 /// The body of an attachment: one [`Hello`] line, then nothing until the client closes. It holds the [`Attachment`], so
 /// the attachment is open for as long as the connection carries this body.
 ///
-/// It watches for the close itself. Hyper does so only while it has read nothing beyond the request.
+/// It watches for the close itself. Hyper does so only while it has read nothing beyond the request. What Hyper did
+/// read would run as the next request once the body ends, so the answer that carries this body is the connection's
+/// last (`Connection: close`).
 struct AttachmentBody {
     hello: Option<bytes::Bytes>,
     client: ClientReader,
@@ -588,7 +638,10 @@ async fn handle_attach<P: Proxy + 'static, R: Routing + 'static>(
     hello.push(b'\n');
     match state.lifecycle.attach() {
         Ok(attachment) => (
-            [(http::header::CONTENT_TYPE, "application/x-ndjson")],
+            [
+                (http::header::CONTENT_TYPE, "application/x-ndjson"),
+                (http::header::CONNECTION, "close"),
+            ],
             axum::body::Body::new(AttachmentBody {
                 hello: Some(hello.into()),
                 client,
@@ -1050,9 +1103,9 @@ fn lockdown_off_error_message(e: &LockdownOffError) -> &'static str {
 /// Map an extraction failure to a PII-free client response, logging the
 /// path-bearing detail to bridge.log (an IPC message reaches a GUI toast
 /// verbatim, so it must not carry a filesystem path).
-fn extraction_failure(detail: &(dyn std::error::Error + 'static)) -> (StatusCode, String) {
+fn extraction_failure(detail: &(dyn std::error::Error + 'static)) -> UpdateFailure {
     error!(error = detail as &dyn std::error::Error, "update extraction failed");
-    (
+    update_failure(
         StatusCode::INTERNAL_SERVER_ERROR,
         "update extraction failed".to_string(),
     )
@@ -1220,7 +1273,7 @@ async fn handle_update_apply<P: Proxy + 'static, R: Routing + 'static>(
     // In a task of its own: a client that goes away drops this handler, which ends the waiting, not the update. The
     // marker names this living process, so an update dropped half-way would refuse every later update and Exit.
     let detached = state.detached.clone();
-    match detached.spawn(finish_claimed_update(state, req, app_dest)).await {
+    match detached.spawn_update(finish_claimed_update(state, req, app_dest)).await {
         Ok(answer) => answer,
         Err(e) => {
             error!(error = &e as &dyn std::error::Error, "the update task panicked");
@@ -1237,216 +1290,156 @@ async fn handle_update_apply<P: Proxy + 'static, R: Routing + 'static>(
 /// The 500 body of an update whose task panicked. The panic goes to bridge.log.
 const UPDATE_PANICKED: &str = "the update did not finish";
 
-/// Stages, verifies and extracts the payload of an update whose marker is claimed, and starts its cutover. Every
-/// failure clears the marker.
+/// The answer to an update that launched no cutover.
+type UpdateFailure = (StatusCode, Json<ErrorResponse>);
+
+/// Takes an update whose marker is claimed to the launch of its cutover. One that ends before that, by a failure or by
+/// the bridge's shutdown, leaves no staged file and no marker.
 async fn finish_claimed_update<P: Proxy + 'static, R: Routing + 'static>(
     state: Arc<IpcState<P, R>>,
     req: UpdateApplyRequest,
     app_dest: Option<PathBuf>,
-) -> Result<Json<EmptyResponse>, (StatusCode, Json<ErrorResponse>)> {
-    let _step = state.detached.update();
-    let log_dir = &state.log_dir;
+) -> Result<Json<EmptyResponse>, UpdateFailure> {
+    let launched = launch_update(&state, req, app_dest).await;
+    if let Err((status, Json(failure))) = &launched {
+        // Logged here, since the client may be gone.
+        info!(%status, reason = failure.message, "the update ended without a cutover");
+        // Last: once the marker is gone, another update may use the staging folders.
+        if let Err(e) = hole_common::update_marker::clear(&state.log_dir) {
+            warn!(
+                error = &e as &dyn std::error::Error,
+                "failed to clear cutover marker on error path"
+            );
+        }
+    }
+    launched.map(|()| Json(EmptyResponse {}))
+}
 
-    // Stage the caller-supplied payload into a bridge-private, non-attacker-
-    // writable directory, then verify and extract ONLY that copy — never
-    // `req.payload_path` again. This closes the verify/extract TOCTOU: a
-    // hole-group member can pass a genuinely-signed payload (verify passes) and
-    // overwrite the file before extract opens it; copying first makes the verified
-    // bytes the extracted bytes. The marker claimed above guarantees a single
-    // occupant, so the fixed staging path is never raced. The copy and the marker
-    // are cleared on every exit path below.
-    let private_dir = match crate::cutover::extract::private_payload_dir(state.routing.state_dir()) {
-        Ok(d) => d,
-        Err(e) => {
-            if let Err(e) = hole_common::update_marker::clear(log_dir) {
-                tracing::warn!(
-                    error = &e as &dyn std::error::Error,
-                    "failed to clear cutover marker on error path"
-                );
-            }
-            return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    message: format!("could not resolve private payload dir: {e}"),
-                }),
-            ));
-        }
-    };
-
-    // Stage + re-verify on a blocking thread (filesystem copy + minisign/SHA-256),
-    // off the async worker. The GUI is untrusted in the bridge's model, so a
-    // verify failure is a corruption/tamper event the user must see distinctly
-    // (422), while a staging I/O failure is a server fault (500).
-    let source = std::path::PathBuf::from(&req.payload_path);
-    let stage_dir = private_dir.clone();
-    let asset_name = req.asset_name.clone();
-    let sha256sums = req.sha256sums.clone();
-    let sha256sums_minisig = req.sha256sums_minisig.clone();
-    let staged_copy = tokio::task::spawn_blocking(move || {
-        let copy = crate::cutover::extract::stage_payload(&source, &stage_dir).map_err(StageError::Io)?;
-        crate::cutover::extract::reverify(&copy, &asset_name, &sha256sums, &sha256sums_minisig)
-            .map_err(StageError::Verify)?;
-        Ok::<_, StageError>(copy)
-    })
-    .await;
-    let payload = match staged_copy {
-        Ok(Ok(copy)) => copy,
-        Ok(Err(StageError::Verify(e))) => {
-            if let Err(e) = hole_common::update_marker::clear(log_dir) {
-                tracing::warn!(
-                    error = &e as &dyn std::error::Error,
-                    "failed to clear cutover marker on error path"
-                );
-            }
-            let _ = std::fs::remove_dir_all(&private_dir);
-            return Err((
-                StatusCode::UNPROCESSABLE_ENTITY,
-                Json(ErrorResponse {
-                    message: format!("payload verification failed: {e}"),
-                }),
-            ));
-        }
-        Ok(Err(StageError::Io(e))) => {
-            if let Err(e) = hole_common::update_marker::clear(log_dir) {
-                tracing::warn!(
-                    error = &e as &dyn std::error::Error,
-                    "failed to clear cutover marker on error path"
-                );
-            }
-            let _ = std::fs::remove_dir_all(&private_dir);
-            return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    message: format!("payload staging failed: {e}"),
-                }),
-            ));
-        }
-        Err(e) => {
-            if let Err(e) = hole_common::update_marker::clear(log_dir) {
-                tracing::warn!(
-                    error = &e as &dyn std::error::Error,
-                    "failed to clear cutover marker on error path"
-                );
-            }
-            let _ = std::fs::remove_dir_all(&private_dir);
-            return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    message: format!("payload staging task panicked: {e}"),
-                }),
-            ));
-        }
-    };
-
-    // Extract the bare binaries from the PRIVATE copy onto the destination volume.
-    // The extract does blocking work (in-process archive extraction — unzip on
-    // Windows, untar-gz on macOS), so run it on a blocking thread to keep it off
-    // the async worker. A failure clears the marker so the GUI does not mask
-    // Disconnected forever.
-    let state_dir = state.routing.state_dir().to_path_buf();
-    info!(target_version = %req.target_version, "extracting update payload...");
-    let extracted = tokio::task::spawn_blocking(move || crate::cutover::extract::extract(&payload, &state_dir)).await;
-    let staged = match extracted {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => {
-            let (code, message) = extraction_failure(&e);
-            if let Err(e) = hole_common::update_marker::clear(log_dir) {
-                tracing::warn!(
-                    error = &e as &dyn std::error::Error,
-                    "failed to clear cutover marker on error path"
-                );
-            }
-            if let Err(e) = std::fs::remove_dir_all(&private_dir) {
-                tracing::warn!(
-                    error = &e as &dyn std::error::Error,
-                    "failed to remove private update dir on error path"
-                );
-            }
-            return Err((code, Json(ErrorResponse { message })));
-        }
-        Err(e) => {
-            let (code, message) = extraction_failure(&e);
-            if let Err(e) = hole_common::update_marker::clear(log_dir) {
-                tracing::warn!(
-                    error = &e as &dyn std::error::Error,
-                    "failed to clear cutover marker on error path"
-                );
-            }
-            if let Err(e) = std::fs::remove_dir_all(&private_dir) {
-                tracing::warn!(
-                    error = &e as &dyn std::error::Error,
-                    "failed to remove private update dir on error path"
-                );
-            }
-            return Err((code, Json(ErrorResponse { message })));
-        }
-    };
-    info!(target_version = %req.target_version, "update payload extracted");
+/// Stages the update and launches its cutover. On an error nothing staged is left.
+async fn launch_update<P: Proxy + 'static, R: Routing + 'static>(
+    state: &IpcState<P, R>,
+    req: UpdateApplyRequest,
+    app_dest: Option<PathBuf>,
+) -> Result<(), UpdateFailure> {
+    let private_dir = crate::cutover::extract::private_payload_dir(state.routing.state_dir()).map_err(|e| {
+        update_failure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("could not resolve private payload dir: {e}"),
+        )
+    })?;
+    let staged = stage_update(state, &req, &private_dir).await;
+    // The images are extracted, or never will be.
+    crate::cutover::extract::remove_staged(&private_dir);
+    let staged = staged?;
 
     // Kick off the actor and return 200 BEFORE any self-restart. Windows spawns
     // a detached child (returns naturally); macOS runs the actor as detached work
     // of its own, which SIGTERMs THIS process.
-    //
-    // Under the lifecycle's lock: on Windows it replaces the marker, and an Exit that read inside the replace could
-    // find no marker and begin.
-    let spawned = state
+    let staging_dir = staged.staging_dir.clone();
+    let launched = state
         .lifecycle
-        .claim_update(|| {
+        .launch_cutover(|| {
             crate::cutover::apply::spawn_actor(
                 staged,
                 &req.target_version,
                 app_dest.as_deref(),
-                log_dir,
+                &state.log_dir,
                 &state.detached,
             )
         })
         .map_err(update_refused)
         .and_then(|spawned| {
             spawned.map_err(|e| {
-                (
+                update_failure(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(ErrorResponse {
-                        message: format!("cutover failed to start: {e}"),
-                    }),
+                    format!("cutover failed to start: {e}"),
                 )
             })
         });
-    if let Err(answer) = spawned {
-        if let Err(e) = hole_common::update_marker::clear(log_dir) {
-            tracing::warn!(
-                error = &e as &dyn std::error::Error,
-                "failed to clear cutover marker on error path"
-            );
-        }
-        let _ = std::fs::remove_dir_all(&private_dir);
-        return Err(answer);
+    match &launched {
+        Ok(()) => info!(target_version = %req.target_version, "update cutover kicked off"),
+        Err(_) => crate::cutover::extract::remove_staged(&staging_dir),
     }
+    launched
+}
 
-    // Best-effort: the extracted images now live on the destination volume, so the
-    // private copy has served its purpose. The next cutover's `stage_payload` also
-    // clears any leftover, so a failure here is harmless.
-    let _ = std::fs::remove_dir_all(&private_dir);
+/// Copies the payload into `private_dir`, verifies the copy and extracts it.
+///
+/// The copy is in a bridge-private, non-attacker-writable directory, and ONLY it is verified and extracted — never
+/// `req.payload_path` again. This closes the verify/extract TOCTOU: a hole-group member can pass a genuinely-signed
+/// payload (verify passes) and overwrite the file before extract opens it; copying first makes the verified bytes the
+/// extracted bytes. The claimed marker guarantees a single occupant, so the fixed staging path is never raced.
+async fn stage_update<P: Proxy + 'static, R: Routing + 'static>(
+    state: &IpcState<P, R>,
+    req: &UpdateApplyRequest,
+    private_dir: &Path,
+) -> Result<crate::cutover::extract::ExtractedImages, UpdateFailure> {
+    let staging_panicked = |e: tokio::task::JoinError| {
+        update_failure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("payload staging task panicked: {e}"),
+        )
+    };
 
-    info!(target_version = %req.target_version, "update cutover kicked off");
-    Ok(Json(EmptyResponse {}))
+    let source = PathBuf::from(&req.payload_path);
+    let private_dir = private_dir.to_owned();
+    let copy = move || {
+        crate::cutover::extract::stage_payload(&source, &private_dir).map_err(|e| {
+            update_failure(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("payload staging failed: {e}"),
+            )
+        })
+    };
+    let payload = update_step(&state.lifecycle, copy, staging_panicked).await?;
+
+    // The GUI is untrusted in the bridge's model, so a verify failure is a corruption/tamper event the user must see
+    // distinctly (422), while a staging I/O failure is a server fault (500).
+    let asset_name = req.asset_name.clone();
+    let sha256sums = req.sha256sums.clone();
+    let sha256sums_minisig = req.sha256sums_minisig.clone();
+    let verify = move || {
+        crate::cutover::extract::reverify(&payload, &asset_name, &sha256sums, &sha256sums_minisig)
+            .map(|()| payload)
+            .map_err(|e| {
+                update_failure(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!("payload verification failed: {e}"),
+                )
+            })
+    };
+    let payload = update_step(&state.lifecycle, verify, staging_panicked).await?;
+
+    let state_dir = state.routing.state_dir().to_path_buf();
+    let extract = move || crate::cutover::extract::extract(&payload, &state_dir).map_err(|e| extraction_failure(&e));
+    info!(target_version = %req.target_version, "extracting update payload...");
+    let staged = update_step(&state.lifecycle, extract, |e| extraction_failure(&e)).await?;
+    info!(target_version = %req.target_version, "update payload extracted");
+    Ok(staged)
+}
+
+/// Runs one step of an update on the blocking pool, unless the bridge has been asked to stop by then.
+async fn update_step<T: Send + 'static>(
+    lifecycle: &Lifecycle,
+    step: impl FnOnce() -> Result<T, UpdateFailure> + Send + 'static,
+    panicked: impl FnOnce(tokio::task::JoinError) -> UpdateFailure,
+) -> Result<T, UpdateFailure> {
+    let lifecycle = lifecycle.clone();
+    tokio::task::spawn_blocking(move || {
+        lifecycle.update_may_go_on().map_err(update_refused)?;
+        step()
+    })
+    .await
+    .unwrap_or_else(|e| Err(panicked(e)))
 }
 
 /// The answer to an update the bridge does not take on.
-fn update_refused(refusal: Refusal) -> (StatusCode, Json<ErrorResponse>) {
-    (
-        StatusCode::CONFLICT,
-        Json(ErrorResponse {
-            message: refusal.message().to_owned(),
-        }),
-    )
+fn update_refused(refusal: Refusal) -> UpdateFailure {
+    update_failure(StatusCode::CONFLICT, refusal.message().to_owned())
 }
 
-/// Distinguishes a payload verify failure (422 — corruption/tamper) from a
-/// staging I/O failure (500 — server fault) so the handler maps each to its own
-/// HTTP status after the combined stage+verify blocking step.
-enum StageError {
-    Io(std::io::Error),
-    Verify(hole_common::verify::VerifyError),
+fn update_failure(status: StatusCode, message: String) -> UpdateFailure {
+    (status, Json(ErrorResponse { message }))
 }
 
 async fn handle_stop<P: Proxy + 'static, R: Routing + 'static>(
@@ -1454,7 +1447,7 @@ async fn handle_stop<P: Proxy + 'static, R: Routing + 'static>(
 ) -> Result<Json<EmptyResponse>, (StatusCode, Json<ErrorResponse>)> {
     // In a task of its own: a client that goes away drops this handler, which ends the waiting, not the Disconnect.
     let detached = state.detached.clone();
-    let message = match detached.spawn(disconnect(state)).await {
+    let message = match detached.spawn_disconnect(disconnect(state)).await {
         Ok(Ok(())) => return Ok(Json(EmptyResponse {})),
         Ok(Err(e)) => e.to_string(),
         Err(e) => {
@@ -1470,7 +1463,6 @@ const DISCONNECT_PANICKED: &str = "the disconnect did not finish";
 
 /// Ends every start under way, then the session, and saves `Off`. Logs its own failure, since the client may be gone.
 async fn disconnect<P: Proxy + 'static, R: Routing + 'static>(state: Arc<IpcState<P, R>>) -> Result<(), ProxyError> {
-    state.detached.disconnect_waits();
     // The place in the lock's queue is taken first: a start admitted after the cancel then runs after this
     // Disconnect, never ahead of it, uncancelled.
     let (mut pm, ()) = tokio::join!(biased; state.proxy.lock(), async { state.lifecycle.stop_starts() });

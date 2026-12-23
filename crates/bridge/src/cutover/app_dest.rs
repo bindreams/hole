@@ -64,13 +64,20 @@ pub fn validate_app_dest(dest: &Path) -> std::io::Result<()> {
     // Parse the bundle's `Info.plist` with the `plist` crate (handles both the XML
     // and binary plist forms a real `.app` can ship) — a security gate must not
     // hand-roll structured-data parsing.
-    let plist_path = dest.join("Contents").join("Info.plist");
-    let value = plist::Value::from_file(&plist_path).map_err(|e| {
+    // The caller names the bundle, so the file is read only if it is a regular
+    // one, and a FIFO is not waited for.
+    let contents = dest.join("Contents");
+    let plist_path = contents.join("Info.plist");
+    let unreadable = |e: &dyn std::fmt::Display| {
         Error::new(
             ErrorKind::InvalidData,
             format!("cannot read the swap target's Info.plist ({plist_path:?}): {e}"),
         )
-    })?;
+    };
+    let bytes = util::dir::ReadDir::open(&contents)
+        .and_then(|contents| contents.read("Info.plist".as_ref()))
+        .map_err(|e| unreadable(&e))?;
+    let value = plist::Value::from_reader(std::io::Cursor::new(bytes)).map_err(|e| unreadable(&e))?;
     let id = value
         .as_dictionary()
         .and_then(|d| d.get("CFBundleIdentifier"))

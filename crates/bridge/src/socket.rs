@@ -242,6 +242,21 @@ pub fn remove(path: &Path) -> io::Result<()> {
     remove_name(parent, name)
 }
 
+/// Which file the name at `path` denotes, or `None` if there is none.
+pub(crate) fn id_of(path: &Path) -> io::Result<Option<util::dir::FileId>> {
+    let (parent, name) = split(path)?;
+    util::dir::Dir::open(parent, false, None)?.id_of(name)
+}
+
+/// Removes the name at `path` if it is still the socket `own`: another bridge that binds the path takes the name over
+/// ([`make_room`]).
+pub(crate) fn remove_own(path: &Path, own: util::dir::FileId) -> io::Result<()> {
+    if id_of(path)? != Some(own) {
+        return Ok(());
+    }
+    remove(path)
+}
+
 /// Removes `name` in the folder `dir`, whatever it is, but not what it points at. A link planted on the way to the
 /// folder is refused ([`util::dir::Refusal`]); a missing name or folder is `Ok`, and nothing is created.
 fn remove_name(dir: &Path, name: &std::ffi::OsStr) -> io::Result<()> {

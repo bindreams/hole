@@ -67,6 +67,47 @@ fn shutdown_reason_keys_on_marker() {
     assert_eq!(super::shutdown_reason(false), SessionEvent::ProcessExiting);
 }
 
+/// The marker is there from the claim on, and no successor comes before the cutover is launched.
+#[skuld::test]
+fn a_shutdown_is_a_cutover_only_once_the_cutover_is_launched() {
+    use crate::target::SessionEvent;
+    use util::versioned_file::CreateOutcome;
+
+    #[allow(clippy::disallowed_methods)]
+    // Test-side root token; production roots live at the three entry points.
+    let lifecycle = crate::lifecycle::Lifecycle::new(tokio_util::sync::CancellationToken::new());
+    let dir = tempfile::tempdir().unwrap();
+    let marker = hole_common::update_marker::MarkerInfo {
+        driver: cosca::identity::ProcessId::current()
+            .to_record()
+            .expect("persist this process's identity"),
+    };
+    let claim = || {
+        lifecycle
+            .claim_update(|| hole_common::update_marker::claim(dir.path(), &marker, None))
+            .unwrap()
+            .unwrap()
+    };
+    let event = || super::shutdown_event(&lifecycle, dir.path());
+
+    assert_eq!(event(), SessionEvent::ProcessExiting, "no update");
+    assert_eq!(claim(), CreateOutcome::Created);
+    assert_eq!(event(), SessionEvent::ProcessExiting, "claimed");
+    let failed = lifecycle.launch_cutover(|| Err(io::Error::other("no child"))).unwrap();
+    failed.unwrap_err();
+    assert_eq!(event(), SessionEvent::ProcessExiting, "not launched");
+    lifecycle.launch_cutover(|| Ok(())).unwrap().unwrap();
+    assert_eq!(event(), SessionEvent::CutoverRestart, "launched");
+    assert_eq!(claim(), CreateOutcome::Taken);
+    assert_eq!(event(), SessionEvent::CutoverRestart, "a second update is refused");
+
+    // That cutover failed before it restarted the bridge, and another update follows.
+    hole_common::update_marker::clear(dir.path()).unwrap();
+    assert_eq!(event(), SessionEvent::ProcessExiting, "failed");
+    assert_eq!(claim(), CreateOutcome::Created);
+    assert_eq!(event(), SessionEvent::ProcessExiting, "claimed again");
+}
+
 #[skuld::test]
 fn post_bind_sweep_clears_marker() {
     // Marker parity with the macOS/Windows service paths: once a foreground
@@ -275,7 +316,7 @@ fn foreground_run_accepts_ipc_and_shuts_down() {
             // Server is bound; let the test side connect.
             let _ = ready_tx.send(());
 
-            serve_until_shutdown(server, &server_shutdown, &proxy_shutdown, log_dir.path()).await;
+            serve_until_shutdown(server, &server_shutdown, &proxy_shutdown, log_dir.path(), |_| {}).await;
         });
 
         // Park until the server task signals the IPC socket is bound.

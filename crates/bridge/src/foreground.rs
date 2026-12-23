@@ -7,8 +7,10 @@ use tun_engine::routing::{Routing, SystemRouting};
 use tokio_util::sync::CancellationToken;
 
 use crate::ipc::IpcServer;
+use crate::lifecycle::Lifecycle;
 use crate::proxy::{PluginSource, Proxy, ShadowsocksProxy};
 use crate::proxy_manager::ProxyManager;
+use crate::service_stop::StopPhase;
 
 /// Run the bridge in foreground mode (for development).
 ///
@@ -129,20 +131,23 @@ async fn notify_ready(spec: &str) {
     }
 }
 
-/// Map an update-in-progress marker's presence to the session event: present
-/// means a cutover is mid-flight (`SessionEvent::CutoverRestart`); absent
-/// means a clean machine shutdown (`SessionEvent::ProcessExiting`) — neither
+/// Map whether a cutover is mid-flight to the session event: if it is, this
+/// bridge's successor is coming (`SessionEvent::CutoverRestart`); if not, this
+/// is a clean machine shutdown (`SessionEvent::ProcessExiting`) — neither
 /// is `UserStopped`, which is reserved for an actual user-initiated
-/// disconnect. Pure so the decision is table-testable. Shared by all three
-/// entry points (`serve_until_shutdown` for this module and `platform::macos`,
-/// `platform::windows`) so the same shutdown-tail bug can't recur
-/// independently in one of them.
-pub(crate) fn shutdown_reason(marker_present: bool) -> crate::target::SessionEvent {
-    if marker_present {
+/// disconnect. Pure so the decision is table-testable.
+pub(crate) fn shutdown_reason(cutover_under_way: bool) -> crate::target::SessionEvent {
+    if cutover_under_way {
         crate::target::SessionEvent::CutoverRestart
     } else {
         crate::target::SessionEvent::ProcessExiting
     }
+}
+
+/// The session event of this process's shutdown. An update that holds the marker and has not launched its cutover is
+/// ended by the shutdown, so no successor comes. Ask only once the shutdown has begun.
+pub(crate) fn shutdown_event(lifecycle: &Lifecycle, log_dir: &Path) -> crate::target::SessionEvent {
+    shutdown_reason(lifecycle.cutover_launched() && hole_common::update_marker::is_present(log_dir))
 }
 
 /// Clear a stale update-in-progress marker on the new bridge's post-bind sweep.
@@ -183,7 +188,7 @@ async fn run_inner(
     // Process entry point — the root every bridge cancel scope descends from.
     // See clippy.toml's CancellationToken::new sanctioned-sites list.
     let shutdown = CancellationToken::new();
-    let lifecycle = crate::lifecycle::Lifecycle::new(shutdown.clone());
+    let lifecycle = Lifecycle::new(shutdown.clone());
 
     // Bind BEFORE the liveness acquire and BEFORE recovery. If a second
     // bridge instance tries to run, the bind() fails and we exit without
@@ -283,36 +288,49 @@ async fn run_inner(
         tracing::warn!(error = &e as &dyn std::error::Error, "marker sweep task panicked");
     }
 
-    serve_until_shutdown(server, &shutdown, &proxy_shutdown, log_dir).await;
+    serve_until_shutdown(server, &shutdown, &proxy_shutdown, log_dir, |_| {}).await;
 
     Ok(())
 }
 
-/// Serves until `shutdown`, waits for the detached work the server has taken on (an accepted Disconnect or update), then
-/// stops the proxy: the last step of the foreground bridge and of the launchd daemon.
+/// Serves until `shutdown`, then ends what the bridge has under way: the last step of every bridge. `shutdown` is the
+/// root token of the server's lifecycle.
+///
+/// The order is a contract. New clients are refused first, then an accepted Disconnect runs to its end, then the proxy is
+/// stopped, which puts the network back, and only then is an update waited for. An update that has not launched its
+/// cutover ends itself at its next step. `on_phase` is called with each of these as it is about to begin.
 pub(crate) async fn serve_until_shutdown<P: Proxy, R: Routing>(
     server: IpcServer,
     shutdown: &CancellationToken,
     proxy: &tokio::sync::Mutex<ProxyManager<P, R>>,
     log_dir: &Path,
+    mut on_phase: impl FnMut(StopPhase),
 ) {
-    if let Err(e) = server.run_until(shutdown.cancelled(), |_| {}).await {
+    let lifecycle = server.lifecycle.clone();
+    let detached = server.detached.clone();
+    if let Err(e) = server.run_until(shutdown.cancelled(), &mut on_phase).await {
         tracing::error!(error = &e as &dyn std::error::Error, "IPC server error");
     }
 
-    // Neither event `shutdown_reason` can produce is a user disconnect, so
+    // Neither event `shutdown_event` can produce is a user disconnect, so
     // the target is left unchanged either way (unlike a plain `pm.stop()`,
     // which is `SessionEvent::UserStopped` and would wrongly move the
     // target to `Off`, releasing a standing lockdown cover on a plain
     // SIGTERM/Ctrl+C — e.g. from a machine shutdown or dev-console relay).
+    // Read before `AcquireProxy`, so that phase covers only the wait for the
+    // lock, not the filesystem probe.
+    let event = shutdown_event(&lifecycle, log_dir);
+    on_phase(StopPhase::AcquireProxy);
     let mut pm = proxy.lock().await;
-    let event = shutdown_reason(hole_common::update_marker::is_present(log_dir));
-    if let Err(e) = pm.stop_with(event).await {
+    if let Err(e) = pm.stop_with_progress(event, &mut on_phase).await {
         tracing::error!(
             error = &e as &dyn std::error::Error,
             "error stopping proxy during shutdown"
         );
     }
+    drop(pm);
+
+    detached.end_update(on_phase).await;
 }
 
 #[cfg(test)]

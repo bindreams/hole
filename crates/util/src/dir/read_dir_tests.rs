@@ -97,6 +97,25 @@ fn read_refuses_a_fifo_at_the_name_and_does_not_block() {
 }
 
 #[skuld::test]
+fn open_to_read_opens_a_regular_file_and_nothing_else() {
+    use crate::dir::Refusal;
+    use std::io::Read;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = ReadDir::open(tmp.path()).unwrap();
+    std::fs::write(tmp.path().join("file"), b"bytes").unwrap();
+    std::fs::create_dir(tmp.path().join("folder")).unwrap();
+    plant_file_symlink(&tmp.path().join("file"), &tmp.path().join("link"));
+
+    let mut bytes = Vec::new();
+    let mut file = dir.open_to_read(&name("file")).unwrap();
+    file.read_to_end(&mut bytes).unwrap();
+    assert_eq!(bytes, b"bytes");
+    dir.open_to_read(&name("folder")).unwrap_err();
+    let link = dir.open_to_read(&name("link")).unwrap_err();
+    assert_eq!(Refusal::from_error(&link), Some(&Refusal::Symlink));
+}
+
+#[skuld::test]
 fn a_file_open_for_reading_does_not_block_a_replace_of_it() {
     // A reader that shares delete, as `std::fs::read` does: the store of a versioned file replaces the
     // file under it.

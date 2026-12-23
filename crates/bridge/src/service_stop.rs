@@ -30,11 +30,6 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
 
-use crate::proxy::Proxy;
-use crate::proxy_manager::ProxyManager;
-use crate::target::SessionEvent;
-use tun_engine::routing::Routing;
-
 /// A teardown phase the service reports to the SCM while stopping. Declaration
 /// order is teardown order. A phase is entered when the previous one has
 /// finished and names the work that is about to run, so a stuck checkpoint
@@ -47,8 +42,6 @@ pub enum StopPhase {
     /// left whatever it was awaiting, shut the IPC server's connection tasks
     /// down, and probed the update marker. Reported from the control handler.
     StopRequested,
-    /// Wait for an update the bridge has accepted to be staged and handed to its cutover.
-    FinishUpdate,
     /// Wait for the proxy-manager lock.
     AcquireProxy,
     /// Persist the session event to the target file.
@@ -68,6 +61,8 @@ pub enum StopPhase {
     /// Release the covers: the transient cover of a pending start, or the
     /// standing lockdown cover.
     SettleCover,
+    /// Wait for an update under way to end: only the step it is in is finished.
+    EndUpdate,
     /// Close the ETW consumer.
     CloseEtw,
     /// Drop what the service still holds after the proxy stop: the liveness
@@ -81,7 +76,6 @@ pub enum StopPhase {
 impl StopPhase {
     pub const ALL: [StopPhase; 14] = [
         StopPhase::StopRequested,
-        StopPhase::FinishUpdate,
         StopPhase::AcquireProxy,
         StopPhase::PersistTarget,
         StopPhase::RestoreDns,
@@ -91,6 +85,7 @@ impl StopPhase {
         StopPhase::StopProxy,
         StopPhase::TearDownBypass,
         StopPhase::SettleCover,
+        StopPhase::EndUpdate,
         StopPhase::CloseEtw,
         StopPhase::DropResources,
         StopPhase::ShutdownRuntime,
@@ -101,16 +96,16 @@ impl StopPhase {
     pub const fn checkpoint(self) -> u32 {
         match self {
             StopPhase::StopRequested => 1,
-            StopPhase::FinishUpdate => 2,
-            StopPhase::AcquireProxy => 3,
-            StopPhase::PersistTarget => 4,
-            StopPhase::RestoreDns => 5,
-            StopPhase::TearDownSplits => 6,
-            StopPhase::StopEngine => 7,
-            StopPhase::ReapPlugins => 8,
-            StopPhase::StopProxy => 9,
-            StopPhase::TearDownBypass => 10,
-            StopPhase::SettleCover => 11,
+            StopPhase::AcquireProxy => 2,
+            StopPhase::PersistTarget => 3,
+            StopPhase::RestoreDns => 4,
+            StopPhase::TearDownSplits => 5,
+            StopPhase::StopEngine => 6,
+            StopPhase::ReapPlugins => 7,
+            StopPhase::StopProxy => 8,
+            StopPhase::TearDownBypass => 9,
+            StopPhase::SettleCover => 10,
+            StopPhase::EndUpdate => 11,
             StopPhase::CloseEtw => 12,
             StopPhase::DropResources => 13,
             StopPhase::ShutdownRuntime => 14,
@@ -124,8 +119,6 @@ impl StopPhase {
             // A startup recovery step that shells out (`netsh`, `route`) can
             // hold the main task for seconds; so can joining connection tasks.
             StopPhase::StopRequested => Duration::from_secs(10),
-            // Copies, verifies and unpacks an archive of tens of MB.
-            StopPhase::FinishUpdate => Duration::from_secs(30),
             // Normally immediate: the IPC connection tasks, which hold the lock
             // for a request, are aborted and joined before this phase. The long
             // hint is headroom for a holder that outlives them.
@@ -142,6 +135,8 @@ impl StopPhase {
             // One route delete through an external command.
             StopPhase::TearDownBypass => Duration::from_secs(20),
             StopPhase::SettleCover => Duration::from_secs(20),
+            // One of: copy, verify, unpack an archive of tens of MB.
+            StopPhase::EndUpdate => Duration::from_secs(20),
             // A few synchronous Win32 calls and a thread join.
             StopPhase::CloseEtw => Duration::from_secs(15),
             StopPhase::DropResources => Duration::from_secs(10),
@@ -409,72 +404,23 @@ pub async fn run_phase<T, Fut: Future>(
     Some(work(item).await)
 }
 
-/// Teardown after the serve loop exits. `stop_proxy` receives `progress` and
-/// enters the phases of the proxy stop itself; this brackets it with
-/// [`StopPhase::AcquireProxy`] before and the ETW close and the drop of the
-/// remaining resources after. `etw` is the consumer to close, if one started;
-/// without one [`StopPhase::CloseEtw`] is not entered.
-pub async fn tear_down<F, Fut, E>(
-    progress: &Arc<StopProgress<F>>,
-    stop_proxy: impl FnOnce(Arc<StopProgress<F>>) -> Fut,
-    etw: Option<E>,
-    close_etw: impl FnOnce(E),
-    drop_resources: impl FnOnce(),
-) where
+/// The service's own end of a stop, after `serve_until_shutdown` has stopped the proxy and ended the update: close
+/// `etw` if there is one (without one [`StopPhase::CloseEtw`] is not entered), then drop `held` and the last handle on
+/// `proxy`.
+pub async fn tear_down_service<F, T, E, H>(progress: &StopProgress<F>, proxy: Arc<T>, etw: Option<E>, held: H)
+where
     F: Fn(StopPhase) -> std::io::Result<()>,
-    Fut: Future<Output = ()>,
 {
-    progress.enter(StopPhase::AcquireProxy);
-    stop_proxy(Arc::clone(progress)).await;
     run_phase(
         &mut |phase| progress.enter(phase),
         StopPhase::CloseEtw,
         etw,
-        |etw| async move { close_etw(etw) },
+        |etw| async move { drop(etw) },
     )
     .await;
     progress.enter(StopPhase::DropResources);
-    drop_resources();
-}
-
-/// [`tear_down`] for the service: stop `proxy` in response to `shutdown_event()`,
-/// close `etw` if there is one, then drop `held` and the last handle on `proxy`.
-///
-/// `shutdown_event` runs before [`StopPhase::AcquireProxy`], so that phase
-/// covers only the wait for the proxy-manager lock, not the filesystem probe
-/// the event is derived from.
-pub async fn tear_down_service<F, P, R, E, H>(
-    progress: &Arc<StopProgress<F>>,
-    proxy: Arc<tokio::sync::Mutex<ProxyManager<P, R>>>,
-    shutdown_event: impl FnOnce() -> SessionEvent,
-    etw: Option<E>,
-    held: H,
-) where
-    F: Fn(StopPhase) -> std::io::Result<()>,
-    P: Proxy,
-    R: Routing,
-{
-    let event = shutdown_event();
-    let proxy_for_stop = Arc::clone(&proxy);
-    tear_down(
-        progress,
-        |progress| async move {
-            let mut pm = proxy_for_stop.lock().await;
-            if let Err(e) = pm.stop_with_progress(event, |phase| progress.enter(phase)).await {
-                tracing::error!(
-                    error = &e as &dyn std::error::Error,
-                    "error stopping proxy during shutdown"
-                );
-            }
-        },
-        etw,
-        drop,
-        move || {
-            drop(held);
-            drop_last_handle(proxy);
-        },
-    )
-    .await;
+    drop(held);
+    drop_last_handle(proxy);
 }
 
 /// Drop `handle` as the last owner of `T`, so `T`'s own drop runs here, in the

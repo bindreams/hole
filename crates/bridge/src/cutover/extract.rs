@@ -49,10 +49,19 @@ pub fn private_payload_dir(state_dir: &Path) -> io::Result<PathBuf> {
 /// unix) and return the copy path. The copy is the only payload the bridge then
 /// verifies and extracts, so a post-copy mutation of the source is inert. A
 /// leftover copy from a crashed prior attempt is cleared first.
+///
+/// The caller names the source, so it is opened without waiting (a FIFO) and
+/// refused unless it is a regular file ([`util::dir::Refusal::NotRegular`]).
 pub fn stage_payload(payload_path: &Path, private_dir: &Path) -> io::Result<PathBuf> {
-    if private_dir.exists() {
-        std::fs::remove_dir_all(private_dir)?;
-    }
+    let (Some(folder), Some(name)) = (payload_path.parent(), payload_path.file_name()) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "the payload path names no file",
+        ));
+    };
+    let mut payload = util::dir::ReadDir::open(folder)?.open_to_read(name)?;
+
+    clear_folder(private_dir)?;
     std::fs::create_dir_all(private_dir)?;
     #[cfg(unix)]
     {
@@ -61,8 +70,27 @@ pub fn stage_payload(payload_path: &Path, private_dir: &Path) -> io::Result<Path
     }
 
     let copy = private_dir.join(PAYLOAD_FILE);
-    std::fs::copy(payload_path, &copy)?;
+    io::copy(&mut payload, &mut std::fs::File::create(&copy)?)?;
     Ok(copy)
+}
+
+/// Removes a folder an update stages in, if it is there.
+fn clear_folder(dir: &Path) -> io::Result<()> {
+    match std::fs::remove_dir_all(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+/// Removes what an update staged in `dir`. A failure is only logged: the next update clears the folder before it
+/// stages.
+pub(crate) fn remove_staged(dir: &Path) {
+    if let Err(e) = clear_folder(dir) {
+        tracing::warn!(
+            error = &e as &dyn std::error::Error,
+            "failed to remove an update's staging folder"
+        );
+    }
 }
 
 /// Re-verify the payload offline before the irreversible steps: minisign over
@@ -118,6 +146,15 @@ pub fn extract(payload_path: &Path, staging_parent: &Path) -> std::io::Result<Ex
     }
 }
 
+/// `unpacked`, with `staging_dir` removed if it is an error.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+fn keep_if_ok<T>(staging_dir: &Path, unpacked: io::Result<T>) -> io::Result<T> {
+    if unpacked.is_err() {
+        remove_staged(staging_dir);
+    }
+    unpacked
+}
+
 #[cfg(target_os = "windows")]
 pub use imp_windows::{find_staged, find_staged_exe};
 
@@ -171,15 +208,13 @@ mod imp_windows {
         let staging_dir = install_dir.join(STAGING_NAME);
         // A leftover staging dir from a crashed prior attempt would poison the
         // unpack; start clean.
-        if staging_dir.exists() {
-            std::fs::remove_dir_all(&staging_dir)?;
-        }
+        super::clear_folder(&staging_dir)?;
         std::fs::create_dir_all(&staging_dir)?;
 
-        payload_archive::unpack_zip(payload_path, &staging_dir)?;
-
-        // Fail-closed: confirm hole.exe is present before the irreversible swap.
-        find_staged_exe(&staging_dir)?;
+        let unpacked = payload_archive::unpack_zip(payload_path, &staging_dir)
+            // Fail-closed: confirm hole.exe is present before the irreversible swap.
+            .and_then(|()| find_staged_exe(&staging_dir));
+        super::keep_if_ok(&staging_dir, unpacked)?;
         Ok(ExtractedImages { staging_dir })
     }
 
@@ -249,18 +284,16 @@ mod imp_macos {
 
     pub fn extract(payload_path: &Path, staging_parent: &Path) -> std::io::Result<ExtractedImages> {
         let staging_dir = staging_parent.join(STAGING_NAME);
-        if staging_dir.exists() {
-            std::fs::remove_dir_all(&staging_dir)?;
-        }
+        super::clear_folder(&staging_dir)?;
         std::fs::create_dir_all(&staging_dir)?;
-
-        payload_archive::unpack_targz(payload_path, &staging_dir)?;
-        let app = payload_archive::find_single_app(&staging_dir)?;
 
         // Stage the helper as a sibling of the `.app` (the app swap deletes the
         // staged `.app`, so a helper path inside it would vanish before its swap).
         let helper = staging_dir.join(STAGED_HELPER_NAME);
-        std::fs::copy(app.join(HELPER_IN_APP), &helper)?;
+        let unpacked = payload_archive::unpack_targz(payload_path, &staging_dir)
+            .and_then(|()| payload_archive::find_single_app(&staging_dir))
+            .and_then(|app| std::fs::copy(app.join(HELPER_IN_APP), &helper).map(|_| app));
+        let app = super::keep_if_ok(&staging_dir, unpacked)?;
         Ok(ExtractedImages {
             staging_dir,
             app,

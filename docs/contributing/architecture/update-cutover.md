@@ -20,10 +20,13 @@ steps in order:
    stages a payload. A loser never touches the shared staging directory, where a loser's stage could clobber the winner's
    verified copy.
 1. **Copy the payload into a bridge-private directory and verify that copy again**, offline, with minisign and the SHA-256
-   list. The handler never reads the caller's path a second time, so the bytes verified are the bytes extracted, and a group
+   list. Only a regular file is copied. The handler never reads the caller's path a second time, so the bytes verified are the bytes extracted, and a group
    member who can pass a genuinely signed file cannot swap it between the check and the use. A failed verify is HTTP 422, a
    corruption or tamper event the user must see as such.
 1. **Extract the bare binaries** from the copy and spawn the OS actor.
+
+A client that goes away does not end an update whose marker is claimed. A stop of the bridge does, up to the spawn of the OS
+actor: [the Windows service stop](windows-service-stop.md#phases-and-checkpoints) has the order.
 
 `CutoverOs` ({src}`crates/bridge/src/cutover/os.rs`) is the trait of OS effects the actor drives. It exposes no
 cover-mutating method, so a cutover structurally cannot engage a transient cover.
@@ -90,8 +93,8 @@ does two jobs:
   identifiable driver reports the failed update instead. That includes a driver identity record of a version this
   build does not read, as 0.6.0, 0.7.0 and 0.7.1 write: an app started during an update from one of them shows the
   failure until the new bridge's sweep, and the first reply after the sweep retracts it.
-- The bridge's shutdown reads it to name its cause: with a marker set the event is `CutoverRestart`, without one
-  `ProcessExiting` (`shutdown_reason` in {src}`crates/bridge/src/foreground.rs`). Only the *transient* cover's fate
+- The bridge's shutdown reads it to name its cause: with a marker set and the cutover launched the event is
+  `CutoverRestart`, otherwise `ProcessExiting` (`shutdown_event` in {src}`crates/bridge/src/foreground.rs`). Only the *transient* cover's fate
   depends on the choice: `transient_cover_disposition` keeps it for `CutoverRestart` and releases it for
   `ProcessExiting`. The standing cover goes through `cover_step` for either event, as T10 of the [kill switch
   Transitions table](kill-switch.md#transitions) says.

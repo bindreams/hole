@@ -548,7 +548,7 @@ pub fn run(
         // launchd stops the daemon with SIGTERM; awaiting only ctrl_c (SIGINT)
         // here would skip the pm.stop() teardown below and leak routes/DNS.
         // `shutdown_signal()` handles SIGINT *and* SIGTERM (foreground.rs).
-        crate::foreground::serve_until_shutdown(server, &shutdown, &proxy_shutdown, log_dir).await;
+        crate::foreground::serve_until_shutdown(server, &shutdown, &proxy_shutdown, log_dir, |_| {}).await;
 
         Ok::<(), Box<dyn std::error::Error>>(())
     })?;
