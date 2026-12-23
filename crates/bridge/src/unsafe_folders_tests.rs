@@ -8,8 +8,12 @@ fn access(uid: u32, mode: u32, list_lets_others_change: bool) -> FolderAccess {
     FolderAccess {
         uid,
         mode,
-        list_lets_others_change,
+        list_lets_others_change: Ok(list_lets_others_change),
     }
+}
+
+fn denied() -> FolderError {
+    FolderError::from(io::Error::other("Permission denied"))
 }
 
 fn unsafe_folder(path: &str, causes: &[Cause]) -> UnsafeFolder {
@@ -37,7 +41,46 @@ fn each_thing_that_lets_others_change_a_folder_is_a_cause_and_all_are_reported_t
             vec![by_someone, Cause::Mode { mode: 0o777 }, Cause::AccessList],
         ),
     ] {
-        assert_eq!(found.causes(OWNER), causes, "{found:?}");
+        assert_eq!(found.clone().causes(OWNER), causes, "{found:?}");
+    }
+}
+
+#[skuld::test]
+fn an_access_list_that_cannot_be_read_is_a_cause_beside_the_owner_and_the_mode() {
+    let unreadable = Cause::Unreadable(denied());
+    for (uid, mode, causes) in [
+        (OWNER, 0o755, vec![unreadable.clone()]),
+        (
+            SOMEONE,
+            0o777,
+            vec![
+                Cause::Owner { uid: SOMEONE },
+                Cause::Mode { mode: 0o777 },
+                unreadable.clone(),
+            ],
+        ),
+    ] {
+        let found = FolderAccess {
+            list_lets_others_change: Err(denied()),
+            ..access(uid, mode, false)
+        };
+
+        assert_eq!(found.clone().causes(OWNER), causes, "{found:?}");
+    }
+}
+
+#[skuld::test]
+fn what_is_below_is_hidden_by_a_folder_that_is_not_reached_and_not_by_who_may_change_one() {
+    for (cause, hides) in [
+        (Cause::Owner { uid: SOMEONE }, false),
+        (Cause::Mode { mode: 0o777 }, false),
+        (Cause::AccessList, false),
+        (Cause::Link, true),
+        (Cause::NotAFolder, true),
+        (Cause::Unreadable(denied()), true),
+        (Cause::NotMade(denied()), true),
+    ] {
+        assert_eq!(cause.hides_what_is_below(), hides, "{cause:?}");
     }
 }
 
@@ -46,7 +89,6 @@ const LEAD: &str = "Hole does not put its service where someone other than root 
 
 #[skuld::test]
 fn each_cause_says_what_is_wrong_and_what_to_do_about_it() {
-    let denied = || FolderError::from(io::Error::other("Permission denied"));
     for (cause, wrong, command) in [
         (
             Cause::Owner { uid: SOMEONE },
@@ -71,12 +113,14 @@ fn each_cause_says_what_is_wrong_and_what_to_do_about_it() {
         (Cause::NotAFolder, "it is not a folder; move it away.", None),
         (
             Cause::Unreadable(denied()),
-            "it could not be opened or checked: Permission denied; run the install again.",
+            "it could not be opened or checked: Permission denied; if this stays when you try again, choose Help → \
+             Collect Logs... in the dashboard and attach the zip to a report on Hole's issue tracker.",
             None,
         ),
         (
             Cause::NotMade(denied()),
-            "it is missing and could not be made: Permission denied; run the install again.",
+            "it is missing and could not be made: Permission denied; if this stays when you try again, choose Help → \
+             Collect Logs... in the dashboard and attach the zip to a report on Hole's issue tracker.",
             None,
         ),
     ] {

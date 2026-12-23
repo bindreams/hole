@@ -187,6 +187,8 @@ enum Problem {
     DanglingLink,
     File,
     Unopenable,
+    /// A link the walk does not follow.
+    LinkToASystemFolder,
 }
 
 /// Puts `problem` at `folder`, what a link leads to at `elsewhere`, and returns the cause it is.
@@ -208,10 +210,15 @@ fn plant(problem: Problem, folder: &Path, elsewhere: &Path) -> Cause {
             fs::set_permissions(folder, fs::Permissions::from_mode(0o000)).unwrap();
             Cause::Unreadable(io::Error::from_raw_os_error(libc::EACCES).into())
         }
+        Problem::LinkToASystemFolder => {
+            assert_eq!(fs::metadata("/usr").unwrap().uid(), 0);
+            std::os::unix::fs::symlink("/usr", folder).unwrap();
+            Cause::Link
+        }
     }
 }
 
-/// Whatever is wrong with one folder, and wherever it stands, the others are looked at and named with it.
+/// Whatever is wrong with a folder below the one above, its neighbours are looked at and named with it.
 #[skuld::test]
 fn every_problem_with_every_folder_is_reported_at_once_and_nothing_is_made() {
     assert_ne!(me().0, 0, "root opens a folder of any mode");
@@ -250,6 +257,45 @@ fn every_problem_with_every_folder_is_reported_at_once_and_nothing_is_made() {
             if let Problem::Unopenable = problem {
                 fs::set_permissions(&bad, fs::Permissions::from_mode(0o700)).unwrap();
             }
+        }
+    }
+}
+
+/// What is below such a folder above cannot be reached, or what is reached is not below it.
+#[skuld::test]
+fn nothing_below_a_folder_above_that_is_not_reached_is_looked_at() {
+    assert_ne!(me().0, 0, "root opens a folder of any mode");
+    for problem in [
+        Problem::Link,
+        Problem::LinkToASystemFolder,
+        Problem::DanglingLink,
+        Problem::File,
+        Problem::Unopenable,
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let library = tmp.path().join("Library");
+        let elsewhere = tmp.path().join("elsewhere");
+        let cause = plant(problem, &library, &elsewhere);
+        // A bad folder where the followed link leads.
+        if let Problem::Link = problem {
+            folder_with_mode(&elsewhere, 0o777);
+        }
+        let helper = library.join("PrivilegedHelperTools").join(NAME);
+        let plist = library.join("LaunchDaemons").join(NAME);
+
+        let refusal = refused(OwnedFile::open([&helper, &plist], me()));
+
+        // So that the temporary folder can be removed.
+        if let Problem::Unopenable = problem {
+            fs::set_permissions(&library, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let expected = UnsafeFolder {
+            path: library,
+            causes: vec![cause],
+        };
+        assert_eq!(refusal, UnsafeFolders(vec![expected]), "{problem:?}");
+        if let Problem::Link = problem {
+            assert_eq!(names(&elsewhere), ["PrivilegedHelperTools"]);
         }
     }
 }
@@ -316,6 +362,78 @@ fn a_folder_that_cannot_be_made_is_named_and_none_is_made_after_it() {
     };
     assert_eq!(refusal, UnsafeFolders(vec![expected]));
     assert!(names(&library).is_empty(), "{:?}", names(&library));
+}
+
+#[skuld::test]
+fn a_missing_folder_above_that_cannot_be_made_is_the_one_named() {
+    assert_ne!(me().0, 0, "root makes a folder whatever the mode");
+    let tmp = tempfile::tempdir().unwrap();
+    let top = tmp.path().join("top");
+    fs::create_dir(&top).unwrap();
+    fs::set_permissions(&top, fs::Permissions::from_mode(0o555)).unwrap();
+    let library = top.join("Library");
+
+    let refusal = refused(write_in(&library.join("PrivilegedHelperTools")));
+
+    fs::set_permissions(&top, fs::Permissions::from_mode(0o755)).unwrap();
+    let expected = UnsafeFolder {
+        path: library,
+        causes: vec![Cause::NotMade(io::Error::from_raw_os_error(libc::EACCES).into())],
+    };
+    assert_eq!(refusal, UnsafeFolders(vec![expected]));
+    assert!(names(&top).is_empty(), "{:?}", names(&top));
+}
+
+/// A new folder takes on the entries its own folder passes down, whatever its mode says.
+#[skuld::test]
+fn a_folder_above_that_is_made_is_judged_before_anything_is_made_below_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    add_to_access_list(tmp.path(), "everyone allow add_file,directory_inherit");
+    let library = tmp.path().join("Library");
+
+    let refusal = refused(write_in(&library.join("PrivilegedHelperTools")));
+
+    let expected = UnsafeFolder {
+        path: library.clone(),
+        causes: vec![Cause::AccessList],
+    };
+    assert_eq!(refusal, UnsafeFolders(vec![expected]));
+    assert!(names(&library).is_empty(), "{:?}", names(&library));
+}
+
+/// Names the `Library` that the second process of the test below writes in.
+const UMASK_0_LIBRARY: &str = "HOLE_BRIDGE_TEST_UMASK_0_LIBRARY";
+
+/// The umask is the whole process's, so the write is made by a second process, which runs this test under umask 0.
+#[skuld::test]
+fn each_folder_made_is_its_owners_alone_whatever_the_umask() {
+    if let Some(library) = std::env::var_os(UMASK_0_LIBRARY) {
+        write_in(&Path::new(&library).join("PrivilegedHelperTools")).unwrap();
+        return;
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let library = tmp.path().join("Library");
+    let exe = std::env::current_exe().unwrap();
+
+    run(
+        "/bin/sh",
+        &[
+            "-c".as_ref(),
+            r#"umask 0; HOLE_BRIDGE_TEST_UMASK_0_LIBRARY="$1" exec "$0" --exact "$2""#.as_ref(),
+            exe.as_os_str(),
+            library.as_os_str(),
+            "each_folder_made_is_its_owners_alone_whatever_the_umask".as_ref(),
+        ],
+    );
+
+    for folder in [library.join("PrivilegedHelperTools"), library] {
+        let meta = fs::metadata(&folder).unwrap();
+        assert_eq!(
+            (meta.mode() & 0o7777, meta.uid(), meta.gid()),
+            (0o755, me().0, me().1),
+            "{folder:?}"
+        );
+    }
 }
 
 #[skuld::test]

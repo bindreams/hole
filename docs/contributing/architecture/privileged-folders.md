@@ -93,15 +93,18 @@ holds them, must be ones only root can change. They are the system's, so Hole ne
 
 - **The check** is `OwnedFile::open` ({src}`crates/bridge/src/dir_ops.rs`). It looks at `/Library` first, then at the
   folders below it; nothing above `/Library` is checked. Looking at a folder does not fail: whatever is wrong with it is
-  recorded with its path (`Cause`), and the next folder is looked at. A cause is one of:
+  recorded with its path (`Cause`). A cause is one of:
   - another account owns it, its mode lets others write, or its access list does (an entry that allows anyone but root
     more than reading refuses the folder; a deny entry does not);
   - a link is at its name, root's own too: the folder it leads to is not below the checked one;
   - something there is not a folder;
   - it cannot be opened, or its owner, mode or access list cannot be read;
   - it is missing and cannot be made.
-- **Nothing is made until every folder that is there has passed.** A missing folder is then made, root's at mode 0755.
-- **Everything wrong in every folder is reported at once**, each cause with its command or with what to do
+- **Below a `/Library` that is a link or not a folder, or that cannot be opened or checked, nothing is looked at**
+  (`Cause::hides_what_is_below`). Below one whose owner, mode or access list is wrong, the folders are looked at too.
+- **Nothing is made until every folder looked at has passed.** A missing folder is then made, `/Library` before the
+  folders below it, root's at mode 0755, and judged like one that was there. After one with a cause, none is made.
+- **Everything wrong in every folder looked at is reported at once**, each cause with its command or with what to do
   (`Cause::explain`). No remedy weakens a folder or deletes what is there.
 - **A reinstall checks the folders and reads the new binary before it stops the installed bridge**
   (`open_install_target`), so a refusal of either leaves it running. The install then writes those bytes through the

@@ -34,16 +34,19 @@ pub(crate) struct OwnedFile {
 
 impl OwnedFile {
     /// The names at `paths`, each in a folder only root and `owner` can change, directly below a folder that is so
-    /// too; nothing higher is checked. Every one of those folders is looked at, and whatever is wrong with one, a link
-    /// at its name included, is a [`Cause`] of it: the error is then an [`UnsafeFolders`] naming each with all that
-    /// was found. Only when none has a cause is a missing folder made, at mode 0755, and none after one that cannot be
-    /// made. Nothing about a folder that exists is changed.
+    /// too; nothing higher is checked, and anything higher is expected to exist. Those folders are looked at from the
+    /// top down, and whatever is wrong with one, a link at its name included, is a [`Cause`] of it. Nothing is looked
+    /// at below a cause that [hides it](Cause::hides_what_is_below). The error is then an [`UnsafeFolders`] naming
+    /// each folder with all that was found.
+    ///
+    /// Only when there is no cause is each missing folder made, from the top down: `owner`'s at mode 0755, and judged
+    /// like one that was there. After one with a cause, none is made. Nothing about a folder that exists is changed.
     pub fn open<const N: usize>(paths: [&Path; N], owner: (u32, u32)) -> io::Result<[OwnedFile; N]> {
         let mut split = Vec::with_capacity(N);
         for path in paths {
             split.push(split_file_path(path)?);
         }
-        // The folders above first, then those the files go in, each once.
+        // From the top down: the folders above, then those the files go in, each once.
         let above: BTreeSet<&Path> = split.iter().filter_map(|(folder, _)| folder.parent()).collect();
         let mut folders: Vec<&Path> = above.into_iter().collect();
         for (folder, _) in &split {
@@ -56,6 +59,12 @@ impl OwnedFile {
         let mut passed = BTreeMap::new();
         let mut missing = Vec::new();
         for path in folders {
+            let hidden = refused.iter().any(|above: &UnsafeFolder| {
+                path.starts_with(&above.path) && above.causes.iter().any(Cause::hides_what_is_below)
+            });
+            if hidden {
+                continue;
+            }
             match judge(path, owner.0) {
                 Judged::Passed(folder) => {
                     passed.insert(path, Arc::new(folder));
@@ -67,10 +76,9 @@ impl OwnedFile {
                 }),
             }
         }
-        // A missing folder above is made with the folder below it.
         for path in missing {
-            if !refused.is_empty() || !split.iter().any(|(folder, _)| *folder == path) {
-                continue;
+            if !refused.is_empty() {
+                break;
             }
             match make(path, owner) {
                 Ok(folder) => {
@@ -165,12 +173,13 @@ fn make(path: &Path, owner: (u32, u32)) -> Result<Dir, Vec<Cause>> {
     }
 }
 
-/// Who may change `folder`; root and `owner` (a uid) are not "others".
+/// Who may change `folder`; root and `owner` (a uid) are not "others". A list that cannot be read is part of the
+/// answer, not a failure: the owner and the mode are read all the same.
 ///
 /// The list is read before the owner and the mode. Once it lets no one else change the folder, only its owner can, and
 /// an owner who is not root cannot make root the owner: what is read next cannot have been put there to pass.
 fn access_to(folder: &Dir, owner: u32) -> io::Result<FolderAccess> {
-    let list_lets_others_change = access_list::lets_others_change(folder.file(), &[0, owner])?;
+    let list_lets_others_change = access_list::lets_others_change(folder.file(), &[0, owner]).map_err(Into::into);
     let meta = folder.file().metadata()?;
     Ok(FolderAccess {
         uid: meta.uid(),

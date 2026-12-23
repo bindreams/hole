@@ -73,7 +73,8 @@ On a Mac, setup or an update can stop with a message that begins "Hole does not 
 root can change it". Hole's service runs with administrator rights, so Hole installs it only in system folders that nobody
 else can change and that it can check. The message names each folder to fix (`/Library`,
 `/Library/PrivilegedHelperTools` or `/Library/LaunchDaemons`), what is wrong with it and what to do. Fix them all, then
-try again. Until you do, a Hole that was already installed keeps running as it was.
+try again. Until you do, a Hole that was already installed keeps running as it was. If `/Library` itself is a link, is
+not a folder or cannot be checked, the folders in it are not looked at yet, and the next try can name them.
 
 Where the message gives commands, run them in Terminal:
 
@@ -89,8 +90,11 @@ The other problems have no command:
 | ----------------------------------- | -------------------------------------------------------------------------- |
 | it is a link                        | Hole does not install through a link. Replace the link with a real folder. |
 | it is not a folder                  | Move what is there out of the way.                                         |
-| it could not be opened or checked   | The message includes the error from macOS. Run the install again.          |
-| it is missing and could not be made | The message includes the error from macOS. Run the install again.          |
+| it could not be opened or checked   | The message includes the error from macOS. Try again.                      |
+| it is missing and could not be made | The message includes the error from macOS. Try again.                      |
+
+If one of the last two stays when you try again, [collect the logs](#collecting-the-logs) and report it as described in
+[Getting help](#getting-help).
 
 ## Restoring internet access
 

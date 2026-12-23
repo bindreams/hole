@@ -35,7 +35,26 @@ enum Remedy {
     Do(&'static str),
 }
 
+/// The next step where Hole cannot say what is wrong beyond the error.
+const IF_IT_STAYS: &str =
+    "if this stays when you try again, choose Help → Collect Logs... in the dashboard and attach \
+                           the zip to a report on Hole's issue tracker.";
+
 impl Cause {
+    /// Whether the folders below a folder with this cause are not to be looked at: they cannot be reached, or what is
+    /// reached is not known to be below it.
+    pub fn hides_what_is_below(&self) -> bool {
+        match self {
+            Cause::Owner { .. } => false,
+            Cause::Mode { .. } => false,
+            Cause::AccessList => false,
+            Cause::Link => true,
+            Cause::NotAFolder => true,
+            Cause::Unreadable(_) => true,
+            Cause::NotMade(_) => true,
+        }
+    }
+
     /// What a person reads of this cause, and what they do about it.
     fn explain(&self) -> (String, Remedy) {
         match self {
@@ -55,11 +74,11 @@ impl Cause {
             Cause::NotAFolder => ("it is not a folder".to_string(), Remedy::Do("move it away.")),
             Cause::Unreadable(error) => (
                 format!("it could not be opened or checked: {error}"),
-                Remedy::Do("run the install again."),
+                Remedy::Do(IF_IT_STAYS),
             ),
             Cause::NotMade(error) => (
                 format!("it is missing and could not be made: {error}"),
-                Remedy::Do("run the install again."),
+                Remedy::Do(IF_IT_STAYS),
             ),
         }
     }
@@ -96,17 +115,18 @@ impl fmt::Display for FolderError {
 }
 
 /// Who may change a folder, as its open handle says.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct FolderAccess {
     pub uid: u32,
     /// The permission bits.
     pub mode: u32,
-    /// The access list lets someone other than root and the expected owner change the folder.
-    pub list_lets_others_change: bool,
+    /// Whether the access list lets someone other than root and the expected owner change the folder, or why it could
+    /// not be read.
+    pub list_lets_others_change: Result<bool, FolderError>,
 }
 
 impl FolderAccess {
-    /// Everything that lets someone other than root and `owner` change the folder.
+    /// Everything that keeps the folder from being known as one only root and `owner` can change.
     pub fn causes(self, owner: u32) -> Vec<Cause> {
         let mut causes = Vec::new();
         if self.uid != 0 && self.uid != owner {
@@ -115,8 +135,10 @@ impl FolderAccess {
         if self.mode & 0o022 != 0 {
             causes.push(Cause::Mode { mode: self.mode });
         }
-        if self.list_lets_others_change {
-            causes.push(Cause::AccessList);
+        match self.list_lets_others_change {
+            Ok(true) => causes.push(Cause::AccessList),
+            Ok(false) => {}
+            Err(error) => causes.push(Cause::Unreadable(error)),
         }
         causes
     }
