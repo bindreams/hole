@@ -67,19 +67,30 @@ Where a message contains "(1234ms)", the number is how long the attempt ran, in 
 
 A message that is not here, or one that keeps coming back, is a reason to [collect the logs](#collecting-the-logs).
 
-## A folder someone other than root can change
+## A system folder Hole cannot use
 
 On a Mac, setup or an update can stop with a message that begins "Hole does not put its service where someone other than
 root can change it". Hole's service runs with administrator rights, so Hole installs it only in system folders that nobody
-else can change. The message names each folder to fix (`/Library`, `/Library/PrivilegedHelperTools` or
-`/Library/LaunchDaemons`) and the commands that fix it. Run them in Terminal, then try again. Until you do, a Hole that was already installed keeps running as
-it was.
+else can change and that it can check. The message names each folder to fix (`/Library`,
+`/Library/PrivilegedHelperTools` or `/Library/LaunchDaemons`), what is wrong with it and what to do. Fix them all, then
+try again. Until you do, a Hole that was already installed keeps running as it was.
+
+Where the message gives commands, run them in Terminal:
 
 | Command in the message      | What it fixes                                                          |
 | --------------------------- | ---------------------------------------------------------------------- |
 | `sudo chown root:wheel ...` | The folder belongs to another account. It gives it back to the system. |
 | `sudo chmod go-w ...`       | The folder's permissions let other accounts write in it.               |
 | `sudo chmod -N ...`         | The folder's access list lets other accounts change it. It is removed. |
+
+The other problems have no command:
+
+| What the message says               | What to do                                                                 |
+| ----------------------------------- | -------------------------------------------------------------------------- |
+| it is a link                        | Hole does not install through a link. Replace the link with a real folder. |
+| it is not a folder                  | Move what is there out of the way.                                         |
+| it could not be opened or checked   | The message includes the error from macOS. Run the install again.          |
+| it is missing and could not be made | The message includes the error from macOS. Run the install again.          |
 
 ## Restoring internet access
 

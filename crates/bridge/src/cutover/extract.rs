@@ -101,7 +101,7 @@ pub struct ExtractedImages {
 /// Windows: unzip the verified `.zip` payload into a staging dir on the same
 /// volume as the install dir (the cutover re-finds each bundled binary under
 /// it). macOS: untar-gz the verified payload's `Hole.app` onto the destination
-/// volume, then stage the helper. A folder of the helper's that someone other than root can change is an
+/// volume, then stage the helper. A folder of the helper's that Hole cannot use is an
 /// [`UnsafeFolders`](crate::unsafe_folders::UnsafeFolders) error, with nothing written in it.
 pub fn extract(payload_path: &Path, staging_parent: &Path) -> std::io::Result<ExtractedImages> {
     #[cfg(target_os = "windows")]

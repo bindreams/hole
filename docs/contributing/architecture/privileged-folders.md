@@ -89,15 +89,20 @@ hands the final folder over in `Dir::secure`; Windows has no counterpart (`secur
 The install puts the helper in `/Library/PrivilegedHelperTools` and the property list in `/Library/LaunchDaemons`, and an
 update stages the next helper beside the first. What root runs is read from there, so both folders, and `/Library` which
 holds them, must be ones only root can change. They are the system's, so Hole never changes their owner, mode or access list: it refuses to write
-(`UnsafeFolders`, {src}`crates/bridge/src/unsafe_folders.rs`) and tells the person which commands to run.
+(`UnsafeFolders`, {src}`crates/bridge/src/unsafe_folders.rs`) and tells the person what to do.
 
-- **The check** is `OwnedFile::open` ({src}`crates/bridge/src/dir_ops.rs`). It checks `/Library` first, then the folders
-  below it; nothing above `/Library` is checked, and below a refused `/Library` no missing folder is made. Of each it reads
-  three things through the folder's open handle: the owner, the mode, and the extended access list. An entry that allows anyone but root more than reading
-  refuses the folder; a deny entry does not. An access list that cannot be read is an error. A missing folder is made,
-  root's at mode 0755. A link at the name of a folder below `/Library` that Hole writes in is refused, root's own too: the
-  folder it leads to is not below the checked one.
-- **Every cause in every folder is reported at once**, each with its command (`Cause::remedy`).
+- **The check** is `OwnedFile::open` ({src}`crates/bridge/src/dir_ops.rs`). It looks at `/Library` first, then at the
+  folders below it; nothing above `/Library` is checked. Looking at a folder does not fail: whatever is wrong with it is
+  recorded with its path (`Cause`), and the next folder is looked at. A cause is one of:
+  - another account owns it, its mode lets others write, or its access list does (an entry that allows anyone but root
+    more than reading refuses the folder; a deny entry does not);
+  - a link is at its name, root's own too: the folder it leads to is not below the checked one;
+  - something there is not a folder;
+  - it cannot be opened, or its owner, mode or access list cannot be read;
+  - it is missing and cannot be made.
+- **Nothing is made until every folder that is there has passed.** A missing folder is then made, root's at mode 0755.
+- **Everything wrong in every folder is reported at once**, each cause with its command or with what to do
+  (`Cause::explain`). No remedy weakens a folder or deletes what is there.
 - **A reinstall checks the folders and reads the new binary before it stops the installed bridge**
   (`open_install_target`), so a refusal of either leaves it running. The install then writes those bytes through the
   handles the check opened.

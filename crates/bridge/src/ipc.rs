@@ -907,9 +907,10 @@ fn lockdown_off_error_message(e: &LockdownOffError) -> &'static str {
 /// Map an extraction failure to a PII-free client response, logging the
 /// path-bearing detail to bridge.log (an IPC message reaches a GUI toast
 /// verbatim, so it must not carry a filesystem path). The one exception is a
-/// folder refused because others can change it ([`UnsafeFolders`]): the answer
-/// names the folder and the commands that fix it. An update checks only the
-/// helper's folder, a fixed system path, so that is no personal data.
+/// system folder Hole cannot use ([`UnsafeFolders`]): the answer names the folder
+/// and what fixes it. An update checks only the helper's folder and the one above
+/// it, fixed system paths, and no OS error in the answer holds a path, so that is
+/// no personal data.
 fn extraction_failure(detail: &(dyn std::error::Error + 'static)) -> (StatusCode, String) {
     error!(error = detail as &dyn std::error::Error, "update extraction failed");
     let message = UnsafeFolders::instructions_in(detail).unwrap_or_else(|| "update extraction failed".to_string());

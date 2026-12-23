@@ -169,8 +169,8 @@ pub struct InstallTarget {
 }
 
 /// The [`InstallTarget`] for `source_binary`, made before a reinstall stops the installed bridge. The error for a
-/// folder someone other than root can change is an [`UnsafeFolders`](crate::unsafe_folders::UnsafeFolders), and comes
-/// before any about `source_binary`.
+/// system folder Hole cannot use is an [`UnsafeFolders`](crate::unsafe_folders::UnsafeFolders), and comes before any
+/// about `source_binary`.
 pub fn open_install_target(source_binary: &Path) -> std::io::Result<InstallTarget> {
     ServiceFiles::system().open_target(source_binary)
 }

@@ -106,7 +106,7 @@ fn a_folder_others_can_change_is_refused_and_left_as_it_is() {
 
         let expected = UnsafeFolder {
             path: folder.clone(),
-            causes: vec![cause],
+            causes: vec![cause.clone()],
         };
         assert_eq!(refusal, UnsafeFolders(vec![expected]), "{cause:?}");
         assert_eq!(as_found(&folder), before, "{cause:?}");
@@ -146,7 +146,7 @@ fn a_folder_above_that_others_can_change_is_refused_and_left_as_it_is() {
 
         let expected = UnsafeFolder {
             path: library.clone(),
-            causes: vec![cause],
+            causes: vec![cause.clone()],
         };
         assert_eq!(refusal, UnsafeFolders(vec![expected]), "{cause:?}");
         assert_eq!((as_found(&library), as_found(&folder)), before, "{cause:?}");
@@ -180,28 +180,77 @@ fn the_folders_below_a_refused_one_are_reported_with_it_when_they_are_there() {
     assert!(!daemons.exists(), "a folder was made");
 }
 
-/// A file, or a link, where a folder below a refused one belongs is an error of its own: the refusal is still what is
-/// reported, with the folders after it.
-#[skuld::test]
-fn an_error_below_a_refused_folder_does_not_take_the_refusals_place() {
-    for at_the_name in ["a file", "a link"] {
-        let tmp = tempfile::tempdir().unwrap();
-        let library = library_with_mode(tmp.path(), 0o777);
-        let helpers = library.join("PrivilegedHelperTools");
-        match at_the_name {
-            "a file" => fs::write(&helpers, b"x").unwrap(),
-            _ => std::os::unix::fs::symlink(folder_with_mode(tmp.path(), 0o755), &helpers).unwrap(),
+/// Something wrong with a folder other than who may change it.
+#[derive(Debug, Clone, Copy)]
+enum Problem {
+    Link,
+    DanglingLink,
+    File,
+    Unopenable,
+}
+
+/// Puts `problem` at `folder`, what a link leads to at `elsewhere`, and returns the cause it is.
+fn plant(problem: Problem, folder: &Path, elsewhere: &Path) -> Cause {
+    match problem {
+        Problem::Link | Problem::DanglingLink => {
+            if let Problem::Link = problem {
+                fs::create_dir(elsewhere).unwrap();
+            }
+            std::os::unix::fs::symlink(elsewhere, folder).unwrap();
+            Cause::Link
         }
-        let daemons = library.join("LaunchDaemons");
-        fs::create_dir(&daemons).unwrap();
-        fs::set_permissions(&daemons, fs::Permissions::from_mode(0o775)).unwrap();
+        Problem::File => {
+            fs::write(folder, b"x").unwrap();
+            Cause::NotAFolder
+        }
+        Problem::Unopenable => {
+            fs::create_dir(folder).unwrap();
+            fs::set_permissions(folder, fs::Permissions::from_mode(0o000)).unwrap();
+            Cause::Unreadable(io::Error::from_raw_os_error(libc::EACCES).into())
+        }
+    }
+}
 
-        let refusal = refused(OwnedFile::open([&helpers.join(NAME), &daemons.join(NAME)], me()));
+/// Whatever is wrong with one folder, and wherever it stands, the others are looked at and named with it.
+#[skuld::test]
+fn every_problem_with_every_folder_is_reported_at_once_and_nothing_is_made() {
+    assert_ne!(me().0, 0, "root opens a folder of any mode");
+    for problem in [Problem::Link, Problem::DanglingLink, Problem::File, Problem::Unopenable] {
+        for (bad_first, library_mode) in [(true, 0o755), (false, 0o755), (true, 0o777), (false, 0o777)] {
+            let case = format!("{problem:?}, first: {bad_first}, library: {library_mode:o}");
+            let tmp = tempfile::tempdir().unwrap();
+            let library = library_with_mode(tmp.path(), library_mode);
+            let elsewhere = tmp.path().join("elsewhere");
+            let bad = library.join("PrivilegedHelperTools");
+            let cause = plant(problem, &bad, &elsewhere);
+            let open_to_all = library.join("LaunchDaemons");
+            fs::create_dir(&open_to_all).unwrap();
+            fs::set_permissions(&open_to_all, fs::Permissions::from_mode(0o775)).unwrap();
+            let missing = library.join("Missing");
+            let mut expected = vec![
+                UnsafeFolder {
+                    path: bad.clone(),
+                    causes: vec![cause],
+                },
+                unsafe_by_mode(&open_to_all, 0o775),
+            ];
+            if !bad_first {
+                expected.reverse();
+            }
+            let [first, second] = [0, 1].map(|i| expected[i].path.join(NAME));
+            if library_mode == 0o777 {
+                expected.insert(0, unsafe_by_mode(&library, library_mode));
+            }
 
-        let expected = [unsafe_by_mode(&library, 0o777), unsafe_by_mode(&daemons, 0o775)];
-        assert_eq!(refusal, UnsafeFolders(expected.to_vec()), "{at_the_name}");
-        let command = format!("sudo chmod go-w '{}'", library.display());
-        assert!(refusal.instructions().contains(&command), "{at_the_name}: {refusal:?}");
+            let refusal = refused(OwnedFile::open([&missing.join(NAME), &first, &second], me()));
+
+            assert_eq!(refusal, UnsafeFolders(expected), "{case}");
+            assert!(!missing.exists(), "{case}: a folder was made");
+            // So that the temporary folder can be removed.
+            if let Problem::Unopenable = problem {
+                fs::set_permissions(&bad, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+        }
     }
 }
 
@@ -218,17 +267,55 @@ fn a_link_at_a_folders_name_is_refused_and_nothing_is_written_through_it() {
         let folder = library.join("PrivilegedHelperTools");
         std::os::unix::fs::symlink(&target, &folder).unwrap();
 
-        let err = write_in(&folder).expect_err("the link is refused");
-        assert_eq!(
-            util::dir::Refusal::from_error(&err),
-            Some(&util::dir::Refusal::Symlink),
-            "{target_is_there}: {err:?}"
-        );
+        let refusal = refused(write_in(&folder));
+
+        let expected = UnsafeFolder {
+            path: folder,
+            causes: vec![Cause::Link],
+        };
+        assert_eq!(refusal, UnsafeFolders(vec![expected]), "{target_is_there}");
         match target_is_there {
             true => assert!(names(&target).is_empty(), "{:?}", names(&target)),
             false => assert!(!target.exists(), "a folder was made through the link"),
         }
     }
+}
+
+#[skuld::test]
+fn a_link_at_the_name_of_the_folder_above_is_refused_too() {
+    let tmp = tempfile::tempdir().unwrap();
+    let elsewhere = library_with_mode(tmp.path(), 0o755);
+    let folder = folder_with_mode(&elsewhere, 0o755);
+    let library = tmp.path().join("LinkedLibrary");
+    std::os::unix::fs::symlink(&elsewhere, &library).unwrap();
+
+    let refusal = refused(write_in(&library.join("PrivilegedHelperTools")));
+
+    let expected = UnsafeFolder {
+        path: library,
+        causes: vec![Cause::Link],
+    };
+    assert_eq!(refusal, UnsafeFolders(vec![expected]));
+    assert!(names(&folder).is_empty(), "{:?}", names(&folder));
+}
+
+#[skuld::test]
+fn a_folder_that_cannot_be_made_is_named_and_none_is_made_after_it() {
+    assert_ne!(me().0, 0, "root makes a folder whatever the mode");
+    let tmp = tempfile::tempdir().unwrap();
+    let library = library_with_mode(tmp.path(), 0o555);
+    let helpers = library.join("PrivilegedHelperTools");
+    let daemons = library.join("LaunchDaemons");
+
+    let refusal = refused(OwnedFile::open([&helpers.join(NAME), &daemons.join(NAME)], me()));
+
+    fs::set_permissions(&library, fs::Permissions::from_mode(0o755)).unwrap();
+    let expected = UnsafeFolder {
+        path: helpers,
+        causes: vec![Cause::NotMade(io::Error::from_raw_os_error(libc::EACCES).into())],
+    };
+    assert_eq!(refusal, UnsafeFolders(vec![expected]));
+    assert!(names(&library).is_empty(), "{:?}", names(&library));
 }
 
 #[skuld::test]

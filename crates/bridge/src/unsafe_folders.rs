@@ -1,27 +1,97 @@
-//! System folders someone other than root can change, so Hole writes nothing root runs in or below them, and the
-//! commands that fix them. The folders belong to the system, so Hole changes nothing about them itself.
+//! System folders Hole cannot put what root runs in or below, because someone other than root can change them or because
+//! it cannot tell or make them so, and what a person does about each. The folders belong to the system, so Hole changes
+//! nothing about one that exists.
 
+use std::fmt;
+use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 
-/// What lets someone other than root change a folder.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+/// What is wrong with a folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Cause {
-    #[error("it is owned by uid {uid}")]
-    Owner { uid: u32 },
-    #[error("its mode is {mode:o}")]
-    Mode { mode: u32 },
-    #[error("its access list lets others change it")]
+    Owner {
+        uid: u32,
+    },
+    Mode {
+        mode: u32,
+    },
     AccessList,
+    /// A link at the folder's own name.
+    Link,
+    /// Something at the folder's name that is neither a folder nor a link.
+    NotAFolder,
+    /// The folder could not be opened, or its owner, mode or access list could not be read.
+    Unreadable(FolderError),
+    /// The folder is missing and could not be made.
+    NotMade(FolderError),
+}
+
+/// What a person does about a cause.
+enum Remedy {
+    /// A command they run on the folder.
+    Run(&'static str),
+    /// Something they are told to do.
+    Do(&'static str),
 }
 
 impl Cause {
-    /// The command that removes this cause from `folder`, a path quoted for the shell.
-    fn remedy(self, folder: &str) -> String {
+    /// What a person reads of this cause, and what they do about it.
+    fn explain(&self) -> (String, Remedy) {
         match self {
-            Cause::Owner { .. } => format!("sudo chown root:wheel {folder}"),
-            Cause::Mode { .. } => format!("sudo chmod go-w {folder}"),
-            Cause::AccessList => format!("sudo chmod -N {folder}"),
+            Cause::Owner { uid } => (
+                format!("it is owned by uid {uid}"),
+                Remedy::Run("sudo chown root:wheel"),
+            ),
+            Cause::Mode { mode } => (format!("its mode is {mode:o}"), Remedy::Run("sudo chmod go-w")),
+            Cause::AccessList => (
+                "its access list lets others change it".to_string(),
+                Remedy::Run("sudo chmod -N"),
+            ),
+            Cause::Link => (
+                "it is a link".to_string(),
+                Remedy::Do("Hole does not install through a link. Replace it with a real folder."),
+            ),
+            Cause::NotAFolder => ("it is not a folder".to_string(), Remedy::Do("move it away.")),
+            Cause::Unreadable(error) => (
+                format!("it could not be opened or checked: {error}"),
+                Remedy::Do("run the install again."),
+            ),
+            Cause::NotMade(error) => (
+                format!("it is missing and could not be made: {error}"),
+                Remedy::Do("run the install again."),
+            ),
         }
+    }
+}
+
+impl fmt::Display for Cause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.explain().0)
+    }
+}
+
+/// The error a look at a folder, or the making of one, answered. Two are equal when a person would read the same.
+#[derive(Debug, Clone)]
+pub struct FolderError(Arc<io::Error>);
+
+impl From<io::Error> for FolderError {
+    fn from(error: io::Error) -> FolderError {
+        FolderError(Arc::new(error))
+    }
+}
+
+impl PartialEq for FolderError {
+    fn eq(&self, other: &FolderError) -> bool {
+        self.0.kind() == other.0.kind() && self.0.to_string() == other.0.to_string()
+    }
+}
+
+impl Eq for FolderError {}
+
+impl fmt::Display for FolderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
     }
 }
 
@@ -52,24 +122,44 @@ impl FolderAccess {
     }
 }
 
-/// A folder someone other than root can change.
+/// A folder Hole cannot use.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnsafeFolder {
     pub path: PathBuf,
-    /// All of them, so that one round of fixing is enough.
+    /// All that was found, so that one round of fixing is enough.
     pub causes: Vec<Cause>,
 }
 
 impl UnsafeFolder {
-    fn remedies(&self) -> Vec<String> {
+    /// The line that says what is wrong with the folder, and what to do where no command does it.
+    fn line(&self) -> String {
+        let causes: Vec<String> = self
+            .causes
+            .iter()
+            .map(|cause| match cause.explain() {
+                (wrong, Remedy::Run(_)) => wrong,
+                (wrong, Remedy::Do(what)) => format!("{wrong}; {what}"),
+            })
+            .collect();
+        format!("{}: {}", self.path.display(), causes.join(", "))
+    }
+
+    /// The commands that remove the causes a command can.
+    fn commands(&self) -> Vec<String> {
         let folder = util::shell::quote(&self.path.to_string_lossy());
-        self.causes.iter().map(|cause| cause.remedy(&folder)).collect()
+        self.causes
+            .iter()
+            .filter_map(|cause| match cause.explain().1 {
+                Remedy::Run(command) => Some(format!("{command} {folder}")),
+                Remedy::Do(_) => None,
+            })
+            .collect()
     }
 }
 
-/// The folders a write was refused in. Nothing was written in any of them.
+/// The folders a write was refused for. Nothing was written in any of them.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("someone other than root can change {}", describe(.0))]
+#[error("Hole cannot put its service in {}", describe(.0))]
 pub struct UnsafeFolders(pub Vec<UnsafeFolder>);
 
 fn describe(folders: &[UnsafeFolder]) -> String {
@@ -84,16 +174,20 @@ fn describe(folders: &[UnsafeFolder]) -> String {
 }
 
 impl UnsafeFolders {
-    /// What to tell the person: the folders, and every command that fixes them.
+    /// What to tell the person: each folder, what is wrong with it and what to do, with every command that helps.
     pub fn instructions(&self) -> String {
-        let folders: Vec<String> = self.0.iter().map(|folder| folder.path.display().to_string()).collect();
-        let commands: Vec<String> = self.0.iter().flat_map(UnsafeFolder::remedies).collect();
-        format!(
-            "Hole does not put its service where someone other than root can change it, and someone can change {}. \
-             Run this in Terminal, then try again:\n\n{}",
-            folders.join(" and "),
-            commands.join("\n")
-        )
+        let lines: Vec<String> = self.0.iter().map(UnsafeFolder::line).collect();
+        let mut instructions = format!(
+            "Hole does not put its service where someone other than root can change it, or in a folder it cannot check. \
+             Fix these, then try again.\n\n{}",
+            lines.join("\n")
+        );
+        let commands: Vec<String> = self.0.iter().flat_map(UnsafeFolder::commands).collect();
+        if !commands.is_empty() {
+            instructions.push_str("\n\nRun this in Terminal:\n\n");
+            instructions.push_str(&commands.join("\n"));
+        }
+        instructions
     }
 
     /// [`Self::instructions`] of the refusal in `err`, or `None` if `err` holds none.

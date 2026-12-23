@@ -3416,7 +3416,7 @@ fn an_extraction_refused_by_a_folder_answers_with_the_folder_and_its_fix() {
 
     assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR);
     for part in [
-        "someone can change /Library/PrivilegedHelperTools.",
+        "/Library/PrivilegedHelperTools: its mode is 777, its access list lets others change it",
         "sudo chmod go-w '/Library/PrivilegedHelperTools'",
         "sudo chmod -N '/Library/PrivilegedHelperTools'",
     ] {

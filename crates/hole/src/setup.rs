@@ -549,7 +549,7 @@ pub fn install_bridge(repair_user_data_dir: Option<&Path>) -> Result<(), Box<dyn
 ///
 /// **The install target is opened before the installed bridge is stopped**, and
 /// `register` installs what `open_target` returned. A refusal there (on macOS a
-/// system folder others can change, or a new binary that will not be read) fails
+/// system folder Hole cannot use, or a new binary that will not be read) fails
 /// the install with the installed bridge untouched and running.
 ///
 /// **The repair follows the registration.** A record an interrupted uninstall

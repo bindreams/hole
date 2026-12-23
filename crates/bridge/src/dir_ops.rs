@@ -6,10 +6,11 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
+use std::sync::Arc;
 
-use util::dir::{Dir, EntryKind, ReadDir, Refusal};
+use util::dir::{Dir, EntryKind, ReadDir};
 
-use crate::unsafe_folders::{FolderAccess, UnsafeFolder, UnsafeFolders};
+use crate::unsafe_folders::{Cause, FolderAccess, UnsafeFolder, UnsafeFolders};
 
 mod access_list;
 
@@ -26,52 +27,73 @@ pub(crate) fn read_vouched_file(path: &Path) -> io::Result<Vec<u8>> {
 /// A name in a folder only root and one owner can change, held open since that was checked: a write goes to the folder
 /// the check saw, whatever has happened to its path.
 pub(crate) struct OwnedFile {
-    folder: Dir,
+    folder: Arc<Dir>,
     name: OsString,
     owner: (u32, u32),
 }
 
 impl OwnedFile {
     /// The names at `paths`, each in a folder only root and `owner` can change, directly below a folder that is so
-    /// too; nothing higher is checked. A link at the name of the folder a file goes in is [`Refusal::Symlink`]: the
-    /// folder it leads to is not below the one checked. A missing folder is made so, at mode 0755, but none below a
-    /// refused one. Nothing about one that exists is changed. The error for folders someone else can change is an
-    /// [`UnsafeFolders`] naming each with every cause, and once one is found no later error takes its place.
+    /// too; nothing higher is checked. Every one of those folders is looked at, and whatever is wrong with one, a link
+    /// at its name included, is a [`Cause`] of it: the error is then an [`UnsafeFolders`] naming each with all that
+    /// was found. Only when none has a cause is a missing folder made, at mode 0755, and none after one that cannot be
+    /// made. Nothing about a folder that exists is changed.
     pub fn open<const N: usize>(paths: [&Path; N], owner: (u32, u32)) -> io::Result<[OwnedFile; N]> {
         let mut split = Vec::with_capacity(N);
         for path in paths {
             split.push(split_file_path(path)?);
         }
-        let mut refused = Vec::new();
-        // The folders above first: nothing is made before they have passed.
-        let mut above = BTreeMap::new();
-        for path in split
-            .iter()
-            .filter_map(|(folder, _)| folder.parent())
-            .collect::<BTreeSet<_>>()
-        {
-            if let Some(folder) = judged(folder_if_there(path), path, owner.0, &mut refused)? {
-                above.insert(path, folder);
+        // The folders above first, then those the files go in, each once.
+        let above: BTreeSet<&Path> = split.iter().filter_map(|(folder, _)| folder.parent()).collect();
+        let mut folders: Vec<&Path> = above.into_iter().collect();
+        for (folder, _) in &split {
+            if !folders.contains(folder) {
+                folders.push(folder);
             }
         }
-        let mut files = Vec::with_capacity(N);
-        for (path, name) in split {
-            // Below a refused folder, looked at only to be named in the same refusal.
-            let make = !refused.iter().any(|found| path.parent() == Some(found.path.as_path()));
-            let parent = path.parent().and_then(|parent| above.get(parent));
-            let folder = folder_of_a_file(path, parent, make, owner);
-            let Some(folder) = judged(folder, path, owner.0, &mut refused)? else {
+
+        let mut refused = Vec::new();
+        let mut passed = BTreeMap::new();
+        let mut missing = Vec::new();
+        for path in folders {
+            match judge(path, owner.0) {
+                Judged::Passed(folder) => {
+                    passed.insert(path, Arc::new(folder));
+                }
+                Judged::Missing => missing.push(path),
+                Judged::Refused(causes) => refused.push(UnsafeFolder {
+                    path: path.to_path_buf(),
+                    causes,
+                }),
+            }
+        }
+        // A missing folder above is made with the folder below it.
+        for path in missing {
+            if !refused.is_empty() || !split.iter().any(|(folder, _)| *folder == path) {
                 continue;
-            };
-            files.push(OwnedFile {
-                folder,
-                name: name.to_os_string(),
-                owner,
-            });
+            }
+            match make(path, owner) {
+                Ok(folder) => {
+                    passed.insert(path, Arc::new(folder));
+                }
+                Err(causes) => refused.push(UnsafeFolder {
+                    path: path.to_path_buf(),
+                    causes,
+                }),
+            }
         }
         if !refused.is_empty() {
             return Err(io::Error::other(UnsafeFolders(refused)));
         }
+
+        let files: Vec<OwnedFile> = split
+            .into_iter()
+            .map(|(folder, name)| OwnedFile {
+                folder: Arc::clone(&passed[folder]),
+                name: name.to_os_string(),
+                owner,
+            })
+            .collect();
         Ok(files.try_into().unwrap_or_else(|_| unreachable!("one file per path")))
     }
 
@@ -85,73 +107,62 @@ impl OwnedFile {
     }
 }
 
-/// The folder at `path`, or `None` if there is none.
-fn folder_if_there(path: &Path) -> io::Result<Option<Dir>> {
-    match Dir::open(path, false, None) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        opened => opened.map(Some),
-    }
+/// What a look at a folder found.
+enum Judged {
+    /// Only root and the expected owner can change it.
+    Passed(Dir),
+    Missing,
+    Refused(Vec<Cause>),
 }
 
-fn open_or_make_folder(path: &Path, owner: (u32, u32)) -> io::Result<Dir> {
-    if let Some(folder) = folder_if_there(path)? {
-        return Ok(folder);
-    }
-    let made = Dir::open(path, true, None)?;
-    made.secure(Some(owner), Some(FOLDER_MODE))?;
-    Ok(made)
+/// Looks at the folder at `path`. It does not fail: what keeps a folder from being looked at is a cause too.
+fn judge(path: &Path, owner: u32) -> Judged {
+    look(path, owner).unwrap_or_else(|e| Judged::Refused(vec![Cause::Unreadable(e.into())]))
 }
 
-/// The folder a file goes in, at `path`: `None` if it is missing and `make` is false, and made if it is missing and
-/// `make` is true. A link at its name in `above` is [`Refusal::Symlink`], whoever made it: the walk would follow one
-/// that root or the folder's owner made. Once `above` has passed, only they can swap the name between look and open.
-fn folder_of_a_file(path: &Path, above: Option<&Dir>, make: bool, owner: (u32, u32)) -> io::Result<Option<Dir>> {
-    if let (Some(above), Some(name)) = (above, path.file_name()) {
+fn look(path: &Path, owner: u32) -> io::Result<Judged> {
+    // By its name in the folder above first: the open below follows a link that root or `owner` made. Once the folder
+    // above has passed, only they can swap the name between the two.
+    if let (Some(above), Some(name)) = (path.parent(), path.file_name()) {
+        let above = match ReadDir::open(above) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Judged::Missing),
+            opened => opened?,
+        };
         match above.kind_of(name)? {
-            Some(EntryKind::Symlink) => return Err(Refusal::Symlink.into_io_error()),
-            None | Some(EntryKind::Directory | EntryKind::File | EntryKind::Other) => {}
+            None => return Ok(Judged::Missing),
+            Some(EntryKind::Symlink) => return Ok(Judged::Refused(vec![Cause::Link])),
+            Some(EntryKind::File | EntryKind::Other) => return Ok(Judged::Refused(vec![Cause::NotAFolder])),
+            Some(EntryKind::Directory) => {}
         }
     }
-    if make {
-        open_or_make_folder(path, owner).map(Some)
+    let folder = match Dir::open(path, false, None) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Judged::Missing),
+        opened => opened?,
+    };
+    let causes = access_to(&folder, owner)?.causes(owner);
+    Ok(if causes.is_empty() {
+        Judged::Passed(folder)
     } else {
-        folder_if_there(path)
-    }
+        Judged::Refused(causes)
+    })
 }
 
-/// The folder `found` at `path`, with what a refusal says of it added to `refused`. Once `refused` holds one, an error
-/// is only logged and the folder is `None`: the refusal is what the person acts on.
-fn judged(
-    found: io::Result<Option<Dir>>,
-    path: &Path,
-    owner: u32,
-    refused: &mut Vec<UnsafeFolder>,
-) -> io::Result<Option<Dir>> {
-    let looked = found.and_then(|folder| {
-        if let Some(folder) = &folder {
-            refused.extend(refusal_of(folder, path, owner)?);
-        }
-        Ok(folder)
+/// Makes the missing folder at `path`, `owner`'s at [`FOLDER_MODE`], or says what is wrong with it.
+fn make(path: &Path, owner: (u32, u32)) -> Result<Dir, Vec<Cause>> {
+    let made = Dir::open(path, true, None).and_then(|made| {
+        made.secure(Some(owner), Some(FOLDER_MODE))?;
+        Ok(made)
     });
-    match looked {
-        Err(e) if !refused.is_empty() => {
-            tracing::warn!(
-                error = &e as &dyn std::error::Error,
-                "could not look at a folder after refusing one"
-            );
-            Ok(None)
-        }
-        looked => looked,
+    let made = made.map_err(|e| vec![Cause::NotMade(e.into())])?;
+    // What a volume makes of a new folder is its own: it is judged like any other.
+    let causes = access_to(&made, owner.0)
+        .map_err(|e| vec![Cause::Unreadable(e.into())])?
+        .causes(owner.0);
+    if causes.is_empty() {
+        Ok(made)
+    } else {
+        Err(causes)
     }
-}
-
-/// What a refusal says of `folder`, at `path`: `None` if only root and `owner` can change it.
-fn refusal_of(folder: &Dir, path: &Path, owner: u32) -> io::Result<Option<UnsafeFolder>> {
-    let causes = access_to(folder, owner)?.causes(owner);
-    Ok((!causes.is_empty()).then(|| UnsafeFolder {
-        path: path.to_path_buf(),
-        causes,
-    }))
 }
 
 /// Who may change `folder`; root and `owner` (a uid) are not "others".

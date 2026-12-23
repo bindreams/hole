@@ -1,4 +1,5 @@
 use super::*;
+use std::io;
 
 const OWNER: u32 = 501;
 const SOMEONE: u32 = 502;
@@ -26,7 +27,7 @@ fn each_thing_that_lets_others_change_a_folder_is_a_cause_and_all_are_reported_t
         (access(0, 0o755, false), vec![]),
         (access(OWNER, 0o1755, false), vec![]),
         (access(OWNER, 0o700, false), vec![]),
-        (access(SOMEONE, 0o755, false), vec![by_someone]),
+        (access(SOMEONE, 0o755, false), vec![by_someone.clone()]),
         (access(OWNER, 0o775, false), vec![Cause::Mode { mode: 0o775 }]),
         (access(OWNER, 0o757, false), vec![Cause::Mode { mode: 0o757 }]),
         (access(OWNER, 0o1777, false), vec![Cause::Mode { mode: 0o1777 }]),
@@ -40,14 +41,52 @@ fn each_thing_that_lets_others_change_a_folder_is_a_cause_and_all_are_reported_t
     }
 }
 
+const LEAD: &str = "Hole does not put its service where someone other than root can change it, or in a folder it \
+                    cannot check. Fix these, then try again.";
+
 #[skuld::test]
-fn each_cause_has_the_command_that_removes_it() {
-    for (cause, command) in [
-        (Cause::Owner { uid: SOMEONE }, "sudo chown root:wheel '/Library/A B'"),
-        (Cause::Mode { mode: 0o777 }, "sudo chmod go-w '/Library/A B'"),
-        (Cause::AccessList, "sudo chmod -N '/Library/A B'"),
+fn each_cause_says_what_is_wrong_and_what_to_do_about_it() {
+    let denied = || FolderError::from(io::Error::other("Permission denied"));
+    for (cause, wrong, command) in [
+        (
+            Cause::Owner { uid: SOMEONE },
+            "it is owned by uid 502",
+            Some("sudo chown root:wheel '/Library/A B'"),
+        ),
+        (
+            Cause::Mode { mode: 0o777 },
+            "its mode is 777",
+            Some("sudo chmod go-w '/Library/A B'"),
+        ),
+        (
+            Cause::AccessList,
+            "its access list lets others change it",
+            Some("sudo chmod -N '/Library/A B'"),
+        ),
+        (
+            Cause::Link,
+            "it is a link; Hole does not install through a link. Replace it with a real folder.",
+            None,
+        ),
+        (Cause::NotAFolder, "it is not a folder; move it away.", None),
+        (
+            Cause::Unreadable(denied()),
+            "it could not be opened or checked: Permission denied; run the install again.",
+            None,
+        ),
+        (
+            Cause::NotMade(denied()),
+            "it is missing and could not be made: Permission denied; run the install again.",
+            None,
+        ),
     ] {
-        assert_eq!(unsafe_folder("/Library/A B", &[cause]).remedies(), [command]);
+        let commands = command.map_or(String::new(), |command| {
+            format!("\n\nRun this in Terminal:\n\n{command}")
+        });
+
+        let instructions = UnsafeFolders(vec![unsafe_folder("/Library/A B", &[cause])]).instructions();
+
+        assert_eq!(instructions, format!("{LEAD}\n\n/Library/A B: {wrong}{commands}"));
     }
 }
 
@@ -62,17 +101,25 @@ fn the_instructions_name_every_folder_and_every_command() {
                 Cause::AccessList,
             ],
         ),
-        unsafe_folder("/Library/LaunchDaemons", &[Cause::Mode { mode: 0o775 }]),
+        unsafe_folder("/Library/LaunchDaemons", &[Cause::Link]),
+        unsafe_folder("/Library", &[Cause::Mode { mode: 0o775 }]),
     ]);
 
     assert_eq!(
         refusal.instructions(),
-        "Hole does not put its service where someone other than root can change it, and someone can change \
-         /Library/PrivilegedHelperTools and /Library/LaunchDaemons. Run this in Terminal, then try again:\n\n\
-         sudo chown root:wheel '/Library/PrivilegedHelperTools'\n\
-         sudo chmod go-w '/Library/PrivilegedHelperTools'\n\
-         sudo chmod -N '/Library/PrivilegedHelperTools'\n\
-         sudo chmod go-w '/Library/LaunchDaemons'"
+        format!(
+            "{LEAD}\n\n\
+             /Library/PrivilegedHelperTools: it is owned by uid 502, its mode is 777, \
+             its access list lets others change it\n\
+             /Library/LaunchDaemons: it is a link; Hole does not install through a link. Replace it with a real \
+             folder.\n\
+             /Library: its mode is 775\n\n\
+             Run this in Terminal:\n\n\
+             sudo chown root:wheel '/Library/PrivilegedHelperTools'\n\
+             sudo chmod go-w '/Library/PrivilegedHelperTools'\n\
+             sudo chmod -N '/Library/PrivilegedHelperTools'\n\
+             sudo chmod go-w '/Library'"
+        )
     );
 }
 
