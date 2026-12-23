@@ -1206,15 +1206,24 @@ async fn handle_update_apply<P: Proxy + 'static, R: Routing + 'static>(
     // distinct from a payload-bytes failure), so it precedes the payload stage.
     // Windows skips it (the SCM install dir is canonical).
     #[cfg(target_os = "macos")]
-    let app_dest = match crate::cutover::apply::preflight_app_dest(req.app_dest.as_deref().map(std::path::Path::new)) {
-        Ok(dest) => Some(dest),
-        Err(e) => {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse {
-                    message: format!("invalid update destination: {e}"),
-                }),
-            ));
+    let app_dest = {
+        let named = req.app_dest.as_ref().map(PathBuf::from);
+        let checked =
+            tokio::task::spawn_blocking(move || crate::cutover::apply::preflight_app_dest(named.as_deref())).await;
+        match checked {
+            Ok(Ok(dest)) => Some(dest),
+            Ok(Err(e)) => {
+                return Err(update_failure(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid update destination: {e}"),
+                ));
+            }
+            Err(e) => {
+                return Err(update_failure(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("update destination check panicked: {e}"),
+                ));
+            }
         }
     };
     #[cfg(not(target_os = "macos"))]

@@ -1482,6 +1482,39 @@ fn update_apply_spoofed_app_dest_is_400_no_marker() {
     });
 }
 
+/// The caller names the bundle, and its files may be slow to read, so the runtime does not wait for them.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn update_apply_checks_app_dest_off_the_runtime() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let state = ipc_state(mock_proxy());
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let held = tokio::task::spawn_blocking(move || released.recv());
+        let folder = tempfile::tempdir().unwrap();
+        let mut request = update_request(&folder.path().join("payload"), folder.path());
+        request.app_dest = Some(folder.path().join("Missing.app").to_string_lossy().into_owned());
+
+        let mut update = Box::pin(super::handle_update_apply(
+            axum::extract::State(Arc::clone(&state)),
+            Json(request),
+        ));
+        assert!(
+            poll_once(update.as_mut()).is_pending(),
+            "checked on the runtime's thread"
+        );
+
+        release.send(()).unwrap();
+        held.await.unwrap().unwrap();
+        assert_eq!(update.await.unwrap_err().0, StatusCode::BAD_REQUEST);
+        assert!(!hole_common::update_marker::is_present(&state.log_dir));
+    });
+}
+
 #[skuld::test]
 fn invalid_request_returns_error_response() {
     rt().block_on(async {
@@ -4387,9 +4420,11 @@ fn a_shutdown_stops_the_proxy_first_and_ends_an_update_that_is_being_staged() {
             .body(axum::body::Body::from(body))
             .unwrap();
 
+        // What the request does on the thread before the claim comes ahead of the hold.
+        let mut accepted = Box::pin(server.router.clone().oneshot(request));
+        assert!(poll_once(accepted.as_mut()).is_pending());
         let (release_copy, held) = hold();
         held.await.unwrap();
-        let mut accepted = Box::pin(server.router.clone().oneshot(request));
         assert!(poll_once(accepted.as_mut()).is_pending());
         assert!(hole_common::update_marker::is_present(log_dir.path()), "claimed");
         // The update's own task runs until it needs the thread.
@@ -4500,15 +4535,21 @@ fn an_update_whose_client_goes_away_while_it_is_staged_leaves_no_marker() {
         .unwrap();
     rt.block_on(async {
         let state = ipc_state(mock_proxy());
-        // Staging needs the runtime's one blocking thread, and this holds it.
-        let (release, released) = std::sync::mpsc::channel::<()>();
-        let held = tokio::task::spawn_blocking(move || released.recv());
-
         let folder = tempfile::tempdir().unwrap();
         let mut update = Box::pin(super::handle_update_apply(
             axum::extract::State(Arc::clone(&state)),
             Json(update_request(&folder.path().join("missing"), folder.path())),
         ));
+        assert!(poll_once(update.as_mut()).is_pending());
+        // Staging needs the runtime's one blocking thread, and this holds it, behind what the request does on it
+        // before the claim.
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (entered_tx, entered) = oneshot::channel::<()>();
+        let held = tokio::task::spawn_blocking(move || {
+            entered_tx.send(()).unwrap();
+            released.recv()
+        });
+        entered.await.unwrap();
         assert!(poll_once(update.as_mut()).is_pending());
         assert!(
             crate::lifecycle::update_is_live(&state.log_dir),

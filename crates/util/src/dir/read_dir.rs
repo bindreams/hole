@@ -45,12 +45,6 @@ impl ReadDir {
         read_whole(&self.file, name)
     }
 
-    /// The file `name`, opened as [`super::OpenFile::Read`], for one too big to hold in memory.
-    pub fn open_to_read(&self, name: &OsStr) -> io::Result<File> {
-        single_component(name)?;
-        platform::open_file(&self.file, name, super::OpenFile::Read)
-    }
-
     /// [`ReadDir::read`] for a privileged reader of a file the system publishes by rename: refused with
     /// [`super::Refusal::ForeignFile`] unless the folder's owner can vouch for the file: one owned by the folder's own
     /// user is read, and so is one the system owns that has no second name, but a second name a user added to any

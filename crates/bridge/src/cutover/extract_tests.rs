@@ -134,15 +134,33 @@ fn stage_payload_names_the_copy_itself() {
     assert_eq!(copy, private_dir.path().join(PAYLOAD_FILE));
 }
 
-/// The caller names the payload, so anything can be there. Only the bytes of a regular file are copied.
+/// A `TEMP` that goes through a link to another account's folder (a junction to `D:\Temp`) still updates.
 #[skuld::test]
-fn stage_payload_refuses_a_folder() {
-    let folder = tempfile::tempdir().unwrap();
+fn stage_payload_follows_a_users_link_into_a_folder_of_the_system() {
+    let tmp = tempfile::tempdir().unwrap();
+    let scratch = util::dir::testing::SystemScratch::new();
+    std::fs::write(scratch.path(), b"good").unwrap();
+    let link = util::dir::testing::state_dir_linked_to_a_system_folder(tmp.path());
     let private_dir = tempfile::tempdir().unwrap();
 
-    stage_payload(folder.path(), private_dir.path()).unwrap_err();
+    let staged = stage_payload(&link.join(scratch.name()), private_dir.path());
 
-    assert!(!private_dir.path().join(PAYLOAD_FILE).exists());
+    std::fs::remove_file(scratch.path()).unwrap();
+    assert_eq!(std::fs::read(staged.unwrap()).unwrap(), b"good");
+}
+
+/// The caller names the payload, so anything can be there. Only the bytes of a regular file are copied.
+#[skuld::test]
+fn stage_payload_refuses_a_folder_and_a_device() {
+    let folder = tempfile::tempdir().unwrap();
+    let device = Path::new(if cfg!(windows) { r"\\.\NUL" } else { "/dev/zero" });
+    for source in [folder.path(), device] {
+        let private_dir = tempfile::tempdir().unwrap();
+
+        stage_payload(source, private_dir.path()).unwrap_err();
+
+        assert!(!private_dir.path().join(PAYLOAD_FILE).exists(), "{source:?}");
+    }
 }
 
 /// Opening a FIFO to read waits for a writer. The first call has one and the second does not, and both return.

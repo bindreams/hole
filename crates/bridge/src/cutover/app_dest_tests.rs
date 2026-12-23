@@ -64,6 +64,63 @@ fn validate_app_dest_accepts_a_genuine_hole_bundle() {
 }
 
 #[skuld::test]
+fn validate_app_dest_follows_the_links_of_a_bundle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = make_bundle(tmp.path(), "Hole.app", "com.hole.app");
+    let plist = app.join("Contents").join("Info.plist");
+    let elsewhere = tmp.path().join("elsewhere.plist");
+    std::fs::rename(&plist, &elsewhere).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&elsewhere, &plist).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(&elsewhere, &plist).unwrap();
+
+    validate_app_dest(&app).unwrap();
+}
+
+/// A valid binary `Info.plist` of 8 TiB, nearly all of it a hole that no object lies in. No machine can hold it.
+#[skuld::test]
+fn validate_app_dest_does_not_read_info_plist_whole() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    const SIZE: u64 = 8 << 40;
+    let tmp = tempfile::tempdir().unwrap();
+    let app = make_bundle(tmp.path(), "Hole.app", "com.hole.app");
+    let mut plist = std::fs::File::create(app.join("Contents").join("Info.plist")).unwrap();
+    make_sparse(&plist);
+    // Object 0 is a dictionary of one entry, whose key is object 1 and whose value is object 2.
+    plist
+        .write_all(b"bplist00\xD1\x01\x02\x5F\x10\x12CFBundleIdentifier\x5Ccom.hole.app")
+        .unwrap();
+    // At the end, the offsets of the three objects and the trailer.
+    let offsets_at = SIZE - 35;
+    plist.seek(SeekFrom::Start(offsets_at)).unwrap();
+    plist.write_all(&[8, 11, 32]).unwrap();
+    plist.write_all(&[0, 0, 0, 0, 0, 0, 1, 1]).unwrap();
+    for word in [3, 0, offsets_at] {
+        plist.write_all(&u64::to_be_bytes(word)).unwrap();
+    }
+    assert_eq!(plist.metadata().unwrap().len(), SIZE);
+
+    validate_app_dest(&app).unwrap();
+}
+
+/// Lets `file` have holes, which take no space on the disk. A Unix file has them without asking.
+fn make_sparse(file: &std::fs::File) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::{Ioctl::FSCTL_SET_SPARSE, IO::DeviceIoControl};
+        let handle = HANDLE(file.as_raw_handle());
+        // SAFETY: the handle is open for the call, which takes no buffer and answers at once.
+        unsafe { DeviceIoControl(handle, FSCTL_SET_SPARSE, None, 0, None, 0, None, None) }.unwrap();
+    }
+    #[cfg(unix)]
+    let _ = file;
+}
+
+#[skuld::test]
 fn validate_app_dest_rejects_a_missing_destination() {
     let tmp = tempfile::tempdir().unwrap();
     let missing = tmp.path().join("Hole.app");

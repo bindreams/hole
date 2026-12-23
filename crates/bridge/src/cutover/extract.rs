@@ -50,16 +50,10 @@ pub fn private_payload_dir(state_dir: &Path) -> io::Result<PathBuf> {
 /// verifies and extracts, so a post-copy mutation of the source is inert. A
 /// leftover copy from a crashed prior attempt is cleared first.
 ///
-/// The caller names the source, so it is opened without waiting (a FIFO) and
-/// refused unless it is a regular file ([`util::dir::Refusal::NotRegular`]).
+/// The source is refused unless it is a regular file. Its path is not judged:
+/// the payload's trust is its signature, checked on the copy.
 pub fn stage_payload(payload_path: &Path, private_dir: &Path) -> io::Result<PathBuf> {
-    let (Some(folder), Some(name)) = (payload_path.parent(), payload_path.file_name()) else {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "the payload path names no file",
-        ));
-    };
-    let mut payload = util::dir::ReadDir::open(folder)?.open_to_read(name)?;
+    let mut payload = super::caller_file::open_regular(payload_path)?;
 
     clear_folder(private_dir)?;
     std::fs::create_dir_all(private_dir)?;

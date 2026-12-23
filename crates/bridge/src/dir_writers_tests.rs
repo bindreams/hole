@@ -1257,6 +1257,10 @@ const BY_PATH_ALLOWED: &[(&str, &str)] = &[
     ("crates/bridge/src/bin/test_plugin.rs", "a test binary"),
     ("crates/bridge/src/bin/test_service.rs", "a test binary"),
     (
+        "crates/bridge/src/cutover/caller_file.rs",
+        "the payload and the `Info.plist` an update request names: opened as the system resolves the path, without waiting, and refused unless the open handle is a regular file. The payload's trust is its signature, checked on the private copy, and the bundle's is its identity, not their paths",
+    ),
+    (
         "crates/bridge/src/test_support/dist_harness.rs",
         "test support: reads the log of a process the test started",
     ),
@@ -1932,6 +1936,12 @@ fn by_name_calls(text: &str) -> Vec<String> {
 /// only; macOS's `/Library`, `/var/log` and `/var/db` are root's), the acting user's own, a test's, or the one an install
 /// made by 0.7.1 or earlier is in.
 const BY_NAME_ALLOWED: &[(&str, &str, usize, &str)] = &[
+    (
+        "crates/bridge/src/cutover/caller_file.rs",
+        "OpenOptions::new",
+        1,
+        "opens to read only, the files an update request names: see BY_PATH_ALLOWED",
+    ),
     (
         "crates/bridge/src/cutover/extract.rs",
         "std::fs::set_permissions",
