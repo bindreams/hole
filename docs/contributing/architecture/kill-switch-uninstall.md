@@ -59,8 +59,9 @@ so the error names every failure:
    On macOS `bootout` also returns while the bridge is still tearing down, and launchd's answer is about the job, not the
    process. So a stop that succeeds, whether `bootout` worked or launchd had no job (as on a second attempt after one that
    was cut off), then takes the service directory's liveness lock, which the bridge holds until its teardown is over, and
-   drops it at once. The deregistration, the removal of the helper, the release and a reinstall all follow that wait. A job
-   that is still loaded after a refused `bootout` is an error and is not waited for.
+   drops it at once. The deregistration, the removal of the helper, the release and a reinstall all follow that wait. A lock
+   that cannot be opened is held by no bridge, so the stop warns, naming the file, and goes on; the release then fails on
+   that file and names it too. A job that is still loaded after a refused `bootout` is an error and is not waited for.
 
 1. **Deregister the service**, only after a *confirmed* stop and only when something is registered. An unconfirmed stop
    leaves the registration alone, because it is the only handle a later attempt has.
@@ -244,8 +245,9 @@ next cutover, `bridge install` or the GUI's Repair resets it.
   not survive a reboot.
 - **A stop that never returns is not covered.** The Windows stop wait has no bound, and neither does `ProxyManager`'s
   teardown, so against a hung stop the release never runs. The macOS wait has no bound either: launchd kills a service
-  bridge that does not end after its SIGTERM, but a bridge started by hand with `--state-dir` on the service's directory
-  is waited for until someone ends it.
+  bridge that does not end after its SIGTERM, but a
+  [bridge started by hand on the service's directory](../bridge-cli.md#hole-bridge) is waited for until someone ends it.
+  One started there while the service runs blocks on the lock and can take it when the service's bridge ends.
 - **A release that succeeds while the trailing bookkeeping fails** leaves a stale auto-connect candidate or a stale legacy
   `bridge-lockdown.json` label. The target is already `Off`, so reconciliation still converges.
 - **A persistent filter from a later Hole build under an unknown key** survives unlock and uninstall

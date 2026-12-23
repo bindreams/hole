@@ -23,7 +23,11 @@ Options of `bridge run`:
 
 - `--socket-path`, `--log-dir`, `--state-dir` override the default locations. The folder of a `--socket-path` gets the
   same link walk as the default folder, and nothing more: Hole does not require the bridge to own it, and whoever passes
-  it vouches for it. The safety work is on the default path of a production install.
+  it vouches for it. The safety work is on the default path of a production install. Do not point `--state-dir` at the
+  service's own directory (`/var/db/hole/state` on macOS). On macOS, `hole bridge uninstall`, the app's Uninstall Helper
+  and a reinstall wait, with no time limit, until no bridge uses that directory. They stop the service's bridge
+  themselves; one you started by hand there, before or during the uninstall, you must end yourself, and the uninstall
+  then goes on.
 - `--plugin-dir DIR` runs the plugins found in `DIR` instead of the ones beside the executable. The bridge reads the
   folder and never writes it. It cannot be combined with `--service`. On macOS the folder must carry a current
   `layout.json` stamp, which says it is a Hole plugin folder but not who can write it, so name only a folder that only

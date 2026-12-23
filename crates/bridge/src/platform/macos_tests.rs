@@ -1,5 +1,8 @@
 #![allow(clippy::disallowed_methods)] // attended test: bare-name host tools
 use super::*;
+use crate::liveness::BridgeLiveness;
+use crate::test_support::log_capture::VecWriter;
+use std::sync::{Arc, Mutex};
 
 #[skuld::test]
 fn plist_contains_label() {
@@ -193,7 +196,7 @@ fn the_bootout_is_issued_before_launchd_is_asked_anything() {
             );
             Registration::Absent
         },
-        || Ok(()),
+        || {},
     );
     assert!(result.is_ok(), "{result:?}");
 }
@@ -206,7 +209,7 @@ fn a_failed_bootout_over_a_job_launchd_no_longer_has_is_a_stopped_bridge() {
     // read as stopped: `uninstall_bridge_with` refuses to deregister on an
     // unconfirmed stop, so the uninstall would otherwise fail.
     for code in [Some(3), Some(LAUNCHD_NO_SUCH_SERVICE), Some(1), None] {
-        let result = ensure_stopped_with(|| Ok(code), || Registration::Absent, || Ok(()));
+        let result = ensure_stopped_with(|| Ok(code), || Registration::Absent, || {});
         assert!(
             result.is_ok(),
             "a bootout that exits {code:?} over a label launchd no longer has must read as \
@@ -218,7 +221,7 @@ fn a_failed_bootout_over_a_job_launchd_no_longer_has_is_a_stopped_bridge() {
     let result = ensure_stopped_with(
         || Err(std::io::Error::other("launchctl not found")),
         || Registration::Absent,
-        || Ok(()),
+        || {},
     );
     assert!(result.is_ok(), "{result:?}");
 }
@@ -226,7 +229,7 @@ fn a_failed_bootout_over_a_job_launchd_no_longer_has_is_a_stopped_bridge() {
 #[skuld::test]
 fn a_job_still_loaded_is_reported_and_not_waited_for() {
     // A job launchd kept may never end.
-    let not_waited_for = || -> std::io::Result<()> { panic!("a job not stopped must not be waited for") };
+    let not_waited_for = || panic!("a job not stopped must not be waited for");
 
     let err = ensure_stopped_with(|| Ok(Some(1)), || Registration::Loaded, not_waited_for)
         .expect_err("a job launchd still has is never a stopped bridge");
@@ -249,7 +252,7 @@ fn a_bootout_that_succeeded_asks_launchd_nothing() {
     let result = ensure_stopped_with(
         || Ok(Some(0)),
         || panic!("a bootout launchd accepted needs no second opinion"),
-        || Ok(()),
+        || {},
     );
     assert!(result.is_ok(), "{result:?}");
 }
@@ -257,7 +260,8 @@ fn a_bootout_that_succeeded_asks_launchd_nothing() {
 #[skuld::test]
 fn the_stop_waits_for_the_bridge_after_a_bootout() {
     let booted = std::cell::Cell::new(false);
-    let err = ensure_stopped_with(
+    let waited = std::cell::Cell::new(false);
+    ensure_stopped_with(
         || {
             booted.set(true);
             Ok(Some(0))
@@ -266,23 +270,20 @@ fn the_stop_waits_for_the_bridge_after_a_bootout() {
         || {
             // A wait ahead of the bootout would wait on a bridge nobody has told to end.
             assert!(booted.get(), "the wait must follow the bootout");
-            Err(std::io::Error::other("the wait's answer"))
+            waited.set(true);
         },
     )
-    .expect_err("a bootout returns before the bridge has ended: the stop answers what the wait does");
-    assert_eq!(err.to_string(), "the wait's answer");
+    .expect("a bootout launchd accepted stops the bridge");
+    assert!(waited.get(), "a bootout returns before the bridge has ended");
 }
 
 #[skuld::test]
 fn the_stop_waits_when_launchd_has_no_job() {
     // A second attempt after one cut off between the bootout and the bridge's end finds no job.
-    let err = ensure_stopped_with(
-        || Ok(Some(3)),
-        || Registration::Absent,
-        || Err(std::io::Error::other("the wait's answer")),
-    )
-    .expect_err("no job does not say the process has ended: the stop answers what the wait does");
-    assert_eq!(err.to_string(), "the wait's answer");
+    let waited = std::cell::Cell::new(false);
+    ensure_stopped_with(|| Ok(Some(3)), || Registration::Absent, || waited.set(true))
+        .expect("a label launchd does not have is a stopped job");
+    assert!(waited.get(), "no job does not say the process has ended");
 }
 
 #[skuld::test]
@@ -290,21 +291,120 @@ fn a_missing_state_folder_is_a_stopped_bridge() {
     let tmp = tempfile::tempdir().unwrap();
     let state_dir = tmp.path().join("state");
 
-    wait_for_bridge_end(&state_dir).expect("no bridge has run over a folder that is not there");
+    wait_for_bridge_end(&state_dir);
 
     assert!(!state_dir.try_exists().unwrap(), "the wait must not make the folder");
 }
 
+/// Runs `act` with what it logs on this thread written to `writer`.
+fn logged<T>(writer: impl std::io::Write + Clone + Send + Sync + 'static, act: impl FnOnce() -> T) -> T {
+    use tracing_subscriber::layer::SubscriberExt;
+
+    let layer = tracing_subscriber::fmt::layer()
+        .with_writer(move || writer.clone())
+        .with_ansi(false);
+    let _guard = garter::tracing_test::set_default_in_current_thread(tracing_subscriber::registry().with(layer));
+    act()
+}
+
+/// A bridge that ends once the stop says it waits for it: lets go of the lock then, and takes the lock file away.
+#[derive(Clone)]
+struct EndsWhenWaitedFor {
+    log: VecWriter,
+    held: Arc<Mutex<Option<BridgeLiveness>>>,
+    lock: PathBuf,
+}
+
+impl std::io::Write for EndsWhenWaitedFor {
+    fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
+        if String::from_utf8_lossy(line).contains("waiting for the bridge") {
+            if let Some(held) = self.held.lock().unwrap().take() {
+                drop(held);
+                std::fs::remove_file(&self.lock).unwrap();
+            }
+        }
+        self.log.write(line)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 #[skuld::test]
-fn the_stop_takes_the_bridges_liveness_lock() {
-    // A folder at the lock's name makes the lock refuse, which only a wait that takes it can meet. That taking it
-    // blocks while it is held is `file-lock`'s `acquire_blocks_until_the_holder_releases`.
+fn the_stop_waits_for_a_bridge_holding_the_lock_and_says_who_must_end() {
     let tmp = tempfile::tempdir().unwrap();
-    std::fs::create_dir(tmp.path().join("bridge-liveness.lock")).unwrap();
+    let bridge = EndsWhenWaitedFor {
+        log: VecWriter::new(),
+        held: Arc::new(Mutex::new(Some(BridgeLiveness::acquire(tmp.path(), None).unwrap()))),
+        lock: tmp.path().join("bridge-liveness.lock"),
+    };
 
-    let err = wait_for_bridge_end(tmp.path()).expect_err("a lock that cannot be taken says nothing about the bridge");
+    logged(bridge.clone(), || wait_for_bridge_end(tmp.path()));
 
-    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+    let log = bridge.log.snapshot_string();
+    let line = format!(
+        "waiting for the bridge using {} to end; one started by hand must be ended by hand",
+        tmp.path().display()
+    );
+    assert!(log.contains(&line), "{log}");
+    // Taking the lock makes its file, so only a stop that then takes it brings the file back.
+    assert!(
+        bridge.lock.try_exists().unwrap(),
+        "the stop must take the lock after saying it waits"
+    );
+}
+
+#[skuld::test]
+fn the_stop_speaks_of_no_wait_when_the_lock_is_free() {
+    let tmp = tempfile::tempdir().unwrap();
+    let log = VecWriter::new();
+
+    logged(log.clone(), || wait_for_bridge_end(tmp.path()));
+
+    let log = log.snapshot_string();
+    assert!(!log.contains("waiting"), "{log}");
+}
+
+#[skuld::test]
+fn a_lock_that_cannot_be_opened_does_not_stop_the_uninstall() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let directory = tmp.path().join("directory");
+    std::fs::create_dir_all(directory.join("bridge-liveness.lock")).unwrap();
+    let link = tmp.path().join("link");
+    std::fs::create_dir(&link).unwrap();
+    std::fs::write(tmp.path().join("elsewhere"), "").unwrap();
+    symlink(tmp.path().join("elsewhere"), link.join("bridge-liveness.lock")).unwrap();
+    // A folder that cannot even be looked up.
+    let looped = tmp.path().join("looped");
+    symlink(&looped, &looped).unwrap();
+    let lookup = std::fs::metadata(&looped).unwrap_err().to_string();
+
+    for (state_dir, why) in [
+        (directory, "the lock file is not a regular file"),
+        (link, "the lock file is a symbolic link"),
+        (looped, lookup.as_str()),
+    ] {
+        let log = VecWriter::new();
+
+        let stopped = logged(log.clone(), || {
+            ensure_stopped_with(
+                || Ok(Some(0)),
+                || panic!("a bootout launchd accepted needs no second opinion"),
+                || wait_for_bridge_end(&state_dir),
+            )
+        });
+
+        stopped.expect("no bridge can hold a lock that cannot be opened");
+        let log = log.snapshot_string();
+        let lock = state_dir.join("bridge-liveness.lock");
+        assert!(
+            log.contains("WARN") && log.contains(lock.to_str().unwrap()) && log.contains(why),
+            "the warning names the file and the error: {log}"
+        );
+    }
 }
 
 #[skuld::test]
@@ -312,7 +412,7 @@ fn the_stop_leaves_the_liveness_lock_free() {
     // `release_covers` takes it next, in this process, and the lock contends per handle.
     let tmp = tempfile::tempdir().unwrap();
 
-    wait_for_bridge_end(tmp.path()).expect("nothing holds the lock");
+    wait_for_bridge_end(tmp.path());
 
     assert!(crate::liveness::BridgeLiveness::try_acquire(tmp.path(), None)
         .unwrap()
@@ -384,7 +484,6 @@ fn plist_does_not_set_standard_paths() {
 /// nothing to act on.
 #[skuld::test]
 fn a_bootout_records_what_launchd_said_above_the_default_filter() {
-    use crate::test_support::log_capture::VecWriter;
     use tracing_subscriber::fmt;
     use tracing_subscriber::layer::{Layer, SubscriberExt};
 

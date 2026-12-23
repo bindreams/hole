@@ -1,7 +1,7 @@
 // macOS: launchd bridge management.
 
 use std::path::{Path, PathBuf};
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::dir_ops::{read_vouched_file, OwnedFile};
 use crate::plugin_repair::{EmbeddedPlugin, PluginDirLayout, Prepared, RepairOutcome, RepairVerdict};
@@ -294,8 +294,8 @@ fn probe_registration() -> Registration {
 
 /// Stop the bridge *without* removing its plist, tolerating a host where
 /// launchd has no job to stop, and return once no bridge holds the liveness lock
-/// of [`SERVICE_STATE_DIR`]. The caller must not hold that lock: the call would
-/// wait for itself.
+/// of [`SERVICE_STATE_DIR`], or that lock cannot be opened. The caller must not
+/// hold it: the call would wait for itself.
 ///
 /// The uninstall orchestration calls this unconditionally, before it consults
 /// any registration record — see `setup::uninstall_bridge_with` for why the
@@ -327,28 +327,48 @@ pub fn ensure_stopped() -> std::io::Result<()> {
 fn ensure_stopped_with(
     bootout: impl FnOnce() -> std::io::Result<Option<i32>>,
     registration: impl FnOnce() -> Registration,
-    bridge_end: impl FnOnce() -> std::io::Result<()>,
+    bridge_end: impl FnOnce(),
 ) -> std::io::Result<()> {
     if let Ok(Some(0)) = bootout() {
         info!("launchd booted out the bridge job");
     } else {
         ensure_stopped_verdict(registration())?;
     }
-    bridge_end()
+    bridge_end();
+    Ok(())
 }
 
 /// Returns once no bridge holds the liveness lock of `state_dir`, holding nothing.
 ///
 /// A bridge holds it until its teardown is over. There is no bound: launchd kills
 /// a job that does not end after its SIGTERM, and a bridge started by hand on
-/// this folder is waited for until it ends.
-fn wait_for_bridge_end(state_dir: &Path) -> std::io::Result<()> {
+/// this folder is waited for until it ends. No bridge can hold a lock that cannot
+/// be opened, so that is warned about and not waited for: an error here would
+/// keep every uninstall from deregistering.
+fn wait_for_bridge_end(state_dir: &Path) {
+    if let Err(e) = wait_for_liveness_lock(state_dir) {
+        warn!(
+            error = &e as &dyn std::error::Error,
+            path = %crate::liveness::BridgeLiveness::lock_path(state_dir).display(),
+            "could not open the bridge's lock file, so no bridge is waited for"
+        );
+    }
+}
+
+/// Waits until the liveness lock of `state_dir` is free, and leaves it free.
+fn wait_for_liveness_lock(state_dir: &Path) -> std::io::Result<()> {
     // No folder, no bridge has run here; taking the lock would make it.
     if !state_dir.try_exists()? {
         return Ok(());
     }
-    info!("waiting for the bridge to release its liveness lock");
-    crate::liveness::BridgeLiveness::acquire(state_dir, None).map(drop)
+    if crate::liveness::BridgeLiveness::try_acquire(state_dir, None)?.is_none() {
+        info!(
+            "waiting for the bridge using {} to end; one started by hand must be ended by hand",
+            state_dir.display()
+        );
+        drop(crate::liveness::BridgeLiveness::acquire(state_dir, None)?);
+    }
+    Ok(())
 }
 
 /// Whether a [`Registration`] lets the stop report success. Pure, so the arm

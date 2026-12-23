@@ -426,6 +426,20 @@ fn release_covers_refuses_against_a_live_bridge() {
     result.expect_err("release-covers must refuse while a bridge instance is running");
 }
 
+#[skuld::test]
+fn release_covers_names_a_lock_file_it_cannot_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock = dir.path().join("bridge-liveness.lock");
+    std::fs::create_dir(&lock).unwrap();
+
+    let err = release_covers_probe(dir.path(), || panic!("the release must not run without the lock"))
+        .expect_err("release-covers must fail when it cannot take the lock");
+
+    let message = err.to_string();
+    assert!(message.contains(lock.to_str().unwrap()), "{message}");
+    assert!(message.contains("the lock file is not a regular file"), "{message}");
+}
+
 /// The covers `release_all` sweeps are machine-wide (Windows keys them on
 /// compile-time GUIDs), but the liveness lock is per-state-dir. A bridge run
 /// with a different `--state-dir` — which is what `cli.rs` gives every
