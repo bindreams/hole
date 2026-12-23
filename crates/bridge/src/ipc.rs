@@ -337,6 +337,8 @@ impl IpcServer {
                     }
                     Err(e) => {
                         error!(error = &e as &dyn std::error::Error, "failed to accept IPC connection");
+                        // An accept that keeps failing answers at once: let the runtime's other tasks run in between.
+                        tokio::task::yield_now().await;
                     }
                 },
             }
