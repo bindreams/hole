@@ -42,7 +42,8 @@ impl OwnedFile {
     ///
     /// Only when there is no cause is each missing folder made, from the top down: `owner`'s at mode 0755, and judged
     /// like one that was there. After one with a cause, none is made. Nothing about a folder that exists is changed,
-    /// one that appears at a missing folder's name before it is made included.
+    /// one that appears at a missing folder's name before it is made included. `owner` must be root or this process's
+    /// own account: another could pass off a folder that is already there as the one just made.
     pub fn open<const N: usize>(paths: [&Path; N], owner: (u32, u32)) -> io::Result<[OwnedFile; N]> {
         let mut split = Vec::with_capacity(N);
         for path in paths {
