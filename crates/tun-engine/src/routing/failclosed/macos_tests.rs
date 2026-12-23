@@ -350,7 +350,7 @@ fn parse_pf_enabled_reads_status() {
 fn disengage_lockdown_confirmed_absent_is_ok_and_spawns_no_pfctl() {
     // Both sources agree there is nothing: no pfctl spawned.
     let mut ops = RecordingPfOps::default();
-    assert!(disengage_lockdown_with(CoverPresence::Absent, StateFile::Absent, &mut ops).is_ok());
+    assert!(disengage_lockdown_with(fold_presence(Some(false), StateFile::Absent), &mut ops).is_ok());
     assert!(ops.log.is_empty(), "a confirmed-absent cover must spawn no pfctl");
 }
 
@@ -363,7 +363,7 @@ fn an_absent_state_file_with_a_live_pf_label_still_disengages() {
     // With no snapshot to restore from, the fallback is the blind
     // `/etc/pf.conf` reload.
     let mut ops = RecordingPfOps::default();
-    let result = disengage_lockdown_with(CoverPresence::Live, StateFile::Absent, &mut ops);
+    let result = disengage_lockdown_with(fold_presence(Some(true), StateFile::Absent), &mut ops);
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(
         ops.log,
@@ -373,19 +373,17 @@ fn an_absent_state_file_with_a_live_pf_label_still_disengages() {
 }
 
 #[skuld::test]
-fn an_indeterminate_presence_reports_doing_nothing() {
+fn an_unestablished_presence_reports_doing_nothing() {
     // Neither source could confirm anything either way — refuse loud rather
     // than silently claim success, and name the manual recovery command.
-    for presence in [CoverPresence::Unreachable, CoverPresence::Indeterminate] {
-        let mut ops = RecordingPfOps::default();
-        let result = disengage_lockdown_with(presence, StateFile::Absent, &mut ops);
-        let err = result.expect_err(&format!("{presence:?} must not report success"));
-        assert!(
-            err.to_string().contains("pfctl -f /etc/pf.conf"),
-            "must name the manual recovery command: {err}"
-        );
-        assert!(ops.log.is_empty(), "an unestablished presence must spawn no pfctl");
-    }
+    let mut ops = RecordingPfOps::default();
+    let result = disengage_lockdown_with(fold_presence(None, StateFile::Absent), &mut ops);
+    let err = result.expect_err("a pf that could not be asked, with no record, must not report success");
+    assert!(
+        err.to_string().contains("pfctl -f /etc/pf.conf"),
+        "must name the manual recovery command: {err}"
+    );
+    assert!(ops.log.is_empty(), "an unestablished presence must spawn no pfctl");
 }
 
 /// The manual escape hatch's half of the rule `release_all_with` already
@@ -411,11 +409,11 @@ fn disengage_lockdown_drops_the_token_salvaged_from_an_unusable_record() {
     );
     // pf says no, so the gate is the file alone — and it must not
     // short-circuit, or the drop below is never reached for a different reason.
-    let presence = fold_presence(Some(false), &file);
-    assert_eq!(presence, CoverPresence::Recorded);
+    let evidence = fold_presence(Some(false), file);
+    assert_eq!(evidence.presence(), CoverPresence::Recorded);
 
     let mut ops = RecordingPfOps::default();
-    let result = disengage_lockdown_with(presence, file, &mut ops);
+    let result = disengage_lockdown_with(evidence, &mut ops);
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(
         ops.dropped,
@@ -432,7 +430,7 @@ fn disengage_lockdown_drops_the_token_salvaged_from_an_unusable_record() {
 #[skuld::test]
 fn disengage_lockdown_with_an_unusable_record_and_no_token_still_restores() {
     let mut ops = RecordingPfOps::default();
-    let result = disengage_lockdown_with(CoverPresence::Recorded, unusable(), &mut ops);
+    let result = disengage_lockdown_with(fold_presence(Some(false), unusable()), &mut ops);
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(
         ops.log,
@@ -446,7 +444,10 @@ fn disengage_lockdown_with_an_unusable_record_and_no_token_still_restores() {
 #[skuld::test]
 fn a_live_presence_with_a_captured_snapshot_restores_it_and_drops_the_token() {
     let mut ops = RecordingPfOps::default();
-    let result = disengage_lockdown_with(CoverPresence::Live, StateFile::Present(standing_state()), &mut ops);
+    let result = disengage_lockdown_with(
+        fold_presence(Some(true), StateFile::Present(standing_state())),
+        &mut ops,
+    );
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(ops.log, vec!["load_ruleset", "clear_standing", "drop_token"]);
 }
@@ -484,6 +485,28 @@ fn pfctl_stdout_does_not_surface_stdout_text_from_a_failed_run() {
     // were a (possibly empty) successful snapshot.
     let out = pfctl_stdout(Ok(exit_output(1, "stale snapshot text", "")), "pfctl -sn");
     assert!(out.is_err(), "a failed pfctl run must not report Ok, got {out:?}");
+}
+
+/// What `pfctl` prints on stderr on every healthy run on macOS.
+const ALTQ_LINES: &str = "No ALTQ support in kernel\nALTQ related functions disabled\n";
+
+/// `pfctl` exits 0 when reading the rules failed, with an empty or cut-off listing; only stderr says so. The two lines
+/// it prints on every run are no failure.
+#[skuld::test]
+fn pfctl_stdout_errs_on_a_read_that_failed_with_exit_zero() {
+    let listing = "scrub-anchor \"com.apple/*\" all fragment reassemble\n";
+    let healthy = pfctl_stdout(Ok(exit_output(0, listing, ALTQ_LINES)), "pfctl -sr");
+    assert_eq!(healthy.unwrap(), listing);
+
+    for failure in [
+        "pfctl: DIOCGETRULES: Invalid argument",
+        "pfctl: DIOCGETRULE: Resource busy",
+        "pfctl: DIOCGETADDRS: Resource busy",
+    ] {
+        let out = exit_output(0, listing, &format!("{ALTQ_LINES}{failure}\n"));
+        let err = pfctl_stdout(Ok(out), "pfctl -sr").expect_err(failure).to_string();
+        assert!(err.contains("pfctl -sr") && err.contains(failure), "got {err}");
+    }
 }
 
 // engage_pf_action (idempotent-enable decision) =======================================================================
@@ -1551,8 +1574,7 @@ fn release_all_unlabelled(
     standing: StateFile<lockdown_state::LockdownPfState>,
     ops: &mut dyn PfOps,
 ) -> SweepOutcome {
-    let presence = fold_presence(Some(false), &standing);
-    release_all_with(transient, presence, standing, ops)
+    release_all_with(transient, fold_presence(Some(false), standing), ops)
 }
 
 #[skuld::test(labels = [GLOBAL_NET_STATE])]
@@ -1723,9 +1745,7 @@ fn release_all_touches_nothing_when_both_state_files_are_absent() {
     assert!(result.is_ok());
 }
 
-/// What the escape owes its caller for each answer pf gives about Hole's label, with and without a record: the calls it
-/// makes, the answer Unblock and the other callers get, and whether the session's own guard still retries its delete
-/// (its stamp is current until a sweep released the cover).
+/// `guard_retries`: the session guard's stamp stays current until a sweep releases the cover.
 #[skuld::test(labels = [GLOBAL_NET_STATE])]
 fn release_all_lifts_a_labelled_cover_whatever_became_of_its_record() {
     struct Case {
@@ -1782,13 +1802,11 @@ fn release_all_lifts_a_labelled_cover_whatever_became_of_its_record() {
         let tmp = tempfile::tempdir().unwrap();
         let lock = CoverLock::acquire(tmp.path());
         let guard = lock.stamp_install(CoverKind::Lockdown);
-        let record = (case.record)();
-        let presence = fold_presence(case.pf_label, &record);
+        let evidence = fold_presence(case.pf_label, (case.record)());
         let mut ops = RecordingPfOps::default();
 
-        let result = super::super::sweep_with_witness(&lock, |_| {
-            release_all_with(StateFile::Absent, presence, record, &mut ops)
-        });
+        let result =
+            super::super::sweep_with_witness(&lock, |_| release_all_with(StateFile::Absent, evidence, &mut ops));
 
         let got = (ops.log.as_slice(), result.is_ok(), guard.is_current());
         let expected = (case.calls, case.ok, case.guard_retries);
@@ -1810,7 +1828,11 @@ fn release_all_reports_a_labelled_cover_it_could_not_lift() {
         fail_reload_default: true,
         ..Default::default()
     };
-    let outcome = release_all_with(StateFile::Absent, CoverPresence::Live, StateFile::Absent, &mut ops);
+    let outcome = release_all_with(
+        StateFile::Absent,
+        fold_presence(Some(true), StateFile::Absent),
+        &mut ops,
+    );
     assert_eq!(outcome.released(), [CoverKind::Transient]);
     assert!(outcome.into_result().is_err(), "{:?}", ops.log);
 }
@@ -2009,11 +2031,8 @@ fn presence_fold_is_closed_over_the_probe_and_the_state_file() {
         (None, unreadable(), CoverPresence::Recorded),
     ];
     for (label, file, expected) in cases {
-        assert_eq!(
-            fold_presence(label, &file),
-            expected,
-            "pf_label={label:?} file={file:?} must fold to {expected:?}"
-        );
+        let evidence = fold_presence(label, file);
+        assert_eq!(evidence.presence(), expected, "pf_label={label:?}, {evidence:?}");
     }
 }
 
@@ -2029,7 +2048,7 @@ fn file_only_presence_never_reports_live() {
         unreadable(),
     ] {
         assert_ne!(
-            fold_presence(None, &file),
+            fold_presence(None, file).presence(),
             CoverPresence::Live,
             "a file-only answer must never claim the OS confirmed a cover"
         );
@@ -2113,11 +2132,32 @@ fn pf_label_answer_maps_a_failed_pfctl_to_none() {
     assert_eq!(pf_label_answer(Ok(clean)), Some(false));
 }
 
+/// A listing that broke off proves only what it shows: a label in it is loaded, and a label missing from it may be
+/// loaded all the same.
+#[skuld::test]
+fn pf_label_answer_reads_a_failed_read_as_no_answer_unless_the_label_was_seen() {
+    let ours = format!("{LOCKDOWN_PF_LABEL} 0 0 0 0 0 0 0 0\n");
+    let failed = format!("{ALTQ_LINES}pfctl: DIOCGETRULE: Resource busy\n");
+    for (what, stdout, stderr, expected) in [
+        ("the read failed, no label", "", failed.as_str(), None),
+        (
+            "the read failed after our label",
+            ours.as_str(),
+            failed.as_str(),
+            Some(true),
+        ),
+        ("a healthy read, no label", "", ALTQ_LINES, Some(false)),
+        ("a healthy read, our label", ours.as_str(), ALTQ_LINES, Some(true)),
+    ] {
+        assert_eq!(pf_label_answer(Ok(exit_output(0, stdout, stderr))), expected, "{what}");
+    }
+}
+
 /// Both ways pf can fail to answer must be DISCLOSED, and disclosed apart.
 ///
 /// `None` is the right semantic answer, but in a log it is indistinguishable
 /// from a `pfctl` that ran and found nothing. This feeds
-/// `lockdown_presence_and_state` and from there `disengage_lockdown_with`'s
+/// `standing_evidence` and from there `disengage_lockdown_with`'s
 /// presence-based dispatch, so without a line here an operator debugging a
 /// stuck disengage has no trace that pf was never asked — while every other
 /// `pfctl` call site in this module warns where it fails.
@@ -2177,8 +2217,8 @@ fn pf_label_answer_warns_which_way_pfctl_failed_to_answer() {
 
 #[skuld::test]
 fn self_capture_persists_no_baseline_but_keeps_the_nat_rules() {
-    // Presence Live at capture time means the ruleset `pfctl -sr` would return
-    // is OUR OWN cover, so there is no host baseline to record. The NAT rules
+    // Our label in what `pfctl -sr` returned means it is OUR OWN cover, so
+    // there is no host baseline to record. The NAT rules
     // are a different matter: they are the host's own translation rules, fed
     // verbatim into the ruleset engage loads, so zeroing them would flush a
     // live host NAT (Internet Sharing, a VM bridge) the moment the cover
@@ -2190,7 +2230,6 @@ fn self_capture_persists_no_baseline_but_keeps_the_nat_rules() {
         "tok",
         &lock,
         None,
-        CoverPresence::Live,
         "block drop out quick all label \"hole-lockdown\"\n".into(),
         nat.into(),
     )
@@ -2220,7 +2259,7 @@ fn a_measured_clean_host_captures_its_baseline() {
     let lock = CoverLock::acquire(tmp.path());
     let main = "scrub-anchor \"com.apple/*\" all fragment reassemble\n";
     let nat = "nat-anchor \"com.apple/*\" all\n";
-    persist_baseline("tok", &lock, None, CoverPresence::Absent, main.into(), nat.into()).unwrap();
+    persist_baseline("tok", &lock, None, main.into(), nat.into()).unwrap();
 
     let st = persisted(tmp.path());
     assert!(st.main_snapshot_captured);

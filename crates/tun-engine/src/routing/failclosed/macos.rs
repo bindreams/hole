@@ -75,6 +75,7 @@ use util::system_tool::SystemTool;
 use super::failclosed_state as state;
 use super::lockdown_pf_state as lockdown_state;
 use super::pf_record::{self, Cleared};
+use super::standing_evidence::{fold_presence, StandingEvidence};
 use super::Clearance;
 use super::StateFile;
 use super::SweepOutcome;
@@ -228,34 +229,36 @@ pub fn labels_listing_carries_our_label(labels_output: &str) -> bool {
         .any(|l| l.split_whitespace().next() == Some(LOCKDOWN_PF_LABEL))
 }
 
+/// Whether a `pfctl -sr` listing carries our label: the rules it lists are then Hole's own standing cover and not the
+/// host's.
+pub(crate) fn ruleset_carries_our_label(rules: &str) -> bool {
+    rules.contains(&format!("label \"{LOCKDOWN_PF_LABEL}\""))
+}
+
 /// Fold a `pfctl -s labels` invocation into pf's answer about our label:
 /// `Some(true)` it is loaded, `Some(false)` it is not, `None` pf could not be
-/// asked (spawn failure or a non-success exit).
+/// asked (whatever [`pfctl_stdout`] calls a failure).
 ///
-/// `None`, not `Some(false)`, is what keeps the two-source design honest: a `pfctl` that could not run is no evidence
-/// the cover is gone. Each failure warns, apart, so a log shows that pf was never asked.
+/// `None`, not `Some(false)`, is what keeps the two-source design honest: a listing that failed or broke off is no
+/// evidence the cover is gone. A label it did print is loaded, whatever failed after it.
 pub(crate) fn pf_label_answer(out: Result<std::process::Output, RoutingError>) -> Option<bool> {
-    let out = match out {
-        Ok(out) => out,
+    let seen = out.as_ref().is_ok_and(|out| {
+        out.status.success() && labels_listing_carries_our_label(&String::from_utf8_lossy(&out.stdout))
+    });
+    if seen {
+        return Some(true);
+    }
+    match pfctl_stdout(out, "pfctl -s labels") {
+        Ok(_) => Some(false),
         Err(e) => {
             tracing::warn!(
                 error = &e as &dyn std::error::Error,
-                "`pfctl -s labels` could not be run, so pf's own answer about the lockdown cover \
+                "`pfctl -s labels` gave no answer, so pf's own word about the lockdown cover \
                  is unavailable and presence falls back to the state file alone"
             );
-            return None;
+            None
         }
-    };
-    if !out.status.success() {
-        tracing::warn!(
-            status = ?out.status,
-            stderr = %String::from_utf8_lossy(&out.stderr).trim(),
-            "`pfctl -s labels` ran but exited non-zero, so pf's own answer about the lockdown \
-             cover is unavailable and presence falls back to the state file alone"
-        );
-        return None;
     }
-    Some(labels_listing_carries_our_label(&String::from_utf8_lossy(&out.stdout)))
 }
 
 /// Build the ruleset that restores the host's pre-lockdown policy on Sweep,
@@ -657,37 +660,33 @@ fn recover_cover_with(
 /// error path (drop the pf refcount) without leaking the `-E` enable.
 ///
 /// It runs before `engage_lockdown` loads anything: once our own labelled ruleset is loaded, `pfctl -sr` no longer sees
-/// the host's policy, so a mutation ahead of this capture destroys the only copy of the baseline. The presence probe
-/// leads because if our own cover is already loaded, `pfctl -sr` would return our block-all as the host's policy; it
-/// asks [`lockdown_cover_presence`] and does not parse rule text.
+/// the host's policy, so a mutation ahead of this capture destroys the only copy of the baseline.
 fn capture_and_persist(
     token: &str,
     lock: &CoverLock,
     owner: Option<(u32, u32)>,
 ) -> Result<(String, Option<String>), RoutingError> {
-    let presence = lockdown_cover_presence(lock.state_dir());
     let main_snapshot = pfctl_stdout(pfctl(&["-sr"], None, FatalPhase::CoverEngage), "pfctl -sr")?;
     let nat_snapshot = pfctl_stdout(pfctl(&["-sn"], None, FatalPhase::CoverEngage), "pfctl -sn")?;
-    persist_baseline(token, lock, owner, presence, main_snapshot, nat_snapshot)
+    persist_baseline(token, lock, owner, main_snapshot, nat_snapshot)
 }
 
 /// Persist the engage-time baseline. Pure over its inputs, so the self-capture guard is table-tested without pf.
 /// Returns the nat snapshot for the engage ruleset and the token the replaced record named, if any
 /// ([`drop_displaced`]).
 ///
-/// When `presence` is [`CoverPresence::Live`](crate::routing::CoverPresence::Live) it persists `main_snapshot` empty
-/// with `main_snapshot_captured: false`, and warns. The nat snapshot is persisted and returned exactly as `pfctl -sn`
-/// gave it: those are the host's translation rules, carried into the engage ruleset, so zeroing them would flush live
-/// host NAT with nothing on disk to restore from.
+/// When `main_snapshot` itself carries our label ([`ruleset_carries_our_label`]) it is Hole's own cover and not the
+/// host's policy: it is persisted empty with `main_snapshot_captured: false`, with a warning. The nat snapshot is
+/// persisted and returned exactly as `pfctl -sn` gave it: those are the host's translation rules, carried into the
+/// engage ruleset, so zeroing them would flush live host NAT with nothing on disk to restore from.
 fn persist_baseline(
     token: &str,
     lock: &CoverLock,
     owner: Option<(u32, u32)>,
-    presence: crate::routing::CoverPresence,
     main_snapshot: String,
     nat_snapshot: String,
 ) -> Result<(String, Option<String>), RoutingError> {
-    let captured = presence != crate::routing::CoverPresence::Live;
+    let captured = !ruleset_carries_our_label(&main_snapshot);
     if !captured {
         tracing::warn!(
             "a lockdown cover is already loaded, so there is no pre-lockdown host ruleset to capture; \
@@ -805,8 +804,7 @@ pub fn engage_lockdown(
 
 /// Fail-loud disengage of the standing cover: restore the host ([`restore_standing`]: the captured snapshot, else
 /// `/etc/pf.conf`), clear the record, drop our pf refcount ([`release`]). `bridge unlock`, the startup sweep when the
-/// intent is off, the standing guard's `Drop` and the back-out of a failed engage come here; `release_all` shares the
-/// sequencing ([`disengage_lockdown_with`]).
+/// intent is off, the standing guard's `Drop` and the back-out of a failed engage come here.
 ///
 /// Gates on [`lockdown_cover_presence`] (pf's own answer folded with the state file), not on the file alone: pf's label
 /// can outlive a lost or corrupted file. Only a presence of
@@ -821,23 +819,16 @@ pub fn engage_lockdown(
 /// The clearance is always [`Clearance::proven`], for the reason [`release_all`] gives: pf has no boot-time analogue,
 /// so every macOS cover key is [`super::KeyLifetime::Persistent`].
 pub(super) fn disengage_lockdown(lock: &CoverLock, _witness: super::ArmingWitness) -> SweepOutcome {
-    // Presence and the state file come from one read ([`lockdown_presence_and_state`]), and the file is passed on as a
-    // `StateFile` so a salvaged `pf_token` from an `Unusable` record still reaches `pfctl -X`.
-    let (presence, file) = lockdown_presence_and_state(lock.state_dir());
-    let error = disengage_lockdown_with(presence, file, &mut RealPfOps { lock }).err();
+    let error = disengage_lockdown_with(standing_evidence(lock.state_dir()), &mut RealPfOps { lock }).err();
     SweepOutcome::per_kind(Clearance::proven(), [(CoverKind::Lockdown, error)])
 }
 
-/// The one release of the standing cover, for `disengage_lockdown` and `release_all`, with presence and the [`PfOps`]
-/// seam injected so the gate (and the "nothing to restore from" fallback) is table-tested without shelling out to
-/// `pfctl`.
-fn disengage_lockdown_with(
-    presence: crate::routing::CoverPresence,
-    st: StateFile<lockdown_state::LockdownPfState>,
-    ops: &mut dyn PfOps,
-) -> Result<(), RoutingError> {
+/// The one release of the standing cover, for `disengage_lockdown` and `release_all`, with the evidence and the
+/// [`PfOps`] seam injected so the gate (and the "nothing to restore from" fallback) is table-tested without shelling
+/// out to `pfctl`.
+fn disengage_lockdown_with(evidence: StandingEvidence, ops: &mut dyn PfOps) -> Result<(), RoutingError> {
     use crate::routing::CoverPresence;
-    match presence {
+    match evidence.presence() {
         // Both sources agree there is nothing — no pfctl spawned.
         CoverPresence::Absent => return Ok(()),
         // Neither source could confirm anything: claiming success would be a false `Ok`. Refuse, and name the manual
@@ -852,57 +843,27 @@ fn disengage_lockdown_with(
         CoverPresence::Live | CoverPresence::Recorded => {}
     }
 
-    let restored = restore_standing(&st, ops);
+    let record = evidence.record();
+    let restored = restore_standing(record, ops);
 
     // After a good restore, drops the token the record names (an unusable record's included) once the record no
     // longer names it.
-    release(ops, CoverKind::Lockdown, st.release_token(), restored)
-}
-
-/// Fold the two independent presence sources into one answer. `pf_label` is
-/// what pf said (`Some(true)`: our own rule label is loaded; `Some(false)`: it
-/// is not; `None`: pf could not be asked); `file` is Hole's own
-/// `bridge-lockdown-pf.json`.
-///
-/// pf's own confirmation wins outright. Failing that, a state file — readable
-/// or not — is Hole's unreconciled record that a cover was engaged and never
-/// confirmed released, which is [`CoverPresence::Recorded`](crate::routing::CoverPresence::Recorded). Only a pf that
-/// answered "no" with nothing on disk contradicting it is `Absent`; a pf that
-/// could not answer at all, with no file either, is `Unreachable`.
-pub(crate) fn fold_presence(
-    pf_label: Option<bool>,
-    file: &super::StateFile<lockdown_state::LockdownPfState>,
-) -> crate::routing::CoverPresence {
-    use crate::routing::CoverPresence;
-    match (pf_label, file) {
-        (Some(true), _) => CoverPresence::Live,
-        (_, StateFile::Present(_)) => CoverPresence::Recorded,
-        (_, StateFile::Unusable { .. }) => CoverPresence::Recorded,
-        (_, StateFile::Unreadable) => CoverPresence::Recorded,
-        (Some(false), StateFile::Absent) => CoverPresence::Absent,
-        (None, StateFile::Absent) => CoverPresence::Unreachable,
-    }
+    release(ops, CoverKind::Lockdown, record.release_token(), restored)
 }
 
 /// Whether a standing lockdown cover is present, per pf and per Hole's own
 /// state file. The pf half asks `pfctl -s labels` for [`LOCKDOWN_PF_LABEL`],
 /// which is the only evidence here independent of `state_dir`.
 pub fn lockdown_cover_presence(state_dir: &Path) -> crate::routing::CoverPresence {
-    lockdown_presence_and_state(state_dir).0
+    standing_evidence(state_dir).presence()
 }
 
-/// [`lockdown_cover_presence`] and the record it was folded from, in one read, so the gate and the token cannot come
-/// from two reads of the same file: a `Recorded` presence paired with a record that vanished in between would skip
-/// `pfctl -X` for a cover it just confirmed.
-fn lockdown_presence_and_state(
-    state_dir: &Path,
-) -> (
-    crate::routing::CoverPresence,
-    StateFile<lockdown_state::LockdownPfState>,
-) {
+/// The evidence of a standing cover, with the record read once: the gate and the token cannot come from two reads of the
+/// same file, where a `Recorded` presence paired with a record that vanished in between would skip `pfctl -X` for a
+/// cover it just confirmed.
+fn standing_evidence(state_dir: &Path) -> StandingEvidence {
     let pf_label = pf_label_answer(pfctl(&["-s", "labels"], None, BestEffortPhase::RecoverCover));
-    let file = pf_record::read::<lockdown_state::LockdownPfState>(state_dir);
-    (fold_presence(pf_label, &file), file)
+    fold_presence(pf_label, pf_record::read::<lockdown_state::LockdownPfState>(state_dir))
 }
 
 /// Best-effort wrapper for the standing guard's `Drop` (user-stop) and the engage's back-out: disengage and log.
@@ -1012,8 +973,7 @@ fn release(
     refused(cleared)
 }
 
-/// The standing cover's restore: its captured snapshot, else `/etc/pf.conf`. Every release of the standing cover
-/// goes through it, by way of [`disengage_lockdown_with`].
+/// The standing cover's restore: its captured snapshot, else `/etc/pf.conf`.
 ///
 /// [`StateFile::restore_choice`] chooses: only a record with a captured baseline has a snapshot to load, and every
 /// other record reloads `/etc/pf.conf` (loading an empty snapshot would leave a pass-all host; see
@@ -1057,14 +1017,12 @@ fn restore_standing(
 /// failure decides only its own cover's release, which is restore, then clear the record, then drop the token if the
 /// clear took the record ([`release`]).
 ///
-/// The standing block is [`disengage_lockdown_with`]: a record that is gone does not hide a cover whose label pf still
-/// carries, and a pf that could not be asked, with no record either, is an error. `presence` is measured before block 1,
-/// so a transient restore that already lifted a labelled cover makes block 2 restore again, which changes nothing. The
-/// transient ruleset carries no label, so that cover is found by its record alone.
+/// The standing block is [`disengage_lockdown_with`]. `standing` is measured before block 1, so a transient restore that
+/// already lifted a labelled cover makes block 2 restore again, which changes nothing. The transient ruleset carries no
+/// label, so that cover is found by its record alone.
 pub(crate) fn release_all_with(
     transient: StateFile<state::FailClosedState>,
-    presence: crate::routing::CoverPresence,
-    standing: StateFile<lockdown_state::LockdownPfState>,
+    standing: StandingEvidence,
     ops: &mut dyn PfOps,
 ) -> SweepOutcome {
     // The transient cover's release after its restore.
@@ -1092,7 +1050,7 @@ pub(crate) fn release_all_with(
     };
 
     // Block 2, standing cover.
-    let standing_err = disengage_lockdown_with(presence, standing, ops).err();
+    let standing_err = disengage_lockdown_with(standing, ops).err();
 
     SweepOutcome::per_kind(
         Clearance::proven(),
@@ -1195,23 +1153,42 @@ impl CoverRulesetOps for RealCoverRulesetOps {
     }
 }
 
-/// A `pfctl` output's stdout on success, or `Err` naming `what` and stderr on a non-zero exit. Every read of a snapshot
-/// or status line goes through this: a failed run read as an empty answer would persist an empty snapshot that later
-/// loads as the "restore", discarding the host's real pf policy.
+/// A `pfctl` output's stdout when the whole listing was read, or `Err` naming `what` and stderr. Every read of a
+/// snapshot, label or status line goes through this: a failed run read as an empty answer would persist an empty
+/// snapshot that later loads as the "restore", discarding the host's real pf policy.
+///
+/// `pfctl` exits 0 when reading the rules failed, with an empty or cut-off listing, and names the failed `DIOCGET...`
+/// ioctl on stderr. A stderr that is merely not empty proves nothing: every run prints two lines about ALTQ there.
 fn pfctl_stdout(out: Result<std::process::Output, RoutingError>, what: &str) -> Result<String, RoutingError> {
-    let out = out?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-    } else {
-        Err(RoutingError::RouteSetup(format!(
-            "{what} failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )))
+    let out = pfctl_success(out, what)?;
+    if String::from_utf8_lossy(&out.stderr).contains("DIOCGET") {
+        return Err(pfctl_failure(&out, what));
     }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// A `pfctl` run that changes pf, judged by its exit status alone: it prints no listing that could be cut off.
 fn pfctl_status(out: Result<std::process::Output, RoutingError>, what: &str) -> Result<(), RoutingError> {
-    pfctl_stdout(out, what).map(|_| ())
+    pfctl_success(out, what).map(|_| ())
+}
+
+fn pfctl_success(
+    out: Result<std::process::Output, RoutingError>,
+    what: &str,
+) -> Result<std::process::Output, RoutingError> {
+    let out = out?;
+    if !out.status.success() {
+        return Err(pfctl_failure(&out, what));
+    }
+    Ok(out)
+}
+
+fn pfctl_failure(out: &std::process::Output, what: &str) -> RoutingError {
+    RoutingError::RouteSetup(format!(
+        "{what} failed ({}): {}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr).trim()
+    ))
 }
 
 impl PfOps for RealPfOps<'_> {
@@ -1244,16 +1221,15 @@ impl PfOps for RealPfOps<'_> {
     }
 }
 
-/// Clear every fail-closed cover macOS can install. See `failclosed::release_all` for the contract; this reads both
-/// records and pf's answer about the standing cover's label, and delegates the sequencing to [`release_all_with`].
+/// Clear every fail-closed cover macOS can install. See `failclosed::release_all` for the contract.
 ///
 /// The clearance is always [`Clearance::proven`]: pf has no boot-time analogue, so there is nothing a release can leave
 /// unproven. macOS's `Ok` over a host a transient cover still blocks (promise 1, its record gone) is a different
 /// residual and is not what the clearance tracks.
 pub(super) fn release_all(lock: &CoverLock, _witness: super::ArmingWitness) -> SweepOutcome {
     let transient = pf_record::read::<state::FailClosedState>(lock.state_dir());
-    let (presence, standing) = lockdown_presence_and_state(lock.state_dir());
-    release_all_with(transient, presence, standing, &mut RealPfOps { lock })
+    let standing = standing_evidence(lock.state_dir());
+    release_all_with(transient, standing, &mut RealPfOps { lock })
 }
 
 #[cfg(test)]

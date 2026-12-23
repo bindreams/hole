@@ -20,9 +20,10 @@ The cover decision reads two things. The **intent** comes from `bridge-lockdown.
 
 - **Windows** asks `FwpmFilterGetByKey0` about every lockdown filter GUID. `Live` means *at least one* is found, because a
   sweep that was interrupted midway leaves a partial cover, and probing a single filter would call it `Absent` for ever.
-- **macOS** reads the rule label `hole-lockdown` back out of `pfctl -s labels`. When the label is not seen, whether pf
-  said no or could not be asked, a record `bridge-lockdown-pf.json` makes the answer `Recorded`. That is the ordinary
-  state after a reboot, with pf off, the label gone and the record kept.
+- **macOS** reads the rule label `hole-lockdown` back out of `pfctl -s labels`. A listing that failed or broke off
+  counts as "could not be asked", unless the label is in it. When the label is not seen, whether pf said no or could not
+  be asked, a record `bridge-lockdown-pf.json` makes the answer `Recorded`. That is the ordinary state after a reboot,
+  with pf off, the label gone and the record kept.
 
 The cover's records, all in the bridge's state directory:
 
@@ -141,15 +142,15 @@ the unconditional cover release (`release_all_covers` and the free `release_all`
 - **A second bridge on the same machine can lift the first one's block.** Another elevated bridge with its own state
   directory, such as a dev bridge beside an installed Hole, shares the cover with the first one: Windows uses
   compile-time filter GUIDs, macOS uses one pf ruleset, and the presence probe answers "is *a* Hole cover present",
-  never "is it mine". So on both platforms, where [Transitions](kill-switch.md#transitions) has the second bridge
-  release a cover, it releases the first one's. It does so, for example, when it starts with its target `Off`, which a
-  new state directory has (T16), when it is disconnected while its session runs, whatever its own Lockdown setting (T7),
-  and when its proxy or plugin dies (T9). A lifted block stays lifted until the first bridge connects again with Lockdown
-  on: disconnect it, then connect. On Windows its tray reads `Lockdown: On (warning: not engaged)`. On macOS its tray
-  still reads `Lockdown: On`, because the first bridge's own record makes the presence `Recorded`. A connect in the
-  second bridge that installs a cover (T1) replaces the first one's permits, which leaves the first one's tunnel without
-  traffic. Telling the covers apart needs a per-install cover identity
-  ([#878](https://github.com/bindreams/hole/issues/878)).
+  never "is it mine". It lifts it, for example, when it starts with its target `Off`, which a new state directory has
+  (T16 in [Transitions](kill-switch.md#transitions)), when it starts with Lockdown off (T15), when it is disconnected
+  while its session runs, whatever its own Lockdown setting (T7), and when its proxy or plugin dies (T9). A lifted block
+  stays lifted until the first bridge connects again with Lockdown on: disconnect it, then connect. On Windows its tray
+  reads `Lockdown: On (warning: not engaged)`. On macOS its tray still reads `Lockdown: On`, because the first bridge's
+  own record makes the presence `Recorded`. A connect in the second bridge that installs a cover (T1) replaces the first
+  one's permits, which leaves the first one's tunnel without traffic. Telling the covers apart needs a per-install cover
+  identity ([#878](https://github.com/bindreams/hole/issues/878)); not letting two bridges run at once is
+  [#939](https://github.com/bindreams/hole/issues/939).
 - **`Unset` over `Unreachable` adopts nothing.** The routes in are the Base Filtering Engine not running or an RPC
   failure. Unblock is still offered, because `Unreachable` counts as present. What is left unset is the claim: the
   Lockdown checkbox reads unchecked and `standing_cover_expected` answers no, so a connect before the next start installs

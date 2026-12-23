@@ -331,6 +331,32 @@ fn a_persisted_off_target_starts_nothing() {
     });
 }
 
+/// The state folder was wiped under a live block, so only the operating system still shows it. A bridge that starts over
+/// the empty folder, with nothing asking for a connection, opens the host.
+#[skuld::test]
+fn a_start_over_an_empty_state_folder_releases_a_live_cover() {
+    rt().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let routing = MockRouting::new(dir.path().to_path_buf());
+        let state = routing.state();
+        *state.cover_presence.lock().unwrap() = CoverPresence::Live;
+        let proxy = Arc::new(Mutex::new(ProxyManager::new(MockProxy::new(), routing)));
+
+        let recovered =
+            tun_engine::routing::decide_cover_recovery(lockdown_state::load_intent(dir.path()), CoverPresence::Live);
+        crate::route_recovery::record_recovery_outcome(Ok(recovered), &proxy).await;
+        reconcile_once(&proxy, &never_cancelled()).await;
+
+        let pm = proxy.lock().await;
+        assert_eq!(state.release_all_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(pm.cover_presence(), CoverPresence::Absent, "the host must be open");
+        assert!(
+            !pm.standing_cover_expected(),
+            "the next connect must not bring the block back"
+        );
+    });
+}
+
 #[skuld::test]
 fn startup_recovery_runs_before_reconciliation() {
     rt().block_on(async {
@@ -969,6 +995,7 @@ fn cover_presence_is_never_compared_against_a_variant() {
         "crates/tun-engine/src/routing.rs",
         "crates/common/src/protocol.rs",
         "crates/tun-engine/src/routing/failclosed/macos.rs",
+        "crates/tun-engine/src/routing/failclosed/standing_evidence.rs",
         "crates/tun-engine/src/routing/failclosed/windows.rs",
     ];
     let mut offenders: Vec<String> = Vec::new();

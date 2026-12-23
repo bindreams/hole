@@ -519,7 +519,7 @@ fn other_account_state_dirs() -> Vec<PathBuf> {
 /// `peers` are the other state dirs a bridge could be alive in; a lock held in
 /// any of them refuses the release just as the service's own does. Every peer is
 /// locked, including one whose dir does not exist yet: the exclusion IS this
-/// function, and `release_all` finds covers machine-wide, so a bridge
+/// function, and `release_all` finds the standing cover machine-wide, so a bridge
 /// starting under that account mid-release would engage a cover, record the
 /// posture, lose the filters to this sweep, and skip re-engagement on its next
 /// covered start.

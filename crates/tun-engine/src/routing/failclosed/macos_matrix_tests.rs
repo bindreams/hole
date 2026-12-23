@@ -3,11 +3,9 @@
 //! The cover lock makes two operations a sequence, so a cell is one order of two complete operations (a transient
 //! engage, `release_all`, `disengage_lockdown`), not an interleaving of their steps. The records are real files and
 //! every record step is the production one (`pf_record`); only pf is modelled: which tokens it holds, which ruleset is
-//! loaded, and whether `pfctl -X` works. The entry states are the ones a past run can leave behind: no record, a
-//! standing cover whose record is gone, a live record, an unusable one with and without a salvageable token, one that cannot be read, and a live one whose token pf
-//! no longer holds (a reboot, or a drop the record never saw). When `-X` fails, or a restore (`reload_default`,
-//! `load_ruleset` of a snapshot) fails, it fails for the first operation only: a failed drop or restore is the case the
-//! order matters for.
+//! loaded, and whether `pfctl -X` works. The entry states are the ones a past run can leave behind ([`Entry`]). When
+//! `-X` fails, or a restore (`reload_default`, `load_ruleset` of a snapshot) fails, it fails for the first operation
+//! only: a failed drop or restore is the case the order matters for.
 //!
 //! The standing engage is not a party. It shares `drop_displaced` and `pf_record` with the transient engage, which is a
 //! party, so an order "standing engage, then X" differs only in which record type it writes and which `pfctl` calls it
@@ -186,15 +184,13 @@ impl Party {
             Party::Release => {
                 let transient = pf_record::read::<state::FailClosedState>(dir);
                 let standing = pf_record::read::<lockdown_state::LockdownPfState>(dir);
-                let presence = fold_presence(Some(host.pf.rules == Rules::Standing), &standing);
-                release_all_with(transient, presence, standing, host)
-                    .into_result()
-                    .map(|_| ())
+                let evidence = fold_presence(Some(host.pf.rules == Rules::Standing), standing);
+                release_all_with(transient, evidence, host).into_result().map(|_| ())
             }
             Party::Disengage => {
                 let file = pf_record::read::<lockdown_state::LockdownPfState>(dir);
-                let presence = fold_presence(Some(host.pf.rules == Rules::Standing), &file);
-                disengage_lockdown_with(presence, file, host)
+                let evidence = fold_presence(Some(host.pf.rules == Rules::Standing), file);
+                disengage_lockdown_with(evidence, host)
             }
         }
     }
@@ -210,7 +206,8 @@ enum Entry {
     UnusableWithToken,
     UnusableWithoutToken,
     Unreadable,
-    /// A live record whose token pf does not hold: `-X` of it fails whatever else is true.
+    /// A live record whose token pf does not hold (a reboot, or a drop the record never saw): `-X` of it fails whatever
+    /// else is true.
     Stale,
 }
 

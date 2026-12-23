@@ -626,6 +626,7 @@ fn macos_release_all_clears_a_lockdown_cover_whose_record_is_gone() {
 
     let released = routing.release_all_covers(&routing.lock_covers());
     let after = super::lockdown_cover_presence(dir.path());
+    let egress = check_restored("the host must have egress again", &[NON_PERMITTED], dir.path());
 
     // The record names the pf enable token and is `ReleaseOnDrop`'s evidence if the release above did nothing: put it
     // back, so a second release drops the token whatever the first one did.
@@ -645,7 +646,9 @@ fn macos_release_all_clears_a_lockdown_cover_whose_record_is_gone() {
         crate::routing::CoverPresence::Absent,
         "the label must be gone after the release that had no record"
     );
-    assert_restored("the host must have egress again", &[NON_PERMITTED], dir.path());
+    if let Err(why) = egress {
+        panic!("{why}");
+    }
 }
 
 /// The automatic sweep's half of the same rule
