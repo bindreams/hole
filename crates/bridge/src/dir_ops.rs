@@ -14,11 +14,9 @@ use crate::unsafe_folders::{Cause, FolderAccess, UnsafeFolder, UnsafeFolders};
 
 mod access_list;
 
-/// The mode of a folder [`OwnedFile::open`] makes.
+/// The mode of a folder [`OwnedFile::open`] makes. It is made with it too, so no umask lets others change the folder
+/// before it is its owner's.
 const FOLDER_MODE: u32 = 0o755;
-/// What the folder is made with, so that it is closed to others until it is its owner's at [`FOLDER_MODE`], whatever
-/// the umask says.
-const MODE_WHILE_MADE: u32 = 0o700;
 
 /// The bytes of the file at `path`, read through a handle on its folder, and only if that folder's owner vouches for
 /// the file: a link at the name, or a second name of a file the owner did not make, is a [`util::dir::Refusal`].
@@ -159,18 +157,18 @@ fn look(path: &Path, owner: u32) -> io::Result<Judged> {
     })
 }
 
-/// Makes the folder at `path`, at [`MODE_WHILE_MADE`], in the folder above, which is there. `AlreadyExists` if the name
-/// is taken, by anything.
-fn make_closed(path: &Path) -> io::Result<Dir> {
+/// Makes the folder at `path`, at [`FOLDER_MODE`] less the umask, in the folder above, which is there. `AlreadyExists`
+/// if the name is taken, by anything.
+fn make_new(path: &Path) -> io::Result<Dir> {
     let (above, name) = split_file_path(path)?;
-    Dir::open(above, false, None)?.create_dir(name, MODE_WHILE_MADE)
+    Dir::open(above, false, None)?.create_dir(name, FOLDER_MODE)
 }
 
 /// Makes the missing folder at `path`, `owner`'s at [`FOLDER_MODE`], or says what is wrong with it. What has taken the
 /// name by now is judged as [`judge`] finds it and not changed.
 fn make(path: &Path, owner: (u32, u32)) -> Result<Dir, Vec<Cause>> {
     let made = loop {
-        match make_closed(path) {
+        match make_new(path) {
             Ok(made) => break made,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(vec![Cause::NotMade(e.into())]),

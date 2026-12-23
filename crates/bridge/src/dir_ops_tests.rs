@@ -446,9 +446,9 @@ fn each_folder_made_is_its_owners_alone_whatever_the_umask() {
         let library = Path::new(&library);
         write_in(&library.join("PrivilegedHelperTools")).unwrap();
         // As the folder is made, before it is given its owner and mode.
-        let closed = library.join("closed");
-        make_closed(&closed).unwrap();
-        assert_eq!(fs::metadata(&closed).unwrap().mode() & 0o7777, 0o700);
+        let new = library.join("new");
+        make_new(&new).unwrap();
+        assert_eq!(fs::metadata(&new).unwrap().mode() & 0o7777, 0o755);
         return;
     }
     let tmp = tempfile::tempdir().unwrap();

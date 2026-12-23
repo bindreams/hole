@@ -104,8 +104,8 @@ holds them, must be ones only root can change. They are the system's, so Hole ne
   (`Cause::hides_what_is_below`). Below one whose owner, mode or access list is wrong, the folders are looked at too.
 - **Nothing is made until every folder looked at has passed.** A missing folder is then made, `/Library` before the
   folders below it, root's at mode 0755, and judged like one that was there. After one with a cause, none is made.
-  It is made by `Dir::create_dir`, closed to others until it has its owner and mode. What has taken its name by then is
-  judged as it is and not changed.
+  It is made by `Dir::create_dir` at that mode, so no one else can change it before it is root's. What has taken its
+  name by then is judged as it is and not changed.
 - **Everything wrong in every folder looked at is reported at once**, each cause with its command or with what to do
   (`Cause::explain`). No remedy weakens a folder or deletes what is there.
 - **A reinstall checks the folders and reads the new binary before it stops the installed bridge**
