@@ -240,23 +240,28 @@ pub(crate) fn ruleset_carries_our_label(rules: &str) -> bool {
 /// asked (whatever [`pfctl_stdout`] calls a failure).
 ///
 /// `None`, not `Some(false)`, is what keeps the two-source design honest: a listing that failed or broke off is no
-/// evidence the cover is gone. A label it did print is loaded, whatever failed after it.
-pub(crate) fn pf_label_answer(out: Result<std::process::Output, RoutingError>) -> Option<bool> {
-    let seen = out.as_ref().is_ok_and(|out| {
-        out.status.success() && labels_listing_carries_our_label(&String::from_utf8_lossy(&out.stdout))
-    });
-    if seen {
-        return Some(true);
-    }
-    match pfctl_stdout(out, "pfctl -s labels") {
-        Ok(_) => Some(false),
-        Err(e) => {
-            tracing::warn!(
-                error = &e as &dyn std::error::Error,
-                "`pfctl -s labels` gave no answer, so pf's own word about the lockdown cover \
-                 is unavailable and presence falls back to the state file alone"
-            );
-            None
+/// evidence the cover is gone. A label it did print is loaded, whatever failed after it. A listing that another program's
+/// change cut off before our label is made again.
+pub(crate) fn pf_label_answer(mut list: impl FnMut() -> Result<std::process::Output, RoutingError>) -> Option<bool> {
+    loop {
+        let out = list();
+        let seen = out.as_ref().is_ok_and(|out| {
+            out.status.success() && labels_listing_carries_our_label(&String::from_utf8_lossy(&out.stdout))
+        });
+        if seen {
+            return Some(true);
+        }
+        match pfctl_stdout(out, "pfctl -s labels") {
+            Ok(_) => return Some(false),
+            Err(RoutingError::RulesChanged) => continue,
+            Err(e) => {
+                tracing::warn!(
+                    error = &e as &dyn std::error::Error,
+                    "`pfctl -s labels` gave no answer, so pf's own word about the lockdown cover \
+                     is unavailable and presence falls back to the state file alone"
+                );
+                return None;
+            }
         }
     }
 }
@@ -666,14 +671,8 @@ fn capture_and_persist(
     lock: &CoverLock,
     owner: Option<(u32, u32)>,
 ) -> Result<(String, Option<String>), RoutingError> {
-    let main_snapshot = pfctl_stdout(
-        whole_listing(|| pfctl(&["-sr"], None, FatalPhase::CoverEngage)),
-        "pfctl -sr",
-    )?;
-    let nat_snapshot = pfctl_stdout(
-        whole_listing(|| pfctl(&["-sn"], None, FatalPhase::CoverEngage)),
-        "pfctl -sn",
-    )?;
+    let main_snapshot = pfctl_stdout(pfctl(&["-sr"], None, FatalPhase::CoverEngage), "pfctl -sr")?;
+    let nat_snapshot = pfctl_stdout(pfctl(&["-sn"], None, FatalPhase::CoverEngage), "pfctl -sn")?;
     persist_baseline(token, lock, owner, main_snapshot, nat_snapshot)
 }
 
@@ -868,9 +867,7 @@ pub fn lockdown_cover_presence(state_dir: &Path) -> crate::routing::CoverPresenc
 /// same file, where a `Recorded` presence paired with a record that vanished in between would skip `pfctl -X` for a
 /// cover it just confirmed.
 fn standing_evidence(state_dir: &Path) -> StandingEvidence {
-    let pf_label = pf_label_answer(whole_listing(|| {
-        pfctl(&["-s", "labels"], None, BestEffortPhase::RecoverCover)
-    }));
+    let pf_label = pf_label_answer(|| pfctl(&["-s", "labels"], None, BestEffortPhase::RecoverCover));
     fold_presence(pf_label, pf_record::read::<lockdown_state::LockdownPfState>(state_dir))
 }
 
@@ -1161,33 +1158,23 @@ impl CoverRulesetOps for RealCoverRulesetOps {
     }
 }
 
-/// Runs a listing again for as long as pf answers `EBUSY` to it: another program replaced the rules between two of the
-/// listing's reads, so what was printed is cut off and a new listing starts from the new rules.
-fn whole_listing(
-    mut run: impl FnMut() -> Result<std::process::Output, RoutingError>,
-) -> Result<std::process::Output, RoutingError> {
-    loop {
-        let out = run()?;
-        let stale = String::from_utf8_lossy(&out.stderr)
-            .lines()
-            .any(|l| l.contains("DIOCGET") && l.ends_with("Resource busy"));
-        if !stale {
-            return Ok(out);
-        }
-        tracing::debug!("the pf rules changed while pfctl listed them; listing them again");
-    }
-}
-
 /// A `pfctl` output's stdout when the whole listing was read, or `Err` naming `what` and stderr. Every read of a
 /// snapshot, label or status line goes through this: a failed run read as an empty answer would persist an empty
 /// snapshot that later loads as the "restore", discarding the host's real pf policy.
 ///
 /// `pfctl` exits 0 when reading the rules failed, with an empty or cut-off listing, and names the failed `DIOCGET...`
 /// ioctl on stderr. A stderr that is merely not empty proves nothing: every run prints two lines about ALTQ there.
+///
+/// `EBUSY` says that the rules were replaced between two of the listing's reads: [`RoutingError::RulesChanged`].
 fn pfctl_stdout(out: Result<std::process::Output, RoutingError>, what: &str) -> Result<String, RoutingError> {
     let out = pfctl_success(out, what)?;
-    if String::from_utf8_lossy(&out.stderr).contains("DIOCGET") {
-        return Err(pfctl_failure(&out, what));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if let Some(failure) = stderr.lines().find(|l| l.contains("DIOCGET")) {
+        return Err(if failure.ends_with("Resource busy") {
+            RoutingError::RulesChanged
+        } else {
+            pfctl_failure(&out, what)
+        });
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }

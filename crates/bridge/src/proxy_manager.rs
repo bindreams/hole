@@ -1867,7 +1867,18 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         // session's teardown releases the routes — the opposite of the transient
         // cover's fail-open.
         if standing_cover_expected {
-            session.hold_standing_cover(install_standing_cover(routing, server_ip, &tun_identity, &app_ids)?);
+            // Another program that changes the firewall rules at this moment costs another try. Each try takes the
+            // cover lock afresh, so an Unblock does not wait for the last one.
+            let cover = loop {
+                match install_standing_cover(routing, server_ip, &tun_identity, &app_ids) {
+                    Err(tun_engine::RoutingError::RulesChanged) if cancel.is_cancelled() => {
+                        return Err(ProxyError::Cancelled)
+                    }
+                    Err(tun_engine::RoutingError::RulesChanged) => tokio::task::yield_now().await,
+                    done => break done?,
+                }
+            };
+            session.hold_standing_cover(cover);
         }
 
         // Phase 7: confine DNS egress to hole-tun and advertise the
@@ -2203,7 +2214,7 @@ fn install_standing_cover<R: Routing>(
     server_ip: IpAddr,
     tun: &tun_engine::TunIdentity,
     app_ids: &[std::path::PathBuf],
-) -> Result<Option<R::Cover>, ProxyError> {
+) -> Result<Option<R::Cover>, tun_engine::RoutingError> {
     let lock = routing.lock_covers();
     if matches!(lockdown_state::load_intent(lock.state_dir()), Intent::Off) {
         return Ok(None);

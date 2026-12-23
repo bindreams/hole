@@ -21,6 +21,10 @@ pub enum RoutingError {
     /// the log, not a toast; use [`RoutingError::redacted`] for a toast.
     #[error("{}", state_unreadable(&path.display()))]
     StateUnreadable { path: PathBuf },
+    /// macOS: another program replaced the pf rules while Hole read them. The same call may succeed when it is made
+    /// again; the caller that can be cancelled is the one that repeats it.
+    #[error("another program changed the firewall rules while Hole read them")]
+    RulesChanged,
 }
 
 fn state_unreadable(record: &dyn std::fmt::Display) -> String {
@@ -38,6 +42,7 @@ impl RoutingError {
         match self {
             RoutingError::Gateway(_) => self.to_string(),
             RoutingError::RouteSetup(_) => self.to_string(),
+            RoutingError::RulesChanged => self.to_string(),
             RoutingError::StateUnreadable { .. } => state_unreadable(&crate::routing::state::STATE_FILE_NAME),
         }
     }

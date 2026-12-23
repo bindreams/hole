@@ -500,36 +500,20 @@ fn pfctl_stdout_errs_on_a_read_that_failed_with_exit_zero() {
 
     for failure in [
         "pfctl: DIOCGETRULES: Invalid argument",
-        "pfctl: DIOCGETRULE: Resource busy",
-        "pfctl: DIOCGETADDRS: Resource busy",
+        "pfctl: DIOCGETRULE: Device not configured",
     ] {
         let out = exit_output(0, listing, &format!("{ALTQ_LINES}{failure}\n"));
         let err = pfctl_stdout(Ok(out), "pfctl -sr").expect_err(failure).to_string();
         assert!(err.contains("pfctl -sr") && err.contains(failure), "got {err}");
     }
-}
-
-/// Another program replacing the rules during a listing cuts it off. That is no failure: the listing is made again until
-/// it is whole. Any other failed read is handed on after one run.
-#[skuld::test]
-fn a_listing_that_the_rules_changed_under_is_made_again() {
-    let busy = |ioctl: &str| exit_output(0, "cut off\n", &format!("{ALTQ_LINES}pfctl: {ioctl}: Resource busy\n"));
-    let mut runs = vec![
-        exit_output(0, "whole\n", ALTQ_LINES),
-        busy("DIOCGETADDRS"),
-        busy("DIOCGETRULE"),
-    ];
-    let out = whole_listing(|| Ok(runs.pop().expect("a whole listing is not made again")));
-    assert_eq!(pfctl_stdout(out, "pfctl -sr").unwrap(), "whole\n");
-    assert!(runs.is_empty());
-
-    let mut count = 0;
-    let out = whole_listing(|| {
-        count += 1;
-        Ok(exit_output(0, "", "pfctl: DIOCGETRULES: Invalid argument\n"))
-    });
-    assert!(pfctl_stdout(out, "pfctl -sr").is_err());
-    assert_eq!(count, 1);
+    for changed in [
+        "pfctl: DIOCGETRULE: Resource busy",
+        "pfctl: DIOCGETADDRS: Resource busy",
+    ] {
+        let out = exit_output(0, listing, &format!("{ALTQ_LINES}{changed}\n"));
+        let err = pfctl_stdout(Ok(out), "pfctl -sr").expect_err(changed);
+        assert!(matches!(err, RoutingError::RulesChanged), "got {err}");
+    }
 }
 
 // engage_pf_action (idempotent-enable decision) =======================================================================
@@ -2141,18 +2125,18 @@ fn pf_label_answer_maps_a_failed_pfctl_to_none() {
     // non-success exit to `Some(false)` would collapse the two-source design to
     // file-only and let a live cover read as absent.
     assert_eq!(
-        pf_label_answer(Err(RoutingError::RouteSetup("pfctl spawn failed".into()))),
+        pf_label_answer(|| Err(RoutingError::RouteSetup("pfctl spawn failed".into()))),
         None
     );
-    assert_eq!(pf_label_answer(output_with_status(1)), None, "a non-success exit");
+    assert_eq!(pf_label_answer(|| output_with_status(1)), None, "a non-success exit");
 
     let mut ok = output_with_status(0).unwrap();
     ok.stdout = format!("{LOCKDOWN_PF_LABEL} 0 0 0 0\n").into_bytes();
-    assert_eq!(pf_label_answer(Ok(ok)), Some(true));
+    assert_eq!(pf_label_answer(|| Ok(ok.clone())), Some(true));
 
     let mut clean = output_with_status(0).unwrap();
     clean.stdout = b"com.apple.something 0 0\n".to_vec();
-    assert_eq!(pf_label_answer(Ok(clean)), Some(false));
+    assert_eq!(pf_label_answer(|| Ok(clean.clone())), Some(false));
 }
 
 /// A listing that broke off proves only what it shows: a label in it is loaded, and a label missing from it may be
@@ -2160,7 +2144,8 @@ fn pf_label_answer_maps_a_failed_pfctl_to_none() {
 #[skuld::test]
 fn pf_label_answer_reads_a_failed_read_as_no_answer_unless_the_label_was_seen() {
     let ours = format!("{LOCKDOWN_PF_LABEL} 0 0 0 0 0 0 0 0\n");
-    let failed = format!("{ALTQ_LINES}pfctl: DIOCGETRULE: Resource busy\n");
+    let failed = format!("{ALTQ_LINES}pfctl: DIOCGETRULES: Invalid argument\n");
+    let changed = format!("{ALTQ_LINES}pfctl: DIOCGETRULE: Resource busy\n");
     for (what, stdout, stderr, expected) in [
         ("the read failed, no label", "", failed.as_str(), None),
         (
@@ -2169,11 +2154,30 @@ fn pf_label_answer_reads_a_failed_read_as_no_answer_unless_the_label_was_seen() 
             failed.as_str(),
             Some(true),
         ),
+        (
+            "the rules changed after our label",
+            ours.as_str(),
+            changed.as_str(),
+            Some(true),
+        ),
         ("a healthy read, no label", "", ALTQ_LINES, Some(false)),
         ("a healthy read, our label", ours.as_str(), ALTQ_LINES, Some(true)),
     ] {
-        assert_eq!(pf_label_answer(Ok(exit_output(0, stdout, stderr))), expected, "{what}");
+        let mut runs = 0;
+        let answer = pf_label_answer(|| {
+            runs += 1;
+            Ok(exit_output(0, stdout, stderr))
+        });
+        assert_eq!((answer, runs), (expected, 1), "{what}");
     }
+
+    let mut outputs = vec![exit_output(0, "", ALTQ_LINES), exit_output(0, "", &changed)];
+    let answer = pf_label_answer(|| Ok(outputs.pop().expect("a whole listing is not made again")));
+    assert_eq!(
+        (answer, outputs.len()),
+        (Some(false), 0),
+        "the rules changed before any label"
+    );
 }
 
 /// Both ways pf can fail to answer must be DISCLOSED, and disclosed apart.
@@ -2191,7 +2195,7 @@ fn pf_label_answer_reads_a_failed_read_as_no_answer_unless_the_label_was_seen() 
 fn pf_label_answer_warns_which_way_pfctl_failed_to_answer() {
     use tracing_subscriber::layer::{Layer, SubscriberExt};
 
-    let capture = |out: Result<std::process::Output, RoutingError>| {
+    let capture = |list: fn() -> Result<std::process::Output, RoutingError>| {
         let writer = garter::test_utils::WaitableWriter::new();
         let subscriber = tracing_subscriber::registry().with(
             tracing_subscriber::fmt::layer()
@@ -2202,7 +2206,7 @@ fn pf_label_answer_warns_which_way_pfctl_failed_to_answer() {
         {
             let _guard = garter::tracing_test::set_default_in_current_thread(subscriber);
             assert_eq!(
-                pf_label_answer(out),
+                pf_label_answer(list),
                 None,
                 "this test's premise: both inputs fold to the same None"
             );
@@ -2210,13 +2214,13 @@ fn pf_label_answer_warns_which_way_pfctl_failed_to_answer() {
         writer.snapshot()
     };
 
-    let spawned = capture(Err(RoutingError::RouteSetup("mock pfctl spawn failure".into())));
+    let spawned = capture(|| Err(RoutingError::RouteSetup("mock pfctl spawn failure".into())));
     assert!(
         spawned.contains("pfctl -s labels") && spawned.contains("mock pfctl spawn failure"),
         "a pfctl that never ran must be disclosed, carrying the error that stopped it: {spawned}"
     );
 
-    let exited = capture(output_with_status(1));
+    let exited = capture(|| output_with_status(1));
     assert!(
         exited.contains("pfctl -s labels"),
         "a pfctl that ran and exited non-zero must be disclosed too: {exited}"

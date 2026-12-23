@@ -212,6 +212,8 @@ pub(crate) struct MockRoutingState {
     pub(crate) lockdown_engage_calls: AtomicU32,
     lockdown_disengage_calls: AtomicU32,
     fail_lockdown: AtomicBool,
+    /// Each entry makes one `install_lockdown` answer `RulesChanged`, after cancelling the token if there is one.
+    changed_rules: std::sync::Mutex<Vec<Option<CancellationToken>>>,
     fail_cover: AtomicBool,
     /// Number of `release_all_covers` calls, so a test can assert the
     /// unconditional escape fired exactly once (or not at all).
@@ -289,6 +291,7 @@ impl Default for MockRoutingState {
             lockdown_engage_calls: AtomicU32::new(0),
             lockdown_disengage_calls: AtomicU32::new(0),
             fail_lockdown: AtomicBool::new(false),
+            changed_rules: std::sync::Mutex::new(Vec::new()),
             fail_cover: AtomicBool::new(false),
             release_all_calls: AtomicU32::new(0),
             fail_release: AtomicBool::new(false),
@@ -628,6 +631,12 @@ impl Routing for MockRouting {
         self.state.run_on_install();
         if self.state.fail_lockdown.load(Ordering::SeqCst) {
             return Err(RoutingError::RouteSetup("mock lockdown failure".into()));
+        }
+        if let Some(cancelled) = self.state.changed_rules.lock().unwrap().pop() {
+            if let Some(token) = cancelled {
+                token.cancel();
+            }
+            return Err(RoutingError::RulesChanged);
         }
         *self.state.last_lockdown_app_ids.lock().unwrap() = Some(app_ids.to_vec());
         *self.state.last_lockdown_tun_alias.lock().unwrap() = Some(tun.alias().to_owned());
@@ -2350,6 +2359,35 @@ fn lockdown_engage_failure_is_fatal_and_tears_down() {
         assert_eq!(st.lockdown_engage_calls.load(Ordering::SeqCst), 0);
         assert_eq!(st.lockdown_disengage_calls.load(Ordering::SeqCst), 0);
         assert!(pm.last_error().is_some());
+    });
+}
+
+/// Another program changing the firewall rules under the install costs another try, until it goes through or the start is
+/// cancelled.
+#[skuld::test]
+fn a_start_repeats_an_install_that_the_rules_changed_under() {
+    rt().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let routing = MockRouting::new(dir.path().to_path_buf());
+        let st = routing.state();
+        st.changed_rules.lock().unwrap().extend([None, None]);
+        let mut pm = new_manager_with_lockdown(MockProxy::new(), routing, true);
+
+        pm.start(&test_config()).await.unwrap();
+        assert!(st.changed_rules.lock().unwrap().is_empty());
+        assert_eq!(st.lockdown_engage_calls.load(Ordering::SeqCst), 1);
+        pm.stop().await.unwrap();
+
+        let token = CancellationToken::new();
+        // The last entry comes first; the other one is left for a try that must not happen.
+        st.changed_rules.lock().unwrap().extend([None, Some(token.clone())]);
+        let err = pm
+            .start_cancellable(&test_config(), Coverage::Uncovered, token)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ProxyError::Cancelled), "got {err:?}");
+        assert_eq!(st.changed_rules.lock().unwrap().len(), 1);
+        assert_eq!(st.lockdown_engage_calls.load(Ordering::SeqCst), 1);
     });
 }
 
