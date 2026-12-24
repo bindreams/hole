@@ -2,6 +2,7 @@ use super::*;
 use crate::proxy::{Proxy, ProxyError, RunningProxy, TrafficTotals};
 use crate::proxy_manager::ProxyManager;
 use crate::socket::LocalStream;
+use crate::test_support::socket_path::test_socket_path;
 use bytes::Bytes;
 use hole_common::config::ServerEntry;
 use hole_common::protocol::{DiagnosticsResponse, MetricsResponse, ProxyConfig};
@@ -62,6 +63,18 @@ struct MockProxy {
     fail_stop: Arc<AtomicBool>,
     /// `RunningProxy::is_alive` reports a dead session.
     crashed: Arc<AtomicBool>,
+    /// The next `start` panics.
+    panic_next_start: AtomicBool,
+    /// If Some, every `RunningProxy::stop` is held on it.
+    held_stop: Option<Arc<HeldStop>>,
+}
+
+/// An awaited `RunningProxy::stop`, held by the test. A dropped `MockRunning` touches none of it.
+#[derive(Default)]
+struct HeldStop {
+    entered: tokio::sync::Notify,
+    gate: tokio::sync::Notify,
+    finished: AtomicBool,
 }
 
 impl MockProxy {
@@ -76,6 +89,8 @@ impl MockProxy {
             fail_message: "mock failure".to_string(),
             fail_stop: Arc::new(AtomicBool::new(false)),
             crashed: Arc::new(AtomicBool::new(false)),
+            panic_next_start: AtomicBool::new(false),
+            held_stop: None,
         }
     }
 
@@ -130,6 +145,7 @@ impl Proxy for MockProxy {
         if let Some(gate) = self.start_gate.as_ref() {
             gate.notified().await;
         }
+        assert!(!self.panic_next_start.swap(false, Ordering::SeqCst), "a mock panic");
         let call_index = self.start_calls.fetch_add(1, Ordering::SeqCst);
         let fails_this_call =
             self.fail_start.load(Ordering::SeqCst) || self.fail_from_call.is_some_and(|n| call_index >= n);
@@ -149,6 +165,7 @@ impl Proxy for MockProxy {
             traffic: Arc::clone(&self.traffic),
             fail_stop: Arc::clone(&self.fail_stop),
             crashed: Arc::clone(&self.crashed),
+            held_stop: self.held_stop.clone(),
         })
     }
 }
@@ -158,6 +175,7 @@ struct MockRunning {
     traffic: Arc<MockTraffic>,
     fail_stop: Arc<AtomicBool>,
     crashed: Arc<AtomicBool>,
+    held_stop: Option<Arc<HeldStop>>,
 }
 
 impl RunningProxy for MockRunning {
@@ -167,6 +185,11 @@ impl RunningProxy for MockRunning {
     async fn stop(mut self) -> Result<(), ProxyError> {
         if let Some(h) = self.handle.take() {
             h.abort();
+        }
+        if let Some(held) = &self.held_stop {
+            held.entered.notify_one();
+            held.gate.notified().await;
+            held.finished.store(true, Ordering::SeqCst);
         }
         if self.fail_stop.load(Ordering::SeqCst) {
             return Err(ProxyError::Runtime(crate::test_support::io_error_hiding(
@@ -217,6 +240,8 @@ struct MockRouting {
     /// The state dir of the cover lock `release_all_covers` was handed: the Unblock releases under the lock of its
     /// own state dir.
     released_under: Arc<std::sync::Mutex<Option<PathBuf>>>,
+    /// Set once a standing cover this routing installed is gone: its guard was released, or dropped while armed.
+    standing_cover_gone: Arc<AtomicBool>,
 }
 
 impl MockRouting {
@@ -229,6 +254,7 @@ impl MockRouting {
             fail_release: Arc::new(AtomicBool::new(false)),
             cover_presence: std::sync::Mutex::new(tun_engine::routing::CoverPresence::Absent),
             released_under: Arc::new(std::sync::Mutex::new(None)),
+            standing_cover_gone: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -248,6 +274,7 @@ impl MockRouting {
             fail_release: Arc::new(AtomicBool::new(false)),
             cover_presence: std::sync::Mutex::new(tun_engine::routing::CoverPresence::Absent),
             released_under: Arc::new(std::sync::Mutex::new(None)),
+            standing_cover_gone: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -260,6 +287,7 @@ impl MockRouting {
             fail_release: Arc::new(AtomicBool::new(false)),
             cover_presence: std::sync::Mutex::new(tun_engine::routing::CoverPresence::Absent),
             released_under: Arc::new(std::sync::Mutex::new(None)),
+            standing_cover_gone: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -344,7 +372,7 @@ impl Routing for MockRouting {
         _server_ip: IpAddr,
         _resolver_ip: Option<IpAddr>,
     ) -> Result<MockCover, RoutingError> {
-        Ok(MockCover)
+        Ok(MockCover { gone: None })
     }
 
     fn install_lockdown(
@@ -354,7 +382,9 @@ impl Routing for MockRouting {
         _tun: &TunIdentity,
         _app_ids: &[PathBuf],
     ) -> Result<MockCover, RoutingError> {
-        Ok(MockCover)
+        Ok(MockCover {
+            gone: Some(Arc::clone(&self.standing_cover_gone)),
+        })
     }
 
     fn lock_covers(&self) -> tun_engine::routing::failclosed::CoverLock {
@@ -383,14 +413,23 @@ impl Routing for MockRouting {
     }
 }
 
-struct MockCover;
+struct MockCover {
+    /// [`MockRouting::standing_cover_gone`], until the guard is disarmed.
+    gone: Option<Arc<AtomicBool>>,
+}
 
 impl Drop for MockCover {
-    fn drop(&mut self) {}
+    fn drop(&mut self) {
+        if let Some(gone) = &self.gone {
+            gone.store(true, Ordering::SeqCst);
+        }
+    }
 }
 
 impl tun_engine::routing::CoverGuard for MockCover {
-    fn disarm(self) {}
+    fn disarm(mut self) {
+        self.gone = None;
+    }
     fn release(self, _lock: &tun_engine::routing::failclosed::CoverLock) {}
     fn is_current(&self) -> bool {
         true
@@ -534,10 +573,6 @@ fn sample_config() -> ProxyConfig {
         local_port_http: 4074,
         diagnostic_plugin_tap: false,
     }
-}
-
-fn test_socket_path(suffix: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("hole-ipc-test-{}-{suffix}.sock", std::process::id()))
 }
 
 /// Test HTTP client that enforces the tower::Service `ready()` contract.
@@ -717,7 +752,7 @@ async fn post_update_apply_full(
 fn server_accepts_connection() {
     rt().block_on(async {
         let path = test_socket_path("accept");
-        let server = IpcServer::bind(&path, mock_proxy(), "test").unwrap();
+        let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -737,13 +772,16 @@ fn run_until_returns_only_after_every_connection_has_released_the_proxy() {
         let path = test_socket_path("run-until");
         let proxy = mock_proxy();
         let observer = Arc::clone(&proxy);
-        let server = IpcServer::bind(&path, proxy, "test").unwrap();
+        let server = IpcServer::bind(&path, proxy, "test", lifecycle()).unwrap();
         let (stop_tx, stop_rx) = oneshot::channel::<()>();
         let run = tokio::spawn(async move {
             server
-                .run_until(async {
-                    let _ = stop_rx.await;
-                })
+                .run_until(
+                    async {
+                        let _ = stop_rx.await;
+                    },
+                    |_| {},
+                )
                 .await
         });
 
@@ -752,7 +790,7 @@ fn run_until_returns_only_after_every_connection_has_released_the_proxy() {
         get_status(&mut client).await;
 
         stop_tx.send(()).unwrap();
-        run.await.unwrap().unwrap();
+        run.await.unwrap();
         assert_eq!(
             Arc::strong_count(&observer),
             1,
@@ -766,7 +804,7 @@ fn run_until_returns_only_after_every_connection_has_released_the_proxy() {
 fn every_response_carries_bridge_version_header() {
     rt().block_on(async {
         let path = test_socket_path("ver-header");
-        let server = IpcServer::bind(&path, mock_proxy(), "9.9.9").unwrap();
+        let server = IpcServer::bind(&path, mock_proxy(), "9.9.9", lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -790,7 +828,7 @@ fn every_response_carries_bridge_version_header() {
 fn error_response_carries_bridge_version_header() {
     rt().block_on(async {
         let path = test_socket_path("ver-err-header");
-        let server = IpcServer::bind(&path, failing_proxy(), "9.9.9").unwrap();
+        let server = IpcServer::bind(&path, failing_proxy(), "9.9.9", lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -809,7 +847,7 @@ fn error_response_carries_bridge_version_header() {
 fn version_route_returns_injected_version() {
     rt().block_on(async {
         let path = test_socket_path("ver-route");
-        let server = IpcServer::bind(&path, mock_proxy(), "9.9.9").unwrap();
+        let server = IpcServer::bind(&path, mock_proxy(), "9.9.9", lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -835,7 +873,7 @@ fn version_route_returns_injected_version() {
 fn status_when_not_running_returns_false() {
     rt().block_on(async {
         let path = test_socket_path("status");
-        let server = IpcServer::bind(&path, mock_proxy(), "test").unwrap();
+        let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -867,7 +905,7 @@ fn status_when_not_running_returns_false() {
 fn multiple_requests_on_same_connection() {
     rt().block_on(async {
         let path = test_socket_path("multi");
-        let server = IpcServer::bind(&path, mock_proxy(), "test").unwrap();
+        let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -889,7 +927,7 @@ fn multiple_requests_on_same_connection() {
 fn lockdown_post_sets_intent_and_status_reflects_it() {
     rt().block_on(async {
         let path = test_socket_path("lockdown-post");
-        let server = IpcServer::bind(&path, mock_proxy(), "test").unwrap();
+        let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -934,6 +972,7 @@ fn an_adopted_cover_with_no_session_reports_engaged() {
             &path,
             mock_proxy_with_cover_presence(tun_engine::routing::CoverPresence::Live),
             "test",
+            lifecycle(),
         )
         .unwrap();
         let handle = tokio::spawn(async move {
@@ -967,7 +1006,7 @@ fn unblock_clears_covers_and_returns_ok() {
     rt().block_on(async {
         let path = test_socket_path("unblock-ok");
         let (proxy, release_all_calls, _fail_release, _dir) = mock_proxy_with_release_state();
-        let server = IpcServer::bind(&path, proxy, "test").unwrap();
+        let server = IpcServer::bind(&path, proxy, "test", lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -998,7 +1037,7 @@ fn a_wedged_teardown_with_an_off_target_releases_the_cover() {
         // assertion pass vacuously regardless of whether the handler wrote
         // anything.
         lockdown_state::set_enabled(&CoverLock::acquire(&dir), true, None).unwrap();
-        let server = IpcServer::bind(&path, proxy, "test").unwrap();
+        let server = IpcServer::bind(&path, proxy, "test", lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -1033,7 +1072,7 @@ fn unblock_reports_a_failed_release() {
         let path = test_socket_path("unblock-fail");
         let (proxy, _release_all_calls, fail_release, _dir) = mock_proxy_with_release_state();
         fail_release.store(true, Ordering::SeqCst);
-        let server = IpcServer::bind(&path, proxy, "test").unwrap();
+        let server = IpcServer::bind(&path, proxy, "test", lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -1068,7 +1107,7 @@ fn unblock_error_bodies_carry_no_filesystem_path() {
         let path = test_socket_path("unblock-nopath-500");
         let (proxy, _calls, fail_release, _dir) = mock_proxy_with_release_state();
         fail_release.store(true, Ordering::SeqCst);
-        let server = IpcServer::bind(&path, proxy, "test").unwrap();
+        let server = IpcServer::bind(&path, proxy, "test", lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -1087,7 +1126,7 @@ fn lockdown_off_releases_covers_through_the_same_path() {
     rt().block_on(async {
         let path = test_socket_path("lockdown-off-releases");
         let (proxy, release_all_calls, _fail_release, _dir) = mock_proxy_with_release_state();
-        let server = IpcServer::bind(&path, proxy, "test").unwrap();
+        let server = IpcServer::bind(&path, proxy, "test", lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -1239,7 +1278,7 @@ fn update_apply_lockdown_off_without_consent_is_refused() {
     rt().block_on(async {
         let path = test_socket_path("update-apply-no-consent");
         let log_dir = tempfile::tempdir().unwrap().keep();
-        let server = IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone()).unwrap();
+        let server = IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone(), lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -1277,7 +1316,7 @@ fn update_apply_with_existing_marker_is_409() {
             None,
         )
         .unwrap();
-        let server = IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone()).unwrap();
+        let server = IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone(), lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -1310,7 +1349,21 @@ fn make_valid_app_dest(parent: &std::path::Path) -> std::path::PathBuf {
     app
 }
 
-#[skuld::test]
+/// Tests that stage an update payload. On Windows every test process stages in the one folder beside the test
+/// executable, so they take turns.
+#[skuld::label]
+const UPDATE_PAYLOAD: skuld::Label;
+
+/// The folders an update stages in, empty: on Windows an earlier test process used the same ones.
+fn empty_staging_folders(state_dir: &Path) -> StagingFolders {
+    let folders = StagingFolders::new(state_dir).unwrap();
+    folders.remove_payload();
+    folders.remove_images();
+    assert!(!folders.payload().exists() && !folders.images().exists());
+    folders
+}
+
+#[skuld::test(labels = [UPDATE_PAYLOAD], serial = UPDATE_PAYLOAD)]
 fn update_apply_unverifiable_payload_is_422_and_clears_the_marker() {
     // The bridge re-verifies the payload offline before anything irreversible.
     // A present payload whose manifest is not signed by the production key (the
@@ -1335,7 +1388,10 @@ fn update_apply_unverifiable_payload_is_422_and_clears_the_marker() {
         #[cfg(not(target_os = "macos"))]
         let app_dest: Option<String> = None;
 
-        let server = IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone()).unwrap();
+        let state_dir = tempfile::tempdir().unwrap();
+        let folders = empty_staging_folders(state_dir.path());
+        let proxy = mock_proxy_in(state_dir.path().to_owned());
+        let server = IpcServer::bind_with_log_dir(&path, proxy, "test", log_dir.clone(), lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -1361,10 +1417,66 @@ fn update_apply_unverifiable_payload_is_422_and_clears_the_marker() {
             !hole_common::update_marker::is_present(&log_dir),
             "a verify failure must clear the marker it claimed"
         );
+        assert!(!folders.payload().exists(), "the copy that was verified is left");
 
         drop(client);
         handle.abort();
         let _ = handle.await;
+    });
+}
+
+/// The published `SHA256SUMS` of Hole 0.7.2 and its signature: a manifest the release key signed.
+const RELEASED_SHA256SUMS: &str = "\
+3e1f4856c15836a7ad3c61c331f4d83b7f0320dc97e0b19098a3e985eb1b679a  hole-0.7.2-darwin-amd64.dmg\n\
+1ce993eca7d279837da07d271ba9f1d811de70b142b4b63c74cf83ce7e7cc88f  hole-0.7.2-darwin-amd64.tar.gz\n\
+a68637a196c7908dfafe6251aa8d9cdd7a7c253a9b10321af258e0a6b26b4f58  hole-0.7.2-darwin-arm64.dmg\n\
+abce203a15d3b60b99ff28efdbe6ca62791dfc0c329d30d902509c01a13748dc  hole-0.7.2-darwin-arm64.tar.gz\n\
+6204aa3c0b3dd273f9d7c61dfe19dc5a9db86228ebcdbe5b00820b87d28f9493  hole-0.7.2-windows-amd64.msi\n\
+feafb86ca6e326f52e422c8e3125a2c254eeff19dd6299ce99ba87aa51eca27b  hole-0.7.2-windows-amd64.zip\n\
+";
+const RELEASED_SHA256SUMS_MINISIG: &str = "\
+untrusted comment: signature from minisign secret key\n\
+RUR/A9sHYSwUIUsDKbkkGvtBM4GmvkqIFW31eBua4nTd+C0syDZPYuZB5Hviy6nt/Hu5s2steJoleIQs9ENuVQYlYCMUSzZLnAs=\n\
+trusted comment: timestamp:1796498343	file:SHA256SUMS	hashed\n\
+nPK7xm0K8BQLVcbfZisyf0UEkg5AkrcYooGBT+hMuHIAjUXcIldA3yPa/o8OeqwL2pdANjv3Hx15fPxbm9xMAg==\n\
+";
+
+#[skuld::test(labels = [UPDATE_PAYLOAD], serial = UPDATE_PAYLOAD)]
+fn a_payload_that_does_not_match_the_manifest_is_refused_without_its_hash() {
+    /// The SHA-256 of `hello world`.
+    const PAYLOAD_HASH: &str = "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9";
+
+    let writer = garter::test_utils::WaitableWriter::new();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(writer.clone())
+        .with_ansi(false)
+        .finish();
+    let _g = garter::tracing_test::set_default_in_current_thread(subscriber);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let folder = tempfile::tempdir().unwrap();
+        let payload = folder.path().join("payload");
+        std::fs::write(&payload, b"hello world").unwrap();
+        let request = UpdateApplyRequest {
+            sha256sums: RELEASED_SHA256SUMS.into(),
+            sha256sums_minisig: RELEASED_SHA256SUMS_MINISIG.into(),
+            asset_name: "hole-0.7.2-windows-amd64.zip".into(),
+            ..update_request(&payload, folder.path())
+        };
+
+        let state = ipc_state(mock_proxy());
+        let refused = super::handle_update_apply(axum::extract::State(state), Json(request)).await;
+
+        let (status, Json(ErrorResponse { message })) = refused.unwrap_err();
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{message}");
+        assert_eq!(message, "payload verification failed: SHA-256 hash mismatch");
+        let log = writer.snapshot();
+        assert!(log.contains(&message), "the refusal is logged: {log}");
+        assert!(!log.contains(PAYLOAD_HASH), "{log}");
     });
 }
 
@@ -1389,7 +1501,7 @@ fn update_apply_staging_io_failure_clears_the_marker() {
         let app_dest_dir = tempfile::tempdir().unwrap();
         let app_dest = Some(make_valid_app_dest(app_dest_dir.path()).to_string_lossy().into_owned());
 
-        let server = IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone()).unwrap();
+        let server = IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone(), lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -1443,7 +1555,7 @@ fn update_apply_spoofed_app_dest_is_400_no_marker() {
         )
         .unwrap();
 
-        let server = IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone()).unwrap();
+        let server = IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone(), lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -1474,11 +1586,44 @@ fn update_apply_spoofed_app_dest_is_400_no_marker() {
     });
 }
 
+/// The caller names the bundle, and its files may be slow to read, so the runtime does not wait for them.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn update_apply_checks_app_dest_off_the_runtime() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let state = ipc_state(mock_proxy());
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let held = tokio::task::spawn_blocking(move || released.recv());
+        let folder = tempfile::tempdir().unwrap();
+        let mut request = update_request(&folder.path().join("payload"), folder.path());
+        request.app_dest = Some(folder.path().join("Missing.app").to_string_lossy().into_owned());
+
+        let mut update = Box::pin(super::handle_update_apply(
+            axum::extract::State(Arc::clone(&state)),
+            Json(request),
+        ));
+        assert!(
+            poll_once(update.as_mut()).is_pending(),
+            "checked on the runtime's thread"
+        );
+
+        release.send(()).unwrap();
+        held.await.unwrap().unwrap();
+        assert_eq!(update.await.unwrap_err().0, StatusCode::BAD_REQUEST);
+        assert!(!hole_common::update_marker::is_present(&state.log_dir));
+    });
+}
+
 #[skuld::test]
 fn invalid_request_returns_error_response() {
     rt().block_on(async {
         let path = test_socket_path("invalid");
-        let server = IpcServer::bind(&path, mock_proxy(), "test").unwrap();
+        let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -1506,7 +1651,7 @@ fn invalid_request_returns_error_response() {
 fn server_handles_client_disconnect() {
     rt().block_on(async {
         let path = test_socket_path("disconnect");
-        let server = IpcServer::bind(&path, mock_proxy(), "test").unwrap();
+        let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -1523,7 +1668,7 @@ fn start_request_starts_proxy() {
     rt().block_on(async {
         let path = test_socket_path("start");
         let pm = mock_proxy();
-        let server = IpcServer::bind(&path, pm, "test").unwrap();
+        let server = IpcServer::bind(&path, pm, "test", lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -1551,7 +1696,7 @@ fn stop_request_stops_proxy() {
     rt().block_on(async {
         let path = test_socket_path("stop");
         let pm = mock_proxy();
-        let server = IpcServer::bind(&path, pm, "test").unwrap();
+        let server = IpcServer::bind(&path, pm, "test", lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -1579,7 +1724,7 @@ fn start_failure_returns_error() {
     rt().block_on(async {
         let path = test_socket_path("start-fail");
         let pm = failing_proxy();
-        let server = IpcServer::bind(&path, pm, "test").unwrap();
+        let server = IpcServer::bind(&path, pm, "test", lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -1611,7 +1756,7 @@ fn setting_the_target_persists_the_startup_preference() {
     rt().block_on(async {
         let path = test_socket_path("on-startup-persist");
         let state_dir = tempfile::tempdir().unwrap().keep();
-        let server = IpcServer::bind(&path, mock_proxy_in(state_dir.clone()), "test").unwrap();
+        let server = IpcServer::bind(&path, mock_proxy_in(state_dir.clone()), "test", lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -1663,7 +1808,7 @@ fn a_start_with_no_startup_preference_leaves_the_persisted_one_alone() {
             None,
         )
         .unwrap();
-        let server = IpcServer::bind(&path, mock_proxy_in(state_dir.clone()), "test").unwrap();
+        let server = IpcServer::bind(&path, mock_proxy_in(state_dir.clone()), "test", lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -1717,7 +1862,7 @@ fn ipc_state_with_persist_gate(
     )));
     let gate = Arc::new(tokio::sync::Notify::new());
     let (entered_tx, entered_rx) = oneshot::channel();
-    let mut state = IpcState::new(proxy, "test", dir, PathBuf::new());
+    let mut state = IpcState::new(proxy, "test", dir, PathBuf::new(), lifecycle());
     state.persist_gate = Some(gate.clone());
     state.persist_entered = std::sync::Mutex::new(Some(entered_tx));
     (Arc::new(state), gate, entered_rx)
@@ -1815,7 +1960,7 @@ fn ipc_start_never_engages_the_cover_even_on_failure() {
     // leaves the host fail-closed, whatever header a client sends.
     rt().block_on(async {
         let path = test_socket_path("ipc-start-uncovered");
-        let server = IpcServer::bind(&path, failing_proxy(), "test").unwrap();
+        let server = IpcServer::bind(&path, failing_proxy(), "test", lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -1837,7 +1982,7 @@ fn reload_request_reloads_proxy() {
     rt().block_on(async {
         let path = test_socket_path("reload");
         let pm = mock_proxy();
-        let server = IpcServer::bind(&path, pm, "test").unwrap();
+        let server = IpcServer::bind(&path, pm, "test", lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -1952,24 +2097,27 @@ async fn reload_persists_the_new_config_on_the_stop_start_path() {
 }
 
 #[skuld::test]
-fn run_cancellation_aborts_connection_handlers() {
+fn a_stopped_server_answers_no_open_connection() {
     rt().block_on(async {
         let path = test_socket_path("run-cancel");
-        let server = IpcServer::bind(&path, mock_proxy(), "test").unwrap();
-        let handle = tokio::spawn(async move {
-            server.run().await.unwrap();
-        });
+        let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let handle = tokio::spawn(server.run_until(
+            async {
+                let _ = stopped.await;
+            },
+            |_| {},
+        ));
 
         // Connect a client so there's an active connection handler task
         let mut client = TestClient::connect(&path).await;
         let status = get_status(&mut client).await;
         assert!(!status.running);
 
-        // Cancel the server (simulates shutdown via select!)
-        handle.abort();
-        let _ = handle.await;
+        stop.send(()).unwrap();
+        handle.await.unwrap();
 
-        // The connection handler should have been aborted by JoinSet::drop.
+        // The connection handler should have been aborted by the stop.
         // A subsequent request must fail — the hyper client observes the
         // FIN/RST on the closed connection and errors. If a regression
         // makes send_request hang on a dead connection, the test
@@ -1997,7 +2145,7 @@ fn run_cancellation_aborts_connection_handlers() {
 fn unknown_route_returns_404() {
     rt().block_on(async {
         let path = test_socket_path("404");
-        let server = IpcServer::bind(&path, mock_proxy(), "test").unwrap();
+        let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -2022,7 +2170,7 @@ fn unknown_route_returns_404() {
 fn wrong_method_returns_405() {
     rt().block_on(async {
         let path = test_socket_path("405");
-        let server = IpcServer::bind(&path, mock_proxy(), "test").unwrap();
+        let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -2077,7 +2225,7 @@ async fn get_diagnostics(client: &mut TestClient) -> DiagnosticsResponse {
 fn metrics_returns_zeros_when_stopped() {
     rt().block_on(async {
         let path = test_socket_path("metrics-stopped");
-        let server = IpcServer::bind(&path, mock_proxy(), "test").unwrap();
+        let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -2102,7 +2250,7 @@ fn metrics_returns_uptime_when_running() {
     rt().block_on(async {
         let path = test_socket_path("metrics-running");
         let pm = mock_proxy();
-        let server = IpcServer::bind(&path, pm, "test").unwrap();
+        let server = IpcServer::bind(&path, pm, "test", lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -2133,7 +2281,7 @@ fn metrics_reports_traffic_totals_when_running() {
     rt().block_on(async {
         let path = test_socket_path("metrics-traffic");
         let (pm, traffic) = mock_proxy_with_traffic();
-        let server = IpcServer::bind(&path, pm, "test").unwrap();
+        let server = IpcServer::bind(&path, pm, "test", lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -2167,7 +2315,7 @@ fn metrics_reports_speed_over_window() {
         let path = test_socket_path("metrics-speed");
         let (pm, traffic) = mock_proxy_with_traffic();
         let pm_for_shift = Arc::clone(&pm);
-        let server = IpcServer::bind(&path, pm, "test").unwrap();
+        let server = IpcServer::bind(&path, pm, "test", lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -2206,7 +2354,7 @@ fn diagnostics_bridge_running() {
     rt().block_on(async {
         let path = test_socket_path("diag-running");
         let pm = mock_proxy();
-        let server = IpcServer::bind(&path, pm, "test").unwrap();
+        let server = IpcServer::bind(&path, pm, "test", lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -2239,7 +2387,7 @@ fn diagnostics_bridge_running() {
 fn diagnostics_network_error_when_gateway_unavailable() {
     rt().block_on(async {
         let path = test_socket_path("diag-net-err");
-        let server = IpcServer::bind(&path, gateway_failing_proxy(), "test").unwrap();
+        let server = IpcServer::bind(&path, gateway_failing_proxy(), "test", lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -2273,7 +2421,7 @@ fn diagnostics_network_error_when_gateway_unavailable() {
 fn the_diagnostics_probe_does_not_take_a_server() {
     rt().block_on(async {
         let path = test_socket_path("diag-no-server");
-        let server = IpcServer::bind(&path, server_gateway_failing_proxy(), "test").unwrap();
+        let server = IpcServer::bind(&path, server_gateway_failing_proxy(), "test", lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -2292,7 +2440,7 @@ fn the_diagnostics_probe_does_not_take_a_server() {
 fn diagnostics_proxy_stopped() {
     rt().block_on(async {
         let path = test_socket_path("diag-stopped");
-        let server = IpcServer::bind(&path, mock_proxy(), "test").unwrap();
+        let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -2324,7 +2472,7 @@ fn diagnostics_proxy_stopped() {
 fn diagnostics_bridge_error_after_failed_start() {
     rt().block_on(async {
         let path = test_socket_path("diag-bridge-err");
-        let server = IpcServer::bind(&path, gateway_failing_proxy(), "test").unwrap();
+        let server = IpcServer::bind(&path, gateway_failing_proxy(), "test", lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -2358,7 +2506,7 @@ fn diagnostics_bridge_error_after_failed_start() {
 fn status_error_excludes_failed_start_detail() {
     rt().block_on(async {
         let path = test_socket_path("status-no-pii");
-        let server = IpcServer::bind(&path, gateway_failing_proxy(), "test").unwrap();
+        let server = IpcServer::bind(&path, gateway_failing_proxy(), "test", lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -2532,6 +2680,30 @@ async fn a_failed_teardown_after_a_dead_session_logs_the_cause_on_metrics() {
     );
 }
 
+/// Asked for by the user, or by the process's end: no failure.
+#[skuld::test]
+async fn a_cancelled_reload_is_not_logged_as_a_failure() {
+    let state = ipc_state(mock_proxy());
+    let (subscriber, writer) = redacting_capture();
+    let result = {
+        let _g = garter::tracing_test::set_default_in_current_thread(subscriber);
+        let mut reload = Box::pin(super::handle_reload(
+            axum::extract::State(Arc::clone(&state)),
+            Json(sample_config()),
+        ));
+        assert!(poll_once(reload.as_mut()).is_pending());
+        state.lifecycle.stop_starts();
+        reload.await
+    };
+
+    let Err((_, Json(body))) = result else {
+        panic!("the reload was not cancelled");
+    };
+    assert_eq!(body.message, ProxyError::Cancelled.to_string());
+    let log = writer.snapshot();
+    assert!(!log.contains("ERROR"), "{log}");
+}
+
 /// A manager whose routing's intent file cannot be written: a directory occupies the file's name, a real OS failure
 /// of the write alone.
 fn proxy_whose_intent_cannot_be_saved() -> Arc<Mutex<ProxyManager<MockProxy, MockRouting>>> {
@@ -2546,7 +2718,7 @@ fn proxy_whose_intent_cannot_be_saved() -> Arc<Mutex<ProxyManager<MockProxy, Moc
 fn lockdown_post_that_cannot_save_answers_500() {
     rt().block_on(async {
         let path = test_socket_path("lockdown-unsaved");
-        let server = IpcServer::bind(&path, proxy_whose_intent_cannot_be_saved(), "test").unwrap();
+        let server = IpcServer::bind(&path, proxy_whose_intent_cannot_be_saved(), "test", lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -2669,7 +2841,7 @@ fn cancel_while_start_in_flight_returns_cancelled() {
         let path = test_socket_path("cancel-in-flight");
         let gate = Arc::new(tokio::sync::Notify::new());
         let (entered_tx, entered_rx) = oneshot::channel();
-        let server = IpcServer::bind(&path, gated_proxy(gate.clone(), entered_tx), "test").unwrap();
+        let server = IpcServer::bind(&path, gated_proxy(gate.clone(), entered_tx), "test", lifecycle()).unwrap();
         // Bound the accept loop to exactly the two connections this test
         // uses, instead of running indefinitely. See `run_n` docstring.
         let handle = tokio::spawn(async move { server.run_n(2).await });
@@ -2724,7 +2896,7 @@ fn cancel_before_start_is_pre_armed_and_consumed() {
     // proxy mutex or call Proxy::start.
     rt().block_on(async {
         let path = test_socket_path("cancel-prearm");
-        let server = IpcServer::bind(&path, mock_proxy(), "test").unwrap();
+        let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
         // Single client connection — use run_once to avoid long-lived
         // accept polling on Windows.
         let handle = tokio::spawn(async move { server.run_once().await });
@@ -2758,7 +2930,7 @@ fn cancel_with_no_start_is_ack_idempotent() {
     // is idempotent: arming it twice is equivalent to arming it once.
     rt().block_on(async {
         let path = test_socket_path("cancel-noop");
-        let server = IpcServer::bind(&path, mock_proxy(), "test").unwrap();
+        let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
         let handle = tokio::spawn(async move { server.run_once().await });
 
         let mut client = TestClient::connect(&path).await;
@@ -2783,7 +2955,7 @@ fn concurrent_start_is_rejected_with_conflict() {
         let path = test_socket_path("concurrent-start");
         let gate = Arc::new(tokio::sync::Notify::new());
         let (entered_tx, entered_rx) = oneshot::channel();
-        let server = IpcServer::bind(&path, gated_proxy(gate.clone(), entered_tx), "test").unwrap();
+        let server = IpcServer::bind(&path, gated_proxy(gate.clone(), entered_tx), "test", lifecycle()).unwrap();
         // 3 connections: A start, B start, C cancel.
         let handle = tokio::spawn(async move { server.run_n(3).await });
 
@@ -2838,7 +3010,7 @@ fn stale_prearm_does_not_cancel_unrelated_start() {
     // must SUCCEED — the stale pre-arm for A can never match B's id.
     rt().block_on(async {
         let path = test_socket_path("stale-prearm-unrelated");
-        let server = IpcServer::bind(&path, mock_proxy(), "test").unwrap();
+        let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
         let handle = tokio::spawn(async move { server.run_once().await });
 
         let mut client = TestClient::connect(&path).await;
@@ -2872,7 +3044,7 @@ fn named_prearm_still_cancels_its_own_attempt() {
     // fix that over-corrects and breaks the race the pre-arm was built for.
     rt().block_on(async {
         let path = test_socket_path("named-prearm-same");
-        let server = IpcServer::bind(&path, mock_proxy(), "test").unwrap();
+        let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
         let handle = tokio::spawn(async move { server.run_once().await });
         let mut client = TestClient::connect(&path).await;
 
@@ -2897,7 +3069,7 @@ fn prearm_without_arriving_start_does_not_block_future_starts() {
     // Start(C) also succeeds.
     rt().block_on(async {
         let path = test_socket_path("prearm-never-arrives");
-        let server = IpcServer::bind(&path, mock_proxy(), "test").unwrap();
+        let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
         let handle = tokio::spawn(async move { server.run_once().await });
         let mut client = TestClient::connect(&path).await;
 
@@ -2923,7 +3095,7 @@ fn cross_id_cancel_does_not_cancel_unrelated_in_flight_start() {
         let path = test_socket_path("cross-id-cancel");
         let gate = Arc::new(tokio::sync::Notify::new());
         let (entered_tx, entered_rx) = oneshot::channel();
-        let server = IpcServer::bind(&path, gated_proxy(gate.clone(), entered_tx), "test").unwrap();
+        let server = IpcServer::bind(&path, gated_proxy(gate.clone(), entered_tx), "test", lifecycle()).unwrap();
         let handle = tokio::spawn(async move { server.run_n(2).await });
 
         // Connection B: a start parked inside MockProxy::start.
@@ -2960,7 +3132,7 @@ fn concurrent_double_cancel_during_start_both_succeed() {
         let path = test_socket_path("double-cancel");
         let gate = Arc::new(tokio::sync::Notify::new());
         let (entered_tx, entered_rx) = oneshot::channel();
-        let server = IpcServer::bind(&path, gated_proxy(gate.clone(), entered_tx), "test").unwrap();
+        let server = IpcServer::bind(&path, gated_proxy(gate.clone(), entered_tx), "test", lifecycle()).unwrap();
         // 3 connections: A start, B cancel, C cancel.
         let handle = tokio::spawn(async move { server.run_n(3).await });
 
@@ -3199,7 +3371,7 @@ fn every_bind_sets_the_access_list_the_account_database_gives() {
     let path = test_socket_path("access-list");
 
     for bind in ["first", "second"] {
-        let server = IpcServer::bind(&path, mock_proxy(), "test").unwrap();
+        let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
 
         let sddl = dacl_sddl(&path);
         assert_eq!(
@@ -3231,7 +3403,7 @@ fn a_refresh_request_sets_the_access_list_the_account_database_gives() {
 
     rt().block_on(async {
         let path = test_socket_path("refresh-access");
-        let server = IpcServer::bind(&path, mock_proxy(), "test").unwrap();
+        let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
         let expected = trustees_of_the_group_now();
         crate::ipc::set_access_list(&path, GROUP_SID, &[MEMBER_SID.to_owned()]).unwrap();
         assert_ne!(
@@ -3266,7 +3438,7 @@ fn a_refresh_request_sets_the_access_list_the_account_database_gives() {
 fn a_refresh_that_cannot_set_the_access_list_answers_500() {
     rt().block_on(async {
         let path = test_socket_path("refresh-access-unset");
-        let server = IpcServer::bind(&path, mock_proxy(), "test").unwrap();
+        let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -3298,7 +3470,7 @@ fn a_refresh_that_cannot_set_the_access_list_answers_500() {
 fn bind_accepts_connection() {
     rt().block_on(async {
         let path = test_socket_path("bind-accept");
-        let server = IpcServer::bind(&path, mock_proxy(), "test").unwrap();
+        let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -3313,7 +3485,7 @@ fn bind_accepts_connection() {
 fn bind_status_query() {
     rt().block_on(async {
         let path = test_socket_path("bind-status");
-        let server = IpcServer::bind(&path, mock_proxy(), "test").unwrap();
+        let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -3331,34 +3503,46 @@ fn bind_status_query() {
 
 // Socket lifecycle tests ==============================================================================================
 
+/// The name stays, for the next bind to replace.
 #[skuld::test]
-fn socket_recreated_on_bind() {
-    rt().block_on(async {
-        let path = test_socket_path("recreate");
+async fn a_dropped_server_refuses_connections_and_its_path_can_be_bound_again() {
+    let path = test_socket_path("bound-again");
+    drop(IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap());
+    assert!(path.exists(), "the name was removed");
+    let refused = LocalStream::connect(&path).await.err().expect("nothing listens");
+    assert_eq!(refused.kind(), io::ErrorKind::ConnectionRefused, "{refused}");
 
-        // First bind
-        let server = IpcServer::bind(&path, mock_proxy(), "test").unwrap();
-        assert!(path.exists(), "socket file should exist after bind");
-        drop(server); // Drop removes the file
-        assert!(!path.exists(), "socket file should be removed after drop");
-
-        // Second bind (recreates the socket)
-        let server = IpcServer::bind(&path, mock_proxy(), "test").unwrap();
-        assert!(path.exists(), "socket file should exist after second bind");
-        drop(server);
-    });
+    let _server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
+    LocalStream::connect(&path).await.unwrap();
 }
 
+/// The server waits for a client when the stop comes, and the runtime has no blocking thread to give.
 #[skuld::test]
-fn socket_removed_on_drop() {
-    rt().block_on(async {
-        let path = test_socket_path("drop-cleanup");
+fn a_stopped_server_refuses_connections_while_the_blocking_threads_are_busy() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let path = test_socket_path("busy-threads");
+        let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
+        let (release, held) = hold_blocking_thread();
+        held.await.unwrap();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let mut serve = Box::pin(server.run_until(async { stopped.await.unwrap() }, |_| {}));
+        assert!(poll_once(serve.as_mut()).is_pending());
 
-        let server = IpcServer::bind(&path, mock_proxy(), "test").unwrap();
-        assert!(path.exists(), "socket file should exist after bind");
+        stop.send(()).unwrap();
+        serve.await;
 
-        drop(server);
-        assert!(!path.exists(), "socket file should be removed after drop");
+        // Not `LocalStream::connect`, which needs the held thread.
+        let refused = crate::socket::Address::new(&path)
+            .unwrap()
+            .connect()
+            .expect_err("the stopped server still listens");
+        assert_eq!(refused.kind(), io::ErrorKind::ConnectionRefused, "{refused}");
+        release.send(()).unwrap();
     });
 }
 
@@ -3388,7 +3572,7 @@ fn extraction_failure_omits_the_path() {
     let _g = set_default_in_current_thread(subscriber);
 
     let e = io::Error::other("read C:\\ProgramData\\hole\\state\\.update-staging\\hole.exe");
-    let (code, message) = super::extraction_failure(&e);
+    let (code, Json(ErrorResponse { message })) = super::extraction_failure(&e);
 
     assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR);
     assert!(
@@ -3413,7 +3597,7 @@ fn an_extraction_refused_by_a_folder_answers_with_the_folder_and_its_fix() {
         causes: vec![Cause::Mode { mode: 0o777 }, Cause::AccessList],
     }]));
 
-    let (code, message) = super::extraction_failure(&e);
+    let (code, Json(ErrorResponse { message })) = super::extraction_failure(&e);
 
     assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR);
     for part in [
@@ -3438,7 +3622,7 @@ fn extraction_failure_logs_the_cause_chain() {
     let _g = set_default_in_current_thread(subscriber);
 
     let e = crate::test_support::io_error_hiding(crate::test_support::MOCK_ROOT_CAUSE);
-    let (_, message) = super::extraction_failure(&e);
+    let (_, Json(ErrorResponse { message })) = super::extraction_failure(&e);
 
     assert_eq!(message, "update extraction failed");
     let log = writer.snapshot();
@@ -3474,7 +3658,7 @@ fn redacting_capture() -> (
 
 fn ipc_state(proxy: Arc<Mutex<ProxyManager<MockProxy, MockRouting>>>) -> Arc<IpcState<MockProxy, MockRouting>> {
     let log_dir = tempfile::tempdir().unwrap().keep();
-    Arc::new(IpcState::new(proxy, "test", log_dir, PathBuf::new()))
+    Arc::new(IpcState::new(proxy, "test", log_dir, PathBuf::new(), lifecycle()))
 }
 
 fn redaction_config() -> ProxyConfig {
@@ -3551,6 +3735,7 @@ async fn test_server_request_arms_the_configured_and_the_resolved_address() {
         "test",
         tempfile::tempdir().unwrap().keep(),
         PathBuf::new(),
+        lifecycle(),
     );
     state.test_server_config = crate::server_test::TestConfig {
         bootstrap: crate::dns::bootstrap::BootstrapResolver::with_querier(probe.clone()),
@@ -3797,7 +3982,7 @@ fn the_unblock_and_the_start_persist_run_under_the_cover_lock() {
 // Status probe placement ==============================================================================================
 
 /// `handle_status` must not reach cover presence through `pm.cover_presence()`
-/// while holding `state.proxy.lock()`. On macOS that probe forks
+/// under the proxy lock. On macOS that probe forks
 /// `pfctl -s labels`, and the GUI polls status periodically for the life of the
 /// app, so every poll would run a subprocess inside the same critical section
 /// `handle_start` and `stop_with` need.
@@ -3822,3 +4007,845 @@ fn status_reads_presence_off_the_routing_handle_not_the_proxy_manager() {
          inside the proxy lock: {sites:?}. Read it from `state.routing` instead."
     );
 }
+
+// Lifecycle: starts, attachments and updates against an Exit; a Disconnect against a start ============================
+
+/// A lifecycle under a process root of its own.
+fn lifecycle() -> Lifecycle {
+    #[allow(clippy::disallowed_methods)]
+    // Test-side root token; production roots live at the three entry points.
+    Lifecycle::new(CancellationToken::new())
+}
+
+async fn post_attach(client: &mut TestClient) -> http::Response<hyper::body::Incoming> {
+    let req = http::Request::builder()
+        .method("POST")
+        .uri(ROUTE_ATTACH)
+        .header("host", "localhost")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    client.send(req).await
+}
+
+/// Polls `future` once. A future that is not done stays where it is.
+fn poll_once<F: std::future::Future + ?Sized>(future: std::pin::Pin<&mut F>) -> std::task::Poll<F::Output> {
+    future.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+}
+
+/// Holds a blocking thread of the runtime until the sender fires or is dropped. The receiver fires once it is held.
+fn hold_blocking_thread() -> (std::sync::mpsc::Sender<()>, oneshot::Receiver<()>) {
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (entered_tx, entered) = oneshot::channel::<()>();
+    tokio::task::spawn_blocking(move || {
+        let _ = entered_tx.send(());
+        let _ = released.recv();
+    });
+    (release, entered)
+}
+
+#[skuld::test]
+fn a_start_during_exit_is_refused_as_exiting() {
+    rt().block_on(async {
+        let path = test_socket_path("start-during-exit");
+        let proxy = mock_proxy();
+        let lifecycle = lifecycle();
+        let server = IpcServer::bind(&path, Arc::clone(&proxy), "test", lifecycle.clone()).unwrap();
+        let handle = tokio::spawn(async move { server.run_once().await });
+        let mut client = TestClient::connect(&path).await;
+        assert_eq!(consume(post_cancel(&mut client, "A").await).await, 200);
+        lifecycle.begin_exit(|| false).unwrap();
+
+        let refused = post_start(&mut client, &sample_config(), "A").await;
+
+        assert_eq!(start_error_body(refused).await, StartError::Exiting);
+        assert_eq!(proxy.lock().await.state(), ProxyState::Stopped);
+
+        // The refused start consumed nothing: the cancel armed for its attempt still cancels it.
+        lifecycle.abort_exit();
+        let cancelled = post_start(&mut client, &sample_config(), "A").await;
+        assert_eq!(start_error_body(cancelled).await, StartError::Cancelled);
+
+        drop(client);
+        handle.await.unwrap().unwrap();
+    });
+}
+
+#[skuld::test]
+fn a_reload_during_exit_is_refused() {
+    rt().block_on(async {
+        let path = test_socket_path("reload-during-exit");
+        let proxy = mock_proxy();
+        let lifecycle = lifecycle();
+        let server = IpcServer::bind(&path, Arc::clone(&proxy), "test", lifecycle.clone()).unwrap();
+        let handle = tokio::spawn(async move { server.run_once().await });
+        let mut client = TestClient::connect(&path).await;
+        lifecycle.begin_exit(|| false).unwrap();
+
+        let refused = post_reload(&mut client, &sample_config()).await;
+
+        assert_eq!(refused.status(), 500);
+        assert_eq!(parse_error_body(refused).await.message, "Hole is exiting");
+        assert_eq!(proxy.lock().await.state(), ProxyState::Stopped);
+        drop(client);
+        handle.await.unwrap().unwrap();
+    });
+}
+
+#[skuld::test]
+fn an_update_during_exit_is_refused_and_claims_no_marker() {
+    rt().block_on(async {
+        let path = test_socket_path("update-during-exit");
+        let log_dir = tempfile::tempdir().unwrap().keep();
+        // macOS checks the destination before the claim.
+        #[cfg(target_os = "macos")]
+        let app_dest_dir = tempfile::tempdir().unwrap();
+        #[cfg(target_os = "macos")]
+        let app_dest = Some(make_valid_app_dest(app_dest_dir.path()).to_string_lossy().into_owned());
+        #[cfg(not(target_os = "macos"))]
+        let app_dest: Option<String> = None;
+        let lifecycle = lifecycle();
+        let server =
+            IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone(), lifecycle.clone()).unwrap();
+        let handle = tokio::spawn(async move { server.run_once().await });
+        let mut client = TestClient::connect(&path).await;
+        lifecycle.begin_exit(|| false).unwrap();
+
+        let refused = post_update_apply_full(
+            &mut client,
+            "/tmp/x.msi",
+            true,
+            "x  hole.msi\n",
+            "sig",
+            "hole.msi",
+            app_dest.as_deref(),
+        )
+        .await;
+
+        assert_eq!(refused.status(), 409);
+        assert_eq!(parse_error_body(refused).await.message, "Hole is exiting");
+        assert!(!hole_common::update_marker::is_present(&log_dir));
+        drop(client);
+        handle.await.unwrap().unwrap();
+    });
+}
+
+/// The start is admitted, then waits for the proxy lock; the Exit comes before it gets the lock.
+#[skuld::test]
+async fn a_start_that_waits_for_the_proxy_is_cancelled_by_an_exit() {
+    let proxy = mock_proxy();
+    let state = ipc_state(Arc::clone(&proxy));
+    let held = proxy.lock().await;
+    let mut start = Box::pin(handle_start(
+        axum::extract::State(Arc::clone(&state)),
+        axum::http::HeaderMap::new(),
+        Json(sample_config()),
+    ));
+    assert!(poll_once(start.as_mut()).is_pending());
+
+    state.lifecycle.begin_exit(|| false).unwrap();
+    drop(held);
+
+    let Err(super::StartHandlerError::Failed(error)) = start.await else {
+        panic!("the start outlived the Exit");
+    };
+    assert_eq!(error, StartError::Cancelled);
+    assert_eq!(proxy.lock().await.state(), ProxyState::Stopped);
+}
+
+/// As [`a_start_that_waits_for_the_proxy_is_cancelled_by_an_exit`], for the start a reload makes.
+#[skuld::test]
+async fn a_reload_that_waits_for_the_proxy_is_cancelled_by_an_exit() {
+    let proxy = mock_proxy();
+    let state = ipc_state(Arc::clone(&proxy));
+    let held = proxy.lock().await;
+    let mut reload = Box::pin(handle_reload(
+        axum::extract::State(Arc::clone(&state)),
+        Json(sample_config()),
+    ));
+    assert!(poll_once(reload.as_mut()).is_pending());
+
+    state.lifecycle.begin_exit(|| false).unwrap();
+    drop(held);
+
+    assert!(reload.await.is_err(), "the reload's start outlived the Exit");
+    assert_eq!(proxy.lock().await.state(), ProxyState::Stopped);
+}
+
+#[skuld::test]
+async fn a_disconnect_ends_a_running_start() {
+    // The mock holds the start until its token is cancelled: nothing opens this gate.
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let (entered_tx, entered_rx) = oneshot::channel();
+    let proxy = gated_proxy(gate, entered_tx);
+    let state = ipc_state(Arc::clone(&proxy));
+    let other_start = state.lifecycle.admit_start().unwrap();
+    let start = tokio::spawn(handle_start(
+        axum::extract::State(Arc::clone(&state)),
+        axum::http::HeaderMap::new(),
+        Json(sample_config()),
+    ));
+    entered_rx.await.expect("MockProxy::start never entered");
+
+    let mut stop = Box::pin(super::handle_stop(axum::extract::State(Arc::clone(&state))));
+    assert!(poll_once(stop.as_mut()).is_pending(), "the start holds the proxy lock");
+    // The Disconnect's own task runs until it needs the proxy.
+    tokio::task::yield_now().await;
+    // Asserted before the Disconnect is awaited: a start that is not cancelled never lets go of the lock.
+    assert!(other_start.is_cancelled(), "the Disconnect cancelled no start");
+
+    assert!(stop.await.is_ok());
+    let Err(super::StartHandlerError::Failed(error)) = start.await.unwrap() else {
+        panic!("the start outlived the Disconnect");
+    };
+    assert_eq!(error, StartError::Cancelled);
+    let state_dir = state.routing.state_dir().to_path_buf();
+    assert_eq!(target::load(&state_dir), Target::Off);
+    assert_eq!(proxy.lock().await.state(), ProxyState::Stopped);
+}
+
+/// The client sends `/v1/stop` and closes its connection while a start still holds the proxy lock.
+#[skuld::test]
+async fn a_disconnect_outlives_the_client_that_asked_for_it() {
+    let dir = tempfile::tempdir().unwrap().keep();
+    let (state, persist_gate, persist_entered) = ipc_state_with_persist_gate(dir.clone());
+    let start = tokio::spawn(handle_start(
+        axum::extract::State(Arc::clone(&state)),
+        axum::http::HeaderMap::new(),
+        Json(sample_config()),
+    ));
+    // The start has a session and holds the lock; it saves `Connected` once the gate opens.
+    persist_entered.await.expect("persist_after_start never entered");
+    let other_start = state.lifecycle.admit_start().unwrap();
+
+    let (client_end, server_end) = tokio::io::duplex(4096);
+    let connection = tokio::spawn(serve_connection(
+        TokioIo::new(server_end),
+        build_router(Arc::clone(&state), "test"),
+    ));
+    let (sender, client_conn) = http1::handshake(TokioIo::new(client_end)).await.unwrap();
+    let client_conn = tokio::spawn(client_conn);
+    let mut client = TestClient {
+        sender,
+        _conn: tokio::spawn(async {}),
+    };
+    let asking = tokio::spawn(async move { post_stop(&mut client).await });
+
+    // The Disconnect has begun; the client goes; its connection, and the handler with it, is gone.
+    other_start.cancelled().await;
+    asking.abort();
+    assert!(asking.await.unwrap_err().is_cancelled(), "the stop is not answered yet");
+    client_conn.abort();
+    let _ = client_conn.await;
+    let _ = connection.await.unwrap();
+
+    persist_gate.notify_one();
+    assert!(start.await.unwrap().is_ok(), "the start was past its last cancel point");
+    state.detached.finish_proxy_work(|_| {}).await;
+
+    assert_eq!(target::load(&dir), Target::Off);
+    let proxy = state.proxy.run(|pm| async move { pm.state() });
+    assert_eq!(proxy.await.unwrap(), ProxyState::Stopped);
+}
+
+/// What a stopping server learns from a Disconnect: first that it waits for the proxy, then the teardown's own phases.
+#[skuld::test]
+fn a_disconnect_says_which_phase_it_is_in() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let proxy = mock_proxy();
+        let state = ipc_state(Arc::clone(&proxy));
+        // Saving the target needs the runtime's one blocking thread, and this holds it.
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let held = tokio::task::spawn_blocking(move || released.recv());
+        let (end, ended) = oneshot::channel::<()>();
+        state.detached.spawn_proxy_work(ended);
+        let phases = std::cell::RefCell::new(Vec::new());
+        let mut finish = Box::pin(
+            state
+                .detached
+                .finish_proxy_work(|phase| phases.borrow_mut().push(phase)),
+        );
+
+        let start = proxy.lock().await;
+        let mut disconnect = Box::pin(super::handle_stop(axum::extract::State(Arc::clone(&state))));
+        assert!(poll_once(disconnect.as_mut()).is_pending());
+        // The Disconnect's own task runs until it needs the proxy, and after the drop until it needs the thread.
+        tokio::task::yield_now().await;
+        assert!(poll_once(finish.as_mut()).is_pending());
+        assert_eq!(*phases.borrow(), [StopPhase::AcquireProxy]);
+
+        drop(start);
+        tokio::task::yield_now().await;
+        assert!(poll_once(finish.as_mut()).is_pending());
+        assert_eq!(*phases.borrow(), [StopPhase::AcquireProxy, StopPhase::PersistTarget]);
+
+        release.send(()).unwrap();
+        held.await.unwrap().unwrap();
+        assert!(disconnect.await.is_ok());
+        end.send(()).unwrap();
+        finish.await;
+    });
+}
+
+/// A Disconnect under way holds the proxy, so the server's stop waits for it.
+#[skuld::test]
+async fn a_stopping_server_waits_for_an_accepted_disconnect() {
+    let path = test_socket_path("detached-work");
+    let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
+    let (finish_tx, finish_rx) = oneshot::channel::<()>();
+    server.detached.spawn_proxy_work(finish_rx);
+
+    let mut run = Box::pin(server.run_until(std::future::ready(()), |_| {}));
+    assert!(
+        poll_once(run.as_mut()).is_pending(),
+        "the server stopped over unfinished work"
+    );
+
+    finish_tx.send(()).unwrap();
+    run.await;
+}
+
+#[skuld::test]
+fn an_attachment_is_open_until_its_client_closes() {
+    rt().block_on(async {
+        let path = test_socket_path("attach");
+        let lifecycle = lifecycle();
+        let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle.clone()).unwrap();
+        let handle = tokio::spawn(async move { server.run_once().await });
+
+        let mut client = TestClient::connect(&path).await;
+        let mut attached = post_attach(&mut client).await;
+        assert_eq!(attached.status(), 200);
+        assert_eq!(attached.headers()["content-type"], "application/x-ndjson");
+        let line = attached.body_mut().frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(line.last(), Some(&b'\n'));
+        let hello: Hello = serde_json::from_slice(&line).unwrap();
+        assert_eq!(
+            hello.bridge,
+            cosca::identity::ProcessId::current().to_record().unwrap(),
+            "the server runs in this process"
+        );
+        assert_eq!(lifecycle.attachments(), 1);
+
+        drop(attached);
+        drop(client);
+
+        // Returns once the server has seen the close.
+        handle.await.unwrap().unwrap();
+        assert_eq!(lifecycle.attachments(), 0);
+    });
+}
+
+/// The client of a real socket sends a byte beyond its request, then closes.
+#[skuld::test]
+fn an_attachment_whose_client_sent_more_than_its_request_closes_with_it() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    rt().block_on(async {
+        let path = test_socket_path("attach-extra");
+        let lifecycle = lifecycle();
+        let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle.clone()).unwrap();
+        let handle = tokio::spawn(async move { server.run_once().await });
+
+        let mut client = LocalStream::connect(&path).await.unwrap();
+        client.write_all(ATTACH_REQUEST).await.unwrap();
+        client.write_all(b"x").await.unwrap();
+        let mut answer = Vec::new();
+        while !answer.ends_with(b"}\n\r\n") {
+            assert_ne!(
+                client.read_buf(&mut answer).await.unwrap(),
+                0,
+                "closed before the Hello"
+            );
+        }
+        assert_eq!(lifecycle.attachments(), 1);
+
+        drop(client);
+
+        // Returns once the server has seen the close.
+        handle.await.unwrap().unwrap();
+        assert_eq!(lifecycle.attachments(), 0);
+    });
+}
+
+const ATTACH_REQUEST: &[u8] = b"POST /v1/attach HTTP/1.1\r\nhost: localhost\r\n\r\n";
+
+/// A connection in memory, polled by hand: the end of all progress on it is seen, not waited for.
+struct PolledConnection {
+    future: std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), hyper::Error>>>>,
+    woken: Arc<Woken>,
+    ended: bool,
+}
+
+#[derive(Default)]
+struct Woken(AtomicBool);
+
+impl std::task::Wake for Woken {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+impl PolledConnection {
+    /// The connection and its client's end.
+    fn new(state: &Arc<IpcState<MockProxy, MockRouting>>) -> (Self, tokio::io::DuplexStream) {
+        let (client, server_end) = tokio::io::duplex(4096);
+        let router = build_router(Arc::clone(state), "test");
+        let connection = Self {
+            future: Box::pin(serve_connection(TokioIo::new(server_end), router)),
+            woken: Arc::default(),
+            ended: false,
+        };
+        (connection, client)
+    }
+
+    /// Polls until nothing more can happen.
+    fn run(&mut self) {
+        let waker = std::task::Waker::from(Arc::clone(&self.woken));
+        self.woken.0.store(true, Ordering::SeqCst);
+        while !self.ended && self.woken.0.swap(false, Ordering::SeqCst) {
+            let mut cx = std::task::Context::from_waker(&waker);
+            self.ended = self.future.as_mut().poll(&mut cx).is_ready();
+        }
+    }
+}
+
+/// Whatever a client sends with or after its attach request, its close ends the attachment.
+#[skuld::test]
+async fn an_attachment_closes_with_its_client_whatever_the_client_sent() {
+    use tokio::io::AsyncWriteExt;
+
+    let with_unsent_body: &[u8] = b"POST /v1/attach HTTP/1.1\r\nhost: localhost\r\ncontent-length: 5\r\n\r\n";
+    for (case, request, later) in [
+        ("nothing more", ATTACH_REQUEST.to_vec(), &b""[..]),
+        ("a byte with the request", [ATTACH_REQUEST, b"x"].concat(), b""),
+        ("a byte after the answer", ATTACH_REQUEST.to_vec(), b"x"),
+        ("a second attach", [ATTACH_REQUEST, ATTACH_REQUEST].concat(), b""),
+        ("a body announced and not sent", with_unsent_body.to_vec(), b""),
+        ("a body sent in part", with_unsent_body.to_vec(), b"x"),
+    ] {
+        let state = ipc_state(mock_proxy());
+        let (mut connection, mut client) = PolledConnection::new(&state);
+
+        client.write_all(&request).await.unwrap();
+        connection.run();
+        assert_eq!(state.lifecycle.attachments(), 1, "{case}: attached");
+        client.write_all(later).await.unwrap();
+        connection.run();
+        assert_eq!(state.lifecycle.attachments(), 1, "{case}: still attached");
+
+        drop(client);
+        connection.run();
+        assert_eq!(state.lifecycle.attachments(), 0, "{case}: the client is gone");
+    }
+}
+
+/// Requests sent in one packet with the attach are never run, neither while the attachment is open nor after it.
+#[skuld::test]
+async fn requests_that_follow_an_attach_never_run() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir().unwrap().keep();
+    target::apply(&dir, None, |_| Target::Connected {
+        config: Box::new(sample_config()),
+    })
+    .unwrap();
+    let state = ipc_state(mock_proxy_in(dir.clone()));
+    let (mut connection, mut client) = PolledConnection::new(&state);
+    let stop: &[u8] = b"POST /v1/stop HTTP/1.1\r\nhost: localhost\r\ncontent-length: 0\r\n\r\n";
+
+    // Twice: hyper drops a request with nothing behind it once it sees the client's close, but not one with more bytes
+    // behind it.
+    client.write_all(&[ATTACH_REQUEST, stop, stop].concat()).await.unwrap();
+    connection.run();
+    assert_eq!(state.lifecycle.attachments(), 1);
+    // The client can still read an answer to the second request.
+    client.shutdown().await.unwrap();
+    connection.run();
+    assert_eq!(state.lifecycle.attachments(), 0);
+    state.detached.finish_proxy_work(|_| {}).await;
+    connection.run();
+
+    assert_ne!(target::load(&dir), Target::Off, "the Disconnect ran");
+    assert!(connection.ended, "the connection takes another request");
+    drop(connection);
+    let mut answer = String::new();
+    client.read_to_string(&mut answer).await.unwrap();
+    assert_eq!(answer.matches("HTTP/1.1").count(), 1, "{answer}");
+    assert!(answer.contains("connection: close"), "{answer}");
+}
+
+/// The Disconnect is accepted, and its task has not run when the shutdown comes.
+#[skuld::test]
+async fn a_disconnect_accepted_just_before_the_shutdown_saves_off() {
+    let path = test_socket_path("disconnect-then-shutdown");
+    let dir = tempfile::tempdir().unwrap().keep();
+    target::apply(&dir, None, |_| Target::Connected {
+        config: Box::new(sample_config()),
+    })
+    .unwrap();
+    let proxy = mock_proxy_in(dir.clone());
+    #[allow(clippy::disallowed_methods)]
+    // Test-side root token; production roots live at the three entry points.
+    let shutdown = CancellationToken::new();
+    let server = IpcServer::bind(&path, Arc::clone(&proxy), "test", Lifecycle::new(shutdown.clone())).unwrap();
+    let request = http::Request::post(ROUTE_STOP).body(axum::body::Body::empty()).unwrap();
+    let mut accepted = Box::pin(server.router.clone().oneshot(request));
+    assert!(poll_once(accepted.as_mut()).is_pending());
+    assert_ne!(target::load(&dir), Target::Off, "the Disconnect has not run yet");
+
+    // The connection task and its request end with the server.
+    drop(accepted);
+    shutdown.cancel();
+    crate::foreground::serve_until_shutdown(server, &shutdown, &proxy, &dir, |_| {}).await;
+
+    assert_eq!(target::load(&dir), Target::Off);
+}
+
+/// The user did not ask to be disconnected, so the next bridge connects again.
+#[skuld::test]
+async fn a_shutdown_leaves_the_target_connected() {
+    let path = test_socket_path("shutdown-keeps-target");
+    let dir = tempfile::tempdir().unwrap().keep();
+    let connected = Target::Connected {
+        config: Box::new(sample_config()),
+    };
+    target::apply(&dir, None, |_| connected.clone()).unwrap();
+    let proxy = mock_proxy_in(dir.clone());
+    proxy.lock().await.start(&sample_config()).await.unwrap();
+    #[allow(clippy::disallowed_methods)]
+    // Test-side root token; production roots live at the three entry points.
+    let shutdown = CancellationToken::new();
+    let server = IpcServer::bind(&path, Arc::clone(&proxy), "test", Lifecycle::new(shutdown.clone())).unwrap();
+
+    shutdown.cancel();
+    crate::foreground::serve_until_shutdown(server, &shutdown, &proxy, &dir, |_| {}).await;
+
+    assert_eq!(proxy.lock().await.state(), ProxyState::Stopped);
+    assert_eq!(target::load(&dir), connected);
+}
+
+/// A Disconnect waits for a start that holds the proxy, and the shutdown waits for the Disconnect. The step is named
+/// before the Disconnect's task has run, and a client that comes now gets an error at once.
+#[skuld::test]
+async fn a_shutdown_that_waits_for_a_disconnect_names_it_and_refuses_new_connections() {
+    let path = test_socket_path("shutdown-waits");
+    let dir = tempfile::tempdir().unwrap().keep();
+    let proxy = mock_proxy_in(dir.clone());
+    #[allow(clippy::disallowed_methods)]
+    // Test-side root token; production roots live at the three entry points.
+    let shutdown = CancellationToken::new();
+    let server = IpcServer::bind(&path, Arc::clone(&proxy), "test", Lifecycle::new(shutdown.clone())).unwrap();
+    let start = proxy.lock().await;
+    let request = http::Request::post(ROUTE_STOP).body(axum::body::Body::empty()).unwrap();
+    let mut accepted = Box::pin(server.router.clone().oneshot(request));
+    assert!(poll_once(accepted.as_mut()).is_pending());
+
+    shutdown.cancel();
+    let phases = std::cell::RefCell::new(Vec::new());
+    let mut serve = Box::pin(crate::foreground::serve_until_shutdown(
+        server,
+        &shutdown,
+        &proxy,
+        &dir,
+        |phase| phases.borrow_mut().push(phase),
+    ));
+    assert!(poll_once(serve.as_mut()).is_pending());
+
+    let named = phases.borrow().clone();
+    let let_in = LocalStream::connect(&path).await.is_ok();
+    assert_eq!((named, let_in), (vec![StopPhase::AcquireProxy], false));
+    drop(start);
+    accepted.await.unwrap();
+    serve.await;
+}
+
+/// Another bridge can take the socket's path while this one runs, and its socket is not this one's to remove.
+#[skuld::test]
+async fn a_stopping_server_leaves_the_socket_of_another_bridge() {
+    let path = test_socket_path("taken-over");
+    let old = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
+    let new = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
+
+    old.run_until(std::future::ready(()), |_| {}).await;
+
+    LocalStream::connect(&path)
+        .await
+        .expect("the new bridge's socket is gone");
+    drop(new);
+    assert!(
+        LocalStream::connect(&path).await.is_err(),
+        "its own socket still listens"
+    );
+}
+
+/// The stop comes when the payload is copied and not yet verified. The runtime's one blocking thread takes its work in
+/// order, so each step is held until the test lets it go.
+#[skuld::test(labels = [UPDATE_PAYLOAD], serial = UPDATE_PAYLOAD)]
+fn a_shutdown_stops_the_proxy_first_and_ends_an_update_that_is_being_staged() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let path = test_socket_path("shutdown-ends-update");
+        let state_dir = tempfile::tempdir().unwrap();
+        let log_dir = tempfile::tempdir().unwrap();
+        let proxy = mock_proxy_in(state_dir.path().to_owned());
+        #[allow(clippy::disallowed_methods)]
+        // Test-side root token; production roots live at the three entry points.
+        let shutdown = CancellationToken::new();
+        let server = IpcServer::bind_with_log_dir(
+            &path,
+            Arc::clone(&proxy),
+            "test",
+            log_dir.path().to_owned(),
+            Lifecycle::new(shutdown.clone()),
+        )
+        .unwrap();
+        let folders = empty_staging_folders(state_dir.path());
+        let source = tempfile::tempdir().unwrap();
+        let payload = source.path().join("payload.bin");
+        std::fs::write(&payload, b"payload").unwrap();
+        let body = serde_json::to_vec(&update_request(&payload, source.path())).unwrap();
+        let request = http::Request::post(hole_common::protocol::ROUTE_UPDATE_APPLY)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(body))
+            .unwrap();
+
+        // What the request does on the thread before the claim comes ahead of the hold.
+        let mut accepted = Box::pin(server.router.clone().oneshot(request));
+        poll_past_the_consent(accepted.as_mut()).await;
+        let (release_copy, held) = hold_blocking_thread();
+        held.await.unwrap();
+        assert!(poll_once(accepted.as_mut()).is_pending());
+        assert!(hole_common::update_marker::is_present(log_dir.path()), "claimed");
+        // The update's own task runs until it needs the thread.
+        tokio::task::yield_now().await;
+        let (release_rest, copied) = hold_blocking_thread();
+        release_copy.send(()).unwrap();
+        copied.await.unwrap();
+        assert!(folders.payload().exists(), "copied");
+
+        shutdown.cancel();
+        let phases = std::cell::RefCell::new(Vec::new());
+        let mut serve = Box::pin(crate::foreground::serve_until_shutdown(
+            server,
+            &shutdown,
+            &proxy,
+            log_dir.path(),
+            |phase| phases.borrow_mut().push(phase),
+        ));
+        assert!(poll_once(serve.as_mut()).is_pending());
+        let first_phases = phases.borrow().clone();
+
+        release_rest.send(()).unwrap();
+        serve.await;
+
+        let answer = accepted.await.unwrap();
+        assert_eq!(
+            answer.status(),
+            StatusCode::CONFLICT,
+            "ended by the stop, not by a step"
+        );
+        assert!(!folders.payload().exists());
+        assert!(!hole_common::update_marker::is_present(log_dir.path()));
+        assert_eq!(
+            first_phases,
+            [StopPhase::AcquireProxy, StopPhase::PersistTarget],
+            "the proxy's stop does not wait for the update"
+        );
+    });
+}
+
+/// The shutdown ends only once the update has, and says that it waits for it.
+#[skuld::test]
+async fn a_shutdown_waits_for_the_update_after_the_proxy() {
+    let path = test_socket_path("shutdown-update-last");
+    let dir = tempfile::tempdir().unwrap().keep();
+    let proxy = mock_proxy_in(dir.clone());
+    #[allow(clippy::disallowed_methods)]
+    // Test-side root token; production roots live at the three entry points.
+    let shutdown = CancellationToken::new();
+    let server = IpcServer::bind(&path, Arc::clone(&proxy), "test", Lifecycle::new(shutdown.clone())).unwrap();
+    let (end, ended) = oneshot::channel::<()>();
+    server.detached.spawn_update(ended);
+    shutdown.cancel();
+
+    let (phase_tx, mut phases) = tokio::sync::mpsc::unbounded_channel();
+    let mut serve = Box::pin(crate::foreground::serve_until_shutdown(
+        server,
+        &shutdown,
+        &proxy,
+        &dir,
+        move |phase| phase_tx.send(phase).unwrap(),
+    ));
+    let mut seen = Vec::new();
+    while seen.last() != Some(&StopPhase::EndUpdate) {
+        tokio::select! {
+            biased;
+            Some(phase) = phases.recv() => seen.push(phase),
+            () = &mut serve => panic!("the shutdown left the update behind"),
+        }
+    }
+    assert_eq!(
+        seen,
+        [StopPhase::AcquireProxy, StopPhase::PersistTarget, StopPhase::EndUpdate]
+    );
+
+    end.send(()).unwrap();
+    serve.await;
+}
+
+/// Runs an update request to where it has read the consent, which is work of its own, and has asked for the blocking
+/// thread, if it needs it before the claim.
+async fn poll_past_the_consent<F: std::future::Future + ?Sized>(mut update: std::pin::Pin<&mut F>) {
+    assert!(poll_once(update.as_mut()).is_pending());
+    tokio::task::yield_now().await;
+    assert!(poll_once(update).is_pending());
+}
+
+/// An update of the payload at `payload`. On macOS it names a genuine bundle, made in `folder`.
+fn update_request(payload: &Path, folder: &Path) -> UpdateApplyRequest {
+    #[cfg(target_os = "macos")]
+    let app_dest = Some(make_valid_app_dest(folder).to_string_lossy().into_owned());
+    #[cfg(not(target_os = "macos"))]
+    let app_dest = {
+        let _ = folder;
+        None
+    };
+    UpdateApplyRequest {
+        payload_path: payload.to_string_lossy().into_owned(),
+        target_version: "0.3.0".into(),
+        consent: true,
+        sha256sums: String::new(),
+        sha256sums_minisig: String::new(),
+        asset_name: "hole.zip".into(),
+        app_dest,
+    }
+}
+
+/// The caller names the payload. Every way the bridge cannot read it gets the one answer.
+#[skuld::test(labels = [UPDATE_PAYLOAD], serial = UPDATE_PAYLOAD)]
+async fn every_payload_the_bridge_cannot_read_gets_the_same_answer() {
+    let folder = tempfile::tempdir().unwrap();
+    let device = Path::new(if cfg!(windows) { r"\\.\NUL" } else { "/dev/zero" });
+    let mut answers = Vec::new();
+    for payload in [&folder.path().join("missing"), folder.path(), device] {
+        let state = ipc_state(mock_proxy());
+        let request = update_request(payload, folder.path());
+
+        let refused = super::handle_update_apply(axum::extract::State(Arc::clone(&state)), Json(request)).await;
+
+        let (status, Json(ErrorResponse { message })) = refused.unwrap_err();
+        answers.push((status, message));
+        assert!(!hole_common::update_marker::is_present(&state.log_dir), "{payload:?}");
+    }
+    assert_eq!(answers[1..], [answers[0].clone(), answers[0].clone()]);
+}
+
+#[skuld::test]
+fn the_log_says_why_a_payload_was_not_read() {
+    let writer = garter::test_utils::WaitableWriter::new();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(writer.clone())
+        .with_ansi(false)
+        .finish();
+    let _g = garter::tracing_test::set_default_in_current_thread(subscriber);
+
+    let (_, Json(ErrorResponse { message })) =
+        super::staging_failure(StageError::Source(io::Error::other("the cause")));
+
+    assert!(!message.contains("the cause"), "{message}");
+    assert!(writer.snapshot().contains("the cause"), "{}", writer.snapshot());
+}
+
+/// The marker names this living process, so nothing but the update itself clears it. The update goes on to its end,
+/// which here is a payload that is not there.
+#[skuld::test(labels = [UPDATE_PAYLOAD], serial = UPDATE_PAYLOAD)]
+fn an_update_whose_client_goes_away_while_it_is_staged_leaves_no_marker() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let state = ipc_state(mock_proxy());
+        let folder = tempfile::tempdir().unwrap();
+        let mut update = Box::pin(super::handle_update_apply(
+            axum::extract::State(Arc::clone(&state)),
+            Json(update_request(&folder.path().join("missing"), folder.path())),
+        ));
+        poll_past_the_consent(update.as_mut()).await;
+        // Staging needs the runtime's one blocking thread, and this holds it, behind what the request does on it
+        // before the claim.
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let (entered_tx, entered) = oneshot::channel::<()>();
+        let held = tokio::task::spawn_blocking(move || {
+            entered_tx.send(()).unwrap();
+            released.recv()
+        });
+        entered.await.unwrap();
+        assert!(poll_once(update.as_mut()).is_pending());
+        assert!(
+            crate::lifecycle::update_is_live(&state.log_dir),
+            "the update is claimed"
+        );
+
+        // What hyper does with the handler of a connection that closed.
+        drop(update);
+        // The update's own task runs until it needs the blocking thread.
+        tokio::task::yield_now().await;
+        let phases = std::cell::RefCell::new(Vec::new());
+        let mut finish = Box::pin(state.detached.end_update(|phase| phases.borrow_mut().push(phase)));
+        assert!(
+            poll_once(finish.as_mut()).is_pending(),
+            "a stopping server waits for it"
+        );
+        assert_eq!(*phases.borrow(), [StopPhase::EndUpdate]);
+        release.send(()).unwrap();
+        held.await.unwrap().unwrap();
+        finish.await;
+
+        assert!(!hole_common::update_marker::is_present(&state.log_dir));
+        assert!(
+            !crate::lifecycle::update_is_live(&state.log_dir),
+            "an Exit is refused as updating"
+        );
+    });
+}
+
+#[skuld::test]
+fn an_attach_during_exit_is_refused_with_the_process_that_refused() {
+    rt().block_on(async {
+        let path = test_socket_path("attach-during-exit");
+        let lifecycle = lifecycle();
+        let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle.clone()).unwrap();
+        let handle = tokio::spawn(async move { server.run_once().await });
+        let mut client = TestClient::connect(&path).await;
+        lifecycle.begin_exit(|| false).unwrap();
+
+        let refused = post_attach(&mut client).await;
+
+        assert_eq!(refused.status(), 409);
+        let body = refused.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            serde_json::from_slice::<Refused>(&body).unwrap(),
+            Refused {
+                reason: hole_common::protocol::Refusal::Exiting,
+                bridge: cosca::identity::ProcessId::current().to_record().unwrap(),
+            }
+        );
+        assert_eq!(lifecycle.attachments(), 0);
+        drop(client);
+        handle.await.unwrap().unwrap();
+    });
+}
+
+#[path = "ipc_tests/ownership_tests.rs"]
+mod ownership_tests;

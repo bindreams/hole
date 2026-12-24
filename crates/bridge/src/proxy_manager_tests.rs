@@ -1222,7 +1222,7 @@ fn reload_with_same_server_hot_swaps_rules() {
             matching: hole_common::config::MatchType::Exactly,
             action: hole_common::config::FilterAction::Block,
         });
-        pm.reload(&config).await.unwrap();
+        pm.reload(&config, CancellationToken::new()).await.unwrap();
         assert_eq!(pm.state(), ProxyState::Running);
         // start was NOT called a second time (hot swap, no restart)
         assert_eq!(state.start_calls.load(Ordering::SeqCst), 1);
@@ -1245,7 +1245,7 @@ fn reload_with_different_server_restarts() {
         // Reload with different server → full stop + start.
         let mut config = test_config();
         config.server.server = "10.0.0.1".into();
-        pm.reload(&config).await.unwrap();
+        pm.reload(&config, CancellationToken::new()).await.unwrap();
         assert_eq!(pm.state(), ProxyState::Running);
         // start was called a second time (stop + start)
         assert_eq!(state.start_calls.load(Ordering::SeqCst), 2);
@@ -1702,7 +1702,7 @@ fn a_reload_to_a_refused_plugin_keeps_the_running_session() {
             config.server.plugin = Some(plugin.into());
             config.server.plugin_opts = opts.map(Into::into);
 
-            let err = pm.reload(&config).await.unwrap_err();
+            let err = pm.reload(&config, CancellationToken::new()).await.unwrap_err();
 
             assert!(refused(&err), "{label}: {err:?}");
             let proxy_stops = proxy_state.stop_calls.load(Ordering::SeqCst);
@@ -2021,7 +2021,7 @@ fn check_health_clears_active_config_so_reload_restarts() {
         state.crashed.store(false, Ordering::SeqCst);
 
         // Reload must detect that we're not running and do a full start.
-        pm.reload(&test_config()).await.unwrap();
+        pm.reload(&test_config(), CancellationToken::new()).await.unwrap();
         assert_eq!(pm.state(), ProxyState::Running);
         assert_eq!(state.start_calls.load(Ordering::SeqCst), 2);
 
@@ -2835,6 +2835,40 @@ fn build_config_failure_sets_last_error() {
     });
 }
 
+/// The resolvers never answer, and a stop waits for the start to end.
+#[skuld::test]
+fn a_start_cancelled_while_it_resolves_the_server_ends_at_once() {
+    struct SilentQuerier(tokio::sync::Notify);
+
+    #[async_trait::async_trait]
+    impl crate::dns::bootstrap::DohQuerier for SilentQuerier {
+        async fn query(&self, _server: IpAddr, _wire: &[u8]) -> Result<Vec<u8>, crate::dns::forwarder::UpstreamCause> {
+            self.0.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    rt().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pm = ProxyManager::new(MockProxy::new(), MockRouting::new(dir.path().to_path_buf()));
+        let querier = std::sync::Arc::new(SilentQuerier(tokio::sync::Notify::new()));
+        pm.set_bootstrap_querier_for_test(querier.clone());
+        let mut config = test_config();
+        config.server.server = "server.example".into();
+        let coverage = covered_now(&pm);
+        let cancel = CancellationToken::new();
+
+        let (result, ()) = tokio::join!(pm.start_cancellable(&config, coverage, cancel.clone()), async {
+            querier.0.notified().await;
+            cancel.cancel();
+        });
+
+        assert!(matches!(result, Err(ProxyError::Cancelled)), "{result:?}");
+        assert_eq!(pm.last_error(), None);
+        assert_eq!(pm.state(), ProxyState::Stopped);
+    });
+}
+
 #[skuld::test]
 fn doh_bootstrap_failure_sets_last_error() {
     rt().block_on(async {
@@ -3337,26 +3371,27 @@ fn pure_vpn_start_cancellable_during_proxy_start() {
 }
 
 #[skuld::test]
-fn reload_creates_fresh_uncancellable_token() {
-    // reload() with a different server internally calls start_cancellable
-    // with a fresh token that is never signaled. Verifies the full-restart
-    // reload path still works after the cancellation refactor.
+fn a_cancelled_reload_starts_nothing() {
     rt().block_on(async {
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+
+        // Not running: the reload would start the proxy.
         let proxy = MockProxy::new();
         let state = proxy.state_handle();
-
         let (mut pm, _dir) = new_manager(proxy);
-        pm.start(&test_config()).await.unwrap();
-        assert_eq!(state.start_calls.load(Ordering::SeqCst), 1);
+        let result = pm.reload(&test_config(), cancelled.clone()).await;
+        assert!(matches!(result, Err(ProxyError::Cancelled)), "{result:?}");
+        assert_eq!(state.start_calls.load(Ordering::SeqCst), 0);
 
-        // Different server triggers full stop + start path.
+        // Running: the reload would stop the session and start another.
+        pm.start(&test_config()).await.unwrap();
         let mut config = test_config();
         config.server.server = "10.0.0.1".into();
-        pm.reload(&config).await.unwrap();
-        assert_eq!(pm.state(), ProxyState::Running);
-        assert_eq!(state.start_calls.load(Ordering::SeqCst), 2);
-
-        pm.stop().await.unwrap();
+        let result = pm.reload(&config, cancelled).await;
+        assert!(matches!(result, Err(ProxyError::Cancelled)), "{result:?}");
+        assert_eq!(state.start_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(pm.state(), ProxyState::Stopped);
     });
 }
 
@@ -3369,7 +3404,7 @@ fn reload_when_not_running_starts() {
         let (mut pm, _dir) = new_manager(proxy);
         assert_eq!(pm.state(), ProxyState::Stopped);
 
-        pm.reload(&test_config()).await.unwrap();
+        pm.reload(&test_config(), CancellationToken::new()).await.unwrap();
         assert_eq!(pm.state(), ProxyState::Running);
         assert_eq!(state.start_calls.load(Ordering::SeqCst), 1);
 
@@ -5105,7 +5140,7 @@ mod self_test {
             });
             held_rx.recv().unwrap();
 
-            let err = rt().block_on(pm.reload(&cfg)).unwrap_err();
+            let err = rt().block_on(pm.reload(&cfg, CancellationToken::new())).unwrap_err();
 
             assert!(!matches!(err, ProxyError::Cancelled), "{err:?}");
             release_tx.send(()).unwrap();
@@ -7455,7 +7490,7 @@ fn a_config_edit_does_not_disarm_an_adopted_kill_switch() {
 
         let mut edited = test_config();
         edited.server.server = "10.0.0.1".into();
-        pm.reload(&edited).await.unwrap();
+        pm.reload(&edited, CancellationToken::new()).await.unwrap();
 
         assert_eq!(
             st.lockdown_engage_calls.load(Ordering::SeqCst),

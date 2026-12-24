@@ -94,6 +94,24 @@ impl From<hyper::Error> for HarnessError {
     }
 }
 
+/// Makes `command` start with these limits on open files.
+#[cfg(target_os = "macos")]
+pub(crate) fn set_open_files_limit(command: &mut Command, soft: u64, hard: u64) {
+    use std::os::unix::process::CommandExt;
+
+    let limit = libc::rlimit {
+        rlim_cur: soft,
+        rlim_max: hard,
+    };
+    // SAFETY: between fork and exec the closure makes one async-signal-safe call and allocates nothing.
+    unsafe {
+        command.pre_exec(move || match libc::setrlimit(libc::RLIMIT_NOFILE, &limit) {
+            0 => Ok(()),
+            _ => Err(std::io::Error::last_os_error()),
+        });
+    }
+}
+
 /// A running `hole bridge run` subprocess + a connected IPC client.
 ///
 /// See the module-level doc for lifetime and shutdown semantics.
@@ -432,12 +450,8 @@ impl Drop for DistHarness {
         // identity-checked reap the bridge itself uses.
         crate::plugin_recovery::reap_recorded_plugins(self.state_dir.path());
 
-        // Remove the socket file (Unix only — Windows AF_UNIX sockets
-        // are freed on close).
-        #[cfg(not(windows))]
-        {
-            let _ = std::fs::remove_file(&self.socket_path);
-        }
+        // A stopped bridge leaves its socket's file.
+        let _ = std::fs::remove_file(&self.socket_path);
     }
 }
 

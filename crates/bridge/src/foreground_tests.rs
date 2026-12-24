@@ -1,3 +1,4 @@
+use super::{serve_until_shutdown, IpcServer};
 use crate::proxy::{Proxy, ProxyError, RunningProxy, TrafficTotals};
 use crate::proxy_manager::ProxyManager;
 use bytes::Bytes;
@@ -22,7 +23,7 @@ fn sweep_wiring_reports_and_deletes_bridge_marker() {
     // windows.rs actually CALL sweep at the right point in the startup sequence;
     // that PLACEMENT is verified by code review, exactly as the sibling
     // recover_dns_config call placement is likewise untested (the entry-point
-    // bodies block on server.run()).
+    // bodies block on serving).
     //
     // Route recovery, the plugin reap and the boot reconcile are not in that
     // cohort: boot_tests.rs guards their callership and the
@@ -56,14 +57,51 @@ fn sweep_wiring_reports_and_deletes_bridge_marker() {
 
 #[skuld::test]
 fn shutdown_reason_keys_on_marker() {
-    // Shared by all three entry points (this module,
-    // platform::macos, platform::windows) so the shutdown-tail bug this
-    // guards against — treating a plain SIGTERM/Ctrl+C as a user disconnect
-    // (`UserStopped`, which wrongly moves the target to `Off`) — can't
-    // recur independently in one of them.
+    // A plain SIGTERM/Ctrl+C must not read as `UserStopped`, which moves the target to `Off`.
     use crate::target::SessionEvent;
     assert_eq!(super::shutdown_reason(true), SessionEvent::CutoverRestart);
     assert_eq!(super::shutdown_reason(false), SessionEvent::ProcessExiting);
+}
+
+/// The marker is there from the claim on, and no successor comes before the cutover is launched.
+#[skuld::test]
+fn a_shutdown_is_a_cutover_only_once_the_cutover_is_launched() {
+    use crate::target::SessionEvent;
+    use util::versioned_file::CreateOutcome;
+
+    #[allow(clippy::disallowed_methods)]
+    // Test-side root token; production roots live at the three entry points.
+    let lifecycle = crate::lifecycle::Lifecycle::new(tokio_util::sync::CancellationToken::new());
+    let dir = tempfile::tempdir().unwrap();
+    let marker = hole_common::update_marker::MarkerInfo {
+        driver: cosca::identity::ProcessId::current()
+            .to_record()
+            .expect("persist this process's identity"),
+    };
+    let claim = || {
+        lifecycle
+            .claim_update(|| hole_common::update_marker::claim(dir.path(), &marker, None))
+            .unwrap()
+            .unwrap()
+    };
+    let event = || super::shutdown_event(&lifecycle, dir.path());
+
+    assert_eq!(event(), SessionEvent::ProcessExiting, "no update");
+    assert_eq!(claim(), CreateOutcome::Created);
+    assert_eq!(event(), SessionEvent::ProcessExiting, "claimed");
+    let failed = lifecycle.launch_cutover(|| Err(io::Error::other("no child"))).unwrap();
+    failed.unwrap_err();
+    assert_eq!(event(), SessionEvent::ProcessExiting, "not launched");
+    lifecycle.launch_cutover(|| Ok(())).unwrap().unwrap();
+    assert_eq!(event(), SessionEvent::CutoverRestart, "launched");
+    assert_eq!(claim(), CreateOutcome::Taken);
+    assert_eq!(event(), SessionEvent::CutoverRestart, "a second update is refused");
+
+    // That cutover failed before it restarted the bridge, and another update follows.
+    hole_common::update_marker::clear(dir.path()).unwrap();
+    assert_eq!(event(), SessionEvent::ProcessExiting, "failed");
+    assert_eq!(claim(), CreateOutcome::Created);
+    assert_eq!(event(), SessionEvent::ProcessExiting, "claimed again");
 }
 
 #[skuld::test]
@@ -240,49 +278,37 @@ impl tun_engine::routing::CoverGuard for StubCover {
     }
 }
 
-fn test_socket_path(suffix: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("hole-fg-test-{}-{suffix}.sock", std::process::id()))
-}
-
 #[skuld::test]
 fn foreground_run_accepts_ipc_and_shuts_down() {
     let rt = tokio::runtime::Runtime::new().unwrap();
     rt.block_on(async {
-        let path = test_socket_path("fg-ipc");
+        let path = crate::test_support::socket_path::test_socket_path("fg-ipc");
         let state_dir = tempfile::tempdir().unwrap().keep();
 
-        // Use a channel to trigger graceful shutdown (simulates Ctrl+C)
-        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        // Cancelled by the shutdown signal in production.
+        #[allow(clippy::disallowed_methods)]
+        // Test-side root token; production roots live at the three entry points.
+        let shutdown = tokio_util::sync::CancellationToken::new();
         // Signaled once IpcServer::bind has returned Ok — i.e. the socket
         // is listening and connects will succeed. No poll-retry needed.
         let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
 
         let path_clone = path.clone();
+        let server_shutdown = shutdown.clone();
         let server_handle = tokio::spawn(async move {
             let proxy = std::sync::Arc::new(tokio::sync::Mutex::new(ProxyManager::new(
                 StubProxy,
                 StubRouting::new(state_dir),
             )));
             let proxy_shutdown = std::sync::Arc::clone(&proxy);
+            let log_dir = tempfile::tempdir().unwrap();
 
-            let server = crate::ipc::IpcServer::bind(&path_clone, proxy, "test").unwrap();
+            let lifecycle = crate::lifecycle::Lifecycle::new(server_shutdown.clone());
+            let server = IpcServer::bind(&path_clone, proxy, "test", lifecycle).unwrap();
             // Server is bound; let the test side connect.
             let _ = ready_tx.send(());
 
-            tokio::select! {
-                result = server.run() => {
-                    if let Err(e) = result {
-                        tracing::error!(error = &e as &dyn std::error::Error, "IPC server error");
-                    }
-                }
-                _ = shutdown_rx => {
-                    tracing::info!("test shutdown signal received");
-                }
-            }
-
-            // This is the graceful shutdown path we want to verify runs
-            let mut pm = proxy_shutdown.lock().await;
-            pm.stop().await.unwrap();
+            serve_until_shutdown(server, &server_shutdown, &proxy_shutdown, log_dir.path(), |_| {}).await;
         });
 
         // Park until the server task signals the IPC socket is bound.
@@ -318,7 +344,7 @@ fn foreground_run_accepts_ipc_and_shuts_down() {
         assert!(!status.running);
 
         // Trigger graceful shutdown and verify the task completes cleanly
-        shutdown_tx.send(()).unwrap();
+        shutdown.cancel();
         // Await the server task directly; deterministic, the framework
         // timeout surfaces a hang as "test took too long".
         server_handle.await.expect("server task panicked");

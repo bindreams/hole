@@ -481,6 +481,11 @@ def assert_nothing_installed() -> None:
     assert not traces, "Hole is not fully uninstalled: " + "; ".join(traces)
 
 
+def assert_no_bridge_socket() -> None:
+    """Not one of `leftover_traces`, which the preflight reads too: a foreground bridge's socket is not an install."""
+    assert not os.path.lexists(BRIDGE_SOCKET), f"the uninstall left {BRIDGE_SOCKET}"
+
+
 # Install and uninstall ================================================================================================
 
 # Written once a run is about to install, removed once the machine is verified empty. It sits at a fixed place under
@@ -971,6 +976,7 @@ def ensure_uninstalled(product_codes: Sequence[str], uninstall_log: Path, proper
                 for n, code in enumerate(product_codes)
             ),
             assert_nothing_installed,
+            *((assert_no_bridge_socket,) if product_codes else ()),
         ):
             try:
                 step()

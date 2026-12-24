@@ -584,13 +584,20 @@ pub fn run(
         ));
         let proxy_shutdown = std::sync::Arc::clone(&proxy);
 
-        // Bind BEFORE the liveness acquire and BEFORE recovery — a second
-        // instance's bind() fails before it can touch routing state or
-        // contend on the liveness lock, matching crate::liveness's documented
-        // invariant. Recovery that runs external commands is offloaded via
+        // Root cancellation token for the launchd service; the server's starts
+        // descend from it through the lifecycle.
+        #[allow(clippy::disallowed_methods)]
+        // Service entry point — see clippy.toml's CancellationToken::new list.
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let lifecycle = crate::lifecycle::Lifecycle::new(shutdown.clone());
+
+        // The bind keeps no second bridge out: it takes the path over. The
+        // liveness lock below does, before any recovery.
+        // Recovery that runs external commands is offloaded via
         // spawn_blocking so a hung command cannot wedge the runtime while the IPC
         // socket is bound but not yet serving.
-        let server = crate::ipc::IpcServer::bind_with_log_dir(socket_path, proxy, version, log_dir.to_path_buf())?;
+        let server =
+            crate::ipc::IpcServer::bind_with_log_dir(socket_path, proxy, version, log_dir.to_path_buf(), lifecycle)?;
 
         // Held for this bridge's entire run — see crate::liveness's module
         // doc and foreground.rs's identical acquisition.
@@ -618,13 +625,9 @@ pub fn run(
         {
             tracing::warn!(error = &e as &dyn std::error::Error, "recover_dns_config task panicked");
         }
-        // Root cancellation token for the launchd service, wired to the same
-        // SIGINT/SIGTERM source `serve_until_signal` consumes below. Created
-        // before reconciliation so a stop arriving mid-boot abandons the
-        // auto-connect rather than racing it.
-        #[allow(clippy::disallowed_methods)]
-        // Service entry point — see clippy.toml's CancellationToken::new list.
-        let shutdown = tokio_util::sync::CancellationToken::new();
+        // The root token is wired to the SIGINT/SIGTERM source
+        // before reconciliation, so a stop
+        // arriving mid-boot abandons the auto-connect rather than racing it.
         {
             // Called on the current task, not inside the spawn: registration is
             // eager in `shutdown_signal()` itself, and `tokio::spawn` only
@@ -660,21 +663,7 @@ pub fn run(
         // launchd stops the daemon with SIGTERM; awaiting only ctrl_c (SIGINT)
         // here would skip the pm.stop() teardown below and leak routes/DNS.
         // `shutdown_signal()` handles SIGINT *and* SIGTERM (foreground.rs).
-        let shutdown_wait = shutdown.clone();
-        serve_until_signal(server.run(), async move { shutdown_wait.cancelled().await }).await;
-
-        // Clean shutdown: stop proxy before exiting. Neither event is a user
-        // disconnect, so the target is left unchanged either way; only the
-        // event differs, distinguishing an update cutover from a plain
-        // machine shutdown for anyone reading the log/history.
-        let mut pm = proxy_shutdown.lock().await;
-        let event = crate::foreground::shutdown_reason(hole_common::update_marker::is_present(log_dir));
-        if let Err(e) = pm.stop_with(event).await {
-            tracing::error!(
-                error = &e as &dyn std::error::Error,
-                "error stopping proxy during shutdown"
-            );
-        }
+        crate::foreground::serve_until_shutdown(server, &shutdown, &proxy_shutdown, log_dir, |_| {}).await;
 
         Ok::<(), Box<dyn std::error::Error>>(())
     })?;
@@ -741,29 +730,10 @@ pub(crate) fn sweep_marker(log_dir: &std::path::Path) {
 }
 
 /// Clears what an earlier bridge's cutover left: the update marker ([`sweep_marker`]) and a helper it staged at
-/// `stage` and never swapped in, which a bridge stopped or killed between the extract and the swap leaves.
+/// `stage` and never swapped in, which a bridge killed between the extract and the swap leaves.
 pub(crate) fn sweep_cutover_leftovers(log_dir: &std::path::Path, stage: &crate::cutover::extract::HelperStage) {
     sweep_marker(log_dir);
     crate::cutover::extract::discard_staged_helper(stage);
-}
-
-/// Drive the IPC server until it finishes or a shutdown signal arrives,
-/// whichever comes first. Extracted from `run` so the select can be
-/// unit-tested without delivering real OS signals.
-pub(crate) async fn serve_until_signal(
-    server: impl std::future::Future<Output = std::io::Result<()>>,
-    shutdown: impl std::future::Future<Output = ()>,
-) {
-    tokio::select! {
-        result = server => {
-            if let Err(e) = result {
-                tracing::error!(error = &e as &dyn std::error::Error, "IPC server error");
-            }
-        }
-        _ = shutdown => {
-            info!("received shutdown signal");
-        }
-    }
 }
 
 /// A valid marker for the post-bind-sweep test.

@@ -1,8 +1,8 @@
 //! Platform-agnostic AF_UNIX listener and stream for local IPC.
 //!
 //! On macOS: wraps `tokio::net::UnixListener` / `UnixStream` directly.
-//! On Windows: uses `socket2` to create AF_UNIX sockets, with `spawn_blocking`
-//! for accept (IOCP-based async I/O works on any Winsock handle).
+//! On Windows: uses `socket2` to create AF_UNIX sockets, and polls a non-blocking
+//! accept (IOCP-based async I/O works on any Winsock handle).
 
 use std::io;
 use std::path::Path;
@@ -97,13 +97,12 @@ mod imp {
     use std::os::windows::io::{FromRawSocket, IntoRawSocket};
     use std::path::Path;
     use std::pin::Pin;
-    use std::sync::Arc;
     use std::task::{Context, Poll};
     use std::time::Duration;
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
     pub struct LocalListener {
-        inner: Arc<Socket>,
+        inner: Socket,
     }
 
     pub struct LocalStream {
@@ -131,26 +130,18 @@ mod imp {
                 // Use the shared base SDDL with P (protected) prefix to block
                 // inherited ACEs from the parent directory.
                 let sddl = crate::ipc::SDDL_BASE.replacen("D:", "D:P", 1);
-                if let Err(e) = crate::ipc::set_dacl_from_sddl(path, &sddl, true) {
-                    let _ = super::remove(path);
-                    return Err(e);
-                }
+                crate::ipc::set_dacl_from_sddl(path, &sddl, true)?;
             }
             socket.listen(128)?;
-            // Non-blocking so accept() returns immediately with WouldBlock
-            // when no connection is pending. This prevents spawn_blocking
-            // from holding the blocking thread pool during shutdown.
+            // `accept` runs on a runtime thread, so it must not block.
             socket.set_nonblocking(true)?;
-            Ok(Self {
-                inner: Arc::new(socket),
-            })
+            Ok(Self { inner: socket })
         }
 
         pub async fn accept(&self) -> io::Result<LocalStream> {
             loop {
-                let socket = Arc::clone(&self.inner);
-                match tokio::task::spawn_blocking(move || socket.accept()).await {
-                    Ok(Ok((client, _addr))) => {
+                match self.inner.accept() {
+                    Ok((client, _addr)) => {
                         client.set_nonblocking(true)?;
                         let raw = client.into_raw_socket();
                         // SAFETY: raw socket is a valid AF_UNIX socket. TcpStream is used
@@ -160,14 +151,13 @@ mod imp {
                         let tokio_stream = tokio::net::TcpStream::from_std(std_stream)?;
                         return Ok(LocalStream { inner: tokio_stream });
                     }
-                    Ok(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => {
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                         // Yield to tokio between accept polls so the task
                         // can be cancelled on shutdown.
                         tokio::time::sleep(Duration::from_millis(50)).await;
                         continue;
                     }
-                    Ok(Err(e)) => return Err(e),
-                    Err(e) => return Err(io::Error::other(format!("accept task panicked: {e}"))),
+                    Err(e) => return Err(e),
                 }
             }
         }

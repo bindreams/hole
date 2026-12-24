@@ -39,6 +39,20 @@ fn owner_of_uid(uid: u32) -> Owner<u32> {
     }
 }
 
+/// [`super::open_regular`].
+pub(super) fn open_regular(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(Refusal::NotRegular.into_io_error());
+    }
+    Ok(file)
+}
+
 /// `(device, inode)`.
 pub(super) type FileId = (u64, u64);
 

@@ -53,6 +53,8 @@ pub use image_processes::{
 pub use leftovers::LeftoverFailure;
 #[path = "windows/process_access.rs"]
 pub mod process_access;
+#[path = "windows/process_exit.rs"]
+mod process_exit;
 #[path = "windows/registration.rs"]
 pub mod registration;
 #[path = "windows/service_processes.rs"]
@@ -257,16 +259,24 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
             .get()
             .cloned()
             .unwrap_or_else(hole_common::protocol::default_bridge_socket_path);
-        // Bind BEFORE the liveness acquire and BEFORE recovery — a second
-        // instance's bind() fails before it can touch routing state or contend
-        // on the liveness lock, matching crate::liveness's documented invariant
-        // (BridgeLiveness::acquire's doc: "a second real bridge instance never
-        // reaches this call — the IPC socket bind already refuses it first").
+        // Root cancellation token for the SCM service; the server's starts
+        // descend from it through the lifecycle. The `shutdown_rx` oneshot the
+        // control handler signals feeds it: the startup forwards the Stop to it
+        // before reconciling, so an SCM Stop arriving mid-boot abandons the
+        // auto-connect rather than racing it.
+        #[allow(clippy::disallowed_methods)]
+        // Service entry point — see clippy.toml's CancellationToken::new list.
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let lifecycle = crate::lifecycle::Lifecycle::new(shutdown.clone());
+
+        // The bind keeps no second bridge out: it takes the path over. The
+        // liveness lock below does, before any recovery.
         // Route recovery is offloaded via spawn_blocking so a hung netsh/route
         // command cannot wedge the runtime while the IPC socket is bound but
         // not yet serving.
         let version = VERSION_OVERRIDE.get().cloned().unwrap_or_else(|| "unknown".to_string());
-        let server = crate::ipc::IpcServer::bind_with_log_dir(&socket_path, proxy, &version, log_dir.clone())?;
+        let server =
+            crate::ipc::IpcServer::bind_with_log_dir(&socket_path, proxy, &version, log_dir.clone(), lifecycle)?;
 
         // Held for this bridge's entire run — see crate::liveness's module
         // doc and foreground.rs's identical acquisition.
@@ -287,13 +297,6 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
             })
         })?;
         info!("Windows service started");
-        // Root cancellation token for the SCM service, fed by the same
-        // `shutdown_rx` oneshot the control handler signals; the startup forwards
-        // the Stop to it before reconciling, so an SCM Stop arriving mid-boot
-        // abandons the auto-connect rather than racing it.
-        #[allow(clippy::disallowed_methods)]
-        // Service entry point — see clippy.toml's CancellationToken::new list.
-        let shutdown = tokio_util::sync::CancellationToken::new();
         registration::run_startup_steps(&mut ServiceStartup {
             log_dir: log_dir.clone(),
             proxy: std::sync::Arc::clone(&proxy_shutdown),
@@ -314,25 +317,13 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
             }
         };
 
-        // Returns once the connection tasks are gone, so the proxy manager's
-        // last handle is the one dropped in `DropResources`.
-        if let Err(e) = server.run_until(shutdown.cancelled()).await {
-            error!(error = &e as &dyn std::error::Error, "IPC server error");
-        }
-        info!("shutdown signal received");
-
-        // Clean shutdown: stop proxy before exiting. Neither event is a user
-        // disconnect, so the target is left unchanged either way; only the
-        // event differs, distinguishing an update cutover from a plain
-        // machine shutdown for anyone reading the log/history.
-        service_stop::tear_down_service(
-            &stop_progress,
-            proxy_shutdown,
-            || crate::foreground::shutdown_reason(hole_common::update_marker::is_present(&log_dir)),
-            etw_guard,
-            (_liveness, shutdown),
-        )
+        // Returns once the connection tasks and the detached work are gone, so
+        // the proxy manager's last handle is the one dropped in `DropResources`.
+        crate::foreground::serve_until_shutdown(server, &shutdown, &proxy_shutdown, &log_dir, |phase| {
+            stop_progress.enter(phase)
+        })
         .await;
+        service_stop::tear_down_service(&stop_progress, proxy_shutdown, etw_guard, (_liveness, shutdown)).await;
 
         Ok(())
     });
@@ -500,7 +491,7 @@ fn sweep_marker_then_ready_with<S: FnOnce(), R: FnOnce() -> std::io::Result<()>>
 }
 
 /// The live binary: the sweep removes its rename-away leftovers, and the uninstall ends the processes named after it.
-const LIVE_BINARY: &str = "hole.exe";
+pub(crate) const LIVE_BINARY: &str = "hole.exe";
 
 /// Sweep `hole.exe.old-*` leftovers from the install dir. The cutover swap renames
 /// the live binary aside and tries a best-effort delete, which fails while an old
