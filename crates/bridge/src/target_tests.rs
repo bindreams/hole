@@ -823,7 +823,7 @@ fn windows_state_dir_and_files_are_not_readable_by_users() {
             !sddl.contains("S-1-5-32-545") && !sddl.contains(";BU)"),
             "{what} DACL still grants BUILTIN\\Users: {sddl}"
         );
-        let me = crate::target::current_user_sid().expect("current token user SID");
+        let me = util::account::current_user_sid().expect("current token user SID");
         // Windows renders well-known SIDs as SDDL ABBREVIATIONS, so the raw
         // string need not appear even when the ACE is there. Observed on CI:
         // the token user `S-1-5-21-...-500` (the built-in Administrator) comes

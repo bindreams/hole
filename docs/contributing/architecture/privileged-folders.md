@@ -117,21 +117,40 @@ holds them, must be ones only root can change. They are the system's, so Hole ne
 
 ## Reading a file the user might have planted
 
-`ReadDir::read_vouched` is what a state-file read uses. It refuses (`Refusal::ForeignFile`) a file the folder's owner cannot
-vouch for: the file must be owned by the folder's own user, or by the system with at most one link (none, when a rename has
-just replaced the open file, since it then has no name left for a user to have planted). A user can hard-link any file the
-system can read at a state name, and macOS has no `protected_hardlinks`, so the planted name has two links. The check
-stops that and nothing else about ownership: a system-owned file the user *moved* into the folder keeps its owner and its one
-link, and is read. What the user could learn from it is limited by the readers, which parse a file as that state's schema
-and never echo it: each turns its `serde_json::Error` into a `util::parse_error::ParseFailure` (a category and a position)
-where the parse happens, because the error's own text quotes the file.
+`ReadDir::read_vouched` is what a state-file read uses. One function, `may_read` in {src}`crates/util/src/dir/trail.rs`,
+decides which files it reads:
 
-The rule is for files published by rename, which therefore have one name. `ReadDir::read` skips it and is for a file that has a
-second name by design. One exception: a write that fails to publish makes a backup link first, and if taking the backup back
-also fails the original has two names, so it reads as `ForeignFile` until the backup is removed
-(`take_back_backup` in {src}`crates/util/src/versioned_file/store.rs`). A filesystem with no rename that refuses to
-replace fails a claim, and the move-aside of an unreadable record, with an `Unsupported` error naming the file; neither falls
-back to a hard link, which would leave the file under two names.
+- **The reader's own file**: one owned by the account the reading process runs as, in any folder and with any number of
+  names. On Windows an elevated process makes files that belong to Administrators, but its account is still the person's.
+  So when the app was run once "as administrator" and Administrators own `%APPDATA%\hole`, the app still reads the person's
+  files in it. The service runs as the system, whose files follow the third rule: a person's file in the system's folder is
+  refused to it.
+- **A file of the user who owns the folder.**
+- **A file of the system's with at most one name** (none, when a rename has just replaced the open file, since it then has no
+  name left for a user to have planted).
+
+Any other file is refused, for one of two reasons:
+
+- `Refusal::SecondName`: a file of the system's with a second name. A user can hard-link any file the system can read at a
+  state name, and macOS has no `protected_hardlinks`. The content is intact and is read again once the other name is gone, so
+  a folder's migration (`hole_common::layout::migrate`) stops until then.
+- `Refusal::ForeignFile`: a file of another account. It is not used and stays where it is. A migration goes on without it.
+  A file that the process may not open or replace stops the migration instead, whoever owns it; nothing is changed, and the
+  next start tries again.
+
+A system-owned file the user *moved* into the folder keeps its owner and its one link, and is read. What the user could learn
+from it is limited by the readers, which parse a file as that state's schema and never echo it: each turns its
+`serde_json::Error` into a `util::parse_error::ParseFailure` (a category and a position) where the parse happens, because the
+error's own text quotes the file.
+
+The rule is for files published by rename, which therefore have one name. `ReadDir::read` skips it and is for a file that has
+a second name by design. One exception: a write over a file it cannot read makes a backup link before it publishes. If the
+process dies in between, or the publish fails and so does taking the backup back (`take_back_backup` in
+{src}`crates/util/src/versioned_file/store.rs`), the original has two names and is refused as `SecondName`. The next
+`hole_common::layout::migrate` of the folder removes a backup name that is still a second name of its live file, under the
+folder's lock and before it reads anything. The read stays as strict as before: a second name of any other kind is still
+refused. A filesystem with no rename that refuses to replace fails a claim, and the move-aside of an unreadable record, with
+an `Unsupported` error naming the file; neither falls back to a hard link, which would leave the file under two names.
 
 ## What keeps the rules in force
 

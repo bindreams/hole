@@ -401,7 +401,39 @@ fn owner_of_refuses_a_file_with_a_second_name() {
     std::fs::hard_link(tmp.path().join("f"), tmp.path().join("second")).unwrap();
 
     let err = dir.owner_of(&name("f")).unwrap_err();
-    assert_eq!(Refusal::from_error(&err), Some(&Refusal::ForeignFile), "{err:?}");
+    assert_eq!(Refusal::from_error(&err), Some(&Refusal::SecondName), "{err:?}");
+}
+
+// are_one_file --------------------------------------------------------------------------------------------------------
+
+#[skuld::test]
+fn two_names_are_one_file_only_when_that_file_has_two_names() {
+    let (a, b) = ((1, 10), (1, 11));
+    for (first, second, one_file) in [
+        (Some((a, 2)), Some((a, 2)), true),
+        (Some((a, 3)), Some((a, 3)), true),
+        // Two files whose 64-bit ids agree, as they can on ReFS.
+        (Some((a, 1)), Some((a, 1)), false),
+        (Some((a, 2)), Some((b, 2)), false),
+        (Some((a, 2)), None, false),
+        (None, Some((a, 2)), false),
+        (None, None, false),
+    ] {
+        assert_eq!(is_one_file(first, second), one_file, "{first:?} and {second:?}");
+    }
+}
+
+#[skuld::test]
+fn a_hard_link_and_its_original_are_one_file_and_a_copy_is_not() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = Dir::open(tmp.path(), false, None).unwrap();
+    std::fs::write(tmp.path().join("a"), b"x").unwrap();
+    std::fs::write(tmp.path().join("copy"), b"x").unwrap();
+    std::fs::hard_link(tmp.path().join("a"), tmp.path().join("link")).unwrap();
+
+    for (other, one_file) in [("link", true), ("copy", false), ("absent", false)] {
+        assert_eq!(dir.are_one_file(&name("a"), &name(other)).unwrap(), one_file, "{other}");
+    }
 }
 
 #[skuld::test]
@@ -438,6 +470,11 @@ fn a_name_that_is_not_one_file_name_is_refused_by_every_operation() {
             "{bad:?}"
         );
         assert_eq!(kind(dir.id_of(&bad)), Some(io::ErrorKind::InvalidInput), "{bad:?}");
+        assert_eq!(
+            kind(dir.are_one_file(&name("a"), &bad)),
+            Some(io::ErrorKind::InvalidInput),
+            "{bad:?}"
+        );
         assert_eq!(kind(dir.owner_of(&bad)), Some(io::ErrorKind::InvalidInput), "{bad:?}");
         assert_eq!(kind(dir.unlink(&bad)), Some(io::ErrorKind::InvalidInput), "{bad:?}");
         #[cfg(unix)]
@@ -657,10 +694,23 @@ fn read_vouched_reads_a_second_name_for_a_file_unless_the_runner_is_the_system()
     match super::testing::runner_is_the_system() {
         true => {
             let err = read.expect_err("the system never made a file with two names");
-            assert_eq!(Refusal::from_error(&err), Some(&Refusal::ForeignFile), "{err:?}");
+            assert_eq!(Refusal::from_error(&err), Some(&Refusal::SecondName), "{err:?}");
         }
         false => assert_eq!(read.unwrap(), b"theirs"),
     }
+}
+
+/// The app run once "as administrator" makes the account's folder as Administrators, and the person's own files are
+/// in it.
+#[skuld::test]
+fn read_vouched_reads_the_runners_own_file_in_a_folder_of_the_systems() {
+    let scratch = SystemScratch::new();
+    let file = tempfile::NamedTempFile::new_in(scratch.root()).unwrap();
+    std::fs::write(file.path(), b"mine").unwrap();
+
+    let read = read_vouched(scratch.root(), file.path().file_name().unwrap());
+
+    assert_eq!(read.unwrap(), b"mine");
 }
 
 // What an open refuses to hold ----------------------------------------------------------------------------------------
@@ -1467,6 +1517,6 @@ fn a_file_replaced_after_it_was_opened_is_read_whole_and_vouched_for() {
     // reads a file with no name, so a runner of any privilege reaches it through this count.
     assert_eq!(platform::read_to_end(old.try_clone().unwrap()).unwrap(), b"old");
     assert_eq!(links_of(&old), 0);
-    assert!(platform::is_vouched_for(&dir.file, &old).unwrap());
+    platform::vouch_for(&dir.file, &old, &platform::caller().unwrap()).unwrap();
     assert_eq!(dir.reader().unwrap().read_vouched("name".as_ref()).unwrap(), b"new");
 }

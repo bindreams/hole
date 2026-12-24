@@ -1,5 +1,6 @@
 //! Small cross-platform utilities shared across the workspace.
 //!
+//! - `account` — the user this process runs as, by SID (Windows).
 //! - [`dir`] — a directory opened without following a symlink, and file
 //!   operations by name inside it, for a privileged writer in a directory
 //!   another principal can write.
@@ -29,6 +30,8 @@
 //! crates without license friction. Nothing here is Hole- or
 //! shadowsocks-specific.
 
+#[cfg(windows)]
+pub mod account;
 pub mod dir;
 pub mod error;
 pub mod ownership;

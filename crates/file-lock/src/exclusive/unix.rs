@@ -7,7 +7,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 
-use super::{split, Refusal, Refused};
+use super::{split, Exclusive, Refusal, Refused};
 use util::dir::{Dir, FileId, OpenFile};
 
 /// What `fstat` says about the opened lock file; the only input to [`vet`].
@@ -93,9 +93,11 @@ struct Opened {
     created: bool,
 }
 
-/// A locked file, and whether [`changes`] let its mode be set (its owner is set after, by [`open_locked`]).
+/// A locked file, the folder it was opened through, and whether [`changes`] let its mode be set (its owner is set
+/// after, by [`open_locked`]).
 pub(super) struct Locked {
     pub file: File,
+    dir: Dir,
     changeable: bool,
 }
 
@@ -147,14 +149,14 @@ pub(super) fn open_locked(
     block: bool,
     owner: Option<(u32, u32)>,
     euid: Caller,
-) -> io::Result<Option<File>> {
-    let Some(Locked { file, changeable }) = open_locked_with(path, block, owner, euid, || {})? else {
+) -> io::Result<Option<Exclusive>> {
+    let Some(Locked { file, dir, changeable }) = open_locked_with(path, block, owner, euid, || {})? else {
         return Ok(None);
     };
     if changeable {
         chown_fd(&file, owner)?;
     }
-    Ok(Some(file))
+    Ok(Some(Exclusive { file, dir }))
 }
 
 /// [`open_locked`] with `after_open` run right after each open: the point where
@@ -207,7 +209,7 @@ pub(super) fn open_locked_with(
         if changeable {
             file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
-        return Ok(Some(Locked { file, changeable }));
+        return Ok(Some(Locked { file, dir, changeable }));
     }
 }
 

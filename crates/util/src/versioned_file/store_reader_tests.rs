@@ -50,7 +50,7 @@ fn while_loading<T>(
         // `move`: a loader that panics drops `loading`, so `recv` below fails
         // the test instead of waiting for a first load that never comes.
         let loader = scope.spawn(move || {
-            let reader = ReadDir::open(&file.dir).expect("the directory opens");
+            let reader = ReadDir::open(file.path().parent().expect("its directory")).expect("the directory opens");
             let (mut loads, mut torn) = (0usize, Vec::new());
             while !written.load(Ordering::Acquire) {
                 match file.read_through(&reader) {

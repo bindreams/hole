@@ -179,7 +179,7 @@ fn an_unreadable_state_file_is_kept_for_the_next_start() {
 
     reap_loaded(
         Loaded::Unreadable {
-            error: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+            error: std::sync::Arc::new(std::io::ErrorKind::PermissionDenied.into()),
             kind: UnreadableKind::File,
         },
         dir.path(),

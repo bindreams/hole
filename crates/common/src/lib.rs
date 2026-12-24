@@ -2,6 +2,7 @@ pub mod config;
 pub mod config_store;
 pub mod identity_record;
 pub mod import;
+pub mod layout;
 pub mod logging;
 pub mod paths;
 pub mod plugin;
@@ -29,6 +30,11 @@ fn main() {
     if let Ok(kind) = std::env::var("HOLE_LOGGING_TEST_KIND") {
         logging::logging_test_helpers::run_child(&kind);
         std::process::exit(0);
+    }
+    // Likewise a layout test whose child changes the working directory.
+    if let Some(folder) = std::env::var_os(layout::layout_tests::CHILD_LOCKS) {
+        layout::layout_tests::migrate_after_a_chdir(folder.as_ref());
+        return;
     }
     skuld::run_all();
 }

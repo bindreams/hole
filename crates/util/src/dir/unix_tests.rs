@@ -305,7 +305,7 @@ fn no_owner_means_no_ownership_check_on_the_directory() {
 fn the_caller_is_the_real_effective_uid() {
     let tmp = tempfile::tempdir().unwrap();
 
-    assert_eq!(caller(), tmp.path().metadata().unwrap().uid());
+    assert_eq!(caller().unwrap(), tmp.path().metadata().unwrap().uid());
 }
 
 // secure / write_atomic ownership -------------------------------------------------------------------------------------
