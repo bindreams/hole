@@ -36,7 +36,9 @@ on Windows).
 1. **Read through the handle too.** A privileged read of a fixed name is `ReadDir::read_vouched` after the same walk
    (`VersionedFile::observe` does this for a state file). `std::fs::read` opens by path without `O_NONBLOCK`: a FIFO the
    user plants at the name would hang the bridge before it serves, a link to `/dev/zero` is read without end, and a link is
-   read as any path the user names. A read by path stays only where the reader is the unprivileged app. Code that only
+   read as any path the user names. A read by path stays where the reader is the unprivileged app, and for the files an
+   update request names, whose path is the caller's to choose and carries no trust: `util::dir::open_regular` opens it as
+   the system resolves it, waits for no FIFO, and refuses anything but a regular file on a disk. Code that only
    reads holds a `ReadDir`, which has no method that writes, renames or removes.
 1. **Remove and move aside through the handle.** A state file is removed by `VersionedFile::update` with
    `Change::Remove` and moved aside by `Change::MoveAside` or `Dir::rename_noreplace`, never by `std::fs::remove_file` or

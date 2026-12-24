@@ -23,6 +23,8 @@ pub(crate) mod dist_fixture;
 pub(crate) mod dist_harness;
 pub(crate) mod dist_harness_panic_hook_tests;
 pub(crate) mod doh_stub;
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub(crate) mod hole_processes;
 pub(crate) mod http_connect_client;
 pub(crate) mod http_target;
 pub(crate) mod log_capture;
@@ -37,6 +39,7 @@ pub(crate) mod refusing_connector;
 #[cfg(target_os = "windows")]
 pub(crate) mod registry_scratch;
 pub(crate) mod skuld_fixtures;
+pub(crate) mod socket_path;
 pub(crate) mod socks5_client;
 pub(crate) mod socks5_dns_upstream;
 #[cfg(target_os = "macos")]

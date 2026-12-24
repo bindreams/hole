@@ -899,6 +899,8 @@ fn handle_bridge(action: BridgeAction) -> i32 {
             let log_dir = hole_common::logging::resolve_log_dir(log_dir);
             let _guard = hole_bridge::logging::init(&log_dir, owner_ids);
             tracing::info!("hole bridge starting");
+            // Before anything opens a socket or starts a plugin.
+            hole_bridge::descriptor_limit::raise();
 
             // Reclaim ownership of an already-existing user data tree that an
             // earlier elevated run left root-owned. Best-effort; the walk is
@@ -1420,6 +1422,7 @@ pub(crate) fn start_error_cli(e: &hole_common::protocol::StartError) -> (i32, Op
     match e {
         StartError::Cancelled | StartError::AlreadyRunning => (0, None),
         StartError::NetworkBlocked => (1, Some(hole_common::protocol::NETWORK_BLOCKED_MESSAGE.to_string())),
+        StartError::Exiting => (1, Some(hole_common::protocol::EXITING_MESSAGE.to_string())),
         StartError::Failed { message } => (1, Some(format!("bridge rejected start: {message}"))),
     }
 }

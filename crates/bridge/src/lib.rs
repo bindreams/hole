@@ -1,7 +1,10 @@
+pub mod app_processes;
 pub mod boot;
 pub mod boot_session;
 pub mod coverage;
 pub mod cutover;
+pub mod descriptor_limit;
+pub(crate) mod detached;
 pub mod diagnostics;
 #[cfg(target_os = "macos")]
 pub(crate) mod dir_ops;
@@ -16,6 +19,7 @@ pub mod foreground;
 pub mod group;
 pub mod hole_router;
 pub mod ipc;
+pub mod lifecycle;
 pub mod liveness;
 pub mod logging;
 pub mod platform;
@@ -40,6 +44,7 @@ pub mod service_scm;
 pub mod service_start;
 pub mod service_stop;
 pub(crate) mod session;
+pub(crate) mod shared_proxy;
 pub mod socket;
 pub mod target;
 pub mod unsafe_folders;
@@ -75,8 +80,12 @@ fn main() {
         test_support::dist_harness_panic_hook_tests::run_child();
         std::process::exit(0);
     }
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    app_processes::app_processes_tests::maybe_run();
     foreground_child_hook::maybe_run();
     test_support::reap_child::maybe_run();
+    #[cfg(unix)]
+    descriptor_limit::unix::unix_tests::maybe_run();
     skuld::run_all();
 }
 

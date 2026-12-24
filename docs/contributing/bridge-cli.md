@@ -74,6 +74,8 @@ the installed bridge from a shell without the GUI.
 | `hole proxy stop`                           | Stops the proxy.                                           |
 | `hole proxy test-server --config-file PATH` | Runs one connectivity test against the server in the file. |
 
+Ctrl+C on `hole proxy start` ends only the command. The bridge goes on with the start, and `hole proxy stop` ends it.
+
 Options of `proxy start`:
 
 - `--tunnel-mode full` (the default) installs the TUN device and the split routes, and needs elevation.

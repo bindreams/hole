@@ -64,11 +64,57 @@ fn validate_app_dest_accepts_a_genuine_hole_bundle() {
 }
 
 #[skuld::test]
-fn validate_app_dest_rejects_a_missing_destination() {
+fn validate_app_dest_follows_the_links_of_a_bundle() {
     let tmp = tempfile::tempdir().unwrap();
-    let missing = tmp.path().join("Hole.app");
-    let err = validate_app_dest(&missing).expect_err("a missing bundle must be rejected");
-    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+    let app = make_bundle(tmp.path(), "Hole.app", "com.hole.app");
+    let plist = app.join("Contents").join("Info.plist");
+    let elsewhere = tmp.path().join("elsewhere.plist");
+    std::fs::copy(&plist, &elsewhere).unwrap();
+    link_info_plist(&app, &elsewhere);
+
+    validate_app_dest(&app).unwrap();
+}
+
+/// A valid binary `Info.plist` of 8 TiB, nearly all of it a hole that no object lies in. No machine can hold it.
+#[skuld::test]
+fn validate_app_dest_does_not_read_info_plist_whole() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    const SIZE: u64 = 8 << 40;
+    let tmp = tempfile::tempdir().unwrap();
+    let app = make_bundle(tmp.path(), "Hole.app", "com.hole.app");
+    let mut plist = std::fs::File::create(app.join("Contents").join("Info.plist")).unwrap();
+    make_sparse(&plist);
+    // Object 0 is a dictionary of one entry, whose key is object 1 and whose value is object 2.
+    plist
+        .write_all(b"bplist00\xD1\x01\x02\x5F\x10\x12CFBundleIdentifier\x5Ccom.hole.app")
+        .unwrap();
+    // At the end, the offsets of the three objects and the trailer.
+    let offsets_at = SIZE - 35;
+    plist.seek(SeekFrom::Start(offsets_at)).unwrap();
+    plist.write_all(&[8, 11, 32]).unwrap();
+    plist.write_all(&[0, 0, 0, 0, 0, 0, 1, 1]).unwrap();
+    for word in [3, 0, offsets_at] {
+        plist.write_all(&u64::to_be_bytes(word)).unwrap();
+    }
+    assert_eq!(plist.metadata().unwrap().len(), SIZE);
+
+    validate_app_dest(&app).unwrap();
+}
+
+/// Lets `file` have holes, which take no space on the disk. A Unix file has them without asking.
+fn make_sparse(file: &std::fs::File) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::{Ioctl::FSCTL_SET_SPARSE, IO::DeviceIoControl};
+        let handle = HANDLE(file.as_raw_handle());
+        // SAFETY: the handle is open for the call, which takes no buffer and answers at once.
+        unsafe { DeviceIoControl(handle, FSCTL_SET_SPARSE, None, 0, None, 0, None, None) }.unwrap();
+    }
+    #[cfg(unix)]
+    let _ = file;
 }
 
 #[skuld::test]
@@ -79,16 +125,69 @@ fn validate_app_dest_rejects_a_non_app_extension() {
     validate_app_dest(&bundle).expect_err("the destination must be a `.app`");
 }
 
+/// The identity, not the path, is the trust anchor: swapping onto a foreign bundle would let a non-admin caller make
+/// root destroy it.
 #[skuld::test]
-fn validate_app_dest_rejects_a_spoofed_bundle_identity() {
-    // THE security case: an attacker-controlled `Evil.app` whose inner Mach-O is
-    // named `hole` but whose CFBundleIdentifier is not com.hole.app. Swapping
-    // onto it would let a non-admin caller make root destroy/replace an arbitrary
-    // bundle. The identity, not the path, is the trust anchor.
+fn validate_app_dest_gives_one_answer_for_every_bundle_that_is_not_hole() {
     let tmp = tempfile::tempdir().unwrap();
-    let evil = make_bundle(tmp.path(), "Evil.app", "com.evil.app");
-    let err = validate_app_dest(&evil).expect_err("a foreign bundle identity must be rejected");
-    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+    let folder = |name: &str| {
+        let folder = tmp.path().join(name);
+        std::fs::create_dir(&folder).unwrap();
+        folder
+    };
+    let answer = |dest: &Path| {
+        let err = validate_app_dest(dest).expect_err("not Hole");
+        (err.kind(), err.to_string())
+    };
+    let missing = answer(&tmp.path().join("Hole.app"));
+
+    let foreign = make_bundle(&folder("foreign"), "Evil.app", "com.evil.app");
+    assert_eq!(answer(&foreign), missing);
+
+    let linked = make_bundle(&folder("linked"), "Hole.app", "com.hole.app");
+    link_info_plist(&linked, &foreign.join("Contents").join("Info.plist"));
+    assert_eq!(answer(&linked), missing);
+
+    let unparsable = make_bundle(&folder("unparsable"), "Hole.app", "com.hole.app");
+    std::fs::write(unparsable.join("Contents").join("Info.plist"), "not a plist").unwrap();
+    assert_eq!(answer(&unparsable), missing);
+
+    let without_plist = make_bundle(&folder("without-plist"), "Hole.app", "com.hole.app");
+    std::fs::remove_file(without_plist.join("Contents").join("Info.plist")).unwrap();
+    assert_eq!(answer(&without_plist), missing);
+}
+
+#[skuld::test]
+fn the_log_says_why_a_bundle_is_not_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = make_bundle(tmp.path(), "Hole.app", "com.hole.app");
+    // A folder is not read.
+    let plist = app.join("Contents").join("Info.plist");
+    std::fs::remove_file(&plist).unwrap();
+    std::fs::create_dir(&plist).unwrap();
+    let cause = util::dir::open_regular(&plist).unwrap_err().to_string();
+    let writer = garter::test_utils::WaitableWriter::new();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(writer.clone())
+        .with_ansi(false)
+        .finish();
+    let _g = garter::tracing_test::set_default_in_current_thread(subscriber);
+
+    let answer = validate_app_dest(&app).unwrap_err().to_string();
+
+    assert_eq!(answer, NOT_HOLE);
+    assert!(writer.snapshot().contains(&cause), "{}", writer.snapshot());
+}
+
+/// Replaces the bundle's `Info.plist` with a link to `target`.
+fn link_info_plist(app: &Path, target: &Path) {
+    let plist = app.join("Contents").join("Info.plist");
+    std::fs::remove_file(&plist).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, &plist).unwrap();
+    #[cfg(windows)]
+    std::os::windows::fs::symlink_file(target, &plist).unwrap();
 }
 
 #[skuld::test]
@@ -101,10 +200,27 @@ fn validate_app_dest_rejects_a_translocation_path() {
     assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
 }
 
+/// The caller names the bundle, and the check runs on the request's own task: an `Info.plist` that is a FIFO must not
+/// be waited for. The first call has a writer and the second does not, and both return.
+#[cfg(unix)]
 #[skuld::test]
-fn validate_app_dest_rejects_a_bundle_without_info_plist() {
+fn validate_app_dest_refuses_an_info_plist_that_is_a_fifo() {
+    use std::os::unix::ffi::OsStrExt;
+
     let tmp = tempfile::tempdir().unwrap();
-    let app = tmp.path().join("Hole.app");
-    std::fs::create_dir_all(app.join("Contents").join("MacOS")).unwrap();
-    validate_app_dest(&app).expect_err("a bundle missing Info.plist cannot be identity-checked");
+    let contents = tmp.path().join("Hole.app").join("Contents");
+    std::fs::create_dir_all(&contents).unwrap();
+    let fifo = contents.join("Info.plist");
+    let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `c_path` is a valid C string.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+
+    // Open for both ends, which waits for nobody.
+    let writer = std::fs::OpenOptions::new().read(true).write(true).open(&fifo).unwrap();
+    let err = validate_app_dest(&tmp.path().join("Hole.app")).unwrap_err();
+    assert_eq!(err.to_string(), NOT_HOLE);
+
+    drop(writer);
+    let err = validate_app_dest(&tmp.path().join("Hole.app")).unwrap_err();
+    assert_eq!(err.to_string(), NOT_HOLE);
 }

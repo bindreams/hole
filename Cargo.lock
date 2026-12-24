@@ -3366,6 +3366,7 @@ dependencies = [
  "rand 0.10.2",
  "rcgen",
  "regex",
+ "rlimit",
  "roxmltree 0.21.1",
  "rustls",
  "rustls-pki-types",
@@ -6426,6 +6427,15 @@ dependencies = [
  "generic-array",
  "pkcs8",
  "ring",
+]
+
+[[package]]
+name = "rlimit"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "89be6f31978e7fb890f29af88b6040c1524cb9b254d20724190c2bb4d438d550"
+dependencies = [
+ "libc",
 ]
 
 [[package]]

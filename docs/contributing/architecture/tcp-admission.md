@@ -30,6 +30,10 @@ The permit is an `OwnedSemaphorePermit` from a semaphore sized by `EngineConfig:
 permit out of `decide_admission`'s types, and a duplicate never calls it, so it never costs a permit. The router task
 drops the permit when it ends.
 
+A proxied connection also takes several of the bridge's file descriptors. `hole bridge run` raises its soft limit on
+open files to the most the system allows ({src}`crates/bridge/src/descriptor_limit.rs`): at the 256 that launchd gives a
+service, descriptors would run out long before the permits do.
+
 ## Retiring and reaping
 
 A socket with a packet still to send cannot simply be removed: the packet would never leave. So the driver *retires* it

@@ -1,0 +1,102 @@
+//! Work that outlives the request that asked for it: all that has the proxy, and an update once its marker is claimed. A
+//! client that goes away ends the waiting, not the work. [`serve_until_shutdown`] orders a shutdown around this work.
+//!
+//! [`serve_until_shutdown`]: crate::foreground::serve_until_shutdown
+
+use std::future::Future;
+
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tokio_util::task::TaskTracker;
+
+use crate::service_stop::StopPhase;
+
+/// The detached work of one server; clones share it. Work counts as under way from its spawn, before its task has run.
+#[derive(Clone, Default)]
+pub(crate) struct DetachedWork {
+    /// Everything a handler does with the proxy ([`SharedProxy`](crate::shared_proxy::SharedProxy)).
+    proxy_work: TaskTracker,
+    /// The update being staged, and on macOS its cutover.
+    updates: TaskTracker,
+    /// Where the Disconnect that holds the proxy lock is.
+    step: watch::Sender<Option<StopPhase>>,
+}
+
+impl DetachedWork {
+    /// Runs work that has the proxy, or waits for it, to its end whatever becomes of the returned handle.
+    pub(crate) fn spawn_proxy_work<F>(&self, work: F) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.proxy_work.spawn(work)
+    }
+
+    /// Runs a part of an update to its end whatever becomes of the returned handle.
+    pub(crate) fn spawn_update<F>(&self, work: F) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.updates.spawn(work)
+    }
+
+    /// The Disconnect that holds the proxy lock, until the guard is dropped. Drop it before the lock.
+    pub(crate) fn disconnect(&self) -> DisconnectSteps<'_> {
+        DisconnectSteps { work: self }
+    }
+
+    /// Waits for all proxy work to end, and calls `on_phase` with [`StopPhase::AcquireProxy`], or with the step a
+    /// Disconnect is in, and then with each later step it sees. A step that begins and ends between two looks is
+    /// skipped. Call once no request can add work.
+    pub(crate) async fn finish_proxy_work(&self, mut on_phase: impl FnMut(StopPhase)) {
+        self.proxy_work.close();
+        if self.proxy_work.is_empty() {
+            return;
+        }
+        let mut steps = self.step.subscribe();
+        let mut ended = std::pin::pin!(self.proxy_work.wait());
+        // Only a Disconnect has steps: whatever else has the proxy, the stop waits for it.
+        let mut step = steps.borrow_and_update().or(Some(StopPhase::AcquireProxy));
+        loop {
+            if let Some(phase) = step {
+                on_phase(phase);
+            }
+            tokio::select! {
+                biased;
+                () = &mut ended => return,
+                Ok(()) = steps.changed() => step = *steps.borrow_and_update(),
+            }
+        }
+    }
+
+    /// Waits for the update to end, if one is under way. Call once no request can add work.
+    pub(crate) async fn end_update(&self, on_phase: impl FnOnce(StopPhase)) {
+        self.updates.close();
+        if self.updates.is_empty() {
+            return;
+        }
+        on_phase(StopPhase::EndUpdate);
+        self.updates.wait().await;
+    }
+}
+
+pub(crate) struct DisconnectSteps<'a> {
+    work: &'a DetachedWork,
+}
+
+impl DisconnectSteps<'_> {
+    pub(crate) fn enter(&self, phase: StopPhase) {
+        self.work.step.send_replace(Some(phase));
+    }
+}
+
+impl Drop for DisconnectSteps<'_> {
+    fn drop(&mut self) {
+        self.work.step.send_replace(None);
+    }
+}
+
+#[cfg(test)]
+#[path = "detached_tests.rs"]
+mod detached_tests;

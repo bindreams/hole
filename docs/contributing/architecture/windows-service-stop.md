@@ -19,7 +19,7 @@ identifies the step that is stuck.
 | Phase             | The work it announces                                                            |
 | ----------------- | -------------------------------------------------------------------------------- |
 | `StopRequested`   | The Stop (or Shutdown) control arrived                                           |
-| `AcquireProxy`    | Wait for the proxy-manager lock                                                  |
+| `AcquireProxy`    | Wait for the proxy: for the work that has it to end, and for its lock            |
 | `PersistTarget`   | Record the session event in the target file                                      |
 | `RestoreDns`      | Restore the operating system's DNS configuration                                 |
 | `TearDownSplits`  | Delete the split routes, while the TUN device is still open                      |
@@ -28,14 +28,29 @@ identifies the step that is stuck.
 | `StopProxy`       | Stop the Shadowsocks task                                                        |
 | `TearDownBypass`  | Delete the server bypass route, now that the proxy dials the server no more      |
 | `SettleCover`     | Release the covers (the transient cover of a pending start, or the standing one) |
+| `EndUpdate`       | Wait for an update to finish the step it is in, and end                          |
 | `CloseEtw`        | Close the ETW consumer                                                           |
 | `DropResources`   | Drop the liveness lock, the shutdown token and the proxy manager                 |
 | `ShutdownRuntime` | Shut down the tokio runtime, which joins outstanding blocking tasks              |
 
 The proxy-side phases are entered by `ProxyManager::stop_with_progress`, each just before the work it names, and only when
 that work exists in the session: a SOCKS-only start has no TUN engine, a start with no plugin has no plugin chain, and a
-bridge whose ETW consumer did not start has no `CloseEtw`. A path that fails before teardown, such as a failed bind, skips
-every phase between the stop report and `ShutdownRuntime`, `AcquireProxy` and `DropResources` included.
+bridge whose ETW consumer did not start has no `CloseEtw`. `EndUpdate` is entered only when an update is under way.
+A path that fails before teardown, such as a failed bind, skips every phase between the stop report and `ShutdownRuntime`, `AcquireProxy` and `DropResources` included.
+
+The order of a stop is the same on every platform (`serve_until_shutdown`, {src}`crates/bridge/src/foreground.rs`):
+
+1. The socket is closed, so a new client gets an error and does not wait. Its file stays until the next bind replaces it or
+   an uninstall removes it.
+1. Every request that has the proxy, or waits for it, runs to its end (`DetachedWork`,
+   {src}`crates/bridge/src/detached.rs`). The stop has cancelled every start, so a start or a reload under way tears down
+   what it set up. All of that is one phase, `AcquireProxy`, whose wait hint covers a whole teardown. Only a Disconnect
+   reports its phases as it enters them; the stop's own teardown then finds no session, and the phases it enters again are
+   not reported a second time.
+1. The proxy is stopped, which puts the routes and DNS back.
+1. An update is waited for. It checks for the stop between its steps, between the chunks of its payload's copy, and before
+   launching its cutover, then removes its staged files and marker, so the stop waits only for the current step. An update
+   that has launched its cutover is not ended.
 
 Each phase has a wait hint (`StopPhase::wait_hint`). It is advisory: the SCM or a service control program *may* treat a
 checkpoint stuck past it as a failed stop, so the hints err long.

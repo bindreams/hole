@@ -37,7 +37,9 @@ use std::sync::Arc;
 use std::time::Instant;
 use util::port_alloc;
 
+use crate::proxy::plugin::{admit_plugin, AdmittedPlugin};
 use dump::{dump, DeriveDump};
+use hole_common::config::ServerEntry;
 use hole_common::logging::redact_arm::{ip_family, ip_scope, server_kind, token_for};
 use hole_common::protocol::{ProxyConfig, TunnelMode};
 use tokio_util::sync::CancellationToken;
@@ -487,12 +489,14 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         self.plugin_source.clone()
     }
 
-    /// The bundled plugin `name` names, or why it cannot run. Side-effect free.
-    fn resolve_configured_plugin(
-        &self,
-        name: &str,
-    ) -> Result<crate::proxy::BundledPlugin, crate::proxy::PluginResolveError> {
-        self.plugin_source.resolve(name)
+    /// [`admit_plugin`] for this manager's plugin source. A refusal is logged; only a start records it.
+    fn admit_configured_plugin<'a>(&self, server: &'a ServerEntry) -> Result<Option<AdmittedPlugin<'a>>, ProxyError> {
+        admit_plugin(&self.plugin_source, server).inspect_err(|e| {
+            warn!(
+                error = e as &dyn std::error::Error,
+                "refused: the plugin cannot run as configured"
+            );
+        })
     }
 
     /// Clone of the shared routing handle. `IpcState::new` derives
@@ -817,8 +821,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
     /// Non-cancellable convenience wrapper around
     /// [`start_cancellable`](Self::start_cancellable). Equivalent to
     /// passing a fresh, never-signaled `CancellationToken`. Used by
-    /// existing callers (tests, `reload`) that don't need cancel
-    /// semantics.
+    /// tests that don't need cancel semantics.
     pub async fn start(&mut self, config: &ProxyConfig) -> Result<(), ProxyError> {
         #[allow(clippy::disallowed_methods)]
         // Non-cancellable shim: callers explicitly opt out of cancel semantics. See clippy.toml CancellationToken::new rule.
@@ -885,27 +888,11 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             return Err(self.cancelled_start());
         }
 
-        // A plugin Hole cannot run is refused before anything else happens: no
-        // DoH bootstrap, no cover engaged or released, no state touched beyond
-        // `last_error`.
-        let plugin = match config
-            .server
-            .plugin
-            .as_deref()
-            .map(|name| self.resolve_configured_plugin(name))
-            .transpose()
-        {
-            Ok(plugin) => plugin,
-            Err(e) => {
-                let e = ProxyError::from(e);
-                self.last_error = Some(e.to_string());
-                warn!(
-                    error = &e as &dyn std::error::Error,
-                    "start refused: the configured plugin cannot run"
-                );
-                return Err(e);
-            }
-        };
+        // A refused plugin ends the start before anything else happens: no DoH bootstrap, no cover engaged or
+        // released, no state touched beyond `last_error`.
+        let plugin = self
+            .admit_configured_plugin(&config.server)
+            .inspect_err(|e| self.last_error = Some(e.to_string()))?;
 
         let bootstrap = self.bootstrap.clone();
 
@@ -960,7 +947,8 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         // plugin's descriptor, so the two cannot drift apart under a future edit
         // to either gate. Every outcome of the pin reaches ex-ray as one URL, so
         // `derive_ech_doh` names the reason in the log.
-        let ech_doh = crate::proxy::plugin::derive_ech_doh(plugin.as_ref().map(|p| p.descriptor()), &config.dns, pin);
+        let descriptor = plugin.as_ref().map(|p| p.plugin().descriptor());
+        let ech_doh = crate::proxy::plugin::derive_ech_doh(descriptor, &config.dns, pin);
         #[cfg(test)]
         {
             self.last_ech_doh = ech_doh.as_ref().map(|e| e.url.clone());
@@ -980,11 +968,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         let effective_ech_doh = plugin
             .as_ref()
             .map_or(crate::proxy::plugin::EffectiveEchDoh::None, |p| {
-                crate::proxy::plugin::effective_ech_doh(
-                    p.descriptor(),
-                    config.server.plugin_opts.as_deref(),
-                    ech_doh.as_ref(),
-                )
+                crate::proxy::plugin::effective_ech_doh(p, ech_doh.as_ref())
             });
         let ech_effective = matches!(effective_ech_doh, crate::proxy::plugin::EffectiveEchDoh::Holes);
 
@@ -1315,11 +1299,13 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         bootstrap: &crate::dns::bootstrap::BootstrapResolver,
         cancel: &CancellationToken,
     ) -> Result<crate::dns::bootstrap::Bootstrapped, ProxyError> {
-        if cancel.is_cancelled() {
-            return Err(ProxyError::Cancelled);
-        }
-        let res = bootstrap.resolve(&config.server, &config.dns).await;
-        Ok(res.inspect_err(|e| {
+        // Dropping the lookup leaves nothing behind.
+        let resolved = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(ProxyError::Cancelled),
+            resolved = bootstrap.resolve(&config.server, &config.dns) => resolved,
+        };
+        Ok(resolved.inspect_err(|e| {
             warn!(
                 server = %token_for(&config.server.id),
                 server_kind = server_kind(config.server.server.expose()),
@@ -1358,9 +1344,9 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         // (which also used it to decide whether to engage the transient cover),
         // so this start cannot answer the question two ways.
         standing_cover_expected: bool,
-        // The bundled plugin the caller resolved before any start work, if the
-        // config names one.
-        plugin: Option<crate::proxy::BundledPlugin>,
+        // The plugin the caller admitted before any start work, if the config
+        // names one.
+        plugin: Option<AdmittedPlugin<'_>>,
         cancel: CancellationToken,
     ) -> Result<RunningState<P, R, D>, ProxyError> {
         debug!("start_inner entered");
@@ -1431,7 +1417,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         ech_doh: Option<crate::dns::ech::EchDoh>,
         transient_pending: bool,
         standing_cover_expected: bool,
-        plugin: Option<crate::proxy::BundledPlugin>,
+        plugin: Option<AdmittedPlugin<'_>>,
         cancel: CancellationToken,
     ) -> Result<RunMeta, ProxyError> {
         let cancel = &cancel;
@@ -1459,7 +1445,6 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         if let Some(plugin) = plugin {
             let chain = crate::proxy::plugin::start_plugin_chain(
                 plugin,
-                config.server.plugin_opts.as_deref(),
                 &server_host,
                 config.server.server_port,
                 Some(routing.state_dir()),
@@ -1630,7 +1615,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             server_ip,
             transient_pending,
             standing_cover_expected,
-            plugin,
+            plugin.map(AdmittedPlugin::plugin),
             TunnelPlan {
                 socks5_port,
                 server_route,
@@ -2089,10 +2074,12 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         }
     }
 
-    pub async fn reload(&mut self, config: &ProxyConfig) -> Result<(), ProxyError> {
+    /// Applies `config` to a running session, or starts one. `cancel` ends any start this makes, as in
+    /// [`Self::start_cancellable`].
+    pub async fn reload(&mut self, config: &ProxyConfig, cancel: CancellationToken) -> Result<(), ProxyError> {
         let Some(ref active) = self.active_config else {
             // Not running: just start.
-            return self.start(config).await;
+            return self.start_cancellable(config, Coverage::Uncovered, cancel).await;
         };
 
         // Structural equality check (ignoring filters). Any field that
@@ -2127,11 +2114,14 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             info!("filter rules hot-swapped");
             Ok(())
         } else {
+            // A plugin `start` would refuse is refused here, while the session still runs: after the stop, traffic
+            // would go out directly. It records no `last_error`, as the running session is untouched.
+            self.admit_configured_plugin(&config.server)?;
             // Slow path: full stop + start. A hot-swap-incapable config edit is not a disconnect, so
             // the target must not move to `Off`: `Blipped` is the event for that, and `cover_step`'s
             // `Connected`+`On`+`Live` arm then holds the standing cover across the gap.
             self.stop_with(SessionEvent::Blipped).await?;
-            self.start(config).await
+            self.start_cancellable(config, Coverage::Uncovered, cancel).await
         }
     }
 

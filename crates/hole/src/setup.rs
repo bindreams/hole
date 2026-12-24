@@ -622,9 +622,11 @@ pub fn install_failure_text(e: &(dyn std::error::Error + 'static)) -> String {
 }
 
 /// Removes the bridge's socket. It is in a folder a standard user can add names to and this runs elevated, so it is
-/// unlinked through a handle on the folder, not by path ([`hole_bridge::socket::remove`]).
-fn remove_bridge_socket(path: &std::path::Path) -> std::io::Result<()> {
-    hole_bridge::socket::remove(path)
+/// unlinked through a handle on the folder, not by path ([`hole_bridge::socket::remove`]). A failure is only logged.
+fn remove_bridge_socket(path: &std::path::Path) {
+    if let Err(e) = hole_bridge::socket::remove(path) {
+        cli_log!(warn, "could not remove the bridge's socket: {e}");
+    }
 }
 
 /// Run `bridge uninstall`.
@@ -648,7 +650,7 @@ pub fn uninstall_bridge(keep_covers: bool) -> Result<(), Box<dyn std::error::Err
             hole_bridge::platform::os::uninstall()?;
 
             // Cosmetic leftovers, not a block: neither can strand the host.
-            let _ = remove_bridge_socket(&hole_common::protocol::default_bridge_socket_path());
+            remove_bridge_socket(&hole_common::protocol::default_bridge_socket_path());
             let _ = hole_bridge::group::delete_group();
 
             cli_log!(info, "bridge uninstalled");
