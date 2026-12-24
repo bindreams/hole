@@ -133,6 +133,7 @@ without internet. Work down this list and stop when the internet is back. The fi
    ```
 
    On a Mac, if `launchctl bootout` says the service could not be found, it is already stopped: run the unlock line.
+   If the unlock line answers that a bridge is running, wait a moment and run it again.
    If stopping the service does not finish, restart the computer and begin again from the top of this list. See
    the [command line reference](../reference/cli.md#hole-bridge-unlock). The bridge starts again the next time the
    computer starts.

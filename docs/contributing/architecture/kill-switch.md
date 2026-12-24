@@ -305,6 +305,8 @@ hole bridge unlock
 sudo launchctl bootout system/com.hole.bridge
 sudo /Applications/Hole.app/Contents/MacOS/hole bridge unlock
 ```
+
+If `unlock` answers that a bridge is running, wait a moment and run it again.
 ````
 `````
 

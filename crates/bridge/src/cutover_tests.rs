@@ -423,7 +423,13 @@ fn release_covers_refuses_against_a_live_bridge() {
         panic!("the release must never run while a bridge instance is live")
     });
 
-    result.expect_err("release-covers must refuse while a bridge instance is running");
+    let err = result.expect_err("release-covers must refuse while a bridge instance is running");
+    let message = err.to_string();
+    let expected = format!(
+        "a bridge is still running on {}; end it, then uninstall again",
+        dir.path().display()
+    );
+    assert_eq!(message, expected);
 }
 
 /// The standing cover `release_all` sweeps is machine-wide, but the liveness

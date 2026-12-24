@@ -112,7 +112,7 @@ pub fn generate_plist(binary_path: &str) -> String {
 /// IS the failure. `ensure_stopped`'s bootout is the caller that is not —
 /// launchd exits non-zero there both for a refusal and for a job it does not
 /// have — so it does not come through here; it runs
-/// [`launchctl_status`] and classifies what launchd has afterwards.
+/// [`bootout`] and classifies what launchd has afterwards.
 fn run_launchctl(label: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
     let output = util::system_tool::SystemTool::Launchctl
         .command()?
@@ -133,29 +133,34 @@ fn run_launchctl(label: &str, args: &[&str]) -> std::io::Result<std::process::Ou
     Ok(output)
 }
 
-/// Run `launchctl` with captured output and hand back its exit status WITHOUT
-/// judging it, for the one caller whose non-zero status is not yet a failure.
+/// Run `launchctl bootout` with captured output and hand back its exit status
+/// WITHOUT judging it: a non-zero status is not yet a failure here.
 /// `Ok(None)` is launchctl killed by a signal; `Err` is a spawn failure.
 ///
-/// The output is logged at `info`, which the bridge's default global `info`
+/// The output is logged unless it is the one in `logged`, the last a repeated
+/// bootout gave: the app shows a person the end of this log. It is at `info`, which the bridge's default global `info`
 /// filter lets through: on the path that fails an uninstall,
 /// [`ensure_stopped_verdict`] over [`Registration::Loaded`], launchd's own words
 /// are the only account of why the stop was refused. The level is the same for
 /// every outcome, because a non-zero bootout is a refusal or an absent job and
 /// the code does not say which; severity is [`ensure_stopped_verdict`]'s, which
 /// knows the cause.
-fn launchctl_status(label: &str, args: &[&str]) -> std::io::Result<Option<i32>> {
+fn bootout(label: &str, logged: &mut Option<std::process::Output>) -> std::io::Result<Option<i32>> {
     let output = util::system_tool::SystemTool::Launchctl
         .command()?
-        .args(args)
+        .args(["bootout", label])
         .output()?;
-    info!(
-        stdout = %String::from_utf8_lossy(&output.stdout),
-        stderr = %String::from_utf8_lossy(&output.stderr),
-        status = ?output.status,
-        "launchctl {label} finished",
-    );
-    Ok(output.status.code())
+    let code = output.status.code();
+    if logged.as_ref() != Some(&output) {
+        info!(
+            stdout = %String::from_utf8_lossy(&output.stdout),
+            stderr = %String::from_utf8_lossy(&output.stderr),
+            status = ?output.status,
+            "launchctl bootout finished",
+        );
+        *logged = Some(output);
+    }
+    Ok(code)
 }
 
 // Install/uninstall ===================================================================================================
@@ -246,6 +251,16 @@ pub(crate) fn write_service_files(files: &ServiceFiles, target: &InstallTarget) 
 /// and the whole absent-vs-failed classification hangs on it.
 const LAUNCHD_NO_SUCH_SERVICE: i32 = 113;
 
+/// `launchctl bootout`'s exit for a job launchd does not have: `ESRCH`.
+const LAUNCHD_NOTHING_TO_STOP: i32 = 3;
+
+/// `launchctl bootout`'s exit for a stop that launchd is still carrying out: `EINPROGRESS`.
+const LAUNCHD_STOP_IN_PROGRESS: i32 = 36;
+
+/// How long [`ensure_stopped`] leaves before it asks launchd again to drop a job it still has. Nothing is concluded
+/// from it.
+const LAUNCHD_REQUERY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// What launchd says about the bridge's job, keyed on the cause it reported.
 ///
 /// The macOS counterpart of `windows::open_error_is_absent`: there are three
@@ -293,7 +308,8 @@ fn probe_registration() -> Registration {
 }
 
 /// Stop the bridge *without* removing its plist, tolerating a host where
-/// launchd has no job to stop.
+/// launchd has no job to stop. After a bootout launchd accepted, returns once
+/// launchd no longer has the job.
 ///
 /// The uninstall orchestration calls this unconditionally, before it consults
 /// any registration record — see `setup::uninstall_bridge_with` for why the
@@ -308,23 +324,41 @@ fn probe_registration() -> Registration {
 /// relaunches a bare-signalled daemon.
 pub fn ensure_stopped() -> std::io::Result<()> {
     let system_label = format!("system/{LAUNCHD_LABEL}");
+    let mut logged = None;
     ensure_stopped_with(
-        || launchctl_status("bootout", &["bootout", &system_label]),
+        || bootout(&system_label, &mut logged),
         probe_registration,
+        || std::thread::sleep(LAUNCHD_REQUERY_INTERVAL),
     )
 }
 
-/// [`ensure_stopped`]'s ordering, with the act and the post-act probe injected
-/// so the sequence is testable without launchd.
+/// [`ensure_stopped`]'s ordering, with the act, the post-act probe and the pace
+/// injected so the sequence is testable without launchd.
+///
+/// `bootout` returns while the bridge is still tearing down. launchd keeps the
+/// job until the process has ended, which is later than the bridge freeing its
+/// liveness lock, and refuses a `bootstrap` for a job it still has.
+///
+/// Every pass issues the `bootout` again: on a job that is ending it changes nothing, and it stops one that somebody
+/// loaded under the label meanwhile, which a read cannot tell from the old one.
 fn ensure_stopped_with(
-    bootout: impl FnOnce() -> std::io::Result<Option<i32>>,
-    registration: impl FnOnce() -> Registration,
+    mut bootout: impl FnMut() -> std::io::Result<Option<i32>>,
+    mut registration: impl FnMut() -> Registration,
+    mut pace: impl FnMut(),
 ) -> std::io::Result<()> {
-    if let Ok(Some(0)) = bootout() {
-        info!("launchd booted out the bridge job");
-        return Ok(());
+    // Paced re-check (testing.md class 3): no event says launchd dropped the job, so every wake reads it again, with no
+    // cap. launchd kills a job that does not end in time.
+    loop {
+        // A job found after "nothing to stop" was loaded in between.
+        let refused = !matches!(
+            bootout(),
+            Ok(Some(0 | LAUNCHD_NOTHING_TO_STOP | LAUNCHD_STOP_IN_PROGRESS))
+        );
+        match registration() {
+            Registration::Loaded if !refused => pace(),
+            verdict => return ensure_stopped_verdict(verdict),
+        }
     }
-    ensure_stopped_verdict(registration())
 }
 
 /// Whether a [`Registration`] lets the stop report success. Pure, so the arm
@@ -343,7 +377,7 @@ fn ensure_stopped_with(
 fn ensure_stopped_verdict(registration: Registration) -> std::io::Result<()> {
     match registration {
         Registration::Absent => {
-            info!("launchd has no bridge job to stop");
+            info!("launchd has no bridge job");
             Ok(())
         }
         Registration::Loaded => Err(std::io::Error::other(format!(

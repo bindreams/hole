@@ -175,6 +175,11 @@ fn a_bootout_of_a_label_launchd_does_not_have_fails() {
     );
 }
 
+/// The pace of a stop that has nothing to wait for.
+fn no_pace() {
+    panic!("a bootout launchd refused is judged on one read, not waited on");
+}
+
 #[skuld::test]
 fn the_bootout_is_issued_before_launchd_is_asked_anything() {
     // The act first, its consequence classified after: `ensure_stopped`'s only
@@ -193,6 +198,7 @@ fn the_bootout_is_issued_before_launchd_is_asked_anything() {
             );
             Registration::Absent
         },
+        no_pace,
     );
     assert!(result.is_ok(), "{result:?}");
 }
@@ -204,8 +210,13 @@ fn a_failed_bootout_over_a_job_launchd_no_longer_has_is_a_stopped_bridge() {
     // the bootout then fails over a bridge that is in fact stopped. That must
     // read as stopped: `uninstall_bridge_with` refuses to deregister on an
     // unconfirmed stop, so the uninstall would otherwise fail.
-    for code in [Some(3), Some(LAUNCHD_NO_SUCH_SERVICE), Some(1), None] {
-        let result = ensure_stopped_with(|| Ok(code), || Registration::Absent);
+    for code in [
+        Some(LAUNCHD_NOTHING_TO_STOP),
+        Some(LAUNCHD_NO_SUCH_SERVICE),
+        Some(1),
+        None,
+    ] {
+        let result = ensure_stopped_with(|| Ok(code), || Registration::Absent, no_pace);
         assert!(
             result.is_ok(),
             "a bootout that exits {code:?} over a label launchd no longer has must read as \
@@ -217,31 +228,90 @@ fn a_failed_bootout_over_a_job_launchd_no_longer_has_is_a_stopped_bridge() {
     let result = ensure_stopped_with(
         || Err(std::io::Error::other("launchctl not found")),
         || Registration::Absent,
+        no_pace,
     );
     assert!(result.is_ok(), "{result:?}");
 }
 
 #[skuld::test]
 fn a_failed_bootout_over_a_still_loaded_job_fails_loud() {
-    let err = ensure_stopped_with(|| Ok(Some(1)), || Registration::Loaded)
+    let err = ensure_stopped_with(|| Ok(Some(1)), || Registration::Loaded, no_pace)
         .expect_err("a job launchd still has is never a stopped bridge");
     assert!(format!("{err}").contains(LAUNCHD_LABEL), "{err}");
 
-    let err = ensure_stopped_with(|| Ok(Some(1)), || Registration::Unknown("launchctl not found".into()))
-        .expect_err("an unanswerable probe must fail loud");
+    let err = ensure_stopped_with(
+        || Ok(Some(1)),
+        || Registration::Unknown("launchctl not found".into()),
+        no_pace,
+    )
+    .expect_err("an unanswerable probe must fail loud");
     assert!(format!("{err}").contains("launchctl not found"), "{err}");
 }
 
 #[skuld::test]
-fn a_bootout_that_succeeded_asks_launchd_nothing() {
-    // One round trip on the path that matters, and nothing re-derived: the
-    // act reported success, so there is no second answer that could disagree
-    // with it.
+fn after_a_bootout_the_stop_waits_until_launchd_has_no_job() {
+    // `bootout` returns while the bridge is still tearing down.
+    let mut answers = [
+        Registration::Loaded,
+        Registration::Loaded,
+        Registration::Loaded, // Somebody loaded the job after the bootout found none.
+        Registration::Absent,
+    ]
+    .into_iter();
+    let mut paced = 0;
+    let mut bootouts = [
+        Some(0),
+        Some(LAUNCHD_STOP_IN_PROGRESS),
+        Some(LAUNCHD_NOTHING_TO_STOP),
+        Some(0),
+    ]
+    .into_iter();
     let result = ensure_stopped_with(
-        || Ok(Some(0)),
-        || panic!("a bootout launchd accepted needs no second opinion"),
+        || Ok(bootouts.next().expect("a bootout after launchd answered Absent")),
+        || {
+            answers
+                .next()
+                .expect("launchd was asked again after it answered Absent")
+        },
+        || paced += 1,
     );
     assert!(result.is_ok(), "{result:?}");
+    assert_eq!(answers.len(), 0, "the stop returned while launchd still had the job");
+    assert_eq!(
+        bootouts.len(),
+        0,
+        "a job loaded meanwhile is stopped only by another bootout"
+    );
+    assert_eq!(paced, 3, "each read that found the job is paced before the next");
+}
+
+#[skuld::test]
+fn a_bootout_refused_during_the_wait_fails_the_stop() {
+    let mut bootouts = [Some(0), Some(1)].into_iter();
+    let err = ensure_stopped_with(
+        || Ok(bootouts.next().expect("a bootout after launchd refused one")),
+        || Registration::Loaded,
+        || (),
+    )
+    .expect_err("a job launchd still has is never a stopped bridge");
+    assert!(format!("{err}").contains(LAUNCHD_LABEL), "{err}");
+}
+
+#[skuld::test]
+fn after_a_bootout_an_unanswerable_read_fails_the_stop() {
+    let mut answers = [
+        Registration::Loaded,
+        Registration::Unknown("launchctl print exited 5".into()),
+    ]
+    .into_iter();
+    let err = ensure_stopped_with(
+        || Ok(Some(0)),
+        || answers.next().expect("launchd was asked again after it gave no answer"),
+        || (),
+    )
+    .expect_err("an unanswerable probe must fail loud");
+    assert!(format!("{err}").contains("launchctl print exited 5"), "{err}");
+    assert_eq!(answers.len(), 0, "the stop failed before the unanswerable read");
 }
 
 #[skuld::test]
@@ -326,7 +396,10 @@ fn a_bootout_records_what_launchd_said_above_the_default_filter() {
 
     let code = {
         let _guard = garter::tracing_test::set_default_in_current_thread(subscriber);
-        launchctl_status("bootout", &["bootout", &label]).expect("launchctl is present on every macOS host")
+        let mut logged = None;
+        let first = bootout(&label, &mut logged).expect("launchctl is present on every macOS host");
+        bootout(&label, &mut logged).expect("launchctl is present on every macOS host");
+        first
     };
 
     assert!(!matches!(code, Some(0)), "the label is absent by construction");
@@ -335,6 +408,11 @@ fn a_bootout_records_what_launchd_said_above_the_default_filter() {
         captured.contains("launchctl bootout finished"),
         "the bootout's record must clear the default `info` filter, or a refused uninstall \
          explains itself to nobody; captured: {captured:?}"
+    );
+    assert_eq!(
+        captured.matches("launchctl bootout finished").count(),
+        1,
+        "the same answer again is no news; captured: {captured:?}"
     );
     // The field, not launchd's wording: `bootout` answers different text for
     // different domain forms, and pinning today's sentence buys nothing the
