@@ -210,23 +210,18 @@ mod imp {
     impl Unpin for LocalStream {}
 
     /// Blocks, without a time limit, until a `recv` on `socket` has an answer: data, the end of the stream or an
-    /// error. A hang-up or an error counts as readable, and the `recv` reports it.
+    /// error. The receive side must not be shut down at this end: `WSAPoll` never reports that.
     pub(super) fn wait_until_readable(socket: &Socket) -> io::Result<()> {
         let mut fds = [WSAPOLLFD {
             fd: SOCKET(socket.as_raw_socket() as usize),
             events: POLLRDNORM,
             ..Default::default()
         }];
-        loop {
-            // SAFETY: `fds` is a live array of one entry, and `socket` is open for the whole call.
-            match unsafe { WSAPoll(fds.as_mut_ptr(), 1, -1) } {
-                0 => {}
-                1.. => return Ok(()),
-                _ => match io::Error::last_os_error() {
-                    e if e.kind() == io::ErrorKind::Interrupted => {}
-                    e => return Err(e),
-                },
-            }
+        // SAFETY: `fds` is a live array of one entry, and `socket` is open for the whole call.
+        match unsafe { WSAPoll(fds.as_mut_ptr(), 1, -1) } {
+            0 => unreachable!("WSAPoll without a time limit ran out of time"),
+            1.. => Ok(()),
+            _ => Err(io::Error::last_os_error()),
         }
     }
 }
@@ -358,18 +353,20 @@ impl BlockingListener {
 /// One end of a blocking connection. It never lends its socket, so every read goes through its [`io::Read`].
 ///
 /// On Windows a blocking `recv` on an AF_UNIX socket can wait forever: if the peer shuts down or closes just as the
-/// `recv` starts to wait, the wake-up can be lost (measured on Windows 11 build 26100, `afunix.sys` 10.0.26100.1150;
-/// <https://github.com/dotnet/runtime/issues/139515>). A read here first waits in `WSAPoll`, which did not lose it in
-/// the same measurement, and calls `recv` only once that has an answer.
+/// `recv` starts to wait, the wake-up can be lost (measured on Windows 11 build 26100, `afunix.sys` 10.0.26100.1150:
+/// <https://github.com/bindreams/hole/issues/1525>). A read here first waits in `WSAPoll`, which did not lose it in
+/// the same measurement. <https://github.com/dotnet/runtime/issues/139515> reports the same loss for overlapped
+/// receives only.
 ///
 /// A read has no time limit: it ends when the peer sends, shuts down or closes.
 #[derive(Debug)]
 pub struct BlockingStream(socket2::Socket);
 
 impl BlockingStream {
-    /// After `Shutdown::Write` the peer reads the end of the stream.
-    pub fn shutdown(&self, how: std::net::Shutdown) -> io::Result<()> {
-        self.0.shutdown(how)
+    /// Ends what this end sends: the peer reads the end of the stream. There is no way to shut down the receive side,
+    /// because on Windows a later read would wait forever.
+    pub fn shutdown_write(&self) -> io::Result<()> {
+        self.0.shutdown(std::net::Shutdown::Write)
     }
 }
 

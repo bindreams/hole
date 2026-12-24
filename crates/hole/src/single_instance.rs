@@ -175,7 +175,7 @@ fn try_claim(
 fn forward(address: &Address, argv: &[String]) -> io::Result<Forward> {
     let mut conn = address.connect()?;
     conn.write_all(&encode(argv))?;
-    conn.shutdown(std::net::Shutdown::Write)?;
+    conn.shutdown_write()?;
     let mut answer = [0u8; 1];
     match (conn.read(&mut answer)?, answer) {
         (0, _) => Ok(Forward::Declined),
@@ -239,8 +239,8 @@ fn accept_error_is_transient(kind: io::ErrorKind) -> bool {
 
 /// Takes one launch's message and answers it.
 ///
-/// Contract: a peer that connects ends its message or closes. One that does neither holds up every later launch, with
-/// no time limit; only a process of the same account can reach the socket's folder.
+/// A peer that neither ends its message nor closes holds up every later launch, with no time limit. The peer is trusted
+/// not to: the socket is in the account's own folder.
 fn receive(mut conn: BlockingStream, on_forward: &impl Fn(Vec<String>) -> Forward) {
     let mut message = Vec::new();
     if let Err(e) = conn.read_to_end(&mut message) {

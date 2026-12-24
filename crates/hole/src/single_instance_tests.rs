@@ -156,7 +156,8 @@ fn a_claim_gives_the_working_directory_back() {
     let Instance { lock, listener } = expect_owner(claim(dir.path(), &argv(&["hole"])));
     assert_eq!(std::env::current_dir().unwrap(), before, "after owning");
 
-    // An owner that goes after one launch: a launch whose forward failed then gets the lock and reports the error.
+    // The owner goes after one launch, so a forward that fails once connected fails the test instead of leaving it
+    // waiting for the lock.
     let owner = std::thread::spawn(move || {
         receive(listener.accept().unwrap(), &|_| Forward::Taken);
         drop(listener);
@@ -262,7 +263,7 @@ fn a_partial_message_gets_no_ack() {
         .connect()
         .unwrap();
     conn.write_all(b"hole\0partial").unwrap();
-    conn.shutdown(std::net::Shutdown::Write).unwrap();
+    conn.shutdown_write().unwrap();
     let mut reply = Vec::new();
     conn.read_to_end(&mut reply).unwrap();
     assert!(reply.is_empty(), "no ack for a message without its terminator");

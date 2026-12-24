@@ -229,7 +229,7 @@ fn a_blocking_read_gives_the_data_sent_before_the_end_then_zero() {
         None
     };
     let shut_down: fn(BlockingStream) -> Option<BlockingStream> = |stream| {
-        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        stream.shutdown_write().unwrap();
         Some(stream)
     };
     let dir = tempfile::tempdir().unwrap();
