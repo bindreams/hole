@@ -176,6 +176,12 @@ impl Routing for StubRouting {
             ipv6: Ok(None),
         }
     }
+    fn upstream(&self) -> Result<tun_engine::gateway::Upstream, RoutingError> {
+        unreachable!("the product does not read it yet")
+    }
+    fn enters_tun(&self, _dest: IpAddr) -> Result<bool, RoutingError> {
+        unreachable!("the product does not read it yet")
+    }
     fn install_failclosed_cover(
         &self,
         _: &tun_engine::routing::failclosed::CoverLock,

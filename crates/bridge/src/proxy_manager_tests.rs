@@ -589,6 +589,14 @@ impl Routing for MockRouting {
         }
     }
 
+    fn upstream(&self) -> Result<tun_engine::gateway::Upstream, RoutingError> {
+        unreachable!("the product does not read it yet")
+    }
+
+    fn enters_tun(&self, _dest: IpAddr) -> Result<bool, RoutingError> {
+        unreachable!("the product does not read it yet")
+    }
+
     type Cover = MockCover;
 
     fn install_failclosed_cover(

@@ -220,6 +220,56 @@ fn routing_global_net_state_the_default_gateway_can_be_the_server() {
     });
 }
 
+/// The machine's own default routes read the same with the splits in as without them, and `enters_tun` follows the
+/// server's own route: with it the server stays outside the TUN, without it the splits take the server in.
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+fn routing_global_net_state_upstream_is_the_same_with_the_splits_in() {
+    let runtime = runtime();
+    let _entered = runtime.enter();
+    let state_dir = tempfile::tempdir().expect("HARNESS: tempdir for the route record");
+    let gateway = read_gateway(&|| held_covers(state_dir.path()));
+    let routing = SystemRouting::new(state_dir.path().to_path_buf(), None);
+    let upstream = |when: &str| {
+        routing
+            .upstream()
+            .unwrap_or_else(|e| panic!("{when}: the default routes: {e:?}"))
+    };
+    let server_enters_tun = |when: &str| {
+        routing
+            .enters_tun(SERVER_IP)
+            .unwrap_or_else(|e| panic!("{when}: the server's route: {e:?}"))
+    };
+
+    let before = upstream("before the install");
+    let ipv4 = before
+        .ipv4
+        .as_ref()
+        .expect("the gateway read found an IPv4 default route");
+    assert_eq!(
+        (ipv4.interface_index, ipv4.next_hop),
+        (gateway.interface_index, gateway.gateway_ip)
+    );
+    assert!(!server_enters_tun("before the install"));
+
+    let tun = open_test_tun();
+    let mut routes = install(&routing, &tun, SERVER_IP, &gateway).unwrap_or_else(|why| panic!("{why}"));
+    assert_eq!(upstream("under the splits"), before);
+    assert!(
+        !server_enters_tun("under the splits"),
+        "the server's own route keeps it outside the TUN"
+    );
+
+    drop(routes.bypass.take().expect("the server's own route was installed"));
+    assert!(
+        server_enters_tun("without the server's own route"),
+        "with no route of its own the server falls into the splits"
+    );
+
+    drop(routes);
+    assert!(!server_enters_tun("after the teardown"));
+    assert_eq!(upstream("after the teardown"), before);
+}
+
 // macOS: the scoped lookup ============================================================================================
 
 /// The kernel's own scoped lookup, read with `route -n get -ifscope`, which is macOS's alone.

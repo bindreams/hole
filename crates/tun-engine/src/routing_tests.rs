@@ -44,6 +44,11 @@ pub(crate) const SCHEMA_4_RECORD: &str = r#"{
   }]
 }"#;
 
+/// The TUN an install leads its splits into.
+pub(crate) fn tun(alias: &str) -> TunIdentity {
+    TunIdentity::synthetic(7, alias)
+}
+
 fn command_failure(failure: SetupFailure) -> RouteCommandError {
     match failure {
         SetupFailure::Command(e) => e,
@@ -172,7 +177,12 @@ type Issued = (SystemTool, Vec<String>);
 fn guard_deletes(record: RouteState) -> (Vec<Issued>, Vec<Issued>) {
     let tmp = tempfile::tempdir().unwrap();
     // Disarmed: the guards' drops would issue real route commands for anything still recorded.
-    let mut routes = ManuallyDrop::new(InstalledRoutes::over(Arc::new(state::file(tmp.path())), None, record));
+    let mut routes = ManuallyDrop::new(InstalledRoutes::over(
+        Arc::new(state::file(tmp.path())),
+        None,
+        record,
+        Arc::new(tun("hole-tun")),
+    ));
     fn issue(
         seen: &RefCell<Vec<Issued>>,
     ) -> impl Fn(SystemTool, &[String], BestEffortPhase) -> Result<(), CommandFailure> + '_ {
@@ -1116,7 +1126,7 @@ fn a_bypass_that_fails_to_go_in_hands_back_nothing() {
 
     // Disarmed: the guards' drops would issue real route commands.
     let result = ManuallyDrop::new(routing.install_with(
-        "hole-tun",
+        &tun("hole-tun"),
         ipv4_server(),
         &ipv4_gw(),
         |_, _, _| Err(CommandFailure::Exit(1)),
@@ -1145,7 +1155,7 @@ fn install_rolls_back_and_clears_state_when_a_setup_command_fails() {
     let calls = std::cell::Cell::new(0u32);
     // Disarmed: the guards' drops issue REAL netsh/route commands.
     let result = ManuallyDrop::new(routing.install_with(
-        "hole-tun",
+        &tun("hole-tun"),
         "127.0.0.1".parse().unwrap(),
         &ipv4_gw(),
         |_, _, _| {
@@ -1183,7 +1193,7 @@ fn install_persists_state_before_the_setup_phase_runs() {
 
     // Disarmed: the guards' drops issue REAL netsh/route commands.
     let _result = ManuallyDrop::new(routing.install_with(
-        "hole-tun",
+        &tun("hole-tun"),
         ipv4_server(),
         &ipv4_gw(),
         |_, _, _| {
@@ -1207,7 +1217,7 @@ fn install_returns_a_guard_when_every_setup_command_succeeds() {
     // Disarmed: the guards' drops issue REAL netsh/route commands, which the
     // `Routing` test-isolation contract forbids from a unit test.
     let result = ManuallyDrop::new(routing.install_with(
-        "hole-tun",
+        &tun("hole-tun"),
         ipv4_server(),
         &ipv4_gw(),
         |_, _, _| Ok(()),
@@ -1227,7 +1237,7 @@ fn a_loopback_install_hands_back_no_bypass_guard() {
         let routing = SystemRouting::new(tmp.path().to_path_buf(), None);
         // Disarmed: the guards' drops issue REAL netsh/route commands.
         let result = ManuallyDrop::new(routing.install_with(
-            "hole-tun",
+            &tun("hole-tun"),
             ip.parse().unwrap(),
             &ipv4_gw(),
             |_, _, _| Ok(()),
@@ -1250,7 +1260,7 @@ fn incomplete_install_error(failure: impl Fn() -> CommandFailure) -> String {
     let routing = SystemRouting::new(tmp.path().to_path_buf(), None);
     // Disarmed: the bypass guard's drop would issue a real route command.
     let result = ManuallyDrop::new(routing.install_with(
-        "no-such-tun",
+        &tun("no-such-tun"),
         ipv4_server(),
         &ipv4_gw(),
         |_, argv, _| {
@@ -1349,6 +1359,7 @@ fn the_split_guard_reports_the_families_its_install_confirmed() {
         Arc::new(state::file(tmp.path())),
         None,
         session_state(without_a_split(&planned_routes(ipv4_server(), &ipv4_gw()), true)),
+        Arc::new(tun("hole-tun")),
     ));
     assert_eq!(routes.splits.routed_families(), RoutedFamilies { v4: true, v6: false });
 }
@@ -3011,7 +3022,7 @@ fn install_adds_the_server_bypass_before_any_split() {
 
     // Disarmed: the guards' drops issue REAL netsh/route commands.
     let result = ManuallyDrop::new(routing.install_with(
-        "hole-tun",
+        &tun("hole-tun"),
         ipv4_server(),
         &ipv4_gw(),
         |_, argv, _| {
@@ -3046,7 +3057,7 @@ fn a_bypass_that_fails_to_go_in_fails_the_install_before_any_split() {
 
     // Disarmed: the guards' drops issue REAL netsh/route commands.
     let result = ManuallyDrop::new(routing.install_with(
-        "hole-tun",
+        &tun("hole-tun"),
         ipv4_server(),
         &ipv4_gw(),
         |_, argv, _| {
@@ -3073,9 +3084,9 @@ const SERVER_GETS_A_BYPASS: &str = "a non-loopback server's install hands back a
 
 /// Installs through `install_with` with every command confirmed. The guards come back disarmed: their drops issue
 /// REAL netsh/route commands.
-fn installed_guards(dir: &Path) -> ManuallyDrop<InstalledRoutes<SystemSplitRoutes, SystemServerBypass>> {
-    let result = SystemRouting::new(dir.to_path_buf(), None).install_with(
-        "hole-tun",
+fn installed_guards(routing: &SystemRouting) -> ManuallyDrop<InstalledRoutes<SystemSplitRoutes, SystemServerBypass>> {
+    let result = routing.install_with(
+        &tun("hole-tun"),
         ipv4_server(),
         &ipv4_gw(),
         |_, _, _| Ok(()),
@@ -3088,6 +3099,27 @@ fn installed_guards(dir: &Path) -> ManuallyDrop<InstalledRoutes<SystemSplitRoute
             panic!("install succeeds when every command does");
         }
     }
+}
+
+/// The TUN whose routes `upstream` leaves out and `enters_tun` looks for is the one of the splits standing now.
+#[skuld::test]
+fn the_tun_is_remembered_for_as_long_as_its_split_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let routing = SystemRouting::new(dir.path().to_path_buf(), None);
+    assert_eq!(routing.installed_tun(), None, "nothing installed yet");
+
+    let routes = installed_guards(&routing);
+    assert_eq!(routing.installed_tun().as_deref(), Some(&tun("hole-tun")));
+
+    // Its record lists every route, so a plain drop would issue real deletes.
+    drop_with_nothing_recorded(ManuallyDrop::into_inner(routes));
+    assert_eq!(routing.installed_tun(), None, "the splits are gone");
+}
+
+/// Drops the guards once their record names no route, so that the drops run no command.
+fn drop_with_nothing_recorded(routes: InstalledRoutes<SystemSplitRoutes, SystemServerBypass>) {
+    lock_record(&routes.splits.record).state.installed.clear();
+    drop(routes);
 }
 
 /// The address or prefix a route command acts on: its first argument that reads as one.
@@ -3104,7 +3136,7 @@ fn assert_the_stop_deletes_what_the_install_added(server: IpAddr, gateway: &Gate
     let tmp = tempfile::tempdir().unwrap();
     let adds = RefCell::new(Vec::new());
     let result = SystemRouting::new(tmp.path().to_path_buf(), None).install_with(
-        "hole-tun",
+        &tun("hole-tun"),
         server,
         gateway,
         |_, argv, _| {
@@ -3163,7 +3195,7 @@ fn recovery_deletes_no_bypass_for_a_server_that_is_the_gateway() {
     let tmp = tempfile::tempdir().unwrap();
     // Disarmed: the guards are never dropped, as in a crash.
     let result = ManuallyDrop::new(SystemRouting::new(tmp.path().to_path_buf(), None).install_with(
-        "hole-tun",
+        &tun("hole-tun"),
         ipv4_gateway(),
         &server_is_gateway_gw(),
         |_, _, _| Ok(()),
@@ -3189,7 +3221,7 @@ fn recovery_deletes_no_bypass_for_a_server_that_is_the_gateway() {
 fn a_stop_whose_split_deletes_all_fail_still_deletes_the_bypass() {
     // An adapter gone before the stop: every Windows split delete exits 1.
     let tmp = tempfile::tempdir().unwrap();
-    let mut routes = installed_guards(tmp.path());
+    let mut routes = installed_guards(&SystemRouting::new(tmp.path().to_path_buf(), None));
     let bypass_deletes = Cell::new(0);
 
     routes.splits.teardown_with(|_, argv, _| {
@@ -3225,7 +3257,7 @@ fn a_stop_whose_split_deletes_all_fail_still_deletes_the_bypass() {
 #[skuld::test]
 fn the_record_names_the_bypass_until_its_own_guard_deletes_it() {
     let tmp = tempfile::tempdir().unwrap();
-    let mut routes = installed_guards(tmp.path());
+    let mut routes = installed_guards(&SystemRouting::new(tmp.path().to_path_buf(), None));
 
     routes.splits.teardown_with(|_, _, _| Ok(()));
     assert_eq!(
@@ -3252,7 +3284,7 @@ fn install_failing_at_split(
     rollback: impl Fn(&[String]) -> Result<(), CommandFailure> + Copy,
 ) -> ManuallyDrop<InstallFailure<SystemServerBypass>> {
     let result = SystemRouting::new(dir.to_path_buf(), None).install_with(
-        "hole-tun",
+        &tun("hole-tun"),
         ipv4_server(),
         &ipv4_gw(),
         |_, argv, _| {
@@ -4292,7 +4324,7 @@ fn an_unresolvable_tool_is_a_spawn_failure_in_every_phase() {
 /// diagnostic cause `Display` omits is still reachable through `source()`.
 #[skuld::test]
 fn a_gateway_lookup_failure_keeps_its_cause_in_the_source_chain() {
-    let lookup = Err(GatewayError::RouteQueryFailed {
+    let lookup: Result<GatewayInfo, _> = Err(GatewayError::RouteQueryFailed {
         code: 0,
         source: std::io::Error::other("the OS routing answer"),
     });

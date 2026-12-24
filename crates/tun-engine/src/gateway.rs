@@ -12,8 +12,10 @@ pub mod error;
 #[cfg(target_os = "windows")]
 #[path = "gateway/windows.rs"]
 mod platform;
+mod upstream;
 
 pub use error::GatewayError;
+pub use upstream::{enters_tun, upstream, Upstream};
 
 /// The raw upstream-route lookup. Public so the privileged integration test can
 /// drive it against a real wintun adapter, which is the only proof that this

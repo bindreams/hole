@@ -8,16 +8,17 @@ use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use serde::{Deserialize, Serialize};
 use tracing::{debug, error, info, warn};
 use util::system_tool::SystemTool;
 use util::versioned_file::StoreError;
 
+use crate::device::TunIdentity;
 use crate::error::{CheckpointFailure, CommandFailure, RouteCommandError, RoutingError, SetupFailure};
 use crate::gateway::{
-    self, get_default_gateway_info, tun_ipv6_available, DefaultInterfaces, GatewayError, GatewayInfo, NextHop,
+    self, get_default_gateway_info, tun_ipv6_available, DefaultInterfaces, GatewayError, GatewayInfo, NextHop, Upstream,
 };
 use split::SplitPrefix;
 
@@ -1626,6 +1627,13 @@ pub trait Routing: Send + Sync {
     /// destination (macOS), the answer is taken from it rather than read again.
     fn default_interfaces(&self, server_route: &GatewayInfo) -> DefaultInterfaces;
 
+    /// Each address family's default route, that of the installed TUN left out: the machine's own, whether or not
+    /// routes are installed. A read that fails is an error, never a missing route.
+    fn upstream(&self) -> Result<Upstream, RoutingError>;
+
+    /// Whether a new connection to `dest` would enter the installed TUN now. `false` with nothing installed.
+    fn enters_tun(&self, dest: IpAddr) -> Result<bool, RoutingError>;
+
     /// RAII guard returned by [`install_failclosed_cover`](Self::install_failclosed_cover).
     /// Dropping it disengages the fail-closed cover. `Send` so a cutover
     /// coordinator can hold it across `.await`; [`CoverGuard`] so a cutover stop
@@ -1736,6 +1744,8 @@ pub trait Routing: Send + Sync {
 pub struct SystemRouting {
     state_dir: PathBuf,
     record_file: Arc<state::RouteFile>,
+    /// The TUN of the last install, alive for as long as that install's split guard.
+    installed_tun: Mutex<Weak<TunIdentity>>,
     /// uid/gid to chown persisted state files to (an elevated user-scoped run
     /// hands the real user here); `None` leaves ownership as-is.
     owner: Option<(u32, u32)>,
@@ -1745,6 +1755,7 @@ impl SystemRouting {
     pub fn new(state_dir: PathBuf, owner: Option<(u32, u32)>) -> Self {
         Self {
             record_file: Arc::new(state::file(&state_dir)),
+            installed_tun: Mutex::new(Weak::new()),
             state_dir,
             owner,
         }
@@ -1810,7 +1821,7 @@ impl SystemRouting {
 
 /// A gateway lookup's failure as a [`RoutingError`], keeping the typed error so
 /// its `source()` reaches the log.
-fn routing_gateway(result: Result<GatewayInfo, GatewayError>) -> Result<GatewayInfo, RoutingError> {
+fn routing_gateway<T>(result: Result<T, GatewayError>) -> Result<T, RoutingError> {
     result.map_err(RoutingError::Gateway)
 }
 
@@ -1827,7 +1838,7 @@ impl Routing for SystemRouting {
     ) -> InstallResult<Self::Splits, Self::Bypass> {
         #[allow(clippy::disallowed_methods)] // we ARE the Routing impl
         self.install_with(
-            tun.alias(),
+            tun,
             server_ip,
             gateway,
             exec_one::<FatalPhase>,
@@ -1846,6 +1857,17 @@ impl Routing for SystemRouting {
 
     fn default_interfaces(&self, server_route: &GatewayInfo) -> DefaultInterfaces {
         gateway::default_interfaces(server_route)
+    }
+
+    fn upstream(&self) -> Result<Upstream, RoutingError> {
+        routing_gateway(gateway::upstream(self.installed_tun().as_deref()))
+    }
+
+    fn enters_tun(&self, dest: IpAddr) -> Result<bool, RoutingError> {
+        match self.installed_tun() {
+            Some(tun) => routing_gateway(gateway::enters_tun(dest, &tun)),
+            None => Ok(false),
+        }
     }
 
     fn install_failclosed_cover(
@@ -1897,6 +1919,13 @@ impl Routing for SystemRouting {
 }
 
 impl SystemRouting {
+    fn installed_tun(&self) -> Option<Arc<TunIdentity>> {
+        self.installed_tun
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .upgrade()
+    }
+
     /// A lock for another directory cannot make this provider's covers exclusive with anything that matters.
     fn assert_own_lock(&self, lock: &failclosed::CoverLock) {
         assert_eq!(
@@ -1938,7 +1967,7 @@ impl SystemRouting {
     ///    report the tunnel up.
     fn install_with<Rs, Rt>(
         &self,
-        tun_name: &str,
+        tun: &TunIdentity,
         server_ip: IpAddr,
         gateway: &GatewayInfo,
         setup_runner: Rs,
@@ -1948,6 +1977,7 @@ impl SystemRouting {
         Rs: Fn(SystemTool, &[String], FatalPhase) -> Result<(), CommandFailure>,
         Rt: Fn(SystemTool, &[String], BestEffortPhase) -> Result<(), CommandFailure> + Copy,
     {
+        let tun_name = tun.alias();
         let interface_name = gateway.interface_name.as_str();
         // Checkpoint template: `setup_routes` calls `checkpoint(ids)` before
         // AND after every route command, so `persisted.installed` — and the
@@ -2028,10 +2058,13 @@ impl SystemRouting {
         // whatever the pre-install sweep still could not confirm gone —
         // handed to the guards' shared record so their drops keep preserving it too.
         persisted.installed = installed;
+        let tun = Arc::new(tun.clone());
+        *self.installed_tun.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(&tun);
         Ok(InstalledRoutes::over(
             Arc::clone(&self.record_file),
             self.owner,
             persisted,
+            tun,
         ))
     }
 }
@@ -2129,11 +2162,16 @@ impl<B> std::fmt::Debug for InstallFailure<B> {
 
 impl InstalledRoutes<SystemSplitRoutes, SystemServerBypass> {
     /// The guards of the routes `state.installed` names, sharing `state` as their record in `file`. No bypass guard
-    /// when it names no bypass.
-    fn over(file: Arc<state::RouteFile>, owner: Option<(u32, u32)>, state: state::RouteState) -> Self {
+    /// when it names no bypass. `tun` is the device the splits lead into.
+    fn over(
+        file: Arc<state::RouteFile>,
+        owner: Option<(u32, u32)>,
+        state: state::RouteState,
+        tun: Arc<TunIdentity>,
+    ) -> Self {
         let holds_bypass = state.installed.contains(&RouteId::ServerBypass);
         let splits = SystemSplitRoutes {
-            tun_name: state.tun_name.clone(),
+            tun,
             installed: state.installed.clone(),
             record: Arc::new(Mutex::new(SessionRecord { file, owner, state })),
         };
@@ -2217,14 +2255,15 @@ impl SessionRecord {
 /// Locks `record`. A guard that panicked mid-release left it checkpointed after its last command, so the state is
 /// still the one on disk.
 fn lock_record(record: &Mutex<SessionRecord>) -> std::sync::MutexGuard<'_, SessionRecord> {
-    record.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    record.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The split-route guard of [`SystemRouting::install`]. Dropping it deletes the splits, not the server bypass
 /// (see [`SystemServerBypass`]).
 pub struct SystemSplitRoutes {
     record: Arc<Mutex<SessionRecord>>,
-    tun_name: String,
+    /// [`SystemRouting`] reads this TUN's routes for as long as it is held here.
+    tun: Arc<TunIdentity>,
     /// The routes `install` got into the table: [`RoutesInstalled::routed_families`] reads it.
     installed: Vec<RouteId>,
 }
@@ -2248,7 +2287,7 @@ impl SystemSplitRoutes {
         R: Fn(SystemTool, &[String], BestEffortPhase) -> Result<(), CommandFailure>,
     {
         let mut record = lock_record(&self.record);
-        let cmds = split_teardown_commands(&self.tun_name, &record.state.installed);
+        let cmds = split_teardown_commands(self.tun.alias(), &record.state.installed);
         record.release("splits", cmds, runner);
     }
 }
@@ -2271,7 +2310,7 @@ impl SystemServerBypass {
 impl Drop for SystemSplitRoutes {
     fn drop(&mut self) {
         // Unconditional entry log so a reader can confirm this Drop ran on Stop.
-        info!(tun = %self.tun_name, installed = ?self.installed, "SystemSplitRoutes::drop entered — deleting the split routes");
+        info!(tun = %self.tun.alias(), installed = ?self.installed, "SystemSplitRoutes::drop entered — deleting the split routes");
         self.teardown_with(exec_one::<BestEffortPhase>);
         info!("SystemSplitRoutes::drop completed");
     }
