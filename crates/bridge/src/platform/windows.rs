@@ -400,8 +400,11 @@ where
     }
 
     async fn boot_sequence(&mut self) {
+        use tun_engine::routing::Routing;
+        let state_dir = self.proxy.lock().await.routing_handle().state_dir().to_path_buf();
+        let left_plugins = crate::boot::end_left_plugins(&state_dir).await;
         // Reconcile the persisted target before any GUI or client can connect.
-        crate::boot::recover_then_reconcile(&self.proxy, &self.shutdown).await;
+        crate::boot::recover_then_reconcile(&self.proxy, &self.shutdown, left_plugins).await;
     }
 
     async fn sweep_crash_markers(&mut self) {

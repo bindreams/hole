@@ -606,6 +606,7 @@ fn a_plugin_runtime_folder_that_cannot_be_made_leaves_a_verdict_that_refuses_plu
     let tmp = tempfile::tempdir().unwrap();
     let layout = PluginDirLayout {
         dir: tmp.path().join("Hole"),
+        checked_from: tmp.path().to_path_buf(),
         owner: {
             use std::os::unix::fs::MetadataExt;
             let meta = std::fs::metadata(tmp.path()).unwrap();
@@ -620,7 +621,10 @@ fn a_plugin_runtime_folder_that_cannot_be_made_leaves_a_verdict_that_refuses_plu
     tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap()
-        .block_on(prepare_plugins(layout.clone(), blocker.join("run"), &[], &verdict));
+        .block_on(async {
+            let left_plugins = crate::boot::end_left_plugins(tmp.path()).await;
+            prepare_plugins(&left_plugins, layout.clone(), blocker.join("run"), &[], &verdict).await
+        });
 
     assert_eq!(verdict.standing(), crate::plugin_repair::Standing::RuntimeDirNotMade);
 }

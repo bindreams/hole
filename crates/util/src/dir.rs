@@ -472,12 +472,19 @@ impl Dir {
 
     /// Removes `name` and, if it is a directory, everything below it, each level through its parent's handle. No link
     /// is followed, at the name or below: a link is removed as itself. `NotFound` if there is none. One entry that
-    /// cannot go does not stop the others; the first failure is returned. Unix only: the one caller is the macOS
-    /// plugin-folder repair and uninstall.
+    /// cannot go does not stop the others; the first failure is returned. What another process removes below the name
+    /// meanwhile is no failure, and what it adds is removed too. Unix only: the one caller is the macOS plugin-folder
+    /// repair and uninstall.
     #[cfg(unix)]
     pub fn remove_tree(&self, name: &OsStr) -> io::Result<()> {
         single_component(name)?;
         platform::remove_tree(&self.file, name)
+    }
+
+    /// Removes everything in this directory as [`Self::remove_tree`] does. On success a listing of it was empty.
+    #[cfg(unix)]
+    pub fn empty(&self) -> io::Result<()> {
+        platform::empty(&self.file)
     }
 
     /// [`Self::open`] with the right to read and rewrite the final directory's ACL through [`Self::file`], which
@@ -496,7 +503,7 @@ impl Dir {
 
     /// Hands the directory itself to `owner` and, if given, sets its mode (unix; `0o700` for a state
     /// directory). Either one also takes the directory's access list off (macOS), so that the owner and the mode say
-    /// who may change it; what is already in the directory keeps the entries it inherited. With neither, nothing
+    /// who may change it, and fails if a list that is there cannot be taken off; what is already in the directory keeps the entries it inherited. With neither, nothing
     /// changes. A failed `fchown` is logged and not returned: an unprivileged run cannot give a
     /// file away and is no worse off for it. Windows has no unix ids or mode: set the ACL on
     /// [`Self::file`].

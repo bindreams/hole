@@ -377,6 +377,22 @@ mod access_lists {
         assert_eq!(access_list_of(tmp.path()), before);
     }
 
+    /// No change to a folder with the `uchg` flag goes through, so one that is tried shows as an error.
+    #[skuld::test]
+    fn a_folder_with_no_list_is_handed_over_without_a_change_to_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        assert!(access_list_of(&folder).is_empty());
+        let dir = Dir::open(&folder, false, None).unwrap();
+        run("/usr/bin/chflags", &["uchg".as_ref(), folder.as_os_str()]);
+
+        let secured = dir.secure(Some(me()), None);
+
+        run("/usr/bin/chflags", &["nouchg".as_ref(), folder.as_os_str()]);
+        secured.unwrap();
+    }
+
     #[skuld::test]
     fn a_list_that_cannot_be_taken_off_is_an_error() {
         let tmp = tempfile::tempdir().unwrap();
@@ -392,6 +408,94 @@ mod access_lists {
         assert_eq!(secured.unwrap_err().raw_os_error(), Some(libc::EPERM));
         assert!(!access_list_of(&folder).is_empty());
     }
+}
+
+/// `root` holding `tree`, with the files `tree/a` and `tree/sub/b`, open.
+fn a_tree(root: &Path) -> File {
+    std::fs::create_dir_all(root.join("tree").join("sub")).unwrap();
+    std::fs::write(root.join("tree").join("a"), b"x").unwrap();
+    std::fs::write(root.join("tree").join("sub").join("b"), b"x").unwrap();
+    File::open(root).unwrap()
+}
+
+/// The other process here is one that still works in the tree: it acts after a name was listed and before it is entered.
+#[skuld::test]
+fn a_name_another_process_removed_first_does_not_fail_the_removal_of_the_tree() {
+    for gone in ["a", "b", "sub"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = a_tree(tmp.path());
+        let tree = tmp.path().join("tree");
+
+        let removed = remove_tree_with(&root, OsStr::new("tree"), |dir, name| {
+            if name == gone {
+                match gone {
+                    "a" => std::fs::remove_file(tree.join("a")).unwrap(),
+                    "b" => std::fs::remove_file(tree.join("sub").join("b")).unwrap(),
+                    _ => std::fs::remove_dir_all(tree.join("sub")).unwrap(),
+                }
+            }
+            enter(dir, name)
+        });
+
+        removed.unwrap_or_else(|e| panic!("{gone}: {e}"));
+        assert!(!tree.exists(), "{gone}");
+    }
+}
+
+#[skuld::test]
+fn what_another_process_adds_to_the_tree_meanwhile_is_removed_too() {
+    for added_in in ["", "sub"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = a_tree(tmp.path());
+        let tree = tmp.path().join("tree");
+        let mut added = false;
+
+        let removed = remove_tree_with(&root, OsStr::new("tree"), |dir, name| {
+            if name == "b" && !added {
+                added = true;
+                std::fs::write(tree.join(added_in).join("late"), b"x").unwrap();
+                std::fs::create_dir(tree.join(added_in).join("late folder")).unwrap();
+            }
+            enter(dir, name)
+        });
+
+        assert!(added);
+        removed.unwrap_or_else(|e| panic!("{added_in:?}: {e}"));
+        assert!(!tree.exists(), "{added_in:?}");
+    }
+}
+
+/// The addition comes with the last name of the first listing, so one pass over that listing leaves it.
+#[skuld::test]
+fn a_directory_that_is_emptied_is_empty_even_if_a_name_is_added_with_the_last_one_listed() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("only"), b"x").unwrap();
+    let root = File::open(tmp.path()).unwrap();
+
+    let emptied = empty_with(&root, |dir, name| {
+        if name == "only" {
+            std::fs::create_dir(tmp.path().join("late")).unwrap();
+        }
+        enter(dir, name)
+    });
+
+    emptied.unwrap();
+    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+}
+
+#[skuld::test]
+fn one_name_that_cannot_go_is_the_error_and_the_others_go() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = a_tree(tmp.path());
+
+    let removed = remove_tree_with(&root, OsStr::new("tree"), |dir, name| match name == "b" {
+        true => Err(io::Error::from_raw_os_error(libc::EPERM)),
+        false => enter(dir, name),
+    });
+
+    assert_eq!(removed.unwrap_err().raw_os_error(), Some(libc::EPERM));
+    assert!(tmp.path().join("tree").join("sub").join("b").exists());
+    assert!(!tmp.path().join("tree").join("a").exists());
 }
 
 #[skuld::test]

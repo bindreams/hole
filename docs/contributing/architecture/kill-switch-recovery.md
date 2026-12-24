@@ -7,11 +7,10 @@ terms are defined in [the kill switch](kill-switch.md#vocabulary).
 
 ## What a startup measures and reads
 
-`boot::recover_then_reconcile` runs once, after the IPC socket is bound and before it is served. It has three steps, in
-this order:
+`boot::recover_then_reconcile` runs once, after the IPC socket is bound and before it is served. The plugin reap has
+killed every plugin process the state directory records by then. It has two steps, in this order:
 
 1. `route_recovery::recover_and_record` calls `recover_routes`: crash recovery of routes, then the cover decision below.
-1. The plugin reap kills every plugin process the state directory records.
 1. `reconcile_once` folds the startup preference (**On system startup**) into the persisted target, then drives the
    result ([the kill switch](kill-switch.md#the-decisions)). The cover step of that pass releases or holds; the cover's
    engage is not done here but inside the connect it starts, after the routes.

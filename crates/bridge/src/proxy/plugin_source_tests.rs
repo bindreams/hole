@@ -61,6 +61,7 @@ fn layout_of(dir: &Path) -> PluginDirLayout {
     #[cfg(not(unix))]
     PluginDirLayout {
         dir: dir.to_path_buf(),
+        checked_from: dir.to_path_buf(),
         owner: (0, 0),
     }
 }

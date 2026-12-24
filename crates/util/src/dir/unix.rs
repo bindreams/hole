@@ -530,7 +530,7 @@ pub(super) fn unlink(dir: &File, name: &OsStr) -> io::Result<()> {
     check(unsafe { libc::unlinkat(dir.as_raw_fd(), cstr(name)?.as_ptr(), 0) }).map(|_| ())
 }
 
-/// One directory of a tree being removed: its open handle, the names not yet visited and the first failure below it.
+/// One directory being emptied: its open handle, the names not yet visited and the first failure in it.
 struct Level {
     dir: File,
     name: OsString,
@@ -542,80 +542,115 @@ struct Level {
 enum Entered {
     /// A file or a link, now unlinked.
     Unlinked,
-    /// A directory, opened and listed.
-    Directory(Level),
+    Directory(File),
 }
 
-/// Unlinks `name` in `parent` if it is not a directory; otherwise opens it, with no link followed, and lists it.
+/// Unlinks `name` in `parent` if it is not a directory; otherwise opens it, with no link followed.
 fn enter(parent: &File, name: &OsStr) -> io::Result<Entered> {
     let cname = cstr(name)?;
     if fstatat_nofollow(parent.as_raw_fd(), &cname)?.kind() != EntryKind::Directory {
         unlink(parent, name)?;
         return Ok(Entered::Unlinked);
     }
-    let dir = File::from(open_fd(
+    let dir = open_fd(
         parent.as_raw_fd(),
         &cname,
         libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
         0,
-    )?);
-    let pending = names(&dir)?;
-    Ok(Entered::Directory(Level {
-        dir,
-        name: name.to_owned(),
-        pending,
-        failure: None,
-    }))
+    )?;
+    Ok(Entered::Directory(File::from(dir)))
 }
 
-/// `name` in `dir` and, if it is a directory, everything below it. Each level is opened through its parent's handle
-/// with no link followed, and one failing entry does not stop the others: the first failure is returned once the rest
-/// were tried. The levels wait on the heap, one descriptor each, so a tree deeper than the process has descriptors
-/// fails at an open, and the stack never grows with the depth.
+fn remove_dir(parent: &File, name: &OsStr) -> io::Result<()> {
+    // SAFETY: the name is a valid NUL-terminated string and `parent` an open directory.
+    check(unsafe { libc::unlinkat(parent.as_raw_fd(), cstr(name)?.as_ptr(), libc::AT_REMOVEDIR) }).map(|_| ())
+}
+
+/// `name` in `dir` and, if it is a directory, everything below it: [`empty`], then the directory itself.
 pub(super) fn remove_tree(dir: &File, name: &OsStr) -> io::Result<()> {
-    let mut levels = match enter(dir, name)? {
+    remove_tree_with(dir, name, enter)
+}
+
+/// [`remove_tree`] with the look at each name handed in, so that a test can let another process act right before it.
+fn remove_tree_with(
+    dir: &File,
+    name: &OsStr,
+    mut enter: impl FnMut(&File, &OsStr) -> io::Result<Entered>,
+) -> io::Result<()> {
+    let tree = match enter(dir, name)? {
         Entered::Unlinked => return Ok(()),
-        Entered::Directory(root) => vec![root],
+        Entered::Directory(tree) => tree,
     };
     loop {
-        let Some(top) = levels.last_mut() else {
-            return Ok(());
-        };
+        empty_with(&tree, &mut enter)?;
+        match remove_dir(dir, name) {
+            // Something was added since it was empty.
+            Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => {}
+            result => return result,
+        }
+    }
+}
+
+/// Removes everything in `dir`. Each level is opened through its parent's handle with no link followed, and one failing
+/// entry does not stop the others: the first failure is returned once the rest were tried. The levels wait on the heap,
+/// one descriptor each, so a tree deeper than the process has descriptors fails at an open, and the stack never grows
+/// with the depth.
+///
+/// Another process may be working in the tree. A name it removed first is gone, as asked. What it adds is removed too: a
+/// level is done when a new listing of it is empty.
+pub(super) fn empty(dir: &File) -> io::Result<()> {
+    empty_with(dir, enter)
+}
+
+fn empty_with(dir: &File, mut enter: impl FnMut(&File, &OsStr) -> io::Result<Entered>) -> io::Result<()> {
+    let level = |dir: File, name: OsString| Level {
+        dir,
+        name,
+        pending: Vec::new(),
+        failure: None,
+    };
+    let mut levels = vec![level(dir.try_clone()?, OsString::new())];
+    while let Some(top) = levels.last_mut() {
         if let Some(entry) = top.pending.pop() {
             match enter(&top.dir, &entry) {
                 Ok(Entered::Unlinked) => {}
-                Ok(Entered::Directory(level)) => levels.push(level),
+                Ok(Entered::Directory(dir)) => levels.push(level(dir, entry)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => {
                     top.failure.get_or_insert(e);
                 }
             }
             continue;
         }
-        // Everything below this level was tried: remove it, if nothing below it failed.
+        if top.failure.is_none() {
+            match names(&top.dir) {
+                Ok(left) => top.pending = left,
+                Err(e) => top.failure = Some(e),
+            }
+            if !top.pending.is_empty() {
+                continue;
+            }
+        }
         let Some(done) = levels.pop() else {
             return Ok(());
         };
-        let outcome = match done.failure {
-            Some(e) => Err(e),
-            None => {
-                let parent = levels.last().map_or(dir, |level| &level.dir);
-                // SAFETY: the name is a valid NUL-terminated string and `parent` an open directory.
-                cstr(&done.name)
-                    .and_then(|cname| {
-                        check(unsafe { libc::unlinkat(parent.as_raw_fd(), cname.as_ptr(), libc::AT_REMOVEDIR) })
-                    })
-                    .map(|_| ())
-            }
+        let Some(parent) = levels.last_mut() else {
+            return done.failure.map_or(Ok(()), Err);
         };
-        match levels.last_mut() {
-            Some(parent) => {
-                if let Err(e) = outcome {
-                    parent.failure.get_or_insert(e);
-                }
+        let removed = match done.failure {
+            Some(e) => Err(e),
+            None => remove_dir(&parent.dir, &done.name),
+        };
+        match removed {
+            Ok(()) => {}
+            // Gone already, or added to since it was empty: the parent's next listing says which.
+            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty) => {}
+            Err(e) => {
+                parent.failure.get_or_insert(e);
             }
-            None => return outcome,
         }
     }
+    Ok(())
 }
 
 /// `from` to `to`, both in `dir`, replacing `to`. `_temp` is the open file at `from`: Windows renames by its handle.

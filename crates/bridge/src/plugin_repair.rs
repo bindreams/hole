@@ -27,18 +27,21 @@ pub mod apply;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginDirLayout {
     pub dir: PathBuf,
+    /// The highest folder above `dir` that is checked, with every folder between the two. They belong to the system.
+    pub checked_from: PathBuf,
     /// The `(uid, gid)` the folder and its files belong to: root's in production.
     pub owner: (u32, u32),
 }
 
 impl PluginDirLayout {
-    /// A layout at `dir`, a folder the test made, owned by whoever owns it.
+    /// A layout at `dir`, a folder the test made, owned by whoever owns it. No folder above it is checked.
     #[cfg(all(test, unix))]
     pub(crate) fn owned_by_this_process(dir: &std::path::Path) -> Self {
         use std::os::unix::fs::MetadataExt;
         let meta = std::fs::metadata(dir).expect("the test's folder exists");
         Self {
             dir: dir.to_path_buf(),
+            checked_from: dir.to_path_buf(),
             owner: (meta.uid(), meta.gid()),
         }
     }
@@ -76,14 +79,14 @@ pub struct Carried<'a> {
 /// What the folder is, read once. An enum so that a stamp read from a folder that is not sound cannot be expressed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Survey {
-    /// The folder above can be changed by someone other than root and the owner, or cannot be checked. It is the
-    /// system's, so nothing about it is repaired, and nothing below it was looked at.
+    /// A folder above can be changed by someone other than root and the owner, is a link or not a folder, or cannot be
+    /// checked. It is the system's, so nothing about it is repaired, and nothing below it was looked at.
     UnsafeAbove(UnsafeFolder),
     /// Nothing at the folder's name.
     NoDir,
     /// Something is there that is not a folder of the owner's that no one else can change: a link or file, another
-    /// owner or group, a mode that group or others can write, or an access list that lets others change it.
-    /// Nothing in it is trusted, so no stamp was read.
+    /// owner or group, a mode that group or others can write, an access list that lets others change it, or one that
+    /// cannot be opened or checked. Nothing in it is trusted, so no stamp was read.
     UnsoundDir,
     SoundDir {
         record: StampState,
@@ -103,7 +106,7 @@ pub enum Found {
     /// access list that lets others change it.
     Matches,
     /// A carried plugin that is there as a regular file and is not what it must be (other bytes, owner, mode, a second
-    /// name, an access list that lets others change it, or this build has no bytes to compare with).
+    /// name, an access list that lets others change it or cannot be read, or this build has no bytes to compare with).
     Differs,
     /// A carried plugin's name that holds something that is not a regular file.
     Blocked,
@@ -144,7 +147,7 @@ impl Step {
 /// What repair says about what it did not do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Note {
-    /// The folder above is not one to run anything below: nothing was looked at or changed.
+    /// A folder above is not one to run anything below: nothing was looked at or changed.
     UnsafeAbove(UnsafeFolder),
     /// This build carries no bytes for the plugin, so nothing was written for it.
     NoPayload(String),
@@ -273,7 +276,7 @@ pub enum RepairOutcome {
     },
     /// The stamp is one this release cannot read: the folder was left as it was.
     Refused(WhyUnreadable),
-    /// Others can change the folder above, or it cannot be checked: only a person can put that right.
+    /// Others can change a folder above, or it cannot be checked: only a person can put that right.
     UnsafeAbove(UnsafeFolder),
 }
 
@@ -310,7 +313,7 @@ impl RepairOutcome {
         }
     }
 
-    /// Logs the outcome at its level. The one path it names is the folder above, a fixed system path as the plugin
+    /// Logs the outcome at its level. The one path it names is a folder above, a fixed system path as the plugin
     /// folder is.
     pub fn log(&self) {
         match self {
@@ -325,7 +328,7 @@ impl RepairOutcome {
             ),
             RepairOutcome::UnsafeAbove(folder) => tracing::error!(
                 ?folder,
-                "others can change the folder above the plugin folder, or it cannot be checked: plugins are not run"
+                "others can change a folder above the plugin folder, or it cannot be checked: plugins are not run"
             ),
         }
     }
@@ -395,7 +398,7 @@ pub enum Standing {
     RuntimeDirNotMade,
     /// The stamp is one this release cannot read, so the folder was left as it was.
     StampUnreadable(WhyUnreadable),
-    /// Others can change the folder above, or it cannot be checked.
+    /// Others can change a folder above, or it cannot be checked.
     UnsafeAbove(UnsafeFolder),
 }
 

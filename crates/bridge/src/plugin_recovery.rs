@@ -5,7 +5,7 @@
 // token)` compared exactly, so a recycled pid is never mistaken for the
 // recorded process.
 //
-// One function, three callers: bridge startup (`boot::recover_then_reconcile`),
+// One function, three callers: bridge startup (`boot::end_left_plugins`),
 // session teardown (`Session::teardown`), and the test harness's
 // teardown.
 //

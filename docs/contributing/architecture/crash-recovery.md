@@ -12,18 +12,21 @@ one's state. The order, in {src}`crates/bridge/src/foreground.rs` and the two se
 
 1. **DNS recovery** (`dns::recovery::recover_dns_config`) runs first of the state recoveries. If recovery itself is
    interrupted, the user is left with working DNS and broken routes, which is easier to diagnose than the reverse.
-1. **`boot::recover_then_reconcile`** ({src}`crates/bridge/src/boot.rs`) runs the rest, in this order: route recovery
-   (which also decides what becomes of a cover left behind), the plugin reap, then the reconcile of the persisted target.
-   The reap comes before the reconcile because it kills every recorded plugin and cannot tell a previous bridge's from the
-   one an auto-connect is about to start. IPC is not served until this returns.
+1. **The plugin reap** (`boot::end_left_plugins`, {src}`crates/bridge/src/boot.rs`) comes before the reconcile because it
+   kills every recorded plugin and cannot tell a previous bridge's from the one an auto-connect is about to start. The
+   reconcile takes a value that only the reap makes. On macOS the reap runs before the DNS recovery, because the plugin
+   folders are repaired there first, and a plugin left running may still work in one:
+   [plugin binaries](plugin-binaries.md#macos-the-folder-the-service-keeps).
+1. **`boot::recover_then_reconcile`** runs the rest, in this order: route recovery (which also decides what becomes of a
+   cover left behind), then the reconcile of the persisted target. IPC is not served until this returns.
 1. **The crash-marker sweep** reports a native crash of an earlier run; see [native crashes](native-crashes.md).
 
-The Windows service path differs. Right after the bind and the liveness lock it sweeps the stale update marker and reports
-Running, before any other step. Its remaining steps (`registration::run_startup_steps`) then run in this order: the
-startup repairs (`registration::run_startup_repairs`), DNS recovery, `boot::recover_then_reconcile`, the crash-marker
-sweep, and last the sweep of `hole.exe.old-*` leftovers from a cutover. The foreground bridge and macOS sweep the update
-marker last, after the crash markers. The ETW consumer, whose sweep is in the table below, starts after all the service
-path's steps and before the crash-marker sweep on the foreground path.
+The Windows service path differs. Right after the bind and the liveness lock it sweeps the stale update marker and
+reports Running, before any other step. Its remaining steps (`registration::run_startup_steps`) then run in this order:
+the startup repairs (`registration::run_startup_repairs`), DNS recovery, the plugin reap,
+`boot::recover_then_reconcile`, the crash-marker sweep, and last the sweep of `hole.exe.old-*` leftovers from a cutover.
+The foreground bridge and macOS sweep the update marker last, after the crash markers. The ETW consumer, whose sweep is
+in the table below, starts after all the service path's steps and before the crash-marker sweep on the foreground path.
 
 ## What is recorded
 

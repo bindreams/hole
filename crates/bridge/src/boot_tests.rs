@@ -68,7 +68,8 @@ fn the_boot_reap_spares_the_plugin_of_the_boot_auto_connect() {
         // Test-side root token; production roots live at the three entry points.
         let cancel = CancellationToken::new();
 
-        recover_then_reconcile(&proxy, &cancel).await;
+        let left_plugins = end_left_plugins(dir.path()).await;
+        recover_then_reconcile(&proxy, &cancel, left_plugins).await;
 
         assert_eq!(
             proxy.lock().await.state(),
@@ -112,7 +113,8 @@ fn the_boot_reconcile_sees_the_cover_route_recovery_adopted() {
         // Test-side root token; production roots live at the three entry points.
         let cancel = CancellationToken::new();
 
-        recover_then_reconcile_with(&proxy, &cancel, |_, _| Recovery {
+        let left_plugins = end_left_plugins(dir.path()).await;
+        recover_then_reconcile_with(&proxy, &cancel, left_plugins, |_, _| Recovery {
             action: CoverRecovery::Adopt,
             record_intent_on: false,
             presence: CoverPresence::Live,
@@ -166,11 +168,15 @@ fn production_source_lines() -> Vec<(String, usize, String)> {
 #[skuld::test]
 fn the_boot_steps_are_called_only_from_the_boot_sequence() {
     let entry_points = ["foreground.rs", "platform/macos.rs", "platform/windows.rs"];
-    let steps: [(&str, Vec<&str>); 6] = [
+    let steps: [(&str, Vec<&str>); 7] = [
         ("recover_and_record", vec!["boot.rs"]),
         ("reconcile_once", vec!["boot.rs"]),
         ("reap_recorded_plugins", vec!["plugin_recovery.rs"]),
         ("reap_recorded_plugins_blocking", vec!["boot.rs", "session.rs"]),
+        (
+            "end_left_plugins",
+            vec!["boot.rs", entry_points[0], entry_points[1], entry_points[2]],
+        ),
         ("recover_then_reconcile_with", vec!["boot.rs"]),
         (
             "recover_then_reconcile",

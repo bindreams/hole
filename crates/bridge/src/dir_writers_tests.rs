@@ -449,6 +449,7 @@ fn plugin_folder_writers() -> Vec<Writer> {
     fn layout_at(dir: &Path, owner: Owner) -> PluginDirLayout {
         PluginDirLayout {
             dir: dir.to_path_buf(),
+            checked_from: dir.parent().expect("a folder below the test's").to_path_buf(),
             owner: owner.expect("the unix owner is always given"),
         }
     }

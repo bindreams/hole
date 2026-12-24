@@ -32,6 +32,7 @@ pub const SERVICE_RUNTIME_DIR: &str = "/var/run/hole";
 fn plugin_dir_layout() -> PluginDirLayout {
     PluginDirLayout {
         dir: PathBuf::from(PLUGIN_DIR),
+        checked_from: PathBuf::from("/Library"),
         owner: (0, 0),
     }
 }
@@ -599,8 +600,11 @@ pub fn run(
                 .await??;
         // Repairs come first: a bridge wedged or stopped in any later step never reaches a repair placed after it
         // (Windows does the same, `registration::run_startup_steps`). Nothing is served yet, and the one bridge that
-        // holds the liveness lock is the only repairer.
+        // holds the liveness lock is the only repairer. Only the plugins an earlier bridge left are ended before them:
+        // one of them may still be working in the runtime folder.
+        let left_plugins = crate::boot::end_left_plugins(state_dir).await;
         prepare_plugins(
+            &left_plugins,
             plugin_dir_layout(),
             PathBuf::from(SERVICE_RUNTIME_DIR),
             plugins,
@@ -635,7 +639,7 @@ pub fn run(
 
         // Reconcile the persisted target before any client can connect (narrows,
         // does not close, the boot->first-connect gap).
-        crate::boot::recover_then_reconcile(&proxy_shutdown, &shutdown).await;
+        crate::boot::recover_then_reconcile(&proxy_shutdown, &shutdown, left_plugins).await;
         // Sweep crash markers left by a previously-crashed bridge. Offloaded to a
         // blocking thread to match the sibling recover_* calls.
         let log_dir_sweep = log_dir.to_path_buf();
@@ -681,6 +685,7 @@ pub fn run(
 /// how the repair went in `verdict`. Never stops the start: a bridge whose plugins cannot be repaired still serves,
 /// and a connect that needs them says why.
 async fn prepare_plugins(
+    _left_plugins: &crate::boot::LeftPluginsEnded,
     layout: PluginDirLayout,
     runtime_dir: PathBuf,
     plugins: &'static [EmbeddedPlugin],

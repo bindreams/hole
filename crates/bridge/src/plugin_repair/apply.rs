@@ -15,6 +15,7 @@ use util::dir::{Dir, EntryKind, OpenFile, Refusal};
 use super::layout_stamp::{self, StampState, STAMP_FILE_NAME};
 use super::{decide_repair, Carried, EmbeddedPlugin, Found, PluginDirLayout, RepairOutcome, RepairPlan, Step, Survey};
 use crate::access::access_to;
+use crate::dir_ops::{judge, Judged};
 use crate::unsafe_folders::UnsafeFolder;
 
 /// The mode a plugin has in the folder, and the folder itself.
@@ -59,70 +60,60 @@ fn left_to_do(after: &Survey, carried: &[Carried<'_>]) -> Vec<String> {
 
 // Survey ==============================================================================================================
 
-/// What a folder is, judged through handles. A sound one comes with its open handle and metadata.
-enum Judged {
+/// One of the two folders repair keeps. A sound one comes with its open handle and metadata.
+enum Kept {
     NoDir,
     Unsound,
     Sound { dir: Dir, meta: Metadata },
 }
 
 /// Whether the folder at `path` is there and is one of `owner`'s that no one else can change. Reads nothing in it.
-fn judge(path: &Path, owner: (u32, u32)) -> io::Result<Judged> {
-    let (parent, leaf) = split(path)?;
-    let parent = match Dir::open(parent, false, Some(owner)) {
-        Ok(parent) => parent,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Judged::NoDir),
-        Err(e) => return Err(e),
+///
+/// One that cannot be opened or checked is unsound, whichever of the two it is: rebuilding settles it, since that takes
+/// the access list off without reading it and puts back all the folder needs, and a folder that cannot be checked after
+/// that is refused.
+fn look(path: &Path, owner: (u32, u32)) -> io::Result<Kept> {
+    let dir = match judge(path, owner.0) {
+        Judged::Missing => return Ok(Kept::NoDir),
+        Judged::Refused(_) => return Ok(Kept::Unsound),
+        Judged::Passed(dir) => dir,
     };
-    // Judged by the parent's handle: the walk to the folder itself would follow a link the system owns.
-    match parent.kind_of(leaf)? {
-        None => return Ok(Judged::NoDir),
-        Some(EntryKind::Directory) => {}
-        Some(EntryKind::Symlink | EntryKind::File | EntryKind::Other) => return Ok(Judged::Unsound),
-    }
-    let dir = match Dir::open(path, false, Some(owner)) {
-        Ok(dir) => dir,
-        // A link into another owner's folder (the walk's rule), or a folder owned by neither the owner nor this process:
-        // not the folder repair made.
-        Err(e) if Refusal::from_error(&e).is_some() => return Ok(Judged::Unsound),
-        // A link followed to nothing.
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Judged::NoDir),
-        Err(e) => return Err(e),
-    };
-    if others_can_change(dir.file(), owner)? {
-        return Ok(Judged::Unsound);
-    }
     let meta = dir.file().metadata()?;
     if (meta.uid(), meta.gid()) != owner {
-        return Ok(Judged::Unsound);
+        return Ok(Kept::Unsound);
     }
-    Ok(Judged::Sound { dir, meta })
+    Ok(Kept::Sound { dir, meta })
 }
 
-/// Whether anyone but root and `owner` can change `file`, a file or folder. An access list that cannot be read is an
-/// error.
+/// Whether `file`, a file or folder, is not known to be one that only root and `owner` can change.
 fn others_can_change(file: &File, owner: (u32, u32)) -> io::Result<bool> {
-    let access = access_to(file, owner.0)?;
-    if let Err(error) = &access.list_lets_others_change {
-        return Err(io::Error::other(error.clone()));
-    }
-    Ok(!access.causes(owner.0).is_empty())
+    Ok(!access_to(file, owner.0)?.causes(owner.0).is_empty())
 }
 
-/// The folder above the plugin folder with what is wrong with it, or `None`. One that is missing is made by the repair.
-fn unsafe_above(layout: &PluginDirLayout) -> io::Result<Option<UnsafeFolder>> {
-    let (above, _) = split(&layout.dir)?;
-    // Opened whoever owns it: another owner is a cause to name.
-    let dir = match Dir::open(above, false, None) {
-        Ok(dir) => dir,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
-    };
-    let causes = access_to(dir.file(), layout.owner.0)?.causes(layout.owner.0);
-    Ok((!causes.is_empty()).then(|| UnsafeFolder {
-        path: above.to_path_buf(),
-        causes,
-    }))
+/// The highest checked folder above the plugin folder that something is wrong with, or `None`. One that is missing is
+/// made by the repair.
+fn unsafe_above(layout: &PluginDirLayout) -> Option<UnsafeFolder> {
+    let above: Vec<&Path> = layout
+        .dir
+        .ancestors()
+        .skip(1)
+        .take_while(|folder| folder.starts_with(&layout.checked_from))
+        .collect();
+    debug_assert!(
+        !above.is_empty(),
+        "the folders to check are not above the plugin folder"
+    );
+    above
+        .into_iter()
+        .rev()
+        .find_map(|folder| match judge(folder, layout.owner.0) {
+            Judged::Passed(_) => None,
+            Judged::Missing => None,
+            Judged::Refused(causes) => Some(UnsafeFolder {
+                path: folder.to_path_buf(),
+                causes,
+            }),
+        })
 }
 
 /// Whether others could have written the stamp. One that is missing or cannot be opened as a file is
@@ -134,17 +125,17 @@ fn others_can_change_stamp(dir: &Dir, owner: (u32, u32)) -> io::Result<bool> {
     }
 }
 
-/// Reads the folder: whether the one above is safe, whether it is there, whether it is one of the owner's that no one
+/// Reads the folder: whether those above are safe, whether it is there, whether it is one of the owner's that no one
 /// else can change, what the stamp says and what each name holds. The stamp is read only if no one else could have
 /// written it: from a folder that is sound, and a file that is.
 fn survey(layout: &PluginDirLayout, carried: &[Carried<'_>]) -> io::Result<Survey> {
-    if let Some(above) = unsafe_above(layout)? {
+    if let Some(above) = unsafe_above(layout) {
         return Ok(Survey::UnsafeAbove(above));
     }
-    let (dir, meta) = match judge(&layout.dir, layout.owner)? {
-        Judged::NoDir => return Ok(Survey::NoDir),
-        Judged::Unsound => return Ok(Survey::UnsoundDir),
-        Judged::Sound { dir, meta } => (dir, meta),
+    let (dir, meta) = match look(&layout.dir, layout.owner)? {
+        Kept::NoDir => return Ok(Survey::NoDir),
+        Kept::Unsound => return Ok(Survey::UnsoundDir),
+        Kept::Sound { dir, meta } => (dir, meta),
     };
     let mut others = Vec::new();
     let record = if others_can_change_stamp(&dir, layout.owner)? {
@@ -270,17 +261,24 @@ pub fn make_runtime_dir(dir: &Path, owner: (u32, u32)) -> io::Result<()> {
     if runtime_dir_is_right(dir, owner)? {
         return Ok(());
     }
-    match judge(dir, owner)? {
-        Judged::NoDir => {
+    match look(dir, owner)? {
+        Kept::NoDir => {
             make_folder(dir, owner, RUNTIME_MODE)?;
         }
-        Judged::Unsound => {
+        Kept::Unsound => {
             rebuild_folder(dir, owner, RUNTIME_MODE)?;
         }
-        Judged::Sound { dir: open, .. } => {
+        Kept::Sound { dir: open, .. } => {
             open.secure(Some(owner), Some(RUNTIME_MODE))?;
-            for name in names_others_can_change(&open, dir, owner)? {
-                unless_gone(open.remove_tree(&name))?;
+            // Until none is found: what still works in the folder can add another.
+            loop {
+                let names = names_others_can_change(&open, dir, owner)?;
+                if names.is_empty() {
+                    break;
+                }
+                for name in names {
+                    unless_gone(open.remove_tree(&name))?;
+                }
             }
         }
     }
@@ -291,7 +289,8 @@ pub fn make_runtime_dir(dir: &Path, owner: (u32, u32)) -> io::Result<()> {
     }
 }
 
-/// `None` for a name that is no longer there: a plugin a crashed run left may still be working in the folder.
+/// `None` for a name that is no longer there: a plugin a crashed run left without a record may still be working in the
+/// folder.
 fn unless_gone<T>(result: io::Result<T>) -> io::Result<Option<T>> {
     match result {
         Ok(done) => Ok(Some(done)),
@@ -301,10 +300,10 @@ fn unless_gone<T>(result: io::Result<T>) -> io::Result<Option<T>> {
 }
 
 fn runtime_dir_is_right(path: &Path, owner: (u32, u32)) -> io::Result<bool> {
-    match judge(path, owner)? {
-        Judged::NoDir => Ok(false),
-        Judged::Unsound => Ok(false),
-        Judged::Sound { dir, meta } => {
+    match look(path, owner)? {
+        Kept::NoDir => Ok(false),
+        Kept::Unsound => Ok(false),
+        Kept::Sound { dir, meta } => {
             Ok(meta.mode() & 0o7777 == RUNTIME_MODE && names_others_can_change(&dir, path, owner)?.is_empty())
         }
     }
@@ -374,15 +373,7 @@ fn rebuild_folder(path: &Path, owner: (u32, u32), mode: u32) -> io::Result<Dir> 
             // emptying and what the old owner held open no longer names anything here.
             let dir = Dir::open(path, false, None)?;
             dir.secure(Some(owner), Some(mode))?;
-            let mut first_failure = None;
-            for name in dir.reader()?.names()? {
-                if let Err(e) = dir.remove_tree(&name) {
-                    first_failure.get_or_insert(e);
-                }
-            }
-            if let Some(e) = first_failure {
-                return Err(e);
-            }
+            dir.empty()?;
         }
     }
     make_folder(path, owner, mode)
@@ -450,7 +441,7 @@ impl Run<'_> {
                 Ok(())
             }
             Step::Write(name) => self.write(name),
-            Step::Remove(name) => self.dir()?.remove_tree(OsStr::new(name)),
+            Step::Remove(name) => unless_gone(self.dir()?.remove_tree(OsStr::new(name))).map(|_| ()),
             Step::StoreRecord => layout_stamp::store(self.layout).map_err(io::Error::other),
         }
     }

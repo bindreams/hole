@@ -118,7 +118,7 @@ impl OwnedFile {
 }
 
 /// What a look at a folder found.
-enum Judged {
+pub(crate) enum Judged {
     /// Only root and the expected owner can change it.
     Passed(Dir),
     Missing,
@@ -126,7 +126,7 @@ enum Judged {
 }
 
 /// Looks at the folder at `path`. It does not fail: what keeps a folder from being looked at is a cause too.
-fn judge(path: &Path, owner: u32) -> Judged {
+pub(crate) fn judge(path: &Path, owner: u32) -> Judged {
     look(path, owner).unwrap_or_else(|e| Judged::Refused(vec![Cause::Unreadable(e.into())]))
 }
 

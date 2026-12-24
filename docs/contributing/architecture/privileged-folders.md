@@ -47,7 +47,8 @@ on Windows).
    running bridge to set them again and never touches the socket itself.
 1. **Set mode and owner through the open file.** `fchown`, `fchmod` and the Windows ACL go to the handle of a temp file,
    before it is renamed into place (`Dir::write_atomic`, `Dir::stage`). A folder is handed over the same way by
-   `Dir::secure`, which on macOS also takes the folder's access list off. What is in the folder keeps the entries it
+   `Dir::secure`, which on macOS also takes the folder's access list off. A folder that has none is not written to for
+   it, and a list that is there and cannot be taken off is an error. What is in the folder keeps the entries it
    inherited.
 1. **Never touch a path after a rename.** Once the temp file has its final name the writer does nothing to that name, so a
    name swapped for a hard link or symlink afterwards changes nothing.

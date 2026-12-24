@@ -443,6 +443,7 @@ fn resolved_ex_ray(managed: bool) -> (tempfile::TempDir, BundledPlugin) {
     std::fs::write(folder.join("layout.json"), r#"{"version": 1}"#).unwrap();
     let layout = PluginDirLayout {
         dir: folder.clone(),
+        checked_from: folder.clone(),
         owner: (0, 0),
     };
     let source = match managed {

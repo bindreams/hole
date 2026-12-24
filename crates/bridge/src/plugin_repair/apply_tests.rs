@@ -641,6 +641,96 @@ fn a_folder_above_that_someone_else_owns_is_named() {
     assert!(!fx.dir().exists());
 }
 
+/// `<tmp>/Library/Application Support/Hole`, checked from `Library` down. None of the folders is made.
+fn below_two_folders(fx: &Fixture) -> (PluginDirLayout, PathBuf, PathBuf) {
+    let library = fx.tmp.path().join("Library");
+    let support = library.join("Application Support");
+    let layout = PluginDirLayout {
+        dir: support.join("Hole"),
+        checked_from: library.clone(),
+        owner: fx.layout.owner,
+    };
+    (layout, library, support)
+}
+
+fn make_folder_with_mode(path: &Path, mode: u32) {
+    fs::create_dir(path).unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[skuld::test]
+fn the_highest_folder_above_that_others_can_change_is_the_one_named() {
+    for (library_mode, support_mode, library_named) in
+        [(0o777, 0o755, true), (0o755, 0o775, false), (0o777, 0o775, true)]
+    {
+        let fx = Fixture::new();
+        let (layout, library, support) = below_two_folders(&fx);
+        make_folder_with_mode(&library, library_mode);
+        make_folder_with_mode(&support, support_mode);
+
+        let outcome = repair(&layout, &plugins());
+
+        let (path, mode) = match library_named {
+            true => (library, library_mode),
+            false => (support, support_mode),
+        };
+        let expected = UnsafeFolder {
+            path,
+            causes: vec![Cause::Mode { mode }],
+        };
+        assert_eq!(outcome, RepairOutcome::UnsafeAbove(expected));
+        assert!(!layout.dir.exists());
+    }
+}
+
+#[skuld::test]
+fn a_folder_above_that_is_not_a_folder_or_cannot_be_opened_is_named() {
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    assert_ne!(unsafe { libc::geteuid() }, 0, "root opens a folder of any mode");
+    for at_the_top in [true, false] {
+        for problem in ["link", "file", "closed"] {
+            let fx = Fixture::new();
+            let (layout, library, support) = below_two_folders(&fx);
+            let elsewhere = fx.tmp.path().join("elsewhere");
+            make_folder_with_mode(&elsewhere, 0o755);
+            let bad = match at_the_top {
+                true => library,
+                false => {
+                    make_folder_with_mode(&library, 0o755);
+                    support
+                }
+            };
+            let cause = match problem {
+                "link" => {
+                    std::os::unix::fs::symlink(&elsewhere, &bad).unwrap();
+                    Cause::Link
+                }
+                "file" => {
+                    fs::write(&bad, b"x").unwrap();
+                    Cause::NotAFolder
+                }
+                _ => {
+                    make_folder_with_mode(&bad, 0o000);
+                    Cause::Unreadable(io::Error::from_raw_os_error(libc::EACCES).into())
+                }
+            };
+
+            let outcome = repair(&layout, &plugins());
+
+            if problem == "closed" {
+                // So that the temporary folder can be removed.
+                fs::set_permissions(&bad, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let expected = UnsafeFolder {
+                path: bad,
+                causes: vec![cause],
+            };
+            assert_eq!(outcome, RepairOutcome::UnsafeAbove(expected), "{problem}, {at_the_top}");
+            assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0, "written through the link");
+        }
+    }
+}
+
 /// The runtime folder of `fx`, made as a start makes it.
 fn made_runtime_dir(fx: &Fixture) -> PathBuf {
     let run = fx.tmp.path().join("run");
@@ -1008,6 +1098,7 @@ mod as_root {
         let tmp = tempfile::tempdir().unwrap();
         let layout = PluginDirLayout {
             dir: tmp.path().join("Hole"),
+            checked_from: tmp.path().to_path_buf(),
             owner: (0, 0),
         };
         fs::create_dir(&layout.dir).unwrap();

@@ -291,7 +291,7 @@ fn bundled_descriptor(name: &str) -> Result<&'static plugin::PluginDescriptor, P
 ///
 /// Every `Display` reaches the GUI toast verbatim. It shows the plugin name as the user configured it, escaped so that
 /// whatever characters it holds stay inert, and a binary by file name; none shows a path except the fixed system ones of
-/// the service's own layout file and runtime folder and of the folder above its plugin folder.
+/// the service's own layout file and runtime folder and of a folder above its plugin folder.
 #[derive(Debug, Error)]
 pub enum PluginResolveError {
     /// The name is not in [`plugin::known_plugin_names`].
@@ -335,9 +335,9 @@ pub enum PluginResolveError {
     /// The service could not make its plugin folder hold the bundled plugins, so what is there may be anything.
     #[error("Hole could not make its plugin folder hold the bundled plugins (the bridge log says why), so it will not run its bundled plugin \"{plugin}\" from it. Reinstall Hole.")]
     FolderNotRepaired { plugin: String },
-    /// Someone other than root can change the folder the plugin folder is in, or it could not be checked. The service
-    /// looks at it once, when it starts.
-    #[error("Hole will not run its bundled plugin \"{plugin}\", because someone other than root can change the folder that holds Hole's plugin folder, or it could not be checked. Fix this, then restart the computer.\n\n{}", what_to_do(std::slice::from_ref(folder)))]
+    /// A folder above the plugin folder is not one that only root can change, or it could not be checked. The service
+    /// looks at those folders once, when it starts.
+    #[error("Hole will not run its bundled plugin \"{plugin}\", because it is not sure that only root can change a folder that holds Hole's plugin folder. Fix this, then restart the computer.\n\n{}", what_to_do(std::slice::from_ref(folder)))]
     UnsafeAbove { plugin: String, folder: UnsafeFolder },
     /// The service could not make the folder plugins extract into, so plugins are not run. The plugin folder itself is
     /// fine; something may be in the way of `dir`.
