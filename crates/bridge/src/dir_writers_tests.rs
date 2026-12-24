@@ -471,6 +471,7 @@ fn plugin_folder_writers() -> Vec<Writer> {
             RepairOutcome::Converged => Ok(()),
             RepairOutcome::Repaired { .. } => Ok(()),
             RepairOutcome::Refused(_) => Err(io::Error::other(LeftAsItIs)),
+            RepairOutcome::UnsafeAbove(folder) => Err(io::Error::other(format!("{folder:?}"))),
             RepairOutcome::Degraded { failures, notes } => Err(io::Error::other(format!("{failures:?} {notes:?}"))),
         }
     }

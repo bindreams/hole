@@ -1,5 +1,6 @@
 use super::layout_stamp::StampState;
 use super::*;
+use crate::unsafe_folders::Cause;
 use util::versioned_file::{CannotRead, WhyUnreadable};
 
 const EX_RAY: [u8; 32] = [1; 32];
@@ -50,6 +51,24 @@ fn write(name: &str) -> Step {
 
 fn remove(name: &str) -> Step {
     Step::Remove(name.to_owned())
+}
+
+fn unsafe_above() -> UnsafeFolder {
+    UnsafeFolder {
+        path: PathBuf::from("/Library/Application Support"),
+        causes: vec![Cause::Mode { mode: 0o777 }],
+    }
+}
+
+#[skuld::test]
+fn below_an_unsafe_folder_nothing_is_done_and_the_outcome_names_it() {
+    let plan = decide_repair(&Survey::UnsafeAbove(unsafe_above()), &without_payload("ex-ray"));
+
+    assert!(plan.steps.is_empty(), "{:?}", plan.steps);
+    assert_eq!(
+        RepairOutcome::of(&plan, vec![]),
+        RepairOutcome::UnsafeAbove(unsafe_above())
+    );
 }
 
 #[skuld::test]
@@ -235,6 +254,7 @@ fn the_outcome_of_a_repair_logs_at_the_level_its_kind_decides() {
             RepairOutcome::Refused(WhyUnreadable::CannotRead(CannotRead::Newer)),
             Level::ERROR,
         ),
+        (RepairOutcome::UnsafeAbove(unsafe_above()), Level::ERROR),
     ];
     for (outcome, level) in cases {
         assert_eq!(outcome.level(), level, "{outcome:?}");
@@ -316,6 +336,10 @@ fn only_a_folder_repaired_and_a_runtime_folder_made_let_plugins_run() {
         Prepared::new(RepairOutcome::Repaired { steps: 3 }, not_made()).standing(),
         Standing::RuntimeDirNotMade
     );
+    assert_eq!(
+        Prepared::new(RepairOutcome::UnsafeAbove(unsafe_above()), Ok(())).standing(),
+        Standing::UnsafeAbove(unsafe_above())
+    );
     // Both failed: the folder is what is named, and the runtime folder's failure is still logged.
     assert_eq!(
         Prepared::new(degraded(), not_made()).standing(),
@@ -324,6 +348,10 @@ fn only_a_folder_repaired_and_a_runtime_folder_made_let_plugins_run() {
     assert_eq!(
         Prepared::new(RepairOutcome::Refused(newer()), not_made()).standing(),
         Standing::StampUnreadable(newer())
+    );
+    assert_eq!(
+        Prepared::new(RepairOutcome::UnsafeAbove(unsafe_above()), not_made()).standing(),
+        Standing::UnsafeAbove(unsafe_above())
     );
 }
 
@@ -353,7 +381,12 @@ fn a_preparation_logs_the_folders_outcome_and_the_runtime_folders_failure_both()
     use crate::test_support::log_capture::VecWriter;
     use tracing_subscriber::fmt;
 
-    let cases = [RepairOutcome::Converged, degraded(), RepairOutcome::Refused(newer())];
+    let cases = [
+        RepairOutcome::Converged,
+        degraded(),
+        RepairOutcome::Refused(newer()),
+        RepairOutcome::UnsafeAbove(unsafe_above()),
+    ];
     for folder in cases {
         let writer = VecWriter::new();
         let subscriber = fmt().with_writer(writer.clone()).with_ansi(false).finish();
@@ -368,6 +401,9 @@ fn a_preparation_logs_the_folders_outcome_and_the_runtime_folders_failure_both()
             RepairOutcome::Converged => {}
             RepairOutcome::Degraded { .. } => assert!(logged.contains("disk full"), "{folder:?}: {logged}"),
             RepairOutcome::Refused(_) => assert!(logged.contains("layout file"), "{folder:?}: {logged}"),
+            RepairOutcome::UnsafeAbove(_) => {
+                assert!(logged.contains("/Library/Application Support"), "{folder:?}: {logged}")
+            }
             RepairOutcome::Repaired { .. } => unreachable!("not a case"),
         }
     }

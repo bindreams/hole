@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+mod access;
 pub mod boot;
 pub mod boot_session;
 pub mod coverage;

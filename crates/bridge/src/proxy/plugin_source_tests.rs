@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 
 use super::*;
 use crate::plugin_repair::{PluginDirLayout, Prepared, RepairOutcome, RepairVerdict};
+use crate::unsafe_folders::Cause;
 use util::versioned_file::{CannotRead, WhyUnreadable};
 
 /// A plugin folder in a temp folder of its own, because a folder that is judged sound must sit in a parent its owner
@@ -143,6 +144,32 @@ fn managed_refuses_a_folder_the_repair_did_not_finish_and_says_so_without_a_path
     assert!(
         !message.contains(&folder.path().to_string_lossy().into_owned()),
         "{message}"
+    );
+}
+
+#[skuld::test]
+fn managed_refuses_below_a_folder_others_can_change_and_says_how_to_fix_it() {
+    let folder = plugin_folder(Some(r#"{"version": 1}"#));
+    let above = UnsafeFolder {
+        path: PathBuf::from("/Library/Application Support"),
+        causes: vec![Cause::Mode { mode: 0o777 }, Cause::AccessList],
+    };
+
+    let err = managed_after(folder.path(), Some(RepairOutcome::UnsafeAbove(above)))
+        .resolve("v2ray-plugin")
+        .unwrap_err();
+
+    let message = err.to_string();
+    assert!(matches!(err, PluginResolveError::UnsafeAbove { .. }), "{err:?}");
+    assert!(message.contains("\"v2ray-plugin\""), "{message}");
+    assert!(message.contains("restart the computer"), "{message}");
+    let commands: Vec<_> = message.lines().filter(|line| line.starts_with("sudo ")).collect();
+    assert_eq!(
+        commands,
+        [
+            "sudo chmod go-w '/Library/Application Support'",
+            "sudo chmod -N '/Library/Application Support'"
+        ]
     );
 }
 

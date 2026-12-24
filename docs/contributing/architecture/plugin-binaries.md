@@ -55,12 +55,13 @@ Repair is a pure decision and a thin applier ({src}`crates/bridge/src/plugin_rep
 {src}`crates/bridge/src/plugin_repair/apply.rs`). `decide_repair(Survey, carried) -> RepairPlan` is one match on what the
 folder is:
 
-| Survey                                                                                                 | Plan                                                                                                                                                                                                                                                |
-| ------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `NoDir`                                                                                                | create the folder, write every carried plugin, store the stamp                                                                                                                                                                                      |
-| `UnsoundDir` (a link or file at its name, another owner or group, or a mode group or others can write) | rebuild the folder, write, store the stamp. No stamp was read, since nothing in an unsound folder is trusted. If a plugin has no payload in this build the folder is left alone, because rebuilding would remove a plugin this build cannot replace |
-| `SoundDir`, stamp unreadable                                                                           | nothing: the folder is left exactly as it is                                                                                                                                                                                                        |
-| `SoundDir`                                                                                             | set the mode to 0755 if it differs; write what is missing or differs; clear a name that holds something other than a file, then write it; remove unexpected names; store the stamp if there is none                                                 |
+| Survey                                                                                                                                            | Plan                                                                                                                                                                                                                                                |
+| ------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `UnsafeAbove` (someone other than root can change the folder above, or it cannot be checked)                                                      | nothing: the folder is the system's, so a person has to fix it                                                                                                                                                                                      |
+| `NoDir`                                                                                                                                           | create the folder, write every carried plugin, store the stamp                                                                                                                                                                                      |
+| `UnsoundDir` (a link or file at its name, another owner or group, a mode group or others can write, or an access list that lets others change it) | rebuild the folder, write, store the stamp. No stamp was read, since nothing in an unsound folder is trusted. If a plugin has no payload in this build the folder is left alone, because rebuilding would remove a plugin this build cannot replace |
+| `SoundDir`, stamp unreadable                                                                                                                      | nothing: the folder is left exactly as it is                                                                                                                                                                                                        |
+| `SoundDir`                                                                                                                                        | set the mode to 0755 if it differs; write what is missing or differs; clear a name that holds something other than a file, then write it; remove unexpected names; store the stamp if there is none                                                 |
 
 `apply` runs the steps in order, each file as a staged temporary renamed over its name, through `util::dir::Dir` handles,
 so no name is acted on by path. A failing step does not stop the next, so one stubborn entry does not keep the other plugin
@@ -68,6 +69,12 @@ from landing. The step that stores the stamp claims convergence (`Step::claims_c
 step before it succeeded, and a crash at any step leaves a folder the next start finishes. Unexpected names are removed,
 folders with everything below them (`Dir::remove_tree`). A name that differs from a carried name or the stamp only in
 case is the same entry when the volume says it is the same file (a case-insensitive volume), and a stray otherwise.
+
+Who can change a folder or a file is read through its open handle by `access_to`
+({src}`crates/bridge/src/access.rs`): its owner, its mode and its access list. An entry that only new files inherit
+counts, because the files written there would carry it, and a deny entry does not. `Dir::secure` takes the list off a
+folder, but the files in it keep the entries they inherited. So each file is judged too: a plugin that others can change
+is written anew, and a stamp that others can change is not read but removed and stored anew.
 
 A repair whose steps all succeeded is judged by surveying the folder again (`left_to_do`): a step's success says it ran,
 not what the volume made of it, so a step the volume did not carry out leaves the repair `Degraded`.
@@ -77,16 +84,18 @@ not what the volume made of it, so a step the volume did not carry out leaves th
 How the start prepared is recorded as a `Prepared`: the repair's `RepairOutcome`, and whether the runtime folder was made.
 The `Managed` source holds it in a `RepairVerdict`, and `Prepared::standing` is one match over every cell:
 
-| `Standing`          | Because                                                                           | `resolve` gives                        |
-| ------------------- | --------------------------------------------------------------------------------- | -------------------------------------- |
-| `Vouched`           | repair `Converged` or `Repaired`, runtime folder made                             | the path                               |
-| `NotPrepared`       | no preparation has run yet                                                        | `FolderNotPrepared`                    |
-| `FolderNotRepaired` | repair `Degraded` (a failed write, an unreadable folder, a build with no payload) | `FolderNotRepaired`                    |
-| `RuntimeDirNotMade` | repair `Converged` or `Repaired`, but the runtime folder could not be made        | `RuntimeDirNotMade`, naming the folder |
-| `StampUnreadable`   | repair `Refused`                                                                  | `LayoutUnreadable`, naming the stamp   |
+| `Standing`          | Because                                                                           | `resolve` gives                                                              |
+| ------------------- | --------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| `Vouched`           | repair `Converged` or `Repaired`, runtime folder made                             | the path                                                                     |
+| `NotPrepared`       | no preparation has run yet                                                        | `FolderNotPrepared`                                                          |
+| `FolderNotRepaired` | repair `Degraded` (a failed write, an unreadable folder, a build with no payload) | `FolderNotRepaired`                                                          |
+| `RuntimeDirNotMade` | repair `Converged` or `Repaired`, but the runtime folder could not be made        | `RuntimeDirNotMade`, naming the folder                                       |
+| `UnsafeAbove`       | repair `UnsafeAbove`                                                              | `UnsafeAbove`, naming the folder above, what is wrong with it and what to do |
+| `StampUnreadable`   | repair `Refused`                                                                  | `LayoutUnreadable`, naming the stamp                                         |
 
-When the repair `Degraded` or `Refused` and the runtime folder also failed, the error names the folder and the runtime
-failure is only logged.
+When the repair ended `Degraded`, `Refused` or `UnsafeAbove` and the runtime folder also failed, the error names the
+folder and the runtime failure is only logged. The folders are looked at once, when the service starts, so a folder that
+a person has fixed is used after a restart of the computer.
 
 A start asks `resolve` for the configured plugin before anything else: before the DoH bootstrap, before any cover is
 engaged or released, before any dial. A refusal therefore touches nothing and reaches the user as the usual start
@@ -121,10 +130,12 @@ null. The service has no standard handles to pass on, so an inherited slot would
 
 ## Plugins that extract themselves
 
-{term}`galoshes` unpacks its embedded `ex-ray` at run time, and it needs a folder only root can write. `PluginSource::runtime_dir`
-is `SERVICE_RUNTIME_DIR` for `Managed` and none for every other source. It is outside `PLUGIN_DIR` on purpose, because
-repair removes what it does not recognise there. `prepare_plugins` makes it root-owned with mode 0700, and the plugin spawn
-sets `XDG_RUNTIME_DIR` to it whether or not launchd supplies a `HOME`. For a foreground bridge the plugin uses the
+{term}`galoshes` unpacks its embedded `ex-ray` at run time, and it needs a folder only root can write.
+`PluginSource::runtime_dir` is `SERVICE_RUNTIME_DIR` for `Managed` and none for every other source. It is outside
+`PLUGIN_DIR` on purpose, because repair removes what it does not recognise there. `prepare_plugins` makes it root-owned
+with mode 0700 and nothing in it that others can change, and the plugin spawn sets `XDG_RUNTIME_DIR` to it whether or
+not launchd supplies a `HOME`. A runtime folder that others could change is emptied first, and in one they could not,
+only what they could change is removed; the plugin extracts it again. For a foreground bridge the plugin uses the
 environment the bridge was started with.
 
 ## Uninstall

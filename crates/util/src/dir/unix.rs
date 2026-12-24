@@ -12,6 +12,16 @@ use std::path::{Component, Path};
 use super::trail::{Owner, Trail};
 use super::{EntryKind, OpenFile, Refusal};
 
+#[cfg(target_os = "macos")]
+mod access_list;
+/// Only macOS has the access lists [`clear`](access_list::clear) takes off.
+#[cfg(not(target_os = "macos"))]
+mod access_list {
+    pub(super) fn clear(_file: &std::fs::File) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Who is opening: this process's effective uid.
 pub type Caller = u32;
 
@@ -714,7 +724,12 @@ pub(super) fn read_to_end(mut file: File) -> io::Result<Vec<u8>> {
 }
 
 pub(super) fn secure_dir(dir: &File, owner: Option<(u32, u32)>, mode: Option<u32>) -> io::Result<()> {
+    if owner.is_none() && mode.is_none() {
+        return Ok(());
+    }
+    // The owner first: a folder's owner can write a new list.
     chown_best_effort(dir, owner);
+    access_list::clear(dir)?;
     match mode {
         Some(mode) => dir.set_permissions(std::fs::Permissions::from_mode(mode)),
         None => Ok(()),

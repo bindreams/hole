@@ -2,6 +2,7 @@ use super::*;
 use crate::test_support::macos_files::{access_list_of, add_to_access_list, me, run, USER};
 use crate::unsafe_folders::Cause;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
 const NAME: &str = "com.hole.bridge";
@@ -384,21 +385,19 @@ fn a_missing_folder_above_that_cannot_be_made_is_the_one_named() {
     assert!(names(&top).is_empty(), "{:?}", names(&top));
 }
 
-/// A new folder takes on the entries its own folder passes down, whatever its mode says.
+/// A new folder takes on the entries its own folder passes down, whatever its mode says, and the making clears them.
 #[skuld::test]
-fn a_folder_above_that_is_made_is_judged_before_anything_is_made_below_it() {
+fn a_folder_that_is_made_keeps_no_entry_its_own_folder_passed_down() {
     let tmp = tempfile::tempdir().unwrap();
-    add_to_access_list(tmp.path(), "everyone allow add_file,directory_inherit");
+    add_to_access_list(tmp.path(), "everyone allow add_file,file_inherit,directory_inherit");
     let library = tmp.path().join("Library");
+    let folder = library.join("PrivilegedHelperTools");
 
-    let refusal = refused(write_in(&library.join("PrivilegedHelperTools")));
+    write_in(&folder).unwrap();
 
-    let expected = UnsafeFolder {
-        path: library.clone(),
-        causes: vec![Cause::AccessList],
-    };
-    assert_eq!(refusal, UnsafeFolders(vec![expected]));
-    assert!(names(&library).is_empty(), "{:?}", names(&library));
+    for made in [&library, &folder, &folder.join(NAME)] {
+        assert!(access_list_of(made).is_empty(), "{made:?}: {:?}", access_list_of(made));
+    }
 }
 
 /// What appears at a missing folder's name between the look and the making reaches [`make`] as a name that is taken.

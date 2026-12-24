@@ -332,6 +332,68 @@ fn secure_sets_the_mode_and_hands_the_directory_to_the_owner_when_the_os_allows(
     assert_eq!(meta.uid() == foreign, allowed, "uid {}", meta.uid());
 }
 
+#[cfg(target_os = "macos")]
+mod access_lists {
+    use super::*;
+    use crate::dir::testing::{access_list_of, add_to_access_list, run};
+
+    fn me() -> (u32, u32) {
+        // SAFETY: geteuid and getegid take no arguments and cannot fail.
+        unsafe { (libc::geteuid(), libc::getegid()) }
+    }
+
+    #[skuld::test]
+    fn secure_with_an_owner_or_a_mode_takes_every_entry_off_the_directory_and_no_file() {
+        for (owner, mode) in [(Some(me()), Some(0o700)), (Some(me()), None), (None, Some(0o700))] {
+            let tmp = tempfile::tempdir().unwrap();
+            for entry in [
+                "everyone allow add_file,file_inherit",
+                "everyone allow add_file,file_inherit,only_inherit",
+                "everyone deny writeextattr",
+            ] {
+                add_to_access_list(tmp.path(), entry);
+            }
+            let file = tmp.path().join("file");
+            std::fs::write(&file, b"x").unwrap();
+            let inherited = access_list_of(&file);
+            assert!(!inherited.is_empty(), "nothing was inherited");
+
+            Dir::open(tmp.path(), false, None).unwrap().secure(owner, mode).unwrap();
+
+            let left = access_list_of(tmp.path());
+            assert!(left.is_empty(), "{owner:?} {mode:?}: {left:?}");
+            assert_eq!(access_list_of(&file), inherited, "{owner:?} {mode:?}");
+        }
+    }
+
+    #[skuld::test]
+    fn secure_with_neither_an_owner_nor_a_mode_leaves_the_list() {
+        let tmp = tempfile::tempdir().unwrap();
+        add_to_access_list(tmp.path(), "everyone allow add_file");
+        let before = access_list_of(tmp.path());
+
+        Dir::open(tmp.path(), false, None).unwrap().secure(None, None).unwrap();
+
+        assert_eq!(access_list_of(tmp.path()), before);
+    }
+
+    #[skuld::test]
+    fn a_list_that_cannot_be_taken_off_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        add_to_access_list(&folder, "everyone allow add_file");
+        let dir = Dir::open(&folder, false, None).unwrap();
+        run("/usr/bin/chflags", &["uchg".as_ref(), folder.as_os_str()]);
+
+        let secured = dir.secure(Some(me()), None);
+
+        run("/usr/bin/chflags", &["nouchg".as_ref(), folder.as_os_str()]);
+        assert_eq!(secured.unwrap_err().raw_os_error(), Some(libc::EPERM));
+        assert!(!access_list_of(&folder).is_empty());
+    }
+}
+
 #[skuld::test]
 fn write_atomic_seals_the_file_to_the_owner_and_to_0600() {
     let tmp = tempfile::tempdir().unwrap();

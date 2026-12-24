@@ -495,7 +495,9 @@ impl Dir {
     }
 
     /// Hands the directory itself to `owner` and, if given, sets its mode (unix; `0o700` for a state
-    /// directory). A failed `fchown` is logged and not returned: an unprivileged run cannot give a
+    /// directory). Either one also takes the directory's access list off (macOS), so that the owner and the mode say
+    /// who may change it; what is already in the directory keeps the entries it inherited. With neither, nothing
+    /// changes. A failed `fchown` is logged and not returned: an unprivileged run cannot give a
     /// file away and is no worse off for it. Windows has no unix ids or mode: set the ACL on
     /// [`Self::file`].
     pub fn secure(&self, owner: Option<(u32, u32)>, mode: Option<u32>) -> io::Result<()> {

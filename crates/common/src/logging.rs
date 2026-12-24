@@ -836,10 +836,9 @@ pub fn init_dual(
     // opened once without following a symlink and every step below is by a name inside that handle. The
     // elevated bridge creates it as root; hand it to the real user so they can read `bridge.log` without
     // `sudo`. `owner` is `None` for the unprivileged GUI.
-    let dir = match Dir::open(log_dir, true, owner) {
+    let opened = Dir::open(log_dir, true, owner).and_then(|dir| dir.secure(owner, None).map(|()| dir));
+    let dir = match opened {
         Ok(dir) => {
-            dir.secure(owner, None)
-                .expect("securing a directory with no mode has no step that can fail");
             cleanup_legacy_daily_logs(log_dir, &dir, log_filename);
             Some(dir)
         }
@@ -847,7 +846,7 @@ pub fn init_dual(
             // No subscriber and no redirect yet: the real stderr. The error carries no path.
             let _ = writeln!(
                 io::stderr(),
-                "hole: the log file is disabled, its directory was not opened: {e}"
+                "hole: the log file is disabled, its directory could not be opened or secured: {e}"
             );
             None
         }

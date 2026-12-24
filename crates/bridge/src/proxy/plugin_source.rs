@@ -18,6 +18,7 @@ use util::versioned_file::WhyUnreadable;
 use crate::plugin_repair::layout_stamp::STAMP_FILE_NAME;
 use crate::plugin_repair::layout_stamp::{self, StampState};
 use crate::plugin_repair::{PluginDirLayout, RepairVerdict, Standing};
+use crate::unsafe_folders::{what_to_do, UnsafeFolder};
 
 // Where the plugins are ===============================================================================================
 
@@ -145,6 +146,10 @@ impl PluginSource {
                     stamp: layout.dir.join(STAMP_FILE_NAME).display().to_string(),
                     why,
                     remedy: "Move the file aside while Hole is stopped, and Hole will rebuild the folder.",
+                }),
+                Standing::UnsafeAbove(folder) => Err(PluginResolveError::UnsafeAbove {
+                    plugin: plugin.to_string(),
+                    folder,
                 }),
             },
             PluginSource::InstallDir { exe } => beside(exe, plugin),
@@ -286,7 +291,7 @@ fn bundled_descriptor(name: &str) -> Result<&'static plugin::PluginDescriptor, P
 ///
 /// Every `Display` reaches the GUI toast verbatim. It shows the plugin name as the user configured it, escaped so that
 /// whatever characters it holds stay inert, and a binary by file name; none shows a path except the fixed system ones of
-/// the service's own layout file and runtime folder.
+/// the service's own layout file and runtime folder and of the folder above its plugin folder.
 #[derive(Debug, Error)]
 pub enum PluginResolveError {
     /// The name is not in [`plugin::known_plugin_names`].
@@ -330,6 +335,10 @@ pub enum PluginResolveError {
     /// The service could not make its plugin folder hold the bundled plugins, so what is there may be anything.
     #[error("Hole could not make its plugin folder hold the bundled plugins (the bridge log says why), so it will not run its bundled plugin \"{plugin}\" from it. Reinstall Hole.")]
     FolderNotRepaired { plugin: String },
+    /// Someone other than root can change the folder the plugin folder is in, or it could not be checked. The service
+    /// looks at it once, when it starts.
+    #[error("Hole will not run its bundled plugin \"{plugin}\", because someone other than root can change the folder that holds Hole's plugin folder, or it could not be checked. Fix this, then restart the computer.\n\n{}", what_to_do(std::slice::from_ref(folder)))]
+    UnsafeAbove { plugin: String, folder: UnsafeFolder },
     /// The service could not make the folder plugins extract into, so plugins are not run. The plugin folder itself is
     /// fine; something may be in the way of `dir`.
     #[error("Hole could not make {}, the folder its bundled plugins run in (something may be in the way of it; the bridge log says why), so it will not run its bundled plugin \"{plugin}\". Remove what is at that path, and Hole makes it at its next start.", dir.display())]

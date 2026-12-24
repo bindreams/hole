@@ -14,6 +14,8 @@ use util::versioned_file::WhyUnreadable;
 
 use layout_stamp::StampState;
 
+use crate::unsafe_folders::UnsafeFolder;
+
 pub mod layout_stamp;
 
 #[cfg(unix)]
@@ -74,10 +76,14 @@ pub struct Carried<'a> {
 /// What the folder is, read once. An enum so that a stamp read from a folder that is not sound cannot be expressed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Survey {
+    /// The folder above can be changed by someone other than root and the owner, or cannot be checked. It is the
+    /// system's, so nothing about it is repaired, and nothing below it was looked at.
+    UnsafeAbove(UnsafeFolder),
     /// Nothing at the folder's name.
     NoDir,
-    /// Something is there that is not a folder of the owner's that no one else can write: a link or file, another
-    /// owner or group, or a mode that group or others can write. Nothing in it is trusted, so no stamp was read.
+    /// Something is there that is not a folder of the owner's that no one else can change: a link or file, another
+    /// owner or group, a mode that group or others can write, or an access list that lets others change it.
+    /// Nothing in it is trusted, so no stamp was read.
     UnsoundDir,
     SoundDir {
         record: StampState,
@@ -93,14 +99,15 @@ pub enum Survey {
 pub enum Found {
     /// A carried plugin that is not there.
     Missing,
-    /// A carried plugin that is there with the carried bytes, the layout's owner and group, mode 0755 and one name.
+    /// A carried plugin that is there with the carried bytes, the layout's owner and group, mode 0755, one name and no
+    /// access list that lets others change it.
     Matches,
-    /// A carried plugin that is there as a regular file and is not what it must be (other bytes, owner, mode or a second
-    /// name, or this build has no bytes to compare with).
+    /// A carried plugin that is there as a regular file and is not what it must be (other bytes, owner, mode, a second
+    /// name, an access list that lets others change it, or this build has no bytes to compare with).
     Differs,
     /// A carried plugin's name that holds something that is not a regular file.
     Blocked,
-    /// A name that is not a carried plugin or the stamp.
+    /// A name that is not a carried plugin or the stamp, or a stamp that others could have written.
     Unexpected,
 }
 
@@ -137,6 +144,8 @@ impl Step {
 /// What repair says about what it did not do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Note {
+    /// The folder above is not one to run anything below: nothing was looked at or changed.
+    UnsafeAbove(UnsafeFolder),
     /// This build carries no bytes for the plugin, so nothing was written for it.
     NoPayload(String),
     /// The folder is not sound and was not rebuilt, because that would remove a plugin this build cannot replace.
@@ -157,6 +166,10 @@ pub struct RepairPlan {
 /// own arm and equal consequences are written out, never grouped.
 pub fn decide_repair(survey: &Survey, carried: &[Carried<'_>]) -> RepairPlan {
     match survey {
+        Survey::UnsafeAbove(folder) => RepairPlan {
+            steps: Vec::new(),
+            notes: vec![Note::UnsafeAbove(folder.clone())],
+        },
         Survey::NoDir => {
             let mut plan = RepairPlan {
                 steps: vec![Step::CreateDir],
@@ -260,17 +273,20 @@ pub enum RepairOutcome {
     },
     /// The stamp is one this release cannot read: the folder was left as it was.
     Refused(WhyUnreadable),
+    /// Others can change the folder above, or it cannot be checked: only a person can put that right.
+    UnsafeAbove(UnsafeFolder),
 }
 
 impl RepairOutcome {
     /// The outcome of running `plan`, whose steps failed as `failures` says.
     pub fn of(plan: &RepairPlan, failures: Vec<String>) -> Self {
         let refused = plan.notes.iter().find_map(|note| match note {
-            Note::RecordRefused(why) => Some(*why),
+            Note::UnsafeAbove(folder) => Some(RepairOutcome::UnsafeAbove(folder.clone())),
+            Note::RecordRefused(why) => Some(RepairOutcome::Refused(*why)),
             Note::NoPayload(_) | Note::DirLeftAlone => None,
         });
-        if let Some(why) = refused {
-            return RepairOutcome::Refused(why);
+        if let Some(refused) = refused {
+            return refused;
         }
         if !failures.is_empty() || !plan.notes.is_empty() {
             return RepairOutcome::Degraded {
@@ -290,11 +306,12 @@ impl RepairOutcome {
             RepairOutcome::Repaired { .. } => tracing::Level::INFO,
             RepairOutcome::Degraded { .. } => tracing::Level::ERROR,
             RepairOutcome::Refused(_) => tracing::Level::ERROR,
+            RepairOutcome::UnsafeAbove(_) => tracing::Level::ERROR,
         }
     }
 
-    /// Logs the outcome at its level. Names no path: the plugin folder is a fixed system path and every other layout
-    /// is a test's.
+    /// Logs the outcome at its level. The one path it names is the folder above, a fixed system path as the plugin
+    /// folder is.
     pub fn log(&self) {
         match self {
             RepairOutcome::Converged => tracing::debug!("plugin folder already holds the bundled plugins"),
@@ -305,6 +322,10 @@ impl RepairOutcome {
             RepairOutcome::Refused(why) => tracing::error!(
                 %why,
                 "the plugin folder's layout file cannot be read: the folder was left as it is, and connects are refused"
+            ),
+            RepairOutcome::UnsafeAbove(folder) => tracing::error!(
+                ?folder,
+                "others can change the folder above the plugin folder, or it cannot be checked: plugins are not run"
             ),
         }
     }
@@ -342,7 +363,8 @@ impl Prepared {
     }
 
     /// What this preparation lets plugins do. One match over every cell; when both failed, the folder is the cause named
-    /// (an unreadable stamp is the one the user can act on) and the runtime folder's is in the log.
+    /// (an unreadable stamp and an unsafe folder above are the ones the user can act on) and the runtime folder's is in
+    /// the log.
     pub fn standing(&self) -> Standing {
         match (&self.folder, &self.runtime_failure) {
             (RepairOutcome::Converged, None) => Standing::Vouched,
@@ -353,13 +375,15 @@ impl Prepared {
             (RepairOutcome::Degraded { .. }, Some(_)) => Standing::FolderNotRepaired,
             (RepairOutcome::Refused(why), None) => Standing::StampUnreadable(*why),
             (RepairOutcome::Refused(why), Some(_)) => Standing::StampUnreadable(*why),
+            (RepairOutcome::UnsafeAbove(folder), None) => Standing::UnsafeAbove(folder.clone()),
+            (RepairOutcome::UnsafeAbove(folder), Some(_)) => Standing::UnsafeAbove(folder.clone()),
         }
     }
 }
 
 /// Whether this start's preparation vouches for the folders plugins run from, and the cause when it does not. The
 /// plugin source turns each cause into the error its caller shows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Standing {
     /// The folder holds what `hole` carries and the runtime folder exists.
     Vouched,
@@ -371,6 +395,8 @@ pub enum Standing {
     RuntimeDirNotMade,
     /// The stamp is one this release cannot read, so the folder was left as it was.
     StampUnreadable(WhyUnreadable),
+    /// Others can change the folder above, or it cannot be checked.
+    UnsafeAbove(UnsafeFolder),
 }
 
 /// The preparation of this start, shared between whoever prepares and whoever resolves plugins from the folders.

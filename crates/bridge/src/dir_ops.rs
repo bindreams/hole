@@ -4,15 +4,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 
 use util::dir::{Dir, EntryKind, ReadDir};
 
-use crate::unsafe_folders::{Cause, FolderAccess, UnsafeFolder, UnsafeFolders};
-
-mod access_list;
+use crate::access::access_to;
+use crate::unsafe_folders::{Cause, UnsafeFolder, UnsafeFolders};
 
 /// The mode of a folder [`OwnedFile::open`] makes. It is made with it too, so no umask lets others change the folder
 /// before it is its owner's.
@@ -150,7 +149,7 @@ fn look(path: &Path, owner: u32) -> io::Result<Judged> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Judged::Missing),
         opened => opened?,
     };
-    let causes = access_to(&folder, owner)?.causes(owner);
+    let causes = access_to(folder.file(), owner)?.causes(owner);
     Ok(if causes.is_empty() {
         Judged::Passed(folder)
     } else {
@@ -184,7 +183,7 @@ fn make(path: &Path, owner: (u32, u32)) -> Result<Dir, Vec<Cause>> {
     made.secure(Some(owner), Some(FOLDER_MODE))
         .map_err(|e| vec![Cause::NotMade(e.into())])?;
     // What a volume makes of a new folder is its own: it is judged like any other.
-    let causes = access_to(&made, owner.0)
+    let causes = access_to(made.file(), owner.0)
         .map_err(|e| vec![Cause::Unreadable(e.into())])?
         .causes(owner.0);
     if causes.is_empty() {
@@ -192,21 +191,6 @@ fn make(path: &Path, owner: (u32, u32)) -> Result<Dir, Vec<Cause>> {
     } else {
         Err(causes)
     }
-}
-
-/// Who may change `folder`; root and `owner` (a uid) are not "others". A list that cannot be read is part of the
-/// answer, not a failure: the owner and the mode are read all the same.
-///
-/// The list is read before the owner and the mode. Once it lets no one else change the folder, only its owner can, and
-/// an owner who is not root cannot make root the owner: what is read next cannot have been put there to pass.
-fn access_to(folder: &Dir, owner: u32) -> io::Result<FolderAccess> {
-    let list_lets_others_change = access_list::lets_others_change(folder.file(), &[0, owner]).map_err(Into::into);
-    let meta = folder.file().metadata()?;
-    Ok(FolderAccess {
-        uid: meta.uid(),
-        mode: meta.mode() & 0o7777,
-        list_lets_others_change,
-    })
 }
 
 /// Removes the file or link at `path` (never a link's target) and the temp files a write of it left, through a handle

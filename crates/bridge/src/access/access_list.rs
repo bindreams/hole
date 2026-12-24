@@ -1,5 +1,5 @@
-//! Whether a folder's access list, the extended one `chmod +a` writes, lets others change the folder. It is read through
-//! the folder's open handle (`exacl`, which reads one by path, cannot).
+//! Whether the access list of a file or folder, the extended one `chmod +a` writes, lets others change it. It is read
+//! through the open handle (`exacl`, which reads one by path, cannot).
 
 use std::fs::File;
 use std::io;
@@ -60,12 +60,12 @@ fn check(rc: c_int) -> io::Result<()> {
     }
 }
 
-/// Whether an entry of `folder`'s access list allows anyone but `trusted` (uids) anything other than to read it. An entry
-/// that only what is made in the folder inherits counts too: the files written there would carry it. A list that cannot
+/// Whether an entry of `file`'s access list allows anyone but `trusted` (uids) anything other than to read it. An entry
+/// that only what is made in a folder inherits counts too: the files written there would carry it. A list that cannot
 /// be read is an error.
-pub(super) fn lets_others_change(folder: &File, trusted: &[uid_t]) -> io::Result<bool> {
+pub(super) fn lets_others_change(file: &File, trusted: &[uid_t]) -> io::Result<bool> {
     // SAFETY: the descriptor is open for the call.
-    let list = match Allocated::new(unsafe { acl_get_fd_np(folder.as_raw_fd(), ACL_TYPE_EXTENDED) }) {
+    let list = match Allocated::new(unsafe { acl_get_fd_np(file.as_raw_fd(), ACL_TYPE_EXTENDED) }) {
         Ok(list) => list,
         // `acl_get(3)`: no list, or a volume that keeps none.
         Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTSUP | libc::EOPNOTSUPP)) => {

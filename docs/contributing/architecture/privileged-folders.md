@@ -46,7 +46,9 @@ on Windows).
    handle. The bridge is the only process that sets them, on its own socket: `hole bridge grant-access` asks the
    running bridge to set them again and never touches the socket itself.
 1. **Set mode and owner through the open file.** `fchown`, `fchmod` and the Windows ACL go to the handle of a temp file,
-   before it is renamed into place (`Dir::write_atomic`, `Dir::stage`).
+   before it is renamed into place (`Dir::write_atomic`, `Dir::stage`). A folder is handed over the same way by
+   `Dir::secure`, which on macOS also takes the folder's access list off. What is in the folder keeps the entries it
+   inherited.
 1. **Never touch a path after a rename.** Once the temp file has its final name the writer does nothing to that name, so a
    name swapped for a hard link or symlink afterwards changes nothing.
 
@@ -104,8 +106,9 @@ holds them, must be ones only root can change. They are the system's, so Hole ne
   (`Cause::hides_what_is_below`). Below one whose owner, mode or access list is wrong, the folders are looked at too.
 - **Nothing is made until every folder looked at has passed.** A missing folder is then made, `/Library` before the
   folders below it, root's at mode 0755, and judged like one that was there. After one with a cause, none is made.
-  It is made by `Dir::create_dir` at that mode, so no one else can change it before it is root's. What has taken its
-  name by then is judged as it is and not changed.
+  It is made by `Dir::create_dir` at that mode, so its mode lets no one else change it before it is root's, and the
+  entries it inherits from the folder above are taken off. What has taken its name by then is
+  judged as it is and not changed.
 - **Everything wrong in every folder looked at is reported at once**, each cause with its command or with what to do
   (`Cause::explain`). No remedy weakens a folder or deletes what is there.
 - **A reinstall checks the folders and reads the new binary before it stops the installed bridge**

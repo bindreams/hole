@@ -14,6 +14,11 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(target_os = "macos")]
+mod access_list;
+#[cfg(target_os = "macos")]
+pub use access_list::{access_list_of, add_to_access_list, run};
+
 /// Makes `path`, or the link itself if it is one, belong to an unprivileged principal.
 pub fn own(path: &Path) {
     platform::own(path);
