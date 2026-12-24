@@ -479,9 +479,14 @@ async fn read_body(resp: http::Response<hyper::body::Incoming>) -> Result<Bytes,
         })
 }
 
-/// The settings in the 200 of either settings request.
+/// The settings in the 200 of either settings request. No size limit: the settings have none.
 async fn parse_settings(resp: http::Response<hyper::body::Incoming>) -> Result<BridgeResponse, ClientError> {
-    let body = read_body(resp).await?;
+    let body = resp
+        .into_body()
+        .collect()
+        .await
+        .map_err(ClientError::Transport)?
+        .to_bytes();
     let view: SettingsView = serde_json::from_slice(&body).map_err(undecodable)?;
     Ok(BridgeResponse::Settings(view))
 }

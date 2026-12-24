@@ -1108,10 +1108,16 @@ fn a_change() -> BridgeRequest {
 #[skuld::test]
 fn both_settings_requests_answer_the_settings() {
     use hole_common::settings::{Revision, SettingsView, SystemSettings};
+    // The bridge stores as many servers as it is given.
+    let large = SystemSettings {
+        selected_server: Some("x".repeat(MAX_RESPONSE_SIZE + 1)),
+        ..SystemSettings::default()
+    };
     rt().block_on(async {
         let views = [
             SettingsView::of(&Revision::absent(), &SystemSettings::default()),
             SettingsView::unreadable(),
+            SettingsView::of(&Revision::fresh(), &large),
         ];
         for (i, view) in views.into_iter().enumerate() {
             for (name, request) in [("get", BridgeRequest::GetSettings), ("change", a_change())] {

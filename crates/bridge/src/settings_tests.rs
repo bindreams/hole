@@ -223,6 +223,40 @@ fn an_unreadable_file_is_backed_up_by_the_next_change() {
     }
 }
 
+/// The bytes are unknown and may be good, so a change made to the defaults would lose them.
+#[skuld::test]
+fn a_change_is_refused_and_the_file_kept_when_the_read_fails() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(STATE_FILE_NAME);
+    apply_change(dir.path(), None, SettingsChange::AddServers(vec![server("a")])).unwrap();
+    let before = std::fs::read(&file).unwrap();
+    let change = || {
+        let refused = apply_change(dir.path(), None, SettingsChange::SetProxyHttp(true));
+        assert!(
+            matches!(refused, Err(ChangeError::Store(StoreError::ReadFailed { .. }))),
+            "{refused:?}"
+        );
+    };
+
+    #[cfg(windows)]
+    {
+        let held = util::dir::testing::held_without_sharing(&file);
+        util::dir::testing::as_unprivileged_thread(change);
+        drop(held);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |mode| std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        mode(0);
+        util::dir::testing::as_unprivileged(dir.path(), change);
+        mode(0o600);
+    }
+
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    assert_eq!(names_in(dir.path()), [STATE_FILE_NAME], "no backup");
+}
+
 // record_validation ===================================================================================================
 
 #[skuld::test]

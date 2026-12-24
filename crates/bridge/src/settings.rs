@@ -126,21 +126,31 @@ pub enum ChangeError {
 }
 
 /// Makes one change, under the file's lock from the read to the write, and answers what the settings are then. A change
-/// that changes nothing keeps the file and its revision. Settings that cannot be read are backed up beside the file, and
-/// the change is made to the defaults. Blocks on file I/O.
+/// that changes nothing keeps the file and its revision. A file this release cannot read, or must not, is backed up
+/// beside its name, and the change is made to the defaults. A read that failed changes nothing: the file may be good.
+/// Blocks on file I/O.
 pub fn apply_change(
     state_dir: &Path,
     owner: Option<(u32, u32)>,
     change: SettingsChange,
 ) -> Result<SettingsView, ChangeError> {
     let (answer, _) = settings_file(state_dir).update(&TargetPlacement { owner }, |observed| {
+        if let Loaded::Unreadable { error, kind } = &observed.loaded {
+            if !kind.is_refusal() {
+                let failed = StoreError::ReadFailed {
+                    file: STATE_FILE_NAME.into(),
+                    kind: error.kind(),
+                };
+                return (Change::Keep, Err(ChangeError::Store(failed)));
+            }
+        }
         let now = settings_of(&observed.loaded);
         let mut settings = match &now {
             Settings::Read { settings, .. } => settings.clone(),
             Settings::Unreadable => SystemSettings::default(),
         };
         if let Err(rejected) = change.apply(&mut settings) {
-            return (Change::Keep, Err(rejected));
+            return (Change::Keep, Err(rejected.into()));
         }
         if matches!(&now, Settings::Read { settings: before, .. } if *before == settings) {
             return (Change::Keep, Ok(now.view()));
@@ -149,7 +159,7 @@ pub fn apply_change(
         let view = SettingsView::of(&revision, &settings);
         (Change::Store(SettingsFile { revision, settings }), Ok(view))
     })?;
-    Ok(answer?)
+    answer
 }
 
 /// Keeps `validation` with the server `id`. Writes nothing when there is no such server, or the settings cannot be read.
