@@ -821,8 +821,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
     /// Non-cancellable convenience wrapper around
     /// [`start_cancellable`](Self::start_cancellable). Equivalent to
     /// passing a fresh, never-signaled `CancellationToken`. Used by
-    /// existing callers (tests, `reload`) that don't need cancel
-    /// semantics.
+    /// tests that don't need cancel semantics.
     pub async fn start(&mut self, config: &ProxyConfig) -> Result<(), ProxyError> {
         #[allow(clippy::disallowed_methods)]
         // Non-cancellable shim: callers explicitly opt out of cancel semantics. See clippy.toml CancellationToken::new rule.
@@ -1300,11 +1299,13 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         bootstrap: &crate::dns::bootstrap::BootstrapResolver,
         cancel: &CancellationToken,
     ) -> Result<crate::dns::bootstrap::Bootstrapped, ProxyError> {
-        if cancel.is_cancelled() {
-            return Err(ProxyError::Cancelled);
-        }
-        let res = bootstrap.resolve(&config.server, &config.dns).await;
-        Ok(res.inspect_err(|e| {
+        // Dropping the lookup leaves nothing behind.
+        let resolved = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(ProxyError::Cancelled),
+            resolved = bootstrap.resolve(&config.server, &config.dns) => resolved,
+        };
+        Ok(resolved.inspect_err(|e| {
             warn!(
                 server = %token_for(&config.server.id),
                 server_kind = server_kind(config.server.server.expose()),
@@ -2073,10 +2074,12 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         }
     }
 
-    pub async fn reload(&mut self, config: &ProxyConfig) -> Result<(), ProxyError> {
+    /// Applies `config` to a running session, or starts one. `cancel` ends any start this makes, as in
+    /// [`Self::start_cancellable`].
+    pub async fn reload(&mut self, config: &ProxyConfig, cancel: CancellationToken) -> Result<(), ProxyError> {
         let Some(ref active) = self.active_config else {
             // Not running: just start.
-            return self.start(config).await;
+            return self.start_cancellable(config, Coverage::Uncovered, cancel).await;
         };
 
         // Structural equality check (ignoring filters). Any field that
@@ -2118,7 +2121,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             // the target must not move to `Off`: `Blipped` is the event for that, and `cover_step`'s
             // `Connected`+`On`+`Live` arm then holds the standing cover across the gap.
             self.stop_with(SessionEvent::Blipped).await?;
-            self.start(config).await
+            self.start_cancellable(config, Coverage::Uncovered, cancel).await
         }
     }
 

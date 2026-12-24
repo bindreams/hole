@@ -1422,6 +1422,7 @@ pub(crate) fn start_error_cli(e: &hole_common::protocol::StartError) -> (i32, Op
     match e {
         StartError::Cancelled | StartError::AlreadyRunning => (0, None),
         StartError::NetworkBlocked => (1, Some(hole_common::protocol::NETWORK_BLOCKED_MESSAGE.to_string())),
+        StartError::Exiting => (1, Some(hole_common::protocol::EXITING_MESSAGE.to_string())),
         StartError::Failed { message } => (1, Some(format!("bridge rejected start: {message}"))),
     }
 }

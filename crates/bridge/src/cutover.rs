@@ -7,6 +7,7 @@
 
 pub mod app_dest;
 pub mod apply;
+pub(crate) mod claimed;
 pub mod extract;
 pub mod os;
 

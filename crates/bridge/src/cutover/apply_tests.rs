@@ -57,6 +57,54 @@ fn preflight_app_dest_anchors_to_the_hole_identity() {
     preflight_app_dest(Some(&genuine)).expect("a genuine com.hole.app bundle must pass");
 }
 
+/// A cutover whose swap is the closure, and whose restart does nothing.
+#[cfg(target_os = "macos")]
+struct Swap<F>(Option<F>);
+
+#[cfg(target_os = "macos")]
+impl<F: FnOnce() -> std::io::Result<()>> crate::cutover::os::CutoverOs for Swap<F> {
+    fn swap_images(&mut self) -> std::io::Result<()> {
+        self.0.take().expect("a cutover swaps once")()
+    }
+    fn stop_service_wait_stopped(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The images are being swapped when the process is asked to stop.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+async fn a_shutdown_waits_for_the_cutover_that_runs_in_the_bridge() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc};
+
+    let dir = tempfile::tempdir().unwrap();
+    let work = DetachedWork::default();
+    let (release_tx, release) = mpsc::channel::<()>();
+    let swapped = Arc::new(AtomicBool::new(false));
+    let held_swap = {
+        let swapped = Arc::clone(&swapped);
+        move || {
+            release.recv().map_err(std::io::Error::other)?;
+            swapped.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    };
+
+    let staged = staged_images(dir.path()).helper;
+    macos::spawn_inline_task(Swap(Some(held_swap)), staged, dir.path().to_owned(), &work);
+    let mut end = std::pin::pin!(work.end_update(|_| {}));
+    tokio::select! {
+        biased;
+        () = &mut end => panic!("the shutdown left the swap behind"),
+        () = std::future::ready(()) => {}
+    }
+    release_tx.send(()).unwrap();
+    end.await;
+
+    assert!(swapped.load(Ordering::SeqCst));
+}
+
 /// Runs the actor's task over `cutover` to its end, with the marker claimed. Returns whether the marker and the staged
 /// helper are left.
 #[cfg(target_os = "macos")]
@@ -65,9 +113,12 @@ fn left_after_the_actor(cutover: impl FnOnce() -> std::io::Result<()> + Send + '
     hole_common::update_marker::claim(dir.path(), &sample_marker(), None).unwrap();
     let staged = staged_images(dir.path()).helper;
     let helper = staged.path().to_path_buf();
+    let work = DetachedWork::default();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     runtime
-        .block_on(async { macos::spawn_actor_task(cutover, staged, dir.path().to_path_buf()).await })
+        .block_on(async {
+            macos::spawn_inline_task(Swap(Some(cutover)), staged, dir.path().to_path_buf(), &work).await
+        })
         .unwrap();
     (hole_common::update_marker::is_present(dir.path()), helper.exists())
 }
@@ -95,7 +146,7 @@ fn an_actor_that_succeeds_leaves_the_marker_and_the_helper_alone() {
     assert_eq!(left_after_the_actor(|| Ok(())), (true, true));
 }
 
-/// The runtime's shutdown drops the actor's task while its blocking thread runs on: the swap still needs the helper.
+/// A runtime that is dropped drops the actor's task while its blocking thread runs on: the swap still needs the helper.
 #[cfg(target_os = "macos")]
 #[skuld::test]
 fn the_staged_helper_outlives_a_dropped_task_while_the_swap_runs() {
@@ -113,10 +164,11 @@ fn the_staged_helper_outlives_a_dropped_task_while_the_swap_runs() {
         saw.send(in_swap.exists()).unwrap();
         Err(std::io::Error::other("swap failed"))
     };
+    let work = DetachedWork::default();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let task = {
         let _context = runtime.enter();
-        macos::spawn_actor_task(cutover, staged, dir.path().to_path_buf())
+        macos::spawn_inline_task(Swap(Some(cutover)), staged, dir.path().to_path_buf(), &work)
     };
     swap_started.recv().unwrap();
 
@@ -155,7 +207,7 @@ fn macos_cutover_that_cannot_start_removes_the_helper_the_update_staged() {
     let dir = tempfile::tempdir().unwrap();
     let staged = staged_images(dir.path());
     let helper = staged.helper.path().to_path_buf();
-    let err = spawn_actor(staged, "9.9.9", None, dir.path()).unwrap_err();
+    let err = spawn_actor(staged, "9.9.9", None, dir.path(), &DetachedWork::default()).unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     assert!(
         std::fs::symlink_metadata(&helper).is_err(),

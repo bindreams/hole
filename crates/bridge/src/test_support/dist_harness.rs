@@ -450,12 +450,8 @@ impl Drop for DistHarness {
         // identity-checked reap the bridge itself uses.
         crate::plugin_recovery::reap_recorded_plugins(self.state_dir.path());
 
-        // Remove the socket file (Unix only — Windows AF_UNIX sockets
-        // are freed on close).
-        #[cfg(not(windows))]
-        {
-            let _ = std::fs::remove_file(&self.socket_path);
-        }
+        // A stopped bridge leaves its socket's file.
+        let _ = std::fs::remove_file(&self.socket_path);
     }
 }
 

@@ -1,0 +1,70 @@
+//! The proxy manager as the IPC handlers reach it: only through work the bridge owns.
+
+use std::future::Future;
+use std::sync::Arc;
+
+use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::task::JoinHandle;
+use tun_engine::routing::Routing;
+
+use crate::detached::DetachedWork;
+use crate::lifecycle::Lifecycle;
+use crate::proxy::Proxy;
+use crate::proxy_manager::ProxyManager;
+
+/// The proxy manager under its lock, for the length of one piece of work.
+pub(crate) type ProxyGuard<P, R> = OwnedMutexGuard<ProxyManager<P, R>>;
+
+/// The one way a handler reaches the proxy manager. A handler ends with its client, so one that held the lock itself
+/// would drop a start or a teardown half-way: `manager` stays private to this module.
+pub(crate) struct SharedProxy<P: Proxy, R: Routing> {
+    manager: Arc<Mutex<ProxyManager<P, R>>>,
+    work: DetachedWork,
+}
+
+impl<P: Proxy + 'static, R: Routing + 'static> SharedProxy<P, R> {
+    pub(crate) fn new(manager: Arc<Mutex<ProxyManager<P, R>>>, work: DetachedWork) -> Self {
+        Self { manager, work }
+    }
+
+    /// Runs `work` with the proxy manager, to its end whatever becomes of the returned handle.
+    pub(crate) fn run<F>(&self, work: impl FnOnce(ProxyGuard<P, R>) -> F + Send + 'static) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.spawn(Arc::clone(&self.manager).lock_owned(), work)
+    }
+
+    /// [`Self::run`], which also ends every start admitted so far. A start admitted after that runs after `work`.
+    pub(crate) fn run_ending_starts<F>(
+        &self,
+        lifecycle: &Lifecycle,
+        work: impl FnOnce(ProxyGuard<P, R>) -> F + Send + 'static,
+    ) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        let manager = Arc::clone(&self.manager);
+        let lifecycle = lifecycle.clone();
+        let acquire = async move {
+            // The place in the lock's queue is taken first, so no start admitted after the cancel is ahead of it.
+            let (proxy, ()) = tokio::join!(biased; manager.lock_owned(), async { lifecycle.stop_starts() });
+            proxy
+        };
+        self.spawn(acquire, work)
+    }
+
+    fn spawn<F>(
+        &self,
+        acquire: impl Future<Output = ProxyGuard<P, R>> + Send + 'static,
+        work: impl FnOnce(ProxyGuard<P, R>) -> F + Send + 'static,
+    ) -> JoinHandle<F::Output>
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        self.work.spawn_proxy_work(async move { work(acquire.await).await })
+    }
+}

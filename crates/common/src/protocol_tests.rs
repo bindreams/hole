@@ -177,6 +177,7 @@ fn start_error_round_trips() {
         (StartError::Cancelled, r#"{"kind":"cancelled"}"#),
         (StartError::AlreadyRunning, r#"{"kind":"already_running"}"#),
         (StartError::NetworkBlocked, r#"{"kind":"network_blocked"}"#),
+        (StartError::Exiting, r#"{"kind":"exiting"}"#),
     ] {
         assert_eq!(serde_json::to_string(&e).unwrap(), json);
         assert_eq!(serde_json::from_str::<StartError>(json).unwrap(), e);
@@ -199,6 +200,33 @@ fn bridge_response_start_failed_round_trips() {
         serde_json::from_slice::<BridgeResponse>(&serde_json::to_vec(&resp).unwrap()).unwrap(),
         resp
     );
+}
+
+// Attach and refusal wire form ========================================================================================
+
+#[skuld::test]
+fn a_refusal_names_its_reason_and_the_process() {
+    let bridge = cosca::identity::ProcessId::current().to_record().unwrap();
+    let process = serde_json::to_value(&bridge).unwrap();
+    for (reason, name) in [(Refusal::Exiting, "exiting"), (Refusal::Updating, "updating")] {
+        let refused = Refused {
+            reason,
+            bridge: bridge.clone(),
+        };
+        let json = serde_json::json!({ "reason": name, "bridge": process });
+        assert_eq!(serde_json::to_value(&refused).unwrap(), json);
+        assert_eq!(serde_json::from_value::<Refused>(json).unwrap(), refused);
+    }
+}
+
+#[skuld::test]
+fn a_hello_is_one_line_that_names_the_process() {
+    let hello = Hello {
+        bridge: cosca::identity::ProcessId::current().to_record().unwrap(),
+    };
+    let line = serde_json::to_string(&hello).unwrap();
+    assert!(!line.contains('\n'), "{line}");
+    assert_eq!(serde_json::from_str::<Hello>(&line).unwrap(), hello);
 }
 
 /// Ensure old clients that still send `plugin_path` in JSON don't break deserialization.

@@ -29,6 +29,36 @@ paths:
               schema:
                 $ref: "#/components/schemas/VersionResponse"
 
+  /v1/attach:
+    post:
+      summary: Stay attached to the bridge for as long as the app runs
+      description: |
+        The answer is a stream of JSON lines. The first is a `Hello`, which
+        names the bridge's process; nothing follows it. The attachment is open
+        until the client closes the connection. An attach that is answered 200
+        is its connection's last request (`Connection: close`): the bridge
+        discards what the client sends after it.
+      operationId: attach
+      responses:
+        "200":
+          description: Attached; the body stays open
+          content:
+            application/x-ndjson:
+              schema:
+                $ref: "#/components/schemas/Hello"
+        "409":
+          description: The bridge is exiting and takes no attachment
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Refused"
+        "500":
+          description: The bridge could not name its own process
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ErrorResponse"
+
   /v1/start:
     post:
       summary: Start the proxy
@@ -80,7 +110,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "500":
-          description: The start failed; the body is the typed StartError
+          description: The start failed, or was refused because Hole is exiting; the body is the typed StartError
           content:
             application/json:
               schema:
@@ -89,6 +119,10 @@ paths:
   /v1/stop:
     post:
       summary: Stop the proxy
+      description: |
+        Ends a start that is under way, then the session, and records that the
+        user wants no connection. It runs to its end once received, even if the
+        client goes away before the answer.
       operationId: stopProxy
       responses:
         "200":
@@ -275,7 +309,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
         "409":
-          description: A cutover is already in progress (single-occupancy)
+          description: A cutover is already in progress (single-occupancy), or Hole is exiting
           content:
             application/json:
               schema:
@@ -316,7 +350,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/EmptyResponse"
         "500":
-          description: Failed to reload proxy
+          description: Failed to reload proxy, or refused because Hole is exiting
           content:
             application/json:
               schema:
@@ -437,7 +471,8 @@ components:
       type: object
       description: |
         Not code-generated; see protocol.rs::StartError. Tagged union with a `kind`
-        discriminator: cancelled, already_running, network_blocked, failed {message}.
+        discriminator: cancelled, already_running, network_blocked, exiting,
+        failed {message}.
         Concurrent-start is surfaced client-side as ClientError::ConcurrentStart (a
         generic ErrorResponse on the 409).
       required:
@@ -447,6 +482,32 @@ components:
           type: string
         message:
           type: string
+
+    Hello:
+      type: object
+      description: Not code-generated; see protocol.rs::Hello.
+      required:
+        - bridge
+      properties:
+        bridge:
+          type: object
+          description: The identity record of the bridge's process.
+
+    Refused:
+      type: object
+      description: Not code-generated; see protocol.rs::Refused.
+      required:
+        - reason
+        - bridge
+      properties:
+        reason:
+          type: string
+          enum:
+            - exiting
+            - updating
+        bridge:
+          type: object
+          description: The identity record of the bridge's process.
 
     VersionResponse:
       type: object

@@ -1057,8 +1057,8 @@ pub(crate) fn run_capturing<P: Phase>(
 
 /// Clean up what a previous run left behind: routes, then covers.
 ///
-/// Called at startup **after** the IPC socket bind succeeds (so a second
-/// instance can't damage the first's routing state).
+/// Called at startup under the bridge's liveness lock, so a second bridge on the
+/// same state dir can't damage the first's routing state.
 ///
 /// Routes: only what `bridge-routes.json` records is deleted (see
 /// `docs/contributing/architecture/route-ownership.md`), split routes before the

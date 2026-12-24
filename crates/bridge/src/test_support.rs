@@ -37,6 +37,7 @@ pub(crate) mod refusing_connector;
 #[cfg(target_os = "windows")]
 pub(crate) mod registry_scratch;
 pub(crate) mod skuld_fixtures;
+pub(crate) mod socket_path;
 pub(crate) mod socks5_client;
 pub(crate) mod socks5_dns_upstream;
 #[cfg(target_os = "macos")]

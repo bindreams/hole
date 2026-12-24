@@ -1407,6 +1407,14 @@ const BY_PATH_ALLOWED: &[(&str, &str)] = &[
     ),
     ("crates/util/src/dir/testing.rs", "test fixtures"),
     (
+        "crates/util/src/dir/unix.rs",
+        "`open_regular`, for the payload and the `Info.plist` an update request names: opened as the system resolves the path, without waiting, and refused unless the open handle is a regular file. The payload's trust is its signature, checked on the private copy, and the bundle's is its identity, not their paths",
+    ),
+    (
+        "crates/util/src/dir/windows.rs",
+        "`open_regular`: see `dir/unix.rs`",
+    ),
+    (
         "crates/common/src/config.rs",
         "the GUI's own user config: syncs the folder of the file the user's GUI wrote",
     ),
@@ -2073,6 +2081,18 @@ fn by_name_calls(text: &str) -> Vec<String> {
 /// made by 0.7.1 or earlier is in.
 const BY_NAME_ALLOWED: &[(&str, &str, usize, &str)] = &[
     (
+        "crates/util/src/dir/unix.rs",
+        "std::fs::OpenOptions::new",
+        1,
+        "opens to read only, the files an update request names: see BY_PATH_ALLOWED",
+    ),
+    (
+        "crates/util/src/dir/windows.rs",
+        "std::fs::OpenOptions::new",
+        1,
+        "opens to read only, the files an update request names: see BY_PATH_ALLOWED",
+    ),
+    (
         "crates/bridge/src/cutover/extract.rs",
         "std::fs::set_permissions",
         1,
@@ -2140,20 +2160,20 @@ const BY_NAME_ALLOWED: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "crates/bridge/src/cutover/extract.rs",
-        "std::fs::copy",
+        "std::fs::File::create",
         1,
         "open owner question: the macOS update cutover stages and extracts by path in the state dir; on Windows, the install folder: %ProgramFiles%\\hole, which users cannot add names to, or wherever 0.7.1 or earlier installed it",
     ),
     (
         "crates/bridge/src/cutover/extract.rs",
         "std::fs::create_dir_all",
-        3,
+        1,
         "open owner question: the macOS update cutover stages and extracts by path in the state dir; on Windows, the install folder: %ProgramFiles%\\hole, which users cannot add names to, or wherever 0.7.1 or earlier installed it",
     ),
     (
         "crates/bridge/src/cutover/extract.rs",
         "std::fs::remove_dir_all",
-        3,
+        1,
         "open owner question: the macOS update cutover stages and extracts by path in the state dir; on Windows, the install folder: %ProgramFiles%\\hole, which users cannot add names to, or wherever 0.7.1 or earlier installed it",
     ),
     (
@@ -2167,12 +2187,6 @@ const BY_NAME_ALLOWED: &[(&str, &str, usize, &str)] = &[
         "std::fs::rename",
         5,
         "the install folder: %ProgramFiles%\\hole, which users cannot add names to, or wherever 0.7.1 or earlier installed it (the swap of the installed binaries)",
-    ),
-    (
-        "crates/bridge/src/ipc.rs",
-        "std::fs::remove_dir_all",
-        7,
-        "open owner question: the macOS update cutover stages and extracts by path in the state dir (the private payload dir); on Windows, the install folder: %ProgramFiles%\\hole, which users cannot add names to, or wherever 0.7.1 or earlier installed it",
     ),
     (
         "crates/bridge/src/platform/macos.rs",

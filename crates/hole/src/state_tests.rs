@@ -1561,6 +1561,7 @@ enum Outcome {
     BridgeError,
     StartCancelled,
     StartNetworkBlocked,
+    StartExiting,
     StartFailed,
     StartAlreadyRunning,
     Metrics,
@@ -1583,7 +1584,7 @@ enum Outcome {
     ConcurrentStart,
 }
 
-const EVERY_OUTCOME: [Outcome; 26] = {
+const EVERY_OUTCOME: [Outcome; 27] = {
     use Outcome::*;
     [
         Ack,
@@ -1592,6 +1593,7 @@ const EVERY_OUTCOME: [Outcome; 26] = {
         BridgeError,
         StartCancelled,
         StartNetworkBlocked,
+        StartExiting,
         StartFailed,
         StartAlreadyRunning,
         Metrics,
@@ -1625,6 +1627,7 @@ impl Outcome {
             Ok(BridgeResponse::Error { .. }) => Self::BridgeError,
             Ok(BridgeResponse::StartFailed(StartError::Cancelled)) => Self::StartCancelled,
             Ok(BridgeResponse::StartFailed(StartError::NetworkBlocked)) => Self::StartNetworkBlocked,
+            Ok(BridgeResponse::StartFailed(StartError::Exiting)) => Self::StartExiting,
             Ok(BridgeResponse::StartFailed(StartError::Failed { .. })) => Self::StartFailed,
             Ok(BridgeResponse::StartFailed(StartError::AlreadyRunning)) => Self::StartAlreadyRunning,
             Ok(BridgeResponse::Metrics { .. }) => Self::Metrics,
@@ -1658,6 +1661,7 @@ impl Outcome {
             Self::BridgeError => Ok(err_resp("teardown failed")),
             Self::StartCancelled => Ok(BridgeResponse::StartFailed(StartError::Cancelled)),
             Self::StartNetworkBlocked => Ok(BridgeResponse::StartFailed(StartError::NetworkBlocked)),
+            Self::StartExiting => Ok(BridgeResponse::StartFailed(StartError::Exiting)),
             Self::StartFailed => Ok(BridgeResponse::StartFailed(StartError::Failed { message: message() })),
             Self::StartAlreadyRunning => Ok(BridgeResponse::StartFailed(StartError::AlreadyRunning)),
             Self::Metrics => Ok(BridgeResponse::Metrics {
@@ -1764,6 +1768,7 @@ fn seen_after(outcome: Outcome) -> ([Seen; 4], [Seen; 4]) {
         Outcome::BridgeError => same([N, X, N, N]),
         Outcome::StartCancelled => same([X, F, X, N]),
         Outcome::StartNetworkBlocked => same([X, F, X, N]),
+        Outcome::StartExiting => same([X, F, X, N]),
         Outcome::StartFailed => same([X, F, X, N]),
         Outcome::StartAlreadyRunning => same([X, T, X, N]),
         Outcome::Metrics => same([X, X, X, N]),
@@ -1926,6 +1931,7 @@ fn reload_gate_for(outcome: Outcome) -> &'static str {
         Outcome::BridgeError => "fail",
         Outcome::StartCancelled => "fail",
         Outcome::StartNetworkBlocked => "fail",
+        Outcome::StartExiting => "fail",
         Outcome::StartFailed => "fail",
         Outcome::StartAlreadyRunning => "fail",
         Outcome::Metrics => "fail",
