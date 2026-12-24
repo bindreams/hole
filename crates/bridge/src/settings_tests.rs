@@ -402,6 +402,20 @@ fn a_change_is_refused_and_the_file_kept_when_the_read_fails() {
     assert_eq!(names_in(dir.path()), [STATE_FILE_NAME], "no backup");
 }
 
+/// Only the bridge writes the file, so what it read before is still right.
+#[skuld::test]
+fn a_change_whose_read_fails_leaves_the_settings_already_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let disk = Arc::new(Disk::default());
+    let store = store_on(dir.path(), &disk);
+    store.apply_change(add_rule("a")).unwrap();
+    let before = store.settings();
+
+    disk.fail_reads.store(true, Ordering::SeqCst);
+    store.apply_change(add_rule("b")).unwrap_err();
+    assert_eq!(parts(&store.settings()), parts(&before));
+}
+
 // record_validation ===================================================================================================
 
 #[skuld::test]

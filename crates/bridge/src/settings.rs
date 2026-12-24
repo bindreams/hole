@@ -132,7 +132,7 @@ pub struct SettingsStore {
     /// Locked from a read of the file until `held` is what the file holds.
     file: Mutex<VersionedFile<SettingsFile>>,
     placement: SecretStatePlacement,
-    /// `None` before the first read, and after one that failed. Locked only to copy or replace it.
+    /// `None` until a read succeeds. Locked only to copy or replace it.
     held: Mutex<Option<Arc<Settings>>>,
 }
 
@@ -155,7 +155,7 @@ impl SettingsStore {
         }
     }
 
-    /// The settings. Blocks on file I/O when none were read yet, or the last read failed.
+    /// The settings. Blocks on file I/O when none were read yet.
     pub fn settings(&self) -> Arc<Settings> {
         if let Some(held) = self.held() {
             return held;
@@ -273,13 +273,14 @@ impl SettingsStore {
         lock(&self.held).clone()
     }
 
-    /// Call with `file` locked. A read that failed is not held, so the next request reads again.
+    /// Call with `file` locked. A read that failed says nothing about the file, so it replaces nothing: settings read
+    /// earlier stay, and with none the next request reads again.
     fn hold(&self, now: &Arc<Settings>) {
-        *lock(&self.held) = match **now {
-            Settings::Read { .. } => Some(Arc::clone(now)),
-            Settings::Unreadable => Some(Arc::clone(now)),
-            Settings::ReadFailed { .. } => None,
-        };
+        match **now {
+            Settings::Read { .. } => *lock(&self.held) = Some(Arc::clone(now)),
+            Settings::Unreadable => *lock(&self.held) = Some(Arc::clone(now)),
+            Settings::ReadFailed { .. } => {}
+        }
     }
 }
 
