@@ -3,7 +3,7 @@
 //!
 //! Every file operation goes through [`util::dir::Dir`], one handle per step, so no name is acted on by path.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::fs::{File, Metadata, Permissions};
 use std::io::{self, Read};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -16,7 +16,7 @@ use super::layout_stamp::{self, StampState, STAMP_FILE_NAME};
 use super::{decide_repair, Carried, EmbeddedPlugin, Found, PluginDirLayout, RepairOutcome, RepairPlan, Step, Survey};
 use crate::access::access_to;
 use crate::dir_ops::{self, judge, Judged};
-use crate::unsafe_folders::UnsafeFolder;
+use crate::unsafe_folders::{list_causes, Cause, UnsafeFolder};
 
 /// The mode a plugin has in the folder, and the folder itself.
 const MODE: u32 = 0o755;
@@ -49,7 +49,7 @@ pub fn repair(layout: &PluginDirLayout, plugins: &[EmbeddedPlugin]) -> RepairOut
     RepairOutcome::of(&plan, failures)
 }
 
-/// What the folder still needs after steps that all succeeded, by what a survey found then.
+/// The steps `after`, a survey taken once every step succeeded, still calls for.
 fn left_to_do(after: &Survey, carried: &[Carried<'_>]) -> Vec<String> {
     decide_repair(after, carried)
         .steps
@@ -60,7 +60,7 @@ fn left_to_do(after: &Survey, carried: &[Carried<'_>]) -> Vec<String> {
 
 // Survey ==============================================================================================================
 
-/// One of the two folders repair keeps. A sound one comes with its open handle and metadata.
+/// The plugin folder. A sound one comes with its open handle and metadata.
 enum Kept {
     NoDir,
     Unsound,
@@ -69,45 +69,59 @@ enum Kept {
 
 /// Whether the folder at `path` is there and is one of `owner`'s that no one else can change. Reads nothing in it.
 ///
-/// One whose access list cannot be read is unsound, whichever of the two it is: rebuilding settles it, since that takes
-/// the list off without reading it and puts back all the folder needs, and a folder that cannot be checked after that is
-/// refused. One that cannot be opened is an error and stays as it is: the cause may pass, and what is in it may be a
-/// newer release's.
+/// One whose access list cannot be read is unsound: a rebuild takes the list off without reading it, and a folder that
+/// still cannot be checked is refused. One that cannot be opened is an error and stays as it is: the cause may pass,
+/// and what is in it may be a newer release's.
 fn look(path: &Path, owner: (u32, u32)) -> io::Result<Kept> {
     let dir = match dir_ops::look(path, owner.0)? {
         Judged::Missing => return Ok(Kept::NoDir),
-        Judged::Refused(_) => return Ok(Kept::Unsound),
+        Judged::Refused(causes) => {
+            tracing::warn!(
+                path = %path.display(),
+                causes = list_causes(&causes),
+                "others can change the plugin folder, or it cannot be checked"
+            );
+            return Ok(Kept::Unsound);
+        }
         Judged::Passed(dir) => dir,
     };
     let meta = dir.file().metadata()?;
-    if (meta.uid(), meta.gid()) != owner {
+    let found = (meta.uid(), meta.gid());
+    if found != owner {
+        tracing::warn!(path = %path.display(), ?found, expected = ?owner, "the plugin folder has another owner");
         return Ok(Kept::Unsound);
     }
     Ok(Kept::Sound { dir, meta })
 }
 
-/// Whether `file`, a file or folder, is not known to be one that only root and `owner` can change.
-fn others_can_change(file: &File, owner: (u32, u32)) -> io::Result<bool> {
-    Ok(!access_to(file, owner.0)?.causes(owner.0).is_empty())
+/// Whether others than root and `owner` can change `file`, the one called `name` in the plugin folder. An unreadable
+/// access list counts.
+fn others_can_change(file: &File, name: &str, owner: (u32, u32)) -> io::Result<bool> {
+    let causes = access_to(file, owner.0)?.causes(owner.0);
+    if causes.is_empty() {
+        return Ok(false);
+    }
+    tracing::warn!(
+        name,
+        causes = list_causes(&causes),
+        "others can change a file in the plugin folder, or it cannot be checked"
+    );
+    Ok(true)
 }
 
 /// The highest checked folder above the plugin folder that something is wrong with, or `None`. One that is missing is
 /// made by the repair.
 fn unsafe_above(layout: &PluginDirLayout) -> Option<UnsafeFolder> {
     let above: Vec<&Path> = layout
-        .dir
+        .dir()
         .ancestors()
         .skip(1)
-        .take_while(|folder| folder.starts_with(&layout.checked_from))
+        .take_while(|folder| folder.starts_with(layout.checked_from()))
         .collect();
-    debug_assert!(
-        !above.is_empty(),
-        "the folders to check are not above the plugin folder"
-    );
     above
         .into_iter()
         .rev()
-        .find_map(|folder| match judge(folder, layout.owner.0) {
+        .find_map(|folder| match judge(folder, layout.owner().0) {
             Judged::Passed(_) => None,
             Judged::Missing => None,
             Judged::Refused(causes) => Some(UnsafeFolder {
@@ -117,12 +131,37 @@ fn unsafe_above(layout: &PluginDirLayout) -> Option<UnsafeFolder> {
         })
 }
 
-/// Whether others could have written the stamp. One that is missing or cannot be opened as a file is
-/// [`layout_stamp::state`]'s to judge.
+/// What a name in the plugin folder is opened as.
+enum Opened {
+    Missing,
+    /// Something that is not a regular file.
+    NotAFile,
+    File(File),
+}
+
+/// Opens `name` in `dir` without following a link. A regular file that cannot be opened is an error.
+fn open(dir: &Dir, name: &str) -> io::Result<Opened> {
+    let name = OsStr::new(name);
+    match dir.open_file(name, OpenFile::Read) {
+        Ok(file) => Ok(Opened::File(file)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Opened::Missing),
+        Err(e) if Refusal::from_error(&e).is_some() => Ok(Opened::NotAFile),
+        // Some of what is no file (a socket) refuses the open itself.
+        Err(e) => match dir.kind_of(name)? {
+            None => Ok(Opened::Missing),
+            Some(EntryKind::File) => Err(e),
+            Some(EntryKind::Symlink | EntryKind::Directory | EntryKind::Other) => Ok(Opened::NotAFile),
+        },
+    }
+}
+
+/// Whether others could have written the stamp. One that is missing or not a file is [`layout_stamp::state`]'s to
+/// judge.
 fn others_can_change_stamp(dir: &Dir, owner: (u32, u32)) -> io::Result<bool> {
-    match dir.open_file(OsStr::new(STAMP_FILE_NAME), OpenFile::Read) {
-        Ok(file) => others_can_change(&file, owner),
-        Err(_) => Ok(false),
+    match open(dir, STAMP_FILE_NAME)? {
+        Opened::Missing => Ok(false),
+        Opened::NotAFile => Ok(false),
+        Opened::File(file) => others_can_change(&file, STAMP_FILE_NAME, owner),
     }
 }
 
@@ -133,21 +172,21 @@ fn survey(layout: &PluginDirLayout, carried: &[Carried<'_>]) -> io::Result<Surve
     if let Some(above) = unsafe_above(layout) {
         return Ok(Survey::UnsafeAbove(above));
     }
-    let (dir, meta) = match look(&layout.dir, layout.owner)? {
+    let (dir, meta) = match look(layout.dir(), layout.owner())? {
         Kept::NoDir => return Ok(Survey::NoDir),
         Kept::Unsound => return Ok(Survey::UnsoundDir),
         Kept::Sound { dir, meta } => (dir, meta),
     };
     let mut others = Vec::new();
-    let record = if others_can_change_stamp(&dir, layout.owner)? {
+    let record = if others_can_change_stamp(&dir, layout.owner())? {
         others.push(STAMP_FILE_NAME.to_owned());
         StampState::Nothing
     } else {
-        layout_stamp::state(&layout.dir)
+        layout_stamp::state(layout.dir())
     };
     let mut entries = Vec::with_capacity(carried.len());
     for plugin in carried {
-        entries.push((plugin.name.to_owned(), found(&dir, plugin, layout.owner)?));
+        entries.push((plugin.name.to_owned(), found(&dir, plugin, layout.owner())?));
     }
     for name in dir.reader()?.names()? {
         let name = name.to_string_lossy().into_owned();
@@ -185,25 +224,15 @@ fn is_carried_name(dir: &Dir, name: &str, carried: &[Carried<'_>]) -> io::Result
 
 /// What the carried plugin's name holds, opened without following a link and judged through the open handle.
 fn found(dir: &Dir, plugin: &Carried<'_>, owner: (u32, u32)) -> io::Result<Found> {
-    let mut file = match dir.open_file(OsStr::new(plugin.name), OpenFile::Read) {
-        Ok(file) => file,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Found::Missing),
-        Err(e) if Refusal::from_error(&e).is_some() => return Ok(Found::Blocked),
-        // What the open cannot read at all (a socket) is not a plugin either; only a regular file that fails to read is
-        // an error.
-        Err(e) => {
-            return match dir.kind_of(OsStr::new(plugin.name))? {
-                None => Ok(Found::Missing),
-                Some(EntryKind::File) => Err(e),
-                Some(EntryKind::Symlink | EntryKind::Directory | EntryKind::Other) => Ok(Found::Blocked),
-            }
-        }
+    let mut file = match open(dir, plugin.name)? {
+        Opened::Missing => return Ok(Found::Missing),
+        Opened::NotAFile => return Ok(Found::Blocked),
+        Opened::File(file) => file,
     };
+    let others_can_change = others_can_change(&file, plugin.name, owner)?;
     let meta = file.metadata()?;
-    let as_it_must_be = (meta.uid(), meta.gid()) == owner
-        && meta.mode() & 0o7777 == MODE
-        && meta.nlink() == 1
-        && !others_can_change(&file, owner)?;
+    let as_it_must_be =
+        !others_can_change && (meta.uid(), meta.gid()) == owner && meta.mode() & 0o7777 == MODE && meta.nlink() == 1;
     if !as_it_must_be {
         return Ok(Found::Differs);
     }
@@ -249,135 +278,35 @@ pub fn remove_folder(dir: &Path, owner: (u32, u32)) -> io::Result<()> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
-    match parent.remove_tree(leaf) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        result => result,
-    }
+    parent.remove_tree(leaf)
 }
 
-/// The folder where a plugin that extracts itself puts what it extracts: `owner`'s, mode 0700, made if missing. One
-/// that others could change is emptied, and so is what others could change in a sound one; what was there is extracted
-/// again. A folder that is as it must be is not written to.
+/// The folder where a plugin that extracts itself puts what it extracts: `owner`'s, mode 0700, with no access list, and
+/// empty, whatever was there: a plugin extracts itself again.
 pub fn make_runtime_dir(dir: &Path, owner: (u32, u32)) -> io::Result<()> {
-    if runtime_dir_is_right(dir, owner)? {
-        return Ok(());
-    }
-    match look(dir, owner)? {
-        Kept::NoDir => {
-            make_folder(dir, owner, RUNTIME_MODE)?;
-        }
-        Kept::Unsound => {
-            rebuild_folder(dir, owner, RUNTIME_MODE)?;
-        }
-        Kept::Sound { dir: open, .. } => {
-            open.secure(Some(owner), Some(RUNTIME_MODE))?;
-            // Until none is found: what still works in the folder can add another.
-            loop {
-                let names = names_others_can_change(&open, dir, owner)?;
-                if names.is_empty() {
-                    break;
-                }
-                for name in names {
-                    unless_gone(open.remove_tree(&name))?;
-                }
-            }
-        }
-    }
-    if runtime_dir_is_right(dir, owner)? {
-        Ok(())
-    } else {
-        Err(io::Error::other("others can still change it after the repair"))
-    }
-}
-
-/// `None` for a name that is no longer there: a plugin a crashed run left without a record may still be working in the
-/// folder.
-fn unless_gone<T>(result: io::Result<T>) -> io::Result<Option<T>> {
-    match result {
-        Ok(done) => Ok(Some(done)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
-fn runtime_dir_is_right(path: &Path, owner: (u32, u32)) -> io::Result<bool> {
-    match look(path, owner)? {
-        Kept::NoDir => Ok(false),
-        Kept::Unsound => Ok(false),
-        Kept::Sound { dir, meta } => {
-            Ok(meta.mode() & 0o7777 == RUNTIME_MODE && names_others_can_change(&dir, path, owner)?.is_empty())
-        }
-    }
-}
-
-/// The names in `dir`, the sound folder at `path`, that hold something others could change, at any depth.
-fn names_others_can_change(dir: &Dir, path: &Path, owner: (u32, u32)) -> io::Result<Vec<OsString>> {
-    let mut found = Vec::new();
-    for name in dir.reader()?.names()? {
-        if holds_what_others_can_change(&path.join(&name), owner)? {
-            found.push(name);
-        }
-    }
-    Ok(found)
-}
-
-/// Whether others can change what is at `path` or anything below it, in a folder they cannot change. A plugin leaves
-/// only files and folders, so anything else counts. What goes away meanwhile does not.
-fn holds_what_others_can_change(path: &Path, owner: (u32, u32)) -> io::Result<bool> {
-    let mut pending = vec![path.to_path_buf()];
-    while let Some(entry) = pending.pop() {
-        let (parent, leaf) = split(&entry)?;
-        let Some(parent) = unless_gone(Dir::open(parent, false, None))? else {
-            continue;
-        };
-        match parent.kind_of(leaf)? {
-            None => {}
-            Some(EntryKind::File) => {
-                if let Some(file) = unless_gone(parent.open_file(leaf, OpenFile::Read))? {
-                    if others_can_change(&file, owner)? {
-                        return Ok(true);
-                    }
-                }
-            }
-            Some(EntryKind::Directory) => {
-                if let Some(dir) = unless_gone(Dir::open(&entry, false, None))? {
-                    if others_can_change(dir.file(), owner)? {
-                        return Ok(true);
-                    }
-                    pending.extend(dir.reader()?.names()?.into_iter().map(|name| entry.join(name)));
-                }
-            }
-            Some(EntryKind::Symlink | EntryKind::Other) => return Ok(true),
-        }
-    }
-    Ok(false)
+    rebuild_folder(dir, owner, RUNTIME_MODE).map(|_| ())
 }
 
 // Making a folder =====================================================================================================
 
-/// The folder at `path`, made if missing, handed to `owner` with `mode`.
-fn make_folder(path: &Path, owner: (u32, u32), mode: u32) -> io::Result<Dir> {
-    let dir = Dir::open(path, true, Some(owner))?;
-    dir.secure(Some(owner), Some(mode))?;
-    Ok(dir)
+/// A folder just made that is not known to be one only its owner can change.
+#[derive(Debug, thiserror::Error)]
+#[error("the folder was made, but {}", list_causes(.0))]
+struct NotItsOwnersAlone(Vec<Cause>);
+
+/// Makes the folder `leaf` in `parent`, `owner`'s with `mode` and no access list. `AlreadyExists` if the name is taken.
+fn make_folder(parent: &Dir, leaf: &OsStr, owner: (u32, u32), mode: u32) -> io::Result<Dir> {
+    let made = parent.create_dir(leaf, mode)?;
+    dir_ops::hand_over(&made, owner, mode).map_err(|causes| io::Error::other(NotItsOwnersAlone(causes)))?;
+    Ok(made)
 }
 
-/// The folder at `path`, empty, `owner`'s with `mode`, whatever was at the name.
+/// The folder at `path`, made anew, `owner`'s with `mode`, whatever was at the name.
 fn rebuild_folder(path: &Path, owner: (u32, u32), mode: u32) -> io::Result<Dir> {
     let (parent, leaf) = split(path)?;
     let parent = Dir::open(parent, true, Some(owner))?;
-    match parent.kind_of(leaf)? {
-        None => {}
-        Some(EntryKind::Symlink | EntryKind::File | EntryKind::Other) => parent.unlink(leaf)?,
-        Some(EntryKind::Directory) => {
-            // Whoever owns it: it is handed to the owner first, then emptied, so nothing is added behind the
-            // emptying and what the old owner held open no longer names anything here.
-            let dir = Dir::open(path, false, None)?;
-            dir.secure(Some(owner), Some(mode))?;
-            dir.empty()?;
-        }
-    }
-    make_folder(path, owner, mode)
+    parent.remove_tree(leaf)?;
+    make_folder(&parent, leaf, owner, mode)
 }
 
 // Apply ===============================================================================================================
@@ -432,31 +361,33 @@ impl Run<'_> {
     fn step(&mut self, step: &Step) -> io::Result<()> {
         match step {
             Step::CreateDir => {
-                self.dir = Some(make_folder(&self.layout.dir, self.layout.owner, MODE)?);
+                let (parent, leaf) = split(self.layout.dir())?;
+                let parent = Dir::open(parent, true, Some(self.layout.owner()))?;
+                self.dir = Some(make_folder(&parent, leaf, self.layout.owner(), MODE)?);
                 Ok(())
             }
             Step::SecureDir => self.secure_dir(),
             Step::RebuildDir => {
                 self.dir = None;
-                self.dir = Some(rebuild_folder(&self.layout.dir, self.layout.owner, MODE)?);
+                self.dir = Some(rebuild_folder(self.layout.dir(), self.layout.owner(), MODE)?);
                 Ok(())
             }
             Step::Write(name) => self.write(name),
-            Step::Remove(name) => unless_gone(self.dir()?.remove_tree(OsStr::new(name))).map(|_| ()),
+            Step::Remove(name) => self.dir()?.remove_tree(OsStr::new(name)),
             Step::StoreRecord => layout_stamp::store(self.layout).map_err(io::Error::other),
         }
     }
 
     fn dir(&mut self) -> io::Result<&Dir> {
         if self.dir.is_none() {
-            self.dir = Some(Dir::open(&self.layout.dir, false, Some(self.layout.owner))?);
+            self.dir = Some(Dir::open(self.layout.dir(), false, Some(self.layout.owner()))?);
         }
         Ok(self.dir.as_ref().expect("just set"))
     }
 
     /// The folder as it is, handed to its owner with the mode it must have.
     fn secure_dir(&mut self) -> io::Result<()> {
-        let owner = self.layout.owner;
+        let owner = self.layout.owner();
         self.dir()?.secure(Some(owner), Some(MODE))
     }
 
@@ -466,7 +397,7 @@ impl Run<'_> {
             .iter()
             .find(|p| p.name == name)
             .ok_or_else(|| io::Error::other("a plan writes a plugin `hole` does not carry"))?;
-        let owner = self.layout.owner;
+        let owner = self.layout.owner();
         self.dir()?
             .stage(OsStr::new(name), plugin.bytes, Some(owner), |temp| {
                 temp.set_permissions(Permissions::from_mode(MODE))

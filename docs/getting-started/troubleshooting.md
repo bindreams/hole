@@ -96,8 +96,8 @@ The other problems have no command:
 If one of the last two stays when you try again, [collect the logs](#collecting-the-logs) and report it as described in
 [Getting help](#getting-help).
 
-The same problems with `/Library` or `/Library/Application Support`, which hold the folder Hole keeps its plugins in,
-stop a connection to a server that uses a plugin. The message begins "Hole will not run its bundled plugin". Fix the
+Any problem above with `/Library` or `/Library/Application Support`, which hold Hole's plugin folder, also stops a
+connection to a server that uses a plugin. The message begins "Hole will not run its bundled plugin". Fix the
 folder as the message says, then restart the computer: Hole checks the folder when its service starts.
 
 ## Restoring internet access

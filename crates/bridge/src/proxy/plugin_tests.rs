@@ -441,11 +441,8 @@ fn resolved_ex_ray(managed: bool) -> (tempfile::TempDir, BundledPlugin) {
     let folder = tmp.path().to_path_buf();
     std::fs::write(folder.join(format!("ex-ray{}", std::env::consts::EXE_SUFFIX)), b"fake").unwrap();
     std::fs::write(folder.join("layout.json"), r#"{"version": 1}"#).unwrap();
-    let layout = PluginDirLayout {
-        dir: folder.clone(),
-        checked_from: folder.clone(),
-        owner: (0, 0),
-    };
+    let above = folder.parent().expect("the test's folder is in one");
+    let layout = PluginDirLayout::new(folder.clone(), above.to_path_buf(), (0, 0)).expect("a folder in another");
     let source = match managed {
         true => PluginSource::Managed {
             layout,

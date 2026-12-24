@@ -422,8 +422,9 @@ fn the_service_source_is_managed_at_the_plugin_folder_and_never_beside_the_execu
         PluginSource::Managed {
             layout, runtime_dir, ..
         } => {
-            assert_eq!(layout.dir, Path::new(PLUGIN_DIR));
-            assert_eq!(layout.owner, (0, 0));
+            assert_eq!(layout.dir(), Path::new(PLUGIN_DIR));
+            assert_eq!(layout.checked_from(), Path::new("/Library"));
+            assert_eq!(layout.owner(), (0, 0));
             assert_eq!(runtime_dir, Path::new(SERVICE_RUNTIME_DIR));
         }
         other => panic!("{other:?}"),
@@ -589,15 +590,7 @@ fn every_removal_that_failed_is_named_in_the_error_and_none_is_an_ok() {
 #[skuld::test]
 fn a_plugin_runtime_folder_that_cannot_be_made_leaves_a_verdict_that_refuses_plugins() {
     let tmp = tempfile::tempdir().unwrap();
-    let layout = PluginDirLayout {
-        dir: tmp.path().join("Hole"),
-        checked_from: tmp.path().to_path_buf(),
-        owner: {
-            use std::os::unix::fs::MetadataExt;
-            let meta = std::fs::metadata(tmp.path()).unwrap();
-            (meta.uid(), meta.gid())
-        },
-    };
+    let layout = PluginDirLayout::owned_by_this_process(tmp.path(), "Hole");
     // A file where the runtime folder's parent should be: making the folder fails.
     let blocker = tmp.path().join("file");
     std::fs::write(&blocker, b"x").unwrap();

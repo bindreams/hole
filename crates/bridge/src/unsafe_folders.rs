@@ -91,6 +91,12 @@ impl fmt::Display for Cause {
     }
 }
 
+/// `causes` in one line, each as a person reads it.
+pub fn list_causes(causes: &[Cause]) -> String {
+    let each: Vec<String> = causes.iter().map(Cause::to_string).collect();
+    each.join(", ")
+}
+
 /// The error a look at a folder, or the making of one, answered. Two are equal when a person would read the same.
 #[derive(Debug, Clone)]
 pub struct FolderError(Arc<io::Error>);
@@ -194,10 +200,7 @@ pub struct UnsafeFolders(pub Vec<UnsafeFolder>);
 fn describe(folders: &[UnsafeFolder]) -> String {
     let folders: Vec<String> = folders
         .iter()
-        .map(|folder| {
-            let causes: Vec<String> = folder.causes.iter().map(Cause::to_string).collect();
-            format!("{} ({})", folder.path.display(), causes.join(", "))
-        })
+        .map(|folder| format!("{} ({})", folder.path.display(), list_causes(&folder.causes)))
         .collect();
     folders.join(" and ")
 }

@@ -47,8 +47,8 @@ At every service start the bridge makes `PLUGIN_DIR` ({src}`crates/bridge/src/pl
 files plus a layout stamp. The step, `prepare_plugins`, runs in `platform::macos::run` after the IPC socket is bound and
 the liveness lock held, and before DNS and route recovery: repairs come first, so a bridge stuck in any later step never
 misses one, and the one bridge holding the liveness lock is the only repairer. Only the plugins an earlier bridge left
-recorded are ended before it (`boot::end_left_plugins`), so that none keeps working in the runtime folder; the step
-takes a value only that call makes. It never stops the start. Its duration is logged at `info`.
+recorded are ended before it (`boot::end_left_plugins`), so that none keeps working in the runtime folder. The step
+never stops the start. Its duration is logged at `info`.
 
 ### Repair
 
@@ -73,12 +73,14 @@ case is the same entry when the volume says it is the same file (a case-insensit
 
 Who can change a folder or a file is read through its open handle by `access_to`
 ({src}`crates/bridge/src/access.rs`): its owner, its mode and its access list. An entry that only new files inherit
-counts, because the files written there would carry it, and a deny entry does not. `Dir::secure` takes the list off a
-folder, but the files in it keep the entries they inherited. So each file is judged too: a plugin that others can change
-is written anew, and a stamp that others can change is not read but removed and stored anew. A file whose list cannot be
-read counts as one that others can change. So does the folder: a rebuild takes the list off without reading it, and if
-the list still cannot be read after that, the repair is `Degraded`. A folder that cannot be opened is `Degraded` at once
-and stays as it is: the cause may pass, and what is in it may be a newer release's.
+counts, because the files written there would carry it, and a deny entry does not. A list taken off a folder by hand
+leaves its files the entries they inherited, so each file is judged too: a plugin that others can change is written anew,
+and a stamp that others can change is not read but removed and stored anew. What was wrong is logged as a warning. A list
+that cannot be read counts as one that lets others change the folder or file.
+
+A rebuild removes what is at the folder's name and makes the folder anew, with no access list. A folder made that way
+that others can still change, or that still cannot be checked, leaves the repair `Degraded`. So does a folder or a stamp
+that cannot be opened, and then nothing is changed: the cause may pass, and what is there may be a newer release's.
 
 The folders above are looked at with the check the install uses for its own (`dir_ops::judge`,
 {src}`crates/bridge/src/dir_ops.rs`), from `/Library` (`PluginDirLayout::checked_from`) down. The first one with something
@@ -140,12 +142,12 @@ null. The service has no standard handles to pass on, so an inherited slot would
 
 {term}`galoshes` unpacks its embedded `ex-ray` at run time, and it needs a folder only root can write.
 `PluginSource::runtime_dir` is `SERVICE_RUNTIME_DIR` for `Managed` and none for every other source. It is outside
-`PLUGIN_DIR` on purpose, because repair removes what it does not recognise there. `prepare_plugins` makes it root-owned
-with mode 0700 and nothing in it that others can change, and the plugin spawn sets `XDG_RUNTIME_DIR` to it whether or
-not launchd supplies a `HOME`. A runtime folder that others could change, or whose access list cannot be read, is emptied
-first, and in one they could not, only what they could change is removed; the plugin extracts it again. Emptying ends
-when the folder is empty, whatever a plugin left without a record adds or removes meanwhile. For a foreground bridge the
-plugin uses the environment the bridge was started with.
+`PLUGIN_DIR` on purpose, because repair removes what it does not recognise there. `prepare_plugins` removes what is
+there and makes it anew at every service start: empty, root-owned, with mode 0700 and no access list. A plugin extracts
+itself again. The plugin spawn sets `XDG_RUNTIME_DIR` to the folder whether or not launchd supplies a `HOME`. For a
+foreground bridge the plugin uses the environment the bridge was started with.
+
+The folder above, `/var/run`, is not judged: as macOS ships it, the system's `daemon` group can change it.
 
 ## Uninstall
 

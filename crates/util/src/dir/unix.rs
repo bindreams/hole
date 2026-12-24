@@ -13,11 +13,18 @@ use super::trail::{Owner, Trail};
 use super::{EntryKind, OpenFile, Refusal};
 
 #[cfg(target_os = "macos")]
-mod access_list;
-/// Only macOS has the access lists [`clear`](access_list::clear) takes off.
+pub mod access_list;
+/// Only macOS has the access lists that `chmod +a` writes.
 #[cfg(not(target_os = "macos"))]
-mod access_list {
-    pub(super) fn clear(_file: &std::fs::File) -> std::io::Result<()> {
+pub mod access_list {
+    use std::fs::File;
+    use std::io;
+
+    pub fn lets_others_change(_file: &File, _trusted: &[libc::uid_t]) -> io::Result<bool> {
+        Ok(false)
+    }
+
+    pub(in crate::dir) fn clear(_file: &File) -> io::Result<()> {
         Ok(())
     }
 }
@@ -544,7 +551,7 @@ pub(super) fn unlink(dir: &File, name: &OsStr) -> io::Result<()> {
     check(unsafe { libc::unlinkat(dir.as_raw_fd(), cstr(name)?.as_ptr(), 0) }).map(|_| ())
 }
 
-/// One directory being emptied: its open handle, the names not yet visited and the first failure in it.
+/// One directory of a tree being removed: its open handle, the names not yet visited and the first failure below it.
 struct Level {
     dir: File,
     name: OsString,
@@ -554,137 +561,126 @@ struct Level {
 
 /// What a name in an open directory turned out to be.
 enum Entered {
-    /// A file or a link, now unlinked.
-    Unlinked,
-    Directory(File),
+    /// A file or a link, now unlinked, or nothing.
+    Gone,
+    /// A directory, opened, closed to others and listed.
+    Directory(Level),
 }
 
-/// Unlinks `name` in `parent` if it is not a directory; otherwise opens it, with no link followed.
-fn enter(parent: &File, name: &OsStr) -> io::Result<Entered> {
+/// Unlinks `name` in `parent` if it is not a directory; otherwise opens it, with no link followed, [closes](close) it
+/// and only then lists it.
+fn enter(
+    parent: &File,
+    name: &OsStr,
+    list: &mut impl FnMut(&File) -> io::Result<Vec<OsString>>,
+) -> io::Result<Entered> {
     let cname = cstr(name)?;
     if fstatat_nofollow(parent.as_raw_fd(), &cname)?.kind() != EntryKind::Directory {
         unlink(parent, name)?;
-        return Ok(Entered::Unlinked);
+        return Ok(Entered::Gone);
     }
-    open_directory(parent, &cname).map(Entered::Directory)
+    let dir = File::from(open_fd(
+        parent.as_raw_fd(),
+        &cname,
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+        0,
+    )?);
+    close(&dir)?;
+    let pending = list(&dir)?;
+    Ok(Entered::Directory(Level {
+        dir,
+        name: name.to_owned(),
+        pending,
+        failure: None,
+    }))
 }
 
-fn open_directory(parent: &File, name: &CString) -> io::Result<File> {
-    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW;
-    open_fd(parent.as_raw_fd(), name, flags, 0).map(File::from)
-}
-
-fn remove_dir(parent: &File, name: &OsStr) -> io::Result<()> {
-    // SAFETY: the name is a valid NUL-terminated string and `parent` an open directory.
-    check(unsafe { libc::unlinkat(parent.as_raw_fd(), cstr(name)?.as_ptr(), libc::AT_REMOVEDIR) }).map(|_| ())
-}
-
-/// Whether a removal of the directory `name` in `parent` that `failed` is to be tried again: something was added to it
-/// or put in its place since it was emptied, or it is gone. Otherwise another pass has nothing to remove and the failure
-/// stands, also when what is there cannot be looked at.
-fn may_go_next_time(parent: &File, name: &OsStr, failed: &io::Error) -> bool {
-    if !matches!(
-        failed.kind(),
-        io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::NotADirectory
-    ) {
-        return false;
+/// Makes `dir` one in which only root and this process's account can add, remove or swap a name: this account's, with
+/// no access list, mode 0700.
+fn close(dir: &File) -> io::Result<()> {
+    // SAFETY: geteuid and getegid take no arguments and cannot fail.
+    let me = unsafe { (libc::geteuid(), libc::getegid()) };
+    let found = fstat(dir.as_raw_fd())?;
+    if (found.uid, found.gid) != me {
+        // SAFETY: the descriptor is open for the call.
+        check(unsafe { libc::fchown(dir.as_raw_fd(), me.0, me.1) })?;
     }
-    let now = cstr(name).and_then(|name| names(&open_directory(parent, &name)?));
-    match now {
-        Ok(names) => !names.is_empty(),
-        // macOS answers `ELOOP` for a link, Linux `ENOTDIR`.
-        Err(e) => {
-            matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
-                || e.raw_os_error() == Some(libc::ELOOP)
-        }
+    access_list::clear(dir)?;
+    dir.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+    // Until the list went, an entry of it could let someone take the directory back. They cannot give it to this
+    // account again, so an owner that is right now stays right.
+    match fstat(dir.as_raw_fd())?.uid {
+        uid if uid == me.0 => Ok(()),
+        uid => Err(Refusal::ForeignOwner { uid }.into_io_error()),
     }
 }
 
-/// `name` in `dir` and, if it is a directory, everything below it: [`empty`], then the directory itself.
+/// `gone` for a name that is not there: a removal has nothing to do for it.
+fn unless_gone<T>(result: io::Result<T>, gone: T) -> io::Result<T> {
+    match result {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(gone),
+        result => result,
+    }
+}
+
+/// `name` in `dir` and, if it is a directory, everything below it. Each level is opened through its parent's handle
+/// with no link followed, and one failing entry does not stop the others: the first failure is returned once the rest
+/// were tried. The levels wait on the heap, one descriptor each, so a tree deeper than the process has descriptors
+/// fails at an open, and the stack never grows with the depth.
 pub(super) fn remove_tree(dir: &File, name: &OsStr) -> io::Result<()> {
-    remove_tree_with(dir, name, enter)
+    remove_tree_with(dir, name, names)
 }
 
-/// [`remove_tree`] with the look at each name handed in, so that a test can let another process act right before it.
+/// [`remove_tree`] with the listing of a directory handed in: a test sees there what the directory is when it is
+/// listed, and can act right after as another process of the same account.
 fn remove_tree_with(
     dir: &File,
     name: &OsStr,
-    mut enter: impl FnMut(&File, &OsStr) -> io::Result<Entered>,
+    mut list: impl FnMut(&File) -> io::Result<Vec<OsString>>,
 ) -> io::Result<()> {
-    loop {
-        let tree = match enter(dir, name)? {
-            Entered::Unlinked => return Ok(()),
-            Entered::Directory(tree) => tree,
-        };
-        empty_with(&tree, &mut enter)?;
-        match remove_dir(dir, name) {
-            Err(e) if may_go_next_time(dir, name, &e) => {}
-            result => return result,
-        }
-    }
-}
-
-/// Removes everything in `dir`. Each level is opened through its parent's handle with no link followed, and one failing
-/// entry does not stop the others: the first failure is returned once the rest were tried. The levels wait on the heap,
-/// one descriptor each, so a tree deeper than the process has descriptors fails at an open, and the stack never grows
-/// with the depth.
-///
-/// Another process may be working in the tree. A name it removed first is gone, as asked. What it adds is removed too: a
-/// level is done when a new listing of it is empty.
-pub(super) fn empty(dir: &File) -> io::Result<()> {
-    empty_with(dir, enter)
-}
-
-fn empty_with(dir: &File, mut enter: impl FnMut(&File, &OsStr) -> io::Result<Entered>) -> io::Result<()> {
-    let level = |dir: File, name: OsString| Level {
-        dir,
-        name,
-        pending: Vec::new(),
-        failure: None,
+    let mut levels = match unless_gone(enter(dir, name, &mut list), Entered::Gone)? {
+        Entered::Gone => return Ok(()),
+        Entered::Directory(root) => vec![root],
     };
-    let mut levels = vec![level(dir.try_clone()?, OsString::new())];
-    while let Some(top) = levels.last_mut() {
+    loop {
+        let Some(top) = levels.last_mut() else {
+            return Ok(());
+        };
         if let Some(entry) = top.pending.pop() {
-            match enter(&top.dir, &entry) {
-                Ok(Entered::Unlinked) => {}
-                Ok(Entered::Directory(dir)) => levels.push(level(dir, entry)),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            match unless_gone(enter(&top.dir, &entry, &mut list), Entered::Gone) {
+                Ok(Entered::Gone) => {}
+                Ok(Entered::Directory(level)) => levels.push(level),
                 Err(e) => {
                     top.failure.get_or_insert(e);
                 }
             }
             continue;
         }
-        if top.failure.is_none() {
-            match names(&top.dir) {
-                Ok(left) => top.pending = left,
-                Err(e) => top.failure = Some(e),
-            }
-            if !top.pending.is_empty() {
-                continue;
-            }
-        }
+        // Everything below this level was tried: remove it, if nothing below it failed.
         let Some(done) = levels.pop() else {
             return Ok(());
         };
-        let Some(parent) = levels.last_mut() else {
-            return done.failure.map_or(Ok(()), Err);
-        };
-        let removed = match done.failure {
+        let outcome = match done.failure {
             Some(e) => Err(e),
-            None => remove_dir(&parent.dir, &done.name),
-        };
-        match removed {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            // The parent's next listing names it again.
-            Err(e) if may_go_next_time(&parent.dir, &done.name, &e) => {}
-            Err(e) => {
-                parent.failure.get_or_insert(e);
+            None => {
+                let parent = levels.last().map_or(dir, |level| &level.dir);
+                unless_gone(remove_dir(parent, &done.name), ())
             }
+        };
+        match levels.last_mut() {
+            Some(parent) => {
+                if let Err(e) = outcome {
+                    parent.failure.get_or_insert(e);
+                }
+            }
+            None => return outcome,
         }
     }
-    Ok(())
+}
+
+fn remove_dir(parent: &File, name: &OsStr) -> io::Result<()> {
+    // SAFETY: the name is a valid NUL-terminated string and `parent` an open directory.
+    check(unsafe { libc::unlinkat(parent.as_raw_fd(), cstr(name)?.as_ptr(), libc::AT_REMOVEDIR) }).map(|_| ())
 }
 
 /// `from` to `to`, both in `dir`, replacing `to`. `_temp` is the open file at `from`: Windows renames by its handle.
@@ -793,12 +789,7 @@ pub(super) fn read_to_end(mut file: File) -> io::Result<Vec<u8>> {
 }
 
 pub(super) fn secure_dir(dir: &File, owner: Option<(u32, u32)>, mode: Option<u32>) -> io::Result<()> {
-    if owner.is_none() && mode.is_none() {
-        return Ok(());
-    }
-    // The owner first: a folder's owner can write a new list.
     chown_best_effort(dir, owner);
-    access_list::clear(dir)?;
     match mode {
         Some(mode) => dir.set_permissions(std::fs::Permissions::from_mode(mode)),
         None => Ok(()),

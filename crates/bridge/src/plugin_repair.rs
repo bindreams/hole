@@ -7,7 +7,7 @@
 //! Every step converges: each file lands by temp and rename and the stamp is stored last, so a crash mid-repair
 //! leaves a folder the next start finishes.
 
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use util::versioned_file::WhyUnreadable;
@@ -26,24 +26,46 @@ pub mod apply;
 /// Where the plugin folder is and who owns it. A parameter so a test runs in a temp dir as the test user.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginDirLayout {
-    pub dir: PathBuf,
-    /// The highest folder above `dir` that is checked, with every folder between the two. They belong to the system.
-    pub checked_from: PathBuf,
-    /// The `(uid, gid)` the folder and its files belong to: root's in production.
-    pub owner: (u32, u32),
+    dir: PathBuf,
+    checked_from: PathBuf,
+    owner: (u32, u32),
 }
 
 impl PluginDirLayout {
-    /// A layout at `dir`, a folder the test made, owned by whoever owns it. No folder above it is checked.
-    #[cfg(all(test, unix))]
-    pub(crate) fn owned_by_this_process(dir: &std::path::Path) -> Self {
-        use std::os::unix::fs::MetadataExt;
-        let meta = std::fs::metadata(dir).expect("the test's folder exists");
-        Self {
-            dir: dir.to_path_buf(),
-            checked_from: dir.to_path_buf(),
-            owner: (meta.uid(), meta.gid()),
+    /// The plugin folder `dir`, which with its files belongs to `owner`, a `(uid, gid)`: root's in production.
+    /// `checked_from` is the highest folder above it that is checked, with every folder between the two; they belong to
+    /// the system. `None` unless `checked_from` is above `dir`.
+    pub fn new(dir: PathBuf, checked_from: PathBuf, owner: (u32, u32)) -> Option<Self> {
+        let mut below = dir.strip_prefix(&checked_from).ok()?.components().peekable();
+        below.peek()?;
+        if !below.all(|part| matches!(part, Component::Normal(_))) {
+            return None;
         }
+        Some(Self {
+            dir,
+            checked_from,
+            owner,
+        })
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    pub fn checked_from(&self) -> &Path {
+        &self.checked_from
+    }
+
+    pub fn owner(&self) -> (u32, u32) {
+        self.owner
+    }
+
+    /// A layout at `name` in `above`, a folder the test made and the only one checked, owned by whoever owns `above`.
+    #[cfg(all(test, unix))]
+    pub(crate) fn owned_by_this_process(above: &Path, name: &str) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(above).expect("the test's folder exists");
+        Self::new(above.join(name), above.to_path_buf(), (meta.uid(), meta.gid())).expect("a name in a folder")
     }
 }
 
@@ -313,8 +335,7 @@ impl RepairOutcome {
         }
     }
 
-    /// Logs the outcome at its level. The one path it names is a folder above, a fixed system path as the plugin
-    /// folder is.
+    /// Logs the outcome at its level. The only path named is a folder above, which is a fixed system path.
     pub fn log(&self) {
         match self {
             RepairOutcome::Converged => tracing::debug!("plugin folder already holds the bundled plugins"),

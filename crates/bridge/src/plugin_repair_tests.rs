@@ -408,3 +408,23 @@ fn a_preparation_logs_the_folders_outcome_and_the_runtime_folders_failure_both()
         }
     }
 }
+
+// Layout ==============================================================================================================
+
+#[skuld::test]
+fn a_layout_is_checked_from_a_folder_above_its_own_or_is_none() {
+    let layout = |dir: &str, from: &str| PluginDirLayout::new(PathBuf::from(dir), PathBuf::from(from), (0, 0));
+    for above in ["/Library/Application Support", "/Library", "/"] {
+        let made = layout("/Library/Application Support/Hole", above).expect(above);
+        assert_eq!(made.checked_from(), Path::new(above));
+    }
+    for (from, what) in [
+        ("/Library/Application Support/Hole", "itself"),
+        ("/Library/Application Support/Hole/deeper", "below it"),
+        ("/Library/App", "a part of a name"),
+        ("/var", "elsewhere"),
+    ] {
+        assert_eq!(layout("/Library/Application Support/Hole", from), None, "{what}");
+    }
+    assert_eq!(layout("/Library/../var/Hole", "/Library"), None, "back up again");
+}

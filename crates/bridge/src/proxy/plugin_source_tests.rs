@@ -54,16 +54,9 @@ fn plugin_folder(stamp: Option<&str>) -> PluginFolder {
     folder
 }
 
-/// A layout at `dir`, owned by whoever owns it: the test's own folder.
 fn layout_of(dir: &Path) -> PluginDirLayout {
-    #[cfg(unix)]
-    return PluginDirLayout::owned_by_this_process(dir);
-    #[cfg(not(unix))]
-    PluginDirLayout {
-        dir: dir.to_path_buf(),
-        checked_from: dir.to_path_buf(),
-        owner: (0, 0),
-    }
+    let above = dir.parent().expect("the test's folder is in one");
+    PluginDirLayout::new(dir.to_path_buf(), above.to_path_buf(), (0, 0)).expect("a folder in another")
 }
 
 /// A managed source whose repair has made the folder hold what `hole` carries.

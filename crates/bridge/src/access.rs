@@ -4,9 +4,9 @@ use std::fs::File;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 
-use crate::unsafe_folders::FolderAccess;
+use util::dir::access_list;
 
-mod access_list;
+use crate::unsafe_folders::FolderAccess;
 
 /// Who may change `file`, a file or folder; root and `owner` (a uid) are not "others". A list that cannot be read is
 /// part of the answer, not a failure: the owner and the mode are read all the same.

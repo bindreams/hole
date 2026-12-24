@@ -342,55 +342,62 @@ mod access_lists {
         unsafe { (libc::geteuid(), libc::getegid()) }
     }
 
+    /// Runs `f` while no change to `folder` goes through: one that is tried shows as an error.
+    fn while_unchangeable<T>(folder: &Path, f: impl FnOnce() -> T) -> T {
+        run("/usr/bin/chflags", &["uchg".as_ref(), folder.as_os_str()]);
+        let done = f();
+        run("/usr/bin/chflags", &["nouchg".as_ref(), folder.as_os_str()]);
+        done
+    }
+
+    /// The folder may be one a person named, with entries they put there.
     #[skuld::test]
-    fn secure_with_an_owner_or_a_mode_takes_every_entry_off_the_directory_and_no_file() {
+    fn secure_leaves_the_list() {
         for (owner, mode) in [(Some(me()), Some(0o700)), (Some(me()), None), (None, Some(0o700))] {
             let tmp = tempfile::tempdir().unwrap();
-            for entry in [
-                "everyone allow add_file,file_inherit",
-                "everyone allow add_file,file_inherit,only_inherit",
-                "everyone deny writeextattr",
-            ] {
-                add_to_access_list(tmp.path(), entry);
-            }
-            let file = tmp.path().join("file");
-            std::fs::write(&file, b"x").unwrap();
-            let inherited = access_list_of(&file);
-            assert!(!inherited.is_empty(), "nothing was inherited");
+            add_to_access_list(tmp.path(), "everyone allow add_file");
+            let before = access_list_of(tmp.path());
 
             Dir::open(tmp.path(), false, None).unwrap().secure(owner, mode).unwrap();
 
-            let left = access_list_of(tmp.path());
-            assert!(left.is_empty(), "{owner:?} {mode:?}: {left:?}");
-            assert_eq!(access_list_of(&file), inherited, "{owner:?} {mode:?}");
+            assert_eq!(access_list_of(tmp.path()), before, "{owner:?} {mode:?}");
         }
     }
 
     #[skuld::test]
-    fn secure_with_neither_an_owner_nor_a_mode_leaves_the_list() {
+    fn clearing_the_list_takes_every_entry_off_the_directory_and_none_off_a_file_in_it() {
         let tmp = tempfile::tempdir().unwrap();
-        add_to_access_list(tmp.path(), "everyone allow add_file");
-        let before = access_list_of(tmp.path());
+        for entry in [
+            "everyone allow add_file,file_inherit",
+            "everyone allow add_file,file_inherit,only_inherit",
+            "everyone deny writeextattr",
+        ] {
+            add_to_access_list(tmp.path(), entry);
+        }
+        let file = tmp.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        let inherited = access_list_of(&file);
+        assert!(!inherited.is_empty(), "nothing was inherited");
 
-        Dir::open(tmp.path(), false, None).unwrap().secure(None, None).unwrap();
+        Dir::open(tmp.path(), false, None).unwrap().clear_access_list().unwrap();
 
-        assert_eq!(access_list_of(tmp.path()), before);
+        assert!(
+            access_list_of(tmp.path()).is_empty(),
+            "{:?}",
+            access_list_of(tmp.path())
+        );
+        assert_eq!(access_list_of(&file), inherited);
     }
 
-    /// No change to a folder with the `uchg` flag goes through, so one that is tried shows as an error.
     #[skuld::test]
-    fn a_folder_with_no_list_is_handed_over_without_a_change_to_it() {
+    fn clearing_the_list_of_a_folder_with_none_changes_nothing() {
         let tmp = tempfile::tempdir().unwrap();
         let folder = tmp.path().join("folder");
         std::fs::create_dir(&folder).unwrap();
         assert!(access_list_of(&folder).is_empty());
         let dir = Dir::open(&folder, false, None).unwrap();
-        run("/usr/bin/chflags", &["uchg".as_ref(), folder.as_os_str()]);
 
-        let secured = dir.secure(Some(me()), None);
-
-        run("/usr/bin/chflags", &["nouchg".as_ref(), folder.as_os_str()]);
-        secured.unwrap();
+        while_unchangeable(&folder, || dir.clear_access_list()).unwrap();
     }
 
     #[skuld::test]
@@ -400,13 +407,46 @@ mod access_lists {
         std::fs::create_dir(&folder).unwrap();
         add_to_access_list(&folder, "everyone allow add_file");
         let dir = Dir::open(&folder, false, None).unwrap();
-        run("/usr/bin/chflags", &["uchg".as_ref(), folder.as_os_str()]);
 
-        let secured = dir.secure(Some(me()), None);
+        let cleared = while_unchangeable(&folder, || dir.clear_access_list());
 
-        run("/usr/bin/chflags", &["nouchg".as_ref(), folder.as_os_str()]);
-        assert_eq!(secured.unwrap_err().raw_os_error(), Some(libc::EPERM));
+        assert_eq!(cleared.unwrap_err().raw_os_error(), Some(libc::EPERM));
         assert!(!access_list_of(&folder).is_empty());
+    }
+
+    #[skuld::test]
+    fn each_directory_of_a_tree_has_no_list_when_it_is_listed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = a_tree(tmp.path());
+        let folders = [tmp.path().join("tree"), tmp.path().join("tree").join("sub")];
+        for folder in &folders {
+            add_to_access_list(folder, "everyone allow add_file,delete_child");
+        }
+        let mut listed = 0;
+
+        remove_tree_with(&root, OsStr::new("tree"), |dir| {
+            // The levels are listed from the top down.
+            assert_eq!(access_list_of(&folders[listed]), Vec::<String>::new());
+            listed += 1;
+            names(dir)
+        })
+        .unwrap();
+
+        assert_eq!(listed, 2);
+        assert!(!folders[0].exists());
+    }
+
+    #[skuld::test]
+    fn a_directory_that_cannot_be_closed_is_the_error_and_the_others_go() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = a_tree(tmp.path());
+        let tree = tmp.path().join("tree");
+
+        let removed = while_unchangeable(&tree.join("sub"), || remove_tree(&root, OsStr::new("tree")));
+
+        assert_eq!(removed.unwrap_err().raw_os_error(), Some(libc::EPERM));
+        assert!(tree.join("sub").join("b").exists());
+        assert!(!tree.join("a").exists());
     }
 }
 
@@ -418,119 +458,108 @@ fn a_tree(root: &Path) -> File {
     File::open(root).unwrap()
 }
 
-/// The other process here is one that still works in the tree: it acts after a name was listed and before it is entered.
 #[skuld::test]
-fn a_name_another_process_removed_first_does_not_fail_the_removal_of_the_tree() {
-    for gone in ["a", "b", "sub"] {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = a_tree(tmp.path());
-        let tree = tmp.path().join("tree");
-
-        let removed = remove_tree_with(&root, OsStr::new("tree"), |dir, name| {
-            if name == gone {
-                match gone {
-                    "a" => std::fs::remove_file(tree.join("a")).unwrap(),
-                    "b" => std::fs::remove_file(tree.join("sub").join("b")).unwrap(),
-                    _ => std::fs::remove_dir_all(tree.join("sub")).unwrap(),
-                }
-            }
-            enter(dir, name)
-        });
-
-        removed.unwrap_or_else(|e| panic!("{gone}: {e}"));
-        assert!(!tree.exists(), "{gone}");
-    }
-}
-
-#[skuld::test]
-fn what_another_process_adds_to_the_tree_meanwhile_is_removed_too() {
-    for added_in in ["", "sub"] {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = a_tree(tmp.path());
-        let tree = tmp.path().join("tree");
-        let mut added = false;
-
-        let removed = remove_tree_with(&root, OsStr::new("tree"), |dir, name| {
-            if name == "b" && !added {
-                added = true;
-                std::fs::write(tree.join(added_in).join("late"), b"x").unwrap();
-                std::fs::create_dir(tree.join(added_in).join("late folder")).unwrap();
-            }
-            enter(dir, name)
-        });
-
-        assert!(added);
-        removed.unwrap_or_else(|e| panic!("{added_in:?}: {e}"));
-        assert!(!tree.exists(), "{added_in:?}");
-    }
-}
-
-/// The other process swaps the folder once this one has it open.
-#[skuld::test]
-fn what_another_process_puts_at_a_folders_name_meanwhile_is_removed_too() {
-    for (swapped, for_a_folder) in [("tree", true), ("sub", true), ("tree", false), ("sub", false)] {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = a_tree(tmp.path());
-        let tree = tmp.path().join("tree");
-        let at = if swapped == "tree" {
-            tree.clone()
-        } else {
-            tree.join("sub")
-        };
-        let mut done = false;
-
-        let removed = remove_tree_with(&root, OsStr::new("tree"), |dir, name| {
-            let entered = enter(dir, name);
-            if name == swapped && !done {
-                done = true;
-                std::fs::rename(&at, tmp.path().join("moved away")).unwrap();
-                if for_a_folder {
-                    std::fs::create_dir(&at).unwrap();
-                    std::fs::write(at.join("new"), b"x").unwrap();
-                } else {
-                    std::fs::write(&at, b"x").unwrap();
-                }
-            }
-            entered
-        });
-
-        assert!(done);
-        removed.unwrap_or_else(|e| panic!("{swapped}, {for_a_folder}: {e}"));
-        assert!(!tree.exists(), "{swapped}, {for_a_folder}");
-    }
-}
-
-/// The addition comes with the last name of the first listing, so one pass over that listing leaves it.
-#[skuld::test]
-fn a_directory_that_is_emptied_is_empty_even_if_a_name_is_added_with_the_last_one_listed() {
+fn a_directory_others_may_write_is_closed_to_them_before_it_is_listed() {
     let tmp = tempfile::tempdir().unwrap();
-    std::fs::write(tmp.path().join("only"), b"x").unwrap();
-    let root = File::open(tmp.path()).unwrap();
+    let root = a_tree(tmp.path());
+    let tree = tmp.path().join("tree");
+    for folder in [&tree, &tree.join("sub")] {
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o777)).unwrap();
+    }
+    let mut listed = Vec::new();
 
-    let emptied = empty_with(&root, |dir, name| {
-        if name == "only" {
-            std::fs::create_dir(tmp.path().join("late")).unwrap();
-        }
-        enter(dir, name)
-    });
+    remove_tree_with(&root, OsStr::new("tree"), |dir| {
+        let meta = dir.metadata().unwrap();
+        let found = names(dir)?;
+        listed.push((
+            found.contains(&"b".into()),
+            meta.mode() & 0o7777,
+            meta.uid(),
+            meta.gid(),
+        ));
+        Ok(found)
+    })
+    .unwrap();
 
-    emptied.unwrap();
-    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+    // SAFETY: geteuid and getegid take no arguments and cannot fail.
+    let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    assert_eq!(listed, [(false, 0o700, uid, gid), (true, 0o700, uid, gid)]);
+    assert!(!tree.exists());
+}
+
+/// The names go once their directory is listed, as another process of the same account can make them.
+#[skuld::test]
+fn a_name_that_is_gone_by_its_turn_is_no_failure_at_any_depth() {
+    for gone in ["tree/sub/b", "tree/a", "tree/sub", "tree"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = a_tree(tmp.path());
+        let mut removed_by_another = false;
+
+        let removed = remove_tree_with(&root, OsStr::new("tree"), |dir| {
+            let found = names(dir)?;
+            // `tree/sub`, the last to be listed, for what is or holds it; `tree` for the rest.
+            let last = found.contains(&"b".into());
+            if last || gone == "tree/a" {
+                let gone = tmp.path().join(gone);
+                match gone.is_dir() {
+                    true => std::fs::remove_dir_all(gone).unwrap(),
+                    false if gone.exists() => std::fs::remove_file(gone).unwrap(),
+                    false => {}
+                }
+                removed_by_another = true;
+            }
+            Ok(found)
+        });
+
+        assert!(removed_by_another, "{gone}");
+        removed.unwrap_or_else(|e| panic!("{gone}: {e}"));
+        assert!(!tmp.path().join("tree").exists(), "{gone}");
+    }
+}
+
+#[skuld::test]
+fn a_directory_is_listed_once_and_what_is_added_after_that_is_a_failure() {
+    for added_in in ["tree", "tree/sub"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = a_tree(tmp.path());
+        let mut listed = 0;
+
+        let removed = remove_tree_with(&root, OsStr::new("tree"), |dir| {
+            let found = names(dir)?;
+            listed += 1;
+            if found.contains(&"b".into()) {
+                std::fs::write(tmp.path().join(added_in).join("late"), b"x").unwrap();
+            }
+            Ok(found)
+        });
+
+        assert_eq!(
+            removed.unwrap_err().kind(),
+            io::ErrorKind::DirectoryNotEmpty,
+            "{added_in}"
+        );
+        assert_eq!(listed, 2, "{added_in}");
+        assert!(tmp.path().join(added_in).join("late").exists(), "{added_in}");
+        assert!(!tmp.path().join("tree").join("a").exists(), "{added_in}");
+    }
 }
 
 #[skuld::test]
 fn one_name_that_cannot_go_is_the_error_and_the_others_go() {
     let tmp = tempfile::tempdir().unwrap();
-    let root = a_tree(tmp.path());
+    as_unprivileged(tmp.path(), || {
+        let root = a_tree(tmp.path());
+        let sub = tmp.path().join("tree").join("sub");
+        std::fs::create_dir(sub.join("closed")).unwrap();
+        std::fs::set_permissions(sub.join("closed"), std::fs::Permissions::from_mode(0o000)).unwrap();
 
-    let removed = remove_tree_with(&root, OsStr::new("tree"), |dir, name| match name == "b" {
-        true => Err(io::Error::from_raw_os_error(libc::EPERM)),
-        false => enter(dir, name),
+        let removed = remove_tree(&root, OsStr::new("tree"));
+
+        assert_eq!(removed.unwrap_err().raw_os_error(), Some(libc::EACCES));
+        assert!(sub.join("closed").exists());
+        assert!(!sub.join("b").exists());
+        assert!(!tmp.path().join("tree").join("a").exists());
     });
-
-    assert_eq!(removed.unwrap_err().raw_os_error(), Some(libc::EPERM));
-    assert!(tmp.path().join("tree").join("sub").join("b").exists());
-    assert!(!tmp.path().join("tree").join("a").exists());
 }
 
 #[skuld::test]

@@ -49,9 +49,11 @@ on Windows).
    running bridge to set them again and never touches the socket itself.
 1. **Set mode and owner through the open file.** `fchown`, `fchmod` and the Windows ACL go to the handle of a temp file,
    before it is renamed into place (`Dir::write_atomic`, `Dir::stage`). A folder is handed over the same way by
-   `Dir::secure`, which on macOS also takes the folder's access list off. A folder that has none is not written to for
-   it, and a list that is there and cannot be taken off is an error. What is in the folder keeps the entries it
-   inherited.
+   `Dir::secure`. On macOS a folder that must be root's alone also has its access list taken off, by a call of its own
+   (`Dir::clear_access_list`); a folder a person may have named, such as a log folder, keeps the list they gave it.
+1. **Close a folder before listing it for removal.** `Dir::remove_tree` makes each directory of the tree its own account's,
+   with mode 0700 and no access list, and only then lists it, once. The folder the tree is in must already be one others
+   cannot change.
 1. **Never touch a path after a rename.** Once the temp file has its final name the writer does nothing to that name, so a
    name swapped for a hard link or symlink afterwards changes nothing.
 
@@ -93,8 +95,8 @@ hands the final folder over in `Dir::secure`; Windows has no counterpart (`secur
 
 The install puts the helper in `/Library/PrivilegedHelperTools` and the property list in `/Library/LaunchDaemons`, and an
 update stages the next helper beside the first. What root runs is read from there, so both folders, and `/Library` which
-holds them, must be ones only root can change. They are the system's, so Hole never changes their owner, mode or access list: it refuses to write
-(`UnsafeFolders`, {src}`crates/bridge/src/unsafe_folders.rs`) and tells the person what to do.
+holds them, must be ones only root can change. They are the system's, so Hole never changes their owner, mode or access
+list: it refuses to write (`UnsafeFolders`, {src}`crates/bridge/src/unsafe_folders.rs`) and tells the person what to do.
 
 - **The check** is `OwnedFile::open` ({src}`crates/bridge/src/dir_ops.rs`). It looks at `/Library` first, then at the
   folders below it; nothing above `/Library` is checked. Looking at a folder does not fail: whatever is wrong with it is
@@ -110,8 +112,8 @@ holds them, must be ones only root can change. They are the system's, so Hole ne
 - **Nothing is made until every folder looked at has passed.** A missing folder is then made, `/Library` before the
   folders below it, root's at mode 0755, and judged like one that was there. After one with a cause, none is made.
   It is made by `Dir::create_dir` at that mode, so its mode lets no one else change it before it is root's, and the
-  entries it inherits from the folder above are taken off. What has taken its name by then is
-  judged as it is and not changed.
+  entries it inherits from the folder above are taken off. What has taken its name by then is judged as it is and not
+  changed.
 - **Everything wrong in every folder looked at is reported at once**, each cause with its command or with what to do
   (`Cause::explain`). No remedy weakens a folder or deletes what is there.
 - **A reinstall checks the folders and reads the new binary before it stops the installed bridge**

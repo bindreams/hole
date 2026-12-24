@@ -181,16 +181,23 @@ fn make(path: &Path, owner: (u32, u32)) -> Result<Dir, Vec<Cause>> {
             Judged::Missing => {}
         }
     };
-    made.secure(Some(owner), Some(FOLDER_MODE))
+    hand_over(&made, owner, FOLDER_MODE)?;
+    Ok(made)
+}
+
+/// Makes `made`, a folder this process has just made, `owner`'s at `mode` with no access list, and says what still lets
+/// others change it: what a volume makes of a new folder is its own, so it is judged like any other.
+pub(crate) fn hand_over(made: &Dir, owner: (u32, u32), mode: u32) -> Result<(), Vec<Cause>> {
+    // The owner first: a folder's owner can write a new list.
+    made.secure(Some(owner), Some(mode))
+        .and_then(|()| made.clear_access_list())
         .map_err(|e| vec![Cause::NotMade(e.into())])?;
-    // What a volume makes of a new folder is its own: it is judged like any other.
     let causes = access_to(made.file(), owner.0)
         .map_err(|e| vec![Cause::Unreadable(e.into())])?
         .causes(owner.0);
-    if causes.is_empty() {
-        Ok(made)
-    } else {
-        Err(causes)
+    match causes.is_empty() {
+        true => Ok(()),
+        false => Err(causes),
     }
 }
 

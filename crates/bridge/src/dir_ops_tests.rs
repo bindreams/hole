@@ -401,6 +401,26 @@ fn a_folder_that_is_made_keeps_no_entry_its_own_folder_passed_down() {
 }
 
 /// What appears at a missing folder's name between the look and the making reaches [`make`] as a name that is taken.
+/// Only root can give a folder away. Nothing reports that it stayed the test's own but the look at the folder made.
+#[skuld::test]
+fn a_folder_that_could_not_be_given_to_its_owner_is_refused_and_nothing_is_made_in_it() {
+    assert_ne!(me().0, 0, "root can give a folder to anyone");
+    let tmp = tempfile::tempdir().unwrap();
+    let library = tmp.path().join("Library");
+
+    let refusal = refused(OwnedFile::open(
+        [&library.join("PrivilegedHelperTools").join(NAME)],
+        (0, 0),
+    ));
+
+    let expected = UnsafeFolder {
+        path: library.clone(),
+        causes: vec![Cause::Owner { uid: me().0 }],
+    };
+    assert_eq!(refusal, UnsafeFolders(vec![expected]));
+    assert!(names(&library).is_empty(), "{:?}", names(&library));
+}
+
 #[skuld::test]
 fn a_folder_that_has_taken_the_name_is_judged_and_left_as_it_is() {
     for (mode, causes) in [(0o777, Some(vec![Cause::Mode { mode: 0o777 }])), (0o700, None)] {

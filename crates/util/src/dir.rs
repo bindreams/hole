@@ -84,6 +84,8 @@ mod windows;
 #[cfg(windows)]
 use windows as platform;
 
+#[cfg(unix)]
+pub use platform::access_list;
 pub use platform::Caller;
 #[cfg(windows)]
 pub use platform::{is_deleted, nt_status};
@@ -481,20 +483,19 @@ impl Dir {
     }
 
     /// Removes `name` and, if it is a directory, everything below it, each level through its parent's handle. No link
-    /// is followed, at the name or below: a link is removed as itself. `NotFound` if there is none. One entry that
-    /// cannot go does not stop the others; the first failure is returned. What another process removes below the name
-    /// meanwhile is no failure, and what it adds is removed too. Unix only: the one caller is the macOS plugin-folder
-    /// repair and uninstall.
+    /// is followed, at the name or below: a link is removed as itself. A name that is not there, at any depth, is no
+    /// failure. One entry that cannot go does not stop the others; the first failure is returned.
+    ///
+    /// This directory must be one that only root and this process's account can change. Every directory of the tree is
+    /// made one before it is listed (this account's, mode 0700, no access list), whoever could change it until then,
+    /// and one that cannot be is a failure. Each is listed once, so one that another process of the same account adds
+    /// to after that is not empty in the end, and is a failure too.
+    ///
+    /// Unix only: the one caller is the macOS plugin-folder repair and uninstall.
     #[cfg(unix)]
     pub fn remove_tree(&self, name: &OsStr) -> io::Result<()> {
         single_component(name)?;
         platform::remove_tree(&self.file, name)
-    }
-
-    /// Removes everything in this directory as [`Self::remove_tree`] does. On success a listing of it was empty.
-    #[cfg(unix)]
-    pub fn empty(&self) -> io::Result<()> {
-        platform::empty(&self.file)
     }
 
     /// [`Self::open`] with the right to read and rewrite the final directory's ACL through [`Self::file`], which
@@ -512,13 +513,19 @@ impl Dir {
     }
 
     /// Hands the directory itself to `owner` and, if given, sets its mode (unix; `0o700` for a state
-    /// directory). Either one also takes the directory's access list off (macOS), so that the owner and the mode say
-    /// who may change it, and fails if a list that is there cannot be taken off; what is already in the directory keeps the entries it inherited. With neither, nothing
-    /// changes. A failed `fchown` is logged and not returned: an unprivileged run cannot give a
+    /// directory). A failed `fchown` is logged and not returned: an unprivileged run cannot give a
     /// file away and is no worse off for it. Windows has no unix ids or mode: set the ACL on
     /// [`Self::file`].
     pub fn secure(&self, owner: Option<(u32, u32)>, mode: Option<u32>) -> io::Result<()> {
         platform::secure_dir(&self.file, owner, mode)
+    }
+
+    /// Takes the directory's access list off (macOS; no other unix has one). Fails if one that is there cannot be taken
+    /// off. What is in the directory keeps the entries it inherited. The directory's owner can write a new list, so
+    /// [`Self::secure`] goes first.
+    #[cfg(unix)]
+    pub fn clear_access_list(&self) -> io::Result<()> {
+        platform::access_list::clear(&self.file)
     }
 
     /// Writes `bytes` to `name` as a whole or not at all: a same-directory temp file is written,

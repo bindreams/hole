@@ -130,7 +130,7 @@ impl PluginSource {
                 runtime_dir,
                 verdict,
             } => match verdict.standing() {
-                Standing::Vouched => Ok(layout.dir.clone()),
+                Standing::Vouched => Ok(layout.dir().to_path_buf()),
                 Standing::NotPrepared => Err(PluginResolveError::FolderNotPrepared {
                     plugin: plugin.to_string(),
                 }),
@@ -143,7 +143,7 @@ impl PluginSource {
                 }),
                 Standing::StampUnreadable(why) => Err(PluginResolveError::LayoutUnreadable {
                     plugin: plugin.to_string(),
-                    stamp: layout.dir.join(STAMP_FILE_NAME).display().to_string(),
+                    stamp: layout.dir().join(STAMP_FILE_NAME).display().to_string(),
                     why,
                     remedy: "Move the file aside while Hole is stopped, and Hole will rebuild the folder.",
                 }),
