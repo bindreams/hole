@@ -747,7 +747,7 @@ mod service_files {
         let err = files.open_target(&source).err().expect("the folders are refused");
 
         let refusal = util::error::find::<crate::unsafe_folders::UnsafeFolders>(&err).unwrap();
-        let refused: Vec<&Path> = refusal.0.iter().map(|folder| folder.path.as_path()).collect();
+        let refused: Vec<&Path> = refusal.folders.iter().map(|folder| folder.path.as_path()).collect();
         assert_eq!(refused, folders);
         for folder in folders {
             assert_eq!(mode(folder), 0o777, "the folder was changed");

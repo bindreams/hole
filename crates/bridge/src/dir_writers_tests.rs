@@ -2098,7 +2098,7 @@ const BY_NAME_ALLOWED: &[(&str, &str, usize, &str)] = &[
         "crates/bridge/src/cutover/extract.rs",
         "std::fs::set_permissions",
         1,
-        "open owner question: the folder that stages an update payload is the state dir, which only the service owns",
+        "macOS: in the service's state folder, which StagingFolders::new has checked: only root can change a name on the way to it",
     ),
     (
         "crates/bridge/src/ipc.rs",
@@ -2164,19 +2164,19 @@ const BY_NAME_ALLOWED: &[(&str, &str, usize, &str)] = &[
         "crates/bridge/src/cutover/extract.rs",
         "std::fs::File::create",
         1,
-        "open owner question: the macOS update cutover stages and extracts by path in the state dir; on Windows, the install folder: %ProgramFiles%\\hole, which users cannot add names to, or wherever 0.7.1 or earlier installed it",
+        "macOS: the service's state folder, which StagingFolders::new has checked: only root can change a name on the way to it; Windows: the install folder: %ProgramFiles%\\hole, which users cannot add names to, or wherever 0.7.1 or earlier installed it",
     ),
     (
         "crates/bridge/src/cutover/extract.rs",
         "std::fs::create_dir_all",
         1,
-        "open owner question: the macOS update cutover stages and extracts by path in the state dir; on Windows, the install folder: %ProgramFiles%\\hole, which users cannot add names to, or wherever 0.7.1 or earlier installed it",
+        "macOS: the service's state folder, which StagingFolders::new has checked: only root can change a name on the way to it; Windows: the install folder: %ProgramFiles%\\hole, which users cannot add names to, or wherever 0.7.1 or earlier installed it",
     ),
     (
         "crates/bridge/src/cutover/extract.rs",
         "std::fs::remove_dir_all",
         1,
-        "open owner question: the macOS update cutover stages and extracts by path in the state dir; on Windows, the install folder: %ProgramFiles%\\hole, which users cannot add names to, or wherever 0.7.1 or earlier installed it",
+        "macOS: the service's state folder, which StagingFolders::new has checked: only root can change a name on the way to it; Windows: the install folder: %ProgramFiles%\\hole, which users cannot add names to, or wherever 0.7.1 or earlier installed it",
     ),
     (
         "crates/bridge/src/cutover/os/windows.rs",
