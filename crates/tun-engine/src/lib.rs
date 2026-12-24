@@ -72,7 +72,11 @@ pub mod engine;
 pub mod error;
 pub mod gateway;
 pub mod helpers;
+#[cfg(target_os = "windows")]
+mod mib_notification;
 pub mod net;
+#[cfg(target_os = "windows")]
+pub mod net_change;
 pub mod routing;
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
