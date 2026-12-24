@@ -30,6 +30,7 @@ use tun_engine::routing::state as route_state;
 use util::dir::testing::{plant_link, user_dir};
 use util::dir::{Dir, Refusal};
 
+use crate::settings;
 use crate::target::{self, Target};
 use crate::test_support::target_records;
 use util::versioned_file::{CreateOutcome, DefaultPlacement, Obsolete, Role, Schema, StoreError, VersionedState};
@@ -234,6 +235,23 @@ fn create_the_layout_file(dir: &Path, owner: Owner) -> io::Result<()> {
         Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
         _ => migrate_one_file(dir, owner),
     }
+}
+
+/// Adds a rule under a new id, so that every run has something to store.
+fn store_a_setting(dir: &Path, owner: Owner) -> Result<(), settings::ChangeError> {
+    use hole_common::config::{FilterAction, FilterRule, MatchType};
+    use hole_common::settings::{RuleId, SettingsChange};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static RULES: AtomicU64 = AtomicU64::new(0);
+    let rule = FilterRule {
+        address: "example.com".to_owned(),
+        matching: MatchType::Exactly,
+        action: FilterAction::Block,
+    };
+    let id = RuleId(RULES.fetch_add(1, Ordering::Relaxed).to_string());
+    settings::SettingsStore::new(dir, owner)
+        .apply_change(SettingsChange::AddRule { id, rule })
+        .map(drop)
 }
 
 /// Of this host, so `update_marker::read` restores its driver and answers `Present`.
@@ -568,6 +586,14 @@ fn writers() -> Vec<Writer> {
             at_a_planted_name: AtAPlantedName::Replaces,
             runs_here: true,
             run: |dir, owner| target_records::save(dir, &Target::Off, owner).map_err(io::Error::other),
+        },
+        Writer {
+            name: "the settings file, changed",
+            sources: &["crates/bridge/src/settings.rs"],
+            names: &[settings::STATE_FILE_NAME],
+            at_a_planted_name: AtAPlantedName::Replaces,
+            runs_here: true,
+            run: |dir, owner| store_a_setting(dir, owner).map_err(io::Error::other),
         },
         Writer {
             name: "the layout stamp",
@@ -1028,6 +1054,12 @@ fn readings() -> Vec<Reading> {
             reads_it: |dir| target::load_startup_preference(dir).on_startup == StartupBehavior::AlwaysConnect,
         },
         Reading {
+            name: "SettingsStore::settings",
+            file: settings::STATE_FILE_NAME,
+            write_valid: |dir| store_a_setting(dir, None).unwrap(),
+            reads_it: |dir| matches!(&*settings::SettingsStore::new(dir, None).settings(), settings::Settings::Read { settings, .. } if !settings.filters.is_empty()),
+        },
+        Reading {
             name: "layout::migrate, the stamp",
             file: LAYOUT_STAMP_NAME,
             write_valid: |dir| migrate_one_file(dir, None).unwrap(),
@@ -1125,7 +1157,7 @@ fn warnings_for_a_file(file: &str, content: &str, read: fn(&Path)) -> String {
 /// call of it.
 type ParseFailureReader = (&'static str, &'static str, &'static str, fn(&Path));
 
-fn parse_failure_readers() -> [ParseFailureReader; 3] {
+fn parse_failure_readers() -> [ParseFailureReader; 4] {
     use crate::{dns_state, plugin_state};
     [
         ("update_marker::read", MARKER_FILE, r#""version":3,"driver":"#, |dir| {
@@ -1137,6 +1169,14 @@ fn parse_failure_readers() -> [ParseFailureReader; 3] {
             r#""version":1,"adapters":"#,
             |dir| {
                 let _ = dns_state::load(dir);
+            },
+        ),
+        (
+            "SettingsStore::settings",
+            settings::STATE_FILE_NAME,
+            r#""version":1,"revision":"r","settings":"#,
+            |dir| {
+                let _ = settings::SettingsStore::new(dir, None).settings();
             },
         ),
         (
@@ -1267,6 +1307,11 @@ const JSON_PARSE_ALLOWED: &[(&str, &str, &str)] = &[
     (
         "crates/bridge/src/test_support/dist_harness.rs",
         "let parsed: TestServerResponse = serde_json::from_slice(&body)?",
+        "test support: the harness parses the IPC replies of a bridge the test started",
+    ),
+    (
+        "crates/bridge/src/test_support/dist_harness.rs",
+        "let view: SettingsView = serde_json::from_slice(&body)?",
         "test support: the harness parses the IPC replies of a bridge the test started",
     ),
     (

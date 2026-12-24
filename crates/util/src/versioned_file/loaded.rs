@@ -157,10 +157,12 @@ impl<S> Loaded<S> {
 impl<S: VersionedState> Loaded<S> {
     /// Classifies one read of `S`'s file. Logs a `warn!` for each unusual
     /// outcome and a `debug!` for a migrated one or one read as absent: name, versions and cause,
-    /// never a value. `at` says where a read that failed (other than by a
-    /// missing file) failed, or `None` when the name turned out not to be there; it is asked only then, with the error.
+    /// never a value. A failure that is `known` already is a `debug!`. `at` says where a read that failed
+    /// (other than by a missing file) failed, or `None` when the name turned out not to be there; it is asked only then,
+    /// with the error.
     pub(crate) fn from_read(
         read: std::io::Result<Vec<u8>>,
+        known: bool,
         at: impl FnOnce(&std::io::Error) -> Option<UnreadableKind>,
     ) -> Self {
         let file = S::FILE_NAME;
@@ -172,7 +174,11 @@ impl<S: VersionedState> Loaded<S> {
                 return Loaded::Absent;
             }
             Err(e) => {
-                tracing::warn!(file, kind = ?e.kind(), error = &e as &dyn std::error::Error, "state file could not be read");
+                if known {
+                    tracing::debug!(file, kind = ?e.kind(), error = &e as &dyn std::error::Error, "state file still could not be read");
+                } else {
+                    tracing::warn!(file, kind = ?e.kind(), error = &e as &dyn std::error::Error, "state file could not be read");
+                }
                 return match at(&e) {
                     Some(kind) => Loaded::Unreadable {
                         error: Arc::new(e),

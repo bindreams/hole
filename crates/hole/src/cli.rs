@@ -1463,6 +1463,7 @@ fn send_bridge_request_at(
         Ok(BridgeResponse::Metrics { .. }) => 0,
         Ok(BridgeResponse::Diagnostics { .. }) => 0,
         Ok(BridgeResponse::TestServerResult { .. }) => 0,
+        Ok(BridgeResponse::Settings(_)) => 0,
         Ok(BridgeResponse::Error { message }) => {
             cli_log!(error, "bridge error: {message}");
             1
@@ -1498,18 +1499,20 @@ fn send_bridge_request_at(
 /// `impl Dump for BridgeRequest` in `crates/common/src/protocol.rs`, which
 /// groups the same variants as secret-free for the same reason).
 pub(crate) fn arm_request_redaction(request: &hole_common::protocol::BridgeRequest) {
-    use hole_common::logging::redact_arm::arm_server;
+    use hole_common::logging::redact_arm::{arm_server, arm_settings_change};
     use hole_common::protocol::BridgeRequest;
     match request {
         BridgeRequest::Start { config, .. } => arm_server(&config.server),
         BridgeRequest::Reload { config, .. } => arm_server(&config.server),
         BridgeRequest::TestServer { entry, .. } => arm_server(entry),
+        BridgeRequest::ChangeSettings(change) => arm_settings_change(change),
         BridgeRequest::Stop
         | BridgeRequest::Cancel { .. }
         | BridgeRequest::Status
         | BridgeRequest::Metrics
         | BridgeRequest::Diagnostics
         | BridgeRequest::SetLockdown { .. }
+        | BridgeRequest::GetSettings
         | BridgeRequest::Unblock
         | BridgeRequest::RefreshAccess
         | BridgeRequest::ApplyUpdate { .. } => {}

@@ -40,7 +40,8 @@ use std::time::{Duration, Instant};
 pub enum StopPhase {
     /// The Stop (or Shutdown) control has arrived; the main task has not yet
     /// left whatever it was awaiting, shut the IPC server's connection tasks
-    /// down, and probed the update marker. Reported from the control handler.
+    /// down, waited for the settings changes under way, and probed the update
+    /// marker. Reported from the control handler.
     StopRequested,
     /// Wait for the proxy: for the work that has it to end, and for its lock.
     AcquireProxy,

@@ -44,8 +44,10 @@ pub mod service_scm;
 pub mod service_start;
 pub mod service_stop;
 pub(crate) mod session;
+pub mod settings;
 pub(crate) mod shared_proxy;
 pub mod socket;
+pub(crate) mod state_placement;
 pub mod target;
 pub mod unsafe_folders;
 

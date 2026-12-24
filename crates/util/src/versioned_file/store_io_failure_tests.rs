@@ -201,3 +201,36 @@ fn a_decision_remove_moves_an_io_failed_file_aside() {
 fn a_config_remove_moves_an_io_failed_file_aside() {
     remove_moves_aside::<ConfigFile>();
 }
+
+// What the log says ===================================================================================================
+
+/// Its reads fail while the lock holds an error's text, with that text.
+struct FailingRead(std::sync::Mutex<Option<&'static str>>);
+
+impl Fs for FailingRead {
+    fn read(&self, dir: &crate::dir::ReadDir, name: &std::ffi::OsStr) -> io::Result<Vec<u8>> {
+        match *self.0.lock().unwrap() {
+            Some(text) => Err(io::Error::other(text)),
+            None => dir.read_vouched(name),
+        }
+    }
+}
+
+/// A file that is asked for again and again fills no log.
+#[skuld::test]
+fn a_read_that_goes_on_failing_is_warned_of_once() {
+    let fs = Arc::new(FailingRead(std::sync::Mutex::new(None)));
+    let (_dir, file) = unreadable::<DecisionFile>(Arc::clone(&fs) as _);
+    let (subscriber, log) = capture();
+    let _guard = set_default_in_current_thread(subscriber);
+
+    let mut warnings = Vec::new();
+    for failure in [Some("one"), Some("one"), Some("two"), Some("two"), None, Some("two")] {
+        *fs.0.lock().unwrap() = failure;
+        let before = log.snapshot().matches("could not be read").count();
+        file.observe();
+        warnings.push(log.snapshot().matches("could not be read").count() - before);
+    }
+
+    assert_eq!(warnings, [1, 0, 1, 0, 0, 1]);
+}

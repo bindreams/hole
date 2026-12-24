@@ -8,6 +8,7 @@
 use std::net::IpAddr;
 
 use crate::config::ServerEntry;
+use crate::settings::SettingsChange;
 
 // The classifiers live beside `arm_ip` in `util` because `tun-engine`'s
 // crash-recovery path needs them and cannot reach `hole-common`.
@@ -70,6 +71,32 @@ pub fn arm_server(entry: &ServerEntry) {
 pub fn arm_config(config: &crate::config::AppConfig) {
     for entry in &config.servers {
         arm_server(entry);
+    }
+}
+
+/// Arm the address of every server that `change` carries.
+pub fn arm_settings_change(change: &SettingsChange) {
+    match change {
+        SettingsChange::AddServers(entries) => entries.iter().for_each(arm_server),
+        SettingsChange::DeleteServer { .. }
+        | SettingsChange::SelectServer { .. }
+        | SettingsChange::AddRule { .. }
+        | SettingsChange::SetRuleAddress { .. }
+        | SettingsChange::SetRuleMatching { .. }
+        | SettingsChange::SetRuleAction { .. }
+        | SettingsChange::MoveRule { .. }
+        | SettingsChange::DeleteRule { .. }
+        | SettingsChange::SetLocalPort(_)
+        | SettingsChange::SetLocalPortHttp(_)
+        | SettingsChange::SetProxyServerEnabled(_)
+        | SettingsChange::SetProxySocks5(_)
+        | SettingsChange::SetProxyHttp(_)
+        | SettingsChange::SetDnsEnabled(_)
+        | SettingsChange::SetDnsServers(_)
+        | SettingsChange::SetDnsProtocol(_)
+        | SettingsChange::SetDnsAllowInsecureBootstrap(_)
+        | SettingsChange::SetOnStartup(_)
+        | SettingsChange::SetDiagnosticPluginTap(_) => {}
     }
 }
 

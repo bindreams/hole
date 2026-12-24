@@ -5,7 +5,7 @@ use std::fs::File;
 use std::io;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use super::{frame, generation, CannotRead, Chain, ChainError, VersionedState};
 use crate::dir::{Dir, EntryKind, FileId, ReadDir, Staged};
@@ -212,11 +212,15 @@ pub(super) enum Folder {
 }
 
 /// One state file, `S::FILE_NAME` in a directory.
+///
+/// Reads through one value warn of a read that fails once, until a read succeeds or fails in another way.
 pub struct VersionedFile<S: VersionedState> {
     pub(super) folder: Folder,
     path: PathBuf,
     pub(super) key: generation::Key,
     pub(super) fs: Arc<dyn Fs>,
+    /// The text of the failure the last read through this value ended with, if it did.
+    pub(super) last_failure: Mutex<Option<String>>,
     _schema: PhantomData<fn() -> S>,
 }
 
@@ -236,6 +240,7 @@ impl<S: VersionedState> VersionedFile<S> {
             key: generation::Key::Path(path.clone()),
             path,
             fs: Arc::new(StdFs),
+            last_failure: Mutex::default(),
             _schema: PhantomData,
         }
     }
@@ -252,6 +257,7 @@ impl<S: VersionedState> VersionedFile<S> {
             key: generation::Key::InFolder(FileId::of(dir.file())?, S::FILE_NAME),
             path: PathBuf::from(S::FILE_NAME),
             fs: Arc::new(StdFs),
+            last_failure: Mutex::default(),
             _schema: PhantomData,
         })
     }
