@@ -226,6 +226,10 @@ plugin-e2e = { path = "../plugin-e2e" }
 # `certs` only issues a DNS-SAN cert), and the quinn server fixture in
 # reachability_tests needs a self-signed cert. Declared directly to name `rcgen::`.
 rcgen = "0.14"
+# `LocalPool::run_until_stalled`, to show what a relay did not do.
+futures = "0.3"
+# `StreamReader`, for an upstream whose reads fail.
+tokio-util = { version = "0.7", features = ["io"] }
 rand = "0.10"
 # Used by `test_support::net_discovery` for primary IPv4 detection in TUN tests.
 default-net = "0.22"

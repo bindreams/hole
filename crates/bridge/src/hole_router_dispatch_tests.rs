@@ -32,7 +32,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
 use tokio::sync::Semaphore;
 use tun_engine::engine::FlowKey;
-use tun_engine::{IcmpAnswer, IcmpQuery, IcmpRoute, QueryKind, Refusal, Router, TcpFlow, TcpMeta, UdpMeta};
+use tun_engine::{ClientSide, IcmpAnswer, IcmpQuery, IcmpRoute, QueryKind, Refusal, Router, TcpFlow, TcpMeta, UdpMeta};
 
 use crate::drop_sink::recording::{Dropped, RecordingDropSink};
 use crate::drop_sink::{FlowProto, LoggingDropSink};
@@ -208,19 +208,20 @@ fn udp_flow(src: SocketAddr, dst: SocketAddr) -> (UdpMeta, tun_engine::UdpFlow, 
 /// The server's address wherever a test states no other. No flow that must be proxied goes to it.
 const OWN_SERVER: &str = "203.0.113.7";
 
-/// A `TcpFlow` whose client has sent `payload` and closed its side. The driver's receiving end is returned so it
-/// outlives the call.
-async fn tcp_flow(payload: &[u8]) -> (TcpFlow, mpsc::Receiver<Vec<u8>>) {
-    let (flow, to_handler, from_handler) = TcpFlow::new(Arc::new(Semaphore::new(1)));
+/// A `TcpFlow` whose client has sent `payload` and closed its side. The driver's side is returned so it outlives the
+/// call.
+fn tcp_flow(payload: &[u8]) -> (TcpFlow, ClientSide) {
+    let (flow, mut client) = TcpFlow::new(Arc::new(Semaphore::new(1)));
     if !payload.is_empty() {
-        to_handler.send(payload.to_vec()).await.unwrap();
+        client.try_send(payload.to_vec()).unwrap();
     }
-    (flow, from_handler)
+    client.finish_sending();
+    (flow, client)
 }
 
 async fn route_tcp_and_udp(router: &HoleRouter, dst: SocketAddr) {
     let src = v4("10.255.0.2", 51000);
-    let (flow, _from_handler) = tcp_flow(b"").await;
+    let (flow, _client) = tcp_flow(b"");
     router.route_tcp(TcpMeta { src, dst }, flow).await.unwrap();
     let (meta, flow, _peer) = udp_flow(src, dst);
     router.route_udp(meta, flow).await.unwrap();
@@ -253,7 +254,7 @@ async fn a_proxied_tcp_flow_to_the_own_server_reaches_no_endpoint() {
             },
             RuleSet::default(),
         );
-        let (flow, _from_handler) = tcp_flow(b"").await;
+        let (flow, _client) = tcp_flow(b"");
         let meta = TcpMeta {
             src: v4("10.255.0.2", 51000),
             dst,
@@ -414,7 +415,7 @@ async fn the_own_server_record_holds_no_address() {
         v4(OWN_SERVER, 8388),
         rules(&[("server.example", MatchType::Exactly, FilterAction::Proxy)]),
     );
-    let (flow, _from_handler) = tcp_flow(b"GET / HTTP/1.1\r\nHost: server.example\r\n\r\n").await;
+    let (flow, _client) = tcp_flow(b"GET / HTTP/1.1\r\nHost: server.example\r\n\r\n");
     let meta = TcpMeta {
         src: v4("10.255.0.2", 51000),
         dst: v4(OWN_SERVER, 8388),
@@ -685,14 +686,13 @@ async fn a_tcp_rule_block_is_recorded_and_no_slot_is_served() {
         rules(&[("example.com", MatchType::Exactly, FilterAction::Block)]),
     );
 
-    let (flow, to_handler, _from_handler) = TcpFlow::new(Arc::new(Semaphore::new(1)));
-    to_handler
-        .send(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n".to_vec())
-        .await
+    let (flow, mut client) = TcpFlow::new(Arc::new(Semaphore::new(1)));
+    client
+        .try_send(b"GET / HTTP/1.1\r\nHost: example.com\r\n\r\n".to_vec())
         .unwrap();
     // Closing the write half ends the peek at EOF rather than at its
     // deadline: the sniffer has everything the client will ever send.
-    drop(to_handler);
+    client.finish_sending();
 
     w.router.route_tcp(TcpMeta { src, dst }, flow).await.unwrap();
 

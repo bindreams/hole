@@ -83,6 +83,7 @@ async fn open_dispatcher_the_production_way() -> Dispatcher {
         },
         None,
         false,
+        hole_common::plugin::HalfClose::Carried,
         RuleSet::default(),
         None,
         &cancel,

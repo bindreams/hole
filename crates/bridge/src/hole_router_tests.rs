@@ -30,6 +30,7 @@ use crate::endpoint::{InterfaceEndpoint, LocalDnsEndpoint, Socks5Endpoint};
 use crate::filter::rules::RuleSet;
 use crate::test_support::log_capture::VecWriter;
 use hole_common::config::{DnsConfig, DnsProtocol, FilterAction};
+use hole_common::plugin::HalfClose;
 use tun_engine::gateway::BypassUpstream;
 
 fn v4(s: &str, port: u16) -> SocketAddr {
@@ -59,7 +60,12 @@ fn router_with(proxy_udp: bool, bypass_v6: bool) -> HoleRouter {
 }
 
 fn router_with_bypass(proxy_udp: bool, bypass: BypassUpstream) -> HoleRouter {
-    let proxy = Socks5Endpoint::new(v4("127.0.0.1", 1080), Some("test-plugin".into()), proxy_udp);
+    let proxy = Socks5Endpoint::new(
+        v4("127.0.0.1", 1080),
+        Some("test-plugin".into()),
+        proxy_udp,
+        HalfClose::Carried,
+    );
     let pinger = BypassPinger::new(bypass, CancellationToken::new());
     let bypass = InterfaceEndpoint::new(bypass);
     let drops = LoggingDropSink::new();
@@ -81,18 +87,23 @@ fn swap_rules_updates_and_invalid_filters_reads() {
 #[skuld::test]
 fn socks5_endpoint_capabilities_reflect_constructor() {
     let to_ipv6 = v6("2001:db8::1", 443).ip();
-    let with_udp = Socks5Endpoint::new(v4("127.0.0.1", 1080), Some("galoshes".into()), true);
+    let with_udp = Socks5Endpoint::new(v4("127.0.0.1", 1080), Some("galoshes".into()), true, HalfClose::Carried);
     assert!(with_udp.supports_udp());
     assert!(with_udp.supports_dst_family(to_ipv6));
     assert_eq!(with_udp.name(), "socks5(galoshes)");
     assert_eq!(with_udp.plugin_name(), Some("galoshes"));
 
-    let without_udp = Socks5Endpoint::new(v4("127.0.0.1", 1080), Some("v2ray-plugin".into()), false);
+    let without_udp = Socks5Endpoint::new(
+        v4("127.0.0.1", 1080),
+        Some("v2ray-plugin".into()),
+        false,
+        HalfClose::Lost,
+    );
     assert!(!without_udp.supports_udp());
     assert!(without_udp.supports_dst_family(to_ipv6)); // SOCKS5 always supports v6 dst.
     assert_eq!(without_udp.name(), "socks5(v2ray-plugin)");
 
-    let no_plugin = Socks5Endpoint::new(v4("127.0.0.1", 1080), None, true);
+    let no_plugin = Socks5Endpoint::new(v4("127.0.0.1", 1080), None, true, HalfClose::Carried);
     assert_eq!(no_plugin.name(), "socks5");
     assert_eq!(no_plugin.plugin_name(), None);
 }
@@ -186,7 +197,12 @@ fn sample_dns_cfg() -> DnsConfig {
 }
 
 fn router_with_local_dns(proxy_udp: bool, bypass_v6: bool) -> HoleRouter {
-    let proxy = Socks5Endpoint::new(v4("127.0.0.1", 1080), Some("test-plugin".into()), proxy_udp);
+    let proxy = Socks5Endpoint::new(
+        v4("127.0.0.1", 1080),
+        Some("test-plugin".into()),
+        proxy_udp,
+        HalfClose::Carried,
+    );
     let upstream = bypass_upstream(true, bypass_v6);
     let bypass = InterfaceEndpoint::new(upstream);
     let pinger = BypassPinger::new(upstream, CancellationToken::new());

@@ -26,6 +26,24 @@ pub struct PluginDescriptor {
     /// resolver a derived `ech-doh` names. A plugin that does not understand
     /// these keys is left its options untouched.
     pub takes_hole_directives: bool,
+    pub half_close: HalfClose,
+}
+
+/// What passing an app's half close on to the server does to the answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HalfClose {
+    /// The server sees the end, and the answer still comes back.
+    Carried,
+    /// The answer is lost. So it is through `ex-ray`: Mux.Cool's End frame closes both directions, and with `mux=0`
+    /// v2ray ends the connection after 1 s of silence.
+    Lost,
+}
+
+impl HalfClose {
+    /// On the way through `plugin`, or straight to the server without one.
+    pub fn through(plugin: Option<&PluginDescriptor>) -> Self {
+        plugin.map_or(Self::Carried, |plugin| plugin.half_close)
+    }
 }
 
 static KNOWN_PLUGINS: &[PluginDescriptor] = &[
@@ -37,6 +55,7 @@ static KNOWN_PLUGINS: &[PluginDescriptor] = &[
         user_visible: true,
         alloc_protocols: util::port_alloc::Protocols::TCP,
         takes_hole_directives: true,
+        half_close: HalfClose::Lost,
     },
     // Impl detail, hidden from the UI list — `ex-ray` is the binary that
     // `v2ray-plugin` resolves to, exposed here only so a config that names
@@ -47,6 +66,7 @@ static KNOWN_PLUGINS: &[PluginDescriptor] = &[
         user_visible: false,
         alloc_protocols: util::port_alloc::Protocols::TCP,
         takes_hole_directives: true,
+        half_close: HalfClose::Lost,
     },
     PluginDescriptor {
         name: "galoshes",
@@ -54,6 +74,7 @@ static KNOWN_PLUGINS: &[PluginDescriptor] = &[
         user_visible: true,
         alloc_protocols: util::port_alloc::Protocols::TCP.union(util::port_alloc::Protocols::UDP),
         takes_hole_directives: true,
+        half_close: HalfClose::Carried,
     },
 ];
 

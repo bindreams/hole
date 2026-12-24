@@ -104,6 +104,8 @@ impl Dispatcher {
     ///   UDP through the SS tunnel. When `false`, the router's cascade
     ///   drops UDP flows whose rule resolved to `Proxy` instead of
     ///   falling back to the clear-text bypass (privacy invariant).
+    /// - `half_close`: what an app's half close does on the way to the server.
+    ///   `Socks5Endpoint` holds back one that would lose the answer.
     /// - `rules`: compiled filter rules.
     /// - `local_dns_endpoint`: optional in-tunnel DNS interceptor. When
     ///   `Some`, the router diverts UDP/53 flows to it. Callers pass
@@ -120,6 +122,7 @@ impl Dispatcher {
         bypass: BypassUpstream,
         plugin_name: Option<String>,
         plugin_supports_udp: bool,
+        half_close: hole_common::plugin::HalfClose,
         rules: RuleSet,
         local_dns_endpoint: Option<LocalDnsEndpoint>,
         cancel: &CancellationToken,
@@ -217,7 +220,7 @@ impl Dispatcher {
 
         // Build the two endpoints, the pinger, the drop sink, and the HoleRouter.
         let proxy_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), local_port);
-        let proxy = Socks5Endpoint::new(proxy_addr, plugin_name, plugin_supports_udp);
+        let proxy = Socks5Endpoint::new(proxy_addr, plugin_name, plugin_supports_udp, half_close);
         // Its socket readers stop with the dispatcher.
         let pinger = BypassPinger::new(bypass, subsystem_cancel.child_token());
         let drops = LoggingDropSink::new();
