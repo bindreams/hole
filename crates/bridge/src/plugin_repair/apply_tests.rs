@@ -580,6 +580,22 @@ fn the_runtime_dir_is_made_0700_for_its_owner_and_made_again_without_error() {
     assert_eq!(fs::metadata(&run).unwrap().uid(), fx.layout.owner().0);
 }
 
+/// galoshes would report it at its own next start, and the folder is made anew before that.
+#[skuld::test]
+fn a_crash_marker_galoshes_left_is_reported_before_the_runtime_dir_is_made_anew() {
+    let fx = Fixture::new();
+    let run = fx.tmp.path().join("run").join("hole");
+    let galoshes = run.join("galoshes");
+    make_runtime_dir(&run, fx.layout.owner()).unwrap();
+    fs::create_dir(&galoshes).unwrap();
+    tombstone::crash::write_marker_for("galoshes", 4242, &galoshes).unwrap();
+
+    let log = logged(|| make_runtime_dir(&run, fx.layout.owner()).unwrap());
+
+    assert!(log.contains("galoshes") && log.contains("4242"), "{log}");
+    assert_eq!(fs::read_dir(&run).unwrap().count(), 0);
+}
+
 #[skuld::test]
 fn a_stamp_others_can_write_is_not_read_and_is_stored_anew() {
     for text in [r#"{"version": 1}"#, r#"{"version": 2}"#, "not json"] {

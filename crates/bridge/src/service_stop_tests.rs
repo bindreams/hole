@@ -92,6 +92,10 @@ fn the_wait_for_the_proxy_allows_for_a_whole_teardown() {
         .map(StopPhase::wait_hint)
         .sum();
     assert!(StopPhase::AcquireProxy.wait_hint() >= teardown, "{teardown:?}");
+    assert!(
+        StopPhase::StopRequested.wait_hint() > EXIT_LIMIT,
+        "a stop can come while the start waits for the plugins of an earlier run"
+    );
 }
 
 #[skuld::test]

@@ -24,6 +24,9 @@ const MODE: u32 = 0o755;
 /// The mode of the runtime folder.
 const RUNTIME_MODE: u32 = 0o700;
 
+/// galoshes's own folder in the runtime folder (`galoshes::embedded::runtime_dir`).
+const GALOSHES_DIR: &str = "galoshes";
+
 /// Makes the folder hold what `plugins` carry, as far as it can, and says how that went.
 pub fn repair(layout: &PluginDirLayout, plugins: &[EmbeddedPlugin]) -> RepairOutcome {
     let carried: Vec<Carried<'_>> = plugins.iter().map(EmbeddedPlugin::carried).collect();
@@ -282,8 +285,9 @@ pub fn remove_folder(dir: &Path, owner: (u32, u32)) -> io::Result<()> {
 }
 
 /// The folder where a plugin that extracts itself puts what it extracts: `owner`'s, mode 0700, with no access list, and
-/// empty, whatever was there: a plugin extracts itself again.
+/// empty, whatever was there: a plugin extracts itself again. A crash marker galoshes left in it is reported first.
 pub fn make_runtime_dir(dir: &Path, owner: (u32, u32)) -> io::Result<()> {
+    tombstone::sweep(&dir.join(GALOSHES_DIR));
     rebuild_folder(dir, owner, RUNTIME_MODE).map(|_| ())
 }
 
