@@ -116,6 +116,10 @@ webpki-roots = { workspace = true }
 # (ring provider) — no second rustls in the tree.
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 
+[target.'cfg(unix)'.dependencies]
+# For `descriptor_limit`: clamps to macOS's `kern.maxfilesperproc`.
+rlimit = "0.12"
+
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = { workspace = true }
 payload-archive = { path = "../payload-archive" }

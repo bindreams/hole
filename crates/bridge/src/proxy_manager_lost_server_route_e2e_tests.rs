@@ -45,19 +45,7 @@ const STOPPED: &str = "proxy stopped";
 /// Caps the bridge at the 256 open files launchd gives it. The hard limit too, so that the bridge cannot raise its own.
 #[cfg(target_os = "macos")]
 fn limit_open_files(command: &mut Command) {
-    use std::os::unix::process::CommandExt;
-
-    let limit = libc::rlimit {
-        rlim_cur: 256,
-        rlim_max: 256,
-    };
-    // SAFETY: between fork and exec the closure makes one async-signal-safe call and allocates nothing.
-    unsafe {
-        command.pre_exec(move || match libc::setrlimit(libc::RLIMIT_NOFILE, &limit) {
-            0 => Ok(()),
-            _ => Err(std::io::Error::last_os_error()),
-        });
-    }
+    crate::test_support::dist_harness::set_open_files_limit(command, 256, 256);
 }
 
 /// Windows has no such limit. A loop there ends at the engine's connection limit.
