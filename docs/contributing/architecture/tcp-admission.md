@@ -131,6 +131,11 @@ So through ex-ray, a destination that answers only after the app has finished se
 A connection the app has closed is kept until the destination ends it or the app's system forgets it: about two minutes on
 Windows, about one minute on macOS.
 
+If Hole ends the connection first, the app gets whatever Hole still had for it and then an ordinary end. If the app has
+sent bytes that Hole could no longer pass on, Hole drops them and resets the connection, as an operating system does when a
+program has closed its socket. The reset waits until the app's system has acknowledged the answer and its end. If the app
+has closed its sending half too, it waits only for the answer.
+
 ## A client that never speaks again
 
 An admitted connection gets a keep-alive and a timeout (`EngineConfig::tcp_keep_alive_interval` and `tcp_peer_timeout`,

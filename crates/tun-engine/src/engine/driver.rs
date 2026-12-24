@@ -45,6 +45,8 @@ struct TcpConn {
     /// Buffered remainder from a partial `smoltcp::send_slice` call.
     /// Drained on the next relay pass before reading new data from the channel.
     pending_send: Vec<u8>,
+    /// Bytes the client sent were dropped because the Router's flow was gone.
+    sent_to_nobody: bool,
 }
 
 /// A Router's answer to an ICMP query, on its way back to the driver.
@@ -295,6 +297,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
                 TcpConn {
                     client,
                     pending_send: Vec::new(),
+                    sent_to_nobody: false,
                 },
             );
 
@@ -339,7 +342,10 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
                     match conn.client.try_send(buf.to_vec()) {
                         Ok(()) => (buf.len(), ()),
                         Err(mpsc::error::TrySendError::Full(_)) => (0, ()),
-                        Err(mpsc::error::TrySendError::Closed(_)) => (0, ()),
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            conn.sent_to_nobody = true;
+                            (buf.len(), ())
+                        }
                     }
                 });
                 match received {
@@ -386,6 +392,11 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
                         }
                     }
                 }
+            }
+
+            // As an operating system answers a client that sends to a closed socket.
+            if conn.sent_to_nobody && client_has_everything(socket) {
+                socket.abort();
             }
         }
     }
@@ -592,6 +603,27 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
         let tx_queue = self.stack.dequeue_tx();
         let replies = std::mem::take(&mut self.pending_tun_writes);
         egress::flush_all(&mut self.tun, tx_queue, replies, &self.cancel).await
+    }
+}
+
+/// Whether the client's system has acknowledged all that the Router's flow left for it, so that a reset destroys nothing on
+/// its way.
+///
+/// The driver closes a socket only once the flow has ended and `pending_send` is empty. In every state past that close, the
+/// socket therefore holds all that is left.
+fn client_has_everything(socket: &tcp::Socket<'_>) -> bool {
+    match socket.state() {
+        // The end is acknowledged, and it comes after every byte.
+        tcp::State::FinWait2 | tcp::State::TimeWait => true,
+        // The client has finished sending too. Its ACK of the end would close the socket with no reset, so only the bytes
+        // are waited for.
+        tcp::State::LastAck => socket.send_queue() == 0,
+        // The end is still to be acknowledged.
+        tcp::State::FinWait1 | tcp::State::Closing => false,
+        // The Router's side has not ended.
+        tcp::State::Established | tcp::State::CloseWait => false,
+        // No connection, or none yet.
+        tcp::State::Closed | tcp::State::Listen | tcp::State::SynSent | tcp::State::SynReceived => false,
     }
 }
 

@@ -56,7 +56,8 @@ pub trait Router: Send + Sync + 'static {
     ///
     /// The flow is an `AsyncRead + AsyncWrite` with an extra
     /// [`TcpFlow::peek`] for sniffing the first bytes (SNI, HTTP Host).
-    /// Dropping the flow closes the connection with a FIN.
+    /// Dropping the flow closes the connection with a FIN, after everything written to it. A client that still sends then
+    /// gets a reset, once its system has acknowledged all of that.
     ///
     /// The flow's reads end once the client has closed its sending half and every byte before that has been read.
     /// The client may still be waiting for the answer, so the flow's writes go on reaching it.

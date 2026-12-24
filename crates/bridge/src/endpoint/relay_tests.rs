@@ -12,12 +12,14 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker};
 
 use futures::executor::LocalPool;
+use futures::stream;
 use futures::task::LocalSpawnExt as _;
 use hole_common::plugin::HalfClose;
 use tokio::io::{join, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::Semaphore;
 use tokio::task::{consume_budget, yield_now};
+use tokio_util::io::StreamReader;
 use tun_engine::ClientSide;
 
 use super::super::test_support::{answer, REQUEST};
@@ -255,6 +257,20 @@ fn after_a_failed_upload_the_app_is_heard_until_it_is_gone() {
             relay.app_goes(end, b"");
             relay.assert_failed(io::ErrorKind::BrokenPipe);
         }
+    }
+}
+
+/// The engine then answers what the app still sends.
+#[skuld::test]
+fn a_connection_that_fails_both_ways_ends_at_once_although_the_app_still_sends() {
+    for way in EVERY_WAY {
+        let reset = stream::iter([Err::<&[u8], _>(io::Error::from(io::ErrorKind::ConnectionReset))]);
+        let (requests, server) = tokio::io::duplex(PIPE);
+        let (_, nobody) = tokio::io::duplex(PIPE);
+        drop(server);
+        let mut relay = Relay::over(way, join(StreamReader::new(reset), requests), nobody);
+        relay.app_sends(REQUEST);
+        relay.assert_failed(io::ErrorKind::ConnectionReset);
     }
 }
 
