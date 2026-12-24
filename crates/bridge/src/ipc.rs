@@ -571,7 +571,7 @@ const UPDATE_PANICKED: &str = "the update did not finish";
 /// so the measured probe result needs a crate-local type to cross the wire.
 /// A free function, not a `From` impl: both types are foreign to this crate,
 /// so the orphan rule forbids the trait.
-fn wire_cover_presence(p: tun_engine::routing::CoverPresence) -> hole_common::protocol::CoverPresence {
+pub(crate) fn wire_cover_presence(p: tun_engine::routing::CoverPresence) -> hole_common::protocol::CoverPresence {
     use hole_common::protocol::CoverPresence as Wire;
     use tun_engine::routing::CoverPresence as Probed;
     match p {

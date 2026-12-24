@@ -235,11 +235,25 @@ pub enum Leftover {
     Session,
     /// A record of installed routes is still there.
     Routes,
-    /// The release of the block could not be confirmed.
+    /// A block is still in force.
     Cover,
+    /// The block could not be lifted for certain, and whether one is in force could not be found out.
+    CoverUnknown,
 }
 
 impl Leftover {
+    /// What a failed release left, from the presence measured after it. `None`: the network is open. Only `Live` says
+    /// that a block is there: `Recorded` is Hole's own record, which the operating system did not confirm.
+    pub fn after_failed_release(presence: CoverPresence) -> Option<Leftover> {
+        match presence {
+            CoverPresence::Live => Some(Leftover::Cover),
+            CoverPresence::Recorded => Some(Leftover::CoverUnknown),
+            CoverPresence::Indeterminate => Some(Leftover::CoverUnknown),
+            CoverPresence::Unreachable => Some(Leftover::CoverUnknown),
+            CoverPresence::Absent => None,
+        }
+    }
+
     /// The sentence that tells the user, for the `message` of an [`ErrorResponse`].
     pub fn message(self) -> &'static str {
         match self {
@@ -247,6 +261,10 @@ impl Leftover {
             Leftover::Session => "The connection may still be running.",
             Leftover::Routes => "Some network settings could not be put back. Restart the computer to reset them.",
             Leftover::Cover => "The network is still blocked. Choose Unblock Network.",
+            Leftover::CoverUnknown => {
+                "Hole could not check whether the network is still blocked. If you have no internet, choose Unblock \
+                 Network."
+            }
         }
     }
 }

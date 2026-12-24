@@ -353,16 +353,14 @@ fn an_externally_released_cover_is_not_silently_reused() {
 
 #[skuld::test]
 fn unblock_clears_the_adopted_cover_claim() {
-    // The claim is NOT a latch. Once `release_all_covers` confirms, the host is
-    // open — continuing to report armed would leave the tray offering an escape
-    // from a cover that is already gone, over a host that is already open.
+    // The user turned Lockdown off, so the cover found at start no longer speaks for it.
     rt().block_on(async {
         let dir = tempfile::tempdir().unwrap();
         let routing = MockRouting::new(dir.path().to_path_buf());
         let st = routing.state();
         *st.cover_presence.lock().unwrap() = CoverPresence::Live;
         let mut pm = ProxyManager::new(MockProxy::new(), routing);
-        pm.set_standing_cover_adopted(true);
+        pm.set_lockdown_adopted(true);
         assert!(pm.lockdown_enabled());
 
         pm.turn_lockdown_off()
@@ -384,7 +382,7 @@ fn a_failed_release_keeps_the_adopted_cover_claim() {
         st.fail_release.store(true, Ordering::SeqCst);
         *st.cover_presence.lock().unwrap() = CoverPresence::Live;
         let mut pm = ProxyManager::new(MockProxy::new(), routing);
-        pm.set_standing_cover_adopted(true);
+        pm.set_lockdown_adopted(true);
 
         pm.turn_lockdown_off().expect_err("a failed release must be reported");
         assert_eq!(
@@ -408,7 +406,7 @@ fn unblock_during_a_session_disarms_a_promoted_adopted_switch() {
         let routing = MockRouting::new(dir.path().to_path_buf());
         let st = routing.state();
         let mut pm = ProxyManager::new(MockProxy::new(), routing);
-        pm.set_standing_cover_adopted(true);
+        pm.set_lockdown_adopted(true);
         pm.start(&test_config()).await.unwrap();
         assert_eq!(
             lockdown_state::load_intent(dir.path()),

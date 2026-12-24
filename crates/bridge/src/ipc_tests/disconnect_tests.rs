@@ -12,6 +12,8 @@ const NOT_SAVED: &str = "Hole could not save that you disconnected. It may conne
 const SESSION_LEFT: &str = "The connection may still be running.";
 const ROUTES_LEFT: &str = "Some network settings could not be put back. Restart the computer to reset them.";
 const STILL_BLOCKED: &str = "The network is still blocked. Choose Unblock Network.";
+const BLOCK_UNKNOWN: &str = "Hole could not check whether the network is still blocked. If you have no internet, \
+     choose Unblock Network.";
 
 /// A bridge over the manager's own mocks, whose block a release takes down.
 struct Bridge {
@@ -173,12 +175,12 @@ async fn a_disconnect_keeps_the_lockdown_setting() {
     assert_eq!(target::load_startup_preference(bridge.dir.path()), before);
 }
 
-/// The setting has no record, so the claim of the adopted block alone makes Lockdown read as on.
+/// The setting has no record: only the block found at the start says that Lockdown is on.
 #[skuld::test]
-async fn a_disconnect_gives_up_an_adopted_block_only_once_it_is_lifted() {
+async fn a_disconnect_that_lifts_an_adopted_block_leaves_lockdown_on() {
     let mut bridge = Bridge::new();
     *bridge.routing.cover_presence.lock().unwrap() = CoverPresence::Live;
-    bridge.manager.set_standing_cover_adopted(true);
+    bridge.manager.set_lockdown_adopted(true);
     bridge.routing.fail_release.store(true, Ordering::SeqCst);
     let bridge = bridge.serve();
 
@@ -189,7 +191,51 @@ async fn a_disconnect_gives_up_an_adopted_block_only_once_it_is_lifted() {
     bridge.routing.fail_release.store(false, Ordering::SeqCst);
     assert_eq!(bridge.disconnect().await, None);
     let status = bridge.status().await;
-    assert!(!status.lockdown_enabled && !status.cover_presence.is_present());
+    assert!(status.lockdown_enabled && !status.cover_presence.is_present());
+}
+
+/// The block was found at the start, the setting cannot be read, and the reconnect fails.
+#[skuld::test]
+async fn a_connect_after_a_disconnect_blocks_again_while_the_lockdown_setting_cannot_be_read() {
+    let mut bridge = Bridge::new();
+    std::fs::write(bridge.dir.path().join(lockdown_state::STATE_FILE_NAME), b"{corrupt").unwrap();
+    *bridge.routing.cover_presence.lock().unwrap() = CoverPresence::Live;
+    bridge.manager.set_lockdown_adopted(true);
+    bridge.routing.fail_install.store(true, Ordering::SeqCst);
+    let bridge = bridge.serve();
+    let connect = || send(&bridge.router, request("POST", ROUTE_START, Some(&test_config())));
+    assert_eq!(connect().await.unwrap().status(), 500);
+
+    assert_eq!(bridge.disconnect().await, None);
+    let status = bridge.status().await;
+    assert!(status.lockdown_enabled && !status.cover_presence.is_present());
+
+    bridge.routing.fail_install.store(false, Ordering::SeqCst);
+    assert_eq!(connect().await.unwrap().status(), 200);
+    assert!(bridge.status().await.cover_presence.is_present());
+}
+
+/// The release answers an error, which it may do over an open network.
+#[skuld::test]
+async fn a_disconnect_whose_release_fails_says_what_was_measured_after_it() {
+    let cases = [
+        (CoverPresence::Live, Some(STILL_BLOCKED)),
+        (CoverPresence::Recorded, Some(BLOCK_UNKNOWN)),
+        (CoverPresence::Indeterminate, Some(BLOCK_UNKNOWN)),
+        (CoverPresence::Unreachable, Some(BLOCK_UNKNOWN)),
+        (CoverPresence::Absent, None),
+    ];
+    let mut wrong = Vec::new();
+    for (presence, expected) in cases {
+        let bridge = Bridge::new().serve();
+        *bridge.routing.cover_presence.lock().unwrap() = presence;
+        bridge.routing.fail_release.store(true, Ordering::SeqCst);
+        let said = bridge.disconnect().await;
+        if said.as_deref() != expected {
+            wrong.push(format!("{presence:?}: expected {expected:?}, got {said:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 #[skuld::test]
@@ -243,6 +289,10 @@ async fn a_disconnect_names_everything_it_could_not_undo() {
     bridge.target_cannot_be_saved();
     bridge.proxy.fail_stop.store(true, Ordering::SeqCst);
     bridge.routing.fail_release.store(true, Ordering::SeqCst);
+    bridge
+        .routing
+        .fail_lockdown_disengage_on_drop
+        .store(true, Ordering::SeqCst);
     let bridge = bridge.serve();
 
     let expected = format!("{NOT_SAVED} {SESSION_LEFT} {STILL_BLOCKED}");

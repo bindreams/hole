@@ -82,7 +82,7 @@ pub(crate) async fn record_recovery_outcome<P, R, D>(
             // measured presence too, so `lockdown_enabled`/`standing_cover_expected`
             // never assert liveness recovery itself did not confirm.
             let live = recovery.action == CoverRecovery::Adopt && recovery.presence.is_confirmed_live();
-            proxy.lock().await.set_standing_cover_adopted(live);
+            proxy.lock().await.set_lockdown_adopted(live);
         }
         Err(e) => {
             // Actively cleared, not merely left at whatever `proxy` started
@@ -92,7 +92,7 @@ pub(crate) async fn record_recovery_outcome<P, R, D>(
             // the claim false") should not rest on that call-ordering
             // invariant holding forever.
             tracing::warn!(error = &e as &dyn std::error::Error, "recover_routes task panicked");
-            proxy.lock().await.set_standing_cover_adopted(false);
+            proxy.lock().await.set_lockdown_adopted(false);
         }
     }
 }

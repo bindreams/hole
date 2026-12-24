@@ -208,7 +208,7 @@ type InstallHook = Box<dyn FnOnce() + Send>;
 pub(crate) struct MockRoutingState {
     install_calls: AtomicU32,
     pub(crate) teardown_calls: AtomicU32,
-    fail_install: AtomicBool,
+    pub(crate) fail_install: AtomicBool,
     fail_gateway: AtomicBool,
     pub(crate) cover_engage_calls: AtomicU32,
     pub(crate) cover_disengage_calls: AtomicU32,
@@ -7257,7 +7257,7 @@ mod self_test {
 
 // Adopted-cover claim =================================================================================================
 //
-// See `ProxyManager::adopted_standing_cover` for the two facts these split.
+// See `ProxyManager::set_lockdown_adopted`.
 
 #[skuld::test]
 fn lockdown_enabled_reports_armed_when_the_intent_file_is_unreadable() {
@@ -7330,7 +7330,7 @@ fn an_adopted_cover_makes_the_connect_path_expect_a_standing_cover() {
             !pm.standing_cover_expected(),
             "baseline: an empty state dir expects none"
         );
-        pm.set_standing_cover_adopted(true);
+        pm.set_lockdown_adopted(true);
         assert!(pm.standing_cover_expected());
         assert!(pm.lockdown_enabled(), "and the tray reports armed");
 
@@ -7345,13 +7345,13 @@ fn an_adopted_cover_makes_the_connect_path_expect_a_standing_cover() {
 }
 
 #[skuld::test]
-fn a_user_stop_that_dropped_a_standing_cover_clears_only_the_live_half() {
+fn a_user_stop_that_dropped_a_standing_cover_leaves_lockdown_on() {
     rt().block_on(async {
         let dir = tempfile::tempdir().unwrap();
         let routing = MockRouting::new(dir.path().to_path_buf());
         let st = routing.state();
         let mut pm = ProxyManager::new(MockProxy::new(), routing);
-        pm.set_standing_cover_adopted(true);
+        pm.set_lockdown_adopted(true);
         pm.start(&test_config()).await.unwrap();
 
         pm.stop_with(SessionEvent::UserStopped).await.unwrap();
@@ -7366,14 +7366,10 @@ fn a_user_stop_that_dropped_a_standing_cover_clears_only_the_live_half() {
             0,
             "not a guard's drop"
         );
-        assert!(
-            !pm.standing_cover_adopted(),
-            "no cover is live any more, so the claim itself must clear"
-        );
         assert_eq!(
             lockdown_state::load_intent(dir.path()),
             lockdown_state::Intent::On,
-            "but the armed half is durable: only turn_lockdown_off may clear it"
+            "the start recorded it, and only turn_lockdown_off may clear it"
         );
         assert!(pm.lockdown_enabled(), "so the tray still reports the switch armed");
         assert!(pm.standing_cover_expected(), "and the next start re-engages");
@@ -7388,7 +7384,7 @@ fn a_cutover_stop_keeps_the_claim() {
         let dir = tempfile::tempdir().unwrap();
         let routing = MockRouting::new(dir.path().to_path_buf());
         let mut pm = ProxyManager::new(MockProxy::new(), routing);
-        pm.set_standing_cover_adopted(true);
+        pm.set_lockdown_adopted(true);
         pm.start(&test_config()).await.unwrap();
         // `cover_step`'s `Off` arm ignores intent outright, so reaching the
         // `Connected` arm's `Hold` (what a cutover needs) requires the
@@ -7409,10 +7405,7 @@ fn a_cutover_stop_keeps_the_claim() {
             CoverPresence::Live,
             "a cutover disarms rather than releases"
         );
-        assert!(
-            pm.lockdown_enabled(),
-            "the cover still holds the host, so the claim stands"
-        );
+        assert!(pm.lockdown_enabled(), "a cutover is no request to turn Lockdown off");
         assert!(pm.standing_cover_expected());
     });
 }
@@ -7455,7 +7448,7 @@ fn an_adopted_kill_switch_survives_a_stop_and_start() {
         let routing = MockRouting::new(dir.path().to_path_buf());
         let st = routing.state();
         let mut pm = ProxyManager::new(MockProxy::new(), routing);
-        pm.set_standing_cover_adopted(true);
+        pm.set_lockdown_adopted(true);
 
         pm.start(&test_config()).await.unwrap();
         assert_eq!(st.lockdown_engage_calls.load(Ordering::SeqCst), 1);
@@ -7475,6 +7468,35 @@ fn an_adopted_kill_switch_survives_a_stop_and_start() {
     });
 }
 
+/// No connection ran, so nothing recorded what the adopted block said. A Disconnect lifts it and Lockdown stays on.
+#[skuld::test]
+fn a_disconnect_that_lifts_an_adopted_block_keeps_the_kill_switch_on() {
+    rt().block_on(async {
+        for record in [None, Some("{corrupt")] {
+            let dir = tempfile::tempdir().unwrap();
+            if let Some(text) = record {
+                std::fs::write(dir.path().join(lockdown_state::STATE_FILE_NAME), text).unwrap();
+            }
+            let routing = MockRouting::new(dir.path().to_path_buf());
+            let st = routing.state();
+            *st.cover_presence.lock().unwrap() = CoverPresence::Live;
+            let mut pm = ProxyManager::new(MockProxy::new(), routing);
+            pm.set_lockdown_adopted(true);
+
+            pm.disconnect_and_open(|_| {}).await.unwrap();
+            assert_eq!(pm.cover_presence(), CoverPresence::Absent, "{record:?}");
+
+            pm.start(&test_config()).await.unwrap();
+            assert_eq!(
+                (pm.lockdown_enabled(), pm.cover_presence()),
+                (true, CoverPresence::Live),
+                "{record:?}: the next connection blocks"
+            );
+            pm.stop().await.unwrap();
+        }
+    });
+}
+
 #[skuld::test]
 fn a_config_edit_does_not_disarm_an_adopted_kill_switch() {
     // The realistic trigger: `reload`'s slow path is `stop()` then `start()`,
@@ -7485,7 +7507,7 @@ fn a_config_edit_does_not_disarm_an_adopted_kill_switch() {
         let routing = MockRouting::new(dir.path().to_path_buf());
         let st = routing.state();
         let mut pm = ProxyManager::new(MockProxy::new(), routing);
-        pm.set_standing_cover_adopted(true);
+        pm.set_lockdown_adopted(true);
         pm.start(&test_config()).await.unwrap();
 
         let mut edited = test_config();
@@ -7503,7 +7525,7 @@ fn a_config_edit_does_not_disarm_an_adopted_kill_switch() {
 }
 
 #[skuld::test]
-fn an_unexpected_session_death_retires_the_claim_too() {
+fn an_unexpected_session_death_releases_the_cover_after_the_session() {
     // The release is a consequence of the target moving to `Off`, and it must follow the session
     // teardown it covered, not precede it.
     rt().block_on(async {
@@ -7513,7 +7535,7 @@ fn an_unexpected_session_death_retires_the_claim_too() {
         let routing = MockRouting::new(dir.path().to_path_buf());
         let st = routing.state();
         let mut pm = ProxyManager::new(proxy, routing);
-        pm.set_standing_cover_adopted(true);
+        pm.set_lockdown_adopted(true);
         pm.start(&test_config()).await.unwrap();
         target_records::save(
             dir.path(),
@@ -7543,18 +7565,14 @@ fn an_unexpected_session_death_retires_the_claim_too() {
 }
 
 #[skuld::test]
-fn a_user_stop_whose_release_does_not_confirm_keeps_the_claim_and_the_escape() {
-    // An unconditional `set_standing_cover_adopted(false)` right after the guard's silent Drop
-    // would clear the claim even when the OS-level release did not confirm, and the Unblock item
-    // would disappear exactly in the failure case it exists to cover. Asserted against
-    // `CoverPresence`, the measured OS fact, rather than the internal claim: a false "released" is
-    // worse than a stale "still armed".
+fn a_user_stop_whose_release_does_not_confirm_keeps_the_escape() {
+    // The Unblock item follows `CoverPresence`, the measured OS fact.
     rt().block_on(async {
         let dir = tempfile::tempdir().unwrap();
         let routing = MockRouting::new(dir.path().to_path_buf());
         let st = routing.state();
         let mut pm = ProxyManager::new(MockProxy::new(), routing);
-        pm.set_standing_cover_adopted(true);
+        pm.set_lockdown_adopted(true);
         pm.start(&test_config()).await.unwrap();
 
         st.fail_release.store(true, Ordering::SeqCst);
@@ -7571,15 +7589,12 @@ fn a_user_stop_whose_release_does_not_confirm_keeps_the_claim_and_the_escape() {
             tun_engine::routing::CoverPresence::Live,
             "an unconfirmed release must leave the measured cover reading engaged"
         );
-        assert!(
-            pm.lockdown_enabled(),
-            "the escape must stay on the tray when the release did not confirm"
-        );
+        assert!(pm.lockdown_enabled());
     });
 }
 
 #[skuld::test]
-fn a_crashed_session_whose_release_does_not_confirm_keeps_the_claim() {
+fn a_crashed_session_whose_release_does_not_confirm_keeps_the_escape() {
     // Same proof as above, over `check_health`'s teardown of a dead session,
     // asserted against `CoverPresence` for the same reason.
     rt().block_on(async {
@@ -7589,7 +7604,7 @@ fn a_crashed_session_whose_release_does_not_confirm_keeps_the_claim() {
         let routing = MockRouting::new(dir.path().to_path_buf());
         let st = routing.state();
         let mut pm = ProxyManager::new(proxy, routing);
-        pm.set_standing_cover_adopted(true);
+        pm.set_lockdown_adopted(true);
         pm.start(&test_config()).await.unwrap();
 
         st.fail_release.store(true, Ordering::SeqCst);
@@ -7621,7 +7636,7 @@ fn turning_lockdown_off_mid_session_clears_a_stale_adopted_claim() {
         let dir = tempfile::tempdir().unwrap();
         let routing = MockRouting::new(dir.path().to_path_buf());
         let mut pm = ProxyManager::new(MockProxy::new(), routing);
-        pm.set_standing_cover_adopted(true);
+        pm.set_lockdown_adopted(true);
         pm.start(&test_config()).await.unwrap();
 
         pm.turn_lockdown_off().expect("a running session must not error");
@@ -7642,13 +7657,13 @@ fn turning_lockdown_off_mid_session_clears_a_stale_adopted_claim() {
 fn lockdown_reads_honor_an_out_of_process_off_over_a_stale_claim() {
     // `hole bridge unlock` (cutover::unlock_with) writes `enabled: false`
     // straight into the running bridge's bridge-lockdown.json — it never goes
-    // through `turn_lockdown_off`, so `adopted_standing_cover` stays set.
+    // through `turn_lockdown_off`, so `lockdown_adopted` stays set.
     // Simulated here the same way: writing the state file directly, not via
     // any ProxyManager setter.
     let dir = tempfile::tempdir().unwrap();
     let routing = MockRouting::new(dir.path().to_path_buf());
     let mut pm = ProxyManager::new(MockProxy::new(), routing);
-    pm.set_standing_cover_adopted(true);
+    pm.set_lockdown_adopted(true);
 
     lockdown_state::set_enabled(&CoverLock::acquire(dir.path()), false, None).unwrap();
 
@@ -7664,7 +7679,7 @@ fn lockdown_reads_honor_an_out_of_process_off_over_a_stale_claim() {
 
 #[skuld::test]
 fn an_out_of_process_unlock_prevents_the_next_start_from_re_engaging_the_cover() {
-    // Reintroduction proof: with the pre-fix `adopted_standing_cover ||
+    // Reintroduction proof: with the pre-fix `lockdown_adopted ||
     // intent.reads_armed()` fold, this start re-installs the cover the user
     // just escaped via `hole bridge unlock`.
     rt().block_on(async {
@@ -7672,7 +7687,7 @@ fn an_out_of_process_unlock_prevents_the_next_start_from_re_engaging_the_cover()
         let routing = MockRouting::new(dir.path().to_path_buf());
         let st = routing.state();
         let mut pm = ProxyManager::new(MockProxy::new(), routing);
-        pm.set_standing_cover_adopted(true);
+        pm.set_lockdown_adopted(true);
 
         lockdown_state::set_enabled(&CoverLock::acquire(dir.path()), false, None).unwrap();
 

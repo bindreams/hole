@@ -277,7 +277,7 @@ pub fn step_order(cover: CoverStep, tunnel: TunnelStep) -> [Phase; 2] {
 ///
 /// Must run strictly after `route_recovery::recover_and_record` completes —
 /// that call is what measures `CoverPresence` and folds a live-cover finding
-/// into the manager's `adopted_standing_cover` claim, which
+/// into the manager's `lockdown_adopted`, which
 /// `ProxyManager::effective_lockdown_intent` (not a raw `load_intent`) needs
 /// to avoid releasing a cover crash recovery just adopted but that
 /// `bridge-lockdown.json` itself doesn't yet record.
@@ -374,7 +374,7 @@ where
                 };
                 match released {
                     None => tracing::debug!("reconcile_once: the stray standing cover is no longer due for release"),
-                    Some(Ok(())) => pm.set_standing_cover_adopted(false),
+                    Some(Ok(())) => {}
                     Some(Err(error)) => {
                         tracing::warn!(
                             error = &error as &dyn std::error::Error,

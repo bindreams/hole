@@ -69,8 +69,8 @@ target of `Off` and on an `Unset` intent as well (T16 in [Transitions](kill-swit
 
 Adopt keeps the host blocked across the restart, until the reconcile after it decides otherwise, and it deliberately does
 almost nothing itself. It never disengages the cover,
-on either platform. It records the claim *a standing cover is live this run and this process has not released it*
-(`ProxyManager::set_standing_cover_adopted`), and it does that only for a *measured* `Live`, since `Adopt` also covers
+on either platform. It records the claim *Lockdown is on, because its cover was found up at start*
+(`ProxyManager::set_lockdown_adopted`), and it does that only for a *measured* `Live`, since `Adopt` also covers
 `Recorded` and `Indeterminate`, which the operating system did not confirm.
 
 - **The volatile permits are refreshed by the next connect, not by recovery.** The TUN and server permits name the
@@ -87,14 +87,14 @@ on either platform. It records the claim *a standing cover is live this run and 
   `bridge-routes.json`, with `WINDOWS_TUN_ALIAS` as the fallback; macOS has no reclaim. Its permit names the interface,
   and the kernel reuses `utunN` names, so a stale permit can be inherited by another interface of the same name
   ([#1315](https://github.com/bindreams/hole/issues/1315)).
-- **The claim carries two facts in two places.** "A cover is live now" is the in-process claim. "The kill switch is
-  armed" is `bridge-lockdown.json`, which `promote_adopted_claim` writes (over `Unset` only) the moment a start honours the
-  claim with a real `install_lockdown`. Keeping both in the claim once let an ordinary settings change disarm the switch,
-  because its stop-and-start cleared the claim with the cover.
-- **The claim is not a latch.** It is cleared at three sites, each only on a *confirmed* release (`turn_lockdown_off`,
-  a session teardown's `apply_cover_disposition`, and the boot reconcile), and never by a guard's silent `Drop`.
-  `lockdown_enabled` and `standing_cover_expected` read the claim together with the intent, and an explicit recorded `Off`
-  wins over the claim, so an `unlock` run while a bridge is up is not undone by a stale claim.
+- **The claim is about Lockdown, not about a cover.** Whether a cover is up is only ever measured. The claim stands in
+  for `bridge-lockdown.json` while that file has no record or cannot be read, and `promote_adopted_claim` writes the
+  file (over `Unset` only) the moment a start honours the claim with a real `install_lockdown`. The claim ends with the
+  bridge process.
+- **Lifting a cover does not clear the claim.** A Disconnect, a dead session and the boot reconcile release the cover and
+  leave Lockdown on, so the next connect installs it again. Only turning Lockdown off (`turn_lockdown_off`) clears the
+  claim, once its release is confirmed. `lockdown_enabled` and `standing_cover_expected` read the claim together with the
+  intent, and an explicit recorded `Off` wins over the claim, so an `unlock` run while a bridge is up is not undone by it.
 
 `effective_lockdown_intent` is the same fold for the reconcile: a claim turns anything but `Off` into `On`.
 
@@ -164,6 +164,6 @@ the unconditional cover release (`release_all_covers` and the free `release_all`
   corrupt record: the captured rules are lost, and the pf enable refcount stays until reboot. The transient cover has no
   label, so with its record gone `release_all` answers `Ok` over it.
 - **An unreadable `bridge-lockdown.json` has two folds.** `reads_armed` (`On` or `Unreadable`) drives the status reply,
-  which the tray reads for the Lockdown checkbox and label and the CLI's update-consent check reads as "lockdown on". `installs_standing_cover` (`On` only) drives the connect path, so the same record installs nothing at
+  which the tray reads for the Lockdown checkbox and label and the CLI's update-consent check reads as "lockdown on". `installs_standing_cover` (`On` only) drives the connect path, so without a claim the same record installs nothing at
   connect, and the tray can read `Lockdown: On (warning: not engaged)`. The tray's Unblock item does not depend on either:
   it follows the measured presence of a cover.
