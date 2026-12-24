@@ -893,6 +893,7 @@ fn status_when_not_running_returns_false() {
                 lockdown_enabled: false,
                 cover_presence: hole_common::protocol::CoverPresence::Absent,
                 blocked_until_connected: false,
+                settings_revision: hole_common::settings::Revision::absent(),
             }
         );
         drop(client);
@@ -4849,3 +4850,6 @@ fn an_attach_during_exit_is_refused_with_the_process_that_refused() {
 
 #[path = "ipc_tests/ownership_tests.rs"]
 mod ownership_tests;
+
+#[path = "ipc_tests/settings_tests.rs"]
+mod settings_tests;

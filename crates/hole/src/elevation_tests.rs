@@ -332,6 +332,7 @@ fn classify_unexpected_ok_is_success() {
         lockdown_enabled: false,
         cover_presence: CoverPresence::Absent,
         blocked_until_connected: false,
+        settings_revision: hole_common::settings::Revision::absent(),
     });
     assert_eq!(classify_elevated_send(&r), ElevatedOutcome::Success);
 }

@@ -493,6 +493,7 @@ fn status_resp(running: bool) -> BridgeResponse {
         lockdown_enabled: false,
         cover_presence: CoverPresence::Absent,
         blocked_until_connected: false,
+        settings_revision: hole_common::settings::Revision::absent(),
     }
 }
 

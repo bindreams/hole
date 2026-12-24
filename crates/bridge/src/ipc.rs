@@ -12,10 +12,12 @@ use crate::proxy::{Proxy, ProxyError};
 use crate::proxy_manager::{LockdownOffError, ProxyManager, ProxyState};
 use crate::server_test::{run_server_test, TestConfig};
 use crate::service_stop::StopPhase;
+use crate::settings::{self, ChangeError};
 use crate::shared_proxy::{ProxyGuard, SharedProxy};
 use crate::socket::LocalListener;
 use crate::target::{self, SessionEvent, Target};
 use crate::unsafe_folders::UnsafeFolders;
+use axum::extract::rejection::JsonRejection;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
@@ -25,8 +27,10 @@ use hole_common::protocol::{
     DiagnosticsResponse, EmptyResponse, ErrorResponse, Hello, LockdownRequest, MetricsResponse, ProxyConfig, Refused,
     StartError, StatusResponse, TestServerRequest, TestServerResponse, UpdateApplyRequest, VersionResponse,
     ROUTE_ATTACH, ROUTE_CANCEL, ROUTE_DIAGNOSTICS, ROUTE_LOCKDOWN, ROUTE_METRICS, ROUTE_REFRESH_ACCESS, ROUTE_RELOAD,
-    ROUTE_START, ROUTE_STATUS, ROUTE_STOP, ROUTE_TEST_SERVER, ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY, ROUTE_VERSION,
+    ROUTE_SETTINGS, ROUTE_START, ROUTE_STATUS, ROUTE_STOP, ROUTE_TEST_SERVER, ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY,
+    ROUTE_VERSION,
 };
+use hole_common::settings::{Revision, SettingsChange, SettingsView};
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use std::convert::Infallible;
@@ -317,7 +321,7 @@ impl IpcServer {
     /// completes. Then, in this order: close the socket, so that a new client
     /// gets an error and not a wait (its file stays); abort the connection
     /// tasks and wait for them to finish; wait for the work that has the
-    /// proxy ([`DetachedWork::finish_proxy_work`]). On return only an update under way
+    /// proxy and for settings changes ([`DetachedWork::finish_proxy_work`]). On return only an update under way
     /// ([`DetachedWork::end_update`]) still holds this server's state (the
     /// proxy manager among it).
     pub async fn run_until(self, stop: impl std::future::Future<Output = ()>, on_phase: impl FnMut(StopPhase)) {
@@ -454,6 +458,10 @@ fn build_router<P: Proxy + 'static, R: Routing + 'static>(state: Arc<IpcState<P,
         .route(ROUTE_TEST_SERVER, axum::routing::post(handle_test_server::<P, R>))
         .route(ROUTE_VERSION, axum::routing::get(handle_version::<P, R>))
         .route(ROUTE_LOCKDOWN, axum::routing::post(handle_lockdown::<P, R>))
+        .route(
+            ROUTE_SETTINGS,
+            axum::routing::get(handle_get_settings::<P, R>).post(handle_change_settings::<P, R>),
+        )
         .route(ROUTE_UNBLOCK, axum::routing::post(handle_unblock::<P, R>))
         .route(ROUTE_REFRESH_ACCESS, axum::routing::post(handle_refresh_access::<P, R>))
         .route(ROUTE_UPDATE_APPLY, axum::routing::post(handle_update_apply::<P, R>))
@@ -499,6 +507,8 @@ async fn handle_status<P: Proxy + 'static, R: Routing + 'static>(
             // Filled in below, once the lock is released.
             cover_presence: hole_common::protocol::CoverPresence::Absent,
             blocked_until_connected: pm.blocked_until_connected(),
+            // Filled in below, like the presence.
+            settings_revision: Revision::unreadable(),
         }
     });
     let snapshot = answer_of(snapshot).await;
@@ -522,8 +532,19 @@ async fn handle_status<P: Proxy + 'static, R: Routing + 'static>(
             // like `absent`: a probe that did not complete knows nothing.
             CoverPresence::Unreachable
         });
+    let routing = Arc::clone(&state.routing);
+    let settings_revision = tokio::task::spawn_blocking(move || settings::load(routing.state_dir()).revision())
+        .await
+        .unwrap_or_else(|e| {
+            error!(
+                error = &e as &dyn std::error::Error,
+                "the read of the settings panicked"
+            );
+            Revision::unreadable()
+        });
     Json(StatusResponse {
         cover_presence: wire_cover_presence(presence),
+        settings_revision,
         ..snapshot
     })
 }
@@ -565,6 +586,7 @@ const RELOAD_PANICKED: &str = "the reload did not finish";
 const DISCONNECT_PANICKED: &str = "the disconnect did not finish";
 const LOCKDOWN_PANICKED: &str = "the kill-switch change did not finish";
 const UPDATE_PANICKED: &str = "the update did not finish";
+const SETTINGS_CHANGE_PANICKED: &str = "the settings change did not finish";
 
 /// Wire-level mirror of `tun_engine::routing::CoverPresence`, variant for
 /// variant — `crates/hole` and `crates/common` do not depend on `tun-engine`,
@@ -992,6 +1014,53 @@ fn set_lockdown<P: Proxy, R: Routing>(pm: &mut ProxyManager<P, R>, enabled: bool
             error!(error = &e as &dyn std::error::Error, "failed to set lockdown intent");
             Err(KILL_SWITCH_NOT_SAVED)
         }
+    }
+}
+
+/// Answers the settings as the file holds them now.
+async fn handle_get_settings<P: Proxy + 'static, R: Routing + 'static>(
+    State(state): State<Arc<IpcState<P, R>>>,
+) -> Json<SettingsView> {
+    let routing = Arc::clone(&state.routing);
+    let view = tokio::task::spawn_blocking(move || settings::load(routing.state_dir()).view());
+    Json(answer_of(view).await)
+}
+
+/// The 500 body of a settings change that was not stored. The error's chain goes to bridge.log.
+const SETTINGS_NOT_SAVED: &str = "the settings could not be saved";
+
+/// The answer to a settings change whose body is no [`SettingsChange`].
+const SETTINGS_CHANGE_UNPARSABLE: &str = "the settings change could not be read";
+
+/// Applies one change to the settings file and answers what the settings are then. Takes no proxy lock, so it never waits
+/// for a connect, and asks the lifecycle nothing: it starts nothing, so an Exit does not refuse it.
+async fn handle_change_settings<P: Proxy + 'static, R: Routing + 'static>(
+    State(state): State<Arc<IpcState<P, R>>>,
+    change: Result<Json<SettingsChange>, JsonRejection>,
+) -> Result<Json<SettingsView>, (StatusCode, Json<ErrorResponse>)> {
+    let refuse = |status, message: String| Err((status, Json(ErrorResponse { message })));
+    let Json(change) = match change {
+        Ok(change) => change,
+        // Not the rejection's own text: it quotes the request, which can hold a password.
+        Err(rejection) => return refuse(rejection.status(), SETTINGS_CHANGE_UNPARSABLE.to_owned()),
+    };
+    hole_common::logging::redact_arm::arm_settings_change(&change);
+    let routing = Arc::clone(&state.routing);
+    let change = state.detached.spawn_settings_change(move || {
+        let changed = settings::apply_change(routing.state_dir(), routing.owner(), change);
+        // Logged here, since the client may be gone.
+        match &changed {
+            Ok(_) => info!("settings change applied"),
+            Err(ChangeError::Rejected(e)) => info!(error = e as &dyn std::error::Error, "settings change refused"),
+            Err(ChangeError::Store(e)) => error!(error = e as &dyn std::error::Error, "settings change not stored"),
+        }
+        changed
+    });
+    match answer_or(change, SETTINGS_CHANGE_PANICKED).await {
+        Ok(Ok(view)) => Ok(Json(view)),
+        Ok(Err(ChangeError::Rejected(e))) => refuse(StatusCode::BAD_REQUEST, e.to_string()),
+        Ok(Err(ChangeError::Store(_))) => refuse(StatusCode::INTERNAL_SERVER_ERROR, SETTINGS_NOT_SAVED.to_owned()),
+        Err(message) => refuse(StatusCode::INTERNAL_SERVER_ERROR, message),
     }
 }
 

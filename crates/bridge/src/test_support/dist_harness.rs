@@ -34,9 +34,10 @@ use bytes::Bytes;
 use hole_common::protocol::{
     BridgeRequest, BridgeResponse, DiagnosticsResponse, ErrorResponse, LockdownRequest, MetricsResponse,
     StatusResponse, TestServerRequest, TestServerResponse, UpdateApplyRequest, ROUTE_CANCEL, ROUTE_DIAGNOSTICS,
-    ROUTE_LOCKDOWN, ROUTE_METRICS, ROUTE_REFRESH_ACCESS, ROUTE_RELOAD, ROUTE_START, ROUTE_STATUS, ROUTE_STOP,
-    ROUTE_TEST_SERVER, ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY,
+    ROUTE_LOCKDOWN, ROUTE_METRICS, ROUTE_REFRESH_ACCESS, ROUTE_RELOAD, ROUTE_SETTINGS, ROUTE_START, ROUTE_STATUS,
+    ROUTE_STOP, ROUTE_TEST_SERVER, ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY,
 };
+use hole_common::settings::SettingsView;
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
@@ -636,6 +637,7 @@ impl BridgeIpcClient {
                         lockdown_enabled: status.lockdown_enabled,
                         cover_presence: status.cover_presence,
                         blocked_until_connected: status.blocked_until_connected,
+                        settings_revision: status.settings_revision,
                     })
                 } else {
                     parse_bridge_error(resp).await
@@ -742,6 +744,28 @@ impl BridgeIpcClient {
                 let resp = self.http_post(ROUTE_LOCKDOWN, body, &[]).await?;
                 if resp.status().is_success() {
                     Ok(BridgeResponse::Ack)
+                } else {
+                    parse_bridge_error(resp).await
+                }
+            }
+            BridgeRequest::GetSettings => {
+                let resp = self.http_get(ROUTE_SETTINGS).await?;
+                if resp.status().is_success() {
+                    let body = read_body(resp).await?;
+                    let view: SettingsView = serde_json::from_slice(&body)?;
+                    Ok(BridgeResponse::Settings(view))
+                } else {
+                    parse_bridge_error(resp).await
+                }
+            }
+            BridgeRequest::ChangeSettings(change) => {
+                let resp = self
+                    .http_post(ROUTE_SETTINGS, serde_json::to_vec(&change)?, &[])
+                    .await?;
+                if resp.status().is_success() {
+                    let body = read_body(resp).await?;
+                    let view: SettingsView = serde_json::from_slice(&body)?;
+                    Ok(BridgeResponse::Settings(view))
                 } else {
                     parse_bridge_error(resp).await
                 }
