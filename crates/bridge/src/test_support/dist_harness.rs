@@ -22,15 +22,16 @@
 //! - a spawned bridge child process
 //! - a pre-connected HTTP/1.1 client ready to send `BridgeRequest`s
 //!
-//! Drop kills the child and cleans up the temp dirs. Clean shutdown via
-//! `BridgeRequest::Stop` + wait is available via [`DistHarness::shutdown`]
-//! for tests that need to observe post-stop state (e.g. state-file
-//! cleanup).
+//! The child is owned from the moment it is spawned: a failed
+//! [`DistHarness::spawn`] ends it, and so does drop, after a
+//! `BridgeRequest::Stop`. On Windows it also ends when the test process is
+//! killed.
 
 #![allow(clippy::disallowed_methods)] // attended test: bare-name host tools
 
 use crate::socket::LocalStream;
 use bytes::Bytes;
+use cosca::{Child, Command, Stdio};
 use hole_common::protocol::{
     BridgeRequest, BridgeResponse, DiagnosticsResponse, ErrorResponse, LockdownRequest, MetricsResponse,
     StatusResponse, TestServerRequest, TestServerResponse, UpdateApplyRequest, ROUTE_CANCEL, ROUTE_DIAGNOSTICS,
@@ -43,7 +44,6 @@ use hyper_util::rt::TokioIo;
 use std::io::Write;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
@@ -93,23 +93,28 @@ impl From<hyper::Error> for HarnessError {
         HarnessError(e.to_string())
     }
 }
-
-/// Makes `command` start with these limits on open files.
-#[cfg(target_os = "macos")]
-pub(crate) fn set_open_files_limit(command: &mut Command, soft: u64, hard: u64) {
-    use std::os::unix::process::CommandExt;
-
-    let limit = libc::rlimit {
-        rlim_cur: soft,
-        rlim_max: hard,
-    };
-    // SAFETY: between fork and exec the closure makes one async-signal-safe call and allocates nothing.
-    unsafe {
-        command.pre_exec(move || match libc::setrlimit(libc::RLIMIT_NOFILE, &limit) {
-            0 => Ok(()),
-            _ => Err(std::io::Error::last_os_error()),
-        });
+impl From<cosca::error::Error> for HarnessError {
+    fn from(e: cosca::error::Error) -> Self {
+        HarnessError(e.to_string())
     }
+}
+
+/// A command that runs `program`. Its arguments are the caller's to append.
+pub(crate) fn command_for(program: &Path) -> Command {
+    let mut command = Command::new();
+    command.executable(program).arg(program);
+    command
+}
+
+/// [`command_for`], through a shell that runs `ulimit <limit>` and then `exec`s `program`.
+#[cfg(target_os = "macos")]
+pub(crate) fn command_under_ulimit(limit: &str, program: &Path) -> Command {
+    let mut command = command_for(Path::new("/bin/sh"));
+    command
+        .arg("-c")
+        .arg(format!("ulimit {limit} && exec \"$0\" \"$@\""))
+        .arg(program);
+    command
 }
 
 /// A running `hole bridge run` subprocess + a connected IPC client.
@@ -125,18 +130,15 @@ pub(crate) struct DistHarness {
     /// Log directory override for the subprocess. Held to keep it alive
     /// and out of the default log path.
     log_dir: TempDir,
+    /// `Some` until `Drop` ends the bridge by dropping it.
     child: Option<Child>,
-    /// Client is wrapped in `Option` so `Drop` can `take()` it and
-    /// dispatch a final `BridgeRequest::Stop` via a short-lived tokio
-    /// runtime. After `shutdown()` (or the initial construction
-    /// failure path), this is `None`.
-    client: Option<BridgeIpcClient>,
+    client: BridgeIpcClient,
     /// RAII handle keeping this harness's `BridgeChildLogSource`
     /// registered with the workspace panic-dump dispatcher.
     ///
     /// `Option` so the manual `Drop` impl can `take()` it and drop it
-    /// BEFORE the kill/wait shutdown sequence — otherwise a shutdown-time
-    /// panic (Stop send, scoped `block_on`, kill, wait) would re-fire the
+    /// BEFORE the shutdown sequence — otherwise a shutdown-time
+    /// panic (Stop send, scoped `block_on`, kill) would re-fire the
     /// hook with a stale `BridgeChildLogSource` whose subprocess is
     /// mid-death and whose `bridge.log` may be mid-rotation. (Relying on
     /// implicit field-drop order is unsafe: declaration order would drop
@@ -153,13 +155,13 @@ impl DistHarness {
     /// Blocks until the bridge's IPC socket is connectable (or the
     /// spawn-ready budget expires).
     pub(crate) async fn spawn(dist_bin_dir: &Path) -> Result<Self, HarnessError> {
-        Self::spawn_with(dist_bin_dir, |_| {}).await
+        Self::spawn_with(dist_bin_dir, command_for).await
     }
 
-    /// [`Self::spawn`], with `adjust` applied to the bridge's command before it starts.
+    /// [`Self::spawn`], with the bridge's command begun by `command`, which is handed the path of `hole`.
     pub(crate) async fn spawn_with(
         dist_bin_dir: &Path,
-        adjust: impl FnOnce(&mut Command),
+        command: impl FnOnce(&Path) -> Command,
     ) -> Result<Self, HarnessError> {
         // Note: the workspace panic-dump dispatcher is installed pre-main
         // by `hole_test_observability::install` (via the `register!`
@@ -182,7 +184,7 @@ impl DistHarness {
         let log_dir = new_tempdir()?;
         let socket_path = Self::mint_socket_path()?;
 
-        let mut cmd = Command::new(&hole_exe);
+        let mut cmd = command(&hole_exe);
         cmd.arg("bridge")
             .arg("run")
             .arg("--socket-path")
@@ -191,11 +193,6 @@ impl DistHarness {
             .arg(state_dir.path())
             .arg("--log-dir")
             .arg(log_dir.path())
-            .stdin(Stdio::null())
-            // Inherit stdout/stderr so any startup panics or tracing
-            // output reach the test harness's own captured output.
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
             // Force debug logs in the bridge subprocess so e2e diagnostics
             // (proxy startup transitions, in-bridge SOCKS5 self-test) are
             // visible in the test's captured stderr. Deliberately do NOT
@@ -219,15 +216,25 @@ impl DistHarness {
                 "hole_bridge=debug,hole_bridge::diagnostics::etw=info,shadowsocks_service=debug,\
                  tun_engine::engine::driver=debug",
             )
-            .env("HOLE_BRIDGE_SELF_TEST", "1");
-        adjust(&mut cmd);
+            .env("HOLE_BRIDGE_SELF_TEST", "1")
+            .kill_on_drop(true);
+        cmd.stdin(Stdio::null())?;
+        // Inherit stdout/stderr so any startup panics or tracing
+        // output reach the test harness's own captured output.
+        cmd.stdout(Stdio::inherit())?;
+        cmd.stderr(Stdio::inherit())?;
+        // A job: once the spawn returns, the bridge and its plugins end with this process. `Opaque`: the bridge's own
+        // contained spawns still make their own groups, as the installed bridge's do.
+        #[cfg(windows)]
+        cmd.contain().nesting(cosca::containment::Nesting::Opaque);
+        // macOS: not contained, so `kill -9` of the test process may leave the bridge.
 
         // Use the diagnostic wrapper so any `ACCESS_DENIED` / `ETXTBSY`
         // spawn failure (typically Windows Defender scanning the freshly
         // built `hole.exe`) lands a holder list in the log.
-        let mut child = util::retry::retry_if(
+        let child = util::retry::retry_if(
             || cmd.spawn(),
-            util::retry::is_file_contention,
+            |e| matches!(e, cosca::error::Error::Io(io) if util::retry::is_file_contention(io)),
             MAX_SPAWN_ATTEMPTS,
             SPAWN_BACKOFF,
         )
@@ -241,7 +248,7 @@ impl DistHarness {
             err
         })?;
 
-        let child_pid = child.id();
+        let child_pid = child.pid();
         eprintln!(
             "[DistHarness] spawned bridge child_pid={child_pid} socket={} log_dir={}",
             socket_path.display(),
@@ -250,7 +257,8 @@ impl DistHarness {
 
         // Register the live child with the workspace panic-dump
         // dispatcher. The returned guard's `Drop` removes the source on
-        // harness drop.
+        // harness drop. Declared after `child`, so an early return
+        // unregisters it before the bridge is ended.
         let log_source = std::sync::Arc::new(BridgeChildLogSource {
             pid: child_pid,
             socket: socket_path.clone(),
@@ -261,20 +269,9 @@ impl DistHarness {
         // Wait for the socket to become connectable before returning.
         // If the subprocess has already exited, surface that instead of
         // waiting out the whole deadline.
-        if let Err(e) = wait_for_socket_or_exit(&socket_path, &mut child, Duration::from_secs(10)).await {
-            // Unregister BEFORE kill/wait — same ordering as the Drop
-            // impl. If `child.kill()` or `child.wait()` themselves
-            // panic, we don't want the dispatcher dumping a stale
-            // `BridgeChildLogSource` whose subprocess is mid-death.
-            drop(panic_dump_guard);
-            // Try to reap the child so we don't leave a zombie if it's
-            // still limping along.
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(HarnessError(format!(
-                "bridge subprocess never bound {socket_path:?}: {e}"
-            )));
-        }
+        wait_for_socket_or_exit(&socket_path, &child, Duration::from_secs(10))
+            .await
+            .map_err(|e| HarnessError(format!("bridge subprocess never bound {socket_path:?}: {e}")))?;
 
         let client = BridgeIpcClient::connect(&socket_path)
             .await
@@ -285,7 +282,7 @@ impl DistHarness {
             state_dir,
             log_dir,
             child: Some(child),
-            client: Some(client),
+            client,
             _panic_dump_guard: Some(panic_dump_guard),
         })
     }
@@ -297,7 +294,7 @@ impl DistHarness {
 
     /// Whether the bridge process has exited.
     pub(crate) fn has_exited(&mut self) -> bool {
-        let child = self.child.as_mut().expect("the child lives until Drop");
+        let child = self.child.as_ref().expect("the child lives until Drop");
         child
             .try_wait()
             .expect("HARNESS: try_wait on the bridge child")
@@ -329,10 +326,7 @@ impl DistHarness {
 
     /// Send a `BridgeRequest` over IPC and await the response.
     pub(crate) async fn send(&mut self, req: BridgeRequest) -> Result<BridgeResponse, HarnessError> {
-        match self.client.as_mut() {
-            Some(c) => c.send(req).await,
-            None => Err(HarnessError("DistHarness client already consumed by shutdown()".into())),
-        }
+        self.client.send(req).await
     }
 
     /// Mint an ephemeral socket path that fits within OS-specific limits.
@@ -363,88 +357,35 @@ impl DistHarness {
 
 impl Drop for DistHarness {
     fn drop(&mut self) {
-        // Drop order matters for test isolation. In particular, if a
-        // TUN-mode test panics mid-assertion, the subprocess still has
-        // routes installed — killing it with SIGTERM/TerminateProcess
-        // does NOT run `ProxyManager::stop()`, which means the
-        // `RouteGuard::drop` path (which tears down the
-        // `route add 127.0.0.1 via <tun-gw>` bypass) never runs, and
-        // localhost stays globally redirected through TUN for the rest
-        // of the test binary's lifetime.
-        //
-        // So we must send `BridgeRequest::Stop` and wait for the
-        // bridge to actually exit before falling back to kill. Because
-        // `Drop` is synchronous and the test's tokio runtime may
-        // already be torn down at this point, we spin up a tiny
-        // one-shot runtime in a dedicated thread to drive the async
-        // Stop + reconnect.
-        let client = self.client.take();
-        let Some(mut child) = self.child.take() else {
-            // `shutdown()` already consumed or construction failed.
-            return;
-        };
         // Unregister from the panic-dump dispatcher BEFORE the shutdown
-        // sequence below. If `Stop` send / scoped `block_on` / kill / wait
+        // sequence below. If `Stop` send / scoped `block_on` / kill
         // themselves panic, we don't want this harness's stale
         // `BridgeChildLogSource` dumped from the hook — the subprocess may
         // already be dead and the bridge.log mid-rotation.
         drop(self._panic_dump_guard.take());
 
-        if let Some(client) = client {
-            // Move client into a worker thread that drives a short
-            // current-thread runtime. Return the `bool` "did we exit
-            // cleanly?" back so the outer scope knows whether to fall
-            // back to kill.
-            let clean = std::thread::scope(|scope| {
-                let child_ref = &mut child;
-                scope
-                    .spawn(move || -> bool {
-                        let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
-                            return false;
-                        };
-                        rt.block_on(async move {
-                            let mut client = client;
-                            // Bound the Stop send: a WEDGED bridge (a hung
-                            // Start/teardown that never serves Stop) would
-                            // otherwise block this Drop forever — turning a fast
-                            // test failure into an infinite hang (nextest SLOW →
-                            // job timeout), with no panic-dump and no failure()
-                            // artifact. Time-bound, then fall back to kill below.
-                            // Class-2 subprocess failure-bound, not intra-process sync.
-                            match tokio::time::timeout(Duration::from_secs(10), client.send(BridgeRequest::Stop)).await
-                            {
-                                Ok(Ok(_)) => {}
-                                Ok(Err(_)) | Err(_) => return false,
-                            }
-                            drop(client);
+        // `Stop` before the kill: a killed bridge runs no `ProxyManager::stop()`, so a TUN-mode test that
+        // panicked would leave its routes installed. The process serves on after it answers, so the kill follows
+        // at once. `Drop` is synchronous and may run inside the test's runtime, hence a thread with a runtime of
+        // its own.
+        let client = &mut self.client;
+        std::thread::scope(|scope| {
+            let _ = scope
+                .spawn(move || {
+                    let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+                        return;
+                    };
+                    rt.block_on(async {
+                        // A wedged bridge never answers, which would turn a test failure into a hang with no
+                        // panic dump. Class-2 subprocess failure-bound, not intra-process sync.
+                        let _ = tokio::time::timeout(Duration::from_secs(10), client.send(BridgeRequest::Stop)).await;
+                    });
+                })
+                .join();
+        });
 
-                            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-                            loop {
-                                match child_ref.try_wait() {
-                                    Ok(Some(_)) => return true,
-                                    Ok(None) if std::time::Instant::now() >= deadline => return false,
-                                    Ok(None) => tokio::time::sleep(Duration::from_millis(25)).await,
-                                    Err(_) => return false,
-                                }
-                            }
-                        })
-                    })
-                    .join()
-                    .unwrap_or(false)
-            });
-
-            if !clean {
-                // Clean shutdown failed or timed out — force-kill the
-                // subprocess so we don't leave zombies for the next
-                // test run.
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-        } else {
-            // No client (construction failure path). Just kill.
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        // Kills the bridge and waits for its exit (`kill_on_drop`).
+        drop(self.child.take());
 
         // Reap any plugin processes the bridge spawned, through the same
         // identity-checked reap the bridge itself uses.
@@ -568,7 +509,7 @@ impl hole_test_observability::panic_dump::PanicDumpSource for BridgeChildLogSour
 
 /// Poll-connect to the bridge socket until it becomes connectable, the
 /// child process exits unexpectedly, or the deadline expires.
-async fn wait_for_socket_or_exit(path: &Path, child: &mut Child, timeout: Duration) -> Result<(), String> {
+async fn wait_for_socket_or_exit(path: &Path, child: &Child, timeout: Duration) -> Result<(), String> {
     let deadline = Instant::now() + timeout;
     let mut last_err: String = String::new();
     while Instant::now() < deadline {
