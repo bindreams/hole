@@ -44,13 +44,15 @@ const STOPPED: &str = "proxy stopped";
 
 /// Caps the bridge at the 256 open files launchd gives it. The hard limit too, so that the bridge cannot raise its own.
 #[cfg(target_os = "macos")]
-fn limit_open_files(command: &mut Command) {
-    crate::test_support::dist_harness::set_open_files_limit(command, 256, 256);
+fn bridge_command(hole: &Path) -> cosca::Command {
+    crate::test_support::dist_harness::command_under_ulimit("-n 256", hole)
 }
 
 /// Windows has no such limit. A loop there ends at the engine's connection limit.
 #[cfg(target_os = "windows")]
-fn limit_open_files(_command: &mut Command) {}
+fn bridge_command(hole: &Path) -> cosca::Command {
+    crate::test_support::dist_harness::command_for(hole)
+}
 
 /// The arguments that make the OS's `route` delete the host route to `server`.
 #[cfg(target_os = "macos")]
@@ -123,7 +125,7 @@ async fn run_lost_server_route_e2e(dist: &Path) {
         diagnostic_plugin_tap: false,
     };
 
-    let mut harness = DistHarness::spawn_with(dist, limit_open_files)
+    let mut harness = DistHarness::spawn_with(dist, bridge_command)
         .await
         .expect("HARNESS: spawn DistHarness");
     let state_dir = harness.state_dir.path().to_path_buf();

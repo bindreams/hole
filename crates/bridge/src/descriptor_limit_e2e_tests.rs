@@ -9,7 +9,7 @@ use rlimit::Resource;
 
 use crate::test_support::bridge_log::read_once;
 use crate::test_support::dist_fixture::*;
-use crate::test_support::dist_harness::{set_open_files_limit, DistHarness};
+use crate::test_support::dist_harness::{command_under_ulimit, DistHarness};
 use crate::test_support::rt;
 use crate::test_support::skuld_fixtures::*;
 
@@ -29,8 +29,9 @@ async fn run(dist: &Path) {
         hard > LAUNCHD_SOFT_LIMIT,
         "precondition: no room above the soft limit (hard limit {hard})"
     );
-    let mut harness = DistHarness::spawn_with(dist, move |command| {
-        set_open_files_limit(command, LAUNCHD_SOFT_LIMIT, hard)
+    // `-S`: the soft limit alone.
+    let mut harness = DistHarness::spawn_with(dist, |hole| {
+        command_under_ulimit(&format!("-S -n {LAUNCHD_SOFT_LIMIT}"), hole)
     })
     .await
     .expect("HARNESS: spawn DistHarness");

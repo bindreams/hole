@@ -2213,12 +2213,6 @@ const BY_NAME_ALLOWED: &[(&str, &str, usize, &str)] = &[
         "open owner question: install() makes the log and state folders under %ProgramData%\\hole, which users can add names to (the DACL follow-up)",
     ),
     (
-        "crates/bridge/src/test_support/dist_harness.rs",
-        "std::fs::remove_file",
-        1,
-        "test support: removes the socket of a process the test started",
-    ),
-    (
         "crates/bridge/src/test_support/hole_processes.rs",
         "std::fs::copy",
         1,
