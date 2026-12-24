@@ -68,37 +68,65 @@ pub enum HandoffKey {
 impl HandoffKey {
     pub const ALL: [Self; 4] = [Self::RemoteAddr, Self::RemotePort, Self::LocalAddr, Self::LocalPort];
 
-    /// The option's name, what is wrong with it, and what to change in the config file.
-    fn name_harm_and_edit(self) -> (&'static str, &'static str, &'static str) {
-        const HOLES_CHOICE: &str = ". Hole chooses that itself";
-        const REMOVE: &str = "remove the option";
+    /// The option's name as the plugin reads it.
+    pub fn name(self) -> &'static str {
         match self {
-            Self::RemoteAddr => (
-                "remoteAddr",
-                ", which would connect to a different address than the server's",
-                "put that address in the server's address field and remove the option",
-            ),
-            Self::RemotePort => (
-                "remotePort",
-                ", which would connect to a different port than the server's",
-                "put that port in the server's port field and remove the option",
-            ),
-            Self::LocalAddr => ("localAddr", HOLES_CHOICE, REMOVE),
-            Self::LocalPort => ("localPort", HOLES_CHOICE, REMOVE),
+            Self::RemoteAddr => "remoteAddr",
+            Self::RemotePort => "remotePort",
+            Self::LocalAddr => "localAddr",
+            Self::LocalPort => "localPort",
         }
     }
 
-    /// The option's name as the plugin reads it.
-    pub fn name(self) -> &'static str {
-        self.name_harm_and_edit().0
+    /// What the option takes the place of.
+    fn overrides(self) -> &'static str {
+        match self {
+            Self::RemoteAddr => "the server's address",
+            Self::RemotePort => "the server's port",
+            Self::LocalAddr => "the local address Hole chooses",
+            Self::LocalPort => "the local port Hole chooses",
+        }
     }
 
-    fn harm(self) -> &'static str {
-        self.name_harm_and_edit().1
+    /// The field of the server's config that takes a wanted value. None for the local end, which only Hole chooses.
+    fn server_field(self) -> Option<&'static str> {
+        match self {
+            Self::RemoteAddr => Some("address"),
+            Self::RemotePort => Some("port"),
+            Self::LocalAddr => None,
+            Self::LocalPort => None,
+        }
     }
+}
 
-    fn edit(self) -> &'static str {
-        self.name_harm_and_edit().2
+/// The message of [`ProxyError::PluginOptionSetsHandoff`].
+fn handoff_refusal(keys: &[HandoffKey]) -> String {
+    let names: Vec<String> = keys.iter().map(|key| format!("\"{}\"", key.name())).collect();
+    let overridden: Vec<String> = keys.iter().map(|key| key.overrides().to_string()).collect();
+    let (verb, them) = match keys {
+        [_] => ("overrides", "it"),
+        _ => ("override", "them"),
+    };
+    let conditions: String = keys
+        .iter()
+        .filter_map(|key| key.server_field().map(|field| (key.name(), field)))
+        .map(|(name, field)| {
+            format!(" If the {field} in \"{name}\" is the one you want, put it in the server's {field} field.")
+        })
+        .collect();
+    format!(
+        "This server's plugin options contain {}, which {verb} {}. In the config file you imported, remove {them}.\
+         {conditions} Then remove the server from the list and import the file again.",
+        listed(&names),
+        listed(&overridden),
+    )
+}
+
+/// `items` as a sentence lists them: "a", "a and b", "a, b and c".
+fn listed(items: &[String]) -> String {
+    match items.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => items.concat(),
     }
 }
 
@@ -153,18 +181,18 @@ pub enum ProxyError {
     /// `Display` by construction — the wrapped `MalformedOptions` names the
     /// fault class and a segment index, never the segment, which can carry a
     /// per-connection secret.
-    #[error("malformed plugin options: {0}")]
-    MalformedPluginOptions(String),
-    /// Plugin options set an end of the handoff. Refused by presence, whatever the value. The message is written for
-    /// the person whose config it is, and never holds the value. The server has to leave the list before the import, which
+    #[error("malformed plugin options: {plugin}: {source}")]
+    MalformedPluginOptions {
+        plugin: &'static str,
+        #[source]
+        source: garter::MalformedOptions,
+    },
+    /// Plugin options set ends of the handoff: each such key once, in [`HandoffKey::ALL`] order. Refused by presence,
+    /// whatever the value. The message never holds the value. The server has to leave the list before the import, which
     /// skips an entry that matches a listed one by address, port, method and password, whatever its plugin options. The
     /// file comes first: removing the server cannot be undone, and they may no longer have the file.
-    #[error(
-        "This server's plugin options contain \"{}\"{}. In the config file you imported, {}. Then remove the server \
-         from the list and import the file again.",
-        .0.name(), .0.harm(), .0.edit()
-    )]
-    PluginOptionSetsHandoff(HandoffKey),
+    #[error("{}", handoff_refusal(.0))]
+    PluginOptionSetsHandoff(Vec<HandoffKey>),
     /// A plugin reported a typed bind conflict (`StartError::BindConflict`
     /// via sitrep) at its local listener. This is the retryable
     /// class: `proxy_err_to_io_err` synthesizes an `AddrInUse`-kind
@@ -300,7 +328,7 @@ impl From<&ProxyError> for hole_common::protocol::StartError {
             | ProxyError::WintunLoad { .. }
             | ProxyError::Plugin(_)
             | ProxyError::PluginResolve(_)
-            | ProxyError::MalformedPluginOptions(_)
+            | ProxyError::MalformedPluginOptions { .. }
             | ProxyError::PluginOptionSetsHandoff(_)
             | ProxyError::BindRace { .. }
             | ProxyError::TunnelRequiresSocks5

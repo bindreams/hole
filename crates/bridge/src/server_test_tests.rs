@@ -15,6 +15,7 @@
 use super::{run_server_test, TestConfig};
 use crate::dns::bootstrap::BootstrapResolver;
 use crate::proxy::{BridgeExe, PluginResolveError};
+use crate::test_support::doh_stub::UnreachableQuerier;
 use crate::test_support::plugin_install::{fake_install_with_unspawnable_ex_ray, install_with_built_ex_ray};
 use crate::test_support::port_alloc::wait_for_port;
 use crate::test_support::rt;
@@ -111,15 +112,6 @@ fn preflight_only_config() -> TestConfig {
             ..hole_common::config::DnsConfig::default()
         },
         bootstrap: Default::default(),
-    }
-}
-
-/// A DoH bootstrap querier that fails every query at once, so a resolve fails with no network.
-struct UnreachableQuerier;
-#[async_trait::async_trait]
-impl crate::dns::bootstrap::DohQuerier for UnreachableQuerier {
-    async fn query(&self, _s: std::net::IpAddr, _w: &[u8]) -> Result<Vec<u8>, crate::dns::forwarder::UpstreamCause> {
-        Err(crate::dns::forwarder::UpstreamCause::Unreachable)
     }
 }
 
@@ -357,8 +349,7 @@ fn run_test_returns_plugin_start_failed_for_bad_plugin_path() {
     });
 }
 
-/// The test refuses a handoff option as a start does, with the same sentence, before it dials anything: a name that
-/// cannot be resolved and a port that refuses would each be reported instead.
+/// A name that cannot be resolved and a port that refuses would each be reported if the test dialed first.
 #[skuld::test]
 fn run_test_refuses_an_option_that_sets_an_end_of_the_handoff() {
     rt().block_on(async {
@@ -378,9 +369,9 @@ fn run_test_refuses_an_option_that_sets_an_end_of_the_handoff() {
             assert_eq!(
                 run_server_test(&entry, &cfg).await,
                 ServerTestOutcome::PluginStartFailed {
-                    detail: "This server's plugin options contain \"remoteAddr\", which would connect to a different \
-                             address than the server's. In the config file you imported, put that address in the \
-                             server's address field and remove the option. Then remove the server from the list and \
+                    detail: "This server's plugin options contain \"remoteAddr\", which overrides the server's address. \
+                             In the config file you imported, remove it. If the address in \"remoteAddr\" is the one you \
+                             want, put it in the server's address field. Then remove the server from the list and \
                              import the file again."
                         .into()
                 },
@@ -540,14 +531,12 @@ fn maybe_start_plugin_preserves_eih_identity_keys() {
             ))),
             ..fast_test_config(sentinel_a, sentinel_b)
         };
-        let plugin = cfg
-            .plugin_source
-            .resolve("v2ray-plugin")
-            .expect("the built ex-ray resolves");
+        let plugin = crate::proxy::plugin::admit_plugin(&cfg.plugin_source, &entry)
+            .expect("the built ex-ray resolves")
+            .expect("the entry names a plugin");
 
         let _chain = super::maybe_start_plugin(
             Some(&plugin),
-            entry.plugin_opts.as_deref(),
             &mut svr_cfg,
             "127.0.0.1",
             &cfg,
@@ -1045,15 +1034,13 @@ fn a_failed_plugin_chain_start_is_logged() {
         ))),
         ..preflight_only_config()
     };
-    let plugin = cfg
-        .plugin_source
-        .resolve("v2ray-plugin")
-        .expect("the fake install resolves");
+    let plugin = crate::proxy::plugin::admit_plugin(&cfg.plugin_source, &entry)
+        .expect("the fake install resolves")
+        .expect("the entry names a plugin");
     let mut svr_cfg = super::build_server_config(&entry, "127.0.0.1".parse().unwrap()).expect("a plain entry builds");
 
     let (outcome, log) = with_warn_log(super::maybe_start_plugin(
         Some(&plugin),
-        entry.plugin_opts.as_deref(),
         &mut svr_cfg,
         "127.0.0.1",
         &cfg,

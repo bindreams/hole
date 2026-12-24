@@ -6,6 +6,7 @@
 use super::*;
 use crate::proxy::{Proxy, ProxyError, RunningProxy, TrafficTotals};
 use crate::target::Target;
+use crate::test_support::doh_stub::UnreachableQuerier;
 use crate::test_support::plugin_install::{
     empty_install, fake_install_with_unspawnable_ex_ray, install_with_built_ex_ray,
 };
@@ -925,16 +926,6 @@ pub(crate) fn covered_now<P: Proxy, R: Routing, D: Dns>(pm: &ProxyManager<P, R, 
     }
 }
 
-/// A DoH bootstrap querier that fails every query at once, so a resolve fails with no network.
-struct UnreachableQuerier;
-
-#[async_trait::async_trait]
-impl crate::dns::bootstrap::DohQuerier for UnreachableQuerier {
-    async fn query(&self, _s: IpAddr, _w: &[u8]) -> Result<Vec<u8>, crate::dns::forwarder::UpstreamCause> {
-        Err(crate::dns::forwarder::UpstreamCause::Unreachable)
-    }
-}
-
 /// Current-thread, unlike `rt()`: `tokio::time::pause()` panics on a
 /// multi-thread runtime. For tests that drive the DNS self-test gate against
 /// a closed/black-holed real socket, where the gate's own bound is seconds,
@@ -1622,8 +1613,8 @@ fn a_failed_start_releases_routes_before_the_standing_cover() {
     });
 }
 
-// An option naming an end of the handoff refuses the start before anything runs. A resolve would fail on the server's
-// name; a built ex-ray would start and be routed to; an unspawnable one turns a spawn attempt into a plugin error.
+// A resolve would fail on the server's name; a built ex-ray would start and be routed to; an unspawnable one turns a
+// spawn attempt into a plugin error.
 #[skuld::test]
 fn a_start_with_a_handoff_option_is_refused_before_anything_runs() {
     type Install = fn(&Path) -> PathBuf;
@@ -1655,11 +1646,14 @@ fn a_start_with_a_handoff_option_is_refused_before_anything_runs() {
 
                 let result = pm.start(&config).await;
 
+                assert_eq!(
+                    pm.last_error(),
+                    result.as_ref().err().map(ToString::to_string).as_deref(),
+                    "a refused start records its refusal under {tunnel_mode:?} with {label}"
+                );
                 let refused = matches!(
-                    result,
-                    Err(ProxyError::PluginOptionSetsHandoff(
-                        crate::proxy::HandoffKey::RemoteAddr
-                    ))
+                    &result,
+                    Err(ProxyError::PluginOptionSetsHandoff(keys)) if keys == &[crate::proxy::HandoffKey::RemoteAddr]
                 );
                 let proxy_starts = proxy_state.start_calls.load(Ordering::SeqCst);
                 let route_installs = routing_state.install_calls.load(Ordering::SeqCst);
@@ -1682,11 +1676,11 @@ fn a_reload_to_a_refused_plugin_keeps_the_running_session() {
         ("handoff option", "ex-ray", Some("remoteAddr=203.0.113.77"), |e| {
             matches!(
                 e,
-                ProxyError::PluginOptionSetsHandoff(crate::proxy::HandoffKey::RemoteAddr)
+                ProxyError::PluginOptionSetsHandoff(keys) if keys == &[crate::proxy::HandoffKey::RemoteAddr]
             )
         }),
         ("malformed options", "ex-ray", Some(r"path=/a\"), |e| {
-            matches!(e, ProxyError::MalformedPluginOptions(_))
+            matches!(e, ProxyError::MalformedPluginOptions { .. })
         }),
         ("unbundled plugin", "kcptun", None, |e| {
             matches!(e, ProxyError::PluginResolve(_))
@@ -1717,11 +1711,7 @@ fn a_reload_to_a_refused_plugin_keeps_the_running_session() {
                 (0, 0, ProxyState::Running),
                 "(proxy stops, route teardowns, state) after the refused reload: {label}"
             );
-            assert_eq!(pm.last_error(), Some(err.to_string().as_str()), "{label}");
-
-            // The person goes back to the server that runs and changes a filter.
-            pm.reload(&test_config()).await.unwrap();
-            assert_eq!(pm.last_error(), None, "{label}: the refusal outlived the way back");
+            assert_eq!(pm.last_error(), None, "{label}: the running session shows an error");
 
             pm.stop().await.unwrap();
         }
@@ -1767,6 +1757,7 @@ fn a_start_cancelled_at_its_pre_flight_check_reaps_recorded_plugins() {
         cancel.cancel();
         let mut config = test_config();
         config.server.plugin = Some("ex-ray".into());
+        let install = crate::proxy::BridgeExe::At(fake_install_with_unspawnable_ex_ray(dir.path()));
 
         let err = ProxyManager::<MockProxy, MockRouting, crate::test_support::mock_dns::MockDns>::start_inner(
             &MockProxy::new(),
@@ -1777,10 +1768,8 @@ fn a_start_cancelled_at_its_pre_flight_check_reaps_recorded_plugins() {
             None,
             false,
             false,
-            Some(crate::proxy::BundledPlugin::for_test(
-                "ex-ray",
-                std::env::temp_dir().join("ex-ray"),
-            )),
+            crate::proxy::plugin::admit_plugin(&crate::proxy::PluginSource::build_dir(install), &config.server)
+                .expect("the install holds ex-ray"),
             cancel,
         )
         .await
@@ -4504,7 +4493,7 @@ mod self_test {
     }
 
     /// A start for another server releases the held cover before it resolves. One refused for its plugin options
-    /// cannot happen, so the cover stays.
+    /// never gets that far, so the cover stays.
     #[skuld::test]
     fn a_start_refused_for_its_plugin_options_keeps_a_held_cover() {
         rt().block_on(async {
@@ -4531,8 +4520,8 @@ mod self_test {
             );
             assert!(
                 matches!(
-                    err,
-                    ProxyError::PluginOptionSetsHandoff(crate::proxy::HandoffKey::RemoteAddr)
+                    &err,
+                    ProxyError::PluginOptionSetsHandoff(keys) if keys == &[crate::proxy::HandoffKey::RemoteAddr]
                 ),
                 "got {err:?}"
             );

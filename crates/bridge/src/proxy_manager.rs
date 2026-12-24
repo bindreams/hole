@@ -37,6 +37,7 @@ use std::sync::Arc;
 use std::time::Instant;
 use util::port_alloc;
 
+use crate::proxy::plugin::{admit_plugin, AdmittedPlugin};
 use dump::{dump, DeriveDump};
 use hole_common::config::ServerEntry;
 use hole_common::logging::redact_arm::{ip_family, ip_scope, server_kind, token_for};
@@ -488,17 +489,12 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         self.plugin_source.clone()
     }
 
-    /// [`admit_plugin`](crate::proxy::plugin::admit_plugin) for this manager's plugin source, with a refusal recorded
-    /// as `last_error`.
-    fn admit_configured_plugin(
-        &mut self,
-        server: &ServerEntry,
-    ) -> Result<Option<crate::proxy::BundledPlugin>, ProxyError> {
-        crate::proxy::plugin::admit_plugin(&self.plugin_source, server).inspect_err(|e| {
-            self.last_error = Some(e.to_string());
+    /// [`admit_plugin`] for this manager's plugin source. A refusal is logged; only a start records it.
+    fn admit_configured_plugin<'a>(&self, server: &'a ServerEntry) -> Result<Option<AdmittedPlugin<'a>>, ProxyError> {
+        admit_plugin(&self.plugin_source, server).inspect_err(|e| {
             warn!(
                 error = e as &dyn std::error::Error,
-                "refused: the configured plugin cannot run as configured"
+                "refused: the plugin cannot run as configured"
             );
         })
     }
@@ -895,7 +891,9 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
 
         // A refused plugin ends the start before anything else happens: no DoH bootstrap, no cover engaged or
         // released, no state touched beyond `last_error`.
-        let plugin = self.admit_configured_plugin(&config.server)?;
+        let plugin = self
+            .admit_configured_plugin(&config.server)
+            .inspect_err(|e| self.last_error = Some(e.to_string()))?;
 
         let bootstrap = self.bootstrap.clone();
 
@@ -950,7 +948,8 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         // plugin's descriptor, so the two cannot drift apart under a future edit
         // to either gate. Every outcome of the pin reaches ex-ray as one URL, so
         // `derive_ech_doh` names the reason in the log.
-        let ech_doh = crate::proxy::plugin::derive_ech_doh(plugin.as_ref().map(|p| p.descriptor()), &config.dns, pin);
+        let descriptor = plugin.as_ref().map(|p| p.plugin().descriptor());
+        let ech_doh = crate::proxy::plugin::derive_ech_doh(descriptor, &config.dns, pin);
         #[cfg(test)]
         {
             self.last_ech_doh = ech_doh.as_ref().map(|e| e.url.clone());
@@ -970,11 +969,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         let effective_ech_doh = plugin
             .as_ref()
             .map_or(crate::proxy::plugin::EffectiveEchDoh::None, |p| {
-                crate::proxy::plugin::effective_ech_doh(
-                    p.descriptor(),
-                    config.server.plugin_opts.as_deref(),
-                    ech_doh.as_ref(),
-                )
+                crate::proxy::plugin::effective_ech_doh(p, ech_doh.as_ref())
             });
         let ech_effective = matches!(effective_ech_doh, crate::proxy::plugin::EffectiveEchDoh::Holes);
 
@@ -1348,9 +1343,9 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         // (which also used it to decide whether to engage the transient cover),
         // so this start cannot answer the question two ways.
         standing_cover_expected: bool,
-        // The bundled plugin the caller resolved before any start work, if the
-        // config names one.
-        plugin: Option<crate::proxy::BundledPlugin>,
+        // The plugin the caller admitted before any start work, if the config
+        // names one.
+        plugin: Option<AdmittedPlugin<'_>>,
         cancel: CancellationToken,
     ) -> Result<RunningState<P, R, D>, ProxyError> {
         debug!("start_inner entered");
@@ -1421,7 +1416,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         ech_doh: Option<crate::dns::ech::EchDoh>,
         transient_pending: bool,
         standing_cover_expected: bool,
-        plugin: Option<crate::proxy::BundledPlugin>,
+        plugin: Option<AdmittedPlugin<'_>>,
         cancel: CancellationToken,
     ) -> Result<RunMeta, ProxyError> {
         let cancel = &cancel;
@@ -1449,7 +1444,6 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         if let Some(plugin) = plugin {
             let chain = crate::proxy::plugin::start_plugin_chain(
                 plugin,
-                config.server.plugin_opts.as_deref(),
                 &server_host,
                 config.server.server_port,
                 Some(routing.state_dir()),
@@ -1620,7 +1614,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             server_ip,
             transient_pending,
             standing_cover_expected,
-            plugin,
+            plugin.map(AdmittedPlugin::plugin),
             TunnelPlan {
                 socks5_port,
                 server_route,
@@ -2113,13 +2107,11 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
                 }
             }
             self.active_config = Some(config.clone());
-            // Left by a reload that was refused.
-            self.last_error = None;
             info!("filter rules hot-swapped");
             Ok(())
         } else {
             // A plugin `start` would refuse is refused here, while the session still runs: after the stop, traffic
-            // would go out directly.
+            // would go out directly. It records no `last_error`, as the running session is untouched.
             self.admit_configured_plugin(&config.server)?;
             // Slow path: full stop + start. A hot-swap-incapable config edit is not a disconnect, so
             // the target must not move to `Off`: `Blipped` is the event for that, and `cover_step`'s

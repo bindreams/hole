@@ -7,7 +7,7 @@
 //! reports a granular per-phase outcome. Concurrent calls are safe — each
 //! gets its own plugin process and its own [`ProxyClientStream`].
 
-use crate::proxy::BundledPlugin;
+use crate::proxy::plugin::{admit_plugin, AdmittedPlugin};
 use hole_common::config::ServerEntry;
 use hole_common::protocol::{ServerTestOutcome, LATENCY_VALIDATED_ON_CONNECT};
 use shadowsocks::config::{ServerAddr, ServerConfig, ServerType};
@@ -97,7 +97,7 @@ pub async fn run_server_test(entry: &ServerEntry, cfg: &TestConfig) -> ServerTes
     let started = Instant::now();
 
     // A refused plugin ends the test before anything is dialed.
-    let plugin = match crate::proxy::plugin::admit_plugin(&cfg.plugin_source, entry) {
+    let plugin = match admit_plugin(&cfg.plugin_source, entry) {
         Ok(plugin) => plugin,
         Err(e) => {
             warn!(error = &e as &dyn std::error::Error, "server test: plugin refused");
@@ -117,7 +117,7 @@ pub async fn run_server_test(entry: &ServerEntry, cfg: &TestConfig) -> ServerTes
     // would always surface as a false TcpRefused/TcpTimeout). The full tunnel
     // handshake below still produces a correct diagnosis for an unreachable
     // QUIC server.
-    if server_endpoint_is_udp(plugin.is_some(), entry.plugin_opts.as_deref(), entry.server.expose()) {
+    if server_endpoint_is_udp(plugin.as_ref(), entry.server.expose()) {
         debug!("server_test: skipping TCP preflight for UDP (quic) server endpoint");
     } else if let Err(out) = preflight(SocketAddr::new(server_ip, entry.server_port), cfg.preflight_timeout).await {
         return out;
@@ -129,19 +129,11 @@ pub async fn run_server_test(entry: &ServerEntry, cfg: &TestConfig) -> ServerTes
     };
 
     // Phase 2: spawn plugin if configured. The guard's Drop kills the child.
-    let _plugin_guard = match maybe_start_plugin(
-        plugin.as_ref(),
-        entry.plugin_opts.as_deref(),
-        &mut svr_cfg,
-        &server_host,
-        cfg,
-        bootstrapped.via,
-    )
-    .await
-    {
-        Ok(p) => p,
-        Err(out) => return out,
-    };
+    let _plugin_guard =
+        match maybe_start_plugin(plugin.as_ref(), &mut svr_cfg, &server_host, cfg, bootstrapped.via).await {
+            Ok(p) => p,
+            Err(out) => return out,
+        };
 
     // Phase 3: try each sentinel until one returns bytes or both fail.
     //
@@ -276,27 +268,11 @@ async fn reclassify_blocked(
 /// `mode=quic` through to its embedded ex-ray). Shares the reachability
 /// probe's transport classifier, so the two agree on what a QUIC endpoint
 /// is.
-///
-/// A malformed options string also skips the preflight, even though the
-/// endpoint might really be TCP: the risk is asymmetric. Guessing UDP when
-/// it's actually TCP costs only diagnosis precision (the full tunnel
-/// handshake still runs and produces a correct, if vaguer, verdict).
-/// Guessing TCP when it's actually UDP-only reproduces the exact false
-/// TcpTimeout/TcpRefused verdict this asymmetry exists to avoid, and a raw
-/// TCP connect can't distinguish "genuinely TCP" from "unclassifiable" to
-/// make that guess safely.
-fn server_endpoint_is_udp(has_plugin: bool, plugin_opts: Option<&str>, server: &str) -> bool {
-    match crate::reachability::classify_transport(has_plugin, plugin_opts, server) {
-        Ok(crate::reachability::ProbeTransport::Quic { .. }) => true,
-        Ok(_) => false,
-        Err(e) => {
-            debug!(
-                error = &e as &dyn std::error::Error,
-                "malformed SS_PLUGIN_OPTIONS in server_endpoint_is_udp, assuming UDP"
-            );
-            true
-        }
-    }
+fn server_endpoint_is_udp(plugin: Option<&AdmittedPlugin<'_>>, server: &str) -> bool {
+    let opts = plugin.and_then(AdmittedPlugin::opts);
+    let transport = crate::reachability::classify_transport(plugin.is_some(), opts, server)
+        .expect("`admit_plugin` refuses options that do not split");
+    matches!(transport, crate::reachability::ProbeTransport::Quic { .. })
 }
 
 /// Raw-TCP-connect to the DoH-resolved `addr`. Returns `Err(outcome)` with a
@@ -341,7 +317,7 @@ fn build_server_config(entry: &ServerEntry, server_ip: IpAddr) -> Result<ServerC
     })
 }
 
-/// If a plugin is configured (`plugin`, resolved by the caller), spawn it via
+/// If a plugin is configured (`plugin`, admitted by the caller), spawn it via
 /// Garter and override `svr_cfg`'s server address to point at the plugin
 /// chain's local port.
 ///
@@ -349,8 +325,7 @@ fn build_server_config(entry: &ServerEntry, server_ip: IpAddr) -> Result<ServerC
 /// the [`PluginChain`](crate::proxy::plugin::PluginChain) guard otherwise — its [`Drop`] aborts the chain's
 /// task, which kills the plugin's process tree.
 async fn maybe_start_plugin(
-    plugin: Option<&BundledPlugin>,
-    plugin_opts: Option<&str>,
+    plugin: Option<&AdmittedPlugin<'_>>,
     svr_cfg: &mut ServerConfig,
     server_host: &str,
     cfg: &TestConfig,
@@ -382,10 +357,9 @@ async fn maybe_start_plugin(
     #[allow(clippy::disallowed_methods)]
     // One-shot CLI probe: no caller-side cancel exists. See clippy.toml CancellationToken::new rule.
     let chain_cancel = CancellationToken::new();
-    let ech_doh = crate::proxy::plugin::derive_ech_doh(Some(plugin.descriptor()), &cfg.dns, pin);
+    let ech_doh = crate::proxy::plugin::derive_ech_doh(Some(plugin.plugin().descriptor()), &cfg.dns, pin);
     let chain = crate::proxy::plugin::start_plugin_chain(
         plugin,
-        plugin_opts,
         server_host,
         server_port,
         None,

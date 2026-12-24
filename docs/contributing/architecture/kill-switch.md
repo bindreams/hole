@@ -375,7 +375,7 @@ remain in the tree; their detail is in the module docs of {src}`crates/bridge/sr
   decision, reading the plugin options as ex-ray's parser does and mirroring every config error an option can make it
   exit on, in ex-ray's own evaluation order; the code names the Go function each check mirrors, and a test pins each
   literal against the vendored source. The `remoteAddr`, `remotePort`, `localAddr` and `localPort` options never reach
-  the gate: `accepted_plugin_options` refuses them. So the address ex-ray dials is the server's IP, and a `host` that
+  the gate: `AdmittedPlugin::new` refuses them. So the address ex-ray dials is the server's IP, and a `host` that
   leaves no server name leaves no domain to look ECH up for. Three things are deliberately not modelled:
   - `loglevel`. ex-ray rejects an empty or unknown one, but `inject_plugin_directives` always strips the operator's and
     appends its own, so no operator value reaches ex-ray. Modelling it on the pre-injection options would report a
