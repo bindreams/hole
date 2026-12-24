@@ -80,36 +80,36 @@ fn ipv4_gateway() -> IpAddr {
     "192.168.1.1".parse().unwrap()
 }
 
-fn gateway_info(gateway_ip: IpAddr, interface_name: &str, ipv6_available: bool) -> GatewayInfo {
-    GatewayInfo {
-        gateway_ip,
+fn gateway_info(gateway_ip: IpAddr, interface_name: &str, ipv6_available: bool) -> ServerRoute {
+    ServerRoute::NeedsBypass(GatewayInfo {
         next_hop: gateway::NextHop::Via(gateway_ip),
         interface_name: interface_name.into(),
         interface_index: 1,
         ipv4_available: true,
         ipv6_available,
-    }
+    })
 }
 
 /// The ordinary upstream: IPv4 gateway, `en0`, IPv6 reachable — so every setup
 /// command is fatal.
-fn ipv4_gw() -> GatewayInfo {
+fn ipv4_gw() -> ServerRoute {
     gateway_info(ipv4_gateway(), "en0", true)
 }
 
-/// An on-link upstream: no gateway, `en0`, IPv6 reachable. `gateway_ip` stays
-/// the unspecified address — same representation `classify_hop` produces —
-/// so a test asserting the on-link path is not silently keyed on a real
-/// address instead of `next_hop`.
-fn on_link_gw() -> GatewayInfo {
+/// A direct route: no gateway, `en0`, IPv6 reachable.
+fn on_link() -> GatewayInfo {
     GatewayInfo {
-        gateway_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         next_hop: gateway::NextHop::OnLink,
         interface_name: "en0".into(),
         interface_index: 1,
         ipv4_available: true,
         ipv6_available: true,
     }
+}
+
+/// An on-link upstream, which the splits would replace.
+fn on_link_gw() -> ServerRoute {
+    ServerRoute::NeedsBypass(on_link())
 }
 
 /// The record of a session to `ipv4_server()` through `ipv4_gateway()` on `en0`, naming `installed`.
@@ -157,7 +157,7 @@ fn names_an_ipv6_split(argv: &[String]) -> bool {
 /// The setup commands' bare argv, for the string-oracle assertions below.
 /// Holds the TUN's own IPv6 binding fixed at "available" — the dedicated
 /// fatality tests below cover `false`.
-fn setup_argv(tun_name: &str, server_ip: IpAddr, gateway: &GatewayInfo) -> Vec<Vec<String>> {
+fn setup_argv(tun_name: &str, server_ip: IpAddr, gateway: &ServerRoute) -> Vec<Vec<String>> {
     argvs(&build_setup_commands(tun_name, server_ip, gateway, true))
 }
 
@@ -216,7 +216,7 @@ fn joined(cmds: &[Vec<String>]) -> String {
     cmds.iter().map(|c| c.join(" ")).collect::<Vec<_>>().join("\n")
 }
 
-fn setup_cmds_joined(server_ip: IpAddr, gateway: &GatewayInfo) -> String {
+fn setup_cmds_joined(server_ip: IpAddr, gateway: &ServerRoute) -> String {
     joined(&setup_argv("utun7", server_ip, gateway))
 }
 
@@ -535,8 +535,8 @@ fn the_bypass_follows_the_route_to_the_server() {
         assert_eq!(setup_argv("utun7", server, &gateway)[0].join(" "), add, "{what}");
         let (_, bypass) = guard_deletes(RouteState {
             server_ip: server,
-            original_gateway: Some(gateway.gateway_ip),
-            route_form: gateway.next_hop.into(),
+            original_gateway: gateway.route().gateway_ip(),
+            route_form: gateway.route().next_hop.into(),
             ..session_state(vec![RouteId::ServerBypass])
         });
         let deletes: Vec<String> = bypass
@@ -550,10 +550,7 @@ fn the_bypass_follows_the_route_to_the_server() {
 /// The machine's own route to such a server stands, so the install adds only the splits.
 #[skuld::test]
 fn a_server_that_needs_no_bypass_gets_none() {
-    let gateway = GatewayInfo {
-        next_hop: gateway::NextHop::NoBypass,
-        ..on_link_gw()
-    };
+    let gateway = ServerRoute::Stands(on_link());
     let splits: Vec<RouteId> = split_prefixes().iter().copied().map(RouteId::Split).collect();
     for server in ["192.168.1.1", "2001:db8::1"] {
         let cmds = build_setup_commands("utun7", server.parse().unwrap(), &gateway, true);
@@ -3202,7 +3199,7 @@ fn destination(argv: &[String]) -> String {
 
 /// Installs a session to `server` over `gateway` and stops it. The record names the bypass only if one was added, and
 /// the stop deletes the routes the install added.
-fn assert_the_stop_deletes_what_the_install_added(server: IpAddr, gateway: &GatewayInfo) {
+fn assert_the_stop_deletes_what_the_install_added(server: IpAddr, gateway: &ServerRoute) {
     let tmp = tempfile::tempdir().unwrap();
     let adds = RefCell::new(Vec::new());
     let result = SystemRouting::new(tmp.path().to_path_buf(), None).install_with(
@@ -3255,12 +3252,7 @@ fn a_session_to_an_on_link_server_deletes_exactly_the_routes_it_added() {
 /// Recovery over the record of a session that crashed deletes the server's route only if the session added one.
 #[skuld::test]
 fn recovery_deletes_the_bypass_only_if_one_was_added() {
-    let on_link = on_link_gw();
-    let own_route = GatewayInfo {
-        next_hop: gateway::NextHop::NoBypass,
-        ..on_link_gw()
-    };
-    for (gateway, bypasses) in [(on_link, 1), (own_route, 0)] {
+    for (gateway, bypasses) in [(on_link_gw(), 1), (ServerRoute::Stands(on_link()), 0)] {
         let tmp = tempfile::tempdir().unwrap();
         // Disarmed: the guards are never dropped, as in a crash.
         let result = ManuallyDrop::new(SystemRouting::new(tmp.path().to_path_buf(), None).install_with(
@@ -3275,7 +3267,7 @@ fn recovery_deletes_the_bypass_only_if_one_was_added() {
         let log = recover_capturing(tmp.path());
 
         let (of_the_server, splits): (Vec<_>, Vec<_>) = log.iter().partition(|(_, argv)| names_the_server(argv));
-        assert_eq!(of_the_server.len(), bypasses, "{:?}: {log:?}", gateway.next_hop);
+        assert_eq!(of_the_server.len(), bypasses, "{gateway:?}: {log:?}");
         assert_eq!(splits.len(), split_prefixes().len(), "{log:?}");
         assert!(!tmp.path().join(STATE_FILE_NAME).exists(), "nothing is left recorded");
     }
@@ -4317,6 +4309,53 @@ fn a_stale_server_bypass_is_not_what_the_lookup_returns() {
         "a confirmed-deleted stale bypass must not still be reported installed: {:?}",
         on_disk.installed
     );
+}
+
+/// The sweep of the next install tries the delete again, so a route read while the leftover stays recorded may be the
+/// leftover itself, about to go. Only then is a standing route not relied on.
+#[skuld::test]
+fn a_leftover_bypass_that_is_not_confirmed_gone_is_not_relied_on() {
+    let elsewhere: IpAddr = "9.9.9.9".parse().unwrap();
+    // (the leftover's server, whether it is carried forward, its delete, whether the server needs a bypass)
+    let cases = [
+        (ipv4_server(), false, true, false),
+        (ipv4_server(), false, false, true),
+        (ipv4_server(), true, true, false),
+        (ipv4_server(), true, false, true),
+        (elsewhere, false, false, false),
+        (elsewhere, true, false, false),
+    ];
+    for (server_ip, carried_forward, deletes, needs_bypass) in cases {
+        let what = format!("{server_ip}, carried forward: {carried_forward}, deleted: {deletes}");
+        let tmp = tempfile::tempdir().unwrap();
+        let mut record = RouteState {
+            server_ip,
+            ..session_state(vec![RouteId::ServerBypass])
+        };
+        if carried_forward {
+            record.stale.push(state::StaleRecord {
+                tun_name: record.tun_name.clone(),
+                server_ip,
+                interface_name: record.interface_name.clone(),
+                original_gateway: record.original_gateway,
+                route_form: record.route_form,
+                installed: std::mem::take(&mut record.installed),
+            });
+        }
+        save_record(tmp.path(), &record, None).unwrap();
+        let read = ServerRoute::Stands(on_link());
+
+        let leftover = clear_stale_server_bypass(&state::file(tmp.path()), None, ipv4_server(), |_, _, _| {
+            if deletes {
+                Ok(())
+            } else {
+                Err(CommandFailure::Exit(1))
+            }
+        });
+
+        let expected = if needs_bypass { on_link_gw() } else { read.clone() };
+        assert_eq!(unless_leftover(read, leftover), expected, "{what}");
+    }
 }
 
 /// A leftover bypass to a DIFFERENT server cannot poison a query for

@@ -2,15 +2,14 @@ use super::*;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use tracing_subscriber::filter::LevelFilter;
 
+use crate::GLOBAL_NET_STATE;
+
 #[skuld::test]
 #[ignore] // Requires network — run manually with `cargo test -- --ignored`
 fn get_default_gateway_info_returns_valid_result() {
     let info = get_default_gateway_info().expect("should detect default gateway info");
-    assert!(
-        info.gateway_ip.is_ipv4(),
-        "expected IPv4 gateway, got {}",
-        info.gateway_ip
-    );
+    let gateway = info.gateway_ip().expect("the default route names a gateway");
+    assert!(gateway.is_ipv4(), "expected IPv4 gateway, got {gateway}");
     assert!(!info.interface_name.is_empty(), "interface name should not be empty");
     assert!(info.interface_index > 0, "interface index should be non-zero");
     // ipv6_available is informational — just ensure it doesn't panic.
@@ -168,6 +167,44 @@ fn probe_ipv6_bound_is_false_for_an_interface_index_that_does_not_exist() {
     assert!(!probe_ipv6_bound(u32::MAX));
 }
 
+// upstream_route ======================================================================================================
+
+/// The machine's own network and its own addresses have routes narrower than the splits. The internet has only the
+/// default route.
+#[skuld::test(labels = [GLOBAL_NET_STATE])]
+fn gateway_global_net_state_only_a_server_behind_the_default_route_needs_a_bypass() {
+    let default = get_default_gateway_info().expect("HARNESS: this test needs an IPv4 default route");
+    let gateway = default
+        .gateway_ip()
+        .expect("HARNESS: this test needs a default route that names a gateway");
+    let own = std::net::UdpSocket::bind("0.0.0.0:0")
+        .and_then(|socket| {
+            socket.connect((IPV4_REACH_TARGET, 443))?;
+            socket.local_addr()
+        })
+        .expect("HARNESS: the source address towards the internet")
+        .ip();
+    let loopback = [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)];
+    for (what, server) in [
+        ("the default gateway", gateway),
+        ("this machine", own),
+        ("loopback", loopback[0]),
+        ("IPv6 loopback", loopback[1]),
+    ] {
+        let route = upstream_route(server).expect("a route on this machine");
+        assert!(matches!(route, ServerRoute::Stands(_)), "{what}: {route:?}");
+    }
+
+    let route = upstream_route(IPV4_REACH_TARGET.into()).expect("the default route covers it");
+    let ServerRoute::NeedsBypass(hop) = &route else {
+        panic!("the splits replace a default route: {route:?}");
+    };
+    assert_eq!(
+        (hop.next_hop, hop.interface_index),
+        (default.next_hop, default.interface_index)
+    );
+}
+
 // classify_hop ========================================================================================================
 //
 // These drive the refusal branches over FABRICATED hops. They are honest
@@ -242,7 +279,6 @@ fn classify_hop_maps_empty_alias_to_interface_name_unavailable() {
 fn classify_hop_accepts_a_real_next_hop() {
     let gateway = IpAddr::V4(Ipv4Addr::new(192, 168, 0, 1));
     let info = classify_hop(Some(hop(gateway)), false, true).expect("a real next hop is usable");
-    assert_eq!(info.gateway_ip, gateway);
     assert_eq!(info.next_hop, NextHop::Via(gateway));
     assert_eq!(info.interface_name, "ProtonVPN TUN");
     assert_eq!(info.interface_index, 42);
@@ -277,7 +313,7 @@ fn reject_macos_on_link_passes_a_real_gateway_through_unchanged() {
 // `default-net` and `if_nametoindex` return; these drive them on any host.
 
 /// Capture records of `level` and above for the duration of `body`.
-fn captured(level: LevelFilter, body: impl FnOnce()) -> String {
+pub(super) fn captured(level: LevelFilter, body: impl FnOnce()) -> String {
     use tracing_subscriber::layer::{Layer, SubscriberExt};
     let writer = garter::test_utils::WaitableWriter::new();
     let subscriber = tracing_subscriber::registry().with(

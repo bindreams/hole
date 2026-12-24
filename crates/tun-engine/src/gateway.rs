@@ -35,8 +35,7 @@ use tracing::{debug, warn};
 use crate::net::{bind_to_interface_v4, bind_to_interface_v6};
 
 /// The upstream route's form: a gateway to bypass through, or on-link (no gateway —
-/// the destination is directly reachable off the interface itself). `routing.rs`'s bypass builders read this to
-/// choose the route.
+/// the destination is directly reachable off the interface itself).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NextHop {
     /// A real next-hop gateway to route the bypass through.
@@ -44,21 +43,11 @@ pub enum NextHop {
     /// The route has no gateway — the destination is directly attached to
     /// the interface.
     OnLink,
-    /// The destination needs no bypass: the machine's own route to it is narrower than the split routes and stays in
-    /// force. Only macOS's [`upstream_route`] answers this.
-    NoBypass,
 }
 
-/// Gateway detection result, bundling the gateway IP with the original
-/// interface name.
+/// One route out of the machine: its form, and the interface it leaves by.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GatewayInfo {
-    /// Gateway IP address, of the family of the address the route was looked up for. Unspecified
-    /// (`0.0.0.0`/`::`) when [`next_hop`](Self::next_hop) is
-    /// [`NextHop::OnLink`] or [`NextHop::NoBypass`] — prefer `next_hop` where the on-link/gateway
-    /// distinction matters, since a bare `IpAddr` cannot tell "the unspecified
-    /// address" from "no gateway" apart.
-    pub gateway_ip: IpAddr,
     /// The route's form — see [`NextHop`].
     pub next_hop: NextHop,
     /// Platform-appropriate interface name for route commands.
@@ -71,6 +60,36 @@ pub struct GatewayInfo {
     pub ipv4_available: bool,
     /// Whether the upstream interface can reach an IPv6 destination.
     pub ipv6_available: bool,
+}
+
+impl GatewayInfo {
+    /// The gateway the route goes through; `None` when it is on-link.
+    pub fn gateway_ip(&self) -> Option<IpAddr> {
+        match self.next_hop {
+            NextHop::Via(gateway) => Some(gateway),
+            NextHop::OnLink => None,
+        }
+    }
+}
+
+/// The route to the server as read before the split routes go in, and whether it outlasts them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerRoute {
+    /// The machine's own route is narrower than the split that covers the server and stays in force: the server needs
+    /// no bypass.
+    Stands(GatewayInfo),
+    /// The splits would take the server into the tunnel: it needs a bypass by this hop.
+    NeedsBypass(GatewayInfo),
+}
+
+impl ServerRoute {
+    /// The way to the server, by the machine's own route or by the bypass.
+    pub fn route(&self) -> &GatewayInfo {
+        match self {
+            Self::Stands(route) => route,
+            Self::NeedsBypass(route) => route,
+        }
+    }
 }
 
 /// One upstream route, as the OS resolved it.
@@ -221,28 +240,15 @@ pub fn get_default_gateway_info() -> Result<GatewayInfo, GatewayError> {
 /// server address to route around (`SystemRouting::default_gateway`).
 ///
 /// `dest` is never IPv4-mapped: that traffic takes the route of the IPv4 address.
-#[cfg(target_os = "windows")]
-pub fn upstream_route(dest: IpAddr) -> Result<GatewayInfo, GatewayError> {
+pub fn upstream_route(dest: IpAddr) -> Result<ServerRoute, GatewayError> {
     debug_assert_eq!(dest, dest.to_canonical());
-    classify_probed(platform::best_route(dest)?)
-}
-
-/// Detect the upstream route to `dest`: see the Windows doc above. A direct route is [`NextHop::NoBypass`] where the
-/// splits leave it in force; elsewhere the answer is the route a bypass takes.
-#[cfg(target_os = "macos")]
-pub fn upstream_route(dest: IpAddr) -> Result<GatewayInfo, GatewayError> {
-    debug_assert_eq!(dest, dest.to_canonical());
-    let Some(route) = platform::server_route(dest)? else {
-        return classify_probed(None);
-    };
-    let info = classify_probed(Some(route.hop))?;
-    Ok(if route.stands {
-        GatewayInfo {
-            next_hop: NextHop::NoBypass,
-            ..info
-        }
+    let found = upstream::server_route(dest)?;
+    let stands = found.as_ref().is_some_and(|found| found.stands);
+    let route = classify_probed(found.map(|found| found.hop))?;
+    Ok(if stands {
+        ServerRoute::Stands(route)
     } else {
-        info
+        ServerRoute::NeedsBypass(route)
     })
 }
 
@@ -291,7 +297,6 @@ pub(crate) fn classify_hop(
     };
 
     Ok(GatewayInfo {
-        gateway_ip: hop.next_hop,
         next_hop,
         interface_name: hop.interface_alias,
         interface_index: hop.interface_index,
@@ -315,7 +320,6 @@ fn classify_probed(hop: Option<RouteHop>) -> Result<GatewayInfo, GatewayError> {
 fn reject_macos_on_link(info: GatewayInfo) -> Result<GatewayInfo, GatewayError> {
     match info.next_hop {
         NextHop::OnLink => Err(GatewayError::NoDefaultRoute),
-        NextHop::NoBypass => Err(GatewayError::NoDefaultRoute),
         NextHop::Via(_) => Ok(info),
     }
 }

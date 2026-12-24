@@ -11,7 +11,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
 use tokio::io::AsyncBufReadExt as _;
 use tokio::task::JoinHandle;
-use tun_engine::gateway::{GatewayInfo, NextHop};
+use tun_engine::gateway::{GatewayInfo, NextHop, ServerRoute};
 use tun_engine::routing::{InstallResult, InstalledRoutes, RoutedFamilies, RoutesInstalled, Routing};
 use tun_engine::{RoutingError, TunIdentity};
 
@@ -180,7 +180,7 @@ impl Routing for StubRouting {
     type Splits = StubRoutes;
     type Bypass = ();
     type Cover = StubCover;
-    fn install(&self, _: &TunIdentity, _: IpAddr, _: &GatewayInfo) -> InstallResult<StubRoutes, ()> {
+    fn install(&self, _: &TunIdentity, _: IpAddr, _: &ServerRoute) -> InstallResult<StubRoutes, ()> {
         Ok(InstalledRoutes {
             splits: StubRoutes {
                 _state_dir: self.state_dir.clone(),
@@ -188,19 +188,11 @@ impl Routing for StubRouting {
             bypass: Some(()),
         })
     }
-    fn default_gateway(&self, _dest: IpAddr) -> Result<GatewayInfo, RoutingError> {
-        Ok(GatewayInfo {
-            gateway_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
-            next_hop: NextHop::Via(IpAddr::V4(Ipv4Addr::LOCALHOST)),
-            interface_name: "StubIf".into(),
-            interface_index: 1,
-            ipv4_available: true,
-            ipv6_available: false,
-        })
+    fn default_gateway(&self, _dest: IpAddr) -> Result<ServerRoute, RoutingError> {
+        self.default_route().map(ServerRoute::NeedsBypass)
     }
     fn default_route(&self) -> Result<GatewayInfo, RoutingError> {
         Ok(GatewayInfo {
-            gateway_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             next_hop: NextHop::Via(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             interface_name: "StubIf".into(),
             interface_index: 1,

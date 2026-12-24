@@ -43,6 +43,67 @@ fn the_default_is_the_best_route_without_the_tuns() {
     }
 }
 
+/// A row counts only while its interface carries traffic for the family, a default route only where the interface
+/// allows one, and its metric is the sum `GetBestRoute2` compares.
+#[skuld::test]
+fn a_row_is_a_route_only_where_its_interface_carries_it() {
+    let interface = |connected, no_defaults, metric| MIB_IPINTERFACE_ROW {
+        Connected: connected,
+        DisableDefaultRoutes: no_defaults,
+        Metric: metric,
+        ..Default::default()
+    };
+    let up = |metric| interface(true, false, metric);
+    // (what, the prefix, the row's metric, its interface, the total metric of the route)
+    let cases = [
+        ("both metrics count", "0.0.0.0/0", 5, up(25), Some(30)),
+        (
+            "the largest metrics",
+            "0.0.0.0/0",
+            u32::MAX,
+            up(u32::MAX),
+            Some(2 * u64::from(u32::MAX)),
+        ),
+        (
+            "a disconnected interface",
+            "0.0.0.0/0",
+            5,
+            interface(false, false, 25),
+            None,
+        ),
+        (
+            "a disconnected interface's half",
+            "0.0.0.0/1",
+            5,
+            interface(false, false, 25),
+            None,
+        ),
+        (
+            "an interface that takes no default",
+            "0.0.0.0/0",
+            5,
+            interface(true, true, 25),
+            None,
+        ),
+        ("a half there", "0.0.0.0/1", 5, interface(true, true, 25), Some(30)),
+        ("an IPv6 default there", "::/0", 5, interface(true, true, 25), None),
+    ];
+    for (what, prefix, metric, interface, total) in cases {
+        let row = MIB_IPFORWARD_ROW2 {
+            InterfaceLuid: NET_LUID_LH { Value: 4 },
+            InterfaceIndex: 4,
+            Metric: metric,
+            ..Default::default()
+        };
+        let expected = total.map(|total| route(4, prefix, "0.0.0.0", total));
+        assert_eq!(
+            table_route(&row, prefix.parse().unwrap(), &interface),
+            expected,
+            "{what}"
+        );
+    }
+}
+
 #[skuld::test]
 fn with_no_tunnel_no_route_is_left_out() {
     let table = [

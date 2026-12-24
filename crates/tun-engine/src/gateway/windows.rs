@@ -65,16 +65,21 @@ pub fn best_route(dest: IpAddr) -> Result<Option<RouteHop>, GatewayError> {
     let Some((row, _)) = best_route_row(dest, None)? else {
         return Ok(None);
     };
+    hop_of(&row).map(Some)
+}
+
+/// The hop `row` names, with its interface's alias.
+pub(super) fn hop_of(row: &MIB_IPFORWARD_ROW2) -> Result<RouteHop, GatewayError> {
     let interface_index = row.InterfaceIndex;
     let interface_alias = interface_alias(&row.InterfaceLuid, interface_index)?;
     let next_hop = from_sockaddr_inet(&row.NextHop);
 
-    debug!(%dest, %next_hop, interface_index, interface_alias, "resolved upstream route");
-    Ok(Some(RouteHop {
+    debug!(%next_hop, interface_index, interface_alias, "resolved upstream route");
+    Ok(RouteHop {
         next_hop,
         interface_index,
         interface_alias,
-    }))
+    })
 }
 
 /// The interface of the route [`best_route`] would answer for `dest`, without naming it, so an interface whose alias

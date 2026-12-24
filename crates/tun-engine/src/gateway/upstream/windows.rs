@@ -17,8 +17,8 @@ use ::windows::Win32::Networking::WinSock::{ADDRESS_FAMILY, AF_INET, AF_INET6};
 use ipnet::IpNet;
 use tracing::warn;
 
-use super::super::platform::{best_route_row, from_sockaddr_inet, interface_alias, map_query_error};
-use super::Upstream;
+use super::super::platform::{best_route_row, from_sockaddr_inet, hop_of, interface_alias, map_query_error};
+use super::{outlasts_the_splits, ServerHop, Upstream};
 use crate::device::TunIdentity;
 use crate::gateway::{GatewayError, RouteHop};
 
@@ -44,6 +44,17 @@ pub(super) fn upstream(tun: Option<&TunIdentity>) -> Result<Upstream, GatewayErr
 pub(super) fn enters_tun(dest: IpAddr, tun: &TunIdentity) -> Result<bool, GatewayError> {
     let route = best_route_row(dest, None)?;
     Ok(route.is_some_and(|(row, _)| luid(&row.InterfaceLuid) == tun.luid()))
+}
+
+/// The route to `dest`, read before the splits go in. `None`: the machine has no route to it.
+pub(super) fn server_route(dest: IpAddr) -> Result<Option<ServerHop>, GatewayError> {
+    let Some((row, _)) = best_route_row(dest, None)? else {
+        return Ok(None);
+    };
+    Ok(Some(ServerHop {
+        hop: hop_of(&row)?,
+        stands: outlasts_the_splits(dest, row.DestinationPrefix.PrefixLength),
+    }))
 }
 
 /// The default route of the family whose unspecified address is `unspecified`.
@@ -138,18 +149,23 @@ fn routes_to(dest: IpAddr) -> Result<Vec<TableRoute>, GatewayError> {
         let Some(interface) = interface_entry(row, family)? else {
             continue;
         };
-        if !interface.Connected || (interface.DisableDefaultRoutes && prefix.prefix_len() == 0) {
-            continue;
-        }
-        routes.push(TableRoute {
-            luid: luid(&row.InterfaceLuid),
-            interface_index: row.InterfaceIndex,
-            prefix,
-            next_hop: from_sockaddr_inet(&row.NextHop),
-            metric: u64::from(row.Metric) + u64::from(interface.Metric),
-        });
+        routes.extend(table_route(row, prefix, &interface));
     }
     Ok(routes)
+}
+
+/// The route to `prefix` that `row` holds; `None` when its `interface` carries no such traffic now.
+fn table_route(row: &MIB_IPFORWARD_ROW2, prefix: IpNet, interface: &MIB_IPINTERFACE_ROW) -> Option<TableRoute> {
+    if !interface.Connected || (interface.DisableDefaultRoutes && prefix.prefix_len() == 0) {
+        return None;
+    }
+    Some(TableRoute {
+        luid: luid(&row.InterfaceLuid),
+        interface_index: row.InterfaceIndex,
+        prefix,
+        next_hop: from_sockaddr_inet(&row.NextHop),
+        metric: u64::from(row.Metric) + u64::from(interface.Metric),
+    })
 }
 
 /// The IP interface of `row`; `None` when it has gone since the table was read, and its routes with it.

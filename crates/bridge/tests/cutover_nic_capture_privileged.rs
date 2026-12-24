@@ -122,7 +122,7 @@ fn cutover_global_net_state_nic_capture_no_udp_leak() {
         get_default_gateway_info,
     );
     assert!(
-        !gw.gateway_ip.is_loopback() && !gw.interface_name.trim().is_empty(),
+        !gw.gateway_ip().is_some_and(|gateway| gateway.is_loopback()) && !gw.interface_name.trim().is_empty(),
         "egress NIC must be a real non-loopback interface, got {:?}",
         gw.interface_name
     );

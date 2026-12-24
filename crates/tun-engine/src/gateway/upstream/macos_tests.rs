@@ -1,7 +1,9 @@
 use libc::{RTA_DST, RTA_GATEWAY, RTA_IFP, RTA_NETMASK};
+use tracing_subscriber::filter::LevelFilter;
 
 use super::*;
 use crate::device::{Device, MutDeviceConfig, TunName};
+use crate::gateway::gateway_tests::captured;
 use crate::gateway::get_default_gateway_info;
 use crate::test_utils::OwnedRoute;
 use crate::{GLOBAL_NET_STATE, TUN};
@@ -158,6 +160,148 @@ fn route(network: &str, next_hop: &str, interface: &str, flags: c_int) -> Kernel
     }
 }
 
+/// The kernel's answer where the table holds `route`.
+fn found(route: Option<KernelRoute>) -> Answer {
+    route.map_or(Answer::NoRoute, Answer::Route)
+}
+
+/// A route that discards its traffic leads nowhere, and an answer keyed on another network is no answer.
+#[skuld::test]
+fn an_answer_counts_only_for_its_own_key_and_when_it_carries_traffic() {
+    let host = Query::Host("203.0.113.7".parse().unwrap());
+    let network = |network: &str| Query::Network(network.parse().unwrap());
+    let with = |prefix: &str, flags| route(prefix, "0.0.0.0", "en0", flags);
+    let (carries, discards, none) = ("carries", "discards", "none");
+    let cases = [
+        ("a host's network", host, with("203.0.113.0/24", 0), carries),
+        ("a host's default", host, with("0.0.0.0/0", GATEWAY), carries),
+        (
+            "a rejecting route",
+            host,
+            with("203.0.113.0/24", libc::RTF_REJECT),
+            discards,
+        ),
+        (
+            "a black hole",
+            host,
+            with("203.0.113.7/32", HOST | libc::RTF_BLACKHOLE),
+            discards,
+        ),
+        (
+            "the network itself",
+            network("203.0.113.0/24"),
+            with("203.0.113.0/24", 0),
+            carries,
+        ),
+        (
+            "the default instead",
+            network("203.0.113.0/24"),
+            with("0.0.0.0/0", GATEWAY),
+            none,
+        ),
+        (
+            "a host for a network of one",
+            network("203.0.113.7/32"),
+            with("203.0.113.7/32", HOST),
+            none,
+        ),
+        (
+            "a rejecting network",
+            network("203.0.113.0/24"),
+            with("203.0.113.0/24", libc::RTF_REJECT),
+            discards,
+        ),
+        (
+            "a rejecting default instead",
+            network("203.0.113.0/24"),
+            with("0.0.0.0/0", libc::RTF_REJECT),
+            none,
+        ),
+    ];
+    for (what, query, route, expected) in cases {
+        let answer = match expected {
+            "carries" => Answer::Route(route.clone()),
+            "discards" => Answer::Discards(route.clone()),
+            _ => Answer::NoRoute,
+        };
+        assert_eq!(answer_to(query, route), answer, "{what}");
+    }
+}
+
+/// The start then fails for want of a route, and the log says why. It does not name the server.
+#[skuld::test]
+fn a_server_whose_route_discards_its_traffic_is_warned_about() {
+    let log = captured(LevelFilter::WARN, || {
+        let discards = route("203.0.113.7/32", "0.0.0.0", "en0", HOST | libc::RTF_REJECT);
+        let found = server_route_with("203.0.113.7".parse().unwrap(), |_| {
+            Ok(Answer::Discards(discards.clone()))
+        });
+        assert_eq!(found.expect("the lookup"), None);
+    });
+    assert!(log.contains("discards"), "{log}");
+    assert!(log.contains("en0"), "{log}");
+    assert!(!log.contains("203.0.113.7"), "{log}");
+}
+
+/// Windows' rule: the longest prefix that holds the unspecified address, Hole's TUN left out.
+#[skuld::test]
+fn the_default_is_the_longest_route_outside_the_tun() {
+    const HOLE: &str = "utun7";
+    const V4: IpAddr = DEFAULT_V4;
+    const V6: IpAddr = DEFAULT_V6;
+    let wifi = || route("0.0.0.0/0", "192.168.1.1", "en0", GATEWAY);
+    let wifi6 = || route("::/0", "fe80::1", "en0", GATEWAY);
+    let vpn = |flags| route("0.0.0.0/1", "0.0.0.0", "utun4", flags);
+    let vpn6 = || route("::/1", "::", "utun4", 0);
+    let hole = || route("0.0.0.0/1", "0.0.0.0", HOLE, 0);
+    let upper_half = || route("128.0.0.0/1", "0.0.0.0", "utun4", 0);
+    let scoped = || route("0.0.0.0/0", "192.168.1.1", "en0", GATEWAY | libc::RTF_IFSCOPE);
+
+    // (what, the table, the family, the winner)
+    let cases = [
+        ("no routes", vec![], V4, None),
+        ("the default route", vec![wifi()], V4, Some(wifi())),
+        ("the tunnel holds the address", vec![hole(), wifi()], V4, Some(wifi())),
+        ("only the tunnel has a route", vec![hole()], V4, None),
+        ("another VPN's half", vec![wifi(), vpn(0)], V4, Some(vpn(0))),
+        ("another VPN's IPv6 half", vec![wifi6(), vpn6()], V6, Some(vpn6())),
+        (
+            "a half only interface-bound sockets look up",
+            vec![wifi(), vpn(libc::RTF_IFSCOPE)],
+            V4,
+            Some(wifi()),
+        ),
+        (
+            "a default held scoped beside the general one",
+            vec![scoped()],
+            V4,
+            Some(scoped()),
+        ),
+        ("IPv6 does not stand in for IPv4", vec![wifi6()], V4, None),
+        ("a route that is no default", vec![upper_half()], V4, None),
+    ];
+    for (what, table, family, winner) in cases {
+        let hop = default_hop(family, Some(HOLE), |query| {
+            let Query::Network(network) = query else {
+                panic!("{what}: only networks are asked for");
+            };
+            Ok(found(table.iter().find(|route| route.network == network).cloned()))
+        });
+        assert_eq!(hop.expect(what), winner.map(|route| route.hop), "{what}");
+    }
+
+    let without_a_tun = default_hop(V4, None, |query| {
+        Ok(found(
+            matches!(query, Query::Network(n) if n == hole().network).then(hole),
+        ))
+    });
+    assert_eq!(
+        without_a_tun.expect("the lookup"),
+        Some(hole().hop),
+        "with no TUN none is left out"
+    );
+}
+
 /// What the server needs once the splits are in: nothing where its own route is narrower than they are, else a route
 /// of its own. Only a machine with no route to it has no answer.
 #[skuld::test]
@@ -290,10 +434,10 @@ fn a_server_keeps_a_route_narrower_than_the_splits_and_gets_its_own_otherwise() 
             Unreachable => None,
         };
         let found = server_route_with(server.parse().unwrap(), |query| {
-            Ok(match query {
+            Ok(found(match query {
                 Query::Host(_) => host.clone(),
                 Query::Network(network) => networks.iter().find(|route| route.network == network).cloned(),
-            })
+            }))
         })
         .expect(what)
         .map(|route| ((!route.stands).then_some(route.hop.next_hop), route.hop.interface_alias));
@@ -310,9 +454,9 @@ fn a_server_route_that_changes_while_it_is_read_is_read_again() {
     let found = server_route_with("192.168.1.7".parse().unwrap(), |query| match query {
         Query::Host(_) => {
             reads.set(reads.get() + 1);
-            Ok(Some(if reads.get() == 1 { left.clone() } else { now.clone() }))
+            Ok(Answer::Route(if reads.get() == 1 { left.clone() } else { now.clone() }))
         }
-        Query::Network(_) => Ok(None),
+        Query::Network(_) => Ok(Answer::NoRoute),
     });
     assert_eq!(found.unwrap().map(|route| route.hop), Some(now.hop));
 }
@@ -325,6 +469,7 @@ fn gateway_global_net_state_the_kernel_answers_for_loopback_and_the_default() {
     for (loopback, on_link) in [("127.0.0.1", "0.0.0.0"), ("::1", "::")] {
         let route = lookup(Query::Host(loopback.parse().unwrap()))
             .expect("the lookup")
+            .route()
             .unwrap_or_else(|| panic!("no route to {loopback}"));
         assert_eq!(route.hop.interface_alias, "lo0", "{loopback}");
         assert_eq!(route.hop.next_hop, on_link.parse::<IpAddr>().unwrap(), "{loopback}");
@@ -333,8 +478,9 @@ fn gateway_global_net_state_the_kernel_answers_for_loopback_and_the_default() {
     let start = get_default_gateway_info().expect("HARNESS: this test needs an IPv4 default route");
     let host = lookup(Query::Host(crate::gateway::IPV4_REACH_TARGET.into()))
         .expect("the lookup")
+        .route()
         .expect("the default route covers it");
-    assert_eq!(host.hop.next_hop, start.gateway_ip);
+    assert_eq!(Some(host.hop.next_hop), start.gateway_ip());
     assert_eq!(host.hop.interface_alias, start.interface_name);
 }
 
@@ -357,16 +503,15 @@ fn gateway_global_net_state_a_server_on_this_machine_needs_no_bypass() {
         println!("{address}: {:x?}", lookup(Query::Host(address)).expect("the lookup"));
         for length in (0..=IpNet::from(address).prefix_len()).rev() {
             let network = IpNet::new(address, length).expect("no longer than the address").trunc();
-            if let Some(route) = lookup(Query::Network(network)).expect("the lookup") {
+            if let Answer::Route(route) = lookup(Query::Network(network)).expect("the lookup") {
                 println!("{address}: in the table: {route:x?}");
             }
         }
         let route = crate::gateway::upstream_route(address);
         println!("{address}: {route:?}");
-        assert_eq!(
-            route.expect("a route to this machine").next_hop,
-            crate::gateway::NextHop::NoBypass,
-            "{address}"
+        assert!(
+            matches!(route, Ok(crate::gateway::ServerRoute::Stands(_))),
+            "{address}: {route:?}"
         );
     }
 }
@@ -375,12 +520,12 @@ fn gateway_global_net_state_a_server_on_this_machine_needs_no_bypass() {
 #[skuld::test(labels = [GLOBAL_NET_STATE])]
 fn gateway_global_net_state_an_exact_lookup_does_not_answer_with_the_default() {
     let documentation = Query::Network("198.51.100.0/24".parse().unwrap());
-    assert_eq!(lookup(documentation).expect("the lookup"), None);
+    assert_eq!(lookup(documentation).expect("the lookup"), Answer::NoRoute);
 }
 
 /// A network held once for every socket and once for the sockets bound to an interface (Wi-Fi and a cable on one
 /// network; another VPN's default route beside the router's): the lookups answer the general one unless both are on
-/// one interface. What they answer then is printed, not asserted.
+/// one interface. Then they answer the scoped one, which [`stands`] and [`default_hop`] take as "cannot be told".
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn routing_global_net_state_a_scoped_route_on_another_interface_hides_no_general_one() {
     const NETWORK: &str = "198.51.100.0/24";
@@ -404,7 +549,7 @@ fn routing_global_net_state_a_scoped_route_on_another_interface_hides_no_general
         let _twin = route.add_scoped_twin(scoped);
         let exact = lookup(Query::Network(NETWORK.parse().unwrap())).expect("the exact lookup");
         println!("general on {general}, scoped on {scoped}: {exact:?}");
-        let exact = exact.expect("the network is in the table");
+        let exact = exact.route().expect("the network is in the table");
         assert_eq!(&exact.hop.interface_alias, general);
         assert_eq!(exact.flags & libc::RTF_IFSCOPE, 0, "{exact:?}");
         let server = server_route(host).expect("the server's route").expect("a route");
@@ -415,7 +560,10 @@ fn routing_global_net_state_a_scoped_route_on_another_interface_hides_no_general
     for interface in [&tunnel, &upstream] {
         let route = OwnedRoute::add(NETWORK, interface, None);
         let _twin = route.add_scoped_twin(interface);
-        let exact = lookup(Query::Network(NETWORK.parse().unwrap()));
+        let exact = lookup(Query::Network(NETWORK.parse().unwrap())).expect("the exact lookup");
         println!("general and scoped on {interface}: {exact:?}");
+        let exact = exact.route().expect("the network is in the table");
+        assert_eq!(&exact.hop.interface_alias, interface);
+        assert_ne!(exact.flags & libc::RTF_IFSCOPE, 0, "{exact:?}");
     }
 }

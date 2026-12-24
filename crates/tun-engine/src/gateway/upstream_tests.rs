@@ -50,6 +50,28 @@ fn only_a_family_that_leaves_another_way_is_a_difference() {
     }
 }
 
+#[skuld::test]
+fn only_a_prefix_longer_than_the_split_over_the_server_outlasts_the_splits() {
+    // (the server, the prefix length of its route, whether that route stays in force)
+    let cases = [
+        ("192.168.1.7", 32, true),
+        ("192.168.1.7", 24, true),
+        ("192.168.1.7", 2, true),
+        ("192.168.1.7", 1, false),
+        ("192.168.1.7", 0, false),
+        ("2001:db8::7", 128, true),
+        ("2001:db8::7", 64, true),
+        ("2001:db8::7", 0, false),
+    ];
+    for (server, length, outlasts) in cases {
+        assert_eq!(
+            outlasts_the_splits(server.parse().unwrap(), length),
+            outlasts,
+            "{server} by a /{length}"
+        );
+    }
+}
+
 /// With no TUN to leave out, the read agrees with the one a start makes.
 ///
 /// `gateway_global_net_state_` and `GLOBAL_NET_STATE`: it reads the real table twice, and no other test may change it
@@ -60,8 +82,8 @@ fn gateway_global_net_state_upstream_agrees_with_the_starts_own_read() {
     let read = upstream(None).expect("the default routes can be read");
     let ipv4 = read.ipv4.expect("the start found an IPv4 default route");
     assert_eq!(
-        (ipv4.interface_index, ipv4.next_hop, ipv4.interface_alias),
-        (start.interface_index, start.gateway_ip, start.interface_name)
+        (ipv4.interface_index, Some(ipv4.next_hop), ipv4.interface_alias),
+        (start.interface_index, start.gateway_ip(), start.interface_name)
     );
 }
 

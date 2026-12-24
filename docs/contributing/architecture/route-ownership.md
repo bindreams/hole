@@ -13,8 +13,8 @@ exception is a setup command that could not be spawned ([checkpointing](#checkpo
 
 The routes are the values of `RouteId` ({src}`crates/tun-engine/src/routing.rs`): `Split`, which carries its prefix, one
 per prefix of [the split routes](route-failure-policy.md#the-split-routes), and `ServerBypass`, which keeps traffic to the
-proxy server out of the tunnel. A loopback server has no bypass, nor on macOS has [a server the Mac's own route keeps
-reaching](#a-server-with-a-direct-route), and `planned_routes` leaves it out.
+proxy server out of the tunnel. A loopback server has no bypass, nor has [a server the machine's own route keeps
+reaching](#a-server-the-machines-own-route-keeps-reaching), and `planned_routes` leaves it out.
 
 ## Why only the record can say "ours"
 
@@ -49,7 +49,7 @@ form for `::/1` and `8000::/1`), so they match an entry on that interface only. 
 measures a delete against a route another VPN placed on the same prefix.
 
 A record from an old schema has no gateway. Schemas 1 and 2 never stored one, so `original_gateway` is `None` and the
-bypass delete falls back to the unscoped form. That is a disclosed residual.
+bypass delete falls back to the unscoped form.
 ```
 ```{tab-item} macOS
 :sync: macos
@@ -95,7 +95,7 @@ replaced, removed or acted on, and a connect is refused over it.
 | Field                                     | Holds                                                                                                         |
 | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
 | `tun_name`, `server_ip`, `interface_name` | What the run installed against                                                                                |
-| `original_gateway`                        | The gateway of the route to the server; `None` only for a record migrated from schema 1 or 2                  |
+| `original_gateway`                        | The gateway of the route to the server; `None` for a direct route or a record migrated from schema 1 or 2     |
 | `route_form`                              | `Via` or `OnLink`: whether the bypass names a gateway or only the interface                                   |
 | `installed`                               | The `RouteId`s this run got into the table, each split by its prefix: the only routes a delete may touch      |
 | `stale`                                   | Groups an earlier `install` or recovery could not confirm gone, each with its own copy of the identity fields |
@@ -172,20 +172,20 @@ worked; every best-effort phase asks whether the route is gone.
 - **Windows** `route.exe` and `netsh` exit non-zero on a failed add, so the exit code is enough there. For a delete it is
   not: the code records that an absent route and one that needed elevation both exited 1 with no distinguishing text. So
   `route_confirmed_absent` trusts only exit 0, and a delete that fails for any reason stays recorded rather than risk
-  forgetting a route that is still there. That is a second disclosed residual. No test in the tree pins the observation
-  itself.
+  forgetting a route that is still there. No test in the tree pins the observation itself.
 
 ## The form of the bypass
 
-`Routing::default_gateway` asks the operating system for the route to the server's own address, and the bypass follows
-that route.
+`Routing::default_gateway` asks the operating system for the route to the server's own address. It answers
+`ServerRoute::Stands` for a server that [needs no bypass](#a-server-the-machines-own-route-keeps-reaching), and
+`ServerRoute::NeedsBypass` with the hop the bypass takes for any other.
 
-| Route to the server            | Windows                                                                          | macOS                                                                                            |
-| ------------------------------ | -------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| Through a gateway, IPv4 server | `route add <server> mask 255.255.255.255 <gateway>`                              | `route -n add -host <server> <gateway>`                                                          |
-| Through a gateway, IPv6 server | `netsh interface ipv6 add route <server>/128 <interface> <gateway> store=active` | `route -n add -inet6 -host <server> <gateway>`                                                   |
-| Direct, IPv4 server            | `netsh interface ip add route <server>/32 <interface> store=active`              | None, or `route -n add -net <server>/32 -cloning -interface <interface>`                         |
-| Direct, IPv6 server            | `netsh interface ipv6 add route <server>/128 <interface> store=active`           | None, or `route -n add -inet6 -net <server> -netmask <all ones> -cloning -interface <interface>` |
+| Route to the server            | Windows                                                                          | macOS                                                                                   |
+| ------------------------------ | -------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| Through a gateway, IPv4 server | `route add <server> mask 255.255.255.255 <gateway>`                              | `route -n add -host <server> <gateway>`                                                 |
+| Through a gateway, IPv6 server | `netsh interface ipv6 add route <server>/128 <interface> <gateway> store=active` | `route -n add -inet6 -host <server> <gateway>`                                          |
+| Direct, IPv4 server            | `netsh interface ip add route <server>/32 <interface> store=active`              | `route -n add -net <server>/32 -cloning -interface <interface>`                         |
+| Direct, IPv6 server            | `netsh interface ipv6 add route <server>/128 <interface> store=active`           | `route -n add -inet6 -net <server> -netmask <all ones> -cloning -interface <interface>` |
 
 A link-local IPv6 gateway belongs to one interface. On macOS it is written with it, `fe80::1%en0`; `netsh` takes it from
 the interface the command names. The record holds the gateway and the interface name apart.
@@ -200,23 +200,31 @@ persistent one.
 A delete repeats the form of the add, and `route_form` says which one it was: a direct route has no gateway to scope the
 Windows delete by, and macOS keeps a host route and a one-address network apart.
 
-## A server with a direct route
+## A server the machine's own route keeps reaching
 
-On macOS a server whose own route is narrower than the split that covers it gets no bypass (`NextHop::NoBypass`), and
-the record names no `ServerBypass` to delete. That is a server on the Mac's own network, the default gateway included, an
-address of the Mac itself, or an address another VPN routes. The kernel's lookup starts from the longest unscoped prefix
+A server whose own route is narrower than the split that covers it gets no bypass, and the record names no
+`ServerBypass` to delete: the longest prefix wins a lookup, so the split changes nothing for that address. That is a
+server on the machine's own network, the default gateway included, an address of the machine itself, or an address
+another VPN routes. On Windows the route is the row `GetBestRoute2` answers, with or without a gateway. On macOS it is a
+direct route: a server reached through a gateway always gets a bypass there.
+
+When a bypass an earlier session left for the same server could not be confirmed deleted, the route read may be that
+leftover, which the sweep before the install deletes. The server then gets a bypass whatever its route is.
+
+The macOS kernel's lookup starts from the longest unscoped prefix
 ([`rt_lookup_common`](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/net/route.c#L3183)), so a
 split changes nothing for an address that has a longer one, whichever interface that one names. A neighbour's own host
 entry does not count: it is a clone, and it expires.
 
-Any other direct route would lose to the splits: another VPN's default route through its `utun`, or a network that only
-interface-bound sockets look up. Such a server gets a bypass:
+Any other direct route on macOS would lose to the splits: another VPN's default route through its `utun`, or a network
+that only interface-bound sockets look up. Such a server gets a bypass:
 
 - through the default gateway of its address family, when there is one and the server is neither that gateway nor the Mac
   itself;
 - otherwise by the interface of its direct route.
 
-So a start fails with `GatewayError::NoDefaultRoute` only when the Mac has no route to the server.
+So a start fails with `GatewayError::NoDefaultRoute` only when the Mac has no route to the server, or has one that
+rejects or drops its traffic (`RTF_REJECT`, `RTF_BLACKHOLE`), which `bridge.log` then names at `WARN`.
 
 The kernel answers a lookup by exact prefix with the unscoped route, unless the same interface also holds a scoped one
 for that prefix; then it answers the scoped one, and Hole cannot see that the unscoped one stands. It adds a bypass,

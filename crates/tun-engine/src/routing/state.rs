@@ -52,8 +52,6 @@ impl From<NextHop> for RouteForm {
         match next_hop {
             NextHop::Via(_) => Self::Via,
             NextHop::OnLink => Self::OnLink,
-            // No bypass to delete, so the form is never read.
-            NextHop::NoBypass => Self::OnLink,
         }
     }
 }
@@ -72,11 +70,10 @@ pub struct RouteState {
     pub tun_name: String,
     pub server_ip: IpAddr,
     pub interface_name: String,
-    /// The gateway of `install`'s upstream route, which the server bypass went
-    /// through when `installed` names one. `None` only for a record migrated
-    /// from schema 1 or 2, which never persisted it — those deletes fall back
-    /// to the old unscoped form (a disclosed residual). A fresh write always
-    /// sets `Some`.
+    /// The gateway of `install`'s route to the server, which the server bypass
+    /// went through when `installed` names one. `None` for an on-link route,
+    /// and for a record migrated from schema 1 or 2, which never persisted it:
+    /// those deletes fall back to the old unscoped form.
     pub original_gateway: Option<IpAddr>,
     /// The form the server bypass was installed in — see [`RouteForm`]. Says
     /// nothing when `installed` names no bypass.

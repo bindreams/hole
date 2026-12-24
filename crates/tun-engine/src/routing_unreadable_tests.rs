@@ -22,16 +22,14 @@ fn server() -> IpAddr {
     "1.2.3.4".parse().unwrap()
 }
 
-fn gateway() -> GatewayInfo {
-    let gateway_ip: IpAddr = "192.168.1.1".parse().unwrap();
-    GatewayInfo {
-        gateway_ip,
-        next_hop: gateway::NextHop::Via(gateway_ip),
+fn gateway() -> ServerRoute {
+    ServerRoute::NeedsBypass(GatewayInfo {
+        next_hop: gateway::NextHop::Via("192.168.1.1".parse().unwrap()),
         interface_name: "en0".into(),
         interface_index: 1,
         ipv4_available: true,
         ipv6_available: true,
-    }
+    })
 }
 
 /// A schema-4 record, as a release wrote it, with one key from the future.
@@ -303,7 +301,7 @@ fn the_stale_bypass_clear_leaves_an_unreadable_record_alone_and_names_it() {
             clear_stale_server_bypass(&state::file(dir.path()), None, "9.9.9.9".parse().unwrap(), |_, _, _| {
                 ran.set(true);
                 Ok(())
-            })
+            });
         });
 
         assert!(!ran.get(), "{what}: no route command may run");
@@ -390,7 +388,7 @@ fn the_stale_bypass_clear_leaves_a_record_whose_read_fails_alone_and_names_it() 
         clear_stale_server_bypass(&state::file(dir.path()), None, "9.9.9.9".parse().unwrap(), |_, _, _| {
             ran.set(true);
             Ok(())
-        })
+        });
     });
 
     assert!(!ran.get(), "no route command may run");
