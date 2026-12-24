@@ -288,10 +288,19 @@ pub fn remove_folder(dir: &Path, owner: (u32, u32)) -> io::Result<()> {
 /// empty, whatever was there: a plugin extracts itself again. A crash marker galoshes left in it is reported first, if
 /// only `owner` can have written it.
 pub fn make_runtime_dir(dir: &Path, owner: (u32, u32)) -> io::Result<()> {
-    if let Judged::Passed(galoshes) = judge(&dir.join(GALOSHES_DIR), owner.0) {
-        if let Ok(names) = galoshes.reader().and_then(|reader| reader.names()) {
-            tombstone::sweep_in(&galoshes, names);
-        }
+    match judge(&dir.join(GALOSHES_DIR), owner.0) {
+        Judged::Missing => {}
+        Judged::Passed(galoshes) => match galoshes.reader().and_then(|reader| reader.names()) {
+            Ok(names) => tombstone::sweep_in(&galoshes, names),
+            Err(e) => tracing::warn!(
+                error = &e as &dyn std::error::Error,
+                "galoshes' runtime folder could not be listed; any crash marker in it is removed unread"
+            ),
+        },
+        Judged::Refused(causes) => tracing::warn!(
+            causes = %list_causes(&causes),
+            "galoshes' runtime folder is not its owner's alone; any crash marker in it is removed unread"
+        ),
     }
     rebuild_folder(dir, owner, RUNTIME_MODE).map(|_| ())
 }

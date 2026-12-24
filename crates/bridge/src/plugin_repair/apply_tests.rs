@@ -609,6 +609,10 @@ fn a_crash_marker_in_a_folder_others_can_change_is_removed_unread() {
     let log = logged(|| make_runtime_dir(&run, fx.layout.owner()).unwrap());
 
     assert!(!log.contains("4242"), "{log}");
+    assert!(
+        log.contains("removed unread") && log.contains("its mode is 777"),
+        "{log}"
+    );
     assert_eq!(fs::read_dir(&run).unwrap().count(), 0);
 }
 
