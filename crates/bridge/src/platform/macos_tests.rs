@@ -210,7 +210,12 @@ fn a_failed_bootout_over_a_job_launchd_no_longer_has_is_a_stopped_bridge() {
     // the bootout then fails over a bridge that is in fact stopped. That must
     // read as stopped: `uninstall_bridge_with` refuses to deregister on an
     // unconfirmed stop, so the uninstall would otherwise fail.
-    for code in [Some(3), Some(LAUNCHD_NO_SUCH_SERVICE), Some(1), None] {
+    for code in [
+        Some(LAUNCHD_NOTHING_TO_STOP),
+        Some(LAUNCHD_NO_SUCH_SERVICE),
+        Some(1),
+        None,
+    ] {
         let result = ensure_stopped_with(|| Ok(code), || Registration::Absent, no_pace);
         assert!(
             result.is_ok(),
@@ -246,10 +251,21 @@ fn a_failed_bootout_over_a_still_loaded_job_fails_loud() {
 #[skuld::test]
 fn after_a_bootout_the_stop_waits_until_launchd_has_no_job() {
     // `bootout` returns while the bridge is still tearing down.
-    let mut answers = [Registration::Loaded, Registration::Loaded, Registration::Absent].into_iter();
+    let mut answers = [
+        Registration::Loaded,
+        Registration::Loaded,
+        Registration::Loaded, // Somebody loaded the job after the bootout found none.
+        Registration::Absent,
+    ]
+    .into_iter();
     let mut paced = 0;
-    // The second is launchd's answer about a stop it is still carrying out, the last one's about a job that has gone.
-    let mut bootouts = [Some(0), Some(LAUNCHD_STOP_IN_PROGRESS), Some(3)].into_iter();
+    let mut bootouts = [
+        Some(0),
+        Some(LAUNCHD_STOP_IN_PROGRESS),
+        Some(LAUNCHD_NOTHING_TO_STOP),
+        Some(0),
+    ]
+    .into_iter();
     let result = ensure_stopped_with(
         || Ok(bootouts.next().expect("a bootout after launchd answered Absent")),
         || {
@@ -266,7 +282,7 @@ fn after_a_bootout_the_stop_waits_until_launchd_has_no_job() {
         0,
         "a job loaded meanwhile is stopped only by another bootout"
     );
-    assert_eq!(paced, 2, "each read that found the job is paced before the next");
+    assert_eq!(paced, 3, "each read that found the job is paced before the next");
 }
 
 #[skuld::test]

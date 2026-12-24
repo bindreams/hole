@@ -251,6 +251,9 @@ pub(crate) fn write_service_files(files: &ServiceFiles, target: &InstallTarget) 
 /// and the whole absent-vs-failed classification hangs on it.
 const LAUNCHD_NO_SUCH_SERVICE: i32 = 113;
 
+/// `launchctl bootout`'s exit for a job launchd does not have: `ESRCH`.
+const LAUNCHD_NOTHING_TO_STOP: i32 = 3;
+
 /// `launchctl bootout`'s exit for a stop that launchd is still carrying out: `EINPROGRESS`.
 const LAUNCHD_STOP_IN_PROGRESS: i32 = 36;
 
@@ -346,9 +349,13 @@ fn ensure_stopped_with(
     // Paced re-check (testing.md class 3): no event says launchd dropped the job, so every wake reads it again, with no
     // cap. launchd kills a job that does not end in time.
     loop {
-        let accepted = matches!(bootout(), Ok(Some(0 | LAUNCHD_STOP_IN_PROGRESS)));
+        // A job found after "nothing to stop" was loaded in between.
+        let refused = !matches!(
+            bootout(),
+            Ok(Some(0 | LAUNCHD_NOTHING_TO_STOP | LAUNCHD_STOP_IN_PROGRESS))
+        );
         match registration() {
-            Registration::Loaded if accepted => pace(),
+            Registration::Loaded if !refused => pace(),
             verdict => return ensure_stopped_verdict(verdict),
         }
     }
