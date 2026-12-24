@@ -55,7 +55,7 @@ pub(crate) fn printed_sddl(sddl: &str) -> String {
 }
 
 /// `SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION` on a process for everyone: enough to hold it, and not to ask it
-/// which file it runs.
+/// which file it runs or to end it.
 pub(crate) const HELD_BUT_NOT_ASKED: &str = "D:(A;;0x101000;;;WD)";
 
 /// Replaces the DACL of `object`, a handle with `WRITE_DAC`, with the one in `sddl`.

@@ -53,6 +53,8 @@ pub use image_processes::{
 pub use leftovers::LeftoverFailure;
 #[path = "windows/process_access.rs"]
 pub mod process_access;
+#[path = "windows/process_exit.rs"]
+mod process_exit;
 #[path = "windows/registration.rs"]
 pub mod registration;
 #[path = "windows/service_processes.rs"]

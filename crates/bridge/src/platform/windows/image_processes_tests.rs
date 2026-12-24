@@ -681,6 +681,35 @@ fn a_process_that_cannot_be_opened_asked_or_ended_is_reported_and_the_others_are
     );
 }
 
+/// A process that grants no right to end it and is exiting by itself is waited for.
+#[skuld::test]
+fn an_exiting_process_that_refuses_to_be_ended_is_waited_for() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = hole_exe(dir.path());
+    let mut exiting = EchoChild::spawn_from(&image);
+    let hold = exiting.terminate_and_hold_exit();
+    set_object_dacl(&exiting, ASKED_BUT_NOT_ENDED);
+    let pid = exiting.pid();
+
+    let got = util::dir::testing::as_unprivileged_thread(|| {
+        // SAFETY: plain FFI call.
+        let opened = unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) };
+        assert!(opened.is_err(), "precondition: the process refuses the terminate right");
+        let (files, _) = image_files(&image).expect("open the image");
+        assert!(
+            super::runs_any(pid, &files).expect("ask the exiting process"),
+            "precondition: it still runs the image"
+        );
+        drop(files);
+        pass(&image, Duration::ZERO, || listing_of(&[pid]))
+    });
+
+    assert!(!exiting.is_signalled(), "the child exited while held: {got:?}");
+    drop(hold);
+    exiting.release_and_wait();
+    assert_eq!(failed(&got), [(Some(pid), "still running")]);
+}
+
 /// A process that has exited cannot be opened, and is no failure: its id is no process's, or that of another process,
 /// which refuses the open.
 #[skuld::test]
