@@ -41,19 +41,17 @@ pub struct StagingFolders {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServiceFolder {
     pub path: PathBuf,
-    /// The highest folder that is checked.
-    pub checked_from: PathBuf,
+    /// How many of the folders above `path` are checked too.
+    pub checked_above: usize,
     pub owner: (u32, u32),
 }
 
 impl ServiceFolder {
     /// Root's `/var/db/hole/state`, checked from `/var/db`.
     pub fn system() -> ServiceFolder {
-        let path = crate::cutover::service_state_dir();
-        let checked_from = path.ancestors().nth(2).expect("`hole/state` is in a system folder");
         ServiceFolder {
-            checked_from: checked_from.to_path_buf(),
-            path,
+            path: crate::cutover::service_state_dir(),
+            checked_above: 2,
             owner: (0, 0),
         }
     }
@@ -65,8 +63,8 @@ pub enum StagingFoldersError {
     /// Windows: the running executable names no folder.
     #[error("the install folder cannot be found")]
     InstallFolder(#[source] io::Error),
-    /// macOS: this bridge keeps its state elsewhere than the installed service, so a person started it.
-    #[error("the bridge's state folder, {}, is not the installed service's", .0.display())]
+    /// macOS: a person started this bridge, or it keeps its state elsewhere than the installed service.
+    #[error("the bridge with the state folder {} is not the installed service", .0.display())]
     NotTheService(PathBuf),
     /// macOS: someone other than root can change the folder or one above it, or Hole cannot tell.
     #[error("the update's staging folder is not safe to use")]
@@ -76,10 +74,11 @@ pub enum StagingFoldersError {
 impl StagingFolders {
     /// The folders of the bridge whose state dir is `state_dir`.
     ///
-    /// macOS: `state_dir` must be `service`, and it and each folder above it up to [`ServiceFolder::checked_from`] ones
-    /// only root and its owner can change. No one else can then change a name on the way to what is staged, so a later
-    /// lookup of its path reaches the folder that was checked.
-    pub fn new(state_dir: &Path, service: &ServiceFolder) -> Result<Self, StagingFoldersError> {
+    /// macOS: the bridge must be the installed service, whose folder is `service` (`None` for a bridge a person started,
+    /// which may hand its state folder to that person). `state_dir` must be that folder, and it and the
+    /// [`ServiceFolder::checked_above`] folders above it ones only root and its owner can change. No one else can then
+    /// change a name on the way to what is staged, so a later lookup of its path reaches the folder that was checked.
+    pub fn new(state_dir: &Path, service: Option<&ServiceFolder>) -> Result<Self, StagingFoldersError> {
         #[cfg(target_os = "windows")]
         {
             let _ = (state_dir, service);
@@ -375,18 +374,14 @@ mod imp_macos {
     const HELPER_IN_APP: &str = "Contents/MacOS/hole";
 
     /// Whether an update may stage in `state_dir`, as [`super::StagingFolders::new`] says.
-    pub(super) fn check_staging_folder(state_dir: &Path, service: &ServiceFolder) -> Result<(), StagingFoldersError> {
-        if state_dir != service.path {
+    pub(super) fn check_staging_folder(
+        state_dir: &Path,
+        service: Option<&ServiceFolder>,
+    ) -> Result<(), StagingFoldersError> {
+        let Some(service) = service.filter(|service| service.path == state_dir) else {
             return Err(StagingFoldersError::NotTheService(state_dir.to_path_buf()));
-        }
-        let mut folders: Vec<&Path> = state_dir
-            .ancestors()
-            .take_while(|folder| folder.starts_with(&service.checked_from))
-            .collect();
-        debug_assert!(
-            !folders.is_empty(),
-            "the folders to check do not lead to the state folder"
-        );
+        };
+        let mut folders: Vec<&Path> = state_dir.ancestors().take(service.checked_above + 1).collect();
         folders.reverse();
         open_folders(&folders, service.owner, Purpose::UpdateFiles).map_err(StagingFoldersError::Unsafe)?;
         Ok(())

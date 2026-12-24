@@ -275,8 +275,14 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
         // command cannot wedge the runtime while the IPC socket is bound but
         // not yet serving.
         let version = VERSION_OVERRIDE.get().cloned().unwrap_or_else(|| "unknown".to_string());
-        let server =
-            crate::ipc::IpcServer::bind_with_log_dir(&socket_path, proxy, &version, log_dir.clone(), lifecycle)?;
+        let server = crate::ipc::IpcServer::bind_with_log_dir(
+            &socket_path,
+            proxy,
+            &version,
+            log_dir.clone(),
+            lifecycle,
+            Some(crate::cutover::extract::ServiceFolder::system()),
+        )?;
 
         // Held for this bridge's entire run — see crate::liveness's module
         // doc and foreground.rs's identical acquisition.

@@ -16,8 +16,8 @@ steps in order:
    changes about that gap is on [the kill switch page](kill-switch.md#transitions).
 1. **On macOS, validate the swap target** before anything is claimed: the `.app` path the app supplies must be a genuine
    `com.hole.app` bundle on a volume that can swap atomically. A bad target is a clean 400.
-1. **On macOS, check the staging folder** before anything is claimed: the bridge must keep its state where the installed
-   service does, and only root may be able to change that folder and the two above it. Otherwise the update is refused with
+1. **On macOS, check the staging folder** before anything is claimed: the bridge must be the installed service,
+   and only root may be able to change that folder and the two above it. Otherwise the update is refused with
    HTTP 500 and nothing is written ([privileged folders](privileged-folders.md#where-an-update-stages-macos)).
 1. **Claim the marker.** The claim is a create-new, so two concurrent requests cannot both win, and only the winner ever
    stages a payload. A loser never touches the shared staging directory, where a loser's stage could clobber the winner's

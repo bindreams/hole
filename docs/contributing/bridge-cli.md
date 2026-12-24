@@ -27,8 +27,7 @@ Options of `bridge run`:
   service's own directory (`/var/db/hole/state` on macOS). While your bridge runs there, `hole bridge uninstall` removes
   the service but cannot lift the kill switch's block and fails: end your bridge and uninstall again. After a reinstall
   the new service does not answer until your bridge has ended.
-  On macOS an update asked of a bridge whose state directory is not the service's is refused: an update needs the
-  installed service.
+  On macOS a bridge run this way refuses an update: an update needs the installed service.
 - `--plugin-dir DIR` runs the plugins found in `DIR` instead of the ones beside the executable. The bridge reads the
   folder and never writes it. It cannot be combined with `--service`. On macOS the folder must carry a current
   `layout.json` stamp, which says it is a Hole plugin folder but not who can write it, so name only a folder that only

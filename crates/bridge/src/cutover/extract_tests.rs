@@ -488,7 +488,7 @@ mod staging_folders {
         fs::write(left.payload().join(PAYLOAD_FILE), b"left").unwrap();
         ServiceFolder {
             path: state,
-            checked_from: db,
+            checked_above: 2,
             owner: me(),
         }
     }
@@ -513,7 +513,7 @@ mod staging_folders {
             ServiceFolder::system(),
             ServiceFolder {
                 path: "/var/db/hole/state".into(),
-                checked_from: "/var/db".into(),
+                checked_above: 2,
                 owner: (0, 0),
             }
         );
@@ -524,7 +524,7 @@ mod staging_folders {
         let tmp = tempfile::tempdir().unwrap();
         let service = service_in(tmp.path());
 
-        let folders = StagingFolders::new(&service.path, &service).unwrap();
+        let folders = StagingFolders::new(&service.path, Some(&service)).unwrap();
 
         assert_eq!(folders.payload(), service.path.join(".update-payload"));
         assert_eq!(folders.images(), service.path.join(".update-staging"));
@@ -546,7 +546,7 @@ mod staging_folders {
                 }
                 let list = access_list_of(&folder);
 
-                let refusal = unsafe_folders(StagingFolders::new(&service.path, &service));
+                let refusal = unsafe_folders(StagingFolders::new(&service.path, Some(&service)));
 
                 let expected = UnsafeFolder {
                     path: folder.clone(),
@@ -568,7 +568,7 @@ mod staging_folders {
         let mut service = service_in(tmp.path());
         service.owner = (0, 0);
 
-        let refusal = unsafe_folders(StagingFolders::new(&service.path, &service));
+        let refusal = unsafe_folders(StagingFolders::new(&service.path, Some(&service)));
 
         let theirs = ["db", "db/hole", "db/hole/state"].map(|at| UnsafeFolder {
             path: tmp.path().join(at),
@@ -586,13 +586,24 @@ mod staging_folders {
         fs::rename(&hole, &elsewhere).unwrap();
         std::os::unix::fs::symlink(&elsewhere, &hole).unwrap();
 
-        let refusal = unsafe_folders(StagingFolders::new(&service.path, &service));
+        let refusal = unsafe_folders(StagingFolders::new(&service.path, Some(&service)));
 
         let expected = UnsafeFolder {
             path: hole,
             causes: vec![Cause::Link],
         };
         assert_eq!(refusal, for_an_update(vec![expected]));
+    }
+
+    #[skuld::test]
+    fn a_bridge_a_person_started_is_refused_in_the_services_folder_too() {
+        let tmp = tempfile::tempdir().unwrap();
+        let service = service_in(tmp.path());
+
+        match StagingFolders::new(&service.path, None) {
+            Err(StagingFoldersError::NotTheService(found)) => assert_eq!(found, service.path),
+            other => panic!("taken for the service: {other:?}"),
+        }
     }
 
     #[skuld::test]
@@ -603,7 +614,7 @@ mod staging_folders {
         fs::create_dir(&own).unwrap();
         fs::set_permissions(&own, fs::Permissions::from_mode(0o700)).unwrap();
 
-        match StagingFolders::new(&own, &service) {
+        match StagingFolders::new(&own, Some(&service)) {
             Err(StagingFoldersError::NotTheService(found)) => assert_eq!(found, own),
             other => panic!("not refused as another folder: {other:?}"),
         }

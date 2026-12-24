@@ -175,8 +175,8 @@ pub(crate) struct IpcState<P: Proxy, R: Routing> {
     pub(crate) persist_entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     /// What each `/v1/test-server` run starts from: production's, except where a test supplies one.
     pub(crate) test_server_config: TestConfig,
-    /// The folder an update may stage in on macOS: production's, except where a test supplies one.
-    pub(crate) service_folder: ServiceFolder,
+    /// The state folder of the installed service when this bridge is it: the only one an update stages in on macOS.
+    pub(crate) service_folder: Option<ServiceFolder>,
 }
 
 impl<P: Proxy + 'static, R: Routing + 'static> IpcState<P, R> {
@@ -217,7 +217,7 @@ impl<P: Proxy + 'static, R: Routing + 'static> IpcState<P, R> {
             #[cfg(test)]
             persist_entered: std::sync::Mutex::new(None),
             test_server_config: TestConfig::production(plugin_source),
-            service_folder: ServiceFolder::system(),
+            service_folder: None,
         }
     }
 }
@@ -248,14 +248,19 @@ impl IpcServer {
     /// `hole bridge grant-access` that adds a user to the group and then fails to connect ran before the listen, and
     /// the read here sees the user; one that connects is served after the write here. That is why the bridge is the
     /// only writer of its socket's permissions and no lock between processes is needed.
+    ///
+    /// `service_folder` is `None` for a bridge that is not the installed service.
     pub fn bind_with_log_dir<P: Proxy + 'static, R: Routing + 'static>(
         path: &Path,
         proxy: Arc<Mutex<ProxyManager<P, R>>>,
         version: &str,
         log_dir: PathBuf,
         lifecycle: Lifecycle,
+        service_folder: Option<ServiceFolder>,
     ) -> std::io::Result<Self> {
-        Self::bind_state(IpcState::new(proxy, version, log_dir, path.to_owned(), lifecycle))
+        let mut state = IpcState::new(proxy, version, log_dir, path.to_owned(), lifecycle);
+        state.service_folder = service_folder;
+        Self::bind_state(state)
     }
 
     /// [`Self::bind_with_log_dir`] at the socket path of a `state` that is made.
@@ -287,7 +292,7 @@ impl IpcServer {
         lifecycle: Lifecycle,
     ) -> std::io::Result<Self> {
         let tmp = tempfile::tempdir()?.keep();
-        Self::bind_with_log_dir(path, proxy, version, tmp, lifecycle)
+        Self::bind_with_log_dir(path, proxy, version, tmp, lifecycle, None)
     }
 
     /// Accept and handle one client connection, then return.
@@ -1128,7 +1133,7 @@ fn extraction_failure(detail: &(dyn std::error::Error + 'static)) -> UpdateFailu
     update_failure(StatusCode::INTERNAL_SERVER_ERROR, message)
 }
 
-/// The answer to an update through a bridge that keeps its state elsewhere than the installed service.
+/// The answer to an update through a bridge that is not the installed service.
 const UPDATE_NEEDS_THE_SERVICE: &str = "an update needs Hole's installed service, and this bridge was started by hand";
 
 /// The answer to an update that has nowhere to stage. The error's chain goes to bridge.log.
@@ -1252,7 +1257,7 @@ async fn handle_update_apply<P: Proxy + 'static, R: Routing + 'static>(
         let checked = tokio::task::spawn_blocking(move || {
             let dest = crate::cutover::apply::preflight_app_dest(named.as_deref())
                 .map_err(|e| update_failure(StatusCode::BAD_REQUEST, format!("invalid update destination: {e}")))?;
-            let folders = StagingFolders::new(state.routing.state_dir(), &state.service_folder)
+            let folders = StagingFolders::new(state.routing.state_dir(), state.service_folder.as_ref())
                 .map_err(|e| staging_folders_failure(&e))?;
             Ok((Some(dest), folders))
         });
@@ -1266,7 +1271,7 @@ async fn handle_update_apply<P: Proxy + 'static, R: Routing + 'static>(
     #[cfg(not(target_os = "macos"))]
     let (app_dest, folders): (Option<PathBuf>, StagingFolders) = (
         None,
-        StagingFolders::new(state.routing.state_dir(), &state.service_folder)
+        StagingFolders::new(state.routing.state_dir(), state.service_folder.as_ref())
             .map_err(|e| staging_folders_failure(&e))?,
     );
 

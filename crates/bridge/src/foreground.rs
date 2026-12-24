@@ -189,7 +189,7 @@ async fn run_inner(
 
     // The bind keeps no second bridge out: it takes the path over. The liveness
     // lock below does, before any recovery.
-    let server = IpcServer::bind_with_log_dir(socket_path, proxy, version, log_dir.to_path_buf(), lifecycle)?;
+    let server = IpcServer::bind_with_log_dir(socket_path, proxy, version, log_dir.to_path_buf(), lifecycle, None)?;
 
     // Held for this bridge's entire run, from just after the socket bind to
     // process exit — see crate::liveness's module doc. Blocks (in

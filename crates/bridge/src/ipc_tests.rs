@@ -1278,7 +1278,8 @@ fn update_apply_lockdown_off_without_consent_is_refused() {
     rt().block_on(async {
         let path = test_socket_path("update-apply-no-consent");
         let log_dir = tempfile::tempdir().unwrap().keep();
-        let server = IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone(), lifecycle()).unwrap();
+        let server =
+            IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone(), lifecycle(), None).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -1316,7 +1317,8 @@ fn update_apply_with_existing_marker_is_409() {
             None,
         )
         .unwrap();
-        let server = IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone(), lifecycle()).unwrap();
+        let server =
+            IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone(), lifecycle(), None).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -1362,20 +1364,20 @@ fn service_folder_at(path: &Path) -> ServiceFolder {
     let owner = (0, 0);
     ServiceFolder {
         path: path.to_path_buf(),
-        checked_from: path.to_path_buf(),
+        checked_above: 0,
         owner,
     }
 }
 
 /// `state`, its state folder taken for the installed service's.
 fn as_the_service(mut state: IpcState<MockProxy, MockRouting>) -> IpcState<MockProxy, MockRouting> {
-    state.service_folder = service_folder_at(state.routing.state_dir());
+    state.service_folder = Some(service_folder_at(state.routing.state_dir()));
     state
 }
 
 /// The folders an update stages in, empty: on Windows an earlier test process used the same ones.
 fn empty_staging_folders(state_dir: &Path) -> StagingFolders {
-    let folders = StagingFolders::new(state_dir, &service_folder_at(state_dir)).unwrap();
+    let folders = StagingFolders::new(state_dir, Some(&service_folder_at(state_dir))).unwrap();
     folders.remove_payload();
     folders.remove_images();
     assert!(!folders.payload().exists() && !folders.images().exists());
@@ -1576,7 +1578,7 @@ fn update_apply_spoofed_app_dest_is_400_no_marker() {
         )
         .unwrap();
 
-        let server = IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone(), lifecycle()).unwrap();
+        let server = IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone(), lifecycle(), None).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -4703,14 +4705,14 @@ fn a_shutdown_stops_the_proxy_first_and_ends_an_update_that_is_being_staged() {
         #[allow(clippy::disallowed_methods)]
         // Test-side root token; production roots live at the three entry points.
         let shutdown = CancellationToken::new();
-        let server = IpcServer::bind_with_log_dir(
-            &path,
+        let state = IpcState::new(
             Arc::clone(&proxy),
             "test",
             log_dir.path().to_owned(),
+            path.to_path_buf(),
             Lifecycle::new(shutdown.clone()),
-        )
-        .unwrap();
+        );
+        let server = IpcServer::bind_state(as_the_service(state)).unwrap();
         let folders = empty_staging_folders(state_dir.path());
         let source = tempfile::tempdir().unwrap();
         let payload = source.path().join("payload.bin");

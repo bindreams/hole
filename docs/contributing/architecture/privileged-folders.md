@@ -134,8 +134,8 @@ The staging after it works by path. That is safe because only root can change a 
 reaches the folder that was checked. `/var` itself is a link of the system's to `/private/var`, and a link counts only at the
 name of a checked folder.
 
-A bridge whose state folder is another one, which is one a person started with `hole bridge run`, refuses every update: the
-folder can be the person's own, and what is above it is not known. The answer is one fixed sentence without the path, since the path can
+A bridge that a person started with `hole bridge run` refuses every update, whatever its state folder: it can give the folder
+to the person, and what is above another folder is not known. The answer is one fixed sentence without the path, since the path can
 name the person. The path is in the bridge's log.
 
 On Windows an update stages in the install folder, and this check does not run.
