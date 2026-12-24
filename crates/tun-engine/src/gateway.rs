@@ -44,6 +44,9 @@ pub enum NextHop {
     /// The route has no gateway — the destination is directly attached to
     /// the interface.
     OnLink,
+    /// The destination needs no bypass: the machine's own route to it is narrower than the split routes and stays in
+    /// force. Only macOS's [`upstream_route`] answers this.
+    NoBypass,
 }
 
 /// Gateway detection result, bundling the gateway IP with the original
@@ -52,7 +55,7 @@ pub enum NextHop {
 pub struct GatewayInfo {
     /// Gateway IP address, of the family of the address the route was looked up for. Unspecified
     /// (`0.0.0.0`/`::`) when [`next_hop`](Self::next_hop) is
-    /// [`NextHop::OnLink`] — prefer `next_hop` where the on-link/gateway
+    /// [`NextHop::OnLink`] or [`NextHop::NoBypass`] — prefer `next_hop` where the on-link/gateway
     /// distinction matters, since a bare `IpAddr` cannot tell "the unspecified
     /// address" from "no gateway" apart.
     pub gateway_ip: IpAddr,
@@ -217,10 +220,30 @@ pub fn get_default_gateway_info() -> Result<GatewayInfo, GatewayError> {
 /// of [`get_default_gateway_info`], used where the caller has a specific
 /// server address to route around (`SystemRouting::default_gateway`).
 ///
-/// On macOS [`NextHop::OnLink`] promises more than on Windows: the route it describes is more specific than any
-/// split, so `dest` needs no bypass. A direct route that is not (another VPN's default) is `NoDefaultRoute`.
+/// `dest` is never IPv4-mapped: that traffic takes the route of the IPv4 address.
+#[cfg(target_os = "windows")]
 pub fn upstream_route(dest: IpAddr) -> Result<GatewayInfo, GatewayError> {
+    debug_assert_eq!(dest, dest.to_canonical());
     classify_probed(platform::best_route(dest)?)
+}
+
+/// Detect the upstream route to `dest`: see the Windows doc above. A direct route is [`NextHop::NoBypass`] where the
+/// splits leave it in force; elsewhere the answer is the route a bypass takes.
+#[cfg(target_os = "macos")]
+pub fn upstream_route(dest: IpAddr) -> Result<GatewayInfo, GatewayError> {
+    debug_assert_eq!(dest, dest.to_canonical());
+    let Some(route) = platform::server_route(dest)? else {
+        return classify_probed(None);
+    };
+    let info = classify_probed(Some(route.hop))?;
+    Ok(if route.stands {
+        GatewayInfo {
+            next_hop: NextHop::NoBypass,
+            ..info
+        }
+    } else {
+        info
+    })
 }
 
 /// Turn a resolved route into a [`GatewayInfo`], or into the reason Hole cannot
@@ -283,10 +306,8 @@ fn classify_probed(hop: Option<RouteHop>) -> Result<GatewayInfo, GatewayError> {
     classify_hop(hop, index.is_some_and(probe_ipv4), index.is_some_and(probe_ipv6))
 }
 
-/// An on-link default route is a refusal on macOS even though [`classify_hop`]
-/// accepts it: a server beyond it needs a host route that names the interface,
-/// and macOS maps such a route to this machine's own hardware address. The
-/// error is `NoDefaultRoute`, as [`upstream_route`]'s is there.
+/// [`get_default_gateway_info`] answers a gateway on macOS, so an on-link default route is `NoDefaultRoute` there
+/// even though [`classify_hop`] accepts it. A start does not ask this: it reads [`upstream_route`].
 ///
 /// Pure and platform-independent so it is testable without macOS; the platform
 /// gate is at its one call site, not in this function.
@@ -294,6 +315,7 @@ fn classify_probed(hop: Option<RouteHop>) -> Result<GatewayInfo, GatewayError> {
 fn reject_macos_on_link(info: GatewayInfo) -> Result<GatewayInfo, GatewayError> {
     match info.next_hop {
         NextHop::OnLink => Err(GatewayError::NoDefaultRoute),
+        NextHop::NoBypass => Err(GatewayError::NoDefaultRoute),
         NextHop::Via(_) => Ok(info),
     }
 }

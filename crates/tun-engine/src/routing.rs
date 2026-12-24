@@ -107,18 +107,6 @@ pub fn planned_routes(server_ip: IpAddr, gateway: &GatewayInfo) -> Vec<RouteId> 
         .collect()
 }
 
-/// The [`state::RouteForm`] this install's own IPv4 bypass takes, from the
-/// [`NextHop`] [`gateway::upstream_route`]/[`get_default_gateway_info`]
-/// resolved for it — the fact `install`'s own persisted record and
-/// the bypass guard's teardown command builder both need to reconstruct the
-/// matching delete.
-fn route_form_of(gateway: &GatewayInfo) -> state::RouteForm {
-    match gateway.next_hop {
-        NextHop::Via(_) => state::RouteForm::Via,
-        NextHop::OnLink => state::RouteForm::OnLink,
-    }
-}
-
 // Command builders ====================================================================================================
 
 /// One route-install command, tagged with the route it acts on (so a setup
@@ -184,13 +172,9 @@ impl RouteCommand {
 /// a bypass that fails stops the install before any split is added.
 ///
 /// The bypass for `server_ip`, by [`NextHop`]:
-/// - [`NextHop::Via`]: through that gateway. On Windows an IPv6 server goes by
-///   `gateway.interface_name` alone.
-/// - [`NextHop::OnLink`]: on Windows by the interface. On macOS none: the
-///   interface's own route to the server is more specific than any split
-///   ([`gateway::upstream_route`]), and macOS has no usable host route for such
-///   a server, since it maps one that names the interface to this machine's own
-///   hardware address.
+/// - [`NextHop::Via`]: through that gateway.
+/// - [`NextHop::OnLink`]: by the interface alone.
+/// - None for [`NextHop::NoBypass`].
 ///
 /// Each split's fatality is [`SplitPrefix::install_is_fatal`] of `tun_ipv6_available`.
 ///
@@ -1839,6 +1823,8 @@ impl Routing for SystemRouting {
     }
 
     fn default_gateway(&self, dest: IpAddr) -> Result<GatewayInfo, RoutingError> {
+        // As `install_with` routes it.
+        let dest = dest.to_canonical();
         clear_stale_server_bypass(&self.record_file, self.owner, dest, exec_one::<BestEffortPhase>);
         routing_gateway(gateway::upstream_route(dest))
     }
@@ -1969,6 +1955,8 @@ impl SystemRouting {
         Rs: Fn(SystemTool, &[String], FatalPhase) -> Result<(), CommandFailure>,
         Rt: Fn(SystemTool, &[String], BestEffortPhase) -> Result<(), CommandFailure> + Copy,
     {
+        // An IPv4-mapped address is routed, and recorded, as the IPv4 one.
+        let server_ip = server_ip.to_canonical();
         let tun_name = tun.alias();
         let interface_name = gateway.interface_name.as_str();
         // Checkpoint template: `setup_routes` calls `checkpoint(ids)` before
@@ -1984,7 +1972,7 @@ impl SystemRouting {
             server_ip,
             interface_name: interface_name.to_owned(),
             original_gateway: Some(gateway.gateway_ip),
-            route_form: route_form_of(gateway),
+            route_form: gateway.next_hop.into(),
             installed: Vec::new(),
             stale: Vec::new(),
         };
@@ -2350,12 +2338,19 @@ fn netsh_split_args(verb: &str, tun_name: &str, prefix: SplitPrefix) -> Vec<Stri
     ]
 }
 
+/// `netsh`'s token that keeps an added route out of the persistent store, its default, where the route would outlive a
+/// reboot and an uninstall. The deletes leave it out, so they take the route from both stores.
+#[cfg(target_os = "windows")]
+const ACTIVE_STORE: &str = "store=active";
+
 #[cfg(target_os = "windows")]
 fn split_setup_command(tun_name: &str, prefix: SplitPrefix, fatal: bool) -> SetupCommand {
+    let mut args = netsh_split_args("add", tun_name, prefix);
+    args.push(ACTIVE_STORE.into());
     SetupCommand {
         id: RouteId::Split(prefix),
         tool: SystemTool::Netsh,
-        args: netsh_split_args("add", tun_name, prefix),
+        args,
         fatal,
     }
 }
@@ -2376,10 +2371,9 @@ fn platform_bypass_setup_command(server_ip: IpAddr, gateway: &GatewayInfo) -> Op
         return None;
     }
     let (tool, args) = match (server_ip, gateway.next_hop) {
+        (_, NextHop::NoBypass) => return None,
         // On-link has no gateway to name, so the route names the interface; only
         // `netsh interface ip` can do that, unlike the gateway form's `route add`.
-        // `store=active`: netsh defaults to `persistent`, which would outlive the
-        // session and uninstall.
         (IpAddr::V4(_), NextHop::OnLink) => (
             SystemTool::Netsh,
             vec![
@@ -2389,7 +2383,7 @@ fn platform_bypass_setup_command(server_ip: IpAddr, gateway: &GatewayInfo) -> Op
                 "route".into(),
                 format!("{server_ip}/32"),
                 gateway.interface_name.clone(),
-                "store=active".into(),
+                ACTIVE_STORE.into(),
             ],
         ),
         (IpAddr::V4(_), NextHop::Via(via)) => (
@@ -2402,7 +2396,7 @@ fn platform_bypass_setup_command(server_ip: IpAddr, gateway: &GatewayInfo) -> Op
                 format!("{via}"),
             ],
         ),
-        (IpAddr::V6(_), NextHop::Via(_) | NextHop::OnLink) => (
+        (IpAddr::V6(_), NextHop::OnLink) => (
             SystemTool::Netsh,
             vec![
                 "interface".into(),
@@ -2411,23 +2405,35 @@ fn platform_bypass_setup_command(server_ip: IpAddr, gateway: &GatewayInfo) -> Op
                 "route".into(),
                 format!("{server_ip}/128"),
                 gateway.interface_name.clone(),
+                ACTIVE_STORE.into(),
+            ],
+        ),
+        (IpAddr::V6(_), NextHop::Via(via)) => (
+            SystemTool::Netsh,
+            vec![
+                "interface".into(),
+                "ipv6".into(),
+                "add".into(),
+                "route".into(),
+                format!("{server_ip}/128"),
+                gateway.interface_name.clone(),
+                format!("{via}"),
+                ACTIVE_STORE.into(),
             ],
         ),
     };
     Some(SetupCommand::fatal(RouteId::ServerBypass, tool, args))
 }
 
-/// `route_form` picks the IPv4 delete shape: [`state::RouteForm::OnLink`]
-/// deletes the interface-scoped form via `netsh interface ip delete route`
-/// (same command family the IPv6 arm below already uses, and the setup-side
-/// mirror in `platform_bypass_setup_command`), never through classic `route
-/// delete` — that form was never told a gateway, so it has none to scope the
-/// delete with. [`state::RouteForm::Via`] keeps `original_gateway`, when
-/// known, appended as the `route delete` gateway operand — `route.exe`'s own
-/// help confirms DELETE accepts (and does not require) a gateway argument,
-/// and unlike macOS, that argument DOES scope which entry is deleted. `None` (a
-/// record migrated from schema 1 or 2, which never persisted a gateway) falls
+/// `route_form` picks the delete's shape, the mirror of the add's: [`state::RouteForm::OnLink`]
+/// names the interface alone. [`state::RouteForm::Via`] adds `original_gateway`, when
+/// known, which scopes which entry is deleted — `route.exe`'s own
+/// help confirms DELETE accepts (and does not require) a gateway argument. `None` (an
+/// IPv4 record migrated from schema 1 or 2, which never persisted a gateway) falls
 /// back to the old unscoped delete — a disclosed residual, not a silent skip.
+///
+/// An IPv4-mapped address is not converted, here or on macOS: only a release
+/// before schema 5 recorded one, and its bypass went into the IPv6 table.
 #[cfg(target_os = "windows")]
 fn platform_bypass_teardown_command(
     server_ip: IpAddr,
@@ -2463,20 +2469,35 @@ fn platform_bypass_teardown_command(
             }
             (SystemTool::Route, args)
         }
-        IpAddr::V6(_) => (
-            SystemTool::Netsh,
-            vec![
+        IpAddr::V6(_) => {
+            let mut args = vec![
                 "interface".into(),
                 "ipv6".into(),
                 "delete".into(),
                 "route".into(),
                 format!("{server_ip}/128"),
                 interface_name.into(),
-            ],
-        ),
+            ];
+            match (route_form, original_gateway) {
+                (state::RouteForm::Via, Some(via)) => args.push(format!("{via}")),
+                (state::RouteForm::Via, None) => {}
+                (state::RouteForm::OnLink, _) => {}
+            }
+            (SystemTool::Netsh, args)
+        }
     };
     Some(RouteCommand::new(RouteId::ServerBypass, tool, args))
 }
+
+/// The form of an IPv6 server's bypass in a record older than schema 5, whatever form it names: those releases always
+/// added it by the interface alone.
+#[cfg(target_os = "windows")]
+const IPV6_FORM_BEFORE_SCHEMA_5: state::RouteForm = state::RouteForm::OnLink;
+
+/// The form of an IPv6 server's bypass in a record older than schema 5: a host route, which only
+/// [`state::RouteForm::Via`]'s delete finds, although those releases added it by the interface.
+#[cfg(target_os = "macos")]
+const IPV6_FORM_BEFORE_SCHEMA_5: state::RouteForm = state::RouteForm::Via;
 
 /// `route(8)`'s family operand for a split: `-net` or `-inet6`.
 #[cfg(target_os = "macos")]
@@ -2521,20 +2542,42 @@ fn split_teardown_command(_tun_name: &str, prefix: SplitPrefix) -> RouteCommand 
     )
 }
 
-/// Server IP via the original gateway. `None` for a loopback server and for one with a direct route
+/// The operands that name `server_ip` as a one-address network, which `route(8)` keeps apart from a host route. It
+/// reads `<IPv6 address>/128` as a host, so there the mask is spelled out.
+#[cfg(target_os = "macos")]
+fn one_address_network(server_ip: IpAddr) -> Vec<String> {
+    match server_ip {
+        IpAddr::V4(_) => vec!["-net".into(), format!("{server_ip}/32")],
+        IpAddr::V6(_) => vec![
+            "-inet6".into(),
+            "-net".into(),
+            format!("{server_ip}"),
+            "-netmask".into(),
+            "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff".into(),
+        ],
+    }
+}
+
+/// Server IP via the original gateway or interface. `None` for a loopback server and for one whose own route stands
 /// ([`build_setup_commands`]).
 #[cfg(target_os = "macos")]
 fn platform_bypass_setup_command(server_ip: IpAddr, gateway: &GatewayInfo) -> Option<SetupCommand> {
-    // macOS routes an IPv4-mapped address as the IPv4 one, through its IPv4 gateway.
-    let server_ip = server_ip.to_canonical();
-    if server_ip.is_loopback() {
+    if server_ip.to_canonical().is_loopback() {
         return None;
     }
     let via = match gateway.next_hop {
         // A link-local gateway is one per interface, so `route` must be told which.
         NextHop::Via(IpAddr::V6(via)) if via.is_unicast_link_local() => format!("{via}%{}", gateway.interface_name),
         NextHop::Via(via) => via.to_string(),
-        NextHop::OnLink => return None,
+        // A cloning network, as macOS's own direct routes are: its host entries resolve the server's hardware address.
+        // A host route by interface would hold this machine's own.
+        NextHop::OnLink => {
+            let mut args = vec!["-n".into(), "add".into()];
+            args.extend(one_address_network(server_ip));
+            args.extend(["-cloning".into(), "-interface".into(), gateway.interface_name.clone()]);
+            return Some(SetupCommand::fatal(RouteId::ServerBypass, SystemTool::Route, args));
+        }
+        NextHop::NoBypass => return None,
     };
     let args = match server_ip {
         IpAddr::V4(_) => vec!["-n".into(), "add".into(), "-host".into(), format!("{server_ip}"), via],
@@ -2555,33 +2598,25 @@ fn platform_bypass_setup_command(server_ip: IpAddr, gateway: &GatewayInfo) -> Op
 /// Wi-Fi-to-Ethernet switch between connect and stop — and `route(8)` would
 /// abort on the stale name rather than delete the bypass. `original_gateway`
 /// is likewise unused: macOS `route delete` never reads the gateway, so it cannot scope anything here
-/// — unlike the Windows counterpart. So a record whose IPv6 bypass was added by
-/// interface is deleted by the same command. An on-link server gets no bypass
-/// here, so `route_form` picks nothing. All three are parameters only so this shares one,
+/// — unlike the Windows counterpart. Both are parameters only so this shares one,
 /// platform-independent signature with the Windows arm above.
 #[cfg(target_os = "macos")]
 fn platform_bypass_teardown_command(
     server_ip: IpAddr,
     _interface_name: &str,
     _original_gateway: Option<IpAddr>,
-    _route_form: state::RouteForm,
+    route_form: state::RouteForm,
 ) -> Option<RouteCommand> {
-    // As the add names it.
-    let server_ip = server_ip.to_canonical();
     // No bypass was installed for a loopback server, so none to delete.
-    if server_ip.is_loopback() {
+    if server_ip.to_canonical().is_loopback() {
         return None;
     }
-    let args = match server_ip {
-        IpAddr::V4(_) => vec!["-n".into(), "delete".into(), "-host".into(), format!("{server_ip}")],
-        IpAddr::V6(_) => vec![
-            "-n".into(),
-            "delete".into(),
-            "-inet6".into(),
-            "-host".into(),
-            format!("{server_ip}"),
-        ],
-    };
+    let mut args = vec!["-n".into(), "delete".into()];
+    args.extend(match (route_form, server_ip) {
+        (state::RouteForm::OnLink, _) => one_address_network(server_ip),
+        (state::RouteForm::Via, IpAddr::V4(_)) => vec!["-host".into(), format!("{server_ip}")],
+        (state::RouteForm::Via, IpAddr::V6(_)) => vec!["-inet6".into(), "-host".into(), format!("{server_ip}")],
+    });
     Some(RouteCommand::new(RouteId::ServerBypass, SystemTool::Route, args))
 }
 

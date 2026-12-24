@@ -491,10 +491,7 @@ impl Routing for MockRouting {
             server_ip,
             interface_name: interface_name.to_owned(),
             original_gateway: Some(gateway.gateway_ip),
-            route_form: match gateway.next_hop {
-                NextHop::Via(_) => route_state::RouteForm::Via,
-                NextHop::OnLink => route_state::RouteForm::OnLink,
-            },
+            route_form: gateway.next_hop.into(),
             installed: installed.clone(),
             stale: Vec::new(),
         };

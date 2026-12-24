@@ -5,6 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use super::split::SplitPrefix;
 use super::state::{self, RouteState, STATE_FILE_NAME};
 use super::*;
+use crate::GLOBAL_NET_STATE;
 
 // Helpers =============================================================================================================
 
@@ -472,99 +473,147 @@ fn setup_bypass_uses_original_gateway() {
     );
 }
 
-/// The symmetric IPv4 form to the IPv6 bypass just above: on-link names the
-/// interface and no gateway, exactly as `setup_with_ipv6_server_includes_ipv6_bypass`
-/// does for IPv6. Windows-only: macOS maps such a route to the machine's own
-/// hardware address (`an_on_link_server_gets_no_bypass_on_macos`).
-#[cfg(target_os = "windows")]
+/// Each form of the server's bypass, and the delete that takes back exactly that route.
 #[skuld::test]
-fn an_on_link_upstream_installs_an_interface_scoped_bypass() {
-    let server_ip: IpAddr = "5.6.7.8".parse().unwrap();
-    let cmds = setup_argv("utun7", server_ip, &on_link_gw());
-    // The bypass is the first command (index 0), same position the IPv6 form
-    // (`setup_with_ipv6_server_includes_ipv6_bypass`) uses.
-    let bypass = cmds[0].join(" ");
-    assert!(bypass.contains("5.6.7.8"), "missing server bypass route in:\n{bypass}");
-    assert!(bypass.contains("en0"), "missing interface name in:\n{bypass}");
-    assert!(
-        !bypass.split_whitespace().any(|tok| tok == "0.0.0.0"),
-        "an on-link bypass must not name the unspecified address as a gateway:\n{bypass}"
-    );
-}
-
-/// The interface's own route reaches such a server, so the install adds only the splits.
-#[cfg(target_os = "macos")]
-#[skuld::test]
-fn an_on_link_server_gets_no_bypass_on_macos() {
-    for server in ["192.168.1.1", "::ffff:192.168.1.1", "2001:db8::1", "fe80::1"] {
-        let cmds = build_setup_commands("utun7", server.parse().unwrap(), &on_link_gw(), true);
-        let ids: Vec<RouteId> = cmds.iter().map(|c| c.id).collect();
-        let splits: Vec<RouteId> = split_prefixes().iter().copied().map(RouteId::Split).collect();
-        assert_eq!(ids, splits, "server {server}");
-    }
-}
-
-/// Each form of the server's route on macOS, and the delete that takes it back.
-#[cfg(target_os = "macos")]
-#[skuld::test]
-fn the_macos_bypass_goes_through_the_gateway_of_the_servers_family() {
-    // (what, the server, its gateway, the add's operands, the delete's)
+fn the_bypass_follows_the_route_to_the_server() {
+    // (the server, its gateway if any, the add on Windows, the delete there, the add on macOS, the delete there)
     let cases = [
         (
-            "IPv4",
             "5.6.7.8",
-            "192.168.1.1",
-            "-host 5.6.7.8 192.168.1.1",
-            "-host 5.6.7.8",
+            Some("192.168.1.1"),
+            "route add 5.6.7.8 mask 255.255.255.255 192.168.1.1",
+            "route delete 5.6.7.8 mask 255.255.255.255 192.168.1.1",
+            "route -n add -host 5.6.7.8 192.168.1.1",
+            "route -n delete -host 5.6.7.8",
         ),
         (
-            "an IPv4-mapped address is routed as IPv4",
-            "::ffff:5.6.7.8",
-            "192.168.1.1",
-            "-host 5.6.7.8 192.168.1.1",
-            "-host 5.6.7.8",
+            "5.6.7.8",
+            None,
+            "netsh interface ip add route 5.6.7.8/32 en0 store=active",
+            "netsh interface ip delete route 5.6.7.8/32 en0",
+            "route -n add -net 5.6.7.8/32 -cloning -interface en0",
+            "route -n delete -net 5.6.7.8/32",
         ),
         (
-            "IPv6",
             "2001:db8::1",
-            "2001:db8:1::1",
-            "-inet6 -host 2001:db8::1 2001:db8:1::1",
-            "-inet6 -host 2001:db8::1",
+            Some("2001:db8:1::1"),
+            "netsh interface ipv6 add route 2001:db8::1/128 en0 2001:db8:1::1 store=active",
+            "netsh interface ipv6 delete route 2001:db8::1/128 en0 2001:db8:1::1",
+            "route -n add -inet6 -host 2001:db8::1 2001:db8:1::1",
+            "route -n delete -inet6 -host 2001:db8::1",
+        ),
+        // A link-local gateway is one per interface: netsh is told which by the interface operand, route by the zone.
+        (
+            "2001:db8::1",
+            Some("fe80::1"),
+            "netsh interface ipv6 add route 2001:db8::1/128 en0 fe80::1 store=active",
+            "netsh interface ipv6 delete route 2001:db8::1/128 en0 fe80::1",
+            "route -n add -inet6 -host 2001:db8::1 fe80::1%en0",
+            "route -n delete -inet6 -host 2001:db8::1",
         ),
         (
-            "IPv6 through a link-local gateway, which names its interface",
             "2001:db8::1",
-            "fe80::1",
-            "-inet6 -host 2001:db8::1 fe80::1%en0",
-            "-inet6 -host 2001:db8::1",
+            None,
+            "netsh interface ipv6 add route 2001:db8::1/128 en0 store=active",
+            "netsh interface ipv6 delete route 2001:db8::1/128 en0",
+            "route -n add -inet6 -net 2001:db8::1 -netmask ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff -cloning -interface en0",
+            "route -n delete -inet6 -net 2001:db8::1 -netmask ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
         ),
     ];
-    for (what, server, via, add, delete) in cases {
+    for (server, via, windows_add, windows_delete, macos_add, macos_delete) in cases {
+        let what = format!("{server} via {via:?}");
         let server: IpAddr = server.parse().unwrap();
-        let via: IpAddr = via.parse().unwrap();
-        let setup = setup_argv("utun7", server, &gateway_info(via, "en0", true));
-        assert_eq!(setup[0].join(" "), format!("route -n add {add}"), "{what}");
-        let teardown = platform_bypass_teardown_command(server, "en0", Some(via), state::RouteForm::Via)
-            .expect("a server with a bypass has a delete");
-        assert_eq!(
-            argv_of(teardown.tool, &teardown.args).join(" "),
-            format!("route -n delete {delete}"),
-            "{what}"
-        );
+        let gateway = match via {
+            Some(via) => gateway_info(via.parse().unwrap(), "en0", true),
+            None => on_link_gw(),
+        };
+        let (add, delete) = if cfg!(target_os = "windows") {
+            (windows_add, windows_delete)
+        } else {
+            (macos_add, macos_delete)
+        };
+        assert_eq!(setup_argv("utun7", server, &gateway)[0].join(" "), add, "{what}");
+        let (_, bypass) = guard_deletes(RouteState {
+            server_ip: server,
+            original_gateway: Some(gateway.gateway_ip),
+            route_form: gateway.next_hop.into(),
+            ..session_state(vec![RouteId::ServerBypass])
+        });
+        let deletes: Vec<String> = bypass
+            .iter()
+            .map(|(tool, args)| argv_of(*tool, args).join(" "))
+            .collect();
+        assert_eq!(deletes, [delete], "{what}");
     }
 }
 
-/// An ordinary gateway upstream must install the gateway-scoped bypass, never
-/// the interface-scoped form that
-/// `an_on_link_upstream_installs_an_interface_scoped_bypass` covers.
+/// The machine's own route to such a server stands, so the install adds only the splits.
 #[skuld::test]
-fn a_gateway_upstream_still_installs_the_gateway_form() {
-    let server_ip: IpAddr = "5.6.7.8".parse().unwrap();
-    let joined = setup_cmds_joined(server_ip, &ipv4_gw());
-    assert!(
-        joined.contains(&ipv4_gateway().to_string()),
-        "missing gateway in bypass route:\n{joined}"
-    );
+fn a_server_that_needs_no_bypass_gets_none() {
+    let gateway = GatewayInfo {
+        next_hop: gateway::NextHop::NoBypass,
+        ..on_link_gw()
+    };
+    let splits: Vec<RouteId> = split_prefixes().iter().copied().map(RouteId::Split).collect();
+    for server in ["192.168.1.1", "2001:db8::1"] {
+        let cmds = build_setup_commands("utun7", server.parse().unwrap(), &gateway, true);
+        assert_eq!(cmds.iter().map(|c| c.id).collect::<Vec<_>>(), splits, "server {server}");
+    }
+}
+
+/// `netsh` writes an add to the persistent store by default, where the route outlives a reboot and an uninstall.
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn every_netsh_add_stays_out_of_the_persistent_store() {
+    for server in [ipv4_server(), ipv6_server()] {
+        for gateway in [ipv4_gw(), on_link_gw()] {
+            for cmd in build_setup_commands("hole-tun", server, &gateway, true) {
+                if cmd.tool == SystemTool::Netsh {
+                    assert_eq!(cmd.args.last().map(String::as_str), Some("store=active"), "{cmd:?}");
+                }
+            }
+        }
+    }
+}
+
+/// A server given by an IPv4-mapped address is routed and recorded as the IPv4 one its traffic goes to.
+#[skuld::test]
+fn an_ipv4_mapped_server_is_installed_as_the_ipv4_one() {
+    let installs = |server: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let routing = SystemRouting::new(dir.path().to_path_buf(), None);
+        let seen: RefCell<Vec<Issued>> = RefCell::new(Vec::new());
+        #[allow(clippy::disallowed_methods)] // the runners issue nothing
+        let routes = routing
+            .install_with(
+                &tun("hole-tun"),
+                server.parse().unwrap(),
+                &ipv4_gw(),
+                |tool, args, _| {
+                    seen.borrow_mut().push((tool, args.to_vec()));
+                    Ok(())
+                },
+                |_, _, _| Ok(()),
+            )
+            .expect("every command is confirmed");
+        // Disarmed: the guards' drops issue REAL netsh/route commands.
+        std::mem::forget(routes);
+        (seen.into_inner(), load_record(dir.path()).expect("the record"))
+    };
+    assert_eq!(installs("::ffff:1.2.3.4"), installs("1.2.3.4"));
+}
+
+/// The bypass follows the IPv4 route such an address takes, not the row the IPv6 table answers for it.
+#[skuld::test(labels = [GLOBAL_NET_STATE])]
+fn gateway_global_net_state_an_ipv4_mapped_server_is_looked_up_as_the_ipv4_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let routing = SystemRouting::new(dir.path().to_path_buf(), None);
+    let route = |dest: &str| {
+        routing
+            .default_gateway(dest.parse().unwrap())
+            .expect("HARNESS: a default route")
+    };
+    assert_eq!(route("::ffff:1.1.1.1"), route("1.1.1.1"));
 }
 
 /// A loopback server needs no bypass: it is reached via the kernel's on-link
@@ -614,22 +663,6 @@ fn macos_installs_the_bypass_then_every_sub_range_into_the_tun() {
 fn setup_with_ipv6_server_generates_the_bypass_and_every_split() {
     let cmds = setup_argv("utun7", ipv6_server(), &ipv4_gw());
     assert_eq!(cmds.len(), 1 + split_prefixes().len());
-}
-
-#[cfg(target_os = "windows")]
-#[skuld::test]
-fn setup_with_ipv6_server_includes_ipv6_bypass() {
-    let cmds = setup_argv("utun7", ipv6_server(), &ipv4_gw());
-    // The bypass is the first command (index 0)
-    let bypass = cmds[0].join(" ");
-    assert!(
-        bypass.contains("2001:db8::1"),
-        "missing IPv6 server address in bypass command:\n{bypass}"
-    );
-    assert!(
-        bypass.contains("en0"),
-        "missing interface name in bypass command:\n{bypass}"
-    );
 }
 
 #[skuld::test]

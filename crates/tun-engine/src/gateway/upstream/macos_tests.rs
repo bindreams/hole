@@ -156,84 +156,146 @@ fn route(network: &str, next_hop: &str, interface: &str, flags: c_int) -> Kernel
     }
 }
 
-/// A direct route is an answer only when it still carries the server once the splits are in.
+/// What the server needs once the splits are in: nothing where its own route is narrower than they are, else a route
+/// of its own. Only a machine with no route to it has no answer.
 #[skuld::test]
-fn a_server_is_reached_through_its_gateway_or_on_a_network_narrower_than_the_splits() {
+fn a_server_keeps_a_route_narrower_than_the_splits_and_gets_its_own_otherwise() {
+    const SCOPED: c_int = libc::RTF_IFSCOPE;
+    enum Needs {
+        /// No bypass: the route on this interface stands.
+        Nothing(&'static str),
+        /// A bypass through this next hop, on this interface.
+        Bypass(&'static str, &'static str),
+        Unreachable,
+    }
+    use Needs::{Bypass, Nothing, Unreachable};
+
     let direct = |network: &str, flags| route(network, "0.0.0.0", "en0", flags);
     let direct6 = |network: &str, flags| route(network, "::", "en0", flags);
-    let through = || route("0.0.0.0/0", "192.168.1.1", "en0", GATEWAY);
-    let neighbour = || direct("192.168.1.7/32", CLONED);
+    let gateway = || route("0.0.0.0/0", "192.168.1.1", "en0", GATEWAY);
+    let gateway6 = || route("::/0", "fe80::1", "en0", GATEWAY);
+    let neighbour = || direct("192.168.1.7/32", CLONED | SCOPED);
+    let own_address = || route("192.168.1.7/32", "0.0.0.0", "lo0", CLONED | SCOPED);
+    let vpn_default = || route("0.0.0.0/0", "0.0.0.0", "utun4", 0);
+    let vpn_default6 = || route("::/0", "::", "utun4", 0);
 
-    // (what, the server, the route its lookup answers, the networks in the table, reached)
+    // (what, the server, the route its lookup answers, the networks in the table, what it needs)
     let cases = [
-        ("no route", "203.0.113.7", None, vec![], false),
-        ("through the gateway", "203.0.113.7", Some(through()), vec![], true),
+        ("no route", "203.0.113.7", None, vec![], Unreachable),
+        (
+            "through the gateway",
+            "203.0.113.7",
+            Some(gateway()),
+            vec![gateway()],
+            Bypass("192.168.1.1", "en0"),
+        ),
         (
             "through the IPv6 gateway",
             "2001:db8::7",
-            Some(route("::/0", "fe80::1", "en0", GATEWAY)),
-            vec![],
-            true,
+            Some(gateway6()),
+            vec![gateway6()],
+            Bypass("fe80::1", "en0"),
         ),
         (
             "a neighbour",
             "192.168.1.7",
             Some(neighbour()),
-            vec![direct("192.168.1.0/24", 0)],
-            true,
+            vec![gateway(), direct("192.168.1.0/24", 0)],
+            Nothing("en0"),
         ),
         (
             "an IPv6 neighbour",
             "2001:db8::7",
-            Some(direct6("2001:db8::7/128", CLONED)),
-            vec![direct6("2001:db8::/64", 0)],
-            true,
+            Some(direct6("2001:db8::7/128", CLONED | SCOPED)),
+            vec![gateway6(), direct6("2001:db8::/64", 0)],
+            Nothing("en0"),
         ),
         (
-            "an address of this machine",
-            "192.168.1.7",
-            Some(direct("192.168.1.7/32", HOST)),
+            "loopback",
+            "127.0.0.1",
+            Some(route("127.0.0.1/32", "0.0.0.0", "lo0", HOST)),
             vec![],
-            true,
+            Nothing("lo0"),
         ),
         (
-            "a default route with no gateway",
-            "192.168.1.7",
-            Some(neighbour()),
-            vec![direct("0.0.0.0/0", 0)],
-            false,
+            "a single address another VPN routes",
+            "10.0.0.2",
+            Some(route("10.0.0.2/32", "0.0.0.0", "utun4", 0)),
+            vec![],
+            Nothing("utun4"),
         ),
         (
-            "another VPN's half, no longer than the split",
+            "a neighbour with a one-address network, as macOS gives the default gateway",
             "192.168.1.7",
             Some(neighbour()),
-            vec![direct("128.0.0.0/1", 0)],
-            false,
+            vec![gateway(), direct("192.168.1.7/32", 0)],
+            Nothing("en0"),
         ),
         (
-            "a network only interface-bound sockets look up",
+            "an address of this machine, on lo0 while its network is on en0",
             "192.168.1.7",
-            Some(neighbour()),
-            vec![direct("192.168.1.0/24", libc::RTF_IFSCOPE)],
-            false,
+            Some(own_address()),
+            vec![gateway(), direct("192.168.1.0/24", 0)],
+            Nothing("lo0"),
         ),
         (
-            "a narrower network on another interface",
+            "a neighbour on a network only interface-bound sockets look up",
             "192.168.1.7",
             Some(neighbour()),
-            vec![route("192.168.0.0/16", "0.0.0.0", "utun4", 0)],
-            false,
+            vec![gateway(), direct("192.168.1.0/24", SCOPED)],
+            Bypass("192.168.1.1", "en0"),
+        ),
+        (
+            "the default gateway on such a network",
+            "192.168.1.1",
+            Some(direct("192.168.1.1/32", CLONED | SCOPED)),
+            vec![gateway(), direct("192.168.1.0/24", SCOPED)],
+            Bypass("0.0.0.0", "en0"),
+        ),
+        (
+            "an address of this machine on such a network",
+            "192.168.1.7",
+            Some(own_address()),
+            vec![gateway(), direct("192.168.1.0/24", SCOPED)],
+            Bypass("0.0.0.0", "lo0"),
+        ),
+        (
+            "another VPN's half, no longer than the split, beside a gateway",
+            "203.0.113.7",
+            Some(route("128.0.0.0/1", "0.0.0.0", "utun4", 0)),
+            vec![gateway(), route("128.0.0.0/1", "0.0.0.0", "utun4", 0)],
+            Bypass("192.168.1.1", "en0"),
+        ),
+        (
+            "another VPN's default route, which names no gateway",
+            "203.0.113.7",
+            Some(vpn_default()),
+            vec![vpn_default()],
+            Bypass("0.0.0.0", "utun4"),
+        ),
+        (
+            "another VPN's IPv6 default route",
+            "2001:db8::7",
+            Some(vpn_default6()),
+            vec![vpn_default6()],
+            Bypass("::", "utun4"),
         ),
     ];
-    for (what, server, host, networks, reached) in cases {
-        let expected = host.clone().filter(|_| reached).map(|route| route.hop);
-        let found = best_route_with(server.parse().unwrap(), |query| {
+    for (what, server, host, networks, needs) in cases {
+        let expected = match needs {
+            Nothing(interface) => Some((None, interface.to_string())),
+            Bypass(next_hop, interface) => Some((Some(next_hop.parse::<IpAddr>().unwrap()), interface.to_string())),
+            Unreachable => None,
+        };
+        let found = server_route_with(server.parse().unwrap(), |query| {
             Ok(match query {
                 Query::Host(_) => host.clone(),
                 Query::Network(network) => networks.iter().find(|route| route.network == network).cloned(),
             })
-        });
-        assert_eq!(found.expect(what), expected, "{what}");
+        })
+        .expect(what)
+        .map(|route| ((!route.stands).then_some(route.hop.next_hop), route.hop.interface_alias));
+        assert_eq!(found, expected, "{what}");
     }
 }
 
@@ -243,14 +305,14 @@ fn a_server_route_that_changes_while_it_is_read_is_read_again() {
     let left = route("192.168.1.7/32", "0.0.0.0", "en0", CLONED);
     let now = route("0.0.0.0/0", "10.0.0.1", "en1", GATEWAY);
     let reads = std::cell::Cell::new(0);
-    let found = best_route_with("192.168.1.7".parse().unwrap(), |query| match query {
+    let found = server_route_with("192.168.1.7".parse().unwrap(), |query| match query {
         Query::Host(_) => {
             reads.set(reads.get() + 1);
             Ok(Some(if reads.get() == 1 { left.clone() } else { now.clone() }))
         }
         Query::Network(_) => Ok(None),
     });
-    assert_eq!(found.unwrap(), Some(now.hop));
+    assert_eq!(found.unwrap().map(|route| route.hop), Some(now.hop));
 }
 
 // The real kernel =====================================================================================================
@@ -272,6 +334,39 @@ fn gateway_global_net_state_the_kernel_answers_for_loopback_and_the_default() {
         .expect("the default route covers it");
     assert_eq!(host.hop.next_hop, start.gateway_ip);
     assert_eq!(host.hop.interface_alias, start.interface_name);
+}
+
+/// A server on this machine itself is never refused. The kernel's answers are printed: `stands` reads the flags macOS
+/// gives these routes.
+#[skuld::test(labels = [GLOBAL_NET_STATE])]
+fn gateway_global_net_state_a_server_on_this_machine_needs_no_bypass() {
+    let mut addresses = vec![IpAddr::V4(Ipv4Addr::LOCALHOST)];
+    for interface in default_net::get_interfaces() {
+        addresses.extend(interface.ipv4.iter().map(|net| IpAddr::V4(net.addr)));
+        // A link-local address says nothing without its interface, so no server is given by one.
+        let ipv6 = interface.ipv6.iter().map(|net| net.addr);
+        addresses.extend(ipv6.filter(|a| !a.is_unicast_link_local()).map(IpAddr::V6));
+    }
+    assert!(
+        addresses.iter().any(|address| !address.is_loopback()),
+        "HARNESS: this test needs an address of this machine other than loopback"
+    );
+    for address in addresses {
+        println!("{address}: {:x?}", lookup(Query::Host(address)).expect("the lookup"));
+        for length in (0..=IpNet::from(address).prefix_len()).rev() {
+            let network = IpNet::new(address, length).expect("no longer than the address").trunc();
+            if let Some(route) = lookup(Query::Network(network)).expect("the lookup") {
+                println!("{address}: in the table: {route:x?}");
+            }
+        }
+        let route = crate::gateway::upstream_route(address);
+        println!("{address}: {route:?}");
+        assert_eq!(
+            route.expect("a route to this machine").next_hop,
+            crate::gateway::NextHop::NoBypass,
+            "{address}"
+        );
+    }
 }
 
 /// The kernel falls back to the default route for a network no route is keyed on; the reader does not.

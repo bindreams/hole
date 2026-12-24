@@ -51,11 +51,9 @@ replaces Hole's routes with its own, and Hole still reports connected.
 One address must not go into the tunnel: the {term}`Shadowsocks` server's. The tunnel's own connection to it would otherwise
 loop back into the tunnel. Hole adds one more route, a host route for the server's address that goes out through the
 machine's real network, not the tunnel. It names the real gateway as the next hop, or the real network interface itself
-where there is no gateway to name: for an IPv6 server always, and on Windows for an IPv4 server whose route has no
-gateway. It is left out when the server is on the same machine, since the machine's loopback route is more specific
-than the routes into the tunnel. On macOS it is also left out when the server is the real gateway itself, such as a home
-router that runs the server: the route to the local network is more specific too, and macOS refuses a host route
-through its own destination.
+where there is no gateway to name. It is left out when the server is on the same machine, since the machine's loopback
+route is more specific than the routes into the tunnel. On macOS it is also left out when the machine's own route to the
+server is more specific than those, as for a server on the local network or a home router that runs the server.
 
 ```{dropdown} Why Hole deletes only routes it recorded
 Hole writes down each route it installs, and teardown and crash recovery delete only those. A route that failed to
