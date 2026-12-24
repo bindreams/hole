@@ -54,6 +54,54 @@ pub(crate) fn classify_key_material(e: ServerConfigError) -> KeyMaterialFault {
     }
 }
 
+/// A plugin option that names an end of the handoff. Hole passes both ends to the plugin in `SS_*`, and ex-ray lets
+/// an option of the same name win over them, so the plugin would dial or listen somewhere Hole does not route, guard
+/// or permit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandoffKey {
+    RemoteAddr,
+    RemotePort,
+    LocalAddr,
+    LocalPort,
+}
+
+impl HandoffKey {
+    pub const ALL: [Self; 4] = [Self::RemoteAddr, Self::RemotePort, Self::LocalAddr, Self::LocalPort];
+
+    /// The option's name, what is wrong with it, and what to change in the config file.
+    fn name_harm_and_edit(self) -> (&'static str, &'static str, &'static str) {
+        const HOLES_CHOICE: &str = ". Hole chooses that itself";
+        const REMOVE: &str = "remove the option";
+        match self {
+            Self::RemoteAddr => (
+                "remoteAddr",
+                ", which would connect to a different address than the server's",
+                "put that address in the server's address field and remove the option",
+            ),
+            Self::RemotePort => (
+                "remotePort",
+                ", which would connect to a different port than the server's",
+                "put that port in the server's port field and remove the option",
+            ),
+            Self::LocalAddr => ("localAddr", HOLES_CHOICE, REMOVE),
+            Self::LocalPort => ("localPort", HOLES_CHOICE, REMOVE),
+        }
+    }
+
+    /// The option's name as the plugin reads it.
+    pub fn name(self) -> &'static str {
+        self.name_harm_and_edit().0
+    }
+
+    fn harm(self) -> &'static str {
+        self.name_harm_and_edit().1
+    }
+
+    fn edit(self) -> &'static str {
+        self.name_harm_and_edit().2
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum ProxyError {
     #[error("invalid cipher method: {0}")]
@@ -107,6 +155,15 @@ pub enum ProxyError {
     /// per-connection secret.
     #[error("malformed plugin options: {0}")]
     MalformedPluginOptions(String),
+    /// Plugin options set an end of the handoff. Refused by presence, whatever the value. The message is written for
+    /// the person whose config it is, and never holds the value. It has them remove the server first, because an import
+    /// skips an entry that matches a listed one by address, port, method and password, whatever its plugin options.
+    #[error(
+        "This server's plugin options contain \"{}\"{}. Remove the server from the list. In the config file, {}. Then \
+         import the file again.",
+        .0.name(), .0.harm(), .0.edit()
+    )]
+    PluginOptionSetsHandoff(HandoffKey),
     /// A plugin reported a typed bind conflict (`StartError::BindConflict`
     /// via sitrep) at its local listener. This is the retryable
     /// class: `proxy_err_to_io_err` synthesizes an `AddrInUse`-kind
@@ -243,6 +300,7 @@ impl From<&ProxyError> for hole_common::protocol::StartError {
             | ProxyError::Plugin(_)
             | ProxyError::PluginResolve(_)
             | ProxyError::MalformedPluginOptions(_)
+            | ProxyError::PluginOptionSetsHandoff(_)
             | ProxyError::BindRace { .. }
             | ProxyError::TunnelRequiresSocks5
             | ProxyError::NoListenersEnabled

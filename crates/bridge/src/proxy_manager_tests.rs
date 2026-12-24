@@ -6,7 +6,9 @@
 use super::*;
 use crate::proxy::{Proxy, ProxyError, RunningProxy, TrafficTotals};
 use crate::target::Target;
-use crate::test_support::plugin_install::{empty_install, fake_install_with_unspawnable_ex_ray};
+use crate::test_support::plugin_install::{
+    empty_install, fake_install_with_unspawnable_ex_ray, install_with_built_ex_ray,
+};
 use crate::test_support::target_records;
 use hole_common::config::ServerEntry;
 use hole_common::protocol::ProxyConfig;
@@ -1617,6 +1619,108 @@ fn a_failed_start_releases_routes_before_the_standing_cover() {
             ["engage ends", "routes", "bypass", "lockdown"],
             "the cover engaged, then routes were released before the cover"
         );
+    });
+}
+
+// An option naming an end of the handoff refuses the start before anything runs. A resolve would fail on the server's
+// name; a built ex-ray would start and be routed to; an unspawnable one turns a spawn attempt into a plugin error.
+#[skuld::test]
+fn a_start_with_a_handoff_option_is_refused_before_anything_runs() {
+    type Install = fn(&Path) -> PathBuf;
+    let installs: [(&str, Install); 2] = [
+        ("built ex-ray", |dir| {
+            install_with_built_ex_ray(dir, &plugin_e2e::locators::locate_ex_ray())
+        }),
+        ("unspawnable ex-ray", fake_install_with_unspawnable_ex_ray),
+    ];
+    rt().block_on(async {
+        for tunnel_mode in [
+            hole_common::protocol::TunnelMode::Full,
+            hole_common::protocol::TunnelMode::SocksOnly,
+        ] {
+            for (label, install) in installs {
+                let dir = tempfile::tempdir().unwrap();
+                let routing = MockRouting::new(dir.path().to_path_buf());
+                let routing_state = routing.state();
+                let proxy = MockProxy::new();
+                let proxy_state = proxy.state_handle();
+                let mut pm = ProxyManager::new(proxy, routing);
+                pm.set_bridge_exe_for_test(install(dir.path()));
+                pm.set_bootstrap_querier_for_test(Arc::new(UnreachableQuerier));
+                let mut config = test_config();
+                config.tunnel_mode = tunnel_mode;
+                config.server.server = "proxy.example".into();
+                config.server.plugin = Some("ex-ray".into());
+                config.server.plugin_opts = Some("remoteAddr=203.0.113.77".into());
+
+                let result = pm.start(&config).await;
+
+                let refused = matches!(
+                    result,
+                    Err(ProxyError::PluginOptionSetsHandoff(
+                        crate::proxy::HandoffKey::RemoteAddr
+                    ))
+                );
+                let proxy_starts = proxy_state.start_calls.load(Ordering::SeqCst);
+                let route_installs = routing_state.install_calls.load(Ordering::SeqCst);
+                assert_eq!(
+                    (refused, proxy_starts, route_installs),
+                    (true, 0, 0),
+                    "(refused, proxy starts, route installs) under {tunnel_mode:?} with {label}: {result:?}"
+                );
+            }
+        }
+    });
+}
+
+// A reload restarts for a new server, and `start` would refuse these: stopping first would leave the traffic going out
+// directly.
+#[skuld::test]
+fn a_reload_to_a_refused_plugin_keeps_the_running_session() {
+    type Refused = fn(&ProxyError) -> bool;
+    let cases: [(&str, &str, Option<&str>, Refused); 3] = [
+        ("handoff option", "ex-ray", Some("remoteAddr=203.0.113.77"), |e| {
+            matches!(
+                e,
+                ProxyError::PluginOptionSetsHandoff(crate::proxy::HandoffKey::RemoteAddr)
+            )
+        }),
+        ("malformed options", "ex-ray", Some(r"path=/a\"), |e| {
+            matches!(e, ProxyError::MalformedPluginOptions(_))
+        }),
+        ("unbundled plugin", "kcptun", None, |e| {
+            matches!(e, ProxyError::PluginResolve(_))
+        }),
+    ];
+    rt().block_on(async {
+        for (label, plugin, opts, refused) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let routing = MockRouting::new(dir.path().to_path_buf());
+            let routing_state = routing.state();
+            let proxy = MockProxy::new();
+            let proxy_state = proxy.state_handle();
+            let mut pm = ProxyManager::new(proxy, routing);
+            pm.set_bridge_exe_for_test(fake_install_with_unspawnable_ex_ray(dir.path()));
+            pm.start(&test_config()).await.unwrap();
+            let mut config = test_config();
+            config.server.server = "10.0.0.1".into();
+            config.server.plugin = Some(plugin.into());
+            config.server.plugin_opts = opts.map(Into::into);
+
+            let err = pm.reload(&config).await.unwrap_err();
+
+            assert!(refused(&err), "{label}: {err:?}");
+            let proxy_stops = proxy_state.stop_calls.load(Ordering::SeqCst);
+            let route_teardowns = routing_state.teardown_calls.load(Ordering::SeqCst);
+            assert_eq!(
+                (proxy_stops, route_teardowns, pm.state()),
+                (0, 0, ProxyState::Running),
+                "(proxy stops, route teardowns, state) after the refused reload: {label}"
+            );
+            assert_eq!(pm.last_error(), Some(err.to_string().as_str()), "{label}");
+
+            pm.stop().await.unwrap();
+        }
     });
 }
 
@@ -4391,6 +4495,42 @@ mod self_test {
             assert!(
                 pm.blocked_until_connected(),
                 "host stays blocked after a failed covered start"
+            );
+        });
+    }
+
+    /// A start for another server releases the held cover before it resolves. One refused for its plugin options
+    /// cannot happen, so the cover stays.
+    #[skuld::test]
+    fn a_start_refused_for_its_plugin_options_keeps_a_held_cover() {
+        rt().block_on(async {
+            let (mut pm, mut cfg, st, _dir) = covered_gate_setup(false);
+            pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+                .await
+                .unwrap_err();
+            assert!(pm.blocked_until_connected());
+            pm.set_bootstrap_querier_for_test(Arc::new(UnreachableQuerier));
+            cfg.server.server = "proxy.example".into();
+            cfg.server.plugin = Some("ex-ray".into());
+            cfg.server.plugin_opts = Some("remoteAddr=203.0.113.77".into());
+
+            let err = pm
+                .start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
+                .await
+                .unwrap_err();
+
+            let disengages = st.cover_disengage_calls.load(Ordering::SeqCst);
+            assert_eq!(
+                (disengages, pm.blocked_until_connected()),
+                (0, true),
+                "(cover releases, still blocked) after {err:?}"
+            );
+            assert!(
+                matches!(
+                    err,
+                    ProxyError::PluginOptionSetsHandoff(crate::proxy::HandoffKey::RemoteAddr)
+                ),
+                "got {err:?}"
             );
         });
     }

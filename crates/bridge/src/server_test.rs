@@ -96,13 +96,8 @@ impl TestConfig {
 pub async fn run_server_test(entry: &ServerEntry, cfg: &TestConfig) -> ServerTestOutcome {
     let started = Instant::now();
 
-    // A plugin Hole cannot run is refused before anything is dialed.
-    let plugin = match entry
-        .plugin
-        .as_deref()
-        .map(|name| cfg.plugin_source.resolve(name))
-        .transpose()
-    {
+    // A refused plugin ends the test before anything is dialed.
+    let plugin = match crate::proxy::plugin::admit_plugin(&cfg.plugin_source, entry) {
         Ok(plugin) => plugin,
         Err(e) => {
             warn!(error = &e as &dyn std::error::Error, "server test: plugin refused");

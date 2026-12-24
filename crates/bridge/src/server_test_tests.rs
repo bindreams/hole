@@ -114,6 +114,15 @@ fn preflight_only_config() -> TestConfig {
     }
 }
 
+/// A DoH bootstrap querier that fails every query at once, so a resolve fails with no network.
+struct UnreachableQuerier;
+#[async_trait::async_trait]
+impl crate::dns::bootstrap::DohQuerier for UnreachableQuerier {
+    async fn query(&self, _s: std::net::IpAddr, _w: &[u8]) -> Result<Vec<u8>, crate::dns::forwarder::UpstreamCause> {
+        Err(crate::dns::forwarder::UpstreamCause::Unreachable)
+    }
+}
+
 /// Test 1: happy path. Real server, valid credentials, fake sentinel that
 /// returns a HTTP-prefixed response. Should produce
 /// [`ServerTestOutcome::Reachable`] with `latency_ms >= 1`.
@@ -344,6 +353,38 @@ fn run_test_returns_plugin_start_failed_for_bad_plugin_path() {
                 );
             }
             other => panic!("expected PluginStartFailed, got {other:?}"),
+        }
+    });
+}
+
+/// The test refuses a handoff option as a start does, with the same sentence, before it dials anything: a name that
+/// cannot be resolved and a port that refuses would each be reported instead.
+#[skuld::test]
+fn run_test_refuses_an_option_that_sets_an_end_of_the_handoff() {
+    rt().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = preflight_only_config();
+        cfg.plugin_source =
+            crate::proxy::PluginSource::build_dir(BridgeExe::At(fake_install_with_unspawnable_ex_ray(dir.path())));
+        cfg.dns.servers = vec!["1.1.1.1".parse().unwrap()];
+        cfg.dns.allow_insecure_bootstrap = false;
+        cfg.bootstrap = BootstrapResolver::with_querier(std::sync::Arc::new(UnreachableQuerier));
+
+        for (server, port) in [("proxy.example", 8388), ("127.0.0.1", 1)] {
+            let mut entry = entry(server, port, TEST_METHOD_STR, TEST_PASSWORD);
+            entry.plugin = Some("ex-ray".into());
+            entry.plugin_opts = Some("remoteAddr=203.0.113.77".into());
+
+            assert_eq!(
+                run_server_test(&entry, &cfg).await,
+                ServerTestOutcome::PluginStartFailed {
+                    detail: "This server's plugin options contain \"remoteAddr\", which would connect to a different \
+                             address than the server's. Remove the server from the list. In the config file, put that \
+                             address in the server's address field and remove the option. Then import the file again."
+                        .into()
+                },
+                "server {server}:{port}"
+            );
         }
     });
 }
@@ -752,17 +793,7 @@ fn bare_ss_tunnel_uses_doh_resolved_ip() {
 /// exercises the `allow_insecure_bootstrap = true` OS-fallback path.
 #[skuld::test]
 fn run_test_fails_closed_when_doh_cannot_resolve() {
-    use crate::dns::bootstrap::DohQuerier;
     use hole_common::config::{DnsConfig, DnsProtocol};
-
-    use crate::dns::forwarder::UpstreamCause;
-    struct UnreachableQuerier;
-    #[async_trait::async_trait]
-    impl DohQuerier for UnreachableQuerier {
-        async fn query(&self, _s: std::net::IpAddr, _w: &[u8]) -> Result<Vec<u8>, UpstreamCause> {
-            Err(UpstreamCause::Unreachable)
-        }
-    }
 
     rt().block_on(async {
         let bogus: SocketAddr = "127.0.0.1:1".parse().unwrap();
@@ -1006,9 +1037,8 @@ fn a_failed_plugin_chain_start_is_logged() {
     let dir = tempfile::tempdir().unwrap();
     let mut entry = entry("127.0.0.1", 8388, TEST_METHOD_STR, TEST_PASSWORD);
     entry.plugin = Some("v2ray-plugin".into());
-    // Options the SIP003 parser rejects: the chain refuses before spawning.
-    entry.plugin_opts = Some(r"path=/a\".into());
     let cfg = TestConfig {
+        // The plugin resolves but cannot be spawned, so the chain fails to start.
         plugin_source: crate::proxy::PluginSource::build_dir(BridgeExe::At(fake_install_with_unspawnable_ex_ray(
             dir.path(),
         ))),

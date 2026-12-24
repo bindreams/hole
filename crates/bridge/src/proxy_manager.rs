@@ -38,6 +38,7 @@ use std::time::Instant;
 use util::port_alloc;
 
 use dump::{dump, DeriveDump};
+use hole_common::config::ServerEntry;
 use hole_common::logging::redact_arm::{ip_family, ip_scope, server_kind, token_for};
 use hole_common::protocol::{ProxyConfig, TunnelMode};
 use tokio_util::sync::CancellationToken;
@@ -487,12 +488,19 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         self.plugin_source.clone()
     }
 
-    /// The bundled plugin `name` names, or why it cannot run. Side-effect free.
-    fn resolve_configured_plugin(
-        &self,
-        name: &str,
-    ) -> Result<crate::proxy::BundledPlugin, crate::proxy::PluginResolveError> {
-        self.plugin_source.resolve(name)
+    /// [`admit_plugin`](crate::proxy::plugin::admit_plugin) for this manager's plugin source, with a refusal recorded
+    /// as `last_error`.
+    fn admit_configured_plugin(
+        &mut self,
+        server: &ServerEntry,
+    ) -> Result<Option<crate::proxy::BundledPlugin>, ProxyError> {
+        crate::proxy::plugin::admit_plugin(&self.plugin_source, server).inspect_err(|e| {
+            self.last_error = Some(e.to_string());
+            warn!(
+                error = e as &dyn std::error::Error,
+                "refused: the configured plugin cannot run as configured"
+            );
+        })
     }
 
     /// Clone of the shared routing handle. `IpcState::new` derives
@@ -885,27 +893,9 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             return Err(self.cancelled_start());
         }
 
-        // A plugin Hole cannot run is refused before anything else happens: no
-        // DoH bootstrap, no cover engaged or released, no state touched beyond
-        // `last_error`.
-        let plugin = match config
-            .server
-            .plugin
-            .as_deref()
-            .map(|name| self.resolve_configured_plugin(name))
-            .transpose()
-        {
-            Ok(plugin) => plugin,
-            Err(e) => {
-                let e = ProxyError::from(e);
-                self.last_error = Some(e.to_string());
-                warn!(
-                    error = &e as &dyn std::error::Error,
-                    "start refused: the configured plugin cannot run"
-                );
-                return Err(e);
-            }
-        };
+        // A refused plugin ends the start before anything else happens: no DoH bootstrap, no cover engaged or
+        // released, no state touched beyond `last_error`.
+        let plugin = self.admit_configured_plugin(&config.server)?;
 
         let bootstrap = self.bootstrap.clone();
 
@@ -2126,6 +2116,9 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             info!("filter rules hot-swapped");
             Ok(())
         } else {
+            // A plugin `start` would refuse is refused here, while the session still runs: after the stop, traffic
+            // would go out directly.
+            self.admit_configured_plugin(&config.server)?;
             // Slow path: full stop + start. A hot-swap-incapable config edit is not a disconnect, so
             // the target must not move to `Off`: `Blipped` is the event for that, and `cover_step`'s
             // `Connected`+`On`+`Live` arm then holds the standing cover across the gap.
