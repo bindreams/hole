@@ -124,7 +124,7 @@ fn an_unacknowledged_forward_makes_the_launch_the_owner() {
 
     let launch = claim_on_thread(dir.path(), argv(&["hole", "lost?"]));
 
-    let (mut conn, _) = listener.accept().unwrap();
+    let mut conn = listener.accept().unwrap();
     let mut message = Vec::new();
     conn.read_to_end(&mut message).unwrap();
     assert_eq!(decode(&message), argv(&["hole", "lost?"]));
@@ -153,11 +153,23 @@ fn a_claim_gives_the_working_directory_back() {
     let dir = tempfile::tempdir().unwrap();
     let before = std::env::current_dir().unwrap();
 
-    let rx = serve_into_channel(expect_owner(claim(dir.path(), &argv(&["hole"]))));
+    let Instance { lock, listener } = expect_owner(claim(dir.path(), &argv(&["hole"])));
     assert_eq!(std::env::current_dir().unwrap(), before, "after owning");
-    assert!(is_forwarded(&claim(dir.path(), &argv(&["hole", "x"]))));
+
+    // An owner that goes after one launch: a launch whose forward failed then gets the lock and reports the error.
+    let owner = std::thread::spawn(move || {
+        receive(listener.accept().unwrap(), &|_| Forward::Taken);
+        drop(listener);
+        drop(lock);
+    });
+    let launch = folder(dir.path()).claim(&argv(&["hole", "x"]));
+    owner.join().unwrap();
+    if let Some(e) = launch.forward_failed {
+        panic!("the forward failed: {e}");
+    }
+    assert!(is_forwarded(&launch.outcome));
+    assert!(launch.cwd_not_restored.is_none());
     assert_eq!(std::env::current_dir().unwrap(), before, "after forwarding");
-    assert_eq!(rx.try_recv().unwrap(), argv(&["hole", "x"]));
 }
 
 #[skuld::test(serial)]
@@ -189,7 +201,7 @@ fn serving_goes_on_after_one_connections_error_and_ends_with_the_lock_held_after
                 1 => Err(ConnectionAborted.into()),
                 2 => Err(ConnectionReset.into()),
                 3 => Err(Interrupted.into()),
-                4 => listener.accept().map(|(conn, _)| conn),
+                4 => listener.accept(),
                 5 => Err(OutOfMemory.into()),
                 _ => {
                     accepted_again.send(argv(&["accepted again"])).unwrap();
@@ -269,7 +281,7 @@ fn a_declined_forward_gets_no_ack_and_the_launch_becomes_the_owner() {
 
     let launch = claim_on_thread(dir.path(), argv(&["hole", "while exiting"]));
 
-    let (conn, _) = listener.accept().unwrap();
+    let conn = listener.accept().unwrap();
     let seen = std::cell::RefCell::new(None);
     receive(conn, &|argv| {
         *seen.borrow_mut() = Some(argv);
@@ -316,7 +328,7 @@ fn a_forward_that_failed_is_reported_by_the_claim() {
 
     let launch = claim_on_thread(dir.path(), argv(&["hole"]));
 
-    let (mut conn, _) = listener.accept().unwrap();
+    let mut conn = listener.accept().unwrap();
     conn.read_to_end(&mut Vec::new()).unwrap();
     conn.write_all(&[ACK + 1]).unwrap();
     drop(conn);

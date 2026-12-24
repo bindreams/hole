@@ -19,7 +19,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use file_lock::Exclusive;
-use hole_bridge::socket::Address;
+use hole_bridge::socket::{Address, BlockingListener, BlockingStream};
 
 mod intake;
 pub use intake::{Handoff, LaunchIntake};
@@ -144,7 +144,7 @@ pub enum Forward {
 /// The running app's hold on its folder: the instance lock and the listener.
 pub struct Instance {
     lock: Exclusive,
-    listener: socket2::Socket,
+    listener: BlockingListener,
 }
 
 /// `None` if the running app took the launch.
@@ -192,13 +192,13 @@ impl Instance {
     /// and the launch gets its ack if it answers [`Forward::Taken`]. Launches are answered one at a time, so
     /// `on_forward` may wait for nothing but the end of a version handoff, as [`LaunchIntake::admit`] does.
     pub fn serve(self, on_forward: impl Fn(Vec<String>) -> Forward + Send + 'static) {
-        self.serve_from(|listener| listener.accept().map(|(conn, _)| conn), on_forward)
+        self.serve_from(BlockingListener::accept, on_forward)
     }
 
     /// [`serve`](Self::serve) with the listener's `accept` handed in.
     fn serve_from(
         self,
-        mut accept: impl FnMut(&socket2::Socket) -> io::Result<socket2::Socket> + Send + 'static,
+        mut accept: impl FnMut(&BlockingListener) -> io::Result<BlockingStream> + Send + 'static,
         on_forward: impl Fn(Vec<String>) -> Forward + Send + 'static,
     ) {
         let Instance { lock, listener } = self;
@@ -237,7 +237,11 @@ fn accept_error_is_transient(kind: io::ErrorKind) -> bool {
     )
 }
 
-fn receive(mut conn: socket2::Socket, on_forward: &impl Fn(Vec<String>) -> Forward) {
+/// Takes one launch's message and answers it.
+///
+/// Contract: a peer that connects ends its message or closes. One that does neither holds up every later launch, with
+/// no time limit; only a process of the same account can reach the socket's folder.
+fn receive(mut conn: BlockingStream, on_forward: &impl Fn(Vec<String>) -> Forward) {
     let mut message = Vec::new();
     if let Err(e) = conn.read_to_end(&mut message) {
         tracing::warn!(

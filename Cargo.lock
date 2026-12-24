@@ -3300,7 +3300,6 @@ dependencies = [
  "serde_json",
  "sha2 0.11.0",
  "skuld",
- "socket2",
  "stepstool",
  "tauri",
  "tauri-build",
