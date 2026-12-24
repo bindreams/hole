@@ -117,7 +117,7 @@ webpki-roots = { workspace = true }
 quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
 
 [target.'cfg(unix)'.dependencies]
-# The limit on open files (`descriptor_limit`); it honours macOS's `kern.maxfilesperproc`.
+# For `descriptor_limit`: clamps to macOS's `kern.maxfilesperproc`.
 rlimit = "0.12"
 
 [target.'cfg(target_os = "macos")'.dependencies]

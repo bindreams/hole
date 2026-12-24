@@ -6,7 +6,7 @@ const CHILD_ENV: &str = "HOLE_BRIDGE_DESCRIPTOR_LIMIT_CHILD";
 /// Precedes the soft limit the child reads back.
 const ANSWER: &str = "soft-limit-after-raise=";
 
-/// Child-side entry, dispatched from `lib.rs`'s test `main` before skuld initializes.
+/// Child-side entry; must run before skuld initializes.
 pub(crate) fn maybe_run() {
     let Ok(limits) = std::env::var(CHILD_ENV) else { return };
     let (soft, hard) = limits.split_once(':').expect("soft:hard");
@@ -40,11 +40,11 @@ fn soft_limit_after_raise(soft: u64, hard: u64) -> u64 {
     answer.parse().expect("a limit")
 }
 
-/// The most the system lets a process with this hard limit ask for.
+/// The most open files the system gives a process with this hard limit.
 fn most_allowed(hard: u64) -> u64 {
     #[cfg(target_os = "macos")]
     {
-        // macOS refuses a soft limit above this, and its usual hard limit is "unlimited".
+        // XNU caps a process's open files here, and its usual hard limit is "unlimited".
         hard.min(max_files_per_process())
     }
     #[cfg(not(target_os = "macos"))]

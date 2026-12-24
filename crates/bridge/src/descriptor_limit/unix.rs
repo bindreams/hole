@@ -5,6 +5,9 @@ use rlimit::Resource;
 /// Raises the soft limit on open files to the most the system allows this process: the hard limit, and on macOS no more
 /// than `kern.maxfilesperproc`. Processes started afterwards inherit it.
 ///
+/// On macOS a soft limit already above `kern.maxfilesperproc` is set down to it, which takes nothing away: the kernel
+/// caps a process's open files there (XNU 12377.121.6, `proc_limitgetcur_nofile`).
+///
 /// A refusal is logged, and the process keeps the limit it was given.
 pub fn raise() {
     match lift() {
