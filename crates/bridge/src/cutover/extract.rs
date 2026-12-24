@@ -63,7 +63,7 @@ pub enum StagingFoldersError {
     /// Windows: the running executable names no folder.
     #[error("the install folder cannot be found")]
     InstallFolder(#[source] io::Error),
-    /// macOS: a person started this bridge, or it keeps its state elsewhere than the installed service.
+    /// macOS: this bridge runs without `--service`, or it keeps its state elsewhere than the installed service.
     #[error("the bridge with the state folder {} is not the installed service", .0.display())]
     NotTheService(PathBuf),
     /// macOS: someone other than root can change the folder or one above it, or Hole cannot tell.
@@ -74,10 +74,11 @@ pub enum StagingFoldersError {
 impl StagingFolders {
     /// The folders of the bridge whose state dir is `state_dir`.
     ///
-    /// macOS: the bridge must be the installed service, whose folder is `service` (`None` for a bridge a person started,
-    /// which may hand its state folder to that person). `state_dir` must be that folder, and it and the
-    /// [`ServiceFolder::checked_above`] folders above it ones only root and its owner can change. No one else can then
-    /// change a name on the way to what is staged, so a later lookup of its path reaches the folder that was checked.
+    /// macOS: the bridge must be the installed service, whose folder is `service` (`None` for one run without `--service`,
+    /// which may hand its state folder to the person who runs it). `state_dir` must be that folder, and only root and
+    /// [`ServiceFolder::owner`] may be able to change it or the [`ServiceFolder::checked_above`] folders above it. No
+    /// one else can then change a name on the way to what is staged, so a later lookup of its path reaches the folder
+    /// that was checked. A folder that is missing is made.
     pub fn new(state_dir: &Path, service: Option<&ServiceFolder>) -> Result<Self, StagingFoldersError> {
         #[cfg(target_os = "windows")]
         {

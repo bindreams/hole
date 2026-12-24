@@ -72,9 +72,10 @@ impl OwnedFile {
     }
 }
 
-/// Opens `folders`, each of which only root and `owner` can change. They are listed and looked at from the top down,
-/// and whatever is wrong with one, a link at its name included, is a [`Cause`] of it. Nothing is looked at below a cause
-/// that [hides it](Cause::hides_what_is_below). The error names each folder with all that was found.
+/// Opens `folders`, which the caller lists from the top down, and refuses any that others than root and `owner` can
+/// change. They are looked at in that order, and whatever is wrong with one, a link at its name included, is a
+/// [`Cause`] of it. Nothing is looked at below a cause that [hides it](Cause::hides_what_is_below). The error names
+/// each folder with all that was found.
 ///
 /// Only when there is no cause is each missing folder made, from the top down: `owner`'s at mode 0755, and judged
 /// like one that was there. After one with a cause, none is made. Nothing about a folder that exists is changed,

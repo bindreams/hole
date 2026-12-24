@@ -263,7 +263,7 @@ impl IpcServer {
         Self::bind_state(state)
     }
 
-    /// [`Self::bind_with_log_dir`] at the socket path of a `state` that is made.
+    /// As [`Self::bind_with_log_dir`], from a `state` already built, at its socket path.
     pub(crate) fn bind_state<P: Proxy + 'static, R: Routing + 'static>(state: IpcState<P, R>) -> std::io::Result<Self> {
         let listener = LocalListener::bind_restricted(&state.socket_path)?;
         if let Err(e) = apply_socket_permissions(&state.socket_path) {
@@ -1122,10 +1122,8 @@ fn lockdown_off_error_message(e: &LockdownOffError) -> &'static str {
 /// Map an extraction failure to a PII-free client response, logging the
 /// path-bearing detail to bridge.log (an IPC message reaches a GUI toast
 /// verbatim, so it must not carry a filesystem path). The one exception is a
-/// folder Hole cannot use ([`UnsafeFolders`]): the answer names the folder
-/// and what fixes it. An update checks only the helper's folder and the one above
-/// it here, and the [`ServiceFolder`] and those above it before it stages
-/// ([`staging_folders_failure`]): fixed system paths, and no OS error in the
+/// folder Hole cannot use ([`UnsafeFolders`]): the answer names it and what
+/// fixes it. An update checks only fixed system paths, and no OS error in the
 /// answer holds a path, so that is no personal data.
 fn extraction_failure(detail: &(dyn std::error::Error + 'static)) -> UpdateFailure {
     error!(error = detail as &dyn std::error::Error, "update extraction failed");
@@ -1248,8 +1246,8 @@ async fn handle_update_apply<P: Proxy + 'static, R: Routing + 'static>(
     // distinct from a payload-bytes failure), so it precedes the payload stage.
     // Windows skips it (the SCM install dir is canonical).
     //
-    // The staging folders are checked before the marker as well: an update that
-    // ends with the marker claimed removes what is in them.
+    // The staging folders too: once the marker is claimed, a failing update
+    // removes what is in them.
     #[cfg(target_os = "macos")]
     let (app_dest, folders) = {
         let named = req.app_dest.as_ref().map(PathBuf::from);

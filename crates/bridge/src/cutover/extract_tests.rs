@@ -531,6 +531,20 @@ mod staging_folders {
     }
 
     #[skuld::test]
+    fn a_missing_service_folder_is_made_one_only_its_owner_can_change() {
+        let tmp = tempfile::tempdir().unwrap();
+        let service = service_in(tmp.path());
+        fs::remove_dir_all(tmp.path().join("db/hole")).unwrap();
+
+        StagingFolders::new(&service.path, Some(&service)).unwrap();
+
+        for made in [tmp.path().join("db/hole"), service.path.clone()] {
+            let found = fs::metadata(&made).unwrap();
+            assert_eq!((found.uid(), found.mode() & 0o7777), (me().0, 0o755), "{made:?}");
+        }
+    }
+
+    #[skuld::test]
     fn each_folder_on_the_way_that_others_can_change_is_refused_and_left_as_it_is() {
         for at in ["db", "db/hole", "db/hole/state"] {
             for (mode, entry, cause) in [

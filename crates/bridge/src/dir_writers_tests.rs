@@ -2200,7 +2200,7 @@ const BY_NAME_ALLOWED: &[(&str, &str, usize, &str)] = &[
         "crates/bridge/src/platform/swap.rs",
         "std::fs::remove_dir_all",
         1,
-        "open owner question: the macOS update cutover stages and extracts by path in the state dir (the swap moves the staged images out of it and removes what is left)",
+        "macOS: the swap removes what is left in the service's state folder, which StagingFolders::new has checked",
     ),
     (
         "crates/bridge/src/platform/swap.rs",

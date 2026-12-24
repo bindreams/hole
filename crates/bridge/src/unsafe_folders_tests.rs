@@ -114,7 +114,7 @@ fn each_cause_says_what_is_wrong_and_what_to_do_about_it() {
         ),
         (
             Cause::Link,
-            "it is a link; Hole does not install through a link. Replace it with a real folder.",
+            "it is a link; Hole does not work through a link. Replace it with a real folder.",
             None,
         ),
         (Cause::NotAFolder, "it is not a folder; move it away.", None),
@@ -164,7 +164,7 @@ fn the_instructions_name_every_folder_and_every_command() {
             "{LEAD}\n\n\
              /Library/PrivilegedHelperTools: it is owned by uid 502, its mode is 777, \
              its access list lets others change it\n\
-             /Library/LaunchDaemons: it is a link; Hole does not install through a link. Replace it with a real \
+             /Library/LaunchDaemons: it is a link; Hole does not work through a link. Replace it with a real \
              folder.\n\
              /Library: its mode is 775\n\n\
              Run this in Terminal:\n\n\

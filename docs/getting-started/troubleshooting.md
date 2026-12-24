@@ -86,12 +86,12 @@ Where the message gives commands, run them in Terminal:
 
 The other problems have no command:
 
-| What the message says               | What to do                                                                 |
-| ----------------------------------- | -------------------------------------------------------------------------- |
-| it is a link                        | Hole does not install through a link. Replace the link with a real folder. |
-| it is not a folder                  | Move what is there out of the way.                                         |
-| it could not be opened or checked   | The message includes the error from macOS. Try again.                      |
-| it is missing and could not be made | The message includes the error from macOS. Try again.                      |
+| What the message says               | What to do                                                              |
+| ----------------------------------- | ----------------------------------------------------------------------- |
+| it is a link                        | Hole does not work through a link. Replace the link with a real folder. |
+| it is not a folder                  | Move what is there out of the way.                                      |
+| it could not be opened or checked   | The message includes the error from macOS. Try again.                   |
+| it is missing and could not be made | The message includes the error from macOS. Try again.                   |
 
 If one of the last two stays when you try again, [collect the logs](#collecting-the-logs) and report it as described in
 [Getting help](#getting-help).

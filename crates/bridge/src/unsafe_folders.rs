@@ -69,7 +69,7 @@ impl Cause {
             ),
             Cause::Link => (
                 "it is a link".to_string(),
-                Remedy::Do("Hole does not install through a link. Replace it with a real folder."),
+                Remedy::Do("Hole does not work through a link. Replace it with a real folder."),
             ),
             Cause::NotAFolder => ("it is not a folder".to_string(), Remedy::Do("move it away.")),
             Cause::Unreadable(error) => (

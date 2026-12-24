@@ -1637,6 +1637,28 @@ async fn an_update_is_refused_before_it_claims_or_stages_when_others_can_change_
     assert_eq!(std::fs::read(&payload).unwrap(), b"hello world");
 }
 
+#[cfg(target_os = "macos")]
+#[skuld::test]
+async fn a_bridge_that_is_not_the_service_refuses_an_update_before_it_claims_or_stages() {
+    let state_dir = tempfile::tempdir().unwrap();
+    let log_dir = tempfile::tempdir().unwrap();
+    let proxy = mock_proxy_in(state_dir.path().to_owned());
+    let log = log_dir.path().to_owned();
+    let state = Arc::new(IpcState::new(proxy, "test", log, PathBuf::new(), lifecycle()));
+    let download = tempfile::tempdir().unwrap();
+    let payload = download.path().join("payload");
+    std::fs::write(&payload, b"hello world").unwrap();
+    let request = update_request(&payload, download.path());
+
+    let refused = super::handle_update_apply(axum::extract::State(Arc::clone(&state)), Json(request)).await;
+
+    let (status, Json(ErrorResponse { message })) = refused.unwrap_err();
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{message}");
+    assert_eq!(message, super::UPDATE_NEEDS_THE_SERVICE);
+    assert!(!hole_common::update_marker::is_present(&state.log_dir));
+    assert_eq!(std::fs::read_dir(state_dir.path()).unwrap().count(), 0);
+}
+
 /// The caller names the bundle, and its files may be slow to read, so the runtime does not wait for them.
 #[cfg(target_os = "macos")]
 #[skuld::test]
@@ -4705,14 +4727,15 @@ fn a_shutdown_stops_the_proxy_first_and_ends_an_update_that_is_being_staged() {
         #[allow(clippy::disallowed_methods)]
         // Test-side root token; production roots live at the three entry points.
         let shutdown = CancellationToken::new();
-        let state = IpcState::new(
+        let server = IpcServer::bind_with_log_dir(
+            &path,
             Arc::clone(&proxy),
             "test",
             log_dir.path().to_owned(),
-            path.to_path_buf(),
             Lifecycle::new(shutdown.clone()),
-        );
-        let server = IpcServer::bind_state(as_the_service(state)).unwrap();
+            Some(service_folder_at(state_dir.path())),
+        )
+        .unwrap();
         let folders = empty_staging_folders(state_dir.path());
         let source = tempfile::tempdir().unwrap();
         let payload = source.path().join("payload.bin");
