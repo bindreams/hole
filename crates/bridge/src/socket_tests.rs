@@ -213,10 +213,50 @@ fn a_blocking_listener_replaces_a_stale_name_and_accepts() {
     let listener = address.bind().unwrap();
     let mut client = address.connect().unwrap();
     client.write_all(b"hi").unwrap();
-    let (mut server, _) = listener.accept().unwrap();
+    let mut server = listener.accept().unwrap();
     let mut buf = [0u8; 2];
     server.read_exact(&mut buf).unwrap();
     assert_eq!(&buf, b"hi");
+}
+
+/// Whichever end goes, and however it goes, the other reads what was sent, then the end of the stream each time it asks.
+#[skuld::test]
+fn a_blocking_read_gives_the_data_sent_before_the_end_then_zero() {
+    use std::io::{Read, Write};
+
+    let close: fn(BlockingStream) -> Option<BlockingStream> = |stream| {
+        drop(stream);
+        None
+    };
+    let shut_down: fn(BlockingStream) -> Option<BlockingStream> = |stream| {
+        stream.shutdown_write().unwrap();
+        Some(stream)
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let address = Address::new(&dir.path().join("s.sock")).unwrap();
+    let listener = address.bind().unwrap();
+
+    for (how, go) in [("close", close), ("shutdown", shut_down)] {
+        for sent in [&b""[..], b"hi"] {
+            for client_goes in [true, false] {
+                let case = format!("{how}, {} bytes, client goes: {client_goes}", sent.len());
+                let client = address.connect().unwrap();
+                let server = listener.accept().unwrap();
+                let (mut goes, mut stays) = if client_goes {
+                    (client, server)
+                } else {
+                    (server, client)
+                };
+                goes.write_all(sent).unwrap();
+                let _still_open = go(goes);
+
+                let mut got = Vec::new();
+                stays.read_to_end(&mut got).unwrap();
+                assert_eq!(got, sent, "{case}");
+                assert_eq!(stays.read(&mut [0u8; 1]).unwrap(), 0, "again after the end: {case}");
+            }
+        }
+    }
 }
 
 #[skuld::test]
