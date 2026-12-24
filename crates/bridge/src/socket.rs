@@ -115,9 +115,10 @@ mod imp {
         }
 
         /// Bind with a restrictive DACL (SYSTEM + Administrators only) applied
-        /// between `bind()` and `listen()`. No connections are possible before
-        /// `listen()`, so this eliminates the TOCTOU race where the socket
-        /// inherits a permissive DACL from the parent directory. The final
+        /// between `bind()` and `listen()`. Windows checks access when a
+        /// connect opens the socket file, so one that opens it between the
+        /// `bind()` and the restriction is judged by the list inherited from
+        /// the parent directory, and can still reach the listener. The final
         /// DACL (adding the `hole` group) is applied later by
         /// `apply_socket_permissions()` in `ipc.rs`.
         pub fn bind_restricted(path: &Path) -> io::Result<Self> {
@@ -263,7 +264,8 @@ pub fn bind(path: &Path) -> io::Result<LocalListener> {
 ///
 /// On macOS, restricts the socket file to mode 0600 right after the bind.
 /// On Windows, applies a protected DACL (SYSTEM + Administrators only) between
-/// `bind()` and `listen()` to prevent a TOCTOU race on socket permissions.
+/// `bind()` and `listen()`; a connect that opens the file before that is not
+/// held to it.
 #[allow(dead_code)]
 pub(crate) fn bind_restricted(path: &Path) -> io::Result<LocalListener> {
     LocalListener::bind_restricted(path)

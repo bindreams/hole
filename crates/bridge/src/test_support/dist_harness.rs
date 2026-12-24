@@ -266,14 +266,15 @@ impl DistHarness {
         });
         let panic_dump_guard = hole_test_observability::panic_dump::register(log_source);
 
-        // Wait for the socket to become connectable before returning.
-        // If the subprocess has already exited, surface that instead of
-        // waiting out the whole deadline.
-        wait_for_socket_or_exit(&socket_path, &child, Duration::from_secs(10))
+        // Wait for the socket to become connectable, surfacing an exit of the subprocess instead of waiting out the
+        // whole deadline. The connection that got through becomes the client: on Windows one made between the
+        // bridge's bind and its restriction of the socket gets in, and a second one is refused until the final access
+        // list is set. The bridge serves nothing before then.
+        let stream = wait_for_socket_or_exit(&socket_path, &child, Duration::from_secs(10))
             .await
             .map_err(|e| HarnessError(format!("bridge subprocess never bound {socket_path:?}: {e}")))?;
 
-        let client = BridgeIpcClient::connect(&socket_path)
+        let client = BridgeIpcClient::handshake(stream)
             .await
             .map_err(|e| HarnessError(format!("IPC handshake failed: {e}")))?;
 
@@ -508,8 +509,9 @@ impl hole_test_observability::panic_dump::PanicDumpSource for BridgeChildLogSour
 }
 
 /// Poll-connect to the bridge socket until it becomes connectable, the
-/// child process exits unexpectedly, or the deadline expires.
-async fn wait_for_socket_or_exit(path: &Path, child: &Child, timeout: Duration) -> Result<(), String> {
+/// child process exits unexpectedly, or the deadline expires. Returns the
+/// connection.
+async fn wait_for_socket_or_exit(path: &Path, child: &Child, timeout: Duration) -> Result<LocalStream, String> {
     let deadline = Instant::now() + timeout;
     let mut last_err: String = String::new();
     while Instant::now() < deadline {
@@ -521,7 +523,7 @@ async fn wait_for_socket_or_exit(path: &Path, child: &Child, timeout: Duration) 
             ));
         }
         match LocalStream::connect(path).await {
-            Ok(_) => return Ok(()),
+            Ok(stream) => return Ok(stream),
             Err(e) => {
                 last_err = e.to_string();
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -550,8 +552,7 @@ impl Drop for BridgeIpcClient {
 }
 
 impl BridgeIpcClient {
-    async fn connect(path: &Path) -> Result<Self, HarnessError> {
-        let stream = LocalStream::connect(path).await?;
+    async fn handshake(stream: LocalStream) -> Result<Self, HarnessError> {
         let io = TokioIo::new(stream);
         let (sender, conn) = http1::handshake::<_, Full<Bytes>>(io).await?;
         let conn_task = tokio::spawn(async move {
