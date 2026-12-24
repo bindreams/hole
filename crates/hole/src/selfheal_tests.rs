@@ -35,7 +35,7 @@ fn canonical_absent_is_transient() {
 // dispatch, with the production handoff around a real successor, and no dialog or exit.
 
 use crate::relaunch::Successor;
-use crate::single_instance::Forward;
+use crate::single_instance::{Forward, LaunchKind};
 use crate::test_child::{spawn_successor, SuccessorProbe};
 use cosca::identity::Liveness;
 use std::sync::{mpsc, Arc};
@@ -83,7 +83,7 @@ impl SelfHealOs for Spy<'_> {
     }
     fn request_exit(&mut self) {
         assert_eq!(
-            self.intake.admit(|| Forward::Taken),
+            self.intake.admit(LaunchKind::Dashboard, || Forward::Taken),
             Forward::Declined,
             "launches are declined before the exit"
         );
@@ -117,7 +117,11 @@ fn dispatch_operate_and_transient_do_nothing() {
         let mut spy = Spy::new(&intake);
         dispatch(action, &intake, &mut spy);
         assert!(spy.successor.is_none() && !spy.dialoged && !spy.exited, "{action:?}");
-        assert_eq!(intake.admit(|| Forward::Taken), Forward::Taken, "{action:?}");
+        assert_eq!(
+            intake.admit(LaunchKind::Dashboard, || Forward::Taken),
+            Forward::Taken,
+            "{action:?}"
+        );
     }
 }
 
@@ -139,7 +143,7 @@ fn a_chosen_exit_declines_launches_at_once_and_exits_after_the_stop() {
         steps.borrow_mut().push("exit")
     });
     assert_eq!(
-        intake.admit(|| Forward::Taken),
+        intake.admit(LaunchKind::Dashboard, || Forward::Taken),
         Forward::Declined,
         "before the future is first polled"
     );
@@ -183,7 +187,7 @@ fn a_launch_taken_before_the_handoff_is_seen_by_the_dashboard_read() {
     let (tx, main_thread) = mpsc::channel();
 
     let (window, queue) = (open.clone(), tx.clone());
-    let taken = intake.admit(|| {
+    let taken = intake.admit(LaunchKind::Dashboard, || {
         let job: Job = Box::new(move || window.store(true, Ordering::SeqCst));
         queue.send(Step::Job(job)).unwrap();
         Forward::Taken
@@ -228,7 +232,7 @@ fn a_launch_taken_before_the_handoff_is_seen_by_the_dashboard_read() {
     let (outcome, _successor) = healer.join().unwrap();
     outcome.unwrap();
     assert_eq!(
-        intake.admit(|| Forward::Taken),
+        intake.admit(LaunchKind::Dashboard, || Forward::Taken),
         Forward::Declined,
         "handed off: the app is going"
     );
@@ -251,7 +255,7 @@ fn the_handoff_has_begun_when_the_dashboard_is_read() {
 fn a_failed_spawn_leaves_the_app_taking_launches() {
     let intake = LaunchIntake::default();
     hand_off(&intake, run_at_once, || false, no_successor).unwrap_err();
-    assert_eq!(intake.admit(|| Forward::Taken), Forward::Taken);
+    assert_eq!(intake.admit(LaunchKind::Dashboard, || Forward::Taken), Forward::Taken);
 }
 
 #[skuld::test]
@@ -265,10 +269,18 @@ fn a_failed_main_thread_hop_spawns_nothing_and_leaves_the_app_taking_launches() 
     let intake = LaunchIntake::default();
 
     hand_off(&intake, no_event_loop, || false, spawn).unwrap_err();
-    assert_eq!(intake.admit(|| Forward::Taken), Forward::Taken, "the dispatch failed");
+    assert_eq!(
+        intake.admit(LaunchKind::Dashboard, || Forward::Taken),
+        Forward::Taken,
+        "the dispatch failed"
+    );
 
     hand_off(&intake, drop_the_job, || false, spawn).unwrap_err();
-    assert_eq!(intake.admit(|| Forward::Taken), Forward::Taken, "the job never ran");
+    assert_eq!(
+        intake.admit(LaunchKind::Dashboard, || Forward::Taken),
+        Forward::Taken,
+        "the job never ran"
+    );
 }
 
 #[skuld::test]
@@ -279,7 +291,7 @@ fn a_panic_in_the_spawn_leaves_the_app_taking_launches() {
         let _ = hand_off(&intake, run_at_once, || false, spawn);
     }))
     .unwrap_err();
-    assert_eq!(intake.admit(|| Forward::Taken), Forward::Taken);
+    assert_eq!(intake.admit(LaunchKind::Dashboard, || Forward::Taken), Forward::Taken);
 }
 
 #[skuld::test]
@@ -298,7 +310,10 @@ fn an_exit_during_the_dashboard_read_spawns_no_successor() {
         false
     };
     hand_off(&intake, run_at_once, dashboard_open, spawn_after_exit).unwrap_err();
-    assert_eq!(intake.admit(|| Forward::Taken), Forward::Declined);
+    assert_eq!(
+        intake.admit(LaunchKind::Dashboard, || Forward::Taken),
+        Forward::Declined
+    );
 }
 
 /// Runs the handoff with a real successor. `until_ready` gets the wait for its answer, and runs in that wait's place.
@@ -326,7 +341,10 @@ fn hand_off_with(
 fn assert_an_exit_ended_it(intake: &LaunchIntake, (outcome, successor): (std::io::Result<()>, SuccessorProbe)) {
     outcome.expect_err("the app was told to exit");
     assert_eq!(successor.is_alive(), Liveness::Dead);
-    assert_eq!(intake.admit(|| Forward::Taken), Forward::Declined);
+    assert_eq!(
+        intake.admit(LaunchKind::Dashboard, || Forward::Taken),
+        Forward::Declined
+    );
 }
 
 #[skuld::test]
@@ -370,5 +388,5 @@ fn a_successor_that_does_not_come_up_is_ended_and_the_app_takes_launches() {
     let (outcome, successor) = hand_off_with(&intake, |_| Err(std::io::Error::other("no READY")));
     outcome.unwrap_err();
     assert_eq!(successor.is_alive(), Liveness::Dead);
-    assert_eq!(intake.admit(|| Forward::Taken), Forward::Taken);
+    assert_eq!(intake.admit(LaunchKind::Dashboard, || Forward::Taken), Forward::Taken);
 }

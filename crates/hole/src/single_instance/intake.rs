@@ -4,8 +4,10 @@
 //! taken by an app that stays (or whose successor learns of it) or declined, never taken and lost. The same lock orders
 //! the exit against the handoff's successor, so an app that was told to exit does not come back.
 //!
-//! An exit a person chose can fail and leave the app running, so until it ends a launch waits and a reopen is
-//! remembered.
+//! An exit a person chose can fail and leave the app running, so until it ends the app neither acts on a launch nor
+//! declines it: the launch is taken and remembered, as a macOS reopen is, and the exit's end answers what was asked.
+//! Its process must not wait, since the exit waits for every `hole` process to end. [`LaunchIntake::leave`] drops what
+//! was remembered: after it nothing is to start.
 
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,11 +34,11 @@ enum Phase {
     HandingOff { handoff: u64 },
     /// The handoff's successor is starting: the app goes if it comes up and stays if it does not.
     SuccessorStarting { handoff: u64, successor: Successor },
-    /// The app is going and the successor takes over, unless [`LaunchIntake::leave`] or
+    /// The app is going and the successor takes over, unless [`LaunchIntake::leave`], [`LaunchIntake::begin_exit`] or
     /// [`LaunchIntake::finish_exit`] ends it.
     HandedOff(Successor),
-    /// A person chose Exit and it has not ended.
-    Exiting { reopened: bool },
+    /// A person chose Exit and it has not ended. `asked` is what launches and reopens have asked for since.
+    Exiting { asked: Option<LaunchKind> },
     /// The app is going and nothing takes over. Final.
     Leaving,
 }
@@ -47,10 +49,11 @@ impl LaunchIntake {
         self.phase.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Answers one launch. `take` queues the launch's window work, and its answer is the launch's; it runs under the
-    /// intake's lock, so it must neither block nor call the intake. Waits while a handoff or an exit is under way.
-    pub fn admit(&self, take: impl FnOnce() -> Forward) -> Forward {
-        self.admit_with(take, |phase| {
+    /// Answers one launch of `kind`. `take` queues the launch's window work, and its answer is the launch's; it runs
+    /// under the intake's lock, so it must neither block nor call the intake. Waits while a handoff is under way. During
+    /// an exit `take` does not run: the launch is taken and remembered.
+    pub fn admit(&self, kind: LaunchKind, take: impl FnOnce() -> Forward) -> Forward {
+        self.admit_with(kind, take, |phase| {
             self.changed.wait(phase).unwrap_or_else(PoisonError::into_inner)
         })
     }
@@ -58,67 +61,72 @@ impl LaunchIntake {
     /// [`admit`](Self::admit) with the wait for a change of the phase handed in.
     fn admit_with<'a>(
         &'a self,
+        kind: LaunchKind,
         take: impl FnOnce() -> Forward,
         wait: impl Fn(MutexGuard<'a, Phase>) -> MutexGuard<'a, Phase>,
     ) -> Forward {
         let mut phase = self.phase();
         loop {
-            match *phase {
+            match &mut *phase {
                 Phase::Running => return take(),
                 Phase::HandedOff(_) => return Forward::Declined,
                 Phase::Leaving => return Forward::Declined,
                 Phase::HandingOff { .. } => phase = wait(phase),
                 Phase::SuccessorStarting { .. } => phase = wait(phase),
-                Phase::Exiting { .. } => phase = wait(phase),
+                Phase::Exiting { asked } => {
+                    remember(asked, kind);
+                    return Forward::Taken;
+                }
             }
         }
     }
 
     /// The app was told to exit: from here on every launch is declined and no successor is started, and a successor
-    /// already started is gone when this returns. Call it before the first step of an exit that cannot fail. The exit
-    /// that completes a handoff does not call it.
+    /// already started is gone when this returns. What an exit under way remembered is dropped. Call it before the first
+    /// step of an exit that cannot fail. The exit that completes a handoff does not call it.
     pub fn leave(&self) {
         self.finish_exit();
     }
 
     /// A person chose Exit, which can still fail: call [`finish_exit`](Self::finish_exit) or
-    /// [`abort_exit`](Self::abort_exit) when it has ended. Until then launches wait and no handoff begins or goes on. A
-    /// successor still starting is gone when this returns; one already handed over to stays, since this app goes either
-    /// way. Changes nothing if the app is already leaving or exiting.
+    /// [`abort_exit`](Self::abort_exit) when it has ended. Until then launches and reopens are remembered, and no handoff
+    /// begins or goes on. A successor, still starting or already handed over to, is gone when this returns: the exit
+    /// would wait for its process. Changes nothing if the app is already leaving or exiting.
     pub fn begin_exit(&self) {
         let mut phase = self.phase();
-        match std::mem::replace(&mut *phase, Phase::Exiting { reopened: false }) {
+        match std::mem::replace(&mut *phase, Phase::Exiting { asked: None }) {
             Phase::Running => {}
             Phase::HandingOff { .. } => {}
             // Under the lock, as in `finish_exit`.
             Phase::SuccessorStarting { successor, .. } => successor.end(),
-            left @ Phase::HandedOff(_) => *phase = left,
+            Phase::HandedOff(successor) => successor.end(),
             left @ Phase::Exiting { .. } => *phase = left,
             left @ Phase::Leaving => *phase = left,
         }
+        // A launch waiting for a handoff is now one made during an exit.
+        self.changed.notify_all();
     }
 
-    /// The exit failed and the app stays. `Yes` if a reopen was remembered: the caller acts on it. Changes nothing, and
-    /// answers `No`, unless an exit is under way.
-    pub fn abort_exit(&self) -> Reopened {
+    /// The exit failed and the app stays. Answers what was asked during it, for the caller to act on. Changes nothing,
+    /// and answers `None`, unless an exit is under way.
+    pub fn abort_exit(&self) -> Option<LaunchKind> {
         let mut phase = self.phase();
         match *phase {
-            Phase::Exiting { reopened } => {
+            Phase::Exiting { asked } => {
                 *phase = Phase::Running;
-                self.changed.notify_all();
-                Reopened::from(reopened)
+                asked
             }
-            Phase::Running => Reopened::No,
-            Phase::HandingOff { .. } => Reopened::No,
-            Phase::SuccessorStarting { .. } => Reopened::No,
-            Phase::HandedOff(_) => Reopened::No,
-            Phase::Leaving => Reopened::No,
+            Phase::Running => None,
+            Phase::HandingOff { .. } => None,
+            Phase::SuccessorStarting { .. } => None,
+            Phase::HandedOff(_) => None,
+            Phase::Leaving => None,
         }
     }
 
-    /// The app goes, as [`leave`](Self::leave) says. `Yes` if a reopen was remembered during the exit: nothing else
-    /// will act on it, so the caller starts a successor.
-    pub fn finish_exit(&self) -> Reopened {
+    /// The app goes, as [`leave`](Self::leave) says. Answers what was asked during the exit: nothing else will act on
+    /// it, so the caller starts a successor of that kind.
+    pub fn finish_exit(&self) -> Option<LaunchKind> {
         let mut phase = self.phase();
         let left = std::mem::replace(&mut *phase, Phase::Leaving);
         self.changed.notify_all();
@@ -126,21 +134,21 @@ impl LaunchIntake {
             // Under the lock: whoever sees `Leaving` may end the process, and the successor must be gone by then.
             Phase::SuccessorStarting { successor, .. } => successor.end(),
             Phase::HandedOff(successor) => successor.end(),
-            Phase::Exiting { reopened } => return Reopened::from(reopened),
+            Phase::Exiting { asked } => return asked,
             Phase::Running => {}
             Phase::HandingOff { .. } => {}
             Phase::Leaving => {}
         }
-        Reopened::No
+        None
     }
 
-    /// What a macOS reopen does. It starts no process, so one made during an exit is remembered for the exit's end to
-    /// report.
+    /// What a macOS reopen, which asks for the dashboard, does. One made during an exit is remembered, as a launch is,
+    /// for the exit's end to answer.
     pub fn reopen(&self) -> ReopenStep {
         match &mut *self.phase() {
             Phase::Running => ReopenStep::Open,
-            Phase::Exiting { reopened } => {
-                *reopened = true;
+            Phase::Exiting { asked } => {
+                remember(asked, LaunchKind::Dashboard);
                 ReopenStep::Remembered
             }
             Phase::HandingOff { .. } => ReopenStep::Ignored,
@@ -150,7 +158,8 @@ impl LaunchIntake {
         }
     }
 
-    /// Makes launches wait until the handoff ends. `None` if the app is leaving, exiting or already handing off.
+    /// Makes launches wait until the handoff ends or an exit overtakes it. `None` if the app is leaving, exiting or
+    /// already handing off.
     pub fn begin_handoff(&self) -> Option<Handoff<'_>> {
         let mut phase = self.phase();
         match *phase {
@@ -173,27 +182,24 @@ impl LaunchIntake {
 pub enum ReopenStep {
     /// Open the dashboard.
     Open,
-    /// Nothing now: the exit's end reports it.
+    /// Nothing now: the exit's end answers it.
     Remembered,
     /// Nothing: the app is leaving or handing off.
     Ignored,
 }
 
-/// Whether a reopen was remembered during an exit that has ended.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Reopened {
-    No,
-    Yes,
+/// What a launch or a reopen asks the app to show. Ordered: of several asked during one exit, the greatest stands.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LaunchKind {
+    /// The tray only.
+    Quiet,
+    /// The tray and the dashboard.
+    Dashboard,
 }
 
-impl From<bool> for Reopened {
-    fn from(reopened: bool) -> Self {
-        if reopened {
-            Reopened::Yes
-        } else {
-            Reopened::No
-        }
-    }
+/// Adds `kind` to what was asked during an exit.
+fn remember(asked: &mut Option<LaunchKind>, kind: LaunchKind) {
+    *asked = (*asked).max(Some(kind));
 }
 
 /// A version handoff under way. Dropped before [`complete`](Self::complete), it failed: its successor is ended, and

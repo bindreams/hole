@@ -1,7 +1,7 @@
 use std::sync::{mpsc, Arc};
 
 use super::super::single_instance_tests::{argv, claim, claim_on_thread, expect_owner};
-use super::super::{receive, Instance};
+use super::super::{receive, ClaimOutcome, Instance};
 use super::*;
 use cosca::identity::Liveness;
 
@@ -13,25 +13,38 @@ enum LaunchEvent {
     Answered(Forward),
 }
 
-/// Admits a launch the app would take, reporting to `events`.
-fn admit_reporting(intake: &LaunchIntake, events: &mpsc::Sender<LaunchEvent>) -> Forward {
-    let answer = intake.admit_with(
-        || Forward::Taken,
-        |phase| {
-            events.send(LaunchEvent::Waits).unwrap();
-            intake.changed.wait(phase).unwrap()
-        },
-    );
+/// Admits a launch of `kind`, reporting to `events`. No launch may wait for an exit: the exit waits for its process.
+fn admit_reporting(
+    intake: &LaunchIntake,
+    kind: LaunchKind,
+    take: impl FnOnce() -> Forward,
+    events: &mpsc::Sender<LaunchEvent>,
+) -> Forward {
+    let answer = intake.admit_with(kind, take, |phase| {
+        assert!(!matches!(*phase, Phase::Exiting { .. }), "a launch waits for an exit");
+        events.send(LaunchEvent::Waits).unwrap();
+        intake.changed.wait(phase).unwrap()
+    });
     events.send(LaunchEvent::Answered(answer)).unwrap();
     answer
 }
 
-/// Offers a launch on another thread, as the single-instance thread does.
-fn launch(intake: &Arc<LaunchIntake>) -> mpsc::Receiver<LaunchEvent> {
+/// Offers a launch of `kind` on another thread, as the single-instance thread does. `take` is its window work.
+fn launch_with(intake: &Arc<LaunchIntake>, kind: LaunchKind, take: fn() -> Forward) -> mpsc::Receiver<LaunchEvent> {
     let (tx, rx) = mpsc::channel();
     let intake = intake.clone();
-    std::thread::spawn(move || admit_reporting(&intake, &tx));
+    std::thread::spawn(move || admit_reporting(&intake, kind, take, &tx));
     rx
+}
+
+/// Offers a launch the app would take.
+fn launch(intake: &Arc<LaunchIntake>) -> mpsc::Receiver<LaunchEvent> {
+    launch_with(intake, LaunchKind::Dashboard, || Forward::Taken)
+}
+
+/// The window work of a launch made during an exit, which has none.
+fn no_window_work() -> Forward {
+    panic!("a launch during an exit starts no window work")
 }
 
 /// Starts a real successor in `handoff` and waits for its READY: until then it needs the pipe it writes to.
@@ -59,8 +72,11 @@ fn answer(events: &mpsc::Receiver<LaunchEvent>) -> Forward {
 #[skuld::test]
 fn a_running_app_gives_the_answer_of_its_window_work() {
     let intake = LaunchIntake::default();
-    assert_eq!(intake.admit(|| Forward::Taken), Forward::Taken);
-    assert_eq!(intake.admit(|| Forward::Declined), Forward::Declined);
+    assert_eq!(intake.admit(LaunchKind::Dashboard, || Forward::Taken), Forward::Taken);
+    assert_eq!(
+        intake.admit(LaunchKind::Dashboard, || Forward::Declined),
+        Forward::Declined
+    );
 }
 
 #[skuld::test]
@@ -97,7 +113,7 @@ fn a_launch_is_declined_once_the_app_is_leaving() {
     let intake = LaunchIntake::default();
     intake.leave();
     assert_eq!(
-        intake.admit(|| panic!("a leaving app starts no window work")),
+        intake.admit(LaunchKind::Dashboard, || panic!("a leaving app starts no window work")),
         Forward::Declined
     );
 }
@@ -109,7 +125,10 @@ fn a_failed_handoff_does_not_bring_back_an_app_that_is_leaving() {
     let handoff = intake.begin_handoff().expect("the app is running");
     intake.leave();
     drop(handoff);
-    assert_eq!(intake.admit(|| Forward::Taken), Forward::Declined);
+    assert_eq!(
+        intake.admit(LaunchKind::Dashboard, || Forward::Taken),
+        Forward::Declined
+    );
 }
 
 // An exit that came between the check and the successor's registration would miss the successor.
@@ -128,81 +147,124 @@ fn no_exit_comes_between_the_decision_to_start_a_successor_and_the_start() {
 fn a_panic_in_a_launchs_window_work_changes_nothing_for_later_ones() {
     let intake = LaunchIntake::default();
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        intake.admit(|| panic!("the window work panicked"))
+        intake.admit(LaunchKind::Dashboard, || panic!("the window work panicked"))
     }))
     .unwrap_err();
 
-    assert_eq!(intake.admit(|| Forward::Taken), Forward::Taken);
+    assert_eq!(intake.admit(LaunchKind::Dashboard, || Forward::Taken), Forward::Taken);
     drop(intake.begin_handoff().expect("the app is running"));
     intake.leave();
-    assert_eq!(intake.admit(|| Forward::Taken), Forward::Declined);
+    assert_eq!(
+        intake.admit(LaunchKind::Dashboard, || Forward::Taken),
+        Forward::Declined
+    );
 }
 
 // Exit ================================================================================================================
 
-// The whole path of a second launch: it gets no ack from the app that exits, and is the app once that one is gone.
+#[skuld::test]
+fn a_launch_during_exit_is_taken_and_either_end_answers_what_was_asked() {
+    #[derive(Debug, Clone, Copy)]
+    enum Ask {
+        Launch(LaunchKind),
+        Reopen,
+    }
+    use Ask::{Launch, Reopen};
+    use LaunchKind::{Dashboard, Quiet};
+    let rows: [(&[Ask], Option<LaunchKind>); 7] = [
+        (&[], None),
+        (&[Launch(Quiet)], Some(Quiet)),
+        (&[Launch(Dashboard)], Some(Dashboard)),
+        (&[Launch(Quiet), Launch(Dashboard)], Some(Dashboard)),
+        (&[Launch(Dashboard), Launch(Quiet)], Some(Dashboard)),
+        (&[Launch(Quiet), Reopen], Some(Dashboard)),
+        (&[Reopen, Launch(Quiet)], Some(Dashboard)),
+    ];
+    type End = fn(&LaunchIntake) -> Option<LaunchKind>;
+    let ends: [(&str, End); 2] = [
+        ("aborted", LaunchIntake::abort_exit),
+        ("finished", LaunchIntake::finish_exit),
+    ];
+    for (asks, answered) in rows {
+        for (ended, end) in ends {
+            let case = format!("{asks:?}, {ended}");
+            let intake = Arc::new(LaunchIntake::default());
+            intake.begin_exit();
+            for ask in asks {
+                match *ask {
+                    Launch(kind) => assert_eq!(
+                        launch_with(&intake, kind, no_window_work).recv().unwrap(),
+                        LaunchEvent::Answered(Forward::Taken),
+                        "{case}"
+                    ),
+                    Reopen => assert_eq!(intake.reopen(), ReopenStep::Remembered, "{case}"),
+                }
+            }
+            // A second choice of Exit while the first runs forgets nothing.
+            intake.begin_exit();
+            assert_eq!(end(&intake), answered, "{case}");
+        }
+    }
+}
+
+// The whole path of a second launch: it has its ack, and ends, while the app still exits.
 #[skuld::test(serial)]
-fn a_launch_during_exit_becomes_the_next_app() {
+fn a_launch_forwarded_during_exit_ends_before_the_exit_does() {
     let dir = tempfile::tempdir().unwrap();
     let Instance { lock, listener } = expect_owner(claim(dir.path(), &argv(&["hole"])));
     let intake = Arc::new(LaunchIntake::default());
     intake.begin_exit();
 
-    let second = claim_on_thread(dir.path(), argv(&["hole"]));
+    let second = claim_on_thread(dir.path(), argv(&["hole", "--no-show-dashboard"]));
     let conn = listener.accept().unwrap();
     let (tx, events) = mpsc::channel();
     let serving = intake.clone();
-    let answering = std::thread::spawn(move || receive(conn, &|_| admit_reporting(&serving, &tx)));
+    let answering = std::thread::spawn(move || {
+        receive(conn, &|_| {
+            admit_reporting(&serving, LaunchKind::Quiet, no_window_work, &tx)
+        })
+    });
 
-    assert_eq!(events.recv().unwrap(), LaunchEvent::Waits);
-    assert_eq!(intake.finish_exit(), Reopened::No);
-    assert_eq!(answer(&events), Forward::Declined);
+    assert_eq!(events.recv().unwrap(), LaunchEvent::Answered(Forward::Taken));
     answering.join().unwrap();
+    assert!(matches!(second.join().unwrap().outcome, ClaimOutcome::Forwarded));
+    assert_eq!(intake.finish_exit(), Some(LaunchKind::Quiet));
     drop(listener);
     drop(lock);
-
-    let second = second.join().unwrap();
-    assert!(second.forward_failed.is_none(), "a decline is no error");
-    expect_owner(second.outcome);
 }
 
+// A launch that waited for a handoff when Exit was chosen must not wait for the exit too.
 #[skuld::test]
-fn a_launch_during_an_exit_that_failed_is_taken() {
+fn a_launch_waiting_for_a_handoff_is_taken_when_an_exit_overtakes_it() {
     let intake = Arc::new(LaunchIntake::default());
-    intake.begin_exit();
-    let events = launch(&intake);
+    let handoff = intake.begin_handoff().expect("the app is running");
+    let events = launch_with(&intake, LaunchKind::Quiet, no_window_work);
     assert_eq!(events.recv().unwrap(), LaunchEvent::Waits);
 
-    assert_eq!(intake.abort_exit(), Reopened::No);
+    intake.begin_exit();
+    // Overtaken, the handoff ends as it does once its successor is gone.
+    drop(handoff);
 
     assert_eq!(answer(&events), Forward::Taken);
+    assert_eq!(intake.finish_exit(), Some(LaunchKind::Quiet));
 }
 
 #[skuld::test]
 fn a_reopen_during_exit_is_remembered() {
-    let ends: [fn(&LaunchIntake) -> Reopened; 2] = [LaunchIntake::abort_exit, LaunchIntake::finish_exit];
-    for end in ends {
-        let intake = LaunchIntake::default();
-        assert_eq!(intake.reopen(), ReopenStep::Open);
-        intake.begin_exit();
-        assert_eq!(intake.reopen(), ReopenStep::Remembered);
-        // A second choice of Exit while the first runs forgets nothing.
-        intake.begin_exit();
-        assert_eq!(end(&intake), Reopened::Yes);
-    }
-
-    // An exit that failed took its reopen with it.
     let intake = Arc::new(LaunchIntake::default());
+    assert_eq!(intake.reopen(), ReopenStep::Open);
+
+    // An exit that failed took what was asked during it.
     intake.begin_exit();
-    intake.reopen();
-    intake.abort_exit();
+    assert_eq!(intake.reopen(), ReopenStep::Remembered);
+    assert_eq!(intake.abort_exit(), Some(LaunchKind::Dashboard));
     assert_eq!(intake.reopen(), ReopenStep::Open);
     intake.begin_exit();
-    assert_eq!(intake.finish_exit(), Reopened::No);
+    assert_eq!(intake.finish_exit(), None);
 
     // The exit is over: nothing brings the app back.
     assert_eq!(intake.reopen(), ReopenStep::Ignored);
-    assert_eq!(intake.abort_exit(), Reopened::No);
+    assert_eq!(intake.abort_exit(), None);
     assert_eq!(
         launch(&intake).recv().unwrap(),
         LaunchEvent::Answered(Forward::Declined)
@@ -220,27 +282,26 @@ fn a_reopen_during_exit_is_remembered() {
     assert_eq!(intake.reopen(), ReopenStep::Ignored, "leaving");
 }
 
+// A successor is a `hole` process: the exit would wait for it, and it waits for this app.
 #[skuld::test]
 fn an_exit_ends_a_handoffs_successor() {
-    // Still starting: gone as soon as Exit is chosen.
+    // Still starting.
     let intake = LaunchIntake::default();
     let handoff = intake.begin_handoff().expect("the app is running");
     let successor = start_successor(&handoff);
     intake.begin_exit();
-    assert_eq!(successor.is_alive(), Liveness::Dead);
+    assert_eq!(successor.is_alive(), Liveness::Dead, "still starting");
 
-    // Already handed over to: the app is going whether or not the exit works, so only the exit's end takes the
-    // successor.
-    let intake = LaunchIntake::default();
+    // Handed over to.
+    let intake = Arc::new(LaunchIntake::default());
     let handoff = intake.begin_handoff().expect("the app is running");
     let successor = start_successor(&handoff);
     handoff.complete().unwrap();
     intake.begin_exit();
-    assert_eq!(intake.abort_exit(), Reopened::No);
-    assert_eq!(successor.is_alive(), Liveness::Alive, "a failed exit keeps the handoff");
-    intake.begin_exit();
-    intake.finish_exit();
-    assert_eq!(successor.is_alive(), Liveness::Dead);
+    assert_eq!(successor.is_alive(), Liveness::Dead, "handed over to");
+    // The exit failed: with no successor to take over, the app takes launches again.
+    assert_eq!(intake.abort_exit(), None);
+    assert_eq!(launch(&intake).recv().unwrap(), LaunchEvent::Answered(Forward::Taken));
 }
 
 #[skuld::test]

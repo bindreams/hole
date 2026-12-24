@@ -8,7 +8,8 @@
 //! [`await_predecessor`] prints it and then waits for the old process to exit,
 //! after which its claim finds the instance lock free, or forwards to a launch
 //! that won it. A launch made during the handoff gets its answer when the
-//! handoff ends ([`crate::single_instance::LaunchIntake`]).
+//! handoff ends or an exit overtakes it
+//! ([`crate::single_instance::LaunchIntake`]).
 //!
 //! The successor reads the predecessor's identity — pid plus the kernel's start
 //! token — while the predecessor is provably alive, because the predecessor

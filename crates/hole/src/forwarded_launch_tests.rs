@@ -13,6 +13,7 @@ fn a_launch_is_taken_once_its_dashboard_is_queued() {
     let mut queued = None;
 
     let answer = answer(
+        &LaunchIntake::default(),
         &argv(&["hole"]),
         |job| {
             queued = Some(job);
@@ -30,6 +31,7 @@ fn a_launch_is_taken_once_its_dashboard_is_queued() {
 #[skuld::test]
 fn a_launch_that_asked_for_no_dashboard_is_taken_and_opens_nothing() {
     let answer = answer(
+        &LaunchIntake::default(),
         &argv(&["hole", "--no-show-dashboard"]),
         |_| panic!("a quiet launch queues no window work"),
         || panic!("a quiet launch opens no dashboard"),
@@ -40,6 +42,7 @@ fn a_launch_that_asked_for_no_dashboard_is_taken_and_opens_nothing() {
 #[skuld::test]
 fn a_launch_whose_dashboard_cannot_be_queued_is_declined() {
     let answer = answer(
+        &LaunchIntake::default(),
         &argv(&["hole"]),
         |_| Err(std::io::Error::other("no event loop")),
         || panic!("the job was never queued"),
