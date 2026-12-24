@@ -14,10 +14,11 @@ use windows::Win32::System::Threading::{
 
 use super::{
     end_listed, image_files, not_running_or_exiting, open, service_unless_exited, unless_exiting, EndFailure,
-    EndProcessesError, EndReport, Found, LeftoverFailure, ProcessFailure, ServiceSid, EXIT_LIMIT, HOLD_ACCESS,
-    IMAGE_QUERY_ACCESS, SERVICE_NAME,
+    EndProcessesError, EndReport, Found, LeftoverFailure, ProcessFailure, ServiceSid, HOLD_ACCESS, IMAGE_QUERY_ACCESS,
+    SERVICE_NAME,
 };
 use crate::disable_record::ProcessListEntry;
+use crate::exit_limit::EXIT_LIMIT;
 use crate::service_scm::call_error::{ScmCall, ScmCallError};
 use crate::test_support::dacl::{set_object_dacl, HELD_BUT_NOT_ASKED, NO_ACCESS};
 use crate::test_support::hole_processes::{hole_exe, listing_of, HOLE_PROCESSES};

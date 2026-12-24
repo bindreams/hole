@@ -204,29 +204,31 @@ fn the_boot_steps_are_called_only_from_the_boot_sequence() {
     }
 }
 
-/// Structural guard: every bridge entry point runs the boot sequence exactly
-/// once, as `boot::recover_then_reconcile(`, and names it no other way (a
+/// Structural guard: every bridge entry point calls each of the two boot
+/// functions exactly once, as `boot::<name>(`, and names it no other way (a
 /// `use` import or a bare call would hide it from the count). Lexical, like
 /// the guard above.
 #[skuld::test]
 fn every_entry_point_runs_the_boot_sequence_once() {
-    let name = regex::Regex::new(r"\brecover_then_reconcile\b").unwrap();
     let lines = production_source_lines();
-    for entry_point in ["foreground.rs", "platform/macos.rs", "platform/windows.rs"] {
-        let mentions: Vec<_> = lines
-            .iter()
-            .filter(|(path, _, line)| path == entry_point && name.is_match(line))
-            .collect();
-        for (path, line_no, line) in &mentions {
-            assert!(
-                line.contains("boot::recover_then_reconcile("),
-                "{path}:{line_no}: the boot sequence may be named only as a `boot::recover_then_reconcile(` call"
+    for function in ["end_left_plugins", "recover_then_reconcile"] {
+        let name = regex::Regex::new(&format!(r"\b{function}\b")).unwrap();
+        for entry_point in ["foreground.rs", "platform/macos.rs", "platform/windows.rs"] {
+            let mentions: Vec<_> = lines
+                .iter()
+                .filter(|(path, _, line)| path == entry_point && name.is_match(line))
+                .collect();
+            for (path, line_no, line) in &mentions {
+                assert!(
+                    line.contains(&format!("boot::{function}(")),
+                    "{path}:{line_no}: `{function}` may be named only as a `boot::{function}(` call"
+                );
+            }
+            assert_eq!(
+                mentions.len(),
+                1,
+                "{entry_point} must call boot::{function} exactly once"
             );
         }
-        assert_eq!(
-            mentions.len(),
-            1,
-            "{entry_point} must call boot::recover_then_reconcile exactly once"
-        );
     }
 }

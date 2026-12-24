@@ -1,9 +1,10 @@
 // The plugin reap.
 //
-// Reads `bridge-plugins.json` (written by `plugin_state`) and kills every
+// Reads `bridge-plugins.json` (written by `plugin_state`), kills every
 // process it records, by exact cosca identity — `(pid, raw kernel start
 // token)` compared exactly, so a recycled pid is never mistaken for the
-// recorded process.
+// recorded process — and waits for them to exit: until then one can still
+// change the folders it works in.
 //
 // One function, three callers: bridge startup (`boot::end_left_plugins`),
 // session teardown (`Session::teardown`), and the test harness's
@@ -19,16 +20,19 @@
 // calls this, and a panic there while a test is already unwinding would abort
 // the whole test binary.
 
+use crate::exit_limit::EXIT_LIMIT;
 use crate::plugin_state::{self, PluginState};
 use cosca::identity::{ProcessId, Resolved};
 use hole_common::identity_record::RecordVerdict;
 use std::path::Path;
+use std::time::{Duration, Instant};
 use util::versioned_file::Loaded;
 
-/// Kill every plugin process recorded under `state_dir`, then remove the records
-/// that were accounted for.
+/// Kill every plugin process recorded under `state_dir`, wait for them to exit,
+/// at most [`EXIT_LIMIT`] for all of them, then remove the records that were
+/// accounted for.
 pub fn reap_recorded_plugins(state_dir: &Path) {
-    reap_loaded(plugin_state::load(state_dir), state_dir);
+    reap_loaded(plugin_state::load(state_dir), state_dir, EXIT_LIMIT);
 }
 
 /// [`reap_recorded_plugins`] on a blocking thread, so an async caller does not hold a runtime worker. A panic in the
@@ -60,25 +64,37 @@ fn settle_blocking_reap(joined: Result<(), tokio::task::JoinError>, state_dir: &
 /// The reap's dispositions, over an already-loaded state. Taking `Loaded` by
 /// value makes every arm drivable from a test without a fixture that has to
 /// defeat a real `fs::read`.
-pub(crate) fn reap_loaded(loaded: Loaded<PluginState>, state_dir: &Path) {
+pub(crate) fn reap_loaded(loaded: Loaded<PluginState>, state_dir: &Path, limit: Duration) {
     reap_loaded_with(
         loaded,
         state_dir,
+        limit,
         |record| ProcessId::try_from(record),
-        // `None`: no process has the identity any more, so it is gone.
-        |id| cosca::Process::open(id)?.map_or(Ok(()), |process| process.kill()),
+        |id| {
+            let Some(process) = cosca::Process::open(id)? else {
+                return Ok(None);
+            };
+            process.kill()?;
+            Ok(Some(process))
+        },
+        |process, left| process.wait_timeout(left),
     );
 }
 
-/// [`reap_loaded`] with the per-record restore and kill injected. Both fail only
-/// on states this host cannot be made to produce — a restore refused by the
-/// host's own unreadable boot session, a kill on a target cosca could not open
-/// or assess — so the accounting rule's failure legs need these seams.
-pub(crate) fn reap_loaded_with(
+/// [`reap_loaded`] with the per-record steps injected: the restore, the kill
+/// (`None`: no process has the identity any more, so it is gone) and the wait
+/// for the killed process, `false` if it is still running once `limit` has
+/// passed. Restore and kill fail only on states this host cannot be made to
+/// produce — a restore refused by the host's own unreadable boot session, a
+/// kill on a target cosca could not open or assess — so the accounting rule's
+/// failure legs need these seams.
+pub(crate) fn reap_loaded_with<K>(
     loaded: Loaded<PluginState>,
     state_dir: &Path,
+    limit: Duration,
     restore: impl Fn(&cosca::identity::ProcessIdRecord) -> Result<ProcessId, cosca::error::Error>,
-    kill: impl Fn(ProcessId) -> Result<(), cosca::error::Error>,
+    kill: impl Fn(ProcessId) -> Result<Option<K>, cosca::error::Error>,
+    wait: impl Fn(&K, Duration) -> Result<bool, cosca::error::Error>,
 ) {
     let state = match loaded {
         Loaded::Absent => return,
@@ -117,9 +133,12 @@ pub(crate) fn reap_loaded_with(
         Loaded::Current { value, .. } => value,
     };
 
-    // Kills run outside the record's lock. A record is accounted for once it is
-    // killed, provably gone, or provably unrestorable on this host.
+    // Kills and waits run outside the record's lock. A record is accounted for
+    // once its process has exited, or is provably gone, or the record is
+    // provably unrestorable on this host. All are killed before the first wait,
+    // so one that takes long to exit leaves none of the others running.
     let mut accounted = Vec::new();
+    let mut killed = Vec::new();
     let mut all_accounted = true;
     for record in &state.plugins {
         let id = match RecordVerdict::of(restore(record)) {
@@ -165,15 +184,7 @@ pub(crate) fn reap_loaded_with(
         // kill — the kill is cosca's own identity-checked call.
         let observation = observe(id);
         match kill(id) {
-            Ok(()) => {
-                tracing::info!(
-                    pid = record.pid,
-                    token = record.token,
-                    observation,
-                    "reaped recorded plugin"
-                );
-                accounted.push(record.clone());
-            }
+            Ok(process) => killed.push((record, observation, process)),
             // Unaccounted: cosca fails a kill only for a target it could not
             // open or assess, i.e. exactly when it may still be running.
             Err(e) => {
@@ -184,6 +195,44 @@ pub(crate) fn reap_loaded_with(
                     observation,
                     error = &e as &dyn std::error::Error,
                     "failed to kill recorded plugin"
+                );
+            }
+        }
+    }
+
+    let started = Instant::now();
+    for (record, observation, process) in killed {
+        let exited = match &process {
+            Some(process) => wait(process, limit.saturating_sub(started.elapsed())),
+            None => Ok(true),
+        };
+        match exited {
+            Ok(true) => {
+                tracing::info!(
+                    pid = record.pid,
+                    token = record.token,
+                    observation,
+                    "reaped recorded plugin"
+                );
+                accounted.push(record.clone());
+            }
+            Ok(false) => {
+                all_accounted = false;
+                tracing::warn!(
+                    pid = record.pid,
+                    token = record.token,
+                    observation,
+                    "killed recorded plugin had not exited when the time limit passed"
+                );
+            }
+            Err(e) => {
+                all_accounted = false;
+                tracing::warn!(
+                    pid = record.pid,
+                    token = record.token,
+                    observation,
+                    error = &e as &dyn std::error::Error,
+                    "could not wait for killed recorded plugin to exit"
                 );
             }
         }

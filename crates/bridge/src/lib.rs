@@ -16,6 +16,7 @@ pub mod dns;
 pub mod dns_state;
 pub mod drop_sink;
 pub mod endpoint;
+mod exit_limit;
 pub mod filter;
 pub mod foreground;
 pub mod group;

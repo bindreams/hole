@@ -11,8 +11,8 @@ use crate::dns::system::Dns;
 use crate::proxy::Proxy;
 use crate::proxy_manager::ProxyManager;
 
-/// That this start has ended the plugins a previous bridge recorded, as far as it could. What must not run beside one
-/// takes it: a step in a folder such a plugin works in, and the reconcile.
+/// Proof that this start reaped a previous bridge's recorded plugins (best effort). Required by what must not run
+/// beside them: the plugin-folder preparation and the reconcile.
 pub struct LeftPluginsEnded(());
 
 /// Ends the plugins a previous bridge left recorded under `state_dir`. Runs once, after this bridge took the liveness
