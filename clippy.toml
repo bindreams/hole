@@ -249,10 +249,9 @@ allow-invalid = true  # the `windows` crate is a Windows-only dependency; other 
 # Bridge cancellation contract -----------------------------------------------------------------------------------------
 #
 # Fresh `CancellationToken::new()` inside `crates/bridge/src/` defeats
-# the cooperative-cancellation propagation: a bridge cancel signal from
-# the user's "Cancel" button, a Disconnect, an Exit or a service stop
-# travels from the token `Lifecycle::admit_start` gives a start (a
-# descendant of the process's root token) down through every phase of
+# the cooperative-cancellation propagation: a cancel travels from the
+# token `Lifecycle::admit_start` gives a start (a descendant of the
+# process's root token) down through every phase of
 # `proxy_manager::start_inner` via `child_token()`. Any fresh token rooted
 # elsewhere is unreachable from that root, and in-flight work observing
 # only that fresh token cannot be preempted.

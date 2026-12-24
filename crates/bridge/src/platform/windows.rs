@@ -267,11 +267,8 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
         let shutdown = tokio_util::sync::CancellationToken::new();
         let lifecycle = crate::lifecycle::Lifecycle::new(shutdown.clone());
 
-        // Bind BEFORE the liveness acquire and BEFORE recovery — a second
-        // instance's bind() fails before it can touch routing state or contend
-        // on the liveness lock, matching crate::liveness's documented invariant
-        // (BridgeLiveness::acquire's doc: "a second real bridge instance never
-        // reaches this call — the IPC socket bind already refuses it first").
+        // The bind keeps no second bridge out: it takes the path over. The
+        // liveness lock below does, before any recovery.
         // Route recovery is offloaded via spawn_blocking so a hung netsh/route
         // command cannot wedge the runtime while the IPC socket is bound but
         // not yet serving.

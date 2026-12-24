@@ -482,10 +482,9 @@ pub fn run(
         let shutdown = tokio_util::sync::CancellationToken::new();
         let lifecycle = crate::lifecycle::Lifecycle::new(shutdown.clone());
 
-        // Bind BEFORE the liveness acquire and BEFORE recovery — a second
-        // instance's bind() fails before it can touch routing state or
-        // contend on the liveness lock, matching crate::liveness's documented
-        // invariant. Recovery that runs external commands is offloaded via
+        // The bind keeps no second bridge out: it takes the path over. The
+        // liveness lock below does, before any recovery.
+        // Recovery that runs external commands is offloaded via
         // spawn_blocking so a hung command cannot wedge the runtime while the IPC
         // socket is bound but not yet serving.
         let server =

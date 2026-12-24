@@ -131,11 +131,8 @@ async fn notify_ready(spec: &str) {
     }
 }
 
-/// Map whether a cutover is mid-flight to the session event: if it is, this
-/// bridge's successor is coming (`SessionEvent::CutoverRestart`); if not, this
-/// is a clean machine shutdown (`SessionEvent::ProcessExiting`) — neither
-/// is `UserStopped`, which is reserved for an actual user-initiated
-/// disconnect. Pure so the decision is table-testable.
+/// `CutoverRestart` if a successor bridge is coming, else `ProcessExiting`. Never `UserStopped`: a shutdown is not the
+/// user's disconnect.
 pub(crate) fn shutdown_reason(cutover_under_way: bool) -> crate::target::SessionEvent {
     if cutover_under_way {
         crate::target::SessionEvent::CutoverRestart
@@ -190,12 +187,8 @@ async fn run_inner(
     let shutdown = CancellationToken::new();
     let lifecycle = Lifecycle::new(shutdown.clone());
 
-    // Bind BEFORE the liveness acquire and BEFORE recovery. If a second
-    // bridge instance tries to run, the bind() fails and we exit without
-    // touching any routing state or contending on the liveness lock —
-    // matching crate::liveness's documented invariant (BridgeLiveness::acquire's
-    // doc: "a second real bridge instance never reaches this call — the IPC
-    // socket bind already refuses it first").
+    // The bind keeps no second bridge out: it takes the path over. The liveness
+    // lock below does, before any recovery.
     let server = IpcServer::bind_with_log_dir(socket_path, proxy, version, log_dir.to_path_buf(), lifecycle)?;
 
     // Held for this bridge's entire run, from just after the socket bind to
@@ -296,9 +289,9 @@ async fn run_inner(
 /// Serves until `shutdown`, then ends what the bridge has under way: the last step of every bridge. `shutdown` is the
 /// root token of the server's lifecycle.
 ///
-/// The order is a contract. New clients are refused first, then an accepted Disconnect runs to its end, then the proxy is
-/// stopped, which puts the network back, and only then is an update waited for. An update that has not launched its
-/// cutover ends itself at its next step. `on_phase` is called with each of these as it is about to begin.
+/// The order is a contract. New clients are refused first, then every request that has the proxy, or waits for it, runs to
+/// its end, then the proxy is stopped, which puts the network back, and only then is an update waited for. An update that
+/// has not launched its cutover ends itself at its next step. `on_phase` gets the stop's `StopPhase`s as they begin.
 pub(crate) async fn serve_until_shutdown<P: Proxy, R: Routing>(
     server: IpcServer,
     shutdown: &CancellationToken,
@@ -308,9 +301,7 @@ pub(crate) async fn serve_until_shutdown<P: Proxy, R: Routing>(
 ) {
     let lifecycle = server.lifecycle.clone();
     let detached = server.detached.clone();
-    if let Err(e) = server.run_until(shutdown.cancelled(), &mut on_phase).await {
-        tracing::error!(error = &e as &dyn std::error::Error, "IPC server error");
-    }
+    server.run_until(shutdown.cancelled(), &mut on_phase).await;
 
     // Neither event `shutdown_event` can produce is a user disconnect, so
     // the target is left unchanged either way (unlike a plain `pm.stop()`,

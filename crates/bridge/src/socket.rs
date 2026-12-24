@@ -133,7 +133,7 @@ mod imp {
                 crate::ipc::set_dacl_from_sddl(path, &sddl, true)?;
             }
             socket.listen(128)?;
-            // `accept` calls this socket's accept on a runtime thread.
+            // `accept` runs on a runtime thread, so it must not block.
             socket.set_nonblocking(true)?;
             Ok(Self { inner: socket })
         }

@@ -46,6 +46,24 @@ async fn a_stop_that_waits_reports_each_step_of_the_disconnect() {
     finish.await;
 }
 
+/// The next work with the proxy is not that Disconnect.
+#[skuld::test]
+async fn a_stop_after_a_disconnect_does_not_name_its_last_step() {
+    let work = DetachedWork::default();
+    let steps = work.disconnect();
+    steps.enter(StopPhase::StopEngine);
+    drop(steps);
+    let (end, ended) = oneshot::channel::<()>();
+    work.spawn_proxy_work(ended);
+    let reported = RefCell::new(Vec::new());
+
+    let mut finish = pin!(work.finish_proxy_work(|phase| reported.borrow_mut().push(phase)));
+    assert!(poll_once(finish.as_mut()).is_pending());
+    assert_eq!(*reported.borrow(), [StopPhase::AcquireProxy]);
+    end.send(()).unwrap();
+    finish.await;
+}
+
 /// The stop looks before either task is first polled. It waits for the Disconnect alone, and then for the update.
 #[skuld::test]
 async fn a_stop_names_work_whose_task_has_not_run() {

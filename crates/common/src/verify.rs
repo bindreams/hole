@@ -16,7 +16,7 @@ pub const MINISIGN_PUBLIC_KEY: &str = "RWR/A9sHYSwUIYkFXgNc9NcHSP+aoWCHusziW4Kwl
 pub enum VerifyError {
     #[error("signature verification failed: {0}")]
     SignatureInvalid(String),
-    /// The message names neither hash.
+    /// The caller of an update reads this message and chose the file, so it must not reveal the file's hash.
     #[error("SHA-256 hash mismatch")]
     HashMismatch { expected: String, actual: String },
     #[error("asset {0} not found in SHA256SUMS")]

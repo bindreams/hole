@@ -296,10 +296,8 @@ impl IpcServer {
     }
 
     /// Accept exactly `n` client connections (in parallel), then return when
-    /// all have finished. Test-only helper used by the cancellation tests
-    /// that need multiple concurrent connections — using `run()` indefinitely
-    /// adds noticeable accept-poll churn on Windows (a 50 ms
-    /// loop) which can starve other parallel tests on slow CI runners.
+    /// all have finished. Test-only: a server that never stops adds accept-poll
+    /// churn on Windows (a 50 ms loop), which can starve parallel tests.
     #[cfg(test)]
     pub async fn run_n(self, n: usize) -> std::io::Result<()> {
         let mut tasks = tokio::task::JoinSet::new();
@@ -321,11 +319,7 @@ impl IpcServer {
     /// proxy ([`DetachedWork::finish_proxy_work`]). On return only an update under way
     /// ([`DetachedWork::end_update`]) still holds this server's state (the
     /// proxy manager among it).
-    pub async fn run_until(
-        self,
-        stop: impl std::future::Future<Output = ()>,
-        on_phase: impl FnMut(StopPhase),
-    ) -> std::io::Result<()> {
+    pub async fn run_until(self, stop: impl std::future::Future<Output = ()>, on_phase: impl FnMut(StopPhase)) {
         let Self {
             listener,
             router,
@@ -359,8 +353,13 @@ impl IpcServer {
                     }
                     Err(e) => {
                         error!(error = &e as &dyn std::error::Error, "failed to accept IPC connection");
-                        // An accept that keeps failing answers at once: let the runtime's other tasks run in between.
-                        tokio::task::yield_now().await;
+                        // Out of file descriptors, `accept` fails at once until one is closed, and nothing says when.
+                        // A paced re-check: the next `accept` asks again.
+                        tokio::select! {
+                            biased;
+                            () = &mut stop => break,
+                            () = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+                        }
                     }
                 },
             }
@@ -370,7 +369,6 @@ impl IpcServer {
         drop(router);
         tasks.shutdown().await;
         detached.finish_proxy_work(on_phase).await;
-        Ok(())
     }
 }
 
@@ -1391,8 +1389,8 @@ fn staging_failure(failure: StageError) -> UpdateFailure {
 ///
 /// The copy is in a bridge-private, non-attacker-writable directory, and ONLY it is verified and extracted — never
 /// `req.payload_path` again. This closes the verify/extract TOCTOU: a hole-group member can pass a genuinely-signed
-/// payload (verify passes) and overwrite the file before extract opens it; copying first makes the verified bytes the
-/// extracted bytes. The claimed marker guarantees a single occupant, so the fixed staging path is never raced.
+/// payload (verify passes) and overwrite the file before extract opens it.
+/// The claimed marker guarantees a single occupant, so the fixed staging path is never raced.
 async fn stage_update<P: Proxy + 'static, R: Routing + 'static>(
     state: &IpcState<P, R>,
     req: &UpdateApplyRequest,
@@ -1515,7 +1513,9 @@ async fn handle_reload<P: Proxy + 'static, R: Routing + 'static>(
         move |mut pm| async move {
             let result = pm.reload(&config, token).await;
             if let Err(e) = &result {
-                error!(error = e as &dyn std::error::Error, "proxy reload failed");
+                if !matches!(e, ProxyError::Cancelled | ProxyError::AlreadyRunning) {
+                    error!(error = e as &dyn std::error::Error, "proxy reload failed");
+                }
             }
             // `ProxyManager::reload` never persists on either of its own paths — the
             // hot-swap fast path never calls `start_cancellable` at all, and the

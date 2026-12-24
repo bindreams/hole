@@ -1,8 +1,7 @@
 //! Work that outlives the request that asked for it: all that has the proxy, and an update once its marker is claimed. A
-//! client that goes away ends the waiting, not the work. A shutdown lets the proxy work end before it stops the proxy,
-//! and waits after that for the update, which ends itself ([`Lifecycle::update_may_go_on`]).
+//! client that goes away ends the waiting, not the work. [`serve_until_shutdown`] orders a shutdown around this work.
 //!
-//! [`Lifecycle::update_may_go_on`]: crate::lifecycle::Lifecycle::update_may_go_on
+//! [`serve_until_shutdown`]: crate::foreground::serve_until_shutdown
 
 use std::future::Future;
 

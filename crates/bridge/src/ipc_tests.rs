@@ -789,7 +789,7 @@ fn run_until_returns_only_after_every_connection_has_released_the_proxy() {
         get_status(&mut client).await;
 
         stop_tx.send(()).unwrap();
-        run.await.unwrap().unwrap();
+        run.await.unwrap();
         assert_eq!(
             Arc::strong_count(&observer),
             1,
@@ -2114,7 +2114,7 @@ fn a_stopped_server_answers_no_open_connection() {
         assert!(!status.running);
 
         stop.send(()).unwrap();
-        handle.await.unwrap().unwrap();
+        handle.await.unwrap();
 
         // The connection handler should have been aborted by the stop.
         // A subsequent request must fail — the hyper client observes the
@@ -2677,6 +2677,30 @@ async fn a_failed_teardown_after_a_dead_session_logs_the_cause_on_metrics() {
         log.contains(crate::test_support::MOCK_ROOT_CAUSE),
         "bridge.log must name the cause: {log}"
     );
+}
+
+/// Asked for by the user, or by the process's end: no failure.
+#[skuld::test]
+async fn a_cancelled_reload_is_not_logged_as_a_failure() {
+    let state = ipc_state(mock_proxy());
+    let (subscriber, writer) = redacting_capture();
+    let result = {
+        let _g = garter::tracing_test::set_default_in_current_thread(subscriber);
+        let mut reload = Box::pin(super::handle_reload(
+            axum::extract::State(Arc::clone(&state)),
+            Json(sample_config()),
+        ));
+        assert!(poll_once(reload.as_mut()).is_pending());
+        state.lifecycle.stop_starts();
+        reload.await
+    };
+
+    let Err((_, Json(body))) = result else {
+        panic!("the reload was not cancelled");
+    };
+    assert_eq!(body.message, ProxyError::Cancelled.to_string());
+    let log = writer.snapshot();
+    assert!(!log.contains("ERROR"), "{log}");
 }
 
 /// A manager whose routing's intent file cannot be written: a directory occupies the file's name, a real OS failure
@@ -3509,7 +3533,7 @@ fn a_stopped_server_refuses_connections_while_the_blocking_threads_are_busy() {
         assert!(poll_once(serve.as_mut()).is_pending());
 
         stop.send(()).unwrap();
-        serve.await.unwrap();
+        serve.await;
 
         // Not `LocalStream::connect`, which needs the held thread.
         let refused = crate::socket::Address::new(&path)
@@ -4261,7 +4285,7 @@ async fn a_stopping_server_waits_for_an_accepted_disconnect() {
     );
 
     finish_tx.send(()).unwrap();
-    run.await.unwrap();
+    run.await;
 }
 
 #[skuld::test]
@@ -4460,6 +4484,29 @@ async fn a_disconnect_accepted_just_before_the_shutdown_saves_off() {
     assert_eq!(target::load(&dir), Target::Off);
 }
 
+/// The user did not ask to be disconnected, so the next bridge connects again.
+#[skuld::test]
+async fn a_shutdown_leaves_the_target_connected() {
+    let path = test_socket_path("shutdown-keeps-target");
+    let dir = tempfile::tempdir().unwrap().keep();
+    let connected = Target::Connected {
+        config: Box::new(sample_config()),
+    };
+    target::apply(&dir, None, |_| connected.clone()).unwrap();
+    let proxy = mock_proxy_in(dir.clone());
+    proxy.lock().await.start(&sample_config()).await.unwrap();
+    #[allow(clippy::disallowed_methods)]
+    // Test-side root token; production roots live at the three entry points.
+    let shutdown = CancellationToken::new();
+    let server = IpcServer::bind(&path, Arc::clone(&proxy), "test", Lifecycle::new(shutdown.clone())).unwrap();
+
+    shutdown.cancel();
+    crate::foreground::serve_until_shutdown(server, &shutdown, &proxy, &dir, |_| {}).await;
+
+    assert_eq!(proxy.lock().await.state(), ProxyState::Stopped);
+    assert_eq!(target::load(&dir), connected);
+}
+
 /// A Disconnect waits for a start that holds the proxy, and the shutdown waits for the Disconnect. The step is named
 /// before the Disconnect's task has run, and a client that comes now gets an error at once.
 #[skuld::test]
@@ -4502,7 +4549,7 @@ async fn a_stopping_server_leaves_the_socket_of_another_bridge() {
     let old = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
     let new = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
 
-    old.run_until(std::future::ready(()), |_| {}).await.unwrap();
+    old.run_until(std::future::ready(()), |_| {}).await;
 
     LocalStream::connect(&path)
         .await

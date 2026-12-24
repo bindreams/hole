@@ -57,11 +57,7 @@ fn sweep_wiring_reports_and_deletes_bridge_marker() {
 
 #[skuld::test]
 fn shutdown_reason_keys_on_marker() {
-    // Shared by all three entry points (this module,
-    // platform::macos, platform::windows) so the shutdown-tail bug this
-    // guards against — treating a plain SIGTERM/Ctrl+C as a user disconnect
-    // (`UserStopped`, which wrongly moves the target to `Off`) — can't
-    // recur independently in one of them.
+    // A plain SIGTERM/Ctrl+C must not read as `UserStopped`, which moves the target to `Off`.
     use crate::target::SessionEvent;
     assert_eq!(super::shutdown_reason(true), SessionEvent::CutoverRestart);
     assert_eq!(super::shutdown_reason(false), SessionEvent::ProcessExiting);
