@@ -768,16 +768,22 @@ impl Drop for TransitionGuard {
 /// path, a post-elevation transport failure is not a denial, and only a real
 /// `Cancelled`/`LaunchFailure` keeps the elevation framing.
 ///
-/// On success, elevation bypassed the pooled bridge channel, so the actual state
-/// is confirmed via a tracked Status: the commit (inside `BridgeLink::send`)
+/// On success, elevation bypassed the pooled bridge channel. A confirmed
+/// Disconnect is committed as this app's own would be, because the Status after
+/// it may be refused. The actual state
+/// is then confirmed via a tracked Status: the commit (inside `BridgeLink::send`)
 /// updates the tray and the webview, and the returned outcome — which the caller
 /// persists as the last honored intent — is derived from that confirmed
 /// snapshot, never from the elevated helper's claim of success.
 async fn elevate_and_confirm(app: &AppHandle, request: BridgeRequest) -> Result<ToggleOutcome, String> {
     use crate::elevation::ElevationResult;
+    let disconnects = matches!(request, BridgeRequest::Stop);
     match crate::elevation::prompt_elevation(app, request).await {
         ElevationResult::Success => {
             let state = app.state::<AppState>();
+            if disconnects {
+                state.disconnected_by_elevated_run().await;
+            }
             let _ = state.bridge_send(BridgeRequest::Status).await;
             Ok(if state.proxy_snapshot().running() {
                 ToggleOutcome::Running
@@ -946,18 +952,19 @@ async fn set_proxy_enabled_inner(
         }
     };
 
-    if let Ok(outcome) = &result {
-        persist_intended_enabled(
-            &state.config,
-            &state.config_store,
-            matches!(outcome, ToggleOutcome::Running),
-        );
-    }
-    // The failed exchange may have committed nothing (Stop+Error) or a
-    // pessimistic false, and a Stop's Ack does not say that the block is gone;
-    // one linearized Status commits truth.
-    if result.is_err() || !enable {
-        let _ = state.bridge_send(BridgeRequest::Status).await;
+    match &result {
+        Ok(outcome) => {
+            persist_intended_enabled(
+                &state.config,
+                &state.config_store,
+                matches!(outcome, ToggleOutcome::Running),
+            );
+        }
+        Err(_) => {
+            // The failed exchange may have committed nothing (Stop+Error)
+            // or a pessimistic false; one linearized Status commits truth.
+            let _ = state.bridge_send(BridgeRequest::Status).await;
+        }
     }
 
     result

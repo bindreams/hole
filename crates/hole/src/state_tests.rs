@@ -738,6 +738,44 @@ async fn a_refused_connection_commits_no_access() {
     assert_eq!(snap.seq, 2);
 }
 
+/// A Status answer over a stopped proxy with the kill switch's block in force.
+fn blocked_status() -> Result<BridgeResponse, ClientError> {
+    Ok(BridgeResponse::Status {
+        running: false,
+        uptime_secs: 0,
+        error: None,
+        invalid_filters: Vec::new(),
+        udp_proxy_available: true,
+        ipv6_bypass_available: true,
+        lockdown_enabled: true,
+        cover_presence: CoverPresence::Live,
+        blocked_until_connected: false,
+    })
+}
+
+#[skuld::test]
+async fn a_confirmed_disconnect_leaves_no_block_when_the_next_status_is_refused() {
+    for elevated in [false, true] {
+        let link = test_link(test_socket_path("disconnect-then-refused"), noop_hook());
+        let record = |kind, result| assert!(link.record(kind, CutoverDecision::PassThrough, &result).is_none());
+        record(ReqKind::Status, blocked_status());
+        assert_eq!(link.cell().snapshot().block(), super::HostBlock::KillSwitch);
+
+        if elevated {
+            link.disconnected_by_elevated_run().await;
+        } else {
+            record(ReqKind::Stop, Ok(BridgeResponse::Ack));
+        }
+        record(ReqKind::Status, Err(ClientError::PermissionDenied));
+        let snap = link.cell().snapshot();
+        assert_eq!(snap.block(), super::HostBlock::Open, "elevated: {elevated}");
+        assert!(snap.lockdown_enabled);
+
+        record(ReqKind::Status, blocked_status());
+        assert_eq!(link.cell().snapshot().block(), super::HostBlock::KillSwitch);
+    }
+}
+
 #[skuld::test]
 async fn a_refusal_during_an_abandoned_cutover_is_not_a_failed_update() {
     // A refusal says nothing about the tunnel, so it is no evidence the cutover wedged.
@@ -1740,6 +1778,8 @@ enum Seen {
     Nothing,
     /// The proxy runs, or does not.
     Running(bool),
+    /// The proxy does not run, and no block is in force.
+    Disconnected,
     /// This account has no access.
     NoAccess,
     /// The bridge did not answer; the service manager names its state.
@@ -1760,7 +1800,7 @@ fn seen_after(outcome: Outcome) -> ([Seen; 4], [Seen; 4]) {
     const X: Seen = Breach;
     let same = |row: [Seen; 4]| (row, row);
     match outcome {
-        Outcome::Ack => same([X, T, F, N]),
+        Outcome::Ack => same([X, T, Disconnected, N]),
         Outcome::StatusRunning => same([T, X, X, N]),
         // The restart gap of a cutover is no Disconnected.
         Outcome::StatusStopped => ([F, X, X, N], [N, X, X, N]),
@@ -1829,6 +1869,13 @@ fn snapshot_after(seen: Seen, decision: CutoverDecision, status_answer: bool) ->
             lockdown_enabled,
             cover_presence,
             blocked_until_connected: answered_blocked,
+            ..changed
+        },
+        Seen::Disconnected => ProxySnapshot {
+            bridge: BridgeState::Answered { running: false },
+            error: wedged.then(|| UPDATE_FAILED.to_string()),
+            cover_presence: CoverPresence::Absent,
+            blocked_until_connected: false,
             ..changed
         },
         Seen::Running(running) => ProxySnapshot {
