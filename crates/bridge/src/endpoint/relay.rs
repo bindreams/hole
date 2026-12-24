@@ -36,6 +36,9 @@ impl EndForwarding {
 /// - [`ClientEnd::Reset`]: the upstream gets what it takes at once. If it does not take all of them, the rest is dropped and
 ///   the error is `ConnectionReset`.
 ///
+/// If the upstream takes no more of the request, the app still gets the answer. The error is returned once the answer has
+/// ended or the app is gone.
+///
 /// An app that goes while `connect` still runs stops it, unless some of its bytes are still to be passed on. Then only
 /// `connect`'s own failure, such as the system's connect timeout, ends it early.
 pub(super) async fn serve<U>(
@@ -70,12 +73,17 @@ where
     let (from_server, mut to_server) = split(upstream);
     let mut from_server = BufReader::new(from_server);
 
-    let mut request = pin!(async {
-        let sent = copy(&mut from_app, &mut to_server).await?;
-        if end_forwarding.applies_after(sent) {
-            to_server.shutdown().await?;
+    // A failure hands `from_app` back.
+    let mut request = pin!(async move {
+        let forwarded = async {
+            let sent = copy(&mut from_app, &mut to_server).await?;
+            if end_forwarding.applies_after(sent) {
+                to_server.shutdown().await?;
+            }
+            io::Result::Ok(())
         }
-        io::Result::Ok(())
+        .await;
+        forwarded.map_err(|error| (error, from_app))
     });
     let mut request_done = false;
 
@@ -99,7 +107,22 @@ where
                 biased;
                 end = &mut client_end => break end,
                 sent = &mut request, if !request_done => {
-                    sent?;
+                    if let Err((error, mut from_app)) = sent {
+                        // The app's own end arrives only behind the rest of its request.
+                        let discard = async {
+                            let _ = copy(&mut from_app, &mut sink()).await;
+                            pending::<()>().await
+                        };
+                        if !answer_done {
+                            tokio::select! {
+                                biased;
+                                _ = &mut client_end => {}
+                                _ = &mut answer => {}
+                                () = discard => {}
+                            }
+                        }
+                        return Err(error);
+                    }
                     request_done = true;
                 }
                 answered = &mut answer, if !answer_done => {
@@ -125,7 +148,7 @@ where
             };
             tokio::select! {
                 biased;
-                sent = request => sent,
+                sent = request => sent.map_err(|(error, _)| error),
                 failed = discard => failed,
             }
         }
@@ -133,7 +156,7 @@ where
             // Outside the task's budget, so that only the upstream decides how much it takes.
             let mut request = pin!(unconstrained(request));
             match poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx))).await {
-                Poll::Ready(sent) => sent,
+                Poll::Ready(sent) => sent.map_err(|(error, _)| error),
                 Poll::Pending => Err(io::Error::new(
                     io::ErrorKind::ConnectionReset,
                     "the app reset its connection before the upstream had taken everything it sent",

@@ -14,7 +14,7 @@ use std::task::{Context, Poll, Waker};
 use futures::executor::LocalPool;
 use futures::task::LocalSpawnExt as _;
 use hole_common::plugin::HalfClose;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
+use tokio::io::{join, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::Semaphore;
 use tokio::task::{consume_budget, yield_now};
@@ -40,7 +40,10 @@ const EVERY_WAY: [Way; 3] = [HOLDING_PROXY, CARRYING_PROXY, Way::Bypass];
 
 impl Way {
     /// Serve `flow` as the endpoint does, with the upstream connected at once.
-    async fn serve(self, flow: &mut TcpFlow, upstream: DuplexStream) -> io::Result<()> {
+    async fn serve<U>(self, flow: &mut TcpFlow, upstream: U) -> io::Result<()>
+    where
+        U: AsyncRead + AsyncWrite + Unpin,
+    {
         let connect = ready(Ok(upstream));
         match self {
             Way::Proxy(half_close) => {
@@ -72,6 +75,17 @@ struct Relay {
 impl Relay {
     fn new(way: Way) -> Self {
         let (upstream, server) = tokio::io::duplex(PIPE);
+        Self::over(way, upstream, server)
+    }
+
+    /// Every write to the server fails, and what the server sends still arrives.
+    fn with_a_server_that_takes_nothing(way: Way) -> Self {
+        let (answers, server) = tokio::io::duplex(PIPE);
+        let (requests, _) = tokio::io::duplex(PIPE);
+        Self::over(way, join(answers, requests), server)
+    }
+
+    fn over(way: Way, upstream: impl AsyncRead + AsyncWrite + Unpin + 'static, server: DuplexStream) -> Self {
         let (mut flow, app) = TcpFlow::new(Arc::new(Semaphore::new(1)));
         let result = Rc::new(RefCell::new(None));
         let slot = Rc::clone(&result);
@@ -180,12 +194,73 @@ impl Relay {
 
     /// Ended because the app reset, with bytes the server did not take.
     fn assert_cut_off(&mut self) {
+        self.assert_failed(io::ErrorKind::ConnectionReset);
+    }
+
+    fn assert_failed(&mut self, kind: io::ErrorKind) {
         self.pool.run_until_stalled();
         let result = self.result.borrow();
         assert!(
-            matches!(&*result, Some(Err(e)) if e.kind() == io::ErrorKind::ConnectionReset),
-            "the relay was not cut off: {result:?}"
+            matches!(&*result, Some(Err(e)) if e.kind() == kind),
+            "the relay has not ended with {kind:?}: {result:?}"
         );
+    }
+}
+
+// The server takes no more of the request =============================================================================
+
+/// A server that refuses an upload answers and closes while the app is still sending.
+#[skuld::test]
+fn an_answer_that_is_there_when_the_upload_fails_reaches_the_app() {
+    for way in EVERY_WAY {
+        let mut relay = Relay::with_a_server_that_takes_nothing(way);
+        relay.app_sends(REQUEST);
+        relay.server_sends(&answer());
+        relay.server_ends();
+        let (received, ended) = relay.at_app();
+        assert!(
+            received == answer() && ended,
+            "{} bytes, end: {ended}, {way:?}",
+            received.len()
+        );
+        relay.assert_failed(io::ErrorKind::BrokenPipe);
+    }
+}
+
+/// An app may read its answer only after its whole request, and its own end arrives only behind that request.
+#[skuld::test]
+fn after_a_failed_upload_the_app_is_heard_until_it_is_gone() {
+    for way in EVERY_WAY {
+        for end in [ClientEnd::Finished, ClientEnd::Reset] {
+            let mut relay = Relay::with_a_server_that_takes_nothing(way);
+            for _ in 0..200 {
+                relay.app_sends(REQUEST);
+                relay.assert_running();
+            }
+            relay.server_sends(b"answer");
+            assert_eq!(relay.at_app(), (b"answer".to_vec(), false), "{way:?}");
+            if end == ClientEnd::Finished {
+                relay.app_finishes_sending();
+            }
+            relay.server_sends(b" and its rest");
+            assert_eq!(relay.at_app(), (b" and its rest".to_vec(), false), "{way:?}");
+            relay.assert_running();
+
+            relay.app_goes(end, b"");
+            relay.assert_failed(io::ErrorKind::BrokenPipe);
+        }
+    }
+}
+
+#[skuld::test]
+fn an_upload_that_fails_after_the_answer_has_ended_ends_the_connection() {
+    for way in EVERY_WAY {
+        let mut relay = Relay::with_a_server_that_takes_nothing(way);
+        relay.server_ends();
+        assert_eq!(relay.at_app(), (vec![], true), "{way:?}");
+        relay.assert_running();
+        relay.app_sends(REQUEST);
+        relay.assert_failed(io::ErrorKind::BrokenPipe);
     }
 }
 

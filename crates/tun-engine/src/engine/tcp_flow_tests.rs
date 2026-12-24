@@ -161,6 +161,46 @@ fn peek_sees_the_clients_last_bytes() {
     });
 }
 
+/// The farewell is set a moment before the channel closes, and the Router may read in between. A second sender holds the
+/// channel open here.
+#[skuld::test]
+fn a_farewell_ends_the_reads_while_the_channel_is_still_open() {
+    for rest in [b"def".as_slice(), b""] {
+        let (mut stream, client) = TcpFlow::new(sem());
+        client.try_send(b"abc".to_vec()).unwrap();
+        let _still_open = client.to_router.clone();
+        client.end(ClientEnd::Reset, rest.to_vec());
+
+        let mut read = Vec::new();
+        let done = pin!(stream.read_to_end(&mut read)).poll(&mut Context::from_waker(Waker::noop()));
+        assert!(
+            matches!(done, Poll::Ready(Ok(_))),
+            "the read waits for more than the client sent"
+        );
+        assert_eq!(read, [b"abc", rest].concat());
+        assert!(!stream.has_unread());
+    }
+}
+
+/// [`a_farewell_ends_the_reads_while_the_channel_is_still_open`] for `peek`.
+#[skuld::test]
+fn a_farewell_ends_a_peek_while_the_channel_is_still_open() {
+    let rt = rt();
+    let _timers = rt.enter();
+    for rest in [b"def".as_slice(), b""] {
+        let (mut stream, client) = TcpFlow::new(sem());
+        client.try_send(b"abc".to_vec()).unwrap();
+        let _still_open = client.to_router.clone();
+        client.end(ClientEnd::Reset, rest.to_vec());
+
+        let done = pin!(stream.peek(16, Duration::from_secs(60))).poll(&mut Context::from_waker(Waker::noop()));
+        let Poll::Ready(peeked) = done else {
+            panic!("the peek waits for more than the client sent")
+        };
+        assert_eq!(peeked.unwrap(), [b"abc", rest].concat());
+    }
+}
+
 // peek ================================================================================================================
 
 #[skuld::test]

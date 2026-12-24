@@ -9,11 +9,11 @@
 //! Write side uses [`tokio_util::sync::PollSender`] to implement
 //! `AsyncWrite::poll_write` without requiring an async context.
 
-use std::future::Future;
+use std::future::{poll_fn, Future};
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{ready, Context, Poll};
 use std::time::Duration;
 
 use bytes::BytesMut;
@@ -97,7 +97,7 @@ pub struct TcpFlow {
     tx: PollSender<Vec<u8>>,
     read_buf: BytesMut,
     farewell: watch::Receiver<Option<Farewell>>,
-    /// Whether `read_buf` has been given the farewell's bytes.
+    /// Whether the farewell's bytes have been read.
     rest_taken: bool,
     /// Engine-owned semaphore limiting total concurrent peeks across all
     /// flows. Acquired for the duration of each `peek` call so a
@@ -157,14 +157,10 @@ impl TcpFlow {
             if remaining.is_zero() {
                 break;
             }
-            match tokio::time::timeout(remaining, self.rx.recv()).await {
+            match tokio::time::timeout(remaining, poll_fn(|cx| self.poll_chunk(cx))).await {
                 Ok(Some(data)) => self.read_buf.extend_from_slice(&data),
-                Ok(None) => {
-                    if !self.take_rest() {
-                        break; // the client's end — return what we have
-                    }
-                }
-                Err(_) => break, // timeout — return what we have
+                Ok(None) => break, // the client's end — return what we have
+                Err(_) => break,   // timeout — return what we have
             }
         }
         let up_to = n.min(self.read_buf.len());
@@ -193,50 +189,46 @@ impl TcpFlow {
             || (!self.rest_taken && self.farewell.borrow().as_ref().is_some_and(|f| !f.rest.is_empty()))
     }
 
-    /// Move the farewell's bytes into `read_buf`, once `rx` has ended. Returns whether there were any.
-    fn take_rest(&mut self) -> bool {
-        if self.rest_taken {
-            return false;
-        }
-        let farewell = self.farewell.borrow();
-        let Some(farewell) = farewell.as_ref() else {
-            return false;
+    /// The client's next bytes after those in `read_buf`, or `None` at their end.
+    fn poll_chunk(&mut self, cx: &mut Context<'_>) -> Poll<Option<Vec<u8>>> {
+        // A farewell is the end of the channel, even before the channel closes: everything in it was sent earlier.
+        let ended = self.farewell.borrow().is_some();
+        let chunk = if ended {
+            self.rx.try_recv().ok()
+        } else {
+            ready!(self.rx.poll_recv(cx))
         };
-        self.read_buf.extend_from_slice(&farewell.rest);
+        Poll::Ready(chunk.or_else(|| self.take_rest()))
+    }
+
+    /// The farewell's bytes, once and if there are any. Only for when `rx` has ended.
+    fn take_rest(&mut self) -> Option<Vec<u8>> {
+        if self.rest_taken {
+            return None;
+        }
+        let rest = self.farewell.borrow().as_ref()?.rest.clone();
         self.rest_taken = true;
-        !farewell.rest.is_empty()
+        (!rest.is_empty()).then_some(rest)
     }
 }
 
 impl AsyncRead for TcpFlow {
     fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        loop {
-            // Drain the internal buffer first.
-            if !self.read_buf.is_empty() {
-                let n = std::cmp::min(self.read_buf.len(), buf.remaining());
-                buf.put_slice(&self.read_buf.split_to(n));
-                return Poll::Ready(Ok(()));
-            }
+        // Drain the internal buffer first.
+        if !self.read_buf.is_empty() {
+            let n = std::cmp::min(self.read_buf.len(), buf.remaining());
+            buf.put_slice(&self.read_buf.split_to(n));
+            return Poll::Ready(Ok(()));
+        }
 
-            // Try to receive new data from the driver.
-            match self.rx.poll_recv(cx) {
-                Poll::Ready(Some(data)) => {
-                    let n = std::cmp::min(data.len(), buf.remaining());
-                    buf.put_slice(&data[..n]);
-                    if n < data.len() {
-                        self.read_buf.extend_from_slice(&data[n..]);
-                    }
-                    return Poll::Ready(Ok(()));
-                }
-                Poll::Ready(None) => {
-                    if !self.take_rest() {
-                        // Channel closed and nothing left = EOF.
-                        return Poll::Ready(Ok(()));
-                    }
-                }
-                Poll::Pending => return Poll::Pending,
+        if let Some(data) = ready!(self.poll_chunk(cx)) {
+            let n = std::cmp::min(data.len(), buf.remaining());
+            buf.put_slice(&data[..n]);
+            if n < data.len() {
+                self.read_buf.extend_from_slice(&data[n..]);
             }
         }
+        Poll::Ready(Ok(()))
     }
 }
 
