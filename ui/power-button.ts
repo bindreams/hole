@@ -6,11 +6,11 @@
 import { invoke } from "@tauri-apps/api/core";
 import {
   type ConnectionState,
-  IDLE_STATES,
+  type IdleState,
   isEffectivelyOn,
+  isIdle,
   offersDisconnect,
   powerBtnClassFor,
-  stateAfterFailedDisconnect,
   stateForPolledRunning,
   statusTextFor,
   statusWordClassFor,
@@ -26,8 +26,8 @@ let currentState: ConnectionState = "disconnected";
 let bridgeNotice: string | null = null;
 /// Whether Hole blocks the network, and the seq of the observation that said so.
 let block = { seq: -1, inForce: false };
-/// Where the running disconnect lands if it does not finish.
-let failedDisconnect: ConnectionState = "disconnection-failed";
+/// Where a click that leaves the running disconnect lands, as `toggleFromIdle` decided it.
+let failedDisconnect: IdleState = "disconnection-failed";
 let powerBtn: HTMLElement | null = null;
 let statusWord: HTMLElement | null = null;
 let disconnectBtn: HTMLElement | null = null;
@@ -43,9 +43,13 @@ let currentAttemptId = "";
 const operations = new OperationGate();
 
 function setState(next: ConnectionState): void {
-  if (next === "disconnecting") failedDisconnect = stateAfterFailedDisconnect(currentState);
   currentState = next;
   updateConnectionUI();
+}
+
+function startDisconnecting(onFailure: IdleState): void {
+  failedDisconnect = onFailure;
+  setState("disconnecting");
 }
 
 function updateConnectionUI(): void {
@@ -112,6 +116,7 @@ async function toggle(goingToConnect: boolean): Promise<void> {
       invoke,
       getState: () => currentState,
       setState,
+      startDisconnecting,
       updatePublicIp,
       showToast,
       getConfig: () => config,
@@ -175,7 +180,7 @@ export function applyProxyStateObservation(
     block = { seq, inForce: blocked };
     updateConnectionUI();
   }
-  if (!IDLE_STATES.has(currentState)) {
+  if (!isIdle(currentState)) {
     // Mid-transition: do NOT consume this seq. A transition state carries its
     // own owning IPC promise; consuming the seq here would permanently gate out
     // the later observation that must reconcile an escaped failed-state once the

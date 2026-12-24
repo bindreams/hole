@@ -234,7 +234,7 @@ pub fn run_detached(_payload: &Path, _target_version: &str) -> std::io::Result<(
 pub fn unlock() -> std::io::Result<Clearance> {
     let state_dir = service_state_dir();
     unlock_with(&state_dir, |lock| {
-        tun_engine::routing::failclosed::disengage_lockdown(lock).map_err(std::io::Error::other)
+        tun_engine::routing::failclosed::disengage_lockdown(lock).map_err(|e| std::io::Error::other(e.cause))
     })
 }
 
@@ -317,7 +317,7 @@ pub fn release_covers() -> std::io::Result<Clearance> {
         // bridge here, so no `Routing` handle to reach the trait method
         // through. `reconciler_tests.rs`'s sanctioned-caller guard matches both
         // forms so this site is visible to it.
-        |lock| tun_engine::routing::failclosed::release_all(lock).map_err(std::io::Error::other),
+        |lock| tun_engine::routing::failclosed::release_all(lock).map_err(|e| std::io::Error::other(e.cause)),
     )
 }
 

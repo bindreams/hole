@@ -74,7 +74,7 @@ fn turn_lockdown_off_releases_a_stranded_cover_even_while_a_session_runs() {
             "the intent must be recorded as off"
         );
 
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
     });
 }
 
@@ -105,7 +105,7 @@ fn turn_lockdown_off_reports_an_unsaved_intent_while_a_session_runs() {
              which is what makes the error distinguishable"
         );
 
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
     });
 }
 
@@ -347,7 +347,7 @@ fn an_externally_released_cover_is_not_silently_reused() {
             "the retry succeeded and moved past the pending posture entirely"
         );
 
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
     });
 }
 
@@ -360,21 +360,20 @@ fn unblock_clears_the_adopted_cover_claim() {
         let st = routing.state();
         *st.cover_presence.lock().unwrap() = CoverPresence::Live;
         let mut pm = ProxyManager::new(MockProxy::new(), routing);
-        pm.set_lockdown_adopted(true);
+        pm.set_known_lockdown(KnownLockdown::FoundOn);
         assert!(pm.lockdown_enabled());
 
         pm.turn_lockdown_off()
             .expect("an adopted, live cover must clear without error");
         assert_eq!(st.release_all_calls.load(Ordering::SeqCst), 1);
-        assert!(!pm.lockdown_enabled(), "the claim must clear on a confirmed release");
+        assert!(!pm.lockdown_enabled(), "turning Lockdown off clears the claim");
         assert!(!pm.standing_cover_expected());
     });
 }
 
 #[skuld::test]
 fn a_failed_release_keeps_the_adopted_cover_claim() {
-    // The host may still be held closed, so the escape must stay on the menu
-    // for a retry — the same reason the intent is not flipped on this path.
+    // The user's off did not take effect, so Lockdown stays on — as the intent is not flipped on this path.
     rt().block_on(async {
         let dir = tempfile::tempdir().unwrap();
         let routing = MockRouting::new(dir.path().to_path_buf());
@@ -382,7 +381,7 @@ fn a_failed_release_keeps_the_adopted_cover_claim() {
         st.fail_release.store(true, Ordering::SeqCst);
         *st.cover_presence.lock().unwrap() = CoverPresence::Live;
         let mut pm = ProxyManager::new(MockProxy::new(), routing);
-        pm.set_lockdown_adopted(true);
+        pm.set_known_lockdown(KnownLockdown::FoundOn);
 
         pm.turn_lockdown_off().expect_err("a failed release must be reported");
         assert_eq!(
@@ -392,7 +391,7 @@ fn a_failed_release_keeps_the_adopted_cover_claim() {
         );
         assert!(
             pm.lockdown_enabled(),
-            "the escape must stay on the menu while the cover may still hold"
+            "the off did not take effect, so Lockdown stays on"
         );
     });
 }
@@ -406,7 +405,7 @@ fn unblock_during_a_session_disarms_a_promoted_adopted_switch() {
         let routing = MockRouting::new(dir.path().to_path_buf());
         let st = routing.state();
         let mut pm = ProxyManager::new(MockProxy::new(), routing);
-        pm.set_lockdown_adopted(true);
+        pm.set_known_lockdown(KnownLockdown::FoundOn);
         pm.start(&test_config()).await.unwrap();
         assert_eq!(
             lockdown_state::load_intent(dir.path()),
@@ -416,7 +415,7 @@ fn unblock_during_a_session_disarms_a_promoted_adopted_switch() {
 
         pm.turn_lockdown_off()
             .expect("a running session's stranded cover must still release");
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
 
         assert!(
             !pm.standing_cover_expected(),
@@ -428,7 +427,7 @@ fn unblock_during_a_session_disarms_a_promoted_adopted_switch() {
             1,
             "no standing cover may come back after the escape"
         );
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
     });
 }
 
@@ -449,7 +448,7 @@ fn a_disconnect_releases_a_live_cover_with_no_record() {
         );
         assert_eq!(pm.cover_presence(), CoverPresence::Live, "setup: the block stands");
 
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
 
         assert_eq!(st.release_all_calls.load(Ordering::SeqCst), 1);
         assert_eq!(
@@ -463,7 +462,7 @@ fn a_disconnect_releases_a_live_cover_with_no_record() {
 // Transient cover on a clean shutdown =================================================================================
 
 /// The `PendingStart` arm must not group `CutoverRestart | Blipped | ProcessExiting` as `disarm()`
-/// against `UserStopped | GaveUp` as `drop()`: that groups variants by their shared consequence to
+/// against `GaveUp` as `drop()`: that groups variants by their shared consequence to
 /// the TARGET, which `SessionEvent`'s own doc forbids.
 ///
 /// The transient cover's real question is not "does the target move" but

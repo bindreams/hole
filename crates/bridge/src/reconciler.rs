@@ -182,40 +182,15 @@ pub enum CoverDisposition {
     KeepEngaged,
 }
 
-/// Decide a torn-down session's cover fate from the CAUSE of the teardown.
+/// Decide a torn-down session's cover fate, by [`cover_step`]. The event that ended the session has no say beyond the
+/// target it left: what makes a cutover keep its cover is the intent being on, and `cover_step`'s `Off`/`Unset` arms
+/// sweep a stranded cover rather than leave the host blocked with nothing owning the filters.
 ///
-/// Exhaustive over [`SessionEvent`] with no wildcard, so a new variant cannot
-/// inherit an answer by falling into someone else's group.
-///
-/// `UserStopped` is an explicit user disarm: it releases regardless of intent,
-/// presence or target, because an escape must resolve an unknown toward
-/// releasing, never toward "nothing to do".
-///
-/// `GaveUp` is deliberately NOT grouped with it. Both move the target to
-/// `Off`, but giving up is the SYSTEM concluding the target is unreachable,
-/// not the user asking to open the host — so it defers to [`cover_step`].
-pub fn teardown_cover_disposition(
-    event: SessionEvent,
-    intent: Intent,
-    presence: CoverPresence,
-    target: &Target,
-) -> CoverDisposition {
-    match event {
-        // The one unconditional arm: an explicit user disarm releases whatever
-        // the probe says, because an escape must resolve an unknown toward
-        // releasing.
-        SessionEvent::UserStopped => CoverDisposition::ReleaseNow,
-        // Everything else defers to `cover_step`, INCLUDING the two pre-exit
-        // events. What makes a cutover keep its cover is the intent being ON,
-        // not the event: `cover_step` already owns that axis, and its
-        // `Off`/`Unset` arms sweep a stranded cover rather than leaving the
-        // host blocked with nothing owning the filters.
-        SessionEvent::CutoverRestart | SessionEvent::ProcessExiting | SessionEvent::GaveUp | SessionEvent::Blipped => {
-            match cover_step(intent, presence, target) {
-                CoverStep::Release => CoverDisposition::ReleaseNow,
-                CoverStep::Hold | CoverStep::Engage => CoverDisposition::KeepEngaged,
-            }
-        }
+/// A user's Disconnect does not come here: it releases whatever the probe says (`ProxyManager::disconnect_and_open`).
+pub fn teardown_cover_disposition(intent: Intent, presence: CoverPresence, target: &Target) -> CoverDisposition {
+    match cover_step(intent, presence, target) {
+        CoverStep::Release => CoverDisposition::ReleaseNow,
+        CoverStep::Hold | CoverStep::Engage => CoverDisposition::KeepEngaged,
     }
 }
 
@@ -243,7 +218,7 @@ pub fn transient_cover_disposition(event: SessionEvent) -> CoverDisposition {
     match event {
         SessionEvent::CutoverRestart => CoverDisposition::KeepEngaged,
         SessionEvent::Blipped => CoverDisposition::KeepEngaged,
-        SessionEvent::UserStopped | SessionEvent::GaveUp | SessionEvent::ProcessExiting => CoverDisposition::ReleaseNow,
+        SessionEvent::GaveUp | SessionEvent::ProcessExiting => CoverDisposition::ReleaseNow,
     }
 }
 
@@ -277,7 +252,7 @@ pub fn step_order(cover: CoverStep, tunnel: TunnelStep) -> [Phase; 2] {
 ///
 /// Must run strictly after `route_recovery::recover_and_record` completes —
 /// that call is what measures `CoverPresence` and folds a live-cover finding
-/// into the manager's `lockdown_adopted`, which
+/// into the manager's `KnownLockdown`, which
 /// `ProxyManager::effective_lockdown_intent` (not a raw `load_intent`) needs
 /// to avoid releasing a cover crash recovery just adopted but that
 /// `bridge-lockdown.json` itself doesn't yet record.

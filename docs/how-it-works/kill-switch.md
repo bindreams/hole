@@ -46,7 +46,7 @@ states the case exactly.
 | A connect fails before it installs the block                         | A block already in force stays                                                                                            | T3          |
 | A connect fails while it installs the block                          | Windows: a block already in force stays. macOS: lifted                                                                    | T4          |
 | A connect fails after the block went up                              | Lifted. On Windows, if the check that the boot-time part is in place fails, the block stays                               | T5, T6      |
-| You click **Disconnect**, or choose **Exit**                         | Lifted, whether or not a connection is running. If **Disconnect** cannot lift it, Hole says so                            | T7, T8      |
+| You click **Disconnect**                                             | Lifted, whether or not a connection is running. If it cannot be lifted, Hole says so                                      | T7, T8      |
 | The Shadowsocks client or the plugin stops on its own                | Lifted when the app next asks for the status, because Hole gives up and disconnects then                                  | T9          |
 | The machine shuts down or restarts while Hole is connected           | Windows: meant to stay in force, but nothing that spans a reboot has been measured. macOS: gone until Hole connects again | T17         |
 | You choose **Unblock Network** in the tray                           | Lifted, and Lockdown is switched off. A connection that is running is not ended                                           | T12         |

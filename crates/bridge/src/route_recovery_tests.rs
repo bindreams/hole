@@ -1,5 +1,6 @@
 use tun_engine::routing::{CoverPresence, CoverRecovery, Recovery};
 
+use crate::known_lockdown::KnownLockdown;
 use crate::proxy::ShadowsocksProxy;
 use crate::proxy_manager::ProxyManager;
 use tun_engine::routing::SystemRouting;
@@ -7,7 +8,7 @@ use tun_engine::routing::SystemRouting;
 /// Fresh, side-effect-free manager: `ShadowsocksProxy::new()` and
 /// `SystemRouting::new` are plain struct literals (no OS I/O happens until a
 /// method is actually called), and `record_recovery_outcome` never calls one
-/// — it only reads/writes `ProxyManager`'s own `lockdown_adopted` field.
+/// — it only reads/writes what `ProxyManager` knows about Lockdown.
 /// Production types are used directly rather than a mock: nothing here needs
 /// mocking.
 fn fresh_manager(dir: &std::path::Path) -> ProxyManager<ShadowsocksProxy, SystemRouting> {
@@ -43,7 +44,7 @@ async fn record_recovery_outcome_sets_the_claim_from_action_and_presence() {
         let proxy = std::sync::Arc::new(tokio::sync::Mutex::new(fresh_manager(dir.path())));
         crate::route_recovery::record_recovery_outcome(Ok(recovery(action, presence)), &proxy).await;
         assert_eq!(
-            proxy.lock().await.lockdown_adopted(),
+            proxy.lock().await.known_lockdown() == KnownLockdown::FoundOn,
             expected,
             "({action:?}, {presence:?}) must set the claim to {expected}"
         );
@@ -62,14 +63,14 @@ async fn record_recovery_outcome_sets_the_claim_from_action_and_presence() {
 async fn record_recovery_outcome_leaves_the_claim_false_when_the_task_panics() {
     let dir = tempfile::tempdir().unwrap();
     let proxy = std::sync::Arc::new(tokio::sync::Mutex::new(fresh_manager(dir.path())));
-    proxy.lock().await.set_lockdown_adopted(true);
+    proxy.lock().await.set_known_lockdown(KnownLockdown::FoundOn);
 
     let outcome = tokio::task::spawn_blocking(|| -> Recovery { panic!("forced panic for the test") }).await;
     assert!(outcome.is_err(), "the spawned task must have actually panicked");
 
     crate::route_recovery::record_recovery_outcome(outcome, &proxy).await;
     assert!(
-        !proxy.lock().await.lockdown_adopted(),
+        proxy.lock().await.known_lockdown() == KnownLockdown::ByRecord,
         "a panicked recovery task must leave the claim false"
     );
 }
@@ -88,7 +89,7 @@ async fn recover_and_record_on_a_clean_host_leaves_the_claim_false() {
     crate::route_recovery::recover_and_record(&proxy, crate::route_recovery::recover_bridge_routes).await;
 
     assert!(
-        !proxy.lock().await.lockdown_adopted(),
+        proxy.lock().await.known_lockdown() == KnownLockdown::ByRecord,
         "a clean host with no recorded intent must not be read as an adopted live cover"
     );
 }

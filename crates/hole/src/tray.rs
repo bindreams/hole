@@ -1,11 +1,12 @@
 // System tray icon and menu.
 
+use crate::bridge_client::ClientError;
 use crate::bridge_state::BridgeState;
 use crate::commands::build_proxy_config;
 use crate::setup::{InstallGate, CHANGE_IN_PROGRESS_ERROR};
-use crate::state::{AppState, HostBlock};
+use crate::state::{AppState, BridgeLink, HostBlock};
 use hole::tray_icons;
-use hole_common::protocol::{BridgeRequest, BridgeResponse, CoverPresence};
+use hole_common::protocol::{BridgeRequest, BridgeResponse, CoverPresence, Leftover, StopError};
 use hole_common::version::ReleaseVersion;
 use serde::Serialize;
 use tauri::menu::{CheckMenuItem, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -19,7 +20,7 @@ use tracing::{debug, error, info, warn};
 /// state transition from a user-initiated cancellation of a Start.
 /// The frontend maps these variants to its own state machine (see
 /// `ui/connection-state.ts`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ToggleOutcome {
     /// Proxy is now running.
@@ -30,6 +31,8 @@ pub enum ToggleOutcome {
     /// proxy is back in the Stopped state. Never returned by
     /// `set_proxy_enabled(false)` — stop is not cancellable.
     Cancelled,
+    /// Proxy is now stopped, and the Disconnect could not undo everything: the text says what is left.
+    Incomplete(String),
 }
 
 /// Marks a connect/disconnect operation as in flight. One transition at a
@@ -107,6 +110,32 @@ pub(crate) fn start_error_toast(kind: &hole_common::protocol::StartError) -> Str
             warn!(?kind, "start_error_toast reached with a non-failure variant");
             bridge_error_toast("unexpected start outcome")
         }
+    }
+}
+
+/// What a Disconnect left, for someone at the app.
+fn leftover_text(left: Leftover) -> &'static str {
+    match left {
+        Leftover::Target => "Hole could not save that you disconnected. It may connect again when it next starts.",
+        Leftover::Routes => "Some network settings could not be put back. Restart the computer to reset them.",
+        Leftover::RoutesUnknown => {
+            "Hole could not read its record of the network routes it added. Some of them may still be in place."
+        }
+        Leftover::Cover => "The network is still blocked. Choose Unblock Network.",
+        Leftover::CoverUnknown => {
+            "Hole could not check whether the network is still blocked. If you have no internet, choose Unblock Network."
+        }
+    }
+}
+
+/// The outcome of a typed stop failure, shared by the live-Disconnect and elevated paths.
+fn outcome_for_stop_error(e: &StopError) -> Result<ToggleOutcome, String> {
+    match e {
+        StopError::Incomplete { left } => {
+            let texts: Vec<_> = left.iter().map(|&left| leftover_text(left)).collect();
+            Ok(ToggleOutcome::Incomplete(texts.join(" ")))
+        }
+        StopError::Failed { message } => Err(bridge_error_toast(message)),
     }
 }
 
@@ -193,8 +222,13 @@ pub(crate) fn outcome_for_stop_response(
 ) -> StartDecision {
     match result {
         Ok(BridgeResponse::Ack) => StartDecision::Outcome(ToggleOutcome::Stopped),
-        Ok(BridgeResponse::Error { message }) => StartDecision::Fail(bridge_error_toast(message)),
-        Ok(_) => StartDecision::Fail("Unexpected response from bridge".into()),
+        Ok(BridgeResponse::StopFailed(e)) => {
+            outcome_for_stop_error(e).map_or_else(StartDecision::Fail, StartDecision::Outcome)
+        }
+        Ok(other) => {
+            warn!(?other, "unexpected bridge response on the stop path");
+            StartDecision::Fail("Unexpected response from bridge".into())
+        }
         Err(crate::bridge_client::ClientError::PermissionDenied) => StartDecision::NeedsElevation,
         Err(e) => StartDecision::Fail(format!("Failed to connect to bridge: {e}")),
     }
@@ -371,9 +405,8 @@ fn tray_tooltip(acts: &TrayActions) -> String {
 
 /// Which escape items from a fail-closed cover the menu should render — both
 /// are independent and may apply at once. Both release every cover;
-/// `disconnect` leaves Lockdown on, `unblock` turns it off. They read as
-/// distinct actions with distinct labels, so both are shown when both apply. A user must never be unable to
-/// release a cover, so the menu favours more escapes over fewer, never fewer
+/// `disconnect` leaves Lockdown on, `unblock` turns it off. Both are shown when both apply.
+/// A user must never be unable to release a cover, so the menu favours more escapes over fewer, never fewer
 /// for the sake of a tidier menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct EscapeItems {
@@ -512,8 +545,6 @@ fn build_tray_menu(
         transition.is_none(),
         None::<&str>,
     )?;
-    // Shown only while a block is in force with no session: the label says what
-    // there is to end.
     let disconnect = MenuItem::with_id(
         app,
         ID_DISCONNECT,
@@ -724,16 +755,25 @@ pub(crate) fn exit_app(app: &AppHandle) {
             tauri::async_runtime::spawn(
                 async move { sender.state::<AppState>().bridge_send(BridgeRequest::Stop).await },
             );
-        if let Err(e) = stop.await {
-            error!(
+        match stop.await {
+            Ok(answer) => log_stop_before_exit(&answer),
+            Err(e) => error!(
                 error = &e as &dyn std::error::Error,
                 "the Stop before the exit did not finish"
-            );
+            ),
         }
     };
     let intake = app.state::<hole::single_instance::LaunchIntake>();
     let exiting = app.clone();
     tauri::async_runtime::spawn(hole::selfheal::exit_by_choice(&intake, stop, move || exiting.exit(0)));
+}
+
+fn log_stop_before_exit(answer: &Result<BridgeResponse, ClientError>) {
+    match answer {
+        Ok(BridgeResponse::Ack) => {}
+        Ok(other) => error!(answer = ?other, "the Stop before the exit did not undo everything"),
+        Err(e) => error!(error = e as &dyn std::error::Error, "the Stop before the exit failed"),
+    }
 }
 
 /// RAII transition marker: registers the target so the tray renders
@@ -768,35 +808,40 @@ impl Drop for TransitionGuard {
 /// path, a post-elevation transport failure is not a denial, and only a real
 /// `Cancelled`/`LaunchFailure` keeps the elevation framing.
 ///
-/// On success, elevation bypassed the pooled bridge channel. A confirmed
-/// Disconnect is committed as this app's own would be, because the Status after
-/// it may be refused. The actual state
-/// is then confirmed via a tracked Status: the commit (inside `BridgeLink::send`)
-/// updates the tray and the webview, and the returned outcome — which the caller
-/// persists as the last honored intent — is derived from that confirmed
-/// snapshot, never from the elevated helper's claim of success.
+/// A success is settled by [`settle_elevated_success`].
 async fn elevate_and_confirm(app: &AppHandle, request: BridgeRequest) -> Result<ToggleOutcome, String> {
     use crate::elevation::ElevationResult;
-    let disconnects = matches!(request, BridgeRequest::Stop);
-    match crate::elevation::prompt_elevation(app, request).await {
-        ElevationResult::Success => {
-            let state = app.state::<AppState>();
-            if disconnects {
-                state.disconnected_by_elevated_run().await;
-            }
-            let _ = state.bridge_send(BridgeRequest::Status).await;
-            Ok(if state.proxy_snapshot().running() {
-                ToggleOutcome::Running
-            } else {
-                ToggleOutcome::Stopped
-            })
-        }
+    let state = app.state::<AppState>();
+    match crate::elevation::prompt_elevation(app, request.clone()).await {
+        ElevationResult::Success => Ok(settle_elevated_success(&state.link, &request).await),
         ElevationResult::StartFailed(error) => Err(start_error_toast(&error)),
+        ElevationResult::StopFailed(error) => {
+            let outcome = outcome_for_stop_error(&error);
+            let answer = BridgeResponse::StopFailed(error);
+            state.link.stop_answered_to_elevated_run(answer).await;
+            outcome
+        }
         ElevationResult::ConcurrentStart => Err(CONCURRENT_START_MESSAGE.into()),
         ElevationResult::BridgeError(message) => Err(bridge_error_toast(&message)),
         ElevationResult::Transport(detail) => Err(transport_after_elevation_toast(&detail)),
         ElevationResult::Cancelled => Err("Elevation was cancelled.".into()),
         ElevationResult::LaunchFailure => Err("The elevated helper could not start. See gui.log for details.".into()),
+    }
+}
+
+/// On success, elevation bypassed the pooled bridge channel. A Disconnect is committed from the helper's success, as
+/// this app's own Ack would be, because the Status after it may be refused. A tracked Status then refreshes the
+/// snapshot, and the returned outcome, which the caller persists as the last honored intent, is read from that
+/// snapshot.
+async fn settle_elevated_success(link: &BridgeLink, request: &BridgeRequest) -> ToggleOutcome {
+    if matches!(request, BridgeRequest::Stop) {
+        link.stop_answered_to_elevated_run(BridgeResponse::Ack).await;
+    }
+    let _ = link.send(BridgeRequest::Status).await;
+    if link.cell().snapshot().running() {
+        ToggleOutcome::Running
+    } else {
+        ToggleOutcome::Stopped
     }
 }
 
@@ -832,7 +877,8 @@ async fn connect_silently(app: &AppHandle) -> Result<ToggleOutcome, String> {
 }
 
 /// Set the proxy to the given enabled state. Returns a `ToggleOutcome`
-/// describing whether the proxy ended up Running, Stopped, or the Start
+/// describing whether the proxy ended up Running, Stopped, Stopped with
+/// something left (Incomplete, only when `enable == false`), or the Start
 /// was Cancelled before it could complete (only when `enable == true`).
 ///
 /// There is no optimistic state flip and no revert: the bridge exchange
@@ -952,19 +998,17 @@ async fn set_proxy_enabled_inner(
         }
     };
 
-    match &result {
-        Ok(outcome) => {
-            persist_intended_enabled(
-                &state.config,
-                &state.config_store,
-                matches!(outcome, ToggleOutcome::Running),
-            );
-        }
-        Err(_) => {
-            // The failed exchange may have committed nothing (Stop+Error)
-            // or a pessimistic false; one linearized Status commits truth.
-            let _ = state.bridge_send(BridgeRequest::Status).await;
-        }
+    if let Ok(outcome) = &result {
+        persist_intended_enabled(
+            &state.config,
+            &state.config_store,
+            matches!(outcome, ToggleOutcome::Running),
+        );
+    }
+    // One linearized Status commits truth: a failed exchange may have committed nothing (a Stop that did not run to
+    // its end) or a pessimistic false, and what a Disconnect left may be a block.
+    if matches!(result, Err(_) | Ok(ToggleOutcome::Incomplete(_))) {
+        let _ = state.bridge_send(BridgeRequest::Status).await;
     }
 
     result
@@ -1010,8 +1054,18 @@ fn handle_tray_event(app: &AppHandle, event: MenuEvent) {
                 // Tray-initiated connect has no paired user Cancel, so a fresh
                 // per-attempt id suffices (it will never be matched by a cancel).
                 let attempt_id = uuid::Uuid::new_v4().to_string();
-                match set_proxy_enabled(&app_handle, enable, attempt_id).await {
+                let handle = app_handle.clone();
+                let show = move |title: &'static str, msg: String| {
+                    // blocking_show would park a core async worker here;
+                    // use the blocking pool.
+                    tauri::async_runtime::spawn_blocking(move || {
+                        use tauri_plugin_dialog::DialogExt;
+                        app_handle.dialog().message(msg).title(title).blocking_show();
+                    });
+                };
+                match set_proxy_enabled(&handle, enable, attempt_id).await {
                     Ok(ToggleOutcome::Running) | Ok(ToggleOutcome::Stopped) => { /* watcher repaints */ }
+                    Ok(ToggleOutcome::Incomplete(msg)) => show("Disconnected", msg),
                     Ok(ToggleOutcome::Cancelled) => {
                         // Tray never initiates Cancel itself, so this is an
                         // observer effect: the frontend cancelled while the
@@ -1019,14 +1073,7 @@ fn handle_tray_event(app: &AppHandle, event: MenuEvent) {
                         // cancelled exchange already committed not-running.
                         info!("tray: start was cancelled externally");
                     }
-                    Err(msg) => {
-                        // blocking_show would park a core async worker here;
-                        // use the blocking pool.
-                        tauri::async_runtime::spawn_blocking(move || {
-                            use tauri_plugin_dialog::DialogExt;
-                            app_handle.dialog().message(msg).title("Error").blocking_show();
-                        });
-                    }
+                    Err(msg) => show("Error", msg),
                 }
             });
         }

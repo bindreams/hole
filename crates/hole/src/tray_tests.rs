@@ -177,15 +177,74 @@ fn stop_response_outcomes() {
         outcome_for_stop_response(&Ok(BridgeResponse::Ack)),
         Outcome(ToggleOutcome::Stopped)
     ));
-    assert!(matches!(
-        outcome_for_stop_response(&Ok(err_resp("teardown failed"))),
-        Fail(_)
-    ));
+    let stopped = |error| outcome_for_stop_response(&Ok(BridgeResponse::StopFailed(error)));
+    let failed = StopError::Failed { message: "m".into() };
+    assert!(matches!(stopped(failed), Fail(msg) if msg == "Bridge error: m"));
+    let left = vec![Leftover::Target, Leftover::Cover];
+    let Outcome(ToggleOutcome::Incomplete(text)) = stopped(StopError::Incomplete { left }) else {
+        panic!("the connection has ended");
+    };
+    assert_eq!(
+        text,
+        "Hole could not save that you disconnected. It may connect again when it next starts. \
+         The network is still blocked. Choose Unblock Network."
+    );
     assert!(matches!(
         outcome_for_stop_response(&Err(ClientError::PermissionDenied)),
         NeedsElevation
     ));
     assert!(matches!(outcome_for_stop_response(&Err(transport_err())), Fail(_)));
+}
+
+/// The dashboard reads the outcome as this JSON (`ui/connection-state.ts`).
+#[skuld::test]
+fn an_incomplete_outcome_carries_its_text() {
+    let outcome = ToggleOutcome::Incomplete("left".into());
+    assert_eq!(serde_json::to_string(&outcome).unwrap(), r#"{"incomplete":"left"}"#);
+}
+
+/// The Status after an elevated run may tell nothing. Then a Disconnect still leaves no block, and a Connect changes
+/// nothing.
+#[skuld::test]
+async fn an_elevated_success_is_settled_from_the_request_and_the_status_after_it() {
+    use crate::state::state_tests::{noop_hook, serve_router, status_response, test_link, test_socket_path};
+    use axum::{routing::get, Json, Router};
+    let start = BridgeRequest::Start {
+        config: hole_common::protocol::ProxyConfig::default(),
+        attempt_id: "a".into(),
+        on_startup: None,
+    };
+    let running = Router::new().route(
+        hole_common::protocol::ROUTE_STATUS,
+        get(|| async { Json(status_response(true)) }),
+    );
+    let cases = [
+        ("start", start.clone(), running, ToggleOutcome::Running, HostBlock::Open),
+        (
+            "start-mute",
+            start,
+            Router::new(),
+            ToggleOutcome::Stopped,
+            HostBlock::KillSwitch,
+        ),
+        (
+            "stop-mute",
+            BridgeRequest::Stop,
+            Router::new(),
+            ToggleOutcome::Stopped,
+            HostBlock::Open,
+        ),
+    ];
+    for (name, request, bridge, outcome, block) in cases {
+        let path = test_socket_path(&format!("elevated-{name}"));
+        let _bridge = serve_router(&path, bridge).await;
+        let link = test_link(path, noop_hook());
+        link.cell().commit_status(false, None, true, CoverPresence::Live, false);
+
+        assert_eq!(settle_elevated_success(&link, &request).await, outcome, "{name}");
+
+        assert_eq!(link.cell().snapshot().block(), block, "{name}");
+    }
 }
 
 #[skuld::test]

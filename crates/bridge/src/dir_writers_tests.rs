@@ -1256,6 +1256,11 @@ const JSON_PARSE_ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "crates/bridge/src/test_support/dist_harness.rs",
+        "BridgeResponse::StopFailed(serde_json::from_slice(&body)?)",
+        "test support: the harness parses the IPC replies of a bridge the test started",
+    ),
+    (
+        "crates/bridge/src/test_support/dist_harness.rs",
         "let metrics: MetricsResponse = serde_json::from_slice(&body)?",
         "test support: the harness parses the IPC replies of a bridge the test started",
     ),

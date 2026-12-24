@@ -731,83 +731,21 @@ fn a_cancelled_boot_reconcile_abandons_the_start() {
 
 // teardown_cover_disposition ==========================================================================================
 
-/// Teardown's cover fate keyed on the CAUSE of the teardown, exhaustively.
-///
-/// `UserStopped` is the explicit user disarm and always releases. The two
-/// pre-exit events hand off to whatever adopts the filters next.
-/// `GaveUp` and `Blipped` defer to `cover_step` — deliberately NOT grouped
-/// with `UserStopped` despite sharing its move to `Off`: giving up is the
-/// SYSTEM concluding the target is unreachable, not the user asking to open
-/// the host, and collapsing the two on that shared consequence is the exact
-/// defect `SessionEvent`'s own doc forbids.
+/// A cover is kept toward a target that still authorises it, and swept once the target or the intent does not.
 #[skuld::test]
-fn teardown_disposition_is_exhaustive_over_events() {
+fn teardown_keeps_a_cover_only_while_the_intent_and_the_target_authorise_it() {
     use CoverDisposition as D;
     let connected = connected();
     let table = [
-        // Explicit user act: releases regardless of what the probe says.
-        (
-            SessionEvent::UserStopped,
-            CoverPresence::Live,
-            &connected,
-            D::ReleaseNow,
-        ),
-        (
-            SessionEvent::UserStopped,
-            CoverPresence::Absent,
-            &connected,
-            D::ReleaseNow,
-        ),
-        (
-            SessionEvent::UserStopped,
-            CoverPresence::Unreachable,
-            &connected,
-            D::ReleaseNow,
-        ),
-        // A successor adopts the filters; the process is about to exit.
-        (
-            SessionEvent::CutoverRestart,
-            CoverPresence::Live,
-            &connected,
-            D::KeepEngaged,
-        ),
-        (
-            SessionEvent::ProcessExiting,
-            CoverPresence::Live,
-            &connected,
-            D::KeepEngaged,
-        ),
-        // Deferred to `cover_step`: a live cover toward a still-Connected
-        // target with the intent on is held, not released.
-        (SessionEvent::GaveUp, CoverPresence::Live, &connected, D::KeepEngaged),
-        (SessionEvent::Blipped, CoverPresence::Live, &connected, D::KeepEngaged),
-        // ...and the same events release once the target no longer authorises it.
-        (SessionEvent::GaveUp, CoverPresence::Live, &Target::Off, D::ReleaseNow),
-        (SessionEvent::Blipped, CoverPresence::Live, &Target::Off, D::ReleaseNow),
+        (Intent::On, &connected, D::KeepEngaged),
+        (Intent::On, &Target::Off, D::ReleaseNow),
+        (Intent::Off, &connected, D::ReleaseNow),
     ];
-    for (event, presence, target, expected) in table {
+    for (intent, target, expected) in table {
         assert_eq!(
-            teardown_cover_disposition(event, Intent::On, presence, target),
+            teardown_cover_disposition(intent, CoverPresence::Live, target),
             expected,
-            "event={event:?} presence={presence:?} target={target:?}"
-        );
-    }
-
-    // The intent axis, which the table above holds fixed at `On`. With the
-    // kill switch OFF a live cover is stranded, and every non-`UserStopped`
-    // event must sweep it — including the two pre-exit ones. Returning
-    // `KeepEngaged` for those unconditionally left the host blocked with
-    // nothing owning the filters, which is what this row set exists to catch.
-    for event in [
-        SessionEvent::CutoverRestart,
-        SessionEvent::ProcessExiting,
-        SessionEvent::GaveUp,
-        SessionEvent::Blipped,
-    ] {
-        assert_eq!(
-            teardown_cover_disposition(event, Intent::Off, CoverPresence::Live, &connected),
-            CoverDisposition::ReleaseNow,
-            "{event:?} with the kill switch off must sweep a stranded cover, not keep it engaged"
+            "intent={intent:?} target={target:?}"
         );
     }
 }
@@ -1095,7 +1033,7 @@ fn the_decision_predicate_catches_every_pattern_matching_form() {
     // Construction and naming must NOT trip it, or every call site becomes an
     // offender and the guard gets whitelisted into uselessness.
     for line in [
-        "    self.stop_with(SessionEvent::UserStopped).await",
+        "    self.stop_with(SessionEvent::Blipped).await?;",
         "    Some(SessionEvent::GaveUp)",
         "        crate::target::SessionEvent::CutoverRestart",
     ] {

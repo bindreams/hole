@@ -6,14 +6,7 @@ use crate::proxy_manager::proxy_manager_tests::{
     covered_now, test_config, MockProxy as ManagerProxy, MockProxyState, MockRouting as ManagerRouting,
     MockRoutingState,
 };
-use hole_common::protocol::ErrorResponse;
-
-const NOT_SAVED: &str = "Hole could not save that you disconnected. It may connect again when it next starts.";
-const SESSION_LEFT: &str = "The connection may still be running.";
-const ROUTES_LEFT: &str = "Some network settings could not be put back. Restart the computer to reset them.";
-const STILL_BLOCKED: &str = "The network is still blocked. Choose Unblock Network.";
-const BLOCK_UNKNOWN: &str = "Hole could not check whether the network is still blocked. If you have no internet, \
-     choose Unblock Network.";
+use hole_common::protocol::Leftover;
 
 /// A bridge over the manager's own mocks, whose block a release takes down.
 struct Bridge {
@@ -25,9 +18,12 @@ struct Bridge {
 
 impl Bridge {
     fn new() -> Self {
+        Self::over(ManagerProxy::new())
+    }
+
+    fn over(proxy: ManagerProxy) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let routing = ManagerRouting::new(dir.path().to_owned());
-        let proxy = ManagerProxy::new();
         Self {
             routing: routing.state(),
             proxy: proxy.state_handle(),
@@ -41,6 +37,17 @@ impl Bridge {
         let bridge = Self::new();
         lockdown_state::set_enabled(&CoverLock::acquire(bridge.dir.path()), true, None).unwrap();
         *bridge.routing.cover_presence.lock().unwrap() = CoverPresence::Live;
+        bridge
+    }
+
+    /// [`Self::blocked`], and a server is recorded: as the target, and for the next start of the bridge.
+    fn blocked_with_records() -> Self {
+        let bridge = Self::blocked();
+        target::apply(bridge.dir.path(), None, |_| connected(test_config())).unwrap();
+        target::apply_startup_preference(bridge.dir.path(), None, |preference| {
+            preference.candidate = Some(Box::new(test_config()));
+        })
+        .unwrap();
         bridge
     }
 
@@ -86,14 +93,33 @@ impl Serving {
         (status, answer.into_body().collect().await.unwrap().to_bytes())
     }
 
-    /// The error a Disconnect answers with, or `None` if it undid everything.
-    async fn disconnect(&self) -> Option<String> {
+    /// What a Disconnect answers that it could not undo.
+    async fn disconnect(&self) -> Vec<Leftover> {
         match self.send("POST", ROUTE_STOP).await {
-            (StatusCode::OK, _) => None,
-            (StatusCode::INTERNAL_SERVER_ERROR, body) => {
-                Some(serde_json::from_slice::<ErrorResponse>(&body).unwrap().message)
-            }
+            (StatusCode::OK, _) => Vec::new(),
+            (StatusCode::INTERNAL_SERVER_ERROR, body) => match serde_json::from_slice(&body).unwrap() {
+                StopError::Incomplete { left } => left,
+                StopError::Failed { message } => panic!("{message}"),
+            },
             other => panic!("{other:?}"),
+        }
+    }
+
+    async fn connect(&self) -> StatusCode {
+        let start = request("POST", ROUTE_START, Some(&test_config()));
+        send(&self.router, start).await.unwrap().status()
+    }
+
+    async fn set_lockdown(&self, enabled: bool) -> StatusCode {
+        let mut change = request("POST", ROUTE_LOCKDOWN, None);
+        *change.body_mut() = axum::body::Body::from(serde_json::to_vec(&LockdownRequest { enabled }).unwrap());
+        send(&self.router, change).await.unwrap().status()
+    }
+
+    async fn turn_lockdown_off(&self, door: Door) -> StatusCode {
+        match door {
+            Door::Unblock => self.send("POST", ROUTE_UNBLOCK).await.0,
+            Door::Setting => self.set_lockdown(false).await,
         }
     }
 
@@ -109,6 +135,47 @@ impl Serving {
     }
 }
 
+/// A file that can be read and not replaced, until this drops.
+struct Irreplaceable {
+    #[cfg(windows)]
+    _held: std::fs::File,
+    #[cfg(target_os = "macos")]
+    path: PathBuf,
+}
+
+impl Irreplaceable {
+    #[cfg(windows)]
+    fn new(path: PathBuf) -> Self {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 1;
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(path);
+        Self { _held: held.unwrap() }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn new(path: PathBuf) -> Self {
+        assert!(chflags("uchg", &path));
+        Self { path }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Irreplaceable {
+    fn drop(&mut self) {
+        assert!(chflags("nouchg", &self.path));
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn chflags(flag: &str, path: &Path) -> bool {
+    #[allow(clippy::disallowed_methods)] // a test on one file, by its absolute path
+    let mut chflags = std::process::Command::new("/usr/bin/chflags");
+    chflags.arg(flag).arg(path).status().unwrap().success()
+}
+
 #[skuld::test]
 async fn a_disconnect_with_no_session_lifts_the_block() {
     let bridge = Bridge::blocked();
@@ -116,7 +183,7 @@ async fn a_disconnect_with_no_session_lifts_the_block() {
     let bridge = bridge.serve();
     assert_eq!(bridge.left().await, (false, true, connected(test_config())));
 
-    assert_eq!(bridge.disconnect().await, None);
+    assert_eq!(bridge.disconnect().await, []);
 
     assert_eq!(bridge.left().await, (false, false, Target::Off));
 }
@@ -126,7 +193,7 @@ async fn a_disconnect_with_a_session_ends_it_and_lifts_its_block_once() {
     let bridge = Bridge::connected().await.serve();
     assert_eq!(bridge.left().await, (true, true, connected(test_config())));
 
-    assert_eq!(bridge.disconnect().await, None);
+    assert_eq!(bridge.disconnect().await, []);
 
     assert_eq!(bridge.left().await, (false, false, Target::Off));
     assert_eq!(bridge.routing.release_all_calls.load(Ordering::SeqCst), 1);
@@ -152,7 +219,7 @@ async fn a_disconnect_after_a_failed_covered_start_lifts_both_blocks() {
     *bridge.routing.cover_presence.lock().unwrap() = CoverPresence::Live;
     let bridge = bridge.serve();
 
-    assert_eq!(bridge.disconnect().await, None);
+    assert_eq!(bridge.disconnect().await, []);
 
     assert_eq!(bridge.left().await, (false, false, Target::Off));
 }
@@ -168,7 +235,7 @@ async fn a_disconnect_keeps_the_lockdown_setting() {
     let before = target::load_startup_preference(bridge.dir.path());
     let bridge = bridge.serve();
 
-    assert_eq!(bridge.disconnect().await, None);
+    assert_eq!(bridge.disconnect().await, []);
 
     let status = bridge.status().await;
     assert!(!status.cover_presence.is_present() && status.lockdown_enabled);
@@ -178,18 +245,18 @@ async fn a_disconnect_keeps_the_lockdown_setting() {
 /// The setting has no record: only the block found at the start says that Lockdown is on.
 #[skuld::test]
 async fn a_disconnect_that_lifts_an_adopted_block_leaves_lockdown_on() {
-    let mut bridge = Bridge::new();
+    let bridge = Bridge::new();
     *bridge.routing.cover_presence.lock().unwrap() = CoverPresence::Live;
-    bridge.manager.set_lockdown_adopted(true);
+    bridge.manager.set_known_lockdown(KnownLockdown::FoundOn);
     bridge.routing.fail_release.store(true, Ordering::SeqCst);
     let bridge = bridge.serve();
 
-    assert_eq!(bridge.disconnect().await.as_deref(), Some(STILL_BLOCKED));
+    assert_eq!(bridge.disconnect().await, [Leftover::Cover]);
     let status = bridge.status().await;
     assert!(status.lockdown_enabled && status.cover_presence.is_present());
 
     bridge.routing.fail_release.store(false, Ordering::SeqCst);
-    assert_eq!(bridge.disconnect().await, None);
+    assert_eq!(bridge.disconnect().await, []);
     let status = bridge.status().await;
     assert!(status.lockdown_enabled && !status.cover_presence.is_present());
 }
@@ -197,16 +264,16 @@ async fn a_disconnect_that_lifts_an_adopted_block_leaves_lockdown_on() {
 /// The block was found at the start, the setting cannot be read, and the reconnect fails.
 #[skuld::test]
 async fn a_connect_after_a_disconnect_blocks_again_while_the_lockdown_setting_cannot_be_read() {
-    let mut bridge = Bridge::new();
+    let bridge = Bridge::new();
     std::fs::write(bridge.dir.path().join(lockdown_state::STATE_FILE_NAME), b"{corrupt").unwrap();
     *bridge.routing.cover_presence.lock().unwrap() = CoverPresence::Live;
-    bridge.manager.set_lockdown_adopted(true);
+    bridge.manager.set_known_lockdown(KnownLockdown::FoundOn);
     bridge.routing.fail_install.store(true, Ordering::SeqCst);
     let bridge = bridge.serve();
     let connect = || send(&bridge.router, request("POST", ROUTE_START, Some(&test_config())));
     assert_eq!(connect().await.unwrap().status(), 500);
 
-    assert_eq!(bridge.disconnect().await, None);
+    assert_eq!(bridge.disconnect().await, []);
     let status = bridge.status().await;
     assert!(status.lockdown_enabled && !status.cover_presence.is_present());
 
@@ -215,42 +282,172 @@ async fn a_connect_after_a_disconnect_blocks_again_while_the_lockdown_setting_ca
     assert!(bridge.status().await.cover_presence.is_present());
 }
 
-/// Unblock turns Lockdown off for this run also when it cannot save that.
+/// The files a person's "off" is saved to.
+const RECORDS: [&str; 3] = [
+    target::STATE_FILE_NAME,
+    lockdown_state::STATE_FILE_NAME,
+    target::STARTUP_PREFERENCE_FILE_NAME,
+];
+
+/// The two ways to turn Lockdown off.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Door {
+    Unblock,
+    Setting,
+}
+
+/// Every record says to connect and to block, and one of them cannot be replaced.
+#[skuld::test]
+async fn turning_lockdown_off_holds_for_this_run_whichever_record_cannot_be_saved() {
+    let mut wrong = Vec::new();
+    for door in [Door::Unblock, Door::Setting] {
+        for file in RECORDS {
+            let bridge = Bridge::blocked_with_records();
+            let kept = Irreplaceable::new(bridge.dir.path().join(file));
+            let bridge = bridge.serve();
+            let saved_everything = door == Door::Setting && file != lockdown_state::STATE_FILE_NAME;
+            assert_eq!(
+                bridge.turn_lockdown_off(door).await == 200,
+                saved_everything,
+                "{door:?}, {file}"
+            );
+
+            let off = !bridge.status().await.lockdown_enabled;
+            assert_eq!(bridge.connect().await, 200);
+            let open = !bridge.status().await.cover_presence.is_present();
+            if !(off && open) {
+                wrong.push(format!(
+                    "{door:?}, {file}: Lockdown reads off: {off}, the next connection leaves the network open: {open}"
+                ));
+            }
+            drop(kept);
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[skuld::test]
+async fn an_unblock_saves_every_record_it_can() {
+    let mut wrong = Vec::new();
+    for file in RECORDS {
+        let bridge = Bridge::blocked_with_records();
+        let kept = Irreplaceable::new(bridge.dir.path().join(file));
+        let bridge = bridge.serve();
+
+        assert_eq!(bridge.turn_lockdown_off(Door::Unblock).await, 500);
+
+        let dir = bridge.dir.path();
+        let saved = [
+            (target::STATE_FILE_NAME, target::load(dir) == Target::Off),
+            (
+                lockdown_state::STATE_FILE_NAME,
+                lockdown_state::load_intent(dir) == lockdown_state::Intent::Off,
+            ),
+            (
+                target::STARTUP_PREFERENCE_FILE_NAME,
+                target::load_startup_preference(dir).candidate.is_none(),
+            ),
+        ];
+        let unsaved: Vec<_> = saved
+            .iter()
+            .filter(|(_, saved)| !saved)
+            .map(|(name, _)| *name)
+            .collect();
+        if unsaved != [file] {
+            wrong.push(format!("{file} cannot be replaced, and not saved are {unsaved:?}"));
+        }
+        drop(kept);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The start has read that Lockdown is on, and has not come to the block, when the Unblock runs.
+#[skuld::test]
+async fn an_unblock_that_cannot_save_keeps_a_start_that_is_under_way_from_blocking() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let (entered_tx, entered) = oneshot::channel();
+    let proxy = ManagerProxy::with_start_gate(Arc::clone(&gate)).with_entered_signal(entered_tx);
+    let bridge = Bridge::over(proxy);
+    lockdown_state::set_enabled(&CoverLock::acquire(bridge.dir.path()), true, None).unwrap();
+    let kept = Irreplaceable::new(bridge.dir.path().join(lockdown_state::STATE_FILE_NAME));
+    let bridge = bridge.serve();
+    let mut start = send(&bridge.router, request("POST", ROUTE_START, Some(&test_config())));
+    until(&mut start, entered).await;
+
+    assert_eq!(bridge.turn_lockdown_off(Door::Unblock).await, 500);
+    gate.notify_one();
+
+    assert_eq!(start.await.unwrap().status(), 200);
+    assert!(!bridge.status().await.cover_presence.is_present());
+    drop(kept);
+}
+
+#[skuld::test]
+async fn lockdown_turned_on_after_an_off_that_could_not_be_saved_blocks_again() {
+    for door in [Door::Unblock, Door::Setting] {
+        let bridge = Bridge::blocked_with_records();
+        let kept = Irreplaceable::new(bridge.dir.path().join(lockdown_state::STATE_FILE_NAME));
+        let bridge = bridge.serve();
+        assert_eq!(bridge.turn_lockdown_off(door).await, 500);
+        drop(kept);
+
+        assert_eq!(bridge.set_lockdown(true).await, 200);
+
+        assert!(bridge.status().await.lockdown_enabled, "{door:?}");
+        assert_eq!(bridge.connect().await, 200);
+        assert!(bridge.status().await.cover_presence.is_present(), "{door:?}");
+    }
+}
+
+/// The block was found at the start, and the setting cannot be read.
 #[skuld::test]
 async fn a_connect_after_an_unblock_that_could_not_save_lockdown_off_installs_no_block() {
-    let mut bridge = Bridge::new();
+    let bridge = Bridge::new();
     // A folder takes the name of the setting's file.
     std::fs::create_dir(bridge.dir.path().join(lockdown_state::STATE_FILE_NAME)).unwrap();
     *bridge.routing.cover_presence.lock().unwrap() = CoverPresence::Live;
-    bridge.manager.set_lockdown_adopted(true);
+    bridge.manager.set_known_lockdown(KnownLockdown::FoundOn);
     let bridge = bridge.serve();
 
-    assert_eq!(bridge.send("POST", ROUTE_UNBLOCK).await.0, 500);
+    assert_eq!(bridge.turn_lockdown_off(Door::Unblock).await, 500);
     assert!(!bridge.status().await.cover_presence.is_present());
 
-    let connect = request("POST", ROUTE_START, Some(&test_config()));
-    assert_eq!(send(&bridge.router, connect).await.unwrap().status(), 200);
+    assert_eq!(bridge.connect().await, 200);
     assert!(!bridge.status().await.cover_presence.is_present());
 }
 
 /// The release answers an error, which it may do over an open network.
 #[skuld::test]
 async fn a_disconnect_whose_release_fails_says_what_was_measured_after_it() {
-    let cases = [
-        (CoverPresence::Live, Some(STILL_BLOCKED)),
-        (CoverPresence::Recorded, Some(BLOCK_UNKNOWN)),
-        (CoverPresence::Indeterminate, Some(BLOCK_UNKNOWN)),
-        (CoverPresence::Unreachable, Some(BLOCK_UNKNOWN)),
-        (CoverPresence::Absent, None),
+    const STANDING: &[CoverKind] = &[CoverKind::Lockdown];
+    const TRANSIENT: &[CoverKind] = &[CoverKind::Transient];
+    const BOTH: &[CoverKind] = &[CoverKind::Transient, CoverKind::Lockdown];
+    // The presence is the standing block's alone.
+    let cases: [(&[CoverKind], CoverPresence, &[Leftover]); 12] = [
+        (STANDING, CoverPresence::Live, &[Leftover::Cover]),
+        (STANDING, CoverPresence::Recorded, &[Leftover::CoverUnknown]),
+        (STANDING, CoverPresence::Indeterminate, &[Leftover::CoverUnknown]),
+        (STANDING, CoverPresence::Unreachable, &[Leftover::CoverUnknown]),
+        (STANDING, CoverPresence::Absent, &[]),
+        (TRANSIENT, CoverPresence::Live, &[Leftover::Cover]),
+        (TRANSIENT, CoverPresence::Recorded, &[Leftover::CoverUnknown]),
+        (TRANSIENT, CoverPresence::Indeterminate, &[Leftover::CoverUnknown]),
+        (TRANSIENT, CoverPresence::Unreachable, &[Leftover::CoverUnknown]),
+        (TRANSIENT, CoverPresence::Absent, &[Leftover::CoverUnknown]),
+        (BOTH, CoverPresence::Live, &[Leftover::Cover]),
+        (BOTH, CoverPresence::Absent, &[Leftover::CoverUnknown]),
     ];
     let mut wrong = Vec::new();
-    for (presence, expected) in cases {
+    for (failed, presence, expected) in cases {
         let bridge = Bridge::new().serve();
         *bridge.routing.cover_presence.lock().unwrap() = presence;
+        *bridge.routing.failed_release.lock().unwrap() = failed.to_vec();
         bridge.routing.fail_release.store(true, Ordering::SeqCst);
-        let said = bridge.disconnect().await;
-        if said.as_deref() != expected {
-            wrong.push(format!("{presence:?}: expected {expected:?}, got {said:?}"));
+        let left = bridge.disconnect().await;
+        if left != expected {
+            wrong.push(format!(
+                "{failed:?} not released over {presence:?}: expected {expected:?}, got {left:?}"
+            ));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -261,7 +458,7 @@ async fn a_disconnect_that_cannot_lift_the_block_says_so() {
     let bridge = Bridge::blocked().serve();
     bridge.routing.fail_release.store(true, Ordering::SeqCst);
 
-    assert_eq!(bridge.disconnect().await.as_deref(), Some(STILL_BLOCKED));
+    assert_eq!(bridge.disconnect().await, [Leftover::Cover]);
     assert_eq!(bridge.left().await, (false, true, Target::Off));
 
     bridge.routing.fail_release.store(false, Ordering::SeqCst);
@@ -275,7 +472,7 @@ async fn a_disconnect_that_cannot_save_off_says_so() {
     bridge.target_cannot_be_saved();
     let bridge = bridge.serve();
 
-    assert_eq!(bridge.disconnect().await.as_deref(), Some(NOT_SAVED));
+    assert_eq!(bridge.disconnect().await, [Leftover::Target]);
 
     let (running, blocked, _) = bridge.left().await;
     assert_eq!((running, blocked), (false, false));
@@ -296,16 +493,39 @@ async fn a_disconnect_reports_a_route_record_that_stayed() {
     };
     route_state::write(&route_state::file(bridge.dir.path()), &record, None).unwrap();
 
-    assert_eq!(bridge.disconnect().await.as_deref(), Some(ROUTES_LEFT));
+    assert_eq!(bridge.disconnect().await, [Leftover::Routes]);
 
     assert_eq!(bridge.left().await, (false, false, Target::Off));
+}
+
+/// The record may name routes that an earlier run left in place, and nothing can be read from it.
+#[skuld::test]
+async fn a_disconnect_says_that_a_route_record_cannot_be_read() {
+    let bridge = Bridge::blocked().serve();
+    std::fs::write(bridge.dir.path().join(route_state::STATE_FILE_NAME), b"{corrupt").unwrap();
+
+    assert_eq!(bridge.disconnect().await, [Leftover::RoutesUnknown]);
+
+    assert_eq!(bridge.left().await, (false, false, Target::Off));
+}
+
+/// The error tells how the proxy had ended: it is down once its stop returns.
+#[skuld::test]
+async fn a_disconnect_from_a_proxy_that_had_failed_leaves_nothing() {
+    let bridge = Bridge::connected().await;
+    bridge.proxy.fail_stop.store(true, Ordering::SeqCst);
+    let bridge = bridge.serve();
+
+    assert_eq!(bridge.disconnect().await, []);
+
+    assert_eq!(bridge.left().await, (false, false, Target::Off));
+    assert_eq!(bridge.proxy.stop_calls.load(Ordering::SeqCst), 1);
 }
 
 #[skuld::test]
 async fn a_disconnect_names_everything_it_could_not_undo() {
     let bridge = Bridge::connected().await;
     bridge.target_cannot_be_saved();
-    bridge.proxy.fail_stop.store(true, Ordering::SeqCst);
     bridge.routing.fail_release.store(true, Ordering::SeqCst);
     bridge
         .routing
@@ -313,8 +533,7 @@ async fn a_disconnect_names_everything_it_could_not_undo() {
         .store(true, Ordering::SeqCst);
     let bridge = bridge.serve();
 
-    let expected = format!("{NOT_SAVED} {SESSION_LEFT} {STILL_BLOCKED}");
-    assert_eq!(bridge.disconnect().await, Some(expected));
+    assert_eq!(bridge.disconnect().await, [Leftover::Target, Leftover::Cover]);
 }
 
 /// Lockdown is on, and the reload has stopped the session and kept its block when the Disconnect comes.

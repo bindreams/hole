@@ -199,17 +199,8 @@ fn giving_up_moves_the_target_off() {
 }
 
 #[skuld::test]
-fn a_user_stop_moves_the_target_off() {
-    let current = Target::Connected {
-        config: Box::new(test_config()),
-    };
-    assert_eq!(target_after(current, SessionEvent::UserStopped), Target::Off);
-}
-
-#[skuld::test]
 fn no_event_revives_an_off_target() {
     for ev in [
-        SessionEvent::UserStopped,
         SessionEvent::GaveUp,
         SessionEvent::CutoverRestart,
         SessionEvent::Blipped,
@@ -614,10 +605,9 @@ fn every_session_event_over_an_unreadable_target_is_defined() {
     // Exhaustiveness documentation: an Unreadable current target has no
     // config to preserve, so an event that would otherwise "leave it
     // unchanged" leaves it Unreadable (nothing to lose), and an event that
-    // decides a definite outcome (give-up, user-stop) still lands on the
+    // decides a definite outcome (give-up) still lands on the
     // same definite Off it would from a known Connected target.
     assert_eq!(target_after(Target::Unreadable, SessionEvent::GaveUp), Target::Off);
-    assert_eq!(target_after(Target::Unreadable, SessionEvent::UserStopped), Target::Off);
     assert_eq!(
         target_after(Target::Unreadable, SessionEvent::ProcessExiting),
         Target::Unreadable

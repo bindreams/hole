@@ -1427,6 +1427,35 @@ pub(crate) fn start_error_cli(e: &hole_common::protocol::StartError) -> (i32, Op
     }
 }
 
+/// The error lines of a typed stop failure.
+pub(crate) fn stop_error_cli(e: &hole_common::protocol::StopError) -> Vec<String> {
+    use hole_common::protocol::StopError;
+    match e {
+        StopError::Incomplete { left } => left.iter().map(|&left| leftover_cli(left).to_owned()).collect(),
+        StopError::Failed { message } => vec![format!("bridge rejected stop: {message}")],
+    }
+}
+
+/// What a Disconnect left, for someone at a terminal.
+fn leftover_cli(left: hole_common::protocol::Leftover) -> &'static str {
+    use hole_common::protocol::Leftover;
+    match left {
+        Leftover::Target => "Hole could not save that you disconnected. It may connect again when it next starts.",
+        Leftover::Routes => "Some network settings could not be put back. Restart the computer to reset them.",
+        Leftover::RoutesUnknown => {
+            "Hole could not read its record of the network routes it added. Some of them may still be in place."
+        }
+        Leftover::Cover => {
+            "The network is still blocked. Stop Hole's bridge service, then run \"hole bridge unlock\" as an \
+             administrator (use sudo on macOS)."
+        }
+        Leftover::CoverUnknown => {
+            "Hole could not check whether the network is still blocked. If you have no internet, stop Hole's bridge \
+             service, then run \"hole bridge unlock\" as an administrator (use sudo on macOS)."
+        }
+    }
+}
+
 /// Send a `BridgeRequest`, mapping the response to an exit code (0 on success,
 /// 1 on error). Used by `bridge ipc-send`, which doesn't print the response
 /// body. When `result_file` is `Some` (the elevated path), also mirror the
@@ -1473,6 +1502,12 @@ fn send_bridge_request_at(
                 cli_log!(error, "{line}");
             }
             code
+        }
+        Ok(BridgeResponse::StopFailed(e)) => {
+            for line in stop_error_cli(&e) {
+                cli_log!(error, "{line}");
+            }
+            1
         }
         Err(msg) => {
             cli_log!(error, "{msg}");
@@ -1637,8 +1672,13 @@ fn handle_proxy(action: ProxyAction) -> i32 {
                 println!("proxy stopped");
                 0
             }
-            Ok(BridgeResponse::Error { message }) => {
-                cli_log!(error, "bridge rejected stop: {message}");
+            Ok(BridgeResponse::StopFailed(e)) => {
+                if matches!(e, hole_common::protocol::StopError::Incomplete { .. }) {
+                    println!("proxy stopped");
+                }
+                for line in stop_error_cli(&e) {
+                    cli_log!(error, "{line}");
+                }
                 1
             }
             Ok(other) => {

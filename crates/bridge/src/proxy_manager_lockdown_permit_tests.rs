@@ -46,6 +46,6 @@ fn start_permits_the_plugin_binary_that_ran(#[fixture(dist_dir)] dist: &Path) {
             .expect("install_lockdown must have been called");
         assert_eq!(app_ids, vec![ex_ray, std::env::current_exe().unwrap()]);
 
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
     });
 }

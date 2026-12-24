@@ -6,6 +6,8 @@
 
 import {
   type ConnectionState,
+  type IdleState,
+  isIdle,
   stateAfterFailedDisconnect,
   stateForToggleOutcome,
   type ToggleOutcome,
@@ -34,6 +36,9 @@ export interface ToggleDeps {
   /// Apply a new `ConnectionState`. power-button.ts threads this into its
   /// DOM repaint pipeline.
   setState(next: ConnectionState): void;
+  /// Enter `disconnecting`. `onFailure` is where a click that leaves the
+  /// disconnect lands; a disconnect that fails lands there too.
+  startDisconnecting(onFailure: IdleState): void;
   /// Refresh the displayed public IP. Awaited fire-and-forget at the
   /// call site so the state transition doesn't block on the
   /// get_public_ip RTT.
@@ -55,6 +60,12 @@ export interface ToggleDeps {
   beginOp(): Operation;
 }
 
+/// Applies an outcome, and shows what a disconnect could not undo.
+function settle(outcome: ToggleOutcome, deps: ToggleDeps): void {
+  deps.setState(stateForToggleOutcome(outcome));
+  if (typeof outcome === "object") deps.showToast(outcome.incomplete, "error");
+}
+
 /// Issue `start_proxy`/`stop_proxy` — explicit intent on the wire, so
 /// the backend never re-derives direction from its own possibly-stale
 /// state — and apply the resulting state transition.
@@ -66,9 +77,11 @@ export interface ToggleDeps {
 /// transition is owned by an `Operation`; a superseded op's late
 /// continuation is fenced via `op.settle` so it cannot clobber an escape.
 export async function toggleFromIdle(goingToConnect: boolean, deps: ToggleDeps, attemptId?: string): Promise<void> {
+  const before = deps.getState();
+  if (!isIdle(before)) throw new Error(`toggled while ${before}`);
   const op = deps.beginOp();
-  const failed = goingToConnect ? "connection-failed" : stateAfterFailedDisconnect(deps.getState());
-  op.settle(() => deps.setState(goingToConnect ? "connecting" : "disconnecting"));
+  const failed = goingToConnect ? "connection-failed" : stateAfterFailedDisconnect(before);
+  op.settle(() => (goingToConnect ? deps.setState("connecting") : deps.startDisconnecting(failed)));
 
   // The connect carries the per-attempt id so a later Cancel can be
   // scoped to this exact start; Stop carries none (it is not cancellable).
@@ -97,16 +110,17 @@ export async function toggleFromIdle(goingToConnect: boolean, deps: ToggleDeps, 
   if (op.isCurrent() && deps.getState() === "cancelling" && outcome === "running") {
     console.info("cancel raced with successful start — firing follow-up stop");
     const stopOp = deps.beginOp();
-    stopOp.settle(() => deps.setState("disconnecting"));
+    const stopFailed = stateAfterFailedDisconnect("connected");
+    stopOp.settle(() => deps.startDisconnecting(stopFailed));
     try {
       const stopOutcome = await deps.invoke<ToggleOutcome>("stop_proxy");
-      stopOp.settle(() => deps.setState(stateForToggleOutcome(stopOutcome)));
+      stopOp.settle(() => settle(stopOutcome, deps));
     } catch (err) {
       console.error("follow-up stop failed:", err);
       stopOp.settle(() => {
         const spec = toggleFailureToast({ error: err });
         deps.showToast(spec.message, spec.kind);
-        deps.setState("disconnection-failed");
+        deps.setState(stopFailed);
       });
     }
     stopOp.settle(() => {
@@ -115,7 +129,7 @@ export async function toggleFromIdle(goingToConnect: boolean, deps: ToggleDeps, 
     return;
   }
 
-  op.settle(() => deps.setState(stateForToggleOutcome(outcome)));
+  op.settle(() => settle(outcome, deps));
   // Fire-and-forget — the state transition has already settled; the IP
   // refresh races in the background and renders when it lands.
   op.settle(() => {

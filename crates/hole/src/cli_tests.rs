@@ -357,6 +357,34 @@ fn start_error_cli_disposition() {
     );
 }
 
+/// Someone at a terminal is told commands, not items of the app's menu.
+#[skuld::test]
+fn stop_error_cli_names_what_a_terminal_can_do() {
+    use hole_common::protocol::{Leftover, StopError};
+    let left = vec![
+        Leftover::Target,
+        Leftover::Routes,
+        Leftover::RoutesUnknown,
+        Leftover::Cover,
+        Leftover::CoverUnknown,
+    ];
+    let lines = stop_error_cli(&StopError::Incomplete { left });
+    assert_eq!(
+        lines,
+        [
+            "Hole could not save that you disconnected. It may connect again when it next starts.",
+            "Some network settings could not be put back. Restart the computer to reset them.",
+            "Hole could not read its record of the network routes it added. Some of them may still be in place.",
+            "The network is still blocked. Stop Hole's bridge service, then run \"hole bridge unlock\" as an \
+             administrator (use sudo on macOS).",
+            "Hole could not check whether the network is still blocked. If you have no internet, stop Hole's bridge \
+             service, then run \"hole bridge unlock\" as an administrator (use sudo on macOS).",
+        ]
+    );
+    let failed = StopError::Failed { message: "x".into() };
+    assert_eq!(stop_error_cli(&failed), ["bridge rejected stop: x"]);
+}
+
 // Proxy subcommand parsing ============================================================================================
 
 #[skuld::test]

@@ -4,7 +4,7 @@ use crate::bridge_client::{BridgeClient, ClientError};
 use crate::bridge_state::{BridgeState, NoAnswer, ServiceState};
 use hole_common::config::AppConfig;
 use hole_common::config_store::ConfigStore;
-use hole_common::protocol::{BridgeRequest, BridgeResponse, CoverPresence, StartError};
+use hole_common::protocol::{BridgeRequest, BridgeResponse, CoverPresence, StartError, StopError};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -66,11 +66,6 @@ impl AppState {
 
     pub async fn bridge_send(&self, req: BridgeRequest) -> Result<BridgeResponse, ClientError> {
         self.link.send(req).await
-    }
-
-    /// See [`BridgeLink::disconnected_by_elevated_run`].
-    pub async fn disconnected_by_elevated_run(&self) {
-        self.link.disconnected_by_elevated_run().await
     }
 
     pub async fn bridge_send_oneshot(&self, req: BridgeRequest) -> Result<BridgeResponse, ClientError> {
@@ -361,17 +356,13 @@ impl BridgeLink {
         );
     }
 
-    /// Commit a Disconnect the bridge confirmed to an elevated run of Hole, as this link's own Stop would be. Takes
+    /// Commit the bridge's `answer` to the Stop of an elevated run of Hole, as this link's own would be. Takes
     /// the client lock, so an exchange that came before it cannot commit after it.
-    pub async fn disconnected_by_elevated_run(&self) {
+    pub async fn stop_answered_to_elevated_run(&self, answer: BridgeResponse) {
         let _client = self.client.lock().await;
         let (marker, driver) = self.cutover_state();
-        let unreached = self.record(
-            ReqKind::Stop,
-            cutover_decision(&marker, driver),
-            &Ok(BridgeResponse::Ack),
-        );
-        debug_assert!(unreached.is_none(), "an Ack comes from a bridge that was reached");
+        let unreached = self.record(ReqKind::Stop, cutover_decision(&marker, driver), &Ok(answer));
+        debug_assert!(unreached.is_none(), "an answer comes from a bridge that was reached");
     }
 
     /// Drive the self-heal hook if the exchange revealed a version mismatch.
@@ -550,6 +541,7 @@ pub(crate) fn reload_gate(status: &Result<BridgeResponse, ClientError>) -> Reloa
         Ok(R::Error { message }) => ReloadGate::Fail(message.clone()),
         Ok(R::Ack) => unexpected(),
         Ok(R::StartFailed(_)) => unexpected(),
+        Ok(R::StopFailed(_)) => unexpected(),
         Ok(R::Metrics { .. }) => unexpected(),
         Ok(R::Diagnostics { .. }) => unexpected(),
         Ok(R::TestServerResult { .. }) => unexpected(),
@@ -984,8 +976,8 @@ pub(crate) enum Observation {
 /// - A refused connection is `Refused`: this account has no access, which says nothing about the tunnel.
 /// - A transport failure, or a connection opened for the exchange that closed before the request was written, is
 ///   `Unreachable`: an unreachable bridge tunnels nothing for this account.
-/// - An answer is taken as the bridge gave it, except Stop+Error: the bridge takes the running slot before
-///   teardown (`ProxyManager::stop`), so its own Status already reports false, and the caller follows up with one.
+/// - An answer is taken as the bridge gave it, except a Stop that did not run to its end: that says nothing, and the
+///   caller follows up with a Status.
 /// - While the cutover mask is active (a marker present with a live/unassessed driver) a transport failure and a
 ///   running:false Status prove nothing: the bridge is mid-restart, so the gap is expected, not a Disconnected. The
 ///   mask is dropped (decision PassThrough) once the marker is swept or the driver is confirmed dead.
@@ -1029,6 +1021,7 @@ pub(crate) fn observe(
         (Status, Ok(R::Error { .. })) => None,
         (Status, Ok(R::Ack)) => contract_breach(kind, result),
         (Status, Ok(R::StartFailed(_))) => contract_breach(kind, result),
+        (Status, Ok(R::StopFailed(_))) => contract_breach(kind, result),
         (Status, Ok(R::Metrics { .. })) => contract_breach(kind, result),
         (Status, Ok(R::Diagnostics { .. })) => contract_breach(kind, result),
         (Status, Ok(R::TestServerResult { .. })) => contract_breach(kind, result),
@@ -1042,13 +1035,18 @@ pub(crate) fn observe(
         (Start, Ok(R::StartFailed(StartError::Failed { .. }))) => answered(false),
         (Start, Ok(R::StartFailed(StartError::AlreadyRunning))) => answered(true),
         (Start, Ok(R::Status { .. })) => contract_breach(kind, result),
+        (Start, Ok(R::StopFailed(_))) => contract_breach(kind, result),
         (Start, Ok(R::Error { .. })) => contract_breach(kind, result),
         (Start, Ok(R::Metrics { .. })) => contract_breach(kind, result),
         (Start, Ok(R::Diagnostics { .. })) => contract_breach(kind, result),
         (Start, Ok(R::TestServerResult { .. })) => contract_breach(kind, result),
 
         (Stop, Ok(R::Ack)) => Some(Observation::Disconnected),
-        (Stop, Ok(R::Error { .. })) => None,
+        // What it left may be a block: only a Status says.
+        (Stop, Ok(R::StopFailed(StopError::Incomplete { .. }))) => answered(false),
+        // It did not run to its end.
+        (Stop, Ok(R::StopFailed(StopError::Failed { .. }))) => None,
+        (Stop, Ok(R::Error { .. })) => contract_breach(kind, result),
         (Stop, Ok(R::Status { .. })) => contract_breach(kind, result),
         (Stop, Ok(R::StartFailed(_))) => contract_breach(kind, result),
         (Stop, Ok(R::Metrics { .. })) => contract_breach(kind, result),
@@ -1120,4 +1118,4 @@ pub(crate) fn observed_lockdown(result: &Result<BridgeResponse, ClientError>) ->
 
 #[cfg(test)]
 #[path = "state_tests.rs"]
-mod state_tests;
+pub(crate) mod state_tests;

@@ -511,19 +511,17 @@ impl dump::Dump for Target {
 /// case for every cause is what stops a fresh transition site from picking an
 /// existing variant "by elimination".
 ///
-/// Do not collapse any two variants onto their shared consequence. `GaveUp`
-/// and `UserStopped` both move the target to `Off`, but differ at the
-/// user-facing surface (only `GaveUp` sets a death reason); `CutoverRestart`,
-/// `Blipped`, and `ProcessExiting` all leave the target unchanged, but arise
+/// A user's Disconnect is not one of them: it ends more than a session
+/// (`ProxyManager::disconnect_and_open`).
+///
+/// Do not collapse any two variants onto their shared consequence.
+/// `CutoverRestart`, `Blipped`, and `ProcessExiting` all leave the target
+/// unchanged, but arise
 /// from three unrelated events (an update cutover, a transient retry, and a
 /// clean machine shutdown). Merging on shared consequence reproduces the
 /// exact defect this type exists to remove.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionEvent {
-    /// The user asked to disconnect (clean or unclean teardown — the
-    /// target moves because the user asked, never because teardown
-    /// succeeded or failed).
-    UserStopped,
     /// The system gave up on the target: an unexpected session death
     /// observed by a health check.
     GaveUp,
@@ -534,7 +532,7 @@ pub enum SessionEvent {
     /// decision to disconnect.
     Blipped,
     /// A clean machine shutdown (launchd SIGTERM / SCM Stop with no cutover
-    /// marker present). Must NOT be confused with `UserStopped`: a user who
+    /// marker present). Must NOT be confused with a Disconnect: a user who
     /// asked for reconnect-on-boot never authorised a disconnect just
     /// because the machine is rebooting.
     ProcessExiting,
@@ -555,10 +553,7 @@ impl SessionEvent {
     pub fn preserves_death_reason(self) -> bool {
         match self {
             SessionEvent::GaveUp => true,
-            SessionEvent::UserStopped
-            | SessionEvent::CutoverRestart
-            | SessionEvent::Blipped
-            | SessionEvent::ProcessExiting => false,
+            SessionEvent::CutoverRestart | SessionEvent::Blipped | SessionEvent::ProcessExiting => false,
         }
     }
 }
@@ -575,13 +570,12 @@ impl SessionEvent {
 /// Over [`Target::Unreadable`]: there is no config to preserve, so an event
 /// that would otherwise "leave the target unchanged" leaves it `Unreadable`
 /// (nothing to lose by not deciding); an event that reaches a definite
-/// outcome regardless of the prior value (`GaveUp`, `UserStopped`) still
+/// outcome regardless of the prior value (`GaveUp`) still
 /// lands on the same definite `Off` it would from a known `Connected`
-/// target — the user's stop request, or the system's give-up, is not made
+/// target — the system's give-up is not made
 /// less real by the file having been corrupt.
 pub fn target_after(current: Target, ev: SessionEvent) -> Target {
     match (current, ev) {
-        (_, SessionEvent::UserStopped) => Target::Off,
         (_, SessionEvent::GaveUp) => Target::Off,
         (current, SessionEvent::CutoverRestart) => current,
         (current, SessionEvent::Blipped) => current,

@@ -76,6 +76,9 @@ the installed bridge from a shell without the GUI.
 
 Ctrl+C on `hole proxy start` ends only the command. The bridge goes on with the start, and `hole proxy stop` ends it.
 
+When `hole proxy stop` ends the proxy and cannot undo everything, it prints what is left (routes, a block, or a target that
+was not saved) and exits with code 1.
+
 Options of `proxy start`:
 
 - `--tunnel-mode full` (the default) installs the TUN device and the split routes, and needs elevation.

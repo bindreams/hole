@@ -614,7 +614,8 @@ impl BridgeIpcClient {
                 if resp.status().is_success() {
                     Ok(BridgeResponse::Ack)
                 } else {
-                    parse_bridge_error(resp).await
+                    let body = read_body(resp).await?;
+                    Ok(BridgeResponse::StopFailed(serde_json::from_slice(&body)?))
                 }
             }
             BridgeRequest::Cancel { attempt_id } => {

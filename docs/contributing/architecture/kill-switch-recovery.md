@@ -70,7 +70,7 @@ target of `Off` and on an `Unset` intent as well (T16 in [Transitions](kill-swit
 Adopt keeps the host blocked across the restart, until the reconcile after it decides otherwise, and it deliberately does
 almost nothing itself. It never disengages the cover,
 on either platform. It records the claim *Lockdown is on, because its cover was found up at start*
-(`ProxyManager::set_lockdown_adopted`), and it does that only for a *measured* `Live`, since `Adopt` also covers
+(`KnownLockdown::FoundOn`), and it does that only for a *measured* `Live`, since `Adopt` also covers
 `Recorded` and `Indeterminate`, which the operating system did not confirm.
 
 - **The volatile permits are refreshed by the next connect, not by recovery.** The TUN and server permits name the
@@ -92,11 +92,13 @@ on either platform. It records the claim *Lockdown is on, because its cover was 
   file (over `Unset` only) the moment a start honours the claim with a real `install_lockdown`. The claim ends with the
   bridge process.
 - **Lifting a cover does not clear the claim.** A Disconnect, a dead session and the boot reconcile release the cover and
-  leave Lockdown on, so the next connect installs it again. Only turning Lockdown off (`turn_lockdown_off`) clears the
-  claim, once its release is confirmed. `lockdown_enabled` and `standing_cover_expected` read the claim together with the
-  intent, and an explicit recorded `Off` wins over the claim, so an `unlock` run while a bridge is up is not undone by it.
+  leave Lockdown on, so the next connect installs it again. Only turning Lockdown off (`turn_lockdown_off`, or
+  `handle_unblock` for Unblock Network) clears the claim, once its release is confirmed. It then records
+  `KnownLockdown::TurnedOff`, which holds for the rest of the run also when the `Off` could not be saved; turning Lockdown
+  on again returns the decision to the record. `lockdown_enabled` and `standing_cover_expected` read this value together
+  with the intent, and an explicit recorded `Off` wins over the claim.
 
-`effective_lockdown_intent` is the same fold for the reconcile: a claim turns anything but `Off` into `On`.
+`effective_lockdown_intent` is the same fold (`KnownLockdown::over`) for the reconcile.
 
 ## The cover lock
 
@@ -118,13 +120,13 @@ Every mutation of a cover inside the bridge runs under one lock per state direct
 - **In-process only.** `unlock`, the uninstall and the cutover run with no live bridge, so nothing out of process writes a
   cover record while a bridge runs, and the lock does not try to exclude it.
 
-The cost is disclosed in code and not hidden: an Unblock waits for an engage in flight, and a start that begins during an
-Unblock waits and then reads `Off`. Two guards cover the start that was already running when an Unblock committed. The
-standing install re-reads the intent under the cover lock, and a recorded `Off` makes it install nothing
-(`install_standing_cover`). `unblock_generation` is read by the handler before the proxy lock and compared under the cover
-lock when the start writes its records (`persist_after_start`), so such a start does not write a `Connected` target or
-an auto-connect candidate over the Unblock's `Off`. The same counter gates the transient cover's engage, which no
-production start reaches.
+The cost is disclosed in code and not hidden: an Unblock waits for an engage in flight, and a start that begins during
+an Unblock waits and then reads `Off`. Two guards cover the start that was already running when an Unblock committed.
+The standing install asks again under the cover lock, from the record and from `KnownLockdown`, and an Unblock makes it
+install nothing (`install_standing_cover`), also one that could not save its `Off`. `unblock_generation` is read by the
+handler before the proxy lock and compared under the cover lock when the start writes its records
+(`persist_after_start`), so such a start does not write a `Connected` target or an auto-connect candidate over the
+Unblock's `Off`. The same counter gates the transient cover's engage, which no production start reaches.
 
 ## Who owns a cover
 
@@ -135,7 +137,7 @@ whether the manager is idle, holds a pending start or holds a session, because t
 derives cover state from it. Two structural tests hold this: `no_bridge_source_derives_cover_state_from_a_session`
 counts reads of the session's cover field, and `cover_release_has_the_known_sanctioned_caller_set` lists every caller of
 the unconditional cover release (`release_all_covers` and the free `release_all` behind it): `handle_unblock`,
-`turn_lockdown_off`, `apply_cover_disposition`, `reconcile_once` and `cutover::release_covers`.
+`turn_lockdown_off`, `ProxyManager::release_covers`, `reconcile_once` and `cutover::release_covers`.
 
 ## Disclosed residuals
 

@@ -202,6 +202,31 @@ fn bridge_response_start_failed_round_trips() {
     );
 }
 
+#[skuld::test]
+fn a_stop_error_has_one_wire_form() {
+    let left = vec![
+        Leftover::Target,
+        Leftover::Routes,
+        Leftover::RoutesUnknown,
+        Leftover::Cover,
+        Leftover::CoverUnknown,
+    ];
+    let cases = [
+        (
+            StopError::Incomplete { left },
+            r#"{"kind":"incomplete","left":["target","routes","routes_unknown","cover","cover_unknown"]}"#,
+        ),
+        (
+            StopError::Failed { message: "boom".into() },
+            r#"{"kind":"failed","message":"boom"}"#,
+        ),
+    ];
+    for (error, json) in cases {
+        assert_eq!(serde_json::to_string(&error).unwrap(), json);
+        assert_eq!(serde_json::from_str::<StopError>(json).unwrap(), error);
+    }
+}
+
 // Attach and refusal wire form ========================================================================================
 
 #[skuld::test]

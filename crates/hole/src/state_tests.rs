@@ -186,8 +186,8 @@ fn commit_preserves_lockdown_fields() {
 
 #[skuld::test]
 fn commit_clears_blocked_on_a_settled_running_edge() {
-    // Go-Offline from the blocked state (running=false, blocked=true) sends Stop;
-    // the Ack commits running=false. Running is ALREADY false, so without clearing
+    // A settled non-Status answer over the blocked state commits running=false.
+    // Running is ALREADY false, so without clearing
     // blocked this would short-circuit and leave the tray showing "Blocked" until
     // the next Status poll. A settled running edge resolves the transient blocked
     // sub-state, so commit clears the flag AND bumps seq to repaint immediately.
@@ -196,7 +196,7 @@ fn commit_clears_blocked_on_a_settled_running_edge() {
     let before = cell.snapshot();
     assert!(before.blocked_until_connected, "precondition: blocked");
 
-    cell.commit(false); // the Stop Ack — running already false
+    cell.commit(false); // running already false
     let after = cell.snapshot();
     assert!(
         !after.blocked_until_connected,
@@ -371,12 +371,14 @@ fn transport_err() -> ClientError {
 
 use axum::routing::{get, post};
 use axum::Json;
-use hole_common::protocol::{EmptyResponse, StatusResponse, ROUTE_RELOAD, ROUTE_START, ROUTE_STATUS, ROUTE_STOP};
+use hole_common::protocol::{
+    EmptyResponse, Leftover, StatusResponse, ROUTE_RELOAD, ROUTE_START, ROUTE_STATUS, ROUTE_STOP,
+};
 use hyper::body::Incoming;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-fn test_socket_path(suffix: &str) -> PathBuf {
+pub(crate) fn test_socket_path(suffix: &str) -> PathBuf {
     std::env::temp_dir().join(format!("hole-link-test-{}-{suffix}.sock", std::process::id()))
 }
 
@@ -407,7 +409,7 @@ fn test_proxy_config() -> hole_common::protocol::ProxyConfig {
     }
 }
 
-fn status_response(running: bool) -> StatusResponse {
+pub(crate) fn status_response(running: bool) -> StatusResponse {
     StatusResponse {
         running,
         uptime_secs: 0,
@@ -423,7 +425,7 @@ fn status_response(running: bool) -> StatusResponse {
 
 /// A no-op self-heal hook for `BridgeLink` tests that don't exercise a
 /// version mismatch.
-fn noop_hook() -> SelfHealHook {
+pub(crate) fn noop_hook() -> SelfHealHook {
     std::sync::Arc::new(|_| {})
 }
 
@@ -432,7 +434,7 @@ fn noop_hook() -> SelfHealHook {
 /// where a stray cutover marker would make the cutover decision `Mask` and hold
 /// the snapshot, breaking these transport-error assertions. A non-existent dir
 /// reads as "no marker" (the `read` ENOENT path), keeping every test hermetic.
-fn test_link(socket_path: PathBuf, self_heal: SelfHealHook) -> BridgeLink {
+pub(crate) fn test_link(socket_path: PathBuf, self_heal: SelfHealHook) -> BridgeLink {
     let marker_dir = std::env::temp_dir().join(format!(
         "hole-link-marker-{}-{}",
         std::process::id(),
@@ -486,7 +488,7 @@ fn sweeping_dead_stub(dir: PathBuf) -> DriverLiveness {
 /// reconnects after transport errors, and `send_oneshot` always dials
 /// fresh). Each connection is served on its own task so a parked handler
 /// cannot block later accepts.
-async fn serve_router(path: &std::path::Path, router: axum::Router) -> tokio::task::JoinHandle<()> {
+pub(crate) async fn serve_router(path: &std::path::Path, router: axum::Router) -> tokio::task::JoinHandle<()> {
     serve_router_on(hole_bridge::socket::LocalListener::bind(path).unwrap(), router)
 }
 
@@ -762,7 +764,7 @@ async fn a_confirmed_disconnect_leaves_no_block_when_the_next_status_is_refused(
         assert_eq!(link.cell().snapshot().block(), super::HostBlock::KillSwitch);
 
         if elevated {
-            link.disconnected_by_elevated_run().await;
+            link.stop_answered_to_elevated_run(BridgeResponse::Ack).await;
         } else {
             record(ReqKind::Stop, Ok(BridgeResponse::Ack));
         }
@@ -1597,6 +1599,8 @@ enum Outcome {
     StatusRunning,
     StatusStopped,
     BridgeError,
+    StopIncomplete,
+    StopFailed,
     StartCancelled,
     StartNetworkBlocked,
     StartExiting,
@@ -1622,13 +1626,15 @@ enum Outcome {
     ConcurrentStart,
 }
 
-const EVERY_OUTCOME: [Outcome; 27] = {
+const EVERY_OUTCOME: [Outcome; 29] = {
     use Outcome::*;
     [
         Ack,
         StatusRunning,
         StatusStopped,
         BridgeError,
+        StopIncomplete,
+        StopFailed,
         StartCancelled,
         StartNetworkBlocked,
         StartExiting,
@@ -1663,6 +1669,8 @@ impl Outcome {
             Ok(BridgeResponse::Status { running: true, .. }) => Self::StatusRunning,
             Ok(BridgeResponse::Status { running: false, .. }) => Self::StatusStopped,
             Ok(BridgeResponse::Error { .. }) => Self::BridgeError,
+            Ok(BridgeResponse::StopFailed(StopError::Incomplete { .. })) => Self::StopIncomplete,
+            Ok(BridgeResponse::StopFailed(StopError::Failed { .. })) => Self::StopFailed,
             Ok(BridgeResponse::StartFailed(StartError::Cancelled)) => Self::StartCancelled,
             Ok(BridgeResponse::StartFailed(StartError::NetworkBlocked)) => Self::StartNetworkBlocked,
             Ok(BridgeResponse::StartFailed(StartError::Exiting)) => Self::StartExiting,
@@ -1697,6 +1705,10 @@ impl Outcome {
             Self::StatusRunning => Ok(status_resp(true)),
             Self::StatusStopped => Ok(status_resp(false)),
             Self::BridgeError => Ok(err_resp("teardown failed")),
+            Self::StopIncomplete => Ok(BridgeResponse::StopFailed(StopError::Incomplete {
+                left: vec![Leftover::Cover],
+            })),
+            Self::StopFailed => Ok(BridgeResponse::StopFailed(StopError::Failed { message: message() })),
             Self::StartCancelled => Ok(BridgeResponse::StartFailed(StartError::Cancelled)),
             Self::StartNetworkBlocked => Ok(BridgeResponse::StartFailed(StartError::NetworkBlocked)),
             Self::StartExiting => Ok(BridgeResponse::StartFailed(StartError::Exiting)),
@@ -1804,8 +1816,11 @@ fn seen_after(outcome: Outcome) -> ([Seen; 4], [Seen; 4]) {
         Outcome::StatusRunning => same([T, X, X, N]),
         // The restart gap of a cutover is no Disconnected.
         Outcome::StatusStopped => ([F, X, X, N], [N, X, X, N]),
-        // Stop: the follow-up Status settles it.
-        Outcome::BridgeError => same([N, X, N, N]),
+        Outcome::BridgeError => same([N, X, X, N]),
+        // What it left, and so whether a block is in force, only a Status says.
+        Outcome::StopIncomplete => same([X, X, F, N]),
+        // The follow-up Status settles it.
+        Outcome::StopFailed => same([X, X, N, N]),
         Outcome::StartCancelled => same([X, F, X, N]),
         Outcome::StartNetworkBlocked => same([X, F, X, N]),
         Outcome::StartExiting => same([X, F, X, N]),
@@ -1976,6 +1991,8 @@ fn reload_gate_for(outcome: Outcome) -> &'static str {
         Outcome::Connection => "not running",
         Outcome::Ack => "fail",
         Outcome::BridgeError => "fail",
+        Outcome::StopIncomplete => "fail",
+        Outcome::StopFailed => "fail",
         Outcome::StartCancelled => "fail",
         Outcome::StartNetworkBlocked => "fail",
         Outcome::StartExiting => "fail",
