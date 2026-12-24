@@ -22,7 +22,7 @@ use file_lock::Exclusive;
 use hole_bridge::socket::{Address, BlockingListener, BlockingStream};
 
 mod intake;
-pub use intake::{Handoff, LaunchIntake};
+pub use intake::{Handoff, LaunchIntake, ReopenStep, Reopened};
 
 #[cfg_attr(target_os = "windows", path = "single_instance/windows.rs")]
 #[cfg_attr(target_os = "macos", path = "single_instance/macos.rs")]
@@ -190,7 +190,8 @@ fn forward(address: &Address, argv: &[String]) -> io::Result<Forward> {
 impl Instance {
     /// Serves later launches for the rest of the process on a thread of its own: `on_forward` gets each one's argv,
     /// and the launch gets its ack if it answers [`Forward::Taken`]. Launches are answered one at a time, so
-    /// `on_forward` may wait for nothing but the end of a version handoff, as [`LaunchIntake::admit`] does.
+    /// `on_forward` may wait for nothing but the end of a version handoff or of an exit, as [`LaunchIntake::admit`]
+    /// does.
     pub fn serve(self, on_forward: impl Fn(Vec<String>) -> Forward + Send + 'static) {
         self.serve_from(BlockingListener::accept, on_forward)
     }
