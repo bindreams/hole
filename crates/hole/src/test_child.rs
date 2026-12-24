@@ -1,7 +1,7 @@
 //! Self-reinvoke child modes for this crate's own tests.
 //!
 //! A child that [`crate::relaunch::spawn_successor`] started runs the successor's side of the relaunch and exits after
-//! its predecessor. Otherwise, when `HOLE_TEST_CHILD` is set, `maybe_run` takes over the process and never returns. Two
+//! its predecessor. Otherwise, when `HOLE_TEST_CHILD` is set, `maybe_run` takes over the process and never returns. The
 //! modes:
 //!
 //! - `claim` — a launch of the app: dial `HOLE_TEST_CHILD_CONTROL`, write a readiness byte, wait for the go byte,
@@ -12,6 +12,8 @@
 //!   then block on the control socket and exit 0 on EOF. The readiness byte is
 //!   the "child is up" rendezvous — a kernel edge, no sleep — and dropping the
 //!   test's end is what lets the child end on its own.
+//! - `handed-off` — `hold`, as an app that owns `HOLE_TEST_CHILD_DIR` and has handed off to a successor before it
+//!   writes the readiness byte. Writes one more byte for each launch forwarded to it, before the intake answers it.
 //!
 //! A socket rather than a stdio pipe: skuld runs every test of a binary in one
 //! process, and a sibling test's spawn can inherit a pipe's write end and defer
@@ -37,7 +39,8 @@ pub fn maybe_run() {
     let Ok(mode) = std::env::var(MODE_ENV) else { return };
     match mode.as_str() {
         "claim" => run_claim(),
-        "hold" => run_hold(),
+        "hold" => run_hold(|_| {}),
+        "handed-off" => run_hold(hand_off_and_serve),
         other => {
             eprintln!("unknown {MODE_ENV} mode: {other}");
             std::process::exit(2);
@@ -95,9 +98,37 @@ fn run_claim() -> ! {
     std::process::exit(0)
 }
 
-fn run_hold() -> ! {
+/// Owns the folder and serves launches as an app does whose successor is up.
+fn hand_off_and_serve(control: &TcpStream) {
+    use crate::single_instance::{AppFolder, ClaimOutcome, LaunchIntake, LaunchKind, Scope};
+    let dir = std::env::var_os(DIR_ENV).expect("folder env");
+    let ClaimOutcome::Owner(instance) = AppFolder::new(dir.into(), Scope::Account)
+        .claim(&["hole".to_owned()])
+        .outcome
+    else {
+        panic!("the folder has no owner yet")
+    };
+    let intake = LaunchIntake::default();
+    let handoff = intake.begin_handoff().expect("the app is running");
+    let exe = std::env::current_exe().expect("current_exe");
+    let wait_until_ready = handoff
+        .start(|| crate::relaunch::spawn_successor(&exe, false))
+        .expect("start the successor");
+    wait_until_ready().expect("the successor answers");
+    handoff.complete().expect("no exit was chosen");
+    let control = control.try_clone().expect("clone control");
+    instance.serve(move |_| {
+        (&control).write_all(b"?").expect("report the launch");
+        intake.admit(LaunchKind::Quiet, || {
+            panic!("an app that handed off starts no window work")
+        })
+    });
+}
+
+fn run_hold(prepare: impl FnOnce(&TcpStream)) -> ! {
     let addr = std::env::var(CONTROL_ENV).expect("control address env");
     let mut conn = TcpStream::connect(addr).expect("dial control listener");
+    prepare(&conn);
     conn.write_all(b"+").expect("write readiness byte");
     conn.flush().expect("flush readiness byte");
     // Blocks until the test drops its end; any outcome means the test is done
@@ -149,13 +180,23 @@ impl HoldChild {
     /// Spawn the child and return only once it has announced itself. The
     /// `accept`/`read` are unbounded because the child either dials or dies.
     pub fn spawn() -> HoldChild {
+        Self::spawn_in("hold", &[])
+    }
+
+    /// A child that owns the app folder `dir` and has handed off to a successor.
+    pub fn spawn_handed_off(dir: &std::path::Path) -> HoldChild {
+        Self::spawn_in("handed-off", &[(DIR_ENV, dir)])
+    }
+
+    fn spawn_in(mode: &str, env: &[(&str, &std::path::Path)]) -> HoldChild {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind control listener");
         let addr = listener.local_addr().expect("control listener address");
 
         let exe = std::env::current_exe().expect("current_exe");
         let child = std::process::Command::new(exe)
-            .env(MODE_ENV, "hold")
+            .env(MODE_ENV, mode)
             .env(CONTROL_ENV, addr.to_string())
+            .envs(env.iter().copied())
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
@@ -175,6 +216,14 @@ impl HoldChild {
 
     pub fn pid(&self) -> u32 {
         self.child.id()
+    }
+
+    /// Returns once a launch was forwarded to a handed-off child. Unbounded: the child either reports it or dies.
+    pub fn wait_for_launch(&mut self) {
+        let mut asked = [0u8; 1];
+        let control = self.control.as_mut().expect("the child is held");
+        control.read_exact(&mut asked).expect("read the launch's byte");
+        assert_eq!(&asked, b"?", "the handed-off child's launch byte");
     }
 
     /// Close the control socket so the child ends at its own pace.

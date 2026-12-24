@@ -82,11 +82,7 @@ impl SelfHealOs for Spy<'_> {
         self.dialoged = true;
     }
     fn request_exit(&mut self) {
-        assert_eq!(
-            self.intake.admit(LaunchKind::Dashboard, || Forward::Taken),
-            Forward::Declined,
-            "launches are declined before the exit"
-        );
+        assert!(self.intake.may_end(), "the app is going before the exit is asked for");
         self.exited = true;
     }
 }
@@ -231,11 +227,7 @@ fn a_launch_taken_before_the_handoff_is_seen_by_the_dashboard_read() {
     assert!(show_dashboard, "the successor reopens the dashboard the launch opened");
     let (outcome, _successor) = healer.join().unwrap();
     outcome.unwrap();
-    assert_eq!(
-        intake.admit(LaunchKind::Dashboard, || Forward::Taken),
-        Forward::Declined,
-        "handed off: the app is going"
-    );
+    assert!(intake.may_end(), "handed off: the app is going");
     intake.leave();
 }
 

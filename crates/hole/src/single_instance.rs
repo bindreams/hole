@@ -8,10 +8,10 @@
 //! owner) holds until its process ends. If it gets it, it frees the socket name (only the lock holder ever removes a
 //! stale socket), binds and listens on `instance.sock`, and only then drops the gate. Otherwise it forwards its argv
 //! there and waits for a one-byte ack, which the owner writes after its callback took the launch (an owner that is
-//! going declines it, and writes none). Because the owner listens before it drops the gate and keeps the listener
-//! until its process ends, a forward that fails or is declined means the owner is gone or going: the launch, still
-//! holding the gate, blocks on the instance lock and becomes the owner. That holds for an owner that stopped listening
-//! early too: later launches wait, by design, until it exits. No wait here is bounded by time.
+//! going declines it or ends, and writes none). Because the owner listens before it drops the gate and keeps the
+//! listener until its process ends, a forward that fails or is declined means the owner is gone or going: the launch,
+//! still holding the gate, blocks on the instance lock and becomes the owner. That holds for an owner that stopped
+//! listening early too: later launches wait, by design, until it exits. No wait here is bounded by time.
 //!
 //! The message is each argument followed by `\0`. A message cut short gets no ack and no callback.
 
@@ -22,7 +22,7 @@ use file_lock::Exclusive;
 use hole_bridge::socket::{Address, BlockingListener, BlockingStream};
 
 mod intake;
-pub use intake::{Handoff, LaunchIntake, LaunchKind, ReopenStep};
+pub use intake::{Handoff, LaunchIntake, LaunchKind, ReopenStep, StartedProcess};
 
 #[cfg_attr(target_os = "windows", path = "single_instance/windows.rs")]
 #[cfg_attr(target_os = "macos", path = "single_instance/macos.rs")]
@@ -171,15 +171,18 @@ fn try_claim(
     Ok(Some(Instance { lock, listener }))
 }
 
-/// The owner's answer to `argv`: an end of stream in place of the ack is a decline.
+/// The owner's answer to `argv`: a connection closed in place of the ack is a decline. One that the owner's end closed
+/// reads as a reset on Windows.
 fn forward(address: &Address, argv: &[String]) -> io::Result<Forward> {
     let mut conn = address.connect()?;
     conn.write_all(&encode(argv))?;
     conn.shutdown_write()?;
     let mut answer = [0u8; 1];
-    match (conn.read(&mut answer)?, answer) {
-        (0, _) => Ok(Forward::Declined),
-        (_, [ACK]) => Ok(Forward::Taken),
+    match (conn.read(&mut answer), answer) {
+        (Ok(0), _) => Ok(Forward::Declined),
+        (Err(e), _) if e.kind() == io::ErrorKind::ConnectionReset => Ok(Forward::Declined),
+        (Err(e), _) => Err(e),
+        (Ok(_), [ACK]) => Ok(Forward::Taken),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "the running app's answer is not an ack",
@@ -190,7 +193,7 @@ fn forward(address: &Address, argv: &[String]) -> io::Result<Forward> {
 impl Instance {
     /// Serves later launches for the rest of the process on a thread of its own: `on_forward` gets each one's argv,
     /// and the launch gets its ack if it answers [`Forward::Taken`]. Launches are answered one at a time, so
-    /// `on_forward` may wait for nothing but the end of a version handoff, as [`LaunchIntake::admit`] does.
+    /// `on_forward` may wait for nothing but a version handoff and the app's exit, as [`LaunchIntake::admit`] does.
     pub fn serve(self, on_forward: impl Fn(Vec<String>) -> Forward + Send + 'static) {
         self.serve_from(BlockingListener::accept, on_forward)
     }

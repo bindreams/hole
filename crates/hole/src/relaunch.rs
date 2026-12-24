@@ -7,8 +7,8 @@
 //! [`spawn_successor`] and blocks on a `READY` line; the new image's
 //! [`await_predecessor`] prints it and then waits for the old process to exit,
 //! after which its claim finds the instance lock free, or forwards to a launch
-//! that won it. A launch made during the handoff gets its answer when the
-//! handoff ends or an exit overtakes it
+//! that won it. A launch made during the handoff waits until the handoff fails,
+//! an exit overtakes it or the old process ends
 //! ([`crate::single_instance::LaunchIntake`]).
 //!
 //! The successor reads the predecessor's identity — pid plus the kernel's start
@@ -26,6 +26,8 @@
 //! before the subscriber exists, and stdout carries the handshake.
 
 use std::path::Path;
+
+use crate::single_instance::StartedProcess;
 
 pub(crate) const AWAIT_ENV: &str = "HOLE_AWAIT_EXIT_PID";
 const READY: &str = "READY";
@@ -58,18 +60,16 @@ fn successor_env(show_dashboard: bool) -> Option<&'static str> {
 /// Until this process ends, the successor only waits for that and holds nothing, so ending it is safe.
 pub struct Successor(std::process::Child);
 
-impl Successor {
-    /// Ends the process and returns once it is gone.
-    pub fn end(mut self) {
+impl StartedProcess for Successor {
+    fn end(&mut self) -> std::io::Result<()> {
         // No wait after a failed kill: the successor waits for this process, so each would wait for the other.
-        if let Err(e) = self.0.kill().and_then(|()| self.0.wait()) {
-            tracing::error!(
-                error = &e as &dyn std::error::Error,
-                "relaunch: could not end the successor; Hole starts again after this app exits"
-            );
-        }
+        self.0.kill()?;
+        self.0.wait()?;
+        Ok(())
     }
+}
 
+impl Successor {
     #[cfg(test)]
     pub(crate) fn pid(&self) -> u32 {
         self.0.id()

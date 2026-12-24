@@ -76,13 +76,26 @@ fn only_the_ready_line_is_ready() {
 #[skuld::test]
 fn a_successor_waits_for_this_process_until_it_is_ended() {
     use cosca::identity::Liveness;
-    let (process, successor, wait_until_ready) = crate::test_child::spawn_successor(false).unwrap();
+    let (process, mut successor, wait_until_ready) = crate::test_child::spawn_successor(false).unwrap();
     wait_until_ready().expect("the successor answers");
     assert_eq!(process.is_alive(), Liveness::Alive);
 
-    successor.end();
+    successor.end().unwrap();
 
     assert_eq!(process.is_alive(), Liveness::Dead);
+}
+
+#[skuld::test]
+fn ending_a_successor_that_has_already_ended_is_no_error() {
+    let (_process, mut successor, wait_until_ready) = crate::test_child::spawn_successor(false).unwrap();
+    wait_until_ready().expect("the successor answers");
+    let ended = cosca::Process::open_pid(successor.pid())
+        .unwrap()
+        .expect("the successor waits");
+    ended.kill().unwrap();
+    ended.wait().unwrap();
+
+    successor.end().unwrap();
 }
 
 // Successor handoff: a relaunch reproduces the predecessor's window state using

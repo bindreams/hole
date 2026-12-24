@@ -136,9 +136,9 @@ token inside it, is what closes the window in which a process id could be reused
 
 No launch is lost to the handoff. The old app first makes forwarded launches wait, then asks the main thread whether the
 dashboard is open. A launch taken earlier has already queued its window there, so the answer counts it, and the
-successor opens the dashboard again. When the successor is up, the old app declines the waiting launch. That launch
-holds the gate, so it gets the instance lock when the old app exits, and the successor forwards to it. When the handoff
-fails, the old app takes the launch, and no successor is left.
+successor opens the dashboard again. When the successor is up, the launch goes on waiting until the old app exits, which
+closes its connection. It holds the gate, so it gets the instance lock then, and the successor forwards to it. When the
+handoff fails, the old app takes the launch, and no successor is left.
 
 An exit the person chooses during or after the handoff ends the successor, so Hole does not come back. The intake holds
 the successor's process from its start until the old app's process ends, and starting it is one step against that exit.
