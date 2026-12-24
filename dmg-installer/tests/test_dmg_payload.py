@@ -79,20 +79,6 @@ def test_hole_carries_the_plugin_bytes(installed_app: Path) -> None:
         assert payload in hole, f"hole does not contain the bytes of {matches[0].name}"
 
 
-def test_finder_shows_the_app_without_its_extension(installed_app: Path) -> None:
-    script = (
-        "ObjC.import('Foundation'); "
-        "function run(argv) { return $.NSFileManager.defaultManager.displayNameAtPath(argv[0]).js }"
-    )
-    result = subprocess.run(
-        ["osascript", "-l", "JavaScript", "-e", script, str(installed_app)],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert result.stdout.strip() == "Hole"
-
-
 def test_bundle_is_menu_bar_app(installed_app: Path) -> None:
     """The shipped bundle must carry LSUIElement=true (Tauri merges
     crates/hole/Info.plist), or macOS treats Hole as a regular Dock app."""

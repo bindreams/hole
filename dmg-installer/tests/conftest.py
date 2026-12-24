@@ -53,9 +53,8 @@ def embedded_plugin_names() -> set[str]:
 def installed_app(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
     """Mount the built DMG, copy Hole.app to a tmp dir, mark it quarantined.
 
-    The copy is what we test — copying out of the read-only mount mirrors
-    what the OS does when the user drags Hole.app into /Applications, extended
-    attributes included (`shutil.copytree` drops them on macOS). Quarantine is applied so Gatekeeper's
+    The copy is what we test: it mirrors a drag into /Applications, extended
+    attributes included. Quarantine is applied so Gatekeeper's
     assessment runs in the same code path it would for a real download.
 
     Flags align with the bridge cutover's DMG attach in
