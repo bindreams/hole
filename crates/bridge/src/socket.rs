@@ -304,8 +304,8 @@ impl Address {
         Ok(socket)
     }
 
-    /// [`bind`](Self::bind) without the `listen`: no connection is possible until the caller listens, so it can set
-    /// the socket's permissions first.
+    /// [`bind`](Self::bind) without the `listen`: no connection completes until the caller listens. On Windows a
+    /// connect that opened the socket file before the caller set its permissions is not held to them.
     pub fn bind_without_listen(&self) -> io::Result<socket2::Socket> {
         make_room(&self.path)?;
         let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
