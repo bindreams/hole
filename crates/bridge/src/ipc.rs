@@ -12,7 +12,7 @@ use crate::proxy::{Proxy, ProxyError};
 use crate::proxy_manager::{LockdownOffError, ProxyManager, ProxyState};
 use crate::server_test::{run_server_test, TestConfig};
 use crate::service_stop::StopPhase;
-use crate::settings::{self, ChangeError};
+use crate::settings::{ChangeError, SettingsStore};
 use crate::shared_proxy::{ProxyGuard, SharedProxy};
 use crate::socket::LocalListener;
 use crate::target::{self, SessionEvent, Target};
@@ -24,13 +24,13 @@ use axum::response::IntoResponse;
 use axum::Json;
 use hole_common::config::StartupBehavior;
 use hole_common::protocol::{
-    DiagnosticsResponse, EmptyResponse, ErrorResponse, Hello, LockdownRequest, MetricsResponse, ProxyConfig, Refused,
-    StartError, StatusResponse, TestServerRequest, TestServerResponse, UpdateApplyRequest, VersionResponse,
-    ROUTE_ATTACH, ROUTE_CANCEL, ROUTE_DIAGNOSTICS, ROUTE_LOCKDOWN, ROUTE_METRICS, ROUTE_REFRESH_ACCESS, ROUTE_RELOAD,
-    ROUTE_SETTINGS, ROUTE_START, ROUTE_STATUS, ROUTE_STOP, ROUTE_TEST_SERVER, ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY,
-    ROUTE_VERSION,
+    DiagnosticsResponse, EmptyResponse, ErrorResponse, Hello, InvalidFilter, LockdownRequest, MetricsResponse,
+    ProxyConfig, Refused, StartError, StatusResponse, TestServerRequest, TestServerResponse, UpdateApplyRequest,
+    VersionResponse, ROUTE_ATTACH, ROUTE_CANCEL, ROUTE_DIAGNOSTICS, ROUTE_LOCKDOWN, ROUTE_METRICS,
+    ROUTE_REFRESH_ACCESS, ROUTE_RELOAD, ROUTE_SETTINGS, ROUTE_START, ROUTE_STATUS, ROUTE_STOP, ROUTE_TEST_SERVER,
+    ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY, ROUTE_VERSION,
 };
-use hole_common::settings::{Revision, SettingsChange, SettingsView};
+use hole_common::settings::{SettingsChange, SettingsView};
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use std::convert::Infallible;
@@ -144,6 +144,8 @@ pub(crate) struct IpcState<P: Proxy, R: Routing> {
     /// WITHOUT taking the proxy lock — the escape must work even while a
     /// teardown wedges that lock.
     pub(crate) routing: Arc<R>,
+    /// The system-wide settings. Every handler reads and changes them through this one store.
+    pub(crate) settings: Arc<SettingsStore>,
     /// Bumped by `handle_unblock` right after its `Off` save succeeds, under the cover lock, so a failed save never
     /// announces an unblock. `handle_start`/`handle_reload` snapshot it before touching the proxy;
     /// `persist_after_start` re-reads it under the cover lock and declines the start's records if it moved. Every
@@ -207,6 +209,7 @@ impl<P: Proxy + 'static, R: Routing + 'static> IpcState<P, R> {
             proxy: SharedProxy::new(proxy, detached.clone()),
             lifecycle,
             detached,
+            settings: Arc::new(SettingsStore::new(routing.state_dir(), routing.owner())),
             routing,
             unblock_generation,
             start_cancel: Arc::new(std::sync::Mutex::new(StartCancelState::default())),
@@ -320,10 +323,11 @@ impl IpcServer {
     /// Accept connections, each handled in a task of its own, until `stop`
     /// completes. Then, in this order: close the socket, so that a new client
     /// gets an error and not a wait (its file stays); abort the connection
-    /// tasks and wait for them to finish; wait for the work that has the
-    /// proxy and for settings changes ([`DetachedWork::finish_proxy_work`]). On return only an update under way
-    /// ([`DetachedWork::end_update`]) still holds this server's state (the
-    /// proxy manager among it).
+    /// tasks and wait for them to finish; wait for the settings changes
+    /// ([`DetachedWork::finish_settings_changes`]), then for the work that has
+    /// the proxy ([`DetachedWork::finish_proxy_work`]). On return only an
+    /// update under way ([`DetachedWork::end_update`]) still holds this
+    /// server's state (the proxy manager among it).
     pub async fn run_until(self, stop: impl std::future::Future<Output = ()>, on_phase: impl FnMut(StopPhase)) {
         let Self {
             listener,
@@ -373,6 +377,7 @@ impl IpcServer {
         drop(listener);
         drop(router);
         tasks.shutdown().await;
+        detached.finish_settings_changes().await;
         detached.finish_proxy_work(on_phase).await;
     }
 }
@@ -460,7 +465,10 @@ fn build_router<P: Proxy + 'static, R: Routing + 'static>(state: Arc<IpcState<P,
         .route(ROUTE_LOCKDOWN, axum::routing::post(handle_lockdown::<P, R>))
         .route(
             ROUTE_SETTINGS,
-            axum::routing::get(handle_get_settings::<P, R>).post(handle_change_settings::<P, R>),
+            axum::routing::post(handle_change_settings::<P, R>)
+                // One import is one change, of as many servers as the user has.
+                .layer(axum::extract::DefaultBodyLimit::disable())
+                .get(handle_get_settings::<P, R>),
         )
         .route(ROUTE_UNBLOCK, axum::routing::post(handle_unblock::<P, R>))
         .route(ROUTE_REFRESH_ACCESS, axum::routing::post(handle_refresh_access::<P, R>))
@@ -480,6 +488,18 @@ fn build_router<P: Proxy + 'static, R: Routing + 'static>(state: Arc<IpcState<P,
 
 // Handlers ============================================================================================================
 
+/// What a status answer says of the proxy manager.
+struct ProxyStatus {
+    running: bool,
+    uptime_secs: u64,
+    error: Option<String>,
+    invalid_filters: Vec<InvalidFilter>,
+    udp_proxy_available: bool,
+    ipv6_bypass_available: bool,
+    lockdown_enabled: bool,
+    blocked_until_connected: bool,
+}
+
 async fn handle_status<P: Proxy + 'static, R: Routing + 'static>(
     State(state): State<Arc<IpcState<P, R>>>,
 ) -> Json<StatusResponse> {
@@ -487,9 +507,9 @@ async fn handle_status<P: Proxy + 'static, R: Routing + 'static>(
     // presence through `pm` would run an OS probe (a `pfctl -s labels` fork on
     // macOS) under the lock, on a path the GUI polls repeatedly for the life of
     // the app, contending with a start or a stop.
-    let snapshot = state.proxy.run(|mut pm| async move {
+    let proxy = state.proxy.run(|mut pm| async move {
         end_dead_session(&mut pm).await;
-        StatusResponse {
+        ProxyStatus {
             running: pm.state() == ProxyState::Running,
             uptime_secs: pm.uptime_secs(),
             // Death reason only (path-free) — NOT `last_error`, which can
@@ -504,14 +524,10 @@ async fn handle_status<P: Proxy + 'static, R: Routing + 'static>(
             udp_proxy_available: pm.udp_proxy_available(),
             ipv6_bypass_available: pm.ipv6_bypass_available(),
             lockdown_enabled: pm.lockdown_enabled(),
-            // Filled in below, once the lock is released.
-            cover_presence: hole_common::protocol::CoverPresence::Absent,
             blocked_until_connected: pm.blocked_until_connected(),
-            // Filled in below, like the presence.
-            settings_revision: Revision::unreadable(),
         }
     });
-    let snapshot = answer_of(snapshot).await;
+    let proxy = answer_of(proxy).await;
     // Ordering is load-bearing and must stay: `end_dead_session` above can
     // tear a session down, and that teardown can release the cover. Measuring
     // presence after it is what stops a reply advertising a cover that no
@@ -532,20 +548,17 @@ async fn handle_status<P: Proxy + 'static, R: Routing + 'static>(
             // like `absent`: a probe that did not complete knows nothing.
             CoverPresence::Unreachable
         });
-    let routing = Arc::clone(&state.routing);
-    let settings_revision = tokio::task::spawn_blocking(move || settings::load(routing.state_dir()).revision())
-        .await
-        .unwrap_or_else(|e| {
-            error!(
-                error = &e as &dyn std::error::Error,
-                "the read of the settings panicked"
-            );
-            Revision::unreadable()
-        });
     Json(StatusResponse {
+        running: proxy.running,
+        uptime_secs: proxy.uptime_secs,
+        error: proxy.error,
+        invalid_filters: proxy.invalid_filters,
+        udp_proxy_available: proxy.udp_proxy_available,
+        ipv6_bypass_available: proxy.ipv6_bypass_available,
+        lockdown_enabled: proxy.lockdown_enabled,
         cover_presence: wire_cover_presence(presence),
-        settings_revision,
-        ..snapshot
+        blocked_until_connected: proxy.blocked_until_connected,
+        settings_revision: state.settings.settings_async().await.revision(),
     })
 }
 
@@ -1017,13 +1030,11 @@ fn set_lockdown<P: Proxy, R: Routing>(pm: &mut ProxyManager<P, R>, enabled: bool
     }
 }
 
-/// Answers the settings as the file holds them now.
+/// Answers the settings as they are now.
 async fn handle_get_settings<P: Proxy + 'static, R: Routing + 'static>(
     State(state): State<Arc<IpcState<P, R>>>,
 ) -> Json<SettingsView> {
-    let routing = Arc::clone(&state.routing);
-    let view = tokio::task::spawn_blocking(move || settings::load(routing.state_dir()).view());
-    Json(answer_of(view).await)
+    Json(state.settings.settings_async().await.view())
 }
 
 /// The 500 body of a settings change that was not stored. The error's chain goes to bridge.log.
@@ -1031,6 +1042,19 @@ const SETTINGS_NOT_SAVED: &str = "the settings could not be saved";
 
 /// The answer to a settings change whose body is no [`SettingsChange`].
 const SETTINGS_CHANGE_UNPARSABLE: &str = "the settings change could not be read";
+
+/// Why a request's body is no [`SettingsChange`], for the log. The rejection's own text is not for it: it quotes the
+/// request, which can hold a password.
+fn why_unparsable(rejection: &JsonRejection) -> &'static str {
+    match rejection {
+        JsonRejection::JsonDataError(_) => "not a settings change",
+        JsonRejection::JsonSyntaxError(_) => "JSON that does not parse",
+        JsonRejection::MissingJsonContentType(_) => "not sent as JSON",
+        JsonRejection::BytesRejection(_) => "not received whole",
+        // The enum is `non_exhaustive`.
+        _ => "of an unknown kind",
+    }
+}
 
 /// Applies one change to the settings file and answers what the settings are then. Takes no proxy lock, so it never waits
 /// for a connect, and asks the lifecycle nothing: it starts nothing, so an Exit does not refuse it.
@@ -1041,13 +1065,17 @@ async fn handle_change_settings<P: Proxy + 'static, R: Routing + 'static>(
     let refuse = |status, message: String| Err((status, Json(ErrorResponse { message })));
     let Json(change) = match change {
         Ok(change) => change,
-        // Not the rejection's own text: it quotes the request, which can hold a password.
-        Err(rejection) => return refuse(rejection.status(), SETTINGS_CHANGE_UNPARSABLE.to_owned()),
+        Err(rejection) => {
+            let status = rejection.status().as_u16();
+            warn!(status, reason = why_unparsable(&rejection), "settings change refused");
+            // Not `status`: a client takes 400 alone for a refused change.
+            return refuse(StatusCode::BAD_REQUEST, SETTINGS_CHANGE_UNPARSABLE.to_owned());
+        }
     };
     hole_common::logging::redact_arm::arm_settings_change(&change);
-    let routing = Arc::clone(&state.routing);
+    let store = Arc::clone(&state.settings);
     let change = state.detached.spawn_settings_change(move || {
-        let changed = settings::apply_change(routing.state_dir(), routing.owner(), change);
+        let changed = store.apply_change(change);
         // Logged here, since the client may be gone.
         match &changed {
             Ok(_) => info!("settings change applied"),

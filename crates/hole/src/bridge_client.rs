@@ -463,9 +463,13 @@ fn undecodable(e: serde_json::Error) -> ClientError {
     ClientError::UnusableReply(ReplyError::Undecodable(e))
 }
 
-/// Read the response body, enforcing a size limit.
+/// Read the response body, up to [`MAX_RESPONSE_SIZE`].
 async fn read_body(resp: http::Response<hyper::body::Incoming>) -> Result<Bytes, ClientError> {
-    let limited = http_body_util::Limited::new(resp.into_body(), MAX_RESPONSE_SIZE);
+    read_body_up_to(resp, MAX_RESPONSE_SIZE).await
+}
+
+async fn read_body_up_to(resp: http::Response<hyper::body::Incoming>, limit: usize) -> Result<Bytes, ClientError> {
+    let limited = http_body_util::Limited::new(resp.into_body(), limit);
     limited
         .collect()
         .await
@@ -481,12 +485,7 @@ async fn read_body(resp: http::Response<hyper::body::Incoming>) -> Result<Bytes,
 
 /// The settings in the 200 of either settings request. No size limit: the settings have none.
 async fn parse_settings(resp: http::Response<hyper::body::Incoming>) -> Result<BridgeResponse, ClientError> {
-    let body = resp
-        .into_body()
-        .collect()
-        .await
-        .map_err(ClientError::Transport)?
-        .to_bytes();
+    let body = read_body_up_to(resp, usize::MAX).await?;
     let view: SettingsView = serde_json::from_slice(&body).map_err(undecodable)?;
     Ok(BridgeResponse::Settings(view))
 }

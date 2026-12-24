@@ -274,7 +274,7 @@ pub enum BridgeResponse {
         /// not leaked) while not running. Drives the GUI's distinct blocked state
         /// (Retry / Disconnect).
         blocked_until_connected: bool,
-        /// Differs from the one the client holds: the settings changed since it read them.
+        /// A client holding another revision reads the settings again.
         settings_revision: Revision,
     },
     Error {

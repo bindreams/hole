@@ -206,7 +206,7 @@ paths:
     get:
       summary: Read the system-wide settings
       description: |
-        The settings as they are stored now. A password is never in the answer:
+        The settings as they are now. A password is never in the answer:
         each server says only whether it has one.
       operationId: getSettings
       responses:
@@ -237,7 +237,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/SettingsView"
         "400":
-          description: The change was refused, and nothing was stored
+          description: The change was refused or could not be read, and nothing was stored
           content:
             application/json:
               schema:

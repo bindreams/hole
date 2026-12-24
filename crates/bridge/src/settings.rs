@@ -1,21 +1,24 @@
 //! The system-wide settings on disk: `bridge-settings.json` in the bridge's state directory.
 //!
-//! Only the bridge writes the file, one [`SettingsChange`] at a time ([`apply_change`]). It holds the servers'
-//! passwords, so it is written through [`TargetPlacement`], and what leaves the bridge is a [`SettingsView`], which has
-//! none.
+//! Only the bridge writes the file, through its one [`SettingsStore`]: [`SettingsStore::apply_change`] makes one
+//! [`SettingsChange`], and [`SettingsStore::record_validation`] keeps a server's test result. The file holds the
+//! servers' passwords, so it is written through [`SecretStatePlacement`], and what leaves the bridge is a
+//! [`SettingsView`], which has none.
 
+use std::io;
 use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use hole_common::config::ValidationState;
 use hole_common::settings::{Rejected, Revision, SettingsChange, SettingsView, SystemSettings};
 use serde::{Deserialize, Serialize};
 use util::versioned_file::{Change, Loaded, Obsolete, Role, Schema, StoreError, VersionedFile, VersionedState};
 
-use crate::state_placement::TargetPlacement;
+use crate::state_placement::SecretStatePlacement;
 
 // Schema ==============================================================================================================
 
-/// Filename under the bridge's root-owned state directory.
+/// Filename under the bridge's state directory.
 pub const STATE_FILE_NAME: &str = "bridge-settings.json";
 
 /// The on-disk payload.
@@ -43,10 +46,6 @@ impl VersionedState for SettingsFile {
 
 util::assert_contiguous!(SettingsFile);
 
-fn settings_file(state_dir: &Path) -> VersionedFile<SettingsFile> {
-    VersionedFile::new(state_dir)
-}
-
 /// `Serialize` is derived and writes the servers' addresses and passwords in clear.
 impl dump::Dump for SettingsFile {
     fn dump(&self) -> dump::DumpValue {
@@ -70,8 +69,11 @@ pub enum Settings {
         revision: Revision,
         settings: SystemSettings,
     },
-    /// There is a file, and this release cannot read it.
+    /// There is a file, and this release cannot read it, or must not. The next change backs it up and starts from the
+    /// defaults.
     Unreadable,
+    /// The read failed, so the file may be good. Nothing is written over it.
+    ReadFailed { kind: io::ErrorKind },
 }
 
 impl Settings {
@@ -79,6 +81,7 @@ impl Settings {
         match self {
             Settings::Read { revision, .. } => revision.clone(),
             Settings::Unreadable => Revision::unreadable(),
+            Settings::ReadFailed { .. } => Revision::unreadable(),
         }
     }
 
@@ -87,11 +90,12 @@ impl Settings {
         match self {
             Settings::Read { revision, settings } => SettingsView::of(revision, settings),
             Settings::Unreadable => SettingsView::unreadable(),
+            Settings::ReadFailed { .. } => SettingsView::unreadable(),
         }
     }
 }
 
-/// The one place that decides what each state of the file means for the settings.
+/// What each state of the file reads as.
 fn settings_of(loaded: &Loaded<SettingsFile>) -> Settings {
     match loaded {
         Loaded::Current { value: file, .. } => Settings::Read {
@@ -105,16 +109,12 @@ fn settings_of(loaded: &Loaded<SettingsFile>) -> Settings {
         Loaded::Newer { .. } => Settings::Unreadable,
         Loaded::Corrupt { .. } => Settings::Unreadable,
         Loaded::Obsolete { .. } => Settings::Unreadable,
-        Loaded::Unreadable { .. } => Settings::Unreadable,
+        Loaded::Unreadable { kind, .. } if kind.is_refusal() => Settings::Unreadable,
+        Loaded::Unreadable { error, .. } => Settings::ReadFailed { kind: error.kind() },
     }
 }
 
-/// Reads the settings. Blocks on file I/O.
-pub fn load(state_dir: &Path) -> Settings {
-    settings_of(&settings_file(state_dir).observe().loaded)
-}
-
-// Changing ============================================================================================================
+// The store ===========================================================================================================
 
 /// Why a change was not made. Nothing was stored.
 #[derive(Debug, thiserror::Error)]
@@ -125,69 +125,168 @@ pub enum ChangeError {
     Store(#[from] StoreError),
 }
 
-/// Makes one change, under the file's lock from the read to the write, and answers what the settings are then. A change
-/// that changes nothing keeps the file and its revision. A file this release cannot read, or must not, is backed up
-/// beside its name, and the change is made to the defaults. A read that failed changes nothing: the file may be good.
-/// Blocks on file I/O.
-pub fn apply_change(
-    state_dir: &Path,
-    owner: Option<(u32, u32)>,
-    change: SettingsChange,
-) -> Result<SettingsView, ChangeError> {
-    let (answer, _) = settings_file(state_dir).update(&TargetPlacement { owner }, |observed| {
-        if let Loaded::Unreadable { error, kind } = &observed.loaded {
-            if !kind.is_refusal() {
-                let failed = StoreError::ReadFailed {
-                    file: STATE_FILE_NAME.into(),
-                    kind: error.kind(),
-                };
-                return (Change::Keep, Err(ChangeError::Store(failed)));
-            }
-        }
-        let now = settings_of(&observed.loaded);
-        let mut settings = match &now {
-            Settings::Read { settings, .. } => settings.clone(),
-            Settings::Unreadable => SystemSettings::default(),
-        };
-        if let Err(rejected) = change.apply(&mut settings) {
-            return (Change::Keep, Err(rejected.into()));
-        }
-        if matches!(&now, Settings::Read { settings: before, .. } if *before == settings) {
-            return (Change::Keep, Ok(now.view()));
-        }
-        let revision = Revision::fresh();
-        let view = SettingsView::of(&revision, &settings);
-        (Change::Store(SettingsFile { revision, settings }), Ok(view))
-    })?;
-    answer
+/// The bridge's one owner of the settings: their file, and in memory what it holds.
+///
+/// Reads are answered from memory. A change is made to what the file holds then, not to what is in memory.
+pub struct SettingsStore {
+    /// Locked from a read of the file until `held` is what the file holds.
+    file: Mutex<VersionedFile<SettingsFile>>,
+    placement: SecretStatePlacement,
+    /// `None` before the first read, and after one that failed. Locked only to copy or replace it.
+    held: Mutex<Option<Arc<Settings>>>,
 }
 
-/// Keeps `validation` with the server `id`. Writes nothing when there is no such server, or the settings cannot be read.
-/// Blocks on file I/O.
-pub fn record_validation(
-    state_dir: &Path,
-    owner: Option<(u32, u32)>,
-    id: &str,
-    validation: ValidationState,
-) -> Result<(), StoreError> {
-    settings_file(state_dir)
-        .update(&TargetPlacement { owner }, |observed| {
-            let Settings::Read { mut settings, .. } = settings_of(&observed.loaded) else {
-                return (Change::Keep, ());
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+impl SettingsStore {
+    /// The settings in `state_dir`, whose files belong to `owner`. Reads nothing yet: another bridge may still own the
+    /// folder.
+    pub fn new(state_dir: &Path, owner: Option<(u32, u32)>) -> Self {
+        Self::over(VersionedFile::new(state_dir), owner)
+    }
+
+    fn over(file: VersionedFile<SettingsFile>, owner: Option<(u32, u32)>) -> Self {
+        Self {
+            file: Mutex::new(file),
+            placement: SecretStatePlacement { owner },
+            held: Mutex::new(None),
+        }
+    }
+
+    /// The settings. Blocks on file I/O when none were read yet, or the last read failed.
+    pub fn settings(&self) -> Arc<Settings> {
+        if let Some(held) = self.held() {
+            return held;
+        }
+        let file = lock(&self.file);
+        // Another caller may have read them while this one waited.
+        if let Some(held) = self.held() {
+            return held;
+        }
+        let found = Arc::new(settings_of(&file.observe().loaded));
+        self.hold(&found);
+        found
+    }
+
+    /// [`Self::settings`] for async code: file I/O runs on the blocking pool.
+    pub async fn settings_async(self: &Arc<Self>) -> Arc<Settings> {
+        if let Some(held) = self.held() {
+            return held;
+        }
+        let store = Arc::clone(self);
+        tokio::task::spawn_blocking(move || store.settings())
+            .await
+            .unwrap_or_else(|e| {
+                tracing::error!(
+                    error = &e as &dyn std::error::Error,
+                    "the read of the settings panicked"
+                );
+                Arc::new(Settings::ReadFailed {
+                    kind: io::ErrorKind::Other,
+                })
+            })
+    }
+
+    /// Makes one change and answers what the settings are then. A change that changes nothing keeps the file and its
+    /// revision. Blocks on file I/O.
+    pub fn apply_change(&self, change: SettingsChange) -> Result<SettingsView, ChangeError> {
+        let settings = self.update(|now| {
+            let mut settings = now.cloned().unwrap_or_default();
+            change.apply(&mut settings)?;
+            Ok::<_, ChangeError>((now != Some(&settings)).then_some(settings))
+        })?;
+        Ok(settings.view())
+    }
+
+    /// Keeps `validation` with the server `id`. Writes nothing when there is no such server, or this release cannot
+    /// read the file. Blocks on file I/O.
+    pub fn record_validation(&self, id: &str, validation: ValidationState) -> Result<(), StoreError> {
+        self.update(|now| {
+            let Some(now) = now else {
+                tracing::warn!("a server's test result is dropped: the settings cannot be read");
+                return Ok(None);
             };
+            let mut settings = now.clone();
             let Some(server) = settings.servers.iter_mut().find(|server| server.id == id) else {
-                return (Change::Keep, ());
+                tracing::debug!("a server's test result is dropped: the server is gone");
+                return Ok(None);
             };
-            if server.validation.as_ref() == Some(&validation) {
-                return (Change::Keep, ());
-            }
             server.validation = Some(validation);
-            let revision = Revision::fresh();
-            (Change::Store(SettingsFile { revision, settings }), ())
+            Ok((*now != settings).then_some(settings))
         })
         .map(drop)
+    }
+
+    /// The one writer of the file. `change` is given what the file holds, or `None` for a file this release cannot
+    /// read, and answers what to store instead, or `None` to leave the file as it is. A file that cannot be read is
+    /// backed up beside its name before it is replaced. After a read that failed, `change` is not called and nothing is
+    /// written. Answers the settings as they are then.
+    fn update<E: From<StoreError>>(
+        &self,
+        change: impl FnOnce(Option<&SystemSettings>) -> Result<Option<SystemSettings>, E>,
+    ) -> Result<Arc<Settings>, E> {
+        let file = lock(&self.file);
+        // What the file holds unless something is stored. A folder that does not open leaves it unread.
+        let mut found = Settings::ReadFailed {
+            kind: io::ErrorKind::Other,
+        };
+        let updated = file.update(&self.placement, |observed| {
+            found = settings_of(&observed.loaded);
+            let now = match &found {
+                Settings::Read { settings, .. } => Some(settings),
+                Settings::Unreadable => None,
+                Settings::ReadFailed { kind } => {
+                    let failed = StoreError::ReadFailed {
+                        file: STATE_FILE_NAME.into(),
+                        kind: *kind,
+                    };
+                    return (Change::Keep, Err(failed.into()));
+                }
+            };
+            match change(now) {
+                Ok(Some(settings)) => {
+                    let revision = Revision::fresh();
+                    let stored = Settings::Read {
+                        revision: revision.clone(),
+                        settings: settings.clone(),
+                    };
+                    (Change::Store(SettingsFile { revision, settings }), Ok(Some(stored)))
+                }
+                Ok(None) => (Change::Keep, Ok(None)),
+                Err(e) => (Change::Keep, Err(e)),
+            }
+        });
+        let (now, failure) = match updated {
+            Ok((Ok(Some(stored)), _)) => (stored, None),
+            Ok((Ok(None), _)) => (found, None),
+            Ok((Err(e), _)) => (found, Some(e)),
+            Err(e) => (found, Some(e.into())),
+        };
+        let now = Arc::new(now);
+        self.hold(&now);
+        failure.map_or(Ok(now), Err)
+    }
+
+    fn held(&self) -> Option<Arc<Settings>> {
+        lock(&self.held).clone()
+    }
+
+    /// Call with `file` locked. A read that failed is not held, so the next request reads again.
+    fn hold(&self, now: &Arc<Settings>) {
+        *lock(&self.held) = match **now {
+            Settings::Read { .. } => Some(Arc::clone(now)),
+            Settings::Unreadable => Some(Arc::clone(now)),
+            Settings::ReadFailed { .. } => None,
+        };
+    }
 }
 
 #[cfg(test)]
 #[path = "settings_tests.rs"]
 mod settings_tests;
+
+#[cfg(test)]
+#[path = "settings_e2e_tests.rs"]
+mod settings_e2e_tests;

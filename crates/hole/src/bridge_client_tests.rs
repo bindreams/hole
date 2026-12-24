@@ -136,6 +136,38 @@ fn send_status_request_receives_response() {
 }
 
 #[skuld::test]
+fn the_status_carries_the_revision_the_bridge_sent() {
+    rt().block_on(async {
+        let path = test_socket_path("status-revision");
+        let listener = hole_bridge::socket::LocalListener::bind(&path).unwrap();
+        let sent = hole_common::settings::Revision::fresh();
+        let status = StatusResponse {
+            running: false,
+            uptime_secs: 0,
+            error: None,
+            invalid_filters: Vec::new(),
+            udp_proxy_available: true,
+            ipv6_bypass_available: true,
+            lockdown_enabled: false,
+            cover_presence: CoverPresence::Absent,
+            blocked_until_connected: false,
+            settings_revision: sent.clone(),
+        };
+        let answer = move || async move { Json(status) };
+        let router = axum::Router::new().route(hole_common::protocol::ROUTE_STATUS, axum::routing::get(answer));
+        let _bridge = serve_one(listener, stamp_version(router));
+
+        let mut client = BridgeClient::connect(&path).await.unwrap();
+        let got = client.send(BridgeRequest::Status).await.unwrap();
+
+        assert!(
+            matches!(&got, BridgeResponse::Status { settings_revision, .. } if *settings_revision == sent),
+            "sent {sent:?}, got {got:?}"
+        );
+    });
+}
+
+#[skuld::test]
 fn send_start_receives_ack() {
     rt().block_on(async {
         let path = test_socket_path("start");
@@ -1073,7 +1105,6 @@ fn unblock_500_maps_to_error() {
     });
 }
 
-/// Drive POST /v1/refresh-access against a mock. Like `Unblock` it has no bespoke error mapping.
 /// What `request` gets from a bridge that answers the settings route with `status` and `body`.
 async fn settings_against(
     path: &std::path::Path,
@@ -1108,7 +1139,7 @@ fn a_change() -> BridgeRequest {
 #[skuld::test]
 fn both_settings_requests_answer_the_settings() {
     use hole_common::settings::{Revision, SettingsView, SystemSettings};
-    // The bridge stores as many servers as it is given.
+    // Over `MAX_RESPONSE_SIZE`: a settings answer has no size limit.
     let large = SystemSettings {
         selected_server: Some("x".repeat(MAX_RESPONSE_SIZE + 1)),
         ..SystemSettings::default()
@@ -1152,6 +1183,7 @@ fn a_refused_settings_change_and_one_not_stored_are_told_apart() {
     });
 }
 
+/// Drive POST /v1/refresh-access against a mock. Like `Unblock` it has no bespoke error mapping.
 async fn refresh_access_against_status(
     path: &std::path::Path,
     status: axum::http::StatusCode,

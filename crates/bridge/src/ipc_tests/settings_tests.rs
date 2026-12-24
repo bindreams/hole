@@ -3,12 +3,12 @@
 use super::*;
 
 use futures::FutureExt;
-use hole_common::settings::SystemSettings;
+use hole_common::settings::{Revision, SystemSettings};
 
 use util::versioned_file::{Change, VersionedFile};
 
-use crate::settings::{Settings, SettingsFile};
-use crate::state_placement::TargetPlacement;
+use crate::settings::{self, Settings, SettingsFile};
+use crate::state_placement::SecretStatePlacement;
 
 type State = IpcState<MockProxy, MockRouting>;
 
@@ -60,9 +60,9 @@ impl Bridge {
     }
 
     fn stored(&self) -> (Revision, SystemSettings) {
-        match settings::load(self.dir.path()) {
-            Settings::Read { revision, settings } => (revision, settings),
-            Settings::Unreadable => panic!("the settings cannot be read"),
+        match &*SettingsStore::new(self.dir.path(), None).settings() {
+            Settings::Read { revision, settings } => (revision.clone(), settings.clone()),
+            unread => panic!("the settings are not read: {unread:?}"),
         }
     }
 }
@@ -174,7 +174,7 @@ async fn an_accepted_change_is_stored_though_its_client_and_the_server_end() {
         // It ends when `let_go` is dropped too, as a failed assertion does.
         move || {
             VersionedFile::<SettingsFile>::new(&dir)
-                .update(&TargetPlacement { owner: None }, |_| {
+                .update(&SecretStatePlacement { owner: None }, |_| {
                     entered_tx.send(()).unwrap();
                     let _ = let_go_rx.recv();
                     (Change::Keep, ())
@@ -187,7 +187,7 @@ async fn an_accepted_change_is_stored_though_its_client_and_the_server_end() {
     assert!(sent.as_mut().now_or_never().is_none(), "the change waits for the file");
 
     drop(sent);
-    let mut finish = Box::pin(bridge.state.detached.finish_proxy_work(|_| {}));
+    let mut finish = Box::pin(bridge.state.detached.finish_settings_changes());
     let ended_early = finish.as_mut().now_or_never().is_some();
     let_go.send(()).unwrap();
     holder.join().unwrap();
@@ -197,6 +197,24 @@ async fn an_accepted_change_is_stored_though_its_client_and_the_server_end() {
 
     assert!(!ended_early, "the stop waits for the change");
     assert_eq!(bridge.stored().1.servers, [server()]);
+}
+
+/// Its own work, not the proxy's: the stop does not say that it waits for the proxy.
+#[skuld::test]
+async fn a_stopping_server_waits_for_an_accepted_change() {
+    let path = test_socket_path("settings-stop");
+    let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
+    let (finish, finished) = std::sync::mpsc::channel::<()>();
+    server.detached.spawn_settings_change(move || finished.recv());
+
+    let mut run = Box::pin(server.run_until(std::future::ready(()), |phase| panic!("{phase:?}")));
+    assert!(
+        poll_once(run.as_mut()).is_pending(),
+        "the server stopped over an unfinished change"
+    );
+
+    finish.send(()).unwrap();
+    run.await;
 }
 
 #[skuld::test]
@@ -226,21 +244,106 @@ async fn a_change_arms_the_addresses_it_brings() {
     assert_eq!(logged, "dialing <server:a43e5000>");
 }
 
+/// Every one is 400, the status a client takes for a refused change. The log says what kind of failure it was, and
+/// quotes nothing.
 #[skuld::test]
 async fn a_body_that_is_no_change_is_refused_without_a_quote() {
+    const JSON: &str = "application/json";
     let bridge = bridge();
     let quoted = format!(r#"{{"add_servers":"{PASSWORD}"}}"#);
-    for body in [r#"{"set_local_port":0}"#, r#"{"no_such_change":1}"#, "{}", "{", &quoted] {
+    let cases = [
+        (JSON, r#"{"set_local_port":0}"#, "not a settings change"),
+        (JSON, r#"{"no_such_change":1}"#, "not a settings change"),
+        (JSON, "{}", "JSON that does not parse"),
+        (JSON, &quoted, "not a settings change"),
+        (JSON, "{", "JSON that does not parse"),
+        ("text/plain", r#"{"set_proxy_http":true}"#, "not sent as JSON"),
+    ];
+    for (content_type, body, reason) in cases {
         let request = http::Request::post(ROUTE_SETTINGS)
-            .header("content-type", "application/json")
+            .header("content-type", content_type)
             .body(axum::body::Body::from(body.to_owned()))
             .unwrap();
+        let log = crate::test_support::log_capture::VecWriter::new();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(log.clone())
+            .with_ansi(false)
+            .finish();
 
-        let (status, answer) = bridge.send(request).await;
+        let (status, answer) = {
+            let _guard = garter::tracing_test::set_default_in_current_thread(subscriber);
+            bridge.send(request).await
+        };
 
-        assert!(status.is_client_error(), "{body}: {status}");
+        assert_eq!(status, 400, "{body}");
         let message = serde_json::from_str::<ErrorResponse>(&answer).unwrap().message;
         assert_eq!(message, "the settings change could not be read", "{body}");
+        let log = log.snapshot_string();
+        assert!(log.contains(reason), "{body}: {log}");
+        assert!(!log.contains(PASSWORD), "{log}");
     }
     assert!(!bridge.dir.path().join(settings::STATE_FILE_NAME).exists());
+}
+
+/// The app imports files of up to 10 MiB, and an import is one change.
+#[skuld::test]
+async fn a_change_of_any_size_is_stored() {
+    let bridge = bridge();
+    let large = ServerEntry {
+        name: "x".repeat(10 * 1024 * 1024),
+        ..server()
+    };
+
+    let (status, _) = bridge.change(&SettingsChange::AddServers(vec![large.clone()])).await;
+
+    assert_eq!(status, 200);
+    assert!(bridge.stored().1.servers == [large], "the server is stored whole");
+}
+
+/// The file is the bridge's own: it is read once, and again only to change it.
+#[skuld::test]
+async fn an_answer_does_not_wait_for_the_disk_again() {
+    let bridge = bridge();
+    bridge.change(&add_server()).await;
+    let (_, before) = bridge.get(ROUTE_SETTINGS).await;
+    let (revision, _) = bridge.stored();
+    std::fs::remove_file(bridge.dir.path().join(settings::STATE_FILE_NAME)).unwrap();
+
+    let (_, after) = bridge.get(ROUTE_SETTINGS).await;
+
+    assert_eq!(after, before);
+    assert_eq!(bridge.revision_in_status().await, revision);
+}
+
+/// A connect holds the proxy for as long as it takes.
+#[skuld::test]
+fn the_settings_are_read_and_changed_while_the_proxy_is_held() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let proxy = mock_proxy_in(dir.path().to_owned());
+        let router = build_router(ipc_state(Arc::clone(&proxy)), "test");
+        let connect = proxy.lock().await;
+        let read = http::Request::get(ROUTE_SETTINGS)
+            .body(axum::body::Body::empty())
+            .unwrap();
+        for (name, request) in [("read", read), ("change", change_request(&add_server()))] {
+            let mut sent = Box::pin(router.clone().oneshot(request));
+            let mut answer = poll_once(sent.as_mut());
+            if answer.is_pending() {
+                // The runtime's one blocking thread is done with the request's file work once it has run this.
+                tokio::task::spawn_blocking(|| {}).await.unwrap();
+                answer = poll_once(sent.as_mut());
+            }
+            let std::task::Poll::Ready(answer) = answer else {
+                panic!("the {name} waits for the proxy");
+            };
+            assert_eq!(answer.unwrap().status(), 200, "{name}");
+        }
+        drop(connect);
+    });
 }

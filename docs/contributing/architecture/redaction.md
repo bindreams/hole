@@ -116,8 +116,8 @@ of its own is rendered through the serde tree, which shows the inner string, and
 So **every such type needs its own `Dump` impl.** They are `ServerEntry`, `AppConfig`, `ProxyConfig`,
 `TestServerRequest`, `BridgeRequest`, `BridgeResponse`, `SystemSettings`, `SettingsChange`, `SettingsView`, `ServerView`, and the bridge's
 persisted `TargetFile`, `PersistedTarget`, `StartupPreferenceFile` and `SettingsFile`. The bridge's `Target` is not `Serialize`, so the rule does not require its `Dump` impl; it has
-one so that `dump!` reaches `ProxyConfig`'s rather than the `Debug` rung. The impls of `BridgeRequest`, `BridgeResponse` and `AppConfig` are exhaustive with no `_` arm, so a new field or
-variant must say whether it carries a secret.
+one so that `dump!` reaches `ProxyConfig`'s rather than the `Debug` rung. The impls of `BridgeRequest`, `BridgeResponse` and `AppConfig` are exhaustive with no `_` arm: a new
+variant of the first two, or a new `AppConfig` field, must say whether it carries a secret.
 
 One type the rule reads as covering is deliberately not covered: `ImportOutcome`. `crates/hole` has no `dump` dependency,
 so nothing there can call `dump!`, and adding the impl would mean adding the capability. Each container's `Dump` impl has a test

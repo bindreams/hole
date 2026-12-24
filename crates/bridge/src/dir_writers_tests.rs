@@ -249,7 +249,9 @@ fn store_a_setting(dir: &Path, owner: Owner) -> Result<(), settings::ChangeError
         action: FilterAction::Block,
     };
     let id = RuleId(RULES.fetch_add(1, Ordering::Relaxed).to_string());
-    settings::apply_change(dir, owner, SettingsChange::AddRule { id, rule }).map(drop)
+    settings::SettingsStore::new(dir, owner)
+        .apply_change(SettingsChange::AddRule { id, rule })
+        .map(drop)
 }
 
 /// Of this host, so `update_marker::read` restores its driver and answers `Present`.
@@ -1052,10 +1054,10 @@ fn readings() -> Vec<Reading> {
             reads_it: |dir| target::load_startup_preference(dir).on_startup == StartupBehavior::AlwaysConnect,
         },
         Reading {
-            name: "settings::load",
+            name: "SettingsStore::settings",
             file: settings::STATE_FILE_NAME,
             write_valid: |dir| store_a_setting(dir, None).unwrap(),
-            reads_it: |dir| matches!(settings::load(dir), settings::Settings::Read { settings, .. } if !settings.filters.is_empty()),
+            reads_it: |dir| matches!(&*settings::SettingsStore::new(dir, None).settings(), settings::Settings::Read { settings, .. } if !settings.filters.is_empty()),
         },
         Reading {
             name: "layout::migrate, the stamp",
@@ -1170,11 +1172,11 @@ fn parse_failure_readers() -> [ParseFailureReader; 4] {
             },
         ),
         (
-            "settings::load",
+            "SettingsStore::settings",
             settings::STATE_FILE_NAME,
             r#""version":1,"revision":"r","settings":"#,
             |dir| {
-                let _ = settings::load(dir);
+                let _ = settings::SettingsStore::new(dir, None).settings();
             },
         ),
         (

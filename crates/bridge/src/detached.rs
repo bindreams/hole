@@ -15,9 +15,10 @@ use crate::service_stop::StopPhase;
 /// The detached work of one server; clones share it. Work counts as under way from its spawn, before its task has run.
 #[derive(Clone, Default)]
 pub(crate) struct DetachedWork {
-    /// Everything a handler does with the proxy ([`SharedProxy`](crate::shared_proxy::SharedProxy)), and each change to
-    /// the settings.
+    /// Everything a handler does with the proxy ([`SharedProxy`](crate::shared_proxy::SharedProxy)).
     proxy_work: TaskTracker,
+    /// Each change to the settings.
+    settings_changes: TaskTracker,
     /// The update being staged, and on macOS its cutover.
     updates: TaskTracker,
     /// Where the Disconnect that holds the proxy lock is.
@@ -35,13 +36,12 @@ impl DetachedWork {
     }
 
     /// Runs `change`, which reads and writes the settings file, on the blocking pool, to its end whatever becomes of the
-    /// returned handle. A shutdown waits for it with the proxy work, so the file is written while this bridge still
-    /// owns the state folder.
+    /// returned handle. A shutdown waits for it, so the file is written while this bridge still owns the state folder.
     pub(crate) fn spawn_settings_change<T: Send + 'static>(
         &self,
         change: impl FnOnce() -> T + Send + 'static,
     ) -> JoinHandle<T> {
-        self.proxy_work.spawn_blocking(change)
+        self.settings_changes.spawn_blocking(change)
     }
 
     /// Runs a part of an update to its end whatever becomes of the returned handle.
@@ -58,7 +58,14 @@ impl DetachedWork {
         DisconnectSteps { work: self }
     }
 
-    /// Waits for all proxy work and settings changes to end, and calls `on_phase` with [`StopPhase::AcquireProxy`], or
+    /// Waits for the settings changes to end. No step of a stop is named for it: it is part of
+    /// [`StopPhase::StopRequested`]. Call once no request can add work.
+    pub(crate) async fn finish_settings_changes(&self) {
+        self.settings_changes.close();
+        self.settings_changes.wait().await;
+    }
+
+    /// Waits for all proxy work to end, and calls `on_phase` with [`StopPhase::AcquireProxy`], or
     /// with the step a Disconnect is in, and then with each later step it sees. A step that begins and ends between two
     /// looks is skipped. Call once no request can add work.
     pub(crate) async fn finish_proxy_work(&self, mut on_phase: impl FnMut(StopPhase)) {
@@ -68,7 +75,7 @@ impl DetachedWork {
         }
         let mut steps = self.step.subscribe();
         let mut ended = std::pin::pin!(self.proxy_work.wait());
-        // Only a Disconnect has steps: the stop waits for whatever else is under way.
+        // Only a Disconnect has steps: whatever else has the proxy, the stop waits for it.
         let mut step = steps.borrow_and_update().or(Some(StopPhase::AcquireProxy));
         loop {
             if let Some(phase) = step {

@@ -3,6 +3,7 @@
 use std::ffi::OsStr;
 use std::io;
 use std::path::PathBuf;
+use std::sync::PoisonError;
 
 use super::generation::{self, Generation};
 use super::loaded::{CannotRead, Loaded, UnreadableKind};
@@ -151,7 +152,7 @@ impl<S: VersionedState> VersionedFile<S> {
         };
         let loaded = match opened {
             Ok(dir) => self.read_through(&dir),
-            Err(err) => Loaded::from_read(Err(err), |_| Some(UnreadableKind::Directory)),
+            Err(err) => self.loaded(Err(err), |_| Some(UnreadableKind::Directory)),
         };
         Observed {
             loaded,
@@ -163,7 +164,7 @@ impl<S: VersionedState> VersionedFile<S> {
     /// (the file is [`Loaded::Absent`]), or could not be examined.
     pub(super) fn read_through(&self, dir: &ReadDir) -> Loaded<S> {
         let name = self.file_name();
-        Loaded::from_read(self.fs.read(dir, name), |err| match self.fs.kind_of(dir, name) {
+        self.loaded(self.fs.read(dir, name), |err| match self.fs.kind_of(dir, name) {
             Ok(Some(EntryKind::Symlink | EntryKind::Directory | EntryKind::Other)) => Some(UnreadableKind::NotAFile),
             Ok(Some(EntryKind::File)) => match Refusal::from_error(err) {
                 Some(Refusal::ForeignFile) => Some(UnreadableKind::ForeignFile),
@@ -177,6 +178,20 @@ impl<S: VersionedState> VersionedFile<S> {
                 Some(UnreadableKind::Unprobed)
             }
         })
+    }
+
+    /// [`Loaded::from_read`], which is told whether the last read failed the same way.
+    fn loaded(&self, read: io::Result<Vec<u8>>, at: impl FnOnce(&io::Error) -> Option<UnreadableKind>) -> Loaded<S> {
+        let failure = match &read {
+            Ok(_) => None,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => Some(e.to_string()),
+        };
+        let mut last = self.last_failure.lock().unwrap_or_else(PoisonError::into_inner);
+        let known = failure.is_some() && *last == failure;
+        *last = failure;
+        drop(last);
+        Loaded::from_read(read, known, at)
     }
 
     /// Under this file's lock: read it, let `decide` choose, apply the choice, and say what happened to the file.
@@ -223,7 +238,7 @@ impl<S: VersionedState> VersionedFile<S> {
             None => Loaded::Absent,
             Some(dir) => match dir.reader() {
                 Ok(reader) => self.read_through(&reader),
-                Err(err) => Loaded::from_read(Err(err), |_| Some(UnreadableKind::Directory)),
+                Err(err) => self.loaded(Err(err), |_| Some(UnreadableKind::Directory)),
             },
         };
         let observed = Observed {

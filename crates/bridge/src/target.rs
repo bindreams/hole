@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use util::versioned_file::{Change, Loaded, Obsolete, Role, Schema, StoreError, VersionedFile, VersionedState};
 
 use crate::boot_session::ThisBoot;
-use crate::state_placement::TargetPlacement;
+use crate::state_placement::SecretStatePlacement;
 
 // Schema ==============================================================================================================
 
@@ -201,7 +201,7 @@ pub fn apply(
     f: impl FnOnce(Target) -> Target,
 ) -> Result<Target, StoreError> {
     target_file(state_dir)
-        .update(&TargetPlacement { owner }, |observed| {
+        .update(&SecretStatePlacement { owner }, |observed| {
             let current = target_of(&observed.loaded);
             let next = f(current.clone());
             let change = match (&next, &observed.loaded) {
@@ -382,7 +382,7 @@ pub(crate) fn apply_startup_preference(
     f: impl FnOnce(&mut StartupPreference),
 ) -> Result<(), StoreError> {
     startup_file(state_dir)
-        .update(&TargetPlacement { owner }, |observed| {
+        .update(&SecretStatePlacement { owner }, |observed| {
             let mut pref = preference_of(&observed.loaded);
             f(&mut pref);
             (Change::Store(StartupPreferenceFile::from(&pref)), ())

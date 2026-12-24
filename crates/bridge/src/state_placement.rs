@@ -9,11 +9,11 @@ use util::versioned_file::Placement;
 /// Where the state files are written: the directory is handed to `owner` at 0700 (unix) or given the state DACL
 /// (Windows, opened with the right to rewrite it), and each file is sealed through its own handle before the rename,
 /// because the directory may belong to the interactive user.
-pub(crate) struct TargetPlacement {
+pub(crate) struct SecretStatePlacement {
     pub(crate) owner: Option<(u32, u32)>,
 }
 
-impl Placement for TargetPlacement {
+impl Placement for SecretStatePlacement {
     fn owner(&self) -> Option<(u32, u32)> {
         self.owner
     }
