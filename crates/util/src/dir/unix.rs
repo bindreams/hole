@@ -566,17 +566,24 @@ fn remove_dir(parent: &File, name: &OsStr) -> io::Result<()> {
 }
 
 /// Whether a removal of the directory `name` in `parent` that `failed` is to be tried again: something was added to it
-/// or put in its place since it was emptied. If what is there now lists nothing, another pass has nothing to remove, and
-/// the failure stands. One that cannot be looked at is for the next pass to report.
+/// or put in its place since it was emptied, or it is gone. Otherwise another pass has nothing to remove and the failure
+/// stands, also when what is there cannot be looked at.
 fn may_go_next_time(parent: &File, name: &OsStr, failed: &io::Error) -> bool {
-    let lists_nothing = || {
-        let now = open_directory(parent, &cstr(name)?)?;
-        names(&now).map(|names| names.is_empty())
-    };
-    matches!(
+    if !matches!(
         failed.kind(),
         io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::NotADirectory
-    ) && !lists_nothing().unwrap_or(false)
+    ) {
+        return false;
+    }
+    let now = cstr(name).and_then(|name| names(&open_directory(parent, &name)?));
+    match now {
+        Ok(names) => !names.is_empty(),
+        // macOS answers `ELOOP` for a link, Linux `ENOTDIR`.
+        Err(e) => {
+            matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory)
+                || e.raw_os_error() == Some(libc::ELOOP)
+        }
+    }
 }
 
 /// `name` in `dir` and, if it is a directory, everything below it: [`empty`], then the directory itself.
