@@ -1,6 +1,6 @@
 use std::io;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -13,32 +13,16 @@ use windows::Win32::System::Threading::{
 };
 
 use super::{
-    end_listed, image_files, not_running_or_exiting, open, processes_running_image, service_unless_exited,
-    unless_exiting, EndFailure, EndProcessesError, EndReport, Found, LeftoverFailure, ProcessFailure, ServiceSid,
-    EXIT_LIMIT, HOLD_ACCESS, IMAGE_QUERY_ACCESS, SERVICE_NAME,
+    end_listed, image_files, not_running_or_exiting, open, service_unless_exited, unless_exiting, EndFailure,
+    EndProcessesError, EndReport, Found, LeftoverFailure, ProcessFailure, ServiceSid, EXIT_LIMIT, HOLD_ACCESS,
+    IMAGE_QUERY_ACCESS, SERVICE_NAME,
 };
-use crate::disable_record::{ProcessListEntry, Stamp};
+use crate::disable_record::ProcessListEntry;
 use crate::service_scm::call_error::{ScmCall, ScmCallError};
-use crate::test_support::dacl::{set_object_dacl, HELD_BUT_NOT_ASKED};
+use crate::test_support::dacl::{set_object_dacl, HELD_BUT_NOT_ASKED, NO_ACCESS};
+use crate::test_support::hole_processes::{hole_exe, listing_of, HOLE_PROCESSES};
 use crate::test_support::log_capture::VecWriter;
 use crate::test_support::reap_child::EchoChild;
-
-/// A copy of this test binary at `folder/hole.exe`, for echo children to run.
-pub(crate) fn hole_exe(folder: &Path) -> PathBuf {
-    std::fs::create_dir_all(folder).unwrap();
-    let image = folder.join("hole.exe");
-    std::fs::copy(std::env::current_exe().expect("current_exe"), &image).unwrap();
-    image
-}
-
-/// The system process list, without the processes of other tests and of the machine: only those in `pids`, in that
-/// order.
-pub(crate) fn listing_of(pids: &[u32]) -> io::Result<Vec<ProcessListEntry>> {
-    let mut listed = Stamp::listed_processes()?;
-    listed.retain(|process| pids.contains(&process.pid));
-    listed.sort_by_key(|process| pids.iter().position(|pid| *pid == process.pid));
-    Ok(listed)
-}
 
 /// A pass over `image` and its leftovers, of the processes `list` lists.
 fn pass(
@@ -609,14 +593,12 @@ fn a_process_that_was_given_a_listed_id_later_is_not_ended() {
 // A process's access list binds only a caller without privileges: an elevated runner's debug privilege opens the
 // process whatever the list says.
 
-/// No access for anyone but the owner's own `READ_CONTROL | WRITE_DAC`.
-const NO_ACCESS: &str = "D:";
 /// [`HELD_BUT_NOT_ASKED`] and `PROCESS_QUERY_INFORMATION`: everything but the right to end it.
 const ASKED_BUT_NOT_ENDED: &str = "D:(A;;0x101400;;;WD)";
 
 /// A process that cannot be opened, asked or ended is reported once the others are ended. One whose token cannot be read
 /// either is reported for the first refusal, and the second is in the log.
-#[skuld::test]
+#[skuld::test(labels = [HOLE_PROCESSES])]
 fn a_process_that_cannot_be_opened_asked_or_ended_is_reported_and_the_others_are_ended() {
     let dir = tempfile::tempdir().unwrap();
     let image = hole_exe(dir.path());
@@ -683,7 +665,7 @@ fn a_process_that_cannot_be_opened_asked_or_ended_is_reported_and_the_others_are
 
 /// A process that has exited cannot be opened, and is no failure: its id is no process's, or that of another process,
 /// which refuses the open.
-#[skuld::test]
+#[skuld::test(labels = [HOLE_PROCESSES])]
 fn a_listed_process_that_has_exited_is_no_failure() {
     let dir = tempfile::tempdir().unwrap();
     let image = hole_exe(dir.path());
@@ -794,139 +776,4 @@ fn a_leftover_that_cannot_be_opened_is_reported_and_the_image_s_processes_are_en
         }
         other => panic!("{other:?}"),
     }
-}
-
-// Listing without ending ----------------------------------------------------------------------------------------------
-
-/// The ids [`processes_running_image`] lists for `image` among the processes `pids`.
-fn listed_pids(image: &Path, service: &ServiceSid, pids: &[u32]) -> io::Result<Vec<u32>> {
-    let apps = processes_running_image(image, service, || listing_of(pids))?;
-    Ok(apps.iter().map(|process| process.id().pid()).collect())
-}
-
-/// `Everyone` stands for the service's SID.
-#[skuld::test]
-fn a_process_of_the_service_is_not_listed() {
-    let dir = tempfile::tempdir().unwrap();
-    let image = hole_exe(dir.path());
-    let mut running = EchoChild::spawn_from(&image);
-    let pids = [running.pid()];
-
-    let as_an_app = listed_pids(&image, &ServiceSid::of(SERVICE_NAME), &pids).expect("list");
-    let as_the_service = listed_pids(&image, &ServiceSid::everyone(), &pids).expect("list");
-
-    assert_eq!(as_an_app, pids, "precondition");
-    assert_eq!(as_the_service, [0u32; 0]);
-    assert!(running.release_and_wait().success(), "it was ended");
-}
-
-/// An in-place update renames the running file aside and puts the new one in its place.
-#[skuld::test]
-fn a_process_running_a_replaced_image_is_listed() {
-    let dir = tempfile::tempdir().unwrap();
-    let image = hole_exe(dir.path());
-    let mut old = EchoChild::spawn_from(&image);
-    std::fs::rename(&image, dir.path().join("hole.exe.old-0.0.1")).unwrap();
-    hole_exe(dir.path());
-
-    let got = listed_pids(&image, &ServiceSid::of(SERVICE_NAME), &[old.pid()]);
-
-    assert_eq!(got.expect("list"), [old.pid()]);
-    assert!(old.release_and_wait().success(), "it was ended");
-}
-
-/// An exiting process has not gone yet, and may no longer say which file it ran.
-#[skuld::test]
-fn an_exiting_namesake_is_listed() {
-    let dir = tempfile::tempdir().unwrap();
-    let image = hole_exe(dir.path());
-    let other = hole_exe(&dir.path().join("elsewhere"));
-    for runs in [&image, &other] {
-        let mut exiting = EchoChild::spawn_from(runs);
-        let hold = exiting.terminate_and_hold_exit();
-
-        let got = listed_pids(&image, &ServiceSid::of(SERVICE_NAME), &[exiting.pid()]);
-
-        assert!(!exiting.is_signalled(), "the child exited while held: {got:?}");
-        drop(hold);
-        assert_eq!(got.expect("list"), [exiting.pid()], "{}", runs.display());
-        exiting.release_and_wait();
-    }
-}
-
-#[skuld::test]
-fn a_running_process_that_refuses_to_be_asked_fails_the_listing() {
-    let dir = tempfile::tempdir().unwrap();
-    let image = hole_exe(dir.path());
-    let denied = io::Error::from_raw_os_error(5).to_string();
-    for dacl in [NO_ACCESS, HELD_BUT_NOT_ASKED] {
-        let mut answering = EchoChild::spawn_from(&image);
-        let mut refusing = EchoChild::spawn_from(&image);
-        set_object_dacl(&refusing, dacl);
-        let pid = refusing.pid();
-        let pids = [answering.pid(), pid];
-
-        let got =
-            util::dir::testing::as_unprivileged_thread(|| listed_pids(&image, &ServiceSid::of(SERVICE_NAME), &pids));
-
-        // The later child first: a child holds the control sockets of those spawned before it.
-        assert!(refusing.release_and_wait().success(), "it was ended: {got:?}");
-        assert!(answering.release_and_wait().success(), "it was ended: {got:?}");
-        let error = got
-            .expect_err("a process that could not be asked was left out")
-            .to_string();
-        assert!(
-            error.starts_with(&format!("process {pid} could not be asked which file it runs: "))
-                && error.ends_with(&denied),
-            "{dacl}: {error}"
-        );
-    }
-}
-
-#[skuld::test]
-fn a_leftover_that_cannot_be_opened_fails_the_listing() {
-    let dir = tempfile::tempdir().unwrap();
-    let image = hole_exe(dir.path());
-    let leftover = dir.path().join("hole.exe.old-0.0.1");
-    std::fs::write(&leftover, b"leftover").unwrap();
-    let _exclusive = util::dir::testing::held_without_sharing(&leftover);
-
-    let got = listed_pids(&image, &ServiceSid::of(SERVICE_NAME), &[]);
-
-    let error = got.expect_err("a leftover that could not be told was passed over");
-    assert!(error.to_string().contains("hole.exe.old-0.0.1"), "{error}");
-}
-
-#[skuld::test]
-fn a_list_that_cannot_be_read_fails_the_listing() {
-    let dir = tempfile::tempdir().unwrap();
-    let image = hole_exe(dir.path());
-
-    let got = processes_running_image(&image, &ServiceSid::of(SERVICE_NAME), || {
-        Err(io::Error::other("refused"))
-    });
-
-    assert_eq!(got.expect_err("no list was read").to_string(), "refused");
-}
-
-/// An update may put a new image in place, and an app may start from it, while the listing is under way.
-#[skuld::test]
-fn an_app_started_from_an_image_placed_during_the_listing_is_listed() {
-    let dir = tempfile::tempdir().unwrap();
-    let image = hole_exe(dir.path());
-    let mut old = EchoChild::spawn_from(&image);
-    let mut new = None;
-
-    let got = processes_running_image(&image, &ServiceSid::of(SERVICE_NAME), || {
-        std::fs::rename(&image, dir.path().join("hole.exe.old-0.0.1")).unwrap();
-        let started = new.insert(EchoChild::spawn_from(&hole_exe(dir.path())));
-        listing_of(&[old.pid(), started.pid()])
-    });
-
-    let mut new = new.expect("no list was read");
-    let pids: Vec<u32> = got.expect("list").iter().map(|process| process.id().pid()).collect();
-    assert_eq!(pids, [old.pid(), new.pid()]);
-    // The later child first: a child holds the control sockets of those spawned before it.
-    assert!(new.release_and_wait().success(), "it was ended");
-    assert!(old.release_and_wait().success(), "it was ended");
 }

@@ -58,6 +58,9 @@ pub(crate) fn printed_sddl(sddl: &str) -> String {
 /// which file it runs.
 pub(crate) const HELD_BUT_NOT_ASKED: &str = "D:(A;;0x101000;;;WD)";
 
+/// No access for anyone but the owner's own `READ_CONTROL | WRITE_DAC`.
+pub(crate) const NO_ACCESS: &str = "D:";
+
 /// Replaces the DACL of `object`, a handle with `WRITE_DAC`, with the one in `sddl`.
 pub(crate) fn set_object_dacl(object: &impl AsRawHandle, sddl: &str) {
     let wide = HSTRING::from(sddl);

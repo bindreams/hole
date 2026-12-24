@@ -1,32 +1,75 @@
-//! Which processes run Hole's app or a `hole` command, in any account.
+//! Hole's running processes.
 
 use std::io;
 
 /// Every process on the machine that runs Hole's app or a `hole` command, in any account, each held open. Never the
-/// calling process, and never the bridge service. An error if a process that may be one of them cannot be told.
+/// calling process. One whose exit has begun needs no telling to quit, and may be missing. An error if a process that may
+/// be one of them cannot be told, or cannot be opened.
 ///
-/// On macOS a program is Hole if it is signed as Hole, and any program can be: being on the list proves nothing about it,
-/// and earns it nothing but to be waited for. A process named `hole` with no valid signature is listed too, since it may
-/// be Hole. A development build on Apple silicon carries the linker's identity and is not listed; a bridge started by hand
-/// does not ask.
+/// Called by the bridge that runs as the service, and only while no update is under way: the update's own process is
+/// listed too, and may itself be waiting for the calling bridge to end.
+///
+/// Being on the list proves nothing about a program, and earns it nothing but to be waited for:
+///
+/// - On Windows these are the processes named `hole.exe`, so another product's program of that name is listed too.
+/// - On macOS these are the programs signed as Hole, and any program can be. A process named `hole` with no valid
+///   signature is listed too, since it may be Hole. A development build on Apple silicon carries the linker's identity
+///   and is not listed.
 pub fn running_apps() -> io::Result<Vec<cosca::Process>> {
     os::running_apps()
+}
+
+/// Why the apps could not be listed: a process that is one of them, or may be.
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[derive(Debug, thiserror::Error)]
+enum AppError {
+    #[error("whether process {pid} is a running Hole could not be told")]
+    Untold { pid: u32, source: io::Error },
+    #[error("process {pid} runs Hole but could not be opened")]
+    Unopened { pid: u32, source: io::Error },
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+impl From<AppError> for io::Error {
+    fn from(error: AppError) -> Self {
+        io::Error::other(error)
+    }
 }
 
 #[cfg(target_os = "windows")]
 mod os {
     use std::io;
 
-    use crate::disable_record::Stamp;
-    use crate::platform::os::{processes_running_image, ServiceSid, SERVICE_NAME};
+    use super::AppError;
+    use crate::disable_record::{ProcessListEntry, Stamp};
+    use crate::platform::os::LIVE_BINARY;
 
-    /// Hole is one binary, so these are the processes that run this process's own image.
     pub(super) fn running_apps() -> io::Result<Vec<cosca::Process>> {
-        processes_running_image(
-            &std::env::current_exe()?,
-            &ServiceSid::of(SERVICE_NAME),
-            Stamp::listed_processes,
-        )
+        apps_among(&Stamp::listed_processes()?)
+    }
+
+    /// The processes in `listed` that are named `hole.exe` and have not exited, without the calling one. A process keeps
+    /// the name it was started by, wherever an installer or an update moves its file. No file is opened: a person owns
+    /// their copy of the app and can put anything there.
+    pub(super) fn apps_among(listed: &[ProcessListEntry]) -> io::Result<Vec<cosca::Process>> {
+        let mut apps = Vec::new();
+        for process in listed {
+            let pid = process.pid;
+            if pid == std::process::id() || !process.name.eq_ignore_ascii_case(LIVE_BINARY) {
+                continue;
+            }
+            let opened = cosca::Process::open_pid(pid);
+            // Asked after the open, which keeps the id from being given to another process.
+            let running = process.stamp().is_running();
+            if !running.map_err(|source| AppError::Untold { pid, source })? {
+                continue;
+            }
+            apps.extend(opened.map_err(|error| AppError::Unopened {
+                pid,
+                source: io::Error::other(error),
+            })?);
+        }
+        Ok(apps)
     }
 }
 
@@ -39,93 +82,123 @@ mod os {
 
     use cosca::identity::{ProcessId, Resolved};
 
+    use super::AppError;
     use crate::cutover::app_dest::HOLE_BUNDLE_ID;
     use crate::platform::os::HELPER_PATH;
 
     /// The file name of the app and of a `hole` command.
     const HOLE_NAME: &[u8] = b"hole";
 
-    #[derive(Debug, thiserror::Error)]
-    #[error("whether process {pid} runs Hole could not be told")]
-    struct Untold {
-        pid: u32,
-        source: io::Error,
-    }
+    /// How many ids the first try to list the processes has room for.
+    const FIRST_LIST: usize = 1024;
 
-    fn untold(pid: u32, source: io::Error) -> io::Error {
-        io::Error::other(Untold { pid, source })
-    }
-
-    /// The processes the kernel says are signed as Hole, without the helper, which the service runs. The kernel answers
-    /// for a process of any account, wherever its file was moved to, and after the file was deleted. No file is opened:
-    /// a person owns their copy of the app and can put anything there.
+    /// The kernel is asked and no file is opened: a person owns their copy of the app and can put anything there. It
+    /// answers for any account, and after the file is moved or deleted.
     pub(super) fn running_apps() -> io::Result<Vec<cosca::Process>> {
         let mut apps = Vec::new();
-        for pid in listed_pids()? {
+        for pid in listed_pids(FIRST_LIST)? {
             // Asked about process 0, the kernel's own, `csops` answers for the caller.
             if pid == 0 || pid == std::process::id() {
                 continue;
             }
             // Read before the questions, and checked again by the open: a pid that changes hands in between is not opened.
             let id = ProcessId::of(pid);
-            if !is_app(signing_identity(pid), || start_name(pid)).map_err(|e| untold(pid, e))? {
+            let app = is_app(pid, signing_identity(pid), || start_name(pid));
+            if !app.map_err(|source| AppError::Untold { pid, source })? {
                 continue;
             }
             let id = match id {
                 Resolved::Found(id) => id,
                 // No process had the pid then, so this one started after the listing.
                 Resolved::Gone => continue,
-                Resolved::Unknown => return Err(untold(pid, io::Error::other("its identity could not be read"))),
+                Resolved::Unknown => {
+                    let source = io::Error::other("its identity could not be read");
+                    return Err(AppError::Unopened { pid, source }.into());
+                }
             };
-            apps.extend(cosca::Process::open(id).map_err(|e| untold(pid, io::Error::other(e)))?);
+            apps.extend(cosca::Process::open(id).map_err(|error| AppError::Unopened {
+                pid,
+                source: io::Error::other(error),
+            })?);
         }
         Ok(apps)
     }
 
-    /// Whether a process is Hole's app or a `hole` command, by the answers of [`signing_identity`] and [`start_name`]. One
-    /// named `hole` with no valid signature counts as one. An error only if it may be one and that cannot be told.
+    /// Whether process `pid` is Hole's app or a `hole` command, by the answers of [`signing_identity`] and
+    /// [`start_name`]. An error only if it may be one and that cannot be told.
     pub(super) fn is_app(
+        pid: u32,
         identity: io::Result<Vec<u8>>,
         name: impl FnOnce() -> io::Result<Vec<u8>>,
     ) -> io::Result<bool> {
-        let unread = match identity {
+        match &identity {
             Ok(identity) if identity != HOLE_BUNDLE_ID.as_bytes() => return Ok(false),
-            Ok(_) => {
-                return match name() {
-                    Ok(name) => Ok(Some(OsStr::from_bytes(&name)) != Path::new(HELPER_PATH).file_name()),
-                    Err(error) if error.raw_os_error() == Some(libc::ESRCH) => Ok(false),
-                    Err(error) => Err(error),
-                };
-            }
+            // It has exited.
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => return Ok(false),
+            // An identity longer than the buffer, so not Hole's.
+            Err(error) if error.raw_os_error() == Some(libc::ERANGE) => return Ok(false),
+            _ => {}
+        }
+        let name = match name() {
+            Ok(name) => name,
+            Err(error) if error.raw_os_error() == Some(libc::ESRCH) => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let unread = match identity {
+            Ok(_) => return Ok(Some(OsStr::from_bytes(&name)) != Path::new(HELPER_PATH).file_name()),
             Err(error) => error,
         };
         match unread.raw_os_error() {
-            // It has exited.
-            Some(libc::ESRCH) => Ok(false),
-            // An identity longer than the buffer, so not Hole's.
-            Some(libc::ERANGE) => Ok(false),
             // It has no valid signature: its file was written over, or its volume is gone. Only the name is left to go by.
-            Some(libc::ENOENT | libc::EINVAL) => Ok(name().is_ok_and(|name| name == HOLE_NAME)),
-            _ if name().is_ok_and(|name| name == HOLE_NAME) => Err(unread),
-            _ => Ok(false),
+            Some(libc::ENOENT | libc::EINVAL) => Ok(name == HOLE_NAME),
+            _ if name == HOLE_NAME => Err(unread),
+            _ => {
+                tracing::debug!(
+                    pid,
+                    error = &unread as &dyn std::error::Error,
+                    "the signature of a process not named as Hole could not be read"
+                );
+                Ok(false)
+            }
         }
     }
 
-    /// The id of every process on the machine.
-    fn listed_pids() -> io::Result<Vec<u32>> {
-        let mut pids: Vec<libc::pid_t> = vec![0; 1024];
-        loop {
-            let bytes = size_of_val(pids.as_slice()) as c_int;
+    /// The id of every process on the machine whose exit had not begun, and of some whose exit had. `room` is how many
+    /// ids the first try has room for.
+    pub(super) fn listed_pids(room: usize) -> io::Result<Vec<u32>> {
+        let pids = pids_listed_by(room, |pids| {
+            let bytes = c_int::try_from(size_of_val(pids)).map_err(io::Error::other)?;
             // SAFETY: `pids` is writable for the `bytes` passed.
             let count = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), bytes) };
-            let Ok(count @ 1..) = usize::try_from(count) else {
-                return Err(io::Error::last_os_error());
-            };
-            // A full buffer may have been too small for the list.
-            if count < pids.len() {
-                return Ok(pids[..count].iter().map(|pid| pid.unsigned_abs()).collect());
+            match usize::try_from(count) {
+                Ok(count @ 1..) => Ok(count),
+                _ => Err(io::Error::last_os_error()),
             }
-            pids.resize(pids.len() * 2, 0);
+        })?;
+        Ok(pids.into_iter().map(libc::pid_t::unsigned_abs).collect())
+    }
+
+    /// The ids `list` writes, taken again until process 0 is among them, with more room each time they fill it all.
+    /// `list` returns how many it wrote.
+    ///
+    /// The kernel does not say when it cuts its answer short: for want of room, or because many processes started during
+    /// the call. It lists the processes whose exit has not begun first, newest first. Its own, process 0, is the last of
+    /// them, so an answer that has it has them all. That order is not documented; a test in `cosca` pins it.
+    pub(super) fn pids_listed_by(
+        room: usize,
+        mut list: impl FnMut(&mut [libc::pid_t]) -> io::Result<usize>,
+    ) -> io::Result<Vec<libc::pid_t>> {
+        debug_assert!(room > 0, "a list with no room never grows");
+        let mut pids = vec![0; room];
+        loop {
+            let count = list(&mut pids)?;
+            if pids[..count].contains(&0) {
+                pids.truncate(count);
+                return Ok(pids);
+            }
+            if count == pids.len() {
+                pids.resize(count * 2, 0);
+            }
         }
     }
 

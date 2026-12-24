@@ -13,8 +13,6 @@
 //! pass registered the service with its SID, so the token alone identifies it. An exiting process keeps its token (measured
 //! on Windows 11 26100).
 //!
-//! [`processes_running_image`] lists the same processes and ends none: an Exit waits for them.
-//!
 //! [`old_name`]: crate::cutover::os::windows::old_name
 
 use std::io;
@@ -126,56 +124,6 @@ pub fn end_processes_running(image: &Path, limit: Duration) -> Result<EndReport,
     end_listed(&files, &service, failures, limit, Stamp::listed_processes)
 }
 
-/// Opens each process `list` names `hole.exe` that runs `image`, or an image an update renamed aside from it. An exiting
-/// namesake is among them: it has not gone, and may no longer say which file it ran. A leftover, or a process still there,
-/// that cannot be told fails the whole listing.
-///
-/// Called by the bridge that runs as the service. Leaves out the calling process and every process whose token has the
-/// service's SID. An update's child whose token has no SID is listed until it exits, and it may itself be waiting for the
-/// calling bridge to end. So a caller that waits for the listed processes does it only while no update is under way.
-pub fn processes_running_image(
-    image: &Path,
-    service: &ServiceSid,
-    list: impl FnOnce() -> io::Result<Vec<ProcessListEntry>>,
-) -> io::Result<Vec<cosca::Process>> {
-    // Before the files are opened: whatever image a listed process runs is then in place already, or renamed aside.
-    let listed = list()?;
-    let (files, failures) = image_files(image)?;
-    if let Some(failure) = failures.into_iter().next() {
-        return Err(io::Error::other(failure));
-    }
-    let mut running = Vec::new();
-    for stamp in namesakes(&listed, &[Stamp::current()]) {
-        let looked = look(stamp, &files, service).map_err(|failure| {
-            io::Error::other(EndFailure::Process {
-                pid: stamp.pid,
-                failure,
-            })
-        })?;
-        let handle = match looked {
-            Looked::Settled(Found::NotRunning) => continue,
-            Looked::Settled(Found::Service) => continue,
-            Looked::Settled(Found::Exiting { process, .. }) => process,
-            Looked::RunsImage(process) => process,
-        };
-        // `handle` keeps the id from being given to another process while it is opened again.
-        running.extend(cosca::Process::open_pid(stamp.pid).map_err(io::Error::other)?);
-        drop(handle);
-    }
-    Ok(running)
-}
-
-/// The processes in `listed` whose name starts with `hole.exe`, other than those in `seen`.
-fn namesakes(listed: &[ProcessListEntry], seen: &[Stamp]) -> Vec<Stamp> {
-    let name: Vec<u16> = LIVE_BINARY.encode_utf16().collect();
-    listed
-        .iter()
-        .filter(|process| starts_with(&process.name, &name))
-        .map(ProcessListEntry::stamp)
-        .filter(|stamp| !seen.contains(stamp))
-        .collect()
-}
-
 /// `image` and its leftovers, opened through one handle on their folder, with each failure to tell or
 /// open a leftover.
 fn image_files(image: &Path) -> io::Result<(Vec<OwnedHandle>, Vec<EndFailure>)> {
@@ -209,6 +157,7 @@ fn end_listed(
     mut list: impl FnMut() -> io::Result<Vec<ProcessListEntry>>,
 ) -> Result<EndReport, EndProcessesError> {
     let deadline = Instant::now() + limit;
+    let name: Vec<u16> = LIVE_BINARY.encode_utf16().collect();
     let mut seen = vec![Stamp::current()];
     let mut report = EndReport::default();
     let mut expired = false;
@@ -221,7 +170,12 @@ fn end_listed(
                 break;
             }
         };
-        let new = namesakes(&listed, &seen);
+        let new: Vec<Stamp> = listed
+            .iter()
+            .filter(|process| starts_with(&process.name, &name))
+            .map(ProcessListEntry::stamp)
+            .filter(|stamp| !seen.contains(stamp))
+            .collect();
         if new.is_empty() {
             break;
         }
@@ -288,14 +242,6 @@ enum Found {
     Exiting { process: OwnedHandle, ran_image: bool },
 }
 
-/// What [`look`] found a listed process to be.
-enum Looked {
-    /// There is nothing to do to it.
-    Settled(Found),
-    /// It runs one of the files, is not the service's, and was not found to be exiting.
-    RunsImage(OwnedHandle),
-}
-
 /// Ends the process `stamp` if it runs one of `files` and is not `service`'s. With `only_report`, that is a failure
 /// instead, unless its exit has begun, and nothing is ended.
 fn end_if_running(
@@ -304,31 +250,12 @@ fn end_if_running(
     service: &ServiceSid,
     only_report: bool,
 ) -> Result<Found, ProcessFailure> {
-    let process = match look(stamp, files, service)? {
-        Looked::Settled(found) => return Ok(found),
-        Looked::RunsImage(process) => process,
-    };
-    if only_report {
-        return unless_exiting(stamp.pid, process, true, ProcessFailure::FirstListedAfterLimit);
-    }
-    match end_process(stamp.pid).map_err(ScmCallError::into_io_unlogged) {
-        Ok(()) => Ok(Found::Exiting {
-            process,
-            ran_image: true,
-        }),
-        // A process that is already exiting refuses to be ended.
-        Err(error) => unless_exiting(stamp.pid, process, true, ProcessFailure::End(error)),
-    }
-}
-
-/// What the process `stamp` is: whether it runs one of `files`, and whether it is `service`'s. Ends nothing.
-fn look(stamp: Stamp, files: &[OwnedHandle], service: &ServiceSid) -> Result<Looked, ProcessFailure> {
     let process = match open(stamp.pid, HOLD_ACCESS) {
         Ok(process) => process,
         Err(error) => {
             return match stamp.is_running() {
                 // It has exited, so there is nothing to ask.
-                Ok(false) => Ok(Looked::Settled(Found::NotRunning)),
+                Ok(false) => Ok(Found::NotRunning),
                 Ok(true) => Err(ProcessFailure::Ask(error)),
                 Err(unread) => {
                     tracing::info!(
@@ -345,10 +272,10 @@ fn look(stamp: Stamp, files: &[OwnedHandle], service: &ServiceSid) -> Result<Loo
     let created = unsafe { creation_time_of(HANDLE(process.as_raw_handle())) }.map_err(ProcessFailure::AskStart)?;
     if created != stamp.created {
         // The listed process has exited, and its id is another's now.
-        return Ok(Looked::Settled(Found::NotRunning));
+        return Ok(Found::NotRunning);
     }
     let unread_token = match service.is_in_token_of(&process) {
-        Ok(true) => return Ok(Looked::Settled(service_unless_exited(stamp.pid, &process))),
+        Ok(true) => return Ok(service_unless_exited(stamp.pid, &process)),
         Ok(false) => None,
         Err(error) => Some(error),
     };
@@ -356,11 +283,11 @@ fn look(stamp: Stamp, files: &[OwnedHandle], service: &ServiceSid) -> Result<Loo
     match runs_any(stamp.pid, files) {
         Ok(true) => {}
         // An exiting process runs no file any more, so it may have run one of these.
-        Ok(false) => return not_running_or_exiting(stamp.pid, process, unread_token).map(Looked::Settled),
+        Ok(false) => return not_running_or_exiting(stamp.pid, process, unread_token),
         Err(error) => {
             // The failure does not carry this one.
             log_unread_token(stamp.pid, unread_token);
-            return unless_exiting(stamp.pid, process, false, ProcessFailure::Ask(error)).map(Looked::Settled);
+            return unless_exiting(stamp.pid, process, false, ProcessFailure::Ask(error));
         }
     }
     // It may be the service's.
@@ -369,9 +296,19 @@ fn look(stamp: Stamp, files: &[OwnedHandle], service: &ServiceSid) -> Result<Loo
         let exiting = unless_exiting(stamp.pid, process, true, failure)?;
         // No failure carries it.
         log_unread_token(stamp.pid, unread_token);
-        return Ok(Looked::Settled(exiting));
+        return Ok(exiting);
     }
-    Ok(Looked::RunsImage(process))
+    if only_report {
+        return unless_exiting(stamp.pid, process, true, ProcessFailure::FirstListedAfterLimit);
+    }
+    match end_process(stamp.pid).map_err(ScmCallError::into_io_unlogged) {
+        Ok(()) => Ok(Found::Exiting {
+            process,
+            ran_image: true,
+        }),
+        // A process that is already exiting refuses to be ended.
+        Err(error) => unless_exiting(stamp.pid, process, true, ProcessFailure::End(error)),
+    }
 }
 
 /// What `process`, whose id is `pid` and whose token is the service's, is: a process that has exited keeps its token. One
@@ -536,4 +473,4 @@ fn query_failed(status: NTSTATUS) -> io::Error {
 
 #[cfg(test)]
 #[path = "image_processes_tests.rs"]
-pub(crate) mod image_processes_tests;
+mod image_processes_tests;

@@ -2095,6 +2095,18 @@ const BY_NAME_ALLOWED: &[(&str, &str, usize, &str)] = &[
         "test support: removes the socket of a process the test started",
     ),
     (
+        "crates/bridge/src/test_support/hole_processes.rs",
+        "std::fs::copy",
+        1,
+        "test support: a copy of the test binary as `hole.exe`, in the test's own folder",
+    ),
+    (
+        "crates/bridge/src/test_support/hole_processes.rs",
+        "std::fs::create_dir_all",
+        1,
+        "test support: a copy of the test binary as `hole.exe`, in the test's own folder",
+    ),
+    (
         "crates/bridge/src/test_support/plugin_install.rs",
         "std::fs::copy",
         1,

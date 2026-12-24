@@ -9,8 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
-/// Hole's bundle identifier, which a released Hole is also signed as. The swap target must already carry it to be
-/// trusted.
+/// Hole's bundle identifier, which a released Hole is also signed as.
 pub(crate) const HOLE_BUNDLE_ID: &str = "com.hole.app";
 
 /// Randomized App Translocation root: a quarantined/relocated copy runs from

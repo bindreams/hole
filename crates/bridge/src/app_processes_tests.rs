@@ -1,25 +1,26 @@
-//! Real processes running real programs, installed (on Windows) or signed (on macOS) as Hole is.
+//! Real processes running real programs, named (on Windows) or signed (on macOS) as Hole is.
 
 #![allow(clippy::disallowed_methods)] // attended test: spawns a copy of this binary
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 #[cfg(target_os = "macos")]
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 
 use cosca::identity::{Liveness, ProcessId};
 
+#[cfg(target_os = "windows")]
+use crate::test_support::dacl::{set_object_dacl, NO_ACCESS};
+use crate::test_support::hole_processes::HOLE_PROCESSES;
+#[cfg(target_os = "windows")]
+use crate::test_support::hole_processes::{hole_exe, listing_of};
 use crate::test_support::reap_child::EchoChild;
-
-/// Serializes the tests that run a program from Hole's install or one that looks like it: on macOS every listing sees
-/// them all.
-#[skuld::label]
-const HOLE_PROCESSES: skuld::Label;
 
 /// A copy of this test binary installed under `folder` as Hole's executable.
 #[cfg(target_os = "windows")]
 fn install(folder: &Path) -> PathBuf {
-    crate::platform::os::hole_exe(folder)
+    hole_exe(folder)
 }
 
 #[cfg(target_os = "macos")]
@@ -69,14 +70,18 @@ fn run(tool: &str, options: &[&str], paths: &[&Path]) {
     );
 }
 
-/// Programs under `folder` that a person could take for the Hole installed at `image`, and that are not.
+/// Programs under `folder` that are not Hole and that a person could take for it.
 #[cfg(target_os = "windows")]
-fn lookalikes(folder: &Path, _image: &Path) -> Vec<PathBuf> {
-    vec![crate::platform::os::hole_exe(&folder.join("elsewhere"))]
+fn lookalikes(folder: &Path) -> Vec<PathBuf> {
+    let programs = ["hole-setup.exe", "hole.exe.exe", "other.exe"].map(|name| folder.join(name));
+    for program in &programs {
+        std::fs::copy(std::env::current_exe().expect("current_exe"), program).expect("copy the program");
+    }
+    programs.to_vec()
 }
 
 #[cfg(target_os = "macos")]
-fn lookalikes(folder: &Path, _image: &Path) -> Vec<PathBuf> {
+fn lookalikes(folder: &Path) -> Vec<PathBuf> {
     vec![
         signed_copy(
             &this_binary(),
@@ -88,16 +93,15 @@ fn lookalikes(folder: &Path, _image: &Path) -> Vec<PathBuf> {
     ]
 }
 
-/// The apps listed for the Hole installed at `image`. On Windows the listing reads only the processes `pids`: the
-/// machine may run a Hole of its own, which an unelevated test cannot ask.
+/// The running apps. On Windows only the processes `pids` are looked at: the machine may run a Hole of its own, which an
+/// unelevated test cannot open.
 #[cfg(target_os = "windows")]
-fn listed(image: &Path, pids: &[u32]) -> io::Result<Vec<cosca::Process>> {
-    use crate::platform::os::{listing_of, processes_running_image, ServiceSid, SERVICE_NAME};
-    processes_running_image(image, &ServiceSid::of(SERVICE_NAME), || listing_of(pids))
+fn listed(pids: &[u32]) -> io::Result<Vec<cosca::Process>> {
+    super::os::apps_among(&listing_of(pids)?)
 }
 
 #[cfg(target_os = "macos")]
-fn listed(_image: &Path, _pids: &[u32]) -> io::Result<Vec<cosca::Process>> {
+fn listed(_pids: &[u32]) -> io::Result<Vec<cosca::Process>> {
     super::running_apps()
 }
 
@@ -112,7 +116,7 @@ fn a_running_app_is_listed_until_it_exits() {
     let mut app = EchoChild::spawn_from(&image);
     let id = app.identity();
 
-    let found = listed(&image, &[app.pid()])
+    let found = listed(&[app.pid()])
         .expect("list the running apps")
         .into_iter()
         .find(|process| process.id() == id)
@@ -122,22 +126,22 @@ fn a_running_app_is_listed_until_it_exits() {
     assert!(app.release_and_wait().success(), "the listing ended the app");
     found.wait().expect("wait on the listed process");
     assert_eq!(found.is_alive(), Liveness::Dead);
-    let after = listed(&image, &[app.pid()]).expect("list the running apps");
+    let after = listed(&[app.pid()]).expect("list the running apps");
     assert!(!ids(&after).contains(&id), "an exited app is listed");
 }
 
 #[skuld::test(labels = [HOLE_PROCESSES], serial = HOLE_PROCESSES)]
-fn another_program_of_the_same_name_is_not_listed() {
+fn a_program_that_is_not_hole_is_not_listed() {
     let dir = tempfile::tempdir().unwrap();
     let image = install(dir.path());
     let mut app = EchoChild::spawn_from(&image);
-    let lookalikes = lookalikes(dir.path(), &image);
+    let lookalikes = lookalikes(dir.path());
     let mut others: Vec<EchoChild> = lookalikes.iter().map(|path| EchoChild::spawn_from(path)).collect();
     let pids: Vec<u32> = std::iter::once(app.pid())
         .chain(others.iter().map(EchoChild::pid))
         .collect();
 
-    let listed = ids(&listed(&image, &pids).expect("list the running apps"));
+    let listed = ids(&listed(&pids).expect("list the running apps"));
 
     assert!(listed.contains(&app.identity()), "precondition: Hole's own is listed");
     for (other, path) in others.iter().zip(&lookalikes) {
@@ -150,35 +154,10 @@ fn another_program_of_the_same_name_is_not_listed() {
     assert!(app.release_and_wait().success());
 }
 
-/// The list names this process `hole.exe` and it runs the image, so only its being the caller keeps it out.
-#[cfg(target_os = "windows")]
-#[skuld::test]
-fn the_calling_process_is_not_listed() {
-    use crate::disable_record::{ProcessListEntry, Stamp};
-    use crate::platform::os::{listing_of, processes_running_image, ServiceSid, SERVICE_NAME};
-
-    let image = std::env::current_exe().expect("current_exe");
-    let mut other = EchoChild::spawn();
-    let other_stamp = listing_of(&[other.pid()]).expect("list")[0].stamp();
-    let list = [Stamp::current(), other_stamp].map(|stamp| ProcessListEntry {
-        pid: stamp.pid,
-        created: stamp.created,
-        name: "hole.exe".into(),
-    });
-
-    let service = ServiceSid::of(SERVICE_NAME);
-    let apps = processes_running_image(&image, &service, || Ok(list.to_vec())).expect("list the running apps");
-
-    assert_eq!(ids(&apps), [other.identity()]);
-    assert!(other.release_and_wait().success());
-}
-
-#[cfg(target_os = "macos")]
 const REPORT_ENV: &str = "HOLE_BRIDGE_APP_LIST_TEST_REPORT";
 
 /// Child-side entry, dispatched from `lib.rs`'s test `main`: writes this process's id and the ids of the apps
 /// [`super::running_apps`] lists for it to the file [`REPORT_ENV`] names.
-#[cfg(target_os = "macos")]
 pub(crate) fn maybe_run() {
     let Ok(report) = std::env::var(REPORT_ENV) else { return };
     let apps = super::running_apps().expect("list the running apps");
@@ -190,7 +169,8 @@ pub(crate) fn maybe_run() {
     std::process::exit(0);
 }
 
-#[cfg(target_os = "macos")]
+/// Lists the machine's own processes, so on Windows it fails on a machine whose installed Hole runs, unless it may open
+/// the service's process.
 #[skuld::test(labels = [HOLE_PROCESSES], serial = HOLE_PROCESSES)]
 fn the_calling_process_is_not_listed() {
     let dir = tempfile::tempdir().unwrap();
@@ -214,6 +194,124 @@ fn the_calling_process_is_not_listed() {
     assert!(!apps.contains(caller), "the calling process is listed");
     assert!(!apps.contains(&0), "the kernel is listed");
     assert!(other.release_and_wait().success());
+}
+
+/// An update renames the running file aside, and Windows Installer moves it to a folder of its own.
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn an_app_whose_file_was_moved_away_is_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = install(dir.path());
+    let mut app = EchoChild::spawn_from(&image);
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    std::fs::rename(&image, elsewhere.join("moved.tmp")).expect("move the running app's file");
+
+    let apps = listed(&[app.pid()]).expect("list the running apps");
+
+    assert_eq!(ids(&apps), [app.identity()]);
+    assert!(app.release_and_wait().success());
+}
+
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn an_app_started_by_its_name_in_other_letters_is_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = EchoChild::spawn_from(&install(dir.path()));
+    let mut list = listing_of(&[app.pid()]).expect("list the processes");
+    list[0].name = "Hole.EXE".into();
+
+    let apps = super::os::apps_among(&list).expect("list the running apps");
+
+    assert_eq!(ids(&apps), [app.identity()]);
+    assert!(app.release_and_wait().success());
+}
+
+/// It has not gone yet, and it still keeps its file in use.
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn an_app_that_has_not_finished_exiting_is_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = EchoChild::spawn_from(&install(dir.path()));
+    let hold = app.terminate_and_hold_exit();
+
+    let apps = listed(&[app.pid()]);
+
+    assert!(!app.is_signalled(), "the app exited while held");
+    drop(hold);
+    app.release_and_wait();
+    let pids: Vec<u32> = apps
+        .expect("list the running apps")
+        .iter()
+        .map(|app| app.id().pid())
+        .collect();
+    assert_eq!(pids, [app.pid()]);
+}
+
+/// `EchoChild` holds a handle to the process, so it can still be opened by its id.
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn an_app_that_exits_after_the_processes_were_listed_is_left_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = EchoChild::spawn_from(&install(dir.path()));
+    let list = listing_of(&[app.pid()]).expect("list the processes");
+    assert_eq!(list.len(), 1, "precondition: the running app is in the process list");
+    assert!(app.release_and_wait().success());
+
+    let apps = super::os::apps_among(&list).expect("list the running apps");
+
+    assert_eq!(ids(&apps), []);
+}
+
+/// The system gives the id of a process that has exited to another one, which may refuse to be opened.
+#[cfg(target_os = "windows")]
+#[skuld::test(labels = [HOLE_PROCESSES])]
+fn a_process_that_was_given_a_listed_id_later_is_not_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = install(dir.path());
+    let mut open = EchoChild::spawn_from(&image);
+    let mut refusing = EchoChild::spawn_from(&image);
+    set_object_dacl(&refusing, NO_ACCESS);
+    let mut list = listing_of(&[open.pid(), refusing.pid()]).expect("list the processes");
+    assert_eq!(list.len(), 2, "precondition: both are in the process list");
+    for process in &mut list {
+        process.created -= 1;
+    }
+
+    let apps = util::dir::testing::as_unprivileged_thread(|| {
+        assert!(
+            cosca::Process::open_pid(refusing.pid()).is_err(),
+            "precondition: it refuses to be opened"
+        );
+        super::os::apps_among(&list)
+    });
+
+    assert_eq!(ids(&apps.expect("list the running apps")), []);
+    // The later child first: a child holds the control sockets of those spawned before it.
+    assert!(refusing.release_and_wait().success());
+    assert!(open.release_and_wait().success());
+}
+
+#[cfg(target_os = "windows")]
+#[skuld::test(labels = [HOLE_PROCESSES])]
+fn a_running_app_that_cannot_be_opened_fails_the_listing() {
+    let dir = tempfile::tempdir().unwrap();
+    let image = install(dir.path());
+    let mut open = EchoChild::spawn_from(&image);
+    let mut refusing = EchoChild::spawn_from(&image);
+    set_object_dacl(&refusing, NO_ACCESS);
+    let pids = [open.pid(), refusing.pid()];
+
+    let got = util::dir::testing::as_unprivileged_thread(|| listed(&pids));
+
+    // The later child first: a child holds the control sockets of those spawned before it.
+    assert!(refusing.release_and_wait().success());
+    assert!(open.release_and_wait().success());
+    let error = got.expect_err("an app that could not be opened was left out");
+    assert_eq!(
+        error.to_string(),
+        format!("process {} runs Hole but could not be opened", pids[1])
+    );
 }
 
 #[cfg(target_os = "macos")]
@@ -281,32 +379,92 @@ fn end(child: &mut Child) {
 #[cfg(target_os = "macos")]
 #[skuld::test]
 fn a_process_is_told_by_its_signature_and_the_name_it_was_started_by() {
-    type Answer = Result<&'static str, i32>;
-    let raw = |answer: Answer| match answer {
-        Ok(text) => Ok(text.as_bytes().to_vec()),
-        Err(code) => Err(io::Error::from_raw_os_error(code)),
-    };
-    let rows: [(Answer, Answer, Result<bool, i32>); 14] = [
+    use io::ErrorKind::{InvalidData, PermissionDenied};
+    type Answer = io::Result<&'static str>;
+    let code = |code| Err(io::Error::from_raw_os_error(code));
+    // An answer of the kernel's that could not be parsed.
+    let unparsed = || Err(InvalidData.into());
+    let rows: [(Answer, Answer, Result<bool, io::ErrorKind>); 20] = [
         (Ok("com.hole.app"), Ok("hole"), Ok(true)),
         (Ok("com.hole.app"), Ok("renamed"), Ok(true)),
         (Ok("com.hole.app"), Ok("com.hole.bridge"), Ok(false)),
-        (Ok("com.hole.app"), Err(libc::ESRCH), Ok(false)),
-        (Ok("com.hole.app"), Err(libc::EPERM), Err(libc::EPERM)),
+        (Ok("com.hole.app"), code(libc::ESRCH), Ok(false)),
+        (Ok("com.hole.app"), code(libc::EPERM), Err(PermissionDenied)),
         (Ok("com.example.other"), Ok("hole"), Ok(false)),
-        (Err(libc::ESRCH), Ok("hole"), Ok(false)),
-        (Err(libc::ERANGE), Ok("hole"), Ok(false)),
+        (code(libc::ESRCH), Ok("hole"), Ok(false)),
+        (code(libc::ERANGE), Ok("hole"), Ok(false)),
         // No signature that is valid: macOS 27.2 answers ENOENT, and XNU's published source also EINVAL.
-        (Err(libc::ENOENT), Ok("hole"), Ok(true)),
-        (Err(libc::EINVAL), Ok("hole"), Ok(true)),
-        (Err(libc::ENOENT), Ok("program"), Ok(false)),
-        (Err(libc::EINVAL), Ok("program"), Ok(false)),
-        (Err(libc::ENOENT), Err(libc::EPERM), Ok(false)),
+        (code(libc::ENOENT), Ok("hole"), Ok(true)),
+        (code(libc::EINVAL), Ok("hole"), Ok(true)),
+        (code(libc::ENOENT), Ok("program"), Ok(false)),
+        (code(libc::EINVAL), Ok("program"), Ok(false)),
+        (code(libc::ENOENT), code(libc::ESRCH), Ok(false)),
+        (code(libc::ENOENT), code(libc::EPERM), Err(PermissionDenied)),
         // Any other failure says nothing of the signature.
-        (Err(libc::EPERM), Ok("hole"), Err(libc::EPERM)),
+        (code(libc::EPERM), Ok("hole"), Err(PermissionDenied)),
+        (code(libc::EPERM), Ok("program"), Ok(false)),
+        (code(libc::EPERM), code(libc::ESRCH), Ok(false)),
+        (code(libc::EPERM), code(libc::EPERM), Err(PermissionDenied)),
+        (unparsed(), Ok("hole"), Err(InvalidData)),
+        (unparsed(), Ok("program"), Ok(false)),
     ];
+    let raw = |answer: Answer| answer.map(|text| text.as_bytes().to_vec());
     for (identity, name, expected) in rows {
-        let got = super::os::is_app(raw(identity), || raw(name));
-        let got = got.map_err(|error| error.raw_os_error().expect("an OS error"));
-        assert_eq!(got, expected, "signed as {identity:?}, started as {name:?}");
+        let row = format!("signed as {identity:?}, started as {name:?}");
+        let got = super::os::is_app(1, raw(identity), || raw(name));
+        assert_eq!(got.map_err(|error| error.kind()), expected, "{row}");
     }
+}
+
+/// The listing goes on without it, so the log is the only trace.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn a_signature_that_cannot_be_read_is_logged_for_a_process_of_another_name() {
+    let log = crate::test_support::log_capture::VecWriter::new();
+    let guard = garter::tracing_test::set_default_in_current_thread(
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(log.clone())
+            .with_ansi(false)
+            .finish(),
+    );
+    let denied = io::Error::from_raw_os_error(libc::EPERM);
+    let text = denied.to_string();
+
+    let got = super::os::is_app(4321, Err(denied), || Ok(b"program".to_vec()));
+
+    drop(guard);
+    assert!(!got.expect("a process of another name failed the listing"));
+    let log = log.snapshot_string();
+    assert_eq!(log.lines().count(), 1, "{log}");
+    for part in ["DEBUG", "pid=4321", &text] {
+        assert!(log.contains(part), "no {part:?} in: {log}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn a_process_list_that_outgrows_its_first_room_has_every_process() {
+    let mut child = EchoChild::spawn();
+
+    let pids = super::os::listed_pids(1).expect("list the processes");
+
+    assert!(pids.contains(&std::process::id()), "this process is not listed");
+    assert!(pids.contains(&child.pid()), "its child is not listed");
+    assert!(child.release_and_wait().success());
+}
+
+/// The kernel cuts its answer short when many processes start during the call, and says nothing.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn a_process_list_that_was_cut_short_is_taken_again() {
+    let mut answers = [&[30, 20][..], &[31, 30, 20, 1, 0]].into_iter();
+
+    let pids = super::os::pids_listed_by(8, |pids| {
+        let answer = answers.next().expect("a list taken after a whole one");
+        pids[..answer.len()].copy_from_slice(answer);
+        Ok(answer.len())
+    });
+
+    assert_eq!(pids.expect("list the processes"), [31, 30, 20, 1, 0]);
 }
