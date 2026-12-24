@@ -853,15 +853,14 @@ fn a_file_of_another_account_at_a_new_files_name_takes_the_name() {
 #[cfg(windows)]
 #[skuld::test]
 fn the_persons_own_files_in_a_folder_of_administrators_are_read() {
-    use util::dir::testing::{give_to_this_account, is_the_systems};
+    use util::dir::testing::{give_to_administrators, give_to_this_account, is_the_systems};
     let root = dir();
     let folder = root.path().join("hole");
     std::fs::create_dir(&folder).expect("the folder");
-    assert_eq!(
-        is_the_systems(&folder),
-        stepstool::is_elevated().expect("this token's elevation"),
-        "an elevated process's folder is Administrators'"
-    );
+    if stepstool::is_elevated().expect("this token's elevation") {
+        give_to_administrators(&folder);
+        assert!(is_the_systems(&folder));
+    }
     std::fs::write(folder.join("second.json"), EDITED).expect("the old file");
     give_to_this_account(&folder.join("second.json"));
     let migrate_it = || {

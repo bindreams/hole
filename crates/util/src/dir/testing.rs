@@ -26,6 +26,13 @@ pub fn give_to_this_account(path: &Path) {
     platform::give_to_this_account(path);
 }
 
+/// Gives `path` to the Administrators group. The process must be elevated: a token may only name an owner it holds. An
+/// elevated process's files are not always that group's by themselves: on GitHub's Windows runners they are the user's.
+#[cfg(windows)]
+pub fn give_to_administrators(path: &Path) {
+    platform::give_to_administrators(path);
+}
+
 /// Whether `path` belongs to the system (unix: root; Windows: SYSTEM, Administrators or TrustedInstaller).
 pub fn is_the_systems(path: &Path) -> bool {
     platform::is_the_systems(path)
@@ -360,6 +367,9 @@ mod platform {
     /// `S-1-5-32-545`, the `Users` group: a principal that is not the system.
     const USERS: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 33, 2, 0, 0];
 
+    /// `S-1-5-32-544`, the `Administrators` group.
+    const ADMINISTRATORS: [u8; 16] = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 32, 2, 0, 0];
+
     /// `path` itself (a link, not what it points at), open with `rights`.
     fn open_itself(path: &Path, rights: u32) -> std::fs::File {
         std::fs::OpenOptions::new()
@@ -379,6 +389,11 @@ mod platform {
         let me = crate::account::current_user().unwrap();
         super::super::windows::set_owner(&open_itself(path, WRITE_OWNER.0), &me)
             .unwrap_or_else(|err| panic!("give {path:?} to this account: {err}"));
+    }
+
+    pub(super) fn give_to_administrators(path: &Path) {
+        super::super::windows::set_owner(&open_itself(path, WRITE_OWNER.0), &ADMINISTRATORS)
+            .unwrap_or_else(|err| panic!("give {path:?} to Administrators: {err}"));
     }
 
     pub(super) fn own(path: &Path) {
