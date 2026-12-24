@@ -6,8 +6,9 @@ use std::io;
 /// calling process, and never the bridge service. An error if a process that may be one of them cannot be told.
 ///
 /// On macOS a program is Hole if it is signed as Hole, and any program can be: being on the list proves nothing about it,
-/// and earns it nothing but to be waited for. A development build is not signed as Hole. On Apple silicon it is not on
-/// the list; on an Intel Mac it has no signature at all, and one that runs under the name `hole` fails the listing.
+/// and earns it nothing but to be waited for. A process named `hole` with no valid signature is listed too, since it may
+/// be Hole. A development build on Apple silicon carries the linker's identity and is not listed; a bridge started by hand
+/// does not ask.
 pub fn running_apps() -> io::Result<Vec<cosca::Process>> {
     os::running_apps()
 }
@@ -17,7 +18,7 @@ mod os {
     use std::io;
 
     use crate::disable_record::Stamp;
-    use crate::platform::os::{processes_running_image, service_reading, ServiceSid, SERVICE_NAME};
+    use crate::platform::os::{processes_running_image, ServiceSid, SERVICE_NAME};
 
     /// Hole is one binary, so these are the processes that run this process's own image.
     pub(super) fn running_apps() -> io::Result<Vec<cosca::Process>> {
@@ -25,7 +26,6 @@ mod os {
             &std::env::current_exe()?,
             &ServiceSid::of(SERVICE_NAME),
             Stamp::listed_processes,
-            service_reading,
         )
     }
 }
@@ -39,10 +39,9 @@ mod os {
 
     use cosca::identity::{ProcessId, Resolved};
 
+    use crate::cutover::app_dest::HOLE_BUNDLE_ID;
     use crate::platform::os::HELPER_PATH;
 
-    /// The code-signing identity of a released Hole: the app, a `hole` command and the helper, which is the same binary.
-    const HOLE_IDENTITY: &[u8] = b"com.hole.app";
     /// The file name of the app and of a `hole` command.
     const HOLE_NAME: &[u8] = b"hole";
 
@@ -83,14 +82,14 @@ mod os {
         Ok(apps)
     }
 
-    /// Whether a process is Hole's app or a `hole` command, by the answers of [`signing_identity`] and [`start_name`]. An
-    /// error only if it may be one.
+    /// Whether a process is Hole's app or a `hole` command, by the answers of [`signing_identity`] and [`start_name`]. One
+    /// named `hole` with no valid signature counts as one. An error only if it may be one and that cannot be told.
     pub(super) fn is_app(
         identity: io::Result<Vec<u8>>,
         name: impl FnOnce() -> io::Result<Vec<u8>>,
     ) -> io::Result<bool> {
         let unread = match identity {
-            Ok(identity) if identity != HOLE_IDENTITY => return Ok(false),
+            Ok(identity) if identity != HOLE_BUNDLE_ID.as_bytes() => return Ok(false),
             Ok(_) => {
                 return match name() {
                     Ok(name) => Ok(Some(OsStr::from_bytes(&name)) != Path::new(HELPER_PATH).file_name()),
@@ -106,6 +105,7 @@ mod os {
             // An identity longer than the buffer, so not Hole's.
             Some(libc::ERANGE) => Ok(false),
             // It has no valid signature: its file was written over, or its volume is gone. Only the name is left to go by.
+            Some(libc::ENOENT | libc::EINVAL) => Ok(name().is_ok_and(|name| name == HOLE_NAME)),
             _ if name().is_ok_and(|name| name == HOLE_NAME) => Err(unread),
             _ => Ok(false),
         }

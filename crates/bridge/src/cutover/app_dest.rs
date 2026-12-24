@@ -9,8 +9,9 @@
 
 use std::path::{Path, PathBuf};
 
-/// The bundle identity the swap target must already carry to be trusted.
-const HOLE_BUNDLE_ID: &str = "com.hole.app";
+/// Hole's bundle identifier, which a released Hole is also signed as. The swap target must already carry it to be
+/// trusted.
+pub(crate) const HOLE_BUNDLE_ID: &str = "com.hole.app";
 
 /// Randomized App Translocation root: a quarantined/relocated copy runs from
 /// here, never the canonical install. A swap target under it is a tell of an

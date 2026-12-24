@@ -14,13 +14,11 @@ use windows::Win32::System::Threading::{
 
 use super::{
     end_listed, image_files, not_running_or_exiting, open, processes_running_image, service_unless_exited,
-    unless_exiting, EndFailure, EndProcessesError, EndReport, Found, LeftoverFailure, NamedService, ProcessFailure,
-    ServiceSid, EXIT_LIMIT, HOLD_ACCESS, IMAGE_QUERY_ACCESS, SERVICE_NAME,
+    unless_exiting, EndFailure, EndProcessesError, EndReport, Found, LeftoverFailure, ProcessFailure, ServiceSid,
+    EXIT_LIMIT, HOLD_ACCESS, IMAGE_QUERY_ACCESS, SERVICE_NAME,
 };
 use crate::disable_record::{ProcessListEntry, Stamp};
 use crate::service_scm::call_error::{ScmCall, ScmCallError};
-use crate::service_scm::hold::Reading;
-use crate::service_scm::{Observed, ReportedPid};
 use crate::test_support::dacl::{set_object_dacl, HELD_BUT_NOT_ASKED};
 use crate::test_support::log_capture::VecWriter;
 use crate::test_support::reap_child::EchoChild;
@@ -40,16 +38,6 @@ pub(crate) fn listing_of(pids: &[u32]) -> io::Result<Vec<ProcessListEntry>> {
     listed.retain(|process| pids.contains(&process.pid));
     listed.sort_by_key(|process| pids.iter().position(|pid| *pid == process.pid));
     Ok(listed)
-}
-
-/// The service manager's answer for a service in state `observed`, naming process `pid`.
-fn service_reading(observed: Observed, pid: u32) -> io::Result<Reading> {
-    Ok(Reading { observed, pid })
-}
-
-/// The service manager's answer for a service that has no process.
-pub(crate) fn no_service_process() -> io::Result<Reading> {
-    service_reading(Observed::Stopped, 0)
 }
 
 /// A pass over `image` and its leftovers, of the processes `list` lists.
@@ -812,7 +800,7 @@ fn a_leftover_that_cannot_be_opened_is_reported_and_the_image_s_processes_are_en
 
 /// The ids [`processes_running_image`] lists for `image` among the processes `pids`.
 fn listed_pids(image: &Path, service: &ServiceSid, pids: &[u32]) -> io::Result<Vec<u32>> {
-    let apps = processes_running_image(image, service, || listing_of(pids), no_service_process)?;
+    let apps = processes_running_image(image, service, || listing_of(pids))?;
     Ok(apps.iter().map(|process| process.id().pid()).collect())
 }
 
@@ -914,12 +902,9 @@ fn a_list_that_cannot_be_read_fails_the_listing() {
     let dir = tempfile::tempdir().unwrap();
     let image = hole_exe(dir.path());
 
-    let got = processes_running_image(
-        &image,
-        &ServiceSid::of(SERVICE_NAME),
-        || Err(io::Error::other("refused")),
-        no_service_process,
-    );
+    let got = processes_running_image(&image, &ServiceSid::of(SERVICE_NAME), || {
+        Err(io::Error::other("refused"))
+    });
 
     assert_eq!(got.expect_err("no list was read").to_string(), "refused");
 }
@@ -932,16 +917,11 @@ fn an_app_started_from_an_image_placed_during_the_listing_is_listed() {
     let mut old = EchoChild::spawn_from(&image);
     let mut new = None;
 
-    let got = processes_running_image(
-        &image,
-        &ServiceSid::of(SERVICE_NAME),
-        || {
-            std::fs::rename(&image, dir.path().join("hole.exe.old-0.0.1")).unwrap();
-            let started = new.insert(EchoChild::spawn_from(&hole_exe(dir.path())));
-            listing_of(&[old.pid(), started.pid()])
-        },
-        no_service_process,
-    );
+    let got = processes_running_image(&image, &ServiceSid::of(SERVICE_NAME), || {
+        std::fs::rename(&image, dir.path().join("hole.exe.old-0.0.1")).unwrap();
+        let started = new.insert(EchoChild::spawn_from(&hole_exe(dir.path())));
+        listing_of(&[old.pid(), started.pid()])
+    });
 
     let mut new = new.expect("no list was read");
     let pids: Vec<u32> = got.expect("list").iter().map(|process| process.id().pid()).collect();
@@ -949,99 +929,4 @@ fn an_app_started_from_an_image_placed_during_the_listing_is_listed() {
     // The later child first: a child holds the control sockets of those spawned before it.
     assert!(new.release_and_wait().success(), "it was ended");
     assert!(old.release_and_wait().success(), "it was ended");
-}
-
-/// The ids listed among the processes `pids`, none of which has the service's SID in its token, while the service
-/// manager answers `reading`.
-fn listed_without_the_sid(image: &Path, pids: &[u32], reading: io::Result<Reading>) -> io::Result<Vec<u32>> {
-    let no_sid = ServiceSid::nothing_carries();
-    let apps = processes_running_image(image, &no_sid, || listing_of(pids), || reading)?;
-    Ok(apps.iter().map(|process| process.id().pid()).collect())
-}
-
-/// After an update from a release that never set the SID type, the service's token has no SID until its next start.
-#[skuld::test]
-fn a_service_without_its_sid_is_not_listed() {
-    let dir = tempfile::tempdir().unwrap();
-    let image = hole_exe(dir.path());
-    let mut app = EchoChild::spawn_from(&image);
-    let mut service = EchoChild::spawn_from(&image);
-    let pids = [app.pid(), service.pid()];
-
-    let got = listed_without_the_sid(&image, &pids, service_reading(Observed::Running, service.pid()));
-
-    assert_eq!(got.expect("list"), [app.pid()]);
-    // The later child first: a child holds the control sockets of those spawned before it.
-    assert!(service.release_and_wait().success(), "it was ended");
-    assert!(app.release_and_wait().success(), "it was ended");
-}
-
-/// The service starts the update's child, which has its token. This process stands for the service.
-#[skuld::test]
-fn a_child_of_a_service_without_its_sid_is_not_listed() {
-    let dir = tempfile::tempdir().unwrap();
-    let image = hole_exe(dir.path());
-    let mut child = EchoChild::spawn_from(&image);
-    let pids = [child.pid()];
-    let this_process = service_reading(Observed::Running, std::process::id());
-
-    let as_an_app = listed_without_the_sid(&image, &pids, no_service_process());
-    let as_the_service_s = listed_without_the_sid(&image, &pids, this_process);
-
-    assert_eq!(as_an_app.expect("list"), pids, "precondition");
-    assert_eq!(as_the_service_s.expect("list"), [0u32; 0]);
-    assert!(child.release_and_wait().success(), "it was ended");
-}
-
-/// While the service starts or stops, the id the service manager names may be another process's.
-#[skuld::test]
-fn a_process_that_may_be_the_service_s_fails_the_listing() {
-    let dir = tempfile::tempdir().unwrap();
-    let image = hole_exe(dir.path());
-    let mut running = EchoChild::spawn_from(&image);
-    let pid = running.pid();
-    for observed in [Observed::StartPending, Observed::StopPending] {
-        for named in [pid, std::process::id()] {
-            let got = listed_without_the_sid(&image, &[pid], service_reading(observed, named));
-
-            let error = got.expect_err("a process that could not be told was listed or left out");
-            let told = format!("process {pid} could not be asked whether it is the service's: ");
-            assert!(error.to_string().starts_with(&told), "{observed:?}: {error}");
-        }
-    }
-    assert!(running.release_and_wait().success(), "it was ended");
-}
-
-#[skuld::test]
-fn a_service_that_cannot_be_asked_about_fails_the_listing() {
-    let dir = tempfile::tempdir().unwrap();
-    let image = hole_exe(dir.path());
-
-    let got = listed_without_the_sid(&image, &[], Err(io::Error::other("refused")));
-
-    assert_eq!(got.expect_err("the service was not asked about").to_string(), "refused");
-}
-
-#[skuld::test]
-fn a_process_is_the_service_s_by_its_stamp_or_by_a_parent_no_younger_than_itself() {
-    let stamp = |pid, created| Stamp { pid, created };
-    let named = NamedService {
-        process: stamp(10, 100),
-        trust: ReportedPid::Valid,
-    };
-    for (process, parent, is_the_service_s) in [
-        (stamp(10, 100), 1, true),
-        // Another process that had the id before.
-        (stamp(10, 99), 1, false),
-        (stamp(20, 101), 10, true),
-        (stamp(20, 101), 11, false),
-        // A child of the one that had the id before.
-        (stamp(20, 99), 10, false),
-    ] {
-        assert_eq!(
-            named.is_or_started(process, parent),
-            is_the_service_s,
-            "{process:?} started by {parent}"
-        );
-    }
 }

@@ -92,9 +92,8 @@ fn lookalikes(folder: &Path, _image: &Path) -> Vec<PathBuf> {
 /// machine may run a Hole of its own, which an unelevated test cannot ask.
 #[cfg(target_os = "windows")]
 fn listed(image: &Path, pids: &[u32]) -> io::Result<Vec<cosca::Process>> {
-    use crate::platform::os::{listing_of, no_service_process, processes_running_image, ServiceSid, SERVICE_NAME};
-    let service = ServiceSid::of(SERVICE_NAME);
-    processes_running_image(image, &service, || listing_of(pids), no_service_process)
+    use crate::platform::os::{listing_of, processes_running_image, ServiceSid, SERVICE_NAME};
+    processes_running_image(image, &ServiceSid::of(SERVICE_NAME), || listing_of(pids))
 }
 
 #[cfg(target_os = "macos")]
@@ -156,7 +155,7 @@ fn another_program_of_the_same_name_is_not_listed() {
 #[skuld::test]
 fn the_calling_process_is_not_listed() {
     use crate::disable_record::{ProcessListEntry, Stamp};
-    use crate::platform::os::{listing_of, no_service_process, processes_running_image, ServiceSid, SERVICE_NAME};
+    use crate::platform::os::{listing_of, processes_running_image, ServiceSid, SERVICE_NAME};
 
     let image = std::env::current_exe().expect("current_exe");
     let mut other = EchoChild::spawn();
@@ -168,8 +167,7 @@ fn the_calling_process_is_not_listed() {
     });
 
     let service = ServiceSid::of(SERVICE_NAME);
-    let apps = processes_running_image(&image, &service, || Ok(list.to_vec()), no_service_process)
-        .expect("list the running apps");
+    let apps = processes_running_image(&image, &service, || Ok(list.to_vec())).expect("list the running apps");
 
     assert_eq!(ids(&apps), [other.identity()]);
     assert!(other.release_and_wait().success());
@@ -232,10 +230,11 @@ fn an_app_whose_bundle_was_deleted_is_listed() {
 }
 
 /// The kernel no longer vouches for a program whose volume was detached by force, and the program runs on. `cat` reads its
-/// stdin, which this process holds open, and needs no more of its file.
+/// stdin, which this process holds open, and needs no more of its file. Both copies are signed as Hole, so the listing
+/// leaves `program` out only if its signature is gone.
 #[cfg(target_os = "macos")]
 #[skuld::test(labels = [HOLE_PROCESSES], serial = HOLE_PROCESSES)]
-fn a_program_with_no_valid_signature_fails_the_listing_only_under_hole_s_name() {
+fn a_program_with_no_valid_signature_is_listed_only_under_hole_s_name() {
     let dir = tempfile::tempdir().unwrap();
     let [contents, volume, image] = ["contents", "volume", "image.dmg"].map(|name| dir.path().join(name));
     std::fs::create_dir(&volume).unwrap();
@@ -258,17 +257,19 @@ fn a_program_with_no_valid_signature_fails_the_listing_only_under_hole_s_name() 
     });
     run(hdiutil, &["detach", "-quiet", "-force"], &[&volume]);
 
-    let with_hole = super::running_apps();
+    let apps = super::running_apps();
+    let ran_on = [&mut hole, &mut program].map(|child| child.try_wait().expect("ask for the program's exit").is_none());
     end(&mut hole);
-    let without_hole = super::running_apps();
-    let program_ran_on = program.try_wait().expect("ask for the program's exit").is_none();
     end(&mut program);
 
-    assert!(program_ran_on, "precondition: the program outlives its volume");
-    let error = with_hole.expect_err("a program that could not be told was listed or left out");
-    let told = format!("whether process {} runs Hole could not be told", hole.id());
-    assert!(error.to_string().starts_with(&told), "{error}");
-    without_hole.expect("a program of another name fails the listing");
+    assert_eq!(ran_on, [true, true], "precondition: the programs outlive their volume");
+    let pids: Vec<u32> = apps
+        .expect("list the running apps")
+        .iter()
+        .map(|app| app.id().pid())
+        .collect();
+    assert!(pids.contains(&hole.id()), "hole is not listed");
+    assert!(!pids.contains(&program.id()), "a program of another name is listed");
 }
 
 #[cfg(target_os = "macos")]
@@ -285,7 +286,7 @@ fn a_process_is_told_by_its_signature_and_the_name_it_was_started_by() {
         Ok(text) => Ok(text.as_bytes().to_vec()),
         Err(code) => Err(io::Error::from_raw_os_error(code)),
     };
-    let rows: [(Answer, Answer, Result<bool, i32>); 13] = [
+    let rows: [(Answer, Answer, Result<bool, i32>); 14] = [
         (Ok("com.hole.app"), Ok("hole"), Ok(true)),
         (Ok("com.hole.app"), Ok("renamed"), Ok(true)),
         (Ok("com.hole.app"), Ok("com.hole.bridge"), Ok(false)),
@@ -295,11 +296,13 @@ fn a_process_is_told_by_its_signature_and_the_name_it_was_started_by() {
         (Err(libc::ESRCH), Ok("hole"), Ok(false)),
         (Err(libc::ERANGE), Ok("hole"), Ok(false)),
         // No signature that is valid: macOS 27.2 answers ENOENT, and XNU's published source also EINVAL.
-        (Err(libc::ENOENT), Ok("hole"), Err(libc::ENOENT)),
-        (Err(libc::EINVAL), Ok("hole"), Err(libc::EINVAL)),
+        (Err(libc::ENOENT), Ok("hole"), Ok(true)),
+        (Err(libc::EINVAL), Ok("hole"), Ok(true)),
         (Err(libc::ENOENT), Ok("program"), Ok(false)),
         (Err(libc::EINVAL), Ok("program"), Ok(false)),
         (Err(libc::ENOENT), Err(libc::EPERM), Ok(false)),
+        // Any other failure says nothing of the signature.
+        (Err(libc::EPERM), Ok("hole"), Err(libc::EPERM)),
     ];
     for (identity, name, expected) in rows {
         let got = super::os::is_app(raw(identity), || raw(name));
