@@ -133,8 +133,8 @@ Windows, about one minute on macOS.
 
 If Hole ends the connection first, the app gets whatever Hole still had for it and then an ordinary end. If the app has
 sent bytes that Hole could no longer pass on, Hole drops them and resets the connection, as an operating system does when a
-program has closed its socket. The reset waits until the app's system has acknowledged the answer and its end. If the app
-has closed its sending half too, it waits only for the answer.
+program has closed its socket. The reset waits until the app's system has acknowledged the answer and its end. An app that
+has closed its sending half too gets no reset.
 
 ## A client that never speaks again
 

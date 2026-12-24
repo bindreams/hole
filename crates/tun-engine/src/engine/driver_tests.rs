@@ -337,9 +337,9 @@ async fn a_half_closing_router_still_receives_the_clients_final_bytes() {
 }
 
 /// The router task ended and dropped its flow, so the client's final bytes cannot be delivered. Their ACK and the FIN's
-/// still leave, and then a reset says that nobody read them.
+/// still leave. The client has finished sending, so no reset follows.
 #[skuld::test]
-async fn final_bytes_that_find_the_router_gone_are_acknowledged_and_then_reset() {
+async fn final_bytes_that_find_the_router_gone_are_acknowledged() {
     let (dropped_tx, dropped_rx) = oneshot::channel();
     let mut d = driver_with(4, Arc::new(DroppingRouter(std::sync::Mutex::new(Some(dropped_tx)))));
     let (handle, synack_seq) = admit_one(&mut d, client(), dest(), 1000, 0);
@@ -376,9 +376,7 @@ async fn final_bytes_that_find_the_router_gone_are_acknowledged_and_then_reset()
     assert_eq!(out[0].ack, Some(TcpSeqNumber(1001 + 100 + 1)));
 
     d.stack.poll(t(6));
-    let out = tcp_out(&mut d.stack);
-    assert_eq!(out.len(), 1);
-    assert_eq!(out[0].control, TcpControl::Rst);
+    assert!(tcp_out(&mut d.stack).is_empty());
 }
 
 /// Pins the `Router::route_tcp` contract: a router that drops its `TcpFlow`
@@ -864,12 +862,22 @@ async fn an_app_that_still_sends_after_the_flow_is_gone_gets_its_end_and_then_a_
 }
 
 #[skuld::test]
-async fn an_app_whose_last_bytes_find_the_flow_gone_is_reset() {
-    let mut app = AppConnection::open().await;
-    app.router_drops_the_flow();
+async fn an_app_whose_last_bytes_find_the_flow_gone_gets_the_answer_and_an_ordinary_end() {
+    for answer in ["", "answer"] {
+        let mut app = AppConnection::open().await;
+        app.flow.write_all(answer.as_bytes()).await.unwrap();
+        app.router_drops_the_flow();
 
-    let out = app.send(TcpControl::Fin, b"last");
-    app.assert_reset(&out);
+        let out = app.send(TcpControl::Fin, b"last");
+        assert!(!has_reset(&out), "{answer:?}");
+        assert_eq!(app.receive(out), (answer.into(), true));
+        let out = app.send(TcpControl::None, &[]);
+        assert!(!has_reset(&out), "{answer:?}");
+        assert!(
+            app.d.connections.is_empty(),
+            "the finished connection is gone: {answer:?}"
+        );
+    }
 }
 
 #[skuld::test]
