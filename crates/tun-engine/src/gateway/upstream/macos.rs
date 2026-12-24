@@ -120,7 +120,8 @@ fn server_route_with(
 /// now. An unscoped lookup starts from the longest unscoped prefix, so a route there that is longer than the split
 /// keeps every lookup as it is, whichever interface it names.
 ///
-/// `false` also means "cannot be told": for a prefix held both scoped and unscoped, the kernel answers the scoped one.
+/// `false` also means "cannot be told": where one interface holds a prefix both scoped and unscoped, the kernel answers
+/// the scoped one. A scoped route on another interface hides nothing.
 fn stands(
     dest: IpAddr,
     route: &KernelRoute,

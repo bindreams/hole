@@ -1,8 +1,10 @@
 use libc::{RTA_DST, RTA_GATEWAY, RTA_IFP, RTA_NETMASK};
 
 use super::*;
+use crate::device::{Device, MutDeviceConfig, TunName};
 use crate::gateway::get_default_gateway_info;
-use crate::GLOBAL_NET_STATE;
+use crate::test_utils::OwnedRoute;
+use crate::{GLOBAL_NET_STATE, TUN};
 
 const GATEWAY: c_int = libc::RTF_GATEWAY;
 const HOST: c_int = libc::RTF_HOST;
@@ -374,4 +376,46 @@ fn gateway_global_net_state_a_server_on_this_machine_needs_no_bypass() {
 fn gateway_global_net_state_an_exact_lookup_does_not_answer_with_the_default() {
     let documentation = Query::Network("198.51.100.0/24".parse().unwrap());
     assert_eq!(lookup(documentation).expect("the lookup"), None);
+}
+
+/// A network held once for every socket and once for the sockets bound to an interface (Wi-Fi and a cable on one
+/// network; another VPN's default route beside the router's): the lookups answer the general one unless both are on
+/// one interface. What they answer then is printed, not asserted.
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+fn routing_global_net_state_a_scoped_route_on_another_interface_hides_no_general_one() {
+    const NETWORK: &str = "198.51.100.0/24";
+    let host: IpAddr = "198.51.100.7".parse().unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("HARNESS: build tokio runtime");
+    let _entered = runtime.enter();
+    let device = Device::build(|c: &mut MutDeviceConfig| {
+        c.tun_name = TunName::KernelAssigned;
+        c.mtu = 1400;
+        c.ipv4 = Some("10.255.236.1/24".parse().expect("literal"));
+    })
+    .expect("HARNESS: Device::build");
+    let tunnel = device.identity().alias().to_owned();
+    let upstream = get_default_gateway_info().expect("the default gateway").interface_name;
+
+    for (general, scoped) in [(&tunnel, &upstream), (&upstream, &tunnel)] {
+        let route = OwnedRoute::add(NETWORK, general, None);
+        let _twin = route.add_scoped_twin(scoped);
+        let exact = lookup(Query::Network(NETWORK.parse().unwrap())).expect("the exact lookup");
+        println!("general on {general}, scoped on {scoped}: {exact:?}");
+        let exact = exact.expect("the network is in the table");
+        assert_eq!(&exact.hop.interface_alias, general);
+        assert_eq!(exact.flags & libc::RTF_IFSCOPE, 0, "{exact:?}");
+        let server = server_route(host).expect("the server's route").expect("a route");
+        assert!(server.stands, "{server:?}");
+        assert_eq!(&server.hop.interface_alias, general);
+    }
+
+    for interface in [&tunnel, &upstream] {
+        let route = OwnedRoute::add(NETWORK, interface, None);
+        let _twin = route.add_scoped_twin(interface);
+        let exact = lookup(Query::Network(NETWORK.parse().unwrap()));
+        println!("general and scoped on {interface}: {exact:?}");
+    }
 }

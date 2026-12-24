@@ -218,10 +218,10 @@ interface-bound sockets look up. Such a server gets a bypass:
 
 So a start fails with `GatewayError::NoDefaultRoute` only when the Mac has no route to the server.
 
-The kernel answers a lookup by exact prefix with the interface-scoped route when it holds both a scoped and an unscoped
-one, and then Hole cannot see that the unscoped one stands. It adds a bypass, which is harmless through the gateway. By
-the interface, the add is refused if the network it duplicates is the server's own single-address one, and the start
-fails with the reason `route` gives.
+The kernel answers a lookup by exact prefix with the unscoped route, unless the same interface also holds a scoped one
+for that prefix; then it answers the scoped one, and Hole cannot see that the unscoped one stands. It adds a bypass,
+which is harmless through the gateway. By the interface, the add is refused if the network it duplicates is the server's
+own single-address one, and the start fails with the reason `route` gives.
 
 Hole does not add a bypass by the interface to every direct server, because macOS already holds a single-address network
 for the default gateway and for the Mac's own address, and refuses a second one.
