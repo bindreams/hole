@@ -166,6 +166,10 @@ fn answer_unsent(
     mtu: impl FnOnce() -> Result<u32, MtuReadError>,
 ) -> Result<IcmpAnswer, PingerError> {
     if error.kind() == io::ErrorKind::WouldBlock {
+        tracing::debug!(
+            len = query.message.len(),
+            "the send buffer is full; the ICMP query was not sent"
+        );
         return Ok(IcmpAnswer::Silence);
     }
     if !query.dont_fragment || error.raw_os_error() != Some(platform::EMSGSIZE) {
@@ -326,13 +330,31 @@ impl RawSocket {
             return;
         };
         let mut in_flight = lock(&self.in_flight);
-        match received_message(in_flight.v6, &buf[..received.len]) {
-            Some(message) => in_flight.deliver(from, message),
-            None => tracing::debug!(
+        let Some(message) = received_message(in_flight.v6, &buf[..received.len]) else {
+            tracing::debug!(
                 iface_index = self.iface_index,
                 len = received.len,
                 "dropped a datagram with no whole IPv4 header"
-            ),
+            );
+            return;
+        };
+        let delivered = in_flight.deliver(from, message);
+        drop(in_flight);
+        if let Err(discard) = delivered {
+            let (identifier, sequence) = match discard.correlation {
+                Some(Correlation::IdentSeq { ident, seq }) => (Some(ident), Some(seq)),
+                Some(Correlation::ExtendedEcho { ident, seq }) => (Some(ident), Some(u16::from(seq))),
+                Some(Correlation::Nonce(_)) => (None, None),
+                None => (None, None),
+            };
+            tracing::debug!(
+                reason = ?discard.reason,
+                icmp_type = message.first().copied(),
+                len = message.len(),
+                identifier,
+                sequence,
+                "discarded a received ICMP message"
+            );
         }
     }
 }
@@ -443,6 +465,47 @@ struct Entry {
     answer: Option<oneshot::Sender<IcmpAnswer>>,
 }
 
+/// A received ICMP message that answered no query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Discard {
+    reason: DiscardReason,
+    /// The correlation the message carries for the query it is about, where it can be read.
+    correlation: Option<Correlation>,
+}
+
+impl Discard {
+    /// A discard decided before a correlation could be read.
+    fn uncorrelated(reason: DiscardReason) -> Self {
+        Self {
+            reason,
+            correlation: None,
+        }
+    }
+}
+
+/// Why a received ICMP message answered no query.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiscardReason {
+    /// Shorter than an ICMP header.
+    Truncated,
+    /// No query's reply, and it carries no start of an ICMP query's packet.
+    NoEmbeddedQuery,
+    /// It carries the start of an ICMP packet, and its type is no error.
+    NotAnError,
+    /// An error about an ICMP message that is no query.
+    NotAboutAQuery,
+    /// No query in flight has the kind, destination and correlation.
+    NoQueryInFlight,
+    /// The reply does not carry back what its query sent.
+    CopiedDataMismatch,
+    /// A router's advice, which leaves the query in flight.
+    Advisory,
+    /// An earlier message answered the query.
+    AlreadyAnswered,
+    /// The query's waiter is gone.
+    WaiterGone,
+}
+
 /// A query taken in flight: the message to send, and where its answer arrives.
 struct Registration {
     tag: Tag,
@@ -533,45 +596,44 @@ impl InFlight {
     }
 
     /// Answers the query `message`, an ICMP message from `from`, is about: a reply to it, or an error embedding it.
-    /// Anything else, other programs' ICMP among it, is ignored.
-    fn deliver(&mut self, from: IpAddr, message: &[u8]) {
+    /// Anything else, other programs' ICMP among it, answers nothing and is returned as a [`Discard`].
+    fn deliver(&mut self, from: IpAddr, message: &[u8]) -> Result<(), Discard> {
         if message.len() < ICMP_HEADER {
-            return;
+            return Err(Discard::uncorrelated(DiscardReason::Truncated));
         }
         let icmp_type = message[0];
         if let Some(kind) = QueryKind::from_reply_type(icmp_type, self.v6) {
-            self.deliver_reply(from, kind, message);
-            return;
+            return self.deliver_reply(from, kind, message);
         }
-        let Some(query) = embedded_query(self.v6, &message[ICMP_HEADER..]) else {
-            return;
-        };
+        let query = embedded_query(self.v6, &message[ICMP_HEADER..])
+            .ok_or(Discard::uncorrelated(DiscardReason::NoEmbeddedQuery))?;
         let extra = u32::from_be_bytes([message[4], message[5], message[6], message[7]]);
-        let Some(error) = RouterError::read(self.v6, icmp_type, message[1], extra, query.message_at) else {
-            return;
-        };
-        let Some(kind) = QueryKind::from_type(query.message[0], self.v6) else {
-            return;
-        };
-        let Some(entry) = self.entry(query.dst, kind, query.message) else {
-            return;
-        };
-        if let Some(answer) = error.answer(from) {
-            entry.complete(answer);
-        }
+        let error = RouterError::read(self.v6, icmp_type, message[1], extra, query.message_at)
+            .ok_or(Discard::uncorrelated(DiscardReason::NotAnError))?;
+        let kind = QueryKind::from_type(query.message[0], self.v6)
+            .ok_or(Discard::uncorrelated(DiscardReason::NotAboutAQuery))?;
+        let correlation = kind.correlation(query.message);
+        let discard = |reason| Discard { reason, correlation };
+        let entry = self
+            .entry(query.dst, kind, query.message)
+            .ok_or(discard(DiscardReason::NoQueryInFlight))?;
+        let answer = error.answer(from).ok_or(discard(DiscardReason::Advisory))?;
+        entry.complete(answer).map_err(discard)
     }
 
-    fn deliver_reply(&mut self, from: IpAddr, kind: QueryKind, message: &[u8]) {
-        let Some(entry) = self
+    fn deliver_reply(&mut self, from: IpAddr, kind: QueryKind, message: &[u8]) -> Result<(), Discard> {
+        let correlation = kind.correlation(message);
+        let discard = |reason| Discard { reason, correlation };
+        let entry = self
             .entry(from, kind, message)
-            .filter(|entry| entry.copied.as_deref() == kind.copied_by_reply(message))
-        else {
-            return;
-        };
+            .ok_or(discard(DiscardReason::NoQueryInFlight))?;
+        if entry.copied.as_deref() != kind.copied_by_reply(message) {
+            return Err(discard(DiscardReason::CopiedDataMismatch));
+        }
         let mut reply = message.to_vec();
         kind.with_correlation(&mut reply, entry.original)
             .expect("the entry was found by this kind's correlation in `message`, and holds that kind's original");
-        entry.complete(IcmpAnswer::Reply { message: reply });
+        entry.complete(IcmpAnswer::Reply { message: reply }).map_err(discard)
     }
 
     /// The query in flight of `kind` to `dst` whose correlation `message` carries.
@@ -594,12 +656,10 @@ impl InFlight {
 }
 
 impl Entry {
-    /// Answers the query, unless an earlier message did.
-    fn complete(&mut self, answer: IcmpAnswer) {
-        if let Some(tx) = self.answer.take() {
-            // The waiter may be gone; its drop removes the entry.
-            let _ = tx.send(answer);
-        }
+    /// Answers the query, unless an earlier message did or its waiter is gone (whose drop removes the entry).
+    fn complete(&mut self, answer: IcmpAnswer) -> Result<(), DiscardReason> {
+        let tx = self.answer.take().ok_or(DiscardReason::AlreadyAnswered)?;
+        tx.send(answer).map_err(|_| DiscardReason::WaiterGone)
     }
 }
 
