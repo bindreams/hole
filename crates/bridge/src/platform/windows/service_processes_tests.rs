@@ -11,10 +11,13 @@ use super::{
     HostProcesses, ServiceProcesses, ServiceSid,
 };
 use crate::disable_record::Stamp;
-use crate::service_scm::call_error::{io_error_is_a_refused_process_open, scm_call_error, ScmCall, ScmCallError};
+use crate::service_scm::call_error::{
+    io_error_is_a_refused_process_open, scm_call_error, ScmCall, ScmCallError, ERROR_ACCESS_DENIED,
+};
 use crate::service_scm::hold::{Basis, Opened, ProcessSource, Reading};
 use crate::service_scm::scan::{ListedProcess, ProcessEnumerator};
 use crate::service_scm::{Observed, ReportedPid};
+use crate::test_support::dacl::{set_object_dacl, HELD_BUT_NOT_ASKED};
 use crate::test_support::reap_child::EchoChild;
 
 const VALID: Basis = Basis::Named(ReportedPid::Valid);
@@ -228,6 +231,58 @@ fn the_terminating_wait_ends_an_orphan_that_would_not_exit() {
         !processes.holds.any_alive(has_exited).expect("state read"),
         "a held process is still alive after the terminating wait"
     );
+}
+
+/// The handle a retirement holds process `pid` on. `Everyone` stands for the service's SID.
+fn hold_as_the_services(pid: u32) -> OwnedHandle {
+    match open_process(pid, &ServiceSid::everyone(), Basis::Scanned).expect("open the child") {
+        Opened::Service(process) => process,
+        _ => panic!("the child's token carries Everyone"),
+    }
+}
+
+/// Windows refuses `TerminateProcess` on a process whose exit has begun. Such an orphan counts as ended, and stays held
+/// for the wait on its exit.
+#[skuld::test]
+fn an_orphan_whose_exit_has_begun_counts_as_ended() {
+    let mut orphan = EchoChild::spawn();
+    let mut processes = ServiceProcesses::default();
+    processes.holds.adopt(orphan.pid(), hold_as_the_services(orphan.pid()));
+    let hold = orphan.terminate_and_hold_exit();
+    assert!(
+        !orphan.is_signalled(),
+        "precondition: the orphan's exit has not completed"
+    );
+
+    let ended = processes.terminate_live();
+    let still_alive = processes.holds.any_alive(has_exited);
+    drop(hold);
+    orphan.release_and_wait();
+
+    ended.expect("an orphan whose exit has begun is ended");
+    assert!(
+        still_alive.expect("state read"),
+        "the wait has no exit left to wait for"
+    );
+}
+
+/// A live orphan that refuses the terminate right is not ended, and the failure names the refused call.
+#[skuld::test]
+fn an_orphan_that_refuses_to_be_ended_and_is_not_exiting_is_an_error() {
+    let mut orphan = EchoChild::spawn();
+    set_object_dacl(&orphan, HELD_BUT_NOT_ASKED);
+    let pid = orphan.pid();
+
+    let ended = util::dir::testing::as_unprivileged_thread(|| {
+        let mut processes = ServiceProcesses::default();
+        processes.holds.adopt(pid, hold_as_the_services(pid));
+        processes.terminate_live()
+    });
+
+    assert!(orphan.release_and_wait().success(), "it was ended: {ended:?}");
+    let error = ended.expect_err("the orphan is still running");
+    let typed = scm_call_error(&error).expect("the failure is typed");
+    assert_eq!((typed.call, typed.code), (ScmCall::OpenProcess, ERROR_ACCESS_DENIED));
 }
 
 /// A source for which the SCM names `child` as the running service's process.

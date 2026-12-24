@@ -306,7 +306,7 @@ fn end_if_running(
             process,
             ran_image: true,
         }),
-        // A process that is already exiting refuses to be ended.
+        // Not ended. One that grants no right to end it may still be exiting by itself.
         Err(error) => unless_exiting(stamp.pid, process, true, ProcessFailure::End(error)),
     }
 }
