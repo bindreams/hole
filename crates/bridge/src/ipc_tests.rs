@@ -281,8 +281,9 @@ impl Routing for MockRouting {
             route_form: match gateway.next_hop {
                 NextHop::Via(_) => route_state::RouteForm::Via,
                 NextHop::OnLink => route_state::RouteForm::OnLink,
+                NextHop::ServerIsGateway(_) => route_state::RouteForm::Via,
             },
-            installed: routing::planned_routes(server_ip),
+            installed: routing::planned_routes(server_ip, gateway),
             stale: Vec::new(),
         };
         route_state::write(&route_state::file(&self.state_dir), &persisted, None)
@@ -407,7 +408,7 @@ impl Drop for MockRoutes {
 }
 
 impl RoutesInstalled for MockRoutes {
-    // `install` above always persists the full `planned_routes(server_ip)`
+    // `install` above always persists the full `planned_routes`
     // set — this module's mock never simulates a partial install — so the
     // families routed are always both.
     fn routed_families(&self) -> RoutedFamilies {

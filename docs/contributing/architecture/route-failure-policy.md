@@ -38,8 +38,8 @@ IPv6 one when it can connect to `2606:4700:4700::1111`. The route to the server,
 route and stands in for a family whose default cannot be read, when a socket bound to its interface can connect to
 `1.1.1.1` for IPv4 or `2606:4700:4700::1111` for IPv6. Otherwise that family has no upstream, as under a loopback
 server, whose route is on the loopback interface, and the router drops its `Bypass` flows
-([the cascade](datapath.md#the-cascade)). On macOS the upstream is the route to the server itself, since
-`upstream_route` ignores the destination, so a default route that cannot be read fails the start, and a family for which
+([the cascade](datapath.md#the-cascade)). On macOS the upstream is the interface of the route to the server, since
+`upstream_route` answers the default route for every destination, so a default route that cannot be read fails the start, and a family for which
 the same socket test fails on that interface has no upstream. There
 `get_default_gateway_info` ({src}`crates/tun-engine/src/gateway.rs`) answers through `default-net` 0.22, which picks the interface holding the
 address that an unscoped UDP socket is given when it connects to `1.1.1.1`
@@ -162,10 +162,11 @@ things and nothing else; its doc comment is the source of truth.
    split guard is built, so no caller can report the tunnel up.
 
 A command that ran but did not confirm is the same failure. If `setup_routes` finishes without error but fewer routes are
-confirmed than `planned_routes(server_ip)` lists, `install_with` rolls back and returns `Err` too. A partial tunnel is
-worse than no tunnel: the user believes traffic is captured when some of it is not. The error text names the suspected
-cause, another process holding a conflicting route. A route whose command ran and did not confirm is not left in the record,
-and Hole's stop leaves it alone; the exception is a command that could not be spawned.
+confirmed than `planned_routes` lists, `install_with` rolls back and returns `Err` too. A partial tunnel is
+worse than no tunnel: the user believes traffic is captured when some of it is not. The error text lists each missing
+route with what its command failed on. It names another process holding a conflicting route as the suspected cause only
+when no command said why. A route whose command ran and did not confirm is not left in the record, and Hole's stop leaves
+it alone; the exception is a command that could not be spawned.
 
 ## The accepted trade
 
@@ -176,8 +177,8 @@ tolerance for an "already exists" exit code to make a start succeed: a stranded 
 
 ## Error text
 
-`RouteCommandError`'s `Display` carries the program name and the command's position in the phase, then either the exit
-code or, when the program could not start, the OS error text. It never holds the argv, so it does not hold the server
-address or an interface name. It reaches a toast through `StartError::Failed`, and `redact_outgoing` in the bridge's IPC
+`RouteCommandError`'s `Display` carries the program name and the command's position in the phase, then one of: the exit
+code, the kernel's reason as macOS `route(8)` printed it, or, when the program could not start, the OS error text. It never
+holds the argv, so it does not hold the server address or an interface name. It reaches a toast through `StartError::Failed`, and `redact_outgoing` in the bridge's IPC
 layer runs the message through the server-address redactor on the way out. The full argv and the child's output go to
 `bridge.log` from the runner (`run_command`).

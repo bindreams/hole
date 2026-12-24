@@ -474,7 +474,7 @@ impl Routing for MockRouting {
         // records the failed id, matching `SystemRouting::install`'s
         // per-command checkpointing.
         let fail_routes_for = self.state.fail_routes_for.lock().unwrap();
-        let planned = routing::planned_routes(server_ip);
+        let planned = routing::planned_routes(server_ip, gateway);
         let installed: Vec<RouteId> = planned
             .iter()
             .copied()
@@ -494,6 +494,7 @@ impl Routing for MockRouting {
             route_form: match gateway.next_hop {
                 NextHop::Via(_) => route_state::RouteForm::Via,
                 NextHop::OnLink => route_state::RouteForm::OnLink,
+                NextHop::ServerIsGateway(_) => route_state::RouteForm::Via,
             },
             installed: installed.clone(),
             stale: Vec::new(),

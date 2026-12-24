@@ -19,7 +19,7 @@ fn route_added(out: &std::process::Output) -> bool {
     if cfg!(target_os = "windows") {
         out.status.success()
     } else {
-        crate::routing::macos_route_command_succeeded(out)
+        crate::routing::macos_route_command_succeeded(out).is_ok()
     }
 }
 
@@ -30,7 +30,7 @@ fn route_removed(out: &std::process::Output) -> bool {
     if cfg!(target_os = "windows") {
         out.status.success()
     } else {
-        crate::routing::macos_route_confirmed_absent(out)
+        crate::routing::macos_route_confirmed_absent(out).is_ok()
     }
 }
 
@@ -416,13 +416,13 @@ pub fn hide_scoped_defaults(interface: &str) -> HiddenScopedDefaults {
                 .output()
                 .unwrap_or_else(|e| panic!("HARNESS: failed to spawn the scoped default's delete: {e}"));
             assert!(
-                crate::routing::macos_route_confirmed_absent(&out),
+                crate::routing::macos_route_confirmed_absent(&out).is_ok(),
                 "HARNESS: deleting the default route scoped to {interface} (gateway {}) failed: {}",
                 row.gateway,
                 describe_output(&out)
             );
             // `not in table` is absent too, but then something else removed it, and it is not this guard's to add.
-            if crate::routing::macos_route_command_succeeded(&out) {
+            if crate::routing::macos_route_command_succeeded(&out).is_ok() {
                 println!(
                     "[hide_scoped_defaults] deleted the {} default route scoped to {interface}, gateway {}",
                     if v6 { "IPv6" } else { "IPv4" },
@@ -467,7 +467,7 @@ impl Drop for HiddenScopedDefaults {
                 add.arg("-inet6");
             }
             match add.args(["-ifscope", interface, "default", gateway]).output() {
-                Ok(o) if crate::routing::macos_route_command_succeeded(&o) => {}
+                Ok(o) if crate::routing::macos_route_command_succeeded(&o).is_ok() => {}
                 // Something else (configd) put a scoped default back while it was hidden.
                 Ok(o) if String::from_utf8_lossy(&o.stderr).contains("writing to routing socket: File exists") => {
                     println!(
