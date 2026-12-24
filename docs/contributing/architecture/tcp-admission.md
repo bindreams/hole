@@ -103,7 +103,7 @@ Both endpoints serve a flow with one function ({src}`crates/bridge/src/endpoint/
 ended, or when the app's connection is gone, even if the server stays silent:
 
 - If the destination stops taking the request while the app still sends, as a server that refuses an upload does, Hole
-  delivers the answer and discards the rest of the request. The connection ends when the answer does or the app is gone.
+  delivers the answer and discards the rest of the request, so an app that reads only after its whole request gets the answer too.
 - If the app finished sending and is gone, and the destination does not read its last bytes, Hole keeps the connection
   until the destination reads or closes, or until you disconnect. The destination may be sending meanwhile: Hole reads its
   answer and discards it.

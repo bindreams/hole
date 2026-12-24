@@ -223,11 +223,17 @@ fn an_answer_that_is_there_when_the_upload_fails_reaches_the_app() {
             "{} bytes, end: {ended}, {way:?}",
             received.len()
         );
+        // It may read its answer only after its whole request.
+        for _ in 0..200 {
+            relay.app_sends(REQUEST);
+            relay.assert_running();
+        }
+        relay.app_finishes_sending();
         relay.assert_failed(io::ErrorKind::BrokenPipe);
     }
 }
 
-/// An app may read its answer only after its whole request, and its own end arrives only behind that request.
+/// The app's own end arrives only behind the rest of its request.
 #[skuld::test]
 fn after_a_failed_upload_the_app_is_heard_until_it_is_gone() {
     for way in EVERY_WAY {
@@ -253,13 +259,16 @@ fn after_a_failed_upload_the_app_is_heard_until_it_is_gone() {
 }
 
 #[skuld::test]
-fn an_upload_that_fails_after_the_answer_has_ended_ends_the_connection() {
+fn an_upload_that_fails_after_the_answer_has_ended_is_taken_to_its_end() {
     for way in EVERY_WAY {
         let mut relay = Relay::with_a_server_that_takes_nothing(way);
         relay.server_ends();
         assert_eq!(relay.at_app(), (vec![], true), "{way:?}");
-        relay.assert_running();
-        relay.app_sends(REQUEST);
+        for _ in 0..200 {
+            relay.app_sends(REQUEST);
+            relay.assert_running();
+        }
+        relay.app_finishes_sending();
         relay.assert_failed(io::ErrorKind::BrokenPipe);
     }
 }

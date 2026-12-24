@@ -36,8 +36,8 @@ impl EndForwarding {
 /// - [`ClientEnd::Reset`]: the upstream gets what it takes at once. If it does not take all of them, the rest is dropped and
 ///   the error is `ConnectionReset`.
 ///
-/// If the upstream takes no more of the request, the app still gets the answer. The error is returned once the answer has
-/// ended or the app is gone.
+/// If the upstream takes no more of the request, the rest is read and discarded, for an app that reads its answer only
+/// after its whole request. The error is returned once both sides have ended or the app is gone.
 ///
 /// An app that goes while `connect` still runs stops it, unless some of its bytes are still to be passed on. Then only
 /// `connect`'s own failure, such as the system's connect timeout, ends it early.
@@ -73,7 +73,6 @@ where
     let (from_server, mut to_server) = split(upstream);
     let mut from_server = BufReader::new(from_server);
 
-    // A failure hands `from_app` back.
     let mut request = pin!(async move {
         let forwarded = async {
             let sent = copy(&mut from_app, &mut to_server).await?;
@@ -83,9 +82,13 @@ where
             io::Result::Ok(())
         }
         .await;
-        forwarded.map_err(|error| (error, from_app))
+        if forwarded.is_err() {
+            // `client_end` arrives only behind the rest of the request, too.
+            let _ = copy(&mut from_app, &mut sink()).await;
+        }
+        forwarded
     });
-    let mut request_done = false;
+    let mut requested = None;
 
     let end = {
         let mut answer = pin!(async {
@@ -106,38 +109,22 @@ where
             tokio::select! {
                 biased;
                 end = &mut client_end => break end,
-                sent = &mut request, if !request_done => {
-                    if let Err((error, mut from_app)) = sent {
-                        // The app's own end arrives only behind the rest of its request.
-                        let discard = async {
-                            let _ = copy(&mut from_app, &mut sink()).await;
-                            pending::<()>().await
-                        };
-                        if !answer_done {
-                            tokio::select! {
-                                biased;
-                                _ = &mut client_end => {}
-                                _ = &mut answer => {}
-                                () = discard => {}
-                            }
-                        }
-                        return Err(error);
-                    }
-                    request_done = true;
-                }
+                sent = &mut request, if requested.is_none() => requested = Some(sent),
                 answered = &mut answer, if !answer_done => {
                     answered?;
                     answer_done = true;
                 }
             }
-            if request_done && answer_done {
-                return Ok(());
+            if answer_done {
+                if let Some(sent) = requested {
+                    return sent;
+                }
             }
         }
     };
 
-    if request_done {
-        return Ok(());
+    if let Some(sent) = requested {
+        return sent;
     }
     match end {
         ClientEnd::Finished => {
@@ -148,7 +135,7 @@ where
             };
             tokio::select! {
                 biased;
-                sent = request => sent.map_err(|(error, _)| error),
+                sent = request => sent,
                 failed = discard => failed,
             }
         }
@@ -156,7 +143,7 @@ where
             // Outside the task's budget, so that only the upstream decides how much it takes.
             let mut request = pin!(unconstrained(request));
             match poll_fn(|cx| Poll::Ready(request.as_mut().poll(cx))).await {
-                Poll::Ready(sent) => sent.map_err(|(error, _)| error),
+                Poll::Ready(sent) => sent,
                 Poll::Pending => Err(io::Error::new(
                     io::ErrorKind::ConnectionReset,
                     "the app reset its connection before the upstream had taken everything it sent",
