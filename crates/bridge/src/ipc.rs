@@ -1878,11 +1878,10 @@ fn with_sddl_dacl(
 /// Sets the access list of the bridge's socket at `path`: SYSTEM, Administrators, the `hole` group, and each member of
 /// the group by its own SID, as the account database holds them now.
 ///
-/// This is the second phase of socket permission setup. The first phase (in `socket.rs`) applies a restrictive DACL
-/// during socket creation to prevent a TOCTOU race. Only the bridge calls this, on its own socket: at each bind, and
-/// when a client asks it to refresh ([`handle_refresh_access`]; `hole bridge grant-access` does, after it adds a user
-/// to the group). A member added or removed while a bridge runs is therefore picked up by its next start or by a
-/// refresh, not at once.
+/// This is the second phase of socket permission setup. The first phase (in `socket.rs`) restricts the socket right
+/// after the bind. Only the bridge calls this, on its own socket: at each bind, and when a client asks it to refresh
+/// ([`handle_refresh_access`]; `hole bridge grant-access` does, after it adds a user to the group). A member added or
+/// removed while a bridge runs is therefore picked up by its next start or by a refresh, not at once.
 ///
 /// A member's own entry is what admits a user who has not signed in since joining the group. Windows fixes a token's
 /// groups at sign-in, so such a user's processes do not carry the group, but a token always carries its user's SID.
