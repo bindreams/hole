@@ -248,8 +248,10 @@ fn after_a_bootout_the_stop_waits_until_launchd_has_no_job() {
     // `bootout` returns while the bridge is still tearing down.
     let mut answers = [Registration::Loaded, Registration::Loaded, Registration::Absent].into_iter();
     let mut paced = 0;
+    // The second is launchd's answer about a stop it is still carrying out, the last one's about a job that has gone.
+    let mut bootouts = [Some(0), Some(LAUNCHD_STOP_IN_PROGRESS), Some(3)].into_iter();
     let result = ensure_stopped_with(
-        || Ok(Some(0)),
+        || Ok(bootouts.next().expect("a bootout after launchd answered Absent")),
         || {
             answers
                 .next()
@@ -259,7 +261,24 @@ fn after_a_bootout_the_stop_waits_until_launchd_has_no_job() {
     );
     assert!(result.is_ok(), "{result:?}");
     assert_eq!(answers.len(), 0, "the stop returned while launchd still had the job");
+    assert_eq!(
+        bootouts.len(),
+        0,
+        "a job loaded meanwhile is stopped only by another bootout"
+    );
     assert_eq!(paced, 2, "each read that found the job is paced before the next");
+}
+
+#[skuld::test]
+fn a_bootout_refused_during_the_wait_fails_the_stop() {
+    let mut bootouts = [Some(0), Some(1)].into_iter();
+    let err = ensure_stopped_with(
+        || Ok(bootouts.next().expect("a bootout after launchd refused one")),
+        || Registration::Loaded,
+        || (),
+    )
+    .expect_err("a job launchd still has is never a stopped bridge");
+    assert!(format!("{err}").contains(LAUNCHD_LABEL), "{err}");
 }
 
 #[skuld::test]
@@ -361,7 +380,10 @@ fn a_bootout_records_what_launchd_said_above_the_default_filter() {
 
     let code = {
         let _guard = garter::tracing_test::set_default_in_current_thread(subscriber);
-        launchctl_status("bootout", &["bootout", &label]).expect("launchctl is present on every macOS host")
+        let mut logged = None;
+        let first = bootout(&label, &mut logged).expect("launchctl is present on every macOS host");
+        bootout(&label, &mut logged).expect("launchctl is present on every macOS host");
+        first
     };
 
     assert!(!matches!(code, Some(0)), "the label is absent by construction");
@@ -370,6 +392,11 @@ fn a_bootout_records_what_launchd_said_above_the_default_filter() {
         captured.contains("launchctl bootout finished"),
         "the bootout's record must clear the default `info` filter, or a refused uninstall \
          explains itself to nobody; captured: {captured:?}"
+    );
+    assert_eq!(
+        captured.matches("launchctl bootout finished").count(),
+        1,
+        "the same answer again is no news; captured: {captured:?}"
     );
     // The field, not launchd's wording: `bootout` answers different text for
     // different domain forms, and pinning today's sentence buys nothing the

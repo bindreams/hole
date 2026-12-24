@@ -57,8 +57,8 @@ so the error names every failure:
    missing.
 
    On macOS `bootout` returns while the bridge is still tearing down. launchd keeps the job until its process has ended,
-   so the stop asks launchd until it no longer has the job. The removals, the release and a reinstall's `bootstrap` all
-   come after that. launchd kills a job that does not end in time, so the wait has an end.
+   so the stop repeats the `bootout` until launchd no longer has the job. The removals, the release and a reinstall's
+   `bootstrap` all come after that. launchd kills a job that does not end in time, so the wait has an end.
 
 1. **Deregister the service**, only after a *confirmed* stop and only when something is registered. An unconfirmed stop
    leaves the registration alone, because it is the only handle a later attempt has.
