@@ -22,7 +22,7 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
-use tun_engine::gateway::{BypassUpstream, DefaultInterfaces, GatewayError, GatewayInfo, NextHop};
+use tun_engine::gateway::{BypassUpstream, DefaultInterfaces, GatewayError, GatewayInfo, NextHop, ServerRoute};
 use tun_engine::routing::failclosed::{lockdown_state, CoverKind, CoverLock, InstallStamp};
 use tun_engine::routing::{
     self, state as route_state, InstallFailure, InstallResult, InstalledRoutes, RouteId, RoutedFamilies,
@@ -231,8 +231,8 @@ pub(crate) struct MockRoutingState {
     /// Last `server_ip` passed to `install`, so a test can assert the bypass
     /// route received the DoH-resolved IP (not a system-resolved one).
     last_install_server_ip: std::sync::Mutex<Option<IpAddr>>,
-    /// The `gateway` passed to the last `install`.
-    last_install_gateway: std::sync::Mutex<Option<GatewayInfo>>,
+    /// The `server_route` passed to the last `install`.
+    last_install_route: std::sync::Mutex<Option<ServerRoute>>,
     /// `tun.alias()` from the last `install` call — lets a test assert it
     /// matches what `install_lockdown` and `Dns::apply` were handed from the
     /// SAME `TunIdentity`.
@@ -300,7 +300,7 @@ impl Default for MockRoutingState {
             fail_release: AtomicBool::new(false),
             fail_lockdown_disengage_on_drop: AtomicBool::new(false),
             last_install_server_ip: std::sync::Mutex::new(None),
-            last_install_gateway: std::sync::Mutex::new(None),
+            last_install_route: std::sync::Mutex::new(None),
             last_install_tun_alias: std::sync::Mutex::new(None),
             last_lockdown_tun_alias: std::sync::Mutex::new(None),
             last_lockdown_app_ids: std::sync::Mutex::new(None),
@@ -361,7 +361,7 @@ pub(crate) struct MockRouting {
     /// `SystemRouting::new(state_dir, owner)` does the same. Tests hand the
     /// routing a `TempDir` (see `new_manager`) to keep writes isolated.
     state_dir: PathBuf,
-    /// What `default_gateway` (the route to the server) and `default_route` return.
+    /// What `default_route` returns, and `default_gateway` as the hop of a bypass.
     server_route: GatewayInfo,
     /// What `default_interfaces` answers for IPv4: an interface index, or the error it fails with.
     default_ipv4: Result<Option<u32>, fn() -> GatewayError>,
@@ -371,10 +371,8 @@ pub(crate) struct MockRouting {
 
 /// The route `MockRouting`'s lookups return by default; its interface is also the IPv4 default interface.
 fn mock_ethernet_route() -> GatewayInfo {
-    let gateway = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1));
     GatewayInfo {
-        gateway_ip: gateway,
-        next_hop: NextHop::Via(gateway),
+        next_hop: NextHop::Via(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))),
         interface_name: "MockEthernet".into(),
         interface_index: 7,
         ipv4_available: true,
@@ -463,13 +461,13 @@ impl Routing for MockRouting {
         &self,
         tun: &TunIdentity,
         server_ip: IpAddr,
-        gateway: &GatewayInfo,
+        server_route: &ServerRoute,
     ) -> InstallResult<MockRoutes, MockBypass> {
         let tun_name = tun.alias();
-        let interface_name = gateway.interface_name.as_str();
+        let route = server_route.route();
         self.state.install_calls.fetch_add(1, Ordering::SeqCst);
         *self.state.last_install_server_ip.lock().unwrap() = Some(server_ip);
-        *self.state.last_install_gateway.lock().unwrap() = Some(gateway.clone());
+        *self.state.last_install_route.lock().unwrap() = Some(server_route.clone());
         *self.state.last_install_tun_alias.lock().unwrap() = Some(tun_name.to_owned());
 
         // Narrowed by `fail_routes_for` — a real partial install (e.g.
@@ -477,7 +475,7 @@ impl Routing for MockRouting {
         // records the failed id, matching `SystemRouting::install`'s
         // per-command checkpointing.
         let fail_routes_for = self.state.fail_routes_for.lock().unwrap();
-        let planned = routing::planned_routes(server_ip, gateway);
+        let planned = routing::planned_routes(server_ip, server_route);
         let installed: Vec<RouteId> = planned
             .iter()
             .copied()
@@ -492,13 +490,9 @@ impl Routing for MockRouting {
         let persisted = route_state::RouteState {
             tun_name: tun_name.to_owned(),
             server_ip,
-            interface_name: interface_name.to_owned(),
-            original_gateway: Some(gateway.gateway_ip),
-            route_form: match gateway.next_hop {
-                NextHop::Via(_) => route_state::RouteForm::Via,
-                NextHop::OnLink => route_state::RouteForm::OnLink,
-                NextHop::ServerIsGateway(_) => route_state::RouteForm::Via,
-            },
+            interface_name: route.interface_name.clone(),
+            original_gateway: route.gateway_ip(),
+            route_form: route.next_hop.into(),
             installed: installed.clone(),
             stale: Vec::new(),
         };
@@ -565,11 +559,8 @@ impl Routing for MockRouting {
         })
     }
 
-    fn default_gateway(&self, _dest: IpAddr) -> Result<GatewayInfo, RoutingError> {
-        if self.state.fail_gateway.load(Ordering::SeqCst) {
-            return Err(crate::test_support::mock_gateway_failure());
-        }
-        Ok(self.server_route.clone())
+    fn default_gateway(&self, _dest: IpAddr) -> Result<ServerRoute, RoutingError> {
+        self.default_route().map(ServerRoute::NeedsBypass)
     }
 
     fn default_route(&self) -> Result<GatewayInfo, RoutingError> {
@@ -579,7 +570,7 @@ impl Routing for MockRouting {
         Ok(self.server_route.clone())
     }
 
-    fn default_interfaces(&self, _server_route: &GatewayInfo) -> DefaultInterfaces {
+    fn default_interfaces(&self) -> DefaultInterfaces {
         if self.state.fail_gateway.load(Ordering::SeqCst) {
             return DefaultInterfaces {
                 ipv4: Err(crate::test_support::mock_gateway_error()),
@@ -590,6 +581,14 @@ impl Routing for MockRouting {
             ipv4: self.default_ipv4.map_err(|failure| failure()),
             ipv6: self.default_ipv6.map_err(|failure| failure()),
         }
+    }
+
+    fn upstream(&self) -> Result<tun_engine::gateway::Upstream, RoutingError> {
+        unreachable!("the product does not read it yet")
+    }
+
+    fn enters_tun(&self, _dest: IpAddr) -> Result<bool, RoutingError> {
+        unreachable!("the product does not read it yet")
     }
 
     type Cover = MockCover;
@@ -3884,8 +3883,8 @@ fn full_start_on_a_split_adapter_host_bypasses_ipv6_by_the_ipv6_adapter() {
 
         assert!(pm.ipv6_bypass_available(), "adapter B reaches IPv6");
         assert_eq!(
-            *rstate.last_install_gateway.lock().unwrap(),
-            Some(server_route),
+            *rstate.last_install_route.lock().unwrap(),
+            Some(ServerRoute::NeedsBypass(server_route)),
             "the server bypass follows the route to the server"
         );
         pm.stop().await.unwrap();

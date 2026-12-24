@@ -44,7 +44,7 @@ use hole_common::logging::redact_arm::{ip_family, ip_scope, server_kind, token_f
 use hole_common::protocol::{ProxyConfig, TunnelMode};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
-use tun_engine::gateway::{BypassUpstream, DefaultInterfaces, GatewayInfo};
+use tun_engine::gateway::{BypassUpstream, DefaultInterfaces, GatewayInfo, ServerRoute};
 use tun_engine::routing::failclosed::lockdown_state::{self, Intent};
 use tun_engine::routing::failclosed::CoverLock;
 use tun_engine::routing::{CoverGuard, CoverPresence, RoutesInstalled, Routing, SystemRouting};
@@ -195,8 +195,8 @@ struct RunMeta {
 /// What the tunnel's phases need from the phases before them.
 struct TunnelPlan {
     socks5_port: u16,
-    /// The route to the server, which the server bypass follows.
-    server_route: GatewayInfo,
+    /// The route to the server, which says whether the server gets a bypass and by which hop.
+    server_route: ServerRoute,
     /// The interfaces Bypass flows leave by; whether it has an IPv6 one decides whether they and the DNS forwarder
     /// may use IPv6.
     bypass: BypassUpstream,
@@ -1555,7 +1555,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
 
         // The route to the server feeds the server bypass; each family's default interface feeds Bypass flows.
         let server_route = routing.default_gateway(server_ip)?;
-        let bypass = bypass_upstream(routing.default_interfaces(&server_route), &server_route);
+        let bypass = bypass_upstream(routing.default_interfaces(), server_route.route());
 
         // Compile filter rules.
         let ruleset = crate::filter::rules::RuleSet::from_user_rules(&config.filters);

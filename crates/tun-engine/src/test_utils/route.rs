@@ -109,12 +109,14 @@ pub struct OwnedRoute {
     prefix: String,
     interface: String,
     v6: bool,
+    /// macOS: only sockets bound to `interface` look the route up.
+    scoped: bool,
 }
 
 impl OwnedRoute {
-    /// Add `prefix`, IPv4 or IPv6, on `interface` (Windows: via `nexthop`,
-    /// when the route is not on-link), after refusing to double up on a
-    /// pre-existing route to the same prefix. `nexthop` is Windows-only.
+    /// Add `prefix`, IPv4 or IPv6, on `interface`, via `nexthop` when the
+    /// route is not on-link, after refusing to double up on a pre-existing
+    /// route to the same prefix.
     pub fn add(prefix: &str, interface: &str, nexthop: Option<IpAddr>) -> Self {
         let v6 = is_v6(prefix);
         assert_no_pre_existing(prefix, v6);
@@ -141,10 +143,16 @@ impl OwnedRoute {
             args.push("store=active".to_string());
             Command::new("netsh").args(&args).output()
         } else {
-            assert!(nexthop.is_none(), "HARNESS: nexthop is Windows-only");
-            Command::new("route")
-                .args(["-n", "add", route_family(v6), prefix, "-interface", interface])
-                .output()
+            let mut add = Command::new("route");
+            add.args(["-n", "add", route_family(v6), prefix]);
+            match nexthop {
+                Some(IpAddr::V6(nexthop)) if nexthop.is_unicast_link_local() => {
+                    add.arg(format!("{nexthop}%{interface}"))
+                }
+                Some(nexthop) => add.arg(nexthop.to_string()),
+                None => add.args(["-interface", interface]),
+            };
+            add.output()
         };
         let out = out.unwrap_or_else(|e| panic!("HARNESS: failed to spawn the route-add command: {e}"));
         if !route_added(&out) {
@@ -158,7 +166,43 @@ impl OwnedRoute {
             prefix: prefix.to_string(),
             interface: interface.to_string(),
             v6,
+            scoped: false,
         }
+    }
+
+    /// Add this route's network a second time, for sockets bound to `interface` only. macOS only.
+    #[cfg(target_os = "macos")]
+    pub fn add_scoped_twin(&self, interface: &str) -> Self {
+        let twin = Self {
+            prefix: self.prefix.clone(),
+            interface: interface.to_string(),
+            v6: self.v6,
+            scoped: true,
+        };
+        let out = twin
+            .route_command("add")
+            .output()
+            .unwrap_or_else(|e| panic!("HARNESS: failed to spawn the route-add command: {e}"));
+        if !route_added(&out) {
+            // `Drop` would report a route that never went in.
+            std::mem::forget(twin);
+            panic!(
+                "HARNESS: adding a scoped route on '{interface}' failed: {}",
+                describe_output(&out)
+            );
+        }
+        twin
+    }
+
+    /// macOS's `route <verb>` for this route by its interface.
+    fn route_command(&self, verb: &str) -> Command {
+        let mut command = Command::new("route");
+        command.args(["-n", verb]);
+        if self.scoped {
+            command.args(["-ifscope", &self.interface]);
+        }
+        command.args([route_family(self.v6), &self.prefix, "-interface", &self.interface]);
+        command
     }
 
     /// Assert the kernel's OWN lookup for `dest` now leaves via this route's
@@ -269,9 +313,7 @@ impl Drop for OwnedRoute {
                 ])
                 .output()
         } else {
-            Command::new("route")
-                .args(["-n", "delete", route_family(self.v6), prefix, "-interface", interface])
-                .output()
+            self.route_command("delete").output()
         };
         match out {
             Ok(o) if route_removed(&o) => {}

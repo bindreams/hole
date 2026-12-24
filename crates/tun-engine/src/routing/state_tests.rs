@@ -661,6 +661,33 @@ fn a_schema_4_record_upgrades_its_halves_to_their_prefixes() {
     );
 }
 
+/// Releases before schema 5 added an IPv6 server's bypass by the interface, whatever form they recorded. On Windows the
+/// delete by interface finds it; on macOS it was a host route, which the gateway form's delete finds.
+#[skuld::test]
+fn an_ipv6_bypass_of_an_older_release_is_deleted_as_it_was_added() {
+    let dir = tempfile::tempdir().unwrap();
+    let group = serde_json::json!({
+        "tun_name": "hole-tun",
+        "server_ip": "2001:db8::7",
+        "interface_name": "en0",
+        "original_gateway": "fe80::1",
+        "route_form": "via",
+        "installed": ["server-bypass"],
+    });
+    let mut json = group.clone();
+    json["version"] = 4.into();
+    json["stale"] = serde_json::json!([group]);
+    std::fs::write(state_file(dir.path()), json.to_string()).unwrap();
+
+    let expected = if cfg!(target_os = "windows") {
+        RouteForm::OnLink
+    } else {
+        RouteForm::Via
+    };
+    let loaded = load_record(dir.path()).expect("a v4 file must still drive recovery");
+    assert_eq!((loaded.route_form, loaded.stale[0].route_form), (expected, expected));
+}
+
 #[skuld::test]
 fn load_v1_loopback_migrates_without_the_bypass() {
     let dir = tempfile::tempdir().unwrap();
