@@ -149,9 +149,21 @@ pub(crate) enum CommandFailure {
     Exit(i32),
     /// macOS `route(8)` exited 0 although the kernel refused the request. `reason` is the kernel's error text as
     /// `route` printed it, which holds no address.
-    #[cfg(any(target_os = "macos", test))]
+    #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
     #[error("reported: {reason}")]
     Refused { reason: String },
+}
+
+impl CommandFailure {
+    /// Whether this says why the command failed, so that no cause need be guessed.
+    pub(crate) fn says_why(&self) -> bool {
+        match self {
+            Self::Spawn(_) => true,
+            Self::Exit(_) => false,
+            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
+            Self::Refused { .. } => true,
+        }
+    }
 }
 
 /// Errors surfaced by the `device` module: TUN lifecycle and platform

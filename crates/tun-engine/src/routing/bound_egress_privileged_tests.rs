@@ -183,7 +183,7 @@ fn routing_global_net_state_the_default_gateway_can_be_the_server() {
         let state_dir = tempfile::tempdir().expect("HARNESS: tempdir for the route record");
         let held = || held_covers(state_dir.path());
         let gateway = read_gateway(&held);
-        let _hidden = hide_scoped_defaults(&gateway.interface_name);
+        let hidden = hide_scoped_defaults(&gateway.interface_name);
         let server = gateway.gateway_ip;
         let routing = SystemRouting::new(state_dir.path().to_path_buf(), None);
         let reaches = async |when: &str| {
@@ -208,8 +208,10 @@ fn routing_global_net_state_the_default_gateway_can_be_the_server() {
             let tun = open_test_tun();
             let routes = install(&routing, &tun, server, &server_route)?;
             let while_installed = reaches("while the routes were installed").await;
+            let still_hidden = hidden.assert_still_hidden(HTTP_TARGET.ip());
             drop(routes);
             drop(tun);
+            still_hidden?;
             while_installed?;
             reaches("after the teardown").await
         })

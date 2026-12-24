@@ -1,5 +1,6 @@
 use super::*;
 use std::net::{Ipv4Addr, Ipv6Addr};
+use tracing_subscriber::filter::LevelFilter;
 
 #[skuld::test]
 #[ignore] // Requires network — run manually with `cargo test -- --ignored`
@@ -294,7 +295,7 @@ fn classify_hop_accepts_a_real_next_hop() {
 //
 // Pure and platform-independent, so it is testable on every host regardless
 // of which platform's `get_default_gateway_info` calls it. An on-link default
-// must stay a refusal there even though Windows accepts it.
+// must stay a refusal on macOS even though Windows accepts it.
 
 #[skuld::test]
 fn reject_macos_on_link_refuses_on_link_as_no_default_route() {
@@ -311,28 +312,45 @@ fn reject_macos_on_link_passes_a_real_gateway_through_unchanged() {
     assert_eq!(passed, info);
 }
 
-/// The route to a server that is the default gateway names no gateway, whichever form the address has. Every other
-/// server goes through the gateway, on the same interface.
+/// A server that is the default gateway, in either form of its address, is marked as such, keeps the gateway's
+/// address, and is logged once, without it. Every other server's route is the default route.
 #[skuld::test]
-fn a_server_that_is_the_gateway_is_on_link() {
+fn a_server_that_is_the_default_gateway_is_marked() {
     let gateway: IpAddr = "192.168.64.1".parse().unwrap();
     let default_route = classify_hop(Some(hop(gateway)), true, true).unwrap();
-    let on_link = GatewayInfo {
-        gateway_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
-        next_hop: NextHop::OnLink,
+    let the_gateway = GatewayInfo {
+        next_hop: NextHop::ServerIsGateway(gateway),
         ..default_route.clone()
     };
     let cases = [
-        ("192.168.64.1", &on_link),
-        ("::ffff:192.168.64.1", &on_link),
+        ("192.168.64.1", &the_gateway),
+        ("::ffff:192.168.64.1", &the_gateway),
         ("192.168.64.2", &default_route),
         ("203.0.113.7", &default_route),
         ("2001:db8::1", &default_route),
     ];
     for (server, expected) in cases {
-        let found = on_link_when_gateway_is(server.parse().unwrap(), default_route.clone());
-        assert_eq!(&found, expected, "server {server}");
+        let mut found = None;
+        let log = captured(LevelFilter::INFO, || {
+            found = Some(route_to(server.parse().unwrap(), default_route.clone()));
+        });
+        assert_eq!(found.as_ref(), Some(expected), "server {server}");
+        let said = log.matches("the server is the default gateway: it needs no route of its own");
+        assert_eq!(
+            said.count(),
+            usize::from(expected == &the_gateway),
+            "server {server}: {log}"
+        );
+        assert!(!log.contains("192.168.64.1"), "server {server}: address logged: {log}");
     }
+}
+
+#[cfg(debug_assertions)]
+#[skuld::test]
+#[should_panic(expected = "macOS's default route names a gateway")]
+fn a_default_route_with_no_gateway_is_a_contract_violation() {
+    let on_link = classify_hop(Some(hop(Ipv4Addr::UNSPECIFIED.into())), true, true).unwrap();
+    route_to("203.0.113.7".parse().unwrap(), on_link);
 }
 
 // macOS default-interface lookup ======================================================================================
@@ -340,15 +358,15 @@ fn a_server_that_is_the_gateway_is_on_link() {
 // The macOS arm of `get_default_gateway_info` is two pure steps over what
 // `default-net` and `if_nametoindex` return; these drive them on any host.
 
-/// Capture `WARN`-and-above records for the duration of `body`.
-fn captured(body: impl FnOnce()) -> String {
+/// Capture records of `level` and above for the duration of `body`.
+fn captured(level: LevelFilter, body: impl FnOnce()) -> String {
     use tracing_subscriber::layer::{Layer, SubscriberExt};
     let writer = garter::test_utils::WaitableWriter::new();
     let subscriber = tracing_subscriber::registry().with(
         tracing_subscriber::fmt::layer()
             .with_writer(writer.clone())
             .with_ansi(false)
-            .with_filter(tracing_subscriber::filter::LevelFilter::WARN),
+            .with_filter(level),
     );
     {
         let _guard = garter::tracing_test::set_default_in_current_thread(subscriber);
@@ -379,7 +397,7 @@ fn a_default_net_failure_keeps_its_text_as_the_source() {
 #[skuld::test]
 fn an_unnameable_default_interface_is_logged_with_its_index() {
     let mut result = None;
-    let log = captured(|| {
+    let log = captured(LevelFilter::WARN, || {
         result = Some(index_or_unavailable("en0", 17, |_| {
             Err(std::io::Error::other("if_nametoindex failed for 'en0'"))
         }));
@@ -410,7 +428,7 @@ fn an_unnameable_default_interface_is_logged_with_its_index() {
 
 #[skuld::test]
 fn a_nameable_default_interface_returns_the_os_index_not_the_default_net_one() {
-    let log = captured(|| {
+    let log = captured(LevelFilter::WARN, || {
         assert_eq!(
             index_or_unavailable("en0", 17, |name| {
                 assert_eq!(name, "en0");

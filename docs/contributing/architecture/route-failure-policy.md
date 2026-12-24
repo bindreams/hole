@@ -163,9 +163,10 @@ things and nothing else; its doc comment is the source of truth.
 
 A command that ran but did not confirm is the same failure. If `setup_routes` finishes without error but fewer routes are
 confirmed than `planned_routes` lists, `install_with` rolls back and returns `Err` too. A partial tunnel is
-worse than no tunnel: the user believes traffic is captured when some of it is not. The error text names the suspected
-cause, another process holding a conflicting route. A route whose command ran and did not confirm is not left in the record,
-and Hole's stop leaves it alone; the exception is a command that could not be spawned.
+worse than no tunnel: the user believes traffic is captured when some of it is not. The error text lists each missing
+route with what its command failed on. It names another process holding a conflicting route as the suspected cause only
+when no command said why. A route whose command ran and did not confirm is not left in the record, and Hole's stop leaves
+it alone; the exception is a command that could not be spawned.
 
 ## The accepted trade
 
@@ -176,8 +177,8 @@ tolerance for an "already exists" exit code to make a start succeed: a stranded 
 
 ## Error text
 
-`RouteCommandError`'s `Display` carries the program name and the command's position in the phase, then either the exit
-code or, when the program could not start, the OS error text. It never holds the argv, so it does not hold the server
-address or an interface name. It reaches a toast through `StartError::Failed`, and `redact_outgoing` in the bridge's IPC
+`RouteCommandError`'s `Display` carries the program name and the command's position in the phase, then one of: the exit
+code, the kernel's reason as macOS `route(8)` printed it, or, when the program could not start, the OS error text. It never
+holds the argv, so it does not hold the server address or an interface name. It reaches a toast through `StartError::Failed`, and `redact_outgoing` in the bridge's IPC
 layer runs the message through the server-address redactor on the way out. The full argv and the child's output go to
 `bridge.log` from the runner (`run_command`).

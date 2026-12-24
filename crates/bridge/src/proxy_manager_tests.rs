@@ -491,6 +491,7 @@ impl Routing for MockRouting {
             route_form: match gateway.next_hop {
                 NextHop::Via(_) => route_state::RouteForm::Via,
                 NextHop::OnLink => route_state::RouteForm::OnLink,
+                NextHop::ServerIsGateway(_) => route_state::RouteForm::Via,
             },
             installed: installed.clone(),
             stale: Vec::new(),

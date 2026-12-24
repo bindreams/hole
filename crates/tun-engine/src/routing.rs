@@ -115,6 +115,8 @@ fn route_form_of(gateway: &GatewayInfo) -> state::RouteForm {
     match gateway.next_hop {
         NextHop::Via(_) => state::RouteForm::Via,
         NextHop::OnLink => state::RouteForm::OnLink,
+        // No bypass goes in, so no delete reads this. `Via` with the gateway is what an older release reads.
+        NextHop::ServerIsGateway(_) => state::RouteForm::Via,
     }
 }
 
@@ -175,15 +177,24 @@ impl RouteCommand {
 }
 
 /// Build the shell commands to set up split routing, in this order:
-/// 1. the server bypass — `<server_ip>` via `gateway.next_hop`'s gateway (IPv4
-///    server, [`NextHop::Via`]), the interface (IPv4 server, on-link —
-///    [`NextHop::OnLink`], on Windows), or `gateway.interface_name` (IPv6
-///    server);
+/// 1. the server bypass, as `gateway.next_hop` says (below);
 /// 2. one route via the TUN per entry of [`split_prefixes`], in its order.
 ///
 /// The bypass is first because the proxy already runs: a split added before
 /// it would capture the proxy's own connections to the server. Being fatal,
 /// a bypass that fails stops the install before any split is added.
+///
+/// The bypass for `server_ip`, by [`NextHop`]:
+/// - [`NextHop::Via`]: an IPv4 server through that gateway. An IPv6 server by
+///   `gateway.interface_name` alone, because reliable IPv6 gateway detection is
+///   not available on all platforms.
+/// - [`NextHop::OnLink`]: a server of either family by the interface. Windows
+///   only: macOS maps such a route to this machine's own hardware address, and
+///   `reject_macos_on_link` refuses on-link before it gets here.
+/// - [`NextHop::ServerIsGateway`]: none, for either family. The interface's own
+///   route to its network is more specific than any split, and macOS has no
+///   usable host route for such a server: one through itself is refused, and
+///   one naming the interface is the on-link form above.
 ///
 /// Each split's fatality is [`SplitPrefix::install_is_fatal`] of `tun_ipv6_available`.
 ///
@@ -193,15 +204,6 @@ impl RouteCommand {
 /// more specific than any split, so it needs no bypass — and a `/32` (or
 /// `/128`) gateway bypass for loopback would hijack all loopback traffic to a
 /// gateway that cannot reach it.
-///
-/// On macOS it is also omitted when the server is on-link ([`NextHop::OnLink`]), which there means it is the default
-/// gateway. The interface's own route to its network is more specific than any split, and macOS has no usable host
-/// route for such a server: one through itself is refused, and one naming the interface maps the address to this
-/// machine's own hardware address.
-///
-/// When `server_ip` is IPv6, `gateway.gateway_ip`/`next_hop` is unused — the
-/// bypass route is interface-based because reliable IPv6 gateway detection is
-/// not available on all platforms.
 pub fn build_setup_commands(
     tun_name: &str,
     server_ip: IpAddr,
@@ -333,7 +335,7 @@ fn macos_route_refusal(output: &std::process::Output) -> Option<String> {
     Some(reason.trim_start_matches(':').trim().to_string())
 }
 
-/// True if macOS `route(8)`'s own text confirms the mutation went through —
+/// `Ok` if macOS `route(8)`'s own text confirms the mutation went through —
 /// used by [`exec_one`] to decide whether a route actually went into the
 /// table, and by `test_utils::route::OwnedRoute` (same route(8) exit-0
 /// problem applies to the test harness's own probe routes). Compiled outside
@@ -341,69 +343,47 @@ fn macos_route_refusal(output: &std::process::Output) -> Option<String> {
 /// every host, and under `feature = "test-utils"` for `OwnedRoute`'s
 /// cross-platform `cfg!()` branch — not only where it is actually wired up.
 #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
-pub(crate) fn macos_route_command_succeeded(output: &std::process::Output) -> bool {
-    output.status.success() && macos_route_refusal(output).is_none()
+pub(crate) fn macos_route_command_succeeded(output: &std::process::Output) -> Result<(), CommandFailure> {
+    if !output.status.success() {
+        // `route` stopped before it asked the kernel, and what it prints then can name an operand.
+        return Err(CommandFailure::Exit(exit_code(output)));
+    }
+    match macos_route_refusal(output) {
+        None => Ok(()),
+        Some(reason) => Err(CommandFailure::Refused { reason }),
+    }
 }
 
-/// True if macOS `route(8)`'s own text confirms the route is now gone — used
+/// `Ok` if macOS `route(8)`'s own text confirms the route is now gone — used
 /// by [`exec_one`] to decide whether a delete may be dropped from the
 /// persisted record, and by `test_utils::route::OwnedRoute`'s `Drop`.
 /// Distinct from [`macos_route_command_succeeded`]: a delete that failed
 /// because there was nothing to delete (`ESRCH`, printed as `"not in
 /// table"`) still means the route is gone and may be dropped: any OTHER
-/// failure text means the route is still there and must stay recorded.
+/// failure means the route is still there and must stay recorded.
 ///
-/// `status.success()` is checked but NOT used to short-circuit to `true`:
-/// route(8) exits 0 for K_DELETE whenever `newroute()` returns at all
-/// (`rtmsg()`'s failure text still prints), so treating a bare exit-0 as
-/// proof of absence would defeat the whole point of this function.
+/// Exit 0 alone is not proof of absence: route(8) exits 0 for K_DELETE
+/// whenever `newroute()` returns at all (`rtmsg()`'s failure text still
+/// prints).
 #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
-pub(crate) fn macos_route_confirmed_absent(output: &std::process::Output) -> bool {
-    if !output.status.success() {
-        // getaddr() aborted before rtmsg() ever ran — the command never
-        // reached the kernel, so the route's fate is unchanged.
-        return false;
-    }
-    match macos_route_refusal(output) {
-        None => true, // no failure signal at all -> genuinely deleted
-        Some(reason) => reason.starts_with("not in table"),
+pub(crate) fn macos_route_confirmed_absent(output: &std::process::Output) -> Result<(), CommandFailure> {
+    match macos_route_command_succeeded(output) {
+        Err(CommandFailure::Refused { reason }) if reason.starts_with("not in table") => Ok(()),
+        outcome => outcome,
     }
 }
 
 #[cfg(target_os = "macos")]
-fn route_command_installed(output: &std::process::Output) -> bool {
+fn route_command_installed(output: &std::process::Output) -> Result<(), CommandFailure> {
     macos_route_command_succeeded(output)
 }
 #[cfg(not(target_os = "macos"))]
-fn route_command_installed(output: &std::process::Output) -> bool {
-    output.status.success()
-}
-
-/// Why a macOS route command that did not confirm failed.
-#[cfg(any(target_os = "macos", test))]
-fn macos_route_command_failure(output: &std::process::Output) -> CommandFailure {
-    match macos_route_refusal(output) {
-        Some(reason) if output.status.success() => CommandFailure::Refused { reason },
-        _ => CommandFailure::Exit(exit_code(output)),
-    }
+fn route_command_installed(output: &std::process::Output) -> Result<(), CommandFailure> {
+    exit_status_outcome(output)
 }
 
 #[cfg(target_os = "macos")]
-fn route_command_failure(output: &std::process::Output) -> CommandFailure {
-    macos_route_command_failure(output)
-}
-#[cfg(not(target_os = "macos"))]
-fn route_command_failure(output: &std::process::Output) -> CommandFailure {
-    CommandFailure::Exit(exit_code(output))
-}
-
-/// The exit code, or `-1` for a child a signal ended.
-fn exit_code(output: &std::process::Output) -> i32 {
-    output.status.code().unwrap_or(-1)
-}
-
-#[cfg(target_os = "macos")]
-fn route_confirmed_absent(output: &std::process::Output) -> bool {
+fn route_confirmed_absent(output: &std::process::Output) -> Result<(), CommandFailure> {
     macos_route_confirmed_absent(output)
 }
 /// Windows has no text-based oracle: `route.exe`/`netsh` give no signal
@@ -414,8 +394,22 @@ fn route_confirmed_absent(output: &std::process::Output) -> bool {
 /// a non-zero exit conservatively keeps it recorded rather than risk silently
 /// dropping a route that is still there.
 #[cfg(not(target_os = "macos"))]
-fn route_confirmed_absent(output: &std::process::Output) -> bool {
-    output.status.success()
+fn route_confirmed_absent(output: &std::process::Output) -> Result<(), CommandFailure> {
+    exit_status_outcome(output)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn exit_status_outcome(output: &std::process::Output) -> Result<(), CommandFailure> {
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(CommandFailure::Exit(exit_code(output)))
+    }
+}
+
+/// The exit code, or `-1` for a child a signal ended.
+fn exit_code(output: &std::process::Output) -> i32 {
+    output.status.code().unwrap_or(-1)
 }
 
 /// The one site that logs a route command's argv.
@@ -485,13 +479,13 @@ fn run_command<P: Phase>(mut command: Command, cmd: String, phase: P) -> Result<
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stdout = String::from_utf8_lossy(&output.stdout);
 
-    let confirmed = if P::BEST_EFFORT {
+    let outcome = if P::BEST_EFFORT {
         route_confirmed_absent(&output)
     } else {
         route_command_installed(&output)
     };
 
-    if confirmed {
+    let Err(failure) = outcome else {
         // Success log at debug level. Kept out of info to avoid drowning the
         // per-run log in route noise, but visible when an investigation turns
         // on hole_bridge=debug. stdout/stderr included because netsh sometimes
@@ -501,7 +495,7 @@ fn run_command<P: Phase>(mut command: Command, cmd: String, phase: P) -> Result<
                stdout = %stdout.trim(), stderr = %stderr.trim(),
                "route command confirmed");
         return Ok(());
-    }
+    };
 
     if P::BEST_EFFORT {
         // Non-zero exits here are the unavoidable consequence of
@@ -519,7 +513,7 @@ fn run_command<P: Phase>(mut command: Command, cmd: String, phase: P) -> Result<
               stdout = %stdout.trim(), stderr = %stderr.trim(),
               "route command not confirmed — investigate (setup phase only)");
     }
-    Err(route_command_failure(&output))
+    Err(failure)
 }
 
 // Execute (checkpointed) ==============================================================================================
@@ -548,11 +542,13 @@ fn run_command<P: Phase>(mut command: Command, cmd: String, phase: P) -> Result<
 ///
 /// On a runner `Err` for a FATAL command, the in-flight command's id is popped
 /// back out of `installed` before the error propagates, so the caller does not
-/// roll back a route that never confirmed. After a failure the OS answered the
-/// record is narrowed like any confirmed-absent route. After
+/// roll back a route that never confirmed. After any failure but a spawn one
+/// the record is narrowed, as for a confirmed-absent route. After
 /// [`CommandFailure::Spawn`] the command's fate is unknown, so the checkpoint
 /// from just before it is deliberately left naming the speculative id, for
 /// `install_with` to treat as uncertain.
+///
+/// `Ok` carries the non-fatal commands that failed, each with why.
 pub(crate) fn setup_routes<R>(
     tun_name: &str,
     server_ip: IpAddr,
@@ -560,7 +556,7 @@ pub(crate) fn setup_routes<R>(
     installed: &mut Vec<RouteId>,
     runner: R,
     checkpoint: impl FnMut(&[RouteId]) -> Result<(), CheckpointFailure>,
-) -> Result<(), SetupFailure>
+) -> Result<Vec<(RouteId, CommandFailure)>, SetupFailure>
 where
     R: Fn(SystemTool, &[String], FatalPhase) -> Result<(), CommandFailure>,
 {
@@ -580,11 +576,12 @@ fn run_setup_commands<R>(
     installed: &mut Vec<RouteId>,
     runner: R,
     mut checkpoint: impl FnMut(&[RouteId]) -> Result<(), CheckpointFailure>,
-) -> Result<(), SetupFailure>
+) -> Result<Vec<(RouteId, CommandFailure)>, SetupFailure>
 where
     R: Fn(SystemTool, &[String], FatalPhase) -> Result<(), CommandFailure>,
 {
     let total = commands.len();
+    let mut skipped = Vec::new();
     for (index, cmd) in commands.iter().enumerate() {
         installed.push(cmd.id);
         if let Err(e) = checkpoint(installed) {
@@ -602,6 +599,7 @@ where
                 if let Err(e) = checkpoint(installed) {
                     warn!(error = &e as &dyn std::error::Error, id = ?cmd.id, "failed to checkpoint route-state after non-fatal setup command");
                 }
+                skipped.push((cmd.id, failure));
                 continue;
             }
             // The phase aborts either way, but the checkpoint narrowing
@@ -629,7 +627,7 @@ where
             warn!(error = &e as &dyn std::error::Error, id = ?cmd.id, "failed to checkpoint route-state after install command");
         }
     }
-    Ok(())
+    Ok(skipped)
 }
 
 /// Run one teardown/recovery command via `runner` (production:
@@ -1993,17 +1991,20 @@ impl SystemRouting {
             .filter(|id| !installed.contains(id))
             .collect();
 
-        if let Err(e) = setup_result {
-            let bypass = self.rollback_and_record(&installed, persisted, uncertain, teardown_runner);
-            return Err(InstallFailure {
-                error: e.into(),
-                bypass,
-            });
-        }
+        let skipped = match setup_result {
+            Ok(skipped) => skipped,
+            Err(e) => {
+                let bypass = self.rollback_and_record(&installed, persisted, uncertain, teardown_runner);
+                return Err(InstallFailure {
+                    error: e.into(),
+                    bypass,
+                });
+            }
+        };
 
         // A route whose command ran but did not confirm going in (e.g.
         // another process holds that prefix) is popped from `installed` by
-        // `setup_routes`, so setup_result can be `Ok` with `installed` a
+        // `setup_routes`, so it can succeed with `installed` a
         // strict subset of what was planned. A degraded tunnel is worse than
         // no tunnel: the user believes traffic is captured when some of it is
         // not. Roll back and fail closed rather than return a partial connect
@@ -2014,11 +2015,7 @@ impl SystemRouting {
             warn!(missing = ?missing, "route install incomplete — rolling back and failing closed");
             let bypass = self.rollback_and_record(&installed, persisted, uncertain, teardown_runner);
             return Err(InstallFailure {
-                error: RoutingError::RouteSetup(format!(
-                    "route install incomplete: {}/{} routes confirmed (another process may hold a conflicting route): missing {missing:?}",
-                    installed.len(),
-                    planned.len()
-                )),
+                error: RoutingError::RouteSetup(incomplete_install(installed.len(), planned.len(), &skipped)),
                 bypass,
             });
         }
@@ -2035,6 +2032,24 @@ impl SystemRouting {
             persisted,
         ))
     }
+}
+
+/// The error text of an install whose non-fatal commands left planned routes out. It names a likely cause only when
+/// no command said its own.
+fn incomplete_install(confirmed: usize, planned: usize, skipped: &[(RouteId, CommandFailure)]) -> String {
+    let guess = if skipped.iter().any(|(_, failure)| failure.says_why()) {
+        ""
+    } else {
+        " (another process may hold a conflicting route)"
+    };
+    let missing: Vec<String> = skipped
+        .iter()
+        .map(|(id, failure)| format!("{id:?} ({failure})"))
+        .collect();
+    format!(
+        "route install incomplete: {confirmed}/{planned} routes confirmed{guess}: missing {}",
+        missing.join(", ")
+    )
 }
 
 /// Which address families a completed [`Routing::install`] actually routed
@@ -2321,13 +2336,15 @@ fn split_teardown_command(tun_name: &str, prefix: SplitPrefix) -> RouteCommand {
     )
 }
 
-/// Server IP via the original gateway or interface. `None` for loopback (on-link, a gateway bypass would hijack it).
+/// Server IP via the original gateway or interface. `None` for a loopback server (a gateway bypass would hijack it)
+/// and for one that is the gateway ([`build_setup_commands`]).
 #[cfg(target_os = "windows")]
 fn platform_bypass_setup_command(server_ip: IpAddr, gateway: &GatewayInfo) -> Option<SetupCommand> {
     if server_ip.to_canonical().is_loopback() {
         return None;
     }
     let (tool, args) = match (server_ip, gateway.next_hop) {
+        (_, NextHop::ServerIsGateway(_)) => return None,
         // On-link has no gateway to name, so the route names the interface; only
         // `netsh interface ip` can do that, unlike the gateway form's `route add`.
         // `store=active`: netsh defaults to `persistent`, which would outlive the
@@ -2354,7 +2371,7 @@ fn platform_bypass_setup_command(server_ip: IpAddr, gateway: &GatewayInfo) -> Op
                 format!("{via}"),
             ],
         ),
-        (IpAddr::V6(_), _) => (
+        (IpAddr::V6(_), NextHop::Via(_) | NextHop::OnLink) => (
             SystemTool::Netsh,
             vec![
                 "interface".into(),
@@ -2473,16 +2490,24 @@ fn split_teardown_command(_tun_name: &str, prefix: SplitPrefix) -> RouteCommand 
     )
 }
 
-/// Server IP via the original gateway or interface. `None` for a loopback or an on-link server
+/// Server IP via the original gateway or interface. `None` for a loopback server and for one that is the gateway
 /// ([`build_setup_commands`]).
 #[cfg(target_os = "macos")]
 fn platform_bypass_setup_command(server_ip: IpAddr, gateway: &GatewayInfo) -> Option<SetupCommand> {
+    // `reject_macos_on_link` (gateway.rs) refuses on-link before `install`. macOS has no interface-scoped IPv4 bypass
+    // form, and `gateway.gateway_ip` is the unspecified address then.
+    debug_assert!(
+        !matches!(gateway.next_hop, NextHop::OnLink),
+        "on-link must never reach macOS's setup commands — reject_macos_on_link should have refused it upstream"
+    );
     if server_ip.to_canonical().is_loopback() {
         return None;
     }
     let original_gateway = match gateway.next_hop {
         NextHop::Via(via) => via,
-        NextHop::OnLink => return None,
+        // Asserted against above.
+        NextHop::OnLink => gateway.gateway_ip,
+        NextHop::ServerIsGateway(_) => return None,
     };
     let args = match server_ip {
         IpAddr::V4(_) => vec![
@@ -2510,10 +2535,10 @@ fn platform_bypass_setup_command(server_ip: IpAddr, gateway: &GatewayInfo) -> Op
 /// Wi-Fi-to-Ethernet switch between connect and stop — and `route(8)` would
 /// abort on the stale name rather than delete the bypass. `original_gateway`
 /// is likewise unused: macOS `route delete` never reads the gateway, so it cannot scope anything here
-/// — unlike the Windows counterpart. `route_form` is unused too: an on-link
-/// server gets no bypass, so its record names none to delete. All three are
-/// parameters only so this shares one, platform-independent signature with
-/// the Windows arm above.
+/// — unlike the Windows counterpart. `route_form` is always
+/// [`state::RouteForm::Via`] here: macOS has no interface-scoped IPv4 bypass
+/// form. All three are parameters only so this shares one,
+/// platform-independent signature with the Windows arm above.
 #[cfg(target_os = "macos")]
 fn platform_bypass_teardown_command(
     server_ip: IpAddr,

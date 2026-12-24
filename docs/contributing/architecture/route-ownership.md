@@ -14,7 +14,7 @@ exception is a setup command that could not be spawned ([checkpointing](#checkpo
 The routes are the values of `RouteId` ({src}`crates/tun-engine/src/routing.rs`): `Split`, which carries its prefix, one
 per prefix of [the split routes](route-failure-policy.md#the-split-routes), and `ServerBypass`, which keeps traffic to the
 proxy server out of the tunnel. A loopback server has no bypass, nor on macOS has [a server that is the default
-gateway](#the-on-link-bypass), and `planned_routes` leaves it out.
+gateway](#a-server-that-is-the-default-gateway), and `planned_routes` leaves it out.
 
 ## Why only the record can say "ours"
 
@@ -95,8 +95,8 @@ replaced, removed or acted on, and a connect is refused over it.
 | Field                                     | Holds                                                                                                         |
 | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
 | `tun_name`, `server_ip`, `interface_name` | What the run installed against                                                                                |
-| `original_gateway`                        | The gateway the bypass went through; `None` only for a record migrated from schema 1 or 2                     |
-| `route_form`                              | `Via` or `OnLink`: which shape of bypass command was used                                                     |
+| `original_gateway`                        | The gateway of the run's upstream route; `None` only for a record migrated from schema 1 or 2                 |
+| `route_form`                              | `Via` or `OnLink`: the shape of the bypass command; `Via` when no bypass went in                              |
 | `installed`                               | The `RouteId`s this run got into the table, each split by its prefix: the only routes a delete may touch      |
 | `stale`                                   | Groups an earlier `install` or recovery could not confirm gone, each with its own copy of the identity fields |
 
@@ -164,8 +164,8 @@ worked; every best-effort phase asks whether the route is gone.
   the signal is text on stderr: `macos_route_command_succeeded` treats `writing to routing socket` as a failed add, and
   `macos_route_confirmed_absent` accepts a delete only if that text is absent or says `not in table` (already gone). Any
   other failure text keeps the route recorded. A failed add that exited 0 becomes `CommandFailure::Refused`, which
-  carries the kernel's reason to the error a person reads ("reported: Can't assign requested address"); the reason
-  names no address. Parsing a tool's diagnostics is fragile. Like the reading of `route(8)`
+  carries the kernel's reason to the error a person reads ("reported: Can't assign requested address"), whether or not
+  the command was fatal; the reason names no address. Parsing a tool's diagnostics is fragile. Like the reading of `route(8)`
   above, the oracle rests on source reading, not on a measurement in the tree.
 - **Windows** `route.exe` and `netsh` exit non-zero on a failed add, so the exit code is enough there. For a delete it is
   not: the code records that an absent route and one that needed elevation both exited 1 with no distinguishing text. So
@@ -177,15 +177,19 @@ worked; every best-effort phase asks whether the route is gone.
 
 When the route to the server has no gateway (`NextHop::OnLink`), Windows has no address to scope the delete by, so the
 bypass is added and deleted with `netsh interface ip ... route <server>/32 <interface>`, as the IPv6 bypass always is.
-`route_form` says which argv to rebuild.
+`route_form` says which argv to rebuild. `reject_macos_on_link` refuses an on-link default route on macOS before
+`install` is reached, because the form that names the interface does not work there (below).
 
-On macOS `upstream_route` answers `OnLink` for one server: the default gateway itself. Such a server gets no bypass.
-The interface's own route to its network is more specific than any split, so the connection stays outside the tunnel, and
-the record names no `ServerBypass` to delete. macOS cannot do what Windows does here. In December 2026, on macOS 27.2.1
-(arm64), `route add -host <gateway> <gateway>` was refused ("Can't assign requested address"), and
+## A server that is the default gateway
+
+On macOS `upstream_route` answers `NextHop::ServerIsGateway` when the server is the default gateway itself. Such a server
+gets no bypass. The interface's own route to its network is more specific than any split, so the connection stays outside
+the tunnel. The record names no `ServerBypass` to delete, and holds the gateway with `route_form` `Via`.
+
+macOS has no host route for such a server. In December 2026, on macOS 27.2.1 (arm64),
+`route add -host <gateway> <gateway>` was refused ("Can't assign requested address"), and
 `route add -host <gateway> -interface en0` was accepted but gave the address the Mac's own hardware address. With no
-other neighbour entry for the gateway, that cut the machine off its network. For the same reason `reject_macos_on_link`
-refuses an on-link default route on macOS before `install` is reached.
+other neighbour entry for the gateway, that cut the machine off its network.
 
 ## What is not covered
 

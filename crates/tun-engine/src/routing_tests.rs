@@ -94,7 +94,8 @@ fn ipv4_gw() -> GatewayInfo {
 /// An on-link upstream: no gateway, `en0`, IPv6 reachable. `gateway_ip` stays
 /// the unspecified address — same representation `classify_hop` produces —
 /// so a test asserting the on-link path is not silently keyed on a real
-/// address instead of `next_hop`.
+/// address instead of `next_hop`. Windows installs over it; on macOS only the
+/// contract test hands it to a builder.
 fn on_link_gw() -> GatewayInfo {
     GatewayInfo {
         gateway_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
@@ -103,6 +104,14 @@ fn on_link_gw() -> GatewayInfo {
         interface_index: 1,
         ipv4_available: true,
         ipv6_available: true,
+    }
+}
+
+/// [`ipv4_gw`] as the route to a server that is that gateway.
+fn server_is_gateway_gw() -> GatewayInfo {
+    GatewayInfo {
+        next_hop: gateway::NextHop::ServerIsGateway(ipv4_gateway()),
+        ..ipv4_gw()
     }
 }
 
@@ -286,7 +295,7 @@ fn output_with(success: bool, stdout: &str, stderr: &str) -> std::process::Outpu
 #[skuld::test]
 fn macos_route_command_succeeded_true_on_clean_success() {
     let out = output_with(true, "add net 0.0.0.0/1: gateway utun7\n", "");
-    assert!(macos_route_command_succeeded(&out));
+    assert!(macos_route_command_succeeded(&out).is_ok());
 }
 
 /// `route add` on a prefix another VPN already holds exits 0 (route(8)'s
@@ -301,7 +310,7 @@ fn macos_route_command_succeeded_false_on_eexist_despite_exit_zero() {
         "route: writing to routing socket: File exists\n",
     );
     assert!(
-        !macos_route_command_succeeded(&out),
+        macos_route_command_succeeded(&out).is_err(),
         "an exit-0 EEXIST must not read as success"
     );
 }
@@ -311,13 +320,13 @@ fn macos_route_command_succeeded_false_on_nonzero_exit() {
     // getaddr()'s errx()/exit() aborts (e.g. an unresolvable name) DO surface
     // as a non-zero exit, ahead of rtmsg() ever running.
     let out = output_with(false, "", "route: bad address: nonsense\n");
-    assert!(!macos_route_command_succeeded(&out));
+    assert!(macos_route_command_succeeded(&out).is_err());
 }
 
 #[skuld::test]
 fn macos_route_confirmed_absent_true_on_success() {
     let out = output_with(true, "delete net 0.0.0.0/1\n", "");
-    assert!(macos_route_confirmed_absent(&out));
+    assert!(macos_route_confirmed_absent(&out).is_ok());
 }
 
 #[skuld::test]
@@ -328,7 +337,7 @@ fn macos_route_confirmed_absent_true_on_not_in_table() {
         "route: writing to routing socket: not in table\n",
     );
     assert!(
-        macos_route_confirmed_absent(&out),
+        macos_route_confirmed_absent(&out).is_ok(),
         "ESRCH (\"not in table\") means the route is already gone"
     );
 }
@@ -343,7 +352,7 @@ fn macos_route_confirmed_absent_false_on_a_real_delete_failure() {
         "delete net 0.0.0.0/1: entry in use\n",
         "route: writing to routing socket: entry in use\n",
     );
-    assert!(!macos_route_confirmed_absent(&out));
+    assert!(macos_route_confirmed_absent(&out).is_err());
 }
 
 /// What macOS 27.2.1's `route -n add -host <server> <server>` printed when `<server>` was the default gateway. It
@@ -362,7 +371,7 @@ fn shown(output: &std::process::Output) -> String {
         program: "route".into(),
         index: 0,
         total: 25,
-        failure: macos_route_command_failure(output),
+        failure: macos_route_command_succeeded(output).unwrap_err(),
     }
     .to_string()
 }
@@ -389,9 +398,17 @@ fn a_route_command_that_exits_non_zero_shows_its_code() {
         shown(&output_with(false, "", "route: bad address: 192.168.64.1\n")),
         "`route` (command 1 of 25) exited with code 1"
     );
+    assert_eq!(
+        shown(&output_with(
+            false,
+            "",
+            "route: writing to routing socket: Can't assign requested address\n"
+        )),
+        "`route` (command 1 of 25) exited with code 1"
+    );
 }
 
-/// The same through the runner, from a process that prints and exits as `route` did.
+/// The runner reports a refusal from a process that prints and exits as `route` did.
 #[cfg(target_os = "macos")]
 #[allow(clippy::disallowed_methods)] // a shell that only prints is not an OS route tool
 #[skuld::test]
@@ -412,12 +429,8 @@ fn the_runner_reports_what_a_refused_route_said() {
 #[cfg(not(target_os = "macos"))]
 #[skuld::test]
 fn route_confirmed_absent_keys_on_exit_status_when_not_macos() {
-    assert!(route_confirmed_absent(&output_with(true, "", "")));
-    assert!(!route_confirmed_absent(&output_with(
-        false,
-        "",
-        "The requested operation requires elevation.\n"
-    )));
+    assert!(route_confirmed_absent(&output_with(true, "", "")).is_ok());
+    assert!(route_confirmed_absent(&output_with(false, "", "The requested operation requires elevation.\n")).is_err());
 }
 
 // Setup tests — IPv4 server ===========================================================================================
@@ -478,13 +491,22 @@ fn an_on_link_upstream_installs_an_interface_scoped_bypass() {
     );
 }
 
-/// The interface's own route reaches the server, so the install adds only the splits.
-#[cfg(target_os = "macos")]
+/// The interface's own route reaches such a server, so the install adds only the splits.
 #[skuld::test]
-fn an_on_link_server_gets_no_bypass_on_macos() {
-    let cmds = setup_argv("utun7", ipv4_server(), &on_link_gw());
-    assert!(!cmds.iter().any(|argv| names_the_server(argv)), "{cmds:?}");
-    assert_eq!(cmds.len(), split_prefixes().len(), "{cmds:?}");
+fn a_server_that_is_the_gateway_gets_no_bypass() {
+    for server in ["192.168.1.1", "::ffff:192.168.1.1"] {
+        let cmds = build_setup_commands("utun7", server.parse().unwrap(), &server_is_gateway_gw(), true);
+        let ids: Vec<RouteId> = cmds.iter().map(|c| c.id).collect();
+        let splits: Vec<RouteId> = split_prefixes().iter().copied().map(RouteId::Split).collect();
+        assert_eq!(ids, splits, "server {server}");
+    }
+}
+
+#[cfg(all(target_os = "macos", debug_assertions))]
+#[skuld::test]
+#[should_panic(expected = "on-link must never reach macOS's setup commands")]
+fn an_on_link_upstream_is_a_contract_violation_on_macos() {
+    setup_argv("utun7", ipv4_server(), &on_link_gw());
 }
 
 /// An ordinary gateway upstream must install the gateway-scoped bypass, never
@@ -1219,6 +1241,64 @@ fn a_loopback_install_hands_back_no_bypass_guard() {
             "loopback {ip}: no bypass went in, so no bypass guard comes back"
         );
     }
+}
+
+/// The error of an install in which every IPv6 split answers `failure`. No interface has the TUN's name, so those adds
+/// are not fatal.
+fn incomplete_install_error(failure: impl Fn() -> CommandFailure) -> String {
+    let tmp = tempfile::tempdir().unwrap();
+    let routing = SystemRouting::new(tmp.path().to_path_buf(), None);
+    // Disarmed: the bypass guard's drop would issue a real route command.
+    let result = ManuallyDrop::new(routing.install_with(
+        "no-such-tun",
+        ipv4_server(),
+        &ipv4_gw(),
+        |_, argv, _| {
+            if names_an_ipv6_split(argv) {
+                Err(failure())
+            } else {
+                Ok(())
+            }
+        },
+        |_, _, _| Ok(()),
+    ));
+    let failure = result
+        .as_ref()
+        .err()
+        .expect("an install short of a planned route fails");
+    failure.error.to_string()
+}
+
+const CONFLICT_GUESS: &str = "another process may hold a conflicting route";
+
+#[skuld::test]
+fn an_incomplete_install_says_why_each_route_is_missing() {
+    let text = incomplete_install_error(|| CommandFailure::Refused {
+        reason: "Can't assign requested address".into(),
+    });
+    for prefix in splits_of(true) {
+        let missing = format!(
+            "{:?} (reported: Can't assign requested address)",
+            RouteId::Split(prefix)
+        );
+        assert!(text.contains(&missing), "{missing} not in: {text}");
+    }
+    assert!(!text.contains(CONFLICT_GUESS), "{text}");
+    for address in [ipv4_server(), ipv4_gateway()] {
+        assert!(!text.contains(&address.to_string()), "address leaked into: {text}");
+    }
+
+    let text = incomplete_install_error(|| CommandFailure::Spawn(std::io::Error::other("no such program")));
+    assert!(text.contains("(failed to start: no such program)"), "{text}");
+    assert!(!text.contains(CONFLICT_GUESS), "{text}");
+}
+
+/// An exit code is no reason, so the likeliest one is offered.
+#[skuld::test]
+fn an_incomplete_install_with_no_reason_known_offers_a_guess() {
+    let text = incomplete_install_error(|| CommandFailure::Exit(1));
+    assert!(text.contains("(exited with code 1)"), "{text}");
+    assert!(text.contains(CONFLICT_GUESS), "{text}");
 }
 
 // Routed families =====================================================================================================
@@ -3010,18 +3090,25 @@ fn installed_guards(dir: &Path) -> ManuallyDrop<InstalledRoutes<SystemSplitRoute
     }
 }
 
-/// Whether or not the platform adds a bypass for an on-link server, the install succeeds, its record names what it
-/// added, and the stop deletes that and no more.
-#[skuld::test]
-fn a_session_to_an_on_link_server_deletes_exactly_the_routes_it_added() {
+/// The address or prefix a route command acts on: its first argument that reads as one.
+fn destination(argv: &[String]) -> String {
+    argv.iter()
+        .find(|a| a.parse::<IpAddr>().is_ok() || a.parse::<ipnet::IpNet>().is_ok())
+        .unwrap_or_else(|| panic!("no destination in {argv:?}"))
+        .clone()
+}
+
+/// Installs a session to `server` over `gateway` and stops it. The record names the bypass only if one was added, and
+/// the stop deletes the routes the install added.
+fn assert_the_stop_deletes_what_the_install_added(server: IpAddr, gateway: &GatewayInfo) {
     let tmp = tempfile::tempdir().unwrap();
     let adds = RefCell::new(Vec::new());
     let result = SystemRouting::new(tmp.path().to_path_buf(), None).install_with(
         "hole-tun",
-        ipv4_server(),
-        &on_link_gw(),
+        server,
+        gateway,
         |_, argv, _| {
-            adds.borrow_mut().push(names_the_server(argv));
+            adds.borrow_mut().push(destination(argv));
             Ok(())
         },
         |_, _, _| unreachable!("a successful install must not roll back"),
@@ -3034,26 +3121,67 @@ fn a_session_to_an_on_link_server_deletes_exactly_the_routes_it_added() {
             panic!("install succeeds when every command does");
         }
     };
-    let added = adds.into_inner();
+    let mut added = adds.into_inner();
+    let server_routes = [server.to_string(), format!("{server}/32")];
     assert_eq!(
         load_record(tmp.path()).map(|r| r.installed.contains(&RouteId::ServerBypass)),
-        Some(added.contains(&true)),
+        Some(added.iter().any(|d| server_routes.contains(d))),
         "the record names the bypass only if one was added"
     );
 
     let deletes = RefCell::new(Vec::new());
     let delete = |_: SystemTool, argv: &[String], _: BestEffortPhase| {
-        deletes.borrow_mut().push(names_the_server(argv));
+        deletes.borrow_mut().push(destination(argv));
         Ok(())
     };
     routes.splits.teardown_with(delete);
     if let Some(bypass) = routes.bypass.as_mut() {
         bypass.teardown_with(delete);
     }
-    let count = |routes: &[bool], server: bool| routes.iter().filter(|&&s| s == server).count();
-    let deleted = deletes.into_inner();
-    assert_eq!(count(&deleted, true), count(&added, true), "server routes deleted");
-    assert_eq!(count(&deleted, false), count(&added, false), "splits deleted");
+    let mut deleted = deletes.into_inner();
+    added.sort();
+    deleted.sort();
+    assert_eq!(deleted, added);
+    assert!(!tmp.path().join(STATE_FILE_NAME).exists(), "nothing is left recorded");
+}
+
+#[skuld::test]
+fn a_session_to_a_server_that_is_the_gateway_deletes_exactly_the_routes_it_added() {
+    assert_the_stop_deletes_what_the_install_added(ipv4_gateway(), &server_is_gateway_gw());
+}
+
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn a_session_to_an_on_link_server_deletes_exactly_the_routes_it_added() {
+    assert_the_stop_deletes_what_the_install_added(ipv4_server(), &on_link_gw());
+}
+
+/// The record of such a session is one an older release reads: the gateway, and `via`. Recovery over it deletes the
+/// splits alone.
+#[skuld::test]
+fn recovery_deletes_no_bypass_for_a_server_that_is_the_gateway() {
+    let tmp = tempfile::tempdir().unwrap();
+    // Disarmed: the guards are never dropped, as in a crash.
+    let result = ManuallyDrop::new(SystemRouting::new(tmp.path().to_path_buf(), None).install_with(
+        "hole-tun",
+        ipv4_gateway(),
+        &server_is_gateway_gw(),
+        |_, _, _| Ok(()),
+        |_, _, _| unreachable!("a successful install must not roll back"),
+    ));
+    result.as_ref().expect("install succeeds when every command does");
+    let record = load_record(tmp.path()).expect("a session is recorded");
+    assert_eq!(record.original_gateway, Some(ipv4_gateway()));
+    assert_eq!(record.route_form, state::RouteForm::Via);
+
+    let log = recover_capturing(tmp.path());
+
+    assert_eq!(log.len(), split_prefixes().len(), "{log:?}");
+    let server = ipv4_gateway().to_string();
+    assert!(
+        !log.iter().any(|(_, argv)| argv.contains(&server)),
+        "the gateway's route is not Hole's to delete: {log:?}"
+    );
     assert!(!tmp.path().join(STATE_FILE_NAME).exists(), "nothing is left recorded");
 }
 

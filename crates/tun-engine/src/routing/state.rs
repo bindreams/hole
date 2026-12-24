@@ -60,15 +60,16 @@ pub struct RouteState {
     pub tun_name: String,
     pub server_ip: IpAddr,
     pub interface_name: String,
-    /// The gateway `install` bypassed the tunnel through when this record's
-    /// own routes went in. `None` only for a record migrated from schema 1
-    /// or 2, which never persisted it — those deletes fall back to the old
-    /// unscoped form (a disclosed residual). A fresh write always sets `Some`.
+    /// The gateway of `install`'s upstream route, which the server bypass went
+    /// through when `installed` names one. `None` only for a record migrated
+    /// from schema 1 or 2, which never persisted it — those deletes fall back
+    /// to the old unscoped form (a disclosed residual). A fresh write always
+    /// sets `Some`.
     pub original_gateway: Option<IpAddr>,
-    /// The form `original_gateway`'s bypass route was installed in — see
-    /// [`RouteForm`]. Migrated records default to [`RouteForm::Via`], same as
-    /// `original_gateway` defaulting to `None`: on-link support postdates
-    /// every schema this migrates from.
+    /// The form the server bypass was installed in — see [`RouteForm`]. It is
+    /// [`RouteForm::Via`] when none went in. Migrated records default to
+    /// [`RouteForm::Via`], same as `original_gateway` defaulting to `None`:
+    /// on-link support postdates every schema this migrates from.
     pub route_form: RouteForm,
     /// The routes that run got into the table. Recovery deletes these and
     /// nothing else — see [`RouteId`] for the delete-side selectivity this
