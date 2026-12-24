@@ -2113,6 +2113,8 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
                 }
             }
             self.active_config = Some(config.clone());
+            // Left by a reload that was refused.
+            self.last_error = None;
             info!("filter rules hot-swapped");
             Ok(())
         } else {

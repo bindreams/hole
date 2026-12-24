@@ -379,8 +379,9 @@ fn run_test_refuses_an_option_that_sets_an_end_of_the_handoff() {
                 run_server_test(&entry, &cfg).await,
                 ServerTestOutcome::PluginStartFailed {
                     detail: "This server's plugin options contain \"remoteAddr\", which would connect to a different \
-                             address than the server's. Remove the server from the list. In the config file, put that \
-                             address in the server's address field and remove the option. Then import the file again."
+                             address than the server's. In the config file you imported, put that address in the \
+                             server's address field and remove the option. Then remove the server from the list and \
+                             import the file again."
                         .into()
                 },
                 "server {server}:{port}"

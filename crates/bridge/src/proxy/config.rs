@@ -156,11 +156,12 @@ pub enum ProxyError {
     #[error("malformed plugin options: {0}")]
     MalformedPluginOptions(String),
     /// Plugin options set an end of the handoff. Refused by presence, whatever the value. The message is written for
-    /// the person whose config it is, and never holds the value. It has them remove the server first, because an import
-    /// skips an entry that matches a listed one by address, port, method and password, whatever its plugin options.
+    /// the person whose config it is, and never holds the value. The server has to leave the list before the import, which
+    /// skips an entry that matches a listed one by address, port, method and password, whatever its plugin options. The
+    /// file comes first: removing the server cannot be undone, and they may no longer have the file.
     #[error(
-        "This server's plugin options contain \"{}\"{}. Remove the server from the list. In the config file, {}. Then \
-         import the file again.",
+        "This server's plugin options contain \"{}\"{}. In the config file you imported, {}. Then remove the server \
+         from the list and import the file again.",
         .0.name(), .0.harm(), .0.edit()
     )]
     PluginOptionSetsHandoff(HandoffKey),

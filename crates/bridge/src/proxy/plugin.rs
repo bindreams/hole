@@ -1592,34 +1592,34 @@ mod inject_tests {
                 "remote",
                 "Addr",
                 "203.0.113.77",
-                "This server's plugin options contain \"remoteAddr\", which would connect to a different address than \
-                 the server's. Remove the server from the list. In the config file, put that address in the server's \
-                 address field and remove the option. Then import the file again.",
+                "This server's plugin options contain \"remoteAddr\", which would connect to a different address \
+                 than the server's. In the config file you imported, put that address in the server's address field \
+                 and remove the option. Then remove the server from the list and import the file again.",
             ),
             (
                 HandoffKey::RemotePort,
                 "remote",
                 "Port",
                 "40123",
-                "This server's plugin options contain \"remotePort\", which would connect to a different port than the \
-                 server's. Remove the server from the list. In the config file, put that port in the server's port \
-                 field and remove the option. Then import the file again.",
+                "This server's plugin options contain \"remotePort\", which would connect to a different port than \
+                 the server's. In the config file you imported, put that port in the server's port field and remove \
+                 the option. Then remove the server from the list and import the file again.",
             ),
             (
                 HandoffKey::LocalAddr,
                 "local",
                 "Addr",
                 "127.0.0.77",
-                "This server's plugin options contain \"localAddr\". Hole chooses that itself. Remove the server from the \
-                 list. In the config file, remove the option. Then import the file again.",
+                "This server's plugin options contain \"localAddr\". Hole chooses that itself. In the config file \
+                 you imported, remove the option. Then remove the server from the list and import the file again.",
             ),
             (
                 HandoffKey::LocalPort,
                 "local",
                 "Port",
                 "40124",
-                "This server's plugin options contain \"localPort\". Hole chooses that itself. Remove the server from the \
-                 list. In the config file, remove the option. Then import the file again.",
+                "This server's plugin options contain \"localPort\". Hole chooses that itself. In the config file \
+                 you imported, remove the option. Then remove the server from the list and import the file again.",
             ),
         ];
         for plugin in ["ex-ray", "galoshes"] {

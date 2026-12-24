@@ -1719,6 +1719,10 @@ fn a_reload_to_a_refused_plugin_keeps_the_running_session() {
             );
             assert_eq!(pm.last_error(), Some(err.to_string().as_str()), "{label}");
 
+            // The person goes back to the server that runs and changes a filter.
+            pm.reload(&test_config()).await.unwrap();
+            assert_eq!(pm.last_error(), None, "{label}: the refusal outlived the way back");
+
             pm.stop().await.unwrap();
         }
     });
