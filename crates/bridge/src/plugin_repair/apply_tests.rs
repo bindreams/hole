@@ -597,6 +597,22 @@ fn a_crash_marker_galoshes_left_is_reported_before_the_runtime_dir_is_made_anew(
 }
 
 #[skuld::test]
+fn a_crash_marker_in_a_folder_others_can_change_is_removed_unread() {
+    let fx = Fixture::new();
+    let run = fx.tmp.path().join("run").join("hole");
+    let galoshes = run.join("galoshes");
+    make_runtime_dir(&run, fx.layout.owner()).unwrap();
+    fs::create_dir(&galoshes).unwrap();
+    tombstone::crash::write_marker_for("galoshes", 4242, &galoshes).unwrap();
+    fs::set_permissions(&galoshes, fs::Permissions::from_mode(0o777)).unwrap();
+
+    let log = logged(|| make_runtime_dir(&run, fx.layout.owner()).unwrap());
+
+    assert!(!log.contains("4242"), "{log}");
+    assert_eq!(fs::read_dir(&run).unwrap().count(), 0);
+}
+
+#[skuld::test]
 fn a_stamp_others_can_write_is_not_read_and_is_stored_anew() {
     for text in [r#"{"version": 1}"#, r#"{"version": 2}"#, "not json"] {
         let fx = Fixture::new();

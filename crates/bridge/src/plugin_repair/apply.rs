@@ -285,9 +285,14 @@ pub fn remove_folder(dir: &Path, owner: (u32, u32)) -> io::Result<()> {
 }
 
 /// The folder where a plugin that extracts itself puts what it extracts: `owner`'s, mode 0700, with no access list, and
-/// empty, whatever was there: a plugin extracts itself again. A crash marker galoshes left in it is reported first.
+/// empty, whatever was there: a plugin extracts itself again. A crash marker galoshes left in it is reported first, if
+/// only `owner` can have written it.
 pub fn make_runtime_dir(dir: &Path, owner: (u32, u32)) -> io::Result<()> {
-    tombstone::sweep(&dir.join(GALOSHES_DIR));
+    if let Judged::Passed(galoshes) = judge(&dir.join(GALOSHES_DIR), owner.0) {
+        if let Ok(names) = galoshes.reader().and_then(|reader| reader.names()) {
+            tombstone::sweep_in(&galoshes, names);
+        }
+    }
     rebuild_folder(dir, owner, RUNTIME_MODE).map(|_| ())
 }
 
