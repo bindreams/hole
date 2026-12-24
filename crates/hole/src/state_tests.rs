@@ -2360,3 +2360,29 @@ async fn an_exchange_under_the_cutover_mask_discards_the_service_managers_older_
     assert!(masked.is_err(), "{masked:?}");
     assert_eq!(link.cell().snapshot().bridge, BridgeState::Answered { running: true });
 }
+
+// HostBlock ===========================================================================================================
+
+#[skuld::test]
+fn every_block_the_bridge_reports_reaches_the_tray_and_the_dashboard() {
+    use HostBlock::*;
+    // (cover, blocked until connected, the block)
+    let table = [
+        (CoverPresence::Absent, false, Open),
+        (CoverPresence::Absent, true, ConnectFailed),
+        (CoverPresence::Live, false, KillSwitch),
+        (CoverPresence::Live, true, ConnectFailed),
+        (CoverPresence::Recorded, false, KillSwitch),
+        (CoverPresence::Indeterminate, false, KillSwitch),
+        (CoverPresence::Unreachable, false, KillSwitch),
+    ];
+    for (cover, until_connected, block) in table {
+        let cell = ProxyStateCell::new();
+        cell.commit_status(false, None, true, cover, until_connected);
+        let snap = cell.snapshot();
+        let case = format!("{cover:?} until_connected={until_connected}");
+        assert_eq!(snap.block(), block, "{case}");
+        let event = serde_json::to_value(&snap).unwrap();
+        assert_eq!(event["block_in_force"], serde_json::json!(block != Open), "{case}");
+    }
+}

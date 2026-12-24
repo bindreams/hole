@@ -44,6 +44,28 @@ export function isEffectivelyOn(state: ConnectionState): boolean {
   return state === "connected" || state === "disconnection-failed";
 }
 
+/// Whether the sidebar offers Disconnect beside the power button: nothing runs, so the power button connects, and
+/// Hole blocks the network.
+export function offersDisconnect(state: ConnectionState, blockInForce: boolean): boolean {
+  return blockInForce && IDLE_STATES.has(state) && !isEffectivelyOn(state);
+}
+
+/// The state a disconnect that failed, or that the user left, settles in. With nothing running before it, it had
+/// only a block to lift, so there is still no connection to claim.
+export function stateAfterFailedDisconnect(before: ConnectionState): ConnectionState {
+  switch (before) {
+    case "disconnected":
+    case "connection-failed":
+      return before;
+    case "connected":
+    case "disconnection-failed":
+    case "connecting":
+    case "cancelling":
+    case "disconnecting":
+      return "disconnection-failed";
+  }
+}
+
 /// Human-readable status text shown next to the power button.
 export function statusTextFor(state: ConnectionState): string {
   switch (state) {

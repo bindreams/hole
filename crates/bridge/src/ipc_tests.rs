@@ -4847,5 +4847,7 @@ fn an_attach_during_exit_is_refused_with_the_process_that_refused() {
     });
 }
 
+#[path = "ipc_tests/disconnect_tests.rs"]
+mod disconnect_tests;
 #[path = "ipc_tests/ownership_tests.rs"]
 mod ownership_tests;

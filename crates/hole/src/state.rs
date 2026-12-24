@@ -584,6 +584,37 @@ impl ProxySnapshot {
     pub fn running(&self) -> bool {
         self.bridge.running()
     }
+
+    /// The block on the network, as of the bridge's last report.
+    pub fn block(&self) -> HostBlock {
+        if self.blocked_until_connected {
+            HostBlock::ConnectFailed
+        } else if self.cover_presence.is_present() {
+            HostBlock::KillSwitch
+        } else {
+            HostBlock::Open
+        }
+    }
+}
+
+/// Whether Hole blocks the network, and what for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostBlock {
+    Open,
+    /// A covered start failed, and the bridge holds its block until a connect succeeds.
+    ConnectFailed,
+    /// The kill switch blocks. A block that could not be ruled out counts.
+    KillSwitch,
+}
+
+impl HostBlock {
+    pub fn in_force(self) -> bool {
+        match self {
+            Self::Open => false,
+            Self::ConnectFailed => true,
+            Self::KillSwitch => true,
+        }
+    }
 }
 
 /// The snapshot as the webview reads it (`proxy-state-changed`): `bridge` flattened to `running` and
@@ -597,11 +628,13 @@ struct ProxySnapshotWire {
     lockdown_enabled: bool,
     cover_presence: CoverPresence,
     blocked_until_connected: bool,
+    block_in_force: bool,
 }
 
 impl From<ProxySnapshot> for ProxySnapshotWire {
     fn from(snap: ProxySnapshot) -> Self {
         Self {
+            block_in_force: snap.block().in_force(),
             seq: snap.seq,
             running: snap.bridge.running(),
             bridge_notice: snap.bridge.notice(),
@@ -639,11 +672,11 @@ impl ProxyStateCell {
 
     /// Commit an observed running state. Bumps `seq` (and wakes watchers) only when
     /// something changes. Preserves the lockdown fields (the non-Status paths that
-    /// call this only know `running`); clears `error` on a running edge (user-initiated,
+    /// call this only know `running`, so a Stop is followed by a Status); clears `error` on a running edge (user-initiated,
     /// no death reason) and keeps it otherwise, so a death still reaches a watcher that
     /// wakes after a later commit; and clears `blocked_until_connected`. The
     /// callers are settled non-Status Acks (Start/Stop/Cancel) — the bridge has
-    /// dropped the transient cover — so a Go-Offline from the blocked state
+    /// dropped the transient cover — so a Disconnect from the blocked state
     /// (`running` already false) must still clear the flag and repaint, not
     /// short-circuit and leave the tray showing "Blocked".
     pub fn commit(&self, running: bool) {

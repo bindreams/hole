@@ -14,7 +14,7 @@ use crate::server_test::{run_server_test, TestConfig};
 use crate::service_stop::StopPhase;
 use crate::shared_proxy::{ProxyGuard, SharedProxy};
 use crate::socket::LocalListener;
-use crate::target::{self, SessionEvent, Target};
+use crate::target::{self, Target};
 use crate::unsafe_folders::UnsafeFolders;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -22,8 +22,8 @@ use axum::response::IntoResponse;
 use axum::Json;
 use hole_common::config::StartupBehavior;
 use hole_common::protocol::{
-    DiagnosticsResponse, EmptyResponse, ErrorResponse, Hello, LockdownRequest, MetricsResponse, ProxyConfig, Refused,
-    StartError, StatusResponse, TestServerRequest, TestServerResponse, UpdateApplyRequest, VersionResponse,
+    DiagnosticsResponse, EmptyResponse, ErrorResponse, Hello, Leftover, LockdownRequest, MetricsResponse, ProxyConfig,
+    Refused, StartError, StatusResponse, TestServerRequest, TestServerResponse, UpdateApplyRequest, VersionResponse,
     ROUTE_ATTACH, ROUTE_CANCEL, ROUTE_DIAGNOSTICS, ROUTE_LOCKDOWN, ROUTE_METRICS, ROUTE_REFRESH_ACCESS, ROUTE_RELOAD,
     ROUTE_START, ROUTE_STATUS, ROUTE_STOP, ROUTE_TEST_SERVER, ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY, ROUTE_VERSION,
 };
@@ -1473,24 +1473,19 @@ async fn handle_stop<P: Proxy + 'static, R: Routing + 'static>(
         .run_ending_starts(&state.lifecycle, |pm| disconnect(pm, detached));
     let message = match answer_or(disconnect, DISCONNECT_PANICKED).await {
         Ok(Ok(())) => return Ok(Json(EmptyResponse {})),
-        Ok(Err(e)) => e.to_string(),
+        Ok(Err(left)) => left.into_iter().map(Leftover::message).collect::<Vec<_>>().join(" "),
         Err(message) => message,
     };
     Err((StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorResponse { message })))
 }
 
-/// Ends the session and saves `Off`. Logs its own failure, since the client may be gone.
-async fn disconnect<P: Proxy, R: Routing>(mut pm: ProxyGuard<P, R>, detached: DetachedWork) -> Result<(), ProxyError> {
+/// Runs a Disconnect. Its failures are logged where they happen, since the client may be gone.
+async fn disconnect<P: Proxy, R: Routing>(
+    mut pm: ProxyGuard<P, R>,
+    detached: DetachedWork,
+) -> Result<(), Vec<Leftover>> {
     let steps = detached.disconnect();
-    // `UserStopped` persists `Target::Off` before anything is torn down, so
-    // there is nothing left to persist afterward.
-    let result = pm
-        .stop_with_progress(SessionEvent::UserStopped, |phase| steps.enter(phase))
-        .await;
-    if let Err(e) = &result {
-        error!(error = e as &dyn std::error::Error, "proxy stop failed");
-    }
-    result
+    pm.disconnect_and_open(|phase| steps.enter(phase)).await
 }
 
 async fn handle_reload<P: Proxy + 'static, R: Routing + 'static>(

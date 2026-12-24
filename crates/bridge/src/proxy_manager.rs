@@ -41,18 +41,19 @@ use crate::proxy::plugin::{admit_plugin, AdmittedPlugin};
 use dump::{dump, DeriveDump};
 use hole_common::config::ServerEntry;
 use hole_common::logging::redact_arm::{ip_family, ip_scope, server_kind, token_for};
-use hole_common::protocol::{ProxyConfig, TunnelMode};
+use hole_common::protocol::{Leftover, ProxyConfig, TunnelMode};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 use tun_engine::gateway::{BypassUpstream, DefaultInterfaces, GatewayInfo};
 use tun_engine::routing::failclosed::lockdown_state::{self, Intent};
 use tun_engine::routing::failclosed::CoverLock;
+use tun_engine::routing::state as route_state;
 use tun_engine::routing::{CoverGuard, CoverPresence, RoutesInstalled, Routing, SystemRouting};
 
 use crate::coverage::{CoverPlan, Coverage};
 use crate::reconciler::{teardown_cover_disposition, transient_cover_disposition, CoverDisposition};
 use crate::service_stop::StopPhase;
-use crate::session::Session;
+use crate::session::{Session, Teardown};
 use crate::target::{self, target_after, SessionEvent};
 
 use crate::dns::self_test::{
@@ -62,7 +63,7 @@ use crate::dns::self_test::{
 use crate::dns::system::{Dns, DnsError, SystemDns};
 use crate::proxy::{build_ss_config, Proxy, ProxyError, RunningProxy, ShadowsocksProxy, TrafficTotals};
 use tun_engine::RoutingError;
-use util::versioned_file::StoreError;
+use util::versioned_file::{Loaded, StoreError};
 // `WINDOWS_TUN_ALIAS` stands in for a real `TunIdentity` on the `#[cfg(test)]` synthetic
 // path only; production threads the identity `Dispatcher::identity()` opened. It names no
 // OS object here, so it is inert on every platform this test code compiles for.
@@ -219,6 +220,13 @@ impl<P: Proxy, R: Routing, D: Dns> RunningState<P, R, D> {
     fn into_session(self) -> Session<R, D, Option<P::Running>> {
         self.session.uncommit()
     }
+}
+
+/// What [`ProxyManager::end_posture`] ended, with the cover it held, still armed.
+enum Ended<R: Routing> {
+    Idle,
+    PendingStart(R::Cover),
+    Session(Teardown<R>),
 }
 
 /// Previous [`ProxyManager::sample_traffic`] observation.
@@ -1935,28 +1943,28 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         mut on_phase: impl FnMut(StopPhase),
     ) -> Result<(), ProxyError> {
         on_phase(StopPhase::PersistTarget);
-        self.persist_session_event(event).await;
+        // Logged there. The settle goes by the record as it stands.
+        let _ = self.persist_session_event(event).await;
 
-        match std::mem::replace(&mut self.posture, Posture::Idle) {
-            Posture::Idle => Ok(()),
-            Posture::PendingStart(b) => {
+        match self.end_posture(&mut on_phase).await {
+            Ended::Idle => Ok(()),
+            Ended::PendingStart(cover) => {
                 // Fate of a block-until-connected cover a failed covered start
                 // left engaged. Clear the stale error/death so a
                 // Disconnect-from-blocked lands the same clean state a normal
                 // stop does.
                 on_phase(StopPhase::SettleCover);
                 match transient_cover_disposition(event) {
-                    CoverDisposition::ReleaseNow => drop(b.cover),
-                    CoverDisposition::KeepEngaged => b.cover.disarm(),
+                    CoverDisposition::ReleaseNow => drop(cover),
+                    CoverDisposition::KeepEngaged => cover.disarm(),
                 }
                 self.last_error = None;
                 self.death_reason = None;
                 Ok(())
             }
-            Posture::Session(state) => {
+            Ended::Session(torn) => {
                 // The cover's fate is decided by `cover_step` against the target `event` just moved us to, not by
                 // `event` itself.
-                let torn = state.into_session().teardown(&mut on_phase).await;
                 on_phase(StopPhase::SettleCover);
                 self.settle_standing_cover(event, torn.standing_cover);
                 let res = torn.proxy;
@@ -1969,11 +1977,62 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
                     self.last_error = None;
                     self.death_reason = None;
                 }
+                res
+            }
+        }
+    }
+
+    /// The user's Disconnect. Ends whatever is running and lifts every block, whatever the posture, the Lockdown
+    /// setting and the presence say. The setting is not written. Each step runs even when one before it failed, and
+    /// logs its own failure; `Err` names what is left.
+    pub async fn disconnect_and_open(&mut self, mut on_phase: impl FnMut(StopPhase)) -> Result<(), Vec<Leftover>> {
+        let mut left = Vec::new();
+
+        on_phase(StopPhase::PersistTarget);
+        left.extend(self.persist_session_event(SessionEvent::UserStopped).await.err());
+
+        let (cover, proxy) = match self.end_posture(&mut on_phase).await {
+            Ended::Idle => (None, Ok(())),
+            Ended::PendingStart(cover) => (Some(cover), Ok(())),
+            Ended::Session(torn) => (torn.standing_cover, torn.proxy),
+        };
+        if let Err(e) = proxy {
+            error!(error = &e as &dyn std::error::Error, "proxy stop failed");
+            left.push(Leftover::Session);
+        }
+
+        if !matches!(route_state::load(self.routing.state_dir()), Loaded::Absent) {
+            error!("a route record is still there after the disconnect");
+            left.push(Leftover::Routes);
+        }
+
+        on_phase(StopPhase::SettleCover);
+        let routing = Arc::clone(&self.routing);
+        if self.release_covers(&routing.lock_covers(), cover).is_err() {
+            left.push(Leftover::Cover);
+        }
+
+        self.last_error = None;
+        self.death_reason = None;
+        if left.is_empty() {
+            Ok(())
+        } else {
+            Err(left)
+        }
+    }
+
+    /// Takes the posture down to `Idle`. The cover it held is the caller's to settle.
+    async fn end_posture(&mut self, on_phase: &mut impl FnMut(StopPhase)) -> Ended<R> {
+        match std::mem::replace(&mut self.posture, Posture::Idle) {
+            Posture::Idle => Ended::Idle,
+            Posture::PendingStart(b) => Ended::PendingStart(b.cover),
+            Posture::Session(state) => {
+                let torn = state.into_session().teardown(on_phase).await;
                 self.active_config = None;
                 self.udp_proxy_available = true;
                 self.ipv6_bypass_available = true;
                 info!("proxy stopped");
-                res
+                Ended::Session(torn)
             }
         }
     }
@@ -2018,30 +2077,8 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
     /// it like `Hold` is the safe direction: it never opens the host.
     fn apply_cover_disposition(&mut self, lock: &CoverLock, disposition: CoverDisposition, cover: Option<R::Cover>) {
         match disposition {
-            CoverDisposition::ReleaseNow => {
-                // The guard's own Drop can only WARN on a genuine OS failure
-                // — Drop cannot return a value, and silence there is
-                // indistinguishable from a clean release (see
-                // `failclosed::Cover`'s Drop doc). Release via the fallible,
-                // confirmable path FIRST — the same one the `Nobody` arm of
-                // `turn_lockdown_off` uses — and clear the live-cover half of
-                // the claim only on a CONFIRMED open host: a false clear here
-                // makes the Unblock item disappear exactly when it is still needed.
-                match self.routing.release_all_covers(lock) {
-                    Ok(()) => self.set_standing_cover_adopted(false),
-                    Err(e) => tracing::warn!(
-                        error = &e as &dyn std::error::Error,
-                        "lockdown cover release could not be confirmed; keeping the escape visible"
-                    ),
-                }
-                // After a confirmed release this guard is stale and deletes nothing. After a failed one it may be
-                // either: a sweep that released only its kind has outdated it, one that released only the other kind
-                // leaves it current to retry its own deletes. Either way `Err` keeps the adopted claim set, so the
-                // escape stays visible while any kind is held.
-                if let Some(c) = cover {
-                    c.release(lock);
-                }
-            }
+            // Logged there.
+            CoverDisposition::ReleaseNow => drop(self.release_covers(lock, cover)),
             CoverDisposition::KeepEngaged => {
                 if let Some(c) = cover {
                     c.disarm();
@@ -2050,11 +2087,39 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         }
     }
 
+    /// Release every cover, the guard `cover` included. `Err`, once logged, if the host could not be confirmed open.
+    fn release_covers(&mut self, lock: &CoverLock, cover: Option<R::Cover>) -> Result<(), RoutingError> {
+        // The guard's own Drop can only WARN on a genuine OS failure
+        // — Drop cannot return a value, and silence there is
+        // indistinguishable from a clean release (see
+        // `failclosed::Cover`'s Drop doc). Release via the fallible,
+        // confirmable path FIRST — the same one the `Nobody` arm of
+        // `turn_lockdown_off` uses — and clear the live-cover half of
+        // the claim only on a CONFIRMED open host: a false clear here
+        // makes the Unblock item disappear exactly when it is still needed.
+        let released = self.routing.release_all_covers(lock);
+        match &released {
+            Ok(()) => self.set_standing_cover_adopted(false),
+            Err(e) => tracing::warn!(
+                error = e as &dyn std::error::Error,
+                "lockdown cover release could not be confirmed; keeping the escape visible"
+            ),
+        }
+        // After a confirmed release this guard is stale and deletes nothing. After a failed one it may be
+        // either: a sweep that released only its kind has outdated it, one that released only the other kind
+        // leaves it current to retry its own deletes. Either way `Err` keeps the adopted claim set, so the
+        // escape stays visible while any kind is held.
+        if let Some(c) = cover {
+            c.release(lock);
+        }
+        released
+    }
+
     /// Move the persisted [`Target`](crate::target::Target) according to `event`. Runs before any teardown so `cover_step` in
     /// `settle_standing_cover` always reads the post-event target, never a stale pre-write one: `cover_step`'s
     /// `Target::Off` arm ignores intent entirely while `Target::Connected`'s arm is intent-dependent, so which arm
     /// applies must already reflect `event`. A failed write is logged; the settle reads the record as it stands.
-    async fn persist_session_event(&mut self, event: SessionEvent) {
+    async fn persist_session_event(&mut self, event: SessionEvent) -> Result<(), Leftover> {
         let state_dir = self.routing.state_dir().to_path_buf();
         let owner = self.routing.owner();
         let outcome = tokio::task::spawn_blocking(move || {
@@ -2062,7 +2127,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         })
         .await;
         match outcome {
-            Ok(Ok(_)) => {}
+            Ok(Ok(_)) => return Ok(()),
             Ok(Err(e)) => tracing::error!(
                 error = &e as &dyn std::error::Error,
                 "failed to persist target after session event; reading current disk state instead of guessing"
@@ -2072,6 +2137,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
                 "target-persistence task panicked; the settle re-reads the on-disk target"
             ),
         }
+        Err(Leftover::Target)
     }
 
     /// Applies `config` to a running session, or starts one. `cancel` ends any start this makes, as in

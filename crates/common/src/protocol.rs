@@ -225,6 +225,32 @@ impl Refusal {
     }
 }
 
+/// What a Disconnect could not undo.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Leftover {
+    /// The record that Hole is meant to be disconnected was not saved.
+    Target,
+    /// The proxy reported an error when it was stopped.
+    Session,
+    /// A record of installed routes is still there.
+    Routes,
+    /// The release of the block could not be confirmed.
+    Cover,
+}
+
+impl Leftover {
+    /// The sentence that tells the user, for the `message` of an [`ErrorResponse`].
+    pub fn message(self) -> &'static str {
+        match self {
+            Leftover::Target => "Hole could not save that you disconnected. It may connect again when it next starts.",
+            Leftover::Session => "The connection may still be running.",
+            Leftover::Routes => "Some network settings could not be put back. Restart the computer to reset them.",
+            Leftover::Cover => "The network is still blocked. Choose Unblock Network.",
+        }
+    }
+}
+
 /// The body of a 409 on `POST /v1/attach`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Refused {

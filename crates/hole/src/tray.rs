@@ -3,7 +3,7 @@
 use crate::bridge_state::BridgeState;
 use crate::commands::build_proxy_config;
 use crate::setup::{InstallGate, CHANGE_IN_PROGRESS_ERROR};
-use crate::state::AppState;
+use crate::state::{AppState, HostBlock};
 use hole::tray_icons;
 use hole_common::protocol::{BridgeRequest, BridgeResponse, CoverPresence};
 use hole_common::version::ReleaseVersion;
@@ -324,25 +324,26 @@ fn lockdown_menu_label(enabled: bool, cover_presence: CoverPresence) -> String {
 }
 
 /// The status line + primary action a tray menu should render, from the observed
-/// state. Pure so `tray_tests` cover the blocked-state UX without Tauri. `blocked`
-/// (a covered start failed → host fail-closed while not running) applies only when
-/// not running and not mid-transition (a live transition or a running proxy takes
-/// precedence).
+/// state. Pure so `tray_tests` cover the blocked-state UX without Tauri. `block`
+/// applies only when not running and not mid-transition (a live transition or a
+/// running proxy takes precedence).
 struct TrayActions {
     status: &'static str,
     action_id: &'static str,
     action_text: &'static str,
-    show_go_offline: bool,
+    /// Offer Disconnect beside the primary action: nothing runs, and it lifts the block.
+    show_disconnect: bool,
 }
 
-fn tray_actions(bridge: BridgeState, transition: Option<bool>, blocked: bool) -> TrayActions {
+fn tray_actions(bridge: BridgeState, transition: Option<bool>, block: HostBlock) -> TrayActions {
     let running = bridge.running();
-    if blocked && !running && transition.is_none() {
+    let idle = !running && transition.is_none();
+    if block == HostBlock::ConnectFailed && idle {
         return TrayActions {
             status: "Blocked — connect failed",
             action_id: ID_BLOCKED_RETRY,
             action_text: "Retry",
-            show_go_offline: true,
+            show_disconnect: true,
         };
     }
     let status = match (transition, running) {
@@ -359,7 +360,7 @@ fn tray_actions(bridge: BridgeState, transition: Option<bool>, blocked: bool) ->
         status,
         action_id,
         action_text,
-        show_go_offline: false,
+        show_disconnect: idle && block.in_force(),
     }
 }
 
@@ -369,30 +370,27 @@ fn tray_tooltip(acts: &TrayActions) -> String {
 }
 
 /// Which escape items from a fail-closed cover the menu should render — both
-/// are independent and may apply at once. `GoOffline` (the existing
-/// blocked-state item) sends Disconnect to release the held transient cover
-/// while leaving the kill switch armed; `Unblock` clears that same cover
-/// *and* the standing one *and* disarms the intent. They read as distinct
-/// actions with distinct labels ("keeps Lockdown armed" vs "turns Lockdown
-/// off"), so both are shown when both apply. A user must never be unable to
+/// are independent and may apply at once. Both release every cover;
+/// `disconnect` leaves Lockdown on, `unblock` turns it off. They read as
+/// distinct actions with distinct labels, so both are shown when both apply. A user must never be unable to
 /// release a cover, so the menu favours more escapes over fewer, never fewer
 /// for the sake of a tidier menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct EscapeItems {
-    go_offline: bool,
+    disconnect: bool,
     unblock: bool,
 }
 
 /// Resolve which escape items to show. The two conditions are independent;
-/// a table test covers every `(cover_presence, blocked_offers_go_offline)`
+/// a table test covers every `(cover_presence, offers_disconnect)`
 /// pair. `unblock` keys on `cover_presence` alone: the escape's handler
 /// (`ipc::handle_unblock`) reads no session posture, so the affordance must
 /// not pretend one exists and this signature carries no input it does not
 /// read. `Indeterminate`/`Unreachable` count as present: an uncertain probe
 /// must never resolve toward "nothing is blocking".
-fn escape_items(cover_presence: CoverPresence, blocked_offers_go_offline: bool) -> EscapeItems {
+fn escape_items(cover_presence: CoverPresence, offers_disconnect: bool) -> EscapeItems {
     EscapeItems {
-        go_offline: blocked_offers_go_offline,
+        disconnect: offers_disconnect,
         unblock: cover_presence.is_present(),
     }
 }
@@ -500,11 +498,11 @@ fn build_tray_menu(
     transition: Option<bool>,
     lockdown_enabled: bool,
     cover_presence: CoverPresence,
-    blocked: bool,
+    block: HostBlock,
 ) -> Result<(tauri::menu::Menu<tauri::Wry>, String), tauri::Error> {
     // The action item carries the intent its label displays: a click dispatches
     // on the item ID, with no state read at click time.
-    let acts = tray_actions(bridge, transition, blocked);
+    let acts = tray_actions(bridge, transition, block);
 
     let status = MenuItem::with_id(app, ID_STATUS, acts.status, false, None::<&str>)?;
     let connect = MenuItem::with_id(
@@ -514,14 +512,12 @@ fn build_tray_menu(
         transition.is_none(),
         None::<&str>,
     )?;
-    // Shown only in the blocked state: releases the held transient cover and
-    // goes offline (unprotected) — the deliberate escape from a stay-blocked
-    // host. The label names what it does NOT do (turn Lockdown off) so it
-    // reads distinctly from Unblock when both could apply.
-    let go_offline = MenuItem::with_id(
+    // Shown only while a block is in force with no session: the label says what
+    // there is to end.
+    let disconnect = MenuItem::with_id(
         app,
         ID_DISCONNECT,
-        "Go Offline (keeps Lockdown armed)",
+        "Disconnect (lifts the block)",
         transition.is_none(),
         None::<&str>,
     )?;
@@ -553,9 +549,9 @@ fn build_tray_menu(
     let whats_new_item = update_menu_item(labels.whats_new)?;
 
     let mut items: Vec<&dyn tauri::menu::IsMenuItem<tauri::Wry>> = vec![&status, &connect];
-    let escapes = escape_items(cover_presence, acts.show_go_offline);
-    if escapes.go_offline {
-        items.push(&go_offline);
+    let escapes = escape_items(cover_presence, acts.show_disconnect);
+    if escapes.disconnect {
+        items.push(&disconnect);
     }
     if escapes.unblock {
         items.push(&unblock);
@@ -629,7 +625,7 @@ pub fn create_tray(app: &tauri::App) -> Result<TrayIcon, tauri::Error> {
         None,
         snap.lockdown_enabled,
         snap.cover_presence,
-        snap.blocked_until_connected,
+        snap.block(),
     )?;
     let icon = tray_icons::tray_image(snap.running().into());
 
@@ -685,7 +681,7 @@ pub fn rebuild_tray_menu(app: &AppHandle) {
             transition,
             snap.lockdown_enabled,
             snap.cover_presence,
-            snap.blocked_until_connected,
+            snap.block(),
         ) {
             Ok((menu, tooltip)) => {
                 sync_autostart_state(&handle, &menu);
@@ -950,19 +946,18 @@ async fn set_proxy_enabled_inner(
         }
     };
 
-    match &result {
-        Ok(outcome) => {
-            persist_intended_enabled(
-                &state.config,
-                &state.config_store,
-                matches!(outcome, ToggleOutcome::Running),
-            );
-        }
-        Err(_) => {
-            // The failed exchange may have committed nothing (Stop+Error)
-            // or a pessimistic false; one linearized Status commits truth.
-            let _ = state.bridge_send(BridgeRequest::Status).await;
-        }
+    if let Ok(outcome) = &result {
+        persist_intended_enabled(
+            &state.config,
+            &state.config_store,
+            matches!(outcome, ToggleOutcome::Running),
+        );
+    }
+    // The failed exchange may have committed nothing (Stop+Error) or a
+    // pessimistic false, and a Stop's Ack does not say that the block is gone;
+    // one linearized Status commits truth.
+    if result.is_err() || !enable {
+        let _ = state.bridge_send(BridgeRequest::Status).await;
     }
 
     result

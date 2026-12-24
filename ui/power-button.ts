@@ -8,7 +8,9 @@ import {
   type ConnectionState,
   IDLE_STATES,
   isEffectivelyOn,
+  offersDisconnect,
   powerBtnClassFor,
+  stateAfterFailedDisconnect,
   stateForPolledRunning,
   statusTextFor,
   statusWordClassFor,
@@ -22,8 +24,13 @@ import type { ProxyStatus } from "./types";
 
 let currentState: ConnectionState = "disconnected";
 let bridgeNotice: string | null = null;
+/// Whether Hole blocks the network, and the seq of the observation that said so.
+let block = { seq: -1, inForce: false };
+/// Where the running disconnect lands if it does not finish.
+let failedDisconnect: ConnectionState = "disconnection-failed";
 let powerBtn: HTMLElement | null = null;
 let statusWord: HTMLElement | null = null;
+let disconnectBtn: HTMLElement | null = null;
 // Id of the in-progress connect attempt. Minted when leaving idle to connect
 // and reused for the Cancel fired during that attempt's spinner, so the bridge
 // scopes the cancel to exactly this start and a stale arm can't kill a later one.
@@ -36,16 +43,18 @@ let currentAttemptId = "";
 const operations = new OperationGate();
 
 function setState(next: ConnectionState): void {
+  if (next === "disconnecting") failedDisconnect = stateAfterFailedDisconnect(currentState);
   currentState = next;
   updateConnectionUI();
 }
 
 function updateConnectionUI(): void {
-  if (!powerBtn || !statusWord) return;
+  if (!powerBtn || !statusWord || !disconnectBtn) return;
   powerBtn.className = powerBtnClassFor(currentState);
   statusWord.className = statusWordClassFor(currentState);
   statusWord.textContent =
     currentState === "disconnected" && bridgeNotice !== null ? bridgeNotice : statusTextFor(currentState);
+  disconnectBtn.hidden = !offersDisconnect(currentState, block.inForce);
 }
 
 async function handlePowerClick(): Promise<void> {
@@ -71,7 +80,8 @@ async function handlePowerClick(): Promise<void> {
   // Mint a fresh op to fence the wedged continuation, land in the
   // leak-conservative idle failed-state, and let the observation gate reconcile
   // the truth: cancelling → connection-failed (never claims the tunnel is up),
-  // disconnecting → disconnection-failed (never claims it is down).
+  // disconnecting → disconnection-failed (never claims it is down), or the idle
+  // state it began in when nothing was running.
   if (currentState === "cancelling") {
     operations.begin();
     setState("connection-failed");
@@ -80,15 +90,19 @@ async function handlePowerClick(): Promise<void> {
   }
   if (currentState === "disconnecting") {
     operations.begin();
-    setState("disconnection-failed");
-    showToast("Disconnecting is taking too long. The proxy may still be active — try again.", "error");
+    setState(failedDisconnect);
+    const left = isEffectivelyOn(currentState) ? "The proxy may still be active" : "The network may still be blocked";
+    showToast(`Disconnecting is taking too long. ${left} — try again.`, "error");
     return;
   }
 
   // Idle state — start or stop based on whether the proxy is
   // effectively on. Retry paths (connection-failed, disconnection-failed)
   // are treated as their base idle states for the purpose of this dispatch.
-  const goingToConnect = !isEffectivelyOn(currentState);
+  await toggle(!isEffectivelyOn(currentState));
+}
+
+async function toggle(goingToConnect: boolean): Promise<void> {
   if (goingToConnect) {
     currentAttemptId = crypto.randomUUID();
   }
@@ -108,11 +122,13 @@ async function handlePowerClick(): Promise<void> {
   );
 }
 
-/** Initialize: bind DOM refs + click listener. */
+/** Initialize: bind DOM refs + click listeners. */
 export function initPowerButton(): void {
   powerBtn = document.getElementById("power-btn");
   statusWord = document.getElementById("status-word");
+  disconnectBtn = document.getElementById("disconnect-btn");
   powerBtn?.addEventListener("click", handlePowerClick);
+  disconnectBtn?.addEventListener("click", () => toggle(false));
 }
 
 /// The seq of the newest applied observation. Observations arrive on two
@@ -124,7 +140,9 @@ let lastAppliedSeq = -1;
 /**
  * Apply a `(seq, running)` observation from either the periodic status
  * poll or a `proxy-state-changed` event. `notice` names a bridge that did
- * not answer; it replaces "Disconnected" in the status word.
+ * not answer; it replaces "Disconnected" in the status word. `blocked` is
+ * whether Hole blocks the network; it is taken mid-transition too, since no
+ * transition owns it.
  *
  * An observation whose seq is not newer than the last applied one is
  * dropped — including a re-observation of the unchanged truth, which
@@ -148,9 +166,14 @@ export function applyProxyStateObservation(
   running: boolean,
   error: string | null = null,
   notice: string | null = null,
+  blocked = false,
 ): { state: ConnectionState; changed: boolean } {
   if (seq <= lastAppliedSeq) {
     return { state: currentState, changed: false };
+  }
+  if (seq > block.seq) {
+    block = { seq, inForce: blocked };
+    updateConnectionUI();
   }
   if (!IDLE_STATES.has(currentState)) {
     // Mid-transition: do NOT consume this seq. A transition state carries its
@@ -184,7 +207,13 @@ export function applyProxyStateObservation(
 
 /** Update the connection state from a periodic proxy status poll. */
 export function updateProxyStatus(status: ProxyStatus): { state: ConnectionState; changed: boolean } {
-  return applyProxyStateObservation(status.state_seq, !!status.running, status.error, status.bridge_notice);
+  return applyProxyStateObservation(
+    status.state_seq,
+    !!status.running,
+    status.error,
+    status.bridge_notice,
+    status.block_in_force,
+  );
 }
 
 /** Returns the current connection state. */

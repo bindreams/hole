@@ -716,6 +716,17 @@ fn map_status_names_a_bridge_that_did_not_answer() {
     assert!(j["bridge_notice"].is_null(), "a bridge that answered has no notice");
 }
 
+/// The poll that found the bridge silent still names the block it last reported.
+#[skuld::test]
+fn map_status_names_a_block_from_the_snapshot() {
+    let open = map_status_response(Err(ClientError::PermissionDenied), status_snap(3, false, None));
+    assert_eq!(open["block_in_force"], false);
+    let mut snap = status_snap(3, false, None);
+    snap.cover_presence = CoverPresence::Live;
+    let blocked = map_status_response(Err(ClientError::PermissionDenied), snap);
+    assert_eq!(blocked["block_in_force"], true);
+}
+
 /// PII guard: on a death the mapper emits the snapshot's path-free sentinel,
 /// never the response's (possibly PII) error.
 #[skuld::test]

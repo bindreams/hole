@@ -4,7 +4,12 @@
 // `handlePowerClick` to call `toggleFromIdle` with a deps object
 // assembled from local state.
 
-import { type ConnectionState, stateForToggleOutcome, type ToggleOutcome } from "./connection-state";
+import {
+  type ConnectionState,
+  stateAfterFailedDisconnect,
+  stateForToggleOutcome,
+  type ToggleOutcome,
+} from "./connection-state";
 import type { Operation } from "./operation";
 import type { ToastKind } from "./toast";
 import { toggleFailureToast } from "./toggle-failure";
@@ -62,6 +67,7 @@ export interface ToggleDeps {
 /// continuation is fenced via `op.settle` so it cannot clobber an escape.
 export async function toggleFromIdle(goingToConnect: boolean, deps: ToggleDeps, attemptId?: string): Promise<void> {
   const op = deps.beginOp();
+  const failed = goingToConnect ? "connection-failed" : stateAfterFailedDisconnect(deps.getState());
   op.settle(() => deps.setState(goingToConnect ? "connecting" : "disconnecting"));
 
   // The connect carries the per-attempt id so a later Cancel can be
@@ -77,7 +83,7 @@ export async function toggleFromIdle(goingToConnect: boolean, deps: ToggleDeps, 
     op.settle(() => {
       const spec = toggleFailureToast({ error });
       deps.showToast(spec.message, spec.kind);
-      deps.setState(goingToConnect ? "connection-failed" : "disconnection-failed");
+      deps.setState(failed);
     });
     return;
   }
