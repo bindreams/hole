@@ -9,8 +9,8 @@
 
 use std::path::{Path, PathBuf};
 
-/// The bundle identity the swap target must already carry to be trusted.
-const HOLE_BUNDLE_ID: &str = "com.hole.app";
+/// Hole's bundle identifier, which a released Hole is also signed as.
+pub(crate) const HOLE_BUNDLE_ID: &str = "com.hole.app";
 
 /// The answer for a destination that is not a Hole bundle the bridge can read.
 const NOT_HOLE: &str = "the swap target is not a readable Hole bundle";

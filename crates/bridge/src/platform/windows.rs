@@ -488,7 +488,7 @@ fn sweep_marker_then_ready_with<S: FnOnce(), R: FnOnce() -> std::io::Result<()>>
 }
 
 /// The live binary: the sweep removes its rename-away leftovers, and the uninstall ends the processes named after it.
-const LIVE_BINARY: &str = "hole.exe";
+pub(crate) const LIVE_BINARY: &str = "hole.exe";
 
 /// Sweep `hole.exe.old-*` leftovers from the install dir. The cutover swap renames
 /// the live binary aside and tries a best-effort delete, which fails while an old

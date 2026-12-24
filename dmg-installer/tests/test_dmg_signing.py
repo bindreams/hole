@@ -60,6 +60,12 @@ def test_main_binary_is_not_linker_signed(installed_app: Path) -> None:
     )
 
 
+def test_main_binary_is_signed_as_hole(installed_app: Path) -> None:
+    """The bridge finds the running apps by this identifier (`HOLE_BUNDLE_ID` in `crates/bridge`)."""
+    output = _codesign_dv(installed_app / "Contents" / "MacOS" / "hole")
+    assert "Identifier=com.hole.app" in output.splitlines(), f"main binary is not signed as com.hole.app:\n{output}"
+
+
 def test_notices_present_in_bundle(installed_app: Path) -> None:
     """The generated third-party notices ship in the bundle, as the licences of the components ask."""
     notices = installed_app / "Contents" / "Resources" / "NOTICES.md"
