@@ -542,14 +542,11 @@ fn release_covers_with(
     peers: &[PathBuf],
     release: impl FnOnce(&CoverLock) -> std::io::Result<Clearance>,
 ) -> std::io::Result<Clearance> {
-    let liveness = crate::liveness::BridgeLiveness::try_acquire(state_dir, None).map_err(|e| {
-        let lock = crate::liveness::BridgeLiveness::lock_path(state_dir);
-        std::io::Error::new(e.kind(), format!("could not lock {}: {e}", lock.display()))
-    })?;
-    let Some(liveness) = liveness else {
-        return Err(std::io::Error::other(
-            "a bridge instance is running; stop the bridge before releasing its fail-closed covers",
-        ));
+    let Some(liveness) = crate::liveness::BridgeLiveness::try_acquire(state_dir, None)? else {
+        return Err(std::io::Error::other(format!(
+            "a bridge is still running on {}; end it, then uninstall again",
+            state_dir.display()
+        )));
     };
     let mut held = vec![liveness];
     let mut probed: Vec<&Path> = vec![state_dir];

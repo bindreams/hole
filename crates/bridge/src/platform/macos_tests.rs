@@ -1,8 +1,5 @@
 #![allow(clippy::disallowed_methods)] // attended test: bare-name host tools
 use super::*;
-use crate::liveness::BridgeLiveness;
-use crate::test_support::log_capture::VecWriter;
-use std::sync::{Arc, Mutex};
 
 #[skuld::test]
 fn plist_contains_label() {
@@ -178,6 +175,11 @@ fn a_bootout_of_a_label_launchd_does_not_have_fails() {
     );
 }
 
+/// The pace of a stop that has nothing to wait for.
+fn no_pace() {
+    panic!("a bootout launchd refused is judged on one read, not waited on");
+}
+
 #[skuld::test]
 fn the_bootout_is_issued_before_launchd_is_asked_anything() {
     // The act first, its consequence classified after: `ensure_stopped`'s only
@@ -196,7 +198,7 @@ fn the_bootout_is_issued_before_launchd_is_asked_anything() {
             );
             Registration::Absent
         },
-        || Ok(()),
+        no_pace,
     );
     assert!(result.is_ok(), "{result:?}");
 }
@@ -209,7 +211,7 @@ fn a_failed_bootout_over_a_job_launchd_no_longer_has_is_a_stopped_bridge() {
     // read as stopped: `uninstall_bridge_with` refuses to deregister on an
     // unconfirmed stop, so the uninstall would otherwise fail.
     for code in [Some(3), Some(LAUNCHD_NO_SUCH_SERVICE), Some(1), None] {
-        let result = ensure_stopped_with(|| Ok(code), || Registration::Absent, || Ok(()));
+        let result = ensure_stopped_with(|| Ok(code), || Registration::Absent, no_pace);
         assert!(
             result.is_ok(),
             "a bootout that exits {code:?} over a label launchd no longer has must read as \
@@ -221,227 +223,60 @@ fn a_failed_bootout_over_a_job_launchd_no_longer_has_is_a_stopped_bridge() {
     let result = ensure_stopped_with(
         || Err(std::io::Error::other("launchctl not found")),
         || Registration::Absent,
-        || Ok(()),
+        no_pace,
     );
     assert!(result.is_ok(), "{result:?}");
 }
 
 #[skuld::test]
-fn a_job_still_loaded_is_reported_and_not_waited_for() {
-    // A job launchd kept may never end.
-    let not_waited_for = || panic!("a job not stopped must not be waited for");
-
-    let err = ensure_stopped_with(|| Ok(Some(1)), || Registration::Loaded, not_waited_for)
+fn a_failed_bootout_over_a_still_loaded_job_fails_loud() {
+    let err = ensure_stopped_with(|| Ok(Some(1)), || Registration::Loaded, no_pace)
         .expect_err("a job launchd still has is never a stopped bridge");
     assert!(format!("{err}").contains(LAUNCHD_LABEL), "{err}");
 
     let err = ensure_stopped_with(
         || Ok(Some(1)),
         || Registration::Unknown("launchctl not found".into()),
-        not_waited_for,
+        no_pace,
     )
     .expect_err("an unanswerable probe must fail loud");
     assert!(format!("{err}").contains("launchctl not found"), "{err}");
 }
 
 #[skuld::test]
-fn a_bootout_that_succeeded_asks_launchd_nothing() {
-    // One round trip on the path that matters, and nothing re-derived: the
-    // act reported success, so there is no second answer that could disagree
-    // with it.
+fn after_a_bootout_the_stop_waits_until_launchd_has_no_job() {
+    // `bootout` returns while the bridge is still tearing down.
+    let mut answers = [Registration::Loaded, Registration::Loaded, Registration::Absent].into_iter();
+    let mut paced = 0;
     let result = ensure_stopped_with(
         || Ok(Some(0)),
-        || panic!("a bootout launchd accepted needs no second opinion"),
-        || Ok(()),
+        || {
+            answers
+                .next()
+                .expect("launchd was asked again after it answered Absent")
+        },
+        || paced += 1,
     );
     assert!(result.is_ok(), "{result:?}");
+    assert_eq!(answers.len(), 0, "the stop returned while launchd still had the job");
+    assert_eq!(paced, 2, "each read that found the job is paced before the next");
 }
 
 #[skuld::test]
-fn the_stop_waits_for_the_bridge_after_a_bootout() {
-    let booted = std::cell::Cell::new(false);
-    let waited = std::cell::Cell::new(false);
-    ensure_stopped_with(
-        || {
-            booted.set(true);
-            Ok(Some(0))
-        },
-        || panic!("a bootout launchd accepted needs no second opinion"),
-        || {
-            // A wait ahead of the bootout would wait on a bridge nobody has told to end.
-            assert!(booted.get(), "the wait must follow the bootout");
-            waited.set(true);
-            Ok(())
-        },
-    )
-    .expect("a bootout launchd accepted stops the bridge");
-    assert!(waited.get(), "a bootout returns before the bridge has ended");
-}
-
-#[skuld::test]
-fn the_stop_waits_when_launchd_has_no_job() {
-    // A second attempt after one cut off between the bootout and the bridge's end finds no job.
-    let waited = std::cell::Cell::new(false);
-    ensure_stopped_with(
-        || Ok(Some(3)),
-        || Registration::Absent,
-        || {
-            waited.set(true);
-            Ok(())
-        },
-    )
-    .expect("a label launchd does not have is a stopped job");
-    assert!(waited.get(), "no job does not say the process has ended");
-}
-
-#[skuld::test]
-fn a_missing_state_folder_is_a_stopped_bridge() {
-    let tmp = tempfile::tempdir().unwrap();
-    let state_dir = tmp.path().join("state");
-
-    wait_for_bridge_end(&state_dir).unwrap();
-
-    assert!(!state_dir.try_exists().unwrap(), "the wait must not make the folder");
-}
-
-/// Runs `act` with what it logs on this thread written to `writer`.
-fn logged<T>(writer: impl std::io::Write + Clone + Send + Sync + 'static, act: impl FnOnce() -> T) -> T {
-    use tracing_subscriber::layer::SubscriberExt;
-
-    let layer = tracing_subscriber::fmt::layer()
-        .with_writer(move || writer.clone())
-        .with_ansi(false);
-    let _guard = garter::tracing_test::set_default_in_current_thread(tracing_subscriber::registry().with(layer));
-    act()
-}
-
-/// A bridge that ends once the stop says it waits for it: lets go of the lock then, and takes the lock file away.
-#[derive(Clone)]
-struct EndsWhenWaitedFor {
-    log: VecWriter,
-    held: Arc<Mutex<Option<BridgeLiveness>>>,
-    lock: PathBuf,
-}
-
-impl std::io::Write for EndsWhenWaitedFor {
-    fn write(&mut self, line: &[u8]) -> std::io::Result<usize> {
-        if String::from_utf8_lossy(line).contains("waiting for the bridge") {
-            if let Some(held) = self.held.lock().unwrap().take() {
-                drop(held);
-                std::fs::remove_file(&self.lock).unwrap();
-            }
-        }
-        self.log.write(line)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-#[skuld::test]
-fn the_stop_waits_for_a_bridge_holding_the_lock_and_says_who_must_end() {
-    let tmp = tempfile::tempdir().unwrap();
-    let bridge = EndsWhenWaitedFor {
-        log: VecWriter::new(),
-        held: Arc::new(Mutex::new(Some(BridgeLiveness::acquire(tmp.path(), None).unwrap()))),
-        lock: tmp.path().join("bridge-liveness.lock"),
-    };
-
-    logged(bridge.clone(), || wait_for_bridge_end(tmp.path())).unwrap();
-
-    let log = bridge.log.snapshot_string();
-    let line = format!(
-        "waiting for the bridge using {} to end; one started by hand must be ended by hand",
-        tmp.path().display()
-    );
-    assert!(log.contains(&line), "{log}");
-    // Taking the lock makes its file, so only a stop that then takes it brings the file back.
-    assert!(
-        bridge.lock.try_exists().unwrap(),
-        "the stop must take the lock after saying it waits"
-    );
-}
-
-#[skuld::test]
-fn the_stop_speaks_of_no_wait_when_the_lock_is_free() {
-    let tmp = tempfile::tempdir().unwrap();
-    let log = VecWriter::new();
-
-    logged(log.clone(), || wait_for_bridge_end(tmp.path())).unwrap();
-
-    let log = log.snapshot_string();
-    assert!(!log.contains("waiting"), "{log}");
-}
-
-#[skuld::test]
-fn a_stop_that_cannot_tell_whether_a_bridge_ended_fails() {
-    let refused = ensure_stopped_with(
+fn after_a_bootout_an_unanswerable_read_fails_the_stop() {
+    let mut answers = [
+        Registration::Loaded,
+        Registration::Unknown("launchctl print exited 5".into()),
+    ]
+    .into_iter();
+    let err = ensure_stopped_with(
         || Ok(Some(0)),
-        || panic!("a bootout launchd accepted needs no second opinion"),
-        || Err(std::io::Error::from_raw_os_error(libc::EMFILE)),
-    );
-    assert_eq!(refused.unwrap_err().raw_os_error(), Some(libc::EMFILE));
-
-    for errno in [libc::EMFILE, libc::ENFILE, libc::ENOMEM, libc::EINTR] {
-        assert!(may_pass(&std::io::Error::from_raw_os_error(errno)), "{errno}");
-    }
-    for errno in [libc::EPERM, libc::EACCES, libc::EROFS, libc::ENOSPC, libc::EIO] {
-        assert!(!may_pass(&std::io::Error::from_raw_os_error(errno)), "{errno}");
-    }
-}
-
-#[skuld::test]
-fn a_lock_that_cannot_be_opened_does_not_stop_the_uninstall() {
-    use std::os::unix::fs::symlink;
-
-    let tmp = tempfile::tempdir().unwrap();
-    let directory = tmp.path().join("directory");
-    std::fs::create_dir_all(directory.join("bridge-liveness.lock")).unwrap();
-    let link = tmp.path().join("link");
-    std::fs::create_dir(&link).unwrap();
-    std::fs::write(tmp.path().join("elsewhere"), "").unwrap();
-    symlink(tmp.path().join("elsewhere"), link.join("bridge-liveness.lock")).unwrap();
-    // A folder that cannot even be looked up.
-    let looped = tmp.path().join("looped");
-    symlink(&looped, &looped).unwrap();
-
-    for (state_dir, why) in [
-        (directory, "the lock file is not a regular file"),
-        (link, "the lock file is a symbolic link"),
-        (looped, "a directory in the path is a symbolic link"),
-        (tmp.path().join("x".repeat(300)), "os error"),
-    ] {
-        let log = VecWriter::new();
-
-        let stopped = logged(log.clone(), || {
-            ensure_stopped_with(
-                || Ok(Some(0)),
-                || panic!("a bootout launchd accepted needs no second opinion"),
-                || wait_for_bridge_end(&state_dir),
-            )
-        });
-
-        stopped.expect("the uninstall could never finish");
-        let log = log.snapshot_string();
-        let lock = state_dir.join("bridge-liveness.lock");
-        assert!(
-            log.contains("WARN") && log.contains(lock.to_str().unwrap()) && log.contains(why),
-            "the warning names the file and the error: {log}"
-        );
-    }
-}
-
-#[skuld::test]
-fn the_stop_leaves_the_liveness_lock_free() {
-    // `release_covers` takes it next, in this process, and the lock contends per handle.
-    let tmp = tempfile::tempdir().unwrap();
-
-    wait_for_bridge_end(tmp.path()).unwrap();
-
-    assert!(crate::liveness::BridgeLiveness::try_acquire(tmp.path(), None)
-        .unwrap()
-        .is_some());
+        || answers.next().expect("launchd was asked again after it gave no answer"),
+        || (),
+    )
+    .expect_err("an unanswerable probe must fail loud");
+    assert!(format!("{err}").contains("launchctl print exited 5"), "{err}");
+    assert_eq!(answers.len(), 0, "the stop failed before the unanswerable read");
 }
 
 #[skuld::test]
@@ -509,6 +344,7 @@ fn plist_does_not_set_standard_paths() {
 /// nothing to act on.
 #[skuld::test]
 fn a_bootout_records_what_launchd_said_above_the_default_filter() {
+    use crate::test_support::log_capture::VecWriter;
     use tracing_subscriber::fmt;
     use tracing_subscriber::layer::{Layer, SubscriberExt};
 

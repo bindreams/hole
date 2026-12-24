@@ -423,21 +423,13 @@ fn release_covers_refuses_against_a_live_bridge() {
         panic!("the release must never run while a bridge instance is live")
     });
 
-    result.expect_err("release-covers must refuse while a bridge instance is running");
-}
-
-#[skuld::test]
-fn release_covers_names_a_lock_file_it_cannot_open() {
-    let dir = tempfile::tempdir().unwrap();
-    let lock = dir.path().join("bridge-liveness.lock");
-    std::fs::create_dir(&lock).unwrap();
-
-    let err = release_covers_probe(dir.path(), || panic!("the release must not run without the lock"))
-        .expect_err("release-covers must fail when it cannot take the lock");
-
+    let err = result.expect_err("release-covers must refuse while a bridge instance is running");
     let message = err.to_string();
-    assert!(message.contains(lock.to_str().unwrap()), "{message}");
-    assert!(message.contains("the lock file is not a regular file"), "{message}");
+    let expected = format!(
+        "a bridge is still running on {}; end it, then uninstall again",
+        dir.path().display()
+    );
+    assert_eq!(message, expected);
 }
 
 /// The covers `release_all` sweeps are machine-wide (Windows keys them on

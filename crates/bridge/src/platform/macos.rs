@@ -1,7 +1,7 @@
 // macOS: launchd bridge management.
 
 use std::path::{Path, PathBuf};
-use tracing::{info, warn};
+use tracing::info;
 
 use crate::dir_ops::{read_vouched_file, OwnedFile};
 use crate::plugin_repair::{EmbeddedPlugin, PluginDirLayout, Prepared, RepairOutcome, RepairVerdict};
@@ -246,6 +246,9 @@ pub(crate) fn write_service_files(files: &ServiceFiles, target: &InstallTarget) 
 /// and the whole absent-vs-failed classification hangs on it.
 const LAUNCHD_NO_SUCH_SERVICE: i32 = 113;
 
+/// How long [`ensure_stopped`] leaves between two reads of a job launchd still has. Nothing is concluded from it.
+const LAUNCHD_REQUERY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
 /// What launchd says about the bridge's job, keyed on the cause it reported.
 ///
 /// The macOS counterpart of `windows::open_error_is_absent`: there are three
@@ -293,9 +296,8 @@ fn probe_registration() -> Registration {
 }
 
 /// Stop the bridge *without* removing its plist, tolerating a host where
-/// launchd has no job to stop, and return once no bridge holds the liveness lock
-/// of [`SERVICE_STATE_DIR`], or that lock cannot be opened. The caller must not
-/// hold it: the call would wait for itself.
+/// launchd has no job to stop. After a bootout launchd accepted, returns once
+/// launchd no longer has the job.
 ///
 /// The uninstall orchestration calls this unconditionally, before it consults
 /// any registration record — see `setup::uninstall_bridge_with` for why the
@@ -313,71 +315,34 @@ pub fn ensure_stopped() -> std::io::Result<()> {
     ensure_stopped_with(
         || launchctl_status("bootout", &["bootout", &system_label]),
         probe_registration,
-        || wait_for_bridge_end(Path::new(SERVICE_STATE_DIR)),
+        || std::thread::sleep(LAUNCHD_REQUERY_INTERVAL),
     )
 }
 
-/// [`ensure_stopped`]'s ordering, with the act, the post-act probe and the wait
+/// [`ensure_stopped`]'s ordering, with the act, the post-act probe and the pace
 /// injected so the sequence is testable without launchd.
 ///
-/// launchd's answer is about the job, the wait about the process: `bootout`
-/// returns while the bridge is still tearing down, and a job launchd no longer
-/// has can be one an earlier, cut-off stop booted out. So both successes end in
-/// the wait.
+/// `bootout` returns while the bridge is still tearing down. launchd keeps the
+/// job until the process has ended, which is later than the bridge freeing its
+/// liveness lock, and refuses a `bootstrap` for a job it still has.
 fn ensure_stopped_with(
     bootout: impl FnOnce() -> std::io::Result<Option<i32>>,
-    registration: impl FnOnce() -> Registration,
-    bridge_end: impl FnOnce() -> std::io::Result<()>,
+    mut registration: impl FnMut() -> Registration,
+    mut pace: impl FnMut(),
 ) -> std::io::Result<()> {
-    if let Ok(Some(0)) = bootout() {
-        info!("launchd booted out the bridge job");
-    } else {
-        ensure_stopped_verdict(registration())?;
+    if !matches!(bootout(), Ok(Some(0))) {
+        return ensure_stopped_verdict(registration());
     }
-    bridge_end()
-}
-
-/// Returns once no bridge holds the liveness lock of `state_dir`, holding nothing.
-///
-/// A bridge holds it until its teardown is over. There is no bound: launchd kills
-/// a job that does not end after its SIGTERM, and a bridge started by hand on
-/// this folder is waited for until it ends. A lock that cannot be opened now or
-/// later is warned about and not waited for: an error here would keep every
-/// uninstall from deregistering. One that a retry may open ([`may_pass`]), or that
-/// a bridge is known to hold, leaves the stop unconfirmed.
-fn wait_for_bridge_end(state_dir: &Path) -> std::io::Result<()> {
-    // No folder, no bridge has run here; taking the lock would make it.
-    if matches!(state_dir.try_exists(), Ok(false)) {
-        return Ok(());
-    }
-    let free = match crate::liveness::BridgeLiveness::try_acquire(state_dir, None) {
-        Ok(taken) => taken.is_some(),
-        Err(e) if may_pass(&e) => return Err(e),
-        Err(e) => {
-            warn!(
-                error = &e as &dyn std::error::Error,
-                path = %crate::liveness::BridgeLiveness::lock_path(state_dir).display(),
-                "could not open the bridge's lock file, so no bridge is waited for"
-            );
-            return Ok(());
+    info!("launchd booted out the bridge job");
+    // Paced re-check (testing.md class 3): no event says launchd dropped the job, so every wake reads it again, with no
+    // cap. launchd kills a job that does not end in time.
+    loop {
+        match registration() {
+            Registration::Loaded => pace(),
+            Registration::Absent => return Ok(()),
+            unknown @ Registration::Unknown(_) => return ensure_stopped_verdict(unknown),
         }
-    };
-    if !free {
-        info!(
-            "waiting for the bridge using {} to end; one started by hand must be ended by hand",
-            state_dir.display()
-        );
-        drop(crate::liveness::BridgeLiveness::acquire(state_dir, None)?);
     }
-    Ok(())
-}
-
-/// Whether `err` is about this process or the machine at this moment, so that the same call may succeed later.
-fn may_pass(err: &std::io::Error) -> bool {
-    matches!(
-        err.raw_os_error(),
-        Some(libc::EMFILE | libc::ENFILE | libc::ENOMEM | libc::EINTR | libc::EAGAIN | libc::ENOLCK)
-    )
 }
 
 /// Whether a [`Registration`] lets the stop report success. Pure, so the arm

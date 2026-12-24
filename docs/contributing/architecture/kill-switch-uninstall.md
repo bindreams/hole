@@ -56,13 +56,9 @@ so the error names every failure:
    out of band) while the job is still loaded, so the stop is a `bootout` by label and reaches a job whose plist is
    missing.
 
-   On macOS `bootout` also returns while the bridge is still tearing down, and launchd's answer is about the job, not the
-   process. So a stop that succeeds, whether `bootout` worked or launchd had no job (as on a second attempt after one that
-   was cut off), then takes the service directory's liveness lock, which the bridge holds until its teardown is over, and
-   drops it at once. The deregistration, the removal of the helper, the release and a reinstall all follow that wait. A lock
-   that cannot be opened now or later (a folder at its name, an immutable file) would keep every uninstall from finishing,
-   so the stop warns, naming the file, and goes on; the release then fails on that file and names it too. An error a retry
-   may clear, such as too many open files, fails the stop. A job that is still loaded after a refused `bootout` is an error and is not waited for.
+   On macOS `bootout` returns while the bridge is still tearing down. launchd keeps the job until its process has ended,
+   so the stop asks launchd until it no longer has the job. The removals, the release and a reinstall's `bootstrap` all
+   come after that. launchd kills a job that does not end in time, so the wait has an end.
 
 1. **Deregister the service**, only after a *confirmed* stop and only when something is registered. An unconfirmed stop
    leaves the registration alone, because it is the only handle a later attempt has.
@@ -245,10 +241,7 @@ next cutover, `bridge install` or the GUI's Repair resets it.
   over a blocked host. The recorded `Target::Off` limits the damage, since a later start reconciles toward it, and pf does
   not survive a reboot.
 - **A stop that never returns is not covered.** The Windows stop wait has no bound, and neither does `ProxyManager`'s
-  teardown, so against a hung stop the release never runs. The macOS wait has no bound either: launchd kills a service
-  bridge that does not end after its SIGTERM, but a
-  [bridge started by hand on the service's directory](../bridge-cli.md#hole-bridge) is waited for until someone ends it.
-  One started there while the service runs blocks on the lock and can take it when the service's bridge ends.
+  teardown, so against a hung stop the release never runs.
 - **A release that succeeds while the trailing bookkeeping fails** leaves a stale auto-connect candidate or a stale legacy
   `bridge-lockdown.json` label. The target is already `Off`, so reconciliation still converges.
 - **A persistent filter from a later Hole build under an unknown key** survives unlock and uninstall
