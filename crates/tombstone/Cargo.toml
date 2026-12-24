@@ -52,7 +52,7 @@ util = { path = "../util" }
 # builds that link it the better.
 minidump-writer = { workspace = true, optional = true }
 # `Wdk_*`: `NtCreateFile`, the only call that creates a file relative to a directory handle.
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
     "Win32_Foundation",

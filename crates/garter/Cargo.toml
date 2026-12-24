@@ -104,7 +104,7 @@ libc = "0.2"
 # `src/bin/mock-plugin.rs`, the test fixture; the published crate excludes `src/bin/`.
 [target.'cfg(windows)'.dependencies]
 # Containment and handle hygiene are cosca's; these are the fixture's own calls.
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Win32_Foundation",           # TRUE, and the raw HANDLE the hygiene probe carries
     "Win32_Storage_FileSystem",   # GetFileType, classifying an inherited handle
     "Win32_System_Console",       # SetConsoleCtrlHandler, GetStdHandle
@@ -115,4 +115,4 @@ windows = { version = "0.62", features = [
 # for the test build):
 # - Win32_Networking_WinSock: chain_tests.rs binds 0.0.0.0:port with
 #   SO_EXCLUSIVEADDRUSE to exercise the Winsock wildcard-exclusion race.
-windows = { version = "0.62", features = ["Win32_Networking_WinSock"] }
+windows = { version = "0.101", features = ["Win32_Networking_WinSock"] }
