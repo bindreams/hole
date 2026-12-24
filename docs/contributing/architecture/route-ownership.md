@@ -13,8 +13,8 @@ exception is a setup command that could not be spawned ([checkpointing](#checkpo
 
 The routes are the values of `RouteId` ({src}`crates/tun-engine/src/routing.rs`): `Split`, which carries its prefix, one
 per prefix of [the split routes](route-failure-policy.md#the-split-routes), and `ServerBypass`, which keeps traffic to the
-proxy server out of the tunnel. A loopback server has no bypass, nor on macOS has [a server that is the default
-gateway](#a-server-that-is-the-default-gateway), and `planned_routes` leaves it out.
+proxy server out of the tunnel. A loopback server has no bypass, nor on macOS has [a server on the Mac's own
+network](#a-server-with-a-direct-route), and `planned_routes` leaves it out.
 
 ## Why only the record can say "ours"
 
@@ -95,8 +95,8 @@ replaced, removed or acted on, and a connect is refused over it.
 | Field                                     | Holds                                                                                                         |
 | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
 | `tun_name`, `server_ip`, `interface_name` | What the run installed against                                                                                |
-| `original_gateway`                        | The gateway of the run's upstream route; `None` only for a record migrated from schema 1 or 2                 |
-| `route_form`                              | `Via` or `OnLink`: the shape of the bypass command; `Via` when no bypass went in                              |
+| `original_gateway`                        | The gateway of the route to the server; `None` only for a record migrated from schema 1 or 2                  |
+| `route_form`                              | `Via` or `OnLink`: whether the route to the server names a gateway                                            |
 | `installed`                               | The `RouteId`s this run got into the table, each split by its prefix: the only routes a delete may touch      |
 | `stale`                                   | Groups an earlier `install` or recovery could not confirm gone, each with its own copy of the identity fields |
 
@@ -173,20 +173,36 @@ worked; every best-effort phase asks whether the route is gone.
   forgetting a route that is still there. That is a second disclosed residual. No test in the tree pins the observation
   itself.
 
-## The on-link bypass
+## The form of the bypass
 
-When the route to the server has no gateway (`NextHop::OnLink`), Windows has no address to scope the delete by, so the
-bypass is added and deleted with `netsh interface ip ... route <server>/32 <interface>`, as the IPv6 bypass always is.
-`route_form` says which argv to rebuild. `reject_macos_on_link` refuses an on-link default route on macOS before
-`install` is reached, because the form that names the interface does not work there (below).
+`Routing::default_gateway` asks the operating system for the route to the server's own address, and the bypass follows
+that route.
 
-## A server that is the default gateway
+| Route to the server            | Windows                                                             | macOS                                          |
+| ------------------------------ | ------------------------------------------------------------------- | ---------------------------------------------- |
+| Through a gateway, IPv4 server | `route add <server> mask 255.255.255.255 <gateway>`                 | `route -n add -host <server> <gateway>`        |
+| Through a gateway, IPv6 server | `netsh interface ipv6 add route <server>/128 <interface>`           | `route -n add -inet6 -host <server> <gateway>` |
+| Direct, IPv4 server            | `netsh interface ip add route <server>/32 <interface> store=active` | None                                           |
+| Direct, IPv6 server            | `netsh interface ipv6 add route <server>/128 <interface>`           | None                                           |
 
-On macOS `upstream_route` answers `NextHop::ServerIsGateway` when the server is the default gateway itself. Such a server
-gets no bypass. The interface's own route to its network is more specific than any split, so the connection stays outside
-the tunnel. The record names no `ServerBypass` to delete, and holds the gateway with `route_form` `Via`.
+On macOS a link-local IPv6 gateway is written with its interface, `fe80::1%en0`, because every interface has its own
+link-local network. The record holds the gateway and the interface name apart.
 
-macOS has no host route for such a server. In December 2026, on macOS 27.2.1 (arm64),
+A Windows delete repeats the form of the add, and `route_form` says which one it was: a direct route has no gateway to
+scope the delete by. A macOS delete names only the server's address, so it also removes the bypass that an earlier
+release added for an IPv6 server by interface.
+
+## A server with a direct route
+
+On macOS a server on the Mac's own network, the default gateway included, gets no bypass. The interface's own route to
+that network is more specific than any split, so the connection stays outside the tunnel, and the record names no
+`ServerBypass` to delete.
+
+`upstream_route` answers `NextHop::OnLink` on macOS only for such a server. When the direct route is no more specific
+than the split that covers the server, as another VPN's default route through its own `utun` is, the split would capture
+the connection, and the start fails with `GatewayError::NoDefaultRoute`.
+
+macOS has no working host route for a server with a direct route. In December 2026, on macOS 27.2.1 (arm64),
 `route add -host <gateway> <gateway>` was refused ("Can't assign requested address"), and
 `route add -host <gateway> -interface en0` was accepted but gave the address the Mac's own hardware address. With no
 other neighbour entry for the gateway, that cut the machine off its network.

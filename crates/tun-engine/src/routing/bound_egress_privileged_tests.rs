@@ -22,7 +22,7 @@ use std::net::{IpAddr, Ipv4Addr};
 use hole_test_observability::egress::{read_with_network_up, rerun_uncovered};
 
 use crate::device::{Device, MutDeviceConfig, TunName};
-use crate::gateway::{get_default_gateway_info, GatewayInfo};
+use crate::gateway::{get_default_gateway_info, GatewayInfo, NextHop};
 use crate::helpers::{create_bypass_tcp, create_bypass_udp};
 use crate::routing::{InstalledRoutes, RoutedFamilies, RoutesInstalled, Routing, SystemRouting};
 use crate::routing::{SystemServerBypass, SystemSplitRoutes};
@@ -205,6 +205,12 @@ fn routing_global_net_state_the_default_gateway_can_be_the_server() {
             let server_route = routing
                 .default_gateway(server)
                 .map_err(|e| format!("the route to the server could not be read: {e}"))?;
+            if server_route.next_hop != NextHop::OnLink {
+                return Err(format!(
+                    "the gateway is on the machine's own network, but its route is {:?}",
+                    server_route.next_hop
+                ));
+            }
             let tun = open_test_tun();
             let routes = install(&routing, &tun, server, &server_route)?;
             let while_installed = reaches("while the routes were installed").await;
@@ -349,4 +355,51 @@ mod scoped_lookup {
             }
         });
     }
+}
+
+// macOS: a server given by IPv6 address ===============================================================================
+
+/// No runner has an IPv6 default route, so the test makes one, through a link-local gateway nobody holds. Nothing is
+/// sent: what is read back is the kernel's own route.
+#[cfg(target_os = "macos")]
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+fn routing_global_net_state_an_ipv6_server_is_reached_through_the_ipv6_gateway() {
+    use crate::gateway::upstream_route;
+    use crate::test_utils::OwnedRoute;
+
+    /// RFC 3849 documentation prefix: only the default route covers it.
+    const IPV6_SERVER: IpAddr = IpAddr::V6(std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 7));
+    const IPV6_GATEWAY: IpAddr = IpAddr::V6(std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0x1506, 1));
+
+    let runtime = runtime();
+    let _entered = runtime.enter();
+    let state_dir = tempfile::tempdir().expect("HARNESS: tempdir for the route record");
+    let interface = read_gateway(&|| held_covers(state_dir.path())).interface_name;
+    let _default = OwnedRoute::add("::/0", &interface, Some(IPV6_GATEWAY));
+    let routing = SystemRouting::new(state_dir.path().to_path_buf(), None);
+    let route_now = || {
+        let route = upstream_route(IPV6_SERVER).expect("the server has a route outside the TUN");
+        (route.next_hop, route.interface_name)
+    };
+    let through_the_gateway = (NextHop::Via(IPV6_GATEWAY), interface.clone());
+
+    let server_route = routing
+        .default_gateway(IPV6_SERVER)
+        .expect("the default route covers the server");
+    assert_eq!(
+        (server_route.next_hop, &server_route.interface_name),
+        (NextHop::Via(IPV6_GATEWAY), &interface)
+    );
+    let tun = open_test_tun();
+    let mut routes = install(&routing, &tun, IPV6_SERVER, &server_route).unwrap_or_else(|why| panic!("{why}"));
+    assert_eq!(route_now(), through_the_gateway, "under the splits");
+    assert!(!routing.enters_tun(IPV6_SERVER).expect("the server's route"));
+
+    drop(routes.bypass.take().expect("the server's own route was installed"));
+    assert!(
+        routing.enters_tun(IPV6_SERVER).expect("the server's route"),
+        "the teardown deleted the server's own route"
+    );
+    drop(routes);
+    assert_eq!(route_now(), through_the_gateway, "after the teardown");
 }

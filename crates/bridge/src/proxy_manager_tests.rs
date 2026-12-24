@@ -494,7 +494,6 @@ impl Routing for MockRouting {
             route_form: match gateway.next_hop {
                 NextHop::Via(_) => route_state::RouteForm::Via,
                 NextHop::OnLink => route_state::RouteForm::OnLink,
-                NextHop::ServerIsGateway(_) => route_state::RouteForm::Via,
             },
             installed: installed.clone(),
             stale: Vec::new(),
@@ -576,7 +575,7 @@ impl Routing for MockRouting {
         Ok(self.server_route.clone())
     }
 
-    fn default_interfaces(&self, _server_route: &GatewayInfo) -> DefaultInterfaces {
+    fn default_interfaces(&self) -> DefaultInterfaces {
         if self.state.fail_gateway.load(Ordering::SeqCst) {
             return DefaultInterfaces {
                 ipv4: Err(crate::test_support::mock_gateway_error()),

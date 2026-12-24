@@ -96,21 +96,10 @@ fn a_default_interface_is_kept_only_where_its_family_is_reached() {
     assert!(matches!(failed.ipv6, Err(GatewayError::NoDefaultRoute)), "{failed:?}");
 }
 
-/// On Windows each family's default interface is read from the routing table, and named only when it reaches the
-/// family; `server_route` names none of them.
-#[cfg(target_os = "windows")]
+/// Each family's default interface is read from the routing table, and named only when it reaches the family.
 #[skuld::test]
-fn windows_default_interfaces_are_the_routing_tables_defaults() {
-    let unrelated = GatewayInfo {
-        gateway_ip: IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
-        next_hop: NextHop::Via(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))),
-        interface_name: "not-an-adapter".into(),
-        interface_index: u32::MAX,
-        ipv4_available: true,
-        ipv6_available: true,
-    };
-
-    let found = default_interfaces(&unrelated);
+fn default_interfaces_are_the_routing_tables_defaults() {
+    let found = default_interfaces();
 
     let ipv4 = found
         .ipv4
@@ -130,36 +119,6 @@ fn windows_default_interfaces_are_the_routing_tables_defaults() {
         Ok(None) => {}
         Ok(Some(index)) => assert!(probe_ipv6(index), "IPv6 default #{index} fails the IPv6 probe"),
         Err(e) => panic!("the IPv6 default lookup failed: {e:?}"),
-    }
-}
-
-/// On macOS the default interfaces are the server route's own, not a second `default-net` read.
-#[cfg(target_os = "macos")]
-#[skuld::test]
-fn macos_default_interfaces_are_the_server_routes() {
-    let route = |ipv4_available, ipv6_available| GatewayInfo {
-        gateway_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
-        next_hop: NextHop::Via(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))),
-        interface_name: "en7".into(),
-        interface_index: 7,
-        ipv4_available,
-        ipv6_available,
-    };
-
-    // (reaches IPv4, reaches IPv6) -> (IPv4 default, IPv6 default)
-    let cases = [
-        ((true, true), (Some(7), Some(7))),
-        ((true, false), (Some(7), None)),
-        ((false, true), (None, Some(7))),
-        ((false, false), (None, None)),
-    ];
-    for ((ipv4_available, ipv6_available), expected) in cases {
-        let found = default_interfaces(&route(ipv4_available, ipv6_available));
-        assert_eq!(
-            (found.ipv4.unwrap(), found.ipv6.unwrap()),
-            expected,
-            "reaches IPv4: {ipv4_available}, IPv6: {ipv6_available}"
-        );
     }
 }
 
@@ -310,47 +269,6 @@ fn reject_macos_on_link_passes_a_real_gateway_through_unchanged() {
     let info = classify_hop(Some(hop(gateway)), true, true).unwrap();
     let passed = reject_macos_on_link(info.clone()).expect("a real gateway must not be refused");
     assert_eq!(passed, info);
-}
-
-/// A server that is the default gateway, in either form of its address, is marked as such, keeps the gateway's
-/// address, and is logged once, without it. Every other server's route is the default route.
-#[skuld::test]
-fn a_server_that_is_the_default_gateway_is_marked() {
-    let gateway: IpAddr = "192.168.64.1".parse().unwrap();
-    let default_route = classify_hop(Some(hop(gateway)), true, true).unwrap();
-    let the_gateway = GatewayInfo {
-        next_hop: NextHop::ServerIsGateway(gateway),
-        ..default_route.clone()
-    };
-    let cases = [
-        ("192.168.64.1", &the_gateway),
-        ("::ffff:192.168.64.1", &the_gateway),
-        ("192.168.64.2", &default_route),
-        ("203.0.113.7", &default_route),
-        ("2001:db8::1", &default_route),
-    ];
-    for (server, expected) in cases {
-        let mut found = None;
-        let log = captured(LevelFilter::INFO, || {
-            found = Some(route_to(server.parse().unwrap(), default_route.clone()));
-        });
-        assert_eq!(found.as_ref(), Some(expected), "server {server}");
-        let said = log.matches("the server is the default gateway: it needs no route of its own");
-        assert_eq!(
-            said.count(),
-            usize::from(expected == &the_gateway),
-            "server {server}: {log}"
-        );
-        assert!(!log.contains("192.168.64.1"), "server {server}: address logged: {log}");
-    }
-}
-
-#[cfg(debug_assertions)]
-#[skuld::test]
-#[should_panic(expected = "macOS's default route names a gateway")]
-fn a_default_route_with_no_gateway_is_a_contract_violation() {
-    let on_link = classify_hop(Some(hop(Ipv4Addr::UNSPECIFIED.into())), true, true).unwrap();
-    route_to("203.0.113.7".parse().unwrap(), on_link);
 }
 
 // macOS default-interface lookup ======================================================================================

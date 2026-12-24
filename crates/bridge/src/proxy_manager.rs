@@ -1570,7 +1570,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
 
         // The route to the server feeds the server bypass; each family's default interface feeds Bypass flows.
         let server_route = routing.default_gateway(server_ip)?;
-        let bypass = bypass_upstream(routing.default_interfaces(&server_route), &server_route);
+        let bypass = bypass_upstream(routing.default_interfaces(), &server_route);
 
         // Compile filter rules.
         let ruleset = crate::filter::rules::RuleSet::from_user_rules(&config.filters);

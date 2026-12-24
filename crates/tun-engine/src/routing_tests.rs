@@ -99,8 +99,7 @@ fn ipv4_gw() -> GatewayInfo {
 /// An on-link upstream: no gateway, `en0`, IPv6 reachable. `gateway_ip` stays
 /// the unspecified address — same representation `classify_hop` produces —
 /// so a test asserting the on-link path is not silently keyed on a real
-/// address instead of `next_hop`. Windows installs over it; on macOS only the
-/// contract test hands it to a builder.
+/// address instead of `next_hop`.
 fn on_link_gw() -> GatewayInfo {
     GatewayInfo {
         gateway_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
@@ -109,14 +108,6 @@ fn on_link_gw() -> GatewayInfo {
         interface_index: 1,
         ipv4_available: true,
         ipv6_available: true,
-    }
-}
-
-/// [`ipv4_gw`] as the route to a server that is that gateway.
-fn server_is_gateway_gw() -> GatewayInfo {
-    GatewayInfo {
-        next_hop: gateway::NextHop::ServerIsGateway(ipv4_gateway()),
-        ..ipv4_gw()
     }
 }
 
@@ -502,21 +493,65 @@ fn an_on_link_upstream_installs_an_interface_scoped_bypass() {
 }
 
 /// The interface's own route reaches such a server, so the install adds only the splits.
+#[cfg(target_os = "macos")]
 #[skuld::test]
-fn a_server_that_is_the_gateway_gets_no_bypass() {
-    for server in ["192.168.1.1", "::ffff:192.168.1.1"] {
-        let cmds = build_setup_commands("utun7", server.parse().unwrap(), &server_is_gateway_gw(), true);
+fn an_on_link_server_gets_no_bypass_on_macos() {
+    for server in ["192.168.1.1", "::ffff:192.168.1.1", "2001:db8::1", "fe80::1"] {
+        let cmds = build_setup_commands("utun7", server.parse().unwrap(), &on_link_gw(), true);
         let ids: Vec<RouteId> = cmds.iter().map(|c| c.id).collect();
         let splits: Vec<RouteId> = split_prefixes().iter().copied().map(RouteId::Split).collect();
         assert_eq!(ids, splits, "server {server}");
     }
 }
 
-#[cfg(all(target_os = "macos", debug_assertions))]
+/// Each form of the server's route on macOS, and the delete that takes it back.
+#[cfg(target_os = "macos")]
 #[skuld::test]
-#[should_panic(expected = "on-link must never reach macOS's setup commands")]
-fn an_on_link_upstream_is_a_contract_violation_on_macos() {
-    setup_argv("utun7", ipv4_server(), &on_link_gw());
+fn the_macos_bypass_goes_through_the_gateway_of_the_servers_family() {
+    // (what, the server, its gateway, the add's operands, the delete's)
+    let cases = [
+        (
+            "IPv4",
+            "5.6.7.8",
+            "192.168.1.1",
+            "-host 5.6.7.8 192.168.1.1",
+            "-host 5.6.7.8",
+        ),
+        (
+            "an IPv4-mapped address is routed as IPv4",
+            "::ffff:5.6.7.8",
+            "192.168.1.1",
+            "-host 5.6.7.8 192.168.1.1",
+            "-host 5.6.7.8",
+        ),
+        (
+            "IPv6",
+            "2001:db8::1",
+            "2001:db8:1::1",
+            "-inet6 -host 2001:db8::1 2001:db8:1::1",
+            "-inet6 -host 2001:db8::1",
+        ),
+        (
+            "IPv6 through a link-local gateway, which names its interface",
+            "2001:db8::1",
+            "fe80::1",
+            "-inet6 -host 2001:db8::1 fe80::1%en0",
+            "-inet6 -host 2001:db8::1",
+        ),
+    ];
+    for (what, server, via, add, delete) in cases {
+        let server: IpAddr = server.parse().unwrap();
+        let via: IpAddr = via.parse().unwrap();
+        let setup = setup_argv("utun7", server, &gateway_info(via, "en0", true));
+        assert_eq!(setup[0].join(" "), format!("route -n add {add}"), "{what}");
+        let teardown = platform_bypass_teardown_command(server, "en0", Some(via), state::RouteForm::Via)
+            .expect("a server with a bypass has a delete");
+        assert_eq!(
+            argv_of(teardown.tool, &teardown.args).join(" "),
+            format!("route -n delete {delete}"),
+            "{what}"
+        );
+    }
 }
 
 /// An ordinary gateway upstream must install the gateway-scoped bypass, never
@@ -581,6 +616,7 @@ fn setup_with_ipv6_server_generates_the_bypass_and_every_split() {
     assert_eq!(cmds.len(), 1 + split_prefixes().len());
 }
 
+#[cfg(target_os = "windows")]
 #[skuld::test]
 fn setup_with_ipv6_server_includes_ipv6_bypass() {
     let cmds = setup_argv("utun7", ipv6_server(), &ipv4_gw());
@@ -673,6 +709,7 @@ fn teardown_with_ipv6_server_has_no_ipv4_bypass() {
 
 // Interface name with spaces ==========================================================================================
 
+#[cfg(target_os = "windows")]
 #[skuld::test]
 fn setup_with_spaced_interface_name_includes_full_name() {
     let gateway = gateway_info(ipv4_gateway(), "Wi-Fi Direct", true);
@@ -3178,42 +3215,46 @@ fn assert_the_stop_deletes_what_the_install_added(server: IpAddr, gateway: &Gate
 }
 
 #[skuld::test]
-fn a_session_to_a_server_that_is_the_gateway_deletes_exactly_the_routes_it_added() {
-    assert_the_stop_deletes_what_the_install_added(ipv4_gateway(), &server_is_gateway_gw());
-}
-
-#[cfg(target_os = "windows")]
-#[skuld::test]
 fn a_session_to_an_on_link_server_deletes_exactly_the_routes_it_added() {
     assert_the_stop_deletes_what_the_install_added(ipv4_server(), &on_link_gw());
 }
 
-/// The record of such a session is one an older release reads: the gateway, and `via`. Recovery over it deletes the
-/// splits alone.
+/// Recovery over the record of such a session deletes the splits alone: the server's route is the interface's.
+#[cfg(target_os = "macos")]
 #[skuld::test]
-fn recovery_deletes_no_bypass_for_a_server_that_is_the_gateway() {
+fn recovery_deletes_no_bypass_for_an_on_link_server_on_macos() {
     let tmp = tempfile::tempdir().unwrap();
     // Disarmed: the guards are never dropped, as in a crash.
     let result = ManuallyDrop::new(SystemRouting::new(tmp.path().to_path_buf(), None).install_with(
         &tun("hole-tun"),
-        ipv4_gateway(),
-        &server_is_gateway_gw(),
+        ipv4_server(),
+        &on_link_gw(),
         |_, _, _| Ok(()),
         |_, _, _| unreachable!("a successful install must not roll back"),
     ));
     result.as_ref().expect("install succeeds when every command does");
-    let record = load_record(tmp.path()).expect("a session is recorded");
-    assert_eq!(record.original_gateway, Some(ipv4_gateway()));
-    assert_eq!(record.route_form, state::RouteForm::Via);
 
     let log = recover_capturing(tmp.path());
 
     assert_eq!(log.len(), split_prefixes().len(), "{log:?}");
-    let server = ipv4_gateway().to_string();
-    assert!(
-        !log.iter().any(|(_, argv)| argv.contains(&server)),
-        "the gateway's route is not Hole's to delete: {log:?}"
-    );
+    assert!(!log.iter().any(|(_, argv)| names_the_server(argv)), "{log:?}");
+    assert!(!tmp.path().join(STATE_FILE_NAME).exists(), "nothing is left recorded");
+}
+
+/// An older release added an IPv6 server's route by interface and recorded the IPv4 gateway beside it. Recovery
+/// deletes that route.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn recovery_deletes_the_ipv6_bypass_an_older_release_added_by_interface() {
+    let tmp = tempfile::tempdir().unwrap();
+    let record = r#"{"version": 5, "tun_name": "utun7", "server_ip": "2001:db8::1", "interface_name": "en0",
+        "original_gateway": "192.168.1.1", "route_form": "via", "installed": ["server-bypass"], "stale": []}"#;
+    std::fs::write(tmp.path().join(STATE_FILE_NAME), record).unwrap();
+
+    let log = recover_capturing(tmp.path());
+
+    let deletes: Vec<String> = log.iter().map(|(_, argv)| argv.join(" ")).collect();
+    assert_eq!(deletes, ["route -n delete -inet6 -host 2001:db8::1"]);
     assert!(!tmp.path().join(STATE_FILE_NAME).exists(), "nothing is left recorded");
 }
 

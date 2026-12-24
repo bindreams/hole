@@ -281,7 +281,6 @@ impl Routing for MockRouting {
             route_form: match gateway.next_hop {
                 NextHop::Via(_) => route_state::RouteForm::Via,
                 NextHop::OnLink => route_state::RouteForm::OnLink,
-                NextHop::ServerIsGateway(_) => route_state::RouteForm::Via,
             },
             installed: routing::planned_routes(server_ip, gateway),
             stale: Vec::new(),
@@ -329,7 +328,7 @@ impl Routing for MockRouting {
         })
     }
 
-    fn default_interfaces(&self, _server_route: &GatewayInfo) -> tun_engine::gateway::DefaultInterfaces {
+    fn default_interfaces(&self) -> tun_engine::gateway::DefaultInterfaces {
         tun_engine::gateway::DefaultInterfaces {
             ipv4: Ok(Some(1)),
             ipv6: Ok(None),

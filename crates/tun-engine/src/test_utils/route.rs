@@ -112,9 +112,9 @@ pub struct OwnedRoute {
 }
 
 impl OwnedRoute {
-    /// Add `prefix`, IPv4 or IPv6, on `interface` (Windows: via `nexthop`,
-    /// when the route is not on-link), after refusing to double up on a
-    /// pre-existing route to the same prefix. `nexthop` is Windows-only.
+    /// Add `prefix`, IPv4 or IPv6, on `interface`, via `nexthop` when the
+    /// route is not on-link, after refusing to double up on a pre-existing
+    /// route to the same prefix.
     pub fn add(prefix: &str, interface: &str, nexthop: Option<IpAddr>) -> Self {
         let v6 = is_v6(prefix);
         assert_no_pre_existing(prefix, v6);
@@ -141,10 +141,16 @@ impl OwnedRoute {
             args.push("store=active".to_string());
             Command::new("netsh").args(&args).output()
         } else {
-            assert!(nexthop.is_none(), "HARNESS: nexthop is Windows-only");
-            Command::new("route")
-                .args(["-n", "add", route_family(v6), prefix, "-interface", interface])
-                .output()
+            let mut add = Command::new("route");
+            add.args(["-n", "add", route_family(v6), prefix]);
+            match nexthop {
+                Some(IpAddr::V6(nexthop)) if nexthop.is_unicast_link_local() => {
+                    add.arg(format!("{nexthop}%{interface}"))
+                }
+                Some(nexthop) => add.arg(nexthop.to_string()),
+                None => add.args(["-interface", interface]),
+            };
+            add.output()
         };
         let out = out.unwrap_or_else(|e| panic!("HARNESS: failed to spawn the route-add command: {e}"));
         if !route_added(&out) {

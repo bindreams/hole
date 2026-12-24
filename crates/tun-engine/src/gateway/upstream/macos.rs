@@ -11,11 +11,12 @@ use std::sync::atomic::{AtomicI32, Ordering};
 
 use ipnet::IpNet;
 use socket2::{Domain, Socket, Type};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use super::Upstream;
 use crate::device::TunIdentity;
 use crate::gateway::{GatewayError, RouteHop};
+use crate::routing::split_prefixes;
 
 const DEFAULT_V4: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
 const DEFAULT_V6: IpAddr = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
@@ -53,6 +54,75 @@ pub(super) fn enters_tun(dest: IpAddr, tun: &TunIdentity) -> Result<bool, Gatewa
 fn default_hop(unspecified: IpAddr) -> Result<Option<RouteHop>, GatewayError> {
     let default = IpNet::new(unspecified, 0).expect("every family has a zero-length prefix");
     Ok(lookup(Query::Network(default))?.map(|route| route.hop))
+}
+
+/// The hop a connection from outside the TUN to `dest` takes, before the splits go in and after. `None`: no route, or
+/// a direct one that a split would beat.
+pub(in crate::gateway) fn best_route(dest: IpAddr) -> Result<Option<RouteHop>, GatewayError> {
+    best_route_with(dest.to_canonical(), lookup)
+}
+
+/// The interface of the route to `dest` now.
+pub(in crate::gateway) fn best_route_interface(dest: IpAddr) -> Result<Option<u32>, GatewayError> {
+    Ok(lookup(Query::Host(dest))?.map(|route| route.hop.interface_index))
+}
+
+fn best_route_with(
+    dest: IpAddr,
+    lookup: impl Fn(Query) -> Result<Option<KernelRoute>, GatewayError>,
+) -> Result<Option<RouteHop>, GatewayError> {
+    let mut read = lookup(Query::Host(dest))?;
+    loop {
+        let Some(route) = read else {
+            return Ok(None);
+        };
+        if route.flags & libc::RTF_GATEWAY != 0 {
+            return Ok(Some(route.hop));
+        }
+        let outlives = outlives_the_splits(dest, &route, &lookup)?;
+        // The table may have changed between the reads above: they describe one route only if it still stands.
+        read = lookup(Query::Host(dest))?;
+        if read.as_ref().map(|again| &again.hop) != Some(&route.hop) {
+            continue;
+        }
+        if !outlives {
+            warn!(
+                interface = %route.hop.interface_alias,
+                "the route to the server names no gateway, and the split routes would take its place"
+            );
+            return Ok(None);
+        }
+        info!("the server is on this machine's own network: it needs no route of its own");
+        return Ok(Some(route.hop));
+    }
+}
+
+/// Whether `route`, the direct route to `dest`, still carries `dest` once the splits are in: it must stand in the
+/// unscoped table on a prefix longer than the split's.
+fn outlives_the_splits(
+    dest: IpAddr,
+    route: &KernelRoute,
+    lookup: impl Fn(Query) -> Result<Option<KernelRoute>, GatewayError>,
+) -> Result<bool, GatewayError> {
+    // The kernel clones a host route per neighbour, which hides the network's route it came from and expires.
+    if route.flags & libc::RTF_HOST != 0 && route.flags & (libc::RTF_WASCLONED | libc::RTF_IFSCOPE) == 0 {
+        return Ok(true);
+    }
+    let split = split_prefixes()
+        .iter()
+        .map(|prefix| prefix.net())
+        .filter(|split| split.contains(&dest))
+        .map(|split| split.prefix_len())
+        .max();
+    let host = IpNet::from(dest).prefix_len();
+    for length in (split.map_or(0, |split| split + 1)..host).rev() {
+        let network = IpNet::new(dest, length).expect("shorter than the address").trunc();
+        let standing = lookup(Query::Network(network))?;
+        if standing.is_some_and(|standing| standing.flags & libc::RTF_IFSCOPE == 0 && standing.hop == route.hop) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 // The routing socket ==================================================================================================

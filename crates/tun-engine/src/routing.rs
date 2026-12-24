@@ -116,8 +116,6 @@ fn route_form_of(gateway: &GatewayInfo) -> state::RouteForm {
     match gateway.next_hop {
         NextHop::Via(_) => state::RouteForm::Via,
         NextHop::OnLink => state::RouteForm::OnLink,
-        // No bypass goes in, so no delete reads this. `Via` with the gateway is what an older release reads.
-        NextHop::ServerIsGateway(_) => state::RouteForm::Via,
     }
 }
 
@@ -186,16 +184,13 @@ impl RouteCommand {
 /// a bypass that fails stops the install before any split is added.
 ///
 /// The bypass for `server_ip`, by [`NextHop`]:
-/// - [`NextHop::Via`]: an IPv4 server through that gateway. An IPv6 server by
-///   `gateway.interface_name` alone, because reliable IPv6 gateway detection is
-///   not available on all platforms.
-/// - [`NextHop::OnLink`]: a server of either family by the interface. Windows
-///   only: macOS maps such a route to this machine's own hardware address, and
-///   `reject_macos_on_link` refuses on-link before it gets here.
-/// - [`NextHop::ServerIsGateway`]: none, for either family. The interface's own
-///   route to its network is more specific than any split, and macOS has no
-///   usable host route for such a server: one through itself is refused, and
-///   one naming the interface is the on-link form above.
+/// - [`NextHop::Via`]: through that gateway. On Windows an IPv6 server goes by
+///   `gateway.interface_name` alone.
+/// - [`NextHop::OnLink`]: on Windows by the interface. On macOS none: the
+///   interface's own route to the server is more specific than any split
+///   ([`gateway::upstream_route`]), and macOS has no usable host route for such
+///   a server, since it maps one that names the interface to this machine's own
+///   hardware address.
 ///
 /// Each split's fatality is [`SplitPrefix::install_is_fatal`] of `tun_ipv6_available`.
 ///
@@ -1622,10 +1617,7 @@ pub trait Routing: Send + Sync {
 
     /// Returns each address family's default interface, which that family's
     /// `Bypass` flows leave by. Each family's lookup fails on its own.
-    /// `server_route` is what [`default_gateway`](Self::default_gateway)
-    /// returned this Start: where the OS names one default interface for every
-    /// destination (macOS), the answer is taken from it rather than read again.
-    fn default_interfaces(&self, server_route: &GatewayInfo) -> DefaultInterfaces;
+    fn default_interfaces(&self) -> DefaultInterfaces;
 
     /// Each address family's default route, that of the installed TUN left out: the machine's own, whether or not
     /// routes are installed. A read that fails is an error, never a missing route.
@@ -1855,8 +1847,8 @@ impl Routing for SystemRouting {
         routing_gateway(get_default_gateway_info())
     }
 
-    fn default_interfaces(&self, server_route: &GatewayInfo) -> DefaultInterfaces {
-        gateway::default_interfaces(server_route)
+    fn default_interfaces(&self) -> DefaultInterfaces {
+        gateway::default_interfaces()
     }
 
     fn upstream(&self) -> Result<Upstream, RoutingError> {
@@ -2377,15 +2369,13 @@ fn split_teardown_command(tun_name: &str, prefix: SplitPrefix) -> RouteCommand {
     )
 }
 
-/// Server IP via the original gateway or interface. `None` for a loopback server (a gateway bypass would hijack it)
-/// and for one that is the gateway ([`build_setup_commands`]).
+/// Server IP via the original gateway or interface. `None` for a loopback server (a gateway bypass would hijack it).
 #[cfg(target_os = "windows")]
 fn platform_bypass_setup_command(server_ip: IpAddr, gateway: &GatewayInfo) -> Option<SetupCommand> {
     if server_ip.to_canonical().is_loopback() {
         return None;
     }
     let (tool, args) = match (server_ip, gateway.next_hop) {
-        (_, NextHop::ServerIsGateway(_)) => return None,
         // On-link has no gateway to name, so the route names the interface; only
         // `netsh interface ip` can do that, unlike the gateway form's `route add`.
         // `store=active`: netsh defaults to `persistent`, which would outlive the
@@ -2531,41 +2521,30 @@ fn split_teardown_command(_tun_name: &str, prefix: SplitPrefix) -> RouteCommand 
     )
 }
 
-/// Server IP via the original gateway or interface. `None` for a loopback server and for one that is the gateway
+/// Server IP via the original gateway. `None` for a loopback server and for one with a direct route
 /// ([`build_setup_commands`]).
 #[cfg(target_os = "macos")]
 fn platform_bypass_setup_command(server_ip: IpAddr, gateway: &GatewayInfo) -> Option<SetupCommand> {
-    // `reject_macos_on_link` (gateway.rs) refuses on-link before `install`. macOS has no interface-scoped IPv4 bypass
-    // form, and `gateway.gateway_ip` is the unspecified address then.
-    debug_assert!(
-        !matches!(gateway.next_hop, NextHop::OnLink),
-        "on-link must never reach macOS's setup commands — reject_macos_on_link should have refused it upstream"
-    );
-    if server_ip.to_canonical().is_loopback() {
+    // macOS routes an IPv4-mapped address as the IPv4 one, through its IPv4 gateway.
+    let server_ip = server_ip.to_canonical();
+    if server_ip.is_loopback() {
         return None;
     }
-    let original_gateway = match gateway.next_hop {
-        NextHop::Via(via) => via,
-        // Asserted against above.
-        NextHop::OnLink => gateway.gateway_ip,
-        NextHop::ServerIsGateway(_) => return None,
+    let via = match gateway.next_hop {
+        // A link-local gateway is one per interface, so `route` must be told which.
+        NextHop::Via(IpAddr::V6(via)) if via.is_unicast_link_local() => format!("{via}%{}", gateway.interface_name),
+        NextHop::Via(via) => via.to_string(),
+        NextHop::OnLink => return None,
     };
     let args = match server_ip {
-        IpAddr::V4(_) => vec![
-            "-n".into(),
-            "add".into(),
-            "-host".into(),
-            format!("{server_ip}"),
-            format!("{original_gateway}"),
-        ],
+        IpAddr::V4(_) => vec!["-n".into(), "add".into(), "-host".into(), format!("{server_ip}"), via],
         IpAddr::V6(_) => vec![
             "-n".into(),
             "add".into(),
             "-inet6".into(),
             "-host".into(),
             format!("{server_ip}"),
-            "-interface".into(),
-            gateway.interface_name.clone(),
+            via,
         ],
     };
     Some(SetupCommand::fatal(RouteId::ServerBypass, SystemTool::Route, args))
@@ -2576,9 +2555,9 @@ fn platform_bypass_setup_command(server_ip: IpAddr, gateway: &GatewayInfo) -> Op
 /// Wi-Fi-to-Ethernet switch between connect and stop — and `route(8)` would
 /// abort on the stale name rather than delete the bypass. `original_gateway`
 /// is likewise unused: macOS `route delete` never reads the gateway, so it cannot scope anything here
-/// — unlike the Windows counterpart. `route_form` is always
-/// [`state::RouteForm::Via`] here: macOS has no interface-scoped IPv4 bypass
-/// form. All three are parameters only so this shares one,
+/// — unlike the Windows counterpart. So a record whose IPv6 bypass was added by
+/// interface is deleted by the same command. An on-link server gets no bypass
+/// here, so `route_form` picks nothing. All three are parameters only so this shares one,
 /// platform-independent signature with the Windows arm above.
 #[cfg(target_os = "macos")]
 fn platform_bypass_teardown_command(
@@ -2587,8 +2566,10 @@ fn platform_bypass_teardown_command(
     _original_gateway: Option<IpAddr>,
     _route_form: state::RouteForm,
 ) -> Option<RouteCommand> {
+    // As the add names it.
+    let server_ip = server_ip.to_canonical();
     // No bypass was installed for a loopback server, so none to delete.
-    if server_ip.to_canonical().is_loopback() {
+    if server_ip.is_loopback() {
         return None;
     }
     let args = match server_ip {

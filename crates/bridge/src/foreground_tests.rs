@@ -170,7 +170,7 @@ impl Routing for StubRouting {
             ipv6_available: false,
         })
     }
-    fn default_interfaces(&self, _: &GatewayInfo) -> tun_engine::gateway::DefaultInterfaces {
+    fn default_interfaces(&self) -> tun_engine::gateway::DefaultInterfaces {
         tun_engine::gateway::DefaultInterfaces {
             ipv4: Ok(Some(1)),
             ipv6: Ok(None),

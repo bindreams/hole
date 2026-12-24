@@ -140,7 +140,122 @@ fn an_answer_that_cannot_be_read_is_an_error() {
     }
 }
 
-/// The real kernel, on routes every Mac has.
+// The route to a server ===============================================================================================
+
+const CLONED: c_int = HOST | libc::RTF_WASCLONED;
+
+fn route(network: &str, next_hop: &str, interface: &str, flags: c_int) -> KernelRoute {
+    KernelRoute {
+        network: network.parse().unwrap(),
+        hop: RouteHop {
+            next_hop: next_hop.parse().unwrap(),
+            interface_index: 11,
+            interface_alias: interface.into(),
+        },
+        flags,
+    }
+}
+
+/// A direct route is an answer only when it still carries the server once the splits are in.
+#[skuld::test]
+fn a_server_is_reached_through_its_gateway_or_on_a_network_narrower_than_the_splits() {
+    let direct = |network: &str, flags| route(network, "0.0.0.0", "en0", flags);
+    let direct6 = |network: &str, flags| route(network, "::", "en0", flags);
+    let through = || route("0.0.0.0/0", "192.168.1.1", "en0", GATEWAY);
+    let neighbour = || direct("192.168.1.7/32", CLONED);
+
+    // (what, the server, the route its lookup answers, the networks in the table, reached)
+    let cases = [
+        ("no route", "203.0.113.7", None, vec![], false),
+        ("through the gateway", "203.0.113.7", Some(through()), vec![], true),
+        (
+            "through the IPv6 gateway",
+            "2001:db8::7",
+            Some(route("::/0", "fe80::1", "en0", GATEWAY)),
+            vec![],
+            true,
+        ),
+        (
+            "a neighbour",
+            "192.168.1.7",
+            Some(neighbour()),
+            vec![direct("192.168.1.0/24", 0)],
+            true,
+        ),
+        (
+            "an IPv6 neighbour",
+            "2001:db8::7",
+            Some(direct6("2001:db8::7/128", CLONED)),
+            vec![direct6("2001:db8::/64", 0)],
+            true,
+        ),
+        (
+            "an address of this machine",
+            "192.168.1.7",
+            Some(direct("192.168.1.7/32", HOST)),
+            vec![],
+            true,
+        ),
+        (
+            "a default route with no gateway",
+            "192.168.1.7",
+            Some(neighbour()),
+            vec![direct("0.0.0.0/0", 0)],
+            false,
+        ),
+        (
+            "another VPN's half, no longer than the split",
+            "192.168.1.7",
+            Some(neighbour()),
+            vec![direct("128.0.0.0/1", 0)],
+            false,
+        ),
+        (
+            "a network only interface-bound sockets look up",
+            "192.168.1.7",
+            Some(neighbour()),
+            vec![direct("192.168.1.0/24", libc::RTF_IFSCOPE)],
+            false,
+        ),
+        (
+            "a narrower network on another interface",
+            "192.168.1.7",
+            Some(neighbour()),
+            vec![route("192.168.0.0/16", "0.0.0.0", "utun4", 0)],
+            false,
+        ),
+    ];
+    for (what, server, host, networks, reached) in cases {
+        let expected = host.clone().filter(|_| reached).map(|route| route.hop);
+        let found = best_route_with(server.parse().unwrap(), |query| {
+            Ok(match query {
+                Query::Host(_) => host.clone(),
+                Query::Network(network) => networks.iter().find(|route| route.network == network).cloned(),
+            })
+        });
+        assert_eq!(found.expect(what), expected, "{what}");
+    }
+}
+
+/// The networks are read after the server's route, so a change between the two is read again, not mixed.
+#[skuld::test]
+fn a_server_route_that_changes_while_it_is_read_is_read_again() {
+    let left = route("192.168.1.7/32", "0.0.0.0", "en0", CLONED);
+    let now = route("0.0.0.0/0", "10.0.0.1", "en1", GATEWAY);
+    let reads = std::cell::Cell::new(0);
+    let found = best_route_with("192.168.1.7".parse().unwrap(), |query| match query {
+        Query::Host(_) => {
+            reads.set(reads.get() + 1);
+            Ok(Some(if reads.get() == 1 { left.clone() } else { now.clone() }))
+        }
+        Query::Network(_) => Ok(None),
+    });
+    assert_eq!(found.unwrap(), Some(now.hop));
+}
+
+// The real kernel =====================================================================================================
+
+/// Routes every Mac has.
 #[skuld::test(labels = [GLOBAL_NET_STATE])]
 fn gateway_global_net_state_the_kernel_answers_for_loopback_and_the_default() {
     for (loopback, on_link) in [("127.0.0.1", "0.0.0.0"), ("::1", "::")] {
