@@ -11,7 +11,7 @@ use std::process::{Child, Stdio};
 use cosca::identity::{Liveness, ProcessId};
 
 #[cfg(target_os = "windows")]
-use crate::test_support::dacl::{set_object_dacl, NO_ACCESS};
+use crate::test_support::dacl::{set_object_dacl, ASKED_BUT_NOT_HELD, NO_ACCESS};
 use crate::test_support::hole_processes::HOLE_PROCESSES;
 #[cfg(target_os = "windows")]
 use crate::test_support::hole_processes::{hole_exe, listing_of};
@@ -156,11 +156,16 @@ fn a_program_that_is_not_hole_is_not_listed() {
 
 const REPORT_ENV: &str = "HOLE_BRIDGE_APP_LIST_TEST_REPORT";
 
-/// Child-side entry, dispatched from `lib.rs`'s test `main`: writes this process's id and the ids of the apps
-/// [`super::running_apps`] lists for it to the file [`REPORT_ENV`] names.
+/// The other app a listing child is to find, by its pid.
+const OTHER_ENV: &str = "HOLE_BRIDGE_APP_LIST_TEST_OTHER";
+
+/// Child-side entry, dispatched from `lib.rs`'s test `main`: writes this process's id and the ids of the apps [`listed`]
+/// finds from it to the file [`REPORT_ENV`] names.
 pub(crate) fn maybe_run() {
     let Ok(report) = std::env::var(REPORT_ENV) else { return };
-    let apps = super::running_apps().expect("list the running apps");
+    let other = std::env::var(OTHER_ENV).expect("the other app's pid");
+    let asked = [std::process::id(), other.parse().expect("a process id")];
+    let apps = listed(&asked).expect("list the running apps");
     let pids: Vec<String> = std::iter::once(std::process::id())
         .chain(apps.iter().map(|app| app.id().pid()))
         .map(|pid| pid.to_string())
@@ -169,8 +174,6 @@ pub(crate) fn maybe_run() {
     std::process::exit(0);
 }
 
-/// Lists the machine's own processes, so on Windows it fails on a machine whose installed Hole runs, unless it may open
-/// the service's process.
 #[skuld::test(labels = [HOLE_PROCESSES], serial = HOLE_PROCESSES)]
 fn the_calling_process_is_not_listed() {
     let dir = tempfile::tempdir().unwrap();
@@ -180,6 +183,7 @@ fn the_calling_process_is_not_listed() {
 
     let status = Command::new(&image)
         .env(REPORT_ENV, &report)
+        .env(OTHER_ENV, other.pid().to_string())
         .status()
         .expect("run the listing app");
 
@@ -294,24 +298,30 @@ fn a_process_that_was_given_a_listed_id_later_is_not_listed() {
 
 #[cfg(target_os = "windows")]
 #[skuld::test(labels = [HOLE_PROCESSES])]
-fn a_running_app_that_cannot_be_opened_fails_the_listing() {
+fn a_running_app_that_cannot_be_opened_to_wait_for_it_fails_the_listing() {
     let dir = tempfile::tempdir().unwrap();
     let image = install(dir.path());
     let mut open = EchoChild::spawn_from(&image);
     let mut refusing = EchoChild::spawn_from(&image);
-    set_object_dacl(&refusing, NO_ACCESS);
     let pids = [open.pid(), refusing.pid()];
 
-    let got = util::dir::testing::as_unprivileged_thread(|| listed(&pids));
+    let got = [NO_ACCESS, ASKED_BUT_NOT_HELD].map(|dacl| {
+        set_object_dacl(&refusing, dacl);
+        (dacl, util::dir::testing::as_unprivileged_thread(|| listed(&pids)))
+    });
 
     // The later child first: a child holds the control sockets of those spawned before it.
     assert!(refusing.release_and_wait().success());
     assert!(open.release_and_wait().success());
-    let error = got.expect_err("an app that could not be opened was left out");
-    assert_eq!(
-        error.to_string(),
-        format!("process {} runs Hole but could not be opened", pids[1])
-    );
+    for (dacl, got) in got {
+        let error = got
+            .err()
+            .unwrap_or_else(|| panic!("an app that allows {dacl} was listed or left out"));
+        assert_eq!(
+            error.to_string(),
+            format!("process {} runs Hole but could not be opened", pids[1])
+        );
+    }
 }
 
 #[cfg(target_os = "macos")]

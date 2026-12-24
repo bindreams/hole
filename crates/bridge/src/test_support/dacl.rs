@@ -58,6 +58,9 @@ pub(crate) fn printed_sddl(sddl: &str) -> String {
 /// which file it runs.
 pub(crate) const HELD_BUT_NOT_ASKED: &str = "D:(A;;0x101000;;;WD)";
 
+/// `PROCESS_QUERY_LIMITED_INFORMATION` on a process for everyone: enough to open it, and not to wait for it.
+pub(crate) const ASKED_BUT_NOT_HELD: &str = "D:(A;;0x1000;;;WD)";
+
 /// No access for anyone but the owner's own `READ_CONTROL | WRITE_DAC`.
 pub(crate) const NO_ACCESS: &str = "D:";
 

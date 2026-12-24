@@ -4,7 +4,7 @@ use std::io;
 
 /// Every process on the machine that runs Hole's app or a `hole` command, in any account, each held open. Never the
 /// calling process. One whose exit has begun needs no telling to quit, and may be missing. An error if a process that may
-/// be one of them cannot be told, or cannot be opened.
+/// be one of them cannot be told, or cannot be opened to wait for it.
 ///
 /// Called by the bridge that runs as the service, and only while no update is under way: the update's own process is
 /// listed too, and may itself be waiting for the calling bridge to end.
@@ -40,6 +40,8 @@ impl From<AppError> for io::Error {
 mod os {
     use std::io;
 
+    use cosca::identity::Liveness;
+
     use super::AppError;
     use crate::disable_record::{ProcessListEntry, Stamp};
     use crate::platform::os::LIVE_BINARY;
@@ -64,10 +66,16 @@ mod os {
             if !running.map_err(|source| AppError::Untold { pid, source })? {
                 continue;
             }
-            apps.extend(opened.map_err(|error| AppError::Unopened {
+            let opened = opened.map_err(|error| AppError::Unopened {
                 pid,
                 source: io::Error::other(error),
-            })?);
+            })?;
+            // `open_pid` succeeds without the right to wait if the process refuses only that.
+            if opened.as_ref().is_some_and(|app| app.is_alive() == Liveness::Unknown) {
+                let source = io::Error::other("it does not let this process wait for it");
+                return Err(AppError::Unopened { pid, source }.into());
+            }
+            apps.extend(opened);
         }
         Ok(apps)
     }
