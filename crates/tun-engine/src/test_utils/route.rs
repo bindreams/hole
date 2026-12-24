@@ -319,7 +319,7 @@ fn assert_no_pre_existing(prefix: &str, v6: bool) {
 }
 
 /// `netstat -rn -f inet` (`inet6` for `v6`): macOS's routing table, one route per row.
-pub(crate) fn netstat_routes(v6: bool) -> String {
+fn netstat_routes(v6: bool) -> String {
     let family = if v6 { "inet6" } else { "inet" };
     let out = Command::new("netstat")
         .args(["-rn", "-f", family])

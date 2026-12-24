@@ -411,8 +411,17 @@ fn bypass_query_v6_larger_than_a_raw_sockets_default_send_buffer_gets_its_reply(
 }
 
 /// Sends an echo of [`LARGE_PAYLOAD`] bytes to `behind.peer`, reads its fragments off the TUN, and writes the peer's
-/// reply back in fragments of the TUN's MTU. How to read the counters a missing reply prints:
-/// <https://github.com/bindreams/hole/issues/1511#issuecomment-7982989762>
+/// reply back in fragments of the TUN's MTU.
+///
+/// Where a missing reply was lost, from the macOS counters it prints and the pinger's debug lines:
+/// - the interface's input did not rise: before the kernel took it;
+/// - fragments dropped: the kernel ran short of memory;
+/// - bad checksum: the data was damaged;
+/// - `the send buffer is full`: the query never left;
+/// - `discarded a received ICMP message` with the query's identifier: in the pinger's matching, for `reason`. With
+///   another identifier or none, it may be another program's ICMP;
+/// - `dropped a datagram`: before the matching. The line carries no identifier, so it may be other traffic;
+/// - echo reply counted, and neither of those lines is about it: the socket's receive buffer was full.
 fn larger_than_the_default_send_buffer(behind: &Behind) {
     /// Past XNU's `rip_sendspace` (8192) by more than any header.
     const LARGE_PAYLOAD: usize = 9000;
@@ -448,7 +457,7 @@ fn larger_than_the_default_send_buffer(behind: &Behind) {
                 Ok(IcmpAnswer::Reply { message }) => message,
                 answer => panic!(
                     "the peer's reply must answer the query, got {answer:?}\n\
-                     payload: {seed:02x?}, repeated; identifier on the wire, in hex: {:x?}",
+                     payload: {seed:02x?}, repeated; identifier on the wire: {:?}",
                     wire_identifier.get()
                 ),
             }
@@ -460,10 +469,7 @@ fn larger_than_the_default_send_buffer(behind: &Behind) {
                 unreachable!("read_sent_datagram returns a query");
             };
             wire_identifier.set(Some(u16::from_be_bytes([sent.message[4], sent.message[5]])));
-            assert_eq!(
-                sent.src, behind.source,
-                "the kernel sources the query from the upstream interface's own address"
-            );
+            assert_sourced_from(&sent, behind.source);
             let mut reply = sent.message.clone();
             reply[0] = behind.echo_reply;
             let reply = build_reply(&datagram, &reply).expect("HARNESS: frame the reply");
@@ -526,12 +532,20 @@ async fn read_sent_datagram(tun: &tun::AsyncDevice, query: &IcmpQuery) -> (Vec<u
         .unwrap_or_else(|_| panic!("the pinger's echo did not reach the TUN within {FRAME_BOUND:?}"))
 }
 
+/// Asserts that `sent`, read off the upstream TUN, has `source`, the upstream interface's own address, as its source.
+fn assert_sourced_from(sent: &IcmpQuery, source: IpAddr) {
+    assert_eq!(
+        sent.src, source,
+        "the kernel sources the query from the upstream interface's own address"
+    );
+}
+
 /// The MTU of every test TUN.
 const TUN_MTU: u32 = 1500;
 
 // Evidence of a failure ===============================================================================================
 
-/// Prints what `netstat` says for each of its commands when a test fails, wherever it fails: as it was at first, and now.
+/// On a panic, prints each `netstat` command's output as of construction and as of the failure.
 struct CountersOfAFailure<'a> {
     commands: &'a [&'a [&'a str]],
     before: String,
@@ -558,8 +572,8 @@ impl Drop for CountersOfAFailure<'_> {
     }
 }
 
-/// What `netstat` prints for each of `commands`, or why it printed nothing. Never panics, so it cannot replace the
-/// failure it documents. Empty on Windows.
+/// What `netstat` prints for each of `commands`, on stdout and stderr, or why it did not run. Never panics, so it
+/// cannot replace the failure it documents. Empty on Windows.
 fn netstat_reports(commands: &[&[&str]]) -> String {
     if cfg!(target_os = "windows") {
         return String::new();
@@ -568,7 +582,14 @@ fn netstat_reports(commands: &[&[&str]]) -> String {
         .iter()
         .map(|args| {
             let report = match std::process::Command::new("netstat").args(*args).output() {
-                Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+                Ok(out) if out.status.success() => {
+                    let mut report = String::from_utf8_lossy(&out.stdout).into_owned();
+                    // A statistics read that fails warns and exits 0.
+                    if !out.stderr.is_empty() {
+                        report.push_str(&format!("stderr: {}", String::from_utf8_lossy(&out.stderr)));
+                    }
+                    report
+                }
                 Ok(out) => describe_output(&out),
                 Err(e) => format!("failed to spawn netstat: {e}"),
             };
@@ -795,10 +816,7 @@ async fn read_sent_query(tun: &tun::AsyncDevice, query: &IcmpQuery, source: IpAd
     let sent = tokio::time::timeout(FRAME_BOUND, read)
         .await
         .unwrap_or_else(|_| panic!("the pinger's echo did not reach the TUN within {FRAME_BOUND:?}"));
-    assert_eq!(
-        sent.query.src, source,
-        "the kernel sources the query from the upstream interface's own address"
-    );
+    assert_sourced_from(&sent.query, source);
     assert_eq!(sent.query.ttl, QUERY_TTL, "the query leaves with the host's TTL");
     assert_eq!(
         sent.query.message[6..8],
@@ -942,15 +960,18 @@ async fn read_tun_until_tail(tun: &tun::AsyncDevice, probe: [u8; 16], tail: [u8;
 // macOS ===============================================================================================================
 
 /// The query leaves by the upstream interface although the split routes send its destination into the TUN: `tcpdump`
-/// on the upstream interface sees it. How to read the counters a failed send prints:
-/// <https://github.com/bindreams/hole/issues/1511#issuecomment-7982989762>
+/// on the upstream interface sees it.
+///
+/// Reading the counters a failed send prints: "no route" rose, the default route was missing; ARP drops rose, the
+/// route to the gateway was being replaced; policy drops rose, macOS refused the packet by policy.
 #[cfg(target_os = "macos")]
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn bypass_query_leaves_by_the_upstream_interface() {
     use std::io::{BufRead, BufReader, Read};
     use std::process::{Command, Stdio};
+    use std::sync::mpsc::RecvTimeoutError;
 
-    use crate::test_utils::{lookup_route, route::netstat_routes};
+    use crate::test_utils::lookup_route;
 
     // The external-event exception: the kernel may never send the echo out of the interface.
     const CAPTURE_BOUND: Duration = Duration::from_secs(10);
@@ -1006,11 +1027,11 @@ fn bypass_query_leaves_by_the_upstream_interface() {
             .send(&echo(OFF_BOX.into(), 1, &probe))
             .map(|outcome| matches!(outcome, SendOutcome::Sent(_)))
     });
-    // Read while the split routes are in place, and before the capture wait lets the host move on.
+    // Read now: with the split routes in place, before the capture wait lets the host's state change.
     let sent = sent.unwrap_or_else(|error| {
-        // Stamps the time, and stands if reading the routes fails.
+        // Logged first, to stamp the time.
         tracing::error!(?error, "the bypass echo's send failed");
-        let table = netstat_routes(false);
+        let table = netstat_reports(&[&["-rn", "-f", "inet"]]);
         let scoped = lookup_route(OFF_BOX.into(), Some(&gateway.interface_name));
         let unscoped = lookup_route(OFF_BOX.into(), None);
         panic!(
@@ -1026,11 +1047,19 @@ fn bypass_query_leaves_by_the_upstream_interface() {
     let mut captured = Vec::new();
     let seen = loop {
         if captured.windows(16).any(|w| w == probe) {
-            break true;
+            break Ok(());
         }
         match chunks.recv_timeout(CAPTURE_BOUND) {
             Ok(chunk) => captured.extend_from_slice(&chunk),
-            Err(_) => break false,
+            Err(RecvTimeoutError::Timeout) => break Err(format!("tcpdump did not see it within {CAPTURE_BOUND:?}")),
+            Err(RecvTimeoutError::Disconnected) => {
+                // Ends the wait below if it was only its stdout that failed.
+                let _ = tcpdump.0.kill();
+                let status = tcpdump.0.wait().expect("HARNESS: reap tcpdump");
+                let mut said = String::new();
+                let read = stderr.read_to_string(&mut said);
+                break Err(format!("tcpdump's output ended: {status}; stderr ({read:?}): {said:?}"));
+            }
         }
     };
     let still_hidden = hidden.assert_still_hidden(OFF_BOX.into());
@@ -1043,11 +1072,9 @@ fn bypass_query_leaves_by_the_upstream_interface() {
         panic!("{why}");
     }
 
-    assert!(
-        seen,
-        "the echo must leave by {}: tcpdump did not see it within {CAPTURE_BOUND:?}",
-        gateway.interface_name
-    );
+    if let Err(why) = seen {
+        panic!("the echo must leave by {}: {why}", gateway.interface_name);
+    }
 }
 
 /// Stops `tcpdump` on every exit path.

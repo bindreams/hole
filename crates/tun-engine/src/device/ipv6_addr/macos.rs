@@ -23,7 +23,7 @@
 //! `macos_route_confirmed_absent`), never the exit code.
 //!
 //! XNU runs no duplicate address detection on a utun interface
-//! (`in6if_do_dad`, `bsd/netinet6/in6.c`), so there is nothing to turn off.
+//! (`in6if_do_dad`, `bsd/netinet6/in6.c`).
 
 use smoltcp::wire::Ipv6Cidr;
 use tracing::{info, warn};
