@@ -131,8 +131,8 @@ pub fn end_processes_running(image: &Path, limit: Duration) -> Result<EndReport,
 /// that cannot be told fails the whole listing.
 ///
 /// Called by the bridge that runs as the service. Leaves out the calling process and every process whose token has the
-/// service's SID. An update's child whose token has no SID is listed until it exits, which it does by itself once the new
-/// service runs.
+/// service's SID. An update's child whose token has no SID is listed until it exits, and it may itself be waiting for the
+/// calling bridge to end. So a caller that waits for the listed processes does it only while no update is under way.
 pub fn processes_running_image(
     image: &Path,
     service: &ServiceSid,
