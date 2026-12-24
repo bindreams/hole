@@ -225,6 +225,7 @@ impl DistHarness {
         cmd.stderr(Stdio::inherit())?;
         // A job: once the spawn returns, the bridge and its plugins end with this process. `Opaque`: the bridge's own
         // contained spawns still make their own groups, as the installed bridge's do.
+        // Ctrl+C does not reach the bridge: a tunnel test ended by it leaves its route to the test server behind.
         #[cfg(windows)]
         cmd.contain().nesting(cosca::containment::Nesting::Opaque);
         // macOS: not contained, so `kill -9` of the test process may leave the bridge.
