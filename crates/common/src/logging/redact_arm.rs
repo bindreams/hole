@@ -60,6 +60,7 @@ pub fn arm_server(entry: &ServerEntry) {
     }
     if let Ok(ip) = unbracket(configured).parse::<IpAddr>() {
         candidates.push(ip.to_string());
+        candidates.push(ip.to_canonical().to_string());
     }
     arm_candidates(&token_for(&entry.id), candidates);
 }
