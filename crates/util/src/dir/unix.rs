@@ -552,18 +552,31 @@ fn enter(parent: &File, name: &OsStr) -> io::Result<Entered> {
         unlink(parent, name)?;
         return Ok(Entered::Unlinked);
     }
-    let dir = open_fd(
-        parent.as_raw_fd(),
-        &cname,
-        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
-        0,
-    )?;
-    Ok(Entered::Directory(File::from(dir)))
+    open_directory(parent, &cname).map(Entered::Directory)
+}
+
+fn open_directory(parent: &File, name: &CString) -> io::Result<File> {
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW;
+    open_fd(parent.as_raw_fd(), name, flags, 0).map(File::from)
 }
 
 fn remove_dir(parent: &File, name: &OsStr) -> io::Result<()> {
     // SAFETY: the name is a valid NUL-terminated string and `parent` an open directory.
     check(unsafe { libc::unlinkat(parent.as_raw_fd(), cstr(name)?.as_ptr(), libc::AT_REMOVEDIR) }).map(|_| ())
+}
+
+/// Whether a removal of the directory `name` in `parent` that `failed` is to be tried again: something was added to it
+/// or put in its place since it was emptied. If what is there now lists nothing, another pass has nothing to remove, and
+/// the failure stands. One that cannot be looked at is for the next pass to report.
+fn may_go_next_time(parent: &File, name: &OsStr, failed: &io::Error) -> bool {
+    let lists_nothing = || {
+        let now = open_directory(parent, &cstr(name)?)?;
+        names(&now).map(|names| names.is_empty())
+    };
+    matches!(
+        failed.kind(),
+        io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::NotADirectory
+    ) && !lists_nothing().unwrap_or(false)
 }
 
 /// `name` in `dir` and, if it is a directory, everything below it: [`empty`], then the directory itself.
@@ -577,15 +590,14 @@ fn remove_tree_with(
     name: &OsStr,
     mut enter: impl FnMut(&File, &OsStr) -> io::Result<Entered>,
 ) -> io::Result<()> {
-    let tree = match enter(dir, name)? {
-        Entered::Unlinked => return Ok(()),
-        Entered::Directory(tree) => tree,
-    };
     loop {
+        let tree = match enter(dir, name)? {
+            Entered::Unlinked => return Ok(()),
+            Entered::Directory(tree) => tree,
+        };
         empty_with(&tree, &mut enter)?;
         match remove_dir(dir, name) {
-            // Something was added since it was empty.
-            Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => {}
+            Err(e) if may_go_next_time(dir, name, &e) => {}
             result => return result,
         }
     }
@@ -643,8 +655,9 @@ fn empty_with(dir: &File, mut enter: impl FnMut(&File, &OsStr) -> io::Result<Ent
         };
         match removed {
             Ok(()) => {}
-            // Gone already, or added to since it was empty: the parent's next listing says which.
-            Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::DirectoryNotEmpty) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            // The parent's next listing names it again.
+            Err(e) if may_go_next_time(&parent.dir, &done.name, &e) => {}
             Err(e) => {
                 parent.failure.get_or_insert(e);
             }

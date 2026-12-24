@@ -130,7 +130,8 @@ pub(crate) fn judge(path: &Path, owner: u32) -> Judged {
     look(path, owner).unwrap_or_else(|e| Judged::Refused(vec![Cause::Unreadable(e.into())]))
 }
 
-fn look(path: &Path, owner: u32) -> io::Result<Judged> {
+/// [`judge`], with a folder that could not be looked at as an error.
+pub(crate) fn look(path: &Path, owner: u32) -> io::Result<Judged> {
     // By its name in the folder above first: the open below follows a link that root or `owner` made. Once the folder
     // above has passed, only they can swap the name between the two.
     if let (Some(above), Some(name)) = (path.parent(), path.file_name()) {

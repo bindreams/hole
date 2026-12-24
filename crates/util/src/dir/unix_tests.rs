@@ -465,6 +465,41 @@ fn what_another_process_adds_to_the_tree_meanwhile_is_removed_too() {
     }
 }
 
+/// The other process swaps the folder once this one has it open.
+#[skuld::test]
+fn what_another_process_puts_at_a_folders_name_meanwhile_is_removed_too() {
+    for (swapped, for_a_folder) in [("tree", true), ("sub", true), ("tree", false), ("sub", false)] {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = a_tree(tmp.path());
+        let tree = tmp.path().join("tree");
+        let at = if swapped == "tree" {
+            tree.clone()
+        } else {
+            tree.join("sub")
+        };
+        let mut done = false;
+
+        let removed = remove_tree_with(&root, OsStr::new("tree"), |dir, name| {
+            let entered = enter(dir, name);
+            if name == swapped && !done {
+                done = true;
+                std::fs::rename(&at, tmp.path().join("moved away")).unwrap();
+                if for_a_folder {
+                    std::fs::create_dir(&at).unwrap();
+                    std::fs::write(at.join("new"), b"x").unwrap();
+                } else {
+                    std::fs::write(&at, b"x").unwrap();
+                }
+            }
+            entered
+        });
+
+        assert!(done);
+        removed.unwrap_or_else(|e| panic!("{swapped}, {for_a_folder}: {e}"));
+        assert!(!tree.exists(), "{swapped}, {for_a_folder}");
+    }
+}
+
 /// The addition comes with the last name of the first listing, so one pass over that listing leaves it.
 #[skuld::test]
 fn a_directory_that_is_emptied_is_empty_even_if_a_name_is_added_with_the_last_one_listed() {

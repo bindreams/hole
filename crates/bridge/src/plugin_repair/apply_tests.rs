@@ -731,6 +731,39 @@ fn a_folder_above_that_is_not_a_folder_or_cannot_be_opened_is_named() {
     }
 }
 
+/// Whatever keeps it closed may pass, and a newer release's files may be in it.
+#[skuld::test]
+fn a_plugin_or_runtime_folder_that_cannot_be_opened_is_left_as_it_is() {
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    assert_ne!(unsafe { libc::geteuid() }, 0, "root opens a folder of any mode");
+    let fx = Fixture::new();
+    fx.make_sound_dir();
+    fx.put("ex-ray", b"a newer release's", 0o755);
+    let run = made_runtime_dir(&fx);
+    fs::write(run.join("extracted"), b"x").unwrap();
+    for folder in [fx.dir(), &run] {
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o000)).unwrap();
+    }
+
+    let carried = plugins();
+    let carried: Vec<Carried<'_>> = carried.iter().map(EmbeddedPlugin::carried).collect();
+    let surveyed = survey(&fx.layout, &carried);
+    let runtime_dir = runtime_dir_is_right(&run, fx.layout.owner);
+    let outcome = repair(&fx.layout, &plugins());
+    let made = make_runtime_dir(&run, fx.layout.owner);
+
+    for folder in [fx.dir(), &run] {
+        fs::set_permissions(folder, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    // An error, and not a finding that calls for a rebuild: the next open may succeed.
+    assert_eq!(surveyed.unwrap_err().raw_os_error(), Some(libc::EACCES));
+    assert_eq!(runtime_dir.unwrap_err().raw_os_error(), Some(libc::EACCES));
+    assert!(matches!(outcome, RepairOutcome::Degraded { .. }), "{outcome:?}");
+    assert_eq!(made.unwrap_err().raw_os_error(), Some(libc::EACCES));
+    assert_eq!(fx.listing(), ["ex-ray"]);
+    assert!(run.join("extracted").exists());
+}
+
 /// The runtime folder of `fx`, made as a start makes it.
 fn made_runtime_dir(fx: &Fixture) -> PathBuf {
     let run = fx.tmp.path().join("run");

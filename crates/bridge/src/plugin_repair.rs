@@ -85,8 +85,8 @@ pub enum Survey {
     /// Nothing at the folder's name.
     NoDir,
     /// Something is there that is not a folder of the owner's that no one else can change: a link or file, another
-    /// owner or group, a mode that group or others can write, an access list that lets others change it, or one that
-    /// cannot be opened or checked. Nothing in it is trusted, so no stamp was read.
+    /// owner or group, a mode that group or others can write, or an access list that lets others change it or cannot be
+    /// read. Nothing in it is trusted, so no stamp was read.
     UnsoundDir,
     SoundDir {
         record: StampState,

@@ -15,7 +15,7 @@ use util::dir::{Dir, EntryKind, OpenFile, Refusal};
 use super::layout_stamp::{self, StampState, STAMP_FILE_NAME};
 use super::{decide_repair, Carried, EmbeddedPlugin, Found, PluginDirLayout, RepairOutcome, RepairPlan, Step, Survey};
 use crate::access::access_to;
-use crate::dir_ops::{judge, Judged};
+use crate::dir_ops::{self, judge, Judged};
 use crate::unsafe_folders::UnsafeFolder;
 
 /// The mode a plugin has in the folder, and the folder itself.
@@ -69,11 +69,12 @@ enum Kept {
 
 /// Whether the folder at `path` is there and is one of `owner`'s that no one else can change. Reads nothing in it.
 ///
-/// One that cannot be opened or checked is unsound, whichever of the two it is: rebuilding settles it, since that takes
-/// the access list off without reading it and puts back all the folder needs, and a folder that cannot be checked after
-/// that is refused.
+/// One whose access list cannot be read is unsound, whichever of the two it is: rebuilding settles it, since that takes
+/// the list off without reading it and puts back all the folder needs, and a folder that cannot be checked after that is
+/// refused. One that cannot be opened is an error and stays as it is: the cause may pass, and what is in it may be a
+/// newer release's.
 fn look(path: &Path, owner: (u32, u32)) -> io::Result<Kept> {
-    let dir = match judge(path, owner.0) {
+    let dir = match dir_ops::look(path, owner.0)? {
         Judged::Missing => return Ok(Kept::NoDir),
         Judged::Refused(_) => return Ok(Kept::Unsound),
         Judged::Passed(dir) => dir,
