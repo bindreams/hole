@@ -3252,26 +3252,33 @@ fn a_session_to_an_on_link_server_deletes_exactly_the_routes_it_added() {
     assert_the_stop_deletes_what_the_install_added(ipv4_server(), &on_link_gw());
 }
 
-/// Recovery over the record of such a session deletes the splits alone: the server's route is the interface's.
-#[cfg(target_os = "macos")]
+/// Recovery over the record of a session that crashed deletes the server's route only if the session added one.
 #[skuld::test]
-fn recovery_deletes_no_bypass_for_an_on_link_server_on_macos() {
-    let tmp = tempfile::tempdir().unwrap();
-    // Disarmed: the guards are never dropped, as in a crash.
-    let result = ManuallyDrop::new(SystemRouting::new(tmp.path().to_path_buf(), None).install_with(
-        &tun("hole-tun"),
-        ipv4_server(),
-        &on_link_gw(),
-        |_, _, _| Ok(()),
-        |_, _, _| unreachable!("a successful install must not roll back"),
-    ));
-    result.as_ref().expect("install succeeds when every command does");
+fn recovery_deletes_the_bypass_only_if_one_was_added() {
+    let on_link = on_link_gw();
+    let own_route = GatewayInfo {
+        next_hop: gateway::NextHop::NoBypass,
+        ..on_link_gw()
+    };
+    for (gateway, bypasses) in [(on_link, 1), (own_route, 0)] {
+        let tmp = tempfile::tempdir().unwrap();
+        // Disarmed: the guards are never dropped, as in a crash.
+        let result = ManuallyDrop::new(SystemRouting::new(tmp.path().to_path_buf(), None).install_with(
+            &tun("hole-tun"),
+            ipv4_server(),
+            &gateway,
+            |_, _, _| Ok(()),
+            |_, _, _| unreachable!("a successful install must not roll back"),
+        ));
+        result.as_ref().expect("install succeeds when every command does");
 
-    let log = recover_capturing(tmp.path());
+        let log = recover_capturing(tmp.path());
 
-    assert_eq!(log.len(), split_prefixes().len(), "{log:?}");
-    assert!(!log.iter().any(|(_, argv)| names_the_server(argv)), "{log:?}");
-    assert!(!tmp.path().join(STATE_FILE_NAME).exists(), "nothing is left recorded");
+        let (of_the_server, splits): (Vec<_>, Vec<_>) = log.iter().partition(|(_, argv)| names_the_server(argv));
+        assert_eq!(of_the_server.len(), bypasses, "{:?}: {log:?}", gateway.next_hop);
+        assert_eq!(splits.len(), split_prefixes().len(), "{log:?}");
+        assert!(!tmp.path().join(STATE_FILE_NAME).exists(), "nothing is left recorded");
+    }
 }
 
 /// An older release added an IPv6 server's route by interface and recorded the IPv4 gateway beside it. Recovery

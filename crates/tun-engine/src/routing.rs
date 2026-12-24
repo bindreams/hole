@@ -1562,7 +1562,7 @@ pub trait Routing: Send + Sync {
     /// separately, from the TUN's own IPv6 binding, not from anything on this
     /// struct — see [`SetupCommand`].
     ///
-    /// Takes the whole [`TunIdentity`](crate::device::TunIdentity) (not a
+    /// Takes the whole [`TunIdentity`] (not a
     /// bare name) so the alias reaching the route table, the lockdown cover,
     /// and DNS steering all provably come from the SAME opened device. The
     /// conversion to a bare name happens once, at this trait boundary;
@@ -1647,7 +1647,7 @@ pub trait Routing: Send + Sync {
     /// the TUN. The LUID is re-resolved on every call (never persisted) —
     /// `tun` supplies only the interface name the permit is scoped to; see
     /// [`install`](Self::install)'s doc for why this takes a whole
-    /// [`TunIdentity`](crate::device::TunIdentity).
+    /// [`TunIdentity`].
     /// Fail-FATAL: the bridge aborts the start on Err.
     fn install_lockdown(
         &self,
