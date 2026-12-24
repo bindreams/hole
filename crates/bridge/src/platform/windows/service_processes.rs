@@ -23,11 +23,12 @@ use windows::Win32::System::Threading::{
 };
 
 use crate::disable_record::{creation_time_of, has_exited, Stamp};
-use crate::service_scm::call_error::{win32_code_of_hresult, ScmCall, ScmCallError, ERROR_ACCESS_DENIED};
+use crate::service_scm::call_error::{win32_code_of_hresult, ScmCall, ScmCallError};
 use crate::service_scm::hold::{Basis, Look, Opened, ProcessHolds, ProcessSource};
 use crate::service_scm::scan::{scan, ListedProcess, ProcessEnumerator, ScanFinding, ScanResult};
 use crate::service_scm::settle::{ExitWait, SCM_REQUERY_MILLIS};
 
+use super::image_processes::exit_has_begun;
 use super::process_access::{RETIREMENT_HOLD_ACCESS, RETIREMENT_TERMINATE_ACCESS};
 use super::service_sid::ServiceSid;
 
@@ -163,14 +164,13 @@ pub fn scan_service_processes(service: &ServiceSid) -> io::Result<ScanResult<Own
 }
 
 /// Terminates the live process `held` is open on, whose id is `pid`. A failure
-/// is an error unless the process had exited by then: an exited process can
-/// still refuse the open.
+/// is an error unless the exit of the process had begun by then: from then on
+/// `TerminateProcess` answers `ERROR_ACCESS_DENIED`.
 fn terminate(pid: u32, held: &OwnedHandle) -> io::Result<()> {
-    terminated_or_gone(held, end_process(pid), has_exited)
+    terminated_or_gone(held, end_process(pid), exit_has_begun)
 }
 
-/// Opens process `pid` to end it and ends it, each failure named for its call. A process whose exit has begun is
-/// ended already, although its exit may not be complete.
+/// Opens process `pid` to end it and ends it, each failure named for its call.
 pub(super) fn end_process(pid: u32) -> Result<(), ScmCallError> {
     // The held handle has no terminate right; asking for it there would turn a refusal into "not the service's".
     // SAFETY: plain FFI call; no pointer is passed.
@@ -179,36 +179,23 @@ pub(super) fn end_process(pid: u32) -> Result<(), ScmCallError> {
     // SAFETY: `OpenProcess` returned a new handle this value now owns.
     let handle = unsafe { OwnedHandle::from_raw_handle(handle.0) };
     // SAFETY: `handle` is the live handle just opened with the terminate right.
-    let ended = unsafe { TerminateProcess(HANDLE(handle.as_raw_handle()), 1) }
-        .map_err(|e| ScmCall::TerminateProcess.failed_with_windows(&e));
-    match ended {
-        // The handle holds the terminate right, so the refusal is the exit, which Windows gives before the process is
-        // signalled. The rule is cosca's (`identity::windows::terminate_held`).
-        Err(refused) if refused.code == ERROR_ACCESS_DENIED => {
-            tracing::debug!(
-                pid,
-                error = &refused as &dyn std::error::Error,
-                "a process whose exit has begun could not be ended"
-            );
-            Ok(())
-        }
-        ended => ended,
-    }
+    unsafe { TerminateProcess(HANDLE(handle.as_raw_handle()), 1) }
+        .map_err(|e| ScmCall::TerminateProcess.failed_with_windows(&e))
 }
 
 /// `ended`, the outcome of ending `process`, as an error unless it failed
-/// because the process had already exited.
+/// because the exit of the process had already begun.
 fn terminated_or_gone<P>(
     process: &P,
     ended: Result<(), ScmCallError>,
-    has_exited: impl FnOnce(&P) -> io::Result<bool>,
+    exit_has_begun: impl FnOnce(&P) -> io::Result<bool>,
 ) -> io::Result<()> {
     match ended {
         Ok(()) => Ok(()),
-        Err(error) if has_exited(process)? => {
+        Err(error) if exit_has_begun(process)? => {
             tracing::debug!(
                 error = &error as &dyn std::error::Error,
-                "a process that has exited could not be ended"
+                "a process whose exit has begun could not be ended"
             );
             Ok(())
         }

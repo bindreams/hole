@@ -306,7 +306,7 @@ fn end_if_running(
             process,
             ran_image: true,
         }),
-        // Not ended. One that grants no right to end it may still be exiting by itself.
+        // A process that is already exiting refuses to be ended.
         Err(error) => unless_exiting(stamp.pid, process, true, ProcessFailure::End(error)),
     }
 }
@@ -442,9 +442,9 @@ fn runs(process: &OwnedHandle, file: &OwnedHandle) -> io::Result<bool> {
 /// `IsProcessDeleting` in the flags of `PROCESS_EXTENDED_BASIC_INFORMATION`, its third bit in `ntddk.h`.
 const IS_PROCESS_DELETING: u32 = 1 << 2;
 
-/// Whether the exit of `process`, opened with [`HOLD_ACCESS`], has begun. The flag is set before the process stops
+/// Whether the exit of `process`, opened with the limited query right, has begun. The flag is set before the process stops
 /// answering for its file, and stays set (measured on Windows 11 26100).
-fn exit_has_begun(process: &OwnedHandle) -> io::Result<bool> {
+pub(super) fn exit_has_begun(process: &OwnedHandle) -> io::Result<bool> {
     let mut info = PROCESS_EXTENDED_BASIC_INFORMATION {
         Size: size_of::<PROCESS_EXTENDED_BASIC_INFORMATION>(),
         ..Default::default()
