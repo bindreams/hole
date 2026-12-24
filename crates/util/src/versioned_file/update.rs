@@ -6,9 +6,9 @@ use std::path::PathBuf;
 
 use super::generation::{self, Generation};
 use super::loaded::{CannotRead, Loaded, UnreadableKind};
-use super::store::encode;
+use super::store::{encode, Folder};
 use super::{Placement, RemoveOver, StoreError, StoreOver, VersionedFile, VersionedState};
-use crate::dir::{Dir, EntryKind, ReadDir};
+use crate::dir::{Dir, EntryKind, ReadDir, Refusal};
 
 /// One read of the file plus the generation it was taken at.
 #[derive(Debug)]
@@ -44,7 +44,7 @@ pub enum UpdateOutcome {
     Absent,
     /// A file the role does not remove when it cannot read it, and it could not.
     Kept,
-    /// Moved to this path instead.
+    /// Moved to this path instead (of a file in an open directory, the name there).
     MovedAside(PathBuf),
 }
 
@@ -137,17 +137,21 @@ impl<S: VersionedState> VersionedFile<S> {
     /// generation is the one that goes with the bytes: a read outside the lock could pair old bytes with a generation
     /// bumped for a write not yet published.
     ///
-    /// A file the folder's owner cannot vouch for (a second name a user planted) is `Unreadable`. A directory that is
+    /// A file [`ReadDir::read_vouched`] refuses (another account's, a second name a user planted) is `Unreadable`. A directory that is
     /// not there is an absent file; one that cannot be opened (a link in its path that [`Dir`] does not follow) is a
     /// read that failed, as is a name that holds anything but a regular file.
     ///
     /// A reader in another process must not act on [`Loaded::Absent`] for a file a writer replaces in place: on
     /// Windows a read inside the replace can answer it for a file that exists (see the module doc).
     pub fn observe(&self) -> Observed<S> {
-        let held = generation::lock(&self.path);
-        let loaded = match ReadDir::open(&self.dir) {
+        let held = generation::lock(&self.key);
+        let opened = match &self.folder {
+            Folder::At(path) => ReadDir::open(path),
+            Folder::Open(dir) => dir.reader(),
+        };
+        let loaded = match opened {
             Ok(dir) => self.read_through(&dir),
-            Err(err) => Loaded::from_read(Err(err), || Some(UnreadableKind::Directory)),
+            Err(err) => Loaded::from_read(Err(err), |_| Some(UnreadableKind::Directory)),
         };
         Observed {
             loaded,
@@ -159,9 +163,13 @@ impl<S: VersionedState> VersionedFile<S> {
     /// (the file is [`Loaded::Absent`]), or could not be examined.
     pub(super) fn read_through(&self, dir: &ReadDir) -> Loaded<S> {
         let name = self.file_name();
-        Loaded::from_read(self.fs.read(dir, name), || match self.fs.kind_of(dir, name) {
+        Loaded::from_read(self.fs.read(dir, name), |err| match self.fs.kind_of(dir, name) {
             Ok(Some(EntryKind::Symlink | EntryKind::Directory | EntryKind::Other)) => Some(UnreadableKind::NotAFile),
-            Ok(Some(EntryKind::File)) => Some(UnreadableKind::File),
+            Ok(Some(EntryKind::File)) => match Refusal::from_error(err) {
+                Some(Refusal::ForeignFile) => Some(UnreadableKind::ForeignFile),
+                Some(Refusal::SecondName) => Some(UnreadableKind::SecondName),
+                _ => Some(UnreadableKind::File),
+            },
             // The name is gone: the read failed on a file that was removed meanwhile.
             Ok(None) => None,
             Err(err) => {
@@ -193,13 +201,16 @@ impl<S: VersionedState> VersionedFile<S> {
     /// On Windows the replace and its failure modes are described in the module doc. A non-finite `Option<f64>` is
     /// stored, and read back, as `None`; a plain float is refused with [`StoreError::Encode`].
     ///
+    /// Where another process may write the file, both hold one cross-process lock around this call: a store decided on
+    /// the `Absent` a read can answer inside the other's replace (see the module doc) replaces the whole file.
+    ///
     /// Blocks the calling thread on file I/O: from async code call it where blocking is allowed.
     pub fn update<R>(
         &self,
         place: &dyn Placement,
         decide: impl FnOnce(&Observed<S>) -> (Change<S>, R),
     ) -> Result<(R, UpdateOutcome), StoreError> {
-        let mut held = generation::lock(&self.path);
+        let mut held = generation::lock(&self.key);
         let dir = match self.open_dir(place, false) {
             Ok(dir) => Some(dir),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
@@ -212,7 +223,7 @@ impl<S: VersionedState> VersionedFile<S> {
             None => Loaded::Absent,
             Some(dir) => match dir.reader() {
                 Ok(reader) => self.read_through(&reader),
-                Err(err) => Loaded::from_read(Err(err), || Some(UnreadableKind::Directory)),
+                Err(err) => Loaded::from_read(Err(err), |_| Some(UnreadableKind::Directory)),
             },
         };
         let observed = Observed {
@@ -322,11 +333,14 @@ impl<S: VersionedState> VersionedFile<S> {
 
     /// The directory, opened for what `place` asks of it.
     fn open_dir(&self, place: &dyn Placement, create: bool) -> io::Result<Dir> {
-        #[cfg(windows)]
-        if place.open_for_acl() {
-            return Dir::open_for_acl(&self.dir, create);
+        match &self.folder {
+            #[cfg(windows)]
+            Folder::At(path) if place.open_for_acl() => Dir::open_for_acl(path, create),
+            #[cfg(windows)]
+            Folder::Open(dir) if place.open_for_acl() => dir.reopen_for_acl(),
+            Folder::At(path) => Dir::open(path, create, place.owner()),
+            Folder::Open(dir) => dir.try_clone(),
         }
-        Dir::open(&self.dir, create, place.owner())
     }
 }
 

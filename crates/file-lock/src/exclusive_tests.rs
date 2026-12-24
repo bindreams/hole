@@ -3,6 +3,7 @@ use std::io;
 use std::path::Path;
 use std::sync::mpsc;
 use util::dir::testing::{plant_link, user_dir, SystemScratch};
+use util::dir::FileId;
 
 // try_acquire =========================================================================================================
 
@@ -21,6 +22,22 @@ fn try_acquire_creates_the_file_if_absent() {
     assert!(!path.exists());
     let _guard = Exclusive::try_acquire(&path, None).unwrap().unwrap();
     assert!(path.exists());
+}
+
+#[skuld::test]
+fn both_entries_keep_the_folder_of_the_lock_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = tmp.path().join("made");
+
+    let tried = Exclusive::try_acquire(&folder.join("tried.lock"), None)
+        .unwrap()
+        .unwrap();
+    let waited = Exclusive::acquire(&folder.join("waited.lock"), None).unwrap();
+
+    let id = |dir: &Dir| FileId::of(dir.file()).unwrap();
+    let made = id(&Dir::open(&folder, false, None).unwrap());
+    assert_eq!(id(tried.dir()), made);
+    assert_eq!(id(waited.dir()), made);
 }
 
 #[skuld::test]

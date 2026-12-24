@@ -59,9 +59,13 @@ whether pf is enabled and whether a record exists:
 | yes        | yes           | `ReuseToken`  | Reuse the persisted token and snapshots. Snapshotting again would capture the cover's own ruleset as the host's                                           |
 | no         | yes           | `Reenable`    | A reboot reset pf and its refcount, so the token is stale: `pfctl -E` for a fresh token, re-persist it with the same host snapshot, then load the ruleset |
 
-The load is last in every case, so it cannot overwrite a snapshot that has not been taken yet. A cover already loaded when
-a record is first written means there is no pre-lockdown ruleset left to capture, so the record says so
-(`main_snapshot_captured: false`) and a restore reloads `/etc/pf.conf`. A failed load restores the host before it returns, which also removes a cover that was already in force (T4 in
+The load is last in every case, so it cannot overwrite a snapshot that has not been taken yet. A `-sr` listing that
+carries the label `hole-lockdown` is a cover already loaded and not the host's rules. There is no pre-lockdown ruleset
+left to capture then, so the record says so (`main_snapshot_captured: false`) and a restore reloads `/etc/pf.conf`.
+`pfctl` exits 0 when reading the rules failed, with an empty or cut-off listing and the failed `DIOCGET...` call on
+stderr; Hole treats that as a failed read, so a cut-off snapshot is never saved and the engage fails.
+
+A failed load restores the host before it returns, which also removes a cover that was already in force (T4 in
 [Transitions](kill-switch.md#transitions)), and the caller, which is fail-fatal, aborts the start.
 When the failed load is the transient cover's over a still-live prior cover, that restore reopens the host the prior
 cover was blocking ([#1004](https://github.com/bindreams/hole/issues/1004)); the warning the engage logs says so as a

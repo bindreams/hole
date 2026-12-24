@@ -309,8 +309,9 @@ impl Routing for MockRouting {
             route_form: match gateway.next_hop {
                 NextHop::Via(_) => route_state::RouteForm::Via,
                 NextHop::OnLink => route_state::RouteForm::OnLink,
+                NextHop::ServerIsGateway(_) => route_state::RouteForm::Via,
             },
-            installed: routing::planned_routes(server_ip),
+            installed: routing::planned_routes(server_ip, gateway),
             stale: Vec::new(),
         };
         route_state::write(&route_state::file(&self.state_dir), &persisted, None)
@@ -446,7 +447,7 @@ impl Drop for MockRoutes {
 }
 
 impl RoutesInstalled for MockRoutes {
-    // `install` above always persists the full `planned_routes(server_ip)`
+    // `install` above always persists the full `planned_routes`
     // set — this module's mock never simulates a partial install — so the
     // families routed are always both.
     fn routed_families(&self) -> RoutedFamilies {
@@ -3586,6 +3587,26 @@ fn extraction_failure_omits_the_path() {
     // The path-bearing detail must still reach bridge.log for diagnosis.
     let log = writer.snapshot();
     assert!(log.contains("ProgramData"), "log must carry the redacted detail: {log}");
+}
+
+#[skuld::test]
+fn an_extraction_refused_by_a_folder_answers_with_the_folder_and_its_fix() {
+    use crate::unsafe_folders::{Cause, UnsafeFolder, UnsafeFolders};
+    let e = io::Error::other(UnsafeFolders(vec![UnsafeFolder {
+        path: "/Library/PrivilegedHelperTools".into(),
+        causes: vec![Cause::Mode { mode: 0o777 }, Cause::AccessList],
+    }]));
+
+    let (code, Json(ErrorResponse { message })) = super::extraction_failure(&e);
+
+    assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR);
+    for part in [
+        "/Library/PrivilegedHelperTools: its mode is 777, its access list lets others change it",
+        "sudo chmod go-w '/Library/PrivilegedHelperTools'",
+        "sudo chmod -N '/Library/PrivilegedHelperTools'",
+    ] {
+        assert!(message.contains(part), "{part}: {message}");
+    }
 }
 
 #[skuld::test]

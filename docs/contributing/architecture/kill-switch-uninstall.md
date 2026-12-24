@@ -43,6 +43,7 @@ so the error names every failure:
 
 1. **Take the start-type lock** (Windows; see below). If it cannot be taken, the stop and the deregistration are skipped,
    the uninstall fails, and the release still runs, since it never touches the start type.
+
 1. **Stop the bridge.** It is gated on nothing. Whether a bridge runs and whether a registration record names it are
    independent facts, and the covers are held by the live process, not by the record. Gating the stop on the record made an
    uninstall a dead end: `DeleteService` on a live service *succeeds* by marking the row for deletion, after which the
@@ -54,8 +55,14 @@ so the error names every failure:
    deletion still opens, and a stop reaches it through its handle; on macOS the analogue is a plist already gone (removed
    out of band) while the job is still loaded, so the stop is a `bootout` by label and reaches a job whose plist is
    missing.
+
+   On macOS `bootout` returns while the bridge is still tearing down. launchd keeps the job until its process has ended,
+   so the stop repeats the `bootout` until launchd no longer has the job. The removals, the release and a reinstall's
+   `bootstrap` all come after that. launchd kills a job that does not end in time, so the wait has an end.
+
 1. **Deregister the service**, only after a *confirmed* stop and only when something is registered. An unconfirmed stop
    leaves the registration alone, because it is the only handle a later attempt has.
+
 1. **Release the covers**, unconditionally unless `--keep-covers` is passed. It is never gated on registration and never
    skipped because an earlier step failed. Cover existence is independent of service registration: the Windows filters
    are keyed on compile-time GUIDs and are machine-wide, so a lost registration (a failed install, `sc delete`, an aborted
@@ -226,13 +233,13 @@ next cutover, `bridge install` or the GUI's Repair resets it.
 
 - **The live-bridge refusal probes a known set of directories.** `unlock` probes the service's alone, so a bridge started
   by hand is not seen by it. For `release-covers`, a bridge given an explicit `--state-dir` outside `peer_state_dirs`, or running under a different account than the uninstaller (the MSI's actions run as SYSTEM), holds a
-  lock nothing here can see. On Windows the consequence is the desync the refusal exists to prevent: `release_all` sweeps by
-  GUID and deletes that bridge's machine-wide filters while its session runs (T14 in
+  lock nothing here can see. The consequence is the desync the refusal exists to prevent: `release_all` finds the standing
+  cover by GUID on Windows and by its pf label on macOS, and removes that bridge's cover while its session runs (T14 in
   [Transitions](kill-switch.md#transitions)). `release-covers` is hidden and uninstall-only for this reason.
-- **Uninstall proves it issued the deletes, not that no filter remains.** On macOS `release_all` reads its own state files,
-  so a cover engaged under a non-default `--state-dir` reads as absent against the fixed service directory and answers `Ok`
-  over a blocked host. The recorded `Target::Off` limits the damage, since a later start reconciles toward it, and pf does
-  not survive a reboot.
+- **Uninstall proves it issued the deletes, not that no filter remains.** On macOS `release_all`
+  finds the transient cover by its state file only, so one engaged under a non-default `--state-dir` reads as absent
+  against the fixed service directory and answers `Ok` over a blocked host. The recorded `Target::Off` limits the damage,
+  since a later start reconciles toward it, and pf does not survive a reboot.
 - **A stop that never returns is not covered.** The Windows stop wait has no bound, and neither does `ProxyManager`'s
   teardown, so against a hung stop the release never runs.
 - **A release that succeeds while the trailing bookkeeping fails** leaves a stale auto-connect candidate or a stale legacy

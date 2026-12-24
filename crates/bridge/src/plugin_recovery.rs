@@ -84,7 +84,7 @@ pub(crate) fn reap_loaded_with(
         Loaded::Absent => return,
         Loaded::Unreadable { error, .. } => {
             tracing::error!(
-                error = &error as &dyn std::error::Error,
+                error = &*error as &dyn std::error::Error,
                 file = plugin_state::STATE_FILE_NAME,
                 "plugin state file could not be read; keeping it so the next start retries"
             );

@@ -274,7 +274,7 @@ fn build_elevation_script_output_compiles_and_roundtrips_via_osascript() {
     // Feed the shipped function's own output to the real AppleScript compiler,
     // minus the admin suffix so no password prompt appears. /bin/echo + argv
     // with quotes, backslash, and spaces proves both compile and round-trip.
-    // The single quote in `a'b` makes shell_escape emit its own `'\''`
+    // The single quote in `a'b` makes `util::shell::quote` emit its own `'\''`
     // backslash, so applescript_quote's backslash-doubling is exercised too.
     let args = ["a\"b", "c\\d", "e f", "a'b"];
     let full = build_elevation_script(Path::new("/bin/echo"), &args);
@@ -804,6 +804,7 @@ type StepLog = std::cell::RefCell<Vec<String>>;
 struct InstallScript {
     hold: std::io::Result<()>,
     disabled_by: std::io::Result<Option<DisabledBy>>,
+    target: std::io::Result<()>,
     installed: std::io::Result<bool>,
     stop: Result<(), &'static str>,
     deregister: Result<(), &'static str>,
@@ -818,6 +819,7 @@ impl Default for InstallScript {
         Self {
             hold: Ok(()),
             disabled_by: Ok(None),
+            target: Ok(()),
             installed: Ok(false),
             stop: Ok(()),
             deregister: Ok(()),
@@ -852,6 +854,10 @@ fn install_probe_raw(script: InstallScript) -> (Result<(), Box<dyn std::error::E
             script.disabled_by
         },
         || {
+            note("open_target");
+            script.target.map(|()| "the opened target")
+        },
+        || {
             note("is_installed");
             script.installed
         },
@@ -863,7 +869,8 @@ fn install_probe_raw(script: InstallScript) -> (Result<(), Box<dyn std::error::E
             note("deregister");
             script.deregister.map_err(Into::into)
         },
-        |start| {
+        |start, target| {
+            assert_eq!(target, "the opened target");
             note(&format!("register({start:?})"));
             script.register.map_err(Into::into)
         },
@@ -897,7 +904,14 @@ fn a_first_install_registers_automatic_repairs_and_starts() {
     assert!(result.is_ok());
     assert_eq!(
         steps,
-        ["disabled_by", "is_installed", "register(Automatic)", "repair", "start"]
+        [
+            "disabled_by",
+            "open_target",
+            "is_installed",
+            "register(Automatic)",
+            "repair",
+            "start"
+        ]
     );
 }
 
@@ -912,6 +926,7 @@ fn a_reinstall_stops_and_deregisters_first_and_repairs_between_the_registration_
         steps,
         [
             "disabled_by",
+            "open_target",
             "is_installed",
             "stop",
             "deregister",
@@ -936,6 +951,7 @@ fn a_service_an_administrator_disabled_is_registered_disabled_not_started_and_th
         steps,
         [
             "disabled_by",
+            "open_target",
             "is_installed",
             "stop",
             "deregister",
@@ -975,6 +991,33 @@ fn a_start_type_that_cannot_be_read_fails_the_install_before_the_service_changes
     assert_eq!(steps, ["disabled_by"]);
 }
 
+/// The installed bridge keeps running: nothing after the refusal is called.
+#[skuld::test]
+fn a_target_that_is_refused_fails_a_reinstall_before_the_stop_and_the_deregistration() {
+    use hole_bridge::unsafe_folders::{Cause, UnsafeFolder, UnsafeFolders};
+    let refusal = UnsafeFolders(vec![UnsafeFolder {
+        path: "/Library/LaunchDaemons".into(),
+        causes: vec![Cause::Mode { mode: 0o777 }],
+    }]);
+    let instructions = refusal.instructions();
+
+    let (result, steps) = install_probe(InstallScript {
+        target: Err(std::io::Error::other(refusal)),
+        installed: Ok(true),
+        ..InstallScript::default()
+    });
+
+    assert_eq!(steps, ["disabled_by", "open_target"]);
+    let e = result.expect_err("a refused target fails the install");
+    assert_eq!(install_failure_text(e.as_ref()), instructions);
+}
+
+#[skuld::test]
+fn an_install_failure_with_no_instructions_is_its_own_text() {
+    let e = std::io::Error::other("disk full");
+    assert_eq!(install_failure_text(&e), "disk full");
+}
+
 #[skuld::test]
 fn a_registration_that_cannot_be_read_fails_the_install_before_the_service_changes() {
     let (result, steps) = install_probe(InstallScript {
@@ -986,7 +1029,7 @@ fn a_registration_that_cannot_be_read_fails_the_install_before_the_service_chang
         .to_string();
     assert!(message.contains("injected"), "{message}");
     assert!(message.contains("the service was not changed"), "{message}");
-    assert_eq!(steps, ["disabled_by", "is_installed"]);
+    assert_eq!(steps, ["disabled_by", "open_target", "is_installed"]);
 }
 
 #[skuld::test]
@@ -1001,6 +1044,7 @@ fn the_install_holds_the_start_type_from_before_its_first_read_to_after_its_last
         [
             "hold",
             "disabled_by",
+            "open_target",
             "is_installed",
             "stop",
             "deregister",

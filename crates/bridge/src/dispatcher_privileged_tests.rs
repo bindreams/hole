@@ -76,12 +76,14 @@ async fn open_dispatcher_the_production_way() -> Dispatcher {
     let cancel = CancellationToken::new();
     Dispatcher::new(
         0,
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 8388)),
         BypassUpstream {
             ipv4_index: Some(0),
             ipv6_index: None,
         },
         None,
         false,
+        hole_common::plugin::HalfClose::Carried,
         RuleSet::default(),
         None,
         &cancel,

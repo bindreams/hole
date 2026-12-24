@@ -101,14 +101,16 @@ pub(crate) fn spawn_actor(
     }
     #[cfg(target_os = "macos")]
     {
-        let dest = app_dest.ok_or_else(|| {
-            std::io::Error::new(
+        // Dropping `staged` removes the helper it staged.
+        let Some(dest) = app_dest else {
+            return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "macOS cutover requires a validated app_dest",
-            )
-        })?;
+            ));
+        };
         let _ = target_version;
-        macos::spawn_inline_task(macos::cutover_os(&staged, dest), log_dir.to_path_buf(), detached);
+        let os = macos::cutover_os(&staged, dest);
+        macos::spawn_inline_task(os, staged.helper, log_dir.to_path_buf(), detached);
         Ok(())
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -349,7 +351,7 @@ mod windows {
 mod macos {
     use std::path::{Path, PathBuf};
 
-    use crate::cutover::extract::ExtractedImages;
+    use crate::cutover::extract::{ExtractedImages, StagedHelper};
     use crate::cutover::os::macos::MacosCutoverOs;
     use crate::cutover::os::{run_cutover, CutoverOs};
     use crate::detached::DetachedWork;
@@ -360,18 +362,20 @@ mod macos {
     /// `com.hole.app` (`preflight_app_dest`) — never trusted raw here.
     pub(super) fn cutover_os(staged: &ExtractedImages, app_dest: &Path) -> MacosCutoverOs {
         MacosCutoverOs {
-            plan: plan_swap(&staged.app, app_dest, &staged.helper, Path::new(HELPER_PATH)),
+            plan: plan_swap(&staged.app, app_dest, staged.helper.path(), Path::new(HELPER_PATH)),
         }
     }
 
     /// Runs the cutover on `os`, as an update that is part of `detached`. `log_dir`
     /// is the handler's marker dir, threaded in so the failure path clears the
     /// marker the handler wrote rather than re-resolving `service_log_dir()`.
+    /// [`StagedHelper`]'s drop removes the helper if the cutover fails or panics.
     pub(super) fn spawn_inline_task<O: CutoverOs + Send + 'static>(
         mut os: O,
+        staged_helper: StagedHelper,
         log_dir: PathBuf,
         detached: &DetachedWork,
-    ) {
+    ) -> tokio::task::JoinHandle<()> {
         // The handler already wrote the cutover marker before the 200 — that
         // marker, not flush ordering, is the GUI's source of truth: it masks the
         // restart gap (`HoleAppState::update_in_progress`, state.rs) and the
@@ -383,26 +387,28 @@ mod macos {
         // marker so the GUI stops masking Disconnected (no new bridge will start
         // to clear it).
         detached.spawn_update(async move {
-            let outcome = tokio::task::spawn_blocking(move || run_cutover(&mut os).map(|_| ())).await;
+            // The staged helper is the blocking thread's, and settled on it: a runtime that is dropped drops this task
+            // but not a running thread, and the helper must not go while the swap takes it. It is settled before the
+            // marker is cleared, after which another update may stage one.
+            let outcome = tokio::task::spawn_blocking(move || {
+                run_cutover(&mut os)?;
+                staged_helper.swapped_in();
+                Ok(())
+            })
+            .await;
             let result = match outcome {
                 Ok(r) => r,
                 Err(e) => Err(std::io::Error::other(format!("cutover actor panicked: {e}"))),
             };
-            clear_marker_on_actor_failure(result, &log_dir);
-        });
+            if let Err(e) = result {
+                clear_marker_after_failure(&e, &log_dir);
+            }
+        })
     }
 
-    /// On a pre-SIGTERM cutover failure, clear the marker the handler wrote into
-    /// `log_dir` so the GUI stops masking Disconnected (no new bridge will start
-    /// to clear it). On success this is unreachable in practice (the actor
-    /// SIGTERMs this process), so it is a no-op. Extracted so the failure path is
-    /// table-testable without driving the real swap/launchctl.
-    pub(super) fn clear_marker_on_actor_failure(result: std::io::Result<()>, log_dir: &Path) {
-        let Err(e) = result else {
-            return;
-        };
+    fn clear_marker_after_failure(e: &std::io::Error, log_dir: &Path) {
         tracing::error!(
-            error = &e as &dyn std::error::Error,
+            error = e as &dyn std::error::Error,
             "macOS cutover failed before restart; clearing marker"
         );
         if let Err(ce) = hole_common::update_marker::clear(log_dir) {

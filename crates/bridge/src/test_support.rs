@@ -16,6 +16,7 @@
 //! `mod test_support;` declaration in `lib.rs`.
 #![allow(dead_code)]
 
+pub(crate) mod bridge_log;
 #[cfg(target_os = "windows")]
 pub(crate) mod dacl;
 pub(crate) mod dist_fixture;
@@ -25,6 +26,8 @@ pub(crate) mod doh_stub;
 pub(crate) mod http_connect_client;
 pub(crate) mod http_target;
 pub(crate) mod log_capture;
+#[cfg(target_os = "macos")]
+pub(crate) mod macos_files;
 pub(crate) mod mock_dns;
 pub(crate) mod net_discovery;
 pub(crate) mod plugin_install;

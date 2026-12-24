@@ -1,8 +1,11 @@
 pub mod boot;
+pub mod boot_session;
 pub mod coverage;
 pub mod cutover;
 pub(crate) mod detached;
 pub mod diagnostics;
+#[cfg(target_os = "macos")]
+pub(crate) mod dir_ops;
 pub mod disable_record;
 pub mod dispatcher;
 pub mod dns;
@@ -42,6 +45,7 @@ pub(crate) mod session;
 pub(crate) mod shared_proxy;
 pub mod socket;
 pub mod target;
+pub mod unsafe_folders;
 
 // Cross-cutting test helpers. Deviates from the sibling `foo_tests.rs`
 // convention used everywhere else in this crate because there is no

@@ -61,7 +61,7 @@ pub use config::{EngineConfig, MutEngineConfig};
 pub use dns::DnsInterceptor;
 pub use icmp::{Correlation, IcmpAnswer, IcmpQuery, QueryKind, Refusal, RemoteError};
 pub use router::{IcmpRoute, Router, TcpMeta, UdpMeta};
-pub use tcp_flow::TcpFlow;
+pub use tcp_flow::{ClientEnd, ClientSide, TcpFlow};
 pub use udp_flow::{FlowKey, UdpFlow, UdpSender};
 
 use crate::device::{Device, DeviceConfig};

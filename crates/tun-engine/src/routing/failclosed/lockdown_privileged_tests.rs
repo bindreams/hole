@@ -250,10 +250,16 @@ fn macos_lockdown_permits_server_ip_blocks_other_egress_and_restores() {
             "main ruleset must carry the lockdown block (else inert):\n{rules}"
         );
 
-        // (a2) The label really loaded, and `pfctl -s labels` really lists it. Every
+        // (a2) The self-capture guard recognises Hole's rules in the listing a real pf prints.
+        assert!(
+            super::platform::ruleset_carries_our_label(&rules),
+            "`pfctl -sr` must show the cover's label, or an engage over it saves Hole's block as the host's:\n{rules}"
+        );
+
+        // (a3) The label really loaded, and `pfctl -s labels` really lists it. Every
         // macOS `Live` in this feature flows through this one measurement, so a
-        // failure here means the intent repair and the self-capture guard are dead
-        // code that still passes its unit tests — fix the ruleset, never relax this.
+        // failure here means the intent repair is dead code that still passes its
+        // unit tests — fix the ruleset, never relax this.
         let labels = SystemTool::Pfctl
             .command()
             .unwrap()

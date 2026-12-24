@@ -135,6 +135,14 @@ impl DistHarness {
     /// Blocks until the bridge's IPC socket is connectable (or the
     /// spawn-ready budget expires).
     pub(crate) async fn spawn(dist_bin_dir: &Path) -> Result<Self, HarnessError> {
+        Self::spawn_with(dist_bin_dir, |_| {}).await
+    }
+
+    /// [`Self::spawn`], with `adjust` applied to the bridge's command before it starts.
+    pub(crate) async fn spawn_with(
+        dist_bin_dir: &Path,
+        adjust: impl FnOnce(&mut Command),
+    ) -> Result<Self, HarnessError> {
         // Note: the workspace panic-dump dispatcher is installed pre-main
         // by `hole_test_observability::install` (via the `register!`
         // macro's `ctor::declarative::ctor!` block), so it is already
@@ -194,6 +202,7 @@ impl DistHarness {
                  tun_engine::engine::driver=debug",
             )
             .env("HOLE_BRIDGE_SELF_TEST", "1");
+        adjust(&mut cmd);
 
         // Use the diagnostic wrapper so any `ACCESS_DENIED` / `ETXTBSY`
         // spawn failure (typically Windows Defender scanning the freshly

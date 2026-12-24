@@ -16,9 +16,9 @@ use super::{EntryKind, OpenFile, Refusal};
 pub type Caller = u32;
 
 /// The running process as a [`Caller`].
-pub(super) fn caller() -> Caller {
+pub(super) fn caller() -> io::Result<Caller> {
     // SAFETY: geteuid takes no arguments and cannot fail.
-    unsafe { libc::geteuid() }
+    Ok(unsafe { libc::geteuid() })
 }
 
 /// Root is the system; every other uid is a user.
@@ -215,14 +215,10 @@ struct Walk {
     trail: Trail<u32>,
 }
 
-/// Hands the folder `name` in `dir`, which the walk just made as the process of uid `maker`, to `uid` (the group is
-/// left as it is). The name is opened once, and it is that handle that is judged and handed over: the user who owns
-/// `dir` can swap the name between the `mkdirat` and here, and a swapped-in directory is theirs, a hard link is not a
-/// directory, and a link is never followed. Only a directory `maker` owns is the one the walk made.
-fn give_made_folder(dir: RawFd, name: &CString, maker: u32, uid: u32) -> io::Result<()> {
-    if uid == maker {
-        return Ok(());
-    }
+/// Opens the folder `name` in `dir`, which the process of uid `maker` just made. A user who can write in `dir` can swap
+/// the name between the `mkdirat` and here, and a swapped-in directory is theirs, a hard link is not a directory, and a
+/// link is never followed. Only a directory `maker` owns is taken for the one it made.
+fn open_made_folder(dir: RawFd, name: &CString, maker: u32) -> io::Result<OwnedFd> {
     let made = match open_fd(
         dir,
         name,
@@ -242,6 +238,16 @@ fn give_made_folder(dir: RawFd, name: &CString, maker: u32, uid: u32) -> io::Res
     if found != maker {
         return Err(Refusal::ForeignOwner { uid: found }.into_io_error());
     }
+    Ok(made)
+}
+
+/// Hands the folder `name` in `dir`, which the walk just made as the process of uid `maker`, to `uid` (the group is
+/// left as it is). The handle that [`open_made_folder`] judged is the one handed over.
+fn give_made_folder(dir: RawFd, name: &CString, maker: u32, uid: u32) -> io::Result<()> {
+    if uid == maker {
+        return Ok(());
+    }
+    let made = open_made_folder(dir, name, maker)?;
     // SAFETY: the descriptor is open for the call; a group of `-1` leaves the group alone.
     check(unsafe { libc::fchown(made.as_raw_fd(), uid, libc::gid_t::MAX) }).map(|_| ())
 }
@@ -267,7 +273,7 @@ fn descend(cur: &Standing, name: &OsStr, create: bool, walk: &mut Walk) -> io::R
                         // The folder is the maker's on disk. Below a user's link it must be the user's, or the next
                         // walk through the link refuses what this one made.
                         if let Some(&uid) = walk.trail.led_by() {
-                            give_made_folder(cur.fd.as_raw_fd(), &cname, caller(), uid)?;
+                            give_made_folder(cur.fd.as_raw_fd(), &cname, caller()?, uid)?;
                         }
                     }
                     Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
@@ -336,6 +342,33 @@ pub(super) fn open_dir(path: &Path, create: bool, owner: Option<(u32, u32)>, cal
 
 // Operations relative to a directory ----------------------------------------------------------------------------------
 
+/// `mkdirat`, then [`open_new_folder`].
+#[allow(clippy::unnecessary_cast)] // `mode_t` is `u16` on macOS, `u32` on Linux
+pub(super) fn create_dir(dir: &File, name: &OsStr, mode: u32) -> io::Result<File> {
+    let cname = cstr(name)?;
+    let maker = caller()?;
+    // SAFETY: `cname` is a valid NUL-terminated string and `dir` an open directory.
+    check(unsafe { libc::mkdirat(dir.as_raw_fd(), cname.as_ptr(), mode as libc::mode_t) })?;
+    open_new_folder(dir.as_raw_fd(), &cname, maker).map(File::from)
+}
+
+/// [`open_made_folder`] for a caller that wants a new folder or none: [`taken_if_replaced`] on its error.
+fn open_new_folder(dir: RawFd, name: &CString, maker: u32) -> io::Result<OwnedFd> {
+    open_made_folder(dir, name, maker).map_err(taken_if_replaced)
+}
+
+/// `AlreadyExists` for an error that says the name no longer holds the folder just made there. Any other says nothing
+/// about the name and stays: the folder may be the one made.
+fn taken_if_replaced(err: io::Error) -> io::Error {
+    let replaced = Refusal::from_error(&err).is_some()
+        || matches!(err.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP));
+    if replaced {
+        io::Error::new(io::ErrorKind::AlreadyExists, err)
+    } else {
+        err
+    }
+}
+
 /// What [`open_file`] asks of the system for one [`OpenFile`].
 struct Opening {
     flags: libc::c_int,
@@ -393,10 +426,10 @@ pub(super) fn open_file(dir: &File, name: &OsStr, how: OpenFile) -> io::Result<F
     }
 }
 
-/// Whether the folder's owner can vouch for `file`, a file read from `dir`: see [`super::trail::may_read`].
-pub(super) fn is_vouched_for(dir: &File, file: &File) -> io::Result<bool> {
+/// Refuses `file`, a file `reader` reads from `dir`, where [`super::trail::may_read`] does.
+pub(super) fn vouch_for(dir: &File, file: &File, reader: &Caller) -> io::Result<()> {
     let meta = file.metadata()?;
-    super::trail::may_read(&owner_of_uid(meta.uid()), meta.nlink(), || {
+    super::trail::may_read(&owner_of_uid(meta.uid()), meta.nlink(), &owner_of_uid(*reader), || {
         Ok(owner_of_uid(fstat(dir.as_raw_fd())?.uid))
     })
 }
@@ -441,9 +474,10 @@ pub(super) fn create_temp(dir: &File, name: &OsStr) -> io::Result<File> {
     open_file(dir, name, OpenFile::CreateNew { mode: 0o600 })
 }
 
-pub(super) fn id_of(dir: &File, name: &OsStr) -> io::Result<Option<FileId>> {
+/// The file at `name` and how many names it has, or `None` if there is nothing.
+pub(super) fn id_and_links_of(dir: &File, name: &OsStr) -> io::Result<Option<(FileId, u64)>> {
     match fstatat_nofollow(dir.as_raw_fd(), &cstr(name)?) {
-        Ok(meta) => Ok(Some((meta.dev, meta.ino))),
+        Ok(meta) => Ok(Some(((meta.dev, meta.ino), meta.links))),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err),
     }
@@ -460,7 +494,7 @@ pub(super) fn ids_of(dir: &File, name: &OsStr) -> io::Result<Option<(u32, u32)>>
             match (facts.is_a_regular_file_with_one_name(), facts.regular) {
                 (true, _) => Ok(Some((meta.uid, meta.gid))),
                 (false, false) => Err(Refusal::NotRegular.into_io_error()),
-                (false, true) => Err(Refusal::ForeignFile.into_io_error()),
+                (false, true) => Err(Refusal::SecondName.into_io_error()),
             }
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),

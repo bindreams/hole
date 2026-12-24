@@ -979,7 +979,11 @@ fn handle_bridge(action: BridgeAction) -> i32 {
                 std::env::consts::ARCH,
             );
             if let Err(e) = crate::setup::install_bridge(repair_user_data_dir.as_deref()) {
-                cli_log!(error, "bridge install failed: {e}");
+                cli_log!(
+                    error,
+                    "bridge install failed: {}",
+                    crate::setup::install_failure_text(e.as_ref())
+                );
                 return 1;
             }
             0

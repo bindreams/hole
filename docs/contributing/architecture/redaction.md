@@ -114,8 +114,8 @@ are `#[serde(transparent)]`, so the payload's JSON shape is unchanged.
 does not pick per field. A `Serialize` type that transitively holds a `ServerAddress` or a `Password` and has no `Dump`
 of its own is rendered through the serde tree, which shows the inner string, and the newtype's `Dump` is never reached.
 So **every such type needs its own `Dump` impl.** They are `ServerEntry`, `AppConfig`, `ProxyConfig`,
-`TestServerRequest`, `BridgeRequest`, and the bridge's persisted `TargetFile`, `PersistedTarget` and
-`StartupPreferenceFile`. The bridge's `Target` is not `Serialize`, so the rule does not require its `Dump` impl; it has
+`TestServerRequest`, `BridgeRequest`, `SystemSettings`, `SettingsChange`, `SettingsView`, `ServerView`, and the bridge's
+persisted `TargetFile`, `PersistedTarget` and `StartupPreferenceFile`. The bridge's `Target` is not `Serialize`, so the rule does not require its `Dump` impl; it has
 one so that `dump!` reaches `ProxyConfig`'s rather than the `Debug` rung. The impls of `BridgeRequest` and `AppConfig` are exhaustive with no `_` arm, so a new field or
 variant must say whether it carries a secret.
 

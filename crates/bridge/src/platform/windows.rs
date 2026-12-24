@@ -578,11 +578,23 @@ fn service_log_dir() -> PathBuf {
 /// base that predates this config up to date. `install` does not call it: its
 /// errors would fail the install.
 pub fn install(binary_path: &Path) -> std::io::Result<()> {
-    install_as(binary_path, InstallStart::Automatic)
+    install_as(InstallStart::Automatic, open_install_target(binary_path)?)
+}
+
+/// What [`install_as`] registers.
+pub struct InstallTarget {
+    binary: PathBuf,
+}
+
+/// The service runs the installed program where it is, so there is nothing to read or check.
+pub fn open_install_target(source_binary: &Path) -> std::io::Result<InstallTarget> {
+    Ok(InstallTarget {
+        binary: source_binary.to_path_buf(),
+    })
 }
 
 /// [`install`] with the start type the service is registered with.
-pub fn install_as(binary_path: &Path, start: InstallStart) -> std::io::Result<()> {
+pub fn install_as(start: InstallStart, target: InstallTarget) -> std::io::Result<()> {
     let manager = ServiceManager::local_computer(
         None::<&str>,
         ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
@@ -596,7 +608,7 @@ pub fn install_as(binary_path: &Path, start: InstallStart) -> std::io::Result<()
     let _ = std::fs::create_dir_all(&log_dir);
     let _ = std::fs::create_dir_all(&state_dir);
 
-    let service_info = service_info(binary_path, start, log_dir, state_dir);
+    let service_info = service_info(&target.binary, start, log_dir, state_dir);
 
     // Re-entrant: the elevated install holds it already, and this hold then
     // ends nothing. Held here too, a lone `install` marks and ends its change.
