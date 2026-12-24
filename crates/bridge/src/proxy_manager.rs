@@ -293,8 +293,9 @@ pub struct ProxyManager<P: Proxy = ShadowsocksProxy, R: Routing = SystemRouting,
     ipv6_bypass_available: bool,
     /// Lockdown is on because startup recovery found its cover live — see
     /// [`Self::set_lockdown_adopted`]. Says nothing about whether a cover is
-    /// up: that is [`Self::cover_presence`].
-    lockdown_adopted: bool,
+    /// up: that is [`Self::cover_presence`]. Shared with `IpcState::lockdown_adopted`, since an Unblock clears it
+    /// and takes no proxy lock.
+    lockdown_adopted: Arc<std::sync::atomic::AtomicBool>,
     /// The count of Unblocks the tray has committed, shared with `IpcState::unblock_generation` (see
     /// [`Self::unblock_generation_handle`]). The transient cover section compares it under the cover lock against
     /// the snapshot in [`Coverage::Covered`]: an Unblock since then means the user released the cover the start is
@@ -456,7 +457,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             active_config: None,
             udp_proxy_available: true,
             ipv6_bypass_available: true,
-            lockdown_adopted: false,
+            lockdown_adopted: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             unblock_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             bootstrap: Default::default(),
             plugin_source: Default::default(),
@@ -517,6 +518,11 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
     /// handler that bumps it and the starts that read it share one counter.
     pub fn unblock_generation_handle(&self) -> Arc<std::sync::atomic::AtomicU64> {
         Arc::clone(&self.unblock_generation)
+    }
+
+    /// What [`Self::set_lockdown_adopted`] sets, for `IpcState::lockdown_adopted`.
+    pub fn lockdown_adopted_handle(&self) -> Arc<std::sync::atomic::AtomicBool> {
+        Arc::clone(&self.lockdown_adopted)
     }
 
     pub fn state(&self) -> ProxyState {
@@ -697,17 +703,17 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
     /// `CoverPresence::Live` (see `crate::route_recovery`) — `Adopt` alone also
     /// covers `Recorded`/`Indeterminate`, which the OS did not confirm.
     ///
-    /// Lifting the cover does not clear it: only
-    /// [`turn_lockdown_off`](Self::turn_lockdown_off) does, once its release
-    /// confirmed.
+    /// Lifting the cover does not clear it: only turning Lockdown off does,
+    /// by [`turn_lockdown_off`](Self::turn_lockdown_off) or by an Unblock, once
+    /// the release confirmed.
     pub fn set_lockdown_adopted(&mut self, adopted: bool) {
-        self.lockdown_adopted = adopted;
+        self.lockdown_adopted
+            .store(adopted, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// What recovery recorded, apart from `bridge-lockdown.json`.
-    #[cfg(test)]
     pub(crate) fn lockdown_adopted(&self) -> bool {
-        self.lockdown_adopted
+        self.lockdown_adopted.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// **Status reply.** Whether Lockdown should read as on: the intent's
@@ -723,7 +729,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
     /// and the next connect re-engages the cover it just escaped.
     pub fn lockdown_enabled(&self) -> bool {
         let intent = lockdown_state::load_intent(self.routing.state_dir());
-        !matches!(intent, lockdown_state::Intent::Off) && (self.lockdown_adopted || intent.reads_armed())
+        !matches!(intent, lockdown_state::Intent::Off) && (self.lockdown_adopted() || intent.reads_armed())
     }
 
     /// **Connect path + update-consent gate.** Whether a standing cover holds,
@@ -748,7 +754,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
     /// user just escaped.
     pub fn standing_cover_expected(&self) -> bool {
         let intent = lockdown_state::load_intent(self.routing.state_dir());
-        !matches!(intent, lockdown_state::Intent::Off) && (self.lockdown_adopted || intent.installs_standing_cover())
+        !matches!(intent, lockdown_state::Intent::Off) && (self.lockdown_adopted() || intent.installs_standing_cover())
     }
 
     /// Record the kill-switch intent as on in the routing's state directory, under the routing's cover lock.
@@ -2033,7 +2039,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
     /// `cover_step` would incorrectly release it.
     pub(crate) fn effective_lockdown_intent(&self) -> Intent {
         let intent = lockdown_state::load_intent(self.routing.state_dir());
-        if !matches!(intent, Intent::Off) && self.lockdown_adopted {
+        if !matches!(intent, Intent::Off) && self.lockdown_adopted() {
             Intent::On
         } else {
             intent

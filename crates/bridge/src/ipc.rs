@@ -150,6 +150,9 @@ pub(crate) struct IpcState<P: Proxy, R: Routing> {
     /// It is the persisted `Off` the start reads: it decides whether a start or reload may record `Connected` and
     /// its candidate, and only the tray's Unblock moves it.
     pub(crate) unblock_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// [`ProxyManager::set_lockdown_adopted`]'s flag. `handle_unblock` clears it under the cover lock once its release
+    /// confirmed.
+    pub(crate) lockdown_adopted: Arc<std::sync::atomic::AtomicBool>,
     // std::sync::Mutex — never held across .await. See StartCancelState docs.
     pub(crate) start_cancel: Arc<std::sync::Mutex<StartCancelState>>,
     /// This bridge's build version, stamped on every response
@@ -190,11 +193,12 @@ impl<P: Proxy + 'static, R: Routing + 'static> IpcState<P, R> {
         socket_path: PathBuf,
         lifecycle: Lifecycle,
     ) -> Self {
-        let (routing, unblock_generation, plugin_source) = {
+        let (routing, unblock_generation, lockdown_adopted, plugin_source) = {
             let pm = proxy.try_lock().expect("proxy mutex must be uncontended at bind time");
             (
                 pm.routing_handle(),
                 pm.unblock_generation_handle(),
+                pm.lockdown_adopted_handle(),
                 pm.plugin_source_handle(),
             )
         };
@@ -205,6 +209,7 @@ impl<P: Proxy + 'static, R: Routing + 'static> IpcState<P, R> {
             detached,
             routing,
             unblock_generation,
+            lockdown_adopted,
             start_cancel: Arc::new(std::sync::Mutex::new(StartCancelState::default())),
             version: version.to_owned(),
             log_dir,
@@ -1025,6 +1030,7 @@ async fn handle_unblock<P: Proxy + 'static, R: Routing + 'static>(
     let routing = Arc::clone(&state.routing);
     let owner = routing.owner();
     let generation = Arc::clone(&state.unblock_generation);
+    let lockdown_adopted = Arc::clone(&state.lockdown_adopted);
     let outcome = tokio::task::spawn_blocking(move || -> Result<(), UnblockFailure> {
         let lock = routing.lock_covers();
         let state_dir = lock.state_dir();
@@ -1032,6 +1038,8 @@ async fn handle_unblock<P: Proxy + 'static, R: Routing + 'static>(
         // so a check here would be check-then-act on an operation that needs none — and at the escape hatch a
         // stale `Absent` is the one wrong answer that matters.
         routing.release_all_covers(&lock).map_err(UnblockFailure::Release)?;
+        // As in `ProxyManager::turn_lockdown_off`: also when a write below fails.
+        lockdown_adopted.store(false, std::sync::atomic::Ordering::SeqCst);
 
         // Only once the release above is confirmed (or confirmed unneeded) does the record move: recording
         // target/intent off before a FAILED release would delete the user's only retry affordance — the tray

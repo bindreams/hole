@@ -215,6 +215,24 @@ async fn a_connect_after_a_disconnect_blocks_again_while_the_lockdown_setting_ca
     assert!(bridge.status().await.cover_presence.is_present());
 }
 
+/// Unblock turns Lockdown off for this run also when it cannot save that.
+#[skuld::test]
+async fn a_connect_after_an_unblock_that_could_not_save_lockdown_off_installs_no_block() {
+    let mut bridge = Bridge::new();
+    // A folder takes the name of the setting's file.
+    std::fs::create_dir(bridge.dir.path().join(lockdown_state::STATE_FILE_NAME)).unwrap();
+    *bridge.routing.cover_presence.lock().unwrap() = CoverPresence::Live;
+    bridge.manager.set_lockdown_adopted(true);
+    let bridge = bridge.serve();
+
+    assert_eq!(bridge.send("POST", ROUTE_UNBLOCK).await.0, 500);
+    assert!(!bridge.status().await.cover_presence.is_present());
+
+    let connect = request("POST", ROUTE_START, Some(&test_config()));
+    assert_eq!(send(&bridge.router, connect).await.unwrap().status(), 200);
+    assert!(!bridge.status().await.cover_presence.is_present());
+}
+
 /// The release answers an error, which it may do over an open network.
 #[skuld::test]
 async fn a_disconnect_whose_release_fails_says_what_was_measured_after_it() {
