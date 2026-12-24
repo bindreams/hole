@@ -157,6 +157,29 @@ fn validate_app_dest_gives_one_answer_for_every_bundle_that_is_not_hole() {
     assert_eq!(answer(&without_plist), missing);
 }
 
+#[skuld::test]
+fn the_log_says_why_a_bundle_is_not_read() {
+    let tmp = tempfile::tempdir().unwrap();
+    let app = make_bundle(tmp.path(), "Hole.app", "com.hole.app");
+    // A folder is not read.
+    let plist = app.join("Contents").join("Info.plist");
+    std::fs::remove_file(&plist).unwrap();
+    std::fs::create_dir(&plist).unwrap();
+    let cause = util::dir::open_regular(&plist).unwrap_err().to_string();
+    let writer = garter::test_utils::WaitableWriter::new();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(writer.clone())
+        .with_ansi(false)
+        .finish();
+    let _g = garter::tracing_test::set_default_in_current_thread(subscriber);
+
+    let answer = validate_app_dest(&app).unwrap_err().to_string();
+
+    assert_eq!(answer, NOT_HOLE);
+    assert!(writer.snapshot().contains(&cause), "{}", writer.snapshot());
+}
+
 /// Replaces the bundle's `Info.plist` with a link to `target`.
 fn link_info_plist(app: &Path, target: &Path) {
     let plist = app.join("Contents").join("Info.plist");

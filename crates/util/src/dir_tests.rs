@@ -594,6 +594,61 @@ fn read_vouched_refuses_a_fifo_at_the_name_and_does_not_block() {
     assert_eq!(Refusal::from_error(&err), Some(&Refusal::NotRegular));
 }
 
+#[skuld::test]
+fn open_regular_reads_a_file_and_refuses_a_folder_and_a_device() {
+    use std::io::Read;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("file");
+    std::fs::write(&file, b"content").unwrap();
+    let mut read = Vec::new();
+    open_regular(&file).unwrap().read_to_end(&mut read).unwrap();
+    assert_eq!(read, b"content");
+
+    let device = Path::new(if cfg!(windows) { r"\\.\NUL" } else { "/dev/zero" });
+    for path in [tmp.path(), device] {
+        assert!(open_regular(path).is_err(), "{path:?}");
+    }
+}
+
+/// `Metadata::is_file` is true of a pipe.
+#[cfg(windows)]
+#[skuld::test]
+fn open_regular_refuses_a_named_pipe() {
+    let pipe = format!(r"\\.\pipe\hole-open-regular-test-{}", std::process::id());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _entered = rt.enter();
+    let _server = tokio::net::windows::named_pipe::ServerOptions::new()
+        .first_pipe_instance(true)
+        .create(&pipe)
+        .unwrap();
+
+    let err = open_regular(Path::new(&pipe)).unwrap_err();
+
+    assert_eq!(Refusal::from_error(&err), Some(&Refusal::NotRegular), "{err}");
+}
+
+/// Opening a FIFO to read waits for a writer. The first call has one and the second does not, and both return.
+#[cfg(unix)]
+#[skuld::test]
+fn open_regular_refuses_a_fifo_and_does_not_wait_for_it() {
+    use std::os::unix::ffi::OsStrExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let fifo = tmp.path().join("fifo");
+    let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `c_path` is a valid NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+
+    // Open for both ends, which waits for nobody.
+    let writer = std::fs::OpenOptions::new().read(true).write(true).open(&fifo).unwrap();
+    let err = open_regular(&fifo).unwrap_err();
+    assert_eq!(Refusal::from_error(&err), Some(&Refusal::NotRegular), "{err}");
+
+    drop(writer);
+    let err = open_regular(&fifo).unwrap_err();
+    assert_eq!(Refusal::from_error(&err), Some(&Refusal::NotRegular), "{err}");
+}
+
 // A test cannot make a file the system owns without being the system, so each case below is stated for any runner: the
 // files a test makes belong to whoever runs it, and the system's are refused a second name.
 

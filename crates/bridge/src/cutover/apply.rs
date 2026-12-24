@@ -107,7 +107,9 @@ pub(crate) fn spawn_actor(
                 "macOS cutover requires a validated app_dest",
             )
         })?;
-        macos::spawn_inline_task(staged, target_version, dest, log_dir.to_path_buf(), detached)
+        let _ = target_version;
+        macos::spawn_inline_task(macos::cutover_os(&staged, dest), log_dir.to_path_buf(), detached);
+        Ok(())
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
@@ -349,24 +351,27 @@ mod macos {
 
     use crate::cutover::extract::ExtractedImages;
     use crate::cutover::os::macos::MacosCutoverOs;
-    use crate::cutover::os::run_cutover;
+    use crate::cutover::os::{run_cutover, CutoverOs};
     use crate::detached::DetachedWork;
     use crate::platform::os::HELPER_PATH;
     use crate::platform::swap::plan_swap;
 
-    /// `app_dest` is the bundle the handler already validated as a genuine
-    /// `com.hole.app` (`preflight_app_dest`) — never trusted raw here. `log_dir`
+    /// The steps that put `staged` in place. `app_dest` is the bundle the handler already validated as a genuine
+    /// `com.hole.app` (`preflight_app_dest`) — never trusted raw here.
+    pub(super) fn cutover_os(staged: &ExtractedImages, app_dest: &Path) -> MacosCutoverOs {
+        MacosCutoverOs {
+            plan: plan_swap(&staged.app, app_dest, &staged.helper, Path::new(HELPER_PATH)),
+        }
+    }
+
+    /// Runs the cutover on `os`, as an update that is part of `detached`. `log_dir`
     /// is the handler's marker dir, threaded in so the failure path clears the
     /// marker the handler wrote rather than re-resolving `service_log_dir()`.
-    pub fn spawn_inline_task(
-        staged: ExtractedImages,
-        _target_version: &str,
-        app_dest: &Path,
+    pub(super) fn spawn_inline_task<O: CutoverOs + Send + 'static>(
+        mut os: O,
         log_dir: PathBuf,
         detached: &DetachedWork,
-    ) -> std::io::Result<()> {
-        let plan = plan_swap(&staged.app, app_dest, &staged.helper, std::path::Path::new(HELPER_PATH));
-        let mut os = MacosCutoverOs { plan };
+    ) {
         // The handler already wrote the cutover marker before the 200 — that
         // marker, not flush ordering, is the GUI's source of truth: it masks the
         // restart gap (`HoleAppState::update_in_progress`, state.rs) and the
@@ -385,7 +390,6 @@ mod macos {
             };
             clear_marker_on_actor_failure(result, &log_dir);
         });
-        Ok(())
     }
 
     /// On a pre-SIGTERM cutover failure, clear the marker the handler wrote into

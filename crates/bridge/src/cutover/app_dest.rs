@@ -58,19 +58,24 @@ pub fn validate_app_dest(dest: &Path) -> std::io::Result<()> {
             format!("swap target is not a `.app` bundle: {dest:?}"),
         ));
     }
-    if bundle_id(dest).as_deref() != Some(HOLE_BUNDLE_ID) {
-        return Err(Error::new(ErrorKind::InvalidInput, NOT_HOLE));
+    match bundle_id(dest) {
+        Ok(Some(id)) if id == HOLE_BUNDLE_ID => return Ok(()),
+        Ok(id) => tracing::debug!(?id, "the update's destination is another bundle"),
+        Err(e) => tracing::debug!(
+            error = &e as &dyn std::error::Error,
+            "the bundle at the update's destination cannot be read"
+        ),
     }
-    Ok(())
+    Err(Error::new(ErrorKind::InvalidInput, NOT_HOLE))
 }
 
-/// The `CFBundleIdentifier` of the bundle at `bundle`, if its `Info.plist` can be read and has one.
-fn bundle_id(bundle: &Path) -> Option<String> {
-    let file = super::caller_file::open_regular(&bundle.join("Contents").join("Info.plist")).ok()?;
+/// The `CFBundleIdentifier` of the bundle at `bundle`, or `None` if its `Info.plist` has none.
+fn bundle_id(bundle: &Path) -> std::io::Result<Option<String>> {
+    let file = util::dir::open_regular(&bundle.join("Contents").join("Info.plist"))?;
     // The `plist` crate reads both the XML and the binary form a real `.app` can ship.
-    let plist = plist::Value::from_reader(std::io::BufReader::new(file)).ok()?;
-    let id = plist.as_dictionary()?.get("CFBundleIdentifier")?.as_string()?;
-    Some(id.to_owned())
+    let plist = plist::Value::from_reader(std::io::BufReader::new(file)).map_err(std::io::Error::other)?;
+    let id = plist.as_dictionary().and_then(|root| root.get("CFBundleIdentifier"));
+    Ok(id.and_then(plist::Value::as_string).map(str::to_owned))
 }
 
 #[cfg(test)]

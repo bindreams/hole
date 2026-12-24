@@ -1,10 +1,8 @@
 use super::*;
 
-use util::dir::Refusal;
-
 #[cfg(target_os = "windows")]
 #[skuld::test]
-fn extract_into_unzips_and_wipes_leftover_staging() {
+fn extract_unzips_and_wipes_leftover_staging() {
     let dir = tempfile::tempdir().unwrap();
     let install_dir = dir.path();
     let zip = install_dir.join("payload.zip");
@@ -22,24 +20,11 @@ fn extract_into_unzips_and_wipes_leftover_staging() {
     std::fs::create_dir_all(&staging).unwrap();
     std::fs::write(staging.join("stale.txt"), b"old").unwrap();
 
-    let images = extract_into(install_dir, &zip).unwrap();
+    let images = extract(&zip, &staging).unwrap();
     assert_eq!(images.staging_dir, staging);
     assert!(!staging.join("stale.txt").exists(), "leftover staging must be wiped");
     assert!(find_staged_exe(&images.staging_dir).is_ok());
     assert!(find_staged(&images.staging_dir, "ex-ray.exe").is_ok());
-}
-
-#[cfg(target_os = "windows")]
-#[skuld::test]
-fn an_archive_that_does_not_extract_leaves_no_staging_folder() {
-    let dir = tempfile::tempdir().unwrap();
-    let zip = dir.path().join("payload.zip");
-    // Extracts, and then holds no hole.exe.
-    payload_archive::pack_zip(&[(write_tmp(&dir, "other", b"OTHER"), "other.exe".to_string())], &zip).unwrap();
-
-    extract_into(dir.path(), &zip).unwrap_err();
-
-    assert!(!dir.path().join(".update-staging").exists());
 }
 
 #[cfg(target_os = "windows")]
@@ -106,7 +91,7 @@ fn stage_payload_copy_is_stable_against_source_mutation() {
     std::fs::write(&src, b"good").unwrap();
 
     let private_dir = tempfile::tempdir().unwrap();
-    let copy = stage_payload(&src, private_dir.path()).expect("stage must copy into the private dir");
+    let copy = stage_payload(&src, private_dir.path(), || Ok(())).expect("stage must copy into the private dir");
 
     assert!(
         copy.starts_with(private_dir.path()),
@@ -129,8 +114,39 @@ fn stage_payload_names_the_copy_itself() {
     std::fs::write(&src, b"good").unwrap();
 
     let private_dir = tempfile::tempdir().unwrap();
-    let copy = stage_payload(&src, private_dir.path()).unwrap();
+    let copy = stage_payload(&src, private_dir.path(), || Ok(())).unwrap();
     assert_eq!(copy, private_dir.path().join(PAYLOAD_FILE));
+}
+
+/// The caller chooses the file, so a stop does not wait for the whole of it.
+#[skuld::test]
+fn stage_payload_stops_between_two_chunks() {
+    let src_dir = tempfile::tempdir().unwrap();
+    let src = src_dir.path().join("payload.bin");
+    std::fs::write(&src, vec![7; 3 * COPY_CHUNK]).unwrap();
+    let private_dir = tempfile::tempdir().unwrap();
+    let left = std::cell::Cell::new(1);
+
+    let stopped = stage_payload(&src, private_dir.path(), || {
+        left.replace(left.get() - 1).gt(&0).then_some(()).ok_or(AdmissionError)
+    });
+
+    assert!(matches!(stopped, Err(StageError::Refused(_))), "{stopped:?}");
+    let copied = std::fs::metadata(private_dir.path().join(PAYLOAD_FILE)).unwrap().len();
+    assert_eq!(copied, COPY_CHUNK as u64);
+}
+
+#[skuld::test]
+fn stage_payload_copies_a_payload_of_many_chunks_whole() {
+    let src_dir = tempfile::tempdir().unwrap();
+    let src = src_dir.path().join("payload.bin");
+    let payload: Vec<u8> = (0..2 * COPY_CHUNK + 5).map(|i| (i % 251) as u8).collect();
+    std::fs::write(&src, &payload).unwrap();
+    let private_dir = tempfile::tempdir().unwrap();
+
+    let copy = stage_payload(&src, private_dir.path(), || Ok(())).unwrap();
+
+    assert!(std::fs::read(copy).unwrap() == payload);
 }
 
 /// A `TEMP` that goes through a link to another account's folder (a junction to `D:\Temp`) still updates.
@@ -142,7 +158,7 @@ fn stage_payload_follows_a_users_link_into_a_folder_of_the_system() {
     let link = util::dir::testing::state_dir_linked_to_a_system_folder(tmp.path());
     let private_dir = tempfile::tempdir().unwrap();
 
-    let staged = stage_payload(&link.join(scratch.name()), private_dir.path());
+    let staged = stage_payload(&link.join(scratch.name()), private_dir.path(), || Ok(()));
 
     std::fs::remove_file(scratch.path()).unwrap();
     assert_eq!(std::fs::read(staged.unwrap()).unwrap(), b"good");
@@ -156,59 +172,12 @@ fn stage_payload_refuses_a_folder_and_a_device() {
     for source in [folder.path(), device] {
         let private_dir = tempfile::tempdir().unwrap();
 
-        stage_payload(source, private_dir.path()).unwrap_err();
+        let refused = stage_payload(source, private_dir.path(), || Ok(()));
+
+        assert!(matches!(refused, Err(StageError::Source(_))), "{source:?}: {refused:?}");
 
         assert!(!private_dir.path().join(PAYLOAD_FILE).exists(), "{source:?}");
     }
-}
-
-/// `Metadata::is_file` is true of a pipe. This one's server writes and closes, so a copy of it would end.
-#[cfg(windows)]
-#[skuld::test]
-fn stage_payload_refuses_a_named_pipe() {
-    use tokio::io::AsyncWriteExt;
-
-    let name = format!(r"\\.\pipe\hole-extract-test-{}", std::process::id());
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let _entered = rt.enter();
-    let mut server = tokio::net::windows::named_pipe::ServerOptions::new()
-        .first_pipe_instance(true)
-        .create(&name)
-        .unwrap();
-    rt.spawn(async move {
-        server.connect().await.unwrap();
-        // Fails if the client has already gone.
-        let _ = server.write_all(b"payload").await;
-    });
-    let private_dir = tempfile::tempdir().unwrap();
-
-    let err = stage_payload(Path::new(&name), private_dir.path()).unwrap_err();
-
-    assert_eq!(Refusal::from_error(&err), Some(&Refusal::NotRegular), "{err}");
-    assert!(!private_dir.path().join(PAYLOAD_FILE).exists());
-}
-
-/// Opening a FIFO to read waits for a writer. The first call has one and the second does not, and both return.
-#[cfg(unix)]
-#[skuld::test]
-fn stage_payload_refuses_a_fifo_and_does_not_wait_for_it() {
-    use std::os::unix::ffi::OsStrExt;
-
-    let src_dir = tempfile::tempdir().unwrap();
-    let fifo = src_dir.path().join("payload.bin");
-    let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
-    // SAFETY: `c_path` is a valid C string.
-    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
-    let private_dir = tempfile::tempdir().unwrap();
-
-    // Open for both ends, which waits for nobody.
-    let writer = std::fs::OpenOptions::new().read(true).write(true).open(&fifo).unwrap();
-    let err = stage_payload(&fifo, private_dir.path()).unwrap_err();
-    assert_eq!(Refusal::from_error(&err), Some(&Refusal::NotRegular), "{err}");
-
-    drop(writer);
-    let err = stage_payload(&fifo, private_dir.path()).unwrap_err();
-    assert_eq!(Refusal::from_error(&err), Some(&Refusal::NotRegular), "{err}");
 }
 
 #[cfg(unix)]
@@ -224,7 +193,7 @@ fn stage_payload_private_dir_is_owner_only() {
     // attacker can swap the copy between verify and extract.
     let base = tempfile::tempdir().unwrap();
     let private_dir = base.path().join("payload-private");
-    stage_payload(&src, &private_dir).unwrap();
+    stage_payload(&src, &private_dir, || Ok(())).unwrap();
 
     let mode = std::fs::metadata(&private_dir).unwrap().permissions().mode() & 0o777;
     assert_eq!(mode, 0o700, "the private staging dir must be owner-only");
@@ -246,7 +215,7 @@ fn extract_finds_app_and_stages_helper() {
     let targz = dir.path().join("payload.tar.gz");
     write_app_targz(&targz);
 
-    let images = imp_macos::extract(&targz, dir.path()).unwrap();
+    let images = extract(&targz, &dir.path().join(".update-staging")).unwrap();
     assert!(images.app.ends_with("Hole.app"));
     assert!(images.helper.exists());
     assert_eq!(std::fs::read(&images.helper).unwrap(), b"MACHO");
@@ -254,7 +223,7 @@ fn extract_finds_app_and_stages_helper() {
 
 // find_single_app's zero-AND-many error contract is unit-tested in
 // payload-archive (find_single_app_errs_on_zero_and_on_many); here we prove
-// imp_macos::extract SURFACES that error — a two-`.app` archive fails loud.
+// extract SURFACES that error — a two-`.app` archive fails loud.
 #[cfg(target_os = "macos")]
 #[skuld::test]
 fn extract_surfaces_the_app_count_error() {
@@ -270,7 +239,6 @@ fn extract_surfaces_the_app_count_error() {
         b.append_dir_all(".", &src).unwrap();
         b.into_inner().unwrap().finish().unwrap();
     }
-    let err = imp_macos::extract(&targz, dir.path()).unwrap_err();
+    let err = extract(&targz, &dir.path().join(".update-staging")).unwrap_err();
     assert!(err.to_string().contains("exactly one .app"), "got: {err}");
-    assert!(!dir.path().join(".update-staging").exists());
 }

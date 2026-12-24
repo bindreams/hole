@@ -86,8 +86,18 @@ use windows as platform;
 
 pub use platform::Caller;
 #[cfg(windows)]
-pub use platform::{is_deleted, is_on_disk, nt_status};
+pub use platform::{is_deleted, nt_status};
 pub use read_dir::ReadDir;
+
+/// The file at `path` as the system resolves it, every link followed, open to read. Anything but a regular file on a
+/// disk is refused ([`Refusal::NotRegular`], or the system's own error), and a FIFO is not waited for.
+///
+/// For a path that is an unprivileged caller's choice and carries no trust: only what was opened is checked, and the
+/// reader verifies its content (a signature, an identity). A file whose place matters is opened through [`Dir`] or
+/// [`ReadDir`].
+pub fn open_regular(path: &Path) -> io::Result<File> {
+    platform::open_regular(path)
+}
 
 /// Why a path was not opened as a directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

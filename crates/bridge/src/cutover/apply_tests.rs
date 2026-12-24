@@ -57,6 +57,49 @@ fn preflight_app_dest_anchors_to_the_hole_identity() {
     preflight_app_dest(Some(&genuine)).expect("a genuine com.hole.app bundle must pass");
 }
 
+/// The images are being swapped when the process is asked to stop.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+async fn a_shutdown_waits_for_the_cutover_that_runs_in_the_bridge() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{mpsc, Arc};
+
+    struct HeldSwap {
+        release: mpsc::Receiver<()>,
+        swapped: Arc<AtomicBool>,
+    }
+    impl crate::cutover::os::CutoverOs for HeldSwap {
+        fn swap_images(&mut self) -> std::io::Result<()> {
+            self.release.recv().map_err(std::io::Error::other)?;
+            self.swapped.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+        fn stop_service_wait_stopped(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let log_dir = tempfile::tempdir().unwrap();
+    let work = DetachedWork::default();
+    let (release_tx, release) = mpsc::channel();
+    let swapped = Arc::new(AtomicBool::new(false));
+    let os = HeldSwap {
+        release,
+        swapped: Arc::clone(&swapped),
+    };
+
+    macos::spawn_inline_task(os, log_dir.path().to_owned(), &work);
+    let mut end = std::pin::pin!(work.end_update(|_| {}));
+    tokio::select! {
+        biased;
+        () = &mut end => panic!("the shutdown left the swap behind"),
+        () = std::future::ready(()) => {}
+    }
+    release_tx.send(()).unwrap();
+    end.await;
+
+    assert!(swapped.load(Ordering::SeqCst));
+}
+
 #[cfg(target_os = "macos")]
 #[skuld::test]
 fn macos_actor_failure_clears_the_injected_log_dir() {

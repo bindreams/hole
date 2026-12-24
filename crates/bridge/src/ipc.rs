@@ -4,6 +4,8 @@ use tun_engine::routing::failclosed::lockdown_state;
 use tun_engine::routing::{CoverPresence, Routing};
 
 use crate::coverage::Coverage;
+use crate::cutover::claimed::ClaimedUpdate;
+use crate::cutover::extract::{StageError, StagingFolders};
 use crate::detached::DetachedWork;
 use crate::lifecycle::{AdmissionError, Attachment, Lifecycle};
 use crate::proxy::{Proxy, ProxyError};
@@ -1266,6 +1268,12 @@ async fn handle_update_apply<P: Proxy + 'static, R: Routing + 'static>(
         }
     };
     let marker = build_cutover_marker(driver);
+    let folders = StagingFolders::new(state.routing.state_dir()).map_err(|e| {
+        update_failure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("could not resolve the update's staging folders: {e}"),
+        )
+    })?;
     // The log dir belongs to the same user as the state dir.
     // Under the lifecycle's lock, so an Exit and an update cannot both win.
     let claimed = state
@@ -1292,10 +1300,11 @@ async fn handle_update_apply<P: Proxy + 'static, R: Routing + 'static>(
         }
     }
 
+    let claimed = ClaimedUpdate::new(log_dir.clone(), folders);
     // In a task of its own: a client that goes away drops this handler, which ends the waiting, not the update. The
     // marker names this living process, so an update dropped half-way would refuse every later update and Exit.
     let detached = state.detached.clone();
-    let update = detached.spawn_update(finish_claimed_update(state, req, app_dest));
+    let update = detached.spawn_update(finish_claimed_update(state, claimed, req, app_dest));
     answer_or(update, UPDATE_PANICKED)
         .await
         .unwrap_or_else(|message| Err(update_failure(StatusCode::INTERNAL_SERVER_ERROR, message)))
@@ -1304,50 +1313,43 @@ async fn handle_update_apply<P: Proxy + 'static, R: Routing + 'static>(
 /// The answer to an update that launched no cutover.
 type UpdateFailure = (StatusCode, Json<ErrorResponse>);
 
-/// Takes an update whose marker is claimed to the launch of its cutover. One that ends before that, by a failure or by
-/// the bridge's shutdown, leaves no staged file and no marker.
+/// Takes an update whose marker is claimed to the launch of its cutover.
 async fn finish_claimed_update<P: Proxy + 'static, R: Routing + 'static>(
     state: Arc<IpcState<P, R>>,
+    claimed: ClaimedUpdate,
     req: UpdateApplyRequest,
     app_dest: Option<PathBuf>,
 ) -> Result<Json<EmptyResponse>, UpdateFailure> {
-    let launched = launch_update(&state, req, app_dest).await;
-    if let Err((status, Json(failure))) = &launched {
-        // Logged here, since the client may be gone.
-        info!(%status, reason = failure.message, "the update ended without a cutover");
-        // Last: once the marker is gone, another update may use the staging folders.
-        if let Err(e) = hole_common::update_marker::clear(&state.log_dir) {
-            warn!(
-                error = &e as &dyn std::error::Error,
-                "failed to clear cutover marker on error path"
-            );
+    match launch_update(&state, claimed.folders(), req, app_dest).await {
+        Ok(()) => {
+            claimed.launched();
+            Ok(Json(EmptyResponse {}))
+        }
+        Err(failure) => {
+            let (status, Json(ErrorResponse { message })) = &failure;
+            // Logged here, since the client may be gone.
+            info!(%status, reason = message, "the update ended without a cutover");
+            Err(failure)
         }
     }
-    launched.map(|()| Json(EmptyResponse {}))
 }
 
-/// Stages the update and launches its cutover. On an error nothing staged is left.
+/// Stages the update in `folders` and launches its cutover.
 async fn launch_update<P: Proxy + 'static, R: Routing + 'static>(
     state: &IpcState<P, R>,
+    folders: &StagingFolders,
     req: UpdateApplyRequest,
     app_dest: Option<PathBuf>,
 ) -> Result<(), UpdateFailure> {
-    let private_dir = crate::cutover::extract::private_payload_dir(state.routing.state_dir()).map_err(|e| {
-        update_failure(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("could not resolve private payload dir: {e}"),
-        )
-    })?;
-    let staged = stage_update(state, &req, &private_dir).await;
-    // The images are extracted, or never will be.
-    crate::cutover::extract::remove_staged(&private_dir);
-    let staged = staged?;
+    let staged = stage_update(state, &req, folders).await?;
+    // The images are extracted. Not after the launch: a cutover that fails clears the marker, and another update may
+    // then use this folder.
+    folders.remove_payload();
 
     // Kick off the actor and return 200 BEFORE any self-restart. Windows spawns
     // a detached child (returns naturally); macOS runs the actor as detached work
     // of its own, which SIGTERMs THIS process.
-    let staging_dir = staged.staging_dir.clone();
-    let launched = state
+    state
         .lifecycle
         .launch_cutover(|| {
             crate::cutover::apply::spawn_actor(
@@ -1358,23 +1360,34 @@ async fn launch_update<P: Proxy + 'static, R: Routing + 'static>(
                 &state.detached,
             )
         })
-        .map_err(update_refused)
-        .and_then(|spawned| {
-            spawned.map_err(|e| {
-                update_failure(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("cutover failed to start: {e}"),
-                )
-            })
-        });
-    match &launched {
-        Ok(()) => info!(target_version = %req.target_version, "update cutover kicked off"),
-        Err(_) => crate::cutover::extract::remove_staged(&staging_dir),
-    }
-    launched
+        .map_err(update_refused)?
+        .map_err(|e| {
+            update_failure(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("cutover failed to start: {e}"),
+            )
+        })?;
+    info!(target_version = %req.target_version, "update cutover kicked off");
+    Ok(())
 }
 
-/// Copies the payload into `private_dir`, verifies the copy and extracts it.
+/// The 500 body of an update whose payload is not a file the bridge can read.
+const PAYLOAD_NOT_READABLE: &str = "the update payload is not a readable file";
+
+/// The answer to an update whose payload was not copied.
+fn staging_failure(failure: StageError) -> UpdateFailure {
+    let message = match &failure {
+        StageError::Refused(refused) => return update_refused(*refused),
+        StageError::Source(e) => {
+            debug!(error = e as &dyn std::error::Error, "{failure}");
+            PAYLOAD_NOT_READABLE.to_owned()
+        }
+        StageError::Copy(e) => format!("payload staging failed: {e}"),
+    };
+    update_failure(StatusCode::INTERNAL_SERVER_ERROR, message)
+}
+
+/// Copies the payload into `folders`, verifies the copy and extracts it.
 ///
 /// The copy is in a bridge-private, non-attacker-writable directory, and ONLY it is verified and extracted — never
 /// `req.payload_path` again. This closes the verify/extract TOCTOU: a hole-group member can pass a genuinely-signed
@@ -1383,7 +1396,7 @@ async fn launch_update<P: Proxy + 'static, R: Routing + 'static>(
 async fn stage_update<P: Proxy + 'static, R: Routing + 'static>(
     state: &IpcState<P, R>,
     req: &UpdateApplyRequest,
-    private_dir: &Path,
+    folders: &StagingFolders,
 ) -> Result<crate::cutover::extract::ExtractedImages, UpdateFailure> {
     let staging_panicked = |e: tokio::task::JoinError| {
         update_failure(
@@ -1393,14 +1406,11 @@ async fn stage_update<P: Proxy + 'static, R: Routing + 'static>(
     };
 
     let source = PathBuf::from(&req.payload_path);
-    let private_dir = private_dir.to_owned();
+    let private_dir = folders.payload().to_owned();
+    let lifecycle = state.lifecycle.clone();
     let copy = move || {
-        crate::cutover::extract::stage_payload(&source, &private_dir).map_err(|e| {
-            update_failure(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("payload staging failed: {e}"),
-            )
-        })
+        crate::cutover::extract::stage_payload(&source, &private_dir, || lifecycle.update_may_go_on())
+            .map_err(staging_failure)
     };
     let payload = update_step(&state.lifecycle, copy, staging_panicked).await?;
 
@@ -1421,8 +1431,8 @@ async fn stage_update<P: Proxy + 'static, R: Routing + 'static>(
     };
     let payload = update_step(&state.lifecycle, verify, staging_panicked).await?;
 
-    let state_dir = state.routing.state_dir().to_path_buf();
-    let extract = move || crate::cutover::extract::extract(&payload, &state_dir).map_err(|e| extraction_failure(&e));
+    let images = folders.images().to_owned();
+    let extract = move || crate::cutover::extract::extract(&payload, &images).map_err(|e| extraction_failure(&e));
     info!(target_version = %req.target_version, "extracting update payload...");
     let staged = update_step(&state.lifecycle, extract, |e| extraction_failure(&e)).await?;
     info!(target_version = %req.target_version, "update payload extracted");

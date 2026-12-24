@@ -38,7 +38,7 @@ use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_EXECUTE, FILE_FULL_DIR_INFO,
     FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
     FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES, READ_CONTROL,
-    SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
+    SECURITY_IDENTIFICATION, SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
 };
 use windows::Win32::System::Ioctl::FSCTL_GET_REPARSE_POINT;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -147,8 +147,24 @@ pub(super) fn info(handle: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     Ok(info)
 }
 
+/// [`super::open_regular`].
+pub(super) fn open_regular(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        // The path can name a pipe, whose server could otherwise act as this process.
+        .security_qos_flags(SECURITY_IDENTIFICATION.0)
+        .open(path)?;
+    // A pipe has a file's metadata.
+    if !is_on_disk(&file) || !file.metadata()?.is_file() {
+        return Err(Refusal::NotRegular.into_io_error());
+    }
+    Ok(file)
+}
+
 /// Whether `file` is open on a file or folder of a disk, and not on a pipe or a device.
-pub fn is_on_disk(file: &File) -> bool {
+fn is_on_disk(file: &File) -> bool {
     // SAFETY: the handle is open for the call.
     unsafe { GetFileType(HANDLE(file.as_raw_handle())) == FILE_TYPE_DISK }
 }

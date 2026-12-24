@@ -1353,6 +1353,15 @@ fn make_valid_app_dest(parent: &std::path::Path) -> std::path::PathBuf {
 #[skuld::label]
 const UPDATE_PAYLOAD: skuld::Label;
 
+/// The folders an update stages in, empty: on Windows an earlier test process used the same ones.
+fn empty_staging_folders(state_dir: &Path) -> StagingFolders {
+    let folders = StagingFolders::new(state_dir).unwrap();
+    folders.remove_payload();
+    folders.remove_images();
+    assert!(!folders.payload().exists() && !folders.images().exists());
+    folders
+}
+
 #[skuld::test(labels = [UPDATE_PAYLOAD], serial = UPDATE_PAYLOAD)]
 fn update_apply_unverifiable_payload_is_422_and_clears_the_marker() {
     // The bridge re-verifies the payload offline before anything irreversible.
@@ -1378,7 +1387,10 @@ fn update_apply_unverifiable_payload_is_422_and_clears_the_marker() {
         #[cfg(not(target_os = "macos"))]
         let app_dest: Option<String> = None;
 
-        let server = IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone(), lifecycle()).unwrap();
+        let state_dir = tempfile::tempdir().unwrap();
+        let folders = empty_staging_folders(state_dir.path());
+        let proxy = mock_proxy_in(state_dir.path().to_owned());
+        let server = IpcServer::bind_with_log_dir(&path, proxy, "test", log_dir.clone(), lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -1404,6 +1416,7 @@ fn update_apply_unverifiable_payload_is_422_and_clears_the_marker() {
             !hole_common::update_marker::is_present(&log_dir),
             "a verify failure must clear the marker it claimed"
         );
+        assert!(!folders.payload().exists(), "the copy that was verified is left");
 
         drop(client);
         handle.abort();
@@ -4501,8 +4514,8 @@ async fn a_stopping_server_leaves_the_socket_of_another_bridge() {
     );
 }
 
-/// The stop comes while the payload is copied. The runtime's one blocking thread takes its work in order, so each step
-/// is held until the test lets it go.
+/// The stop comes when the payload is copied and not yet verified. The runtime's one blocking thread takes its work in
+/// order, so each step is held until the test lets it go.
 #[skuld::test(labels = [UPDATE_PAYLOAD], serial = UPDATE_PAYLOAD)]
 fn a_shutdown_stops_the_proxy_first_and_ends_an_update_that_is_being_staged() {
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -4526,6 +4539,7 @@ fn a_shutdown_stops_the_proxy_first_and_ends_an_update_that_is_being_staged() {
             Lifecycle::new(shutdown.clone()),
         )
         .unwrap();
+        let folders = empty_staging_folders(state_dir.path());
         let source = tempfile::tempdir().unwrap();
         let payload = source.path().join("payload.bin");
         std::fs::write(&payload, b"payload").unwrap();
@@ -4537,7 +4551,7 @@ fn a_shutdown_stops_the_proxy_first_and_ends_an_update_that_is_being_staged() {
 
         // What the request does on the thread before the claim comes ahead of the hold.
         let mut accepted = Box::pin(server.router.clone().oneshot(request));
-        assert!(poll_once(accepted.as_mut()).is_pending());
+        poll_past_the_consent(accepted.as_mut()).await;
         let (release_copy, held) = hold_blocking_thread();
         held.await.unwrap();
         assert!(poll_once(accepted.as_mut()).is_pending());
@@ -4545,6 +4559,9 @@ fn a_shutdown_stops_the_proxy_first_and_ends_an_update_that_is_being_staged() {
         // The update's own task runs until it needs the thread.
         tokio::task::yield_now().await;
         let (release_rest, copied) = hold_blocking_thread();
+        release_copy.send(()).unwrap();
+        copied.await.unwrap();
+        assert!(folders.payload().exists(), "copied");
 
         shutdown.cancel();
         let phases = std::cell::RefCell::new(Vec::new());
@@ -4558,9 +4575,6 @@ fn a_shutdown_stops_the_proxy_first_and_ends_an_update_that_is_being_staged() {
         assert!(poll_once(serve.as_mut()).is_pending());
         let first_phases = phases.borrow().clone();
 
-        release_copy.send(()).unwrap();
-        copied.await.unwrap();
-        let private_dir = crate::cutover::extract::private_payload_dir(state_dir.path()).unwrap();
         release_rest.send(()).unwrap();
         serve.await;
 
@@ -4570,7 +4584,7 @@ fn a_shutdown_stops_the_proxy_first_and_ends_an_update_that_is_being_staged() {
             StatusCode::CONFLICT,
             "ended by the stop, not by a step"
         );
-        assert!(!private_dir.exists());
+        assert!(!folders.payload().exists());
         assert!(!hole_common::update_marker::is_present(log_dir.path()));
         assert_eq!(
             first_phases,
@@ -4619,6 +4633,14 @@ async fn a_shutdown_waits_for_the_update_after_the_proxy() {
     serve.await;
 }
 
+/// Runs an update request to where it has read the consent, which is work of its own, and has asked for the blocking
+/// thread, if it needs it before the claim.
+async fn poll_past_the_consent<F: std::future::Future + ?Sized>(mut update: std::pin::Pin<&mut F>) {
+    assert!(poll_once(update.as_mut()).is_pending());
+    tokio::task::yield_now().await;
+    assert!(poll_once(update).is_pending());
+}
+
 /// An update of the payload at `payload`. On macOS it names a genuine bundle, made in `folder`.
 fn update_request(payload: &Path, folder: &Path) -> UpdateApplyRequest {
     #[cfg(target_os = "macos")]
@@ -4639,6 +4661,42 @@ fn update_request(payload: &Path, folder: &Path) -> UpdateApplyRequest {
     }
 }
 
+/// The caller names the payload. Every way the bridge cannot read it gets the one answer.
+#[skuld::test(labels = [UPDATE_PAYLOAD], serial = UPDATE_PAYLOAD)]
+async fn every_payload_the_bridge_cannot_read_gets_the_same_answer() {
+    let folder = tempfile::tempdir().unwrap();
+    let device = Path::new(if cfg!(windows) { r"\\.\NUL" } else { "/dev/zero" });
+    let mut answers = Vec::new();
+    for payload in [&folder.path().join("missing"), folder.path(), device] {
+        let state = ipc_state(mock_proxy());
+        let request = update_request(payload, folder.path());
+
+        let refused = super::handle_update_apply(axum::extract::State(Arc::clone(&state)), Json(request)).await;
+
+        let (status, Json(ErrorResponse { message })) = refused.unwrap_err();
+        answers.push((status, message));
+        assert!(!hole_common::update_marker::is_present(&state.log_dir), "{payload:?}");
+    }
+    assert_eq!(answers[1..], [answers[0].clone(), answers[0].clone()]);
+}
+
+#[skuld::test]
+fn the_log_says_why_a_payload_was_not_read() {
+    let writer = garter::test_utils::WaitableWriter::new();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(writer.clone())
+        .with_ansi(false)
+        .finish();
+    let _g = garter::tracing_test::set_default_in_current_thread(subscriber);
+
+    let (_, Json(ErrorResponse { message })) =
+        super::staging_failure(StageError::Source(io::Error::other("the cause")));
+
+    assert!(!message.contains("the cause"), "{message}");
+    assert!(writer.snapshot().contains("the cause"), "{}", writer.snapshot());
+}
+
 /// The marker names this living process, so nothing but the update itself clears it. The update goes on to its end,
 /// which here is a payload that is not there.
 #[skuld::test(labels = [UPDATE_PAYLOAD], serial = UPDATE_PAYLOAD)]
@@ -4655,7 +4713,7 @@ fn an_update_whose_client_goes_away_while_it_is_staged_leaves_no_marker() {
             axum::extract::State(Arc::clone(&state)),
             Json(update_request(&folder.path().join("missing"), folder.path())),
         ));
-        assert!(poll_once(update.as_mut()).is_pending());
+        poll_past_the_consent(update.as_mut()).await;
         // Staging needs the runtime's one blocking thread, and this holds it, behind what the request does on it
         // before the claim.
         let (release, released) = std::sync::mpsc::channel::<()>();

@@ -48,9 +48,9 @@ The order of a stop is the same on every platform (`serve_until_shutdown`, {src}
    reports its phases as it enters them; the stop's own teardown then finds no session, and the phases it enters again are
    not reported a second time.
 1. The proxy is stopped, which puts the routes and DNS back.
-1. An update ends. It looks at the shutdown between its steps and before it launches its cutover. If a stop was asked for, it
-   launches nothing and removes its staged files and its marker, so the stop waits only for the step the update is in. An
-   update that has launched its cutover is not ended.
+1. An update is waited for. It checks for the stop between its steps, between the chunks of its payload's copy, and before
+   launching its cutover, then removes its staged files and marker, so the stop waits only for the current step. An update
+   that has launched its cutover is not ended.
 
 Each phase has a wait hint (`StopPhase::wait_hint`). It is advisory: the SCM or a service control program *may* treat a
 checkpoint stuck past it as a failed stop, so the hints err long.
