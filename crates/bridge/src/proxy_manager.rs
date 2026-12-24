@@ -1314,11 +1314,13 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         bootstrap: &crate::dns::bootstrap::BootstrapResolver,
         cancel: &CancellationToken,
     ) -> Result<crate::dns::bootstrap::Bootstrapped, ProxyError> {
-        if cancel.is_cancelled() {
-            return Err(ProxyError::Cancelled);
-        }
-        let res = bootstrap.resolve(&config.server, &config.dns).await;
-        Ok(res.inspect_err(|e| {
+        // Dropping the lookup leaves nothing behind.
+        let resolved = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(ProxyError::Cancelled),
+            resolved = bootstrap.resolve(&config.server, &config.dns) => resolved,
+        };
+        Ok(resolved.inspect_err(|e| {
             warn!(
                 server = %token_for(&config.server.id),
                 server_kind = server_kind(config.server.server.expose()),

@@ -2699,6 +2699,40 @@ fn build_config_failure_sets_last_error() {
     });
 }
 
+/// The resolvers never answer, and a stop waits for the start to end.
+#[skuld::test]
+fn a_start_cancelled_while_it_resolves_the_server_ends_at_once() {
+    struct SilentQuerier(tokio::sync::Notify);
+
+    #[async_trait::async_trait]
+    impl crate::dns::bootstrap::DohQuerier for SilentQuerier {
+        async fn query(&self, _server: IpAddr, _wire: &[u8]) -> Result<Vec<u8>, crate::dns::forwarder::UpstreamCause> {
+            self.0.notify_one();
+            std::future::pending().await
+        }
+    }
+
+    rt().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let mut pm = ProxyManager::new(MockProxy::new(), MockRouting::new(dir.path().to_path_buf()));
+        let querier = std::sync::Arc::new(SilentQuerier(tokio::sync::Notify::new()));
+        pm.set_bootstrap_querier_for_test(querier.clone());
+        let mut config = test_config();
+        config.server.server = "server.example".into();
+        let coverage = covered_now(&pm);
+        let cancel = CancellationToken::new();
+
+        let (result, ()) = tokio::join!(pm.start_cancellable(&config, coverage, cancel.clone()), async {
+            querier.0.notified().await;
+            cancel.cancel();
+        });
+
+        assert!(matches!(result, Err(ProxyError::Cancelled)), "{result:?}");
+        assert_eq!(pm.last_error(), None);
+        assert_eq!(pm.state(), ProxyState::Stopped);
+    });
+}
+
 #[skuld::test]
 fn doh_bootstrap_failure_sets_last_error() {
     rt().block_on(async {
