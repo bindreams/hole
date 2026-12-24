@@ -18,9 +18,7 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
 use tracing::info;
 use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
-use windows::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, TerminateProcess, WaitForSingleObject, INFINITE,
-};
+use windows::Win32::System::Threading::{GetCurrentProcessId, OpenProcess, WaitForSingleObject, INFINITE};
 
 use crate::disable_record::{creation_time_of, has_exited, Stamp};
 use crate::service_scm::call_error::{win32_code_of_hresult, ScmCall, ScmCallError};
@@ -28,8 +26,8 @@ use crate::service_scm::hold::{Basis, Look, Opened, ProcessHolds, ProcessSource}
 use crate::service_scm::scan::{scan, ListedProcess, ProcessEnumerator, ScanFinding, ScanResult};
 use crate::service_scm::settle::{ExitWait, SCM_REQUERY_MILLIS};
 
-use super::image_processes::exit_has_begun;
-use super::process_access::{RETIREMENT_HOLD_ACCESS, RETIREMENT_TERMINATE_ACCESS};
+use super::process_access::RETIREMENT_HOLD_ACCESS;
+use super::process_exit::{end_process, exit_has_begun};
 use super::service_sid::ServiceSid;
 
 /// Open process `pid` for waiting and for reading its token, and keep it only
@@ -163,43 +161,39 @@ pub fn scan_service_processes(service: &ServiceSid) -> io::Result<ScanResult<Own
     scan(&mut HostProcesses { service }, &[])
 }
 
-/// Terminates the live process `held` is open on, whose id is `pid`. A failure
-/// is an error unless the exit of the process had begun by then: from then on
-/// `TerminateProcess` answers `ERROR_ACCESS_DENIED`.
+/// Terminates the live process `held` is open on, whose id is `pid`. Once its exit has begun, `TerminateProcess` may
+/// answer `ERROR_ACCESS_DENIED`, which [`terminated_or_gone`] does not count as a failure.
 fn terminate(pid: u32, held: &OwnedHandle) -> io::Result<()> {
     terminated_or_gone(held, end_process(pid), exit_has_begun)
 }
 
-/// Opens process `pid` to end it and ends it, each failure named for its call.
-pub(super) fn end_process(pid: u32) -> Result<(), ScmCallError> {
-    // The held handle has no terminate right; asking for it there would turn a refusal into "not the service's".
-    // SAFETY: plain FFI call; no pointer is passed.
-    let handle = unsafe { OpenProcess(RETIREMENT_TERMINATE_ACCESS, false, pid) }
-        .map_err(|e| ScmCall::OpenProcess.failed_with_windows(&e))?;
-    // SAFETY: `OpenProcess` returned a new handle this value now owns.
-    let handle = unsafe { OwnedHandle::from_raw_handle(handle.0) };
-    // SAFETY: `handle` is the live handle just opened with the terminate right.
-    unsafe { TerminateProcess(HANDLE(handle.as_raw_handle()), 1) }
-        .map_err(|e| ScmCall::TerminateProcess.failed_with_windows(&e))
-}
-
 /// `ended`, the outcome of ending `process`, as an error unless it failed
-/// because the exit of the process had already begun.
+/// because the exit of the process had already begun. If that cannot be read,
+/// the failure stands.
 fn terminated_or_gone<P>(
     process: &P,
     ended: Result<(), ScmCallError>,
     exit_has_begun: impl FnOnce(&P) -> io::Result<bool>,
 ) -> io::Result<()> {
-    match ended {
-        Ok(()) => Ok(()),
-        Err(error) if exit_has_begun(process)? => {
+    let Err(error) = ended else {
+        return Ok(());
+    };
+    match exit_has_begun(process) {
+        Ok(true) => {
             tracing::debug!(
                 error = &error as &dyn std::error::Error,
                 "a process whose exit has begun could not be ended"
             );
             Ok(())
         }
-        Err(error) => Err(error.into_io()),
+        Ok(false) => Err(error.into_io()),
+        Err(unread) => {
+            tracing::info!(
+                error = &unread as &dyn std::error::Error,
+                "whether the process is exiting could not be read"
+            );
+            Err(error.into_io())
+        }
     }
 }
 

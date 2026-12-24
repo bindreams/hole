@@ -681,8 +681,7 @@ fn a_process_that_cannot_be_opened_asked_or_ended_is_reported_and_the_others_are
     );
 }
 
-/// A process that grants no right to end it and is exiting by itself is waited for, not reported as one that could not
-/// be ended.
+/// A process that grants no right to end it and is exiting by itself is waited for.
 #[skuld::test]
 fn an_exiting_process_that_refuses_to_be_ended_is_waited_for() {
     let dir = tempfile::tempdir().unwrap();
@@ -696,6 +695,12 @@ fn an_exiting_process_that_refuses_to_be_ended_is_waited_for() {
         // SAFETY: plain FFI call.
         let opened = unsafe { OpenProcess(PROCESS_TERMINATE, false, pid) };
         assert!(opened.is_err(), "precondition: the process refuses the terminate right");
+        let (files, _) = image_files(&image).expect("open the image");
+        assert!(
+            super::runs_any(pid, &files).expect("ask the exiting process"),
+            "precondition: it still runs the image"
+        );
+        drop(files);
         pass(&image, Duration::ZERO, || listing_of(&[pid]))
     });
 

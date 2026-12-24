@@ -21,18 +21,15 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use util::dir::ReadDir;
-use windows::Wdk::System::SystemServices::PROCESS_EXTENDED_BASIC_INFORMATION;
-use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessBasicInformation, ProcessImageFileMapping};
-use windows::Win32::Foundation::{
-    RtlNtStatusToDosError, HANDLE, NTSTATUS, STATUS_SUCCESS, STATUS_UNSUCCESSFUL, WAIT_OBJECT_0, WAIT_TIMEOUT,
-};
+use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessImageFileMapping};
+use windows::Win32::Foundation::{HANDLE, STATUS_SUCCESS, STATUS_UNSUCCESSFUL, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::System::Threading::{
     OpenProcess, WaitForSingleObject, INFINITE, PROCESS_ACCESS_RIGHTS, PROCESS_QUERY_INFORMATION,
     PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
 };
 
 use super::leftovers::{leftovers_in, starts_with, LeftoverFailure, Leftovers};
-use super::service_processes::end_process;
+use super::process_exit::{end_process, exit_has_begun, query_failed};
 use super::service_sid::ServiceSid;
 use super::{LIVE_BINARY, SERVICE_NAME};
 use crate::disable_record::{creation_time_of, has_exited, ProcessListEntry, Stamp};
@@ -437,38 +434,6 @@ fn runs(process: &OwnedHandle, file: &OwnedHandle) -> io::Result<bool> {
         STATUS_UNSUCCESSFUL => Ok(false),
         failed => Err(query_failed(failed)),
     }
-}
-
-/// `IsProcessDeleting` in the flags of `PROCESS_EXTENDED_BASIC_INFORMATION`, its third bit in `ntddk.h`.
-const IS_PROCESS_DELETING: u32 = 1 << 2;
-
-/// Whether the exit of `process`, opened with the limited query right, has begun. The flag is set before the process stops
-/// answering for its file, and stays set (measured on Windows 11 26100).
-pub(super) fn exit_has_begun(process: &OwnedHandle) -> io::Result<bool> {
-    let mut info = PROCESS_EXTENDED_BASIC_INFORMATION {
-        Size: size_of::<PROCESS_EXTENDED_BASIC_INFORMATION>(),
-        ..Default::default()
-    };
-    // SAFETY: `process` is live with the limited query right; `info` is the struct of the size passed.
-    let status = unsafe {
-        NtQueryInformationProcess(
-            HANDLE(process.as_raw_handle()),
-            ProcessBasicInformation,
-            (&raw mut info).cast(),
-            size_of::<PROCESS_EXTENDED_BASIC_INFORMATION>() as u32,
-            std::ptr::null_mut(),
-        )
-    };
-    if status != STATUS_SUCCESS {
-        return Err(query_failed(status));
-    }
-    // SAFETY: the kernel wrote the flags, and every bit pattern is a `u32`.
-    Ok(unsafe { info.Anonymous.Flags } & IS_PROCESS_DELETING != 0)
-}
-
-fn query_failed(status: NTSTATUS) -> io::Error {
-    // SAFETY: plain FFI call.
-    io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(status) } as i32)
 }
 
 #[cfg(test)]

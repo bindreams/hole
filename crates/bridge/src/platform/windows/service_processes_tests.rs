@@ -11,6 +11,7 @@ use super::{
     HostProcesses, ServiceProcesses, ServiceSid,
 };
 use crate::disable_record::Stamp;
+use crate::platform::os::process_exit::end_process;
 use crate::service_scm::call_error::{
     io_error_is_a_refused_process_open, scm_call_error, ScmCall, ScmCallError, ERROR_ACCESS_DENIED,
 };
@@ -241,8 +242,8 @@ fn hold_as_the_services(pid: u32) -> OwnedHandle {
     }
 }
 
-/// Windows refuses `TerminateProcess` on a process whose exit has begun. Such an orphan counts as ended, and stays held
-/// for the wait on its exit.
+/// Windows may refuse `TerminateProcess` on a process whose exit has begun. Such an orphan counts as ended, and stays
+/// held for the wait on its exit.
 #[skuld::test]
 fn an_orphan_whose_exit_has_begun_counts_as_ended() {
     let mut orphan = EchoChild::spawn();
@@ -252,6 +253,11 @@ fn an_orphan_whose_exit_has_begun_counts_as_ended() {
     assert!(
         !orphan.is_signalled(),
         "precondition: the orphan's exit has not completed"
+    );
+    let refused = end_process(orphan.pid()).expect_err("precondition: Windows refuses to end the orphan");
+    assert_eq!(
+        (refused.call, refused.code),
+        (ScmCall::TerminateProcess, ERROR_ACCESS_DENIED)
     );
 
     let ended = processes.terminate_live();
@@ -419,21 +425,30 @@ fn the_paced_wait_with_nothing_held_takes_its_interval() {
         .expect("nothing held is nothing to wait for");
 }
 
-/// The call a failed attempt to end a process names is the call that failed.
+/// The call a failed attempt to end a process names is the call that failed, also when Windows does not say whether the
+/// process is exiting.
 #[skuld::test]
 fn a_failed_attempt_to_end_a_process_names_the_call_that_failed() {
     for call in [ScmCall::OpenProcess, ScmCall::TerminateProcess] {
-        let error = terminated_or_gone(&(), Err(ScmCallError { call, code: 5 }), never_exited)
-            .expect_err("the process is still running");
-        let typed = scm_call_error(&error).expect("the failure is typed");
-        assert_eq!((typed.call, typed.code), (call, 5));
+        for exit_has_begun in [Some(false), None] {
+            let error = terminated_or_gone(&(), Err(ScmCallError { call, code: 5 }), |_| {
+                exit_has_begun.ok_or_else(|| io::Error::from_raw_os_error(6))
+            })
+            .expect_err("the process is not known to be exiting");
+            let typed = scm_call_error(&error).expect("the failure is typed");
+            assert_eq!(
+                (typed.call, typed.code),
+                (call, 5),
+                "exit has begun: {exit_has_begun:?}"
+            );
+        }
     }
 }
 
-/// A process that has exited is ended, whichever call failed; the failure is in
-/// the debug log.
+/// A process whose exit has begun is ended, whichever call failed; the failure
+/// is in the debug log.
 #[skuld::test]
-fn a_process_that_had_exited_is_ended_and_the_failure_is_debug_logged() {
+fn a_process_whose_exit_has_begun_is_ended_and_the_failure_is_debug_logged() {
     use crate::test_support::log_capture::VecWriter;
     use garter::tracing_test::set_default_in_current_thread;
 
@@ -447,10 +462,10 @@ fn a_process_that_had_exited_is_ended_and_the_failure_is_debug_logged() {
     );
 
     for call in [ScmCall::OpenProcess, ScmCall::TerminateProcess] {
-        terminated_or_gone(&(), Err(ScmCallError { call, code: 5 }), |_| Ok(true)).expect("it had exited");
+        terminated_or_gone(&(), Err(ScmCallError { call, code: 5 }), |_| Ok(true)).expect("its exit has begun");
     }
     terminated_or_gone(&(), Ok(()), |_| {
-        panic!("a process that was ended is not asked whether it exited")
+        panic!("a process that was ended is not asked whether its exit has begun")
     })
     .expect("it was ended");
 
