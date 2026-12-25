@@ -331,6 +331,34 @@ fn a_persisted_off_target_starts_nothing() {
     });
 }
 
+/// The state folder was wiped under a live block, so only the operating system still shows it. A bridge that starts over
+/// the empty folder, with nothing asking for a connection, opens the host.
+#[skuld::test]
+fn a_start_over_an_empty_state_folder_releases_a_live_cover() {
+    rt().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let routing = MockRouting::new(dir.path().to_path_buf());
+        let state = routing.state();
+        *state.cover_presence.lock().unwrap() = CoverPresence::Live;
+        let proxy = Arc::new(Mutex::new(ProxyManager::new(MockProxy::new(), routing)));
+
+        let recovered =
+            tun_engine::routing::decide_cover_recovery(lockdown_state::load_intent(dir.path()), CoverPresence::Live);
+        assert!(recovered.record_intent_on);
+        lockdown_state::promote_unrecorded(&CoverLock::acquire(dir.path()), None).unwrap();
+        crate::route_recovery::record_recovery_outcome(Ok(recovered), &proxy).await;
+        reconcile_once(&proxy, &never_cancelled()).await;
+
+        let pm = proxy.lock().await;
+        assert_eq!(state.release_all_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(pm.cover_presence(), CoverPresence::Absent, "the host must be open");
+        assert!(
+            pm.standing_cover_expected(),
+            "the block was evidence that Lockdown was on, and it stays on for the next connect"
+        );
+    });
+}
+
 #[skuld::test]
 fn startup_recovery_runs_before_reconciliation() {
     rt().block_on(async {
@@ -506,9 +534,10 @@ fn enclosing_fn(lines: &[&str], idx: usize) -> String {
 /// Every form the cover release is reachable through: the `Routing` trait
 /// method, and the `failclosed::release_all` free function it wraps. A caller
 /// with no bridge (and so no `Routing` handle) can only use the latter, so a
-/// pattern naming only the former guards nothing against it.
+/// pattern naming only the former guards nothing against it. The free function can also be handed on as a value.
 fn cover_release_pattern() -> regex::Regex {
-    regex::Regex::new(r"\brelease_all(?:_covers)?\s*\(").expect("cover-release regex must compile")
+    regex::Regex::new(r"\brelease_all(?:_covers)?\s*\(|\bfailclosed::release_all\)")
+        .expect("cover-release regex must compile")
 }
 
 /// An undocumented extra caller of the cover release would mean a new release
@@ -527,13 +556,15 @@ fn cover_release_has_the_known_sanctioned_caller_set() {
     let sanctioned: &[(&str, &str)] = &[
         ("ipc.rs", "handle_unblock"),              // deliberately bypasses `state.proxy.lock()`.
         ("proxy_manager.rs", "turn_lockdown_off"), // the explicit off-toggle.
-        ("proxy_manager.rs", "apply_cover_disposition"), // session teardown, ordered after routes.
+        ("proxy_manager.rs", "release_covers"),    // a teardown and the Disconnect, ordered after routes.
         ("reconciler.rs", "reconcile_once"),       // boot-time reconciliation.
         // The uninstaller's escape: no bridge, so no `Routing` handle and no
         // reconciler to route through, and it is the LAST thing that can clear
         // a persistent WFP filter before the binary is deleted. Its
         // own liveness refusal is what keeps it from desyncing a live posture.
         ("cutover.rs", "release_covers"),
+        ("cutover.rs", "unlock"), // the way out with no bridge: no `Routing` handle, and the liveness refusal, as above.
+        ("unreleased_covers.rs", "release_all"), // the one way the four callers inside the bridge reach the trait.
     ];
 
     let mut matches: Vec<(String, String, String)> = Vec::new();
@@ -574,7 +605,7 @@ fn cover_release_has_the_known_sanctioned_caller_set() {
         msg.push_str(
             "A failure here means one of three things: a new, undocumented release path was added \
              (the real defect — add it to `sanctioned` above only after writing down, next to the \
-             call, why it cannot route through one of the existing five), a sanctioned call was \
+             call, why it cannot route through one of the existing ones), a sanctioned call was \
              renamed or removed (update `sanctioned` to match), or a comment/doc string in a walked \
              file now quotes the pattern, which is a false positive and should be reworded.",
         );
@@ -703,83 +734,21 @@ fn a_cancelled_boot_reconcile_abandons_the_start() {
 
 // teardown_cover_disposition ==========================================================================================
 
-/// Teardown's cover fate keyed on the CAUSE of the teardown, exhaustively.
-///
-/// `UserStopped` is the explicit user disarm and always releases. The two
-/// pre-exit events hand off to whatever adopts the filters next.
-/// `GaveUp` and `Blipped` defer to `cover_step` — deliberately NOT grouped
-/// with `UserStopped` despite sharing its move to `Off`: giving up is the
-/// SYSTEM concluding the target is unreachable, not the user asking to open
-/// the host, and collapsing the two on that shared consequence is the exact
-/// defect `SessionEvent`'s own doc forbids.
+/// A cover is kept toward a target that still authorises it, and swept once the target or the intent does not.
 #[skuld::test]
-fn teardown_disposition_is_exhaustive_over_events() {
+fn teardown_keeps_a_cover_only_while_the_intent_and_the_target_authorise_it() {
     use CoverDisposition as D;
     let connected = connected();
     let table = [
-        // Explicit user act: releases regardless of what the probe says.
-        (
-            SessionEvent::UserStopped,
-            CoverPresence::Live,
-            &connected,
-            D::ReleaseNow,
-        ),
-        (
-            SessionEvent::UserStopped,
-            CoverPresence::Absent,
-            &connected,
-            D::ReleaseNow,
-        ),
-        (
-            SessionEvent::UserStopped,
-            CoverPresence::Unreachable,
-            &connected,
-            D::ReleaseNow,
-        ),
-        // A successor adopts the filters; the process is about to exit.
-        (
-            SessionEvent::CutoverRestart,
-            CoverPresence::Live,
-            &connected,
-            D::KeepEngaged,
-        ),
-        (
-            SessionEvent::ProcessExiting,
-            CoverPresence::Live,
-            &connected,
-            D::KeepEngaged,
-        ),
-        // Deferred to `cover_step`: a live cover toward a still-Connected
-        // target with the intent on is held, not released.
-        (SessionEvent::GaveUp, CoverPresence::Live, &connected, D::KeepEngaged),
-        (SessionEvent::Blipped, CoverPresence::Live, &connected, D::KeepEngaged),
-        // ...and the same events release once the target no longer authorises it.
-        (SessionEvent::GaveUp, CoverPresence::Live, &Target::Off, D::ReleaseNow),
-        (SessionEvent::Blipped, CoverPresence::Live, &Target::Off, D::ReleaseNow),
+        (Intent::On, &connected, D::KeepEngaged),
+        (Intent::On, &Target::Off, D::ReleaseNow),
+        (Intent::Off, &connected, D::ReleaseNow),
     ];
-    for (event, presence, target, expected) in table {
+    for (intent, target, expected) in table {
         assert_eq!(
-            teardown_cover_disposition(event, Intent::On, presence, target),
+            teardown_cover_disposition(intent, CoverPresence::Live, target),
             expected,
-            "event={event:?} presence={presence:?} target={target:?}"
-        );
-    }
-
-    // The intent axis, which the table above holds fixed at `On`. With the
-    // kill switch OFF a live cover is stranded, and every non-`UserStopped`
-    // event must sweep it — including the two pre-exit ones. Returning
-    // `KeepEngaged` for those unconditionally left the host blocked with
-    // nothing owning the filters, which is what this row set exists to catch.
-    for event in [
-        SessionEvent::CutoverRestart,
-        SessionEvent::ProcessExiting,
-        SessionEvent::GaveUp,
-        SessionEvent::Blipped,
-    ] {
-        assert_eq!(
-            teardown_cover_disposition(event, Intent::Off, CoverPresence::Live, &connected),
-            CoverDisposition::ReleaseNow,
-            "{event:?} with the kill switch off must sweep a stranded cover, not keep it engaged"
+            "intent={intent:?} target={target:?}"
         );
     }
 }
@@ -969,6 +938,7 @@ fn cover_presence_is_never_compared_against_a_variant() {
         "crates/tun-engine/src/routing.rs",
         "crates/common/src/protocol.rs",
         "crates/tun-engine/src/routing/failclosed/macos.rs",
+        "crates/tun-engine/src/routing/failclosed/standing_evidence.rs",
         "crates/tun-engine/src/routing/failclosed/windows.rs",
     ];
     let mut offenders: Vec<String> = Vec::new();
@@ -1066,7 +1036,7 @@ fn the_decision_predicate_catches_every_pattern_matching_form() {
     // Construction and naming must NOT trip it, or every call site becomes an
     // offender and the guard gets whitelisted into uselessness.
     for line in [
-        "    self.stop_with(SessionEvent::UserStopped).await",
+        "    self.stop_with(SessionEvent::Blipped).await?;",
         "    Some(SessionEvent::GaveUp)",
         "        crate::target::SessionEvent::CutoverRestart",
     ] {

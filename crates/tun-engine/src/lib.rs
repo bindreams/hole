@@ -89,8 +89,8 @@ mod variant_scan_test_support;
 
 pub use device::{Assigned, Device, DeviceConfig, MutDeviceConfig, TunIdentity};
 pub use engine::{
-    Correlation, DnsInterceptor, Engine, EngineConfig, IcmpAnswer, IcmpQuery, IcmpRoute, MutEngineConfig, QueryKind,
-    Refusal, RemoteError, Router, TcpFlow, TcpMeta, UdpFlow, UdpMeta, UdpSender,
+    ClientEnd, ClientSide, Correlation, DnsInterceptor, Engine, EngineConfig, IcmpAnswer, IcmpQuery, IcmpRoute,
+    MutEngineConfig, QueryKind, Refusal, RemoteError, Router, TcpFlow, TcpMeta, UdpFlow, UdpMeta, UdpSender,
 };
 pub use error::{DeviceError, EngineError, RouteCommandError, RoutingError};
 pub use gateway::{get_default_gateway_info, GatewayInfo};

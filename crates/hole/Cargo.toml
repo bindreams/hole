@@ -42,7 +42,6 @@ hole-common = { path = "../common" }
 tombstone = { path = "../tombstone" }
 hole-bridge = { path = "../bridge" }
 file-lock = { path = "../file-lock" }
-socket2 = "0.6"
 stepstool = { path = "../stepstool" }
 tauri = { version = "2", features = ["tray-icon", "devtools"] }
 tauri-plugin-autostart = "2"

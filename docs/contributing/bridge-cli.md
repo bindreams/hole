@@ -23,7 +23,11 @@ Options of `bridge run`:
 
 - `--socket-path`, `--log-dir`, `--state-dir` override the default locations. The folder of a `--socket-path` gets the
   same link walk as the default folder, and nothing more: Hole does not require the bridge to own it, and whoever passes
-  it vouches for it. The safety work is on the default path of a production install.
+  it vouches for it. The safety work is on the default path of a production install. Do not point `--state-dir` at the
+  service's own directory (`/var/db/hole/state` on macOS). While your bridge runs there, `hole bridge uninstall` removes
+  the service but cannot lift the kill switch's block and fails: end your bridge and uninstall again. After a reinstall
+  the new service does not answer until your bridge has ended.
+  On macOS a bridge run this way refuses an update: an update needs the installed service.
 - `--plugin-dir DIR` runs the plugins found in `DIR` instead of the ones beside the executable. The bridge reads the
   folder and never writes it. It cannot be combined with `--service`. On macOS the folder must carry a current
   `layout.json` stamp, which says it is a Hole plugin folder but not who can write it, so name only a folder that only
@@ -53,8 +57,7 @@ service. On Windows the bridge starts it, detached, as LocalSystem, because a se
 SCM.
 
 `hole bridge release-covers` is hidden. The MSI's uninstall runs it: it releases every fail-closed cover and records the
-kill switch as off. It is wider than `unlock`, since it also clears a transient cover that no later bridge start is left
-to sweep, and like `unlock` it refuses while a bridge is alive. `hole bridge uninstall --keep-covers` is hidden for the
+kill switch as off. Like `unlock` it refuses while a bridge is alive, and it also looks for a bridge started by hand. `hole bridge uninstall --keep-covers` is hidden for the
 MSI's major-upgrade path: it removes the service but leaves every cover engaged. `hole bridge unlock` is the command for
 recovery.
 ```
@@ -70,6 +73,11 @@ the installed bridge from a shell without the GUI.
 | `hole proxy start --config-file PATH`       | Starts the proxy with the server in the file.              |
 | `hole proxy stop`                           | Stops the proxy.                                           |
 | `hole proxy test-server --config-file PATH` | Runs one connectivity test against the server in the file. |
+
+Ctrl+C on `hole proxy start` ends only the command. The bridge goes on with the start, and `hole proxy stop` ends it.
+
+When `hole proxy stop` ends the proxy and cannot undo everything, it prints what is left (routes, a block, or a target that
+was not saved) and exits with code 1.
 
 Options of `proxy start`:
 

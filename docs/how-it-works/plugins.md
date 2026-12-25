@@ -71,7 +71,8 @@ tls;host=example.com;path=/ws
 
 ex-ray connects to the address Hole looked up, not to a name. With TLS on, `host` is the server name it announces in the
 TLS handshake and the `Host` header of the WebSocket request, which is what makes the connection look like ordinary HTTPS
-to that site.
+to that site. Hole gives the plugin both the server's address and the local one itself, so Connect and Test refuse a
+server whose options set `remoteAddr`, `remotePort`, `localAddr` or `localPort`, with either plugin.
 
 ## galoshes
 

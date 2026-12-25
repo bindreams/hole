@@ -2,11 +2,12 @@
 
 use bytes::Bytes;
 use hole_common::protocol::{
-    BridgeRequest, BridgeResponse, DiagnosticsResponse, ErrorResponse, LockdownRequest, MetricsResponse,
-    StatusResponse, TestServerRequest, TestServerResponse, UpdateApplyRequest, ROUTE_CANCEL, ROUTE_DIAGNOSTICS,
-    ROUTE_LOCKDOWN, ROUTE_METRICS, ROUTE_REFRESH_ACCESS, ROUTE_RELOAD, ROUTE_START, ROUTE_STATUS, ROUTE_STOP,
-    ROUTE_TEST_SERVER, ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY,
+    BridgeRequest, BridgeResponse, DiagnosticsResponse, ErrorResponse, LockdownRequest, MetricsResponse, StartError,
+    StatusResponse, StopError, TestServerRequest, TestServerResponse, UpdateApplyRequest, ROUTE_CANCEL,
+    ROUTE_DIAGNOSTICS, ROUTE_LOCKDOWN, ROUTE_METRICS, ROUTE_REFRESH_ACCESS, ROUTE_RELOAD, ROUTE_SETTINGS, ROUTE_START,
+    ROUTE_STATUS, ROUTE_STOP, ROUTE_TEST_SERVER, ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY,
 };
+use hole_common::settings::SettingsView;
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
@@ -59,6 +60,9 @@ pub enum ClientError {
     /// The bridge rejected a start because another is already in flight (409).
     #[error("a start is already in progress")]
     ConcurrentStart,
+    /// The bridge refused a change to the settings (400), and stored nothing.
+    #[error("the settings change was refused: {message}")]
+    ChangeRejected { message: String },
 }
 
 impl ClientError {
@@ -77,6 +81,7 @@ impl ClientError {
             Self::PayloadVerificationFailed { .. } => true,
             Self::InvalidUpdateDestination { .. } => true,
             Self::ConcurrentStart => true,
+            Self::ChangeRejected { .. } => true,
         }
     }
 }
@@ -176,7 +181,9 @@ impl BridgeClient {
                         ipv6_bypass_available: status.ipv6_bypass_available,
                         lockdown_enabled: status.lockdown_enabled,
                         cover_presence: status.cover_presence,
+                        release_unconfirmed: status.release_unconfirmed,
                         blocked_until_connected: status.blocked_until_connected,
+                        settings_revision: status.settings_revision,
                     })
                 } else {
                     parse_generic_error(resp).await
@@ -198,7 +205,8 @@ impl BridgeClient {
                 } else if resp.status() == http::StatusCode::CONFLICT {
                     Err(ClientError::ConcurrentStart)
                 } else if resp.status().is_server_error() {
-                    Ok(BridgeResponse::StartFailed(parse_start_error(resp).await))
+                    let failed = |message| StartError::Failed { message };
+                    Ok(BridgeResponse::StartFailed(parse_typed_error(resp, failed).await))
                 } else {
                     Err(ClientError::UnusableReply(ReplyError::UnexpectedStatus(resp.status())))
                 }
@@ -207,8 +215,11 @@ impl BridgeClient {
                 let resp = self.http_post(ROUTE_STOP, Vec::new(), &[]).await?;
                 if resp.status().is_success() {
                     Ok(BridgeResponse::Ack)
+                } else if resp.status().is_server_error() {
+                    let failed = |message| StopError::Failed { message };
+                    Ok(BridgeResponse::StopFailed(parse_typed_error(resp, failed).await))
                 } else {
-                    parse_generic_error(resp).await
+                    Err(ClientError::UnusableReply(ReplyError::UnexpectedStatus(resp.status())))
                 }
             }
             BridgeRequest::Cancel { attempt_id } => {
@@ -282,6 +293,27 @@ impl BridgeClient {
                 let resp = self.http_post(ROUTE_LOCKDOWN, body, &[]).await?;
                 if resp.status().is_success() {
                     Ok(BridgeResponse::Ack)
+                } else {
+                    parse_generic_error(resp).await
+                }
+            }
+            BridgeRequest::GetSettings => {
+                let resp = self.http_get(ROUTE_SETTINGS).await?;
+                if resp.status().is_success() {
+                    parse_settings(resp).await
+                } else {
+                    parse_generic_error(resp).await
+                }
+            }
+            BridgeRequest::ChangeSettings(change) => {
+                let body = serde_json::to_vec(&change).map_err(encode_failed)?;
+                let resp = self.http_post(ROUTE_SETTINGS, body, &[]).await?;
+                if resp.status().is_success() {
+                    parse_settings(resp).await
+                } else if resp.status() == http::StatusCode::BAD_REQUEST {
+                    Err(ClientError::ChangeRejected {
+                        message: error_message(resp).await,
+                    })
                 } else {
                     parse_generic_error(resp).await
                 }
@@ -436,9 +468,13 @@ fn undecodable(e: serde_json::Error) -> ClientError {
     ClientError::UnusableReply(ReplyError::Undecodable(e))
 }
 
-/// Read the response body, enforcing a size limit.
+/// Read the response body, up to [`MAX_RESPONSE_SIZE`].
 async fn read_body(resp: http::Response<hyper::body::Incoming>) -> Result<Bytes, ClientError> {
-    let limited = http_body_util::Limited::new(resp.into_body(), MAX_RESPONSE_SIZE);
+    read_body_up_to(resp, MAX_RESPONSE_SIZE).await
+}
+
+async fn read_body_up_to(resp: http::Response<hyper::body::Incoming>, limit: usize) -> Result<Bytes, ClientError> {
+    let limited = http_body_util::Limited::new(resp.into_body(), limit);
     limited
         .collect()
         .await
@@ -450,6 +486,13 @@ async fn read_body(resp: http::Response<hyper::body::Incoming>) -> Result<Bytes,
                 Err(other) => unreachable!("`Limited` over `Incoming` raises only these two errors: {other}"),
             },
         })
+}
+
+/// The settings in the 200 of either settings request. No size limit: the settings have none.
+async fn parse_settings(resp: http::Response<hyper::body::Incoming>) -> Result<BridgeResponse, ClientError> {
+    let body = read_body_up_to(resp, usize::MAX).await?;
+    let view: SettingsView = serde_json::from_slice(&body).map_err(undecodable)?;
+    Ok(BridgeResponse::Settings(view))
 }
 
 /// Map a non-success response on the **update-apply** route to a typed error. Its
@@ -495,27 +538,21 @@ async fn parse_generic_error(resp: http::Response<hyper::body::Incoming>) -> Res
     }
 }
 
-/// Read the Start-500 typed `StartError`, with distinct warn-logged fallbacks for a
-/// read failure vs an unparseable body (an unparseable body is a same-build contract
-/// breach — logged, never panics).
-async fn parse_start_error(resp: http::Response<hyper::body::Incoming>) -> hole_common::protocol::StartError {
-    use hole_common::protocol::StartError;
+/// Read the typed error of a 500, with distinct warn-logged fallbacks, made by `failed`, for a read failure vs an
+/// unparseable body (an unparseable body is a same-build contract breach — logged, never panics).
+async fn parse_typed_error<E: serde::de::DeserializeOwned>(
+    resp: http::Response<hyper::body::Incoming>,
+    failed: impl FnOnce(String) -> E,
+) -> E {
     match read_body(resp).await {
-        Ok(body) => match serde_json::from_slice::<StartError>(&body) {
-            Ok(e) => e,
-            Err(e) => {
-                let preview = String::from_utf8_lossy(&body[..body.len().min(256)]).into_owned();
-                warn!(error = &e as &dyn std::error::Error, body = %preview, "unparseable StartError body (same-build contract breach)");
-                StartError::Failed {
-                    message: "unknown error".to_string(),
-                }
-            }
-        },
+        Ok(body) => serde_json::from_slice(&body).unwrap_or_else(|e| {
+            let preview = String::from_utf8_lossy(&body[..body.len().min(256)]).into_owned();
+            warn!(error = &e as &dyn std::error::Error, body = %preview, "unparseable typed error body (same-build contract breach)");
+            failed("unknown error".to_string())
+        }),
         Err(e) => {
-            warn!(error = &e as &dyn std::error::Error, "failed to read start-error body");
-            StartError::Failed {
-                message: "failed to read error response".to_string(),
-            }
+            warn!(error = &e as &dyn std::error::Error, "failed to read a typed error body");
+            failed("failed to read error response".to_string())
         }
     }
 }

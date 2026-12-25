@@ -275,8 +275,7 @@ class MacMachine:
     def far_side_address(self) -> str:
         """The default interface's own IPv4 address.
 
-        For an address of its own the system delivers locally whatever the host route for it says, and the product
-        installs and removes that route all the same.
+        The system keeps a route of its own for it, so the product adds none.
         """
         return self.default_interface_address()
 

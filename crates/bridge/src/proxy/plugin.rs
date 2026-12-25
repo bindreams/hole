@@ -17,6 +17,10 @@ use super::config::BundledPlugin;
 use super::ProxyError;
 use hole_common::plugin::PluginDescriptor;
 
+mod admission;
+pub(crate) use admission::admit_plugin;
+pub use admission::AdmittedPlugin;
+
 const READINESS_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A running plugin chain managed by Garter.
@@ -205,8 +209,7 @@ fn runtime_dir_env(plugin: &BundledPlugin) -> Option<(&'static str, String)> {
 /// probe-drop-to-subprocess-bind TOCTOU is open, bindreams/hole#304.
 #[allow(clippy::too_many_arguments)] // bundling into a struct adds more noise than the warning; matches spawn_plugin_runner_at below.
 pub async fn start_plugin_chain(
-    plugin: &BundledPlugin,
-    plugin_opts: Option<&str>,
+    admitted: &AdmittedPlugin<'_>,
     server_host: &str,
     server_port: u16,
     state_dir: Option<&Path>,
@@ -216,7 +219,8 @@ pub async fn start_plugin_chain(
     ech_doh: Option<&crate::dns::ech::EchDoh>,
 ) -> Result<PluginChain, ProxyError> {
     // Inject Hole-owned SIP003 directives — see `inject_plugin_directives`.
-    let merged_opts = inject_plugin_directives(plugin.descriptor(), plugin_opts, ech_doh)?;
+    let merged_opts = inject_plugin_directives(admitted, ech_doh);
+    let plugin = admitted.plugin();
     // Size the handoff port by the descriptor, so `v2ray-plugin` (→ `ex-ray`)
     // gets a TCP-only port while galoshes gets a UDP-capable one.
     let protocols = plugin.descriptor().alloc_protocols;
@@ -573,7 +577,7 @@ fn hole_ech_doh_outranks(ech_doh: &crate::dns::ech::EchDoh, config_value: &str) 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum EffectiveEchDoh {
     /// Nothing will be fetched: a plugin that does not take Hole's directives,
-    /// an options string ex-ray cannot parse, no `ech-doh` from any source, or
+    /// no `ech-doh` from any source, or
     /// any `ech-doh` rendered inert by `ech=never` or by no TLS-enabled domain
     /// SNI. A configuration ex-ray rejects outright (`ex_ray_fatal_config_error`)
     /// is `None` too, though there the plugin exits before dialing anything and
@@ -596,39 +600,32 @@ pub(crate) enum EffectiveEchDoh {
 
 /// Whether ex-ray will actually receive HOLE'S `ech_doh` as the winning
 /// `ech-doh=` value once `inject_plugin_directives` runs on this exact
-/// `(plugin, opts)` pair. Test-only: production code (`ProxyManager`)
+/// admitted plugin. Test-only: production code (`ProxyManager`)
 /// reads the full [`EffectiveEchDoh`] off [`effective_ech_doh`] directly, so
 /// it can ALSO warn about the `Operators` case — this bool-only view is a
 /// convenience for tests that only care about the `Holes` outcome.
 #[cfg(test)]
 pub(crate) fn ech_doh_will_reach_ex_ray(
-    plugin: &PluginDescriptor,
-    opts: Option<&str>,
+    admitted: &AdmittedPlugin<'_>,
     ech_doh: Option<&crate::dns::ech::EchDoh>,
 ) -> bool {
-    matches!(effective_ech_doh(plugin, opts, ech_doh), EffectiveEchDoh::Holes)
+    matches!(effective_ech_doh(admitted, ech_doh), EffectiveEchDoh::Holes)
 }
 
 /// Which `ech-doh` value ex-ray will actually dial for this exact
-/// `(plugin, opts, ech_doh)` triple: a PURE query, no logging. It shares
+/// `(admitted, ech_doh)` pair: a PURE query, no logging. It shares
 /// [`classify_ech_doh`] with `inject_plugin_directives`, so the permit
 /// derivation and the plugin spawn read the same parse and the same outrank
 /// decision, but it does not re-trigger `inject_plugin_directives`'s
-/// `tracing::warn!` calls. A malformed `opts` string reads as
-/// `None` too: the same input makes `inject_plugin_directives` return `Err`,
-/// so the plugin chain never starts.
+/// `tracing::warn!` calls.
 pub(crate) fn effective_ech_doh(
-    plugin: &PluginDescriptor,
-    opts: Option<&str>,
+    admitted: &AdmittedPlugin<'_>,
     ech_doh: Option<&crate::dns::ech::EchDoh>,
 ) -> EffectiveEchDoh {
-    if !plugin.takes_hole_directives {
+    if !admitted.plugin().descriptor().takes_hole_directives {
         return EffectiveEchDoh::None;
     }
-    let Ok(segments) = garter::split_plugin_options(opts.unwrap_or_default()) else {
-        return EffectiveEchDoh::None;
-    };
-    classify_ech_doh(&segments, ech_doh).0
+    classify_ech_doh(admitted.segments(), ech_doh).0
 }
 
 /// The `ech-doh` Hole would tell `plugin`, derived from `dns` and the `pin` the
@@ -670,6 +667,8 @@ const EX_RAY_DEFAULT_HOST: &str = "cloudfront.com";
 /// (options.go, main.go), `registerTCPKeepAlive` and `generateConfig` (config.go), `core.New` and main.go's startup
 /// ECH lookup, checking in ex-ray's own order. Returns the first rejecting key; among segments sharing a key the first
 /// wins, as `Args.Get` does.
+///
+/// `segments` set no end of the handoff ([`AdmittedPlugin`]), so ex-ray's addresses and ports are the ones Hole hands it.
 ///
 /// Not modelled (reasons: the ECH-config reachability gate in docs/contributing/architecture/kill-switch.md):
 /// - `loglevel`: `inject_plugin_directives` always replaces it.
@@ -752,48 +751,6 @@ fn ex_ray_fatal_config_error(
     {
         return Some("tcp-keepalive");
     }
-    // main.go's cross-assign: under `*server` the `localX` and `remoteX` KEYS swap flags, so which key reaches
-    // listenAddr (the listener) and which reaches generateConfig (the upstream) swaps too. The checks run in
-    // ex-ray's order: listenAddr (port, then address), then generateConfig (port, then address), so the key
-    // returned is the one ex-ray fails on first.
-    let (listen_port_key, listen_addr_key, upstream_port_key, upstream_addr_key) = if server_present {
-        ("remotePort", "remoteAddr", "localPort", "localAddr")
-    } else {
-        ("localPort", "localAddr", "remotePort", "remoteAddr")
-    };
-    // config.go listenAddr: `net.PortFromString`, nonzero.
-    if segments
-        .iter()
-        .find(|s| s.key == listen_port_key)
-        .is_some_and(|s| !matches!(ex_ray_parses_as_uint32(ex_ray_flag_value(s)), Some(p) if p != 0 && p <= 65535))
-    {
-        return Some(listen_port_key);
-    }
-    // config.go listenAddr: one IP literal.
-    if segments
-        .iter()
-        .find(|s| s.key == listen_addr_key)
-        .is_some_and(|s| ex_ray_local_addr_is_invalid(ex_ray_flag_value(s)))
-    {
-        return Some(listen_addr_key);
-    }
-
-    // generateConfig: the upstream port, same rule as the listen port.
-    if segments
-        .iter()
-        .find(|s| s.key == upstream_port_key)
-        .is_some_and(|s| !matches!(ex_ray_parses_as_uint32(ex_ray_flag_value(s)), Some(p) if p != 0 && p <= 65535))
-    {
-        return Some(upstream_port_key);
-    }
-    // generateConfig: the upstream address must not normalize to an empty domain or an unspecified IP.
-    if segments
-        .iter()
-        .find(|s| s.key == upstream_addr_key)
-        .is_some_and(|s| ex_ray_remote_addr_is_invalid(ex_ray_flag_value(s)))
-    {
-        return Some(upstream_addr_key);
-    }
     // generateConfig: `mux`, `fwmark` range check (uint32Opt).
     for key in ["mux", "fwmark"] {
         if segments.iter().find(|s| s.key == key).is_some_and(|s| {
@@ -855,7 +812,7 @@ fn ex_ray_fatal_config_error(
     if ech == Some("always")
         && tls_enabled
         && !server_present
-        && !v2ray_core_parses_as_a_domain(ex_ray_lookup_name(segments))
+        && !v2ray_core_parses_as_a_domain(ex_ray_server_name(segments))
     {
         return Some("host");
     }
@@ -864,26 +821,14 @@ fn ex_ray_fatal_config_error(
 
 /// The TLS server name ex-ray's client resolves (`parseServerName`): `host`, else [`EX_RAY_DEFAULT_HOST`], with a
 /// leading [`V2RAY_CORE_EXP_8357_PREFIX`] stripped. An unstripped name can read as a domain (e.g.
-/// "experiment:8357203.0.113.5") while the stripped one ex-ray uses is an IP.
+/// "experiment:8357203.0.113.5") while the stripped one ex-ray uses is an IP. An empty result makes a client's ECH
+/// lookup use the destination, Hole's IP literal.
 fn ex_ray_server_name<'a>(segments: &'a [garter::OptionSegment<'_>]) -> &'a str {
     let host = segments
         .iter()
         .find(|s| s.key == "host")
         .map_or(EX_RAY_DEFAULT_HOST, ex_ray_flag_value);
     host.strip_prefix(V2RAY_CORE_EXP_8357_PREFIX).unwrap_or(host)
-}
-
-/// The name a client's ECH lookup is made for: [`ex_ray_server_name`], else `remoteAddr`. An absent `remoteAddr`
-/// counts as `""` because Hole's own `SS_REMOTE_HOST` is always an IP literal.
-fn ex_ray_lookup_name<'a>(segments: &'a [garter::OptionSegment<'_>]) -> &'a str {
-    let name = ex_ray_server_name(segments);
-    if !name.is_empty() {
-        return name;
-    }
-    segments
-        .iter()
-        .find(|s| s.key == "remoteAddr")
-        .map_or("", ex_ray_flag_value)
 }
 
 /// The `ech-doh` value ex-ray will actually receive, reduced to just
@@ -910,21 +855,6 @@ fn resolved_ech_doh_is_empty(
     } else {
         config_ech_doh.map(ex_ray_flag_value).is_none_or(str::is_empty)
     }
-}
-
-/// Whether ex-ray's own port parser (`net.PortFromString`/`strconv.ParseUint`
-/// for `localPort`/`remotePort`, base 10, 32-bit) would accept `v` — NOT the
-/// same set Rust's `u32::from_str` accepts: Go's `ParseUint` rejects a
-/// leading `+` (`"+8080"` is `invalid syntax`), while Rust's parser allows
-/// one (`"+8080".parse::<u32>()` is `Ok(8080)`); verified against both
-/// toolchains directly, not assumed. `v.parse()` alone would therefore
-/// UNDER-report `ex_ray_fatal_config_error`'s port checks on a signed value
-/// ex-ray itself rejects.
-fn ex_ray_parses_as_uint32(v: &str) -> Option<u32> {
-    if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
-        return None;
-    }
-    v.parse::<u32>().ok()
 }
 
 /// Whether ex-ray will even ATTEMPT an ECH-config fetch for this segment
@@ -958,8 +888,8 @@ fn ex_ray_parses_as_uint32(v: &str) -> Option<u32> {
 ///   dialer always passes one) BEFORE the `parseServerName` assignment,
 ///   and `WithDestination` only ever fills an ALREADY-`""` `ServerName`
 ///   from the dial destination — so the empty-after-strip case reaches
-///   `ApplyECH` with `remoteAddr` as its SNI, same first-wins rule as every
-///   other key here (third_party/v2ray-core/transport/internet/tls/config.go
+///   `ApplyECH` with the destination as its SNI, which is Hole's own IP
+///   literal (third_party/v2ray-core/transport/internet/tls/config.go
 ///   and `ech.go`; `websocket/dialer.go` passes the option).
 ///
 /// Every flag read here goes through [`ex_ray_flag_value`] rather than
@@ -975,7 +905,7 @@ fn ech_fetch_is_reachable(segments: &[garter::OptionSegment<'_>], ech_doh: Optio
     }
     let mode = segments.iter().find(|s| s.key == "mode").map(ex_ray_flag_value);
     let tls_enabled = segments.iter().any(|s| s.key == "tls") || mode == Some("quic");
-    tls_enabled && v2ray_core_parses_as_a_domain(ex_ray_lookup_name(segments))
+    tls_enabled && v2ray_core_parses_as_a_domain(ex_ray_server_name(segments))
 }
 
 /// v2ray-core's `Config.parseServerName` strips this literal prefix from the
@@ -1022,38 +952,6 @@ fn v2ray_core_normalize(value: &str) -> &str {
 fn v2ray_core_parses_as_a_domain(value: &str) -> bool {
     let normalized = v2ray_core_normalize(value);
     !normalized.is_empty() && normalized.parse::<std::net::IpAddr>().is_err()
-}
-
-/// Whether `value` parses as a v2ray-core IP-family address once normalized
-/// as [`v2ray_core_normalize`] — used by [`ex_ray_fatal_config_error`] for
-/// `localAddr`'s `listenAddr` check, which requires an IP literal.
-fn v2ray_core_parses_as_an_ip(value: &str) -> bool {
-    v2ray_core_normalize(value).parse::<std::net::IpAddr>().is_ok()
-}
-
-/// Whether ex-ray's `listenAddr` (config.go, called from main() before the
-/// bind) would reject `value` for `localAddr`: not exactly one
-/// (`|`-free) address, or not an IP literal once normalized.
-fn ex_ray_local_addr_is_invalid(value: &str) -> bool {
-    value.contains('|') || !v2ray_core_parses_as_an_ip(value)
-}
-
-/// Whether ex-ray's `generateConfig` (config.go) would reject `value` for
-/// `remoteAddr`: an empty domain (normalizes to `""`, `ParseAddress`'s own
-/// domain fallback), or the unspecified IP (`0.0.0.0`/`::`) — freedom's
-/// destination override would otherwise dial nowhere honestly.
-///
-/// `IpAddr::to_canonical()` folds an IPv4-mapped IPv6 literal
-/// (`::ffff:0.0.0.0`) to plain IPv4 BEFORE the unspecified test, mirroring
-/// v2ray-core's own `IPAddress()` constructor (third_party/v2ray-core/common/net/address.go,
-/// which folds when `bytes[:10]==0 && [10]==[11]==0xff`). Without the fold,
-/// `Ipv6Addr::is_unspecified()` (`octets() == [0; 16]`) misses it.
-fn ex_ray_remote_addr_is_invalid(value: &str) -> bool {
-    let normalized = v2ray_core_normalize(value);
-    match normalized.parse::<std::net::IpAddr>() {
-        Ok(ip) => ip.to_canonical().is_unspecified(),
-        Err(_) => normalized.is_empty(),
-    }
 }
 
 /// Whether ex-ray's `parseURLOption(opts, "ech-doh", ...)` (options.go)
@@ -1150,7 +1048,7 @@ fn classify_ech_doh(
 /// deliberate fail-closed posture.
 ///
 /// Only a plugin whose descriptor sets `takes_hole_directives` receives these;
-/// any other gets its options validated and passed through untouched.
+/// any other gets its options passed through untouched.
 /// `v2ray-plugin` resolves to the first-party `ex-ray` binary, a config may
 /// also name `ex-ray` directly, and `galoshes` ignores the keys itself but
 /// forwards the whole options string to its inner ex-ray.
@@ -1160,23 +1058,17 @@ fn classify_ech_doh(
 /// [`effective_ech_doh`] deliberately does NOT call this, to avoid
 /// double-emitting them (see that function's doc).
 fn inject_plugin_directives(
-    plugin: &PluginDescriptor,
-    opts: Option<&str>,
+    admitted: &AdmittedPlugin<'_>,
     ech_doh: Option<&crate::dns::ech::EchDoh>,
-) -> Result<Option<String>, ProxyError> {
-    let plugin_name = plugin.name;
-    let opts_str = opts.unwrap_or_default();
-    // Refuse rather than forward — see `ProxyError::MalformedPluginOptions`.
-    // Position only in the message; a segment can carry a secret.
-    let segments = garter::split_plugin_options(opts_str)
-        .map_err(|e| ProxyError::MalformedPluginOptions(format!("{plugin_name}: {e}")))?;
-    // Validated above either way: a malformed string must not reach the spawner
-    // just because the plugin takes no directives.
-    if !plugin.takes_hole_directives {
-        return Ok(opts.map(str::to_string));
+) -> Option<String> {
+    let descriptor = admitted.plugin().descriptor();
+    if !descriptor.takes_hole_directives {
+        return admitted.opts().map(str::to_string);
     }
+    let plugin_name = descriptor.name;
+    let segments = admitted.segments();
 
-    let (_effective, displaces) = classify_ech_doh(&segments, ech_doh);
+    let (_effective, displaces) = classify_ech_doh(segments, ech_doh);
     let config_ech_doh = segments.iter().find(|s| s.key == "ech-doh");
     // Strip only what we are about to set, so an override never becomes
     // a deletion. Keys compare as the PLUGIN decodes them.
@@ -1198,7 +1090,7 @@ fn inject_plugin_directives(
     // whether any `ech-doh` is even configured — checked first, and
     // reported as its own condition: unlike every arm below, this is not
     // "ECH is off", it's "the connection attempt fails outright".
-    if let Some(key) = ex_ray_fatal_config_error(&segments, ech_doh) {
+    if let Some(key) = ex_ray_fatal_config_error(segments, ech_doh) {
         tracing::warn!(
             plugin = %plugin_name,
             invalid_key = key,
@@ -1207,7 +1099,7 @@ fn inject_plugin_directives(
         );
     } else {
         // Shared with `classify_ech_doh`.
-        let reachable = ech_fetch_is_reachable(&segments, ech_doh);
+        let reachable = ech_fetch_is_reachable(segments, ech_doh);
         // ex-ray arms `Ech_DOHserver` only for a non-empty value.
         let config_ech_doh_value = config_ech_doh.filter(|s| !ex_ray_flag_value(s).is_empty());
         match (ech_doh, config_ech_doh_value) {
@@ -1246,24 +1138,25 @@ fn inject_plugin_directives(
 
     let directive = ech_doh.map(|e| format!("ech-doh={}", e.url));
 
-    Ok(Some(garter::join_plugin_options(
+    Some(garter::join_plugin_options(
         segments
             .iter()
             .filter(|s| !owned.contains(&s.key.as_str()))
             .map(|s| s.raw)
             .chain(["loglevel=debug"])
             .chain(directive.as_deref()),
-    )))
+    ))
 }
 
 #[cfg(test)]
 mod inject_tests {
     use super::*;
     use crate::dns::ech::{EchDoh, PinSource};
+    use crate::proxy::HandoffKey;
 
     /// The merged options, or panic — for inputs that are not testing rejection.
     fn merged(plugin: &str, opts: Option<&str>, ech_doh: Option<&EchDoh>) -> Option<String> {
-        inject_plugin_directives(bundled(plugin), opts, ech_doh).expect("well-formed options")
+        inject(bundled(plugin), opts, ech_doh)
     }
 
     /// The descriptor of the bundled plugin `name`.
@@ -1278,7 +1171,40 @@ mod inject_tests {
         user_visible: false,
         alloc_protocols: util::port_alloc::Protocols::TCP,
         takes_hole_directives: false,
+        half_close: hole_common::plugin::HalfClose::Lost,
     };
+
+    /// The plugin `descriptor` describes. Nothing here spawns it, so its path names no file.
+    fn plugin_of(descriptor: &'static PluginDescriptor) -> BundledPlugin {
+        BundledPlugin::for_test_descriptor(descriptor, std::env::temp_dir().join(descriptor.binary_name))
+    }
+
+    fn admitted<'a>(descriptor: &'static PluginDescriptor, opts: Option<&'a str>) -> AdmittedPlugin<'a> {
+        AdmittedPlugin::new(plugin_of(descriptor), opts).expect("accepted options")
+    }
+
+    fn refusal(descriptor: &'static PluginDescriptor, opts: &str) -> ProxyError {
+        match AdmittedPlugin::new(plugin_of(descriptor), Some(opts)) {
+            Ok(_) => panic!("{} {opts:?}: expected a refusal", descriptor.name),
+            Err(e) => e,
+        }
+    }
+
+    fn inject(descriptor: &'static PluginDescriptor, opts: Option<&str>, ech_doh: Option<&EchDoh>) -> Option<String> {
+        inject_plugin_directives(&admitted(descriptor, opts), ech_doh)
+    }
+
+    fn effective(
+        descriptor: &'static PluginDescriptor,
+        opts: Option<&str>,
+        ech_doh: Option<&EchDoh>,
+    ) -> EffectiveEchDoh {
+        effective_ech_doh(&admitted(descriptor, opts), ech_doh)
+    }
+
+    fn reaches(descriptor: &'static PluginDescriptor, opts: Option<&str>, ech_doh: Option<&EchDoh>) -> bool {
+        ech_doh_will_reach_ex_ray(&admitted(descriptor, opts), ech_doh)
+    }
 
     /// The IP `url`'s authority names, per `EchDoh::resolver`'s contract
     /// (Hole always constructs `url` FROM this address, in production) — or
@@ -1328,7 +1254,7 @@ mod inject_tests {
         );
         {
             let _guard = garter::tracing_test::set_default_in_current_thread(subscriber);
-            let _ = inject_plugin_directives(bundled(plugin), opts, ech_doh);
+            let _ = inject(bundled(plugin), opts, ech_doh);
         }
         writer.snapshot_string()
     }
@@ -1419,20 +1345,16 @@ mod inject_tests {
     fn a_plugin_without_hole_directives_passes_its_options_through_unchanged() {
         let pinned = pinned("https://1.1.1.1/dns-query");
         assert_eq!(
-            inject_plugin_directives(&DIRECTIVE_LESS, Some("k=v;loglevel=warning"), Some(&pinned)).unwrap(),
+            inject(&DIRECTIVE_LESS, Some("k=v;loglevel=warning"), Some(&pinned)),
             Some("k=v;loglevel=warning".to_string())
         );
-        assert_eq!(
-            inject_plugin_directives(&DIRECTIVE_LESS, None, Some(&pinned)).unwrap(),
-            None
-        );
+        assert_eq!(inject(&DIRECTIVE_LESS, None, Some(&pinned)), None);
     }
 
     #[skuld::test]
     fn a_plugin_without_hole_directives_still_has_its_options_validated() {
-        let err = inject_plugin_directives(&DIRECTIVE_LESS, Some(r"server;path=/a\"), None)
-            .expect_err("a malformed string must not reach the plugin");
-        assert!(matches!(err, ProxyError::MalformedPluginOptions(_)), "got {err:?}");
+        let err = refusal(&DIRECTIVE_LESS, r"server;path=/a\");
+        assert!(matches!(err, ProxyError::MalformedPluginOptions { .. }), "got {err:?}");
     }
 
     #[skuld::test]
@@ -1623,15 +1545,14 @@ mod inject_tests {
     #[skuld::test]
     fn malformed_options_fail_the_start() {
         for opts in [r"path=/a\", "host=h;=v;mux=0", "a=1;;b=2"] {
-            let err = inject_plugin_directives(
-                bundled("ex-ray"),
-                Some(opts),
-                Some(&pinned("https://1.1.1.1/dns-query")),
-            )
-            .expect_err("malformed options must not reach the plugin");
+            let err = refusal(bundled("ex-ray"), opts);
             assert!(
-                matches!(err, ProxyError::MalformedPluginOptions(_)),
+                matches!(err, ProxyError::MalformedPluginOptions { .. }),
                 "expected MalformedPluginOptions for {opts:?}, got {err:?}"
+            );
+            assert!(
+                std::error::Error::source(&err).is_some_and(|s| s.is::<garter::MalformedOptions>()),
+                "the parser's error must stay the source for {opts:?}: {err:?}"
             );
             // The segment can carry a per-connection secret; only its position
             // and the fault class are reportable.
@@ -1641,6 +1562,139 @@ mod inject_tests {
                 "message leaks option contents: {msg}"
             );
         }
+    }
+
+    // Refused by presence, in every spelling ex-ray reads as the key.
+    #[skuld::test]
+    fn an_option_that_sets_an_end_of_the_handoff_is_refused() {
+        let cases = [
+            (
+                HandoffKey::RemoteAddr,
+                "remote",
+                "Addr",
+                "203.0.113.77",
+                "This server's plugin options contain \"remoteAddr\", which overrides the server's address. In the \
+                 config file you imported, remove it. If the address in \"remoteAddr\" is the one you want, put it in \
+                 the server's address field. Then remove the server from the list and import the file again.",
+            ),
+            (
+                HandoffKey::RemotePort,
+                "remote",
+                "Port",
+                "40123",
+                "This server's plugin options contain \"remotePort\", which overrides the server's port. In the \
+                 config file you imported, remove it. If the port in \"remotePort\" is the one you want, put it in the \
+                 server's port field. Then remove the server from the list and import the file again.",
+            ),
+            (
+                HandoffKey::LocalAddr,
+                "local",
+                "Addr",
+                "127.0.0.77",
+                "This server's plugin options contain \"localAddr\", which overrides the local address Hole chooses. \
+                 In the config file you imported, remove it. Then remove the server from the list and import the file \
+                 again.",
+            ),
+            (
+                HandoffKey::LocalPort,
+                "local",
+                "Port",
+                "40124",
+                "This server's plugin options contain \"localPort\", which overrides the local port Hole chooses. In \
+                 the config file you imported, remove it. Then remove the server from the list and import the file \
+                 again.",
+            ),
+        ];
+        for plugin in ["ex-ray", "galoshes"] {
+            for (key, head, tail, value, sentence) in cases {
+                for opts in [
+                    format!("{head}{tail}={value}"),
+                    format!("{head}{tail}"),
+                    format!(r"{head}\{tail}={value}"),
+                    format!("tls;host=cdn.example;{head}{tail}={value}"),
+                ] {
+                    let err = refusal(bundled(plugin), &opts);
+                    assert!(
+                        matches!(&err, ProxyError::PluginOptionSetsHandoff(keys) if keys == &[key]),
+                        "{plugin} {opts:?}: got {err:?}"
+                    );
+                    assert_eq!(err.to_string(), sentence, "{plugin} {opts:?}");
+                }
+            }
+        }
+    }
+
+    // Each key once, in one order, however the string spells them.
+    #[skuld::test]
+    fn a_refusal_names_every_option_that_sets_an_end_of_the_handoff() {
+        let cases = [
+            (
+                "remotePort=40123;remoteAddr=203.0.113.77",
+                "This server's plugin options contain \"remoteAddr\" and \"remotePort\", which override the server's \
+                 address and the server's port. In the config file you imported, remove them. If the address in \
+                 \"remoteAddr\" is the one you want, put it in the server's address field. If the port in \
+                 \"remotePort\" is the one you want, put it in the server's port field. Then remove the server from \
+                 the list and import the file again.",
+            ),
+            (
+                "localPort=40124;tls;localAddr=127.0.0.77",
+                "This server's plugin options contain \"localAddr\" and \"localPort\", which override the local \
+                 address Hole chooses and the local port Hole chooses. In the config file you imported, remove them. \
+                 Then remove the server from the list and import the file again.",
+            ),
+            (
+                "localPort=1;localAddr=127.0.0.77;remotePort=40123;remoteAddr=203.0.113.77;remoteAddr=203.0.113.78",
+                "This server's plugin options contain \"remoteAddr\", \"remotePort\", \"localAddr\" and \
+                 \"localPort\", which override the server's address, the server's port, the local address Hole \
+                 chooses and the local port Hole chooses. In the config file you imported, remove them. If the address \
+                 in \"remoteAddr\" is the one you want, put it in the server's address field. If the port in \
+                 \"remotePort\" is the one you want, put it in the server's port field. Then remove the server from \
+                 the list and import the file again.",
+            ),
+        ];
+        for (opts, sentence) in cases {
+            let err = refusal(bundled("ex-ray"), opts);
+            assert_eq!(err.to_string(), sentence, "{opts:?}");
+        }
+    }
+
+    // ex-ray's keys are exact: none of these sets an end of the handoff.
+    #[skuld::test]
+    fn an_option_that_only_resembles_a_handoff_key_is_accepted() {
+        for opts in [
+            "RemoteAddr=203.0.113.77",
+            "remoteaddr=203.0.113.77",
+            "remoteAddrs=203.0.113.77",
+            "xlocalPort=40124",
+            "path=/localPort",
+            "host=remotePort;path=localAddr",
+        ] {
+            assert_eq!(
+                merged("ex-ray", Some(opts), None),
+                Some(format!("{opts};loglevel=debug")),
+                "{opts:?}"
+            );
+        }
+    }
+
+    // Such a plugin is given its options as written, by no rule of ex-ray's.
+    #[skuld::test]
+    fn a_plugin_without_hole_directives_keeps_an_option_named_like_a_handoff_key() {
+        let opts = "remoteAddr=203.0.113.77;localPort=40124";
+        assert_eq!(inject(&DIRECTIVE_LESS, Some(opts), None).as_deref(), Some(opts));
+    }
+
+    // ex-ray takes these from `SS_*`.
+    #[skuld::test]
+    fn the_handoff_keys_are_the_ones_ex_ray_fills_from_ss_env() {
+        let args_source = include_str!("../../../ex-ray/args.go");
+        let filled: std::collections::BTreeSet<&str> = args_source
+            .split("opts.Add(\"")
+            .skip(1)
+            .filter_map(|rest| rest.split_once('"'))
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(filled, HandoffKey::ALL.iter().map(|k| k.name()).collect());
     }
 
     // A bare key must stay bare: ex-ray reads a bare key as "1" but `key=` as
@@ -1747,12 +1801,12 @@ mod inject_tests {
     fn a_fatal_config_reports_its_own_warning_and_still_starts() {
         let out = warnings_for(
             "ex-ray",
-            Some("tls;host=cdn.example;localPort=0"),
+            Some("tls;host=cdn.example;mux=-1"),
             Some(&pinned("https://9.9.9.9/dns-query")),
         );
         assert!(
-            out.contains("ex-ray will refuse to start") && out.contains("localPort"),
-            "expected the fatal-config warning naming `localPort`; got:\n{out}"
+            out.contains("ex-ray will refuse to start") && out.contains("(mux)"),
+            "expected the fatal-config warning naming `mux`; got:\n{out}"
         );
         assert!(
             !out.contains("ECH is off") && !out.contains("ex-ray will never attempt"),
@@ -1761,7 +1815,7 @@ mod inject_tests {
         assert!(
             merged(
                 "ex-ray",
-                Some("tls;host=cdn.example;localPort=0"),
+                Some("tls;host=cdn.example;mux=-1"),
                 Some(&pinned("https://9.9.9.9/dns-query"))
             )
             .is_some(),
@@ -1776,17 +1830,11 @@ mod inject_tests {
     // merely the first one this function happens to check.
     #[skuld::test]
     fn two_distinct_fatal_keys_report_ex_rays_earlier_one() {
-        let segments = garter::split_plugin_options("tls;host=cdn.example;localPort=0;tcp-keepalive=99999").unwrap();
+        let segments = garter::split_plugin_options("tls;host=cdn.example;mux=-1;tcp-keepalive=99999").unwrap();
         assert_eq!(
             ex_ray_fatal_config_error(&segments, None),
             Some("tcp-keepalive"),
-            "tcp-keepalive (registerTCPKeepAlive) runs before the localPort=0 check in ex-ray's own main()"
-        );
-        let segments = garter::split_plugin_options("tls;host=cdn.example;remotePort=bogus;mux=-1").unwrap();
-        assert_eq!(
-            ex_ray_fatal_config_error(&segments, None),
-            Some("remotePort"),
-            "remotePort is parsed inside generateConfig before mux/fwmark's uint32Opt calls"
+            "registerTCPKeepAlive runs before generateConfig's uint32Opt calls"
         );
         let segments = garter::split_plugin_options("tls;host=cdn.example;mode=grpc;ech=bogus").unwrap();
         assert_eq!(
@@ -1795,13 +1843,11 @@ mod inject_tests {
             "ech's enum check runs unconditionally in parseOptsIntoFlags, structurally before \
              generateConfig's mode switch even starts"
         );
-        let segments = garter::split_plugin_options("tls=99;host=cdn.example;localAddr=bad-addr").unwrap();
+        let segments = garter::split_plugin_options("tls=99;host=cdn.example;mode=grpc").unwrap();
         assert_eq!(
             ex_ray_fatal_config_error(&segments, None),
             Some("tls"),
-            "tls (parseOptsIntoFlags) runs before localAddr (main(), after parseOptsIntoFlags \
-             returns) — a key checked in generateConfig/main()'s own pre-generateConfig guards must \
-             never win over one checked earlier, inside parseOptsIntoFlags itself"
+            "tls is parsed in parseOptsIntoFlags, before generateConfig's mode switch"
         );
         // Under `server`, tcp-keepalive's range check moves from the early
         // registerTCPKeepAlive position all the way to generateConfig's own
@@ -1884,7 +1930,7 @@ mod inject_tests {
 
     #[skuld::test]
     fn ex_ray_with_no_ech_doh_from_any_source_is_not_applicable() {
-        assert_eq!(effective_ech_doh(bundled("ex-ray"), None, None), EffectiveEchDoh::None);
+        assert_eq!(effective(bundled("ex-ray"), None, None), EffectiveEchDoh::None);
     }
 
     // A plugin that does not take Hole's directives is never told Hole's
@@ -1894,11 +1940,8 @@ mod inject_tests {
     fn a_plugin_without_hole_directives_never_gets_a_fetch_permit() {
         let e = pinned("https://9.9.9.9/dns-query");
         let opts = Some("tls;host=cdn.example");
-        assert_eq!(
-            effective_ech_doh(&DIRECTIVE_LESS, opts, Some(&e)),
-            EffectiveEchDoh::None
-        );
-        assert!(!ech_doh_will_reach_ex_ray(&DIRECTIVE_LESS, opts, Some(&e)));
+        assert_eq!(effective(&DIRECTIVE_LESS, opts, Some(&e)), EffectiveEchDoh::None);
+        assert!(!reaches(&DIRECTIVE_LESS, opts, Some(&e)));
     }
 
     // The derivation itself is gated on the descriptor: a plugin that does not
@@ -1918,13 +1961,9 @@ mod inject_tests {
     #[skuld::test]
     fn ex_ray_with_no_operator_override_reaches_ex_ray_as_holes() {
         let e = pinned("https://9.9.9.9/dns-query");
-        assert!(ech_doh_will_reach_ex_ray(
-            bundled("ex-ray"),
-            Some("tls;host=cdn.example"),
-            Some(&e)
-        ));
+        assert!(reaches(bundled("ex-ray"), Some("tls;host=cdn.example"), Some(&e)));
         assert_eq!(
-            effective_ech_doh(bundled("ex-ray"), Some("tls;host=cdn.example"), Some(&e)),
+            effective(bundled("ex-ray"), Some("tls;host=cdn.example"), Some(&e)),
             EffectiveEchDoh::Holes
         );
     }
@@ -1934,13 +1973,13 @@ mod inject_tests {
     #[skuld::test]
     fn ex_ray_with_a_winning_operator_override_reaches_ex_ray_as_operators() {
         let e = unpinned("https://1.1.1.1/dns-query");
-        assert!(!ech_doh_will_reach_ex_ray(
+        assert!(!reaches(
             bundled("ex-ray"),
             Some("tls;host=cdn.example;ech-doh=https://8.8.8.8/dns-query"),
             Some(&e)
         ));
         assert_eq!(
-            effective_ech_doh(
+            effective(
                 bundled("ex-ray"),
                 Some("tls;host=cdn.example;ech-doh=https://8.8.8.8/dns-query"),
                 Some(&e)
@@ -1957,7 +1996,7 @@ mod inject_tests {
     #[skuld::test]
     fn empty_operator_ech_doh_never_reaches_ex_ray() {
         assert_eq!(
-            effective_ech_doh(bundled("ex-ray"), Some("tls;host=cdn.example;ech-doh="), None),
+            effective(bundled("ex-ray"), Some("tls;host=cdn.example;ech-doh="), None),
             EffectiveEchDoh::None
         );
     }
@@ -1969,7 +2008,7 @@ mod inject_tests {
     #[skuld::test]
     fn bare_operator_ech_doh_never_reaches_ex_ray() {
         assert_eq!(
-            effective_ech_doh(bundled("ex-ray"), Some("tls;host=cdn.example;ech-doh"), None),
+            effective(bundled("ex-ray"), Some("tls;host=cdn.example;ech-doh"), None),
             EffectiveEchDoh::None
         );
         let segments = garter::split_plugin_options("tls;host=cdn.example;ech-doh").unwrap();
@@ -1986,7 +2025,7 @@ mod inject_tests {
         let segments = garter::split_plugin_options("tls;host=cdn.example;ech-doh=not-a-url").unwrap();
         assert_eq!(ex_ray_fatal_config_error(&segments, Some(&e)), None);
         assert_eq!(
-            effective_ech_doh(
+            effective(
                 bundled("ex-ray"),
                 Some("tls;host=cdn.example;ech-doh=not-a-url"),
                 Some(&e)
@@ -2016,99 +2055,6 @@ mod inject_tests {
         assert_eq!(ex_ray_fatal_config_error(&segments, None), Some("ech"));
     }
 
-    // Go's `ParseUint` rejects a leading `+` that Rust's parser accepts —
-    // see `ex_ray_parses_as_uint32`'s doc.
-    #[skuld::test]
-    fn a_signed_local_port_never_reaches_ex_ray() {
-        let e = pinned("https://9.9.9.9/dns-query");
-        assert_eq!(
-            effective_ech_doh(
-                bundled("ex-ray"),
-                Some("tls;host=cdn.example;localPort=+8080"),
-                Some(&e)
-            ),
-            EffectiveEchDoh::None
-        );
-    }
-
-    #[skuld::test]
-    fn a_signed_remote_port_never_reaches_ex_ray() {
-        let e = pinned("https://9.9.9.9/dns-query");
-        assert_eq!(
-            effective_ech_doh(
-                bundled("ex-ray"),
-                Some("tls;host=cdn.example;remotePort=+1080"),
-                Some(&e)
-            ),
-            EffectiveEchDoh::None
-        );
-    }
-
-    // A value that overflows the parse itself (u32::MAX) is a distinct
-    // failure mode from the range check below and must independently be
-    // caught by `ex_ray_parses_as_uint32`.
-    #[skuld::test]
-    fn a_remote_port_above_u32_max_never_reaches_ex_ray() {
-        let e = pinned("https://9.9.9.9/dns-query");
-        assert_eq!(
-            effective_ech_doh(
-                bundled("ex-ray"),
-                Some("tls;host=cdn.example;remotePort=4294967296"),
-                Some(&e)
-            ),
-            EffectiveEchDoh::None
-        );
-    }
-
-    // As above, for `localPort`.
-    #[skuld::test]
-    fn a_local_port_above_u32_max_never_reaches_ex_ray() {
-        let e = pinned("https://9.9.9.9/dns-query");
-        assert_eq!(
-            effective_ech_doh(
-                bundled("ex-ray"),
-                Some("tls;host=cdn.example;localPort=4294967296"),
-                Some(&e)
-            ),
-            EffectiveEchDoh::None
-        );
-    }
-
-    // `remotePort` parses with the SAME `net.PortFromString` as `localPort`
-    // (config.go), so it shares localPort's tighter 65535 ceiling and its
-    // `0` rejection, not a bare `strconv.ParseUint(_, 10, 32)` with no
-    // upper bound beyond u32::MAX and no zero check.
-    #[skuld::test]
-    fn a_remote_port_shares_local_ports_ceiling_and_zero_rejection() {
-        let e = pinned("https://9.9.9.9/dns-query");
-        for opts in [
-            "tls;host=cdn.example;remotePort=65536", // within u32::MAX, above the 65535 ceiling
-            "tls;host=cdn.example;remotePort=0",
-            "tls;host=cdn.example;remotePort=",
-        ] {
-            assert_eq!(
-                effective_ech_doh(bundled("ex-ray"), Some(opts), Some(&e)),
-                EffectiveEchDoh::None,
-                "opts={opts:?}"
-            );
-        }
-    }
-
-    // Non-canonical-zero coverage: `"00"` is valid `strconv.ParseUint`
-    // syntax (parses to `0`), so it is caught by `listenAddr`'s `== 0`
-    // rejection, not by a parse failure — a check that only compared
-    // against the LITERAL string `"0"` would miss it.
-    #[skuld::test]
-    fn a_non_canonical_zero_local_port_never_reaches_ex_ray() {
-        let e = pinned("https://9.9.9.9/dns-query");
-        assert_eq!(
-            effective_ech_doh(bundled("ex-ray"), Some("tls;host=cdn.example;localPort=00"), Some(&e)),
-            EffectiveEchDoh::None
-        );
-        let segments = garter::split_plugin_options("tls;host=cdn.example;localPort=00").unwrap();
-        assert_eq!(ex_ray_fatal_config_error(&segments, None), Some("localPort"));
-    }
-
     // `tls`/`server`/`fastOpen`/`__android_vpn` (`parseBoolOption`) accept
     // ONLY a present `"1"` (or a bare key, which `Args` maps to `"1"`) —
     // any other present value is fatal.
@@ -2134,137 +2080,6 @@ mod inject_tests {
         assert_eq!(ex_ray_fatal_config_error(&segments, None), Some("path"));
     }
 
-    // `localAddr` (main.go's cross-assign + `listenAddr`) must be a
-    // single IP literal — a domain or a `|`-joined multi-address list is
-    // fatal.
-    #[skuld::test]
-    fn an_invalid_local_addr_never_reaches_ex_ray() {
-        let e = pinned("https://9.9.9.9/dns-query");
-        for opts in [
-            "tls;host=cdn.example;localAddr=cdn.example",   // domain, not an IP
-            "tls;host=cdn.example;localAddr=127.0.0.1|::1", // multi-address
-        ] {
-            assert_eq!(
-                effective_ech_doh(bundled("ex-ray"), Some(opts), Some(&e)),
-                EffectiveEchDoh::None,
-                "opts={opts:?}"
-            );
-        }
-        let segments = garter::split_plugin_options("tls;host=cdn.example;localAddr=cdn.example").unwrap();
-        assert_eq!(ex_ray_fatal_config_error(&segments, None), Some("localAddr"));
-    }
-
-    // The spellings config_test.go's listenAddr table pins: `ParseAddress` trims a padded address and
-    // `PortFromString` accepts a leading zero but neither a sign nor padding.
-    #[skuld::test]
-    fn local_addr_and_port_spellings_follow_what_listen_addr_accepts() {
-        let fatal = |opts: &str| {
-            let segments = garter::split_plugin_options(opts).unwrap();
-            ex_ray_fatal_config_error(&segments, None)
-        };
-        assert_eq!(fatal("host=cdn.example;localAddr= 127.0.0.1"), None);
-        assert_eq!(fatal("host=cdn.example;localPort=01984"), None);
-        assert_eq!(fatal("host=cdn.example;localPort=+1984"), Some("localPort"));
-        assert_eq!(fatal("host=cdn.example;localPort= 1984"), Some("localPort"));
-    }
-
-    // Under `server`, main.go cross-assigns a `localAddr` OPTION to
-    // `*remoteAddr` and a `remoteAddr` OPTION to `*localAddr` — so the
-    // single-IP-literal rule (`localAddr`'s own) must be checked against the
-    // `remoteAddr` KEY, and vice versa, or this either over-permits (a
-    // config that is actually fatal reads as reachable) or under-permits (a
-    // config that actually starts fine reads as unreachable, reintroducing
-    // the ECH-fetch stall).
-    #[skuld::test]
-    fn server_mode_swaps_which_key_the_address_rules_apply_to() {
-        let e = pinned("https://9.9.9.9/dns-query");
-        // Over-permit repro: under `server`, the `remoteAddr` OPTION lands
-        // in `*localAddr`, so this domain value fails `listenAddr`
-        // and the whole process exits 23 — never reachable.
-        let segments = garter::split_plugin_options("server;tls;host=cdn.example;remoteAddr=cdn.example").unwrap();
-        assert_eq!(ex_ray_fatal_config_error(&segments, None), Some("remoteAddr"));
-        assert_eq!(
-            effective_ech_doh(
-                bundled("ex-ray"),
-                Some("server;tls;host=cdn.example;remoteAddr=cdn.example"),
-                Some(&e)
-            ),
-            EffectiveEchDoh::None
-        );
-        // Under-permit repro: under `server`, the `localAddr` OPTION lands
-        // in `*remoteAddr`, which accepts a domain fine — ex-ray starts and
-        // (per the file's own residual disclosure on server-mode DoH
-        // reachability) may fetch.
-        let segments = garter::split_plugin_options("server;tls;host=cdn.example;localAddr=cdn.example").unwrap();
-        assert_eq!(ex_ray_fatal_config_error(&segments, None), None);
-    }
-
-    // When several keys are faulty, the key that is logged is the one ex-ray
-    // fails on first: `listenAddr` (port, then address), then `generateConfig`
-    // (remote port, then remote address). Under `server` each KEY swaps with its
-    // partner, so the order of KEYS swaps too.
-    #[skuld::test]
-    fn the_first_fault_ex_ray_reaches_names_the_key() {
-        let first = |opts: &str| {
-            let segments = garter::split_plugin_options(opts).unwrap();
-            ex_ray_fatal_config_error(&segments, None)
-        };
-        // Client: listenAddr checks localPort before localAddr, both before remotePort.
-        assert_eq!(
-            first("host=cdn.example;localAddr=cdn.example;localPort=0;remotePort=0"),
-            Some("localPort")
-        );
-        assert_eq!(
-            first("host=cdn.example;localAddr=cdn.example;remotePort=0"),
-            Some("localAddr")
-        );
-        // Server: the listener is fed by remotePort and remoteAddr, so those two keys come first,
-        // port before address, and both before the keys that feed the upstream.
-        assert_eq!(
-            first("server;host=cdn.example;remotePort=0;remoteAddr=cdn.example;localPort=0"),
-            Some("remotePort")
-        );
-        assert_eq!(
-            first("server;host=cdn.example;remoteAddr=cdn.example;localPort=0"),
-            Some("remoteAddr")
-        );
-        // Then generateConfig: the upstream port before the upstream address.
-        assert_eq!(
-            first("server;host=cdn.example;localPort=0;localAddr=0.0.0.0"),
-            Some("localPort")
-        );
-        assert_eq!(first("server;host=cdn.example;localAddr=0.0.0.0"), Some("localAddr"));
-    }
-
-    // `remoteAddr` (`generateConfig`) must not be an empty domain or the
-    // unspecified IP (`0.0.0.0`/`::`) — a wrong destination that binds fine
-    // and reports ready, then fails (or silently misroutes) every dial.
-    #[skuld::test]
-    fn an_unspecified_or_empty_remote_addr_never_reaches_ex_ray() {
-        let e = pinned("https://9.9.9.9/dns-query");
-        for opts in [
-            "tls;host=cdn.example;remoteAddr=0.0.0.0",
-            "tls;host=cdn.example;remoteAddr=::",
-            "tls;host=cdn.example;remoteAddr= ", // whitespace-only normalizes to empty
-            // IPv4-mapped IPv6 spellings of the unspecified address — must be
-            // folded to plain IPv4 (`to_canonical`) before the unspecified
-            // test, matching v2ray-core's own `IPAddress()` constructor.
-            "tls;host=cdn.example;remoteAddr=::ffff:0.0.0.0",
-            "tls;host=cdn.example;remoteAddr=::ffff:0:0",
-            "tls;host=cdn.example;remoteAddr=[::ffff:0.0.0.0]",
-        ] {
-            assert_eq!(
-                effective_ech_doh(bundled("ex-ray"), Some(opts), Some(&e)),
-                EffectiveEchDoh::None,
-                "opts={opts:?}"
-            );
-        }
-        let segments = garter::split_plugin_options("tls;host=cdn.example;remoteAddr=0.0.0.0").unwrap();
-        assert_eq!(ex_ray_fatal_config_error(&segments, None), Some("remoteAddr"));
-        let segments = garter::split_plugin_options("tls;host=cdn.example;remoteAddr=::ffff:0.0.0.0").unwrap();
-        assert_eq!(ex_ray_fatal_config_error(&segments, None), Some("remoteAddr"));
-    }
-
     // `parseServerName` strips a literal `experiment:8357` prefix from the
     // TLS `ServerName` before `ApplyECH` ever reads it (v2ray-core's
     // config.go) — an unstripped `host` value can read as a domain to this
@@ -2273,46 +2088,25 @@ mod inject_tests {
     fn exp_8357_prefixed_host_is_evaluated_after_stripping() {
         let e = pinned("https://9.9.9.9/dns-query");
         assert_eq!(
-            effective_ech_doh(bundled("ex-ray"), Some("tls;host=experiment:8357203.0.113.5"), Some(&e)),
+            effective(bundled("ex-ray"), Some("tls;host=experiment:8357203.0.113.5"), Some(&e)),
             EffectiveEchDoh::None,
             "stripped SNI is the IP literal 203.0.113.5 — no domain to key the DoH lookup on"
         );
         assert_eq!(
-            effective_ech_doh(bundled("ex-ray"), Some("tls;host=experiment:8357cdn.example"), Some(&e)),
+            effective(bundled("ex-ray"), Some("tls;host=experiment:8357cdn.example"), Some(&e)),
             EffectiveEchDoh::Holes,
             "stripped SNI is the domain cdn.example — reachable"
         );
     }
 
-    // `host` EXACTLY the bare prefix strips to an EMPTY `ServerName` —
-    // `WithDestination` then fills it from `remoteAddr` instead (see
-    // `ech_fetch_is_reachable`'s doc), so the fetch is reachable or not
-    // based on `remoteAddr`, not on the (now-empty) stripped host.
+    // `host` EXACTLY the bare prefix strips to an EMPTY `ServerName`, which `WithDestination` fills from the
+    // destination: Hole's own IP literal, so there is no name to look up.
     #[skuld::test]
-    fn exp_8357_with_nothing_after_it_falls_back_to_remote_addr() {
+    fn exp_8357_with_nothing_after_it_leaves_no_name_to_look_up() {
         let e = pinned("https://9.9.9.9/dns-query");
         assert_eq!(
-            effective_ech_doh(
-                bundled("ex-ray"),
-                Some("tls;host=experiment:8357;remoteAddr=cdn.example"),
-                Some(&e)
-            ),
-            EffectiveEchDoh::Holes,
-            "remoteAddr is a domain — reachable"
-        );
-        assert_eq!(
-            effective_ech_doh(
-                bundled("ex-ray"),
-                Some("tls;host=experiment:8357;remoteAddr=203.0.113.5"),
-                Some(&e)
-            ),
-            EffectiveEchDoh::None,
-            "remoteAddr is an IP — unreachable"
-        );
-        assert_eq!(
-            effective_ech_doh(bundled("ex-ray"), Some("tls;host=experiment:8357"), Some(&e)),
-            EffectiveEchDoh::None,
-            "no remoteAddr — falls back to Hole's own SS_REMOTE_HOST, always an IP literal"
+            effective(bundled("ex-ray"), Some("tls;host=experiment:8357"), Some(&e)),
+            EffectiveEchDoh::None
         );
     }
 
@@ -2365,7 +2159,7 @@ mod inject_tests {
             "tls;host=cdn.example;loglevel=verbose",
         ] {
             assert_eq!(
-                effective_ech_doh(bundled("ex-ray"), Some(opts), Some(&e)),
+                effective(bundled("ex-ray"), Some(opts), Some(&e)),
                 EffectiveEchDoh::Holes,
                 "opts={opts:?}: loglevel is always overridden by Hole's own injection"
             );
@@ -2381,7 +2175,7 @@ mod inject_tests {
     #[skuld::test]
     fn ech_always_with_no_ech_doh_from_any_source_never_reaches_ex_ray() {
         assert_eq!(
-            effective_ech_doh(bundled("ex-ray"), Some("tls;host=cdn.example;ech=always"), None),
+            effective(bundled("ex-ray"), Some("tls;host=cdn.example;ech=always"), None),
             EffectiveEchDoh::None
         );
         let segments = garter::split_plugin_options("tls;host=cdn.example;ech=always").unwrap();
@@ -2453,8 +2247,6 @@ mod inject_tests {
                 "tls;host=cdn.example;tcp-keepalive=99999;tcp-keepalive=15",
                 "tcp-keepalive",
             ),
-            ("tls;host=cdn.example;localPort=0;localPort=1984", "localPort"),
-            ("tls;host=cdn.example;remotePort=bogus;remotePort=1080", "remotePort"),
         ];
         for (opts, expected_key) in cases {
             let segments = garter::split_plugin_options(opts).unwrap();
@@ -2469,14 +2261,14 @@ mod inject_tests {
 
     // `ex_ray_fatal_config_error`'s enum checks (`ech`/`mode`) must not
     // widen the permit or the residual warning for a config ex-ray never
-    // even starts for — see `mux`/`fwmark`/`tcp-keepalive`/`localPort`/
-    // `remotePort` below for the same principle applied to ex-ray's other
+    // even starts for — see `mux`/`fwmark`/`tcp-keepalive` below for the same
+    // principle applied to ex-ray's other
     // exit(23) classes.
     #[skuld::test]
     fn a_fatal_mux_value_never_reaches_ex_ray() {
         let e = pinned("https://9.9.9.9/dns-query");
         assert_eq!(
-            effective_ech_doh(bundled("ex-ray"), Some("tls;host=cdn.example;mux=-1"), Some(&e)),
+            effective(bundled("ex-ray"), Some("tls;host=cdn.example;mux=-1"), Some(&e)),
             EffectiveEchDoh::None,
             "mux=-1 parses but is out of uint32Opt's 0..=u32::MAX range — config.go rejects it"
         );
@@ -2489,7 +2281,7 @@ mod inject_tests {
     fn an_unparseable_mux_value_is_fatal() {
         let e = pinned("https://9.9.9.9/dns-query");
         assert_eq!(
-            effective_ech_doh(
+            effective(
                 bundled("ex-ray"),
                 Some("tls;host=cdn.example;mux=not-a-number"),
                 Some(&e)
@@ -2514,7 +2306,7 @@ mod inject_tests {
     fn a_fatal_fwmark_value_never_reaches_ex_ray() {
         let e = pinned("https://9.9.9.9/dns-query");
         assert_eq!(
-            effective_ech_doh(
+            effective(
                 bundled("ex-ray"),
                 Some("tls;host=cdn.example;fwmark=4294967296"),
                 Some(&e)
@@ -2544,7 +2336,7 @@ mod inject_tests {
     fn a_fatal_mux_concurrency_value_never_reaches_ex_ray() {
         let e = pinned("https://9.9.9.9/dns-query");
         assert_eq!(
-            effective_ech_doh(bundled("ex-ray"), Some("tls;host=cdn.example;mux=1025"), Some(&e)),
+            effective(bundled("ex-ray"), Some("tls;host=cdn.example;mux=1025"), Some(&e)),
             EffectiveEchDoh::None,
             "mux=1025 is within uint32Opt's range but outside core.New's 1..=1024 concurrency bound"
         );
@@ -2556,7 +2348,7 @@ mod inject_tests {
     fn a_mux_concurrency_value_at_the_boundary_reaches_ex_ray() {
         let e = pinned("https://9.9.9.9/dns-query");
         assert_eq!(
-            effective_ech_doh(bundled("ex-ray"), Some("tls;host=cdn.example;mux=1024"), Some(&e)),
+            effective(bundled("ex-ray"), Some("tls;host=cdn.example;mux=1024"), Some(&e)),
             EffectiveEchDoh::Holes
         );
     }
@@ -2568,7 +2360,7 @@ mod inject_tests {
     fn a_zero_mux_never_hits_the_concurrency_bound() {
         let e = pinned("https://9.9.9.9/dns-query");
         assert_eq!(
-            effective_ech_doh(bundled("ex-ray"), Some("tls;host=cdn.example;mux=0"), Some(&e)),
+            effective(bundled("ex-ray"), Some("tls;host=cdn.example;mux=0"), Some(&e)),
             EffectiveEchDoh::Holes
         );
     }
@@ -2580,7 +2372,7 @@ mod inject_tests {
     fn a_large_mux_with_mode_quic_never_hits_the_concurrency_bound() {
         let e = pinned("https://9.9.9.9/dns-query");
         assert_eq!(
-            effective_ech_doh(
+            effective(
                 bundled("ex-ray"),
                 Some("host=cdn.example;mode=quic;mux=99999"),
                 Some(&e)
@@ -2593,7 +2385,7 @@ mod inject_tests {
     fn a_fatal_tcp_keepalive_value_never_reaches_ex_ray() {
         let e = pinned("https://9.9.9.9/dns-query");
         assert_eq!(
-            effective_ech_doh(
+            effective(
                 bundled("ex-ray"),
                 Some("tls;host=cdn.example;tcp-keepalive=32768"),
                 Some(&e)
@@ -2609,53 +2401,13 @@ mod inject_tests {
     fn a_negative_tcp_keepalive_value_never_reaches_ex_ray() {
         let e = pinned("https://9.9.9.9/dns-query");
         assert_eq!(
-            effective_ech_doh(
+            effective(
                 bundled("ex-ray"),
                 Some("tls;host=cdn.example;tcp-keepalive=-1"),
                 Some(&e)
             ),
             EffectiveEchDoh::None,
             "tcp-keepalive below tcpKeepAliveParams' 0 minimum — config.go rejects it"
-        );
-    }
-
-    #[skuld::test]
-    fn a_zero_or_empty_local_port_never_reaches_ex_ray() {
-        let e = pinned("https://9.9.9.9/dns-query");
-        for opts in ["tls;host=cdn.example;localPort=0", "tls;host=cdn.example;localPort="] {
-            assert_eq!(
-                effective_ech_doh(bundled("ex-ray"), Some(opts), Some(&e)),
-                EffectiveEchDoh::None,
-                "opts={opts:?}: ex-ray cannot honor port-0/empty OS-assignment (config.go listenAddr) — exits before dialing"
-            );
-        }
-    }
-
-    #[skuld::test]
-    fn an_out_of_range_local_port_never_reaches_ex_ray() {
-        let e = pinned("https://9.9.9.9/dns-query");
-        assert_eq!(
-            effective_ech_doh(
-                bundled("ex-ray"),
-                Some("tls;host=cdn.example;localPort=65536"),
-                Some(&e)
-            ),
-            EffectiveEchDoh::None,
-            "localPort above net.PortFromString's 65535 max — config.go rejects it"
-        );
-    }
-
-    #[skuld::test]
-    fn an_unparseable_remote_port_never_reaches_ex_ray() {
-        let e = pinned("https://9.9.9.9/dns-query");
-        assert_eq!(
-            effective_ech_doh(
-                bundled("ex-ray"),
-                Some("tls;host=cdn.example;remotePort=not-a-port"),
-                Some(&e)
-            ),
-            EffectiveEchDoh::None,
-            "remotePort must be strconv.ParseUint(_, 10, 32)-parseable (config.go) — else it rejects it"
         );
     }
 
@@ -2667,7 +2419,7 @@ mod inject_tests {
     fn ech_never_never_reaches_ex_ray_even_with_tls_and_ech_doh() {
         let e = pinned("https://9.9.9.9/dns-query");
         assert_eq!(
-            effective_ech_doh(bundled("ex-ray"), Some("tls;host=cdn.example;ech=never"), Some(&e)),
+            effective(bundled("ex-ray"), Some("tls;host=cdn.example;ech=never"), Some(&e)),
             EffectiveEchDoh::None
         );
     }
@@ -2679,7 +2431,7 @@ mod inject_tests {
     fn ech_never_is_first_wins() {
         let e = pinned("https://9.9.9.9/dns-query");
         assert_eq!(
-            effective_ech_doh(
+            effective(
                 bundled("ex-ray"),
                 Some("tls;host=cdn.example;ech=never;ech=auto"),
                 Some(&e)
@@ -2687,7 +2439,7 @@ mod inject_tests {
             EffectiveEchDoh::None
         );
         assert_eq!(
-            effective_ech_doh(
+            effective(
                 bundled("ex-ray"),
                 Some("tls;host=cdn.example;ech=auto;ech=never"),
                 Some(&e)
@@ -2703,7 +2455,7 @@ mod inject_tests {
     fn absent_host_falls_back_to_ex_rays_own_domain_default_and_reaches_ex_ray() {
         let e = pinned("https://9.9.9.9/dns-query");
         assert_eq!(
-            effective_ech_doh(bundled("ex-ray"), Some("tls"), Some(&e)),
+            effective(bundled("ex-ray"), Some("tls"), Some(&e)),
             EffectiveEchDoh::Holes
         );
     }
@@ -2725,7 +2477,7 @@ mod inject_tests {
             "tls;host=203.0.113.5 ", // same, trailing
         ] {
             assert_eq!(
-                effective_ech_doh(bundled("ex-ray"), Some(opts), Some(&e)),
+                effective(bundled("ex-ray"), Some(opts), Some(&e)),
                 EffectiveEchDoh::None,
                 "opts={opts:?} must not reach ex-ray: no domain SNI to key the DoH lookup on"
             );
@@ -2746,17 +2498,8 @@ mod inject_tests {
             ("tls;ech=always;host=experiment:8357203.0.113.5", Some("host")),
             ("mode=quic;ech=always;host=203.0.113.5", Some("host")),
             ("tls;ech=always;host=203.0.113.5;host=cdn.example", Some("host")),
-            // An empty name after the strip falls back to `remoteAddr`.
+            // An empty name after the strip leaves the destination, Hole's IP.
             ("tls;ech=always;host=experiment:8357", Some("host")),
-            (
-                "tls;ech=always;host=experiment:8357;remoteAddr=203.0.113.5",
-                Some("host"),
-            ),
-            (
-                "tls;ech=always;host=experiment:8357;remoteAddr=[2001:db8::1]",
-                Some("host"),
-            ),
-            ("tls;ech=always;host=experiment:8357;remoteAddr=cdn.example", None),
             ("tls;ech=always;host=experiment:8357;host=cdn.example", Some("host")),
             ("tls;ech=always;host=cdn.example", None),
             ("tls;ech=always", None),
@@ -2776,37 +2519,18 @@ mod inject_tests {
             out.contains("ex-ray will refuse to start") && out.contains("(host)"),
             "expected the fatal-config warning naming `host`; got:\n{out}"
         );
-        let out = warnings_for(
-            "ex-ray",
-            Some("tls;ech=always;host=experiment:8357;remoteAddr=203.0.113.5"),
-            Some(&e),
-        );
-        assert!(
-            out.contains("ex-ray will refuse to start") && out.contains("(host)"),
-            "an empty name that falls back to an IP remoteAddr is refused too; got:\n{out}"
-        );
     }
 
     // `parseStringOption(opts, "host", host, false)` rejects a present,
     // explicitly EMPTY `host=` at parse time — the whole plugin process
-    // exits before it ever dials anything, regardless of what `remoteAddr`
-    // says (v2ray-core's own `tls.WithDestination` empty-`ServerName`
-    // fallback to the dial destination still exists but is unreachable via
-    // `plugin_opts` — see `ech_fetch_is_reachable`'s doc).
+    // exits before it ever dials anything.
     #[skuld::test]
     fn explicitly_empty_host_is_fatal() {
         let e = pinned("https://9.9.9.9/dns-query");
-        for opts in [
-            "tls;host=",
-            "tls;host=;remoteAddr=cdn.example",
-            "tls;host=;remoteAddr=203.0.113.5",
-        ] {
-            assert_eq!(
-                effective_ech_doh(bundled("ex-ray"), Some(opts), Some(&e)),
-                EffectiveEchDoh::None,
-                "opts={opts:?}: host= is fatal regardless of remoteAddr"
-            );
-        }
+        assert_eq!(
+            effective(bundled("ex-ray"), Some("tls;host="), Some(&e)),
+            EffectiveEchDoh::None
+        );
         let segments = garter::split_plugin_options("tls;host=").unwrap();
         assert_eq!(ex_ray_fatal_config_error(&segments, None), Some("host"));
     }
@@ -2820,7 +2544,7 @@ mod inject_tests {
     fn bare_host_reads_as_ex_rays_own_domain_default_and_reaches_ex_ray() {
         let e = pinned("https://9.9.9.9/dns-query");
         assert_eq!(
-            effective_ech_doh(bundled("ex-ray"), Some("tls;host"), Some(&e)),
+            effective(bundled("ex-ray"), Some("tls;host"), Some(&e)),
             EffectiveEchDoh::Holes
         );
     }
@@ -2836,7 +2560,7 @@ mod inject_tests {
     fn bare_ech_is_an_invalid_enum_value_and_never_reaches_ex_ray() {
         let e = pinned("https://9.9.9.9/dns-query");
         assert_eq!(
-            effective_ech_doh(bundled("ex-ray"), Some("tls;ech"), Some(&e)),
+            effective(bundled("ex-ray"), Some("tls;ech"), Some(&e)),
             EffectiveEchDoh::None
         );
     }
@@ -2849,7 +2573,7 @@ mod inject_tests {
     fn an_unrecognized_ech_value_never_reaches_ex_ray() {
         let e = pinned("https://9.9.9.9/dns-query");
         assert_eq!(
-            effective_ech_doh(bundled("ex-ray"), Some("tls;ech=Always"), Some(&e)),
+            effective(bundled("ex-ray"), Some("tls;ech=Always"), Some(&e)),
             EffectiveEchDoh::None,
             "ex-ray's echMode switch is case-sensitive; a value ex-ray itself would reject as \
              \"invalid ech mode\" must not be read as reachable"
@@ -2865,7 +2589,7 @@ mod inject_tests {
     fn bare_mode_is_an_invalid_transport_and_never_reaches_ex_ray() {
         let e = pinned("https://9.9.9.9/dns-query");
         assert_eq!(
-            effective_ech_doh(bundled("ex-ray"), Some("tls;mode"), Some(&e)),
+            effective(bundled("ex-ray"), Some("tls;mode"), Some(&e)),
             EffectiveEchDoh::None
         );
     }
@@ -2875,7 +2599,7 @@ mod inject_tests {
     fn an_unrecognized_mode_value_never_reaches_ex_ray() {
         let e = pinned("https://9.9.9.9/dns-query");
         assert_eq!(
-            effective_ech_doh(bundled("ex-ray"), Some("tls;mode=grpc"), Some(&e)),
+            effective(bundled("ex-ray"), Some("tls;mode=grpc"), Some(&e)),
             EffectiveEchDoh::None,
             "ex-ray's mode switch accepts only websocket/quic; \"unsupported mode\" is a \
              config-build error, not a fetch that happens"
@@ -2890,7 +2614,7 @@ mod inject_tests {
         let e = pinned("https://9.9.9.9/dns-query");
         for opts in ["tls;host=[2001:db8::1", "tls;host=2001:db8::1]"] {
             assert_eq!(
-                effective_ech_doh(bundled("ex-ray"), Some(opts), Some(&e)),
+                effective(bundled("ex-ray"), Some(opts), Some(&e)),
                 EffectiveEchDoh::Holes,
                 "opts={opts:?}: an unmatched bracket is not IPv6-literal stripping, so this is a \
                  (nonsensical but real) domain string ex-ray will dial DoH for"
@@ -2955,9 +2679,8 @@ mod inject_tests {
         );
 
         // The numeric bounds `ex_ray_fatal_config_error` hardcodes for
-        // mux/fwmark (`uint32Opt`), tcp-keepalive (`keepAliveMaxSeconds`),
-        // and localPort/remotePort (`net.PortFromString`) — same drift risk, same
-        // pin. Pinned on the COMPARISON itself, not `uint32Opt`'s error
+        // mux/fwmark (`uint32Opt`) and tcp-keepalive (`keepAliveMaxSeconds`)
+        // — same drift risk, same pin. Pinned on the COMPARISON itself, not `uint32Opt`'s error
         // message: the message is free to change for reasons that have
         // nothing to do with the bound it protects (e.g. to stop a
         // mux=abc\;certRaw=SECRET-shaped escape from leaking a later
@@ -2974,32 +2697,6 @@ mod inject_tests {
              config.go's `keepAliveMaxSeconds` — update the range to the vendored source"
         );
         assert!(
-            source.contains("rport, err := net.PortFromString(*remotePort)"),
-            "ex_ray_fatal_config_error's remotePort ceiling (65535) no longer matches config.go — \
-             generateConfig must still parse remotePort with `net.PortFromString`, not a bare \
-             `strconv.ParseUint`"
-        );
-        assert!(
-            source.contains("port, err := net.PortFromString(*localPort)"),
-            "ex_ray_fatal_config_error's localPort parse no longer matches config.go's `listenAddr` — \
-             it must still use `net.PortFromString`, whose ceiling and syntax the mirror copies"
-        );
-        assert!(
-            source.contains("if port == 0 {"),
-            "ex_ray_fatal_config_error's localPort nonzero check no longer matches config.go's \
-             `listenAddr` — update the mirror to the vendored source"
-        );
-        assert!(
-            source.contains("if !addr.Family().IsIP() {"),
-            "ex_ray_fatal_config_error's localAddr IP-literal check no longer matches config.go's \
-             `listenAddr` — update ex_ray_local_addr_is_invalid to the vendored source"
-        );
-        assert!(
-            source.contains("family.IsIP() && remoteAddress.IP().IsUnspecified()"),
-            "ex_ray_fatal_config_error's remoteAddr unspecified-IP check no longer matches \
-             config.go — update ex_ray_remote_addr_is_invalid to the vendored source"
-        );
-        assert!(
             source.contains("if *echMode == \"always\" && !*tlsEnabled {"),
             "ex_ray_fatal_config_error's ech=always-requires-tls check no longer matches \
              config.go — update the vendored source reference"
@@ -3008,12 +2705,6 @@ mod inject_tests {
             source.contains("if !*tlsEnabled && (*cert != \"\" || *certRaw != \"\" || *key != \"\") {"),
             "ex_ray_fatal_config_error's cert/certRaw/key-requires-tls check no longer matches \
              config.go — update the vendored source reference"
-        );
-        let port_source = include_str!("../../../ex-ray/third_party/v2ray-core/common/net/port.go");
-        assert!(
-            port_source.contains("if val > 65535 {"),
-            "ex_ray_fatal_config_error's localPort/remotePort ceiling (65535) no longer matches \
-             port.go's `PortFromInt` — update the bound to the vendored source"
         );
         let handler_source = include_str!("../../../ex-ray/third_party/v2ray-core/app/proxyman/outbound/handler.go");
         assert!(
@@ -3094,7 +2785,7 @@ mod inject_tests {
     fn domain_host_is_first_wins() {
         let e = pinned("https://9.9.9.9/dns-query");
         assert_eq!(
-            effective_ech_doh(
+            effective(
                 bundled("ex-ray"),
                 Some("tls;host=203.0.113.5;host=cdn.example"),
                 Some(&e)
@@ -3103,7 +2794,7 @@ mod inject_tests {
             "the FIRST host= wins — an IP literal here, so the later domain is ignored"
         );
         assert_eq!(
-            effective_ech_doh(
+            effective(
                 bundled("ex-ray"),
                 Some("tls;host=cdn.example;host=203.0.113.5"),
                 Some(&e)
@@ -3123,13 +2814,10 @@ mod inject_tests {
     fn no_tls_and_not_quic_never_reaches_ex_ray() {
         let e = pinned("https://9.9.9.9/dns-query");
         assert_eq!(
-            effective_ech_doh(bundled("ex-ray"), Some("host=cdn.example;mode=websocket"), Some(&e)),
+            effective(bundled("ex-ray"), Some("host=cdn.example;mode=websocket"), Some(&e)),
             EffectiveEchDoh::None
         );
-        assert_eq!(
-            effective_ech_doh(bundled("ex-ray"), None, Some(&e)),
-            EffectiveEchDoh::None
-        );
+        assert_eq!(effective(bundled("ex-ray"), None, Some(&e)), EffectiveEchDoh::None);
     }
 
     // `mode=quic` force-enables TLS even with no explicit `tls` flag
@@ -3139,34 +2827,17 @@ mod inject_tests {
     fn quic_mode_reaches_ex_ray_without_an_explicit_tls_flag() {
         let e = pinned("https://9.9.9.9/dns-query");
         assert_eq!(
-            effective_ech_doh(bundled("ex-ray"), Some("host=cdn.example;mode=quic"), Some(&e)),
+            effective(bundled("ex-ray"), Some("host=cdn.example;mode=quic"), Some(&e)),
             EffectiveEchDoh::Holes
         );
         assert_eq!(
-            effective_ech_doh(
+            effective(
                 bundled("ex-ray"),
                 Some("host=cdn.example;mode=quic;mode=websocket"),
                 Some(&e)
             ),
             EffectiveEchDoh::Holes,
             "first-wins: the second mode= does not un-set the quic TLS force-enable"
-        );
-    }
-
-    // A malformed `opts` string makes `inject_plugin_directives` return `Err`
-    // and the plugin chain never starts — neither accessor may panic, and
-    // both must read this as "nothing reaches ex-ray".
-    #[skuld::test]
-    fn malformed_opts_reaches_ex_ray_as_nothing_not_a_panic() {
-        let e = pinned("https://9.9.9.9/dns-query");
-        assert!(!ech_doh_will_reach_ex_ray(
-            bundled("ex-ray"),
-            Some(r"path=/a\"),
-            Some(&e)
-        ));
-        assert_eq!(
-            effective_ech_doh(bundled("ex-ray"), Some(r"path=/a\"), Some(&e)),
-            EffectiveEchDoh::None
         );
     }
 }

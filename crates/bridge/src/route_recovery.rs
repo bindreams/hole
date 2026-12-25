@@ -19,6 +19,7 @@ use tokio::sync::Mutex;
 use tun_engine::routing::{CoverRecovery, Recovery, Routing};
 
 use crate::dns::system::Dns;
+use crate::known_lockdown::KnownLockdown;
 use crate::proxy::Proxy;
 use crate::proxy_manager::ProxyManager;
 
@@ -76,13 +77,14 @@ pub(crate) async fn record_recovery_outcome<P, R, D>(
 {
     match outcome {
         Ok(recovery) => {
-            // `action == Adopt` alone is not evidence of a LIVE cover — it also
-            // covers `CoverPresence::Recorded` and `::Indeterminate`, whose own
-            // docs say the OS did NOT confirm one. Gate the claim on the
-            // measured presence too, so `lockdown_enabled`/`standing_cover_expected`
-            // never assert liveness recovery itself did not confirm.
+            // Gate it on the measured presence too: an unconfirmed cover is no evidence that Lockdown was on.
             let live = recovery.action == CoverRecovery::Adopt && recovery.presence.is_confirmed_live();
-            proxy.lock().await.set_standing_cover_adopted(live);
+            let known = if live {
+                KnownLockdown::SeenOn
+            } else {
+                KnownLockdown::ByRecord
+            };
+            proxy.lock().await.set_known_lockdown(known);
         }
         Err(e) => {
             // Actively cleared, not merely left at whatever `proxy` started
@@ -92,7 +94,7 @@ pub(crate) async fn record_recovery_outcome<P, R, D>(
             // the claim false") should not rest on that call-ordering
             // invariant holding forever.
             tracing::warn!(error = &e as &dyn std::error::Error, "recover_routes task panicked");
-            proxy.lock().await.set_standing_cover_adopted(false);
+            proxy.lock().await.set_known_lockdown(KnownLockdown::ByRecord);
         }
     }
 }

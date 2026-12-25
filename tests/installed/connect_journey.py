@@ -520,8 +520,8 @@ class MachineView(Protocol):
     def far_side_address(self) -> str | None:
         """The address a far side on this machine listens on, or `None` for loopback.
 
-        An address of the machine's own makes the product install the host route that keeps its connection to the
-        server out of the tunnel (`bypass_problems` reads it). `None` where the system refuses that route.
+        The product adds no route for an address of the machine's own (`server_route_problems`). `None` where it adds
+        one and the system refuses it.
         """
         ...
 
@@ -845,39 +845,22 @@ def device_problems(
     return []
 
 
-def bypass_problems(before: Snapshot, during: Snapshot, address: str) -> list[str]:
-    """While the tunnel is up the route table holds a host route to the server at `address` through the gateway the
-    default route had before the start, which the product installs to keep its own connection to the server out of the
-    tunnel.
-
-    It is read from the table. Where the server is an address of this machine the system delivers to it locally, so the
-    route is installed and removed (the comparison after the stop sees it gone) but carries nothing.
-    """
+def server_route_problems(before: Snapshot, during: Snapshot, address: str) -> list[str]:
+    """While the tunnel is up no route to the server at `address`, an address of this machine, was added: the system
+    keeps its own."""
     host_routes = {address, f"{address}/32"}
-    gateways = {route.gateway for route in before.routes if route.destination == DEFAULT_ROUTE}
-    if not gateways:
-        return [
-            f"the machine had no default route before the start, so the route for the server {address} cannot be told"
-        ]
-    if any(route.destination in host_routes and route.gateway in gateways for route in before.routes):
-        return [
-            f"the route for the server {address} through {sorted(gateways)} was already in the table before the start"
-        ]
-    if any(route.destination in host_routes and route.gateway in gateways for route in during.routes):
+    added = [route for route in during.routes if route.destination in host_routes and route not in before.routes]
+    if not added:
         return []
-    named = [route for route in during.routes if route.destination in host_routes]
-    return [
-        f"no host route for the server {address} through the gateway of the default route before the start "
-        f"({sorted(gateways)}) while the tunnel is up; the routes naming the server: {named}"
-    ]
+    return [f"a route to the server's address {address}, which is this machine's own, was added: {added}"]
 
 
 def tunnel_problems(machine: MachineView, before: Snapshot, during: Snapshot, address: str) -> list[str]:
     """What `during` shows wrong with the tunnel the start made: its DNS, its interface and routes, and, for a far side
-    that is not on loopback, its route to the server. The start's settle waits for this to be empty."""
+    that is not on loopback, a route added to the server. The start's settle waits for this to be empty."""
     problems = dns_problems(before, during) + device_problems(before, during, machine.left_out_of_tunnel())
     if not ipaddress.ip_address(address).is_loopback:
-        problems += bypass_problems(before, during, address)
+        problems += server_route_problems(before, during, address)
     return problems
 
 
@@ -990,8 +973,9 @@ def full_tunnel_journey(
     and routes (`device_problems`), and after the stop the machine is as it was and the person's lookups work
     (`stop_problems`).
 
-    For a server that is not on loopback it also checks the route that keeps the product's connection to the server out
-    of the tunnel (`bypass_problems`). On loopback the product installs none, and the journey does not see that route.
+    For a server that is not on loopback it also checks that the product added no route to it (`server_route_problems`).
+    Every server here is on this machine, so the journey does not see the route that keeps the connection to a remote one
+    out of the tunnel.
 
     The checks add to one list of problems as they are found; a check that cannot be made is a problem in it
     (`attempt`), and the stop and the report, which carries the installed bridge's log, run whatever the checks did.

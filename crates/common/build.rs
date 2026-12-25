@@ -3,6 +3,8 @@
 //! Generated types: `StatusResponse`, `ErrorResponse`, `EmptyResponse`, `MetricsResponse`, `DiagnosticsResponse`, `InvalidFilter`, `FilterMetrics`, `VersionResponse`, `CoverPresence`.
 //! Generated constants: one `ROUTE_*` const per `/v1/*` path in `api/openapi.yaml` (e.g. `ROUTE_STATUS`, `ROUTE_START`, `ROUTE_STOP`, `ROUTE_CANCEL`, `ROUTE_RELOAD`, …).
 //!
+//! `Revision` is hand-written in `settings.rs`; the generated types name that one.
+//!
 //! The remaining schemas — including `ProxyConfig`, `ServerEntry`, `ValidationState`,
 //! `ServerTestOutcome`, `TestServerRequest`, `TestServerResponse`, and `TunnelMode` —
 //! are defined in the spec for documentation purposes but are not generated; they are
@@ -29,6 +31,7 @@ fn main() {
         "FilterMetrics",
         "VersionResponse",
         "CoverPresence",
+        "Revision",
     ];
 
     let ref_types: Vec<(String, Schema)> = types_to_generate
@@ -42,6 +45,7 @@ fn main() {
     let mut settings = TypeSpaceSettings::default();
     settings.with_derive("PartialEq".to_string());
     settings.with_derive("Clone".to_string());
+    settings.with_replacement("Revision", "crate::settings::Revision", std::iter::empty());
 
     let mut type_space = TypeSpace::new(&settings);
     type_space.add_ref_types(ref_types).unwrap();

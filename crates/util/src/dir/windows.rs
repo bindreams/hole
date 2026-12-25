@@ -38,7 +38,7 @@ use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_EXECUTE, FILE_FULL_DIR_INFO,
     FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
     FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES, READ_CONTROL,
-    SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
+    SECURITY_IDENTIFICATION, SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
 };
 use windows::Win32::System::Ioctl::FSCTL_GET_REPARSE_POINT;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -53,12 +53,12 @@ mod status;
 pub(in crate::dir) use status::read_to_end;
 pub use status::{is_deleted, nt_status};
 
-/// Nothing on Windows depends on who is opening.
-pub struct Caller;
+/// Who is reading: the user this process runs as. The walk does not depend on it.
+pub struct Caller(Owner<Sid>);
 
 /// The running process as a [`Caller`].
-pub(super) fn caller() -> Caller {
-    Caller
+pub(super) fn caller() -> io::Result<Caller> {
+    Ok(Caller(link::classify(&crate::account::current_user()?)))
 }
 
 /// `(volume serial number, file index)`.
@@ -147,9 +147,30 @@ pub(super) fn info(handle: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     Ok(info)
 }
 
-fn kind_from(handle: &File) -> io::Result<EntryKind> {
+/// [`super::open_regular`].
+pub(super) fn open_regular(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        // The path can name a pipe, whose server could otherwise act as this process.
+        .security_qos_flags(SECURITY_IDENTIFICATION.0)
+        .open(path)?;
+    // A pipe has a file's metadata.
+    if !is_on_disk(&file) || !file.metadata()?.is_file() {
+        return Err(Refusal::NotRegular.into_io_error());
+    }
+    Ok(file)
+}
+
+/// Whether `file` is open on a file or folder of a disk, and not on a pipe or a device.
+fn is_on_disk(file: &File) -> bool {
     // SAFETY: the handle is open for the call.
-    if unsafe { GetFileType(HANDLE(handle.as_raw_handle())) } != FILE_TYPE_DISK {
+    unsafe { GetFileType(HANDLE(file.as_raw_handle())) == FILE_TYPE_DISK }
+}
+
+fn kind_from(handle: &File) -> io::Result<EntryKind> {
+    if !is_on_disk(handle) {
         return Ok(EntryKind::Other);
     }
     let attributes = info(handle)?.dwFileAttributes;
@@ -699,11 +720,10 @@ fn open_file_with(dir: &File, name: &OsStr, how: OpenFile, caller_rights: Option
     Ok(file)
 }
 
-/// Whether the folder's owner can vouch for `file`, a file read from `dir`: see [`super::trail::may_read`].
-pub(super) fn is_vouched_for(dir: &File, file: &File) -> io::Result<bool> {
-    super::trail::may_read(&owner_of(file)?, u64::from(info(file)?.nNumberOfLinks), || {
-        owner_of(dir)
-    })
+/// Refuses `file`, a file `reader` reads from `dir`, where [`super::trail::may_read`] does.
+pub(super) fn vouch_for(dir: &File, file: &File, reader: &Caller) -> io::Result<()> {
+    let links = u64::from(info(file)?.nNumberOfLinks);
+    super::trail::may_read(&owner_of(file)?, links, &reader.0, || owner_of(dir))
 }
 
 /// Whether a file found at a log's name is one a privileged writer may append to: one with no other name, as the
@@ -723,7 +743,8 @@ pub(super) fn create_temp(dir: &File, name: &OsStr) -> io::Result<File> {
     )
 }
 
-pub(super) fn id_of(dir: &File, name: &OsStr) -> io::Result<Option<FileId>> {
+/// The file at `name` and how many names it has, or `None` if there is nothing.
+pub(super) fn id_and_links_of(dir: &File, name: &OsStr) -> io::Result<Option<(FileId, u64)>> {
     match nt_open(
         Some(dir),
         &wide(name)?,
@@ -732,7 +753,10 @@ pub(super) fn id_of(dir: &File, name: &OsStr) -> io::Result<Option<FileId>> {
         FILE_OPEN,
         options(OPEN_AS_ITSELF),
     ) {
-        Ok(handle) => file_id(&handle).map(Some),
+        Ok(handle) => {
+            let info = info(&handle)?;
+            Ok(Some((id_in(&info), u64::from(info.nNumberOfLinks))))
+        }
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err),
     }
@@ -743,17 +767,26 @@ pub(super) fn ids_of(_dir: &File, _name: &OsStr) -> io::Result<Option<(u32, u32)
     Ok(None)
 }
 
-/// Every name in `dir`, listed through a handle opened again from it with `FILE_LIST_DIRECTORY`: an open of the empty
-/// name relative to a handle opens the same file.
-pub(super) fn names(dir: &File) -> io::Result<Vec<OsString>> {
-    let listing = nt_open(
+/// `dir` opened again with `rights`: an open of the empty name relative to a handle opens the same file.
+fn reopen(dir: &File, rights: FILE_ACCESS_RIGHTS) -> io::Result<File> {
+    nt_open(
         Some(dir),
         &[],
-        FILE_LIST_DIRECTORY,
+        rights,
         SHARE_ALL,
         FILE_OPEN,
         options(&[FILE_DIRECTORY_FILE, FILE_OPEN_FOR_BACKUP_INTENT]),
-    )?;
+    )
+}
+
+/// `dir` opened again for use and with [`ACL_RIGHTS`].
+pub(super) fn reopen_for_acl(dir: &File) -> io::Result<File> {
+    reopen(dir, access(&[dir_rights(true), ACL_RIGHTS]))
+}
+
+/// Every name in `dir`, listed through a handle opened again from it with `FILE_LIST_DIRECTORY`.
+pub(super) fn names(dir: &File) -> io::Result<Vec<OsString>> {
+    let listing = reopen(dir, FILE_LIST_DIRECTORY)?;
     names_listed_by(|buffer| {
         // SAFETY: `listing` is an open directory with the list right, synchronous; `buffer` is writable for its size.
         unsafe {
@@ -809,11 +842,14 @@ pub(super) fn kind_of(dir: &File, name: &OsStr) -> io::Result<Option<EntryKind>>
 }
 
 pub(super) fn file_id(file: &File) -> io::Result<FileId> {
-    let info = info(file)?;
-    Ok((
+    Ok(id_in(&info(file)?))
+}
+
+fn id_in(info: &BY_HANDLE_FILE_INFORMATION) -> FileId {
+    (
         u64::from(info.dwVolumeSerialNumber),
         u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
-    ))
+    )
 }
 
 pub(super) fn unlink(dir: &File, name: &OsStr) -> io::Result<()> {

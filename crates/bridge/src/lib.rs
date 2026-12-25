@@ -1,18 +1,29 @@
+#[cfg(target_os = "macos")]
+mod access;
+pub mod app_processes;
 pub mod boot;
+pub mod boot_session;
 pub mod coverage;
 pub mod cutover;
+pub mod descriptor_limit;
+pub(crate) mod detached;
 pub mod diagnostics;
+#[cfg(target_os = "macos")]
+pub(crate) mod dir_ops;
 pub mod disable_record;
 pub mod dispatcher;
 pub mod dns;
 pub mod dns_state;
 pub mod drop_sink;
 pub mod endpoint;
+mod exit_limit;
 pub mod filter;
 pub mod foreground;
 pub mod group;
 pub mod hole_router;
 pub mod ipc;
+pub mod known_lockdown;
+pub mod lifecycle;
 pub mod liveness;
 pub mod logging;
 pub mod platform;
@@ -37,8 +48,13 @@ pub mod service_scm;
 pub mod service_start;
 pub mod service_stop;
 pub(crate) mod session;
+pub mod settings;
+pub(crate) mod shared_proxy;
 pub mod socket;
+pub(crate) mod state_placement;
 pub mod target;
+pub mod unreleased_covers;
+pub mod unsafe_folders;
 
 // Cross-cutting test helpers. Deviates from the sibling `foo_tests.rs`
 // convention used everywhere else in this crate because there is no
@@ -71,8 +87,12 @@ fn main() {
         test_support::dist_harness_panic_hook_tests::run_child();
         std::process::exit(0);
     }
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    app_processes::app_processes_tests::maybe_run();
     foreground_child_hook::maybe_run();
     test_support::reap_child::maybe_run();
+    #[cfg(unix)]
+    descriptor_limit::unix::unix_tests::maybe_run();
     skuld::run_all();
 }
 

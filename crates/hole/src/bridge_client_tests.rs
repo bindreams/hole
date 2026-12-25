@@ -33,7 +33,9 @@ async fn spawn_mock_bridge(path: &std::path::Path) -> tokio::task::JoinHandle<()
                     ipv6_bypass_available: true,
                     lockdown_enabled: false,
                     cover_presence: CoverPresence::Absent,
+                    release_unconfirmed: false,
                     blocked_until_connected: false,
+                    settings_revision: hole_common::settings::Revision::absent(),
                 })
             }),
         )
@@ -127,8 +129,43 @@ fn send_status_request_receives_response() {
                 ipv6_bypass_available: true,
                 lockdown_enabled: false,
                 cover_presence: CoverPresence::Absent,
+                release_unconfirmed: false,
                 blocked_until_connected: false,
+                settings_revision: hole_common::settings::Revision::absent(),
             }
+        );
+    });
+}
+
+#[skuld::test]
+fn the_status_carries_the_revision_the_bridge_sent() {
+    rt().block_on(async {
+        let path = test_socket_path("status-revision");
+        let listener = hole_bridge::socket::LocalListener::bind(&path).unwrap();
+        let sent = hole_common::settings::Revision::fresh();
+        let status = StatusResponse {
+            running: false,
+            uptime_secs: 0,
+            error: None,
+            invalid_filters: Vec::new(),
+            udp_proxy_available: true,
+            ipv6_bypass_available: true,
+            lockdown_enabled: false,
+            cover_presence: CoverPresence::Absent,
+            release_unconfirmed: false,
+            blocked_until_connected: false,
+            settings_revision: sent.clone(),
+        };
+        let answer = move || async move { Json(status) };
+        let router = axum::Router::new().route(hole_common::protocol::ROUTE_STATUS, axum::routing::get(answer));
+        let _bridge = serve_one(listener, stamp_version(router));
+
+        let mut client = BridgeClient::connect(&path).await.unwrap();
+        let got = client.send(BridgeRequest::Status).await.unwrap();
+
+        assert!(
+            matches!(&got, BridgeResponse::Status { settings_revision, .. } if *settings_revision == sent),
+            "sent {sent:?}, got {got:?}"
         );
     });
 }
@@ -563,7 +600,9 @@ async fn spawn_error_bridge(path: &std::path::Path) -> tokio::task::JoinHandle<(
                     ipv6_bypass_available: true,
                     lockdown_enabled: false,
                     cover_presence: CoverPresence::Absent,
+                    release_unconfirmed: false,
                     blocked_until_connected: false,
+                    settings_revision: hole_common::settings::Revision::absent(),
                 })
             }),
         )
@@ -716,7 +755,9 @@ async fn spawn_status_mock(path: &std::path::Path, version: Option<&'static str>
                 ipv6_bypass_available: true,
                 lockdown_enabled: false,
                 cover_presence: CoverPresence::Absent,
+                release_unconfirmed: false,
                 blocked_until_connected: false,
+                settings_revision: hole_common::settings::Revision::absent(),
             })
         }),
     );
@@ -868,8 +909,7 @@ async fn update_against_status(
         .await
 }
 
-/// Drive POST /v1/stop against a mock — a generic non-Start, non-update route
-/// (`parse_generic_error`).
+/// Drive POST /v1/stop against a mock.
 async fn stop_against_status(
     path: &std::path::Path,
     status: axum::http::StatusCode,
@@ -881,8 +921,7 @@ async fn stop_against_status(
 }
 
 /// Drive POST /v1/unblock against a mock — `Unblock` has no bespoke error
-/// mapping and falls through to the generic `parse_generic_error`, same as
-/// `Stop`: the handler reads no session posture, so there is no distinct
+/// mapping and falls through to the generic `parse_generic_error`: the handler reads no session posture, so there is no distinct
 /// "session running" status to map.
 async fn unblock_against_status(
     path: &std::path::Path,
@@ -989,22 +1028,59 @@ fn update_other_4xx_is_an_unusable_reply() {
 #[skuld::test]
 fn generic_route_5xx_maps_to_error() {
     rt().block_on(async {
-        let result = stop_against_status(
-            &test_socket_path("stop500"),
+        let result = unblock_against_status(
+            &test_socket_path("unblock500"),
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            "stop boom",
+            "unblock boom",
         )
         .await
         .unwrap();
         match result {
-            BridgeResponse::Error { message } => assert!(message.contains("stop boom"), "got {message}"),
+            BridgeResponse::Error { message } => assert!(message.contains("unblock boom"), "got {message}"),
             other => panic!("expected Error, got {other:?}"),
         }
     });
 }
 
 #[skuld::test]
-fn generic_route_4xx_is_an_unusable_reply() {
+fn a_stop_that_left_something_answers_with_what_it_left() {
+    use hole_common::protocol::{Leftover, StopError};
+    rt().block_on(async {
+        let path = test_socket_path("stop-incomplete");
+        let listener = hole_bridge::socket::LocalListener::bind(&path).unwrap();
+        let answer = || async {
+            let left = vec![Leftover::Routes, Leftover::Cover];
+            let status = axum::http::StatusCode::INTERNAL_SERVER_ERROR;
+            (status, Json(StopError::Incomplete { left }))
+        };
+        let router = axum::Router::new().route(hole_common::protocol::ROUTE_STOP, axum::routing::post(answer));
+        let _mock = serve_one(listener, stamp_version(router));
+        let mut client = BridgeClient::connect(&path).await.unwrap();
+        assert_eq!(
+            client.send(BridgeRequest::Stop).await.unwrap(),
+            BridgeResponse::StopFailed(StopError::Incomplete {
+                left: vec![Leftover::Routes, Leftover::Cover]
+            })
+        );
+    });
+}
+
+#[skuld::test]
+fn a_stop_500_the_app_cannot_read_is_a_stop_that_did_not_finish() {
+    rt().block_on(async {
+        let status = axum::http::StatusCode::INTERNAL_SERVER_ERROR;
+        let result = stop_against_status(&test_socket_path("stop500"), status, "no kind").await;
+        assert_eq!(
+            result.unwrap(),
+            BridgeResponse::StopFailed(hole_common::protocol::StopError::Failed {
+                message: "unknown error".into()
+            })
+        );
+    });
+}
+
+#[skuld::test]
+fn stop_4xx_is_an_unusable_reply() {
     rt().block_on(async {
         // A non-Start, non-update route must NOT inherit the update 4xx mappings.
         let result = stop_against_status(&test_socket_path("stop409"), axum::http::StatusCode::CONFLICT, "nope").await;
@@ -1066,6 +1142,84 @@ fn unblock_500_maps_to_error() {
             BridgeResponse::Error { message } => assert!(message.contains("unblock boom"), "got {message}"),
             other => panic!("expected Error, got {other:?}"),
         }
+    });
+}
+
+/// What `request` gets from a bridge that answers the settings route with `status` and `body`.
+async fn settings_against(
+    path: &std::path::Path,
+    request: BridgeRequest,
+    status: axum::http::StatusCode,
+    body: String,
+) -> Result<BridgeResponse, ClientError> {
+    let listener = hole_bridge::socket::LocalListener::bind(path).unwrap();
+    let answer = move || async move { (status, body) };
+    let method = match &request {
+        BridgeRequest::GetSettings => axum::routing::get(answer),
+        BridgeRequest::ChangeSettings(sent) => {
+            let sent = sent.clone();
+            axum::routing::post(
+                move |axum::Json(got): axum::Json<hole_common::settings::SettingsChange>| {
+                    assert_eq!(got, sent);
+                    answer()
+                },
+            )
+        }
+        _ => panic!("not a settings request"),
+    };
+    let router = stamp_version(axum::Router::new().route(hole_common::protocol::ROUTE_SETTINGS, method));
+    let _bridge = serve_one(listener, router);
+    BridgeClient::connect(path).await.unwrap().send(request).await
+}
+
+fn a_change() -> BridgeRequest {
+    BridgeRequest::ChangeSettings(hole_common::settings::SettingsChange::SetProxyHttp(true))
+}
+
+#[skuld::test]
+fn both_settings_requests_answer_the_settings() {
+    use hole_common::settings::{Revision, SettingsView, SystemSettings};
+    // Over `MAX_RESPONSE_SIZE`: a settings answer has no size limit.
+    let large = SystemSettings {
+        selected_server: Some("x".repeat(MAX_RESPONSE_SIZE + 1)),
+        ..SystemSettings::default()
+    };
+    rt().block_on(async {
+        let views = [
+            SettingsView::of(&Revision::absent(), &SystemSettings::default()),
+            SettingsView::unreadable(),
+            SettingsView::of(&Revision::fresh(), &large),
+        ];
+        for (i, view) in views.into_iter().enumerate() {
+            for (name, request) in [("get", BridgeRequest::GetSettings), ("change", a_change())] {
+                let path = test_socket_path(&format!("settings-{name}-{i}"));
+                let body = serde_json::to_string(&view).unwrap();
+                let answer = settings_against(&path, request, axum::http::StatusCode::OK, body).await;
+                assert_eq!(answer.unwrap(), BridgeResponse::Settings(view.clone()), "{name}");
+            }
+        }
+    });
+}
+
+#[skuld::test]
+fn a_refused_settings_change_and_one_not_stored_are_told_apart() {
+    use axum::http::StatusCode;
+    rt().block_on(async {
+        let body = |message: &str| serde_json::json!({ "message": message }).to_string();
+
+        let path = test_socket_path("settings-400");
+        let refused = settings_against(&path, a_change(), StatusCode::BAD_REQUEST, body("bad plugin")).await;
+        assert!(
+            matches!(&refused, Err(ClientError::ChangeRejected { message }) if message == "bad plugin"),
+            "got {refused:?}"
+        );
+
+        let path = test_socket_path("settings-500");
+        let failed = settings_against(&path, a_change(), StatusCode::INTERNAL_SERVER_ERROR, body("not saved")).await;
+        assert!(
+            matches!(&failed, Ok(BridgeResponse::Error { message }) if message == "not saved"),
+            "got {failed:?}"
+        );
     });
 }
 

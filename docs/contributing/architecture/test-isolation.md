@@ -20,7 +20,8 @@ machine: **production I/O that changes the host's network state goes through the
   through it.
 - `Routing` owns route installation, the question "which gateway reaches this address" (`default_gateway`,
   `default_route`) and the kill-switch covers ([the kill switch](kill-switch.md)). `Routing::install` returns a
-  `Splits` guard and a `Bypass` guard, each removing its routes when dropped.
+  `Splits` guard and a `Bypass` guard, each removing its routes when dropped. While those routes stand, `upstream`
+  reads the machine's own default routes, and `enters_tun` says whether an address would enter the tunnel.
 - `Dns` owns pointing the operating system's resolvers at the {term}`TUN` device. `Dns::apply` returns an `Applied` guard.
 
 `ProxyManager` is generic over all three, and `ProxyManager::new_with_dns` is the constructor a test uses to hand it

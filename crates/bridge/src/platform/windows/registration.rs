@@ -102,8 +102,8 @@ pub trait StartupSteps {
     async fn recover_dns(&mut self);
     /// Forward the SCM's Stop to the root cancellation token.
     fn forward_shutdown(&mut self);
-    /// The boot sequence all three entry points share: route recovery, the plugin
-    /// reap, then the reconcile of the persisted target.
+    /// The boot sequence all three entry points share: the plugin reap, route
+    /// recovery, then the reconcile of the persisted target.
     async fn boot_sequence(&mut self);
     /// Sweep native-crash markers.
     async fn sweep_crash_markers(&mut self);

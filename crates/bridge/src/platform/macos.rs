@@ -3,14 +3,19 @@
 use std::path::{Path, PathBuf};
 use tracing::info;
 
+use crate::dir_ops::{read_vouched_file, OwnedFile};
 use crate::plugin_repair::{EmbeddedPlugin, PluginDirLayout, Prepared, RepairOutcome, RepairVerdict};
 use crate::proxy::PluginSource;
+use crate::service_start::InstallStart;
 
 // Constants ===========================================================================================================
 
 pub const LAUNCHD_LABEL: &str = "com.hole.bridge";
 pub const PLIST_PATH: &str = "/Library/LaunchDaemons/com.hole.bridge.plist";
 pub const HELPER_PATH: &str = "/Library/PrivilegedHelperTools/com.hole.bridge";
+/// Where an update stages the next helper: beside [`HELPER_PATH`], so the swap is a rename inside a folder only root
+/// can write.
+pub const STAGED_HELPER_PATH: &str = "/Library/PrivilegedHelperTools/com.hole.bridge.staged";
 pub const SERVICE_LOG_DIR: &str = "/var/log/hole";
 /// System state directory for the launchd daemon (Apple convention:
 /// `/var/db/<daemon>`). Holds the bridge crash-recovery state files
@@ -25,10 +30,8 @@ pub const SERVICE_RUNTIME_DIR: &str = "/var/run/hole";
 
 /// The service's plugin folder and its owner, root.
 fn plugin_dir_layout() -> PluginDirLayout {
-    PluginDirLayout {
-        dir: PathBuf::from(PLUGIN_DIR),
-        owner: (0, 0),
-    }
+    PluginDirLayout::new(PathBuf::from(PLUGIN_DIR), PathBuf::from("/Library"), (0, 0))
+        .expect("the plugin folder is below /Library")
 }
 
 /// Where the service finds its plugins: [`PLUGIN_DIR`], not derived from the executable, once `verdict` says the
@@ -107,7 +110,7 @@ pub fn generate_plist(binary_path: &str) -> String {
 /// IS the failure. `ensure_stopped`'s bootout is the caller that is not —
 /// launchd exits non-zero there both for a refusal and for a job it does not
 /// have — so it does not come through here; it runs
-/// [`launchctl_status`] and classifies what launchd has afterwards.
+/// [`bootout`] and classifies what launchd has afterwards.
 fn run_launchctl(label: &str, args: &[&str]) -> std::io::Result<std::process::Output> {
     let output = util::system_tool::SystemTool::Launchctl
         .command()?
@@ -128,58 +131,60 @@ fn run_launchctl(label: &str, args: &[&str]) -> std::io::Result<std::process::Ou
     Ok(output)
 }
 
-/// Run `launchctl` with captured output and hand back its exit status WITHOUT
-/// judging it, for the one caller whose non-zero status is not yet a failure.
+/// Run `launchctl bootout` with captured output and hand back its exit status
+/// WITHOUT judging it: a non-zero status is not yet a failure here.
 /// `Ok(None)` is launchctl killed by a signal; `Err` is a spawn failure.
 ///
-/// The output is logged at `info`, which the bridge's default global `info`
+/// The output is logged unless it is the one in `logged`, the last a repeated
+/// bootout gave: the app shows a person the end of this log. It is at `info`, which the bridge's default global `info`
 /// filter lets through: on the path that fails an uninstall,
 /// [`ensure_stopped_verdict`] over [`Registration::Loaded`], launchd's own words
 /// are the only account of why the stop was refused. The level is the same for
 /// every outcome, because a non-zero bootout is a refusal or an absent job and
 /// the code does not say which; severity is [`ensure_stopped_verdict`]'s, which
 /// knows the cause.
-fn launchctl_status(label: &str, args: &[&str]) -> std::io::Result<Option<i32>> {
+fn bootout(label: &str, logged: &mut Option<std::process::Output>) -> std::io::Result<Option<i32>> {
     let output = util::system_tool::SystemTool::Launchctl
         .command()?
-        .args(args)
+        .args(["bootout", label])
         .output()?;
-    info!(
-        stdout = %String::from_utf8_lossy(&output.stdout),
-        stderr = %String::from_utf8_lossy(&output.stderr),
-        status = ?output.status,
-        "launchctl {label} finished",
-    );
-    Ok(output.status.code())
+    let code = output.status.code();
+    if logged.as_ref() != Some(&output) {
+        info!(
+            stdout = %String::from_utf8_lossy(&output.stdout),
+            stderr = %String::from_utf8_lossy(&output.stderr),
+            status = ?output.status,
+            "launchctl bootout finished",
+        );
+        *logged = Some(output);
+    }
+    Ok(code)
 }
 
 // Install/uninstall ===================================================================================================
 
-/// Install the bridge: copy binary to a stable location and register with launchd.
-///
-/// The binary is copied atomically to `/Library/PrivilegedHelperTools/com.hole.bridge`
-/// and the plist references that stable path.
-pub fn install(source_binary: &Path) -> std::io::Result<()> {
-    let helper_dir = Path::new("/Library/PrivilegedHelperTools");
-    std::fs::create_dir_all(helper_dir)?;
+/// What [`install_as`] writes: the new binary, already read, and the helper's and the plist's places, in folders only
+/// root can change, held open since the check.
+pub struct InstallTarget {
+    binary: Vec<u8>,
+    helper: OwnedFile,
+    plist: OwnedFile,
+}
 
-    // Create the service log + state dirs (running elevated here, so
-    // LaunchDaemons can write to them later).
-    std::fs::create_dir_all(SERVICE_LOG_DIR)?;
-    std::fs::create_dir_all(SERVICE_STATE_DIR)?;
+/// The [`InstallTarget`] for `source_binary`, made before a reinstall stops the installed bridge. The error for a
+/// system folder Hole cannot use is an [`UnsafeFolders`](crate::unsafe_folders::UnsafeFolders), and comes before any
+/// about `source_binary`.
+pub fn open_install_target(source_binary: &Path) -> std::io::Result<InstallTarget> {
+    ServiceFiles::system().open_target(source_binary)
+}
 
-    // Atomic copy: write to temp file, then rename
-    let tmp_path = helper_dir.join("com.hole.bridge.tmp");
-    std::fs::copy(source_binary, &tmp_path)?;
-
-    // Preserve executable permissions
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o755))?;
-
-    std::fs::rename(&tmp_path, HELPER_PATH)?;
-
-    let plist = generate_plist(HELPER_PATH);
-    std::fs::write(PLIST_PATH, plist)?;
+/// Install the bridge: write the helper and its plist to `target` as root, then register with launchd.
+pub fn install_as(start: InstallStart, target: InstallTarget) -> std::io::Result<()> {
+    match start {
+        InstallStart::Automatic => {}
+        InstallStart::LeaveDisabled => unreachable!("only the Windows bridge reports a disabled service"),
+    }
+    write_service_files(&ServiceFiles::system(), &target)?;
 
     // Use modern launchctl bootstrap (replaces deprecated `load -w`)
     run_launchctl("bootstrap", &["bootstrap", "system", PLIST_PATH])?;
@@ -188,12 +193,71 @@ pub fn install(source_binary: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// What `install_as` writes, and whom it all belongs to.
+pub(crate) struct ServiceFiles {
+    /// The program launchd runs as root.
+    pub helper: PathBuf,
+    /// The job's plist, naming [`Self::helper`].
+    pub plist: PathBuf,
+    /// Folders the service writes in.
+    pub dirs: Vec<PathBuf>,
+    /// `(uid, gid)` of the files above, and of a folder made to hold one.
+    pub owner: (u32, u32),
+}
+
+impl ServiceFiles {
+    fn system() -> ServiceFiles {
+        ServiceFiles {
+            helper: PathBuf::from(HELPER_PATH),
+            plist: PathBuf::from(PLIST_PATH),
+            dirs: vec![PathBuf::from(SERVICE_LOG_DIR), PathBuf::from(SERVICE_STATE_DIR)],
+            owner: (0, 0),
+        }
+    }
+
+    /// The source is in the installing person's app, so only its bytes are taken ([`read_vouched_file`]), and
+    /// [`write_service_files`] writes them to a fresh file: its owner and extended attributes never reach what root
+    /// runs.
+    pub(crate) fn open_target(&self, source_binary: &Path) -> std::io::Result<InstallTarget> {
+        let [helper, plist] = OwnedFile::open([&self.helper, &self.plist], self.owner)?;
+        let binary = read_vouched_file(source_binary)?;
+        Ok(InstallTarget { binary, helper, plist })
+    }
+}
+
+/// Writes the helper and the plist to `target` ([`ServiceFiles::open_target`]) as new files given to `files.owner`
+/// before they take their names, and makes the folders the service writes in that are missing. One that is there is left
+/// as it is.
+pub(crate) fn write_service_files(files: &ServiceFiles, target: &InstallTarget) -> std::io::Result<()> {
+    for dir in &files.dirs {
+        std::fs::create_dir_all(dir)?;
+    }
+
+    let helper_path = files
+        .helper
+        .to_str()
+        .expect("the helper path is UTF-8: a constant outside tests");
+    let plist = generate_plist(helper_path);
+    target.helper.write(&target.binary, 0o755)?;
+    target.plist.write(plist.as_bytes(), 0o644)
+}
+
 /// launchd's "could not find the specified service" status, as `launchctl`
 /// exits with it. Measured against the running OS by
 /// `launchd_answers_no_such_service_for_a_label_it_does_not_know` rather than
 /// taken on trust — it is the one code that means "there is no job here",
 /// and the whole absent-vs-failed classification hangs on it.
 const LAUNCHD_NO_SUCH_SERVICE: i32 = 113;
+
+/// `launchctl bootout`'s exit for a job launchd does not have: `ESRCH`.
+const LAUNCHD_NOTHING_TO_STOP: i32 = 3;
+
+/// `launchctl bootout`'s exit for a stop that launchd is still carrying out: `EINPROGRESS`.
+const LAUNCHD_STOP_IN_PROGRESS: i32 = 36;
+
+/// How long [`ensure_stopped`] leaves before it asks launchd again to drop a job it still has. Nothing is concluded
+/// from it.
+const LAUNCHD_REQUERY_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// What launchd says about the bridge's job, keyed on the cause it reported.
 ///
@@ -242,7 +306,8 @@ fn probe_registration() -> Registration {
 }
 
 /// Stop the bridge *without* removing its plist, tolerating a host where
-/// launchd has no job to stop.
+/// launchd has no job to stop. After a bootout launchd accepted, returns once
+/// launchd no longer has the job.
 ///
 /// The uninstall orchestration calls this unconditionally, before it consults
 /// any registration record — see `setup::uninstall_bridge_with` for why the
@@ -257,23 +322,41 @@ fn probe_registration() -> Registration {
 /// relaunches a bare-signalled daemon.
 pub fn ensure_stopped() -> std::io::Result<()> {
     let system_label = format!("system/{LAUNCHD_LABEL}");
+    let mut logged = None;
     ensure_stopped_with(
-        || launchctl_status("bootout", &["bootout", &system_label]),
+        || bootout(&system_label, &mut logged),
         probe_registration,
+        || std::thread::sleep(LAUNCHD_REQUERY_INTERVAL),
     )
 }
 
-/// [`ensure_stopped`]'s ordering, with the act and the post-act probe injected
-/// so the sequence is testable without launchd.
+/// [`ensure_stopped`]'s ordering, with the act, the post-act probe and the pace
+/// injected so the sequence is testable without launchd.
+///
+/// `bootout` returns while the bridge is still tearing down. launchd keeps the
+/// job until the process has ended, which is later than the bridge freeing its
+/// liveness lock, and refuses a `bootstrap` for a job it still has.
+///
+/// Every pass issues the `bootout` again: on a job that is ending it changes nothing, and it stops one that somebody
+/// loaded under the label meanwhile, which a read cannot tell from the old one.
 fn ensure_stopped_with(
-    bootout: impl FnOnce() -> std::io::Result<Option<i32>>,
-    registration: impl FnOnce() -> Registration,
+    mut bootout: impl FnMut() -> std::io::Result<Option<i32>>,
+    mut registration: impl FnMut() -> Registration,
+    mut pace: impl FnMut(),
 ) -> std::io::Result<()> {
-    if let Ok(Some(0)) = bootout() {
-        info!("launchd booted out the bridge job");
-        return Ok(());
+    // Paced re-check (testing.md class 3): no event says launchd dropped the job, so every wake reads it again, with no
+    // cap. launchd kills a job that does not end in time.
+    loop {
+        // A job found after "nothing to stop" was loaded in between.
+        let refused = !matches!(
+            bootout(),
+            Ok(Some(0 | LAUNCHD_NOTHING_TO_STOP | LAUNCHD_STOP_IN_PROGRESS))
+        );
+        match registration() {
+            Registration::Loaded if !refused => pace(),
+            verdict => return ensure_stopped_verdict(verdict),
+        }
     }
-    ensure_stopped_verdict(registration())
 }
 
 /// Whether a [`Registration`] lets the stop report success. Pure, so the arm
@@ -292,7 +375,7 @@ fn ensure_stopped_with(
 fn ensure_stopped_verdict(registration: Registration) -> std::io::Result<()> {
     match registration {
         Registration::Absent => {
-            info!("launchd has no bridge job to stop");
+            info!("launchd has no bridge job");
             Ok(())
         }
         Registration::Loaded => Err(std::io::Error::other(format!(
@@ -304,6 +387,58 @@ fn ensure_stopped_verdict(registration: Registration) -> std::io::Result<()> {
     }
 }
 
+/// What `uninstall` removes, and so what a retry looks for: one list drives both.
+pub(crate) struct InstalledFiles {
+    /// Folders removed with everything in them, each with what to say when it cannot go.
+    pub folders: Vec<(&'static str, PathBuf)>,
+    /// Files removed with the temp files a write of them cut short left, each with what to say when it cannot go.
+    pub files: Vec<(&'static str, PathBuf)>,
+    /// `(uid, gid)` of the folders [`Self::folders`] are in.
+    pub owner: (u32, u32),
+}
+
+impl InstalledFiles {
+    fn system() -> InstalledFiles {
+        let plugins = plugin_dir_layout();
+        InstalledFiles {
+            folders: vec![
+                ("remove the plugin folder", plugins.dir().to_path_buf()),
+                ("remove the plugin runtime folder", PathBuf::from(SERVICE_RUNTIME_DIR)),
+            ],
+            files: vec![
+                ("remove the launchd plist", PathBuf::from(PLIST_PATH)),
+                ("remove the helper", PathBuf::from(HELPER_PATH)),
+                ("remove an update's staged helper", PathBuf::from(STAGED_HELPER_PATH)),
+            ],
+            owner: plugins.owner(),
+        }
+    }
+
+    /// Attempts every removal: one that always fails (an immutable folder, a mount point) must not keep the others,
+    /// the registration among them, from going, or the uninstall could never finish.
+    pub(crate) fn remove(&self) -> std::io::Result<()> {
+        let folders = self
+            .folders
+            .iter()
+            .map(|(what, dir)| (*what, crate::plugin_repair::apply::remove_folder(dir, self.owner)));
+        let files = self
+            .files
+            .iter()
+            .map(|(what, path)| (*what, crate::dir_ops::remove_owned_file(path)));
+        remove_all(folders.chain(files))
+    }
+
+    /// Whether anything [`Self::remove`] removes is still there.
+    pub(crate) fn any_present(&self) -> bool {
+        let folders: Vec<&Path> = self.folders.iter().map(|(_, dir)| dir.as_path()).collect();
+        any_present(&folders)
+            || self
+                .files
+                .iter()
+                .any(|(_, path)| crate::dir_ops::owned_file_present(path))
+    }
+}
+
 /// Stop, unload, and remove the bridge.
 ///
 /// The stop is FATAL here, not best-effort. The removals below delete the plist, the registration, over whatever
@@ -311,33 +446,9 @@ fn ensure_stopped_verdict(registration: Registration) -> std::io::Result<()> {
 /// `has_anything_to_uninstall()` gates only those removals, never the stop.
 pub fn uninstall() -> std::io::Result<()> {
     ensure_stopped()?;
-
-    // Every removal is attempted: one that always fails (an immutable folder, a mount point) must not keep the
-    // registration from going, or the uninstall could never finish.
-    let layout = plugin_dir_layout();
-    remove_all([
-        (
-            "remove the plugin folder",
-            crate::plugin_repair::apply::remove_folder(&layout.dir, layout.owner),
-        ),
-        (
-            "remove the plugin runtime folder",
-            crate::plugin_repair::apply::remove_folder(Path::new(SERVICE_RUNTIME_DIR), layout.owner),
-        ),
-        ("remove the launchd plist", remove_if_present(PLIST_PATH)),
-        ("remove the helper", remove_if_present(HELPER_PATH)),
-    ])?;
-
+    InstalledFiles::system().remove()?;
     info!("launchd bridge uninstalled");
     Ok(())
-}
-
-/// Removes `path` if it is there.
-fn remove_if_present(path: &str) -> std::io::Result<()> {
-    match std::fs::remove_file(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        result => result,
-    }
 }
 
 /// Ok if every removal went, else one error naming each that did not.
@@ -380,12 +491,7 @@ pub fn is_installed() -> std::io::Result<bool> {
 /// failed part-way left. Gates the uninstall's removals, so one that failed after the plist went can be retried; a
 /// status readout asks [`is_installed`], which a leftover folder must not turn into "installed".
 pub fn has_anything_to_uninstall() -> bool {
-    any_present(&[
-        Path::new(PLIST_PATH),
-        Path::new(HELPER_PATH),
-        Path::new(PLUGIN_DIR),
-        Path::new(SERVICE_RUNTIME_DIR),
-    ])
+    InstalledFiles::system().any_present()
 }
 
 /// Whether something is at any of `paths`, a link as itself. A path that cannot be looked at counts: the removal is
@@ -475,13 +581,26 @@ pub fn run(
         ));
         let proxy_shutdown = std::sync::Arc::clone(&proxy);
 
-        // Bind BEFORE the liveness acquire and BEFORE recovery — a second
-        // instance's bind() fails before it can touch routing state or
-        // contend on the liveness lock, matching crate::liveness's documented
-        // invariant. Recovery that runs external commands is offloaded via
+        // Root cancellation token for the launchd service; the server's starts
+        // descend from it through the lifecycle.
+        #[allow(clippy::disallowed_methods)]
+        // Service entry point — see clippy.toml's CancellationToken::new list.
+        let shutdown = tokio_util::sync::CancellationToken::new();
+        let lifecycle = crate::lifecycle::Lifecycle::new(shutdown.clone());
+
+        // The bind keeps no second bridge out: it takes the path over. The
+        // liveness lock below does, before any recovery.
+        // Recovery that runs external commands is offloaded via
         // spawn_blocking so a hung command cannot wedge the runtime while the IPC
         // socket is bound but not yet serving.
-        let server = crate::ipc::IpcServer::bind_with_log_dir(socket_path, proxy, version, log_dir.to_path_buf())?;
+        let server = crate::ipc::IpcServer::bind_with_log_dir(
+            socket_path,
+            proxy,
+            version,
+            log_dir.to_path_buf(),
+            lifecycle,
+            Some(crate::cutover::extract::ServiceFolder::system()),
+        )?;
 
         // Held for this bridge's entire run — see crate::liveness's module
         // doc and foreground.rs's identical acquisition.
@@ -491,8 +610,11 @@ pub fn run(
                 .await??;
         // Repairs come first: a bridge wedged or stopped in any later step never reaches a repair placed after it
         // (Windows does the same, `registration::run_startup_steps`). Nothing is served yet, and the one bridge that
-        // holds the liveness lock is the only repairer.
+        // holds the liveness lock is the only repairer. The reap of an earlier bridge's plugins comes first, since one
+        // may still be working in the runtime folder.
+        let left_plugins = crate::boot::end_left_plugins(state_dir).await;
         prepare_plugins(
+            &left_plugins,
             plugin_dir_layout(),
             PathBuf::from(SERVICE_RUNTIME_DIR),
             plugins,
@@ -506,13 +628,9 @@ pub fn run(
         {
             tracing::warn!(error = &e as &dyn std::error::Error, "recover_dns_config task panicked");
         }
-        // Root cancellation token for the launchd service, wired to the same
-        // SIGINT/SIGTERM source `serve_until_signal` consumes below. Created
-        // before reconciliation so a stop arriving mid-boot abandons the
-        // auto-connect rather than racing it.
-        #[allow(clippy::disallowed_methods)]
-        // Service entry point — see clippy.toml's CancellationToken::new list.
-        let shutdown = tokio_util::sync::CancellationToken::new();
+        // The root token is wired to the SIGINT/SIGTERM source
+        // before reconciliation, so a stop
+        // arriving mid-boot abandons the auto-connect rather than racing it.
         {
             // Called on the current task, not inside the spawn: registration is
             // eager in `shutdown_signal()` itself, and `tokio::spawn` only
@@ -527,7 +645,7 @@ pub fn run(
 
         // Reconcile the persisted target before any client can connect (narrows,
         // does not close, the boot->first-connect gap).
-        crate::boot::recover_then_reconcile(&proxy_shutdown, &shutdown).await;
+        crate::boot::recover_then_reconcile(&proxy_shutdown, &shutdown, left_plugins).await;
         // Sweep crash markers left by a previously-crashed bridge. Offloaded to a
         // blocking thread to match the sibling recover_* calls.
         let log_dir_sweep = log_dir.to_path_buf();
@@ -537,28 +655,18 @@ pub fn run(
         // The new bridge is authoritative once it has bound: any update marker is
         // a completed cutover, so clear it unconditionally (remove-by-path).
         let log_dir_marker = log_dir.to_path_buf();
-        if let Err(e) = tokio::task::spawn_blocking(move || sweep_marker(&log_dir_marker)).await {
+        if let Err(e) = tokio::task::spawn_blocking(move || {
+            sweep_cutover_leftovers(&log_dir_marker, &crate::cutover::extract::HelperStage::system())
+        })
+        .await
+        {
             tracing::warn!(error = &e as &dyn std::error::Error, "marker sweep task panicked");
         }
 
         // launchd stops the daemon with SIGTERM; awaiting only ctrl_c (SIGINT)
-        // here would skip the pm.stop() teardown below and leak routes/DNS.
+        // here would skip the pm.stop_with() teardown below and leak routes/DNS.
         // `shutdown_signal()` handles SIGINT *and* SIGTERM (foreground.rs).
-        let shutdown_wait = shutdown.clone();
-        serve_until_signal(server.run(), async move { shutdown_wait.cancelled().await }).await;
-
-        // Clean shutdown: stop proxy before exiting. Neither event is a user
-        // disconnect, so the target is left unchanged either way; only the
-        // event differs, distinguishing an update cutover from a plain
-        // machine shutdown for anyone reading the log/history.
-        let mut pm = proxy_shutdown.lock().await;
-        let event = crate::foreground::shutdown_reason(hole_common::update_marker::is_present(log_dir));
-        if let Err(e) = pm.stop_with(event).await {
-            tracing::error!(
-                error = &e as &dyn std::error::Error,
-                "error stopping proxy during shutdown"
-            );
-        }
+        crate::foreground::serve_until_shutdown(server, &shutdown, &proxy_shutdown, log_dir, |_| {}).await;
 
         Ok::<(), Box<dyn std::error::Error>>(())
     })?;
@@ -569,6 +677,7 @@ pub fn run(
 /// how the repair went in `verdict`. Never stops the start: a bridge whose plugins cannot be repaired still serves,
 /// and a connect that needs them says why.
 async fn prepare_plugins(
+    _left_plugins: &crate::boot::LeftPluginsEnded,
     layout: PluginDirLayout,
     runtime_dir: PathBuf,
     plugins: &'static [EmbeddedPlugin],
@@ -577,7 +686,7 @@ async fn prepare_plugins(
     let started = std::time::Instant::now();
     let joined = tokio::task::spawn_blocking(move || {
         let outcome = crate::plugin_repair::apply::repair(&layout, plugins);
-        let runtime = crate::plugin_repair::apply::make_runtime_dir(&runtime_dir, layout.owner);
+        let runtime = crate::plugin_repair::apply::make_runtime_dir(&runtime_dir, layout.owner());
         (outcome, runtime)
     })
     .await;
@@ -623,23 +732,11 @@ pub(crate) fn sweep_marker(log_dir: &std::path::Path) {
     }
 }
 
-/// Drive the IPC server until it finishes or a shutdown signal arrives,
-/// whichever comes first. Extracted from `run` so the select can be
-/// unit-tested without delivering real OS signals.
-pub(crate) async fn serve_until_signal(
-    server: impl std::future::Future<Output = std::io::Result<()>>,
-    shutdown: impl std::future::Future<Output = ()>,
-) {
-    tokio::select! {
-        result = server => {
-            if let Err(e) = result {
-                tracing::error!(error = &e as &dyn std::error::Error, "IPC server error");
-            }
-        }
-        _ = shutdown => {
-            info!("received shutdown signal");
-        }
-    }
+/// Clears what an earlier bridge's cutover left: the update marker ([`sweep_marker`]) and a helper it staged at
+/// `stage` and never swapped in, which a bridge killed between the extract and the swap leaves.
+pub(crate) fn sweep_cutover_leftovers(log_dir: &std::path::Path, stage: &crate::cutover::extract::HelperStage) {
+    sweep_marker(log_dir);
+    crate::cutover::extract::discard_staged_helper(stage);
 }
 
 /// A valid marker for the post-bind-sweep test.

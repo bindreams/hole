@@ -13,7 +13,7 @@
 //! `full_tunnel`, which `.config/nextest.toml`'s `global_net_state` filter matches, and `e2e_full_tunnel_bypass_rule_`,
 //! which its success-output override matches.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Instant;
 
 use hole_common::config::{DnsConfig, FilterAction, FilterRule, MatchType, StartupBehavior};
@@ -25,6 +25,7 @@ use tun_engine::test_utils::{
 use util::port_alloc::Protocols;
 
 use super::proxy_manager_e2e_tests::entry_from;
+use crate::test_support::bridge_log::{read_once, LogRead};
 use crate::test_support::dist_fixture::*;
 use crate::test_support::dist_harness::DistHarness;
 use crate::test_support::port_alloc::allocate_ephemeral_port;
@@ -33,13 +34,13 @@ use crate::test_support::skuld_fixtures::*;
 
 /// What Hole holds right now: a cover, or (macOS) its split routes through its own TUN.
 #[cfg(target_os = "macos")]
-fn hole_state(state_dir: &Path) -> Option<String> {
+pub(super) fn hole_state(state_dir: &Path) -> Option<String> {
     tun_engine::test_utils::held_covers(state_dir).or_else(crate::test_support::split_routes::split_routes_held)
 }
 
 /// What Hole holds right now: a cover. Windows has no reader of the split routes.
 #[cfg(target_os = "windows")]
-fn hole_state(state_dir: &Path) -> Option<String> {
+pub(super) fn hole_state(state_dir: &Path) -> Option<String> {
     tun_engine::test_utils::held_covers(state_dir)
 }
 
@@ -86,42 +87,6 @@ async fn timed(harness: &mut DistHarness, what: &str, request: BridgeRequest) ->
 }
 
 // The bridge's log ====================================================================================================
-
-/// The files a rotation of `bridge.log` leaves its older lines in, oldest first: `bridge.log.1`, or
-/// `bridge.log.1.fallback` when the first name cannot take them (`hole_common::logging::dir_rotate`). Both exist only
-/// after `bridge.log.1` refused a rotation, so the fallback holds the newer lines; the next rotation `bridge.log.1`
-/// takes removes it.
-fn rotated_files(log_file: &Path) -> [PathBuf; 2] {
-    [
-        log_file.with_extension("log.1"),
-        log_file.with_extension("log.1.fallback"),
-    ]
-}
-
-/// The log as read once: the rotated files, then `bridge.log`, oldest first, and a sentence for each file that could
-/// not be read.
-struct LogRead {
-    text: String,
-    failures: Vec<String>,
-}
-
-/// Reads the rotated files, then `bridge.log`, once as they are now. The read may be incomplete: the bridge's file
-/// writer drops a line whose write fails, a line still queued in its worker is not in the file yet, and a line two
-/// rotations old is deleted.
-fn read_once(log_file: &Path) -> LogRead {
-    let mut read = LogRead {
-        text: String::new(),
-        failures: Vec::new(),
-    };
-    for file in rotated_files(log_file).into_iter().chain([log_file.to_path_buf()]) {
-        match std::fs::read(&file) {
-            Ok(bytes) => read.text.push_str(&String::from_utf8_lossy(&bytes)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => read.failures.push(format!("reading {} failed: {e}", file.display())),
-        }
-    }
-    read
-}
 
 /// The bridge's errors for flows to the two targets, from the whole log, each event with its field lines: the
 /// endpoint's `io::Error` when its bypass dial failed. An earlier run's errors for the same targets are evidence too.

@@ -782,8 +782,8 @@ unsafe impl crash_handler::CrashEvent for MarkerCrashEvent {
 ///
 /// The directory is opened once, without following a link the ownership-transition rule does not allow, and every
 /// marker is read and removed by its name inside that handle (see "The log directory" above): a symlink at a
-/// marker name is reported unreadable and removed as itself, a FIFO is never waited for, and so is a marker the
-/// directory's owner cannot vouch for (`ReadDir::read_vouched`).
+/// marker name is reported unreadable and removed as itself, a FIFO is never waited for, and so is a marker
+/// `ReadDir::read_vouched` refuses.
 pub fn sweep(log_dir: &Path) {
     let dir = match Dir::open(log_dir, false, None) {
         Ok(dir) => dir,
@@ -804,11 +804,11 @@ pub fn sweep(log_dir: &Path) {
     let Ok(entries) = std::fs::read_dir(log_dir) else {
         return;
     };
-    sweep_dir(&dir, entries.flatten().map(|entry| entry.file_name()));
+    sweep_in(&dir, entries.flatten().map(|entry| entry.file_name()));
 }
 
 /// [`sweep`] of the markers among `names`, all names in `dir`.
-fn sweep_dir(dir: &Dir, names: impl IntoIterator<Item = OsString>) {
+pub fn sweep_in(dir: &Dir, names: impl IntoIterator<Item = OsString>) {
     let Ok(reader) = dir.reader() else {
         return;
     };

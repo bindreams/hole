@@ -353,6 +353,22 @@ fn a_directory_where_the_file_should_be_is_unreadable_not_absent() {
     ));
 }
 
+// is_refusal ==========================================================================================================
+
+#[skuld::test]
+fn a_name_with_nothing_of_the_readers_is_a_refusal_and_an_intact_file_is_not() {
+    for (kind, refusal) in [
+        (UnreadableKind::NotAFile, true),
+        (UnreadableKind::ForeignFile, true),
+        (UnreadableKind::SecondName, false),
+        (UnreadableKind::Directory, false),
+        (UnreadableKind::File, false),
+        (UnreadableKind::Unprobed, false),
+    ] {
+        assert_eq!(kind.is_refusal(), refusal, "{kind:?}");
+    }
+}
+
 // cannot_read =========================================================================================================
 
 #[skuld::test]
@@ -362,7 +378,7 @@ fn cannot_read_covers_exactly_newer_and_corrupt() {
         (Loaded::Absent, None),
         (
             Loaded::Unreadable {
-                error: io::Error::from(io::ErrorKind::PermissionDenied),
+                error: Arc::new(io::ErrorKind::PermissionDenied.into()),
                 kind: UnreadableKind::File,
             },
             None,
@@ -410,7 +426,7 @@ fn into_actionable_names_why_a_file_that_exists_is_not_one_to_act_on() {
         raw: raw(),
     };
     let unreadable = || Loaded::<NoteV3>::Unreadable {
-        error: io::Error::from(io::ErrorKind::PermissionDenied),
+        error: Arc::new(io::ErrorKind::PermissionDenied.into()),
         kind: UnreadableKind::File,
     };
 

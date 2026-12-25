@@ -2,7 +2,7 @@
 //! rename for `HELPER_PATH`), then trigger the bridge's own graceful shutdown.
 //!
 //! The actor runs INLINE in the bridge, so its stop step SIGTERMs its own
-//! process. SIGTERM rides `foreground::shutdown_signal` -> `pm.stop()`, so the
+//! process. SIGTERM rides `foreground::shutdown_signal` -> `pm.stop_with()`, so the
 //! marker-conditional `stop_with(Cutover)` disarms the standing cover (it
 //! persists) and routes/DNS tear down. The process then exits and launchd's
 //! `KeepAlive=true` respawns the now-swapped binary (the swap precedes the
@@ -44,7 +44,7 @@ impl CutoverOs for MacosCutoverOs {
 
     fn stop_service_wait_stopped(&mut self) -> std::io::Result<()> {
         // Graceful SIGTERM (NOT `kickstart -k`'s SIGKILL): rides
-        // `shutdown_signal` -> `pm.stop()`, so the marker-conditional disarm
+        // `shutdown_signal` -> `pm.stop_with()`, so the marker-conditional disarm
         // fires and routes/DNS tear down. This SIGTERMs THIS process, so there
         // is no return past it to wait on or to issue a start — KeepAlive=true
         // respawns the swapped binary.

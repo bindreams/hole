@@ -30,6 +30,10 @@ The permit is an `OwnedSemaphorePermit` from a semaphore sized by `EngineConfig:
 permit out of `decide_admission`'s types, and a duplicate never calls it, so it never costs a permit. The router task
 drops the permit when it ends.
 
+A proxied connection also takes several of the bridge's file descriptors. `hole bridge run` raises its soft limit on
+open files to the most the system allows ({src}`crates/bridge/src/descriptor_limit.rs`): at the 256 that launchd gives a
+service, descriptors would run out long before the permits do.
+
 ## Retiring and reaping
 
 A socket with a packet still to send cannot simply be removed: the packet would never leave. So the driver *retires* it
@@ -82,6 +86,59 @@ header, and it keeps the ISN each admitted connection was admitted with (`owner_
 
 A duplicate gets no reset, because the reset would acknowledge the client's SYN, which a client in `SYN-SENT` must accept,
 and would kill the very connection it is retransmitting for. Superseding follows RFC 9293 section 3.10.7.4.
+
+## When the client closes
+
+A client's FIN closes one half of the connection: the client sends no more, and may still wait for the answer. The stack
+cannot tell that from a client that closed both halves. `Driver::relay_tcp_data` therefore ends only the flow's reads,
+once the Router has been sent every byte before the FIN, and goes on writing the Router's answer to the client. The
+connection leaves when the Router closes its half in turn.
+
+When the connection is gone, the driver tells the flow how the client left it (`TcpFlow::client_end`) and hands over the
+bytes still in the socket, in one message, so the socket goes at once and the Router still reads everything. What counts
+is whether the client's FIN had arrived:
+
+- `Finished`: it had. An app that closed cleanly often ends in a reset too, when an answer or a keep-alive reaches its
+  system afterwards.
+- `Reset`: it had not. The app reset its connection, fell silent until the peer timeout, or opened a new connection from
+  the same address.
+
+Both endpoints serve a flow with one function ({src}`crates/bridge/src/endpoint/relay.rs`). It ends when both sides have
+ended, or when the app's connection is gone, even if the server stays silent:
+
+- If the destination stops taking the request while the app still sends, as a server that refuses an upload does, Hole
+  delivers the answer and discards the rest of the request, so an app that reads only after its whole request gets the answer too.
+- If the app finished sending and is gone, and the destination does not read its last bytes, Hole keeps the connection
+  until the destination reads or closes, or until you disconnect. The destination may be sending meanwhile: Hole reads its
+  answer and discards it.
+- If the app reset its connection, Hole passes on what the destination takes at once and drops the rest. The destination
+  may see an ordinary end.
+- If the app closes while its answer is still arriving, closing the connection to the destination can destroy the
+  request's last bytes that the other end has not read.
+- If the app goes while Hole is still connecting to the destination, Hole stops connecting. If the app has sent something
+  that is still unread, Hole goes on until the connect succeeds or the system's own connect timeout ends it.
+
+Through galoshes or without a plugin, the connection beyond Hole's relay stays until the destination closes it or you
+disconnect. A destination that neither answers nor closes keeps two sockets in the bridge, and galoshes keeps its part
+too. Through ex-ray it ends within about a second.
+
+The endpoints differ in when they tell the destination that the app has finished sending (`EndForwarding`):
+
+| Way to the server                                    | The destination is told               | Why                                                          |
+| ---------------------------------------------------- | ------------------------------------- | ------------------------------------------------------------ |
+| `InterfaceEndpoint`                                  | always                                | an end before the first byte is ordinary TCP                 |
+| `Socks5Endpoint`, through galoshes or with no plugin | if the app has sent at least one byte | `sslocal` drops a connection that ends before its first byte |
+| `Socks5Endpoint`, through ex-ray                     | never                                 | ex-ray loses the answer (`HalfClose::Lost`)                  |
+
+So through ex-ray, a destination that answers only after the app has finished sending gives no answer.
+
+A connection the app has closed is kept until the destination ends it or the app's system forgets it: about two minutes on
+Windows, about one minute on macOS.
+
+If Hole ends the connection first, the app gets whatever Hole still had for it and then an ordinary end. If the app has
+sent bytes that Hole could no longer pass on, Hole drops them and resets the connection, as an operating system does when a
+program has closed its socket. The reset waits until the app's system has acknowledged the answer and its end. An app that
+has closed its sending half too gets no reset.
 
 ## A client that never speaks again
 

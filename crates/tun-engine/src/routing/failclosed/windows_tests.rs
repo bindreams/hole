@@ -957,10 +957,8 @@ fn a_code_that_is_neither_success_nor_not_found_is_a_failure_not_a_removal() {
 
 // `disengage_lockdown`'s fail-loud verdict ----------------------------------------------------------------------------
 //
-// `hole bridge unlock` flips the persisted kill-switch intent off ONLY on this
-// function's success (`cutover::unlock_with`). An `Ok` over a host it did not
-// unlock leaves the cover engaged with the intent reading "off" — egress
-// blocked and nothing left that will reconcile it.
+// An `Ok` over a host it did not open says that egress is free while the cover
+// is still engaged.
 
 #[skuld::test]
 fn a_refused_delete_fails_the_disengage_instead_of_reporting_success() {
@@ -1062,6 +1060,7 @@ fn release_verdict_over(lockdown_code: u32, transient_code: u32) -> SweepOutcome
 fn a_release_all_whose_lockdown_deletes_failed_still_releases_the_transient_kind() {
     let outcome = release_verdict_over(ACCESS_DENIED, ERROR_SUCCESS.0);
     assert_eq!(outcome.released(), [CoverKind::Transient]);
+    assert_eq!(outcome.failed_kinds(), [CoverKind::Lockdown]);
     assert!(outcome.into_result().is_err(), "the failure still travels");
 }
 
@@ -1069,12 +1068,15 @@ fn a_release_all_whose_lockdown_deletes_failed_still_releases_the_transient_kind
 fn a_release_all_whose_transient_deletes_failed_still_releases_the_lockdown_kind() {
     let outcome = release_verdict_over(ERROR_SUCCESS.0, ACCESS_DENIED);
     assert_eq!(outcome.released(), [CoverKind::Lockdown]);
+    assert_eq!(outcome.failed_kinds(), [CoverKind::Transient]);
     assert!(outcome.into_result().is_err(), "the failure still travels");
 }
 
 #[skuld::test(labels = [GLOBAL_NET_STATE])]
 fn a_release_all_whose_deletes_failed_for_both_kinds_releases_neither() {
-    assert_eq!(release_verdict_over(ACCESS_DENIED, ACCESS_DENIED).released(), []);
+    let outcome = release_verdict_over(ACCESS_DENIED, ACCESS_DENIED);
+    assert_eq!(outcome.released(), []);
+    assert_eq!(outcome.failed_kinds(), [CoverKind::Lockdown, CoverKind::Transient]);
 }
 
 #[skuld::test(labels = [GLOBAL_NET_STATE])]
@@ -1088,6 +1090,7 @@ fn a_release_all_that_found_nothing_to_delete_releases_both_kinds() {
 fn a_release_all_that_could_not_reach_the_firewall_releases_neither_kind() {
     let outcome = sweep_unreachable(0x8032_0001, ArmingWitness::Unset, RELEASE_ALL_UNREACHABLE);
     assert_eq!(outcome.released(), []);
+    assert_eq!(outcome.failed_kinds(), [CoverKind::Transient, CoverKind::Lockdown]);
     let err = outcome.into_result().expect_err("engine open failure");
     assert!(format!("{err}").contains("so nothing could have been deleted"), "{err}");
 }
@@ -1114,11 +1117,10 @@ fn a_disengage_releases_the_lockdown_kind_only_when_every_delete_held() {
     );
 }
 
-// What `bridge unlock` hands back -------------------------------------------------------------------------------------
+// What a disengage hands back -----------------------------------------------------------------------------------------
 //
-// `disengage_lockdown` returns a `Clearance`, not a bare `Ok`: `unlock` exists so there is no next engage.
-// `cutover::unlock_with` writes the intent OFF in the statement after it, and the pre-delete that would clear the key
-// runs only from `engage_lockdown`, which an off intent prevents. So the verdict has to travel.
+// `disengage_lockdown` returns a `Clearance`, not a bare `Ok`: the pre-delete that would clear an unproven key runs only
+// from `engage_lockdown`, which an off intent prevents. So the verdict has to travel.
 
 #[skuld::test]
 fn a_disengage_that_found_nothing_still_reports_what_it_could_not_prove() {

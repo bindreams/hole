@@ -14,44 +14,73 @@ use std::path::Path;
 use std::sync::Mutex;
 
 #[skuld::test]
-fn tray_actions_blocked_offers_retry_and_go_offline() {
+fn tray_actions_blocked_offers_retry_and_disconnect() {
     // A covered start failed → host fail-closed while not running: a distinct
-    // blocked state (never silent Disconnected), Retry + Go Offline.
-    let a = tray_actions(BridgeState::Answered { running: false }, None, true);
+    // blocked state (never silent Disconnected), Retry + Disconnect.
+    let a = tray_actions(BridgeState::Answered { running: false }, None, HostBlock::ConnectFailed);
     assert_eq!(a.status, "Blocked — connect failed");
     assert_eq!(a.action_id, ID_BLOCKED_RETRY);
     assert_eq!(a.action_text, "Retry");
-    assert!(a.show_go_offline, "blocked state must offer the cover-release escape");
+    assert!(a.show_disconnect, "blocked state must offer the cover-release escape");
+}
+
+const EVERY_BLOCK: [HostBlock; 3] = [HostBlock::Open, HostBlock::ConnectFailed, HostBlock::KillSwitch];
+
+/// Connecting under the kill switch's block keeps the network blocked until the tunnel is up, so Connect stays.
+#[skuld::test]
+fn the_kill_switch_block_offers_disconnect_beside_connect() {
+    let answered = BridgeState::Answered { running: false };
+    let silent = every_no_answer().into_iter().map(BridgeState::Unanswered);
+    for bridge in silent.chain([answered]) {
+        let a = tray_actions(bridge, None, HostBlock::KillSwitch);
+        assert!(a.show_disconnect, "{bridge:?}");
+        assert_eq!((a.action_id, a.action_text), (ID_CONNECT, "Connect"), "{bridge:?}");
+        assert_eq!(a.status, bridge.status_text());
+    }
+}
+
+#[skuld::test]
+fn disconnect_is_offered_once_with_a_connection_and_not_at_all_with_nothing_to_end() {
+    for block in EVERY_BLOCK {
+        let a = tray_actions(BridgeState::Answered { running: true }, None, block);
+        assert_eq!((a.action_id, a.show_disconnect), (ID_DISCONNECT, false), "{block:?}");
+    }
+    let a = tray_actions(BridgeState::Answered { running: false }, None, HostBlock::Open);
+    assert_eq!((a.action_id, a.show_disconnect), (ID_CONNECT, false));
 }
 
 #[skuld::test]
 fn tray_actions_running_and_transition_take_precedence_over_blocked() {
     // A live transition or a running proxy is never overridden by a stale blocked
     // flag (blocked applies only when not running and not mid-transition).
-    let running = tray_actions(BridgeState::Answered { running: true }, None, true);
+    let running = tray_actions(BridgeState::Answered { running: true }, None, HostBlock::ConnectFailed);
     assert_eq!(running.action_id, ID_DISCONNECT);
-    assert!(!running.show_go_offline);
-    let connecting = tray_actions(BridgeState::Answered { running: false }, Some(true), true);
+    assert!(!running.show_disconnect);
+    let connecting = tray_actions(
+        BridgeState::Answered { running: false },
+        Some(true),
+        HostBlock::ConnectFailed,
+    );
     assert_eq!(connecting.status, "Connecting...");
-    assert!(!connecting.show_go_offline);
+    assert!(!connecting.show_disconnect);
 }
 
 #[skuld::test]
 fn tray_actions_normal_states_unchanged() {
     assert_eq!(
-        tray_actions(BridgeState::Answered { running: false }, None, false).action_id,
+        tray_actions(BridgeState::Answered { running: false }, None, HostBlock::Open).action_id,
         ID_CONNECT
     );
     assert_eq!(
-        tray_actions(BridgeState::Answered { running: false }, None, false).status,
+        tray_actions(BridgeState::Answered { running: false }, None, HostBlock::Open).status,
         "Disconnected"
     );
     assert_eq!(
-        tray_actions(BridgeState::Answered { running: true }, None, false).action_id,
+        tray_actions(BridgeState::Answered { running: true }, None, HostBlock::Open).action_id,
         ID_DISCONNECT
     );
     assert_eq!(
-        tray_actions(BridgeState::Answered { running: true }, None, false).status,
+        tray_actions(BridgeState::Answered { running: true }, None, HostBlock::Open).status,
         "Connected"
     );
 }
@@ -93,6 +122,10 @@ fn start_response_outcomes() {
         Outcome(ToggleOutcome::Running)
     ));
     assert!(matches!(sf(StartError::NetworkBlocked), Fail(_)));
+    let Fail(exiting) = sf(StartError::Exiting) else {
+        panic!("a start refused by an Exit is a failure");
+    };
+    assert_eq!(exiting, "Hole is exiting.");
     assert!(matches!(sf(StartError::Failed { message: "boom".into() }), Fail(_)));
     assert!(matches!(
         outcome_for_start_response(&Err(ClientError::PermissionDenied)),
@@ -144,15 +177,75 @@ fn stop_response_outcomes() {
         outcome_for_stop_response(&Ok(BridgeResponse::Ack)),
         Outcome(ToggleOutcome::Stopped)
     ));
-    assert!(matches!(
-        outcome_for_stop_response(&Ok(err_resp("teardown failed"))),
-        Fail(_)
-    ));
+    let stopped = |error| outcome_for_stop_response(&Ok(BridgeResponse::StopFailed(error)));
+    let failed = StopError::Failed { message: "m".into() };
+    assert!(matches!(stopped(failed), Fail(msg) if msg == "Bridge error: m"));
+    let left = vec![Leftover::Target, Leftover::Cover];
+    let Outcome(ToggleOutcome::Incomplete(text)) = stopped(StopError::Incomplete { left }) else {
+        panic!("the connection has ended");
+    };
+    assert_eq!(
+        text,
+        "Hole could not save that you disconnected. It may connect again when it next starts. \
+         The network is still blocked. Choose Unblock Network."
+    );
     assert!(matches!(
         outcome_for_stop_response(&Err(ClientError::PermissionDenied)),
         NeedsElevation
     ));
     assert!(matches!(outcome_for_stop_response(&Err(transport_err())), Fail(_)));
+}
+
+/// The dashboard reads the outcome as this JSON (`ui/connection-state.ts`).
+#[skuld::test]
+fn an_incomplete_outcome_carries_its_text() {
+    let outcome = ToggleOutcome::Incomplete("left".into());
+    assert_eq!(serde_json::to_string(&outcome).unwrap(), r#"{"incomplete":"left"}"#);
+}
+
+/// The Status after an elevated run may tell nothing. Then a Disconnect still leaves no block, and a Connect changes
+/// nothing.
+#[skuld::test]
+async fn an_elevated_success_is_settled_from_the_request_and_the_status_after_it() {
+    use crate::state::state_tests::{noop_hook, serve_router, standing, status_response, test_link, test_socket_path};
+    use axum::{routing::get, Json, Router};
+    let start = BridgeRequest::Start {
+        config: hole_common::protocol::ProxyConfig::default(),
+        attempt_id: "a".into(),
+        on_startup: None,
+    };
+    let running = Router::new().route(
+        hole_common::protocol::ROUTE_STATUS,
+        get(|| async { Json(status_response(true)) }),
+    );
+    let cases = [
+        ("start", start.clone(), running, ToggleOutcome::Running, HostBlock::Open),
+        (
+            "start-mute",
+            start,
+            Router::new(),
+            ToggleOutcome::Stopped,
+            HostBlock::KillSwitch,
+        ),
+        (
+            "stop-mute",
+            BridgeRequest::Stop,
+            Router::new(),
+            ToggleOutcome::Stopped,
+            HostBlock::Open,
+        ),
+    ];
+    for (name, request, bridge, outcome, block) in cases {
+        let path = test_socket_path(&format!("elevated-{name}"));
+        let _bridge = serve_router(&path, bridge).await;
+        let link = test_link(path, noop_hook());
+        link.cell()
+            .commit_status(false, None, true, standing(CoverPresence::Live), false);
+
+        assert_eq!(settle_elevated_success(&link, &request).await, outcome, "{name}");
+
+        assert_eq!(link.cell().snapshot().block(), block, "{name}");
+    }
 }
 
 #[skuld::test]
@@ -189,6 +282,31 @@ fn lockdown_enabled_but_absent_renders_warning_label() {
         label.to_lowercase().contains("warning") || label.contains('!'),
         "enabled+absent must signal a warning, got {label:?}"
     );
+}
+
+/// A transient cover that may still block does not stand in for the kill switch's own: the label still warns, and the
+/// person is offered the way out.
+#[skuld::test]
+fn an_unconfirmed_release_offers_unblock_and_keeps_the_lockdown_warning() {
+    let answer = |release_unconfirmed| {
+        let mut status = status_resp(false);
+        if let BridgeResponse::Status {
+            lockdown_enabled,
+            release_unconfirmed: unconfirmed,
+            ..
+        } = &mut status
+        {
+            (*lockdown_enabled, *unconfirmed) = (true, release_unconfirmed);
+        }
+        let (enabled, cover, _) = crate::state::observed_lockdown(&Ok(status)).expect("a Status tells the covers");
+        (
+            lockdown_menu_label(enabled, cover.standing),
+            escape_items(cover, false).unblock,
+        )
+    };
+    let not_engaged = "Lockdown: On (warning: not engaged)";
+    assert_eq!(answer(false), (not_engaged.to_owned(), false));
+    assert_eq!(answer(true), (not_engaged.to_owned(), true));
 }
 
 #[skuld::test]
@@ -362,76 +480,34 @@ fn whats_new_opens_the_page_only_of_the_version_it_showed() {
 // escape_items ========================================================================================================
 
 #[skuld::test]
-fn escape_items_offers_unblock_and_go_offline_independently() {
-    // Exhaustive over the gate's real domain: every `CoverPresence` variant x
-    // `blocked_offers_go_offline`. The escape is gated on observed cover
-    // presence alone, never on recorded session posture, so `running` is not an
+fn escape_items_offers_unblock_and_disconnect_independently() {
+    // `unblock` is gated on what may block alone, never on recorded session posture, so `running` is not an
     // input and crossing it in would only duplicate rows.
-    let table = [
-        // (cover_presence, blocked_offers_go_offline, expect_go_offline, expect_unblock)
-        (CoverPresence::Live, true, true, true),
-        (CoverPresence::Live, false, false, true),
-        (CoverPresence::Recorded, true, true, true),
-        (CoverPresence::Recorded, false, false, true),
-        (CoverPresence::Indeterminate, true, true, true),
-        (CoverPresence::Indeterminate, false, false, true),
-        (CoverPresence::Unreachable, true, true, true),
-        (CoverPresence::Unreachable, false, false, true),
-        (CoverPresence::Absent, true, true, false),
-        (CoverPresence::Absent, false, false, false),
+    let covers = [
+        // (standing cover, a release that was not confirmed, expect_unblock)
+        (CoverPresence::Absent, false, false),
+        (CoverPresence::Absent, true, true),
+        (CoverPresence::Live, false, true),
+        (CoverPresence::Live, true, true),
+        (CoverPresence::Recorded, false, true),
+        (CoverPresence::Recorded, true, true),
+        (CoverPresence::Indeterminate, false, true),
+        (CoverPresence::Indeterminate, true, true),
+        (CoverPresence::Unreachable, false, true),
+        (CoverPresence::Unreachable, true, true),
     ];
-    for (cover_presence, blocked_offers_go_offline, expect_go_offline, expect_unblock) in table {
-        let escapes = escape_items(cover_presence, blocked_offers_go_offline);
-        assert_eq!(
-            escapes,
-            EscapeItems {
-                go_offline: expect_go_offline,
-                unblock: expect_unblock,
-            },
-            "cover_presence={cover_presence:?} blocked_offers_go_offline={blocked_offers_go_offline}"
-        );
-    }
-}
-
-#[skuld::test]
-fn the_escape_is_offered_when_a_cover_is_recorded_but_intent_is_off() {
-    // A cover recorded from a prior run, observed while intent reads off,
-    // still needs an escape: presence is what gates it, not intent.
-    let escapes = escape_items(CoverPresence::Recorded, false);
-    assert!(escapes.unblock, "a Recorded cover must still offer the unblock escape");
-}
-
-#[skuld::test]
-fn only_a_confirmed_absent_cover_hides_the_escape() {
-    for presence in [
-        CoverPresence::Live,
-        CoverPresence::Recorded,
-        CoverPresence::Indeterminate,
-        CoverPresence::Unreachable,
-    ] {
-        assert!(
-            escape_items(presence, false).unblock,
-            "{presence:?} must offer the unblock escape"
-        );
-    }
-    assert!(
-        !escape_items(CoverPresence::Absent, false).unblock,
-        "only a confirmed Absent cover hides the unblock escape"
-    );
-}
-
-#[skuld::test]
-fn an_unreachable_probe_keeps_the_escape_offered() {
-    // A probe that could not determine the truth must never resolve toward
-    // "nothing is blocking" — Indeterminate and Unreachable both keep the
-    // unblock escape offered (with no session running), same as a confirmed
-    // Live/Recorded cover.
-    for presence in [CoverPresence::Indeterminate, CoverPresence::Unreachable] {
-        let escapes = escape_items(presence, false);
-        assert!(
-            escapes.unblock,
-            "an uncertain probe ({presence:?}) must still offer the unblock escape"
-        );
+    for (standing, release_unconfirmed, unblock) in covers {
+        let cover = CoverReport {
+            standing,
+            release_unconfirmed,
+        };
+        for disconnect in [false, true] {
+            assert_eq!(
+                escape_items(cover, disconnect),
+                EscapeItems { disconnect, unblock },
+                "{cover:?} offers_disconnect={disconnect}"
+            );
+        }
     }
 }
 
@@ -488,7 +564,9 @@ fn status_resp(running: bool) -> BridgeResponse {
         ipv6_bypass_available: true,
         lockdown_enabled: false,
         cover_presence: CoverPresence::Absent,
+        release_unconfirmed: false,
         blocked_until_connected: false,
+        settings_revision: hole_common::settings::Revision::absent(),
     }
 }
 
@@ -662,7 +740,7 @@ fn tray_names_a_bridge_that_did_not_answer() {
         ),
     ];
     for (why, status) in table {
-        let a = tray_actions(BridgeState::Unanswered(why), None, false);
+        let a = tray_actions(BridgeState::Unanswered(why), None, HostBlock::Open);
         assert_eq!(a.status, status, "{why:?}");
         // Connect is the existing route to the install, repair and access prompts.
         assert_eq!(a.action_id, ID_CONNECT, "{why:?}");
@@ -672,9 +750,9 @@ fn tray_names_a_bridge_that_did_not_answer() {
 
 #[skuld::test]
 fn tray_tooltip_names_the_connection_state() {
-    let a = tray_actions(BridgeState::Answered { running: true }, None, false);
+    let a = tray_actions(BridgeState::Answered { running: true }, None, HostBlock::Open);
     assert_eq!(tray_tooltip(&a), "Hole: Connected");
-    let a = tray_actions(BridgeState::Answered { running: false }, Some(true), false);
+    let a = tray_actions(BridgeState::Answered { running: false }, Some(true), HostBlock::Open);
     assert_eq!(tray_tooltip(&a), "Hole: Connecting...");
 }
 
@@ -704,12 +782,12 @@ fn every_no_answer() -> Vec<crate::bridge_state::NoAnswer> {
 
 #[skuld::test]
 fn a_blocked_host_is_named_over_a_bridge_that_did_not_answer() {
-    // The host is fail-closed whatever this account can learn of the bridge: Retry and Go Offline stay offered.
+    // The host is fail-closed whatever this account can learn of the bridge: Retry and Disconnect stay offered.
     for why in every_no_answer() {
-        let a = tray_actions(BridgeState::Unanswered(why), None, true);
+        let a = tray_actions(BridgeState::Unanswered(why), None, HostBlock::ConnectFailed);
         assert_eq!(a.status, "Blocked — connect failed", "{why:?}");
         assert_eq!(a.action_id, ID_BLOCKED_RETRY, "{why:?}");
-        assert!(a.show_go_offline, "{why:?}");
+        assert!(a.show_disconnect, "{why:?}");
         assert_eq!(tray_tooltip(&a), "Hole: Blocked — connect failed", "{why:?}");
     }
 }
@@ -717,13 +795,13 @@ fn a_blocked_host_is_named_over_a_bridge_that_did_not_answer() {
 #[skuld::test]
 fn a_transition_is_named_over_a_bridge_that_did_not_answer() {
     for why in every_no_answer() {
-        for blocked in [false, true] {
+        for block in EVERY_BLOCK {
             for (target, status) in [(true, "Connecting..."), (false, "Disconnecting...")] {
-                let a = tray_actions(BridgeState::Unanswered(why), Some(target), blocked);
-                let case = format!("{why:?} blocked={blocked} target={target}");
+                let a = tray_actions(BridgeState::Unanswered(why), Some(target), block);
+                let case = format!("{why:?} block={block:?} target={target}");
                 assert_eq!(a.status, status, "{case}");
                 assert_eq!(a.action_id, ID_CONNECT, "{case}");
-                assert!(!a.show_go_offline, "{case}");
+                assert!(!a.show_disconnect, "{case}");
             }
         }
     }

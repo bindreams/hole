@@ -132,12 +132,14 @@ pub enum ElevatedOutcome {
     /// Bridge accepted the request (Ack/Status/...) or a bridge-side
     /// cancelled/already-running Start: the confirming Status drives the tray.
     Success,
-    /// A typed start failure (NetworkBlocked / Failed); the parent renders it via
+    /// A typed start failure (NetworkBlocked / Exiting / Failed); the parent renders it via
     /// `tray::start_error_toast`.
     StartFailed { error: hole_common::protocol::StartError },
     /// A concurrent-start rejection (409): the bridge was reached and refused.
     ConcurrentStart,
-    /// Bridge was reached but rejected the request (a generic/Stop error). Raw,
+    /// A typed stop failure; the parent settles it as it would its own.
+    StopFailed { error: hole_common::protocol::StopError },
+    /// Bridge was reached but rejected the request (a generic error). Raw,
     /// toast-ready.
     BridgeError { message: String },
     /// Ran elevated but could not reach the bridge. Raw, toast-ready.
@@ -159,7 +161,7 @@ pub fn read_result_file(path: &std::path::Path) -> std::io::Result<ElevatedOutco
 }
 
 /// Map the child's send result into the on-wire outcome the parent reads back. A
-/// typed `StartFailed`/`ConcurrentStart` crosses the result-file boundary so the
+/// typed `StartFailed`/`StopFailed`/`ConcurrentStart` crosses the result-file boundary so the
 /// parent renders the same toast the non-elevated path would. A bridge message is
 /// carried verbatim: it is authored by the bridge running as a system account with
 /// system-scoped paths, and `ProxyConfig` carries no path field, so it cannot
@@ -173,7 +175,9 @@ pub fn classify_elevated_send(
         Ok(BridgeResponse::StartFailed(e)) => match e {
             StartError::Cancelled | StartError::AlreadyRunning => ElevatedOutcome::Success,
             StartError::NetworkBlocked | StartError::Failed { .. } => ElevatedOutcome::StartFailed { error: e.clone() },
+            StartError::Exiting => ElevatedOutcome::StartFailed { error: e.clone() },
         },
+        Ok(BridgeResponse::StopFailed(e)) => ElevatedOutcome::StopFailed { error: e.clone() },
         Ok(BridgeResponse::Error { message }) => ElevatedOutcome::BridgeError {
             message: message.clone(),
         },
@@ -193,6 +197,7 @@ pub fn classify_elevated_send(
 pub enum ElevationResult {
     Success,
     StartFailed(hole_common::protocol::StartError),
+    StopFailed(hole_common::protocol::StopError),
     ConcurrentStart,
     BridgeError(String),
     Transport(String),
@@ -214,6 +219,7 @@ pub fn elevation_result_from(
         return match outcome {
             ElevatedOutcome::Success => ElevationResult::Success,
             ElevatedOutcome::StartFailed { error } => ElevationResult::StartFailed(error),
+            ElevatedOutcome::StopFailed { error } => ElevationResult::StopFailed(error),
             ElevatedOutcome::ConcurrentStart => ElevationResult::ConcurrentStart,
             ElevatedOutcome::BridgeError { message } => ElevationResult::BridgeError(message),
             ElevatedOutcome::Transport { detail } => ElevationResult::Transport(detail),

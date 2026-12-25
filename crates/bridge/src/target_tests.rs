@@ -1,4 +1,5 @@
 use super::*;
+use crate::boot_session::ThisBoot;
 use hole_common::config::ServerEntry;
 use hole_common::protocol::TunnelMode;
 use std::sync::mpsc;
@@ -198,17 +199,8 @@ fn giving_up_moves_the_target_off() {
 }
 
 #[skuld::test]
-fn a_user_stop_moves_the_target_off() {
-    let current = Target::Connected {
-        config: Box::new(test_config()),
-    };
-    assert_eq!(target_after(current, SessionEvent::UserStopped), Target::Off);
-}
-
-#[skuld::test]
 fn no_event_revives_an_off_target() {
     for ev in [
-        SessionEvent::UserStopped,
         SessionEvent::GaveUp,
         SessionEvent::CutoverRestart,
         SessionEvent::Blipped,
@@ -254,14 +246,50 @@ fn the_bridge_owns_the_startup_connect_decision() {
 #[skuld::test]
 fn always_connect_overrides_a_persisted_off_target() {
     let config = test_config();
-    let candidate = Some(Box::new(config.clone()));
-    assert_eq!(
-        resolve_startup_target(Target::Off, StartupBehavior::AlwaysConnect, candidate),
-        Target::Connected {
-            config: Box::new(config)
-        },
-        "AlwaysConnect must write Connected before the first reconcile"
-    );
+    for persisted in [Target::Off, Target::Unreadable] {
+        for boot in [ThisBoot::FirstStart, ThisBoot::Unknown] {
+            assert_eq!(
+                resolve_startup_target(
+                    persisted.clone(),
+                    StartupBehavior::AlwaysConnect,
+                    Some(Box::new(config.clone())),
+                    boot
+                ),
+                Target::Connected {
+                    config: Box::new(config.clone())
+                },
+                "AlwaysConnect must write Connected before the first reconcile: {persisted:?}, {boot:?}"
+            );
+        }
+    }
+}
+
+#[skuld::test]
+fn an_unknown_boot_keeps_the_persisted_target_unless_always_connect_applies() {
+    let persisted_config = test_config();
+    let mut candidate_config = test_config();
+    candidate_config.local_port = 9999;
+    let candidate = Some(Box::new(candidate_config));
+    let connected = Target::Connected {
+        config: Box::new(persisted_config),
+    };
+    for (behavior, persisted, candidate) in [
+        (StartupBehavior::DoNotConnect, Target::Off, candidate.clone()),
+        (StartupBehavior::DoNotConnect, connected.clone(), candidate.clone()),
+        (StartupBehavior::DoNotConnect, Target::Unreadable, candidate.clone()),
+        (StartupBehavior::RestoreLastState, Target::Off, candidate.clone()),
+        (StartupBehavior::RestoreLastState, connected.clone(), candidate.clone()),
+        (StartupBehavior::RestoreLastState, Target::Unreadable, candidate.clone()),
+        (StartupBehavior::AlwaysConnect, connected.clone(), candidate.clone()),
+        (StartupBehavior::AlwaysConnect, Target::Off, None),
+        (StartupBehavior::AlwaysConnect, Target::Unreadable, None),
+    ] {
+        assert_eq!(
+            resolve_startup_target(persisted.clone(), behavior, candidate, ThisBoot::Unknown),
+            persisted,
+            "{behavior:?}"
+        );
+    }
 }
 
 #[skuld::test]
@@ -275,7 +303,12 @@ fn restore_last_state_leaves_the_persisted_target_unchanged() {
         Target::Unreadable,
     ] {
         assert_eq!(
-            resolve_startup_target(persisted.clone(), StartupBehavior::RestoreLastState, None),
+            resolve_startup_target(
+                persisted.clone(),
+                StartupBehavior::RestoreLastState,
+                None,
+                ThisBoot::FirstStart
+            ),
             persisted,
             "RestoreLastState must leave the persisted target as-is"
         );
@@ -293,7 +326,12 @@ fn do_not_connect_always_writes_off() {
         Target::Unreadable,
     ] {
         assert_eq!(
-            resolve_startup_target(persisted, StartupBehavior::DoNotConnect, Some(Box::new(config.clone()))),
+            resolve_startup_target(
+                persisted,
+                StartupBehavior::DoNotConnect,
+                Some(Box::new(config.clone())),
+                ThisBoot::FirstStart
+            ),
             Target::Off,
             "DoNotConnect must write Off regardless of what was persisted"
         );
@@ -312,7 +350,8 @@ fn always_connect_keeps_an_already_connected_target_over_the_candidate() {
         resolve_startup_target(
             persisted,
             StartupBehavior::AlwaysConnect,
-            Some(Box::new(candidate_config))
+            Some(Box::new(candidate_config)),
+            ThisBoot::FirstStart
         ),
         Target::Connected {
             config: Box::new(persisted_config)
@@ -324,15 +363,48 @@ fn always_connect_keeps_an_already_connected_target_over_the_candidate() {
 #[skuld::test]
 fn always_connect_with_no_candidate_and_no_persisted_target_stays_unchanged() {
     assert_eq!(
-        resolve_startup_target(Target::Off, StartupBehavior::AlwaysConnect, None),
+        resolve_startup_target(Target::Off, StartupBehavior::AlwaysConnect, None, ThisBoot::FirstStart),
         Target::Off,
         "there is nothing to fabricate a connection from"
     );
     assert_eq!(
-        resolve_startup_target(Target::Unreadable, StartupBehavior::AlwaysConnect, None),
+        resolve_startup_target(
+            Target::Unreadable,
+            StartupBehavior::AlwaysConnect,
+            None,
+            ThisBoot::FirstStart
+        ),
         Target::Unreadable,
         "there is nothing to fabricate a connection from"
     );
+}
+
+#[skuld::test]
+fn a_restart_keeps_the_persisted_target() {
+    let mut candidate = test_config();
+    candidate.local_port = 9999;
+    for behavior in [
+        StartupBehavior::DoNotConnect,
+        StartupBehavior::RestoreLastState,
+        StartupBehavior::AlwaysConnect,
+    ] {
+        for persisted in [
+            Target::Off,
+            Target::Unreadable,
+            Target::Connected {
+                config: Box::new(test_config()),
+            },
+        ] {
+            for candidate in [None, Some(Box::new(candidate.clone()))] {
+                let had_candidate = candidate.is_some();
+                assert_eq!(
+                    resolve_startup_target(persisted.clone(), behavior, candidate, ThisBoot::Restart),
+                    persisted,
+                    "{behavior:?}, candidate: {had_candidate}"
+                );
+            }
+        }
+    }
 }
 
 #[skuld::test]
@@ -533,10 +605,9 @@ fn every_session_event_over_an_unreadable_target_is_defined() {
     // Exhaustiveness documentation: an Unreadable current target has no
     // config to preserve, so an event that would otherwise "leave it
     // unchanged" leaves it Unreadable (nothing to lose), and an event that
-    // decides a definite outcome (give-up, user-stop) still lands on the
+    // decides a definite outcome (give-up) still lands on the
     // same definite Off it would from a known Connected target.
     assert_eq!(target_after(Target::Unreadable, SessionEvent::GaveUp), Target::Off);
-    assert_eq!(target_after(Target::Unreadable, SessionEvent::UserStopped), Target::Off);
     assert_eq!(
         target_after(Target::Unreadable, SessionEvent::ProcessExiting),
         Target::Unreadable
@@ -742,7 +813,7 @@ fn windows_state_dir_and_files_are_not_readable_by_users() {
             !sddl.contains("S-1-5-32-545") && !sddl.contains(";BU)"),
             "{what} DACL still grants BUILTIN\\Users: {sddl}"
         );
-        let me = crate::target::current_user_sid().expect("current token user SID");
+        let me = util::account::current_user_sid().expect("current token user SID");
         // Windows renders well-known SIDs as SDDL ABBREVIATIONS, so the raw
         // string need not appear even when the ACE is there. Observed on CI:
         // the token user `S-1-5-21-...-500` (the built-in Administrator) comes
@@ -916,7 +987,9 @@ fn a_leftover_temp_file_is_not_kept_when_the_write_fails() {
 #[skuld::test]
 fn the_state_file_writers_never_chown_chmod_or_rename_by_path() {
     let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let placement = "bridge/src/state_placement.rs";
     let writers = [
+        "bridge/src/settings.rs",
         "bridge/src/target.rs",
         "bridge/src/plugin_state.rs",
         "tun-engine/src/routing/failclosed/boottime_witness.rs",
@@ -934,7 +1007,7 @@ fn the_state_file_writers_never_chown_chmod_or_rename_by_path() {
     ];
 
     let mut offenders = Vec::new();
-    for writer in writers {
+    for writer in writers.into_iter().chain([placement]) {
         let text = std::fs::read_to_string(crates.join(writer)).unwrap();
         let code: Vec<(usize, &str)> = text
             .lines()
@@ -942,7 +1015,7 @@ fn the_state_file_writers_never_chown_chmod_or_rename_by_path() {
             .filter(|(_, line)| !line.trim_start().starts_with("//"))
             .collect();
         assert!(
-            code.iter().any(|(_, line)| line.contains(".update(")),
+            writer == placement || code.iter().any(|(_, line)| line.contains(".update(")),
             "{writer} no longer writes through the directory handle"
         );
         for (idx, line) in code {

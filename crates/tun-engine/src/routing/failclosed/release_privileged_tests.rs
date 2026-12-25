@@ -598,8 +598,62 @@ fn macos_release_all_clears_a_cover_whose_state_file_is_unreadable() {
     );
 }
 
-/// The automatic sweep's half of the same rule the test above proves for the
-/// manual escape: an UNREADABLE record is a cover to clear, not an absence.
+/// The state directory was wiped under a live kill switch: pf's label is the only evidence left, and the escape must
+/// lift the block by it.
+#[cfg(target_os = "macos")]
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+fn macos_release_all_clears_a_lockdown_cover_whose_record_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let _release_guard = ReleaseOnDrop(dir.path().to_path_buf());
+    let routing = SystemRouting::new(dir.path().to_path_buf(), None);
+    let server_ip: std::net::IpAddr = "1.1.1.1".parse().unwrap();
+
+    assert_baseline_reachable(dir.path());
+
+    let cover = routing
+        .install_lockdown(
+            &routing.lock_covers(),
+            server_ip,
+            &TunIdentity::synthetic(0, "utun-absent"),
+            &[],
+        )
+        .expect("engage real pf lockdown cover");
+    cover.disarm();
+    let record_path = dir.path().join(super::lockdown_pf_state::STATE_FILE_NAME);
+    let record = std::fs::read(&record_path).expect("the engage must have written its record");
+    std::fs::remove_file(&record_path).unwrap();
+    let before = super::lockdown_cover_presence(dir.path());
+
+    let released = routing.release_all_covers(&routing.lock_covers());
+    let after = super::lockdown_cover_presence(dir.path());
+    let egress = check_restored("the host must have egress again", &[NON_PERMITTED], dir.path());
+
+    // The record names the pf enable token and is `ReleaseOnDrop`'s evidence if the release above did nothing: put it
+    // back, so a second release drops the token whatever the first one did.
+    std::fs::write(&record_path, record).unwrap();
+    routing
+        .release_all_covers(&routing.lock_covers())
+        .expect("the release over the restored record must clear the host");
+
+    assert_eq!(
+        before,
+        crate::routing::CoverPresence::Live,
+        "this test's premise: pf still carries the label"
+    );
+    released.expect("a labelled cover with no record must be released");
+    assert_eq!(
+        after,
+        crate::routing::CoverPresence::Absent,
+        "the label must be gone after the release that had no record"
+    );
+    if let Err(why) = egress {
+        panic!("{why}");
+    }
+}
+
+/// The automatic sweep's half of the same rule
+/// `macos_release_all_clears_a_cover_whose_state_file_is_unreadable` proves for
+/// the manual escape: an UNREADABLE record is a cover to clear, not an absence.
 ///
 /// An unreadable record is a cover to clear and must never be logged as "nothing to recover" over a host still
 /// behind `block out all`. The reachable production cause is a ROLLBACK, and the payload below is the vector of it

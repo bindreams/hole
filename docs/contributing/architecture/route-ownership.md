@@ -13,7 +13,8 @@ exception is a setup command that could not be spawned ([checkpointing](#checkpo
 
 The routes are the values of `RouteId` ({src}`crates/tun-engine/src/routing.rs`): `Split`, which carries its prefix, one
 per prefix of [the split routes](route-failure-policy.md#the-split-routes), and `ServerBypass`, which keeps traffic to the
-proxy server out of the tunnel. A loopback server has no bypass, and `planned_routes` leaves it out.
+proxy server out of the tunnel. A loopback server has no bypass, nor has [a server the machine's own route keeps
+reaching](#a-server-the-machines-own-route-keeps-reaching), and `planned_routes` leaves it out.
 
 ## Why only the record can say "ours"
 
@@ -28,8 +29,8 @@ thread finishes the detach after the close returns
 ([`ifnet_detach_final`](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/net/dlil.c#L5645)):
 it unplumbs each protocol, and freeing a protocol deletes every route through the interface (`if_proto_free` calls
 [`if_rtproto_del`](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/net/if.c#L6143)). On
-Windows a later delete that names the closed device then fails and the route stays recorded. On macOS a split delete
-names no interface, so once the detach has run, one can only remove another owner's route to the same prefix.
+Windows a later delete that names the closed device then fails, and the route table no longer holds the route, so it
+counts as gone ([what counts as gone](#what-counts-as-gone)). On macOS a split delete names no interface, so once the detach has run, one can only remove another owner's route to the same prefix.
 
 ````{tab-set}
 ---
@@ -40,15 +41,16 @@ sync-group: os
 
 `route delete <server> mask 255.255.255.255 <gateway>` accepts a gateway, and it scopes which entry is deleted. The
 install knows the gateway, so the record carries it as `original_gateway` and the bypass teardown uses it. A takeover
-VPN's route to the same destination has a different gateway, so Hole's delete fails to match it and is a no-op. That
-scoping is from `route.exe`'s documented syntax; nothing in the tree measures a takeover.
+VPN's route to the same destination has a different gateway, so Hole's delete fails to match it and is a no-op. In
+December 2026, on Windows 11, `route.exe` answered "Element not found" to a delete that named another gateway, and the
+route stayed.
 
 The split-route deletes name the TUN interface (`netsh interface ip delete route 0.0.0.0/1 <tun name>`, and the `ipv6`
 form for `::/1` and `8000::/1`), so they match an entry on that interface only. That is from `netsh`'s syntax; nothing in the tree
 measures a delete against a route another VPN placed on the same prefix.
 
 A record from an old schema has no gateway. Schemas 1 and 2 never stored one, so `original_gateway` is `None` and the
-bypass delete falls back to the unscoped form. That is a disclosed residual.
+bypass delete falls back to the unscoped form.
 ```
 ```{tab-item} macOS
 :sync: macos
@@ -94,13 +96,15 @@ replaced, removed or acted on, and a connect is refused over it.
 | Field                                     | Holds                                                                                                         |
 | ----------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
 | `tun_name`, `server_ip`, `interface_name` | What the run installed against                                                                                |
-| `original_gateway`                        | The gateway the bypass went through; `None` only for a record migrated from schema 1 or 2                     |
-| `route_form`                              | `Via` or `OnLink`: which shape of bypass command was used                                                     |
+| `original_gateway`                        | The gateway of the route to the server; `None` for a direct route or a record migrated from schema 1 or 2     |
+| `route_form`                              | `Via` or `OnLink`: whether the bypass names a gateway or only the interface                                   |
 | `installed`                               | The `RouteId`s this run got into the table, each split by its prefix: the only routes a delete may touch      |
 | `stale`                                   | Groups an earlier `install` or recovery could not confirm gone, each with its own copy of the identity fields |
 
 `route_form` is a field of its own, apart from `original_gateway`, because "no gateway was ever recorded" (a migrated
-record) and "the route was on-link" are different facts. A migrated record is read as `Via`.
+record) and "the route was on-link" are different facts. A record from before schema 4, which added the field, is read as
+`Via`. Before schema 5 the bypass of an IPv6 server was always added by the interface, whatever the record says, so the
+migration sets the form whose delete finds it: `OnLink` on Windows, and `Via` on macOS, where it was a host route.
 
 The current schema is 5. Schemas 2 to 4 named the four halves (`RouteIdV4`), and a schema-1 record, which names no
 routes, is read as naming every route its install planned. The migration turns each half into the `Split` of its own
@@ -121,7 +125,8 @@ command fails to spawn, stays recorded so the next start retries it, and nothing
 
 A setup command that fails to spawn is the one case where the record is left naming a route Hole never installed. The
 pre-command write has already named the id, and `setup_routes` corrects the record after a failed command only when the
-program ran and exited non-zero (`CommandFailure::Exit`); on `CommandFailure::Spawn` it leaves the id, and `install_with`
+program ran: it exited non-zero (`CommandFailure::Exit`), or macOS `route(8)` printed the kernel's refusal
+(`CommandFailure::Refused`). On `CommandFailure::Spawn` it leaves the id, and `install_with`
 keeps it recorded as `uncertain` after the rollback. The next recovery then deletes it like any other recorded route. On
 macOS the split and bypass deletes are unscoped, so if another VPN holds that prefix by then, the delete takes its route
 down. A spawn failure means the `route` or `netsh` binary could not be started at all.
@@ -144,37 +149,122 @@ unless the server is loopback), because an id with no teardown command can never
 for ever; an empty survivor is dropped.
 
 Without that, a reconnect to the same server, which shares `tun_name` and often `server_ip` with a carried-forward
-group, would issue a byte-identical delete twice. On Windows the first delete removes the route, the second finds it
-absent and exits non-zero, which Windows never counts as confirmed ([what counts as gone](#what-counts-as-gone)), so the
-group stays recorded. On macOS the split deletes are unscoped, so the second one removes whatever a third party claimed
-after the first freed the prefix, which is the harm route ownership exists to prevent. `recover_groups` also runs every
-group's split deletes before any bypass delete, and issues each distinct argv once across all groups: a split delete's
+group, would issue a byte-identical delete twice. On macOS the split deletes are unscoped, so the second one removes
+whatever a third party claimed after the first freed the prefix, which is the harm route ownership exists to prevent.
+`recover_groups` also runs every group's split deletes before any bypass delete, and issues each distinct argv once across all groups: a split delete's
 argv depends only on its prefix and, on Windows, `tun_name`, so two groups with different servers can still produce the
 same command.
 
 ## What counts as gone
 
-`exec_one` decides from the process result whether the route's state is confirmed. The fatal phase asks whether the add
-worked; every best-effort phase asks whether the route is gone.
+The fatal phase asks whether the add worked; every best-effort phase asks whether the route is gone. A delete that could
+not be started confirms nothing on either platform.
 
 - **macOS** `route(8)` is read as exiting 0 whenever it gets as far as the routing socket, so a zero exit is no evidence
   of success. A non-zero exit is: the command never reached the kernel, so neither oracle confirms anything. Past that,
   the signal is text on stderr: `macos_route_command_succeeded` treats `writing to routing socket` as a failed add, and
   `macos_route_confirmed_absent` accepts a delete only if that text is absent or says `not in table` (already gone). Any
-  other failure text keeps the route recorded. Parsing a tool's diagnostics is fragile. Like the reading of `route(8)`
+  other failure text keeps the route recorded. A failed add that exited 0 becomes `CommandFailure::Refused`, which
+  carries the kernel's reason to the error a person reads ("reported: Can't assign requested address"), whether or not
+  the command was fatal; the reason names no address. Parsing a tool's diagnostics is fragile. Like the reading of `route(8)`
   above, the oracle rests on source reading, not on a measurement in the tree.
-- **Windows** `route.exe` and `netsh` exit non-zero on a failed add, so the exit code is enough there. For a delete it is
-  not: the code records that an absent route and one that needed elevation both exited 1 with no distinguishing text. So
-  `route_confirmed_absent` trusts only exit 0, and a delete that fails for any reason stays recorded rather than risk
-  forgetting a route that is still there. That is a second disclosed residual. No test in the tree pins the observation
-  itself.
 
-## The on-link bypass
+- **Windows** judges an add by its exit code. Every add runs `netsh`, which exits 1 when the route is already there.
+  `route.exe` exits 0 then, so no add uses it.
 
-When the route to the server has no gateway (`NextHop::OnLink`), Windows has no address to scope the delete by, so the
-bypass is added and deleted with `netsh interface ip ... route <server>/32 <interface>`, as the IPv6 bypass always is.
-`route_form` says which argv to rebuild. macOS has no interface-scoped IPv4 bypass form, so `reject_macos_on_link`
-refuses an on-link default route there before `install` is reached.
+  A delete is judged by the active route table (`GetIpForwardTable2`), whatever its exit code. For a route that is not
+  there `netsh` exits 1, as it does for a delete it was refused, and `route.exe` exits 0. `route_confirmed_absent` reads
+  the table once the delete has run, and the route is gone when no row matches the `RouteTarget` of its delete:
+
+  | Route            | A row matches when it has                                                                                           |
+  | ---------------- | ------------------------------------------------------------------------------------------------------------------- |
+  | Split            | The split's prefix, on the TUN's own interface. Other VPNs route the same `/1` prefixes on theirs                   |
+  | Bypass, `Via`    | The server's single-address prefix and the recorded gateway, on any interface. With no gateway recorded, the prefix |
+  | Bypass, `OnLink` | The server's single-address prefix, on any interface                                                                |
+
+  Every row counts, those of a disconnected interface included. A split whose interface no longer exists went with it. If
+  the interface lookup fails in any other way, or the table cannot be read, the route stays recorded.
+
+  The interface does not decide for a bypass because the record holds the adapter's name. After a rename that name finds
+  no adapter, or another one that took the name, while the route stays in the table: in November 2026, on Windows 11,
+  `netsh` answered "Element not found" to a delete by the old name. The delete of an IPv4 bypass through a gateway runs
+  `route.exe`, which names no interface, so it finds the route after a rename too.
+
+  The exit codes were measured in December 2026, on Windows 11, in an elevated process. Without elevation `route.exe`
+  exits 1 for an add and a delete.
+
+The table read covers the active store only. In December 2026, on Windows 11, a `netsh ... delete route` for an adapter
+that was not present, also after a reboot, cleared the route from the persistent store and exited 0, so a delete that
+fails leaves nothing there for the name it was given.
+
+## The form of the bypass
+
+`Routing::default_gateway` asks the operating system for the route to the server's own address. It answers
+`ServerRoute::Stands` for a server that [needs no bypass](#a-server-the-machines-own-route-keeps-reaching), and
+`ServerRoute::NeedsBypass` with the hop the bypass takes for any other.
+
+| Route to the server            | Windows                                                                          | macOS                                                                                   |
+| ------------------------------ | -------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
+| Through a gateway, IPv4 server | `netsh interface ip add route <server>/32 <interface> <gateway> store=active`    | `route -n add -host <server> <gateway>`                                                 |
+| Through a gateway, IPv6 server | `netsh interface ipv6 add route <server>/128 <interface> <gateway> store=active` | `route -n add -inet6 -host <server> <gateway>`                                          |
+| Direct, IPv4 server            | `netsh interface ip add route <server>/32 <interface> store=active`              | `route -n add -net <server>/32 -cloning -interface <interface>`                         |
+| Direct, IPv6 server            | `netsh interface ipv6 add route <server>/128 <interface> store=active`           | `route -n add -inet6 -net <server> -netmask <all ones> -cloning -interface <interface>` |
+
+A link-local IPv6 gateway belongs to one interface. On macOS it is written with it, `fe80::1%en0`; `netsh` takes it from
+the interface the command names. The record holds the gateway and the interface name apart.
+
+A server given by an IPv4-mapped IPv6 address is looked up, routed and recorded as the IPv4 address its traffic goes to.
+
+`netsh` writes an added route to its persistent store too unless the command says `store=active`, and such a route comes
+back after a reboot and survives an uninstall. Every add of Hole on Windows, the splits' included, says it. The `netsh`
+deletes name no store, which by `netsh`'s own help deletes from both, so they also clear a route that an older release
+left in the persistent one.
+
+A delete names the hop its add named, and `route_form` says which one it was: a direct route has no gateway to scope the
+Windows delete by, and macOS keeps a host route and a one-address network apart.
+
+## A server the machine's own route keeps reaching
+
+A server whose own route is narrower than the split that covers it gets no bypass, and the record names no
+`ServerBypass` to delete: the longest prefix wins a lookup, so the split changes nothing for that address. That is a
+server on the machine's own network, the default gateway included, an address of the machine itself, or an address
+another VPN routes. On Windows the route is the row `GetBestRoute2` answers, with or without a gateway. On macOS it is a
+direct route: a server reached through a gateway always gets a bypass there.
+
+When a bypass an earlier session left for the same server could not be confirmed deleted, the route read may be that
+leftover, which the sweep before the install deletes. The server then gets a bypass whatever its route is.
+
+The macOS kernel's lookup starts from the longest unscoped prefix
+([`rt_lookup_common`](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/net/route.c#L3183)), so a
+split changes nothing for an address that has a longer one, whichever interface that one names. A neighbour's own host
+entry does not count: it is a clone, and it expires.
+
+Any other direct route on macOS would lose to the splits: another VPN's default route through its `utun`, or a network
+that only interface-bound sockets look up. Such a server gets a bypass:
+
+- through the default gateway of its address family, when there is one and the server is neither that gateway nor the Mac
+  itself;
+- otherwise by the interface of its direct route.
+
+So a start fails with `GatewayError::NoDefaultRoute` only when the Mac has no route to the server, or has one that
+rejects or drops its traffic (`RTF_REJECT`, `RTF_BLACKHOLE`), which `bridge.log` then names at `WARN`.
+
+The kernel answers a lookup by exact prefix with the unscoped route, unless the same interface also holds a scoped one
+for that prefix; then it answers the scoped one, and Hole cannot see that the unscoped one stands. It adds a bypass,
+which is harmless through the gateway. By the interface, the add is refused if the network it duplicates is the server's
+own single-address one, and the start fails with the reason `route` gives.
+
+Hole does not add a bypass by the interface to every direct server, because macOS already holds a single-address network
+for the default gateway and for the Mac's own address, and refuses a second one.
+
+The bypass by the interface is a cloning network, the form of macOS's own direct routes. A host route does not work
+there. In December 2026, on macOS 27.2.1 (arm64), `route add -host <gateway> <gateway>` was refused ("Can't assign
+requested address"), and `route add -host <gateway> -interface en0` was accepted but gave the address the Mac's own
+hardware address. With no other neighbour entry for the gateway, that cut the machine off its network. For a cloning
+route the kernel drops the hardware address it was handed
+([`arp_rtrequest`](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/netinet/in_arp.c#L887)), and
+the entries it clones resolve their own. `routing_global_net_state_a_bypass_by_interface_resolves_the_servers_own_address`
+checks that on CI.
 
 ## What is not covered
 
@@ -197,8 +287,10 @@ routes.
 
 ## The escape
 
-`scripts/network-reset.py` deliberately does not honour the record's `installed` list. It reads only `server_ip` from it,
-for the bypass, and stops the bridge and `ex-ray` processes. On macOS it deletes every prefix of both split tables
+`scripts/network-reset.py` deliberately does not honour the record's `installed` list for the splits. It takes
+`server_ip` from the record for the bypass. On Windows it deletes the bypass only when the record names one to that
+server, in `installed` or in a `stale` group. On macOS it does so only for a bypass by the interface, because macOS holds
+a route of the same form for its default gateway; one through a gateway is deleted regardless. It also stops the bridge and `ex-ray` processes. On macOS it deletes every prefix of both split tables
 unconditionally and names no interface, so it also removes another program's route on any of them, a running sing-box
 TUN's included. On Windows it removes the halves only on an interface whose alias starts with `hole-tun`, and the bypass
 by destination prefix. It is the escape for when the in-bridge recovery cannot run; see [crash

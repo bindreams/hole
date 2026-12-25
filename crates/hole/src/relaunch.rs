@@ -7,8 +7,9 @@
 //! [`spawn_successor`] and blocks on a `READY` line; the new image's
 //! [`await_predecessor`] prints it and then waits for the old process to exit,
 //! after which its claim finds the instance lock free, or forwards to a launch
-//! that won it. A launch made during the handoff gets its answer when the
-//! handoff ends ([`crate::single_instance::LaunchIntake`]).
+//! that won it. A launch made during the handoff waits until the handoff fails,
+//! an exit overtakes it or the old process ends
+//! ([`crate::single_instance::LaunchIntake`]).
 //!
 //! The successor reads the predecessor's identity — pid plus the kernel's start
 //! token — while the predecessor is provably alive, because the predecessor
@@ -100,7 +101,7 @@ pub fn spawn_successor(
     if let Some(key) = successor_env(show_dashboard) {
         command.env(key, "1");
     }
-    let mut child = command.spawn()?;
+    let mut child = hole_bridge::socket::spawn_without_connections(|| command.spawn())?;
     let stdout = child.stdout.take().expect("stdout was piped");
     Ok((Successor(child), move || read_ready(stdout)))
 }

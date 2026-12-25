@@ -5,6 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use super::split::SplitPrefix;
 use super::state::{self, RouteState, STATE_FILE_NAME};
 use super::*;
+use crate::GLOBAL_NET_STATE;
 
 // Helpers =============================================================================================================
 
@@ -44,6 +45,11 @@ pub(crate) const SCHEMA_4_RECORD: &str = r#"{
   }]
 }"#;
 
+/// The TUN an install leads its splits into.
+pub(crate) fn tun(alias: &str) -> TunIdentity {
+    TunIdentity::synthetic(7, alias)
+}
+
 fn command_failure(failure: SetupFailure) -> RouteCommandError {
     match failure {
         SetupFailure::Command(e) => e,
@@ -74,40 +80,36 @@ fn ipv4_gateway() -> IpAddr {
     "192.168.1.1".parse().unwrap()
 }
 
-fn gateway_info(gateway_ip: IpAddr, interface_name: &str, ipv6_available: bool) -> GatewayInfo {
-    GatewayInfo {
-        gateway_ip,
+fn gateway_info(gateway_ip: IpAddr, interface_name: &str, ipv6_available: bool) -> ServerRoute {
+    ServerRoute::NeedsBypass(GatewayInfo {
         next_hop: gateway::NextHop::Via(gateway_ip),
         interface_name: interface_name.into(),
         interface_index: 1,
         ipv4_available: true,
         ipv6_available,
-    }
+    })
 }
 
 /// The ordinary upstream: IPv4 gateway, `en0`, IPv6 reachable — so every setup
 /// command is fatal.
-fn ipv4_gw() -> GatewayInfo {
+fn ipv4_gw() -> ServerRoute {
     gateway_info(ipv4_gateway(), "en0", true)
 }
 
-/// An on-link upstream: no gateway, `en0`, IPv6 reachable. `gateway_ip` stays
-/// the unspecified address — same representation `classify_hop` produces —
-/// so a test asserting the on-link path is not silently keyed on a real
-/// address instead of `next_hop`.
-///
-/// `cfg(windows)`: its only caller is the interface-scoped-bypass test below,
-/// itself `cfg(windows)` — macOS has no on-link IPv4 bypass form to test.
-#[cfg(target_os = "windows")]
-fn on_link_gw() -> GatewayInfo {
+/// A direct route: no gateway, `en0`, IPv6 reachable.
+fn on_link() -> GatewayInfo {
     GatewayInfo {
-        gateway_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
         next_hop: gateway::NextHop::OnLink,
         interface_name: "en0".into(),
         interface_index: 1,
         ipv4_available: true,
         ipv6_available: true,
     }
+}
+
+/// An on-link upstream, which the splits would replace.
+fn on_link_gw() -> ServerRoute {
+    ServerRoute::NeedsBypass(on_link())
 }
 
 /// The record of a session to `ipv4_server()` through `ipv4_gateway()` on `en0`, naming `installed`.
@@ -155,7 +157,7 @@ fn names_an_ipv6_split(argv: &[String]) -> bool {
 /// The setup commands' bare argv, for the string-oracle assertions below.
 /// Holds the TUN's own IPv6 binding fixed at "available" — the dedicated
 /// fatality tests below cover `false`.
-fn setup_argv(tun_name: &str, server_ip: IpAddr, gateway: &GatewayInfo) -> Vec<Vec<String>> {
+fn setup_argv(tun_name: &str, server_ip: IpAddr, gateway: &ServerRoute) -> Vec<Vec<String>> {
     argvs(&build_setup_commands(tun_name, server_ip, gateway, true))
 }
 
@@ -167,12 +169,17 @@ type Issued = (SystemTool, Vec<String>);
 fn guard_deletes(record: RouteState) -> (Vec<Issued>, Vec<Issued>) {
     let tmp = tempfile::tempdir().unwrap();
     // Disarmed: the guards' drops would issue real route commands for anything still recorded.
-    let mut routes = ManuallyDrop::new(InstalledRoutes::over(Arc::new(state::file(tmp.path())), None, record));
+    let mut routes = ManuallyDrop::new(InstalledRoutes::over(
+        Arc::new(state::file(tmp.path())),
+        None,
+        record,
+        Arc::new(tun("hole-tun")),
+    ));
     fn issue(
         seen: &RefCell<Vec<Issued>>,
-    ) -> impl Fn(SystemTool, &[String], BestEffortPhase) -> Result<(), CommandFailure> + '_ {
-        move |tool, args, _| {
-            seen.borrow_mut().push((tool, args.to_vec()));
+    ) -> impl Fn(&RouteCommand, BestEffortPhase) -> Result<(), CommandFailure> + '_ {
+        move |RouteCommand { tool, args, .. }, _| {
+            seen.borrow_mut().push((*tool, args.to_vec()));
             Ok(())
         }
     }
@@ -191,7 +198,7 @@ fn teardown_argv(tun_name: &str, server_ip: IpAddr, interface_name: &str) -> Vec
         tun_name: tun_name.into(),
         server_ip,
         interface_name: interface_name.into(),
-        ..session_state(planned_routes(server_ip))
+        ..session_state(planned_routes(server_ip, &ipv4_gw()))
     })
 }
 
@@ -209,7 +216,7 @@ fn joined(cmds: &[Vec<String>]) -> String {
     cmds.iter().map(|c| c.join(" ")).collect::<Vec<_>>().join("\n")
 }
 
-fn setup_cmds_joined(server_ip: IpAddr, gateway: &GatewayInfo) -> String {
+fn setup_cmds_joined(server_ip: IpAddr, gateway: &ServerRoute) -> String {
     joined(&setup_argv("utun7", server_ip, gateway))
 }
 
@@ -241,7 +248,7 @@ fn route_commands_are_built_with_a_typed_tool() {
             let (splits, bypass) = guard_deletes(RouteState {
                 server_ip: server,
                 route_form,
-                ..session_state(planned_routes(server))
+                ..session_state(planned_routes(server, &ipv4_gw()))
             });
             seen.extend(splits.into_iter().chain(bypass));
         }
@@ -290,7 +297,7 @@ fn output_with(success: bool, stdout: &str, stderr: &str) -> std::process::Outpu
 #[skuld::test]
 fn macos_route_command_succeeded_true_on_clean_success() {
     let out = output_with(true, "add net 0.0.0.0/1: gateway utun7\n", "");
-    assert!(macos_route_command_succeeded(&out));
+    assert!(macos_route_command_succeeded(&out).is_ok());
 }
 
 /// `route add` on a prefix another VPN already holds exits 0 (route(8)'s
@@ -305,7 +312,7 @@ fn macos_route_command_succeeded_false_on_eexist_despite_exit_zero() {
         "route: writing to routing socket: File exists\n",
     );
     assert!(
-        !macos_route_command_succeeded(&out),
+        macos_route_command_succeeded(&out).is_err(),
         "an exit-0 EEXIST must not read as success"
     );
 }
@@ -315,13 +322,13 @@ fn macos_route_command_succeeded_false_on_nonzero_exit() {
     // getaddr()'s errx()/exit() aborts (e.g. an unresolvable name) DO surface
     // as a non-zero exit, ahead of rtmsg() ever running.
     let out = output_with(false, "", "route: bad address: nonsense\n");
-    assert!(!macos_route_command_succeeded(&out));
+    assert!(macos_route_command_succeeded(&out).is_err());
 }
 
 #[skuld::test]
 fn macos_route_confirmed_absent_true_on_success() {
     let out = output_with(true, "delete net 0.0.0.0/1\n", "");
-    assert!(macos_route_confirmed_absent(&out));
+    assert!(macos_route_confirmed_absent(&out).is_ok());
 }
 
 #[skuld::test]
@@ -332,7 +339,7 @@ fn macos_route_confirmed_absent_true_on_not_in_table() {
         "route: writing to routing socket: not in table\n",
     );
     assert!(
-        macos_route_confirmed_absent(&out),
+        macos_route_confirmed_absent(&out).is_ok(),
         "ESRCH (\"not in table\") means the route is already gone"
     );
 }
@@ -347,22 +354,74 @@ fn macos_route_confirmed_absent_false_on_a_real_delete_failure() {
         "delete net 0.0.0.0/1: entry in use\n",
         "route: writing to routing socket: entry in use\n",
     );
-    assert!(!macos_route_confirmed_absent(&out));
+    assert!(macos_route_confirmed_absent(&out).is_err());
 }
 
-/// Windows has no text oracle — `route_confirmed_absent`'s non-macOS arm
-/// must key on exit status alone, not unconditionally return `true`. A
-/// route delete that genuinely failed (e.g. "requires elevation", measured
-/// as exit 1 with no distinguishing text) must NOT be treated as gone.
-#[cfg(not(target_os = "macos"))]
+/// What macOS 27.2.1's `route -n add -host <server> <server>` printed when `<server>` was the default gateway. It
+/// exited 0.
+fn refused_add() -> std::process::Output {
+    output_with(
+        true,
+        "add host 192.168.64.1: gateway 192.168.64.1: Can't assign requested address\n",
+        "route: writing to routing socket: Can't assign requested address\n",
+    )
+}
+
+/// The error a person sees for a route command that failed as `output` says.
+fn shown(output: &std::process::Output) -> String {
+    RouteCommandError {
+        program: "route".into(),
+        index: 0,
+        total: 25,
+        failure: macos_route_command_succeeded(output).unwrap_err(),
+    }
+    .to_string()
+}
+
 #[skuld::test]
-fn route_confirmed_absent_keys_on_exit_status_when_not_macos() {
-    assert!(route_confirmed_absent(&output_with(true, "", "")));
-    assert!(!route_confirmed_absent(&output_with(
-        false,
-        "",
-        "The requested operation requires elevation.\n"
-    )));
+fn a_refused_route_says_what_route_said() {
+    assert_eq!(
+        shown(&refused_add()),
+        "`route` (command 1 of 25) reported: Can't assign requested address"
+    );
+}
+
+/// `route` prints the address on stdout, and this text reaches a toast.
+#[skuld::test]
+fn the_refusal_names_no_address() {
+    let shown = shown(&refused_add());
+    assert!(!shown.contains("192.168.64.1"), "address leaked into: {shown}");
+}
+
+/// A non-zero exit means `route` stopped before it asked the kernel, and what it then prints can name an operand.
+#[skuld::test]
+fn a_route_command_that_exits_non_zero_shows_its_code() {
+    assert_eq!(
+        shown(&output_with(false, "", "route: bad address: 192.168.64.1\n")),
+        "`route` (command 1 of 25) exited with code 1"
+    );
+    assert_eq!(
+        shown(&output_with(
+            false,
+            "",
+            "route: writing to routing socket: Can't assign requested address\n"
+        )),
+        "`route` (command 1 of 25) exited with code 1"
+    );
+}
+
+/// The runner reports a refusal from a process that prints and exits as `route` did.
+#[cfg(target_os = "macos")]
+#[allow(clippy::disallowed_methods)] // a shell that only prints is not an OS route tool
+#[skuld::test]
+fn the_runner_reports_what_a_refused_route_said() {
+    let mut command = Command::new("sh");
+    command.args([
+        "-c",
+        "echo \"route: writing to routing socket: Can't assign requested address\" >&2",
+    ]);
+    let failure = run_command(command, "route add".into(), FatalPhase::Setup, route_command_installed).unwrap_err();
+    assert_eq!(failure.to_string(), "reported: Can't assign requested address");
 }
 
 // Setup tests — IPv4 server ===========================================================================================
@@ -403,38 +462,144 @@ fn setup_bypass_uses_original_gateway() {
     );
 }
 
-/// The symmetric IPv4 form to the IPv6 bypass just above: on-link names the
-/// interface and no gateway, exactly as `setup_with_ipv6_server_includes_ipv6_bypass`
-/// does for IPv6. Windows-only: macOS has no interface-scoped IPv4 bypass
-/// form (`reject_macos_on_link` refuses on-link before `install` is ever
-/// reached there), so this `GatewayInfo` shape cannot occur on that platform.
-#[cfg(target_os = "windows")]
+/// Each form of the server's bypass, and the delete that takes back exactly that route.
 #[skuld::test]
-fn an_on_link_upstream_installs_an_interface_scoped_bypass() {
-    let server_ip: IpAddr = "5.6.7.8".parse().unwrap();
-    let cmds = setup_argv("utun7", server_ip, &on_link_gw());
-    // The bypass is the first command (index 0), same position the IPv6 form
-    // (`setup_with_ipv6_server_includes_ipv6_bypass`) uses.
-    let bypass = cmds[0].join(" ");
-    assert!(bypass.contains("5.6.7.8"), "missing server bypass route in:\n{bypass}");
-    assert!(bypass.contains("en0"), "missing interface name in:\n{bypass}");
-    assert!(
-        !bypass.split_whitespace().any(|tok| tok == "0.0.0.0"),
-        "an on-link bypass must not name the unspecified address as a gateway:\n{bypass}"
-    );
+fn the_bypass_follows_the_route_to_the_server() {
+    // (the server, its gateway if any, the add on Windows, the delete there, the add on macOS, the delete there)
+    let cases = [
+        (
+            "5.6.7.8",
+            Some("192.168.1.1"),
+            "netsh interface ip add route 5.6.7.8/32 en0 192.168.1.1 store=active",
+            "route delete 5.6.7.8 mask 255.255.255.255 192.168.1.1",
+            "route -n add -host 5.6.7.8 192.168.1.1",
+            "route -n delete -host 5.6.7.8",
+        ),
+        (
+            "5.6.7.8",
+            None,
+            "netsh interface ip add route 5.6.7.8/32 en0 store=active",
+            "netsh interface ip delete route 5.6.7.8/32 en0",
+            "route -n add -net 5.6.7.8/32 -cloning -interface en0",
+            "route -n delete -net 5.6.7.8/32",
+        ),
+        (
+            "2001:db8::1",
+            Some("2001:db8:1::1"),
+            "netsh interface ipv6 add route 2001:db8::1/128 en0 2001:db8:1::1 store=active",
+            "netsh interface ipv6 delete route 2001:db8::1/128 en0 2001:db8:1::1",
+            "route -n add -inet6 -host 2001:db8::1 2001:db8:1::1",
+            "route -n delete -inet6 -host 2001:db8::1",
+        ),
+        // A link-local gateway is one per interface: netsh is told which by the interface operand, route by the zone.
+        (
+            "2001:db8::1",
+            Some("fe80::1"),
+            "netsh interface ipv6 add route 2001:db8::1/128 en0 fe80::1 store=active",
+            "netsh interface ipv6 delete route 2001:db8::1/128 en0 fe80::1",
+            "route -n add -inet6 -host 2001:db8::1 fe80::1%en0",
+            "route -n delete -inet6 -host 2001:db8::1",
+        ),
+        (
+            "2001:db8::1",
+            None,
+            "netsh interface ipv6 add route 2001:db8::1/128 en0 store=active",
+            "netsh interface ipv6 delete route 2001:db8::1/128 en0",
+            "route -n add -inet6 -net 2001:db8::1 -netmask ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff -cloning -interface en0",
+            "route -n delete -inet6 -net 2001:db8::1 -netmask ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff",
+        ),
+    ];
+    for (server, via, windows_add, windows_delete, macos_add, macos_delete) in cases {
+        let what = format!("{server} via {via:?}");
+        let server: IpAddr = server.parse().unwrap();
+        let gateway = match via {
+            Some(via) => gateway_info(via.parse().unwrap(), "en0", true),
+            None => on_link_gw(),
+        };
+        let (add, delete) = if cfg!(target_os = "windows") {
+            (windows_add, windows_delete)
+        } else {
+            (macos_add, macos_delete)
+        };
+        assert_eq!(setup_argv("utun7", server, &gateway)[0].join(" "), add, "{what}");
+        let (_, bypass) = guard_deletes(RouteState {
+            server_ip: server,
+            original_gateway: gateway.route().gateway_ip(),
+            route_form: gateway.route().next_hop.into(),
+            ..session_state(vec![RouteId::ServerBypass])
+        });
+        let deletes: Vec<String> = bypass
+            .iter()
+            .map(|(tool, args)| argv_of(*tool, args).join(" "))
+            .collect();
+        assert_eq!(deletes, [delete], "{what}");
+    }
 }
 
-/// An ordinary gateway upstream must install the gateway-scoped bypass, never
-/// the interface-scoped form that
-/// `an_on_link_upstream_installs_an_interface_scoped_bypass` covers.
+/// The machine's own route to such a server stands, so the install adds only the splits.
 #[skuld::test]
-fn a_gateway_upstream_still_installs_the_gateway_form() {
-    let server_ip: IpAddr = "5.6.7.8".parse().unwrap();
-    let joined = setup_cmds_joined(server_ip, &ipv4_gw());
-    assert!(
-        joined.contains(&ipv4_gateway().to_string()),
-        "missing gateway in bypass route:\n{joined}"
-    );
+fn a_server_that_needs_no_bypass_gets_none() {
+    let gateway = ServerRoute::Stands(on_link());
+    let splits: Vec<RouteId> = split_prefixes().iter().copied().map(RouteId::Split).collect();
+    for server in ["192.168.1.1", "2001:db8::1"] {
+        let cmds = build_setup_commands("utun7", server.parse().unwrap(), &gateway, true);
+        assert_eq!(cmds.iter().map(|c| c.id).collect::<Vec<_>>(), splits, "server {server}");
+    }
+}
+
+/// `route.exe` exits 0 for an add that failed. `netsh` writes an add to the persistent store by default, where the route
+/// outlives a reboot and an uninstall.
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn every_add_is_netshs_and_stays_out_of_the_persistent_store() {
+    for server in [ipv4_server(), ipv6_server()] {
+        for gateway in [ipv4_gw(), on_link_gw()] {
+            for cmd in build_setup_commands("hole-tun", server, &gateway, true) {
+                assert_eq!(cmd.tool, SystemTool::Netsh, "{cmd:?}");
+                assert_eq!(cmd.args.last().map(String::as_str), Some("store=active"), "{cmd:?}");
+            }
+        }
+    }
+}
+
+/// A server given by an IPv4-mapped address is routed and recorded as the IPv4 one its traffic goes to.
+#[skuld::test]
+fn an_ipv4_mapped_server_is_installed_as_the_ipv4_one() {
+    let installs = |server: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let routing = SystemRouting::new(dir.path().to_path_buf(), None);
+        let seen: RefCell<Vec<Issued>> = RefCell::new(Vec::new());
+        #[allow(clippy::disallowed_methods)] // the runners issue nothing
+        let routes = routing
+            .install_with(
+                &tun("hole-tun"),
+                server.parse().unwrap(),
+                &ipv4_gw(),
+                |tool, args, _| {
+                    seen.borrow_mut().push((tool, args.to_vec()));
+                    Ok(())
+                },
+                |_, _| Ok(()),
+            )
+            .expect("every command is confirmed");
+        // Disarmed: the guards' drops issue REAL netsh/route commands.
+        std::mem::forget(routes);
+        (seen.into_inner(), load_record(dir.path()).expect("the record"))
+    };
+    assert_eq!(installs("::ffff:1.2.3.4"), installs("1.2.3.4"));
+}
+
+/// The bypass follows the IPv4 route such an address takes, not the row the IPv6 table answers for it.
+#[skuld::test(labels = [GLOBAL_NET_STATE])]
+fn gateway_global_net_state_an_ipv4_mapped_server_is_looked_up_as_the_ipv4_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let routing = SystemRouting::new(dir.path().to_path_buf(), None);
+    let route = |dest: &str| {
+        routing
+            .default_gateway(dest.parse().unwrap())
+            .expect("HARNESS: a default route")
+    };
+    assert_eq!(route("::ffff:1.1.1.1"), route("1.1.1.1"));
 }
 
 /// A loopback server needs no bypass: it is reached via the kernel's on-link
@@ -484,21 +649,6 @@ fn macos_installs_the_bypass_then_every_sub_range_into_the_tun() {
 fn setup_with_ipv6_server_generates_the_bypass_and_every_split() {
     let cmds = setup_argv("utun7", ipv6_server(), &ipv4_gw());
     assert_eq!(cmds.len(), 1 + split_prefixes().len());
-}
-
-#[skuld::test]
-fn setup_with_ipv6_server_includes_ipv6_bypass() {
-    let cmds = setup_argv("utun7", ipv6_server(), &ipv4_gw());
-    // The bypass is the first command (index 0)
-    let bypass = cmds[0].join(" ");
-    assert!(
-        bypass.contains("2001:db8::1"),
-        "missing IPv6 server address in bypass command:\n{bypass}"
-    );
-    assert!(
-        bypass.contains("en0"),
-        "missing interface name in bypass command:\n{bypass}"
-    );
 }
 
 #[skuld::test]
@@ -578,6 +728,7 @@ fn teardown_with_ipv6_server_has_no_ipv4_bypass() {
 
 // Interface name with spaces ==========================================================================================
 
+#[cfg(target_os = "windows")]
 #[skuld::test]
 fn setup_with_spaced_interface_name_includes_full_name() {
     let gateway = gateway_info(ipv4_gateway(), "Wi-Fi Direct", true);
@@ -716,9 +867,18 @@ fn always_exits(code: i32) -> Vec<String> {
 }
 
 /// Real [`run_command`] driven by a shell that only sets an exit code, so no
-/// `route`/`netsh` runs.
+/// `route`/`netsh` runs. Judged by that code alone.
+fn exits_with_its_code(_tool: SystemTool, args: &[String], phase: FatalPhase) -> Result<(), CommandFailure> {
+    run_exit(args, phase)
+}
+
+/// [`exits_with_its_code`] for a delete.
+fn delete_exits_with_its_code(cmd: &RouteCommand, phase: BestEffortPhase) -> Result<(), CommandFailure> {
+    run_exit(&cmd.args, phase)
+}
+
 #[allow(clippy::disallowed_methods)] // a shell that only sets an exit code is not an OS route tool
-fn exits_with_its_code<P: Phase>(_tool: SystemTool, args: &[String], phase: P) -> Result<(), CommandFailure> {
+fn run_exit<P: Phase>(args: &[String], phase: P) -> Result<(), CommandFailure> {
     let [verb, code] = args else {
         panic!("exits_with_its_code runs the arguments `always_exits` builds (`exit <code>`), got {args:?}");
     };
@@ -732,10 +892,20 @@ fn exits_with_its_code<P: Phase>(_tool: SystemTool, args: &[String], phase: P) -
         c.args(["-c", &format!("exit {code}")]);
         c
     };
-    run_command(command, format!("exit {code}"), phase)
+    run_command(command, format!("exit {code}"), phase, route_command_installed)
 }
 
-/// What production's [`exec_one`] spawns and logs for a tool and its arguments:
+/// A delete of `id` with arguments no builder makes, for a runner that reads only those.
+fn delete_with(id: RouteId, args: Vec<String>) -> RouteCommand {
+    let target = RouteTarget {
+        prefix: ipv4_server().into(),
+        interface: None,
+        next_hop: None,
+    };
+    RouteCommand::new(id, SystemTool::Route, args, target)
+}
+
+/// What production's [`exec_setup`] and [`exec_teardown`] spawn and log for a tool and its arguments:
 /// the tool's own absolute path, then exactly the arguments, never a program
 /// name repeated among them. Built without spawning, so no route changes.
 #[skuld::test]
@@ -766,13 +936,7 @@ fn fatal_exits(code: i32) -> SetupCommand {
 fn a_failed_setup_command_is_an_error() {
     let mut installed = Vec::new();
     assert!(
-        run_setup_commands(
-            &[fatal_exits(3)],
-            &mut installed,
-            exits_with_its_code::<FatalPhase>,
-            |_| Ok(())
-        )
-        .is_err(),
+        run_setup_commands(&[fatal_exits(3)], &mut installed, exits_with_its_code, |_| Ok(())).is_err(),
         "a non-zero exit during route setup must surface as an error — returning Ok \
          reports split routes that were never installed, and traffic egresses outside \
          the tunnel while the UI says it is protected"
@@ -782,13 +946,7 @@ fn a_failed_setup_command_is_an_error() {
 #[skuld::test]
 fn a_successful_setup_command_is_ok() {
     let mut installed = Vec::new();
-    assert!(run_setup_commands(
-        &[fatal_exits(0)],
-        &mut installed,
-        exits_with_its_code::<FatalPhase>,
-        |_| Ok(())
-    )
-    .is_ok());
+    assert!(run_setup_commands(&[fatal_exits(0)], &mut installed, exits_with_its_code, |_| Ok(())).is_ok());
 }
 
 #[skuld::test]
@@ -797,7 +955,7 @@ fn setup_error_carries_the_exit_code_and_position() {
     let err = run_setup_commands(
         &[fatal_exits(0), fatal_exits(3)],
         &mut installed,
-        exits_with_its_code::<FatalPhase>,
+        exits_with_its_code,
         |_| Ok(()),
     )
     .unwrap_err();
@@ -820,9 +978,7 @@ fn a_non_fatal_failure_does_not_mask_a_later_fatal_one() {
         fatal_exits(7),
     ];
     let mut installed = Vec::new();
-    let err = command_failure(
-        run_setup_commands(&cmds, &mut installed, exits_with_its_code::<FatalPhase>, |_| Ok(())).unwrap_err(),
-    );
+    let err = command_failure(run_setup_commands(&cmds, &mut installed, exits_with_its_code, |_| Ok(())).unwrap_err());
     assert_eq!(err.index, 1);
     assert!(err.to_string().contains("exited with code 7"), "got {err}");
 }
@@ -851,9 +1007,9 @@ type Captured = Vec<(BestEffortPhase, Vec<String>)>;
 
 fn capturing_runner(
     log: &RefCell<Captured>,
-) -> impl Fn(SystemTool, &[String], BestEffortPhase) -> Result<(), CommandFailure> + '_ {
-    |tool, args: &[String], phase: BestEffortPhase| {
-        log.borrow_mut().push((phase, argv_of(tool, args)));
+) -> impl Fn(&RouteCommand, BestEffortPhase) -> Result<(), CommandFailure> + '_ {
+    |RouteCommand { tool, args, .. }: &RouteCommand, phase: BestEffortPhase| {
+        log.borrow_mut().push((phase, argv_of(*tool, args)));
         Ok(())
     }
 }
@@ -871,15 +1027,15 @@ fn a_failed_cleanup_command_is_reported_but_not_returned() {
     // No error channel at all: `run_teardown_commands` narrows `still_installed`
     // instead, and a failed command simply stays in it.
     let cmds = vec![
-        RouteCommand::new(V4_LOW, SystemTool::Route, always_exits(3)),
-        RouteCommand::new(V4_HIGH, SystemTool::Route, always_exits(0)),
+        delete_with(V4_LOW, always_exits(3)),
+        delete_with(V4_HIGH, always_exits(0)),
     ];
     let mut still_installed = vec![V4_LOW, V4_HIGH];
     run_teardown_commands(
         &cmds,
         BestEffortPhase::Teardown,
         &mut still_installed,
-        exits_with_its_code::<BestEffortPhase>,
+        delete_exits_with_its_code,
         |_| {},
     );
     assert_eq!(
@@ -894,10 +1050,10 @@ fn a_failed_cleanup_command_is_reported_but_not_returned() {
 fn recording_exec<'a>(
     seen: &'a RefCell<Vec<String>>,
     fail_at: &'a [usize],
-) -> impl Fn(SystemTool, &[String], BestEffortPhase) -> Result<(), CommandFailure> + 'a {
-    move |tool, args: &[String], _phase: BestEffortPhase| {
+) -> impl Fn(&RouteCommand, BestEffortPhase) -> Result<(), CommandFailure> + 'a {
+    move |RouteCommand { tool, args, .. }: &RouteCommand, _phase: BestEffortPhase| {
         let index = seen.borrow().len();
-        seen.borrow_mut().push(argv_of(tool, args).join(" "));
+        seen.borrow_mut().push(argv_of(*tool, args).join(" "));
         if fail_at.contains(&index) {
             return Err(CommandFailure::Exit(1));
         }
@@ -910,7 +1066,7 @@ fn numbered_teardown_commands(count: usize) -> Vec<RouteCommand> {
     // these best-effort-loop tests, only "every command gets issued" is.
     const IDS: [RouteId; 5] = [V4_LOW, V4_HIGH, V6_LOW, V6_HIGH, RouteId::ServerBypass];
     (0..count)
-        .map(|i| RouteCommand::new(IDS[i % IDS.len()], SystemTool::Route, vec![format!("cmd{i}")]))
+        .map(|i| delete_with(IDS[i % IDS.len()], vec![format!("cmd{i}")]))
         .collect()
 }
 
@@ -944,8 +1100,8 @@ fn cleanup_survives_a_spawn_failure_and_keeps_going() {
         &cmds,
         BestEffortPhase::RecoverSplit,
         &mut still_installed,
-        |tool, args, _| {
-            seen.borrow_mut().push(argv_of(tool, args).join(" "));
+        |RouteCommand { tool, args, .. }, _| {
+            seen.borrow_mut().push(argv_of(*tool, args).join(" "));
             Err(CommandFailure::Spawn(std::io::Error::other("no such program")))
         },
         |_| {},
@@ -995,6 +1151,29 @@ fn setup_stops_at_the_first_failing_command() {
     );
 }
 
+/// The kernel answered, so the route is not in the table and no longer recorded.
+#[skuld::test]
+fn a_refused_route_is_not_recorded_as_installed() {
+    let mut installed = Vec::new();
+    let mut recorded = Vec::new();
+    run_setup_commands(
+        &[fatal_exits(0)],
+        &mut installed,
+        |_, _, _| {
+            Err(CommandFailure::Refused {
+                reason: "File exists".into(),
+            })
+        },
+        |ids| {
+            recorded = ids.to_vec();
+            Ok(())
+        },
+    )
+    .unwrap_err();
+    assert!(installed.is_empty(), "{installed:?}");
+    assert!(recorded.is_empty(), "{recorded:?}");
+}
+
 // `SystemRouting::install_with` failure path ==========================================================================
 //
 // `install_with` injects the two per-command runners, so these drive the real
@@ -1008,11 +1187,11 @@ fn a_bypass_that_fails_to_go_in_hands_back_nothing() {
 
     // Disarmed: the guards' drops would issue real route commands.
     let result = ManuallyDrop::new(routing.install_with(
-        "hole-tun",
+        &tun("hole-tun"),
         ipv4_server(),
         &ipv4_gw(),
         |_, _, _| Err(CommandFailure::Exit(1)),
-        |_, _, _| Ok(()),
+        |_, _| Ok(()),
     ));
 
     let failure = result
@@ -1037,7 +1216,7 @@ fn install_rolls_back_and_clears_state_when_a_setup_command_fails() {
     let calls = std::cell::Cell::new(0u32);
     // Disarmed: the guards' drops issue REAL netsh/route commands.
     let result = ManuallyDrop::new(routing.install_with(
-        "hole-tun",
+        &tun("hole-tun"),
         "127.0.0.1".parse().unwrap(),
         &ipv4_gw(),
         |_, _, _| {
@@ -1048,7 +1227,7 @@ fn install_rolls_back_and_clears_state_when_a_setup_command_fails() {
                 Err(CommandFailure::Exit(1))
             }
         },
-        |_, argv, _| {
+        |RouteCommand { args: argv, .. }, _| {
             torn_down.borrow_mut().push(argv.to_vec());
             Ok(())
         },
@@ -1075,14 +1254,14 @@ fn install_persists_state_before_the_setup_phase_runs() {
 
     // Disarmed: the guards' drops issue REAL netsh/route commands.
     let _result = ManuallyDrop::new(routing.install_with(
-        "hole-tun",
+        &tun("hole-tun"),
         ipv4_server(),
         &ipv4_gw(),
         |_, _, _| {
             state_seen.set(tmp.path().join(STATE_FILE_NAME).exists());
             Err(CommandFailure::Exit(1))
         },
-        |_, _, _| Ok(()),
+        |_, _| Ok(()),
     ));
 
     assert!(
@@ -1099,11 +1278,11 @@ fn install_returns_a_guard_when_every_setup_command_succeeds() {
     // Disarmed: the guards' drops issue REAL netsh/route commands, which the
     // `Routing` test-isolation contract forbids from a unit test.
     let result = ManuallyDrop::new(routing.install_with(
-        "hole-tun",
+        &tun("hole-tun"),
         ipv4_server(),
         &ipv4_gw(),
         |_, _, _| Ok(()),
-        |_, _, _| unreachable!("a successful install must not roll back"),
+        |_, _| unreachable!("a successful install must not roll back"),
     ));
     result.as_ref().expect("install must succeed when the setup phase does");
 
@@ -1119,11 +1298,11 @@ fn a_loopback_install_hands_back_no_bypass_guard() {
         let routing = SystemRouting::new(tmp.path().to_path_buf(), None);
         // Disarmed: the guards' drops issue REAL netsh/route commands.
         let result = ManuallyDrop::new(routing.install_with(
-            "hole-tun",
+            &tun("hole-tun"),
             ip.parse().unwrap(),
             &ipv4_gw(),
             |_, _, _| Ok(()),
-            |_, _, _| unreachable!("a successful install must not roll back"),
+            |_, _| unreachable!("a successful install must not roll back"),
         ));
         let routes = result
             .as_ref()
@@ -1133,6 +1312,64 @@ fn a_loopback_install_hands_back_no_bypass_guard() {
             "loopback {ip}: no bypass went in, so no bypass guard comes back"
         );
     }
+}
+
+/// The error of an install in which every IPv6 split answers `failure`. No interface has the TUN's name, so those adds
+/// are not fatal.
+fn incomplete_install_error(failure: impl Fn() -> CommandFailure) -> String {
+    let tmp = tempfile::tempdir().unwrap();
+    let routing = SystemRouting::new(tmp.path().to_path_buf(), None);
+    // Disarmed: the bypass guard's drop would issue a real route command.
+    let result = ManuallyDrop::new(routing.install_with(
+        &tun("no-such-tun"),
+        ipv4_server(),
+        &ipv4_gw(),
+        |_, argv, _| {
+            if names_an_ipv6_split(argv) {
+                Err(failure())
+            } else {
+                Ok(())
+            }
+        },
+        |_, _| Ok(()),
+    ));
+    let failure = result
+        .as_ref()
+        .err()
+        .expect("an install short of a planned route fails");
+    failure.error.to_string()
+}
+
+const CONFLICT_GUESS: &str = "another process may hold a conflicting route";
+
+#[skuld::test]
+fn an_incomplete_install_says_why_each_route_is_missing() {
+    let text = incomplete_install_error(|| CommandFailure::Refused {
+        reason: "Can't assign requested address".into(),
+    });
+    for prefix in splits_of(true) {
+        let missing = format!(
+            "{:?} (reported: Can't assign requested address)",
+            RouteId::Split(prefix)
+        );
+        assert!(text.contains(&missing), "{missing} not in: {text}");
+    }
+    assert!(!text.contains(CONFLICT_GUESS), "{text}");
+    for address in [ipv4_server(), ipv4_gateway()] {
+        assert!(!text.contains(&address.to_string()), "address leaked into: {text}");
+    }
+
+    let text = incomplete_install_error(|| CommandFailure::Spawn(std::io::Error::other("no such program")));
+    assert!(text.contains("(failed to start: no such program)"), "{text}");
+    assert!(!text.contains(CONFLICT_GUESS), "{text}");
+}
+
+/// An exit code is no reason, so the likeliest one is offered.
+#[skuld::test]
+fn an_incomplete_install_with_no_reason_known_offers_a_guess() {
+    let text = incomplete_install_error(|| CommandFailure::Exit(1));
+    assert!(text.contains("(exited with code 1)"), "{text}");
+    assert!(text.contains(CONFLICT_GUESS), "{text}");
 }
 
 // Routed families =====================================================================================================
@@ -1154,7 +1391,7 @@ fn without_a_split(ids: &[RouteId], ipv6: bool) -> Vec<RouteId> {
 /// One missing split leaves part of its family's address space outside the tunnel, so the family is not routed.
 #[skuld::test]
 fn routed_families_need_every_split_of_a_family() {
-    let planned = planned_routes(ipv4_server());
+    let planned = planned_routes(ipv4_server(), &ipv4_gw());
     let cases = [
         ("every split", planned.clone(), RoutedFamilies { v4: true, v6: true }),
         (
@@ -1182,7 +1419,8 @@ fn the_split_guard_reports_the_families_its_install_confirmed() {
     let routes = ManuallyDrop::new(InstalledRoutes::over(
         Arc::new(state::file(tmp.path())),
         None,
-        session_state(without_a_split(&planned_routes(ipv4_server()), true)),
+        session_state(without_a_split(&planned_routes(ipv4_server(), &ipv4_gw()), true)),
+        Arc::new(tun("hole-tun")),
     ));
     assert_eq!(routes.splits.routed_families(), RoutedFamilies { v4: true, v6: false });
 }
@@ -1234,7 +1472,7 @@ fn recover_with_state_file_runs_split_then_bypass_then_clears() {
         interface_name: "en0".into(),
         original_gateway: Some(ipv4_gateway()),
         route_form: state::RouteForm::Via,
-        installed: planned_routes(ipv4_server()),
+        installed: planned_routes(ipv4_server(), &ipv4_gw()),
         stale: Vec::new(),
     };
     save_record(tmp.path(), &persisted_state, None).unwrap();
@@ -1291,7 +1529,7 @@ fn recover_with_loopback_server_skips_bypass() {
         interface_name: "en0".into(),
         original_gateway: Some(ipv4_gateway()),
         route_form: state::RouteForm::Via,
-        installed: planned_routes(loopback),
+        installed: planned_routes(loopback, &ipv4_gw()),
         stale: Vec::new(),
     };
     save_record(tmp.path(), &persisted_state, None).unwrap();
@@ -1332,12 +1570,12 @@ fn recover_keeps_state_file_when_every_command_fails_to_spawn() {
         interface_name: "en0".into(),
         original_gateway: Some(ipv4_gateway()),
         route_form: state::RouteForm::Via,
-        installed: planned_routes(ipv4_server()),
+        installed: planned_routes(ipv4_server(), &ipv4_gw()),
         stale: Vec::new(),
     };
     save_record(tmp.path(), &persisted_state, None).unwrap();
 
-    let failing = |_, _cmd: &[String], _phase: BestEffortPhase| -> Result<(), CommandFailure> {
+    let failing = |_: &RouteCommand, _phase: BestEffortPhase| -> Result<(), CommandFailure> {
         Err(CommandFailure::Spawn(std::io::Error::other("simulated runner failure")))
     };
     recover_routes_with(
@@ -1354,7 +1592,7 @@ fn recover_keeps_state_file_when_every_command_fails_to_spawn() {
     let remaining = load_record(tmp.path()).expect("a spawn failure on every command must keep the state file");
     assert_eq!(
         remaining.installed,
-        planned_routes(ipv4_server()),
+        planned_routes(ipv4_server(), &ipv4_gw()),
         "nothing could be confirmed gone, so every recorded route stays recorded"
     );
 }
@@ -1368,19 +1606,20 @@ fn recover_narrows_the_state_file_to_the_command_that_failed_to_spawn() {
         interface_name: "en0".into(),
         original_gateway: Some(ipv4_gateway()),
         route_form: state::RouteForm::Via,
-        installed: planned_routes(ipv4_server()),
+        installed: planned_routes(ipv4_server(), &ipv4_gw()),
         stale: Vec::new(),
     };
     save_record(tmp.path(), &persisted_state, None).unwrap();
 
     let first_ipv6 = splits_of(true)[0];
-    let failing_one = |_, cmd: &[String], _phase: BestEffortPhase| -> Result<(), CommandFailure> {
-        if names_prefix(cmd, first_ipv6) {
-            Err(CommandFailure::Spawn(std::io::Error::other("simulated runner failure")))
-        } else {
-            Ok(())
-        }
-    };
+    let failing_one =
+        |RouteCommand { args: cmd, .. }: &RouteCommand, _phase: BestEffortPhase| -> Result<(), CommandFailure> {
+            if names_prefix(cmd, first_ipv6) {
+                Err(CommandFailure::Spawn(std::io::Error::other("simulated runner failure")))
+            } else {
+                Ok(())
+            }
+        };
     recover_routes_with(
         tmp.path(),
         None,
@@ -1541,7 +1780,7 @@ fn recover_orders_lockdown_before_transient_sweep_and_passes_adopting() {
         dir.path(),
         None,
         Some("hole-tun"),
-        |_, _cmd, _phase| Ok(()),
+        |_, _phase| Ok(()),
         |_lock, adopting| {
             order.borrow_mut().push("sweep_cover");
             *adopting_seen.borrow_mut() = Some(adopting);
@@ -1722,7 +1961,7 @@ fn recover_passes_adopting_only_on_adopt() {
             dir.path(),
             None,
             Some("hole-tun"),
-            |_, _c, _p| Ok(()),
+            |_, _p| Ok(()),
             |_d, adopting| *adopting_seen.borrow_mut() = Some(adopting),
             || intent,
             || presence,
@@ -1796,7 +2035,7 @@ fn recover_over(dir: &Path, presence: CoverPresence) -> (Recovery, Option<CoverR
         dir,
         None,
         Some("hole-tun"),
-        |_, _c, _p| Ok(()),
+        |_, _p| Ok(()),
         |_d, _a| {},
         || failclosed::lockdown_state::load_intent(dir),
         || presence,
@@ -1837,7 +2076,7 @@ fn recover_records_the_intent_before_acting_on_it() {
         dir.path(),
         None,
         Some("hole-tun"),
-        |_, _c, _p| Ok(()),
+        |_, _p| Ok(()),
         |_d, _a| {},
         || failclosed::lockdown_state::load_intent(dir.path()),
         || Live,
@@ -1858,7 +2097,7 @@ fn route_record() -> RouteState {
         interface_name: "en0".into(),
         original_gateway: Some(ipv4_gateway()),
         route_form: state::RouteForm::Via,
-        installed: planned_routes(ipv4_server()),
+        installed: planned_routes(ipv4_server(), &ipv4_gw()),
         stale: Vec::new(),
     }
 }
@@ -1875,7 +2114,7 @@ fn recovery_does_not_adopt_over_an_off_that_lands_during_route_recovery() {
         dir.path(),
         None,
         Some("hole-tun"),
-        |_, _c, _p| {
+        |_, _p| {
             if !landed.replace(true) {
                 let lock = failclosed::CoverLock::acquire(dir.path());
                 failclosed::lockdown_state::set_enabled(&lock, false, None).unwrap();
@@ -1929,7 +2168,7 @@ fn a_promotion_the_file_declines_is_warned_and_skipped() {
             dir.path(),
             None,
             Some("hole-tun"),
-            |_, _c, _p| Ok(()),
+            |_, _p| Ok(()),
             |_lock, adopting| steps.borrow_mut().push(Step::Sweep { adopting }),
             || Intent::Unset,
             || Live,
@@ -1977,7 +2216,7 @@ fn recovery_does_not_sweep_a_cover_armed_during_route_recovery() {
         dir.path(),
         None,
         Some("hole-tun"),
-        |_, _c, _p| {
+        |_, _p| {
             if !landed.replace(true) {
                 let lock = failclosed::CoverLock::acquire(dir.path());
                 failclosed::lockdown_state::set_enabled(&lock, true, None).unwrap();
@@ -2075,7 +2314,7 @@ fn recover_prefers_its_own_route_state_tun_name_over_the_fallback() {
         interface_name: "en0".into(),
         original_gateway: Some(ipv4_gateway()),
         route_form: state::RouteForm::Via,
-        installed: planned_routes(ipv4_server()),
+        installed: planned_routes(ipv4_server(), &ipv4_gw()),
         stale: Vec::new(),
     };
     save_record(dir.path(), &persisted_state, None).unwrap();
@@ -2085,7 +2324,7 @@ fn recover_prefers_its_own_route_state_tun_name_over_the_fallback() {
         dir.path(),
         None,
         Some("hole-tun-fallback"),
-        |_, _c, _p| Ok(()),
+        |_, _p| Ok(()),
         |_d, _a| {},
         || Intent::On,
         || Live,
@@ -2112,7 +2351,7 @@ fn recover_falls_back_to_the_given_tun_name_when_no_route_state_exists() {
         dir.path(),
         None,
         Some("hole-tun-fallback"),
-        |_, _c, _p| Ok(()),
+        |_, _p| Ok(()),
         |_d, _a| {},
         || Intent::On,
         || Live,
@@ -2135,7 +2374,7 @@ fn recover_returns_its_decision() {
             dir.path(),
             None,
             Some("hole-tun"),
-            |_, _c, _p| Ok(()),
+            |_, _p| Ok(()),
             |_d, _a| {},
             || intent,
             || presence,
@@ -2432,7 +2671,7 @@ fn recovery_bypass_phase_does_not_repeat_the_split_deletes() {
             interface_name: "en0".into(),
             original_gateway: Some(ipv4_gateway()),
             route_form: state::RouteForm::Via,
-            installed: planned_routes(ipv4_server()),
+            installed: planned_routes(ipv4_server(), &ipv4_gw()),
             stale: Vec::new(),
         },
         None,
@@ -2552,13 +2791,14 @@ fn recover_keeps_the_file_when_only_the_stale_group_fails_to_confirm_gone() {
     // The primary record's own command confirms gone; the stale group's
     // does not.
     let stale_attempted = std::cell::Cell::new(false);
-    let runner = |_, argv: &[String], _phase: BestEffortPhase| -> Result<(), CommandFailure> {
-        if argv.iter().any(|a| a == "9.9.9.9") {
-            stale_attempted.set(true);
-            return Err(CommandFailure::Exit(1));
-        }
-        Ok(())
-    };
+    let runner =
+        |RouteCommand { args: argv, .. }: &RouteCommand, _phase: BestEffortPhase| -> Result<(), CommandFailure> {
+            if argv.iter().any(|a| a == "9.9.9.9") {
+                stale_attempted.set(true);
+                return Err(CommandFailure::Exit(1));
+            }
+            Ok(())
+        };
     recover_routes_with(
         tmp.path(),
         None,
@@ -2627,7 +2867,7 @@ fn setup_routes_pops_a_route_the_runner_reports_not_installed() {
         |_ids| Ok(()),
     );
     assert!(result.is_ok());
-    let rest: Vec<RouteId> = planned_routes(ipv4_server())
+    let rest: Vec<RouteId> = planned_routes(ipv4_server(), &ipv4_gw())
         .into_iter()
         .filter(|id| *id != RouteId::Split(last_ipv6))
         .collect();
@@ -2748,7 +2988,7 @@ fn setup_routes_continues_when_a_post_command_checkpoint_fails() {
     );
     assert_eq!(
         installed,
-        planned_routes(ipv4_server()),
+        planned_routes(ipv4_server(), &ipv4_gw()),
         "every command still ran despite the one failed post-command checkpoint write: {installed:?}"
     );
 }
@@ -2761,7 +3001,7 @@ fn run_teardown_commands_keeps_an_id_whose_delete_fails_to_spawn() {
         &cmds,
         BestEffortPhase::Teardown,
         &mut still_installed,
-        |_, argv, _phase| {
+        |RouteCommand { args: argv, .. }, _phase| {
             if argv.iter().any(|a| a == "::/1") {
                 Err(CommandFailure::Spawn(std::io::Error::other("simulated spawn failure")))
             } else {
@@ -2788,7 +3028,7 @@ fn run_teardown_commands_keeps_an_id_the_runner_says_is_not_confirmed_gone() {
         &cmds,
         BestEffortPhase::Teardown,
         &mut still_installed,
-        |_, argv, _phase| {
+        |RouteCommand { args: argv, .. }, _phase| {
             if argv.iter().any(|a| a == "0.0.0.0/1") {
                 Err(CommandFailure::Exit(1))
             } else {
@@ -2813,7 +3053,7 @@ fn run_teardown_commands_checkpoints_after_every_command() {
         &cmds,
         BestEffortPhase::Teardown,
         &mut still_installed,
-        |_, _argv, _phase| Ok(()),
+        |_, _phase| Ok(()),
         |ids| checkpoints.borrow_mut().push(ids.to_vec()),
     );
     let checkpoints = checkpoints.into_inner();
@@ -2845,14 +3085,14 @@ fn install_adds_the_server_bypass_before_any_split() {
 
     // Disarmed: the guards' drops issue REAL netsh/route commands.
     let result = ManuallyDrop::new(routing.install_with(
-        "hole-tun",
+        &tun("hole-tun"),
         ipv4_server(),
         &ipv4_gw(),
         |_, argv, _| {
             issued.borrow_mut().push(argv.to_vec());
             Ok(())
         },
-        |_, _, _| unreachable!("a successful install must not roll back"),
+        |_, _| unreachable!("a successful install must not roll back"),
     ));
     result.as_ref().expect("install succeeds when every command does");
 
@@ -2880,7 +3120,7 @@ fn a_bypass_that_fails_to_go_in_fails_the_install_before_any_split() {
 
     // Disarmed: the guards' drops issue REAL netsh/route commands.
     let result = ManuallyDrop::new(routing.install_with(
-        "hole-tun",
+        &tun("hole-tun"),
         ipv4_server(),
         &ipv4_gw(),
         |_, argv, _| {
@@ -2891,7 +3131,7 @@ fn a_bypass_that_fails_to_go_in_fails_the_install_before_any_split() {
                 Ok(())
             }
         },
-        |_, argv, _| panic!("nothing went in, so nothing is rolled back: {argv:?}"),
+        |RouteCommand { args: argv, .. }, _| panic!("nothing went in, so nothing is rolled back: {argv:?}"),
     ));
 
     assert!(result.is_err(), "a failed bypass add fails the install");
@@ -2907,13 +3147,13 @@ const SERVER_GETS_A_BYPASS: &str = "a non-loopback server's install hands back a
 
 /// Installs through `install_with` with every command confirmed. The guards come back disarmed: their drops issue
 /// REAL netsh/route commands.
-fn installed_guards(dir: &Path) -> ManuallyDrop<InstalledRoutes<SystemSplitRoutes, SystemServerBypass>> {
-    let result = SystemRouting::new(dir.to_path_buf(), None).install_with(
-        "hole-tun",
+fn installed_guards(routing: &SystemRouting) -> ManuallyDrop<InstalledRoutes<SystemSplitRoutes, SystemServerBypass>> {
+    let result = routing.install_with(
+        &tun("hole-tun"),
         ipv4_server(),
         &ipv4_gw(),
         |_, _, _| Ok(()),
-        |_, _, _| unreachable!("a successful install must not roll back"),
+        |_, _| unreachable!("a successful install must not roll back"),
     );
     match result {
         Ok(routes) => ManuallyDrop::new(routes),
@@ -2924,14 +3164,136 @@ fn installed_guards(dir: &Path) -> ManuallyDrop<InstalledRoutes<SystemSplitRoute
     }
 }
 
+/// The TUN whose routes `upstream` leaves out and `enters_tun` looks for is the one of the splits standing now.
+#[skuld::test]
+fn the_tun_is_remembered_for_as_long_as_its_split_guard() {
+    let dir = tempfile::tempdir().unwrap();
+    let routing = SystemRouting::new(dir.path().to_path_buf(), None);
+    assert_eq!(routing.installed_tun(), None, "nothing installed yet");
+
+    let routes = installed_guards(&routing);
+    assert_eq!(routing.installed_tun().as_deref(), Some(&tun("hole-tun")));
+
+    // Its record lists every route, so a plain drop would issue real deletes.
+    drop_with_nothing_recorded(ManuallyDrop::into_inner(routes));
+    assert_eq!(routing.installed_tun(), None, "the splits are gone");
+}
+
+/// Drops the guards once their record names no route, so that the drops run no command.
+fn drop_with_nothing_recorded(routes: InstalledRoutes<SystemSplitRoutes, SystemServerBypass>) {
+    lock_record(&routes.splits.record).state.installed.clear();
+    drop(routes);
+}
+
+/// The address or prefix a route command acts on: its first argument that reads as one.
+fn destination(argv: &[String]) -> String {
+    argv.iter()
+        .find(|a| a.parse::<IpAddr>().is_ok() || a.parse::<ipnet::IpNet>().is_ok())
+        .unwrap_or_else(|| panic!("no destination in {argv:?}"))
+        .clone()
+}
+
+/// Installs a session to `server` over `gateway` and stops it. The record names the bypass only if one was added, and
+/// the stop deletes the routes the install added.
+fn assert_the_stop_deletes_what_the_install_added(server: IpAddr, gateway: &ServerRoute) {
+    let tmp = tempfile::tempdir().unwrap();
+    let adds = RefCell::new(Vec::new());
+    let result = SystemRouting::new(tmp.path().to_path_buf(), None).install_with(
+        &tun("hole-tun"),
+        server,
+        gateway,
+        |_, argv, _| {
+            adds.borrow_mut().push(destination(argv));
+            Ok(())
+        },
+        |_, _| unreachable!("a successful install must not roll back"),
+    );
+    // Disarmed: the guards' drops issue REAL netsh/route commands.
+    let mut routes = match result {
+        Ok(routes) => ManuallyDrop::new(routes),
+        Err(failure) => {
+            std::mem::forget(failure);
+            panic!("install succeeds when every command does");
+        }
+    };
+    let mut added = adds.into_inner();
+    let server_routes = [server.to_string(), format!("{server}/32")];
+    assert_eq!(
+        load_record(tmp.path()).map(|r| r.installed.contains(&RouteId::ServerBypass)),
+        Some(added.iter().any(|d| server_routes.contains(d))),
+        "the record names the bypass only if one was added"
+    );
+
+    let deletes = RefCell::new(Vec::new());
+    let delete = |RouteCommand { args: argv, .. }: &RouteCommand, _: BestEffortPhase| {
+        deletes.borrow_mut().push(destination(argv));
+        Ok(())
+    };
+    routes.splits.teardown_with(delete);
+    if let Some(bypass) = routes.bypass.as_mut() {
+        bypass.teardown_with(delete);
+    }
+    let mut deleted = deletes.into_inner();
+    added.sort();
+    deleted.sort();
+    assert_eq!(deleted, added);
+    assert!(!tmp.path().join(STATE_FILE_NAME).exists(), "nothing is left recorded");
+}
+
+#[skuld::test]
+fn a_session_to_an_on_link_server_deletes_exactly_the_routes_it_added() {
+    assert_the_stop_deletes_what_the_install_added(ipv4_server(), &on_link_gw());
+}
+
+/// Recovery over the record of a session that crashed deletes the server's route only if the session added one.
+#[skuld::test]
+fn recovery_deletes_the_bypass_only_if_one_was_added() {
+    for (gateway, bypasses) in [(on_link_gw(), 1), (ServerRoute::Stands(on_link()), 0)] {
+        let tmp = tempfile::tempdir().unwrap();
+        // Disarmed: the guards are never dropped, as in a crash.
+        let result = ManuallyDrop::new(SystemRouting::new(tmp.path().to_path_buf(), None).install_with(
+            &tun("hole-tun"),
+            ipv4_server(),
+            &gateway,
+            |_, _, _| Ok(()),
+            |_, _| unreachable!("a successful install must not roll back"),
+        ));
+        result.as_ref().expect("install succeeds when every command does");
+
+        let log = recover_capturing(tmp.path());
+
+        let (of_the_server, splits): (Vec<_>, Vec<_>) = log.iter().partition(|(_, argv)| names_the_server(argv));
+        assert_eq!(of_the_server.len(), bypasses, "{gateway:?}: {log:?}");
+        assert_eq!(splits.len(), split_prefixes().len(), "{log:?}");
+        assert!(!tmp.path().join(STATE_FILE_NAME).exists(), "nothing is left recorded");
+    }
+}
+
+/// An older release added an IPv6 server's route by interface and recorded the IPv4 gateway beside it. Recovery
+/// deletes that route.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn recovery_deletes_the_ipv6_bypass_an_older_release_added_by_interface() {
+    let tmp = tempfile::tempdir().unwrap();
+    let record = r#"{"version": 5, "tun_name": "utun7", "server_ip": "2001:db8::1", "interface_name": "en0",
+        "original_gateway": "192.168.1.1", "route_form": "via", "installed": ["server-bypass"], "stale": []}"#;
+    std::fs::write(tmp.path().join(STATE_FILE_NAME), record).unwrap();
+
+    let log = recover_capturing(tmp.path());
+
+    let deletes: Vec<String> = log.iter().map(|(_, argv)| argv.join(" ")).collect();
+    assert_eq!(deletes, ["route -n delete -inet6 -host 2001:db8::1"]);
+    assert!(!tmp.path().join(STATE_FILE_NAME).exists(), "nothing is left recorded");
+}
+
 #[skuld::test]
 fn a_stop_whose_split_deletes_all_fail_still_deletes_the_bypass() {
     // An adapter gone before the stop: every Windows split delete exits 1.
     let tmp = tempfile::tempdir().unwrap();
-    let mut routes = installed_guards(tmp.path());
+    let mut routes = installed_guards(&SystemRouting::new(tmp.path().to_path_buf(), None));
     let bypass_deletes = Cell::new(0);
 
-    routes.splits.teardown_with(|_, argv, _| {
+    routes.splits.teardown_with(|RouteCommand { args: argv, .. }, _| {
         assert!(!names_the_server(argv), "the split guard deletes no bypass: {argv:?}");
         Err(CommandFailure::Exit(1))
     });
@@ -2939,7 +3301,7 @@ fn a_stop_whose_split_deletes_all_fail_still_deletes_the_bypass() {
         .bypass
         .as_mut()
         .expect(SERVER_GETS_A_BYPASS)
-        .teardown_with(|_, argv, _| {
+        .teardown_with(|RouteCommand { args: argv, .. }, _| {
             assert!(
                 names_the_server(argv),
                 "the bypass guard deletes only the bypass: {argv:?}"
@@ -2952,7 +3314,7 @@ fn a_stop_whose_split_deletes_all_fail_still_deletes_the_bypass() {
     assert_eq!(
         load_record(tmp.path()).map(|r| r.installed),
         Some(
-            planned_routes(ipv4_server())
+            planned_routes(ipv4_server(), &ipv4_gw())
                 .into_iter()
                 .filter(|id| *id != RouteId::ServerBypass)
                 .collect()
@@ -2964,9 +3326,9 @@ fn a_stop_whose_split_deletes_all_fail_still_deletes_the_bypass() {
 #[skuld::test]
 fn the_record_names_the_bypass_until_its_own_guard_deletes_it() {
     let tmp = tempfile::tempdir().unwrap();
-    let mut routes = installed_guards(tmp.path());
+    let mut routes = installed_guards(&SystemRouting::new(tmp.path().to_path_buf(), None));
 
-    routes.splits.teardown_with(|_, _, _| Ok(()));
+    routes.splits.teardown_with(|_, _| Ok(()));
     assert_eq!(
         load_record(tmp.path()).map(|r| r.installed),
         Some(vec![RouteId::ServerBypass]),
@@ -2976,7 +3338,7 @@ fn the_record_names_the_bypass_until_its_own_guard_deletes_it() {
         .bypass
         .as_mut()
         .expect(SERVER_GETS_A_BYPASS)
-        .teardown_with(|_, _, _| Ok(()));
+        .teardown_with(|_, _| Ok(()));
 
     assert!(!tmp.path().join(STATE_FILE_NAME).exists(), "nothing is left recorded");
 }
@@ -2991,7 +3353,7 @@ fn install_failing_at_split(
     rollback: impl Fn(&[String]) -> Result<(), CommandFailure> + Copy,
 ) -> ManuallyDrop<InstallFailure<SystemServerBypass>> {
     let result = SystemRouting::new(dir.to_path_buf(), None).install_with(
-        "hole-tun",
+        &tun("hole-tun"),
         ipv4_server(),
         &ipv4_gw(),
         |_, argv, _| {
@@ -3001,7 +3363,7 @@ fn install_failing_at_split(
                 Ok(())
             }
         },
-        |_, argv, _| {
+        |RouteCommand { args: argv, .. }, _| {
             deleted.borrow_mut().push(argv.to_vec());
             rollback(argv)
         },
@@ -3042,7 +3404,7 @@ fn a_failed_install_deletes_no_bypass_and_hands_its_guard_back() {
         Some(vec![RouteId::ServerBypass]),
         "the record names the bypass until its guard deletes it"
     );
-    bypass.teardown_with(|_, argv, _| {
+    bypass.teardown_with(|RouteCommand { args: argv, .. }, _| {
         assert!(names_the_server(argv), "the guard deletes only the bypass: {argv:?}");
         Ok(())
     });
@@ -3070,7 +3432,7 @@ fn a_failed_install_with_only_its_bypass_in_hands_that_guard_back() {
         Some(vec![RouteId::ServerBypass]),
         "the record names the bypass until its guard deletes it"
     );
-    bypass.teardown_with(|_, argv, _| {
+    bypass.teardown_with(|RouteCommand { args: argv, .. }, _| {
         assert!(names_the_server(argv), "the guard deletes only the bypass: {argv:?}");
         Ok(())
     });
@@ -3090,7 +3452,7 @@ fn a_failed_install_whose_split_delete_fails_still_releases_the_bypass_through_i
         .as_mut()
         .expect("a failed install whose bypass went in hands its guard back, whatever became of the splits");
     let bypass_deletes = Cell::new(0);
-    bypass.teardown_with(|_, argv, _| {
+    bypass.teardown_with(|RouteCommand { args: argv, .. }, _| {
         assert!(names_the_server(argv), "the guard deletes only the bypass: {argv:?}");
         bypass_deletes.set(bypass_deletes.get() + 1);
         Ok(())
@@ -3206,7 +3568,7 @@ fn install_rollback_clears_the_file_when_a_checkpoint_write_failure_leaves_nothi
         "an id whose checkpoint write never durably landed must not be classified uncertain: {uncertain:?}"
     );
 
-    routing.rollback_and_record(&confirmed, persisted, uncertain, exec_one::<BestEffortPhase>);
+    routing.rollback_and_record(&confirmed, persisted, uncertain, exec_teardown);
 
     assert!(
         matches!(state::read(&state::file(tmp.path())), state::Found::Nothing),
@@ -3218,9 +3580,9 @@ fn install_rollback_clears_the_file_when_a_checkpoint_write_failure_leaves_nothi
 
 // Windows bypass-delete gateway scoping ===============================================================================
 //
-// `route.exe`'s own help confirms DELETE's gateway operand is optional but
-// accepted; when supplied it scopes which entry is deleted — unlike macOS,
-// where the gateway is never read. An unscoped delete can take
+// `route.exe` takes DELETE's gateway operand or goes without; when supplied it
+// scopes which entry is deleted (a wrong gateway deletes nothing) — unlike
+// macOS, where the gateway is never read. An unscoped delete can take
 // out a co-resident VPN's route to
 // the same destination.
 
@@ -3230,7 +3592,7 @@ mod windows_bypass_teardown_scoping {
 
     #[skuld::test]
     fn bypass_delete_is_scoped_by_the_install_time_gateway() {
-        let (_, bypass) = guard_deletes(session_state(planned_routes(ipv4_server())));
+        let (_, bypass) = guard_deletes(session_state(planned_routes(ipv4_server(), &ipv4_gw())));
         let (_, args) = bypass
             .iter()
             .find(|(_, args)| args.iter().any(|a| a == "1.2.3.4"))
@@ -3251,7 +3613,7 @@ mod windows_bypass_teardown_scoping {
         let (_, bypass) = guard_deletes(RouteState {
             original_gateway: None,
             route_form: state::RouteForm::OnLink,
-            ..session_state(planned_routes(ipv4_server()))
+            ..session_state(planned_routes(ipv4_server(), &ipv4_gw()))
         });
         let [(tool, args)] = bypass.as_slice() else {
             panic!("exactly one bypass delete must be issued, got {bypass:?}");
@@ -3281,7 +3643,7 @@ mod windows_bypass_teardown_scoping {
     fn bypass_delete_falls_back_to_unscoped_when_gateway_is_unknown() {
         let (_, bypass) = guard_deletes(RouteState {
             original_gateway: None,
-            ..session_state(planned_routes(ipv4_server()))
+            ..session_state(planned_routes(ipv4_server(), &ipv4_gw()))
         });
         let (_, args) = bypass
             .iter()
@@ -3335,7 +3697,7 @@ fn install_sweep_carries_forward_a_still_unconfirmed_leftover_instead_of_losing_
 
     // The sweep's delete fails the same way it did before — never confirmed
     // gone — the exact scenario the sweep exists for.
-    sweep_leftover_before_install(&state::file(tmp.path()), None, &mut persisted, |_, _argv, _phase| {
+    sweep_leftover_before_install(&state::file(tmp.path()), None, &mut persisted, |_, _phase| {
         Err(CommandFailure::Exit(1))
     })
     .unwrap();
@@ -3394,13 +3756,7 @@ fn install_sweep_drops_a_fully_confirmed_leftover() {
         stale: Vec::new(),
     };
 
-    sweep_leftover_before_install(
-        &state::file(tmp.path()),
-        None,
-        &mut persisted,
-        |_, _argv, _phase| Ok(()),
-    )
-    .unwrap();
+    sweep_leftover_before_install(&state::file(tmp.path()), None, &mut persisted, |_, _phase| Ok(())).unwrap();
 
     assert!(
         persisted.stale.is_empty(),
@@ -3450,15 +3806,20 @@ fn install_sweep_also_retries_debt_carried_by_an_earlier_sweep() {
     };
 
     let attempted: RefCell<Vec<String>> = RefCell::new(Vec::new());
-    sweep_leftover_before_install(&state::file(tmp.path()), None, &mut persisted, |_, argv, _phase| {
-        if argv.iter().any(|a| a == "9.9.9.9") {
-            attempted.borrow_mut().push("9.9.9.9".into());
-        }
-        if argv.iter().any(|a| a == "5.5.5.5") {
-            attempted.borrow_mut().push("5.5.5.5".into());
-        }
-        Err(CommandFailure::Exit(1)) // nothing confirms gone — both groups must still be attempted
-    })
+    sweep_leftover_before_install(
+        &state::file(tmp.path()),
+        None,
+        &mut persisted,
+        |RouteCommand { args: argv, .. }, _phase| {
+            if argv.iter().any(|a| a == "9.9.9.9") {
+                attempted.borrow_mut().push("9.9.9.9".into());
+            }
+            if argv.iter().any(|a| a == "5.5.5.5") {
+                attempted.borrow_mut().push("5.5.5.5".into());
+            }
+            Err(CommandFailure::Exit(1)) // nothing confirms gone — both groups must still be attempted
+        },
+    )
     .unwrap();
 
     // Both the immediately-prior session's own record AND the older debt it
@@ -3587,7 +3948,7 @@ fn install_sweep_merges_a_new_leftover_into_an_existing_stale_group_of_the_same_
     };
 
     // Never confirms gone — both records must fold into ONE retried entry.
-    sweep_leftover_before_install(&state::file(tmp.path()), None, &mut persisted, |_, _argv, _phase| {
+    sweep_leftover_before_install(&state::file(tmp.path()), None, &mut persisted, |_, _phase| {
         Err(CommandFailure::Exit(1))
     })
     .unwrap();
@@ -3775,20 +4136,26 @@ fn recovery_never_issues_the_same_macos_split_delete_twice_across_different_tun_
     );
 }
 
-/// macOS's bypass delete argv is `route -n delete -host <server_ip>` alone
-/// (see `platform_bypass_teardown_command`'s doc) — it embeds no `tun_name`,
-/// `interface_name`, or gateway. Two crashed sessions to the SAME server
-/// differ only in `tun_name` (kernel-assigned per open, so every pair of
-/// crashed macOS sessions to one server looks exactly like this), yet
-/// `state::coalesce` does not merge them — `tun_name` is part of a group's
+/// The bypass delete of an IPv4 server behind a gateway names neither the TUN
+/// nor the interface on either platform (see `platform_bypass_teardown_command`'s
+/// doc). Two crashed sessions to the SAME server
+/// differ in `tun_name` (kernel-assigned per open, so every pair of
+/// crashed macOS sessions to one server looks like this) or in the
+/// interface's name (renamed in between), yet
+/// `state::coalesce` does not merge them — both are part of a group's
 /// identity. Without dedup, recovery would re-issue the bypass delete once
 /// per group: the second occurrence removes whatever a third party claimed
 /// after the first delete freed the host route. The one
 /// confirmed delete must also narrow BOTH
 /// groups — its argv is shared, so its outcome applies to both.
-#[cfg(target_os = "macos")]
 #[skuld::test]
 fn recover_groups_issues_one_bypass_delete_for_two_unmerged_groups() {
+    for older_interface in ["en0", "en1"] {
+        one_bypass_delete_clears_the_group_on(older_interface);
+    }
+}
+
+fn one_bypass_delete_clears_the_group_on(older_interface: &str) {
     let tmp = tempfile::tempdir().unwrap();
     save_record(
         tmp.path(),
@@ -3802,7 +4169,7 @@ fn recover_groups_issues_one_bypass_delete_for_two_unmerged_groups() {
             stale: vec![state::StaleRecord {
                 tun_name: "utun9".into(),
                 server_ip: ipv4_server(),
-                interface_name: "en0".into(),
+                interface_name: older_interface.into(),
                 original_gateway: Some(ipv4_gateway()),
                 route_form: state::RouteForm::Via,
                 installed: vec![RouteId::ServerBypass],
@@ -3832,7 +4199,7 @@ fn recover_groups_issues_one_bypass_delete_for_two_unmerged_groups() {
     assert_eq!(
         bypass_deletes.len(),
         1,
-        "two groups differing only in tun_name must dedupe to one bypass delete, not one per \
+        "two groups whose deletes are the same command must dedupe to one, not one per \
          group: {log:?}"
     );
 
@@ -3872,20 +4239,21 @@ fn rollback_never_erases_extra_unconfirmed_mid_loop() {
     save_record(tmp.path(), &persisted, None).unwrap();
 
     let checked_mid_loop = std::cell::Cell::new(false);
-    let runner = |_, argv: &[String], _phase: BestEffortPhase| -> Result<(), CommandFailure> {
-        assert!(
-            !names_the_server(argv),
-            "an id of unknown fate is never deleted: {argv:?}"
-        );
-        let on_disk = load_record(tmp.path()).expect("record must exist mid-rollback");
-        assert!(
-            on_disk.installed.contains(&RouteId::ServerBypass),
-            "extra_unconfirmed must never be absent from the on-disk record mid-rollback: {:?}",
-            on_disk.installed
-        );
-        checked_mid_loop.set(true);
-        Ok(())
-    };
+    let runner =
+        |RouteCommand { args: argv, .. }: &RouteCommand, _phase: BestEffortPhase| -> Result<(), CommandFailure> {
+            assert!(
+                !names_the_server(argv),
+                "an id of unknown fate is never deleted: {argv:?}"
+            );
+            let on_disk = load_record(tmp.path()).expect("record must exist mid-rollback");
+            assert!(
+                on_disk.installed.contains(&RouteId::ServerBypass),
+                "extra_unconfirmed must never be absent from the on-disk record mid-rollback: {:?}",
+                on_disk.installed
+            );
+            checked_mid_loop.set(true);
+            Ok(())
+        };
 
     routing.rollback_and_record(&confirmed, persisted, extra_unconfirmed, runner);
 
@@ -3896,8 +4264,8 @@ fn rollback_never_erases_extra_unconfirmed_mid_loop() {
 //
 // A `/32` host route is the longest prefix that exists, so `best_route(server)`
 // matches Hole's OWN bypass ahead of every other route once one is installed.
-// Teardown is `BestEffortPhase` (see `run_teardown_command`), so a `route
-// delete` that exits non-zero leaves a prior run's bypass in the table; the
+// Teardown is `BestEffortPhase` (see `run_teardown_command`), so a
+// delete that fails leaves a prior run's bypass in the table; the
 // next start's `default_gateway(server_ip)` would then read back its own
 // stale route and report the PREVIOUS run's interface and gateway instead of
 // querying anything real. `clear_stale_server_bypass` is the guard: run
@@ -3926,10 +4294,15 @@ fn a_stale_server_bypass_is_not_what_the_lookup_returns() {
     save_record(tmp.path(), &leftover, None).unwrap();
 
     let calls = std::cell::RefCell::new(Vec::new());
-    clear_stale_server_bypass(&state::file(tmp.path()), None, ipv4_server(), |_, argv, _phase| {
-        calls.borrow_mut().push(argv.to_vec());
-        Ok(())
-    });
+    clear_stale_server_bypass(
+        &state::file(tmp.path()),
+        None,
+        ipv4_server(),
+        |RouteCommand { args: argv, .. }, _phase| {
+            calls.borrow_mut().push(argv.to_vec());
+            Ok(())
+        },
+    );
 
     assert_eq!(
         calls.borrow().len(),
@@ -3943,6 +4316,54 @@ fn a_stale_server_bypass_is_not_what_the_lookup_returns() {
         "a confirmed-deleted stale bypass must not still be reported installed: {:?}",
         on_disk.installed
     );
+}
+
+/// The sweep of the next install tries the delete again, so a route read while the leftover stays recorded may be the
+/// leftover itself, about to go. Only then is a standing route not relied on.
+#[skuld::test]
+fn a_leftover_bypass_that_is_not_confirmed_gone_is_not_relied_on() {
+    let elsewhere: IpAddr = "9.9.9.9".parse().unwrap();
+    // (the leftover's server, whether it is carried forward, its delete, whether the server needs a bypass)
+    let cases = [
+        (ipv4_server(), false, true, false),
+        (ipv4_server(), false, false, true),
+        (ipv4_server(), true, true, false),
+        (ipv4_server(), true, false, true),
+        (elsewhere, false, false, false),
+        (elsewhere, true, false, false),
+    ];
+    for (server_ip, carried_forward, deletes, needs_bypass) in cases {
+        let what = format!("{server_ip}, carried forward: {carried_forward}, deleted: {deletes}");
+        let tmp = tempfile::tempdir().unwrap();
+        let mut record = RouteState {
+            server_ip,
+            ..session_state(vec![RouteId::ServerBypass])
+        };
+        if carried_forward {
+            record.stale.push(state::StaleRecord {
+                tun_name: record.tun_name.clone(),
+                server_ip,
+                interface_name: record.interface_name.clone(),
+                original_gateway: record.original_gateway,
+                route_form: record.route_form,
+                installed: std::mem::take(&mut record.installed),
+            });
+        }
+        save_record(tmp.path(), &record, None).unwrap();
+        let read = ServerRoute::Stands(on_link());
+
+        let leftover =
+            clear_stale_server_bypass(&state::file(tmp.path()), None, ipv4_server(), |_: &RouteCommand, _| {
+                if deletes {
+                    Ok(())
+                } else {
+                    Err(CommandFailure::Exit(1))
+                }
+            });
+
+        let expected = if needs_bypass { on_link_gw() } else { read.clone() };
+        assert_eq!(unless_leftover(read, leftover), expected, "{what}");
+    }
 }
 
 /// A leftover bypass to a DIFFERENT server cannot poison a query for
@@ -3965,10 +4386,15 @@ fn a_stale_bypass_to_a_different_server_is_left_alone() {
 
     let calls = std::cell::RefCell::new(Vec::new());
     // Query for a DIFFERENT destination than the leftover's own server_ip.
-    clear_stale_server_bypass(&state::file(tmp.path()), None, ipv4_server(), |_, argv, _phase| {
-        calls.borrow_mut().push(argv.to_vec());
-        Ok(())
-    });
+    clear_stale_server_bypass(
+        &state::file(tmp.path()),
+        None,
+        ipv4_server(),
+        |RouteCommand { args: argv, .. }, _phase| {
+            calls.borrow_mut().push(argv.to_vec());
+            Ok(())
+        },
+    );
 
     assert!(
         calls.borrow().is_empty(),
@@ -4002,7 +4428,7 @@ fn a_stale_server_bypass_inside_the_carried_forward_group_is_also_cleared() {
     };
     save_record(tmp.path(), &leftover, None).unwrap();
 
-    clear_stale_server_bypass(&state::file(tmp.path()), None, ipv4_server(), |_, _argv, _phase| Ok(()));
+    clear_stale_server_bypass(&state::file(tmp.path()), None, ipv4_server(), |_, _phase| Ok(()));
 
     let on_disk = load_record(tmp.path()).unwrap();
     assert!(
@@ -4014,13 +4440,20 @@ fn a_stale_server_bypass_inside_the_carried_forward_group_is_also_cleared() {
 
 /// A tool whose path cannot be resolved (Windows: `GetSystemDirectoryW`
 /// failed) reaches the caller as `CommandFailure::Spawn` in every phase, the
-/// failure a missing binary would give.
+/// failure a missing binary would give. A command that never ran changed no
+/// route, so nothing is asked about one.
 #[skuld::test]
 fn an_unresolvable_tool_is_a_spawn_failure_in_every_phase() {
     let unresolvable = || Err(std::io::Error::other("no system directory"));
-    let fatal = run_built(unresolvable(), "route add".into(), FatalPhase::Setup);
+    let nothing_to_judge = |output: &std::process::Output| panic!("nothing ran: {output:?}");
+    let fatal = run_built(unresolvable(), "route add".into(), FatalPhase::Setup, nothing_to_judge);
     assert!(matches!(fatal, Err(CommandFailure::Spawn(_))), "{fatal:?}");
-    let best_effort = run_built(unresolvable(), "route delete".into(), BestEffortPhase::Teardown);
+    let best_effort = run_built(
+        unresolvable(),
+        "route delete".into(),
+        BestEffortPhase::Teardown,
+        nothing_to_judge,
+    );
     assert!(matches!(best_effort, Err(CommandFailure::Spawn(_))), "{best_effort:?}");
 }
 
@@ -4031,7 +4464,7 @@ fn an_unresolvable_tool_is_a_spawn_failure_in_every_phase() {
 /// diagnostic cause `Display` omits is still reachable through `source()`.
 #[skuld::test]
 fn a_gateway_lookup_failure_keeps_its_cause_in_the_source_chain() {
-    let lookup = Err(GatewayError::RouteQueryFailed {
+    let lookup: Result<GatewayInfo, _> = Err(GatewayError::RouteQueryFailed {
         code: 0,
         source: std::io::Error::other("the OS routing answer"),
     });

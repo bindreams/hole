@@ -84,10 +84,22 @@ mod windows;
 #[cfg(windows)]
 use windows as platform;
 
+#[cfg(unix)]
+pub use platform::access_list;
 pub use platform::Caller;
 #[cfg(windows)]
 pub use platform::{is_deleted, nt_status};
 pub use read_dir::ReadDir;
+
+/// The file at `path` as the system resolves it, every link followed, open to read. Anything but a regular file on a
+/// disk is refused ([`Refusal::NotRegular`], or the system's own error), and a FIFO is not waited for.
+///
+/// For a path that is an unprivileged caller's choice and carries no trust: only what was opened is checked, and the
+/// reader verifies its content (a signature, an identity). A file whose place matters is opened through [`Dir`] or
+/// [`ReadDir`].
+pub fn open_regular(path: &Path) -> io::Result<File> {
+    platform::open_regular(path)
+}
 
 /// Why a path was not opened as a directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,9 +114,12 @@ pub enum Refusal {
     ForeignOwner { uid: u32 },
     /// A file that is read or whose owner is asked for where it is not a regular file (a link, a FIFO, a device).
     NotRegular,
-    /// A file that is read where the folder's owner cannot vouch for it: another user's, or a second name of a file
-    /// the system owns (a hard link a user planted). Also a file whose owner is asked for that has a second name.
+    /// A file that is read and belongs to another account: neither the reader's, nor the folder's owner's, nor the
+    /// system's.
     ForeignFile,
+    /// A file of the system's that is read and has more than one name (a hard link a user planted). Also any file whose
+    /// owner is asked for that has.
+    SecondName,
 }
 
 impl Refusal {
@@ -126,7 +141,8 @@ impl fmt::Display for Refusal {
             #[cfg(unix)]
             Refusal::ForeignOwner { uid } => write!(f, "the directory is owned by uid {uid}"),
             Refusal::NotRegular => f.write_str("the file is not a regular file"),
-            Refusal::ForeignFile => f.write_str("the file is not one the folder's owner can vouch for"),
+            Refusal::ForeignFile => f.write_str("the file belongs to another account"),
+            Refusal::SecondName => f.write_str("the file has a second name, which has to be removed"),
         }
     }
 }
@@ -245,7 +261,7 @@ pub enum EntryKind {
 }
 
 /// Which file a name or an open handle denotes: equal when both are the same file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FileId(platform::FileId);
 
 impl FileId {
@@ -266,13 +282,33 @@ impl Dir {
     /// With `create`, a missing component is created relative to its parent's handle (unix: mode
     /// `0o777` before the umask, as `create_dir_all`). `owner`: see the module doc.
     pub fn open(path: &Path, create: bool, owner: Option<(u32, u32)>) -> io::Result<Dir> {
-        Self::open_as(path, create, owner, platform::caller())
+        Self::open_as(path, create, owner, platform::caller()?)
     }
 
     /// [`Self::open`] as `caller`; the seam lets a test claim to be another user.
     #[doc(hidden)]
     pub fn open_as(path: &Path, create: bool, owner: Option<(u32, u32)>, caller: Caller) -> io::Result<Dir> {
         platform::open_dir(path, create, owner, caller).map(|file| Dir { file })
+    }
+
+    /// Makes the directory `name` here, with `mode` before the umask, and opens it. `AlreadyExists` if the name is
+    /// taken, by anything, a link included, and if something removed or replaced the new directory before it was opened:
+    /// the name may be free again. Nothing found at the name is followed or changed. After any other error the new
+    /// directory may be there.
+    ///
+    /// Only this process's account and root may be able to change this directory: another directory of the same owner,
+    /// moved to the name before the open, is taken for the new one.
+    #[cfg(unix)]
+    pub fn create_dir(&self, name: &OsStr, mode: u32) -> io::Result<Dir> {
+        single_component(name)?;
+        platform::create_dir(&self.file, name, mode).map(|file| Dir { file })
+    }
+
+    /// The same directory through a second handle, whatever its path names by now.
+    pub fn try_clone(&self) -> io::Result<Dir> {
+        Ok(Dir {
+            file: self.file.try_clone()?,
+        })
     }
 
     /// The directory's own handle, for an operation on the directory itself (an ACL on Windows).
@@ -289,12 +325,21 @@ impl Dir {
     /// The file `name` denotes right now, or `None`. A symlink is itself, not what it points at.
     pub fn id_of(&self, name: &OsStr) -> io::Result<Option<FileId>> {
         single_component(name)?;
-        platform::id_of(&self.file, name).map(|id| id.map(FileId))
+        Ok(platform::id_and_links_of(&self.file, name)?.map(|(id, _)| FileId(id)))
+    }
+
+    /// Whether `name` and `other` are two names of one file.
+    pub fn are_one_file(&self, name: &OsStr, other: &OsStr) -> io::Result<bool> {
+        single_component(name)?;
+        single_component(other)?;
+        let name = platform::id_and_links_of(&self.file, name)?;
+        let other = platform::id_and_links_of(&self.file, other)?;
+        Ok(is_one_file(name, other))
     }
 
     /// The `(uid, gid)` that owns the file `name` right now, or `None` if there is nothing there. Only a regular file
     /// with no other name has an owner worth keeping: a link is [`Refusal::NotRegular`] and a second name (a hard link
-    /// a user planted) is [`Refusal::ForeignFile`]. Windows has no such pair and answers `None`.
+    /// a user planted) is [`Refusal::SecondName`]. Windows has no such pair and answers `None`.
     pub fn owner_of(&self, name: &OsStr) -> io::Result<Option<(u32, u32)>> {
         single_component(name)?;
         platform::ids_of(&self.file, name)
@@ -438,9 +483,15 @@ impl Dir {
     }
 
     /// Removes `name` and, if it is a directory, everything below it, each level through its parent's handle. No link
-    /// is followed, at the name or below: a link is removed as itself. `NotFound` if there is none. One entry that
-    /// cannot go does not stop the others; the first failure is returned. Unix only: the one caller is the macOS
-    /// plugin-folder repair and uninstall.
+    /// is followed, at the name or below: a link is removed as itself. A name that is not there, at any depth, is no
+    /// failure. One entry that cannot go does not stop the others; the first failure is returned.
+    ///
+    /// This directory must be one that only root and this process's account can change. Every directory of the tree is
+    /// made one before it is listed (this account's, mode 0700, no access list), whoever could change it until then,
+    /// and one that cannot be is a failure. Each is listed once, so one that another process of the same account adds
+    /// to after that is not empty in the end, and is a failure too.
+    ///
+    /// Unix only: the one caller is the macOS plugin-folder repair and uninstall.
     #[cfg(unix)]
     pub fn remove_tree(&self, name: &OsStr) -> io::Result<()> {
         single_component(name)?;
@@ -454,12 +505,27 @@ impl Dir {
         platform::open_dir_with(path, create, platform::ACL_RIGHTS).map(|file| Dir { file })
     }
 
+    /// [`Self::try_clone`] with the right [`Self::open_for_acl`] asks for. Opened from this handle, so no path is
+    /// resolved again.
+    #[cfg(windows)]
+    pub fn reopen_for_acl(&self) -> io::Result<Dir> {
+        platform::reopen_for_acl(&self.file).map(|file| Dir { file })
+    }
+
     /// Hands the directory itself to `owner` and, if given, sets its mode (unix; `0o700` for a state
     /// directory). A failed `fchown` is logged and not returned: an unprivileged run cannot give a
     /// file away and is no worse off for it. Windows has no unix ids or mode: set the ACL on
     /// [`Self::file`].
     pub fn secure(&self, owner: Option<(u32, u32)>, mode: Option<u32>) -> io::Result<()> {
         platform::secure_dir(&self.file, owner, mode)
+    }
+
+    /// Takes the directory's access list off (macOS; no other unix has one). Fails if one that is there cannot be taken
+    /// off. What is in the directory keeps the entries it inherited. The directory's owner can write a new list, so
+    /// [`Self::secure`] goes first.
+    #[cfg(unix)]
+    pub fn clear_access_list(&self) -> io::Result<()> {
+        platform::access_list::clear(&self.file)
     }
 
     /// Writes `bytes` to `name` as a whole or not at all: a same-directory temp file is written,
@@ -490,17 +556,30 @@ impl Dir {
         self.stage(name, bytes, owner, protect)?.publish_with(after_rename)
     }
 
+    /// Removes every temp file a [`Self::stage`] of `name` left in the directory ([`is_temp_of`]), each as itself.
+    /// One that cannot go does not stop the others; the first failure is returned.
+    pub fn remove_temps_of(&self, name: &OsStr) -> io::Result<()> {
+        single_component(name)?;
+        let mut first_failure = None;
+        for found in self.reader()?.names()? {
+            if !is_temp_of(&found, name) {
+                continue;
+            }
+            match platform::unlink(&self.file, &found) {
+                Err(err) if err.kind() != io::ErrorKind::NotFound => {
+                    first_failure.get_or_insert(err);
+                }
+                _ => {}
+            }
+        }
+        first_failure.map_or(Ok(()), Err)
+    }
+
     /// A new file named after `name` that nobody else holds, and its name.
     fn create_temp(&self, name: &OsStr) -> io::Result<(OsString, File)> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         loop {
-            let mut temp_name = OsString::from(".");
-            temp_name.push(name);
-            temp_name.push(format!(
-                ".{}.{}.tmp",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
+            let temp_name = temp_name_of(name, std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
             match platform::create_temp(&self.file, &temp_name) {
                 Ok(file) => return Ok((temp_name, file)),
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -508,6 +587,29 @@ impl Dir {
             }
         }
     }
+}
+
+/// The name of the temp file a [`Dir::stage`] of `name` writes: `.<name>.<pid>.<n>.tmp`.
+fn temp_name_of(name: &OsStr, pid: u32, n: u64) -> OsString {
+    let mut temp_name = OsString::from(".");
+    temp_name.push(name);
+    temp_name.push(format!(".{pid}.{n}.tmp"));
+    temp_name
+}
+
+/// Whether `candidate` is a name [`Dir::stage`] gives the temp file of `name`, one a write cut short leaves behind.
+pub fn is_temp_of(candidate: &OsStr, name: &OsStr) -> bool {
+    let Some(rest) = candidate.as_encoded_bytes().strip_prefix(b".") else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix(name.as_encoded_bytes()) else {
+        return false;
+    };
+    let Some(numbers) = rest.strip_prefix(b".").and_then(|r| r.strip_suffix(b".tmp")) else {
+        return false;
+    };
+    let is_number = |part: &[u8]| !part.is_empty() && part.iter().all(u8::is_ascii_digit);
+    matches!(numbers.split(|&b| b == b'.').collect::<Vec<_>>()[..], [pid, n] if is_number(pid) && is_number(n))
 }
 
 /// A complete temp file in a [`Dir`] that does not yet have its final name; see [`Dir::stage`].
@@ -597,15 +699,21 @@ fn read_whole(dir: &File, name: &OsStr) -> io::Result<Vec<u8>> {
     platform::read_to_end(platform::open_file(dir, name, OpenFile::Read)?)
 }
 
-/// [`read_whole`] for a file the folder's owner must vouch for ([`trail::may_read`]): refused with
-/// [`Refusal::ForeignFile`] before a byte is read.
+/// [`read_whole`] for a file this process may read by [`trail::may_read`]: any other is refused before a byte is read.
 fn read_whole_vouched(dir: &File, name: &OsStr) -> io::Result<Vec<u8>> {
     single_component(name)?;
     let file = platform::open_file(dir, name, OpenFile::Read)?;
-    if !platform::is_vouched_for(dir, &file)? {
-        return Err(Refusal::ForeignFile.into_io_error());
-    }
+    platform::vouch_for(dir, &file, &platform::caller()?)?;
     platform::read_to_end(file)
+}
+
+/// Whether two names are names of one file, given the id and the number of names of what each denotes. Equal ids alone
+/// do not say so: they are 64 bits, which on ReFS do not tell every two files apart.
+fn is_one_file(name: Option<(platform::FileId, u64)>, other: Option<(platform::FileId, u64)>) -> bool {
+    match (name, other) {
+        (Some((name, _)), Some((other, links))) => name == other && links >= 2,
+        _ => false,
+    }
 }
 
 /// `name` must be one ordinary file name: no separator, and not empty, `.` or `..`.

@@ -1,10 +1,20 @@
-//! A DoH querier that resolves one hostname to one IPv4, so a test drives a
-//! real bootstrap leg with no OS resolver or network.
+//! DoH queriers, so a test drives a real bootstrap leg with no OS resolver or
+//! network.
 
 use std::net::IpAddr;
 
 use crate::dns::bootstrap::DohQuerier;
 use crate::dns::forwarder::UpstreamCause;
+
+/// Fails every query at once, so a resolve fails with no network.
+pub(crate) struct UnreachableQuerier;
+
+#[async_trait::async_trait]
+impl DohQuerier for UnreachableQuerier {
+    async fn query(&self, _server: IpAddr, _wire: &[u8]) -> Result<Vec<u8>, UpstreamCause> {
+        Err(UpstreamCause::Unreachable)
+    }
+}
 
 /// Resolves exactly `host` to `ip`: proves a start resolves via DoH (not the
 /// OS) and hands the result downstream.

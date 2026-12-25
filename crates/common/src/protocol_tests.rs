@@ -152,7 +152,9 @@ fn bridge_response_status_json_roundtrip() {
         ipv6_bypass_available: false,
         lockdown_enabled: false,
         cover_presence: CoverPresence::Absent,
+        release_unconfirmed: false,
         blocked_until_connected: true,
+        settings_revision: Revision::absent(),
     };
     let json = serde_json::to_vec(&resp).unwrap();
     let decoded: BridgeResponse = serde_json::from_slice(&json).unwrap();
@@ -177,6 +179,7 @@ fn start_error_round_trips() {
         (StartError::Cancelled, r#"{"kind":"cancelled"}"#),
         (StartError::AlreadyRunning, r#"{"kind":"already_running"}"#),
         (StartError::NetworkBlocked, r#"{"kind":"network_blocked"}"#),
+        (StartError::Exiting, r#"{"kind":"exiting"}"#),
     ] {
         assert_eq!(serde_json::to_string(&e).unwrap(), json);
         assert_eq!(serde_json::from_str::<StartError>(json).unwrap(), e);
@@ -199,6 +202,58 @@ fn bridge_response_start_failed_round_trips() {
         serde_json::from_slice::<BridgeResponse>(&serde_json::to_vec(&resp).unwrap()).unwrap(),
         resp
     );
+}
+
+#[skuld::test]
+fn a_stop_error_has_one_wire_form() {
+    let left = vec![
+        Leftover::Target,
+        Leftover::Routes,
+        Leftover::RoutesUnknown,
+        Leftover::Cover,
+        Leftover::CoverUnknown,
+    ];
+    let cases = [
+        (
+            StopError::Incomplete { left },
+            r#"{"kind":"incomplete","left":["target","routes","routes_unknown","cover","cover_unknown"]}"#,
+        ),
+        (
+            StopError::Failed { message: "boom".into() },
+            r#"{"kind":"failed","message":"boom"}"#,
+        ),
+    ];
+    for (error, json) in cases {
+        assert_eq!(serde_json::to_string(&error).unwrap(), json);
+        assert_eq!(serde_json::from_str::<StopError>(json).unwrap(), error);
+    }
+}
+
+// Attach and refusal wire form ========================================================================================
+
+#[skuld::test]
+fn a_refusal_names_its_reason_and_the_process() {
+    let bridge = cosca::identity::ProcessId::current().to_record().unwrap();
+    let process = serde_json::to_value(&bridge).unwrap();
+    for (reason, name) in [(Refusal::Exiting, "exiting"), (Refusal::Updating, "updating")] {
+        let refused = Refused {
+            reason,
+            bridge: bridge.clone(),
+        };
+        let json = serde_json::json!({ "reason": name, "bridge": process });
+        assert_eq!(serde_json::to_value(&refused).unwrap(), json);
+        assert_eq!(serde_json::from_value::<Refused>(json).unwrap(), refused);
+    }
+}
+
+#[skuld::test]
+fn a_hello_is_one_line_that_names_the_process() {
+    let hello = Hello {
+        bridge: cosca::identity::ProcessId::current().to_record().unwrap(),
+    };
+    let line = serde_json::to_string(&hello).unwrap();
+    assert!(!line.contains('\n'), "{line}");
+    assert_eq!(serde_json::from_str::<Hello>(&line).unwrap(), hello);
 }
 
 /// Ensure old clients that still send `plugin_path` in JSON don't break deserialization.
@@ -233,7 +288,9 @@ fn status_response_json_roundtrip() {
         ipv6_bypass_available: true,
         lockdown_enabled: false,
         cover_presence: CoverPresence::Absent,
+        release_unconfirmed: true,
         blocked_until_connected: false,
+        settings_revision: Revision::absent(),
     };
     let json = serde_json::to_string(&resp).unwrap();
     let decoded: StatusResponse = serde_json::from_str(&json).unwrap();
@@ -251,7 +308,9 @@ fn status_response_without_error() {
         ipv6_bypass_available: true,
         lockdown_enabled: false,
         cover_presence: CoverPresence::Absent,
+        release_unconfirmed: false,
         blocked_until_connected: false,
+        settings_revision: Revision::absent(),
     };
     let json = serde_json::to_string(&resp).unwrap();
     assert!(!json.contains("error"), "None error should be skipped in serialization");
@@ -278,7 +337,7 @@ fn empty_response_serializes_to_empty_object() {
 
 #[skuld::test]
 fn status_response_explicit_null_error() {
-    let json = r#"{"running": false, "uptime_secs": 0, "error": null, "cover_presence": "absent"}"#;
+    let json = r#"{"running": false, "uptime_secs": 0, "error": null, "cover_presence": "absent", "settings_revision": "absent"}"#;
     let decoded: StatusResponse = serde_json::from_str(json).unwrap();
     assert_eq!(decoded.error, None);
     // Default values should be applied for missing fields
@@ -309,15 +368,15 @@ fn route_unblock_matches_the_spec_path() {
 }
 
 #[skuld::test]
-fn status_response_lockdown_enabled_defaults_false_for_old_clients() {
+fn status_response_block_flags_default_false_when_a_bridge_does_not_send_them() {
     use crate::protocol::StatusResponse;
-    // An old client sends a StatusResponse JSON without `lockdown_enabled`;
-    // serde-default must fill it as false (matching udp/ipv6 fields).
-    // `cover_presence` is included because it is required, not defaulted
-    // (see the next test).
-    let json = r#"{"running":true,"uptime_secs":0,"cover_presence":"absent"}"#;
+    // An old bridge sends a StatusResponse JSON without these fields; serde-default fills them as false.
+    // `cover_presence` and `settings_revision` are included because they are
+    // required, not defaulted (see the next test).
+    let json = r#"{"running":true,"uptime_secs":0,"cover_presence":"absent","settings_revision":"absent"}"#;
     let s: StatusResponse = serde_json::from_str(json).unwrap();
     assert!(!s.lockdown_enabled);
+    assert!(!s.release_unconfirmed);
 }
 
 #[skuld::test]
@@ -330,7 +389,7 @@ fn status_response_without_cover_presence_fails_to_decode() {
     // decode is never missing the field for a legitimate reason, and a
     // silent default here would hide a genuine protocol mismatch instead of
     // surfacing it.
-    let json = r#"{"running":true,"uptime_secs":0}"#;
+    let json = r#"{"running":true,"uptime_secs":0,"settings_revision":"absent"}"#;
     assert!(serde_json::from_str::<StatusResponse>(json).is_err());
 }
 
@@ -682,7 +741,7 @@ fn proxy_config_json_round_trips_the_exact_address() {
 }
 
 /// One level further up than `ProxyConfig`'s. `BridgeRequest` derives
-/// `Serialize` and reaches a `ServerEntry` through three of its variants, so
+/// `Serialize` and reaches a `ServerEntry` through four of its variants, so
 /// without its own `Dump` impl `dump!(&request)` renders the serde tree and
 /// both transparent newtypes come out as their inner strings.
 #[skuld::test]
@@ -708,6 +767,28 @@ fn bridge_request_dump_omits_the_address_and_password() {
             "dump! must not carry the server address: {rendered}"
         );
         assert!(!rendered.contains(SECRET_PW), "nor the password: {rendered}");
+    }
+}
+
+#[skuld::test]
+fn the_dump_of_a_settings_change_or_answer_carries_no_secret() {
+    let entry = secret_config().server;
+    let (address, password) = (entry.server.expose().to_string(), entry.password.expose().to_string());
+    let settings = crate::settings::SystemSettings {
+        servers: vec![entry.clone()],
+        ..Default::default()
+    };
+    let view = SettingsView::of(&Revision::absent(), &settings);
+
+    let request = dump::dump!(&BridgeRequest::ChangeSettings(SettingsChange::AddServers(vec![
+        entry.clone()
+    ])))
+    .to_string();
+    let answer = dump::dump!(&BridgeResponse::Settings(view)).to_string();
+
+    for dumped in [&request, &answer] {
+        assert!(!dumped.contains(&address) && !dumped.contains(&password), "{dumped}");
+        assert!(dumped.contains(&entry.id), "the rest is still there: {dumped}");
     }
 }
 

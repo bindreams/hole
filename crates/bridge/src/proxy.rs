@@ -34,8 +34,8 @@ pub mod plugin_source;
 pub mod shadowsocks;
 
 pub use config::{
-    build_ss_config, validate_proxy_config, KeyMaterialFault, ProxyError, TUN_GATEWAY, TUN_GATEWAY6, TUN_SUBNET,
-    TUN_SUBNET6,
+    build_ss_config, validate_proxy_config, HandoffKey, KeyMaterialFault, ProxyError, TUN_GATEWAY, TUN_GATEWAY6,
+    TUN_SUBNET, TUN_SUBNET6,
 };
 pub use plugin_source::{BridgeExe, BundledPlugin, PluginResolveError, PluginSource};
 pub use shadowsocks::{ShadowsocksProxy, ShadowsocksRunning};

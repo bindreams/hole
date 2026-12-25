@@ -12,8 +12,15 @@ pub mod error;
 #[cfg(target_os = "windows")]
 #[path = "gateway/windows.rs"]
 mod platform;
+mod upstream;
 
 pub use error::GatewayError;
+#[cfg(target_os = "macos")]
+use upstream::platform;
+/// The rows of the forwarding table, for the question whether a route is still there.
+#[cfg(target_os = "windows")]
+pub(crate) use upstream::platform::{forward_rows, ForwardRow};
+pub use upstream::{enters_tun, upstream, Upstream};
 
 /// The raw upstream-route lookup. Public so the privileged integration test can
 /// drive it against a real wintun adapter, which is the only proof that this
@@ -30,10 +37,8 @@ use tracing::{debug, warn};
 
 use crate::net::{bind_to_interface_v4, bind_to_interface_v6};
 
-/// The upstream route's form: a real gateway to bypass through, or on-link
-/// (no gateway — the destination is directly reachable off the interface
-/// itself). `routing.rs`'s IPv4 bypass builder reads this to choose which
-/// route form to emit.
+/// The upstream route's form: a gateway to bypass through, or on-link (no gateway —
+/// the destination is directly reachable off the interface itself).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NextHop {
     /// A real next-hop gateway to route the bypass through.
@@ -43,17 +48,9 @@ pub enum NextHop {
     OnLink,
 }
 
-/// Gateway detection result, bundling the gateway IP with the original
-/// interface name.
+/// One route out of the machine: its form, and the interface it leaves by.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GatewayInfo {
-    /// Default gateway IP address (IPv4 in practice — the default-route lookup
-    /// is issued for the IPv4 unspecified address). Unspecified
-    /// (`0.0.0.0`/`::`) when [`next_hop`](Self::next_hop) is
-    /// [`NextHop::OnLink`] — prefer `next_hop` where the on-link/gateway
-    /// distinction matters, since a bare `IpAddr` cannot tell "the unspecified
-    /// address" from "no gateway" apart.
-    pub gateway_ip: IpAddr,
     /// The route's form — see [`NextHop`].
     pub next_hop: NextHop,
     /// Platform-appropriate interface name for route commands.
@@ -66,6 +63,36 @@ pub struct GatewayInfo {
     pub ipv4_available: bool,
     /// Whether the upstream interface can reach an IPv6 destination.
     pub ipv6_available: bool,
+}
+
+impl GatewayInfo {
+    /// The gateway the route goes through; `None` when it is on-link.
+    pub fn gateway_ip(&self) -> Option<IpAddr> {
+        match self.next_hop {
+            NextHop::Via(gateway) => Some(gateway),
+            NextHop::OnLink => None,
+        }
+    }
+}
+
+/// The route to the server as read before the split routes go in, and whether it outlasts them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerRoute {
+    /// The machine's own route is narrower than the split that covers the server and stays in force: the server needs
+    /// no bypass.
+    Stands(GatewayInfo),
+    /// The splits would take the server into the tunnel: it needs a bypass by this hop.
+    NeedsBypass(GatewayInfo),
+}
+
+impl ServerRoute {
+    /// The way to the server, by the machine's own route or by the bypass.
+    pub fn route(&self) -> &GatewayInfo {
+        match self {
+            Self::Stands(route) => route,
+            Self::NeedsBypass(route) => route,
+        }
+    }
 }
 
 /// One upstream route, as the OS resolved it.
@@ -129,11 +156,13 @@ pub fn get_default_gateway_info() -> Result<GatewayInfo, GatewayError> {
 #[cfg(target_os = "windows")]
 const IPV4_DEFAULT: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
 
-/// Each family's default interface: the interface of `GetBestRoute2`'s route to `0.0.0.0` when [`probe_ipv4`] passes
-/// on it, and of its route to [`IPV6_REACH_TARGET`] when [`probe_ipv6`] passes on it. Read apart from `server_route`,
-/// which names one interface for one destination.
-#[cfg(target_os = "windows")]
-pub fn default_interfaces(_server_route: &GatewayInfo) -> DefaultInterfaces {
+/// macOS's reader answers for a destination, so it is asked for one that every default route covers.
+#[cfg(target_os = "macos")]
+const IPV4_DEFAULT: IpAddr = IpAddr::V4(IPV4_REACH_TARGET);
+
+/// Each family's default interface: the interface of the route to [`IPV4_DEFAULT`] when [`probe_ipv4`] passes on it,
+/// and of the route to [`IPV6_REACH_TARGET`] when [`probe_ipv6`] passes on it.
+pub fn default_interfaces() -> DefaultInterfaces {
     let ipv4 = platform::best_route_interface(IPV4_DEFAULT)
         .and_then(|index| index.ok_or(GatewayError::NoDefaultRoute))
         .map(Some);
@@ -142,7 +171,6 @@ pub fn default_interfaces(_server_route: &GatewayInfo) -> DefaultInterfaces {
 }
 
 /// Each family's default interface as read (`ipv4`, `ipv6`), kept only where that family's probe passes on it.
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn reachable_defaults(
     ipv4: Result<Option<u32>, GatewayError>,
     ipv6: Result<Option<u32>, GatewayError>,
@@ -210,35 +238,21 @@ pub fn get_default_gateway_info() -> Result<GatewayInfo, GatewayError> {
     reject_macos_on_link(info)
 }
 
-/// Each family's default interface: `server_route`'s, for each family whose probe ([`probe_ipv4`], [`probe_ipv6`])
-/// passed on it. `default-net` names one interface for every destination, so `server_route` ([`upstream_route`]) is
-/// already the default; reading it again could name another interface.
-#[cfg(target_os = "macos")]
-pub fn default_interfaces(server_route: &GatewayInfo) -> DefaultInterfaces {
-    DefaultInterfaces {
-        ipv4: Ok(server_route.ipv4_available.then_some(server_route.interface_index)),
-        ipv6: Ok(server_route.ipv6_available.then_some(server_route.interface_index)),
-    }
-}
-
 /// Detect the upstream route to `dest` — the destination-scoped counterpart
 /// of [`get_default_gateway_info`], used where the caller has a specific
 /// server address to route around (`SystemRouting::default_gateway`).
 ///
-/// On Windows this asks `GetBestRoute2` for `dest` specifically. `default-net`
-/// (the macOS backend) has no destination-scoped query — it can only answer
-/// "what is the default route" — so `dest` is unused there and the answer is
-/// always [`get_default_gateway_info`]'s.
-#[cfg(target_os = "windows")]
-pub fn upstream_route(dest: IpAddr) -> Result<GatewayInfo, GatewayError> {
-    classify_probed(platform::best_route(dest)?)
-}
-
-/// Detect the upstream route to `dest` — see the Windows doc above for why
-/// `dest` is unused on macOS.
-#[cfg(target_os = "macos")]
-pub fn upstream_route(_dest: IpAddr) -> Result<GatewayInfo, GatewayError> {
-    get_default_gateway_info()
+/// `dest` is never IPv4-mapped: that traffic takes the route of the IPv4 address.
+pub fn upstream_route(dest: IpAddr) -> Result<ServerRoute, GatewayError> {
+    debug_assert_eq!(dest, dest.to_canonical());
+    let found = upstream::server_route(dest)?;
+    let stands = found.as_ref().is_some_and(|found| found.stands);
+    let route = classify_probed(found.map(|found| found.hop))?;
+    Ok(if stands {
+        ServerRoute::Stands(route)
+    } else {
+        ServerRoute::NeedsBypass(route)
+    })
 }
 
 /// Turn a resolved route into a [`GatewayInfo`], or into the reason Hole cannot
@@ -250,10 +264,8 @@ pub fn upstream_route(_dest: IpAddr) -> Result<GatewayInfo, GatewayError> {
 /// point-to-point physical link" would take an `IfType` allowlist, which is
 /// the heuristic class this codebase does not allow. An unspecified next hop
 /// is a route **form** (on-link), not a refusal — see [`NextHop`]; a caller
-/// that cannot use an on-link route (macOS has no interface-scoped IPv4
-/// bypass — see `reject_macos_on_link`) rejects it itself, after this
-/// classification, rather than this shared function guessing on the caller's
-/// behalf.
+/// that cannot use an on-link route rejects it itself, rather than this shared
+/// function guessing on the caller's behalf.
 pub(crate) fn classify_hop(
     hop: Option<RouteHop>,
     ipv4_available: bool,
@@ -280,7 +292,7 @@ pub(crate) fn classify_hop(
         debug!(
             interface_alias = %hop.interface_alias,
             interface_index = hop.interface_index,
-            "default route is on-link — no next-hop gateway"
+            "the route is on-link — no next-hop gateway"
         );
         NextHop::OnLink
     } else {
@@ -288,7 +300,6 @@ pub(crate) fn classify_hop(
     };
 
     Ok(GatewayInfo {
-        gateway_ip: hop.next_hop,
         next_hop,
         interface_name: hop.interface_alias,
         interface_index: hop.interface_index,
@@ -303,10 +314,8 @@ fn classify_probed(hop: Option<RouteHop>) -> Result<GatewayInfo, GatewayError> {
     classify_hop(hop, index.is_some_and(probe_ipv4), index.is_some_and(probe_ipv6))
 }
 
-/// macOS has no interface-scoped IPv4 bypass form (`routing.rs`'s Windows IPv4
-/// bypass builder does; the macOS one does not), so an on-link default route is
-/// a refusal there even though [`classify_hop`] accepts it. The error is
-/// `NoDefaultRoute`.
+/// [`get_default_gateway_info`] answers a gateway on macOS, so an on-link default route is `NoDefaultRoute` there
+/// even though [`classify_hop`] accepts it. A start does not ask this: it reads [`upstream_route`].
 ///
 /// Pure and platform-independent so it is testable without macOS; the platform
 /// gate is at its one call site, not in this function.

@@ -36,7 +36,9 @@ on Windows).
 1. **Read through the handle too.** A privileged read of a fixed name is `ReadDir::read_vouched` after the same walk
    (`VersionedFile::observe` does this for a state file). `std::fs::read` opens by path without `O_NONBLOCK`: a FIFO the
    user plants at the name would hang the bridge before it serves, a link to `/dev/zero` is read without end, and a link is
-   read as any path the user names. A read by path stays only where the reader is the unprivileged app. Code that only
+   read as any path the user names. A read by path stays where the reader is the unprivileged app, and for the files an
+   update request names, whose path is the caller's to choose and carries no trust: `util::dir::open_regular` opens it as
+   the system resolves it, waits for no FIFO, and refuses anything but a regular file on a disk. Code that only
    reads holds a `ReadDir`, which has no method that writes, renames or removes.
 1. **Remove and move aside through the handle.** A state file is removed by `VersionedFile::update` with
    `Change::Remove` and moved aside by `Change::MoveAside` or `Dir::rename_noreplace`, never by `std::fs::remove_file` or
@@ -46,7 +48,12 @@ on Windows).
    handle. The bridge is the only process that sets them, on its own socket: `hole bridge grant-access` asks the
    running bridge to set them again and never touches the socket itself.
 1. **Set mode and owner through the open file.** `fchown`, `fchmod` and the Windows ACL go to the handle of a temp file,
-   before it is renamed into place (`Dir::write_atomic`, `Dir::stage`).
+   before it is renamed into place (`Dir::write_atomic`, `Dir::stage`). A folder is handed over the same way by
+   `Dir::secure`. On macOS a folder that must be root's alone also has its access list taken off, by a call of its own
+   (`Dir::clear_access_list`); a folder a person may have named, such as a log folder, keeps the list they gave it.
+1. **Close a folder before listing it for removal.** `Dir::remove_tree` makes each directory of the tree its own account's,
+   with mode 0700 and no access list, and only then lists it, once. The folder the tree is in must already be one others
+   cannot change.
 1. **Never touch a path after a rename.** Once the temp file has its final name the writer does nothing to that name, so a
    name swapped for a hard link or symlink afterwards changes nothing.
 
@@ -84,23 +91,92 @@ Administrators-owned, and if a user later puts a link they own above it, the wal
 hands the final folder over in `Dir::secure`; Windows has no counterpart (`secure_dir` there does nothing).
 ```
 
+## System folders Hole writes in (macOS)
+
+The install puts the helper in `/Library/PrivilegedHelperTools` and the property list in `/Library/LaunchDaemons`, and an
+update stages the next helper beside the first. What root runs is read from there, so both folders, and `/Library` which
+holds them, must be ones only root can change. So must the folders on the way to the service's state folder, in which an
+update stages (below). Hole never changes the owner, mode or access list of any of them: it refuses to write
+(`UnsafeFolders`, {src}`crates/bridge/src/unsafe_folders.rs`) and tells the person what to do.
+
+- **The check** is `open_folders` ({src}`crates/bridge/src/dir_ops.rs`), called by `OwnedFile::open` for these folders.
+  It looks at `/Library` first, then at the folders below it; nothing above `/Library` is checked. Looking at a folder does not fail: whatever is wrong with it is
+  recorded with its path (`Cause`). A cause is one of:
+  - another account owns it, its mode lets others write, or its access list does (an entry that allows anyone but root
+    more than reading refuses the folder; a deny entry does not);
+  - a link is at its name, root's own too: the folder it leads to is not below the checked one;
+  - something there is not a folder;
+  - it cannot be opened, or its owner, mode or access list cannot be read;
+  - it is missing and cannot be made.
+- **Below a `/Library` that is a link or not a folder, or that cannot be opened or checked, nothing is looked at**
+  (`Cause::hides_what_is_below`). Below one whose owner, mode or access list is wrong, the folders are looked at too.
+- **Nothing is made until every folder looked at has passed.** A missing folder is then made, `/Library` before the
+  folders below it, root's at mode 0755, and judged like one that was there. After one with a cause, none is made.
+  It is made by `Dir::create_dir` at that mode, so its mode lets no one else change it before it is root's, and the
+  entries it inherits from the folder above are taken off. What has taken its name by then is judged as it is and not
+  changed.
+- **Everything wrong in every folder looked at is reported at once**, each cause with its command or with what to do
+  (`Cause::explain`). No remedy weakens a folder or deletes what is there.
+- **A reinstall checks the folders and reads the new binary before it stops the installed bridge**
+  (`open_install_target`), so a refusal of either leaves it running. The install then writes those bytes through the
+  handles the check opened.
+- **An update's refusal** reaches the app as the same text (`extraction_failure`, {src}`crates/bridge/src/ipc.rs`).
+- **A removal checks none of this** (`remove_owned_file`): an uninstall finishes whoever owns the folder.
+
+### Where an update stages (macOS)
+
+An update copies its payload and unpacks it in the service's state folder. `StagingFolders::new`
+({src}`crates/bridge/src/cutover/extract.rs`) gives the update its paths, and first checks `/var/db`,
+`/var/db/hole` and `/var/db/hole/state`, in that order, with `open_folders`. A cause in any of them refuses the update.
+The check runs before the update claims its marker, so a refused update writes nothing in the folders and removes nothing
+from them, and the bridge and its connection go on.
+
+The staging after it works by path. That is safe because only root can change a name in any of the three: a later lookup
+reaches the folder that was checked. `/var` itself is a link of the system's to `/private/var`, and a link counts only at the
+name of a checked folder.
+
+A bridge run without `--service` refuses every update, whatever its state folder: it may hand the service's folder to the
+person who runs it, and nothing says who can change the folders above any other one. The answer is one fixed sentence without the path, since the path can
+name the person. The path is in the bridge's log.
+
+On Windows an update stages in the install folder, and this check does not run.
+
 ## Reading a file the user might have planted
 
-`ReadDir::read_vouched` is what a state-file read uses. It refuses (`Refusal::ForeignFile`) a file the folder's owner cannot
-vouch for: the file must be owned by the folder's own user, or by the system with at most one link (none, when a rename has
-just replaced the open file, since it then has no name left for a user to have planted). A user can hard-link any file the
-system can read at a state name, and macOS has no `protected_hardlinks`, so the planted name has two links. The check
-stops that and nothing else about ownership: a system-owned file the user *moved* into the folder keeps its owner and its one
-link, and is read. What the user could learn from it is limited by the readers, which parse a file as that state's schema
-and never echo it: each turns its `serde_json::Error` into a `util::parse_error::ParseFailure` (a category and a position)
-where the parse happens, because the error's own text quotes the file.
+`ReadDir::read_vouched` is what a state-file read uses. One function, `may_read` in {src}`crates/util/src/dir/trail.rs`,
+decides which files it reads:
 
-The rule is for files published by rename, which therefore have one name. `ReadDir::read` skips it and is for a file that has a
-second name by design. One exception: a write that fails to publish makes a backup link first, and if taking the backup back
-also fails the original has two names, so it reads as `ForeignFile` until the backup is removed
-(`take_back_backup` in {src}`crates/util/src/versioned_file/store.rs`). A filesystem with no rename that refuses to
-replace fails a claim, and the move-aside of an unreadable record, with an `Unsupported` error naming the file; neither falls
-back to a hard link, which would leave the file under two names.
+- **The reader's own file**: one owned by the account the reading process runs as, in any folder and with any number of
+  names. On Windows an elevated process makes files that belong to Administrators, but its account is still the person's.
+  So when the app was run once "as administrator" and Administrators own `%APPDATA%\hole`, the app still reads the person's
+  files in it. The service runs as the system, whose files follow the third rule: a person's file in the system's folder is
+  refused to it.
+- **A file of the user who owns the folder.**
+- **A file of the system's with at most one name** (none, when a rename has just replaced the open file, since it then has no
+  name left for a user to have planted).
+
+Any other file is refused, for one of two reasons:
+
+- `Refusal::SecondName`: a file of the system's with a second name. A user can hard-link any file the system can read at a
+  state name, and macOS has no `protected_hardlinks`. The content is intact and is read again once the other name is gone, so
+  a folder's migration (`hole_common::layout::migrate`) stops until then.
+- `Refusal::ForeignFile`: a file of another account. It is not used and stays where it is. A migration goes on without it.
+  A file that the process may not open or replace stops the migration instead, whoever owns it; nothing is changed, and the
+  next start tries again.
+
+A system-owned file the user *moved* into the folder keeps its owner and its one link, and is read. What the user could learn
+from it is limited by the readers, which parse a file as that state's schema and never echo it: each turns its
+`serde_json::Error` into a `util::parse_error::ParseFailure` (a category and a position) where the parse happens, because the
+error's own text quotes the file.
+
+The rule is for files published by rename, which therefore have one name. `ReadDir::read` skips it and is for a file that has
+a second name by design. One exception: a write over a file it cannot read makes a backup link before it publishes. If the
+process dies in between, or the publish fails and so does taking the backup back (`take_back_backup` in
+{src}`crates/util/src/versioned_file/store.rs`), the original has two names and is refused as `SecondName`. The next
+`hole_common::layout::migrate` of the folder removes a backup name that is still a second name of its live file, under the
+folder's lock and before it reads anything. The read stays as strict as before: a second name of any other kind is still
+refused. A filesystem with no rename that refuses to replace fails a claim, and the move-aside of an unreadable record, with
+an `Unsupported` error naming the file; neither falls back to a hard link, which would leave the file under two names.
 
 ## What keeps the rules in force
 

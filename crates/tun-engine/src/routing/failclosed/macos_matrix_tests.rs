@@ -3,11 +3,9 @@
 //! The cover lock makes two operations a sequence, so a cell is one order of two complete operations (a transient
 //! engage, `release_all`, `disengage_lockdown`), not an interleaving of their steps. The records are real files and
 //! every record step is the production one (`pf_record`); only pf is modelled: which tokens it holds, which ruleset is
-//! loaded, and whether `pfctl -X` works. The entry states are the ones a past run can leave behind: no record, a live
-//! one, an unusable one with and without a salvageable token, one that cannot be read, and a live one whose token pf
-//! no longer holds (a reboot, or a drop the record never saw). When `-X` fails, or a restore (`reload_default`,
-//! `load_ruleset` of a snapshot) fails, it fails for the first operation only: a failed drop or restore is the case the
-//! order matters for.
+//! loaded, and whether `pfctl -X` works. The entry states are the ones a past run can leave behind ([`Entry`]). When
+//! `-X` fails, or a restore (`reload_default`, `load_ruleset` of a snapshot) fails, it fails for the first operation
+//! only: a failed drop or restore is the case the order matters for.
 //!
 //! The standing engage is not a party. It shares `drop_displaced` and `pf_record` with the transient engage, which is a
 //! party, so an order "standing engage, then X" differs only in which record type it writes and which `pfctl` calls it
@@ -43,7 +41,8 @@ enum Rules {
 struct Pf {
     rules: Rules,
     live: BTreeSet<String>,
-    /// Tokens no record could ever name: held for an unusable file with no token, or one that cannot be read.
+    /// Tokens no record names: held for a record that is gone, an unusable file with no token, or one that cannot be
+    /// read.
     anonymous: BTreeSet<String>,
     /// Tokens whose `-X` failed while pf held them, so nothing drops them again.
     left_by_a_failed_drop: BTreeSet<String>,
@@ -185,12 +184,13 @@ impl Party {
             Party::Release => {
                 let transient = pf_record::read::<state::FailClosedState>(dir);
                 let standing = pf_record::read::<lockdown_state::LockdownPfState>(dir);
-                release_all_with(transient, standing, host).into_result().map(|_| ())
+                let evidence = fold_presence(Some(host.pf.rules == Rules::Standing), standing);
+                release_all_with(transient, evidence, host).into_result().map(|_| ())
             }
             Party::Disengage => {
                 let file = pf_record::read::<lockdown_state::LockdownPfState>(dir);
-                let presence = fold_presence(Some(host.pf.rules == Rules::Standing), &file);
-                disengage_lockdown_with(presence, file, host)
+                let evidence = fold_presence(Some(host.pf.rules == Rules::Standing), file);
+                disengage_lockdown_with(evidence, host)
             }
         }
     }
@@ -200,17 +200,31 @@ impl Party {
 #[derive(Clone, Copy, Debug)]
 enum Entry {
     Absent,
+    /// pf blocks and holds a token, and the record that named it is gone (the state directory was wiped).
+    Lost,
     Live,
     UnusableWithToken,
     UnusableWithoutToken,
     Unreadable,
-    /// A live record whose token pf does not hold: `-X` of it fails whatever else is true.
+    /// A live record whose token pf does not hold (a reboot, or a drop the record never saw): `-X` of it fails whatever
+    /// else is true.
     Stale,
 }
 
 impl Entry {
-    const ALL: [Entry; 6] = [
+    const TRANSIENT: [Entry; 6] = [
         Entry::Absent,
+        Entry::Live,
+        Entry::UnusableWithToken,
+        Entry::UnusableWithoutToken,
+        Entry::Unreadable,
+        Entry::Stale,
+    ];
+
+    /// `Lost` is the standing cover's alone: only its ruleset carries a label pf can be asked for.
+    const STANDING: [Entry; 7] = [
+        Entry::Absent,
+        Entry::Lost,
         Entry::Live,
         Entry::UnusableWithToken,
         Entry::UnusableWithoutToken,
@@ -225,6 +239,10 @@ impl Entry {
         let anonymous = format!("anonymous-{token}");
         match self {
             Entry::Absent => return false,
+            Entry::Lost => {
+                pf.live.insert(anonymous.clone());
+                pf.anonymous.insert(anonymous);
+            }
             Entry::Live => {
                 std::fs::write(&path, live_record).unwrap();
                 pf.live.insert(token.to_owned());
@@ -386,8 +404,8 @@ fn every_cell(fault: Fault) {
     let mut cells = 0;
     for first in Party::ALL {
         for second in Party::ALL {
-            for transient in Entry::ALL {
-                for standing in Entry::ALL {
+            for transient in Entry::TRANSIENT {
+                for standing in Entry::STANDING {
                     cells += 1;
                     let found = violations_of(first, second, transient, standing, fault);
                     if !found.is_empty() {

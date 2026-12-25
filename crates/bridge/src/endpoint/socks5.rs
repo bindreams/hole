@@ -4,15 +4,18 @@
 //! contract. The SOCKS5 server's address is a full [`SocketAddr`], not
 //! constrained to loopback; hole points it at `127.0.0.1:<ss_local_port>`.
 
+use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use tokio::io::copy_bidirectional;
+use hole_common::plugin::HalfClose;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tun_engine::helpers::{socks5_connect, Socks5UdpRelay};
 use tun_engine::{TcpFlow, UdpFlow, UdpSender};
 
+use super::relay::{serve, EndForwarding};
 use super::Endpoint;
 
 pub struct Socks5Endpoint {
@@ -28,12 +31,13 @@ pub struct Socks5Endpoint {
     /// live sitrep `transports` via `udp_available_from_chain` in
     /// `proxy_manager.rs`.
     udp_supported: bool,
+    half_close: HalfClose,
     /// Static label for [`Endpoint::name`].
     label: String,
 }
 
 impl Socks5Endpoint {
-    pub fn new(addr: SocketAddr, plugin_name: Option<String>, udp_supported: bool) -> Self {
+    pub fn new(addr: SocketAddr, plugin_name: Option<String>, udp_supported: bool, half_close: HalfClose) -> Self {
         let label = match &plugin_name {
             Some(name) => format!("socks5({name})"),
             None => "socks5".to_string(),
@@ -42,6 +46,7 @@ impl Socks5Endpoint {
             addr,
             plugin_name,
             udp_supported,
+            half_close,
             label,
         }
     }
@@ -50,16 +55,29 @@ impl Socks5Endpoint {
     pub fn addr(&self) -> SocketAddr {
         self.addr
     }
+
+    /// [`serve_tcp`](Endpoint::serve_tcp) over what `connect` opens.
+    pub(super) async fn serve_over<U>(
+        &self,
+        flow: &mut TcpFlow,
+        connect: impl Future<Output = io::Result<U>>,
+    ) -> io::Result<()>
+    where
+        U: AsyncRead + AsyncWrite + Unpin,
+    {
+        let end_forwarding = match self.half_close {
+            // `sslocal` drops a connection that ends before its first byte.
+            HalfClose::Carried => EndForwarding::AfterFirstByte,
+            HalfClose::Lost => EndForwarding::Never,
+        };
+        serve(flow, connect, end_forwarding).await
+    }
 }
 
 #[async_trait]
 impl Endpoint for Socks5Endpoint {
     async fn serve_tcp(&self, flow: &mut TcpFlow, dst: SocketAddr) -> io::Result<()> {
-        let mut upstream = socks5_connect(self.addr, dst).await?;
-        // Peeked bytes are still buffered inside `flow` — copy_bidirectional
-        // will include them naturally.
-        copy_bidirectional(flow, &mut upstream).await?;
-        Ok(())
+        self.serve_over(flow, socks5_connect(self.addr, dst)).await
     }
 
     async fn serve_udp(&self, mut flow: UdpFlow, dst: SocketAddr) -> io::Result<()> {
@@ -114,3 +132,7 @@ impl Endpoint for Socks5Endpoint {
         self.plugin_name.as_deref()
     }
 }
+
+#[cfg(test)]
+#[path = "socks5_tests.rs"]
+mod socks5_tests;
