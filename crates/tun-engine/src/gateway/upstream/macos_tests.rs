@@ -576,6 +576,20 @@ fn a_server_keeps_a_route_narrower_than_the_splits_and_gets_its_own_otherwise() 
             Bypass("0.0.0.0", "utun4"),
         ),
         (
+            "a narrow scoped answer that no rule gives: the splits' lookup starts from the general routes",
+            "192.168.1.7",
+            Some(direct("192.168.1.0/24", SCOPED)),
+            vec![vpn_default()],
+            Bypass("0.0.0.0", "en0"),
+        ),
+        (
+            "an answer that no rule gives and that does not hold the server",
+            "203.0.113.7",
+            Some(route("0.0.0.0/2", "0.0.0.0", "utun4", 0)),
+            vec![route("0.0.0.0/3", "0.0.0.0", "en1", 0)],
+            Bypass("0.0.0.0", "utun4"),
+        ),
+        (
             "a narrow answer that no rule gives, from a table that does not change",
             "192.168.1.7",
             Some(route("192.168.0.0/16", "0.0.0.0", "utun4", 0)),

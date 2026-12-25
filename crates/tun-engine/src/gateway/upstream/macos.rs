@@ -263,9 +263,9 @@ fn server_route_with(
                 continue;
             }
             // Nothing changes, so the kernel chose by a rule that `lookup_in` does not have, and the table tells nothing
-            // more about the server. A clone's network is not known, so it does not stand.
+            // more about the server.
             warn!("the system's route to the server is not the one its route table leads to; using the system's");
-            let stands = !route.is_clone() && outlasts_the_splits(dest, route.network.prefix_len());
+            let stands = stands(dest, std::slice::from_ref(&route));
             return Ok(Some(ServerHop { hop: own, stands }));
         }
         let stands = stands(dest, &table);
