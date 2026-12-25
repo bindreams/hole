@@ -108,17 +108,21 @@ pub(super) fn enters_tun(dest: IpAddr, tun: &TunIdentity) -> Result<bool, Gatewa
 fn upstream_with(
     tun: Option<&str>,
     read_table: impl Fn() -> Result<Vec<TableRoute>, GatewayError>,
-    alias_of: impl Fn(u32) -> Result<String, GatewayError>,
+    alias_of: impl Fn(u32) -> Result<Option<String>, GatewayError>,
 ) -> Result<Upstream, GatewayError> {
-    let outside_the_tun =
-        |route: &TableRoute| tun.is_none_or(|tun| !alias_of(route.interface_index).is_ok_and(|alias| alias == tun));
+    let counts = |route: &TableRoute| match alias_of(route.interface_index) {
+        Ok(Some(alias)) => Some(alias.as_str()) != tun,
+        Ok(None) => false,
+        // An error if the route is taken.
+        Err(_) => true,
+    };
     loop {
         let table = read_table()?;
         let mut hops = [None, None];
         let mut interface_gone = false;
         for (hop, unspecified) in hops.iter_mut().zip([DEFAULT_V4, DEFAULT_V6]) {
-            if let Some(route) = default_route(&table, unspecified, outside_the_tun) {
-                *hop = hop_of(route, &read_table, &alias_of)?;
+            if let Some(route) = default_route(&table, unspecified, counts) {
+                *hop = hop_of(route, &alias_of)?;
                 interface_gone |= hop.is_none();
             }
         }
@@ -129,42 +133,60 @@ fn upstream_with(
     }
 }
 
-/// The hop of `route`, an entry of the table read last. `None`: its interface has gone since, and the route with it.
+/// The hop of `route`. `None`: its interface is gone.
 fn hop_of(
     route: &TableRoute,
-    read_table: impl Fn() -> Result<Vec<TableRoute>, GatewayError>,
-    alias_of: impl Fn(u32) -> Result<String, GatewayError>,
+    alias_of: impl Fn(u32) -> Result<Option<String>, GatewayError>,
 ) -> Result<Option<RouteHop>, GatewayError> {
-    match alias_of(route.interface_index) {
-        Ok(alias) => route.hop(alias).map(Some),
-        Err(e) if read_table()?.contains(route) => Err(e),
-        Err(_) => Ok(None),
-    }
+    let alias = alias_of(route.interface_index)?;
+    alias.map(|alias| route.hop(alias)).transpose()
 }
 
 /// The default route, as [`Upstream`] defines it, of the family whose unspecified address is `unspecified`, among the
 /// routes that `counts` accepts.
-///
-/// The longest general network picks the interface. Where that interface also has scoped networks that hold the address,
-/// the kernel answers every socket with the longest of those (`rt_lookup_common`, `bsd/net/route.c`), so it gives the
-/// gateway. A scoped route on another interface decides nothing.
 fn default_route(
     table: &[TableRoute],
     unspecified: IpAddr,
     counts: impl Fn(&TableRoute) -> bool,
 ) -> Option<&TableRoute> {
-    let networks = || {
-        table.iter().filter(|route| {
-            let is_network = route.flags & libc::RTF_HOST == 0 && !route.is_clone();
-            route.network.contains(&unspecified) && is_network && !route.discards() && counts(route)
-        })
+    let is_network = |route: &TableRoute| route.flags & libc::RTF_HOST == 0;
+    let (general, scoped) = longest(table, unspecified, |route| {
+        is_network(route) && !route.discards() && counts(route)
+    })?;
+    Some(scoped.unwrap_or(general))
+}
+
+/// The routes that decide about `dest` for every socket, among those that `counts` accepts.
+///
+/// The longest general route picks the interface. Where that interface also has scoped routes that hold the address, the
+/// kernel answers with the longest of those (`rt_lookup_common`, `bsd/net/route.c`), so it gives the gateway. A scoped
+/// route on another interface decides nothing.
+fn longest(
+    table: &[TableRoute],
+    dest: IpAddr,
+    counts: impl Fn(&TableRoute) -> bool,
+) -> Option<(&TableRoute, Option<&TableRoute>)> {
+    let holding = || {
+        table
+            .iter()
+            .filter(|route| route.network.contains(&dest) && !route.is_clone() && counts(route))
     };
     let length = |route: &&TableRoute| route.network.prefix_len();
-    let general = networks().filter(|route| !route.is_scoped()).max_by_key(length)?;
-    let scoped = networks()
+    let general = holding().filter(|route| !route.is_scoped()).max_by_key(length)?;
+    let scoped = holding()
         .filter(|route| route.is_scoped() && route.interface_index == general.interface_index)
         .max_by_key(length);
-    Some(scoped.unwrap_or(general))
+    Some((general, scoped))
+}
+
+/// Whether `route`, which the kernel's lookup of `dest` answered, is the answer by `table` too.
+fn still_answers(route: &TableRoute, dest: IpAddr, table: &[TableRoute]) -> bool {
+    if route.network.prefix_len() == route.network.max_prefix_len() {
+        // None is longer. This machine's own addresses are such routes, on `lo0` while their network is elsewhere.
+        return table.iter().any(|held| held.is_same_as(route));
+    }
+    longest(table, dest, |_| true)
+        .is_some_and(|(general, scoped)| general.is_same_as(route) || scoped.is_some_and(|held| held.is_same_as(route)))
 }
 
 /// The route to `dest`, read before the splits go in. `None`: the machine has no route to it.
@@ -181,7 +203,7 @@ fn server_route_with(
     dest: IpAddr,
     lookup: impl Fn() -> Result<Answer, GatewayError>,
     read_table: impl Fn() -> Result<Vec<TableRoute>, GatewayError>,
-    alias_of: impl Fn(u32) -> Result<String, GatewayError>,
+    alias_of: impl Fn(u32) -> Result<Option<String>, GatewayError>,
 ) -> Result<Option<ServerHop>, GatewayError> {
     loop {
         let FoundRoute { route, interface_alias } = match lookup()? {
@@ -204,8 +226,8 @@ fn server_route_with(
             }));
         }
         let table = read_table()?;
-        // The lookup and the table are two reads: they describe one state only if the route is still there.
-        if !table.iter().any(|held| held.is_same_as(&route)) {
+        // The lookup and the table are two reads, and routes can change between them.
+        if !still_answers(&route, dest, &table) {
             debug!("the route to the server changed while it was read; reading again");
             continue;
         }
@@ -214,10 +236,12 @@ fn server_route_with(
         let gateway = if stands || own.interface_alias == LOOPBACK {
             None
         } else {
-            default_gateway(dest, &table)
+            default_gateway(dest, &table, |route| {
+                !matches!(alias_of(route.interface_index), Ok(None))
+            })
         };
         let hop = match gateway {
-            Some(gateway) => hop_of(gateway, &read_table, &alias_of)?,
+            Some(gateway) => hop_of(gateway, &alias_of)?,
             None => Some(own),
         };
         let Some(hop) = hop else {
@@ -243,20 +267,27 @@ fn stands(dest: IpAddr, table: &[TableRoute]) -> bool {
     })
 }
 
-/// The `/0` route whose gateway can carry a bypass to `dest`. `None`: there is no such route, it names no gateway, or
-/// `dest` is that gateway.
-fn default_gateway(dest: IpAddr, table: &[TableRoute]) -> Option<&TableRoute> {
+/// The `/0` route whose gateway can carry a bypass to `dest`, among the routes that `counts` accepts. `None`: there is
+/// no such route, it names no gateway, or `dest` is that gateway.
+fn default_gateway(dest: IpAddr, table: &[TableRoute], counts: impl Fn(&TableRoute) -> bool) -> Option<&TableRoute> {
     let unspecified = if dest.is_ipv4() { DEFAULT_V4 } else { DEFAULT_V6 };
-    default_route(table, unspecified, |route| route.network.prefix_len() == 0)
-        .filter(|route| ![Some(unspecified), Some(dest)].contains(&route.next_hop))
+    default_route(table, unspecified, |route| {
+        route.network.prefix_len() == 0 && counts(route)
+    })
+    .filter(|route| ![Some(unspecified), Some(dest)].contains(&route.next_hop))
 }
 
-/// The name of the interface at `interface_index`.
-fn alias_of(interface_index: u32) -> Result<String, GatewayError> {
-    interface_name(interface_index).map_err(|source| GatewayError::InterfaceNameUnavailable {
-        interface_index,
-        source,
-    })
+/// The name of the interface at `interface_index`. `None`: it is gone. The kernel takes the name away first and the
+/// interface's routes after it (`ifnet_detach`, `bsd/net/dlil.c`), so the table can still hold them.
+fn alias_of(interface_index: u32) -> Result<Option<String>, GatewayError> {
+    match interface_name(interface_index) {
+        Ok(name) => Ok(Some(name)),
+        Err(e) if e.raw_os_error() == Some(libc::ENXIO) => Ok(None),
+        Err(source) => Err(GatewayError::InterfaceNameUnavailable {
+            interface_index,
+            source,
+        }),
+    }
 }
 
 fn query_failed(source: Error) -> GatewayError {
