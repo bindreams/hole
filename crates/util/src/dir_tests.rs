@@ -1430,7 +1430,7 @@ fn remove_tree_removes_a_folder_with_everything_below_it_and_nothing_a_link_poin
 
 #[cfg(unix)]
 #[skuld::test]
-fn remove_tree_of_a_file_or_a_link_is_an_unlink_and_of_nothing_is_not_found() {
+fn remove_tree_of_a_file_or_a_link_is_an_unlink_and_of_nothing_does_nothing() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = Dir::open(tmp.path(), false, None).unwrap();
     let outside = tmp.path().join("outside");
@@ -1441,8 +1441,8 @@ fn remove_tree_of_a_file_or_a_link_is_an_unlink_and_of_nothing_is_not_found() {
     dir.remove_tree(&name("file")).unwrap();
     dir.remove_tree(&name("link")).unwrap();
 
+    dir.remove_tree(&name("absent")).unwrap();
     assert_eq!(names(tmp.path()), [name("outside")]);
-    assert_eq!(kind(dir.remove_tree(&name("absent"))), Some(io::ErrorKind::NotFound));
     assert_eq!(kind(dir.remove_tree(&name("a/b"))), Some(io::ErrorKind::InvalidInput));
 }
 

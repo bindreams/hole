@@ -566,6 +566,7 @@ fn status_resp(running: bool) -> BridgeResponse {
         cover_presence: CoverPresence::Absent,
         release_unconfirmed: false,
         blocked_until_connected: false,
+        settings_revision: hole_common::settings::Revision::absent(),
     }
 }
 

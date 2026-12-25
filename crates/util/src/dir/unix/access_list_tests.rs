@@ -1,5 +1,5 @@
 use super::*;
-use crate::test_support::macos_files::{add_to_access_list, me};
+use crate::dir::testing::add_to_access_list;
 
 /// Whether a folder whose access list is `entries` lets anyone but root and the test change it.
 fn verdict(entries: &[&str]) -> bool {
@@ -7,7 +7,9 @@ fn verdict(entries: &[&str]) -> bool {
     for entry in entries {
         add_to_access_list(tmp.path(), entry);
     }
-    lets_others_change(&File::open(tmp.path()).unwrap(), &[0, me().0]).unwrap()
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    lets_others_change(&File::open(tmp.path()).unwrap(), &[0, me]).unwrap()
 }
 
 #[skuld::test]

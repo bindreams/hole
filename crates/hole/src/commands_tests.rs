@@ -605,6 +605,7 @@ fn map_status_emits_full_shape_on_status_ok() {
         cover_presence: CoverPresence::Absent,
         release_unconfirmed: false,
         blocked_until_connected: false,
+        settings_revision: hole_common::settings::Revision::absent(),
     });
     let j = map_status_response(resp, status_snap(7, true, None));
     for k in [
@@ -642,6 +643,7 @@ fn map_status_sources_running_seq_error_from_snap() {
         cover_presence: CoverPresence::Absent,
         release_unconfirmed: false,
         blocked_until_connected: false,
+        settings_revision: hole_common::settings::Revision::absent(),
     });
     let j = map_status_response(resp, status_snap(9, false, Some("proxy task exited unexpectedly")));
     assert_eq!(j["running"], false, "running from snap");
@@ -714,6 +716,7 @@ fn map_status_names_a_bridge_that_did_not_answer() {
         cover_presence: CoverPresence::Absent,
         release_unconfirmed: false,
         blocked_until_connected: false,
+        settings_revision: hole_common::settings::Revision::absent(),
     });
     let j = map_status_response(answered, status_snap(3, false, None));
     assert!(j["bridge_notice"].is_null(), "a bridge that answered has no notice");
@@ -745,6 +748,7 @@ fn map_status_death_error_is_the_sentinel_only() {
         cover_presence: CoverPresence::Absent,
         release_unconfirmed: false,
         blocked_until_connected: false,
+        settings_revision: hole_common::settings::Revision::absent(),
     });
     let j = map_status_response(resp, status_snap(4, false, Some("proxy task exited unexpectedly")));
     assert_eq!(j["error"], "proxy task exited unexpectedly");

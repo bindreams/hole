@@ -516,7 +516,8 @@ async fn status_counts_a_transient_block_that_startup_could_not_lift_until_a_rel
         #[allow(clippy::disallowed_methods)]
         // Test-side root token; production roots live at the three entry points.
         let cancel = CancellationToken::new();
-        crate::boot::recover_then_reconcile_with(&bridge.manager, &cancel, |_, _| StartupRecovery {
+        let left_plugins = crate::boot::end_left_plugins(bridge.dir.path()).await;
+        crate::boot::recover_then_reconcile_with(&bridge.manager, &cancel, left_plugins, |_, _| StartupRecovery {
             standing: Recovery {
                 action: CoverRecovery::Noop,
                 record_intent_on: false,

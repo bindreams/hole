@@ -35,9 +35,10 @@ use cosca::{Child, Command, Stdio};
 use hole_common::protocol::{
     BridgeRequest, BridgeResponse, DiagnosticsResponse, ErrorResponse, LockdownRequest, MetricsResponse,
     StatusResponse, TestServerRequest, TestServerResponse, UpdateApplyRequest, ROUTE_CANCEL, ROUTE_DIAGNOSTICS,
-    ROUTE_LOCKDOWN, ROUTE_METRICS, ROUTE_REFRESH_ACCESS, ROUTE_RELOAD, ROUTE_START, ROUTE_STATUS, ROUTE_STOP,
-    ROUTE_TEST_SERVER, ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY,
+    ROUTE_LOCKDOWN, ROUTE_METRICS, ROUTE_REFRESH_ACCESS, ROUTE_RELOAD, ROUTE_SETTINGS, ROUTE_START, ROUTE_STATUS,
+    ROUTE_STOP, ROUTE_TEST_SERVER, ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY,
 };
+use hole_common::settings::SettingsView;
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
@@ -130,7 +131,8 @@ pub(crate) struct DistHarness {
     /// Log directory override for the subprocess. Held to keep it alive
     /// and out of the default log path.
     log_dir: TempDir,
-    /// `None` only inside `Drop`.
+    hole_exe: PathBuf,
+    /// `None` inside `Drop`, and after a failed [`Self::restart`].
     child: Option<Child>,
     client: BridgeIpcClient,
     /// RAII handle keeping this harness's `BridgeChildLogSource`
@@ -140,6 +142,13 @@ pub(crate) struct DistHarness {
     /// down: a panic during shutdown must not dump a bridge that is
     /// mid-death.
     _panic_dump_guard: Option<hole_test_observability::panic_dump::PanicDumpGuard>,
+}
+
+/// What a harness holds of one bridge process.
+struct StartedBridge {
+    child: Child,
+    client: BridgeIpcClient,
+    panic_dump_guard: hole_test_observability::panic_dump::PanicDumpGuard,
 }
 
 impl DistHarness {
@@ -179,16 +188,55 @@ impl DistHarness {
         let state_dir = new_tempdir()?;
         let log_dir = new_tempdir()?;
         let socket_path = TempPath::try_from_path(Self::mint_socket_path())?;
+        let bridge = Self::start_bridge(&hole_exe, command, &socket_path, state_dir.path(), log_dir.path()).await?;
+        Ok(Self {
+            socket_path,
+            state_dir,
+            log_dir,
+            hole_exe,
+            child: Some(bridge.child),
+            client: bridge.client,
+            _panic_dump_guard: Some(bridge.panic_dump_guard),
+        })
+    }
 
-        let mut cmd = command(&hole_exe);
+    /// Ends the bridge as a crash would, and starts another over the same socket path, state and log folders. Not for a
+    /// bridge with a session: nothing puts back its routes or reaps its plugins.
+    pub(crate) async fn restart(&mut self) -> Result<(), HarnessError> {
+        let old = self.child.take().expect("the child lives until Drop");
+        old.kill()?;
+        old.wait()?;
+        drop(old);
+        let bridge = Self::start_bridge(
+            &self.hole_exe,
+            command_for,
+            &self.socket_path,
+            self.state_dir.path(),
+            self.log_dir.path(),
+        )
+        .await?;
+        self.child = Some(bridge.child);
+        self.client = bridge.client;
+        self._panic_dump_guard = Some(bridge.panic_dump_guard);
+        Ok(())
+    }
+
+    async fn start_bridge(
+        hole_exe: &Path,
+        command: impl FnOnce(&Path) -> Command,
+        socket_path: &Path,
+        state_dir: &Path,
+        log_dir: &Path,
+    ) -> Result<StartedBridge, HarnessError> {
+        let mut cmd = command(hole_exe);
         cmd.arg("bridge")
             .arg("run")
             .arg("--socket-path")
             .arg(socket_path.as_os_str())
             .arg("--state-dir")
-            .arg(state_dir.path())
+            .arg(state_dir)
             .arg("--log-dir")
-            .arg(log_dir.path())
+            .arg(log_dir)
             // Force debug logs in the bridge subprocess so e2e diagnostics
             // (proxy startup transitions, in-bridge SOCKS5 self-test) are
             // visible in the test's captured stderr. Deliberately do NOT
@@ -241,7 +289,7 @@ impl DistHarness {
             // attempt the best-effort holder log — if log_holders itself
             // blows up, we still propagate the underlying spawn failure.
             let err = HarnessError(format!("failed to spawn {hole_exe:?}: {e}"));
-            handle_holders::log_holders(&hole_exe);
+            handle_holders::log_holders(hole_exe);
             err
         })?;
 
@@ -253,7 +301,7 @@ impl DistHarness {
         eprintln!(
             "[DistHarness] spawned bridge child_pid={child_pid} socket={} log_dir={}",
             socket_path.display(),
-            log_dir.path().display()
+            log_dir.display()
         );
 
         // Register the live child with the workspace panic-dump
@@ -262,14 +310,14 @@ impl DistHarness {
         let log_source = std::sync::Arc::new(BridgeChildLogSource {
             pid: child_pid,
             socket: socket_path.to_path_buf(),
-            log_dir: log_dir.path().to_path_buf(),
+            log_dir: log_dir.to_path_buf(),
         });
         let panic_dump_guard = hole_test_observability::panic_dump::register(log_source);
 
         // The first connection becomes the client: on Windows one made between the bridge's bind and its restriction
         // of the socket gets in, and a second one is refused until the final access list is set. The bridge serves
         // nothing before then.
-        let stream = wait_for_socket_or_exit(&socket_path, &child, Duration::from_secs(10))
+        let stream = wait_for_socket_or_exit(socket_path, &child, Duration::from_secs(10))
             .await
             .map_err(|e| HarnessError(format!("bridge subprocess never bound {socket_path:?}: {e}")))?;
 
@@ -277,13 +325,10 @@ impl DistHarness {
             .await
             .map_err(|e| HarnessError(format!("IPC handshake failed: {e}")))?;
 
-        Ok(Self {
-            socket_path,
-            state_dir,
-            log_dir,
-            child: Some(child),
+        Ok(StartedBridge {
+            child,
             client,
-            _panic_dump_guard: Some(panic_dump_guard),
+            panic_dump_guard,
         })
     }
 
@@ -583,6 +628,7 @@ impl BridgeIpcClient {
                         cover_presence: status.cover_presence,
                         release_unconfirmed: status.release_unconfirmed,
                         blocked_until_connected: status.blocked_until_connected,
+                        settings_revision: status.settings_revision,
                     })
                 } else {
                     parse_bridge_error(resp).await
@@ -690,6 +736,28 @@ impl BridgeIpcClient {
                 let resp = self.http_post(ROUTE_LOCKDOWN, body, &[]).await?;
                 if resp.status().is_success() {
                     Ok(BridgeResponse::Ack)
+                } else {
+                    parse_bridge_error(resp).await
+                }
+            }
+            BridgeRequest::GetSettings => {
+                let resp = self.http_get(ROUTE_SETTINGS).await?;
+                if resp.status().is_success() {
+                    let body = read_body(resp).await?;
+                    let view: SettingsView = serde_json::from_slice(&body)?;
+                    Ok(BridgeResponse::Settings(view))
+                } else {
+                    parse_bridge_error(resp).await
+                }
+            }
+            BridgeRequest::ChangeSettings(change) => {
+                let resp = self
+                    .http_post(ROUTE_SETTINGS, serde_json::to_vec(&change)?, &[])
+                    .await?;
+                if resp.status().is_success() {
+                    let body = read_body(resp).await?;
+                    let view: SettingsView = serde_json::from_slice(&body)?;
+                    Ok(BridgeResponse::Settings(view))
                 } else {
                     parse_bridge_error(resp).await
                 }

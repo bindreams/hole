@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+mod access;
 pub mod app_processes;
 pub mod boot;
 pub mod boot_session;
@@ -14,6 +16,7 @@ pub mod dns;
 pub mod dns_state;
 pub mod drop_sink;
 pub mod endpoint;
+mod exit_limit;
 pub mod filter;
 pub mod foreground;
 pub mod group;
@@ -45,8 +48,10 @@ pub mod service_scm;
 pub mod service_start;
 pub mod service_stop;
 pub(crate) mod session;
+pub mod settings;
 pub(crate) mod shared_proxy;
 pub mod socket;
+pub(crate) mod state_placement;
 pub mod target;
 pub mod unreleased_covers;
 pub mod unsafe_folders;

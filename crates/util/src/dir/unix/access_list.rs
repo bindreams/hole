@@ -1,5 +1,5 @@
-//! Whether a folder's access list, the extended one `chmod +a` writes, lets others change the folder. It is read through
-//! the folder's open handle (`exacl`, which reads one by path, cannot).
+//! The access list of a file or folder, the extended one `chmod +a` writes: whether it lets others change the file, and
+//! taking it off. Both go through the open handle (`exacl`, which reads a list by path, cannot).
 
 use std::fs::File;
 use std::io;
@@ -17,6 +17,10 @@ const ACL_EXTENDED_ALLOW: c_uint = 1;
 /// attributes, read extended attributes, read security and synchronize. Any other bit counts as a change.
 const READ_ONLY: u64 = 1 << 1 | 1 << 3 | 1 << 7 | 1 << 9 | 1 << 11 | 1 << 20;
 
+/// `FILESEC_ACL` and `_FILESEC_REMOVE_ACL` of `<sys/fcntl.h>`.
+const FILESEC_ACL: c_int = 5;
+const FILESEC_REMOVE_ACL: *const c_void = std::ptr::without_provenance(1);
+
 /// `guid_t` and `uuid_t`: whom an entry is for.
 type Uuid = [u8; 16];
 
@@ -32,6 +36,11 @@ unsafe extern "C" {
     fn acl_free(object: *mut c_void) -> c_int;
     /// 0, or an error number.
     fn mbr_uid_to_uuid(uid: uid_t, uuid: *mut u8) -> c_int;
+    /// A `filesec_t` to free with `filesec_free`, or null.
+    fn filesec_init() -> *mut c_void;
+    fn filesec_free(filesec: *mut c_void);
+    fn filesec_set_property(filesec: *mut c_void, property: c_int, value: *const c_void) -> c_int;
+    fn fchmodx_np(fd: c_int, filesec: *mut c_void) -> c_int;
 }
 
 /// What an `acl_get_*` call allocated.
@@ -60,18 +69,22 @@ fn check(rc: c_int) -> io::Result<()> {
     }
 }
 
-/// Whether an entry of `folder`'s access list allows anyone but `trusted` (uids) anything other than to read it. An entry
-/// that only what is made in the folder inherits counts too: the files written there would carry it. A list that cannot
-/// be read is an error.
-pub(super) fn lets_others_change(folder: &File, trusted: &[uid_t]) -> io::Result<bool> {
+/// The access list of `file`. `None` if it has none or is on a volume that keeps none (`acl_get(3)`).
+fn list_of(file: &File) -> io::Result<Option<Allocated>> {
     // SAFETY: the descriptor is open for the call.
-    let list = match Allocated::new(unsafe { acl_get_fd_np(folder.as_raw_fd(), ACL_TYPE_EXTENDED) }) {
-        Ok(list) => list,
-        // `acl_get(3)`: no list, or a volume that keeps none.
-        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTSUP | libc::EOPNOTSUPP)) => {
-            return Ok(false);
-        }
-        Err(e) => return Err(e),
+    match Allocated::new(unsafe { acl_get_fd_np(file.as_raw_fd(), ACL_TYPE_EXTENDED) }) {
+        Ok(list) => Ok(Some(list)),
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENOTSUP | libc::EOPNOTSUPP)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether an entry of `file`'s access list allows anyone but `trusted` (uids) anything other than to read it. An entry
+/// that only what is made in a folder inherits counts too: the files written there would carry it. A list that cannot
+/// be read is an error.
+pub fn lets_others_change(file: &File, trusted: &[uid_t]) -> io::Result<bool> {
+    let Some(list) = list_of(file)? else {
+        return Ok(false);
     };
     let trusted = trusted
         .iter()
@@ -92,6 +105,30 @@ pub(super) fn lets_others_change(folder: &File, trusted: &[uid_t]) -> io::Result
         }
         which = ACL_NEXT_ENTRY;
     }
+}
+
+/// Takes the access list off `file`. A file without one is not written to, so an unchangeable file is an error only if
+/// it has a list. A list that cannot be read is taken off too.
+pub(in crate::dir) fn clear(file: &File) -> io::Result<()> {
+    if matches!(list_of(file), Ok(None)) {
+        return Ok(());
+    }
+    // SAFETY: takes no arguments.
+    let filesec = unsafe { filesec_init() };
+    if filesec.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `filesec` is live, the value is the marker the property takes in place of a list, and the descriptor is
+    // open for the call.
+    let cleared = check(unsafe {
+        match filesec_set_property(filesec, FILESEC_ACL, FILESEC_REMOVE_ACL) {
+            0 => fchmodx_np(file.as_raw_fd(), filesec),
+            failed => failed,
+        }
+    });
+    // SAFETY: `filesec` came from `filesec_init` and is freed once.
+    unsafe { filesec_free(filesec) };
+    cleared
 }
 
 /// # Safety

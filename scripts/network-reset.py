@@ -423,8 +423,10 @@ def _list(value: object, what: str) -> list:
 
 
 def validate_route_record(record: object) -> None:
-    """The reset steps use `server_ip`, as an address."""
-    _ip_text(_object(record, "record").get("server_ip"), "server_ip")
+    """The reset steps use `server_ip`, as an address, and `installed` (optional), as a list."""
+    state = _object(record, "record")
+    _ip_text(state.get("server_ip"), "server_ip")
+    _list(state.get("installed", []), "installed")
 
 
 def validate_dns_record(record: object) -> None:
@@ -453,12 +455,19 @@ def reset_macos(state: dict | None) -> None:
 
     if state is not None:
         server_ip = state["server_ip"]
+        # Such a bypass is a network of one address. macOS holds one too, for its default gateway, so it is deleted only
+        # when the record names it.
+        by_interface = state.get("route_form") == "on-link" and "server-bypass" in state.get("installed", [])
         if ":" in server_ip:
             print(f"Removing IPv6 bypass route for {server_ip}...")
             run(["route", "-n", "delete", "-inet6", "-host", server_ip])
+            if by_interface:
+                run(["route", "-n", "delete", "-inet6", "-net", server_ip, "-netmask", ":".join(["ffff"] * 8)])
         else:
             print(f"Removing IPv4 bypass route for {server_ip}...")
             run(["route", "-n", "delete", "-host", server_ip])
+            if by_interface:
+                run(["route", "-n", "delete", "-net", f"{server_ip}/32"])
     else:
         print(
             "  No readable state file — cannot identify per-server bypass route. "

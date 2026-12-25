@@ -356,6 +356,7 @@ fn classify_unexpected_ok_is_success() {
         cover_presence: CoverPresence::Absent,
         release_unconfirmed: false,
         blocked_until_connected: false,
+        settings_revision: hole_common::settings::Revision::absent(),
     });
     assert_eq!(classify_elevated_send(&r), ElevatedOutcome::Success);
 }

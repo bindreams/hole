@@ -244,7 +244,8 @@ async fn run_inner(
 
     // Reconcile the persisted target before any client can connect (narrows,
     // does not close, the boot->first-connect gap).
-    crate::boot::recover_then_reconcile(&proxy_shutdown, &shutdown).await;
+    let left_plugins = crate::boot::end_left_plugins(state_dir).await;
+    crate::boot::recover_then_reconcile(&proxy_shutdown, &shutdown, left_plugins).await;
 
     // Start the always-on ETW consumer, held for the lifetime of the
     // foreground bridge; Drop may abandon rather than join its processing

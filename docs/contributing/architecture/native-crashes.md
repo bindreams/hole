@@ -128,7 +128,8 @@ world-readable and left root-owned on purpose, since the signal-safe handler can
   on Windows, `/var/log/hole` on macOS), and sweeps that directory at its own next start. The app never sweeps it, so the
   app does not report a service bridge's crash; the service's next start does, in `bridge.log`.
 - galoshes attaches and sweeps its own per-user runtime directory, so its markers are reported on its next start and not by
-  the bridge.
+  the bridge. The macOS service is the exception: it makes that directory anew at each start, and sweeps it first if only root can change it
+  (`make_runtime_dir`, {src}`crates/bridge/src/plugin_repair/apply.rs`).
 
 The sweep opens `log_dir` through `Dir` and reads each marker through a `ReadDir` by its name inside that handle. A symlink at a
 marker name is reported unreadable and unlinked as itself, a FIFO is never waited for, and a marker that

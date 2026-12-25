@@ -30,6 +30,8 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, OnceLock, TryLockError};
 use std::time::{Duration, Instant};
 
+use crate::exit_limit::EXIT_LIMIT;
+
 /// A teardown phase the service reports to the SCM while stopping. Declaration
 /// order is teardown order. A phase is entered when the previous one has
 /// finished and names the work that is about to run, so a stuck checkpoint
@@ -40,7 +42,8 @@ use std::time::{Duration, Instant};
 pub enum StopPhase {
     /// The Stop (or Shutdown) control has arrived; the main task has not yet
     /// left whatever it was awaiting, shut the IPC server's connection tasks
-    /// down, and probed the update marker. Reported from the control handler.
+    /// down, waited for the settings changes under way, and probed the update
+    /// marker. Reported from the control handler.
     StopRequested,
     /// Wait for the proxy: for the work that has it to end, and for its lock.
     AcquireProxy,
@@ -118,19 +121,20 @@ impl StopPhase {
         match self {
             // A startup recovery step that shells out (`netsh`, `route`) can
             // hold the main task for seconds; so can joining connection tasks.
-            StopPhase::StopRequested => Duration::from_secs(10),
+            // A start also waits for the plugins an earlier run left to exit.
+            StopPhase::StopRequested => Duration::from_secs(10).saturating_add(EXIT_LIMIT),
             // The holder can be a start or a reload, which tears down all it
             // set up before it ends: the phases from `PersistTarget` to
             // `SettleCover`, none of them reported.
-            StopPhase::AcquireProxy => Duration::from_secs(150),
+            StopPhase::AcquireProxy => Duration::from_secs(180),
             StopPhase::PersistTarget => Duration::from_secs(10),
             // External-command DNS restore.
             StopPhase::RestoreDns => Duration::from_secs(20),
             // Route deletes through external commands.
             StopPhase::TearDownSplits => Duration::from_secs(30),
             StopPhase::StopEngine => Duration::from_secs(20),
-            // Graceful stop, then kill, of the plugin processes.
-            StopPhase::ReapPlugins => Duration::from_secs(20),
+            // Graceful stop of the plugin processes, then a kill and the wait for their exit.
+            StopPhase::ReapPlugins => Duration::from_secs(20).saturating_add(EXIT_LIMIT),
             StopPhase::StopProxy => Duration::from_secs(10),
             // One route delete through an external command.
             StopPhase::TearDownBypass => Duration::from_secs(20),

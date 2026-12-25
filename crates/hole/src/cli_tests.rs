@@ -1155,6 +1155,23 @@ fn cli_proxy_start_arms_the_config_file_entry(#[fixture(temp_dir)] dir: &Path) {
 }
 
 #[skuld::test]
+fn a_settings_change_arms_the_addresses_it_brings() {
+    use hole_common::logging::redact_arm::token_for;
+    use hole_common::protocol::BridgeRequest;
+    use hole_common::settings::SettingsChange;
+
+    const ENTRY_ID: &str = "77777777-0000-4000-8000-000000000000";
+    let mut entry = hole_common::config::ServerEntry::default_placeholder();
+    entry.id = ENTRY_ID.to_string();
+    entry.server = "203.0.113.11".into();
+
+    let request = BridgeRequest::ChangeSettings(SettingsChange::AddServers(vec![entry]));
+    let _ = super::send_bridge_request_inner_at(request, &unarmed_socket_path("change-settings"));
+
+    assert_eq!(util::redact::redact_str("203.0.113.11"), token_for(ENTRY_ID));
+}
+
+#[skuld::test]
 fn cli_test_server_arms_the_config_file_entry(#[fixture(temp_dir)] dir: &Path) {
     use hole_common::logging::redact_arm::token_for;
     use hole_common::protocol::BridgeRequest;

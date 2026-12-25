@@ -32,22 +32,13 @@ VPN's `0.0.0.0/1` on its own interface, which fails the scope check the same way
 
 That fallback works only when the unscoped default route of the flow's family is on the upstream interface. The bridge
 takes one upstream interface per address family from `Routing::default_interfaces` in `start_inner`
-({src}`crates/bridge/src/proxy_manager.rs`), before the split routes go in. On Windows these are the interfaces of the
-routes to `0.0.0.0` and to `2606:4700:4700::1111`: the IPv4 one when a socket bound to it can connect to `1.1.1.1`, the
-IPv6 one when it can connect to `2606:4700:4700::1111`. The route to the server, read first, feeds the server bypass
-route and stands in for a family whose default cannot be read, when a socket bound to its interface can connect to
-`1.1.1.1` for IPv4 or `2606:4700:4700::1111` for IPv6. Otherwise that family has no upstream, as under a loopback
-server, whose route is on the loopback interface, and the router drops its `Bypass` flows
-([the cascade](datapath.md#the-cascade)). On macOS the upstream is the interface of the route to the server, since
-`upstream_route` answers the default route for every destination, so a default route that cannot be read fails the start, and a family for which
-the same socket test fails on that interface has no upstream. There
-`get_default_gateway_info` ({src}`crates/tun-engine/src/gateway.rs`) answers through `default-net` 0.22, which picks the interface holding the
-address that an unscoped UDP socket is given when it connects to `1.1.1.1`
-([`get_local_ipaddr`](https://github.com/shellrow/netdev/blob/v0.22.0/src/interface/shared.rs)). That is the
-interface of the unscoped IPv4 default route, unless a more specific route covers `1.1.1.1`. Nothing picks an IPv6
-upstream: IPv6 `Bypass` flows leave by the same interface, and where it holds no IPv6 default route, scoped or
-unscoped, a flow finds a route only to a destination that a more specific route through that interface covers, such as
-its on-link prefix.
+({src}`crates/bridge/src/proxy_manager.rs`), before the split routes go in. The IPv4 one is the interface of the route to
+`0.0.0.0` on Windows and to `1.1.1.1` on macOS, when a socket bound to it can connect to `1.1.1.1`. The IPv6 one is the
+interface of the route to `2606:4700:4700::1111`, when a socket bound to it can connect to that address. The route to
+the server, read first, feeds the server bypass route and stands in for a family whose default cannot be read, when a
+socket bound to its interface can connect to `1.1.1.1` for IPv4 or `2606:4700:4700::1111` for IPv6. Otherwise that
+family has no upstream, as under a loopback server, whose route is on the loopback interface, and the router drops its
+`Bypass` flows ([the cascade](datapath.md#the-cascade)).
 
 `routing_global_net_state_a_bound_socket_reaches_off_box_while_the_splits_are_installed`
 ({src}`crates/tun-engine/src/routing/bound_egress_privileged_tests.rs`) installs the splits through

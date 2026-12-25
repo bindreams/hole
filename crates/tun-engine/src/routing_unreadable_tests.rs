@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
-use super::routing_tests::V4_LOW;
+use super::routing_tests::{tun, V4_LOW};
 use super::state::STATE_FILE_NAME;
 use super::*;
 
@@ -22,16 +22,14 @@ fn server() -> IpAddr {
     "1.2.3.4".parse().unwrap()
 }
 
-fn gateway() -> GatewayInfo {
-    let gateway_ip: IpAddr = "192.168.1.1".parse().unwrap();
-    GatewayInfo {
-        gateway_ip,
-        next_hop: gateway::NextHop::Via(gateway_ip),
+fn gateway() -> ServerRoute {
+    ServerRoute::NeedsBypass(GatewayInfo {
+        next_hop: gateway::NextHop::Via("192.168.1.1".parse().unwrap()),
         interface_name: "en0".into(),
         interface_index: 1,
         ipv4_available: true,
         ipv6_available: true,
-    }
+    })
 }
 
 /// A schema-4 record, as a release wrote it, with one key from the future.
@@ -134,7 +132,7 @@ fn install_over(dir: &Path) -> (Option<String>, bool) {
     let ran = Cell::new(false);
     let routing = SystemRouting::new(dir.to_path_buf(), None);
     let result = routing.install_with(
-        "hole-tun",
+        &tun("hole-tun"),
         server(),
         &gateway(),
         |_, _, _| {
@@ -204,7 +202,7 @@ fn install_sweeps_a_leftover_record_that_has_an_unknown_field() {
 
     // Disarmed: the guards' drops run real route commands.
     let result = ManuallyDrop::new(routing.install_with(
-        "hole-tun",
+        &tun("hole-tun"),
         server(),
         &gateway(),
         |_, _, _| Err(CommandFailure::Exit(1)),
@@ -303,7 +301,7 @@ fn the_stale_bypass_clear_leaves_an_unreadable_record_alone_and_names_it() {
             clear_stale_server_bypass(&state::file(dir.path()), None, "9.9.9.9".parse().unwrap(), |_, _, _| {
                 ran.set(true);
                 Ok(())
-            })
+            });
         });
 
         assert!(!ran.get(), "{what}: no route command may run");
@@ -390,7 +388,7 @@ fn the_stale_bypass_clear_leaves_a_record_whose_read_fails_alone_and_names_it() 
         clear_stale_server_bypass(&state::file(dir.path()), None, "9.9.9.9".parse().unwrap(), |_, _, _| {
             ran.set(true);
             Ok(())
-        })
+        });
     });
 
     assert!(!ran.get(), "no route command may run");
@@ -467,7 +465,7 @@ fn a_checkpoint_refused_mid_install_fails_the_install_as_state_unreadable() {
     let ran = Cell::new(false);
 
     let result = routing.install_with(
-        "hole-tun",
+        &tun("hole-tun"),
         server(),
         &gateway(),
         |_, _, _| {
@@ -614,6 +612,7 @@ fn routes_over(
             installed,
             ..persisted_with_no_routes()
         },
+        Arc::new(tun("hole-tun")),
     ))
 }
 

@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use tun_engine::gateway::{GatewayInfo, NextHop};
+use tun_engine::gateway::{GatewayInfo, NextHop, ServerRoute};
 use tun_engine::routing::failclosed::{lockdown_state, CoverKind, CoverLock, ReleaseError};
 use tun_engine::routing::{
     self as routing, state as route_state, InstallResult, InstalledRoutes, RoutedFamilies, RoutesInstalled, Routing,
@@ -296,22 +296,23 @@ impl Routing for MockRouting {
     type Splits = MockRoutes;
     type Bypass = ();
 
-    fn install(&self, tun: &TunIdentity, server_ip: IpAddr, gateway: &GatewayInfo) -> InstallResult<MockRoutes, ()> {
-        let interface_name = gateway.interface_name.as_str();
+    fn install(
+        &self,
+        tun: &TunIdentity,
+        server_ip: IpAddr,
+        server_route: &ServerRoute,
+    ) -> InstallResult<MockRoutes, ()> {
+        let route = server_route.route();
         // Match SystemRouting ordering: write the state file BEFORE
         // any mutation, so tests that assert on `bridge-routes.json`
         // see the same write-then-clear lifecycle as production.
         let persisted = route_state::RouteState {
             tun_name: tun.alias().to_owned(),
             server_ip,
-            interface_name: interface_name.to_owned(),
-            original_gateway: Some(gateway.gateway_ip),
-            route_form: match gateway.next_hop {
-                NextHop::Via(_) => route_state::RouteForm::Via,
-                NextHop::OnLink => route_state::RouteForm::OnLink,
-                NextHop::ServerIsGateway(_) => route_state::RouteForm::Via,
-            },
-            installed: routing::planned_routes(server_ip, gateway),
+            interface_name: route.interface_name.clone(),
+            original_gateway: route.gateway_ip(),
+            route_form: route.next_hop.into(),
+            installed: routing::planned_routes(server_ip, server_route),
             stale: Vec::new(),
         };
         route_state::write(&route_state::file(&self.state_dir), &persisted, None)
@@ -324,18 +325,11 @@ impl Routing for MockRouting {
         })
     }
 
-    fn default_gateway(&self, _dest: IpAddr) -> Result<GatewayInfo, RoutingError> {
-        if self.fail_gateway.load(Ordering::SeqCst) || self.fail_server_gateway_only.load(Ordering::SeqCst) {
+    fn default_gateway(&self, _dest: IpAddr) -> Result<ServerRoute, RoutingError> {
+        if self.fail_server_gateway_only.load(Ordering::SeqCst) {
             return Err(crate::test_support::mock_gateway_failure());
         }
-        Ok(GatewayInfo {
-            gateway_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
-            next_hop: NextHop::Via(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))),
-            interface_name: "MockEthernet".into(),
-            interface_index: 1,
-            ipv4_available: true,
-            ipv6_available: false,
-        })
+        self.default_route().map(ServerRoute::NeedsBypass)
     }
 
     /// Deliberately ignores `fail_server_gateway_only` — that flag configures
@@ -348,7 +342,6 @@ impl Routing for MockRouting {
             return Err(crate::test_support::mock_gateway_failure());
         }
         Ok(GatewayInfo {
-            gateway_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
             next_hop: NextHop::Via(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))),
             interface_name: "MockEthernet".into(),
             interface_index: 1,
@@ -357,11 +350,19 @@ impl Routing for MockRouting {
         })
     }
 
-    fn default_interfaces(&self, _server_route: &GatewayInfo) -> tun_engine::gateway::DefaultInterfaces {
+    fn default_interfaces(&self) -> tun_engine::gateway::DefaultInterfaces {
         tun_engine::gateway::DefaultInterfaces {
             ipv4: Ok(Some(1)),
             ipv6: Ok(None),
         }
+    }
+
+    fn upstream(&self) -> Result<tun_engine::gateway::Upstream, RoutingError> {
+        unreachable!("the product does not read it yet")
+    }
+
+    fn enters_tun(&self, _dest: IpAddr) -> Result<bool, RoutingError> {
+        unreachable!("the product does not read it yet")
     }
 
     type Cover = MockCover;
@@ -897,6 +898,7 @@ fn status_when_not_running_returns_false() {
                 cover_presence: hole_common::protocol::CoverPresence::Absent,
                 release_unconfirmed: false,
                 blocked_until_connected: false,
+                settings_revision: hole_common::settings::Revision::absent(),
             }
         );
         drop(client);
@@ -4855,3 +4857,6 @@ fn an_attach_during_exit_is_refused_with_the_process_that_refused() {
 mod disconnect_tests;
 #[path = "ipc_tests/ownership_tests.rs"]
 mod ownership_tests;
+
+#[path = "ipc_tests/settings_tests.rs"]
+mod settings_tests;

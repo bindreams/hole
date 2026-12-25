@@ -1,5 +1,6 @@
-//! Work that outlives the request that asked for it: all that has the proxy, and an update once its marker is claimed. A
-//! client that goes away ends the waiting, not the work. [`serve_until_shutdown`] orders a shutdown around this work.
+//! Work that outlives the request that asked for it: all that has the proxy, a change to the settings, and an update once
+//! its marker is claimed. A client that goes away ends the waiting, not the work. [`serve_until_shutdown`] orders a
+//! shutdown around this work.
 //!
 //! [`serve_until_shutdown`]: crate::foreground::serve_until_shutdown
 
@@ -16,6 +17,8 @@ use crate::service_stop::StopPhase;
 pub(crate) struct DetachedWork {
     /// Everything a handler does with the proxy ([`SharedProxy`](crate::shared_proxy::SharedProxy)).
     proxy_work: TaskTracker,
+    /// Each change to the settings.
+    settings_changes: TaskTracker,
     /// The update being staged, and on macOS its cutover.
     updates: TaskTracker,
     /// Where the Disconnect that holds the proxy lock is.
@@ -32,6 +35,15 @@ impl DetachedWork {
         self.proxy_work.spawn(work)
     }
 
+    /// Runs `change`, which reads and writes the settings file, on the blocking pool, to its end whatever becomes of the
+    /// returned handle. A shutdown waits for it, so the file is written while this bridge still owns the state folder.
+    pub(crate) fn spawn_settings_change<T: Send + 'static>(
+        &self,
+        change: impl FnOnce() -> T + Send + 'static,
+    ) -> JoinHandle<T> {
+        self.settings_changes.spawn_blocking(change)
+    }
+
     /// Runs a part of an update to its end whatever becomes of the returned handle.
     pub(crate) fn spawn_update<F>(&self, work: F) -> JoinHandle<F::Output>
     where
@@ -46,9 +58,16 @@ impl DetachedWork {
         DisconnectSteps { work: self }
     }
 
-    /// Waits for all proxy work to end, and calls `on_phase` with [`StopPhase::AcquireProxy`], or with the step a
-    /// Disconnect is in, and then with each later step it sees. A step that begins and ends between two looks is
-    /// skipped. Call once no request can add work.
+    /// Waits for the settings changes to end. No step of a stop is named for it: it is part of
+    /// [`StopPhase::StopRequested`]. Call once no request can add work.
+    pub(crate) async fn finish_settings_changes(&self) {
+        self.settings_changes.close();
+        self.settings_changes.wait().await;
+    }
+
+    /// Waits for all proxy work to end, and calls `on_phase` with [`StopPhase::AcquireProxy`], or
+    /// with the step a Disconnect is in, and then with each later step it sees. A step that begins and ends between two
+    /// looks is skipped. Call once no request can add work.
     pub(crate) async fn finish_proxy_work(&self, mut on_phase: impl FnMut(StopPhase)) {
         self.proxy_work.close();
         if self.proxy_work.is_empty() {

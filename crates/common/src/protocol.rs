@@ -1,4 +1,5 @@
 use crate::config::{FilterRule, ServerEntry};
+use crate::settings::{Revision, SettingsChange, SettingsView};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -95,6 +96,10 @@ pub enum BridgeRequest {
     SetLockdown {
         enabled: bool,
     },
+    /// Read the system-wide settings. Maps to `GET /v1/settings`.
+    GetSettings,
+    /// Make one change to the system-wide settings. Maps to `POST /v1/settings`.
+    ChangeSettings(SettingsChange),
     /// Unconditionally clear every fail-closed cover no running session owns
     /// and turn the kill-switch intent off. Maps to `POST /v1/unblock` — the
     /// tray's escape from a cover stranded by an unclean exit.
@@ -127,7 +132,7 @@ pub enum BridgeRequest {
 
 /// The top of the same ladder, and the last rung: this is what the elevation
 /// flow serializes whole. `BridgeRequest` derives `Serialize` and reaches a
-/// [`ServerEntry`] through three of its variants, so without this impl
+/// [`ServerEntry`] through four of its variants, so without this impl
 /// `dump!(&request)` renders the serde tree, the two transparent newtypes
 /// come out as their inner strings, and neither
 /// [`ProxyConfig`]'s nor [`ServerEntry`]'s `Dump` is ever reached.
@@ -159,6 +164,9 @@ impl dump::Dump for BridgeRequest {
                 "TestServer",
                 vec![field("entry", entry.dump()), field("dns", dump::from_serialize(dns))],
             ),
+            BridgeRequest::ChangeSettings(change) => {
+                DumpValue::Map(vec![(DumpValue::String("ChangeSettings".to_string()), change.dump())])
+            }
             // No `ServerEntry` anywhere in these, so the derived `Serialize`
             // tree is the whole rendering. Narrowly a *secret* claim, not a
             // PII one: `ApplyUpdate` renders `payload_path` / `app_dest`
@@ -170,6 +178,7 @@ impl dump::Dump for BridgeRequest {
             | BridgeRequest::Metrics
             | BridgeRequest::Diagnostics
             | BridgeRequest::SetLockdown { .. }
+            | BridgeRequest::GetSettings
             | BridgeRequest::Unblock
             | BridgeRequest::RefreshAccess
             | BridgeRequest::ApplyUpdate { .. } => dump::from_serialize(self),
@@ -295,6 +304,8 @@ pub enum BridgeResponse {
         /// not leaked) while not running. Drives the GUI's distinct blocked state
         /// (Retry / Disconnect).
         blocked_until_connected: bool,
+        /// A client holding another revision reads the settings again.
+        settings_revision: Revision,
     },
     Error {
         message: String,
@@ -321,6 +332,29 @@ pub enum BridgeResponse {
     TestServerResult {
         outcome: ServerTestOutcome,
     },
+    /// The settings as they are, or as a change left them.
+    Settings(SettingsView),
+}
+
+/// [`Settings`](BridgeResponse::Settings) holds server addresses, which the derived `Serialize` writes in clear.
+impl dump::Dump for BridgeResponse {
+    fn dump(&self) -> dump::DumpValue {
+        use dump::DumpValue;
+        match self {
+            BridgeResponse::Settings(view) => {
+                DumpValue::Map(vec![(DumpValue::String("Settings".to_string()), view.dump())])
+            }
+            // None of these has a field for a server's address or password.
+            BridgeResponse::Ack
+            | BridgeResponse::Status { .. }
+            | BridgeResponse::Error { .. }
+            | BridgeResponse::StartFailed(_)
+            | BridgeResponse::StopFailed(_)
+            | BridgeResponse::Metrics { .. }
+            | BridgeResponse::Diagnostics { .. }
+            | BridgeResponse::TestServerResult { .. } => dump::from_serialize(self),
+        }
+    }
 }
 
 /// Which parts of the network stack the bridge should install when starting

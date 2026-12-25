@@ -35,6 +35,7 @@ async fn spawn_mock_bridge(path: &std::path::Path) -> tokio::task::JoinHandle<()
                     cover_presence: CoverPresence::Absent,
                     release_unconfirmed: false,
                     blocked_until_connected: false,
+                    settings_revision: hole_common::settings::Revision::absent(),
                 })
             }),
         )
@@ -130,7 +131,41 @@ fn send_status_request_receives_response() {
                 cover_presence: CoverPresence::Absent,
                 release_unconfirmed: false,
                 blocked_until_connected: false,
+                settings_revision: hole_common::settings::Revision::absent(),
             }
+        );
+    });
+}
+
+#[skuld::test]
+fn the_status_carries_the_revision_the_bridge_sent() {
+    rt().block_on(async {
+        let path = test_socket_path("status-revision");
+        let listener = hole_bridge::socket::LocalListener::bind(&path).unwrap();
+        let sent = hole_common::settings::Revision::fresh();
+        let status = StatusResponse {
+            running: false,
+            uptime_secs: 0,
+            error: None,
+            invalid_filters: Vec::new(),
+            udp_proxy_available: true,
+            ipv6_bypass_available: true,
+            lockdown_enabled: false,
+            cover_presence: CoverPresence::Absent,
+            release_unconfirmed: false,
+            blocked_until_connected: false,
+            settings_revision: sent.clone(),
+        };
+        let answer = move || async move { Json(status) };
+        let router = axum::Router::new().route(hole_common::protocol::ROUTE_STATUS, axum::routing::get(answer));
+        let _bridge = serve_one(listener, stamp_version(router));
+
+        let mut client = BridgeClient::connect(&path).await.unwrap();
+        let got = client.send(BridgeRequest::Status).await.unwrap();
+
+        assert!(
+            matches!(&got, BridgeResponse::Status { settings_revision, .. } if *settings_revision == sent),
+            "sent {sent:?}, got {got:?}"
         );
     });
 }
@@ -567,6 +602,7 @@ async fn spawn_error_bridge(path: &std::path::Path) -> tokio::task::JoinHandle<(
                     cover_presence: CoverPresence::Absent,
                     release_unconfirmed: false,
                     blocked_until_connected: false,
+                    settings_revision: hole_common::settings::Revision::absent(),
                 })
             }),
         )
@@ -721,6 +757,7 @@ async fn spawn_status_mock(path: &std::path::Path, version: Option<&'static str>
                 cover_presence: CoverPresence::Absent,
                 release_unconfirmed: false,
                 blocked_until_connected: false,
+                settings_revision: hole_common::settings::Revision::absent(),
             })
         }),
     );
@@ -1105,6 +1142,84 @@ fn unblock_500_maps_to_error() {
             BridgeResponse::Error { message } => assert!(message.contains("unblock boom"), "got {message}"),
             other => panic!("expected Error, got {other:?}"),
         }
+    });
+}
+
+/// What `request` gets from a bridge that answers the settings route with `status` and `body`.
+async fn settings_against(
+    path: &std::path::Path,
+    request: BridgeRequest,
+    status: axum::http::StatusCode,
+    body: String,
+) -> Result<BridgeResponse, ClientError> {
+    let listener = hole_bridge::socket::LocalListener::bind(path).unwrap();
+    let answer = move || async move { (status, body) };
+    let method = match &request {
+        BridgeRequest::GetSettings => axum::routing::get(answer),
+        BridgeRequest::ChangeSettings(sent) => {
+            let sent = sent.clone();
+            axum::routing::post(
+                move |axum::Json(got): axum::Json<hole_common::settings::SettingsChange>| {
+                    assert_eq!(got, sent);
+                    answer()
+                },
+            )
+        }
+        _ => panic!("not a settings request"),
+    };
+    let router = stamp_version(axum::Router::new().route(hole_common::protocol::ROUTE_SETTINGS, method));
+    let _bridge = serve_one(listener, router);
+    BridgeClient::connect(path).await.unwrap().send(request).await
+}
+
+fn a_change() -> BridgeRequest {
+    BridgeRequest::ChangeSettings(hole_common::settings::SettingsChange::SetProxyHttp(true))
+}
+
+#[skuld::test]
+fn both_settings_requests_answer_the_settings() {
+    use hole_common::settings::{Revision, SettingsView, SystemSettings};
+    // Over `MAX_RESPONSE_SIZE`: a settings answer has no size limit.
+    let large = SystemSettings {
+        selected_server: Some("x".repeat(MAX_RESPONSE_SIZE + 1)),
+        ..SystemSettings::default()
+    };
+    rt().block_on(async {
+        let views = [
+            SettingsView::of(&Revision::absent(), &SystemSettings::default()),
+            SettingsView::unreadable(),
+            SettingsView::of(&Revision::fresh(), &large),
+        ];
+        for (i, view) in views.into_iter().enumerate() {
+            for (name, request) in [("get", BridgeRequest::GetSettings), ("change", a_change())] {
+                let path = test_socket_path(&format!("settings-{name}-{i}"));
+                let body = serde_json::to_string(&view).unwrap();
+                let answer = settings_against(&path, request, axum::http::StatusCode::OK, body).await;
+                assert_eq!(answer.unwrap(), BridgeResponse::Settings(view.clone()), "{name}");
+            }
+        }
+    });
+}
+
+#[skuld::test]
+fn a_refused_settings_change_and_one_not_stored_are_told_apart() {
+    use axum::http::StatusCode;
+    rt().block_on(async {
+        let body = |message: &str| serde_json::json!({ "message": message }).to_string();
+
+        let path = test_socket_path("settings-400");
+        let refused = settings_against(&path, a_change(), StatusCode::BAD_REQUEST, body("bad plugin")).await;
+        assert!(
+            matches!(&refused, Err(ClientError::ChangeRejected { message }) if message == "bad plugin"),
+            "got {refused:?}"
+        );
+
+        let path = test_socket_path("settings-500");
+        let failed = settings_against(&path, a_change(), StatusCode::INTERNAL_SERVER_ERROR, body("not saved")).await;
+        assert!(
+            matches!(&failed, Ok(BridgeResponse::Error { message }) if message == "not saved"),
+            "got {failed:?}"
+        );
     });
 }
 

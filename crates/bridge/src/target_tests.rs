@@ -987,7 +987,9 @@ fn a_leftover_temp_file_is_not_kept_when_the_write_fails() {
 #[skuld::test]
 fn the_state_file_writers_never_chown_chmod_or_rename_by_path() {
     let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let placement = "bridge/src/state_placement.rs";
     let writers = [
+        "bridge/src/settings.rs",
         "bridge/src/target.rs",
         "bridge/src/plugin_state.rs",
         "tun-engine/src/routing/failclosed/boottime_witness.rs",
@@ -1005,7 +1007,7 @@ fn the_state_file_writers_never_chown_chmod_or_rename_by_path() {
     ];
 
     let mut offenders = Vec::new();
-    for writer in writers {
+    for writer in writers.into_iter().chain([placement]) {
         let text = std::fs::read_to_string(crates.join(writer)).unwrap();
         let code: Vec<(usize, &str)> = text
             .lines()
@@ -1013,7 +1015,7 @@ fn the_state_file_writers_never_chown_chmod_or_rename_by_path() {
             .filter(|(_, line)| !line.trim_start().starts_with("//"))
             .collect();
         assert!(
-            code.iter().any(|(_, line)| line.contains(".update(")),
+            writer == placement || code.iter().any(|(_, line)| line.contains(".update(")),
             "{writer} no longer writes through the directory handle"
         );
         for (idx, line) in code {
