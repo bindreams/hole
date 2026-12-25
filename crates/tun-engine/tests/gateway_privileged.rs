@@ -46,21 +46,13 @@ const TUN: skuld::Label;
 #[skuld::label]
 const GLOBAL_NET_STATE: skuld::Label;
 
-// The guard is private to the crate, so this binary compiles its file again.
-#[cfg(target_os = "windows")]
-#[path = "../src/mib_notification.rs"]
-mod mib_notification;
-
 #[cfg(target_os = "windows")]
 mod windows_impl {
-    use super::mib_notification::Registration;
     use super::{GLOBAL_NET_STATE, TUN};
-    use std::sync::mpsc::{channel, Sender};
-
+    use tun_engine::test_utils::AddressNotify;
     use windows::Win32::Foundation::{ERROR_NOT_FOUND, NO_ERROR};
     use windows::Win32::NetworkManagement::IpHelper::{
-        ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToIndex, GetUnicastIpAddressEntry,
-        NotifyUnicastIpAddressChange, MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_ROW,
+        ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToIndex, GetUnicastIpAddressEntry, MIB_UNICASTIPADDRESS_ROW,
     };
     use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
     use windows::Win32::Networking::WinSock::{
@@ -103,48 +95,6 @@ mod windows_impl {
         /// DAD is still running, or the address is not registered yet. The only
         /// state worth waiting through — wait for the next notification.
         Pending,
-    }
-
-    /// Sends the interface index of every address change to `tx` until it is dropped.
-    fn register(tx: Sender<u32>) -> Registration<Sender<u32>> {
-        // SAFETY: `on_address_change` reads its context as a shared `Sender<u32>`, and only sends.
-        let registration = unsafe {
-            Registration::new(tx, |context, handle| {
-                NotifyUnicastIpAddressChange(AF_INET, Some(on_address_change), Some(context), false, handle)
-            })
-        };
-        registration.unwrap_or_else(|status| panic!("NotifyUnicastIpAddressChange failed: {status:?}"))
-    }
-
-    /// The notification callback.
-    ///
-    /// **It must not read `DadState`.** `NotifyUnicastIpAddressChange`'s contract
-    /// is that the row handed to the callback "contains incomplete data ... only
-    /// enough information that an application can call
-    /// `GetUnicastIpAddressEntry`": exactly `Address`, `InterfaceLuid` and
-    /// `InterfaceIndex`. Every other member — `DadState` included — is left at
-    /// its zero value, and `IpDadStateInvalid` IS zero, so reading it here
-    /// reports a rejection on every single notification.
-    ///
-    /// So the callback forwards only the interface index and the main thread
-    /// does the authoritative query. Keeping it to a channel send also respects
-    /// the documented rule that `CancelMibChangeNotify2` must never be reached
-    /// from the callback thread.
-    unsafe extern "system" fn on_address_change(
-        context: *const core::ffi::c_void,
-        row: *const MIB_UNICASTIPADDRESS_ROW,
-        _kind: MIB_NOTIFICATION_TYPE,
-    ) {
-        if context.is_null() || row.is_null() {
-            return;
-        }
-        // SAFETY: `context` is the `Sender` that `Registration` keeps alive for as
-        // long as this can run. `row` is kernel-owned and valid for the
-        // duration of the callback; `InterfaceIndex` is one of the three members
-        // the API documents as populated.
-        let tx = unsafe { &*(context as *const Sender<u32>) };
-        let index = unsafe { (*row).InterfaceIndex };
-        let _ = tx.send(index);
     }
 
     /// Ask for the COMPLETE entry, which is the only place `DadState` is real.
@@ -212,8 +162,7 @@ mod windows_impl {
 
         // Registered BEFORE the adapter exists, so the address's DAD transition
         // cannot be missed in the gap between creation and subscription.
-        let (tx, rx) = channel::<u32>();
-        let registration = register(tx);
+        let addresses = AddressNotify::register();
 
         let _guard = AdapterGuard;
         let _device = tun_engine::Device::build(|c| {
@@ -230,8 +179,8 @@ mod windows_impl {
         //
         // The notification only reports THAT something changed; `dad_verdict`
         // does the authoritative `GetUnicastIpAddressEntry` query, because the
-        // row handed to the callback leaves `DadState` zeroed and zero is
-        // `IpDadStateInvalid` (see `on_address_change`).
+        // row handed to the callback leaves `DadState` zeroed (see
+        // `AddressNotify::wait`).
         //
         // Checks BEFORE blocking, so an address that is already usable by the
         // time `Device::build` returns needs no notification at all. Registering
@@ -257,14 +206,14 @@ mod windows_impl {
             }
             // Not usable yet: block until the OS reports another change, then
             // re-read the authoritative state.
-            rx.recv().expect("the channel outlives the registration");
+            addresses.wait();
         };
 
         // The registration is no longer needed once the address is known
         // usable — dropped explicitly (rather than left to fall out of scope
         // after the assertions below) so it cannot be live, even briefly,
         // while `best_route` runs.
-        drop(registration);
+        drop(addresses);
 
         let hop = tun_engine::gateway::best_route(TEST_DEST.parse().unwrap())
             .expect("route lookup must not fail")

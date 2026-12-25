@@ -119,7 +119,7 @@ impl OwnedRoute {
     /// route to the same prefix.
     pub fn add(prefix: &str, interface: &str, nexthop: Option<IpAddr>) -> Self {
         let v6 = is_v6(prefix);
-        assert_no_pre_existing(prefix, v6);
+        assert_no_pre_existing(prefix);
         let out = if cfg!(target_os = "windows") {
             // NOTE: no manual quotes around the interface value. `Command::args`
             // already escapes each element as ONE argv token for the standard
@@ -332,32 +332,30 @@ impl Drop for OwnedRoute {
 /// Refuse to add a second route to `prefix`: a route this harness did not
 /// create must never be doubled up on, nor deleted out from under whatever
 /// did create it.
-fn assert_no_pre_existing(prefix: &str, v6: bool) {
+fn assert_no_pre_existing(prefix: &str) {
+    if let Some(existing) = route_in_table(prefix) {
+        panic!("HARNESS: a pre-existing route to {prefix} already exists — refusing to add a second:\n{existing}");
+    }
+}
+
+/// The machine's route to exactly the network `prefix`, IPv4 or IPv6, as the platform's own tool prints it.
+pub fn route_in_table(prefix: &str) -> Option<String> {
     if cfg!(target_os = "windows") {
         let existing = ps_output(&format!(
             "(Get-NetRoute -DestinationPrefix '{prefix}' -ErrorAction SilentlyContinue | Format-Table -AutoSize | Out-String).Trim()"
         ));
-        assert!(
-            existing.is_empty(),
-            "HARNESS: a pre-existing route to {prefix} already exists — refusing to add a second:\n{existing}"
-        );
-        return;
+        return (!existing.is_empty()).then_some(existing);
     }
-    let table = netstat_routes(v6);
-    let existing = table.lines().find(|l| {
-        l.split_whitespace().next().is_some_and(|dest| {
-            if v6 {
-                netstat_v6_dest_is(dest, prefix)
-            } else {
-                netstat_v4_dest_is(dest, prefix)
-            }
+    let v6 = is_v6(prefix);
+    let is_prefix = if v6 { netstat_v6_dest_is } else { netstat_v4_dest_is };
+    netstat_routes(v6)
+        .lines()
+        .find(|line| {
+            line.split_whitespace()
+                .next()
+                .is_some_and(|dest| is_prefix(dest, prefix))
         })
-    });
-    assert!(
-        existing.is_none(),
-        "HARNESS: a pre-existing route to {prefix} already exists — refusing to add a second:\n{}",
-        existing.unwrap_or_default()
-    );
+        .map(str::to_string)
 }
 
 /// `netstat -rn -f inet` (`inet6` for `v6`): macOS's routing table, one route per row.

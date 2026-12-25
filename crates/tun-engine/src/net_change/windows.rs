@@ -16,8 +16,7 @@ use crate::mib_notification::Registration;
 /// Both notifications wake one [`Notify`], which keeps a single wake for a reader that is not waiting.
 pub(super) struct Source {
     changed: Arc<Notify>,
-    _routes: Registration<Arc<Notify>>,
-    _interfaces: Registration<Arc<Notify>>,
+    _registrations: Vec<Registration<Arc<Notify>>>,
 }
 
 impl Source {
@@ -40,11 +39,15 @@ impl Source {
             })
         }
         .map_err(refused)?;
-        Ok(Self {
+        Ok(Self::over(changed, vec![routes, interfaces]))
+    }
+
+    /// The reader of the wakes `registrations` leave in `changed`.
+    fn over(changed: Arc<Notify>, registrations: Vec<Registration<Arc<Notify>>>) -> Self {
+        Self {
             changed,
-            _routes: routes,
-            _interfaces: interfaces,
-        })
+            _registrations: registrations,
+        }
     }
 
     pub(super) async fn changed(&mut self) -> io::Result<()> {
@@ -64,4 +67,4 @@ unsafe extern "system" fn on_change<Row>(context: *const c_void, _row: *const Ro
 
 #[cfg(test)]
 #[path = "windows_tests.rs"]
-mod windows_tests;
+pub(super) mod platform_tests;

@@ -40,8 +40,8 @@ impl Source {
 }
 
 /// Whether a message of this type tells of a changed route or interface. `RTM_GET` answers a read, which may be the
-/// one that a wake led to. An address alone moves no route. A redirect sets the route to one
-/// host, and the kernel announces it in no other way.
+/// one that a wake led to. An address alone moves no route. A redirect sets the route to one host; only kernels from
+/// xnu 12377.101 on deliver its message to a routing socket.
 fn is_change(kind: c_int) -> bool {
     [
         libc::RTM_IFINFO,
@@ -55,4 +55,4 @@ fn is_change(kind: c_int) -> bool {
 
 #[cfg(test)]
 #[path = "macos_tests.rs"]
-mod macos_tests;
+pub(super) mod platform_tests;
