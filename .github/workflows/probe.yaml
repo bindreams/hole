@@ -1,0 +1,58 @@
+name: Probe
+on:
+  push:
+    branches: [azhukova/1516-probe]
+permissions: {}
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-latest, macos-15]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - run: |
+          sw_vers; uname -m
+          cat > probe.py <<'PY'
+          import os, shutil, subprocess, tempfile, time
+          HD = "/usr/bin/hdiutil"
+          def case(name, echo, pause, silent_stdout, writes_after):
+              d = tempfile.mkdtemp(); c = d + "/contents"; v = d + "/volume"; i = d + "/image.dmg"
+              os.mkdir(c); os.mkdir(v)
+              for n in ("hole", "program"):
+                  shutil.copy("/bin/cat", f"{c}/{n}")
+                  subprocess.run(["codesign", "--force", "--sign", "-", "--identifier", "com.hole.app", f"{c}/{n}"], check=True, capture_output=True)
+              subprocess.run([HD, "create", "-quiet", "-srcfolder", c, i], check=True)
+              subprocess.run([HD, "attach", "-quiet", "-nobrowse", "-readonly", "-mountpoint", v, i], check=True)
+              out = subprocess.DEVNULL if silent_stdout else subprocess.PIPE
+              ps = [subprocess.Popen([f"{v}/{n}"], stdin=subprocess.PIPE, stdout=out) for n in ("hole", "program")]
+              if echo:
+                  for p in ps:
+                      p.stdin.write(b"x"); p.stdin.flush(); assert p.stdout.read(1) == b"x"
+              time.sleep(pause)
+              before = [p.poll() for p in ps]
+              t = time.time()
+              r = subprocess.run([HD, "detach", "-quiet", "-force", v])
+              after = [p.poll() for p in ps]
+              took = time.time() - t
+              sig = [subprocess.run(["codesign", "-v", f"+{p.pid}"], capture_output=True, text=True).stderr.strip() for p in ps]
+              time.sleep(3)
+              later = [p.poll() for p in ps]
+              woken = None
+              if writes_after and later == [None, None]:
+                  for p in ps:
+                      p.stdin.write(b"y"); p.stdin.flush()
+                  time.sleep(2); woken = [p.poll() for p in ps]
+              print(f"{name}: before={before} detach rc={r.returncode} {took:.1f}s after={after} 3s later={later} woken={woken}\n    codesign={sig}", flush=True)
+              for p in ps: p.kill(); p.wait()
+          for n in range(3):
+              case("as the test: no echo, no pause", False, 0, True, False)
+              case("no echo, 5 s", False, 5, True, False)
+              case("echo", True, 0, False, False)
+              case("echo, 5 s", True, 5, False, True)
+          PY
+          python3 probe.py
+          ls -t ~/Library/Logs/DiagnosticReports /Library/Logs/DiagnosticReports 2>/dev/null | head
+          for f in $(ls -t ~/Library/Logs/DiagnosticReports/*.ips 2>/dev/null | head -2); do head -c 3500 "$f"; echo; done
+          log show --last 5m --style compact --predicate 'eventMessage CONTAINS "CODE SIGNING" OR eventMessage CONTAINS "AMFI"' 2>/dev/null | tail -n 20
