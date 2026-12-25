@@ -408,8 +408,9 @@ named under that table.
 ```{dropdown} Behaviours of the kill switch outside the table
 - Lockdown ticked while connected blocks nothing until the next connect ([#1271](https://github.com/bindreams/hole/issues/1271)).
 - On macOS, a bridge that could not take the `hole` group (there is no such group, or the bridge is not root) loads a
-  ruleset without the group permit and warns in `bridge.log`. Under a block it reaches only the server's address, so it
-  cannot look up a server given by name.
+  ruleset without the group permit and warns in `bridge.log`. Under a block that is already up it loads nothing before
+  its lookup, and the rules in force still name the last server: it reaches only that address, so it cannot look up a
+  server given by name. It asks for the group again at every start and when `hole bridge grant-access` runs.
 - On macOS, a failed load of the transient cover's ruleset over a still-live prior cover reloads `/etc/pf.conf` and so
   reopens the host that cover was blocking; `engage` cannot tell a first engage from a transition, so its warning is
   worded as a possibility ([#1004](https://github.com/bindreams/hole/issues/1004)).

@@ -77,7 +77,7 @@ on either platform. It records the claim *Lockdown is on, because its cover was 
   state directory delete a *running* first bridge's server permit while the block-all stayed in force, so the refresh
   lives inside `engage_lockdown`'s own transaction. Until the next connect, the adopted cover keeps a stale server
   permit. On Windows the App-ID permit already lets the bridge and plugin binaries out in that window. On macOS the group
-  permit does the same, and a start loads it before its first lookup, since an older release's ruleset has none
+  permit does the same, and a start adds it before its first lookup, since an older release's ruleset has none
   ([macOS](kill-switch-macos.md#what-a-macos-restart-under-the-cover-has-to-do)).
 - **One reclaim, Windows only.** `reclaim_stale_tun_permit` deletes the TUN permit when the TUN name no longer resolves
   to an interface. A `NET_LUID` is a type and an index, and NDIS can hand a freed index to an unrelated wintun adapter,
