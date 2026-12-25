@@ -199,4 +199,4 @@ mod metric_tests;
 
 #[cfg(test)]
 #[path = "metric_privileged_tests.rs"]
-mod metric_privileged_tests;
+pub(crate) mod metric_privileged_tests;

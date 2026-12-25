@@ -10,7 +10,8 @@ use windows::Win32::NetworkManagement::IpHelper::CancelMibChangeNotify2;
 #[path = "mib_notification_tests.rs"]
 mod mib_notification_tests;
 
-/// A registered change notification and the context its callback reads. Once it is dropped no callback runs.
+/// A registered change notification and the context its callback reads. Once it is dropped no callback runs,
+/// unless the cancel is refused: then the context is leaked, and stays valid for a callback that still comes.
 pub(crate) struct Registration<C: Send + Sync> {
     handle: HANDLE,
     context: *mut C,
@@ -58,6 +59,10 @@ impl<C: Send + Sync> Drop for Registration<C> {
             warn!(
                 code = status.0,
                 "CancelMibChangeNotify2 failed; leaking the notification's context"
+            );
+            debug_assert!(
+                std::thread::panicking(),
+                "CancelMibChangeNotify2 refused a registered handle: {status:?}"
             );
             return;
         }

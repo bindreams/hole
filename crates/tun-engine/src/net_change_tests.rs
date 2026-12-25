@@ -1,14 +1,79 @@
-//! The subscription against the real kernel. Adding a route needs elevation, so these run on the `tun` lane.
+//! The subscription over changes the test makes up, and against the real kernel. Changing the real kernel's routes and
+//! interfaces needs elevation, so those tests run on the `tun` lane.
 //! COUPLED NAMES: `routing_global_net_state_` puts them in `.config/nextest.toml`'s `global_net_state` group.
 
-use std::future::Future;
-use std::pin::pin;
-use std::task::{Context, Waker};
+use std::future::{poll_fn, Future};
+use std::pin::{pin, Pin};
+use std::task::Poll;
 use std::time::Duration;
 
+use super::platform::platform_tests::{source, Kernel, OwnInterface};
 use super::*;
-use crate::test_utils::OwnedRoute;
+use crate::test_utils::{route_in_table, OwnedRoute};
 use crate::{GLOBAL_NET_STATE, TUN};
+
+pub(super) fn block_on(test: impl Future<Output = ()>) {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("HARNESS: build tokio runtime")
+        .block_on(test);
+}
+
+async fn poll_once<F: Future>(mut future: Pin<&mut F>) -> Poll<F::Output> {
+    poll_fn(|context| Poll::Ready(future.as_mut().poll(context))).await
+}
+
+// Made-up changes =====================================================================================================
+
+/// Whether what `kernel` has announced so far wakes the reader.
+pub(super) async fn wakes(changes: &mut NetChanges, kernel: &Kernel) -> bool {
+    let mut wait = pin!(changes.next());
+    poll_fn(|context| match wait.as_mut().poll(context) {
+        Poll::Ready(outcome) => {
+            outcome.expect("the wait");
+            Poll::Ready(true)
+        }
+        Poll::Pending if kernel.is_heard() => Poll::Ready(false),
+        Poll::Pending => Poll::Pending,
+    })
+    .await
+}
+
+#[skuld::test]
+fn changes_nobody_waited_for_are_one_wake() {
+    block_on(async {
+        let (source, kernel) = source();
+        let mut changes = NetChanges(source);
+        kernel.change();
+        kernel.change();
+        assert!(wakes(&mut changes, &kernel).await, "two changes woke nobody");
+        assert!(
+            !wakes(&mut changes, &kernel).await,
+            "a second wake for changes already answered"
+        );
+    });
+}
+
+/// The wait is dropped after the change was announced and before it could return.
+#[skuld::test]
+fn a_dropped_wait_leaves_its_change_to_the_next() {
+    block_on(async {
+        let (source, kernel) = source();
+        let mut changes = NetChanges(source);
+        {
+            let mut wait = pin!(changes.next());
+            assert!(poll_once(wait.as_mut()).await.is_pending());
+            kernel.change();
+        }
+        assert!(
+            wakes(&mut changes, &kernel).await,
+            "the change went with the dropped wait"
+        );
+    });
+}
+
+// The real kernel =====================================================================================================
 
 /// TEST-NET-3: no traffic of the machine goes there.
 const NETWORK: &str = "203.0.113.0/24";
@@ -21,47 +86,59 @@ const LOOPBACK: &str = if cfg!(target_os = "macos") {
 /// The failure bound on the kernel's notification, which might never come.
 const KERNEL_BOUND: Duration = Duration::from_secs(30);
 
-/// Subscribes, and takes the wakes the machine's own changes already left.
-fn subscribe_quietly() -> NetChanges {
-    let mut changes = NetChanges::subscribe().expect("the subscription");
-    let mut context = Context::from_waker(Waker::noop());
-    while pin!(changes.next()).poll(&mut context).is_ready() {}
-    changes
+/// Reads the state after each wake, as the subscription asks, until `changed` finds the test's own change in it.
+async fn read_until(changes: &mut NetChanges, changed: impl Fn() -> bool) {
+    loop {
+        changes.next().await.expect("the wait");
+        if changed() {
+            return;
+        }
+    }
 }
 
-async fn assert_wakes(changes: &mut NetChanges, change: &str) {
-    tokio::time::timeout(KERNEL_BOUND, changes.next())
+async fn assert_seen(reader: impl Future<Output = ()>, change: &str) {
+    tokio::time::timeout(KERNEL_BOUND, reader)
         .await
-        .unwrap_or_else(|_| panic!("{change} woke nobody within {KERNEL_BOUND:?}"))
-        .expect("the wait");
-}
-
-fn block_on(test: impl Future<Output = ()>) {
-    tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .expect("HARNESS: build tokio runtime")
-        .block_on(test);
+        .unwrap_or_else(|_| panic!("no wake led the reader to {change} within {KERNEL_BOUND:?}"));
 }
 
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn routing_global_net_state_a_route_change_wakes_the_watcher() {
     block_on(async {
-        let mut changes = subscribe_quietly();
-        let waiting = tokio::spawn(async move { assert_wakes(&mut changes, "an added route").await });
-        let route = OwnedRoute::add(NETWORK, LOOPBACK, None);
-        waiting.await.expect("the waiting task");
-        drop(route);
+        let mut changes = NetChanges::subscribe().expect("the subscription");
+        let mut reader = pin!(read_until(&mut changes, || route_in_table(NETWORK).is_some()));
+        assert!(
+            poll_once(reader.as_mut()).await.is_pending(),
+            "the reader is not waiting"
+        );
+        let _route = OwnedRoute::add(NETWORK, LOOPBACK, None);
+        assert_seen(reader, "the added route").await;
     });
 }
 
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn routing_global_net_state_a_change_before_the_wait_wakes_the_watcher() {
     block_on(async {
-        let mut changes = subscribe_quietly();
-        let route = OwnedRoute::add(NETWORK, LOOPBACK, None);
-        assert_wakes(&mut changes, "a route added before the wait").await;
-        drop(route);
+        let mut changes = NetChanges::subscribe().expect("the subscription");
+        let _route = OwnedRoute::add(NETWORK, LOOPBACK, None);
+        let reader = read_until(&mut changes, || route_in_table(NETWORK).is_some());
+        assert_seen(reader, "the route added before the wait").await;
+    });
+}
+
+/// The change is the interface's alone: it touches no route.
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+fn routing_global_net_state_an_interface_change_wakes_the_watcher() {
+    block_on(async {
+        let interface = OwnInterface::open();
+        let new = interface.setting() + 1;
+        let mut changes = NetChanges::subscribe().expect("the subscription");
+        let mut reader = pin!(read_until(&mut changes, || interface.setting() == new));
+        assert!(
+            poll_once(reader.as_mut()).await.is_pending(),
+            "the reader is not waiting"
+        );
+        interface.set(new);
+        assert_seen(reader, "the interface's new setting").await;
     });
 }

@@ -14,8 +14,15 @@ mod platform;
 /// It says that something may have changed, never what: read the state after each wake. Subscribe before the first
 /// read, and no announced change falls between a read and the next wait.
 ///
-/// **A change can go unannounced on macOS**: the kernel drops a message it has no room for, and says so nowhere. So
-/// the reader must also read the state again at a steady pace.
+/// **A change can go unannounced on macOS**, so the reader must also read the state again at a steady pace, whether or
+/// not a session is up. The kernel does not tell of:
+///
+/// - a change whose message it has no room for;
+/// - before xnu 12377.101 (macOS 15 and early macOS 26), redirects, and IPv6 default and on-link routes. A wake on
+///   joining a network comes before its general IPv6 default route is there;
+/// - the routes it purges with a removed interface, on every version.
+///
+/// Windows does not tell of a new MTU: read it when it is needed.
 pub struct NetChanges(platform::Source);
 
 impl NetChanges {
@@ -26,7 +33,6 @@ impl NetChanges {
     }
 
     /// Returns once a change was announced since the subscription or the last return; several may be answered as one.
-    /// On macOS a change can go unannounced, so the reader must also read the state again at a steady pace.
     /// Cancel-safe: a dropped wait loses no change. After an error a change may have been missed.
     pub async fn next(&mut self) -> io::Result<()> {
         self.0.changed().await

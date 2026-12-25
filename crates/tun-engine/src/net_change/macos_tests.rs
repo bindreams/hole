@@ -1,92 +1,108 @@
-//! What the source does with each kind of message. A socket pair stands for the kernel, which cannot be made to send a
-//! chosen message; its own messages are `net_change_tests.rs`'s.
+//! A socket pair stands for the kernel, which cannot be made to send a chosen message; and what the source does with
+//! each kind of message.
 
-use std::future::{poll_fn, Future};
+use std::cell::RefCell;
 use std::io::ErrorKind;
 use std::mem::{offset_of, size_of, MaybeUninit};
 use std::os::unix::net::UnixDatagram;
-use std::pin::pin;
-use std::task::Poll;
+
+use tun::AbstractDevice;
 
 use super::*;
+use crate::net_change::net_change_tests::{block_on, wakes};
+use crate::net_change::NetChanges;
+use crate::test_utils::open_test_tun;
+use crate::test_utils::test_tun::RemoveAdapter;
 
-/// A message of this type, with nothing else in it.
-fn message(kind: c_int) -> Vec<u8> {
-    let mut message = vec![0; size_of::<libc::rt_msghdr>()];
-    message[offset_of!(libc::rt_msghdr, rtm_type)] = u8::try_from(kind).expect("a message type is one byte");
-    message
+pub(in crate::net_change) struct Kernel {
+    sender: UnixDatagram,
+    /// A second handle on the source's socket.
+    receiver: Socket,
 }
 
-/// Runs `test` with a source, the end that sends to it, and a second handle on the source's socket.
-fn with_source<F: Future<Output = ()>>(test: impl FnOnce(Source, UnixDatagram, Socket) -> F) {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_io()
-        .build()
-        .expect("HARNESS: build tokio runtime");
-    runtime.block_on(async {
-        let (kernel, socket) = UnixDatagram::pair().expect("HARNESS: a socket pair");
-        let socket = Socket::from(socket);
-        let same_socket = socket.try_clone().expect("HARNESS: a second handle");
-        let source = Source::over(socket).expect("the source");
-        test(source, kernel, same_socket).await;
-    });
+/// Needs a Tokio runtime.
+pub(in crate::net_change) fn source() -> (Source, Kernel) {
+    let (sender, receiver) = UnixDatagram::pair().expect("HARNESS: a socket pair");
+    let receiver = Socket::from(receiver);
+    let source = Source::over(receiver.try_clone().expect("HARNESS: a second handle")).expect("the source");
+    (source, Kernel { sender, receiver })
 }
 
-fn is_empty(socket: &Socket) -> bool {
-    match socket.recv_with_flags(&mut [MaybeUninit::uninit()], libc::MSG_PEEK | libc::MSG_DONTWAIT) {
-        Ok(_) => false,
-        Err(e) if e.kind() == ErrorKind::WouldBlock => true,
-        Err(e) => panic!("HARNESS: look into the socket: {e}"),
+impl Kernel {
+    pub(in crate::net_change) fn change(&self) {
+        self.send(libc::RTM_ADD, size_of::<libc::rt_msghdr>());
     }
-}
 
-/// Whether the messages that wait in `source` wake its reader. `socket` is the source's own.
-async fn wakes(source: &mut Source, socket: &Socket) -> bool {
-    let mut wait = pin!(source.changed());
-    poll_fn(|context| match wait.as_mut().poll(context) {
-        Poll::Ready(outcome) => {
-            outcome.expect("the wait");
-            Poll::Ready(true)
+    /// Whether the source has taken every message.
+    pub(in crate::net_change) fn is_heard(&self) -> bool {
+        let flags = libc::MSG_PEEK | libc::MSG_DONTWAIT;
+        match self.receiver.recv_with_flags(&mut [MaybeUninit::uninit()], flags) {
+            Ok(_) => false,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => true,
+            Err(e) => panic!("HARNESS: look into the socket: {e}"),
         }
-        Poll::Pending if is_empty(socket) => Poll::Ready(false),
-        Poll::Pending => Poll::Pending,
-    })
-    .await
-}
+    }
 
-#[skuld::test]
-fn only_a_changed_route_or_interface_is_a_change() {
-    for (kind, change) in [
-        (libc::RTM_IFINFO, true),
-        (libc::RTM_ADD, true),
-        (libc::RTM_DELETE, true),
-        (libc::RTM_CHANGE, true),
-        (RTM_REDIRECT, true),
-        (libc::RTM_NEWADDR, false),
-        (libc::RTM_DELADDR, false),
-        (libc::RTM_GET, false),
-        (libc::RTM_MISS, false),
-        (0xff, false),
-    ] {
-        assert_eq!(is_change(kind), change, "message type {kind:#x}");
+    /// Sends a message of this type and length, with nothing else in it.
+    fn send(&self, kind: c_int, len: usize) {
+        let mut message = vec![0; len];
+        message[offset_of!(libc::rt_msghdr, rtm_type)] = u8::try_from(kind).expect("a message type is one byte");
+        self.sender.send(&message).expect("HARNESS: send");
     }
 }
 
 #[skuld::test]
-fn a_wake_answers_every_message_that_waits() {
-    with_source(|mut source, kernel, socket| async move {
-        for kind in [libc::RTM_GET, libc::RTM_ADD, libc::RTM_GET, libc::RTM_DELETE] {
-            kernel.send(&message(kind)).expect("HARNESS: send");
+fn only_a_changed_route_or_interface_wakes_the_reader() {
+    const ROUTE: usize = size_of::<libc::rt_msghdr>();
+    const LINK: usize = size_of::<libc::if_msghdr>();
+    block_on(async {
+        for (kind, len, change) in [
+            (libc::RTM_IFINFO, LINK, true),
+            (libc::RTM_ADD, ROUTE, true),
+            (libc::RTM_DELETE, ROUTE, true),
+            (libc::RTM_CHANGE, ROUTE, true),
+            // `RTM_REDIRECT` in `<net/route.h>`.
+            (0x6, ROUTE, true),
+            (libc::RTM_NEWADDR, ROUTE, false),
+            (libc::RTM_DELADDR, ROUTE, false),
+            (libc::RTM_GET, ROUTE, false),
+            (libc::RTM_MISS, ROUTE, false),
+            (0xff, ROUTE, false),
+            // Too short for a header.
+            (libc::RTM_ADD, ROUTE - 1, false),
+        ] {
+            let (source, kernel) = source();
+            kernel.send(kind, len);
+            let woke = wakes(&mut NetChanges(source), &kernel).await;
+            assert_eq!(woke, change, "message type {kind:#x} of {len} bytes");
+            assert!(
+                kernel.is_heard(),
+                "message type {kind:#x} of {len} bytes is still in the socket"
+            );
         }
-        assert!(wakes(&mut source, &socket).await, "two changes woke nobody");
-        assert!(is_empty(&socket), "a message is left for a second wake");
     });
 }
 
-#[skuld::test]
-fn a_read_of_the_routes_wakes_nobody() {
-    with_source(|mut source, kernel, socket| async move {
-        kernel.send(&message(libc::RTM_GET)).expect("HARNESS: send");
-        assert!(!wakes(&mut source, &socket).await, "an RTM_GET woke the reader");
-    });
+/// An interface of the test's own, with a setting whose change the kernel announces: the MTU.
+pub(in crate::net_change) struct OwnInterface {
+    device: RefCell<tun::AsyncDevice>,
+    _adapter: RemoveAdapter,
+}
+
+impl OwnInterface {
+    pub(in crate::net_change) fn open() -> Self {
+        let tun = open_test_tun();
+        Self {
+            device: RefCell::new(tun.device.into_inner().0),
+            _adapter: tun.adapter,
+        }
+    }
+
+    pub(in crate::net_change) fn setting(&self) -> u16 {
+        self.device.borrow().mtu().expect("HARNESS: read the MTU")
+    }
+
+    pub(in crate::net_change) fn set(&self, mtu: u16) {
+        self.device.borrow_mut().set_mtu(mtu).expect("HARNESS: set the MTU");
+    }
 }
