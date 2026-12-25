@@ -572,7 +572,14 @@ fn a_server_keeps_a_route_narrower_than_the_splits_and_gets_its_own_otherwise() 
             "an answer that no rule gives, from a table that does not change",
             "192.168.1.7",
             Some(route("0.0.0.0/0", "0.0.0.0", "utun4", 0)),
-            vec![direct("192.168.1.0/24", 0)],
+            vec![gateway(), direct("192.168.1.0/24", 0)],
+            Bypass("0.0.0.0", "utun4"),
+        ),
+        (
+            "a narrow answer that no rule gives, from a table that does not change",
+            "192.168.1.7",
+            Some(route("192.168.0.0/16", "0.0.0.0", "utun4", 0)),
+            vec![gateway(), direct("192.168.1.0/24", 0)],
             Nothing("utun4"),
         ),
         (

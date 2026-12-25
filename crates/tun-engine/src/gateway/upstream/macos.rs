@@ -256,14 +256,17 @@ fn server_route_with(
                 .filter(|held| !held.is_clone())
                 .cloned()
                 .collect::<Vec<_>>();
-            let seen = Some((route, lasting));
+            let seen = Some((route.clone(), lasting));
             if seen != last {
                 debug!("the route to the server changed while it was read; reading again");
                 last = seen;
                 continue;
             }
-            // Nothing changes, so the kernel chose by a rule that `lookup_in` does not have. Its answer is the route.
+            // Nothing changes, so the kernel chose by a rule that `lookup_in` does not have, and the table tells nothing
+            // more about the server. A clone's network is not known, so it does not stand.
             warn!("the system's route to the server is not the one its route table leads to; using the system's");
+            let stands = !route.is_clone() && outlasts_the_splits(dest, route.network.prefix_len());
+            return Ok(Some(ServerHop { hop: own, stands }));
         }
         let stands = stands(dest, &table);
         // This machine's own addresses leave by `lo0`: the gateway is no way to them.
