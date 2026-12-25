@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tun_engine::gateway::{GatewayInfo, NextHop, ServerRoute};
-use tun_engine::routing::failclosed::{lockdown_state, CoverLock};
+use tun_engine::routing::failclosed::{lockdown_state, CoverKind, CoverLock, ReleaseError};
 use tun_engine::routing::{
     self as routing, state as route_state, InstallResult, InstalledRoutes, RoutedFamilies, RoutesInstalled, Routing,
 };
@@ -400,11 +400,14 @@ impl Routing for MockRouting {
         None
     }
 
-    fn release_all_covers(&self, lock: &tun_engine::routing::failclosed::CoverLock) -> Result<(), RoutingError> {
+    fn release_all_covers(&self, lock: &tun_engine::routing::failclosed::CoverLock) -> Result<(), ReleaseError> {
         self.release_all_calls.fetch_add(1, Ordering::SeqCst);
         *self.released_under.lock().unwrap() = Some(lock.state_dir().to_path_buf());
         if self.fail_release.load(Ordering::SeqCst) {
-            return Err(crate::test_support::mock_gateway_failure());
+            return Err(ReleaseError {
+                failed: vec![CoverKind::Transient, CoverKind::Lockdown],
+                cause: crate::test_support::mock_gateway_failure(),
+            });
         }
         Ok(())
     }
@@ -893,6 +896,7 @@ fn status_when_not_running_returns_false() {
                 ipv6_bypass_available: true,
                 lockdown_enabled: false,
                 cover_presence: hole_common::protocol::CoverPresence::Absent,
+                release_unconfirmed: false,
                 blocked_until_connected: false,
                 settings_revision: hole_common::settings::Revision::absent(),
             }
@@ -2683,7 +2687,7 @@ async fn a_failed_stop_logs_the_cause() {
         super::handle_stop(axum::extract::State(ipc_state(proxy))).await
     };
 
-    assert!(result.is_err(), "a failed stop must be reported");
+    assert!(result.is_ok(), "the proxy is down all the same");
     let log = writer.snapshot();
     assert!(
         log.contains(crate::test_support::MOCK_ROOT_CAUSE),
@@ -4096,7 +4100,7 @@ fn the_unblock_and_the_start_persist_run_under_the_cover_lock() {
         position(&start, "generation.load(") < position(&start, "write_start_records("),
         "the start must read `unblock_generation` before its writes: {start:?}"
     );
-    // The unblock bumps under the lock, and only after the `Off` write that `?` has confirmed.
+    // The unblock bumps under the lock, and only after the `Off` target write that succeeded.
     let unblock = sites_of("handle_unblock");
     assert!(
         position(&unblock, "target::apply(") < position(&unblock, "generation.fetch_add("),
@@ -4978,6 +4982,8 @@ fn an_attach_during_exit_is_refused_with_the_process_that_refused() {
     });
 }
 
+#[path = "ipc_tests/disconnect_tests.rs"]
+mod disconnect_tests;
 #[path = "ipc_tests/ownership_tests.rs"]
 mod ownership_tests;
 

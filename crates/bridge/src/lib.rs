@@ -22,6 +22,7 @@ pub mod foreground;
 pub mod group;
 pub mod hole_router;
 pub mod ipc;
+pub mod known_lockdown;
 pub mod lifecycle;
 pub mod liveness;
 pub mod logging;
@@ -52,6 +53,7 @@ pub(crate) mod shared_proxy;
 pub mod socket;
 pub(crate) mod state_placement;
 pub mod target;
+pub mod unreleased_covers;
 pub mod unsafe_folders;
 
 // Cross-cutting test helpers. Deviates from the sibling `foo_tests.rs`

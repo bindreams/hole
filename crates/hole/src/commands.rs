@@ -376,6 +376,7 @@ fn map_status_response(
         "bridge_notice": snap.bridge.notice(),
         "state_seq": snap.seq,
         "error": snap.error,
+        "block_in_force": snap.block().in_force(),
         "uptime_secs": uptime_secs,
         "invalid_filters": invalid_filters,
         "udp_proxy_available": udp,

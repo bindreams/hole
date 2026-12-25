@@ -357,6 +357,76 @@ fn start_error_cli_disposition() {
     );
 }
 
+/// Someone at a terminal is told commands, not items of the app's menu.
+#[skuld::test]
+fn stop_error_cli_names_what_a_terminal_can_do() {
+    use hole_common::protocol::{Leftover, StopError};
+    let left = vec![
+        Leftover::Target,
+        Leftover::Routes,
+        Leftover::RoutesUnknown,
+        Leftover::Cover,
+        Leftover::CoverUnknown,
+    ];
+    let lines = stop_error_cli(&StopError::Incomplete { left });
+    assert_eq!(
+        lines,
+        [
+            "Hole could not save that you disconnected. It may connect again when it next starts.",
+            "Some network settings could not be put back. Restart the computer to reset them.",
+            "Hole could not read its record of the network routes it added. Some of them may still be in place.",
+            "The network is still blocked. Stop Hole's bridge service, then run \"hole bridge unlock\" as an \
+             administrator (use sudo on macOS).",
+            "Hole could not check whether the network is still blocked. If you have no internet, stop Hole's bridge \
+             service, then run \"hole bridge unlock\" as an administrator (use sudo on macOS).",
+        ]
+    );
+    let failed = StopError::Failed { message: "x".into() };
+    assert_eq!(stop_error_cli(&failed), ["bridge rejected stop: x"]);
+}
+
+#[skuld::test]
+fn unlock_error_cli_says_what_may_still_block_and_what_to_do() {
+    use hole_bridge::cutover::{CoverKind, ReleaseError, UnlockError};
+    let not_released = |failed: &[CoverKind]| {
+        UnlockError::Release(ReleaseError {
+            failed: failed.to_vec(),
+            cause: hole_bridge::cutover::RoutingError::RouteSetup("access denied".into()),
+        })
+    };
+    let cases = [
+        (
+            UnlockError::BridgeRuns,
+            "a bridge instance is running; use the in-app \"Unblock Network\" action instead of `hole bridge unlock`",
+        ),
+        (
+            UnlockError::Liveness(std::io::Error::other("access denied")),
+            "Hole could not find out whether its bridge is running: access denied",
+        ),
+        (
+            not_released(&[CoverKind::Lockdown]),
+            "the kill switch may still block the network: route setup failed: access denied",
+        ),
+        (
+            not_released(&[CoverKind::Transient]),
+            "the block of a failed connection may still be in force: route setup failed: access denied",
+        ),
+        (
+            not_released(&[CoverKind::Lockdown, CoverKind::Transient]),
+            "the kill switch may still block the network; the block of a failed connection may still be in force: \
+             route setup failed: access denied",
+        ),
+        (
+            UnlockError::Unsaved(std::io::Error::other("disk full").into()),
+            "the network is no longer blocked, but Hole could not save that. It may connect or block again when it next \
+             starts: disk full",
+        ),
+    ];
+    for (e, expected) in cases {
+        assert_eq!(unlock_error_cli(&e), expected);
+    }
+}
+
 // Proxy subcommand parsing ============================================================================================
 
 #[skuld::test]

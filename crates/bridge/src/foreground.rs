@@ -131,8 +131,8 @@ async fn notify_ready(spec: &str) {
     }
 }
 
-/// `CutoverRestart` if a successor bridge is coming, else `ProcessExiting`. Never `UserStopped`: a shutdown is not the
-/// user's disconnect.
+/// `CutoverRestart` if a successor bridge is coming, else `ProcessExiting`. A shutdown is not
+/// the user's Disconnect.
 pub(crate) fn shutdown_reason(cutover_under_way: bool) -> crate::target::SessionEvent {
     if cutover_under_way {
         crate::target::SessionEvent::CutoverRestart
@@ -304,11 +304,9 @@ pub(crate) async fn serve_until_shutdown<P: Proxy, R: Routing>(
     let detached = server.detached.clone();
     server.run_until(shutdown.cancelled(), &mut on_phase).await;
 
-    // Neither event `shutdown_event` can produce is a user disconnect, so
-    // the target is left unchanged either way (unlike a plain `pm.stop()`,
-    // which is `SessionEvent::UserStopped` and would wrongly move the
-    // target to `Off`, releasing a standing lockdown cover on a plain
-    // SIGTERM/Ctrl+C — e.g. from a machine shutdown or dev-console relay).
+    // Neither event `shutdown_event` can produce is a user's Disconnect: a
+    // plain SIGTERM/Ctrl+C (e.g. from a machine shutdown or dev-console relay)
+    // leaves the target, and with it a standing lockdown cover, as it is.
     // Read before `AcquireProxy`, so that phase covers only the wait for the
     // lock, not the filesystem probe.
     let event = shutdown_event(&lifecycle, log_dir);

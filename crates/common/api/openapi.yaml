@@ -132,11 +132,11 @@ paths:
               schema:
                 $ref: "#/components/schemas/EmptyResponse"
         "500":
-          description: Failed to stop proxy
+          description: The disconnect did not undo everything
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/ErrorResponse"
+                $ref: "#/components/schemas/StopError"
 
   /v1/cancel:
     post:
@@ -501,6 +501,13 @@ components:
             `x-hole-bridge-version` header before this body is ever parsed
             (see `check_version`), so an older/newer client never reaches a
             missing-field decode here.
+        release_unconfirmed:
+          type: boolean
+          default: false
+          description: >-
+            Whether a cover that `cover_presence` does not measure may still
+            block: the bridge tried to release a transient cover in this run and
+            could not confirm that it is gone. False again once a release confirms.
         blocked_until_connected:
           type: boolean
           default: false
@@ -536,6 +543,25 @@ components:
       properties:
         kind:
           type: string
+        message:
+          type: string
+
+    StopError:
+      type: object
+      description: |
+        Not code-generated; see protocol.rs::StopError. Tagged union with a `kind`
+        discriminator: incomplete {left}, failed {message}. `incomplete` says that
+        the connection has ended and names what the disconnect could not undo.
+      required:
+        - kind
+      properties:
+        kind:
+          type: string
+        left:
+          type: array
+          items:
+            type: string
+            enum: [target, routes, routes_unknown, cover, cover_unknown]
         message:
           type: string
 

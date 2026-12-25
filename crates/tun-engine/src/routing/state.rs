@@ -410,7 +410,7 @@ pub fn file(state_dir: &Path) -> RouteFile {
 
 /// What a caller that acts on route records finds in the file.
 #[derive(Debug)]
-pub(crate) enum Found {
+pub enum Found {
     /// A record to act on, migrated to the current schema if it was older.
     Records(RouteState),
     /// No record to act on.
@@ -422,7 +422,7 @@ pub(crate) enum Found {
 }
 
 /// Reads the record and classifies it, for every site that acts on it.
-pub(crate) fn read(file: &RouteFile) -> Found {
+pub fn read(file: &RouteFile) -> Found {
     match file.observe().loaded.into_actionable() {
         Ok(Some(record)) => Found::Records(record),
         Ok(None) => Found::Nothing,

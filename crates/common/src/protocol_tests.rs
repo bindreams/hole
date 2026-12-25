@@ -152,6 +152,7 @@ fn bridge_response_status_json_roundtrip() {
         ipv6_bypass_available: false,
         lockdown_enabled: false,
         cover_presence: CoverPresence::Absent,
+        release_unconfirmed: false,
         blocked_until_connected: true,
         settings_revision: Revision::absent(),
     };
@@ -201,6 +202,31 @@ fn bridge_response_start_failed_round_trips() {
         serde_json::from_slice::<BridgeResponse>(&serde_json::to_vec(&resp).unwrap()).unwrap(),
         resp
     );
+}
+
+#[skuld::test]
+fn a_stop_error_has_one_wire_form() {
+    let left = vec![
+        Leftover::Target,
+        Leftover::Routes,
+        Leftover::RoutesUnknown,
+        Leftover::Cover,
+        Leftover::CoverUnknown,
+    ];
+    let cases = [
+        (
+            StopError::Incomplete { left },
+            r#"{"kind":"incomplete","left":["target","routes","routes_unknown","cover","cover_unknown"]}"#,
+        ),
+        (
+            StopError::Failed { message: "boom".into() },
+            r#"{"kind":"failed","message":"boom"}"#,
+        ),
+    ];
+    for (error, json) in cases {
+        assert_eq!(serde_json::to_string(&error).unwrap(), json);
+        assert_eq!(serde_json::from_str::<StopError>(json).unwrap(), error);
+    }
 }
 
 // Attach and refusal wire form ========================================================================================
@@ -262,6 +288,7 @@ fn status_response_json_roundtrip() {
         ipv6_bypass_available: true,
         lockdown_enabled: false,
         cover_presence: CoverPresence::Absent,
+        release_unconfirmed: true,
         blocked_until_connected: false,
         settings_revision: Revision::absent(),
     };
@@ -281,6 +308,7 @@ fn status_response_without_error() {
         ipv6_bypass_available: true,
         lockdown_enabled: false,
         cover_presence: CoverPresence::Absent,
+        release_unconfirmed: false,
         blocked_until_connected: false,
         settings_revision: Revision::absent(),
     };
@@ -340,15 +368,15 @@ fn route_unblock_matches_the_spec_path() {
 }
 
 #[skuld::test]
-fn status_response_lockdown_enabled_defaults_false_for_old_clients() {
+fn status_response_block_flags_default_false_when_a_bridge_does_not_send_them() {
     use crate::protocol::StatusResponse;
-    // An old client sends a StatusResponse JSON without `lockdown_enabled`;
-    // serde-default must fill it as false (matching udp/ipv6 fields).
+    // An old bridge sends a StatusResponse JSON without these fields; serde-default fills them as false.
     // `cover_presence` and `settings_revision` are included because they are
     // required, not defaulted (see the next test).
     let json = r#"{"running":true,"uptime_secs":0,"cover_presence":"absent","settings_revision":"absent"}"#;
     let s: StatusResponse = serde_json::from_str(json).unwrap();
     assert!(!s.lockdown_enabled);
+    assert!(!s.release_unconfirmed);
 }
 
 #[skuld::test]

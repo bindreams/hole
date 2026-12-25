@@ -133,6 +133,8 @@ whether or not the forwarder is on.
   **Connecting...**, **Connected**, **Disconnecting...**, **Cancelling...** (after you click the button while it connects),
   **Connection failed** or **Disconnect failed**. In place of **Disconnected** it names why Hole cannot reach its
   bridge, as the [tray](connect.md#the-tray) does.
+- **Disconnect (lifts the block).** A button shown while a [block](#lockdown) is in force with no connection running.
+  **Lockdown** stays as it is.
 - **The address.** The public IP address websites see, with its country's flag. Hole looks it up when the connection
   state changes and once a minute while the dashboard is visible, not while it is hidden or minimized. The copy button
   beside it copies the address.
@@ -171,6 +173,9 @@ The items are listed in [Connecting](connect.md#the-tray). **Start at Login** is
 The menu item shows **Lockdown: On** when the switch is on and the block is in force. **Lockdown: On (warning: not
 engaged)** means the switch is on but no block is in force right now. Connect to engage it; if you turned Lockdown on
 while connected, disconnect and connect again.
+
+**Disconnect** lifts the block and leaves Lockdown on, so the next connection installs it again. With no connection
+running, the menu item reads **Disconnect (lifts the block)**.
 
 While a block is in force, the menu offers **Unblock Network (disconnects, turns Lockdown off)**. It removes the block
 and turns Lockdown off; despite its label, a running connection stays up. If Hole cannot reach its bridge, [Troubleshooting](troubleshooting.md) has the

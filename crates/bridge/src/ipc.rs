@@ -1,12 +1,13 @@
 //! IPC server — HTTP/1.1 REST API over local Unix domain socket.
 
-use tun_engine::routing::failclosed::lockdown_state;
+use tun_engine::routing::failclosed::{lockdown_state, ReleaseError};
 use tun_engine::routing::{CoverPresence, Routing};
 
 use crate::coverage::Coverage;
 use crate::cutover::claimed::ClaimedUpdate;
 use crate::cutover::extract::{ServiceFolder, StageError, StagingFolders, StagingFoldersError};
 use crate::detached::DetachedWork;
+use crate::known_lockdown::{KnownLockdown, KnownLockdownCell};
 use crate::lifecycle::{AdmissionError, Attachment, Lifecycle};
 use crate::proxy::{Proxy, ProxyError};
 use crate::proxy_manager::{LockdownOffError, ProxyManager, ProxyState};
@@ -15,7 +16,8 @@ use crate::service_stop::StopPhase;
 use crate::settings::{ChangeError, SettingsStore};
 use crate::shared_proxy::{ProxyGuard, SharedProxy};
 use crate::socket::LocalListener;
-use crate::target::{self, SessionEvent, Target};
+use crate::target::{self, Target};
+use crate::unreleased_covers::UnreleasedCovers;
 use crate::unsafe_folders::UnsafeFolders;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::State;
@@ -24,11 +26,11 @@ use axum::response::IntoResponse;
 use axum::Json;
 use hole_common::config::StartupBehavior;
 use hole_common::protocol::{
-    DiagnosticsResponse, EmptyResponse, ErrorResponse, Hello, InvalidFilter, LockdownRequest, MetricsResponse,
-    ProxyConfig, Refused, StartError, StatusResponse, TestServerRequest, TestServerResponse, UpdateApplyRequest,
-    VersionResponse, ROUTE_ATTACH, ROUTE_CANCEL, ROUTE_DIAGNOSTICS, ROUTE_LOCKDOWN, ROUTE_METRICS,
-    ROUTE_REFRESH_ACCESS, ROUTE_RELOAD, ROUTE_SETTINGS, ROUTE_START, ROUTE_STATUS, ROUTE_STOP, ROUTE_TEST_SERVER,
-    ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY, ROUTE_VERSION,
+    DiagnosticsResponse, EmptyResponse, ErrorResponse, Hello, InvalidFilter, Leftover, LockdownRequest,
+    MetricsResponse, ProxyConfig, Refused, StartError, StatusResponse, StopError, TestServerRequest,
+    TestServerResponse, UpdateApplyRequest, VersionResponse, ROUTE_ATTACH, ROUTE_CANCEL, ROUTE_DIAGNOSTICS,
+    ROUTE_LOCKDOWN, ROUTE_METRICS, ROUTE_REFRESH_ACCESS, ROUTE_RELOAD, ROUTE_SETTINGS, ROUTE_START, ROUTE_STATUS,
+    ROUTE_STOP, ROUTE_TEST_SERVER, ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY, ROUTE_VERSION,
 };
 use hole_common::settings::{SettingsChange, SettingsView};
 use hyper::body::Incoming;
@@ -156,6 +158,10 @@ pub(crate) struct IpcState<P: Proxy, R: Routing> {
     /// It is the persisted `Off` the start reads: it decides whether a start or reload may record `Connected` and
     /// its candidate, and only the tray's Unblock moves it.
     pub(crate) unblock_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// The manager's [`KnownLockdown`]. `handle_unblock` sets it under the cover lock once its release confirmed.
+    pub(crate) known_lockdown: KnownLockdownCell,
+    /// The manager's [`UnreleasedCovers`].
+    pub(crate) unreleased_covers: UnreleasedCovers,
     // std::sync::Mutex — never held across .await. See StartCancelState docs.
     pub(crate) start_cancel: Arc<std::sync::Mutex<StartCancelState>>,
     /// This bridge's build version, stamped on every response
@@ -198,11 +204,13 @@ impl<P: Proxy + 'static, R: Routing + 'static> IpcState<P, R> {
         socket_path: PathBuf,
         lifecycle: Lifecycle,
     ) -> Self {
-        let (routing, unblock_generation, plugin_source) = {
+        let (routing, unblock_generation, known_lockdown, unreleased_covers, plugin_source) = {
             let pm = proxy.try_lock().expect("proxy mutex must be uncontended at bind time");
             (
                 pm.routing_handle(),
                 pm.unblock_generation_handle(),
+                pm.known_lockdown_handle(),
+                pm.unreleased_covers_handle(),
                 pm.plugin_source_handle(),
             )
         };
@@ -214,6 +222,8 @@ impl<P: Proxy + 'static, R: Routing + 'static> IpcState<P, R> {
             settings: Arc::new(SettingsStore::new(routing.state_dir(), routing.owner())),
             routing,
             unblock_generation,
+            known_lockdown,
+            unreleased_covers,
             start_cancel: Arc::new(std::sync::Mutex::new(StartCancelState::default())),
             version: version.to_owned(),
             log_dir,
@@ -565,6 +575,8 @@ async fn handle_status<P: Proxy + 'static, R: Routing + 'static>(
         ipv6_bypass_available: proxy.ipv6_bypass_available,
         lockdown_enabled: proxy.lockdown_enabled,
         cover_presence: wire_cover_presence(presence),
+        // Read after the measurement, so a release that fails in between is not hidden.
+        release_unconfirmed: state.unreleased_covers.any_unmeasured(),
         blocked_until_connected: proxy.blocked_until_connected,
         settings_revision: state.settings.settings_async().await.revision(),
     })
@@ -1130,29 +1142,44 @@ async fn handle_unblock<P: Proxy + 'static, R: Routing + 'static>(
     let routing = Arc::clone(&state.routing);
     let owner = routing.owner();
     let generation = Arc::clone(&state.unblock_generation);
+    let known_lockdown = state.known_lockdown.clone();
+    let unreleased_covers = state.unreleased_covers.clone();
     let outcome = tokio::task::spawn_blocking(move || -> Result<(), UnblockFailure> {
         let lock = routing.lock_covers();
         let state_dir = lock.state_dir();
         // Unconditional, with no presence probe in front of it. `release_all_covers` is documented idempotent,
         // so a check here would be check-then-act on an operation that needs none — and at the escape hatch a
         // stale `Absent` is the one wrong answer that matters.
-        routing.release_all_covers(&lock).map_err(UnblockFailure::Release)?;
+        unreleased_covers
+            .release_all(&*routing, &lock)
+            .map_err(UnblockFailure::Release)?;
+        // As in `ProxyManager::turn_lockdown_off`, before the writes.
+        known_lockdown.set(&lock, KnownLockdown::TurnedOff);
 
         // Only once the release above is confirmed (or confirmed unneeded) does the record move: recording
         // target/intent off before a FAILED release would delete the user's only retry affordance — the tray
-        // still offering Unblock — while the host stays held closed.
-        let persist = || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-            // The bump follows the `?`, so a failed `Off` save never announces an unblock.
-            target::apply(state_dir, owner, |_current| Target::Off)?;
+        // still offering Unblock — while the host stays held closed. Each write is tried whatever became of the
+        // others.
+        let target = target::apply(state_dir, owner, |_current| Target::Off).map(|_| {
+            // After the save, so a failed one never announces an unblock.
             generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            lockdown_state::set_enabled(&lock, false, owner)?;
-            // Clear the auto-connect candidate too: `resolve_startup_target` feeds it to `AlwaysConnect` over an
-            // `Off` target, so leaving it would let the next boot reconnect to the server the user just escaped
-            // from.
-            target::apply_startup_preference(state_dir, owner, |pref| pref.candidate = None)?;
-            Ok(())
-        };
-        persist().map_err(UnblockFailure::Persist)
+        });
+        let lockdown = lockdown_state::set_enabled(&lock, false, owner);
+        // Clear the auto-connect candidate too: `resolve_startup_target` feeds it to `AlwaysConnect` over an
+        // `Off` target, so leaving it would let the next boot reconnect to the server the user just escaped
+        // from.
+        let startup = target::apply_startup_preference(state_dir, owner, |pref| pref.candidate = None);
+        let mut failed = Ok(());
+        for saved in [target, lockdown, startup] {
+            if let Err(e) = saved {
+                error!(
+                    error = &e as &dyn std::error::Error,
+                    "unblock: a record could not be saved"
+                );
+                failed = failed.and(Err(UnblockFailure::Persist));
+            }
+        }
+        failed
     })
     .await;
     match outcome {
@@ -1166,8 +1193,7 @@ async fn handle_unblock<P: Proxy + 'static, R: Routing + 'static>(
                 }),
             ));
         }
-        Ok(Err(UnblockFailure::Persist(e))) => {
-            error!(error = &*e, "unblock: failed to persist target/intent off");
+        Ok(Err(UnblockFailure::Persist)) => {
             return Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(ErrorResponse {
@@ -1193,9 +1219,9 @@ async fn handle_unblock<P: Proxy + 'static, R: Routing + 'static>(
 /// Why an Unblock did not complete, in the order its steps run.
 enum UnblockFailure {
     /// The release did not confirm; the target and intent are unchanged.
-    Release(tun_engine::RoutingError),
-    /// The release was confirmed, but a record write failed.
-    Persist(Box<dyn std::error::Error + Send + Sync>),
+    Release(ReleaseError),
+    /// The release was confirmed, but a record write failed, and is logged.
+    Persist,
 }
 
 // The 500 bodies of the kill-switch handlers. The GUI shows an IPC message verbatim, so each is a fixed sentence,
@@ -1585,31 +1611,26 @@ fn update_failure(status: StatusCode, message: String) -> UpdateFailure {
 
 async fn handle_stop<P: Proxy + 'static, R: Routing + 'static>(
     State(state): State<Arc<IpcState<P, R>>>,
-) -> Result<Json<EmptyResponse>, (StatusCode, Json<ErrorResponse>)> {
+) -> Result<Json<EmptyResponse>, (StatusCode, Json<StopError>)> {
     let detached = state.detached.clone();
     let disconnect = state
         .proxy
         .run_ending_starts(&state.lifecycle, |pm| disconnect(pm, detached));
-    let message = match answer_or(disconnect, DISCONNECT_PANICKED).await {
+    let error = match answer_or(disconnect, DISCONNECT_PANICKED).await {
         Ok(Ok(())) => return Ok(Json(EmptyResponse {})),
-        Ok(Err(e)) => e.to_string(),
-        Err(message) => message,
+        Ok(Err(left)) => StopError::Incomplete { left },
+        Err(message) => StopError::Failed { message },
     };
-    Err((StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorResponse { message })))
+    Err((StatusCode::INTERNAL_SERVER_ERROR, Json(error)))
 }
 
-/// Ends the session and saves `Off`. Logs its own failure, since the client may be gone.
-async fn disconnect<P: Proxy, R: Routing>(mut pm: ProxyGuard<P, R>, detached: DetachedWork) -> Result<(), ProxyError> {
+/// Its failures are logged where they happen, since the client may be gone.
+async fn disconnect<P: Proxy, R: Routing>(
+    mut pm: ProxyGuard<P, R>,
+    detached: DetachedWork,
+) -> Result<(), Vec<Leftover>> {
     let steps = detached.disconnect();
-    // `UserStopped` persists `Target::Off` before anything is torn down, so
-    // there is nothing left to persist afterward.
-    let result = pm
-        .stop_with_progress(SessionEvent::UserStopped, |phase| steps.enter(phase))
-        .await;
-    if let Err(e) = &result {
-        error!(error = e as &dyn std::error::Error, "proxy stop failed");
-    }
-    result
+    pm.disconnect_and_open(|phase| steps.enter(phase)).await
 }
 
 async fn handle_reload<P: Proxy + 'static, R: Routing + 'static>(
@@ -1617,7 +1638,7 @@ async fn handle_reload<P: Proxy + 'static, R: Routing + 'static>(
     Json(config): Json<ProxyConfig>,
 ) -> Result<Json<EmptyResponse>, (StatusCode, Json<ErrorResponse>)> {
     // Same reason as `handle_start`'s: `reload`'s slow path (`structural_same`
-    // false) is `stop()` + `start(config)`, and `start_inner` arms only the
+    // false) is a stop + `start(config)`, and `start_inner` arms only the
     // resolved IP — never the configured host. A reload to a host this
     // process has never armed (DNS/connect/plugin-start failure on that path)
     // would otherwise put the configured address in clear into both

@@ -226,11 +226,33 @@ fn start_attempt_id_survives_request_file_roundtrip() {
 // Result-file channel =================================================================================================
 
 use super::{read_result_file, write_result_file, ElevatedOutcome};
+use hole_common::protocol::{Leftover, StopError};
 
 /// An empty result-file target with its handle closed, mirroring the parent's
 /// `write_result_file_target`; the child then writes to it.
 fn result_target() -> tempfile::TempPath {
     tempfile::NamedTempFile::new().unwrap().into_temp_path()
+}
+
+fn incomplete() -> StopError {
+    StopError::Incomplete {
+        left: vec![Leftover::Cover],
+    }
+}
+
+/// What the Disconnect left reaches the app as data, not as text.
+#[skuld::test]
+fn a_stop_that_left_something_crosses_the_result_file() {
+    let answer = Ok(BridgeResponse::StopFailed(incomplete()));
+    let target = result_target();
+    write_result_file(&target, &classify_elevated_send(&answer)).unwrap();
+
+    let file = read_result_file(&target).ok();
+
+    assert_eq!(
+        elevation_result_from(Err(&exit_code_err()), file),
+        ElevationResult::StopFailed(incomplete())
+    );
 }
 
 fn outcome_samples() -> Vec<ElevatedOutcome> {
@@ -246,6 +268,7 @@ fn outcome_samples() -> Vec<ElevatedOutcome> {
         ElevatedOutcome::StartFailed {
             error: StartError::Failed { message: "boom".into() },
         },
+        ElevatedOutcome::StopFailed { error: incomplete() },
         ElevatedOutcome::ConcurrentStart,
         ElevatedOutcome::BridgeError {
             message: "invalid cipher method: aes-999".into(),
@@ -331,6 +354,7 @@ fn classify_unexpected_ok_is_success() {
         ipv6_bypass_available: true,
         lockdown_enabled: false,
         cover_presence: CoverPresence::Absent,
+        release_unconfirmed: false,
         blocked_until_connected: false,
         settings_revision: hole_common::settings::Revision::absent(),
     });

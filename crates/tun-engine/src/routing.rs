@@ -1467,10 +1467,9 @@ where
     // Repair BEFORE acting, so a crash in between leaves an intent that reads
     // armed. Only an unset intent is repaired, and an unreadable one already reads armed and may hold the
     // user's `Off`: `promote_unrecorded` decides over the file inside the write. A failed write costs
-    // the persisted preference, never the action or the escape: this run's
-    // adopted-cover claim carries the escape, and the bridge retries the write
-    // the moment it honours that claim with a real cover install (see
-    // `promote_adopted_claim`). Re-deriving it on a LATER start is not a
+    // the persisted preference, never the action or the escape: this run's claim keeps Lockdown on, the escape
+    // follows the measured presence, and the bridge retries the write the moment it honours that claim with a
+    // real cover install (see `promote_adopted_claim`). Re-deriving it on a LATER start is not a
     // fallback — once the cover is torn down the measurement reads `Absent`.
     if decision.record_intent_on {
         match failclosed::lockdown_state::promote_unrecorded(&lock, owner) {
@@ -1720,7 +1719,7 @@ pub trait Routing: Send + Sync {
     /// [`failclosed::release_all`] does, even when the other kind's release
     /// failed; a kind whose release failed keeps its stamps, so a held guard's
     /// drop retries.
-    fn release_all_covers(&self, lock: &failclosed::CoverLock) -> Result<(), RoutingError>;
+    fn release_all_covers(&self, lock: &failclosed::CoverLock) -> Result<(), failclosed::ReleaseError>;
 
     /// Take the cover lock for this provider's own state directory: the one every cover method above takes as its
     /// proof. A trait method, not the free [`failclosed::CoverLock::acquire`], because the provider owns the
@@ -1918,7 +1917,7 @@ impl Routing for SystemRouting {
         self.owner
     }
 
-    fn release_all_covers(&self, lock: &failclosed::CoverLock) -> Result<(), RoutingError> {
+    fn release_all_covers(&self, lock: &failclosed::CoverLock) -> Result<(), failclosed::ReleaseError> {
         self.assert_own_lock(lock);
         // The operator message (`Clearance`) is dropped by name: this is the
         // in-process escape, where `hole bridge unlock` stays reachable.

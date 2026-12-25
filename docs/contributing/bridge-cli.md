@@ -57,8 +57,7 @@ service. On Windows the bridge starts it, detached, as LocalSystem, because a se
 SCM.
 
 `hole bridge release-covers` is hidden. The MSI's uninstall runs it: it releases every fail-closed cover and records the
-kill switch as off. It is wider than `unlock`, since it also clears a transient cover that no later bridge start is left
-to sweep, and like `unlock` it refuses while a bridge is alive. `hole bridge uninstall --keep-covers` is hidden for the
+kill switch as off. Like `unlock` it refuses while a bridge is alive, and it also looks for a bridge started by hand. `hole bridge uninstall --keep-covers` is hidden for the
 MSI's major-upgrade path: it removes the service but leaves every cover engaged. `hole bridge unlock` is the command for
 recovery.
 ```
@@ -76,6 +75,9 @@ the installed bridge from a shell without the GUI.
 | `hole proxy test-server --config-file PATH` | Runs one connectivity test against the server in the file. |
 
 Ctrl+C on `hole proxy start` ends only the command. The bridge goes on with the start, and `hole proxy stop` ends it.
+
+When `hole proxy stop` ends the proxy and cannot undo everything, it prints what is left (routes, a block, or a target that
+was not saved) and exits with code 1.
 
 Options of `proxy start`:
 

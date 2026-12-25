@@ -3,13 +3,13 @@
 use super::*;
 
 type State = IpcState<MockProxy, MockRouting>;
-type Manager = Arc<Mutex<ProxyManager<MockProxy, MockRouting>>>;
+pub(super) type Manager = Arc<Mutex<ProxyManager<MockProxy, MockRouting>>>;
 
-fn manager(proxy: MockProxy, routing: MockRouting) -> Manager {
+pub(super) fn manager(proxy: MockProxy, routing: MockRouting) -> Manager {
     Arc::new(Mutex::new(ProxyManager::new(proxy, routing)))
 }
 
-fn request(method: &str, route: &str, body: Option<&ProxyConfig>) -> http::Request<axum::body::Body> {
+pub(super) fn request(method: &str, route: &str, body: Option<&ProxyConfig>) -> http::Request<axum::body::Body> {
     let body = body.map_or_else(axum::body::Body::empty, |config| {
         axum::body::Body::from(serde_json::to_vec(config).unwrap())
     });
@@ -22,14 +22,15 @@ fn request(method: &str, route: &str, body: Option<&ProxyConfig>) -> http::Reque
 }
 
 /// A request a client has sent. To drop it is what hyper does with the request of a client that closed its connection.
-type Sent = std::pin::Pin<Box<dyn std::future::Future<Output = Result<axum::response::Response, Infallible>> + Send>>;
+pub(super) type Sent =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<axum::response::Response, Infallible>> + Send>>;
 
-fn send(router: &axum::Router, request: http::Request<axum::body::Body>) -> Sent {
+pub(super) fn send(router: &axum::Router, request: http::Request<axum::body::Body>) -> Sent {
     Box::pin(router.clone().oneshot(request))
 }
 
 /// Runs `sent` until `event`, which must come before its answer.
-async fn until(sent: &mut Sent, event: impl std::future::Future) {
+pub(super) async fn until(sent: &mut Sent, event: impl std::future::Future) {
     tokio::select! {
         biased;
         _ = event => {}
@@ -46,14 +47,14 @@ async fn start(state: &Arc<State>) -> Result<(), StartHandlerError> {
     answer.await.map(|_| ())
 }
 
-fn connected(config: ProxyConfig) -> Target {
+pub(super) fn connected(config: ProxyConfig) -> Target {
     Target::Connected {
         config: Box::new(config),
     }
 }
 
 /// A server over `manager`, and the process's root token.
-fn server(name: &str, manager: &Manager, log_dir: &Path) -> (IpcServer, CancellationToken) {
+pub(super) fn server(name: &str, manager: &Manager, log_dir: &Path) -> (IpcServer, CancellationToken) {
     #[allow(clippy::disallowed_methods)]
     // Test-side root token; production roots live at the three entry points.
     let shutdown = CancellationToken::new();

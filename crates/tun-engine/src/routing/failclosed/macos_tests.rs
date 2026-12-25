@@ -1626,6 +1626,7 @@ fn release_all_whose_standing_block_failed_still_releases_the_transient_kind() {
         &mut ops,
     );
     assert_eq!(outcome.released(), [CoverKind::Transient]);
+    assert_eq!(outcome.failed_kinds(), [CoverKind::Lockdown]);
     assert!(outcome.into_result().is_err(), "the standing failure still travels");
 }
 
@@ -1642,6 +1643,7 @@ fn release_all_whose_transient_block_failed_still_releases_the_lockdown_kind() {
         &mut ops,
     );
     assert_eq!(outcome.released(), [CoverKind::Lockdown]);
+    assert_eq!(outcome.failed_kinds(), [CoverKind::Transient]);
     assert!(outcome.into_result().is_err(), "the transient failure still travels");
 }
 

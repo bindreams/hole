@@ -396,6 +396,21 @@ order. (0,2,0) > (0,1,0). */
   margin-right: 0.2rem;
 }
 
+/* Shown while Hole blocks the network with no connection running. */
+.disconnect-btn {
+  align-self: flex-start;
+  margin-top: 0.25rem;
+  padding: 0.1rem 0.5rem;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font-size: 0.7rem;
+  color: var(--text-secondary);
+}
+
+.disconnect-btn:hover {
+  color: var(--text-primary);
+}
+
 /* Sidebar: content area =====  */
 .sb-content {
   flex: 1;

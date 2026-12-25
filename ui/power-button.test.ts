@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { ToggleOutcome } from "./connection-state";
 import type { ProxyStatus } from "./types";
 
 const invokeMock = vi.fn();
@@ -19,6 +20,7 @@ function fullStatus(o: Partial<ProxyStatus> & { running: boolean; state_seq: num
     invalid_filters: [],
     udp_proxy_available: null,
     ipv6_bypass_available: null,
+    block_in_force: false,
     ...o,
   };
 }
@@ -30,7 +32,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   invokeMock.mockReset();
   showToastMock.mockReset();
-  document.body.innerHTML = `<button id="power-btn"></button><span id="status-word"></span>`;
+  document.body.innerHTML = `<button id="power-btn"></button><span id="status-word"></span><button id="disconnect-btn" hidden></button>`;
   vi.resetModules();
 });
 
@@ -747,5 +749,162 @@ describe("power-button wedge escape (#471)", () => {
     await cancelP.catch(() => {});
     await flush();
     expect(getConnectionState()).toBe("disconnected");
+  });
+});
+
+describe("Disconnect with a block in force and no connection", () => {
+  const button = () => document.getElementById("disconnect-btn") as HTMLButtonElement;
+  const blocked = (seq: number, running = false) => fullStatus({ running, state_seq: seq, block_in_force: true });
+
+  /// A dashboard that shows a blocked host, and a Disconnect whose outcome the test decides.
+  async function pressed() {
+    const module = await import("./power-button");
+    module.initPowerButton();
+    module.updateProxyStatus(blocked(1));
+    let resolve!: (outcome: ToggleOutcome) => void;
+    const stop = new Promise<ToggleOutcome>((res) => {
+      resolve = res;
+    });
+    invokeMock.mockReturnValue(stop);
+    button().click();
+    await flush();
+    return { ...module, stop, resolve };
+  }
+
+  it.each([
+    [false, true, true],
+    [false, false, false],
+    [true, true, false],
+    [true, false, false],
+  ])("connected %s, blocked %s: offered is %s", async (running, block_in_force, offered) => {
+    const { initPowerButton, updateProxyStatus } = await import("./power-button");
+    initPowerButton();
+    updateProxyStatus(fullStatus({ running, state_seq: 1, block_in_force }));
+    expect(button().hidden).toBe(!offered);
+  });
+
+  it("is offered from an event as from a poll", async () => {
+    const { initPowerButton, applyProxyStateObservation } = await import("./power-button");
+    initPowerButton();
+    applyProxyStateObservation(1, false, null, null, true);
+    expect(button().hidden).toBe(false);
+    applyProxyStateObservation(2, false, null, null, false);
+    expect(button().hidden).toBe(true);
+  });
+
+  it("ignores an older observation that arrives during a disconnect", async () => {
+    const { updateProxyStatus, applyProxyStateObservation } = await pressed();
+    updateProxyStatus(fullStatus({ running: false, state_seq: 4 }));
+    applyProxyStateObservation(3, false, null, null, true);
+    document.getElementById("power-btn")!.click(); // leaves the hung disconnect
+    expect(button().hidden).toBe(true);
+  });
+
+  it("disconnects, and goes away with the block", async () => {
+    const { stop, resolve, updateProxyStatus, getConnectionState } = await pressed();
+    expect(invokeMock.mock.calls).toEqual([["stop_proxy"]]);
+    expect(getConnectionState()).toBe("disconnecting");
+    expect(button().hidden).toBe(true);
+
+    // The backend reports the lifted block before the command returns.
+    updateProxyStatus(fullStatus({ running: false, state_seq: 2 }));
+    resolve("stopped");
+    await stop;
+    await flush();
+    expect(getConnectionState()).toBe("disconnected");
+    expect(button().hidden).toBe(true);
+  });
+
+  it("stays offered with the reason shown when the block could not be lifted", async () => {
+    const { stop, resolve, getConnectionState } = await pressed();
+    resolve({ incomplete: "The network is still blocked. Choose Unblock Network." });
+    await stop;
+    await flush();
+    expect(getConnectionState()).toBe("disconnected");
+    expect(button().hidden).toBe(false);
+    expect(showToastMock).toHaveBeenCalledWith("The network is still blocked. Choose Unblock Network.", "error");
+  });
+
+  it("ends the connection and says what stayed when a disconnect could not undo everything", async () => {
+    const { initPowerButton, updateProxyStatus, getConnectionState } = await import("./power-button");
+    initPowerButton();
+    updateProxyStatus(fullStatus({ running: true, state_seq: 1 }));
+    invokeMock.mockResolvedValueOnce({ incomplete: "Some network settings could not be put back." });
+    document.getElementById("power-btn")!.click();
+    await flush();
+    expect(getConnectionState()).toBe("disconnected");
+    expect(showToastMock.mock.calls).toEqual([["Some network settings could not be put back.", "error"]]);
+  });
+
+  it("never claims a connection when the user leaves a Disconnect that hangs", async () => {
+    const { getConnectionState } = await pressed();
+    document.getElementById("power-btn")!.click();
+    expect(getConnectionState()).toBe("disconnected");
+    expect(button().hidden).toBe(false);
+    expect(showToastMock).toHaveBeenCalledTimes(1);
+    expect(showToastMock).toHaveBeenCalledWith(
+      "Disconnecting is taking too long. The network may still be blocked — try again.",
+      "error",
+    );
+  });
+
+  /// A dashboard whose connect failed over a blocked host.
+  async function failedConnect() {
+    let reject!: (reason: unknown) => void;
+    const start = new Promise<string>((_, rej) => {
+      reject = rej;
+    });
+    invokeMock.mockReturnValueOnce(start);
+    const module = await import("./power-button");
+    module.initPowerButton();
+    document.getElementById("power-btn")!.click();
+    module.updateProxyStatus(blocked(1));
+    reject("connect failed");
+    await start.catch(() => {});
+    await flush();
+    expect(module.getConnectionState()).toBe("connection-failed");
+    expect(button().hidden).toBe(false);
+    return module;
+  }
+
+  it("keeps saying that the connection failed when the disconnect after it fails", async () => {
+    const { getConnectionState } = await failedConnect();
+    invokeMock.mockRejectedValueOnce("the disconnect did not finish");
+    button().click();
+    expect(getConnectionState()).toBe("disconnecting");
+    await flush();
+    expect(getConnectionState()).toBe("connection-failed");
+    expect(button().hidden).toBe(false);
+  });
+
+  it("keeps saying that the connection failed when the user leaves the disconnect after it", async () => {
+    const { getConnectionState } = await failedConnect();
+    invokeMock.mockReturnValueOnce(new Promise(() => {}));
+    button().click();
+    expect(getConnectionState()).toBe("disconnecting");
+    document.getElementById("power-btn")!.click();
+    expect(getConnectionState()).toBe("connection-failed");
+    expect(button().hidden).toBe(false);
+  });
+
+  it("is not offered after a disconnect that failed: the power button disconnects", async () => {
+    const { initPowerButton, updateProxyStatus, getConnectionState } = await import("./power-button");
+    initPowerButton();
+    updateProxyStatus(blocked(1, true));
+    invokeMock.mockRejectedValueOnce("the disconnect did not finish");
+    document.getElementById("power-btn")!.click();
+    await flush();
+    expect(getConnectionState()).toBe("disconnection-failed");
+    expect(button().hidden).toBe(true);
+  });
+
+  it("leaves the power button to connect under the block", async () => {
+    invokeMock.mockReturnValue(new Promise(() => {}));
+    const { initPowerButton, updateProxyStatus } = await import("./power-button");
+    initPowerButton();
+    updateProxyStatus(blocked(1));
+    document.getElementById("power-btn")!.click();
+    await flush();
+    expect(invokeMock.mock.calls.map(([cmd]) => cmd)).toEqual(["start_proxy"]);
   });
 });
