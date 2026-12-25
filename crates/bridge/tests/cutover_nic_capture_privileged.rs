@@ -218,6 +218,7 @@ fn cutover_global_net_state_nic_capture_no_udp_leak() {
                 &SystemLuidResolver,
                 &[],
                 None,
+                None,
             )
             .expect("engage the real standing lockdown cover");
 

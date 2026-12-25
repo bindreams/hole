@@ -1673,8 +1673,9 @@ pub trait Routing: Send + Sync {
     ) -> Result<Self::Cover, RoutingError>;
 
     /// Engage the STANDING lockdown cover for this connected session: permit
-    /// loopback + the `tun_name` interface + the onward server connection (and,
-    /// on Windows, the `app_ids` binaries by App-ID), block all else. Returns
+    /// loopback + the `tun_name` interface + the onward server connection +
+    /// Hole's own programs (on Windows the `app_ids` binaries by App-ID, on
+    /// macOS the sockets of the bridge's own group), block all else. Returns
     /// the SAME [`Cover`](Self::Cover) RAII guard
     /// [`install_failclosed_cover`](Self::install_failclosed_cover) returns —
     /// the platform guard is kind-aware, so its Drop disengages whichever cover
@@ -1691,6 +1692,11 @@ pub trait Routing: Send + Sync {
         tun: &crate::device::TunIdentity,
         app_ids: &[PathBuf],
     ) -> Result<Self::Cover, RoutingError>;
+
+    /// Before a start's first lookup or dial: make a standing cover that is already in force let Hole's own programs
+    /// out. Installs none, and on failure leaves the block as it was. See [`failclosed::admit_own_traffic`].
+    /// Fail-FATAL: the bridge aborts the start on Err.
+    fn admit_own_traffic(&self, lock: &failclosed::CoverLock) -> Result<(), RoutingError>;
 
     /// Clear every fail-closed cover this provider can install, the transient
     /// block-until-connected cover and the standing lockdown cover. The caller
@@ -1760,6 +1766,8 @@ pub struct SystemRouting {
     /// uid/gid to chown persisted state files to (an elevated user-scoped run
     /// hands the real user here); `None` leaves ownership as-is.
     owner: Option<(u32, u32)>,
+    /// See [`SystemRouting::with_own_group`].
+    own_group: Option<u32>,
 }
 
 impl SystemRouting {
@@ -1769,7 +1777,15 @@ impl SystemRouting {
             installed_tun: Mutex::new(Weak::new()),
             state_dir,
             owner,
+            own_group: None,
         }
+    }
+
+    /// The group this process and what it starts run as on macOS, by which the standing cover lets their sockets out.
+    /// `None`, the default, lets none out by group.
+    pub fn with_own_group(mut self, own_group: Option<u32>) -> Self {
+        self.own_group = own_group;
+        self
     }
 
     /// Routes the install-time reads and checkpoint writes of the route record
@@ -1903,7 +1919,20 @@ impl Routing for SystemRouting {
     ) -> Result<Self::Cover, RoutingError> {
         self.assert_own_lock(lock);
         let resolver = failclosed::SystemLuidResolver;
-        failclosed::engage_lockdown(lock, server_ip, tun.alias(), &resolver, app_ids, self.owner)
+        failclosed::engage_lockdown(
+            lock,
+            server_ip,
+            tun.alias(),
+            &resolver,
+            app_ids,
+            self.own_group,
+            self.owner,
+        )
+    }
+
+    fn admit_own_traffic(&self, lock: &failclosed::CoverLock) -> Result<(), RoutingError> {
+        self.assert_own_lock(lock);
+        failclosed::admit_own_traffic(lock, self.own_group)
     }
 
     fn lock_covers(&self) -> failclosed::CoverLock {

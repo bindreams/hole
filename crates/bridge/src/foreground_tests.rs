@@ -229,6 +229,9 @@ impl Routing for StubRouting {
     ) -> Result<StubCover, RoutingError> {
         Ok(StubCover)
     }
+    fn admit_own_traffic(&self, _: &tun_engine::routing::failclosed::CoverLock) -> Result<(), RoutingError> {
+        Ok(())
+    }
     fn release_all_covers(&self, _: &tun_engine::routing::failclosed::CoverLock) -> Result<(), RoutingError> {
         Ok(())
     }

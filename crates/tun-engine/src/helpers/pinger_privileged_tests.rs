@@ -220,6 +220,7 @@ fn engage_cover_naming_another_tun(rt: &tokio::runtime::Runtime, what: &'static 
         &SystemLuidResolver,
         &[this_binary],
         None,
+        None,
     )
     .expect("HARNESS: engage the real lockdown cover");
     // A tuple drops its fields in order.
@@ -882,6 +883,7 @@ fn windows_leaves_by_the_upstream_nic(engage_cover: bool) {
             &alias,
             &SystemLuidResolver,
             &[this_binary],
+            None,
             None,
         )
         .expect("HARNESS: engage the real lockdown cover")

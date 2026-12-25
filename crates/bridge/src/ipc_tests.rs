@@ -388,6 +388,10 @@ impl Routing for MockRouting {
         })
     }
 
+    fn admit_own_traffic(&self, _lock: &tun_engine::routing::failclosed::CoverLock) -> Result<(), RoutingError> {
+        Ok(())
+    }
+
     fn lock_covers(&self) -> tun_engine::routing::failclosed::CoverLock {
         tun_engine::routing::failclosed::CoverLock::acquire(self.state_dir())
     }

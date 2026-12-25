@@ -25,6 +25,7 @@ pub mod ipc;
 pub mod lifecycle;
 pub mod liveness;
 pub mod logging;
+pub mod own_group;
 pub mod platform;
 pub mod plugin_recovery;
 pub mod plugin_repair;
@@ -91,6 +92,8 @@ fn main() {
     test_support::reap_child::maybe_run();
     #[cfg(unix)]
     descriptor_limit::unix::unix_tests::maybe_run();
+    #[cfg(target_os = "macos")]
+    own_group::own_group_tests::child::maybe_run();
     skuld::run_all();
 }
 

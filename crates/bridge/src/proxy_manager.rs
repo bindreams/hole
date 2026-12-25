@@ -908,6 +908,20 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             warn!("start for a different server while blocked: releasing the held cover before re-resolving");
         }
 
+        // A standing cover that an earlier run left names that run's server and, from an older release, nothing of
+        // Hole's own, so it can block the lookup below.
+        if self.standing_cover_expected() {
+            let admitted = until_rules_hold(&cancel, || admit_own_traffic(&*self.routing)).await;
+            match admitted {
+                Ok(()) => {}
+                Err(ProxyError::Cancelled) => return Err(self.cancelled_start()),
+                Err(e) => {
+                    self.last_error = Some(e.to_string());
+                    return Err(e);
+                }
+            }
+        }
+
         // Resolve the server IP over private DoH. A same-server retry under the
         // held cover reuses the cached IP and pin, through the resolver so that
         // address is armed the same way.
@@ -1854,18 +1868,10 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         // session's teardown releases the routes — the opposite of the transient
         // cover's fail-open.
         if standing_cover_expected {
-            // Another program that changes the firewall rules at this moment costs another try. A paced re-check: each
-            // try reads the rules again, and in the pause an Unblock that waits for the cover lock gets it.
-            let cover = loop {
-                match install_standing_cover(routing, server_ip, &tun_identity, &app_ids) {
-                    Err(tun_engine::RoutingError::RulesChanged) => tokio::select! {
-                        biased;
-                        () = cancel.cancelled() => return Err(ProxyError::Cancelled),
-                        () = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
-                    },
-                    done => break done?,
-                }
-            };
+            let cover = until_rules_hold(cancel, || {
+                install_standing_cover(routing, server_ip, &tun_identity, &app_ids)
+            })
+            .await?;
             session.hold_standing_cover(cover);
         }
 
@@ -2194,6 +2200,30 @@ fn tunnel_mode_label(mode: &TunnelMode) -> &'static str {
     }
 }
 
+/// Run `attempt`, a change to the firewall rules, until no other program changes them under it, or the start is
+/// cancelled. A paced re-check: each try reads the rules again, and in the pause an Unblock that waits for the cover
+/// lock gets it.
+async fn until_rules_hold<T>(
+    cancel: &CancellationToken,
+    mut attempt: impl FnMut() -> Result<T, tun_engine::RoutingError>,
+) -> Result<T, ProxyError> {
+    loop {
+        match attempt() {
+            Err(tun_engine::RoutingError::RulesChanged) => tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(ProxyError::Cancelled),
+                () = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+            },
+            done => return Ok(done?),
+        }
+    }
+}
+
+/// [`Routing::admit_own_traffic`], one section under the cover lock so the lock is never held across an `.await`.
+fn admit_own_traffic<R: Routing>(routing: &R) -> Result<(), tun_engine::RoutingError> {
+    routing.admit_own_traffic(&routing.lock_covers())
+}
+
 /// Install the standing cover, one section under the cover lock so the lock is never held across an `.await`.
 ///
 /// The intent is re-read here, right before the install it gates: `standing_cover_expected` was snapshotted by the
@@ -2246,13 +2276,13 @@ fn promote_adopted_claim(lock: &CoverLock, owner: Option<(u32, u32)>) {
 /// The process image paths the lockdown cover is asked to permit by App-ID: the
 /// binary the plugin chain was spawned from (if a plugin is configured), then
 /// the bridge's own exe. Built the same on every platform; only Windows acts on
-/// them (macOS pf has no per-process matching and `engage_lockdown` ignores
-/// them). Path-keyed so the permit survives a cutover rename.
+/// them (macOS pf matches a socket's user and group, not its program, and
+/// `engage_lockdown` ignores them there). Path-keyed so the permit survives a cutover rename.
 fn lockdown_app_ids(plugin: Option<&crate::proxy::plugin::PluginChain>) -> Vec<std::path::PathBuf> {
     let mut ids: Vec<std::path::PathBuf> = plugin.map(|c| c.binary().to_path_buf()).into_iter().collect();
     match std::env::current_exe() {
         Ok(exe) => ids.push(exe),
-        // The bridge's own egress still rides the server-IP permit, so a
+        // The bridge's own egress to the server still rides the server-IP permit, so a
         // missing exe path narrows but does not break the cover. Only Windows
         // acts on App-IDs, so only there is the permit set actually smaller.
         Err(e) => {
@@ -2278,6 +2308,10 @@ mod proxy_manager_release_tests;
 #[cfg(test)]
 #[path = "proxy_manager_lockdown_permit_tests.rs"]
 mod proxy_manager_lockdown_permit_tests;
+
+#[cfg(test)]
+#[path = "proxy_manager_admission_tests.rs"]
+mod proxy_manager_admission_tests;
 
 // E2E test platform policy:
 //

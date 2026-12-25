@@ -318,7 +318,11 @@ fn transient_cover_permits_are_never_syn_only() {
 #[cfg(target_os = "macos")]
 #[skuld::test]
 fn lockdown_permits_are_never_syn_only() {
-    assert_no_permit_is_syn_only(&build_lockdown_main_ruleset(TUN_IF, v4(), ""), "the standing lockdown");
+    assert_no_permit_is_syn_only(
+        &build_lockdown_main_ruleset(TUN_IF, v4(), "", Some(HOLE_GID)),
+        "the standing lockdown",
+    );
+    assert_no_permit_is_syn_only(&build_lockdown_start_ruleset(HOLE_GID, ""), "the start's lockdown");
 }
 
 #[skuld::test]
@@ -573,7 +577,7 @@ fn ensure_trailing_nl_keeps_single_newline() {
 const TUN_IF: &str = "hole-tun";
 
 fn lockdown(ip: IpAddr, nat: &str) -> String {
-    build_lockdown_main_ruleset(TUN_IF, ip, nat)
+    build_lockdown_main_ruleset(TUN_IF, ip, nat, None)
 }
 
 #[skuld::test]
@@ -609,13 +613,126 @@ fn lockdown_main_passes_tun_interface() {
     );
 }
 
+/// The gid of Hole's group in these fixtures.
+const HOLE_GID: u32 = 501;
+
+const NAT: &str = "nat on en0 from any to any -> (en0)\n";
+
+/// The whole text: a rule more or less, or in another place, changes what leaves the machine.
 #[skuld::test]
-fn lockdown_main_passes_server_ip_over_tcp() {
-    let r = lockdown(v4(), "");
-    assert!(
-        r.contains("pass out quick proto tcp from any to 203.0.113.7"),
-        "lockdown main must pass the server IP over tcp:\n{r}"
+fn the_tunnels_ruleset_lets_out_the_server_the_tunnel_and_holes_own_programs() {
+    assert_eq!(
+        build_lockdown_main_ruleset(TUN_IF, v4(), NAT, Some(HOLE_GID)),
+        "set block-policy drop\n\
+         set skip on lo0\n\
+         nat on en0 from any to any -> (en0)\n\
+         pass out quick on lo0 all no state\n\
+         pass in quick on lo0 all no state\n\
+         pass out quick from any to 203.0.113.7 no state\n\
+         pass out quick proto { tcp udp } from any to any user root group 501 no state\n\
+         pass out quick on hole-tun all no state\n\
+         block drop out quick inet6 all\n\
+         block drop out quick all label \"hole-lockdown\"\n"
     );
+}
+
+/// A bridge that could not take the group has no socket the rule would match.
+#[skuld::test]
+fn the_tunnels_ruleset_without_a_group_names_no_program() {
+    assert_eq!(
+        build_lockdown_main_ruleset(TUN_IF, v4(), "", None),
+        "set block-policy drop\n\
+         set skip on lo0\n\
+         pass out quick on lo0 all no state\n\
+         pass in quick on lo0 all no state\n\
+         pass out quick from any to 203.0.113.7 no state\n\
+         pass out quick on hole-tun all no state\n\
+         block drop out quick inet6 all\n\
+         block drop out quick all label \"hole-lockdown\"\n"
+    );
+}
+
+#[skuld::test]
+fn the_starts_ruleset_lets_out_only_holes_own_programs() {
+    assert_eq!(
+        build_lockdown_start_ruleset(HOLE_GID, NAT),
+        "set block-policy drop\n\
+         set skip on lo0\n\
+         nat on en0 from any to any -> (en0)\n\
+         pass out quick on lo0 all no state\n\
+         pass in quick on lo0 all no state\n\
+         pass out quick proto { tcp udp } from any to any user root group 501 no state\n\
+         block drop out quick inet6 all\n\
+         block drop out quick all label \"hole-lockdown\"\n"
+    );
+}
+
+// admit_own_traffic (a start under a cover that is already live) ------------------------------------------------------
+
+/// The rulesets a start loads over a host whose cover was measured as `presence`.
+fn loaded_by_a_start(own_group: Option<u32>, presence: CoverPresence) -> Vec<String> {
+    let mut ops = RecordingEngageOps::default();
+    admit_own_traffic_with(own_group, presence, || Ok(NAT.to_owned()), &mut ops).unwrap();
+    assert!(!ops.log.contains(&"flush_states") && !ops.log.contains(&"drop_token"));
+    ops.loaded
+}
+
+#[skuld::test]
+fn a_start_reloads_a_live_cover_with_the_hosts_nat_rules() {
+    assert_eq!(
+        loaded_by_a_start(Some(HOLE_GID), CoverPresence::Live),
+        [build_lockdown_start_ruleset(HOLE_GID, NAT)]
+    );
+}
+
+/// Loading over a host that no cover blocks would install one.
+#[skuld::test]
+fn a_start_loads_nothing_where_no_cover_is_confirmed_live() {
+    for presence in [
+        CoverPresence::Absent,
+        CoverPresence::Recorded,
+        CoverPresence::Indeterminate,
+        CoverPresence::Unreachable,
+    ] {
+        assert_eq!(
+            loaded_by_a_start(Some(HOLE_GID), presence),
+            Vec::<String>::new(),
+            "{presence:?}"
+        );
+    }
+}
+
+/// The ruleset in force still lets the server out. A ruleset for the start alone would have no permit left.
+#[skuld::test]
+fn a_start_without_the_group_keeps_the_ruleset_in_force() {
+    assert_eq!(loaded_by_a_start(None, CoverPresence::Live), Vec::<String>::new());
+}
+
+#[skuld::test]
+fn a_start_fails_and_keeps_the_cover_when_its_ruleset_does_not_load() {
+    let mut ops = RecordingEngageOps {
+        fail_load_ruleset: true,
+        ..Default::default()
+    };
+    assert!(admit_own_traffic_with(Some(HOLE_GID), CoverPresence::Live, || Ok(String::new()), &mut ops).is_err());
+    assert_eq!(
+        ops.log,
+        ["load_ruleset"],
+        "nothing restores the host or drops the token"
+    );
+}
+
+#[skuld::test]
+fn a_start_loads_nothing_when_the_hosts_nat_rules_cannot_be_read() {
+    let mut ops = RecordingEngageOps::default();
+    let result = admit_own_traffic_with(
+        Some(HOLE_GID),
+        CoverPresence::Live,
+        || Err(RoutingError::RulesChanged),
+        &mut ops,
+    );
+    assert!(matches!(result, Err(RoutingError::RulesChanged)));
+    assert_eq!(ops.log, [""; 0]);
 }
 
 #[skuld::test]
@@ -967,6 +1084,8 @@ struct RecordingEngageOps {
     /// Every state handed to `save_transient`, so what the engage RECORDS is
     /// assertable, not just that it recorded something.
     saved: Vec<state::FailClosedState>,
+    /// The text of every ruleset that loaded, in order.
+    loaded: Vec<String>,
     /// The token the record `save_transient` replaced named, if any.
     displaced: Option<String>,
     fail_pf_enabled: bool,
@@ -978,11 +1097,12 @@ struct RecordingEngageOps {
 }
 
 impl CoverRulesetOps for RecordingEngageOps {
-    fn load_ruleset(&mut self, _text: &str) -> Result<(), RoutingError> {
+    fn load_ruleset(&mut self, text: &str) -> Result<(), RoutingError> {
         self.log.push("load_ruleset");
         if self.fail_load_ruleset {
             Err(RoutingError::RouteSetup("mock load_ruleset failure".into()))
         } else {
+            self.loaded.push(text.to_owned());
             Ok(())
         }
     }
@@ -2066,7 +2186,7 @@ fn file_only_presence_never_reports_live() {
 
 #[skuld::test]
 fn lockdown_ruleset_labels_its_block_all_rule() {
-    let r = build_lockdown_main_ruleset("utun4", v4(), "");
+    let r = build_lockdown_main_ruleset("utun4", v4(), "", None);
     let labelled: Vec<&str> = r.lines().filter(|l| l.contains("label")).collect();
     assert_eq!(
         labelled.len(),

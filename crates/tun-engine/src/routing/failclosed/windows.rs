@@ -1570,6 +1570,11 @@ fn presence_of_keys(what: &str, guids: &[GUID]) -> crate::routing::CoverPresence
     }
 }
 
+/// Nothing to do: see [`super::admit_own_traffic`].
+pub fn admit_own_traffic(_lock: &CoverLock, _own_group: Option<u32>) -> Result<(), RoutingError> {
+    Ok(())
+}
+
 /// Fail-loud disengage for the `bridge unlock` escape hatch and the standing guard's `Drop`. Deletes all lockdown and
 /// App-ID filters by their fixed GUIDs (idempotent: a "not found" delete is a no-op).
 ///

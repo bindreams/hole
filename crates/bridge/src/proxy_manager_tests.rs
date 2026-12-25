@@ -217,6 +217,11 @@ pub(crate) struct MockRoutingState {
     fail_lockdown: AtomicBool,
     /// Each entry makes one `install_lockdown` answer `RulesChanged`, after cancelling the token if there is one.
     changed_rules: std::sync::Mutex<Vec<Option<CancellationToken>>>,
+    /// How many times `admit_own_traffic` was called.
+    pub(crate) admissions: AtomicU32,
+    /// What the next `admit_own_traffic` calls fail with, the last entry first, and a start each one cancels. Empty:
+    /// the call succeeds.
+    pub(crate) admission_failures: std::sync::Mutex<Vec<(Option<CancellationToken>, RoutingError)>>,
     fail_cover: AtomicBool,
     /// Number of `release_all_covers` calls, so a test can assert the
     /// unconditional escape fired exactly once (or not at all).
@@ -295,6 +300,8 @@ impl Default for MockRoutingState {
             lockdown_disengage_calls: AtomicU32::new(0),
             fail_lockdown: AtomicBool::new(false),
             changed_rules: std::sync::Mutex::new(Vec::new()),
+            admissions: AtomicU32::new(0),
+            admission_failures: std::sync::Mutex::new(Vec::new()),
             fail_cover: AtomicBool::new(false),
             release_all_calls: AtomicU32::new(0),
             fail_release: AtomicBool::new(false),
@@ -653,6 +660,17 @@ impl Routing for MockRouting {
             lockdown: true,
             stamp: lock.stamp_install(CoverKind::Lockdown),
         })
+    }
+
+    fn admit_own_traffic(&self, _lock: &CoverLock) -> Result<(), RoutingError> {
+        self.state.admissions.fetch_add(1, Ordering::SeqCst);
+        let Some((cancelled, failure)) = self.state.admission_failures.lock().unwrap().pop() else {
+            return Ok(());
+        };
+        if let Some(token) = cancelled {
+            token.cancel();
+        }
+        Err(failure)
     }
 
     fn lock_covers(&self) -> CoverLock {
