@@ -555,8 +555,9 @@ impl hole_test_observability::panic_dump::PanicDumpSource for BridgeChildLogSour
 }
 
 /// Connects to the bridge's socket as soon as it is bound, or fails once the child has exited. No deadline: a loaded
-/// machine starts the bridge late.
+/// machine starts the bridge late. Each new error is printed, so a run that waits here says why.
 async fn wait_for_socket_or_exit(path: &Path, child: &Child) -> Result<LocalStream, String> {
+    let mut printed = String::new();
     loop {
         // Asked before the connect: the error of a bridge that is gone is its last one.
         let exited = child
@@ -565,7 +566,14 @@ async fn wait_for_socket_or_exit(path: &Path, child: &Child) -> Result<LocalStre
         match (LocalStream::connect(path).await, exited) {
             (Ok(stream), _) => return Ok(stream),
             (Err(e), Some(exit)) => return Err(format!("the bridge exited: {exit:?}; the last connect: {e}")),
-            (Err(_), None) => tokio::time::sleep(Duration::from_millis(50)).await,
+            (Err(e), None) => {
+                let error = e.to_string();
+                if error != printed {
+                    eprintln!("[DistHarness] waiting for {}: {error}", path.display());
+                    printed = error;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
         }
     }
 }
