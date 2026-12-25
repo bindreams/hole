@@ -2,17 +2,14 @@
 //! interfaces needs elevation, so those tests run on the `tun` lane.
 //! COUPLED NAMES: `routing_global_net_state_` puts them in `.config/nextest.toml`'s `global_net_state` group.
 
-use std::cell::RefCell;
 use std::future::{poll_fn, Future};
 use std::pin::{pin, Pin};
 use std::task::Poll;
 use std::time::Duration;
 
-use tun::AbstractDevice;
-
-use super::platform::platform_tests::{source, Kernel};
+use super::platform::platform_tests::{source, Kernel, OwnInterface};
 use super::*;
-use crate::test_utils::{open_test_tun, route_in_table, OwnedRoute};
+use crate::test_utils::{route_in_table, OwnedRoute};
 use crate::{GLOBAL_NET_STATE, TUN};
 
 pub(super) fn block_on(test: impl Future<Output = ()>) {
@@ -129,25 +126,19 @@ fn routing_global_net_state_a_change_before_the_wait_wakes_the_watcher() {
     });
 }
 
-/// A new MTU changes the interface and no route.
+/// The change is the interface's alone: it touches no route.
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn routing_global_net_state_an_interface_change_wakes_the_watcher() {
-    /// Not the test TUN's own, and enough for IPv6.
-    const MTU: u16 = 1300;
     block_on(async {
-        let tun = open_test_tun();
-        let _adapter = tun.adapter;
-        let device = RefCell::new(tun.device.into_inner().0);
-        let mtu = || device.borrow().mtu().expect("HARNESS: read the MTU");
-        assert_ne!(mtu(), MTU, "HARNESS: the TUN has the new MTU already");
-
+        let interface = OwnInterface::open();
+        let new = interface.setting() + 1;
         let mut changes = NetChanges::subscribe().expect("the subscription");
-        let mut reader = pin!(read_until(&mut changes, || mtu() == MTU));
+        let mut reader = pin!(read_until(&mut changes, || interface.setting() == new));
         assert!(
             poll_once(reader.as_mut()).await.is_pending(),
             "the reader is not waiting"
         );
-        device.borrow_mut().set_mtu(MTU).expect("HARNESS: set the MTU");
-        assert_seen(reader, "the new MTU").await;
+        interface.set(new);
+        assert_seen(reader, "the interface's new setting").await;
     });
 }

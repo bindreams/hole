@@ -21,6 +21,8 @@ mod platform;
 /// - before xnu 12377.101 (macOS 15 and early macOS 26), redirects, and IPv6 default and on-link routes. A wake on
 ///   joining a network comes before its general IPv6 default route is there;
 /// - the routes it purges with a removed interface, on every version.
+///
+/// Windows does not tell of a new MTU: read it when it is needed.
 pub struct NetChanges(platform::Source);
 
 impl NetChanges {
