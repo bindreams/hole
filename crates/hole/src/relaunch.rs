@@ -101,7 +101,7 @@ pub fn spawn_successor(
     if let Some(key) = successor_env(show_dashboard) {
         command.env(key, "1");
     }
-    let mut child = command.spawn()?;
+    let mut child = hole_bridge::socket::spawn_without_connections(|| command.spawn())?;
     let stdout = child.stdout.take().expect("stdout was piped");
     Ok((Successor(child), move || read_ready(stdout)))
 }

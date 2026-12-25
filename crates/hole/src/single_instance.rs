@@ -22,7 +22,7 @@ use file_lock::Exclusive;
 use hole_bridge::socket::{Address, BlockingListener, BlockingStream};
 
 mod intake;
-pub use intake::{Handoff, LaunchIntake, LaunchKind, ReopenStep};
+pub use intake::{Handoff, LaunchIntake, LaunchKind, ReopenStep, StartedHandoff};
 
 #[cfg_attr(target_os = "windows", path = "single_instance/windows.rs")]
 #[cfg_attr(target_os = "macos", path = "single_instance/macos.rs")]
@@ -171,8 +171,8 @@ fn try_claim(
     Ok(Some(Instance { lock, listener }))
 }
 
-/// The owner's answer to `argv`: a connection closed in place of the ack is a decline. One that the owner's end closed
-/// reads as a reset on Windows.
+/// The owner's answer to `argv`: a connection closed in place of the ack is a decline. On Windows, a connection closed
+/// by the owner's process ending reads as a reset.
 fn forward(address: &Address, argv: &[String]) -> io::Result<Forward> {
     let mut conn = address.connect()?;
     conn.write_all(&encode(argv))?;
@@ -193,7 +193,8 @@ fn forward(address: &Address, argv: &[String]) -> io::Result<Forward> {
 impl Instance {
     /// Serves later launches for the rest of the process on a thread of its own: `on_forward` gets each one's argv,
     /// and the launch gets its ack if it answers [`Forward::Taken`]. Launches are answered one at a time, so
-    /// `on_forward` may wait for nothing but a version handoff and the app's exit, as [`LaunchIntake::admit`] does.
+    /// `on_forward` may wait for nothing but a version handoff and the end of this process, as [`LaunchIntake::admit`]
+    /// does.
     pub fn serve(self, on_forward: impl Fn(Vec<String>) -> Forward + Send + 'static) {
         self.serve_from(BlockingListener::accept, on_forward)
     }

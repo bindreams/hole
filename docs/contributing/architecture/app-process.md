@@ -33,8 +33,9 @@ exiting, and when its event loop is gone.
 
 One state, `LaunchIntake` ({src}`crates/hole/src/single_instance/intake.rs`), decides whether the app takes a launch.
 Exit marks the app as leaving before it asks the bridge to stop, so a launch during the disconnect is declined. An exit
-that comes from outside (Dock > Quit on macOS, the end of the Windows session) marks it when the event loop ends. While
-a [version handoff](#the-bridge-and-the-app-agree-on-a-version) runs, a launch waits for it to end.
+that comes from outside (Dock > Quit on macOS, the end of the Windows session) marks it when the event loop ends. A
+launch made during a [version handoff](#the-bridge-and-the-app-agree-on-a-version) waits: until the handoff fails, or
+until the old app's process ends.
 
 A forward that fails or is declined means the running app is exiting, since it listens until its process ends. The
 launch, still holding the gate, waits for the instance lock and becomes the app. It logs a failure, and not a decline,
@@ -136,9 +137,13 @@ token inside it, is what closes the window in which a process id could be reused
 
 No launch is lost to the handoff. The old app first makes forwarded launches wait, then asks the main thread whether the
 dashboard is open. A launch taken earlier has already queued its window there, so the answer counts it, and the
-successor opens the dashboard again. When the successor is up, the launch goes on waiting until the old app exits, which
-closes its connection. It holds the gate, so it gets the instance lock then, and the successor forwards to it. When the
-handoff fails, the old app takes the launch, and no successor is left.
+successor opens the dashboard again. When the successor is up, a waiting launch goes on waiting until the old app exits,
+which closes its connection. It holds the gate, so it then gets the instance lock, and the successor forwards to it.
+When the handoff fails, the old app takes the launch, and no successor is left.
+
+A successor that inherited the launch's connection would keep it open after the old app has ended, and then wait for the
+gate that the launch holds. So the old app starts the successor only while it is not accepting a connection
+(`spawn_without_connections` in {src}`crates/bridge/src/socket.rs`).
 
 An exit the person chooses during or after the handoff ends the successor, so Hole does not come back. The intake holds
 the successor's process from its start until the old app's process ends, and starting it is one step against that exit.

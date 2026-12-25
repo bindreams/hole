@@ -6,6 +6,7 @@
 
 use std::io;
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 // macOS ===============================================================================================================
 
@@ -87,9 +88,27 @@ mod imp {
 
     impl Unpin for LocalStream {}
 
-    /// Nothing to wait for: a blocking `recv` waits by itself.
-    pub(super) fn wait_until_readable(_socket: &socket2::Socket) -> io::Result<()> {
-        Ok(())
+    /// Blocks, without a time limit, until a `recv` or an `accept` on `socket` has an answer.
+    pub(super) fn wait_until_readable(socket: &socket2::Socket) -> io::Result<()> {
+        use std::os::fd::AsRawFd as _;
+        let mut fd = libc::pollfd {
+            fd: socket.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            // SAFETY: `fd` is one live entry, and `socket` is open for the whole call.
+            match unsafe { libc::poll(&mut fd, 1, -1) } {
+                0 => unreachable!("poll without a time limit ran out of time"),
+                1.. => return Ok(()),
+                _ => {
+                    let e = io::Error::last_os_error();
+                    if e.kind() != io::ErrorKind::Interrupted {
+                        return Err(e);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -210,8 +229,8 @@ mod imp {
 
     impl Unpin for LocalStream {}
 
-    /// Blocks, without a time limit, until a `recv` on `socket` has an answer: data, the end of the stream or an
-    /// error. The receive side must not be shut down at this end: `WSAPoll` never reports that.
+    /// Blocks, without a time limit, until a `recv` or an `accept` on `socket` has an answer. The receive side must not
+    /// be shut down at this end: `WSAPoll` never reports that.
     pub(super) fn wait_until_readable(socket: &Socket) -> io::Result<()> {
         let mut fds = [WSAPOLLFD {
             fd: SOCKET(socket.as_raw_socket() as usize),
@@ -323,6 +342,8 @@ impl Address {
     pub fn bind(&self) -> io::Result<BlockingListener> {
         let socket = self.bind_without_listen()?;
         socket.listen(128)?;
+        // `accept` waits before it takes a connection; taking one must not block.
+        socket.set_nonblocking(true)?;
         Ok(BlockingListener(socket))
     }
 
@@ -348,8 +369,54 @@ pub struct BlockingListener(socket2::Socket);
 impl BlockingListener {
     /// Blocks until a peer connects.
     pub fn accept(&self) -> io::Result<BlockingStream> {
-        self.0.accept().map(|(socket, _)| BlockingStream(socket))
+        self.accept_with(socket2::Socket::accept)
     }
+
+    /// [`accept`](Self::accept) with the step that takes a connection and closes it to inheritance handed in.
+    fn accept_with(
+        &self,
+        mut take: impl FnMut(&socket2::Socket) -> io::Result<(socket2::Socket, socket2::SockAddr)>,
+    ) -> io::Result<BlockingStream> {
+        loop {
+            imp::wait_until_readable(&self.0)?;
+            let taken = {
+                let _no_child_starts = lock_inheritable();
+                take(&self.0)
+            };
+            match taken {
+                Ok((socket, _)) => {
+                    // An accepted socket can have the listener's mode.
+                    socket.set_nonblocking(false)?;
+                    return Ok(BlockingStream(socket));
+                }
+                // The connection that ended the wait is gone.
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+/// Held while a [`BlockingListener`] takes a connection, and while a child that must not inherit one starts.
+static INHERITABLE: Mutex<()> = Mutex::new(());
+
+/// The lock guards no data, so a poisoned one is as good as any.
+fn lock_inheritable() -> MutexGuard<'static, ()> {
+    INHERITABLE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Runs `spawn`, which starts a child process, so that the child inherits no connection that a [`BlockingListener`] of
+/// this process accepts. On macOS, accepting one and closing it to inheritance are two system calls, and a child
+/// started between them would keep the connection open after this process has closed it or ended. (On Windows, an
+/// accepted socket is as closed to inheritance as its listener from the start: measured on build 26100.)
+///
+/// Every start of a child that waits for this process to end goes through here: with such a connection, the peer and
+/// the child could wait for each other. Any other child would only delay the peer until the child ends.
+///
+/// No accept takes a connection until `spawn` returns, so it must not wait for the child.
+pub fn spawn_without_connections<R>(spawn: impl FnOnce() -> R) -> R {
+    let _no_accept = lock_inheritable();
+    spawn()
 }
 
 /// One end of a blocking connection. It never lends its socket, so every read goes through its [`io::Read`].

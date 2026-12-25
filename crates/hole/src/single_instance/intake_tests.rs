@@ -20,10 +20,13 @@ fn admit_reporting(
     take: impl FnOnce() -> Forward,
     events: &mpsc::Sender<LaunchEvent>,
 ) -> Forward {
-    let answer = intake.admit_with(kind, take, |phase| {
-        assert!(!matches!(*phase, Phase::Exiting { .. }), "a launch waits for an exit");
+    let answer = intake.admit_with(kind, take, |state| {
+        assert!(
+            !matches!(state.phase, Phase::Exiting { .. }),
+            "a launch waits for an exit"
+        );
         events.send(LaunchEvent::Waits).unwrap();
-        intake.changed.wait(phase).unwrap()
+        intake.changed.wait(state).unwrap()
     });
     events.send(LaunchEvent::Answered(answer)).unwrap();
     answer
@@ -48,7 +51,7 @@ fn no_window_work() -> Forward {
 }
 
 /// Starts a real successor in `handoff` and waits for its READY: until then it needs the pipe it writes to.
-fn start_successor(handoff: &Handoff) -> crate::test_child::SuccessorProbe {
+fn start_successor(handoff: Handoff<'_>) -> (StartedHandoff<'_>, crate::test_child::SuccessorProbe) {
     handoff
         .start(|| {
             let (process, successor, wait_until_ready) = crate::test_child::spawn_successor(false)?;
@@ -92,8 +95,8 @@ fn handed_off_with_launches(
     let handoff = intake.begin_handoff().expect("the app is running");
     let during = launch_with(&intake, kind, no_window_work);
     assert_eq!(during.recv().unwrap(), LaunchEvent::Waits);
-    let successor = start_successor(&handoff);
-    handoff.complete().unwrap();
+    let (started, successor) = start_successor(handoff);
+    started.complete().unwrap();
     let after = launch_with(&intake, kind, no_window_work);
     assert_eq!(after.recv().unwrap(), LaunchEvent::Waits, "handed off");
     (intake, successor, [during, after])
@@ -120,23 +123,39 @@ fn a_launch_waiting_through_a_handoff_is_remembered_by_an_exit() {
     assert_eq!(intake.finish_exit(), Some(LaunchKind::Quiet));
 }
 
-// The owner's end closes the connection of the launch it never answered.
+// The end of the old app closes the connection of the launch it never answered. The successor, started while that
+// connection was open, must not keep it: the launch holds the gate that the successor needs.
 #[skuld::test(serial)]
-fn a_launch_waiting_through_a_handoff_is_the_next_owner_when_the_app_ends() {
+fn when_the_old_app_ends_a_waiting_launch_is_the_next_owner_and_the_successor_forwards_to_it() {
     let dir = tempfile::tempdir().unwrap();
-    let mut owner = crate::test_child::HoldChild::spawn_handed_off(dir.path());
+    let mut old = crate::test_child::HoldChild::spawn_handing_off(dir.path());
     let launch = claim_on_thread(dir.path(), argv(&["hole"]));
-    owner.wait_for_launch();
+    let successor = old.wait_for_successor();
 
-    owner.release();
+    old.release();
 
     let launch = launch.join().unwrap();
     assert!(
         launch.forward_failed.is_none(),
-        "the owner's end is a decline: {:?}",
+        "the old app's end is a decline: {:?}",
         launch.forward_failed
     );
-    expect_owner(launch.outcome);
+    let (tx, events) = mpsc::channel();
+    let ended = tx.clone();
+    expect_owner(launch.outcome).serve(move |argv| {
+        tx.send(Some(argv)).unwrap();
+        Forward::Taken
+    });
+    std::thread::spawn(move || {
+        successor.wait();
+        // The test may be over: it needs this only from a successor that forwarded nothing.
+        let _ = ended.send(None);
+    });
+    assert_eq!(
+        events.recv().unwrap(),
+        Some(argv(&crate::test_child::SUCCESSOR_ARGV)),
+        "the successor forwards before it ends"
+    );
 }
 
 #[skuld::test]
@@ -146,8 +165,8 @@ fn a_launch_during_a_handoff_waits_and_is_taken_when_it_fails() {
     let events = launch(&intake);
     assert_eq!(events.recv().unwrap(), LaunchEvent::Waits);
 
-    let successor = start_successor(&handoff);
-    drop(handoff);
+    let (started, successor) = start_successor(handoff);
+    drop(started);
 
     assert_eq!(answer(&events), Forward::Taken);
     assert_eq!(successor.is_alive(), Liveness::Dead, "the app stays");
@@ -182,10 +201,11 @@ fn no_exit_comes_between_the_decision_to_start_a_successor_and_the_start() {
     let intake = LaunchIntake::default();
     let handoff = intake.begin_handoff().expect("the app is running");
     let failed = handoff.start(|| -> io::Result<(Successor, ())> {
-        assert!(intake.phase.try_lock().is_err(), "`leave` has to wait for the spawn");
+        assert!(intake.state.try_lock().is_err(), "`leave` has to wait for the spawn");
         Err(io::Error::other("spawn failed"))
     });
-    assert_eq!(failed.unwrap_err().to_string(), "spawn failed");
+    let error = failed.err().expect("the spawn failed");
+    assert_eq!(error.to_string(), "spawn failed");
 }
 
 #[skuld::test]
@@ -287,7 +307,6 @@ fn a_launch_waiting_for_a_handoff_is_taken_when_an_exit_overtakes_it() {
     assert_eq!(events.recv().unwrap(), LaunchEvent::Waits);
 
     intake.begin_exit();
-    // Overtaken, the handoff ends as it does once its successor is gone.
     drop(handoff);
 
     assert_eq!(answer(&events), Forward::Taken);
@@ -319,29 +338,43 @@ fn a_reopen_during_exit_is_remembered() {
     let intake = LaunchIntake::default();
     let handoff = intake.begin_handoff().expect("the app is running");
     assert_eq!(intake.reopen(), ReopenStep::Open, "no successor yet");
-    let _successor = start_successor(&handoff);
+    let (started, _successor) = start_successor(handoff);
     assert_eq!(intake.reopen(), ReopenStep::Open, "the successor is starting");
-    handoff.complete().unwrap();
+    started.complete().unwrap();
     assert_eq!(intake.reopen(), ReopenStep::Ignored, "handed off");
     intake.leave();
     assert_eq!(intake.reopen(), ReopenStep::Ignored, "leaving");
 }
 
+// The person's exit cannot bring back an app that is going for another reason.
+#[skuld::test]
+fn an_exit_begun_once_the_app_is_leaving_changes_nothing() {
+    let intake = Arc::new(LaunchIntake::default());
+    intake.leave();
+    intake.begin_exit();
+    assert!(intake.may_end());
+    assert_eq!(intake.abort_exit(), None);
+    assert!(intake.may_end(), "the exit failed");
+    assert_eq!(
+        launch(&intake).recv().unwrap(),
+        LaunchEvent::Answered(Forward::Declined)
+    );
+    assert!(intake.begin_handoff().is_none());
+}
+
 // A successor is a `hole` process: the exit would wait for it, and it waits for this app.
 #[skuld::test]
 fn an_exit_ends_a_handoffs_successor() {
-    // Still starting.
     let intake = LaunchIntake::default();
     let handoff = intake.begin_handoff().expect("the app is running");
-    let successor = start_successor(&handoff);
+    let (_started, successor) = start_successor(handoff);
     intake.begin_exit();
     assert_eq!(successor.is_alive(), Liveness::Dead, "still starting");
 
-    // Handed over to.
     let intake = Arc::new(LaunchIntake::default());
     let handoff = intake.begin_handoff().expect("the app is running");
-    let successor = start_successor(&handoff);
-    handoff.complete().unwrap();
+    let (started, successor) = start_successor(handoff);
+    started.complete().unwrap();
     intake.begin_exit();
     assert_eq!(successor.is_alive(), Liveness::Dead, "handed over to");
     // The exit failed: with no successor to take over, the app takes launches again.
@@ -355,15 +388,15 @@ fn the_process_may_end_only_once_the_app_has_handed_off_or_is_leaving() {
     assert!(!intake.may_end(), "running");
     let handoff = intake.begin_handoff().expect("the app is running");
     assert!(!intake.may_end(), "handing off");
-    let _successor = start_successor(&handoff);
+    let (started, _successor) = start_successor(handoff);
     assert!(!intake.may_end(), "the successor is starting");
-    handoff.complete().unwrap();
+    started.complete().unwrap();
     assert!(intake.may_end(), "handed off");
 
     // The handoff's own `app.exit` may come this late.
     intake.begin_exit();
     assert!(!intake.may_end(), "exiting");
-    intake.abort_exit();
+    assert_eq!(intake.abort_exit(), None);
     assert!(!intake.may_end(), "the exit failed");
     intake.leave();
     assert!(intake.may_end(), "leaving");
@@ -377,81 +410,93 @@ fn a_handoff_does_not_start_during_exit() {
 
     let error = begun_before
         .start(|| -> io::Result<(Successor, ())> { panic!("the person chose Exit") })
-        .unwrap_err();
+        .err()
+        .expect("the handoff is overtaken");
     assert_eq!(error.to_string(), "the app was told to exit");
-    drop(begun_before);
     assert!(intake.begin_handoff().is_none());
+}
+
+/// How far a handoff has come.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Stage {
+    Begun,
+    Started,
+}
+
+/// A handoff in its [`Stage`].
+enum StagedHandoff<'a> {
+    Begun(Handoff<'a>),
+    Started(StartedHandoff<'a>, crate::test_child::SuccessorProbe),
+}
+
+impl<'a> StagedHandoff<'a> {
+    fn new(intake: &'a LaunchIntake, stage: Stage) -> Self {
+        let handoff = intake.begin_handoff().expect("the app is running");
+        match stage {
+            Stage::Begun => Self::Begun(handoff),
+            Stage::Started => {
+                let (started, successor) = start_successor(handoff);
+                Self::Started(started, successor)
+            }
+        }
+    }
 }
 
 #[skuld::test]
 fn a_handoff_overtaken_by_an_aborted_exit_fails() {
-    /// How far the overtaken handoff had come, and how it ends.
+    /// What the overtaken handoff does next.
     #[derive(Debug, Clone, Copy, PartialEq)]
-    enum Row {
-        BeforeStart,
-        BetweenStartAndComplete,
-        DroppedWithoutEither,
-    }
-    /// How far a second handoff, begun after the exit failed, has come when the overtaken one goes on.
-    #[derive(Debug, Clone, Copy, PartialEq)]
-    enum Later {
-        None,
-        Begun,
-        Started,
+    enum Next {
+        GoesOn,
+        Dropped,
     }
 
-    for row in [
-        Row::BeforeStart,
-        Row::BetweenStartAndComplete,
-        Row::DroppedWithoutEither,
-    ] {
-        for later in [Later::None, Later::Begun, Later::Started] {
-            let case = format!("{row:?}, later handoff: {later:?}");
-            let intake = Arc::new(LaunchIntake::default());
-            let overtaken = intake.begin_handoff().expect("the app is running");
-            let own = (row == Row::BetweenStartAndComplete).then(|| start_successor(&overtaken));
-            intake.begin_exit();
-            intake.abort_exit();
-            if let Some(own) = own {
-                assert_eq!(own.is_alive(), Liveness::Dead, "{case}");
-            }
-            let second = (later != Later::None).then(|| {
-                let handoff = intake.begin_handoff().expect("the app is running");
-                let successor = (later == Later::Started).then(|| start_successor(&handoff));
-                (handoff, successor)
-            });
+    for stage in [Stage::Begun, Stage::Started] {
+        for next in [Next::GoesOn, Next::Dropped] {
+            // A second handoff, begun after the exit failed.
+            for later in [None, Some(Stage::Begun), Some(Stage::Started)] {
+                let case = format!("{stage:?}, {next:?}, later handoff: {later:?}");
+                let intake = Arc::new(LaunchIntake::default());
+                let overtaken = StagedHandoff::new(&intake, stage);
+                intake.begin_exit();
+                assert_eq!(intake.abort_exit(), None, "{case}");
+                if let StagedHandoff::Started(_, successor) = &overtaken {
+                    assert_eq!(successor.is_alive(), Liveness::Dead, "{case}");
+                }
+                let second = later.map(|stage| StagedHandoff::new(&intake, stage));
 
-            let error = match row {
-                Row::BeforeStart => {
-                    let error = overtaken
+                let error = match (next, overtaken) {
+                    (Next::Dropped, overtaken) => {
+                        drop(overtaken);
+                        None
+                    }
+                    (Next::GoesOn, StagedHandoff::Begun(handoff)) => handoff
                         .start(|| -> io::Result<(Successor, ())> { panic!("an overtaken handoff spawns nothing") })
-                        .unwrap_err();
-                    drop(overtaken);
-                    Some(error)
-                }
-                Row::BetweenStartAndComplete => Some(overtaken.complete().unwrap_err()),
-                Row::DroppedWithoutEither => {
-                    drop(overtaken);
-                    None
-                }
-            };
-            if let Some(error) = error {
-                assert_eq!(error.to_string(), "the app was told to exit", "{case}");
-            }
+                        .err(),
+                    (Next::GoesOn, StagedHandoff::Started(started, _)) => started.complete().err(),
+                };
+                assert_eq!(
+                    error.map(|e| e.to_string()),
+                    (next == Next::GoesOn).then(|| "the app was told to exit".to_owned()),
+                    "{case}"
+                );
 
-            match second {
-                None => assert_eq!(
-                    launch(&intake).recv().unwrap(),
-                    LaunchEvent::Answered(Forward::Taken),
-                    "{case}: the app is running"
-                ),
-                Some((handoff, successor)) => {
-                    let successor = successor.unwrap_or_else(|| start_successor(&handoff));
-                    assert_eq!(successor.is_alive(), Liveness::Alive, "{case}");
-                    handoff.complete().unwrap();
-                    assert_eq!(successor.is_alive(), Liveness::Alive, "{case}");
-                    intake.leave();
-                }
+                let (started, successor) = match second {
+                    None => {
+                        assert_eq!(
+                            launch(&intake).recv().unwrap(),
+                            LaunchEvent::Answered(Forward::Taken),
+                            "{case}: the app is running"
+                        );
+                        continue;
+                    }
+                    Some(StagedHandoff::Begun(handoff)) => start_successor(handoff),
+                    Some(StagedHandoff::Started(started, successor)) => (started, successor),
+                };
+                assert_eq!(successor.is_alive(), Liveness::Alive, "{case}");
+                started.complete().unwrap();
+                assert_eq!(successor.is_alive(), Liveness::Alive, "{case}");
+                intake.leave();
             }
         }
     }
