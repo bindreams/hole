@@ -1,0 +1,46 @@
+name: Probe
+on:
+  push:
+    branches: [azhukova/1471-probe]
+permissions: {}
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15-intel, macos-latest]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - run: |
+          sw_vers; uname -v
+          cat > probe.py <<'PY'
+          import socket, struct, subprocess, time, collections
+          names = {1:"ADD",2:"DELETE",3:"CHANGE",4:"GET",5:"LOSING",6:"REDIRECT",7:"MISS",0xc:"NEWADDR",0xd:"DELADDR",0xe:"IFINFO"}
+          s = socket.socket(socket.AF_ROUTE, socket.SOCK_RAW, 0); s.setblocking(False)
+          def drain(label, wait=2):
+              end = time.time() + wait; seen = collections.Counter()
+              while time.time() < end:
+                  try: m = s.recv(4096)
+                  except BlockingIOError: time.sleep(0.05); continue
+                  seen[names.get(m[3], hex(m[3]))] += 1
+              print(f"{label}: {dict(seen)}", flush=True)
+          print(subprocess.run("route -n get -inet6 default; netstat -rn -f inet6 | head -20", shell=True, capture_output=True, text=True).stdout)
+          drain("idle")
+          for n in range(3):
+              u = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+              try: u.connect(("2001:db8::1", 9)); r = "connected"
+              except OSError as e: r = str(e)
+              drain(f"IPv6 lookup without a route ({r})")
+          subprocess.run(["sudo", "route", "-n", "add", "-net", "203.0.113.0/24", "127.0.0.1"], capture_output=True)
+          drain("control: route add"); subprocess.run(["sudo", "route", "-n", "delete", "-net", "203.0.113.0/24"], capture_output=True)
+          drain("control: route delete")
+          subprocess.run("sudo ifconfig bridge77 create; sudo ifconfig bridge77 inet6 fd77::1/64 up", shell=True)
+          drain("interface with an IPv6 address")
+          subprocess.run("sudo route -n add -inet6 2001:db8:77::/48 fd77::2", shell=True)
+          drain("static route over it")
+          subprocess.run("sudo ifconfig bridge77 destroy", shell=True)
+          drain("the interface taken away", 4)
+          print(subprocess.run("netstat -rn -f inet6 | grep -c 2001:db8:77", shell=True, capture_output=True, text=True).stdout)
+          PY
+          python3 probe.py
