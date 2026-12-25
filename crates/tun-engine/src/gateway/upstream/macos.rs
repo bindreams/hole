@@ -40,6 +40,15 @@ impl TableRoute {
         self.flags & libc::RTF_IFSCOPE != 0
     }
 
+    fn is_host(&self) -> bool {
+        self.flags & libc::RTF_HOST != 0
+    }
+
+    /// What the kernel takes for a default route: any length counts, so `0.0.0.0/1` is one.
+    fn starts_at_zero(&self) -> bool {
+        self.network.addr().is_unspecified()
+    }
+
     /// Whether the kernel made the route for one address from a network's. It expires.
     fn is_clone(&self) -> bool {
         self.flags & libc::RTF_WASCLONED != 0
@@ -121,7 +130,7 @@ fn upstream_with(
         let mut hops = [None, None];
         let mut interface_gone = false;
         for (hop, unspecified) in hops.iter_mut().zip([DEFAULT_V4, DEFAULT_V6]) {
-            if let Some(route) = default_route(&table, unspecified, counts) {
+            if let Some(route) = default_route(&table, unspecified, counts, is_loopback(&alias_of)) {
                 *hop = hop_of(route, &alias_of)?;
                 interface_gone |= hop.is_none();
             }
@@ -148,45 +157,55 @@ fn default_route(
     table: &[TableRoute],
     unspecified: IpAddr,
     counts: impl Fn(&TableRoute) -> bool,
+    is_loopback: impl Fn(u32) -> bool,
 ) -> Option<&TableRoute> {
-    let is_network = |route: &TableRoute| route.flags & libc::RTF_HOST == 0;
-    let (general, scoped) = longest(table, unspecified, |route| {
-        is_network(route) && !route.discards() && counts(route)
-    })?;
-    Some(scoped.unwrap_or(general))
+    let is_network = |route: &TableRoute| !route.is_host();
+    let counts = |route: &TableRoute| is_network(route) && !route.discards() && counts(route);
+    lookup_in(table, unspecified, counts, is_loopback)
 }
 
-/// The routes that decide about `dest` for every socket, among those that `counts` accepts.
+/// The kernel's lookup of `dest` for a socket bound to no interface (`rt_lookup_common`, `bsd/net/route.c`), among the
+/// routes that `counts` accepts. `None`: no general route holds `dest`. The kernel then takes a scoped one on its
+/// primary interface, which the table does not name.
 ///
-/// The longest general route picks the interface. Where that interface also has scoped routes that hold the address, the
-/// kernel answers with the longest of those (`rt_lookup_common`, `bsd/net/route.c`), so it gives the gateway. A scoped
-/// route on another interface decides nothing.
-fn longest(
+/// The longest general route picks the interface. The longest scoped route there answers in its place, unless the general
+/// one is of a narrower kind: a host route beside a network, or any other beside a default route.
+fn lookup_in(
     table: &[TableRoute],
     dest: IpAddr,
     counts: impl Fn(&TableRoute) -> bool,
-) -> Option<(&TableRoute, Option<&TableRoute>)> {
-    let holding = || {
-        table
-            .iter()
-            .filter(|route| route.network.contains(&dest) && !route.is_clone() && counts(route))
+    is_loopback: impl Fn(u32) -> bool,
+) -> Option<&TableRoute> {
+    let general = longest(table, dest, |route| !route.is_scoped() && counts(route))?;
+    if general.flags & libc::RTF_GATEWAY == 0 && is_loopback(general.interface_index) {
+        return Some(general);
+    }
+    let on_its_interface = |route: &TableRoute| route.is_scoped() && route.interface_index == general.interface_index;
+    let scoped = longest(table, dest, |route| on_its_interface(route) && counts(route));
+    let gives_way = |scoped: &TableRoute| {
+        (scoped.starts_at_zero() && !general.starts_at_zero()) || (!scoped.is_host() && general.is_host())
     };
-    let length = |route: &&TableRoute| route.network.prefix_len();
-    let general = holding().filter(|route| !route.is_scoped()).max_by_key(length)?;
-    let scoped = holding()
-        .filter(|route| route.is_scoped() && route.interface_index == general.interface_index)
-        .max_by_key(length);
-    Some((general, scoped))
+    Some(scoped.filter(|scoped| !gives_way(scoped)).unwrap_or(general))
+}
+
+/// The longest route to `dest` among those that `counts` accepts and that the kernel did not clone.
+fn longest(table: &[TableRoute], dest: IpAddr, counts: impl Fn(&TableRoute) -> bool) -> Option<&TableRoute> {
+    table
+        .iter()
+        .filter(|route| route.network.contains(&dest) && !route.is_clone() && counts(route))
+        .max_by_key(|route| route.network.prefix_len())
 }
 
 /// Whether `route`, which the kernel's lookup of `dest` answered, is the answer by `table` too.
-fn still_answers(route: &TableRoute, dest: IpAddr, table: &[TableRoute]) -> bool {
+fn still_answers(route: &TableRoute, dest: IpAddr, table: &[TableRoute], is_loopback: impl Fn(u32) -> bool) -> bool {
     if route.network.prefix_len() == route.network.max_prefix_len() {
         // None is longer. This machine's own addresses are such routes, on `lo0` while their network is elsewhere.
         return table.iter().any(|held| held.is_same_as(route));
     }
-    longest(table, dest, |_| true)
-        .is_some_and(|(general, scoped)| general.is_same_as(route) || scoped.is_some_and(|held| held.is_same_as(route)))
+    let on_its_interface = |held: &TableRoute| held.is_scoped() && held.interface_index == route.interface_index;
+    lookup_in(table, dest, |_| true, is_loopback)
+        .or_else(|| longest(table, dest, on_its_interface))
+        .is_some_and(|answer| answer.is_same_as(route))
 }
 
 /// The route to `dest`, read before the splits go in. `None`: the machine has no route to it.
@@ -227,7 +246,7 @@ fn server_route_with(
         }
         let table = read_table()?;
         // The lookup and the table are two reads, and routes can change between them.
-        if !still_answers(&route, dest, &table) {
+        if !still_answers(&route, dest, &table, is_loopback(&alias_of)) {
             debug!("the route to the server changed while it was read; reading again");
             continue;
         }
@@ -236,9 +255,7 @@ fn server_route_with(
         let gateway = if stands || own.interface_alias == LOOPBACK {
             None
         } else {
-            default_gateway(dest, &table, |route| {
-                !matches!(alias_of(route.interface_index), Ok(None))
-            })
+            default_gateway(dest, &table, &alias_of)
         };
         let hop = match gateway {
             Some(gateway) => hop_of(gateway, &alias_of)?,
@@ -267,14 +284,22 @@ fn stands(dest: IpAddr, table: &[TableRoute]) -> bool {
     })
 }
 
-/// The `/0` route whose gateway can carry a bypass to `dest`, among the routes that `counts` accepts. `None`: there is
-/// no such route, it names no gateway, or `dest` is that gateway.
-fn default_gateway(dest: IpAddr, table: &[TableRoute], counts: impl Fn(&TableRoute) -> bool) -> Option<&TableRoute> {
+/// The `/0` route whose gateway can carry a bypass to `dest`. `None`: there is no such route, it names no gateway, or
+/// `dest` is that gateway.
+fn default_gateway(
+    dest: IpAddr,
+    table: &[TableRoute],
+    alias_of: impl Fn(u32) -> Result<Option<String>, GatewayError>,
+) -> Option<&TableRoute> {
     let unspecified = if dest.is_ipv4() { DEFAULT_V4 } else { DEFAULT_V6 };
-    default_route(table, unspecified, |route| {
-        route.network.prefix_len() == 0 && counts(route)
-    })
-    .filter(|route| ![Some(unspecified), Some(dest)].contains(&route.next_hop))
+    let is_gone = |route: &TableRoute| matches!(alias_of(route.interface_index), Ok(None));
+    let counts = |route: &TableRoute| route.network.prefix_len() == 0 && !is_gone(route);
+    default_route(table, unspecified, counts, is_loopback(&alias_of))
+        .filter(|route| ![Some(unspecified), Some(dest)].contains(&route.next_hop))
+}
+
+fn is_loopback(alias_of: impl Fn(u32) -> Result<Option<String>, GatewayError>) -> impl Fn(u32) -> bool {
+    move |interface_index| matches!(alias_of(interface_index), Ok(Some(alias)) if alias == LOOPBACK)
 }
 
 /// The name of the interface at `interface_index`. `None`: it is gone. The kernel takes the name away first and the

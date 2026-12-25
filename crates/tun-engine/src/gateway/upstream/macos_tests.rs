@@ -555,6 +555,27 @@ fn a_server_keeps_a_route_narrower_than_the_splits_and_gets_its_own_otherwise() 
             Nothing("en0"),
         ),
         (
+            "only a scoped route, on the kernel's primary interface",
+            "203.0.113.7",
+            Some(route("0.0.0.0/0", "0.0.0.0", "utun4", SCOPED)),
+            vec![route("0.0.0.0/1", "0.0.0.0", "utun4", 0)],
+            Bypass("0.0.0.0", "utun4"),
+        ),
+        (
+            "a general network beside the interface's scoped default",
+            "192.168.1.7",
+            Some(direct("192.168.1.0/24", 0)),
+            vec![gateway(), route("0.0.0.0/0", "192.168.1.1", "en0", GATEWAY | SCOPED)],
+            Nothing("en0"),
+        ),
+        (
+            "a loopback network held general and scoped",
+            "127.0.0.2",
+            Some(route("127.0.0.0/8", "0.0.0.0", "lo0", 0)),
+            vec![route("127.0.0.0/16", "0.0.0.0", "lo0", SCOPED)],
+            Nothing("lo0"),
+        ),
+        (
             "a neighbour whose network discards its traffic",
             "192.168.1.7",
             Some(neighbour()),
