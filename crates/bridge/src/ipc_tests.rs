@@ -1280,7 +1280,8 @@ fn update_apply_lockdown_off_without_consent_is_refused() {
     rt().block_on(async {
         let path = test_socket_path("update-apply-no-consent");
         let log_dir = tempfile::tempdir().unwrap().keep();
-        let server = IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone(), lifecycle()).unwrap();
+        let server =
+            IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone(), lifecycle(), None).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -1318,7 +1319,8 @@ fn update_apply_with_existing_marker_is_409() {
             None,
         )
         .unwrap();
-        let server = IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone(), lifecycle()).unwrap();
+        let server =
+            IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone(), lifecycle(), None).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -1356,9 +1358,28 @@ fn make_valid_app_dest(parent: &std::path::Path) -> std::path::PathBuf {
 #[skuld::label]
 const UPDATE_PAYLOAD: skuld::Label;
 
+/// `path` in the place of the installed service's state folder, and this test's account in root's.
+fn service_folder_at(path: &Path) -> ServiceFolder {
+    #[cfg(target_os = "macos")]
+    let owner = crate::test_support::macos_files::me();
+    #[cfg(not(target_os = "macos"))]
+    let owner = (0, 0);
+    ServiceFolder {
+        path: path.to_path_buf(),
+        checked_above: 0,
+        owner,
+    }
+}
+
+/// `state`, its state folder taken for the installed service's.
+fn as_the_service(mut state: IpcState<MockProxy, MockRouting>) -> IpcState<MockProxy, MockRouting> {
+    state.service_folder = Some(service_folder_at(state.routing.state_dir()));
+    state
+}
+
 /// The folders an update stages in, empty: on Windows an earlier test process used the same ones.
 fn empty_staging_folders(state_dir: &Path) -> StagingFolders {
-    let folders = StagingFolders::new(state_dir).unwrap();
+    let folders = StagingFolders::new(state_dir, Some(&service_folder_at(state_dir))).unwrap();
     folders.remove_payload();
     folders.remove_images();
     assert!(!folders.payload().exists() && !folders.images().exists());
@@ -1393,7 +1414,8 @@ fn update_apply_unverifiable_payload_is_422_and_clears_the_marker() {
         let state_dir = tempfile::tempdir().unwrap();
         let folders = empty_staging_folders(state_dir.path());
         let proxy = mock_proxy_in(state_dir.path().to_owned());
-        let server = IpcServer::bind_with_log_dir(&path, proxy, "test", log_dir.clone(), lifecycle()).unwrap();
+        let state = IpcState::new(proxy, "test", log_dir.clone(), path.to_path_buf(), lifecycle());
+        let server = IpcServer::bind_state(as_the_service(state)).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -1503,7 +1525,8 @@ fn update_apply_staging_io_failure_clears_the_marker() {
         let app_dest_dir = tempfile::tempdir().unwrap();
         let app_dest = Some(make_valid_app_dest(app_dest_dir.path()).to_string_lossy().into_owned());
 
-        let server = IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone(), lifecycle()).unwrap();
+        let state = IpcState::new(mock_proxy(), "test", log_dir.clone(), path.to_path_buf(), lifecycle());
+        let server = IpcServer::bind_state(as_the_service(state)).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -1557,7 +1580,7 @@ fn update_apply_spoofed_app_dest_is_400_no_marker() {
         )
         .unwrap();
 
-        let server = IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone(), lifecycle()).unwrap();
+        let server = IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone(), lifecycle(), None).unwrap();
         let handle = tokio::spawn(async move {
             server.run_once().await.unwrap();
         });
@@ -1586,6 +1609,56 @@ fn update_apply_spoofed_app_dest_is_400_no_marker() {
         handle.abort();
         let _ = handle.await;
     });
+}
+
+/// What an earlier update left in the folder stands for all that is in it: a refused update removes nothing.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+async fn an_update_is_refused_before_it_claims_or_stages_when_others_can_change_the_services_folder() {
+    use std::os::unix::fs::PermissionsExt;
+    let state_dir = tempfile::tempdir().unwrap();
+    let left = state_dir.path().join(".update-payload").join("archive");
+    std::fs::create_dir(left.parent().unwrap()).unwrap();
+    std::fs::write(&left, b"left").unwrap();
+    std::fs::set_permissions(state_dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+    let state = ipc_state(mock_proxy_in(state_dir.path().to_owned()));
+    let download = tempfile::tempdir().unwrap();
+    let payload = download.path().join("payload");
+    std::fs::write(&payload, b"hello world").unwrap();
+    let request = update_request(&payload, download.path());
+
+    let refused = super::handle_update_apply(axum::extract::State(Arc::clone(&state)), Json(request)).await;
+
+    let (status, Json(ErrorResponse { message })) = refused.unwrap_err();
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{message}");
+    let named = format!("{}: its mode is 777", state_dir.path().display());
+    assert!(message.contains(&named), "{message}");
+    assert!(!hole_common::update_marker::is_present(&state.log_dir));
+    assert_eq!(std::fs::read(&left).unwrap(), b"left");
+    assert!(!state_dir.path().join(".update-staging").exists());
+    assert_eq!(std::fs::read(&payload).unwrap(), b"hello world");
+}
+
+#[cfg(target_os = "macos")]
+#[skuld::test]
+async fn a_bridge_that_is_not_the_service_refuses_an_update_before_it_claims_or_stages() {
+    let state_dir = tempfile::tempdir().unwrap();
+    let log_dir = tempfile::tempdir().unwrap();
+    let proxy = mock_proxy_in(state_dir.path().to_owned());
+    let log = log_dir.path().to_owned();
+    let state = Arc::new(IpcState::new(proxy, "test", log, PathBuf::new(), lifecycle()));
+    let download = tempfile::tempdir().unwrap();
+    let payload = download.path().join("payload");
+    std::fs::write(&payload, b"hello world").unwrap();
+    let request = update_request(&payload, download.path());
+
+    let refused = super::handle_update_apply(axum::extract::State(Arc::clone(&state)), Json(request)).await;
+
+    let (status, Json(ErrorResponse { message })) = refused.unwrap_err();
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{message}");
+    assert_eq!(message, super::UPDATE_NEEDS_THE_SERVICE);
+    assert!(!hole_common::update_marker::is_present(&state.log_dir));
+    assert_eq!(std::fs::read_dir(state_dir.path()).unwrap().count(), 0);
 }
 
 /// The caller names the bundle, and its files may be slow to read, so the runtime does not wait for them.
@@ -3593,11 +3666,14 @@ fn extraction_failure_omits_the_path() {
 
 #[skuld::test]
 fn an_extraction_refused_by_a_folder_answers_with_the_folder_and_its_fix() {
-    use crate::unsafe_folders::{Cause, UnsafeFolder, UnsafeFolders};
-    let e = io::Error::other(UnsafeFolders(vec![UnsafeFolder {
-        path: "/Library/PrivilegedHelperTools".into(),
-        causes: vec![Cause::Mode { mode: 0o777 }, Cause::AccessList],
-    }]));
+    use crate::unsafe_folders::{Cause, Purpose, UnsafeFolder, UnsafeFolders};
+    let e = io::Error::other(UnsafeFolders {
+        purpose: Purpose::Service,
+        folders: vec![UnsafeFolder {
+            path: "/Library/PrivilegedHelperTools".into(),
+            causes: vec![Cause::Mode { mode: 0o777 }, Cause::AccessList],
+        }],
+    });
 
     let (code, Json(ErrorResponse { message })) = super::extraction_failure(&e);
 
@@ -3609,6 +3685,51 @@ fn an_extraction_refused_by_a_folder_answers_with_the_folder_and_its_fix() {
     ] {
         assert!(message.contains(part), "{part}: {message}");
     }
+}
+
+/// The answer of [`super::staging_folders_failure`], and what it logged.
+fn staging_folders_answer(failure: &StagingFoldersError) -> (StatusCode, String, String) {
+    let (subscriber, writer) = redacting_capture();
+    let _g = garter::tracing_test::set_default_in_current_thread(subscriber);
+    let (code, Json(ErrorResponse { message })) = super::staging_folders_failure(failure);
+    (code, message, writer.snapshot())
+}
+
+#[skuld::test]
+fn an_update_refused_by_the_services_folder_answers_with_the_folder_and_its_fix() {
+    use crate::unsafe_folders::{Cause, Purpose, UnsafeFolder, UnsafeFolders};
+    let failure = StagingFoldersError::Unsafe(UnsafeFolders {
+        purpose: Purpose::UpdateFiles,
+        folders: vec![UnsafeFolder {
+            path: "/var/db/hole".into(),
+            causes: vec![Cause::Owner { uid: 501 }],
+        }],
+    });
+
+    let (code, message, log) = staging_folders_answer(&failure);
+
+    assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        message,
+        "Hole does not prepare an update where someone other than root can change it, or in a folder it cannot check. \
+         Fix these, then try again.\n\n/var/db/hole: it is owned by uid 501\n\n\
+         Run this in Terminal:\n\nsudo chown root:wheel '/var/db/hole'"
+    );
+    assert!(log.contains("/var/db/hole (it is owned by uid 501)"), "{log}");
+}
+
+#[skuld::test]
+fn an_update_through_a_bridge_started_by_hand_answers_without_its_folder_and_logs_it() {
+    let failure = StagingFoldersError::NotTheService("/Users/someone/state".into());
+
+    let (code, message, log) = staging_folders_answer(&failure);
+
+    assert_eq!(code, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        message,
+        "an update needs Hole's installed service, and this bridge was started by hand"
+    );
+    assert!(log.contains("/Users/someone/state"), "{log}");
 }
 
 #[skuld::test]
@@ -3660,7 +3781,8 @@ fn redacting_capture() -> (
 
 fn ipc_state(proxy: Arc<Mutex<ProxyManager<MockProxy, MockRouting>>>) -> Arc<IpcState<MockProxy, MockRouting>> {
     let log_dir = tempfile::tempdir().unwrap().keep();
-    Arc::new(IpcState::new(proxy, "test", log_dir, PathBuf::new(), lifecycle()))
+    let state = IpcState::new(proxy, "test", log_dir, PathBuf::new(), lifecycle());
+    Arc::new(as_the_service(state))
 }
 
 fn redaction_config() -> ProxyConfig {
@@ -4106,8 +4228,14 @@ fn an_update_during_exit_is_refused_and_claims_no_marker() {
         #[cfg(not(target_os = "macos"))]
         let app_dest: Option<String> = None;
         let lifecycle = lifecycle();
-        let server =
-            IpcServer::bind_with_log_dir(&path, mock_proxy(), "test", log_dir.clone(), lifecycle.clone()).unwrap();
+        let state = IpcState::new(
+            mock_proxy(),
+            "test",
+            log_dir.clone(),
+            path.to_path_buf(),
+            lifecycle.clone(),
+        );
+        let server = IpcServer::bind_state(as_the_service(state)).unwrap();
         let handle = tokio::spawn(async move { server.run_once().await });
         let mut client = TestClient::connect(&path).await;
         lifecycle.begin_exit(|| false).unwrap();
@@ -4607,6 +4735,7 @@ fn a_shutdown_stops_the_proxy_first_and_ends_an_update_that_is_being_staged() {
             "test",
             log_dir.path().to_owned(),
             Lifecycle::new(shutdown.clone()),
+            Some(service_folder_at(state_dir.path())),
         )
         .unwrap();
         let folders = empty_staging_folders(state_dir.path());

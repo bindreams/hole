@@ -86,12 +86,12 @@ Where the message gives commands, run them in Terminal:
 
 The other problems have no command:
 
-| What the message says               | What to do                                                                 |
-| ----------------------------------- | -------------------------------------------------------------------------- |
-| it is a link                        | Hole does not install through a link. Replace the link with a real folder. |
-| it is not a folder                  | Move what is there out of the way.                                         |
-| it could not be opened or checked   | The message includes the error from macOS. Try again.                      |
-| it is missing and could not be made | The message includes the error from macOS. Try again.                      |
+| What the message says               | What to do                                                              |
+| ----------------------------------- | ----------------------------------------------------------------------- |
+| it is a link                        | Hole does not work through a link. Replace the link with a real folder. |
+| it is not a folder                  | Move what is there out of the way.                                      |
+| it could not be opened or checked   | The message includes the error from macOS. Try again.                   |
+| it is missing and could not be made | The message includes the error from macOS. Try again.                   |
 
 If one of the last two stays when you try again, [collect the logs](#collecting-the-logs) and report it as described in
 [Getting help](#getting-help).
@@ -99,6 +99,22 @@ If one of the last two stays when you try again, [collect the logs](#collecting-
 Any problem above with `/Library` or `/Library/Application Support`, which hold Hole's plugin folder, also stops a
 connection to a server that uses a plugin. The message begins "Hole will not run its bundled plugin". Fix the
 folder as the message says, then restart the computer: Hole checks the folder when its service starts.
+
+### A folder an update cannot use
+
+On a Mac, an update can also stop with a message that begins "Hole does not prepare an update where someone other than root
+can change it". Hole prepares an update in `/var/db/hole/state`, so nobody but the system may be able to change that
+folder, `/var/db/hole` or `/var/db`. Nothing was updated, and Hole keeps running as it was, connected or not. The message names
+each folder to fix and what is wrong with it. The commands and the other steps are the ones above; run every command in the
+message, then update again.
+
+The commands change the named folders and not the files in them. If a file in `/var/db/hole/state` belongs to another
+account, Hole does not use it once the folder is the system's again, so check your server and the **Lockdown** setting
+after the update.
+
+The message "an update needs Hole's installed service, and this bridge was started by hand" means the app is talking to a
+{term}`bridge` that someone started from a terminal. End that bridge, restart the computer so that Hole's own service
+answers, connect once, then update again.
 
 ## Restoring internet access
 

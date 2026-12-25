@@ -11,9 +11,9 @@ use std::sync::Arc;
 use util::dir::{Dir, EntryKind, ReadDir};
 
 use crate::access::access_to;
-use crate::unsafe_folders::{Cause, UnsafeFolder, UnsafeFolders};
+use crate::unsafe_folders::{Cause, Purpose, UnsafeFolder, UnsafeFolders};
 
-/// The mode of a folder [`OwnedFile::open`] makes. It is made with it too, so no umask lets others change the folder
+/// The mode of a folder [`open_folders`] makes. It is made with it too, so no umask lets others change the folder
 /// before it is its owner's.
 const FOLDER_MODE: u32 = 0o755;
 
@@ -34,15 +34,8 @@ pub(crate) struct OwnedFile {
 
 impl OwnedFile {
     /// The names at `paths`, each in a folder only root and `owner` can change, directly below a folder that is so
-    /// too; nothing higher is checked, and anything higher is expected to exist. Those folders are looked at from the
-    /// top down, and whatever is wrong with one, a link at its name included, is a [`Cause`] of it. Nothing is looked
-    /// at below a cause that [hides it](Cause::hides_what_is_below). The error is then an [`UnsafeFolders`] naming
-    /// each folder with all that was found.
-    ///
-    /// Only when there is no cause is each missing folder made, from the top down: `owner`'s at mode 0755, and judged
-    /// like one that was there. After one with a cause, none is made. Nothing about a folder that exists is changed,
-    /// one that appears at a missing folder's name before it is made included. `owner` must be root or this process's
-    /// own account: another could pass off a folder that is already there as the one just made.
+    /// too; nothing higher is checked, and anything higher is expected to exist. [`open_folders`] opens the folders, and
+    /// its refusal is the error.
     pub fn open<const N: usize>(paths: [&Path; N], owner: (u32, u32)) -> io::Result<[OwnedFile; N]> {
         let mut split = Vec::with_capacity(N);
         for path in paths {
@@ -56,45 +49,7 @@ impl OwnedFile {
                 folders.push(folder);
             }
         }
-
-        let mut refused = Vec::new();
-        let mut passed = BTreeMap::new();
-        let mut missing = Vec::new();
-        for path in folders {
-            let hidden = refused.iter().any(|above: &UnsafeFolder| {
-                path.starts_with(&above.path) && above.causes.iter().any(Cause::hides_what_is_below)
-            });
-            if hidden {
-                continue;
-            }
-            match judge(path, owner.0) {
-                Judged::Passed(folder) => {
-                    passed.insert(path, Arc::new(folder));
-                }
-                Judged::Missing => missing.push(path),
-                Judged::Refused(causes) => refused.push(UnsafeFolder {
-                    path: path.to_path_buf(),
-                    causes,
-                }),
-            }
-        }
-        for path in missing {
-            if !refused.is_empty() {
-                break;
-            }
-            match make(path, owner) {
-                Ok(folder) => {
-                    passed.insert(path, Arc::new(folder));
-                }
-                Err(causes) => refused.push(UnsafeFolder {
-                    path: path.to_path_buf(),
-                    causes,
-                }),
-            }
-        }
-        if !refused.is_empty() {
-            return Err(io::Error::other(UnsafeFolders(refused)));
-        }
+        let passed = open_folders(&folders, owner, Purpose::Service).map_err(io::Error::other)?;
 
         let files: Vec<OwnedFile> = split
             .into_iter()
@@ -115,6 +70,64 @@ impl OwnedFile {
             temp.set_permissions(std::fs::Permissions::from_mode(mode))
         })
     }
+}
+
+/// Opens `folders`, which the caller lists from the top down, and refuses any that others than root and `owner` can
+/// change. They are looked at in that order, and whatever is wrong with one, a link at its name included, is a
+/// [`Cause`] of it. Nothing is looked at below a cause that [hides it](Cause::hides_what_is_below). The error names
+/// each folder with all that was found.
+///
+/// Only when there is no cause is each missing folder made, from the top down: `owner`'s at mode 0755, and judged
+/// like one that was there. After one with a cause, none is made. Nothing about a folder that exists is changed,
+/// one that appears at a missing folder's name before it is made included. `owner` must be root or this process's
+/// own account: another could pass off a folder that is already there as the one just made.
+pub(crate) fn open_folders<'a>(
+    folders: &[&'a Path],
+    owner: (u32, u32),
+    purpose: Purpose,
+) -> Result<BTreeMap<&'a Path, Arc<Dir>>, UnsafeFolders> {
+    let mut refused = Vec::new();
+    let mut passed = BTreeMap::new();
+    let mut missing = Vec::new();
+    for &path in folders {
+        let hidden = refused.iter().any(|above: &UnsafeFolder| {
+            path.starts_with(&above.path) && above.causes.iter().any(Cause::hides_what_is_below)
+        });
+        if hidden {
+            continue;
+        }
+        match judge(path, owner.0) {
+            Judged::Passed(folder) => {
+                passed.insert(path, Arc::new(folder));
+            }
+            Judged::Missing => missing.push(path),
+            Judged::Refused(causes) => refused.push(UnsafeFolder {
+                path: path.to_path_buf(),
+                causes,
+            }),
+        }
+    }
+    for path in missing {
+        if !refused.is_empty() {
+            break;
+        }
+        match make(path, owner) {
+            Ok(folder) => {
+                passed.insert(path, Arc::new(folder));
+            }
+            Err(causes) => refused.push(UnsafeFolder {
+                path: path.to_path_buf(),
+                causes,
+            }),
+        }
+    }
+    if !refused.is_empty() {
+        return Err(UnsafeFolders {
+            purpose,
+            folders: refused,
+        });
+    }
+    Ok(passed)
 }
 
 /// What a look at a folder found.

@@ -593,8 +593,14 @@ pub fn run(
         // Recovery that runs external commands is offloaded via
         // spawn_blocking so a hung command cannot wedge the runtime while the IPC
         // socket is bound but not yet serving.
-        let server =
-            crate::ipc::IpcServer::bind_with_log_dir(socket_path, proxy, version, log_dir.to_path_buf(), lifecycle)?;
+        let server = crate::ipc::IpcServer::bind_with_log_dir(
+            socket_path,
+            proxy,
+            version,
+            log_dir.to_path_buf(),
+            lifecycle,
+            Some(crate::cutover::extract::ServiceFolder::system()),
+        )?;
 
         // Held for this bridge's entire run — see crate::liveness's module
         // doc and foreground.rs's identical acquisition.

@@ -30,27 +30,73 @@ const PAYLOAD_FILE: &str = "archive";
 /// The folder they are in is on the volume of the images the cutover swaps, and only the service writes to it.
 /// Windows: the install dir (`current_exe` parent). The MSI's is in Program Files, writable only by admin/SYSTEM; an
 /// install made by 0.7.1 or earlier can be in another folder. The state dir can be on another volume.
-/// macOS: the root-owned service `state_dir`.
+/// macOS: the [`ServiceFolder`].
 #[derive(Debug, Clone)]
 pub struct StagingFolders {
     payload: PathBuf,
     images: PathBuf,
 }
 
+/// The installed service's state folder, the only one an update stages in on macOS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServiceFolder {
+    pub path: PathBuf,
+    /// How many of the folders above `path` are checked too.
+    pub checked_above: usize,
+    pub owner: (u32, u32),
+}
+
+impl ServiceFolder {
+    /// Root's `/var/db/hole/state`, checked from `/var/db`.
+    pub fn system() -> ServiceFolder {
+        ServiceFolder {
+            path: crate::cutover::service_state_dir(),
+            checked_above: 2,
+            owner: (0, 0),
+        }
+    }
+}
+
+/// Why a bridge has nowhere to stage an update. Nothing was staged.
+#[derive(Debug, thiserror::Error)]
+pub enum StagingFoldersError {
+    /// Windows: the running executable names no folder.
+    #[error("the install folder cannot be found")]
+    InstallFolder(#[source] io::Error),
+    /// macOS: this bridge runs without `--service`, or it keeps its state elsewhere than the installed service.
+    #[error("the bridge with the state folder {} is not the installed service", .0.display())]
+    NotTheService(PathBuf),
+    /// macOS: someone other than root can change the folder or one above it, or Hole cannot tell.
+    #[error("the update's staging folder is not safe to use")]
+    Unsafe(#[source] crate::unsafe_folders::UnsafeFolders),
+}
+
 impl StagingFolders {
     /// The folders of the bridge whose state dir is `state_dir`.
-    pub fn new(state_dir: &Path) -> io::Result<Self> {
+    ///
+    /// macOS: the bridge must be the installed service, whose folder is `service` (`None` for one run without `--service`,
+    /// which may hand its state folder to the person who runs it). `state_dir` must be that folder, and only root and
+    /// [`ServiceFolder::owner`] may be able to change it or the [`ServiceFolder::checked_above`] folders above it. No
+    /// one else can then change a name on the way to what is staged, so a later lookup of its path reaches the folder
+    /// that was checked. A folder that is missing is made.
+    pub fn new(state_dir: &Path, service: Option<&ServiceFolder>) -> Result<Self, StagingFoldersError> {
         #[cfg(target_os = "windows")]
         {
-            let _ = state_dir;
-            let exe = std::env::current_exe()?;
+            let _ = (state_dir, service);
+            let exe = std::env::current_exe().map_err(StagingFoldersError::InstallFolder)?;
             let install_dir = exe
                 .parent()
-                .ok_or_else(|| io::Error::other("current_exe has no parent dir"))?;
+                .ok_or_else(|| StagingFoldersError::InstallFolder(io::Error::other("current_exe has no parent dir")))?;
             Ok(Self::in_folder(install_dir))
         }
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
         {
+            imp_macos::check_staging_folder(state_dir, service)?;
+            Ok(Self::in_folder(state_dir))
+        }
+        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+        {
+            let _ = service;
             Ok(Self::in_folder(state_dir))
         }
     }
@@ -320,12 +366,27 @@ mod imp_macos {
 
     use std::path::{Path, PathBuf};
 
-    use super::{make_empty_folder, ExtractedImages};
-    use crate::dir_ops::{read_vouched_file, remove_owned_file, OwnedFile};
+    use super::{make_empty_folder, ExtractedImages, ServiceFolder, StagingFoldersError};
+    use crate::dir_ops::{open_folders, read_vouched_file, remove_owned_file, OwnedFile};
     use crate::platform::os::STAGED_HELPER_PATH;
+    use crate::unsafe_folders::Purpose;
 
     /// Helper Mach-O inside the `.app` (what the privileged helper runs).
     const HELPER_IN_APP: &str = "Contents/MacOS/hole";
+
+    /// Whether an update may stage in `state_dir`, as [`super::StagingFolders::new`] says.
+    pub(super) fn check_staging_folder(
+        state_dir: &Path,
+        service: Option<&ServiceFolder>,
+    ) -> Result<(), StagingFoldersError> {
+        let Some(service) = service.filter(|service| service.path == state_dir) else {
+            return Err(StagingFoldersError::NotTheService(state_dir.to_path_buf()));
+        };
+        let mut folders: Vec<&Path> = state_dir.ancestors().take(service.checked_above + 1).collect();
+        folders.reverse();
+        open_folders(&folders, service.owner, Purpose::UpdateFiles).map_err(StagingFoldersError::Unsafe)?;
+        Ok(())
+    }
 
     /// Where an update stages the next helper, and whose it is.
     #[derive(Debug, Clone, PartialEq, Eq)]

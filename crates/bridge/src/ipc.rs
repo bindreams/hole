@@ -5,7 +5,7 @@ use tun_engine::routing::{CoverPresence, Routing};
 
 use crate::coverage::Coverage;
 use crate::cutover::claimed::ClaimedUpdate;
-use crate::cutover::extract::{StageError, StagingFolders};
+use crate::cutover::extract::{ServiceFolder, StageError, StagingFolders, StagingFoldersError};
 use crate::detached::DetachedWork;
 use crate::lifecycle::{AdmissionError, Attachment, Lifecycle};
 use crate::proxy::{Proxy, ProxyError};
@@ -181,6 +181,8 @@ pub(crate) struct IpcState<P: Proxy, R: Routing> {
     pub(crate) persist_entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     /// What each `/v1/test-server` run starts from: production's, except where a test supplies one.
     pub(crate) test_server_config: TestConfig,
+    /// The state folder of the installed service when this bridge is it: the only one an update stages in on macOS.
+    pub(crate) service_folder: Option<ServiceFolder>,
 }
 
 impl<P: Proxy + 'static, R: Routing + 'static> IpcState<P, R> {
@@ -222,6 +224,7 @@ impl<P: Proxy + 'static, R: Routing + 'static> IpcState<P, R> {
             #[cfg(test)]
             persist_entered: std::sync::Mutex::new(None),
             test_server_config: TestConfig::production(plugin_source),
+            service_folder: None,
         }
     }
 }
@@ -252,27 +255,32 @@ impl IpcServer {
     /// `hole bridge grant-access` that adds a user to the group and then fails to connect ran before the listen, and
     /// the read here sees the user; one that connects is served after the write here. That is why the bridge is the
     /// only writer of its socket's permissions and no lock between processes is needed.
+    ///
+    /// `service_folder` is `None` for a bridge that is not the installed service.
     pub fn bind_with_log_dir<P: Proxy + 'static, R: Routing + 'static>(
         path: &Path,
         proxy: Arc<Mutex<ProxyManager<P, R>>>,
         version: &str,
         log_dir: PathBuf,
         lifecycle: Lifecycle,
+        service_folder: Option<ServiceFolder>,
     ) -> std::io::Result<Self> {
-        let listener = LocalListener::bind_restricted(path)?;
-        if let Err(e) = apply_socket_permissions(path) {
+        let mut state = IpcState::new(proxy, version, log_dir, path.to_owned(), lifecycle);
+        state.service_folder = service_folder;
+        Self::bind_state(state)
+    }
+
+    /// As [`Self::bind_with_log_dir`], from a `state` already built, at its socket path.
+    pub(crate) fn bind_state<P: Proxy + 'static, R: Routing + 'static>(state: IpcState<P, R>) -> std::io::Result<Self> {
+        let listener = LocalListener::bind_restricted(&state.socket_path)?;
+        if let Err(e) = apply_socket_permissions(&state.socket_path) {
             warn!(error = &e as &dyn std::error::Error, "failed to set socket permissions");
         }
 
-        let state = Arc::new(IpcState::new(
-            proxy,
-            version,
-            log_dir,
-            path.to_owned(),
-            lifecycle.clone(),
-        ));
+        let lifecycle = state.lifecycle.clone();
         let detached = state.detached.clone();
-        let router = build_router(state, version);
+        let version = state.version.clone();
+        let router = build_router(Arc::new(state), &version);
         Ok(Self {
             listener,
             router,
@@ -291,7 +299,7 @@ impl IpcServer {
         lifecycle: Lifecycle,
     ) -> std::io::Result<Self> {
         let tmp = tempfile::tempdir()?.keep();
-        Self::bind_with_log_dir(path, proxy, version, tmp, lifecycle)
+        Self::bind_with_log_dir(path, proxy, version, tmp, lifecycle, None)
     }
 
     /// Accept and handle one client connection, then return.
@@ -1211,13 +1219,29 @@ fn lockdown_off_error_message(e: &LockdownOffError) -> &'static str {
 /// Map an extraction failure to a PII-free client response, logging the
 /// path-bearing detail to bridge.log (an IPC message reaches a GUI toast
 /// verbatim, so it must not carry a filesystem path). The one exception is a
-/// system folder Hole cannot use ([`UnsafeFolders`]): the answer names the folder
-/// and what fixes it. An update checks only the helper's folder and the one above
-/// it, fixed system paths, and no OS error in the answer holds a path, so that is
-/// no personal data.
+/// folder Hole cannot use ([`UnsafeFolders`]): the answer names it and what
+/// fixes it. An update checks only fixed system paths, and no OS error in the
+/// answer holds a path, so that is no personal data.
 fn extraction_failure(detail: &(dyn std::error::Error + 'static)) -> UpdateFailure {
     error!(error = detail as &dyn std::error::Error, "update extraction failed");
     let message = UnsafeFolders::instructions_in(detail).unwrap_or_else(|| "update extraction failed".to_string());
+    update_failure(StatusCode::INTERNAL_SERVER_ERROR, message)
+}
+
+/// The answer to an update through a bridge that is not the installed service.
+const UPDATE_NEEDS_THE_SERVICE: &str = "an update needs Hole's installed service, and this bridge was started by hand";
+
+/// The answer to an update that has nowhere to stage. The error's chain goes to bridge.log.
+fn staging_folders_failure(failure: &StagingFoldersError) -> UpdateFailure {
+    error!(
+        error = failure as &dyn std::error::Error,
+        "the update has nowhere to stage"
+    );
+    let message = match failure {
+        StagingFoldersError::InstallFolder(e) => format!("could not resolve the update's staging folders: {e}"),
+        StagingFoldersError::NotTheService(_) => UPDATE_NEEDS_THE_SERVICE.to_owned(),
+        StagingFoldersError::Unsafe(folders) => folders.instructions(),
+    };
     update_failure(StatusCode::INTERNAL_SERVER_ERROR, message)
 }
 
@@ -1318,32 +1342,36 @@ async fn handle_update_apply<P: Proxy + 'static, R: Routing + 'static>(
     // unswappable volume is a 400 (caller precondition on the destination,
     // distinct from a payload-bytes failure), so it precedes the payload stage.
     // Windows skips it (the SCM install dir is canonical).
+    //
+    // The staging folders too: once the marker is claimed, a failing update
+    // removes what is in them.
     #[cfg(target_os = "macos")]
-    let app_dest = {
+    let (app_dest, folders) = {
         let named = req.app_dest.as_ref().map(PathBuf::from);
-        let checked =
-            tokio::task::spawn_blocking(move || crate::cutover::apply::preflight_app_dest(named.as_deref())).await;
-        match checked {
-            Ok(Ok(dest)) => Some(dest),
-            Ok(Err(e)) => {
-                return Err(update_failure(
-                    StatusCode::BAD_REQUEST,
-                    format!("invalid update destination: {e}"),
-                ));
-            }
-            Err(e) => {
-                return Err(update_failure(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    format!("update destination check panicked: {e}"),
-                ));
-            }
-        }
+        let state = Arc::clone(&state);
+        let checked = tokio::task::spawn_blocking(move || {
+            let dest = crate::cutover::apply::preflight_app_dest(named.as_deref())
+                .map_err(|e| update_failure(StatusCode::BAD_REQUEST, format!("invalid update destination: {e}")))?;
+            let folders = StagingFolders::new(state.routing.state_dir(), state.service_folder.as_ref())
+                .map_err(|e| staging_folders_failure(&e))?;
+            Ok((Some(dest), folders))
+        });
+        checked.await.unwrap_or_else(|e| {
+            Err(update_failure(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("the checks before the update panicked: {e}"),
+            ))
+        })?
     };
     #[cfg(not(target_os = "macos"))]
-    let app_dest: Option<std::path::PathBuf> = None;
+    let (app_dest, folders): (Option<PathBuf>, StagingFolders) = (
+        None,
+        StagingFolders::new(state.routing.state_dir(), state.service_folder.as_ref())
+            .map_err(|e| staging_folders_failure(&e))?,
+    );
 
-    // Marker FIRST — the atomic single-occupancy CLAIM, BEFORE resolving or
-    // touching the shared private staging dir. `claim` is `create-new`: two
+    // Marker FIRST — the atomic single-occupancy CLAIM, BEFORE writing in or
+    // clearing the shared private staging dir. `claim` is `create-new`: two
     // concurrent requests cannot both win (the 409 read-check above is only a
     // fast-path; this is the race-free guard), so ONLY the marker-winner ever
     // stages a payload. A loser 409s here and never touches the shared staging
@@ -1366,12 +1394,6 @@ async fn handle_update_apply<P: Proxy + 'static, R: Routing + 'static>(
         }
     };
     let marker = build_cutover_marker(driver);
-    let folders = StagingFolders::new(state.routing.state_dir()).map_err(|e| {
-        update_failure(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            format!("could not resolve the update's staging folders: {e}"),
-        )
-    })?;
     // The log dir belongs to the same user as the state dir.
     // Under the lifecycle's lock, so an Exit and an update cannot both win.
     let claimed = state

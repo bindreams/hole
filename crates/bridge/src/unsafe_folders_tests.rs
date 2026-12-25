@@ -23,6 +23,13 @@ fn unsafe_folder(path: &str, causes: &[Cause]) -> UnsafeFolder {
     }
 }
 
+fn for_the_service(folders: Vec<UnsafeFolder>) -> UnsafeFolders {
+    UnsafeFolders {
+        purpose: Purpose::Service,
+        folders,
+    }
+}
+
 #[skuld::test]
 fn each_thing_that_lets_others_change_a_folder_is_a_cause_and_all_are_reported_together() {
     let by_someone = Cause::Owner { uid: SOMEONE };
@@ -107,7 +114,7 @@ fn each_cause_says_what_is_wrong_and_what_to_do_about_it() {
         ),
         (
             Cause::Link,
-            "it is a link; Hole does not install through a link. Replace it with a real folder.",
+            "it is a link; Hole does not work through a link. Replace it with a real folder.",
             None,
         ),
         (Cause::NotAFolder, "it is not a folder; move it away.", None),
@@ -130,7 +137,7 @@ fn each_cause_says_what_is_wrong_and_what_to_do_about_it() {
             format!("\n\nRun this in Terminal:\n\n{command}")
         });
 
-        let instructions = UnsafeFolders(vec![unsafe_folder("/Library/A B", &[cause])]).instructions();
+        let instructions = for_the_service(vec![unsafe_folder("/Library/A B", &[cause])]).instructions();
 
         assert_eq!(instructions, format!("{LEAD}\n\n/Library/A B: {wrong}{commands}"));
     }
@@ -138,7 +145,7 @@ fn each_cause_says_what_is_wrong_and_what_to_do_about_it() {
 
 #[skuld::test]
 fn the_instructions_name_every_folder_and_every_command() {
-    let refusal = UnsafeFolders(vec![
+    let refusal = for_the_service(vec![
         unsafe_folder(
             "/Library/PrivilegedHelperTools",
             &[
@@ -157,7 +164,7 @@ fn the_instructions_name_every_folder_and_every_command() {
             "{LEAD}\n\n\
              /Library/PrivilegedHelperTools: it is owned by uid 502, its mode is 777, \
              its access list lets others change it\n\
-             /Library/LaunchDaemons: it is a link; Hole does not install through a link. Replace it with a real \
+             /Library/LaunchDaemons: it is a link; Hole does not work through a link. Replace it with a real \
              folder.\n\
              /Library: its mode is 775\n\n\
              Run this in Terminal:\n\n\
@@ -171,7 +178,7 @@ fn the_instructions_name_every_folder_and_every_command() {
 
 #[skuld::test]
 fn the_refusal_is_found_inside_an_io_error_and_nothing_else_is_taken_for_one() {
-    let refusal = UnsafeFolders(vec![unsafe_folder("/Library/LaunchDaemons", &[Cause::AccessList])]);
+    let refusal = for_the_service(vec![unsafe_folder("/Library/LaunchDaemons", &[Cause::AccessList])]);
     let expected = refusal.instructions();
 
     let wrapped = std::io::Error::other(refusal);
@@ -181,4 +188,34 @@ fn the_refusal_is_found_inside_an_io_error_and_nothing_else_is_taken_for_one() {
         UnsafeFolders::instructions_in(&std::io::Error::other("disk full")),
         None
     );
+}
+
+#[skuld::test]
+fn a_refusal_says_what_the_folder_was_for() {
+    for (purpose, error, lead) in [
+        (
+            Purpose::Service,
+            "Hole cannot put its service in /var/db/hole (its mode is 777)",
+            "Hole does not put its service where someone other than root can change it, or in a folder it cannot check.",
+        ),
+        (
+            Purpose::UpdateFiles,
+            "Hole cannot prepare an update in /var/db/hole (its mode is 777)",
+            "Hole does not prepare an update where someone other than root can change it, or in a folder it cannot check.",
+        ),
+    ] {
+        let refusal = UnsafeFolders {
+            purpose,
+            folders: vec![unsafe_folder("/var/db/hole", &[Cause::Mode { mode: 0o777 }])],
+        };
+
+        assert_eq!(refusal.to_string(), error);
+        assert_eq!(
+            refusal.instructions(),
+            format!(
+                "{lead} Fix these, then try again.\n\n/var/db/hole: its mode is 777\n\n\
+                 Run this in Terminal:\n\nsudo chmod go-w '/var/db/hole'"
+            )
+        );
+    }
 }

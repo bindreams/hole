@@ -29,6 +29,13 @@ fn refused<T>(result: io::Result<T>) -> UnsafeFolders {
         .clone()
 }
 
+fn for_the_service(folders: Vec<UnsafeFolder>) -> UnsafeFolders {
+    UnsafeFolders {
+        purpose: Purpose::Service,
+        folders,
+    }
+}
+
 fn names(folder: &Path) -> Vec<String> {
     let mut found: Vec<String> = fs::read_dir(folder)
         .unwrap()
@@ -50,7 +57,7 @@ fn a_folder_others_may_write_is_refused_and_nothing_is_written_in_it() {
             path: folder.clone(),
             causes: vec![Cause::Mode { mode }],
         };
-        assert_eq!(refusal, UnsafeFolders(vec![expected]), "{mode:o}");
+        assert_eq!(refusal, for_the_service(vec![expected]), "{mode:o}");
         assert!(names(&folder).is_empty(), "{mode:o}: {:?}", names(&folder));
     }
 }
@@ -68,7 +75,7 @@ fn a_folder_someone_else_owns_is_refused() {
     let refusal = refused(OwnedFile::open([&folder.join(NAME)], (uid + 1, me().1)));
 
     let found = refusal
-        .0
+        .folders
         .iter()
         .find(|found| found.path == folder)
         .expect("the folder is named");
@@ -109,7 +116,7 @@ fn a_folder_others_can_change_is_refused_and_left_as_it_is() {
             path: folder.clone(),
             causes: vec![cause.clone()],
         };
-        assert_eq!(refusal, UnsafeFolders(vec![expected]), "{cause:?}");
+        assert_eq!(refusal, for_the_service(vec![expected]), "{cause:?}");
         assert_eq!(as_found(&folder), before, "{cause:?}");
     }
 }
@@ -149,7 +156,7 @@ fn a_folder_above_that_others_can_change_is_refused_and_left_as_it_is() {
             path: library.clone(),
             causes: vec![cause.clone()],
         };
-        assert_eq!(refusal, UnsafeFolders(vec![expected]), "{cause:?}");
+        assert_eq!(refusal, for_the_service(vec![expected]), "{cause:?}");
         assert_eq!((as_found(&library), as_found(&folder)), before, "{cause:?}");
     }
 }
@@ -163,7 +170,7 @@ fn nothing_is_made_below_a_refused_folder_and_it_is_named_once() {
 
     let refusal = refused(OwnedFile::open([&helper, &plist], me()));
 
-    assert_eq!(refusal, UnsafeFolders(vec![unsafe_by_mode(&library, 0o777)]));
+    assert_eq!(refusal, for_the_service(vec![unsafe_by_mode(&library, 0o777)]));
     assert!(names(&library).is_empty(), "{:?}", names(&library));
 }
 
@@ -177,7 +184,7 @@ fn the_folders_below_a_refused_one_are_reported_with_it_when_they_are_there() {
     let refusal = refused(OwnedFile::open([&helpers.join(NAME), &daemons.join(NAME)], me()));
 
     let expected = [unsafe_by_mode(&library, 0o777), unsafe_by_mode(&helpers, 0o775)];
-    assert_eq!(refusal, UnsafeFolders(expected.to_vec()));
+    assert_eq!(refusal, for_the_service(expected.to_vec()));
     assert!(!daemons.exists(), "a folder was made");
 }
 
@@ -252,7 +259,7 @@ fn every_problem_with_every_folder_is_reported_at_once_and_nothing_is_made() {
 
             let refusal = refused(OwnedFile::open([&missing.join(NAME), &first, &second], me()));
 
-            assert_eq!(refusal, UnsafeFolders(expected), "{case}");
+            assert_eq!(refusal, for_the_service(expected), "{case}");
             assert!(!missing.exists(), "{case}: a folder was made");
             // So that the temporary folder can be removed.
             if let Problem::Unopenable = problem {
@@ -294,7 +301,7 @@ fn nothing_below_a_folder_above_that_is_not_reached_is_looked_at() {
             path: library,
             causes: vec![cause],
         };
-        assert_eq!(refusal, UnsafeFolders(vec![expected]), "{problem:?}");
+        assert_eq!(refusal, for_the_service(vec![expected]), "{problem:?}");
         if let Problem::Link = problem {
             assert_eq!(names(&elsewhere), ["PrivilegedHelperTools"]);
         }
@@ -320,7 +327,7 @@ fn a_link_at_a_folders_name_is_refused_and_nothing_is_written_through_it() {
             path: folder,
             causes: vec![Cause::Link],
         };
-        assert_eq!(refusal, UnsafeFolders(vec![expected]), "{target_is_there}");
+        assert_eq!(refusal, for_the_service(vec![expected]), "{target_is_there}");
         match target_is_there {
             true => assert!(names(&target).is_empty(), "{:?}", names(&target)),
             false => assert!(!target.exists(), "a folder was made through the link"),
@@ -342,7 +349,7 @@ fn a_link_at_the_name_of_the_folder_above_is_refused_too() {
         path: library,
         causes: vec![Cause::Link],
     };
-    assert_eq!(refusal, UnsafeFolders(vec![expected]));
+    assert_eq!(refusal, for_the_service(vec![expected]));
     assert!(names(&folder).is_empty(), "{:?}", names(&folder));
 }
 
@@ -361,7 +368,7 @@ fn a_folder_that_cannot_be_made_is_named_and_none_is_made_after_it() {
         path: helpers,
         causes: vec![Cause::NotMade(io::Error::from_raw_os_error(libc::EACCES).into())],
     };
-    assert_eq!(refusal, UnsafeFolders(vec![expected]));
+    assert_eq!(refusal, for_the_service(vec![expected]));
     assert!(names(&library).is_empty(), "{:?}", names(&library));
 }
 
@@ -381,7 +388,7 @@ fn a_missing_folder_above_that_cannot_be_made_is_the_one_named() {
         path: library,
         causes: vec![Cause::NotMade(io::Error::from_raw_os_error(libc::EACCES).into())],
     };
-    assert_eq!(refusal, UnsafeFolders(vec![expected]));
+    assert_eq!(refusal, for_the_service(vec![expected]));
     assert!(names(&top).is_empty(), "{:?}", names(&top));
 }
 
@@ -417,7 +424,7 @@ fn a_folder_that_could_not_be_given_to_its_owner_is_refused_and_nothing_is_made_
         path: library.clone(),
         causes: vec![Cause::Owner { uid: me().0 }],
     };
-    assert_eq!(refusal, UnsafeFolders(vec![expected]));
+    assert_eq!(refusal, for_the_service(vec![expected]));
     assert!(names(&library).is_empty(), "{:?}", names(&library));
 }
 
@@ -521,7 +528,7 @@ fn every_cause_of_every_folder_is_reported_at_once_and_the_commands_given_fix_th
 
     let refusal = refused(open());
 
-    let causes: Vec<_> = refusal.0.iter().map(|folder| folder.causes.clone()).collect();
+    let causes: Vec<_> = refusal.folders.iter().map(|folder| folder.causes.clone()).collect();
     assert_eq!(
         causes,
         [
@@ -653,4 +660,16 @@ fn the_file_or_a_temp_it_left_is_present_and_nothing_else_is() {
     }
     std::os::unix::fs::symlink(tmp.path().join("nowhere"), &path).unwrap();
     assert!(owned_file_present(&path), "a dangling link");
+}
+
+/// `/var` is a link of the system's. Only a link at the name of the folder looked at is a cause.
+#[skuld::test]
+fn the_systems_own_folder_for_daemons_passes_as_macos_has_it() {
+    assert!(fs::symlink_metadata("/var").unwrap().is_symlink());
+
+    match judge(Path::new("/var/db"), 0) {
+        Judged::Passed(_) => {}
+        Judged::Missing => panic!("missing"),
+        Judged::Refused(causes) => panic!("{causes:?}"),
+    }
 }

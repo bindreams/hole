@@ -373,7 +373,10 @@ paths:
         "500":
           description: >-
             Cutover failed (private-dir resolution, payload staging I/O,
-            marker-write, extract, actor spawn, or a blocking-task panic)
+            marker-write, extract, actor spawn, or a blocking-task panic). On
+            macOS also: the bridge is not the installed service, or someone
+            other than root can change the folder an update stages in or one of
+            the two above it; refused before the marker write
           content:
             application/json:
               schema:

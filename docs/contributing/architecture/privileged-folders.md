@@ -95,11 +95,12 @@ hands the final folder over in `Dir::secure`; Windows has no counterpart (`secur
 
 The install puts the helper in `/Library/PrivilegedHelperTools` and the property list in `/Library/LaunchDaemons`, and an
 update stages the next helper beside the first. What root runs is read from there, so both folders, and `/Library` which
-holds them, must be ones only root can change. They are the system's, so Hole never changes their owner, mode or access
-list: it refuses to write (`UnsafeFolders`, {src}`crates/bridge/src/unsafe_folders.rs`) and tells the person what to do.
+holds them, must be ones only root can change. So must the folders on the way to the service's state folder, in which an
+update stages (below). Hole never changes the owner, mode or access list of any of them: it refuses to write
+(`UnsafeFolders`, {src}`crates/bridge/src/unsafe_folders.rs`) and tells the person what to do.
 
-- **The check** is `OwnedFile::open` ({src}`crates/bridge/src/dir_ops.rs`). It looks at `/Library` first, then at the
-  folders below it; nothing above `/Library` is checked. Looking at a folder does not fail: whatever is wrong with it is
+- **The check** is `open_folders` ({src}`crates/bridge/src/dir_ops.rs`), called by `OwnedFile::open` for these folders.
+  It looks at `/Library` first, then at the folders below it; nothing above `/Library` is checked. Looking at a folder does not fail: whatever is wrong with it is
   recorded with its path (`Cause`). A cause is one of:
   - another account owns it, its mode lets others write, or its access list does (an entry that allows anyone but root
     more than reading refuses the folder; a deny entry does not);
@@ -119,9 +120,26 @@ list: it refuses to write (`UnsafeFolders`, {src}`crates/bridge/src/unsafe_folde
 - **A reinstall checks the folders and reads the new binary before it stops the installed bridge**
   (`open_install_target`), so a refusal of either leaves it running. The install then writes those bytes through the
   handles the check opened.
-- **An update's refusal** reaches the app as the same text, the one update error that names a path
-  (`extraction_failure`, {src}`crates/bridge/src/ipc.rs`).
+- **An update's refusal** reaches the app as the same text (`extraction_failure`, {src}`crates/bridge/src/ipc.rs`).
 - **A removal checks none of this** (`remove_owned_file`): an uninstall finishes whoever owns the folder.
+
+### Where an update stages (macOS)
+
+An update copies its payload and unpacks it in the service's state folder. `StagingFolders::new`
+({src}`crates/bridge/src/cutover/extract.rs`) gives the update its paths, and first checks `/var/db`,
+`/var/db/hole` and `/var/db/hole/state`, in that order, with `open_folders`. A cause in any of them refuses the update.
+The check runs before the update claims its marker, so a refused update writes nothing in the folders and removes nothing
+from them, and the bridge and its connection go on.
+
+The staging after it works by path. That is safe because only root can change a name in any of the three: a later lookup
+reaches the folder that was checked. `/var` itself is a link of the system's to `/private/var`, and a link counts only at the
+name of a checked folder.
+
+A bridge run without `--service` refuses every update, whatever its state folder: it may hand the service's folder to the
+person who runs it, and nothing says who can change the folders above any other one. The answer is one fixed sentence without the path, since the path can
+name the person. The path is in the bridge's log.
+
+On Windows an update stages in the install folder, and this check does not run.
 
 ## Reading a file the user might have planted
 

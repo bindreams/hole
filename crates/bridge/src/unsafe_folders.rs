@@ -1,6 +1,5 @@
-//! System folders Hole cannot put what root runs in or below, or run it from, because someone other than root can
-//! change them or because it cannot tell or make them so, and what a person does about each. The folders belong to the
-//! system, so Hole changes nothing about one that exists.
+//! Folders Hole cannot put what root runs in or below, or run it from, because someone other than root can change them or
+//! because it cannot tell or make them so, and what a person does about each. Hole changes nothing about one that exists.
 
 use std::fmt;
 use std::io;
@@ -70,7 +69,7 @@ impl Cause {
             ),
             Cause::Link => (
                 "it is a link".to_string(),
-                Remedy::Do("Hole does not install through a link. Replace it with a real folder."),
+                Remedy::Do("Hole does not work through a link. Replace it with a real folder."),
             ),
             Cause::NotAFolder => ("it is not a folder".to_string(), Remedy::Do("move it away.")),
             Cause::Unreadable(error) => (
@@ -192,10 +191,32 @@ impl UnsafeFolder {
     }
 }
 
+/// What the folders were to be used for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    /// The service's files: what an install writes, and the helper an update puts beside the installed one.
+    Service,
+    /// An update's files until they are swapped in.
+    UpdateFiles,
+}
+
+impl Purpose {
+    /// What Hole would do in the folders.
+    fn action(self) -> &'static str {
+        match self {
+            Purpose::Service => "put its service",
+            Purpose::UpdateFiles => "prepare an update",
+        }
+    }
+}
+
 /// The folders a write was refused for. Nothing was written in any of them.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("Hole cannot put its service in {}", describe(.0))]
-pub struct UnsafeFolders(pub Vec<UnsafeFolder>);
+#[error("Hole cannot {} in {}", .purpose.action(), describe(.folders))]
+pub struct UnsafeFolders {
+    pub purpose: Purpose,
+    pub folders: Vec<UnsafeFolder>,
+}
 
 fn describe(folders: &[UnsafeFolder]) -> String {
     let folders: Vec<String> = folders
@@ -221,9 +242,10 @@ impl UnsafeFolders {
     /// What to tell the person: why nothing was written, then [`what_to_do`].
     pub fn instructions(&self) -> String {
         format!(
-            "Hole does not put its service where someone other than root can change it, or in a folder it cannot check. \
+            "Hole does not {} where someone other than root can change it, or in a folder it cannot check. \
              Fix these, then try again.\n\n{}",
-            what_to_do(&self.0)
+            self.purpose.action(),
+            what_to_do(&self.folders)
         )
     }
 

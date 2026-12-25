@@ -59,7 +59,7 @@ fn server(name: &str, manager: &Manager, log_dir: &Path) -> (IpcServer, Cancella
     let shutdown = CancellationToken::new();
     let lifecycle = Lifecycle::new(shutdown.clone());
     let path = test_socket_path(name);
-    let server = IpcServer::bind_with_log_dir(&path, Arc::clone(manager), "test", log_dir.to_owned(), lifecycle);
+    let server = IpcServer::bind_with_log_dir(&path, Arc::clone(manager), "test", log_dir.to_owned(), lifecycle, None);
     (server.unwrap(), shutdown)
 }
 
