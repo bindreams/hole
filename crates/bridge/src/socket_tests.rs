@@ -267,3 +267,44 @@ fn an_address_longer_than_sun_path_is_refused() {
         .expect("200 bytes do not fit any platform's sun_path");
     assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 }
+
+/// Whether an accept and a [`spawn_without_connections`] on other threads have to wait now.
+fn inheritable_is_locked() -> bool {
+    matches!(INHERITABLE.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+}
+
+// A connection taken while the child starts could still be open to inheritance.
+#[skuld::test]
+fn no_accept_takes_a_connection_while_a_child_starts() {
+    assert!(spawn_without_connections(inheritable_is_locked));
+}
+
+// A child started while a connection is taken could inherit it.
+#[skuld::test]
+fn no_child_starts_while_an_accept_takes_a_connection() {
+    let dir = tempfile::tempdir().unwrap();
+    let address = Address::new(&dir.path().join("s.sock")).unwrap();
+    let listener = address.bind().unwrap();
+    let _client = address.connect().unwrap();
+    let accepted = listener.accept_with(|socket| {
+        assert!(inheritable_is_locked());
+        socket.accept()
+    });
+    accepted.unwrap();
+}
+
+#[skuld::test]
+fn an_accept_waits_again_when_the_connection_it_waited_for_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let address = Address::new(&dir.path().join("s.sock")).unwrap();
+    let listener = address.bind().unwrap();
+    let _client = address.connect().unwrap();
+    let mut first = true;
+    let accepted = listener.accept_with(|socket| {
+        if std::mem::take(&mut first) {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        socket.accept()
+    });
+    accepted.unwrap();
+}

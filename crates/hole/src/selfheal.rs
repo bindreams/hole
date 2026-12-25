@@ -115,7 +115,8 @@ static EVALUATING: AtomicBool = AtomicBool::new(false);
 /// Effects seam, so the dispatch shipped in production is exactly the one the
 /// tests drive (via a recording stub). Each method may block.
 trait SelfHealOs {
-    /// Hands off to a successor. Once it returns `Ok`, the app is going.
+    /// Hands off to a successor. `Ok` means that the handoff has completed and the app is going. An exit may still
+    /// overtake it: that ends the successor, and if that exit fails, the app stays.
     fn spawn_successor(&mut self) -> std::io::Result<()>;
     fn show_reinstall_dialog(&mut self);
     fn request_exit(&mut self);
@@ -140,9 +141,9 @@ fn dispatch(action: SelfHealAction, intake: &LaunchIntake, os: &mut impl SelfHea
     }
 }
 
-/// The exit a person chose. The app takes no more launches, and a successor is gone, when this returns; call it in the
-/// handler of the choice, since an exit already under way may end the process before a task runs. The future it returns
-/// waits for `stop` and then calls `request_exit`.
+/// The exit a person chose. When this returns, the app takes no more launches, and a successor is gone, unless ending
+/// it failed, which is logged. Call it in the handler of the choice, since an exit already under way may end the
+/// process before a task runs. The future it returns waits for `stop` and then calls `request_exit`.
 pub fn exit_by_choice(
     intake: &LaunchIntake,
     stop: impl std::future::Future<Output = ()>,
@@ -156,8 +157,9 @@ pub fn exit_by_choice(
 }
 
 /// Spawns the successor with the dashboard state read on the main thread, after launches have started to wait for the
-/// handoff. Once this returns `Ok`, the app is going and the successor takes over. After an error or a panic no
-/// successor is left, and the app takes launches again unless it was told to exit.
+/// handoff. `Ok` means that the handoff has completed: the app is going and the successor takes over, unless an exit
+/// still overtakes it, as [`SelfHealOs::spawn_successor`] says. After an error or a panic no successor is left, and the
+/// app takes launches again unless it was told to exit.
 ///
 /// `on_main_thread` must run its jobs in the order they were queued. `spawn` gets whether to show the dashboard and
 /// returns what [`crate::relaunch::spawn_successor`] does.
@@ -169,16 +171,16 @@ fn hand_off<R: FnOnce() -> std::io::Result<()>>(
 ) -> std::io::Result<()> {
     let handoff = intake
         .begin_handoff()
-        .ok_or_else(|| std::io::Error::other("the app is going or already handing off"))?;
+        .ok_or_else(|| std::io::Error::other("the app is leaving, exiting or already handing off"))?;
     let (tx, rx) = std::sync::mpsc::channel();
     on_main_thread(Box::new(move || {
         let _ = tx.send(dashboard_open());
     }))?;
     // Fails once the job is dropped without having run.
     let show_dashboard = rx.recv().map_err(std::io::Error::other)?;
-    let wait_until_ready = handoff.start(|| spawn(show_dashboard))?;
+    let (started, wait_until_ready) = handoff.start(|| spawn(show_dashboard))?;
     wait_until_ready()?;
-    handoff.complete()
+    started.complete()
 }
 
 /// Production effects: relaunch via the exit-wait primitive, the blocking

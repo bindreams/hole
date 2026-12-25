@@ -2,7 +2,7 @@ use super::*;
 use std::io::{Read, Write};
 use std::sync::mpsc;
 
-fn argv(args: &[&str]) -> Vec<String> {
+pub(super) fn argv(args: &[&str]) -> Vec<String> {
     args.iter().map(|s| s.to_string()).collect()
 }
 
@@ -11,7 +11,7 @@ fn folder(dir: &Path) -> AppFolder {
 }
 
 /// A claim in the account scope that gave the working directory back.
-fn claim(dir: &Path, argv: &[String]) -> ClaimOutcome {
+pub(super) fn claim(dir: &Path, argv: &[String]) -> ClaimOutcome {
     claim_as(dir, Scope::Account, argv)
 }
 
@@ -23,7 +23,7 @@ fn claim_as(dir: &Path, scope: Scope, argv: &[String]) -> ClaimOutcome {
     claim.outcome
 }
 
-fn expect_owner(outcome: ClaimOutcome) -> Instance {
+pub(super) fn expect_owner(outcome: ClaimOutcome) -> Instance {
     match outcome {
         ClaimOutcome::Owner(instance) => instance,
         ClaimOutcome::Forwarded => panic!("expected to own the folder, but the launch was forwarded"),
@@ -46,7 +46,7 @@ fn serve_into_channel(instance: Instance) -> mpsc::Receiver<Vec<String>> {
 }
 
 /// A claim on another thread, as a second launch is another process.
-fn claim_on_thread(dir: &Path, args: Vec<String>) -> std::thread::JoinHandle<Claim> {
+pub(super) fn claim_on_thread(dir: &Path, args: Vec<String>) -> std::thread::JoinHandle<Claim> {
     let folder = folder(dir);
     std::thread::spawn(move || folder.claim(&args))
 }
