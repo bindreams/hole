@@ -562,6 +562,20 @@ fn a_server_keeps_a_route_narrower_than_the_splits_and_gets_its_own_otherwise() 
             Bypass("0.0.0.0", "utun4"),
         ),
         (
+            "no route holds the server, and the default route is on the kernel's primary interface",
+            "203.0.113.7",
+            Some(route("0.0.0.0/1", "0.0.0.0", "utun4", 0)),
+            vec![],
+            Bypass("0.0.0.0", "utun4"),
+        ),
+        (
+            "an answer that no rule gives, from a table that does not change",
+            "192.168.1.7",
+            Some(route("0.0.0.0/0", "0.0.0.0", "utun4", 0)),
+            vec![direct("192.168.1.0/24", 0)],
+            Nothing("utun4"),
+        ),
+        (
             "a general network beside the interface's scoped default",
             "192.168.1.7",
             Some(direct("192.168.1.0/24", 0)),

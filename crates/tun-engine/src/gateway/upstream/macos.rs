@@ -165,8 +165,8 @@ fn default_route(
 }
 
 /// The kernel's lookup of `dest` for a socket bound to no interface (`rt_lookup_common`, `bsd/net/route.c`), among the
-/// routes that `counts` accepts. `None`: no general route holds `dest`. The kernel then takes a scoped one on its
-/// primary interface, which the table does not name.
+/// routes that `counts` accepts. `None`: no general route holds `dest`. The kernel then takes one on its primary
+/// interface, which the table does not name: the longest scoped one, or else the default route.
 ///
 /// The longest general route picks the interface. The longest scoped route there answers in its place, unless the general
 /// one is of a narrower kind: a host route beside a network, or any other beside a default route.
@@ -202,9 +202,12 @@ fn still_answers(route: &TableRoute, dest: IpAddr, table: &[TableRoute], is_loop
         // None is longer. This machine's own addresses are such routes, on `lo0` while their network is elsewhere.
         return table.iter().any(|held| held.is_same_as(route));
     }
-    let on_its_interface = |held: &TableRoute| held.is_scoped() && held.interface_index == route.interface_index;
+    let unspecified = if dest.is_ipv4() { DEFAULT_V4 } else { DEFAULT_V6 };
+    let on_its_interface = |held: &TableRoute| held.interface_index == route.interface_index;
     lookup_in(table, dest, |_| true, is_loopback)
-        .or_else(|| longest(table, dest, on_its_interface))
+        .or_else(|| longest(table, dest, |held| held.is_scoped() && on_its_interface(held)))
+        // Its half of the addresses need not hold `dest`.
+        .or_else(|| longest(table, unspecified, |held| !held.is_scoped()).filter(|held| on_its_interface(held)))
         .is_some_and(|answer| answer.is_same_as(route))
 }
 
@@ -224,6 +227,7 @@ fn server_route_with(
     read_table: impl Fn() -> Result<Vec<TableRoute>, GatewayError>,
     alias_of: impl Fn(u32) -> Result<Option<String>, GatewayError>,
 ) -> Result<Option<ServerHop>, GatewayError> {
+    let mut last = None;
     loop {
         let FoundRoute { route, interface_alias } = match lookup()? {
             Answer::Route(found) => found,
@@ -247,8 +251,19 @@ fn server_route_with(
         let table = read_table()?;
         // The lookup and the table are two reads, and routes can change between them.
         if !still_answers(&route, dest, &table, is_loopback(&alias_of)) {
-            debug!("the route to the server changed while it was read; reading again");
-            continue;
+            let lasting = table
+                .iter()
+                .filter(|held| !held.is_clone())
+                .cloned()
+                .collect::<Vec<_>>();
+            let seen = Some((route, lasting));
+            if seen != last {
+                debug!("the route to the server changed while it was read; reading again");
+                last = seen;
+                continue;
+            }
+            // Nothing changes, so the kernel chose by a rule that `lookup_in` does not have. Its answer is the route.
+            warn!("the system's route to the server is not the one its route table leads to; using the system's");
         }
         let stands = stands(dest, &table);
         // This machine's own addresses leave by `lo0`: the gateway is no way to them.
