@@ -35,8 +35,8 @@ from typing import TextIO
 import _lib
 
 # Keep in sync with `crates/tun-engine/src/routing/state.rs::STATE_FILE_NAME`.
-# Flat JSON object; this script reads only `server_ip` and ignores other keys,
-# so a newer release's file still works.
+# This script reads the server's address and the names of the installed routes,
+# and ignores every other key.
 STATE_FILE_NAME = "bridge-routes.json"
 # Keep in sync with `crates/bridge/src/dns_state.rs::STATE_FILE_NAME` /
 # `SUPERSEDED_FILE_NAME`. The bridge's own upgrade sweep
@@ -423,10 +423,15 @@ def _list(value: object, what: str) -> list:
 
 
 def validate_route_record(record: object) -> None:
-    """The reset steps use `server_ip`, as an address, and `installed` (optional), as a list."""
+    """The reset steps use `server_ip`, as an address, and `installed` (optional), as a list, of the record and of each
+    group in `stale` (optional)."""
     state = _object(record, "record")
     _ip_text(state.get("server_ip"), "server_ip")
     _list(state.get("installed", []), "installed")
+    for group in _list(state.get("stale", []), "stale"):
+        group = _object(group, "stale group")
+        _ip_text(group.get("server_ip"), "stale server_ip")
+        _list(group.get("installed"), "stale installed")
 
 
 def validate_dns_record(record: object) -> None:
@@ -446,6 +451,17 @@ def validate_dns_record(record: object) -> None:
             if kind == "static":
                 for ip in _list(prior.get("servers"), f"adapter {field} servers"):
                     _ip_text(ip, f"adapter {field} server")
+
+
+def names_bypass(state: dict) -> bool:
+    """Whether the record names a bypass to its `server_ip`, as this session's own route or as one an earlier session
+    left (`stale`). A record of schema 1 has no `installed` and stands for every route its install planned."""
+    if "installed" not in state or "server-bypass" in state["installed"]:
+        return True
+    return any(
+        group["server_ip"] == state["server_ip"] and "server-bypass" in group["installed"]
+        for group in state.get("stale", [])
+    )
 
 
 def reset_macos(state: dict | None) -> None:
@@ -501,7 +517,9 @@ def reset_windows(state: dict | None) -> None:
             f'-InterfaceAlias "hole-tun*" -Confirm:$false -ErrorAction SilentlyContinue',
         ])
 
-    if state is not None:
+    if state is not None and not names_bypass(state):
+        print("  The route record names no bypass route, so none is removed.")
+    elif state is not None:
         server_ip = state["server_ip"]
         family, prefix_len = ("IPv6", 128) if ":" in server_ip else ("IPv4", 32)
         print(f"Removing {family} bypass route for {server_ip}...")
