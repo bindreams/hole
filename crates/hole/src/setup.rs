@@ -447,9 +447,9 @@ pub fn run_elevated(program: &Path, args: &[&str]) -> Result<(), SetupError> {
 /// the whole line is wrapped as an AppleScript string literal.
 #[cfg(target_os = "macos")]
 fn build_elevation_script(program: &Path, args: &[&str]) -> String {
-    let mut cmd_parts = vec![shell_escape(program.to_string_lossy().as_ref())];
+    let mut cmd_parts = vec![util::shell::quote(program.to_string_lossy().as_ref())];
     for arg in args {
-        cmd_parts.push(shell_escape(arg));
+        cmd_parts.push(util::shell::quote(arg));
     }
     let shell_cmd = cmd_parts.join(" ");
 
@@ -459,14 +459,8 @@ fn build_elevation_script(program: &Path, args: &[&str]) -> String {
     )
 }
 
-#[cfg(target_os = "macos")]
-fn shell_escape(s: &str) -> String {
-    // Single-quote escaping for POSIX shell
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
 /// Quote a string as an AppleScript string literal. Distinct from
-/// [`shell_escape`], which produces a POSIX **single**-quoted token for
+/// [`util::shell::quote`], which produces a POSIX **single**-quoted token for
 /// `/bin/sh`. Using the latter for the AppleScript layer emits
 /// `do shell script '…'`, which the AppleScript compiler rejects with `-2741`.
 #[cfg(target_os = "macos")]
@@ -510,6 +504,7 @@ pub fn install_bridge(repair_user_data_dir: Option<&Path>) -> Result<(), Box<dyn
     install_bridge_with(
         hole_bridge::platform::os::hold_start_type,
         hole_bridge::platform::os::disabled_by,
+        || hole_bridge::platform::os::open_install_target(&binary_path),
         hole_bridge::platform::os::is_installed,
         || {
             hole_bridge::platform::os::ensure_stopped()?;
@@ -519,14 +514,8 @@ pub fn install_bridge(repair_user_data_dir: Option<&Path>) -> Result<(), Box<dyn
             hole_bridge::platform::os::uninstall()?;
             Ok(())
         },
-        |start| {
-            #[cfg(target_os = "windows")]
-            hole_bridge::platform::os::install_as(&binary_path, start)?;
-            #[cfg(not(target_os = "windows"))]
-            match start {
-                InstallStart::Automatic => hole_bridge::platform::os::install(&binary_path)?,
-                InstallStart::LeaveDisabled => unreachable!("only the Windows bridge reports a disabled service"),
-            }
+        |start, target| {
+            hole_bridge::platform::os::install_as(start, target)?;
             Ok(())
         },
         hole_bridge::platform::os::repair_interrupted_change,
@@ -558,18 +547,24 @@ pub fn install_bridge(repair_user_data_dir: Option<&Path>) -> Result<(), Box<dyn
 /// themselves; the thread running them already owns it, so they proceed. A lock
 /// that cannot be taken fails the install before anything changes.
 ///
+/// **The install target is opened before the installed bridge is stopped**, and
+/// `register` installs what `open_target` returned. A refusal there (on macOS a
+/// system folder Hole cannot use, or a new binary that will not be read) fails
+/// the install with the installed bridge untouched and running.
+///
 /// **The repair follows the registration.** A record an interrupted uninstall
 /// left is cleared by the stop's restore, or, if the stop fails, dies with the
 /// old service's key at the deregistration; the repair reads the new key and
 /// says whether the service may be started.
 #[allow(clippy::too_many_arguments)] // private seam: one injected closure per step, bundling them adds more noise than the warning.
-fn install_bridge_with<Hold>(
+fn install_bridge_with<Hold, Target>(
     hold: impl FnOnce() -> std::io::Result<Hold>,
     disabled_by: impl FnOnce() -> std::io::Result<Option<DisabledBy>>,
+    open_target: impl FnOnce() -> std::io::Result<Target>,
     is_installed: impl FnOnce() -> std::io::Result<bool>,
     ensure_stopped: impl FnOnce() -> Result<(), Box<dyn std::error::Error>>,
     deregister: impl FnOnce() -> Result<(), Box<dyn std::error::Error>>,
-    register: impl FnOnce(InstallStart) -> Result<(), Box<dyn std::error::Error>>,
+    register: impl FnOnce(InstallStart, Target) -> Result<(), Box<dyn std::error::Error>>,
     repair: impl FnOnce() -> std::io::Result<RepairStep>,
     start: impl FnOnce() -> Result<(), Box<dyn std::error::Error>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -585,6 +580,8 @@ fn install_bridge_with<Hold>(
             )
         }
     };
+
+    let target = open_target()?;
 
     // Idempotent: if already installed, stop and uninstall first
     let installed = is_installed()
@@ -604,7 +601,7 @@ fn install_bridge_with<Hold>(
         }
     }
 
-    register(start_type)?;
+    register(start_type, target)?;
     let repaired = repair().map_err(|e| format!("could not repair the service's start type: {e}"))?;
     if !repaired.starts_service() {
         cli_log!(
@@ -619,10 +616,17 @@ fn install_bridge_with<Hold>(
     Ok(())
 }
 
+/// What `bridge install` prints for its failure: for a folder Hole refuses to write in, what to do about it.
+pub fn install_failure_text(e: &(dyn std::error::Error + 'static)) -> String {
+    hole_bridge::unsafe_folders::UnsafeFolders::instructions_in(e).unwrap_or_else(|| e.to_string())
+}
+
 /// Removes the bridge's socket. It is in a folder a standard user can add names to and this runs elevated, so it is
-/// unlinked through a handle on the folder, not by path ([`hole_bridge::socket::remove`]).
-fn remove_bridge_socket(path: &std::path::Path) -> std::io::Result<()> {
-    hole_bridge::socket::remove(path)
+/// unlinked through a handle on the folder, not by path ([`hole_bridge::socket::remove`]). A failure is only logged.
+fn remove_bridge_socket(path: &std::path::Path) {
+    if let Err(e) = hole_bridge::socket::remove(path) {
+        cli_log!(warn, "could not remove the bridge's socket: {e}");
+    }
 }
 
 /// Run `bridge uninstall`.
@@ -646,7 +650,7 @@ pub fn uninstall_bridge(keep_covers: bool) -> Result<(), Box<dyn std::error::Err
             hole_bridge::platform::os::uninstall()?;
 
             // Cosmetic leftovers, not a block: neither can strand the host.
-            let _ = remove_bridge_socket(&hole_common::protocol::default_bridge_socket_path());
+            remove_bridge_socket(&hole_common::protocol::default_bridge_socket_path());
             let _ = hole_bridge::group::delete_group();
 
             cli_log!(info, "bridge uninstalled");

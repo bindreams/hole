@@ -533,6 +533,7 @@ pub(crate) fn reload_gate(status: &Result<BridgeResponse, ClientError>) -> Reloa
         Ok(R::Metrics { .. }) => unexpected(),
         Ok(R::Diagnostics { .. }) => unexpected(),
         Ok(R::TestServerResult { .. }) => unexpected(),
+        Ok(R::Settings(_)) => unexpected(),
         Err(E::Connection(_)) => ReloadGate::NotRunning,
         Err(e @ E::Closed(_)) => failed(e),
         Err(e @ E::PermissionDenied) => failed(e),
@@ -545,6 +546,7 @@ pub(crate) fn reload_gate(status: &Result<BridgeResponse, ClientError>) -> Reloa
         Err(e @ E::PayloadVerificationFailed { .. }) => failed(e),
         Err(e @ E::InvalidUpdateDestination { .. }) => failed(e),
         Err(e @ E::ConcurrentStart) => failed(e),
+        Err(e @ E::ChangeRejected { .. }) => failed(e),
     }
 }
 
@@ -851,6 +853,8 @@ impl ReqKind {
             | BridgeRequest::Diagnostics
             | BridgeRequest::TestServer { .. }
             | BridgeRequest::SetLockdown { .. }
+            | BridgeRequest::GetSettings
+            | BridgeRequest::ChangeSettings(_)
             | BridgeRequest::Unblock
             | BridgeRequest::RefreshAccess
             | BridgeRequest::ApplyUpdate { .. } => Self::Other,
@@ -950,6 +954,8 @@ pub(crate) fn observe(
         (Status | Start | Stop, Err(E::CutoverInProgress { .. })) => contract_breach(kind, result),
         (Status | Start | Stop, Err(E::PayloadVerificationFailed { .. })) => contract_breach(kind, result),
         (Status | Start | Stop, Err(E::InvalidUpdateDestination { .. })) => contract_breach(kind, result),
+        // Only a settings change is answered with this.
+        (Status | Start | Stop, Err(E::ChangeRejected { .. })) => contract_breach(kind, result),
 
         // E.g. the proxy self-dies via `check_health` while the old bridge still serves.
         (Status, Ok(R::Status { running: false, .. })) if update_in_progress => None,
@@ -961,11 +967,14 @@ pub(crate) fn observe(
         (Status, Ok(R::Metrics { .. })) => contract_breach(kind, result),
         (Status, Ok(R::Diagnostics { .. })) => contract_breach(kind, result),
         (Status, Ok(R::TestServerResult { .. })) => contract_breach(kind, result),
+        (Status, Ok(R::Settings(_))) => contract_breach(kind, result),
 
         (Start, Ok(R::Ack)) => answered(true),
         // A failed start is rolled back bridge-side.
         (Start, Ok(R::StartFailed(StartError::Cancelled))) => answered(false),
         (Start, Ok(R::StartFailed(StartError::NetworkBlocked))) => answered(false),
+        // An Exit ends the session.
+        (Start, Ok(R::StartFailed(StartError::Exiting))) => answered(false),
         (Start, Ok(R::StartFailed(StartError::Failed { .. }))) => answered(false),
         (Start, Ok(R::StartFailed(StartError::AlreadyRunning))) => answered(true),
         (Start, Ok(R::Status { .. })) => contract_breach(kind, result),
@@ -973,6 +982,7 @@ pub(crate) fn observe(
         (Start, Ok(R::Metrics { .. })) => contract_breach(kind, result),
         (Start, Ok(R::Diagnostics { .. })) => contract_breach(kind, result),
         (Start, Ok(R::TestServerResult { .. })) => contract_breach(kind, result),
+        (Start, Ok(R::Settings(_))) => contract_breach(kind, result),
 
         (Stop, Ok(R::Ack)) => answered(false),
         (Stop, Ok(R::Error { .. })) => None,
@@ -981,6 +991,7 @@ pub(crate) fn observe(
         (Stop, Ok(R::Metrics { .. })) => contract_breach(kind, result),
         (Stop, Ok(R::Diagnostics { .. })) => contract_breach(kind, result),
         (Stop, Ok(R::TestServerResult { .. })) => contract_breach(kind, result),
+        (Stop, Ok(R::Settings(_))) => contract_breach(kind, result),
     }
 }
 

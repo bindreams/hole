@@ -7,6 +7,7 @@
 
 pub mod app_dest;
 pub mod apply;
+pub(crate) mod claimed;
 pub mod extract;
 pub mod os;
 
@@ -440,12 +441,12 @@ fn unenumerated_views_line(clearance: &Clearance, running_version: &str) -> Opti
 /// Every state dir OTHER than the service's that a bridge on this host could be
 /// holding its liveness lock in.
 ///
-/// The lock is per-state-dir, but the covers `release_all` sweeps are not: on
-/// Windows they are keyed on compile-time GUIDs and are machine-wide, so a
-/// release that only consulted the service's dir would clear the filters of a
-/// bridge started with a different `--state-dir` while that bridge's posture
-/// still claims them — and its next covered start would skip re-engagement and
-/// run uncovered. `cli.rs` defaults foreground and elevated non-`--service`
+/// The lock is per-state-dir, but the covers `release_all` sweeps are not:
+/// Windows finds them by compile-time GUIDs and macOS finds the standing one by
+/// its pf label, so a release that only consulted the service's dir would clear
+/// the cover of a bridge started with a different `--state-dir` while that
+/// bridge's posture still claims it — and its next covered start would skip
+/// re-engagement and run uncovered. `cli.rs` defaults foreground and elevated non-`--service`
 /// runs to a per-user dir, which is that bridge in practice.
 ///
 /// Disclosed residual: a bridge given an explicit `--state-dir` outside this
@@ -519,7 +520,7 @@ fn other_account_state_dirs() -> Vec<PathBuf> {
 /// `peers` are the other state dirs a bridge could be alive in; a lock held in
 /// any of them refuses the release just as the service's own does. Every peer is
 /// locked, including one whose dir does not exist yet: the exclusion IS this
-/// function, and `release_all` sweeps Windows' covers machine-wide, so a bridge
+/// function, and `release_all` finds the standing cover machine-wide, so a bridge
 /// starting under that account mid-release would engage a cover, record the
 /// posture, lose the filters to this sweep, and skip re-engagement on its next
 /// covered start.
@@ -543,9 +544,10 @@ fn release_covers_with(
     release: impl FnOnce(&CoverLock) -> std::io::Result<Clearance>,
 ) -> std::io::Result<Clearance> {
     let Some(liveness) = crate::liveness::BridgeLiveness::try_acquire(state_dir, None)? else {
-        return Err(std::io::Error::other(
-            "a bridge instance is running; stop the bridge before releasing its fail-closed covers",
-        ));
+        return Err(std::io::Error::other(format!(
+            "a bridge is still running on {}; end it, then uninstall again",
+            state_dir.display()
+        )));
     };
     let mut held = vec![liveness];
     let mut probed: Vec<&Path> = vec![state_dir];

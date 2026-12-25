@@ -90,6 +90,9 @@ pub mod lockdown_pf_state;
 #[cfg(any(target_os = "macos", test))]
 pub mod pf_record;
 
+#[cfg(any(target_os = "macos", test))]
+pub(crate) mod standing_evidence;
+
 pub mod luid;
 pub use luid::{LuidResolver, SystemLuidResolver};
 
@@ -332,13 +335,14 @@ pub fn lockdown_cover_presence(state_dir: &Path) -> crate::routing::CoverPresenc
     platform::lockdown_cover_presence(state_dir)
 }
 
-/// Clear every fail-closed cover this platform can install, the transient and the standing one, without asking
-/// whether either is present. The tray's Unblock item and turning the kill switch off both reach the host through
+/// Clear every fail-closed cover this platform can install, the transient and the standing one. The caller asks nothing
+/// about presence first. The tray's Unblock item and turning the kill switch off both reach the host through
 /// this function. The reasoning is in docs/contributing/architecture/kill-switch.md#the-release-contract.
 ///
-/// 1. **Unconditional.** Never probes the live cover; idempotent. On macOS a clean host is read from Hole's own state
-///    file (`StateFile::Absent`), so a state file lost under a live cover reads as clean and the call answers `Ok`
-///    without touching pf.
+/// 1. **Unconditional.** Idempotent, and `Ok` on a clean host. macOS releases by reloading pf rules, which would destroy
+///    another program's on a clean host, so it needs evidence: pf's label or a record for the standing cover (a pf that
+///    cannot be asked, with no record, is an error), and a record alone for the transient one. That one has no label, so
+///    it reads as clean when its record is gone.
 /// 2. **Total.** Clears both cover kinds.
 /// 3. **No short-circuit.** Every clear is attempted before any failure is examined; the only early return is a
 ///    Windows engine-open failure, where nothing could have been issued.

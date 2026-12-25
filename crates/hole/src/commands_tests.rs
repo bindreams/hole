@@ -604,6 +604,7 @@ fn map_status_emits_full_shape_on_status_ok() {
         lockdown_enabled: false,
         cover_presence: CoverPresence::Absent,
         blocked_until_connected: false,
+        settings_revision: hole_common::settings::Revision::absent(),
     });
     let j = map_status_response(resp, status_snap(7, true, None));
     for k in [
@@ -640,6 +641,7 @@ fn map_status_sources_running_seq_error_from_snap() {
         lockdown_enabled: false,
         cover_presence: CoverPresence::Absent,
         blocked_until_connected: false,
+        settings_revision: hole_common::settings::Revision::absent(),
     });
     let j = map_status_response(resp, status_snap(9, false, Some("proxy task exited unexpectedly")));
     assert_eq!(j["running"], false, "running from snap");
@@ -711,6 +713,7 @@ fn map_status_names_a_bridge_that_did_not_answer() {
         lockdown_enabled: false,
         cover_presence: CoverPresence::Absent,
         blocked_until_connected: false,
+        settings_revision: hole_common::settings::Revision::absent(),
     });
     let j = map_status_response(answered, status_snap(3, false, None));
     assert!(j["bridge_notice"].is_null(), "a bridge that answered has no notice");
@@ -730,6 +733,7 @@ fn map_status_death_error_is_the_sentinel_only() {
         lockdown_enabled: false,
         cover_presence: CoverPresence::Absent,
         blocked_until_connected: false,
+        settings_revision: hole_common::settings::Revision::absent(),
     });
     let j = map_status_response(resp, status_snap(4, false, Some("proxy task exited unexpectedly")));
     assert_eq!(j["error"], "proxy task exited unexpectedly");
@@ -1111,9 +1115,9 @@ fn to_import_failure_missing_field_becomes_unrecognized_format() {
 
 #[skuld::test]
 fn to_import_failure_unsupported_plugin_carries_name_and_list() {
-    let err = hole_common::import::ImportError::UnsupportedPlugin {
+    let err = hole_common::import::ImportError::Plugin(hole_common::config::PluginNameError::NotBundled {
         name: "kcptun".to_string(),
-    };
+    });
     let failure = to_import_failure(err);
     match failure {
         ImportFailure::UnsupportedPlugin { plugin, supported } => {

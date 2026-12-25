@@ -334,6 +334,7 @@ fn observed_error_only_from_status_ok() {
         lockdown_enabled: false,
         cover_presence: CoverPresence::Absent,
         blocked_until_connected: false,
+        settings_revision: hole_common::settings::Revision::absent(),
     });
     assert_eq!(
         observed_error(&status).as_deref(),
@@ -356,6 +357,7 @@ fn status_resp(running: bool) -> BridgeResponse {
         lockdown_enabled: false,
         cover_presence: CoverPresence::Absent,
         blocked_until_connected: false,
+        settings_revision: hole_common::settings::Revision::absent(),
     }
 }
 
@@ -418,6 +420,7 @@ fn status_response(running: bool) -> StatusResponse {
         lockdown_enabled: false,
         cover_presence: CoverPresence::Absent,
         blocked_until_connected: false,
+        settings_revision: hole_common::settings::Revision::absent(),
     }
 }
 
@@ -1442,6 +1445,7 @@ fn classify_lockdown_is_fail_closed_three_state() {
                 CoverPresence::Absent
             },
             blocked_until_connected: false,
+            settings_revision: hole_common::settings::Revision::absent(),
         })
     };
     assert_eq!(
@@ -1561,11 +1565,13 @@ enum Outcome {
     BridgeError,
     StartCancelled,
     StartNetworkBlocked,
+    StartExiting,
     StartFailed,
     StartAlreadyRunning,
     Metrics,
     Diagnostics,
     TestServerResult,
+    Settings,
     PermissionDenied,
     Connection,
     Closed,
@@ -1581,9 +1587,10 @@ enum Outcome {
     PayloadVerificationFailed,
     InvalidUpdateDestination,
     ConcurrentStart,
+    ChangeRejected,
 }
 
-const EVERY_OUTCOME: [Outcome; 26] = {
+const EVERY_OUTCOME: [Outcome; 29] = {
     use Outcome::*;
     [
         Ack,
@@ -1592,11 +1599,13 @@ const EVERY_OUTCOME: [Outcome; 26] = {
         BridgeError,
         StartCancelled,
         StartNetworkBlocked,
+        StartExiting,
         StartFailed,
         StartAlreadyRunning,
         Metrics,
         Diagnostics,
         TestServerResult,
+        Settings,
         PermissionDenied,
         Connection,
         Closed,
@@ -1612,6 +1621,7 @@ const EVERY_OUTCOME: [Outcome; 26] = {
         PayloadVerificationFailed,
         InvalidUpdateDestination,
         ConcurrentStart,
+        ChangeRejected,
     ]
 };
 
@@ -1625,11 +1635,13 @@ impl Outcome {
             Ok(BridgeResponse::Error { .. }) => Self::BridgeError,
             Ok(BridgeResponse::StartFailed(StartError::Cancelled)) => Self::StartCancelled,
             Ok(BridgeResponse::StartFailed(StartError::NetworkBlocked)) => Self::StartNetworkBlocked,
+            Ok(BridgeResponse::StartFailed(StartError::Exiting)) => Self::StartExiting,
             Ok(BridgeResponse::StartFailed(StartError::Failed { .. })) => Self::StartFailed,
             Ok(BridgeResponse::StartFailed(StartError::AlreadyRunning)) => Self::StartAlreadyRunning,
             Ok(BridgeResponse::Metrics { .. }) => Self::Metrics,
             Ok(BridgeResponse::Diagnostics { .. }) => Self::Diagnostics,
             Ok(BridgeResponse::TestServerResult { .. }) => Self::TestServerResult,
+            Ok(BridgeResponse::Settings(_)) => Self::Settings,
             Err(ClientError::PermissionDenied) => Self::PermissionDenied,
             Err(ClientError::Connection(_)) => Self::Connection,
             Err(ClientError::Closed(_)) => Self::Closed,
@@ -1645,6 +1657,7 @@ impl Outcome {
             Err(ClientError::PayloadVerificationFailed { .. }) => Self::PayloadVerificationFailed,
             Err(ClientError::InvalidUpdateDestination { .. }) => Self::InvalidUpdateDestination,
             Err(ClientError::ConcurrentStart) => Self::ConcurrentStart,
+            Err(ClientError::ChangeRejected { .. }) => Self::ChangeRejected,
         }
     }
 
@@ -1658,6 +1671,7 @@ impl Outcome {
             Self::BridgeError => Ok(err_resp("teardown failed")),
             Self::StartCancelled => Ok(BridgeResponse::StartFailed(StartError::Cancelled)),
             Self::StartNetworkBlocked => Ok(BridgeResponse::StartFailed(StartError::NetworkBlocked)),
+            Self::StartExiting => Ok(BridgeResponse::StartFailed(StartError::Exiting)),
             Self::StartFailed => Ok(BridgeResponse::StartFailed(StartError::Failed { message: message() })),
             Self::StartAlreadyRunning => Ok(BridgeResponse::StartFailed(StartError::AlreadyRunning)),
             Self::Metrics => Ok(BridgeResponse::Metrics {
@@ -1675,6 +1689,9 @@ impl Outcome {
                 vpn_server: message(),
                 internet: message(),
             }),
+            Self::Settings => Ok(BridgeResponse::Settings(
+                hole_common::settings::SettingsView::unreadable(),
+            )),
             Self::TestServerResult => Ok(BridgeResponse::TestServerResult {
                 outcome: hole_common::protocol::ServerTestOutcome::Reachable { latency_ms: 1 },
             }),
@@ -1701,6 +1718,7 @@ impl Outcome {
             Self::PayloadVerificationFailed => Err(ClientError::PayloadVerificationFailed { message: message() }),
             Self::InvalidUpdateDestination => Err(ClientError::InvalidUpdateDestination { message: message() }),
             Self::ConcurrentStart => Err(ClientError::ConcurrentStart),
+            Self::ChangeRejected => Err(ClientError::ChangeRejected { message: "no".into() }),
         }
     }
 }
@@ -1764,11 +1782,13 @@ fn seen_after(outcome: Outcome) -> ([Seen; 4], [Seen; 4]) {
         Outcome::BridgeError => same([N, X, N, N]),
         Outcome::StartCancelled => same([X, F, X, N]),
         Outcome::StartNetworkBlocked => same([X, F, X, N]),
+        Outcome::StartExiting => same([X, F, X, N]),
         Outcome::StartFailed => same([X, F, X, N]),
         Outcome::StartAlreadyRunning => same([X, T, X, N]),
         Outcome::Metrics => same([X, X, X, N]),
         Outcome::Diagnostics => same([X, X, X, N]),
         Outcome::TestServerResult => same([X, X, X, N]),
+        Outcome::Settings => same([X, X, X, N]),
         Outcome::PermissionDenied => same([R, R, R, N]),
         Outcome::Connection => ([U, U, U, N], [N, N, N, N]),
         // A connection opened for the exchange; a stale pooled one is replaced first.
@@ -1785,6 +1805,7 @@ fn seen_after(outcome: Outcome) -> ([Seen; 4], [Seen; 4]) {
         Outcome::PayloadVerificationFailed => same([X, X, X, N]),
         Outcome::InvalidUpdateDestination => same([X, X, X, N]),
         Outcome::ConcurrentStart => same([X, N, X, N]),
+        Outcome::ChangeRejected => same([X, X, X, N]),
     }
 }
 
@@ -1926,11 +1947,13 @@ fn reload_gate_for(outcome: Outcome) -> &'static str {
         Outcome::BridgeError => "fail",
         Outcome::StartCancelled => "fail",
         Outcome::StartNetworkBlocked => "fail",
+        Outcome::StartExiting => "fail",
         Outcome::StartFailed => "fail",
         Outcome::StartAlreadyRunning => "fail",
         Outcome::Metrics => "fail",
         Outcome::Diagnostics => "fail",
         Outcome::TestServerResult => "fail",
+        Outcome::Settings => "fail",
         Outcome::PermissionDenied => "fail",
         Outcome::Closed => "fail",
         Outcome::Transport => "fail",
@@ -1945,6 +1968,7 @@ fn reload_gate_for(outcome: Outcome) -> &'static str {
         Outcome::PayloadVerificationFailed => "fail",
         Outcome::InvalidUpdateDestination => "fail",
         Outcome::ConcurrentStart => "fail",
+        Outcome::ChangeRejected => "fail",
     }
 }
 

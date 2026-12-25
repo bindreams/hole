@@ -11,7 +11,7 @@ use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use super::{proxy_err_to_io_err, ready_or_end, runtime_dir_env, start_plugin_chain, ChainTask};
+use super::{proxy_err_to_io_err, ready_or_end, runtime_dir_env, start_plugin_chain, AdmittedPlugin, ChainTask};
 use crate::proxy::config::BundledPlugin;
 use crate::proxy::ProxyError;
 
@@ -25,8 +25,7 @@ fn absent_plugin() -> BundledPlugin {
 async fn start_with_nonexistent_binary_returns_plugin_error() {
     let cancel = CancellationToken::new();
     let result = start_plugin_chain(
-        &absent_plugin(),
-        None,
+        &AdmittedPlugin::new(absent_plugin(), None).unwrap_or_else(|e| panic!("no options to refuse: {e}")),
         "127.0.0.1",
         12345,
         None,
@@ -55,12 +54,15 @@ async fn start_sizes_the_handoff_port_by_the_descriptors_protocols() {
         user_visible: false,
         alloc_protocols: util::port_alloc::Protocols::empty(),
         takes_hole_directives: false,
+        half_close: hole_common::plugin::HalfClose::Lost,
     };
     let dir = tempfile::tempdir().unwrap();
     let plugin = BundledPlugin::for_test_descriptor(&NO_PROTOCOLS, dir.path().join("absent-binary"));
     let cancel = CancellationToken::new();
 
-    let err = start_plugin_chain(&plugin, None, "127.0.0.1", 12345, None, None, false, &cancel, None)
+    let admitted = AdmittedPlugin::new(plugin, None).unwrap_or_else(|e| panic!("no options to refuse: {e}"));
+
+    let err = start_plugin_chain(&admitted, "127.0.0.1", 12345, None, None, false, &cancel, None)
         .await
         .unwrap_err();
 

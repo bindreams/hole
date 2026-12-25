@@ -70,9 +70,10 @@ filter = 'test(/cutover_global_net_state_(stop_probe|service_sid_probe|probe)_/)
 success-output = 'immediate-final'
 
 # The bound-egress tests and the bypass-rule e2e print the routing tables they found and how long the Start and the
-# Stop took to answer; those lines are the measurement.
+# Stop took to answer; the `gateway_global_net_state_` ones print the route table macOS holds and what its own lookup
+# answers. Those lines are the measurement.
 [[profile.default.overrides]]
-filter = 'test(/routing_global_net_state_/) + test(/^e2e_full_tunnel_bypass_rule_/)'
+filter = 'test(/routing_global_net_state_/) + test(/^e2e_full_tunnel_bypass_rule_/) + test(/gateway_global_net_state_(a_server|the_default_from_the_table)_/)'
 success-output = 'immediate-final'
 
 # Every `cutover_global_net_state_` test waits on the real SCM state or the start-type lock with

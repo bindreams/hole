@@ -89,6 +89,7 @@ Opening the device and changing routes needs an elevated process (administrator 
   install a fail-closed cover that blocks the machine's egress except to loopback, the proxy server and, when a plugin
   needs one, the DoH resolver it fetches ECH configs from.
 - `gateway`: finds the default gateway and its interface.
+- `net_change`: tells that the machine's routes or interfaces changed.
 - `helpers`: SOCKS5 CONNECT and UDP ASSOCIATE clients, and sockets bound to a chosen interface to bypass the tunnel.
 - `dns_steer` (macOS) publishes a resolver that sends the operating system's DNS to the tunnel; `dns_confine` (Windows)
   blocks DNS on every path but the tunnel, loopback and the proxy server.

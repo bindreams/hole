@@ -8,18 +8,21 @@ holds are listed in [what one connect holds](overview.md#what-one-connect-holds)
 
 Cancellation is **cooperative**. A `CancellationToken` is threaded into the start, and every phase checks it. Dropping a
 future is not the way a cancel travels: a phase drops the future it is racing only when that future owns no cleanup (rule
-1 below), and any other drop is the net for a panic or a future dropped for some other reason. One such drop is
-live today: a client that disconnects mid-start drops the handler's future, which leaves the in-flight slot set and every
-later Start rejected until the bridge restarts ([#1309](https://github.com/bindreams/hole/issues/1309)).
+1 below), and any other drop is the net for a panic.
 
-The token's root is the IPC `handle_start` handler in {src}`crates/bridge/src/ipc.rs`. A Cancel from the app names an
+A client that goes away cancels nothing. Its request's handler is dropped, but a handler reaches the proxy only through
+work the bridge owns (`SharedProxy`, {src}`crates/bridge/src/shared_proxy.rs`), and that work runs to its end. What ends a
+start early is a Cancel from the app that asked for it, a Disconnect from any client, an Exit, or a stop of the bridge.
+
+The token's root is the process's root token. Each start gets a descendant of it from `Lifecycle::admit_start`
+({src}`crates/bridge/src/lifecycle.rs`), which admits no start once that root is cancelled. A Cancel from the app names an
 attempt id; the handler cancels the in-flight start only if it is that attempt, and a cancel that arrives before the
 start registers is held for that attempt, so a stale cancel can never cancel a later, unrelated one.
 `ProxyManager::start_cancellable` hands the token to every phase.
 
 A fresh `CancellationToken::new()` inside `crates/bridge/src/` would be a scope nothing can cancel, so {src}`clippy.toml`
-disallows it. The sanctioned sites each carry an `#[allow]` and are named in the lint's `reason`: the roots (the IPC
-handler, the process and service entry points) and a few resources with a lifetime of their own, described below.
+disallows it. The sanctioned sites each carry an `#[allow]` and are named in the lint's `reason`: the roots (the
+process and service entry points) and a few resources with a lifetime of their own, described below.
 `reconcile_once`, which connects at boot, is not on the list: it takes the root token by reference and connects with a
 child of it.
 
@@ -105,8 +108,7 @@ rather than shorten anything.
 The consequence reaches past this type. On the bridge's multi-thread runtime `Dispatcher::drop` blocks the same way, so
 **dropping a future that owns a `Dispatcher` does not cancel the wait; it turns it into a synchronous block on the
 dropping thread.** No caller may drop such a future to bound anything. The IPC router carries no timeout layer:
-its expiry would drop the handler's future. A client disconnect drops it today
-([#1309](https://github.com/bindreams/hole/issues/1309)).
+its expiry would drop the handler's future and answer an error while the work goes on.
 
 ## Where to read next
 

@@ -2,8 +2,12 @@
 
 use std::cell::Cell;
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+
+use crate::dir::FileId;
 
 /// How many writes this process has made to one path through `update`: equal values mean no write in between. A
 /// `create_new` does not move it (a claim is made across processes and nothing compares its generation).
@@ -22,29 +26,37 @@ impl Generation {
     }
 }
 
+/// What one in-process lock and its generation belong to. The same file under two different keys has two locks.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) enum Key {
+    /// The path as given: resolving a link first is what the privileged-code scans forbid.
+    Path(PathBuf),
+    /// The file of this name in the folder that has this id.
+    InFolder(FileId, &'static str),
+}
+
 struct Slot {
     generation: Mutex<u64>,
 }
 
 /// Never evicted: the key set is the handful of state paths a process names, and a leaked slot is what lets a guard
 /// borrow it for `'static`.
-static SLOTS: LazyLock<Mutex<HashMap<PathBuf, &'static Slot>>> = LazyLock::new(Default::default);
+static SLOTS: LazyLock<Mutex<HashMap<Key, &'static Slot>>> = LazyLock::new(Default::default);
 
 thread_local! {
     static INSIDE: Cell<bool> = const { Cell::new(false) };
 }
 
-fn slot(path: &Path) -> &'static Slot {
+fn slot(key: &Key) -> &'static Slot {
     let mut slots = SLOTS.lock().unwrap_or_else(PoisonError::into_inner);
-    // The key is the path as given: resolving a link first is what the privileged-code scans forbid.
-    slots.entry(path.to_path_buf()).or_insert_with(|| {
+    slots.entry(key.clone()).or_insert_with(|| {
         Box::leak(Box::new(Slot {
             generation: Mutex::new(0),
         }))
     })
 }
 
-/// The lock of one path, held. A leaf: nothing else is acquired while it is held, so a caller's `decide` that calls
+/// The lock of one [`Key`], held. A leaf: nothing else is acquired while it is held, so a caller's `decide` that calls
 /// back into a `VersionedFile` panics in a debug build instead of deadlocking.
 pub(super) struct Held {
     guard: MutexGuard<'static, u64>,
@@ -67,16 +79,16 @@ impl Drop for Held {
     }
 }
 
-/// Waits for a write in flight on `path`. A lock poisoned by a panicking `decide` is recovered: the counter is
+/// Waits for a write in flight on the file of `key`. A lock poisoned by a panicking `decide` is recovered: the counter is
 /// still valid.
-pub(super) fn lock(path: &Path) -> Held {
+pub(super) fn lock(key: &Key) -> Held {
     INSIDE.with(|inside| {
         debug_assert!(
             !inside.get(),
             "a state-file lock is a leaf: nothing under `decide` may observe or update a state file"
         );
     });
-    let guard = slot(path).generation.lock().unwrap_or_else(PoisonError::into_inner);
+    let guard = slot(key).generation.lock().unwrap_or_else(PoisonError::into_inner);
     INSIDE.with(|inside| inside.set(true));
     Held { guard }
 }
@@ -85,7 +97,10 @@ pub(super) fn lock(path: &Path) -> Held {
 #[cfg(test)]
 pub(super) fn is_locked(path: &Path) -> bool {
     use std::sync::TryLockError;
-    matches!(slot(path).generation.try_lock(), Err(TryLockError::WouldBlock))
+    matches!(
+        slot(&Key::Path(path.to_path_buf())).generation.try_lock(),
+        Err(TryLockError::WouldBlock)
+    )
 }
 
 #[cfg(test)]

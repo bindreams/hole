@@ -17,79 +17,40 @@
 
 #![allow(clippy::disallowed_methods)] // attended test: bare-name host tools
 
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use hole_test_observability::egress::{read_with_network_up, rerun_uncovered};
 
-use crate::device::{Device, MutDeviceConfig, TunName};
-use crate::gateway::{get_default_gateway_info, GatewayInfo};
+use crate::gateway::{get_default_gateway_info, upstream, upstream_route, GatewayInfo, NextHop, ServerRoute};
 use crate::helpers::{create_bypass_tcp, create_bypass_udp};
+use crate::routing::state::STATE_FILE_NAME;
 use crate::routing::{InstalledRoutes, RoutedFamilies, RoutesInstalled, Routing, SystemRouting};
 use crate::routing::{SystemServerBypass, SystemSplitRoutes};
 use crate::test_utils::{
-    held_covers, hide_scoped_defaults, http_exchange, quic_exchange, HTTP_TARGET, NETWORK_CONTROL, QUIC_TARGET,
+    held_covers, hide_scoped_defaults, http_exchange, lookup_route, open_test_tun, quic_exchange, OwnedRoute,
+    RouteLookup, TestTun, HTTP_TARGET, NETWORK_CONTROL, QUIC_TARGET,
 };
 use crate::{GLOBAL_NET_STATE, TUN};
 
-/// TEST-NET-1: the install's server, whose bypass route nothing uses.
+/// TEST-NET-1: an install's server whose bypass route nothing uses.
 const SERVER_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
 
-/// Both distinct from production's `TUN_SUBNET`/`TUN_SUBNET6`, so a developer's running Hole does not collide.
-const TEST_TUN_V4: &str = "10.255.235.1/24";
-const TEST_TUN_V6: &str = "fd3c:9e1a:52b4::1/64";
-
-/// Outside `hole-tun*`, so neither the adapter nor [`RemoveAdapter`]'s `<name>*` sweep meets a bridge's.
-const WINDOWS_TUN_NAME: &str = "routing-test-tun";
-
-// The test TUN ========================================================================================================
-
-/// Removes the Windows adapter on every exit path. A no-op on macOS, where the utun goes with its descriptor.
-struct RemoveAdapter;
-
-impl Drop for RemoveAdapter {
-    fn drop(&mut self) {
-        crate::test_utils::adapter_cleanup::remove_adapter(WINDOWS_TUN_NAME);
-    }
-}
-
-/// Fields drop in order: the device, then its adapter.
-struct TestTun {
-    device: Device,
-    _adapter: RemoveAdapter,
-}
-
-/// A TUN built as `Dispatcher::new` builds production's. Must run inside a tokio runtime: on Unix the device registers
-/// its descriptor with the reactor that is entered.
-fn open_test_tun() -> TestTun {
-    #[cfg(target_os = "windows")]
-    crate::device::wintun::ensure_loaded().expect("HARNESS: ensure_loaded (wintun.dll)");
-    let adapter = RemoveAdapter;
-    let device = Device::build(|c: &mut MutDeviceConfig| {
-        c.tun_name = if cfg!(target_os = "macos") {
-            TunName::KernelAssigned
-        } else {
-            WINDOWS_TUN_NAME.into()
-        };
-        c.mtu = 1400;
-        c.ipv4 = Some(TEST_TUN_V4.parse().expect("literal"));
-        c.ipv6 = Some(TEST_TUN_V6.parse().expect("literal"));
-    })
-    .expect("HARNESS: Device::build");
-    TestTun {
-        device,
-        _adapter: adapter,
-    }
-}
+// The install =========================================================================================================
 
 /// What `install` added. Dropping it deletes the splits, then the server bypass.
 type Routes = InstalledRoutes<SystemSplitRoutes, SystemServerBypass>;
 
-/// `SystemRouting::install` on `tun`, which must route both families: a missing IPv6 split would leave the IPv6
-/// lookup nothing to fail on.
-fn install(routing: &SystemRouting, tun: &TestTun, gateway: &GatewayInfo) -> Result<Routes, String> {
+/// `SystemRouting::install` on `tun` for `server`, which must route both families: a missing IPv6 split would leave the
+/// IPv6 lookup nothing to fail on.
+fn install(
+    routing: &SystemRouting,
+    tun: &TestTun,
+    server: IpAddr,
+    server_route: &ServerRoute,
+) -> Result<Routes, String> {
     let routes = routing
-        .install(tun.device.identity(), SERVER_IP, gateway)
-        .map_err(|failure| format!("HARNESS: install failed: {:?}", failure.error))?;
+        .install(tun.device.identity(), server, server_route)
+        .map_err(|failure| format!("install failed: {:?}", failure.error))?;
     let families = routes.splits.routed_families();
     if families != (RoutedFamilies { v4: true, v6: true }) {
         return Err(format!(
@@ -156,7 +117,7 @@ fn routing_global_net_state_a_bound_socket_reaches_off_box_while_the_splits_are_
                 .await
                 .map_err(|why| format!("HARNESS/CONTROL: before anything was installed, {why}"))?;
             let tun = open_test_tun();
-            let routes = install(&routing, &tun, &gateway)?;
+            let routes = install(&routing, &tun, SERVER_IP, &ServerRoute::NeedsBypass(gateway.clone()))?;
             let under_splits = bound_exchanges(gateway.interface_index).await;
             let still_hidden = hidden.assert_still_hidden(HTTP_TARGET.ip());
             drop(routes);
@@ -174,6 +135,143 @@ fn routing_global_net_state_a_bound_socket_reaches_off_box_while_the_splits_are_
     });
 }
 
+/// With the machine's default gateway as the server, the install succeeds. While it holds and after its teardown, the
+/// server is reached outside the TUN, and the internet still through that gateway.
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+fn routing_global_net_state_the_default_gateway_can_be_the_server() {
+    runtime().block_on(async {
+        let state_dir = tempfile::tempdir().expect("HARNESS: tempdir for the route record");
+        let held = || held_covers(state_dir.path());
+        let gateway = read_gateway(&held);
+        let hidden = hide_scoped_defaults(&gateway.interface_name);
+        let server = gateway
+            .gateway_ip()
+            .expect("HARNESS: the default route names a gateway");
+        let routing = SystemRouting::new(state_dir.path().to_path_buf(), None);
+        let reaches = async |when: &str| {
+            match lookup_route(server, None) {
+                RouteLookup::Interface(found) if found == gateway.interface_name => {}
+                other => {
+                    return Err(format!(
+                        "{when}, the route to the server is {other:?}, not interface {}",
+                        gateway.interface_name
+                    ))
+                }
+            }
+            bound_exchanges(gateway.interface_index)
+                .await
+                .map_err(|why| format!("{when}, {why}"))
+        };
+        rerun_uncovered("the gateway as the server", NETWORK_CONTROL, &held, async || {
+            reaches("HARNESS/CONTROL: before anything was installed").await?;
+            let server_route = routing
+                .default_gateway(server)
+                .map_err(|e| format!("the route to the server could not be read: {e}"))?;
+            if !matches!(server_route, ServerRoute::Stands(_)) {
+                return Err(format!(
+                    "the gateway is on the machine's own network, but its route is {server_route:?}"
+                ));
+            }
+            let tun = open_test_tun();
+            let routes = install(&routing, &tun, server, &server_route)?;
+            let while_installed = reaches("while the routes were installed").await;
+            let still_hidden = hidden.assert_still_hidden(HTTP_TARGET.ip());
+            drop(routes);
+            drop(tun);
+            still_hidden?;
+            while_installed?;
+            reaches("after the teardown").await
+        })
+        .await
+        .unwrap_or_else(|why| panic!("{why}"));
+    });
+}
+
+/// The machine's own default routes read the same with the splits in as without them, and `enters_tun` follows the
+/// server's own route: with it the server stays outside the TUN, without it the splits take the server in.
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+fn routing_global_net_state_upstream_is_the_same_with_the_splits_in() {
+    let runtime = runtime();
+    let _entered = runtime.enter();
+    let state_dir = tempfile::tempdir().expect("HARNESS: tempdir for the route record");
+    let gateway = read_gateway(&|| held_covers(state_dir.path()));
+    let routing = SystemRouting::new(state_dir.path().to_path_buf(), None);
+    let upstream = |when: &str| {
+        routing
+            .upstream()
+            .unwrap_or_else(|e| panic!("{when}: the default routes: {e:?}"))
+    };
+    // An IPv4-mapped address takes the IPv4 route.
+    let mapped_server: IpAddr = "::ffff:192.0.2.1".parse().expect("literal");
+    let server_enters_tun = |when: &str| {
+        let [enters, mapped_enters] = [SERVER_IP, mapped_server].map(|server| {
+            routing
+                .enters_tun(server)
+                .unwrap_or_else(|e| panic!("{when}: the route to {server}: {e:?}"))
+        });
+        assert_eq!(mapped_enters, enters, "{when}: the server's IPv4-mapped address");
+        enters
+    };
+
+    let before = upstream("before the install");
+    let ipv4 = before
+        .ipv4
+        .as_ref()
+        .expect("the gateway read found an IPv4 default route");
+    assert_eq!(
+        (ipv4.interface_index, Some(ipv4.next_hop)),
+        (gateway.interface_index, gateway.gateway_ip())
+    );
+    assert!(!server_enters_tun("before the install"));
+
+    let tun = open_test_tun();
+    let by_the_gateway = ServerRoute::NeedsBypass(gateway);
+    let mut routes = install(&routing, &tun, SERVER_IP, &by_the_gateway).unwrap_or_else(|why| panic!("{why}"));
+    assert_eq!(upstream("under the splits"), before);
+    #[cfg(target_os = "macos")]
+    crate::gateway::assert_the_choice_is_the_kernels(Some(tun.device.identity()));
+    assert!(
+        !server_enters_tun("under the splits"),
+        "the server's own route keeps it outside the TUN"
+    );
+
+    drop(routes.bypass.take().expect("the server's own route was installed"));
+    assert!(
+        server_enters_tun("without the server's own route"),
+        "with no route of its own the server falls into the splits"
+    );
+
+    drop(routes);
+    assert!(!server_enters_tun("after the teardown"));
+    assert_eq!(upstream("after the teardown"), before);
+}
+
+/// Another program's route that holds the unspecified address is the machine's default while it is there; on Hole's
+/// own TUN it is not. The test's TUN stands in for either. `0.0.0.0/8` and `::/16` hold no address anyone connects to.
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+fn routing_global_net_state_another_vpns_route_is_the_machines_default() {
+    let runtime = runtime();
+    let _entered = runtime.enter();
+    let tun = open_test_tun();
+    let vpn = tun.device.identity();
+    let read = |left_out| upstream(left_out).expect("the default routes");
+
+    let before = read(None);
+    assert!(before.ipv4.is_some(), "HARNESS: this test needs an IPv4 default route");
+    {
+        let _ipv4 = OwnedRoute::add("0.0.0.0/8", vpn.alias(), None);
+        let _ipv6 = OwnedRoute::add("::/16", vpn.alias(), None);
+        let beside_the_vpn = read(None);
+        for (family, hop) in [("IPv4", beside_the_vpn.ipv4), ("IPv6", beside_the_vpn.ipv6)] {
+            let hop = hop.unwrap_or_else(|| panic!("{family}: the VPN's route"));
+            assert_eq!(hop.interface_alias, vpn.alias(), "{family}");
+            assert!(hop.next_hop.is_unspecified(), "{family}: {hop:?}");
+        }
+        assert_eq!(read(Some(vpn)), before, "on Hole's own TUN");
+    }
+    assert_eq!(read(None), before, "once it is gone");
+}
+
 // macOS: the scoped lookup ============================================================================================
 
 /// The kernel's own scoped lookup, read with `route -n get -ifscope`, which is macOS's alone.
@@ -181,8 +279,8 @@ fn routing_global_net_state_a_bound_socket_reaches_off_box_while_the_splits_are_
 mod scoped_lookup {
     use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 
-    use super::{install, open_test_tun, read_gateway, runtime, SystemRouting};
-    use crate::gateway::GatewayInfo;
+    use super::{install, open_test_tun, read_gateway, runtime, SystemRouting, SERVER_IP};
+    use crate::gateway::{GatewayInfo, ServerRoute};
     use crate::helpers::create_bypass_udp;
     use crate::test_utils::{
         held_covers, hide_scoped_defaults, hold_unscoped_default_v6, lookup_route, QuicProbe, RouteLookup, QUIC_TARGET,
@@ -240,7 +338,8 @@ mod scoped_lookup {
             }
             let tun = open_test_tun();
             let routing = SystemRouting::new(state_dir.path().to_path_buf(), None);
-            let routes = install(&routing, &tun, &gateway).unwrap_or_else(|why| panic!("{why}"));
+            let by_the_gateway = ServerRoute::NeedsBypass(gateway.clone());
+            let routes = install(&routing, &tun, SERVER_IP, &by_the_gateway).unwrap_or_else(|why| panic!("{why}"));
             let under_splits = ipv6_scope_resolves(&gateway).await;
             let still_hidden = hidden.assert_still_hidden(IpAddr::V6(IPV6_TARGET));
             drop(routes);
@@ -252,5 +351,273 @@ mod scoped_lookup {
                 panic!("while the split routes were installed, {why}");
             }
         });
+    }
+}
+
+// A server given by IPv6 address ======================================================================================
+
+/// RFC 3849 documentation prefix: only a default route covers it.
+const IPV6_SERVER: IpAddr = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 7));
+
+/// No runner has an IPv6 default route, so the test makes one, through a link-local gateway nobody holds. Nothing is
+/// sent: what is read back is the kernel's own route.
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+fn routing_global_net_state_an_ipv6_server_is_reached_through_the_ipv6_gateway() {
+    const IPV6_GATEWAY: IpAddr = IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0x1506, 1));
+
+    let runtime = runtime();
+    let _entered = runtime.enter();
+    let state_dir = tempfile::tempdir().expect("HARNESS: tempdir for the route record");
+    let interface = read_gateway(&|| held_covers(state_dir.path())).interface_name;
+    let _default = OwnedRoute::add("::/0", &interface, Some(IPV6_GATEWAY));
+    let routing = SystemRouting::new(state_dir.path().to_path_buf(), None);
+    let route_now = || {
+        let route = upstream_route(IPV6_SERVER).expect("the server has a route outside the TUN");
+        (route.route().next_hop, route.route().interface_name.clone())
+    };
+    let through_the_gateway = (NextHop::Via(IPV6_GATEWAY), interface.clone());
+
+    let server_route = routing
+        .default_gateway(IPV6_SERVER)
+        .expect("the default route covers the server");
+    let ServerRoute::NeedsBypass(hop) = &server_route else {
+        panic!("only a default route covers the server: {server_route:?}");
+    };
+    assert_eq!(
+        (hop.next_hop, &hop.interface_name),
+        (NextHop::Via(IPV6_GATEWAY), &interface)
+    );
+    let tun = open_test_tun();
+    let mut routes = install(&routing, &tun, IPV6_SERVER, &server_route).unwrap_or_else(|why| panic!("{why}"));
+    assert_eq!(route_now(), through_the_gateway, "under the splits");
+    assert!(!routing.enters_tun(IPV6_SERVER).expect("the server's route"));
+    #[cfg(target_os = "windows")]
+    stores::assert_only_active(&["2001:db8::7/128", "0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"]);
+
+    drop(routes.bypass.take().expect("the server's own route was installed"));
+    assert!(
+        routing.enters_tun(IPV6_SERVER).expect("the server's route"),
+        "the teardown deleted the server's own route"
+    );
+    drop(routes);
+    assert_eq!(route_now(), through_the_gateway, "after the teardown");
+    assert!(
+        !state_dir.path().join(STATE_FILE_NAME).exists(),
+        "every delete was confirmed, so no record is left"
+    );
+    #[cfg(target_os = "windows")]
+    stores::assert_in_neither(&["2001:db8::7/128", "0.0.0.0/1", "128.0.0.0/1", "::/1", "8000::/1"]);
+}
+
+/// Windows keeps the routes in force (`ActiveStore`) apart from those it puts back at boot (`PersistentStore`).
+#[cfg(target_os = "windows")]
+mod stores {
+    use std::process::Command;
+
+    use super::{
+        held_covers, read_gateway, Routing, SystemRouting, GLOBAL_NET_STATE, IPV6_SERVER, STATE_FILE_NAME, TUN,
+    };
+    use crate::test_utils::{describe_output, ps_output};
+
+    const PREFIX: &str = "2001:db8::7/128";
+
+    /// The routes to `prefix` in `store`, one `<interface> <next hop>` per line. The filter runs in PowerShell, so a
+    /// failed read is an error, not an empty answer.
+    fn routes(store: &str, prefix: &str) -> String {
+        ps_output(&format!(
+            "$ErrorActionPreference = 'Stop'; Get-NetRoute -PolicyStore {store} | \
+             Where-Object DestinationPrefix -eq '{prefix}' | \
+             ForEach-Object {{ \"$($_.InterfaceAlias) $($_.NextHop)\" }}"
+        ))
+    }
+
+    pub(super) fn assert_only_active(prefixes: &[&str]) {
+        for prefix in prefixes {
+            assert_ne!(routes("ActiveStore", prefix), "", "{prefix} is in force");
+            assert_eq!(routes("PersistentStore", prefix), "", "{prefix} would outlive a reboot");
+        }
+    }
+
+    pub(super) fn assert_in_neither(prefixes: &[&str]) {
+        for prefix in prefixes {
+            for store in ["ActiveStore", "PersistentStore"] {
+                assert_eq!(routes(store, prefix), "", "{prefix} is left in the {store}");
+            }
+        }
+    }
+
+    /// Removes the older release's route when the test ends before Hole does.
+    struct OldRoute(String);
+
+    impl Drop for OldRoute {
+        fn drop(&mut self) {
+            let interface = &self.0;
+            let removed = Command::new("netsh")
+                .args(["interface", "ipv6", "delete", "route", PREFIX, interface])
+                .output();
+            println!("[OldRoute] {:?}", removed.as_ref().map(describe_output));
+        }
+    }
+
+    /// Hole up to 0.7.2 added the route by the interface, into both stores, and recorded a gateway all the same.
+    #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+    fn routing_global_net_state_an_older_releases_ipv6_bypass_is_deleted_from_both_stores() {
+        let state_dir = tempfile::tempdir().expect("HARNESS: tempdir for the route record");
+        let interface = read_gateway(&|| held_covers(state_dir.path())).interface_name;
+        assert_in_neither(&[PREFIX]);
+        let old = OldRoute(interface.clone());
+        let added = Command::new("netsh")
+            .args(["interface", "ipv6", "add", "route", PREFIX, &interface])
+            .output()
+            .expect("HARNESS: spawn netsh");
+        assert!(added.status.success(), "HARNESS: {}", describe_output(&added));
+        for store in ["ActiveStore", "PersistentStore"] {
+            assert_eq!(routes(store, PREFIX), format!("{interface} ::"), "HARNESS: {store}");
+        }
+        let record = serde_json::json!({
+            "version": 4,
+            "tun_name": "hole-tun",
+            "server_ip": IPV6_SERVER,
+            "interface_name": interface,
+            "original_gateway": "fe80::1",
+            "route_form": "via",
+            "installed": ["server-bypass"],
+            "stale": [],
+        });
+        std::fs::write(state_dir.path().join(STATE_FILE_NAME), record.to_string()).expect("HARNESS: the record");
+
+        // Reading the route to a server first clears the bypass a record names for it. The runner has no other route
+        // there, so the read itself may fail.
+        let route = SystemRouting::new(state_dir.path().to_path_buf(), None).default_gateway(IPV6_SERVER);
+        println!("the route to the server, once cleared: {route:?}");
+        assert_in_neither(&[PREFIX]);
+        let recorded = crate::routing::state::load(state_dir.path())
+            .into_actionable()
+            .expect("the record is readable")
+            .expect("clearing keeps the record");
+        assert_eq!(recorded.installed, [], "the delete was confirmed");
+        drop(old);
+    }
+}
+
+// macOS: a bypass by the interface ====================================================================================
+
+/// A host route by interface holds the Mac's own hardware address, and the server is then never reached. The bypass by
+/// interface must leave the address to be resolved, for a server no gateway leads to.
+#[cfg(target_os = "macos")]
+mod by_interface {
+    use std::process::Command;
+
+    use super::{
+        held_covers, install, open_test_tun, read_gateway, runtime, upstream_route, GatewayInfo, NextHop, Routing,
+        ServerRoute, SystemRouting, GLOBAL_NET_STATE, IPV6_SERVER, SERVER_IP, STATE_FILE_NAME, TUN,
+    };
+    use crate::test_utils::{describe_output, hold_unscoped_default_v6};
+
+    fn output_of(program: &str, args: &[&str]) -> String {
+        let out = Command::new(program)
+            .args(args)
+            .output()
+            .unwrap_or_else(|e| panic!("HARNESS: spawn {program}: {e}"));
+        println!("$ {program} {args:?}\n{}", describe_output(&out));
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+
+    /// The hardware address among `words`: `arp` prints `a:0:2b:1:2:3` where `ifconfig` prints `0a:00:2b:01:02:03`.
+    fn hardware_address(words: &str) -> Option<[u8; 6]> {
+        words.split_whitespace().find_map(|word| {
+            let bytes: Vec<u8> = word
+                .split(':')
+                .map(|byte| u8::from_str_radix(byte, 16))
+                .collect::<Result<_, _>>()
+                .ok()?;
+            bytes.try_into().ok()
+        })
+    }
+
+    #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+    fn routing_global_net_state_a_bypass_by_interface_resolves_the_servers_own_address() {
+        let runtime = runtime();
+        let _entered = runtime.enter();
+        let state_dir = tempfile::tempdir().expect("HARNESS: tempdir for the route record");
+        let gateway = read_gateway(&|| held_covers(state_dir.path()));
+        let interface = gateway.interface_name.as_str();
+        let routing = SystemRouting::new(state_dir.path().to_path_buf(), None);
+        let by_interface = ServerRoute::NeedsBypass(GatewayInfo {
+            next_hop: NextHop::OnLink,
+            ..gateway.clone()
+        });
+        let ifconfig = output_of("ifconfig", &[interface]);
+        let own = ifconfig
+            .lines()
+            .find(|line| line.trim_start().starts_with("ether "))
+            .and_then(hardware_address)
+            .expect("HARNESS: the upstream interface has a hardware address");
+
+        let tun = open_test_tun();
+        let mut routes = install(&routing, &tun, SERVER_IP, &by_interface).unwrap_or_else(|why| panic!("{why}"));
+        let ServerRoute::Stands(route) = upstream_route(SERVER_IP).expect("the server's route") else {
+            panic!("the bypass is narrower than the splits");
+        };
+        assert_eq!(route.interface_name, interface);
+        // Sending makes the kernel look the neighbour up; nobody holds a TEST-NET address, so no answer is awaited.
+        let sent = std::net::UdpSocket::bind("0.0.0.0:0").and_then(|socket| socket.send_to(b"x", (SERVER_IP, 9)));
+        println!("sent: {sent:?}");
+        output_of("route", &["-n", "get", "-host", &SERVER_IP.to_string()]);
+        let entry = output_of("arp", &["-n", &SERVER_IP.to_string()]);
+        assert!(
+            entry.contains(&format!(" on {interface}")),
+            "no neighbour entry: {entry}"
+        );
+        assert_ne!(
+            hardware_address(&entry),
+            Some(own),
+            "the server's address is this machine's own"
+        );
+
+        drop(routes.bypass.take().expect("the server's own route was installed"));
+        assert!(
+            routing.enters_tun(SERVER_IP).expect("the server's route"),
+            "the teardown deleted the server's own route and what it cloned"
+        );
+        drop(routes);
+        assert!(
+            !state_dir.path().join(STATE_FILE_NAME).exists(),
+            "every delete was confirmed"
+        );
+    }
+
+    /// The whole path for a default route that names no gateway, as another VPN's: the start is not refused, and the
+    /// server's own route keeps it outside the TUN.
+    #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+    fn routing_global_net_state_a_server_behind_a_default_route_without_a_gateway_stays_outside_the_tun() {
+        let runtime = runtime();
+        let _entered = runtime.enter();
+        let state_dir = tempfile::tempdir().expect("HARNESS: tempdir for the route record");
+        let interface = read_gateway(&|| held_covers(state_dir.path())).interface_name;
+        let _default = hold_unscoped_default_v6(&interface);
+        let routing = SystemRouting::new(state_dir.path().to_path_buf(), None);
+
+        let server_route = routing.default_gateway(IPV6_SERVER).expect("the start is not refused");
+        let ServerRoute::NeedsBypass(hop) = &server_route else {
+            panic!("only a default route covers the server: {server_route:?}");
+        };
+        assert_eq!((hop.next_hop, &hop.interface_name), (NextHop::OnLink, &interface));
+        let tun = open_test_tun();
+        let mut routes = install(&routing, &tun, IPV6_SERVER, &server_route).unwrap_or_else(|why| panic!("{why}"));
+        assert!(!routing.enters_tun(IPV6_SERVER).expect("the server's route"));
+        let route = upstream_route(IPV6_SERVER).expect("the server's route");
+        assert_eq!(route.route().interface_name, interface, "under the splits");
+
+        drop(routes.bypass.take().expect("the server's own route was installed"));
+        assert!(
+            routing.enters_tun(IPV6_SERVER).expect("the server's route"),
+            "the teardown deleted the server's own route"
+        );
+        drop(routes);
+        assert!(
+            !state_dir.path().join(STATE_FILE_NAME).exists(),
+            "every delete was confirmed"
+        );
     }
 }

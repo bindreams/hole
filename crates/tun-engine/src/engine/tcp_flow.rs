@@ -9,29 +9,96 @@
 //! Write side uses [`tokio_util::sync::PollSender`] to implement
 //! `AsyncWrite::poll_write` without requiring an async context.
 
+use std::future::{poll_fn, Future};
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
+use std::task::{ready, Context, Poll};
 use std::time::Duration;
 
 use bytes::BytesMut;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::sync::{mpsc, Semaphore};
+use tokio::sync::{mpsc, watch, Semaphore};
 use tokio::time::Instant;
 use tokio_util::sync::PollSender;
 
 /// Capacity, in messages, of each channel on the driver ↔ handler data path.
 const CHANNEL_CAPACITY: usize = 64;
 
+/// How a client's connection ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientEnd {
+    /// The client had finished sending: its FIN arrived. A client that closes cleanly also ends in a reset, when an
+    /// answer or a keep-alive reaches its system afterwards.
+    Finished,
+    /// The client had not finished sending: it reset the connection, fell silent, or opened a new one from the same
+    /// address.
+    Reset,
+}
+
+/// What a [`ClientSide`] leaves its flow as it ends.
+struct Farewell {
+    end: ClientEnd,
+    /// What the client sent and nobody had passed on yet.
+    rest: Vec<u8>,
+}
+
+/// The client's side of a [`TcpFlow`], held by whoever moves the client's bytes: the driver, or a test in its place.
+///
+/// Dropping it without [`end`](Self::end) counts as a [`ClientEnd::Reset`].
+pub struct ClientSide {
+    /// `None` once the client has finished sending.
+    to_router: Option<mpsc::Sender<Vec<u8>>>,
+    from_router: mpsc::Receiver<Vec<u8>>,
+    farewell: watch::Sender<Option<Farewell>>,
+}
+
+impl ClientSide {
+    /// Pass on bytes the client sent. Fails if the flow holds as much as it can, or is gone.
+    ///
+    /// Must not be called after [`finish_sending`](Self::finish_sending).
+    pub fn try_send(&self, bytes: Vec<u8>) -> Result<(), mpsc::error::TrySendError<Vec<u8>>> {
+        let to_router = self.to_router.as_ref().expect("the client has not finished sending");
+        to_router.try_send(bytes)
+    }
+
+    /// The client's FIN has arrived and every byte before it was passed on, which ends the flow's reads. The client may
+    /// still wait for the answer.
+    pub fn finish_sending(&mut self) {
+        self.to_router = None;
+    }
+
+    pub fn has_finished_sending(&self) -> bool {
+        self.to_router.is_none()
+    }
+
+    /// Take the Router's next bytes, if any wait. `Disconnected` once the Router has ended its side.
+    pub fn try_recv(&mut self) -> Result<Vec<u8>, mpsc::error::TryRecvError> {
+        self.from_router.try_recv()
+    }
+
+    /// The client's connection is gone. The flow reads `rest` after everything already passed on, then its end.
+    pub fn end(self, end: ClientEnd, rest: Vec<u8>) {
+        debug_assert!(
+            self.to_router.is_some() || (end == ClientEnd::Finished && rest.is_empty()),
+            "a client that has finished sending has nothing left to send, and its end is `Finished`"
+        );
+        // Before the channels close with `self`, so that whoever finds one closed finds the message.
+        self.farewell.send_replace(Some(Farewell { end, rest }));
+    }
+}
+
 /// Async read/write adapter backed by mpsc channels. The engine's driver
-/// holds the other ends of the channels and relays data between this flow
+/// holds the other side, a [`ClientSide`], and relays data between this flow
 /// and the smoltcp TCP socket. Consumers get a standard byte stream plus
 /// an opt-in `peek(n, timeout)` helper for protocol sniffing.
 pub struct TcpFlow {
     rx: mpsc::Receiver<Vec<u8>>,
     tx: PollSender<Vec<u8>>,
     read_buf: BytesMut,
+    farewell: watch::Receiver<Option<Farewell>>,
+    /// Whether the farewell's bytes have been read.
+    rest_taken: bool,
     /// Engine-owned semaphore limiting total concurrent peeks across all
     /// flows. Acquired for the duration of each `peek` call so a
     /// pathological caller can't tie up unbounded memory in buffered
@@ -40,23 +107,27 @@ pub struct TcpFlow {
 }
 
 impl TcpFlow {
-    /// Create a new flow and return the channel ends for the driver.
-    ///
-    /// Returns `(flow, driver_tx, driver_rx)` where:
-    /// - `driver_tx` sends data TO the Router (the Router reads it).
-    /// - `driver_rx` receives data FROM the Router (the Router wrote it).
-    pub fn new(sniffer_sem: Arc<Semaphore>) -> (Self, mpsc::Sender<Vec<u8>>, mpsc::Receiver<Vec<u8>>) {
-        let (to_handler_tx, to_handler_rx) = mpsc::channel(CHANNEL_CAPACITY);
-        let (from_handler_tx, from_handler_rx) = mpsc::channel(CHANNEL_CAPACITY);
+    /// Create a new flow and the client's side of it.
+    pub fn new(sniffer_sem: Arc<Semaphore>) -> (Self, ClientSide) {
+        let (to_router, rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let (tx, from_router) = mpsc::channel(CHANNEL_CAPACITY);
+        let (farewell_tx, farewell) = watch::channel(None);
 
-        let stream = Self {
-            rx: to_handler_rx,
-            tx: PollSender::new(from_handler_tx),
+        let flow = Self {
+            rx,
+            tx: PollSender::new(tx),
             read_buf: BytesMut::new(),
+            farewell,
+            rest_taken: false,
             sniffer_sem,
         };
+        let client = ClientSide {
+            to_router: Some(to_router),
+            from_router,
+            farewell: farewell_tx,
+        };
 
-        (stream, to_handler_tx, from_handler_rx)
+        (flow, client)
     }
 
     /// Peek at up to `n` bytes of the first payload, waiting up to
@@ -86,14 +157,58 @@ impl TcpFlow {
             if remaining.is_zero() {
                 break;
             }
-            match tokio::time::timeout(remaining, self.rx.recv()).await {
+            match tokio::time::timeout(remaining, poll_fn(|cx| self.poll_chunk(cx))).await {
                 Ok(Some(data)) => self.read_buf.extend_from_slice(&data),
-                Ok(None) => break, // upstream EOF — return what we have
+                Ok(None) => break, // the client's end — return what we have
                 Err(_) => break,   // timeout — return what we have
             }
         }
         let up_to = n.min(self.read_buf.len());
         Ok(&self.read_buf[..up_to])
+    }
+
+    /// How the client's connection ends, once it does. A client that has only finished sending is still there.
+    ///
+    /// Resolves at once: it waits neither for the flow to be read nor for its writes to be shut down. Does not borrow the
+    /// flow, so both can go on meanwhile.
+    pub fn client_end(&self) -> impl Future<Output = ClientEnd> + Send + 'static {
+        let mut farewell = self.farewell.clone();
+        async move {
+            match farewell.wait_for(Option::is_some).await {
+                Ok(farewell) => farewell.as_ref().expect("waited for `Some`").end,
+                Err(_) => ClientEnd::Reset,
+            }
+        }
+    }
+
+    /// Whether bytes from the client wait to be read. Once [`client_end`](Self::client_end) has resolved, none can
+    /// follow.
+    pub fn has_unread(&self) -> bool {
+        !self.read_buf.is_empty()
+            || !self.rx.is_empty()
+            || (!self.rest_taken && self.farewell.borrow().as_ref().is_some_and(|f| !f.rest.is_empty()))
+    }
+
+    /// The client's next bytes after those in `read_buf`, or `None` at their end.
+    fn poll_chunk(&mut self, cx: &mut Context<'_>) -> Poll<Option<Vec<u8>>> {
+        // A farewell is the end of the channel, even before the channel closes: everything in it was sent earlier.
+        let ended = self.farewell.borrow().is_some();
+        let chunk = if ended {
+            self.rx.try_recv().ok()
+        } else {
+            ready!(self.rx.poll_recv(cx))
+        };
+        Poll::Ready(chunk.or_else(|| self.take_rest()))
+    }
+
+    /// The farewell's bytes, once and if there are any. Only for when `rx` has ended.
+    fn take_rest(&mut self) -> Option<Vec<u8>> {
+        if self.rest_taken {
+            return None;
+        }
+        let rest = self.farewell.borrow().as_ref()?.rest.clone();
+        self.rest_taken = true;
+        (!rest.is_empty()).then_some(rest)
     }
 }
 
@@ -106,22 +221,14 @@ impl AsyncRead for TcpFlow {
             return Poll::Ready(Ok(()));
         }
 
-        // Try to receive new data from the driver.
-        match self.rx.poll_recv(cx) {
-            Poll::Ready(Some(data)) => {
-                let n = std::cmp::min(data.len(), buf.remaining());
-                buf.put_slice(&data[..n]);
-                if n < data.len() {
-                    self.read_buf.extend_from_slice(&data[n..]);
-                }
-                Poll::Ready(Ok(()))
+        if let Some(data) = ready!(self.poll_chunk(cx)) {
+            let n = std::cmp::min(data.len(), buf.remaining());
+            buf.put_slice(&data[..n]);
+            if n < data.len() {
+                self.read_buf.extend_from_slice(&data[n..]);
             }
-            Poll::Ready(None) => {
-                // Channel closed = EOF.
-                Poll::Ready(Ok(()))
-            }
-            Poll::Pending => Poll::Pending,
         }
+        Poll::Ready(Ok(()))
     }
 }
 

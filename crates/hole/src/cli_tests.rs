@@ -348,6 +348,10 @@ fn start_error_cli_disposition() {
         (1, Some(hole_common::protocol::NETWORK_BLOCKED_MESSAGE))
     );
     assert_eq!(
+        start_error_cli(&StartError::Exiting),
+        (1, Some("Hole is exiting.".to_string()))
+    );
+    assert_eq!(
         start_error_cli(&StartError::Failed { message: "x".into() }),
         (1, Some("bridge rejected start: x".to_string()))
     );
@@ -1078,6 +1082,23 @@ fn cli_proxy_start_arms_the_config_file_entry(#[fixture(temp_dir)] dir: &Path) {
     let _ = super::send_bridge_request_inner_at(request, &unarmed_socket_path("proxy-start"));
 
     assert_eq!(util::redact::redact_str("203.0.113.7"), token_for(ENTRY_ID));
+}
+
+#[skuld::test]
+fn a_settings_change_arms_the_addresses_it_brings() {
+    use hole_common::logging::redact_arm::token_for;
+    use hole_common::protocol::BridgeRequest;
+    use hole_common::settings::SettingsChange;
+
+    const ENTRY_ID: &str = "77777777-0000-4000-8000-000000000000";
+    let mut entry = hole_common::config::ServerEntry::default_placeholder();
+    entry.id = ENTRY_ID.to_string();
+    entry.server = "203.0.113.11".into();
+
+    let request = BridgeRequest::ChangeSettings(SettingsChange::AddServers(vec![entry]));
+    let _ = super::send_bridge_request_inner_at(request, &unarmed_socket_path("change-settings"));
+
+    assert_eq!(util::redact::redact_str("203.0.113.11"), token_for(ENTRY_ID));
 }
 
 #[skuld::test]

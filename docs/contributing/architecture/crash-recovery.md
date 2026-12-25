@@ -6,8 +6,9 @@ records in its {term}`state directory`, clears them on a clean shutdown, and rep
 
 ## When recovery runs
 
-All recovery runs after the IPC socket has bound, so a second bridge instance that fails the bind never touches the first
-one's state. The order, in {src}`crates/bridge/src/foreground.rs` and the two service entry points
+All recovery runs after the IPC socket has bound and with the bridge's liveness lock held
+({src}`crates/bridge/src/liveness.rs`). The lock, not the bind, is what keeps a second bridge from the first one's state:
+one started on the same state directory waits for it until the first has ended. The order, in {src}`crates/bridge/src/foreground.rs` and the two service entry points
 ({src}`crates/bridge/src/platform/windows.rs`, {src}`crates/bridge/src/platform/macos.rs`):
 
 1. **DNS recovery** (`dns::recovery::recover_dns_config`) runs first of the state recoveries. If recovery itself is

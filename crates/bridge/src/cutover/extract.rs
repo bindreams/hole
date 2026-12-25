@@ -10,59 +10,163 @@
 //! Same-volume staging is required so the subsequent rename is a directory-entry
 //! flip, not a cross-volume copy (Windows) / `EXDEV` (macOS).
 
-use std::io;
+use std::fs::File;
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
-/// Directory name of the private payload copy (see [`private_payload_dir`]).
+use crate::lifecycle::AdmissionError;
+
+/// Directory name of the private payload copy (see [`StagingFolders::payload`]).
 const PAYLOAD_NAME: &str = ".update-payload";
+
+/// Directory name of the extracted images (see [`StagingFolders::images`]).
+const IMAGES_NAME: &str = ".update-staging";
 
 /// File name of the private payload copy. The Windows uninstall deletes it by this name.
 const PAYLOAD_FILE: &str = "archive";
 
-/// Per-OS base for the bridge-private payload copy that closes the verify/extract
-/// TOCTOU. The IPC re-verifies and extracts ONLY this copy, never the caller-
-/// supplied path: a hole-group member can pass a genuinely-signed payload, then
-/// overwrite it before extract opens it. Copying first to a directory the
-/// attacker cannot write makes the verified bytes the extracted bytes.
+/// The two folders an update stages in. Their names are fixed: the marker lets one update stage at a time.
 ///
-/// Windows: the install dir (`current_exe` parent), the same root-trust anchor
-/// `extract` already relies on. The MSI's is in Program Files, writable only by
-/// admin/SYSTEM; an install made by 0.7.1 or earlier can be in another folder.
+/// The folder they are in is on the volume of the images the cutover swaps, and only the service writes to it.
+/// Windows: the install dir (`current_exe` parent). The MSI's is in Program Files, writable only by admin/SYSTEM; an
+/// install made by 0.7.1 or earlier can be in another folder. The state dir can be on another volume.
 /// macOS: the root-owned service `state_dir`.
-pub fn private_payload_dir(state_dir: &Path) -> io::Result<PathBuf> {
-    #[cfg(target_os = "windows")]
-    {
-        let _ = state_dir;
-        let install_dir = std::env::current_exe()?
-            .parent()
-            .ok_or_else(|| io::Error::other("current_exe has no parent dir"))?
-            .to_path_buf();
-        Ok(install_dir.join(PAYLOAD_NAME))
+#[derive(Debug, Clone)]
+pub struct StagingFolders {
+    payload: PathBuf,
+    images: PathBuf,
+}
+
+impl StagingFolders {
+    /// The folders of the bridge whose state dir is `state_dir`.
+    pub fn new(state_dir: &Path) -> io::Result<Self> {
+        #[cfg(target_os = "windows")]
+        {
+            let _ = state_dir;
+            let exe = std::env::current_exe()?;
+            let install_dir = exe
+                .parent()
+                .ok_or_else(|| io::Error::other("current_exe has no parent dir"))?;
+            Ok(Self::in_folder(install_dir))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Ok(Self::in_folder(state_dir))
+        }
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        Ok(state_dir.join(PAYLOAD_NAME))
+
+    pub(super) fn in_folder(folder: &Path) -> Self {
+        Self {
+            payload: folder.join(PAYLOAD_NAME),
+            images: folder.join(IMAGES_NAME),
+        }
+    }
+
+    /// The bridge-private copy of the payload, which closes the verify/extract TOCTOU. The IPC re-verifies and extracts
+    /// ONLY this copy, never the caller-supplied path: a hole-group member can pass a genuinely-signed payload, then
+    /// overwrite it before extract opens it. Copying first to a directory the attacker cannot write makes the verified
+    /// bytes the extracted bytes.
+    pub fn payload(&self) -> &Path {
+        &self.payload
+    }
+
+    /// The images extracted from that copy.
+    pub fn images(&self) -> &Path {
+        &self.images
+    }
+
+    /// Removes the copy of the payload. A failure is only logged: the next update clears the folder before it stages.
+    pub(crate) fn remove_payload(&self) {
+        remove_staged(&self.payload);
+    }
+
+    /// Removes the extracted images, as [`Self::remove_payload`] does the copy.
+    pub(crate) fn remove_images(&self) {
+        remove_staged(&self.images);
     }
 }
+
+/// Why no copy of the payload was made.
+#[derive(Debug, thiserror::Error)]
+pub enum StageError {
+    /// The file the caller names cannot be read, or is not a regular file.
+    #[error("the update's payload cannot be read")]
+    Source(#[source] io::Error),
+    /// The bridge could not write its own copy.
+    #[error("the update's payload cannot be copied")]
+    Copy(#[source] io::Error),
+    /// The bridge has been asked to stop.
+    #[error(transparent)]
+    Refused(#[from] AdmissionError),
+}
+
+/// How much of the payload is copied between two looks at whether the update goes on.
+const COPY_CHUNK: usize = 1 << 20;
 
 /// Copy the caller-supplied payload into `private_dir` (created owner-only on
 /// unix) and return the copy path. The copy is the only payload the bridge then
 /// verifies and extracts, so a post-copy mutation of the source is inert. A
 /// leftover copy from a crashed prior attempt is cleared first.
-pub fn stage_payload(payload_path: &Path, private_dir: &Path) -> io::Result<PathBuf> {
-    if private_dir.exists() {
-        std::fs::remove_dir_all(private_dir)?;
+///
+/// The source is refused unless it is a regular file. Its path is not judged:
+/// the payload's trust is its signature, checked on the copy.
+///
+/// `may_go_on` is asked before each chunk, because the caller chooses the file and so how long the copy takes.
+pub fn stage_payload(
+    payload_path: &Path,
+    private_dir: &Path,
+    may_go_on: impl Fn() -> Result<(), AdmissionError>,
+) -> Result<PathBuf, StageError> {
+    let mut payload = util::dir::open_regular(payload_path).map_err(StageError::Source)?;
+    let (path, mut copy) = create_copy(private_dir).map_err(StageError::Copy)?;
+    let mut chunk = vec![0; COPY_CHUNK];
+    loop {
+        may_go_on()?;
+        let read = match payload.read(&mut chunk) {
+            Ok(0) => return Ok(path),
+            Ok(read) => read,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(StageError::Source(e)),
+        };
+        copy.write_all(&chunk[..read]).map_err(StageError::Copy)?;
     }
-    std::fs::create_dir_all(private_dir)?;
+}
+
+/// An empty file for the payload's copy, alone in `private_dir`, and its path.
+fn create_copy(private_dir: &Path) -> io::Result<(PathBuf, File)> {
+    make_empty_folder(private_dir)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(private_dir, std::fs::Permissions::from_mode(0o700))?;
     }
 
-    let copy = private_dir.join(PAYLOAD_FILE);
-    std::fs::copy(payload_path, &copy)?;
-    Ok(copy)
+    let path = private_dir.join(PAYLOAD_FILE);
+    let copy = std::fs::File::create(&path)?;
+    Ok((path, copy))
+}
+
+/// A folder an update stages in, new and empty.
+fn make_empty_folder(dir: &Path) -> io::Result<()> {
+    clear_folder(dir)?;
+    std::fs::create_dir_all(dir)
+}
+
+/// Removes a folder an update stages in, if it is there.
+fn clear_folder(dir: &Path) -> io::Result<()> {
+    match std::fs::remove_dir_all(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+fn remove_staged(dir: &Path) {
+    if let Err(e) = clear_folder(dir) {
+        tracing::warn!(
+            error = &e as &dyn std::error::Error,
+            "failed to remove an update's staging folder"
+        );
+    }
 }
 
 /// Re-verify the payload offline before the irreversible steps: minisign over
@@ -84,39 +188,45 @@ pub fn reverify(
 /// Windows carries only the staging dir: the detached cutover child re-finds
 /// every bundled binary by name under it, so individual staged paths aren't
 /// threaded here.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct ExtractedImages {
     /// Directory on the destination volume holding the extracted binaries.
     pub staging_dir: PathBuf,
     /// The staged `Hole.app` bundle.
     #[cfg(target_os = "macos")]
     pub app: PathBuf,
-    /// The staged helper Mach-O inside the bundle.
+    /// The staged helper Mach-O, beside the installed one.
     #[cfg(target_os = "macos")]
-    pub helper: PathBuf,
+    pub helper: StagedHelper,
 }
 
-/// Extract the bare binaries onto the destination volume.
+/// Extract the bare binaries into `staging_dir` ([`StagingFolders::images`]), cleared first: what a crashed prior
+/// attempt left would poison the unpack. An error leaves what was unpacked so far, for the caller to remove.
 ///
-/// Windows: unzip the verified `.zip` payload into a staging dir on the same
-/// volume as the install dir (the cutover re-finds each bundled binary under
-/// it). macOS: untar-gz the verified payload's `Hole.app` onto the destination
-/// volume, then stage the helper.
-pub fn extract(payload_path: &Path, staging_parent: &Path) -> std::io::Result<ExtractedImages> {
+/// Windows: unzip the verified `.zip` payload (the cutover re-finds each bundled binary under
+/// it). macOS: untar-gz the verified payload's `Hole.app`, then stage the helper. A folder of the helper's that Hole
+/// cannot use is an [`UnsafeFolders`](crate::unsafe_folders::UnsafeFolders) error, with nothing written in it.
+pub fn extract(payload_path: &Path, staging_dir: &Path) -> std::io::Result<ExtractedImages> {
     #[cfg(target_os = "windows")]
     {
-        imp_windows::extract(payload_path, staging_parent)
+        imp_windows::unpack(payload_path, staging_dir)
     }
     #[cfg(target_os = "macos")]
     {
-        imp_macos::extract(payload_path, staging_parent)
+        imp_macos::extract_to(payload_path, staging_dir, HelperStage::system())
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        let _ = (payload_path, staging_parent);
+        let _ = (payload_path, staging_dir);
         Err(std::io::Error::other("update extraction unsupported on this platform"))
     }
 }
+
+#[cfg(target_os = "macos")]
+pub use imp_macos::{discard_staged_helper, HelperStage, StagedHelper};
+
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use imp_macos::extract_to;
 
 #[cfg(target_os = "windows")]
 pub use imp_windows::{find_staged, find_staged_exe};
@@ -124,17 +234,12 @@ pub use imp_windows::{find_staged, find_staged_exe};
 #[cfg(all(test, target_os = "windows"))]
 pub(crate) use imp_windows::find_file_inner;
 
-#[cfg(all(test, target_os = "windows"))]
-pub(crate) use imp_windows::extract_into;
-
 #[cfg(target_os = "windows")]
 mod imp_windows {
     use std::path::{Path, PathBuf};
 
     use super::ExtractedImages;
 
-    /// Subdirectory where the unzipped payload lands.
-    const STAGING_NAME: &str = ".update-staging";
     /// The binary used for the post-extract fail-closed presence check.
     pub const EXE_NAME: &str = "hole.exe";
 
@@ -151,36 +256,15 @@ mod imp_windows {
         find_staged(staging_dir, EXE_NAME)
     }
 
-    /// Unzip the payload into a staging dir on the SAME volume as the installed
-    /// binary (the swap is `std::fs::rename`, which fails cross-device).
-    /// `_staging_parent` (the service state dir) is ignored on Windows: it may be
-    /// on a different volume than the install dir, the only same-volume parent
-    /// that is safe when the install dir is under Program Files.
-    pub fn extract(payload_path: &Path, _staging_parent: &Path) -> std::io::Result<ExtractedImages> {
-        let install_dir = std::env::current_exe()?
-            .parent()
-            .ok_or_else(|| std::io::Error::other("current_exe has no parent dir"))?
-            .to_path_buf();
-        extract_into(&install_dir, payload_path)
-    }
-
-    /// Unpack the payload into `install_dir/.update-staging`. `install_dir` is a
-    /// parameter (not re-derived from `current_exe`) so the staging-cleanup +
-    /// fail-closed wiring is testable.
-    pub(crate) fn extract_into(install_dir: &Path, payload_path: &Path) -> std::io::Result<ExtractedImages> {
-        let staging_dir = install_dir.join(STAGING_NAME);
-        // A leftover staging dir from a crashed prior attempt would poison the
-        // unpack; start clean.
-        if staging_dir.exists() {
-            std::fs::remove_dir_all(&staging_dir)?;
-        }
-        std::fs::create_dir_all(&staging_dir)?;
-
-        payload_archive::unpack_zip(payload_path, &staging_dir)?;
-
+    /// Unzip the payload into `staging_dir`.
+    pub(super) fn unpack(payload_path: &Path, staging_dir: &Path) -> std::io::Result<ExtractedImages> {
+        super::make_empty_folder(staging_dir)?;
+        payload_archive::unpack_zip(payload_path, staging_dir)?;
         // Fail-closed: confirm hole.exe is present before the irreversible swap.
-        find_staged_exe(&staging_dir)?;
-        Ok(ExtractedImages { staging_dir })
+        find_staged_exe(staging_dir)?;
+        Ok(ExtractedImages {
+            staging_dir: staging_dir.to_owned(),
+        })
     }
 
     /// Find `name` anywhere under `root`. The payload zip is flat, so a top-level
@@ -225,7 +309,7 @@ mod imp_windows {
 #[cfg(target_os = "macos")]
 mod imp_macos {
     //! Unpack the verified `.tar.gz` payload in-process, select its single
-    //! `Hole.app`, and stage the helper Mach-O beside it.
+    //! `Hole.app`, and stage the helper Mach-O beside the installed helper.
     //!
     //! Same-volume assumption: `/Applications`, `/Library`, and `/var` (the
     //! staging parent) are firmlinks into the one shared APFS Data volume on a
@@ -234,37 +318,94 @@ mod imp_macos {
     //! assumed away: `swap_one`'s `same_volume` check fails closed (EXDEV) before
     //! any irreversible step.
 
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
-    use super::ExtractedImages;
+    use super::{make_empty_folder, ExtractedImages};
+    use crate::dir_ops::{read_vouched_file, remove_owned_file, OwnedFile};
+    use crate::platform::os::STAGED_HELPER_PATH;
 
-    /// Subdirectory on the destination volume where the bundle is staged.
-    const STAGING_NAME: &str = ".update-staging";
     /// Helper Mach-O inside the `.app` (what the privileged helper runs).
     const HELPER_IN_APP: &str = "Contents/MacOS/hole";
-    /// Staged-helper basename, a SIBLING of the staged `.app` (NOT inside it).
-    /// The app swap deletes the staged `.app` tree, so the helper must live
-    /// outside it or its staging path vanishes before the helper swap.
-    const STAGED_HELPER_NAME: &str = "com.hole.bridge.staged";
 
-    pub fn extract(payload_path: &Path, staging_parent: &Path) -> std::io::Result<ExtractedImages> {
-        let staging_dir = staging_parent.join(STAGING_NAME);
-        if staging_dir.exists() {
-            std::fs::remove_dir_all(&staging_dir)?;
+    /// Where an update stages the next helper, and whose it is.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct HelperStage {
+        pub path: PathBuf,
+        pub owner: (u32, u32),
+    }
+
+    impl HelperStage {
+        /// The service's: [`STAGED_HELPER_PATH`], root's.
+        pub fn system() -> HelperStage {
+            HelperStage {
+                path: PathBuf::from(STAGED_HELPER_PATH),
+                owner: (0, 0),
+            }
         }
-        std::fs::create_dir_all(&staging_dir)?;
+    }
 
-        payload_archive::unpack_targz(payload_path, &staging_dir)?;
-        let app = payload_archive::find_single_app(&staging_dir)?;
+    /// The helper an update staged. Dropped, it is removed, unless [`Self::swapped_in`] says the swap took it: a
+    /// cutover that fails, never starts or is cut short leaves no helper behind.
+    #[derive(Debug)]
+    pub struct StagedHelper {
+        /// `None` once the swap took it.
+        stage: Option<HelperStage>,
+    }
 
-        // Stage the helper as a sibling of the `.app` (the app swap deletes the
-        // staged `.app`, so a helper path inside it would vanish before its swap).
-        let helper = staging_dir.join(STAGED_HELPER_NAME);
-        std::fs::copy(app.join(HELPER_IN_APP), &helper)?;
+    impl StagedHelper {
+        /// Takes charge of the helper staged at `stage`.
+        pub fn new(stage: HelperStage) -> StagedHelper {
+            StagedHelper { stage: Some(stage) }
+        }
+
+        pub fn path(&self) -> &Path {
+            &self.stage.as_ref().expect("held until dropped or swapped in").path
+        }
+
+        /// The swap moved it onto the installed helper: nothing at its name is its to remove.
+        pub fn swapped_in(mut self) {
+            self.stage = None;
+        }
+    }
+
+    impl Drop for StagedHelper {
+        fn drop(&mut self) {
+            if let Some(stage) = &self.stage {
+                discard_staged_helper(stage);
+            }
+        }
+    }
+
+    /// Removes the helper staged at `stage` and what a write of it cut short left. A failure is logged and no more:
+    /// the next update's `extract` replaces what is left, and an uninstall removes it.
+    pub fn discard_staged_helper(stage: &HelperStage) {
+        if let Err(e) = remove_owned_file(&stage.path) {
+            tracing::warn!(
+                error = &e as &dyn std::error::Error,
+                "could not remove the helper an update staged"
+            );
+        }
+    }
+
+    /// [`super::extract`], staging the helper at `stage`.
+    pub(crate) fn extract_to(
+        payload_path: &Path,
+        staging_dir: &Path,
+        stage: HelperStage,
+    ) -> std::io::Result<ExtractedImages> {
+        make_empty_folder(staging_dir)?;
+        payload_archive::unpack_targz(payload_path, staging_dir)?;
+        let app = payload_archive::find_single_app(staging_dir)?;
+
+        // Outside the `.app`: its swap deletes the staged tree. Written as a fresh `owner`-owned 0755 file, so only the
+        // binary's bytes reach what root runs.
+        let binary = read_vouched_file(&app.join(HELPER_IN_APP))?;
+        let [helper] = OwnedFile::open([&stage.path], stage.owner)?;
+        helper.write(&binary, 0o755)?;
         Ok(ExtractedImages {
-            staging_dir,
+            staging_dir: staging_dir.to_owned(),
             app,
-            helper,
+            helper: StagedHelper::new(stage),
         })
     }
 }

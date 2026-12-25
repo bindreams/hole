@@ -364,11 +364,11 @@ read printed (`netstat -rn -f inet`, `netstat -rn -f inet6`, `ifconfig -a`, `scu
 and `route -n get 1.1.1.1` unscoped and in the default interface's scope), passing or failing. `hole` runs as root, as in the cases above, and `curl` runs as the user of the
 test. The connections are the same code the Windows lane runs ({src}`tests/installed/connect_journey.py`).
 
-The macOS server listens at the default interface's own address, so the product installs the host route that keeps its
-connection to the server out of the tunnel (`UGHS en0` through the gateway the default route had). A further check reads
-that route from the route table while the tunnel is up; the comparison after the stop sees it gone (the cloned row the
-system keeps for the address, flags `L` and `W`, is left out like the other cloned routes). The route carries nothing:
-the system delivers to an address of the machine locally, so the case does not see the route used.
+The macOS server listens at the default interface's own address. macOS keeps a route of its own for that address, so the
+product adds none, and a further check reads from the route table that none was added while the tunnel is up (the cloned
+row the system keeps for the address, flags `L` and `W`, is left out like the other cloned routes). A tunnel to a remote
+server needs a route that keeps the connection to it out of the tunnel, and a stop must remove it. This case covers
+neither; the privileged tests of `tun-engine` do.
 
 It is meant for CI: it needs passwordless `sudo`, refuses to run over an existing install, and expects `hole-dmg` to
 have built the app and `cargo build -p plugin-e2e --example ss_plugin_server` to have built the test's server. The

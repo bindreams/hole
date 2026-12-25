@@ -186,13 +186,15 @@ pub fn arm(token: &str, literals: impl IntoIterator<Item = String>) {
 /// following connect, and announces the join.
 pub const RECOVERED_TOKEN: &str = "<server:recovered>";
 
-/// Arm both textual forms a resolved address takes in a log — bare, and the
-/// bracketed `[…]` form a `host:port` join uses for IPv6.
+/// Arm the textual forms a resolved address takes in a log: bare, and the
+/// bracketed `[…]` form a `host:port` join uses for IPv6. An IPv4-mapped
+/// address is armed as the IPv4 address too.
 pub fn arm_ip(token: &str, ip: IpAddr) {
-    if !ip_is_armable(ip) {
-        return;
+    for ip in [ip, ip.to_canonical()] {
+        if ip_is_armable(ip) {
+            arm(token, [ip.to_string(), format!("[{ip}]")]);
+        }
     }
-    arm(token, [ip.to_string(), format!("[{ip}]")]);
 }
 
 /// Whether an address may be armed at all.

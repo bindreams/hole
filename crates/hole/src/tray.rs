@@ -93,14 +93,15 @@ pub(crate) fn bridge_error_toast(message: &str) -> String {
 pub(crate) const CONCURRENT_START_MESSAGE: &str = "Another start is already in progress.";
 
 /// Final toast for a typed start failure, shared by the live-Connect and elevated
-/// paths so they read identically. `NetworkBlocked` is host-free and self-contained
-/// (shown raw); every other genuine failure is wrapped by [`bridge_error_toast`].
+/// paths so they read identically. `NetworkBlocked` and `Exiting` are host-free and
+/// self-contained (shown raw); every other genuine failure is wrapped by [`bridge_error_toast`].
 /// Cancelled/AlreadyRunning are routed to outcomes by callers and don't reach here;
 /// if one does, log it and render a safe generic string rather than panic.
 pub(crate) fn start_error_toast(kind: &hole_common::protocol::StartError) -> String {
     use hole_common::protocol::StartError;
     match kind {
         StartError::NetworkBlocked => hole_common::protocol::NETWORK_BLOCKED_MESSAGE.to_string(),
+        StartError::Exiting => hole_common::protocol::EXITING_MESSAGE.to_string(),
         StartError::Failed { message } => bridge_error_toast(message),
         StartError::Cancelled | StartError::AlreadyRunning => {
             warn!(?kind, "start_error_toast reached with a non-failure variant");
@@ -173,6 +174,7 @@ pub(crate) fn outcome_for_start_response(
             StartError::Cancelled => StartDecision::Outcome(ToggleOutcome::Cancelled),
             StartError::AlreadyRunning => StartDecision::Outcome(ToggleOutcome::Running),
             StartError::NetworkBlocked | StartError::Failed { .. } => StartDecision::Fail(start_error_toast(e)),
+            StartError::Exiting => StartDecision::Fail(start_error_toast(e)),
         },
         // An unexpected variant on the Start path is a same-build contract breach —
         // warn and fail gracefully (no panic), never silently treat it as success.

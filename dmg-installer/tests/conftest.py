@@ -1,7 +1,6 @@
 """Shared fixtures for DMG installer tests."""
 
 import json
-import shutil
 import subprocess
 import warnings
 from collections.abc import Iterator
@@ -54,9 +53,8 @@ def embedded_plugin_names() -> set[str]:
 def installed_app(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
     """Mount the built DMG, copy Hole.app to a tmp dir, mark it quarantined.
 
-    The copy is what we test — copying out of the read-only mount mirrors
-    what Finder does on `cp -R` and what the OS does when the user drags
-    Hole.app into /Applications. Quarantine is applied so Gatekeeper's
+    The copy is what we test: it mirrors a drag into /Applications, extended
+    attributes included. Quarantine is applied so Gatekeeper's
     assessment runs in the same code path it would for a real download.
 
     Flags align with the bridge cutover's DMG attach in
@@ -88,7 +86,7 @@ def installed_app(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
             raise dmg_installer.DmgTestError(f"Hole.app not found in DMG (looked in {mount_dir})")
 
         dst_app = install_dir / "Hole.app"
-        shutil.copytree(src_app, dst_app, symlinks=True)
+        subprocess.run(["ditto", str(src_app), str(dst_app)], check=True)
 
         subprocess.run(
             ["xattr", "-w", "com.apple.quarantine", QUARANTINE_VALUE, str(dst_app)],

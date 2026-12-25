@@ -54,7 +54,6 @@ def build_dmg_at(root: Path, app: Path, dmg_path: Path, background_dir: Path | N
             "format": "UDZO",
             "files": [str(app)],
             "symlinks": {"Applications": "/Applications"},
-            "hide_extensions": [layout.APP_NAME],
             "icon_size": layout.ICON_SIZE,
             "icon_locations": {
                 layout.APP_NAME: layout.APP_POS,

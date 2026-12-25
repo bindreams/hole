@@ -899,6 +899,8 @@ fn handle_bridge(action: BridgeAction) -> i32 {
             let log_dir = hole_common::logging::resolve_log_dir(log_dir);
             let _guard = hole_bridge::logging::init(&log_dir, owner_ids);
             tracing::info!("hole bridge starting");
+            // Before anything opens a socket or starts a plugin.
+            hole_bridge::descriptor_limit::raise();
 
             // Reclaim ownership of an already-existing user data tree that an
             // earlier elevated run left root-owned. Best-effort; the walk is
@@ -979,7 +981,11 @@ fn handle_bridge(action: BridgeAction) -> i32 {
                 std::env::consts::ARCH,
             );
             if let Err(e) = crate::setup::install_bridge(repair_user_data_dir.as_deref()) {
-                cli_log!(error, "bridge install failed: {e}");
+                cli_log!(
+                    error,
+                    "bridge install failed: {}",
+                    crate::setup::install_failure_text(e.as_ref())
+                );
                 return 1;
             }
             0
@@ -1416,6 +1422,7 @@ pub(crate) fn start_error_cli(e: &hole_common::protocol::StartError) -> (i32, Op
     match e {
         StartError::Cancelled | StartError::AlreadyRunning => (0, None),
         StartError::NetworkBlocked => (1, Some(hole_common::protocol::NETWORK_BLOCKED_MESSAGE.to_string())),
+        StartError::Exiting => (1, Some(hole_common::protocol::EXITING_MESSAGE.to_string())),
         StartError::Failed { message } => (1, Some(format!("bridge rejected start: {message}"))),
     }
 }
@@ -1456,6 +1463,7 @@ fn send_bridge_request_at(
         Ok(BridgeResponse::Metrics { .. }) => 0,
         Ok(BridgeResponse::Diagnostics { .. }) => 0,
         Ok(BridgeResponse::TestServerResult { .. }) => 0,
+        Ok(BridgeResponse::Settings(_)) => 0,
         Ok(BridgeResponse::Error { message }) => {
             cli_log!(error, "bridge error: {message}");
             1
@@ -1491,18 +1499,20 @@ fn send_bridge_request_at(
 /// `impl Dump for BridgeRequest` in `crates/common/src/protocol.rs`, which
 /// groups the same variants as secret-free for the same reason).
 pub(crate) fn arm_request_redaction(request: &hole_common::protocol::BridgeRequest) {
-    use hole_common::logging::redact_arm::arm_server;
+    use hole_common::logging::redact_arm::{arm_server, arm_settings_change};
     use hole_common::protocol::BridgeRequest;
     match request {
         BridgeRequest::Start { config, .. } => arm_server(&config.server),
         BridgeRequest::Reload { config, .. } => arm_server(&config.server),
         BridgeRequest::TestServer { entry, .. } => arm_server(entry),
+        BridgeRequest::ChangeSettings(change) => arm_settings_change(change),
         BridgeRequest::Stop
         | BridgeRequest::Cancel { .. }
         | BridgeRequest::Status
         | BridgeRequest::Metrics
         | BridgeRequest::Diagnostics
         | BridgeRequest::SetLockdown { .. }
+        | BridgeRequest::GetSettings
         | BridgeRequest::Unblock
         | BridgeRequest::RefreshAccess
         | BridgeRequest::ApplyUpdate { .. } => {}
