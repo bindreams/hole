@@ -12,8 +12,8 @@
 //! wrapper that performs the runtime-flavor check before delegating to
 //! `tracing::subscriber::set_default`. Workspace-wide clippy
 //! `disallowed_methods` rules force all callers through this helper.
-//! `captured` (behind `test-utils`) builds on it for the common case of
-//! running a closure and reading what it logged.
+//! `captured` and `captured_at` (behind `test-utils`) build on it for the
+//! common case of running a closure and reading what it logged.
 //!
 //! **Limitation.** If the helper is invoked from a sync context that
 //! later enters a multi-thread `block_on`, the check cannot see the
@@ -65,8 +65,19 @@ where
 /// multi-thread tokio runtime.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn captured(body: impl FnOnce()) -> String {
+    captured_at(tracing::Level::INFO, body)
+}
+
+/// [`captured`] at `max_level` and above.
+///
+/// # Panics
+///
+/// As [`set_default_in_current_thread`].
+#[cfg(any(test, feature = "test-utils"))]
+pub fn captured_at(max_level: tracing::Level, body: impl FnOnce()) -> String {
     let writer = crate::test_utils::WaitableWriter::new();
     let subscriber = tracing_subscriber::fmt()
+        .with_max_level(max_level)
         .with_writer(writer.clone())
         .with_ansi(false)
         .finish();

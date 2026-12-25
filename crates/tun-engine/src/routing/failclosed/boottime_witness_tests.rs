@@ -9,8 +9,8 @@ use std::path::Path;
 
 use super::super::clearance_tests::pairs;
 use super::super::{
-    ArmingWitness, Clearance, CoverKind, CoverLock, KeyLifetime, KeyObservation, KeyOutcome, KeyRole, RoutingError,
-    SweepOutcome,
+    ArmingWitness, Clearance, CoverKind, CoverLock, KeyLifetime, KeyObservation, KeyOutcome, KeyRole, ReleaseError,
+    RoutingError, SweepOutcome,
 };
 use super::{next_record, WitnessUpdate};
 
@@ -71,7 +71,7 @@ fn sweep_under(lock: &CoverLock, observations: &[KeyObservation]) -> Clearance {
 fn sweep_with_lock(
     state_dir: &Path,
     body: impl FnOnce(&CoverLock, ArmingWitness) -> SweepOutcome,
-) -> Result<Clearance, RoutingError> {
+) -> Result<Clearance, ReleaseError> {
     let lock = CoverLock::acquire(state_dir);
     super::super::sweep_with_witness(&lock, |witness| body(&lock, witness))
 }
@@ -84,7 +84,7 @@ fn arm(state_dir: &Path) {
 /// A sweep that issued every delete, observed `observations`, and THEN found a
 /// failing code among them — the shape both Windows sweeps have, where no
 /// code is inspected until all of them are in.
-fn failing_sweep(state_dir: &Path, observations: &[KeyObservation]) -> RoutingError {
+fn failing_sweep(state_dir: &Path, observations: &[KeyObservation]) -> ReleaseError {
     sweep_with_lock(state_dir, |_, witness| {
         SweepOutcome::per_kind(
             Clearance::from_observations(observations, witness),
@@ -254,7 +254,10 @@ fn a_failed_sweep_that_already_removed_the_sibling_still_records_what_it_saw() {
             obs("lockdown app-id filter", KeyLifetime::Persistent, KeyOutcome::Failed),
         ],
     );
-    assert!(format!("{err}").contains("refused"), "the failure still travels: {err}");
+    assert!(
+        err.cause.to_string().contains("refused"),
+        "the failure still travels: {err:?}"
+    );
     assert_eq!(
         super::load(state.path()),
         ArmingWitness::Armed,
@@ -280,7 +283,7 @@ fn a_sweep_that_never_reached_the_firewall_writes_nothing_down() {
     // with no record must not gain one, and a host with one must not lose it.
     let fresh = dir();
     let err = failing_sweep(fresh.path(), &[]);
-    assert!(format!("{err}").contains("refused"), "{err}");
+    assert!(err.cause.to_string().contains("refused"), "{err:?}");
     assert_eq!(
         super::load(fresh.path()),
         ArmingWitness::Unset,

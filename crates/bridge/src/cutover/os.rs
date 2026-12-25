@@ -48,7 +48,7 @@ pub trait CutoverOs {
     /// Trigger the bridge to stop after the swap. On Windows the detached child
     /// runs `ControlService(STOP)` + `NotifyServiceStatusChange(STOPPED)` and
     /// waits for a real STOPPED. On macOS this `launchctl kill SIGTERM`s its own
-    /// process — a graceful shutdown that rides `pm.stop()` so the
+    /// process — a graceful shutdown that rides `pm.stop_with()` so the
     /// marker-conditional disarm fires; it does not wait (a self-wait is
     /// unreachable) and `KeepAlive` respawns the new binary.
     fn stop_service_wait_stopped(&mut self) -> std::io::Result<()>;
@@ -98,7 +98,7 @@ impl CutoverOutcome {
 ///   would fail): the update did install, so that is `LeftDisabled`, not an
 ///   error.
 /// - macOS: swap both images FIRST, then trigger the bridge's own graceful
-///   shutdown (SIGTERM rides `pm.stop()`, so the marker-conditional disarm
+///   shutdown (SIGTERM rides `pm.stop_with()`, so the marker-conditional disarm
 ///   fires). It returns there: the inline actor SIGTERMs its own process, so a
 ///   self-wait + explicit start would be unreachable. launchd's `KeepAlive=true`
 ///   respawns the now-swapped binary (swap precedes shutdown), and the standing

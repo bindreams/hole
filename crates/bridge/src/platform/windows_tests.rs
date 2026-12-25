@@ -304,11 +304,8 @@ fn sweep_recheck_admits_an_indeterminate_marker_path() {
 #[skuld::test]
 fn shutdown_reason_treats_an_indeterminate_marker_as_a_process_exit_not_a_user_stop() {
     // Reporting CutoverRestart here would misattribute the shutdown to an
-    // update cutover that never happened; reporting UserStopped would wrongly
-    // move the target to `Off` on a plain machine shutdown. `ProcessExiting`
-    // leaves the target unchanged either way, so an indeterminate marker
-    // reads the same as an absent one: a clean exit, not a disarm-or-drop
-    // decision either kind of stop would make.
+    // update cutover that never happened: an indeterminate marker
+    // reads the same as an absent one: a clean exit.
     use crate::target::SessionEvent;
     let base = tempfile::tempdir().unwrap();
     let dir = unprobeable_log_dir(base.path());

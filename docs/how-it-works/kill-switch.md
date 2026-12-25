@@ -17,11 +17,14 @@ While the block is in force, an outgoing connection is allowed only if it is one
 - traffic to the machine itself (loopback);
 - traffic through Hole's own {term}`TUN` device, so [everything the tunnel carries](tun.md) flows normally;
 - traffic to your {term}`Shadowsocks` server's address, from any program, since Hole's own connection to it has to leave
-  outside the tunnel (on Windows any protocol, on macOS TCP only);
+  outside the tunnel;
 - on Windows, anything run from the files of Hole's own programs, the bridge and the plugin, which are identified by
   their file. The bridge, the app and the `hole` command line are one file, so the app's own connections pass too.
-  That includes the connections the bridge opens for a **Bypass** rule, so on Windows Bypass traffic still leaves. macOS
-  cannot tell programs apart, so there a Bypass rule's traffic is blocked like the rest.
+- on macOS, TCP and UDP from the bridge and the plugin, which are identified by the user and the group they run as. The
+  app itself runs as you, so its own connections are blocked.
+
+The connections the bridge opens for a **Bypass** rule are its own, so Bypass traffic still leaves. The one exception is
+a ping on macOS, whose firewall does not know which program sent it.
 
 Everything else is blocked, and that includes devices on your local network, such as a printer or a file server. The
 block stops connections leaving the machine and does nothing about incoming ones.
@@ -32,7 +35,7 @@ Ticking **Lockdown** records a preference, which the bridge keeps across disconn
 installed until Hole next connects. During a connect, it goes up right after the routes, before DNS is pointed at the
 tunnel. If you tick Lockdown while connected, nothing is blocked yet: the block arrives at the next connect.
 
-A connect in SOCKS-only mode has no tunnel, so it installs no block and does not refresh one that is already in force.
+A connect in SOCKS-only mode has no tunnel, so it installs no block, and one that is already in force stays.
 
 After that, what happens to the block depends on whether you or Hole decided to disconnect. The **Rule** column names
 the row of the contributor reference's [transition table](../contributing/architecture/kill-switch.md#transitions) that
@@ -46,7 +49,7 @@ states the case exactly.
 | A connect fails before it installs the block                         | A block already in force stays                                                                                            | T3          |
 | A connect fails while it installs the block                          | Windows: a block already in force stays. macOS: lifted                                                                    | T4          |
 | A connect fails after the block went up                              | Lifted. On Windows, if the check that the boot-time part is in place fails, the block stays                               | T5, T6      |
-| You click **Disconnect**, or choose **Exit**                         | Lifted, when a connection is running; with none running, for instance after a failed connect, it stays                    | T7, T8      |
+| You click **Disconnect**                                             | Lifted, whether or not a connection is running. If it cannot be lifted, Hole says so                                      | T7, T8      |
 | The Shadowsocks client or the plugin stops on its own                | Lifted when the app next asks for the status, because Hole gives up and disconnects then                                  | T9          |
 | The machine shuts down or restarts while Hole is connected           | Windows: meant to stay in force, but nothing that spans a reboot has been measured. macOS: gone until Hole connects again | T17         |
 | You choose **Unblock Network** in the tray                           | Lifted, and Lockdown is switched off. A connection that is running is not ended                                           | T12         |
@@ -59,19 +62,19 @@ tunnel Hole has abandoned. Hole notices a Shadowsocks client or plugin that stop
 for its status. With no app running, for instance after a boot-time connect with the tray gone, the block stays until one
 does.
 
-Four rows read against what a kill switch is for: a failed connect lifts the block, Disconnect with no connection
-running leaves it, **Unblock Network** does not disconnect although its label says it does, and a start with **Do not
-connect** lifts it. Hole does all four today. Open issues track the last three:
-[#1295](https://github.com/bindreams/hole/issues/1295), [#1282](https://github.com/bindreams/hole/issues/1282) and
+Three rows read against what a kill switch is for: a failed connect lifts the block, **Unblock Network** does not
+disconnect although its label says it does, and a start with **Do not connect** lifts it. Hole does all three today. Open
+issues track the last two: [#1282](https://github.com/bindreams/hole/issues/1282) and
 [#1294](https://github.com/bindreams/hole/issues/1294).
 
-On macOS, a connection that restarts under the block has to look the server up again, and the block there lets through
-only TCP to the server's address. When the server is given by name the lookup can fail, the restart then fails, and the
-block stays until you choose **Unblock Network**.
+A connection that starts under the block looks the server's name up through the resolver you picked, which the block
+lets through. With **Allow insecure bootstrap** on, a failed lookup falls back to the computer's ordinary DNS. While the
+kill switch is blocking, this fallback does not work: the computer's own DNS is blocked like everything else. Choose
+another resolver, or Disconnect and connect again.
 
 ``````{important}
-If you are left with a block, choose **Unblock Network** in the tray. When the app cannot reach the bridge, stop the
-bridge service and run [`hole bridge unlock`](../reference/cli.md#hole-bridge-unlock) as an administrator:
+If you are left with a block, choose **Disconnect** in the tray or the dashboard. When the app cannot reach the bridge,
+stop the bridge service and run [`hole bridge unlock`](../reference/cli.md#hole-bridge-unlock) as an administrator:
 
 `````{tab-set}
 ---
@@ -92,6 +95,8 @@ hole bridge unlock
 sudo launchctl bootout system/com.hole.bridge
 sudo /Applications/Hole.app/Contents/MacOS/hole bridge unlock
 ```
+
+If `unlock` answers that a bridge is running, wait a moment and run it again.
 ````
 `````
 
@@ -101,7 +106,7 @@ sudo /Applications/Hole.app/Contents/MacOS/hole bridge unlock
 ## What the block does not do
 
 A connection that the list permits is not inspected: the server connection
-leaves outside the tunnel by design, and on Windows the programs of Hole itself are trusted to behave. It also protects
+leaves outside the tunnel by design, and the programs of Hole itself are trusted to behave. It also protects
 only the computer it runs on, and only outgoing traffic.
 
 The [contributor reference](../contributing/architecture/kill-switch.md) has the platform differences, how the block

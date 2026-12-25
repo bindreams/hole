@@ -54,6 +54,82 @@ pub(crate) fn classify_key_material(e: ServerConfigError) -> KeyMaterialFault {
     }
 }
 
+/// A plugin option that names an end of the handoff. Hole passes both ends to the plugin in `SS_*`, and ex-ray lets
+/// an option of the same name win over them, so the plugin would dial or listen somewhere Hole does not route, guard
+/// or permit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HandoffKey {
+    RemoteAddr,
+    RemotePort,
+    LocalAddr,
+    LocalPort,
+}
+
+impl HandoffKey {
+    pub const ALL: [Self; 4] = [Self::RemoteAddr, Self::RemotePort, Self::LocalAddr, Self::LocalPort];
+
+    /// The option's name as the plugin reads it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::RemoteAddr => "remoteAddr",
+            Self::RemotePort => "remotePort",
+            Self::LocalAddr => "localAddr",
+            Self::LocalPort => "localPort",
+        }
+    }
+
+    /// What the option takes the place of.
+    fn overrides(self) -> &'static str {
+        match self {
+            Self::RemoteAddr => "the server's address",
+            Self::RemotePort => "the server's port",
+            Self::LocalAddr => "the local address Hole chooses",
+            Self::LocalPort => "the local port Hole chooses",
+        }
+    }
+
+    /// The field of the server's config that takes a wanted value. None for the local end, which only Hole chooses.
+    fn server_field(self) -> Option<&'static str> {
+        match self {
+            Self::RemoteAddr => Some("address"),
+            Self::RemotePort => Some("port"),
+            Self::LocalAddr => None,
+            Self::LocalPort => None,
+        }
+    }
+}
+
+/// The message of [`ProxyError::PluginOptionSetsHandoff`].
+fn handoff_refusal(keys: &[HandoffKey]) -> String {
+    let names: Vec<String> = keys.iter().map(|key| format!("\"{}\"", key.name())).collect();
+    let overridden: Vec<String> = keys.iter().map(|key| key.overrides().to_string()).collect();
+    let (verb, them) = match keys {
+        [_] => ("overrides", "it"),
+        _ => ("override", "them"),
+    };
+    let conditions: String = keys
+        .iter()
+        .filter_map(|key| key.server_field().map(|field| (key.name(), field)))
+        .map(|(name, field)| {
+            format!(" If the {field} in \"{name}\" is the one you want, put it in the server's {field} field.")
+        })
+        .collect();
+    format!(
+        "This server's plugin options contain {}, which {verb} {}. In the config file you imported, remove {them}.\
+         {conditions} Then remove the server from the list and import the file again.",
+        listed(&names),
+        listed(&overridden),
+    )
+}
+
+/// `items` as a sentence lists them: "a", "a and b", "a, b and c".
+fn listed(items: &[String]) -> String {
+    match items.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => items.concat(),
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum ProxyError {
     #[error("invalid cipher method: {0}")]
@@ -105,8 +181,18 @@ pub enum ProxyError {
     /// `Display` by construction — the wrapped `MalformedOptions` names the
     /// fault class and a segment index, never the segment, which can carry a
     /// per-connection secret.
-    #[error("malformed plugin options: {0}")]
-    MalformedPluginOptions(String),
+    #[error("malformed plugin options: {plugin}: {source}")]
+    MalformedPluginOptions {
+        plugin: &'static str,
+        #[source]
+        source: garter::MalformedOptions,
+    },
+    /// Plugin options set ends of the handoff: each such key once, in [`HandoffKey::ALL`] order. Refused by presence,
+    /// whatever the value. The message never holds the value. The server has to leave the list before the import, which
+    /// skips an entry that matches a listed one by address, port, method and password, whatever its plugin options. The
+    /// file comes first: removing the server cannot be undone, and they may no longer have the file.
+    #[error("{}", handoff_refusal(.0))]
+    PluginOptionSetsHandoff(Vec<HandoffKey>),
     /// A plugin reported a typed bind conflict (`StartError::BindConflict`
     /// via sitrep) at its local listener. This is the retryable
     /// class: `proxy_err_to_io_err` synthesizes an `AddrInUse`-kind
@@ -242,7 +328,8 @@ impl From<&ProxyError> for hole_common::protocol::StartError {
             | ProxyError::WintunLoad { .. }
             | ProxyError::Plugin(_)
             | ProxyError::PluginResolve(_)
-            | ProxyError::MalformedPluginOptions(_)
+            | ProxyError::MalformedPluginOptions { .. }
+            | ProxyError::PluginOptionSetsHandoff(_)
             | ProxyError::BindRace { .. }
             | ProxyError::TunnelRequiresSocks5
             | ProxyError::NoListenersEnabled
@@ -273,6 +360,7 @@ impl From<tun_engine::RoutingError> for ProxyError {
             tun_engine::RoutingError::RouteSetup(s) => ProxyError::RouteSetup(s),
             // The path is in the bridge log (tun-engine logged it); the toast names the file only.
             tun_engine::RoutingError::StateUnreadable { .. } => ProxyError::RouteSetup(e.redacted()),
+            tun_engine::RoutingError::RulesChanged => ProxyError::RouteSetup(e.redacted()),
         }
     }
 }

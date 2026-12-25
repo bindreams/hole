@@ -12,13 +12,30 @@ use std::path::{Component, Path};
 use super::trail::{Owner, Trail};
 use super::{EntryKind, OpenFile, Refusal};
 
+#[cfg(target_os = "macos")]
+pub mod access_list;
+/// Only macOS has the access lists that `chmod +a` writes.
+#[cfg(not(target_os = "macos"))]
+pub mod access_list {
+    use std::fs::File;
+    use std::io;
+
+    pub fn lets_others_change(_file: &File, _trusted: &[libc::uid_t]) -> io::Result<bool> {
+        Ok(false)
+    }
+
+    pub(in crate::dir) fn clear(_file: &File) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Who is opening: this process's effective uid.
 pub type Caller = u32;
 
 /// The running process as a [`Caller`].
-pub(super) fn caller() -> Caller {
+pub(super) fn caller() -> io::Result<Caller> {
     // SAFETY: geteuid takes no arguments and cannot fail.
-    unsafe { libc::geteuid() }
+    Ok(unsafe { libc::geteuid() })
 }
 
 /// Root is the system; every other uid is a user.
@@ -27,6 +44,20 @@ fn owner_of_uid(uid: u32) -> Owner<u32> {
         0 => Owner::Privileged,
         uid => Owner::User(uid),
     }
+}
+
+/// [`super::open_regular`].
+pub(super) fn open_regular(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(Refusal::NotRegular.into_io_error());
+    }
+    Ok(file)
 }
 
 /// `(device, inode)`.
@@ -201,14 +232,10 @@ struct Walk {
     trail: Trail<u32>,
 }
 
-/// Hands the folder `name` in `dir`, which the walk just made as the process of uid `maker`, to `uid` (the group is
-/// left as it is). The name is opened once, and it is that handle that is judged and handed over: the user who owns
-/// `dir` can swap the name between the `mkdirat` and here, and a swapped-in directory is theirs, a hard link is not a
-/// directory, and a link is never followed. Only a directory `maker` owns is the one the walk made.
-fn give_made_folder(dir: RawFd, name: &CString, maker: u32, uid: u32) -> io::Result<()> {
-    if uid == maker {
-        return Ok(());
-    }
+/// Opens the folder `name` in `dir`, which the process of uid `maker` just made. A user who can write in `dir` can swap
+/// the name between the `mkdirat` and here, and a swapped-in directory is theirs, a hard link is not a directory, and a
+/// link is never followed. Only a directory `maker` owns is taken for the one it made.
+fn open_made_folder(dir: RawFd, name: &CString, maker: u32) -> io::Result<OwnedFd> {
     let made = match open_fd(
         dir,
         name,
@@ -228,6 +255,16 @@ fn give_made_folder(dir: RawFd, name: &CString, maker: u32, uid: u32) -> io::Res
     if found != maker {
         return Err(Refusal::ForeignOwner { uid: found }.into_io_error());
     }
+    Ok(made)
+}
+
+/// Hands the folder `name` in `dir`, which the walk just made as the process of uid `maker`, to `uid` (the group is
+/// left as it is). The handle that [`open_made_folder`] judged is the one handed over.
+fn give_made_folder(dir: RawFd, name: &CString, maker: u32, uid: u32) -> io::Result<()> {
+    if uid == maker {
+        return Ok(());
+    }
+    let made = open_made_folder(dir, name, maker)?;
     // SAFETY: the descriptor is open for the call; a group of `-1` leaves the group alone.
     check(unsafe { libc::fchown(made.as_raw_fd(), uid, libc::gid_t::MAX) }).map(|_| ())
 }
@@ -253,7 +290,7 @@ fn descend(cur: &Standing, name: &OsStr, create: bool, walk: &mut Walk) -> io::R
                         // The folder is the maker's on disk. Below a user's link it must be the user's, or the next
                         // walk through the link refuses what this one made.
                         if let Some(&uid) = walk.trail.led_by() {
-                            give_made_folder(cur.fd.as_raw_fd(), &cname, caller(), uid)?;
+                            give_made_folder(cur.fd.as_raw_fd(), &cname, caller()?, uid)?;
                         }
                     }
                     Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
@@ -322,6 +359,33 @@ pub(super) fn open_dir(path: &Path, create: bool, owner: Option<(u32, u32)>, cal
 
 // Operations relative to a directory ----------------------------------------------------------------------------------
 
+/// `mkdirat`, then [`open_new_folder`].
+#[allow(clippy::unnecessary_cast)] // `mode_t` is `u16` on macOS, `u32` on Linux
+pub(super) fn create_dir(dir: &File, name: &OsStr, mode: u32) -> io::Result<File> {
+    let cname = cstr(name)?;
+    let maker = caller()?;
+    // SAFETY: `cname` is a valid NUL-terminated string and `dir` an open directory.
+    check(unsafe { libc::mkdirat(dir.as_raw_fd(), cname.as_ptr(), mode as libc::mode_t) })?;
+    open_new_folder(dir.as_raw_fd(), &cname, maker).map(File::from)
+}
+
+/// [`open_made_folder`] for a caller that wants a new folder or none: [`taken_if_replaced`] on its error.
+fn open_new_folder(dir: RawFd, name: &CString, maker: u32) -> io::Result<OwnedFd> {
+    open_made_folder(dir, name, maker).map_err(taken_if_replaced)
+}
+
+/// `AlreadyExists` for an error that says the name no longer holds the folder just made there. Any other says nothing
+/// about the name and stays: the folder may be the one made.
+fn taken_if_replaced(err: io::Error) -> io::Error {
+    let replaced = Refusal::from_error(&err).is_some()
+        || matches!(err.raw_os_error(), Some(libc::ENOENT | libc::ENOTDIR | libc::ELOOP));
+    if replaced {
+        io::Error::new(io::ErrorKind::AlreadyExists, err)
+    } else {
+        err
+    }
+}
+
 /// What [`open_file`] asks of the system for one [`OpenFile`].
 struct Opening {
     flags: libc::c_int,
@@ -379,10 +443,10 @@ pub(super) fn open_file(dir: &File, name: &OsStr, how: OpenFile) -> io::Result<F
     }
 }
 
-/// Whether the folder's owner can vouch for `file`, a file read from `dir`: see [`super::trail::may_read`].
-pub(super) fn is_vouched_for(dir: &File, file: &File) -> io::Result<bool> {
+/// Refuses `file`, a file `reader` reads from `dir`, where [`super::trail::may_read`] does.
+pub(super) fn vouch_for(dir: &File, file: &File, reader: &Caller) -> io::Result<()> {
     let meta = file.metadata()?;
-    super::trail::may_read(&owner_of_uid(meta.uid()), meta.nlink(), || {
+    super::trail::may_read(&owner_of_uid(meta.uid()), meta.nlink(), &owner_of_uid(*reader), || {
         Ok(owner_of_uid(fstat(dir.as_raw_fd())?.uid))
     })
 }
@@ -427,9 +491,10 @@ pub(super) fn create_temp(dir: &File, name: &OsStr) -> io::Result<File> {
     open_file(dir, name, OpenFile::CreateNew { mode: 0o600 })
 }
 
-pub(super) fn id_of(dir: &File, name: &OsStr) -> io::Result<Option<FileId>> {
+/// The file at `name` and how many names it has, or `None` if there is nothing.
+pub(super) fn id_and_links_of(dir: &File, name: &OsStr) -> io::Result<Option<(FileId, u64)>> {
     match fstatat_nofollow(dir.as_raw_fd(), &cstr(name)?) {
-        Ok(meta) => Ok(Some((meta.dev, meta.ino))),
+        Ok(meta) => Ok(Some(((meta.dev, meta.ino), meta.links))),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err),
     }
@@ -446,7 +511,7 @@ pub(super) fn ids_of(dir: &File, name: &OsStr) -> io::Result<Option<(u32, u32)>>
             match (facts.is_a_regular_file_with_one_name(), facts.regular) {
                 (true, _) => Ok(Some((meta.uid, meta.gid))),
                 (false, false) => Err(Refusal::NotRegular.into_io_error()),
-                (false, true) => Err(Refusal::ForeignFile.into_io_error()),
+                (false, true) => Err(Refusal::SecondName.into_io_error()),
             }
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
@@ -496,18 +561,23 @@ struct Level {
 
 /// What a name in an open directory turned out to be.
 enum Entered {
-    /// A file or a link, now unlinked.
-    Unlinked,
-    /// A directory, opened and listed.
+    /// A file or a link, now unlinked, or nothing.
+    Gone,
+    /// A directory, opened, closed to others and listed.
     Directory(Level),
 }
 
-/// Unlinks `name` in `parent` if it is not a directory; otherwise opens it, with no link followed, and lists it.
-fn enter(parent: &File, name: &OsStr) -> io::Result<Entered> {
+/// Unlinks `name` in `parent` if it is not a directory; otherwise opens it, with no link followed, [closes](close) it
+/// and only then lists it.
+fn enter(
+    parent: &File,
+    name: &OsStr,
+    list: &mut impl FnMut(&File) -> io::Result<Vec<OsString>>,
+) -> io::Result<Entered> {
     let cname = cstr(name)?;
     if fstatat_nofollow(parent.as_raw_fd(), &cname)?.kind() != EntryKind::Directory {
         unlink(parent, name)?;
-        return Ok(Entered::Unlinked);
+        return Ok(Entered::Gone);
     }
     let dir = File::from(open_fd(
         parent.as_raw_fd(),
@@ -515,7 +585,8 @@ fn enter(parent: &File, name: &OsStr) -> io::Result<Entered> {
         libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
         0,
     )?);
-    let pending = names(&dir)?;
+    close(&dir)?;
+    let pending = list(&dir)?;
     Ok(Entered::Directory(Level {
         dir,
         name: name.to_owned(),
@@ -524,13 +595,51 @@ fn enter(parent: &File, name: &OsStr) -> io::Result<Entered> {
     }))
 }
 
+/// Makes `dir` one in which only root and this process's account can add, remove or swap a name: this account's, with
+/// no access list, mode 0700.
+fn close(dir: &File) -> io::Result<()> {
+    // SAFETY: geteuid and getegid take no arguments and cannot fail.
+    let me = unsafe { (libc::geteuid(), libc::getegid()) };
+    let found = fstat(dir.as_raw_fd())?;
+    if (found.uid, found.gid) != me {
+        // SAFETY: the descriptor is open for the call.
+        check(unsafe { libc::fchown(dir.as_raw_fd(), me.0, me.1) })?;
+    }
+    access_list::clear(dir)?;
+    dir.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+    // Until the list went, an entry of it could let someone take the directory back. They cannot give it to this
+    // account again, so an owner that is right now stays right.
+    match fstat(dir.as_raw_fd())?.uid {
+        uid if uid == me.0 => Ok(()),
+        uid => Err(Refusal::ForeignOwner { uid }.into_io_error()),
+    }
+}
+
+/// `gone` for a name that is not there: a removal has nothing to do for it.
+fn unless_gone<T>(result: io::Result<T>, gone: T) -> io::Result<T> {
+    match result {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(gone),
+        result => result,
+    }
+}
+
 /// `name` in `dir` and, if it is a directory, everything below it. Each level is opened through its parent's handle
 /// with no link followed, and one failing entry does not stop the others: the first failure is returned once the rest
 /// were tried. The levels wait on the heap, one descriptor each, so a tree deeper than the process has descriptors
 /// fails at an open, and the stack never grows with the depth.
 pub(super) fn remove_tree(dir: &File, name: &OsStr) -> io::Result<()> {
-    let mut levels = match enter(dir, name)? {
-        Entered::Unlinked => return Ok(()),
+    remove_tree_with(dir, name, names)
+}
+
+/// [`remove_tree`] with the listing of a directory handed in: a test sees there what the directory is when it is
+/// listed, and can act right after as another process of the same account.
+fn remove_tree_with(
+    dir: &File,
+    name: &OsStr,
+    mut list: impl FnMut(&File) -> io::Result<Vec<OsString>>,
+) -> io::Result<()> {
+    let mut levels = match unless_gone(enter(dir, name, &mut list), Entered::Gone)? {
+        Entered::Gone => return Ok(()),
         Entered::Directory(root) => vec![root],
     };
     loop {
@@ -538,8 +647,8 @@ pub(super) fn remove_tree(dir: &File, name: &OsStr) -> io::Result<()> {
             return Ok(());
         };
         if let Some(entry) = top.pending.pop() {
-            match enter(&top.dir, &entry) {
-                Ok(Entered::Unlinked) => {}
+            match unless_gone(enter(&top.dir, &entry, &mut list), Entered::Gone) {
+                Ok(Entered::Gone) => {}
                 Ok(Entered::Directory(level)) => levels.push(level),
                 Err(e) => {
                     top.failure.get_or_insert(e);
@@ -555,12 +664,7 @@ pub(super) fn remove_tree(dir: &File, name: &OsStr) -> io::Result<()> {
             Some(e) => Err(e),
             None => {
                 let parent = levels.last().map_or(dir, |level| &level.dir);
-                // SAFETY: the name is a valid NUL-terminated string and `parent` an open directory.
-                cstr(&done.name)
-                    .and_then(|cname| {
-                        check(unsafe { libc::unlinkat(parent.as_raw_fd(), cname.as_ptr(), libc::AT_REMOVEDIR) })
-                    })
-                    .map(|_| ())
+                unless_gone(remove_dir(parent, &done.name), ())
             }
         };
         match levels.last_mut() {
@@ -572,6 +676,11 @@ pub(super) fn remove_tree(dir: &File, name: &OsStr) -> io::Result<()> {
             None => return outcome,
         }
     }
+}
+
+fn remove_dir(parent: &File, name: &OsStr) -> io::Result<()> {
+    // SAFETY: the name is a valid NUL-terminated string and `parent` an open directory.
+    check(unsafe { libc::unlinkat(parent.as_raw_fd(), cstr(name)?.as_ptr(), libc::AT_REMOVEDIR) }).map(|_| ())
 }
 
 /// `from` to `to`, both in `dir`, replacing `to`. `_temp` is the open file at `from`: Windows renames by its handle.

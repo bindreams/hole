@@ -63,26 +63,29 @@ fn a_missing_folder_reads_as_nothing() {
 #[skuld::test]
 fn store_writes_exactly_version_one_and_nothing_else() {
     let tmp = tempfile::tempdir().unwrap();
-    let layout = crate::plugin_repair::PluginDirLayout::owned_by_this_process(tmp.path());
+    let layout = crate::plugin_repair::PluginDirLayout::owned_by_this_process(tmp.path(), "Hole");
+    fs::create_dir(layout.dir()).unwrap();
 
     store(&layout).unwrap();
 
-    let text = fs::read_to_string(tmp.path().join("layout.json")).unwrap();
+    let text = fs::read_to_string(layout.dir().join("layout.json")).unwrap();
     let value: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(value, serde_json::json!({"version": 1}), "{text}");
-    assert_eq!(state(tmp.path()), StampState::Current);
+    assert_eq!(state(layout.dir()), StampState::Current);
 }
 
 #[cfg(unix)]
 #[skuld::test]
 fn store_refuses_a_stamp_it_cannot_read_and_leaves_it_as_it_is() {
-    let dir = dir_with(Some(r#"{"version": 2}"#));
-    let layout = crate::plugin_repair::PluginDirLayout::owned_by_this_process(dir.path());
+    let tmp = tempfile::tempdir().unwrap();
+    let layout = crate::plugin_repair::PluginDirLayout::owned_by_this_process(tmp.path(), "Hole");
+    fs::create_dir(layout.dir()).unwrap();
+    fs::write(layout.dir().join("layout.json"), r#"{"version": 2}"#).unwrap();
 
     assert!(store(&layout).is_err());
 
     assert_eq!(
-        fs::read_to_string(dir.path().join("layout.json")).unwrap(),
+        fs::read_to_string(layout.dir().join("layout.json")).unwrap(),
         r#"{"version": 2}"#
     );
 }

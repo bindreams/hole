@@ -15,6 +15,7 @@
 use super::{run_server_test, TestConfig};
 use crate::dns::bootstrap::BootstrapResolver;
 use crate::proxy::{BridgeExe, PluginResolveError};
+use crate::test_support::doh_stub::UnreachableQuerier;
 use crate::test_support::plugin_install::{fake_install_with_unspawnable_ex_ray, install_with_built_ex_ray};
 use crate::test_support::port_alloc::wait_for_port;
 use crate::test_support::rt;
@@ -348,6 +349,38 @@ fn run_test_returns_plugin_start_failed_for_bad_plugin_path() {
     });
 }
 
+/// A name that cannot be resolved and a port that refuses would each be reported if the test dialed first.
+#[skuld::test]
+fn run_test_refuses_an_option_that_sets_an_end_of_the_handoff() {
+    rt().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = preflight_only_config();
+        cfg.plugin_source =
+            crate::proxy::PluginSource::build_dir(BridgeExe::At(fake_install_with_unspawnable_ex_ray(dir.path())));
+        cfg.dns.servers = vec!["1.1.1.1".parse().unwrap()];
+        cfg.dns.allow_insecure_bootstrap = false;
+        cfg.bootstrap = BootstrapResolver::with_querier(std::sync::Arc::new(UnreachableQuerier));
+
+        for (server, port) in [("proxy.example", 8388), ("127.0.0.1", 1)] {
+            let mut entry = entry(server, port, TEST_METHOD_STR, TEST_PASSWORD);
+            entry.plugin = Some("ex-ray".into());
+            entry.plugin_opts = Some("remoteAddr=203.0.113.77".into());
+
+            assert_eq!(
+                run_server_test(&entry, &cfg).await,
+                ServerTestOutcome::PluginStartFailed {
+                    detail: "This server's plugin options contain \"remoteAddr\", which overrides the server's address. \
+                             In the config file you imported, remove it. If the address in \"remoteAddr\" is the one you \
+                             want, put it in the server's address field. Then remove the server from the list and \
+                             import the file again."
+                        .into()
+                },
+                "server {server}:{port}"
+            );
+        }
+    });
+}
+
 /// Test 11: internal error for an unsupported cipher string.
 ///
 /// The runner is given a non-existent cipher name; `entry.method.parse()`
@@ -498,14 +531,12 @@ fn maybe_start_plugin_preserves_eih_identity_keys() {
             ))),
             ..fast_test_config(sentinel_a, sentinel_b)
         };
-        let plugin = cfg
-            .plugin_source
-            .resolve("v2ray-plugin")
-            .expect("the built ex-ray resolves");
+        let plugin = crate::proxy::plugin::admit_plugin(&cfg.plugin_source, &entry)
+            .expect("the built ex-ray resolves")
+            .expect("the entry names a plugin");
 
         let _chain = super::maybe_start_plugin(
             Some(&plugin),
-            entry.plugin_opts.as_deref(),
             &mut svr_cfg,
             "127.0.0.1",
             &cfg,
@@ -752,17 +783,7 @@ fn bare_ss_tunnel_uses_doh_resolved_ip() {
 /// exercises the `allow_insecure_bootstrap = true` OS-fallback path.
 #[skuld::test]
 fn run_test_fails_closed_when_doh_cannot_resolve() {
-    use crate::dns::bootstrap::DohQuerier;
     use hole_common::config::{DnsConfig, DnsProtocol};
-
-    use crate::dns::forwarder::UpstreamCause;
-    struct UnreachableQuerier;
-    #[async_trait::async_trait]
-    impl DohQuerier for UnreachableQuerier {
-        async fn query(&self, _s: std::net::IpAddr, _w: &[u8]) -> Result<Vec<u8>, UpstreamCause> {
-            Err(UpstreamCause::Unreachable)
-        }
-    }
 
     rt().block_on(async {
         let bogus: SocketAddr = "127.0.0.1:1".parse().unwrap();
@@ -1006,23 +1027,20 @@ fn a_failed_plugin_chain_start_is_logged() {
     let dir = tempfile::tempdir().unwrap();
     let mut entry = entry("127.0.0.1", 8388, TEST_METHOD_STR, TEST_PASSWORD);
     entry.plugin = Some("v2ray-plugin".into());
-    // Options the SIP003 parser rejects: the chain refuses before spawning.
-    entry.plugin_opts = Some(r"path=/a\".into());
     let cfg = TestConfig {
+        // The plugin resolves but cannot be spawned, so the chain fails to start.
         plugin_source: crate::proxy::PluginSource::build_dir(BridgeExe::At(fake_install_with_unspawnable_ex_ray(
             dir.path(),
         ))),
         ..preflight_only_config()
     };
-    let plugin = cfg
-        .plugin_source
-        .resolve("v2ray-plugin")
-        .expect("the fake install resolves");
+    let plugin = crate::proxy::plugin::admit_plugin(&cfg.plugin_source, &entry)
+        .expect("the fake install resolves")
+        .expect("the entry names a plugin");
     let mut svr_cfg = super::build_server_config(&entry, "127.0.0.1".parse().unwrap()).expect("a plain entry builds");
 
     let (outcome, log) = with_warn_log(super::maybe_start_plugin(
         Some(&plugin),
-        entry.plugin_opts.as_deref(),
         &mut svr_cfg,
         "127.0.0.1",
         &cfg,

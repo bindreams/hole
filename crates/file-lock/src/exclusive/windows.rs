@@ -13,7 +13,7 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::IO::OVERLAPPED;
 
-use super::{split, Refusal, Refused};
+use super::{split, Exclusive, Refusal, Refused};
 use util::dir::{Dir, OpenFile};
 
 /// What the open handle says about the lock file; the only input to [`vet`].
@@ -85,7 +85,7 @@ pub(super) fn open_locked(
     block: bool,
     _owner: Option<(u32, u32)>,
     _caller: Caller,
-) -> io::Result<Option<File>> {
+) -> io::Result<Option<Exclusive>> {
     let (parent, name) = split(path)?;
     let dir = Dir::open(parent, true, None).map_err(|err| Refused::from_dir_error(path, err))?;
     let file = loop {
@@ -113,7 +113,7 @@ pub(super) fn open_locked(
     // covers the whole file.
     let result = unsafe { LockFileEx(handle, flags, None, u32::MAX, u32::MAX, &mut overlapped) };
     match result {
-        Ok(()) => Ok(Some(file)),
+        Ok(()) => Ok(Some(Exclusive { file, dir })),
         Err(e) => {
             if !block && e.code() == ERROR_LOCK_VIOLATION.to_hresult() {
                 return Ok(None);

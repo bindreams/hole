@@ -48,34 +48,53 @@ fn the_reap_kills_the_recorded_process() {
     );
 }
 
-/// A plugin the stop has just ended is still exiting when the reap runs, and Windows refuses `TerminateProcess` on a
-/// process that is already exiting. The reap accounts for it as for one it killed.
-#[cfg(windows)]
 #[skuld::test]
-fn the_reap_accounts_for_a_plugin_whose_exit_has_begun() {
+fn the_recorded_process_has_exited_when_the_reap_returns() {
     let dir = tempfile::tempdir().unwrap();
     let mut child = EchoChild::spawn();
     plugin_state::append_record(dir.path(), child.record(), None).unwrap();
+    let watched = cosca::Process::open(child.identity()).unwrap().expect("a live child");
+
+    reap_recorded_plugins(dir.path());
+
+    assert!(watched.wait_timeout(Duration::ZERO).unwrap(), "still exiting");
+    child.release_and_wait();
+}
+
+/// Windows refuses `TerminateProcess` on a process that is already exiting, as a plugin the stop has just ended is. That
+/// is no failed kill, but the plugin is accounted for only once its exit completed.
+#[cfg(windows)]
+#[skuld::test]
+fn a_plugin_that_does_not_exit_in_time_stays_recorded_for_the_next_reap() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = EchoChild::spawn();
+    let record = child.record();
+    plugin_state::append_record(dir.path(), record.clone(), None).unwrap();
     let hold = child.terminate_and_hold_exit();
     assert!(
         !child.is_signalled(),
         "precondition: the child's exit has not completed"
     );
 
-    let log = captured(|| reap_recorded_plugins(dir.path()));
-    drop(hold);
+    let log = captured(|| reap_loaded(plugin_state::load(dir.path()), dir.path(), Duration::ZERO));
 
     assert!(
         log.contains("observation=\"match\""),
         "precondition: the reap found the exiting process as itself; got:\n{log}"
     );
     assert!(
-        !state_file_exists(dir.path()),
-        "the record of a plugin whose exit has begun must be removed; got:\n{log}"
+        log.contains("WARN") && log.contains("had not exited when the time limit passed"),
+        "the reap must say what it left; got:\n{log}"
     );
+    assert_eq!(recorded(dir.path()), vec![record]);
+
+    drop(hold);
+    let log = captured(|| reap_recorded_plugins(dir.path()));
+
+    assert!(!log.contains("WARN"), "got:\n{log}");
     assert!(
-        !log.contains("WARN"),
-        "accounting for an exiting plugin is not a failure; got:\n{log}"
+        !state_file_exists(dir.path()),
+        "the record of a plugin that has exited must be removed; got:\n{log}"
     );
     child.release_and_wait();
 }
@@ -179,10 +198,11 @@ fn an_unreadable_state_file_is_kept_for_the_next_start() {
 
     reap_loaded(
         Loaded::Unreadable {
-            error: std::io::Error::from(std::io::ErrorKind::PermissionDenied),
+            error: std::sync::Arc::new(std::io::ErrorKind::PermissionDenied.into()),
             kind: UnreadableKind::File,
         },
         dir.path(),
+        EXIT_LIMIT,
     );
 
     assert!(
@@ -237,7 +257,7 @@ fn reap_clears_an_obsolete_record() {
 fn an_absent_state_file_leaves_the_directory_untouched() {
     let dir = tempfile::tempdir().unwrap();
 
-    reap_loaded(Loaded::Absent, dir.path());
+    reap_loaded(Loaded::Absent, dir.path(), EXIT_LIMIT);
 
     assert!(
         !state_file_exists(dir.path()),
@@ -248,6 +268,11 @@ fn an_absent_state_file_leaves_the_directory_untouched() {
 /// The real restore, for the tests that only inject the kill.
 fn real_restore(record: &cosca::identity::ProcessIdRecord) -> Result<cosca::identity::ProcessId, cosca::error::Error> {
     cosca::identity::ProcessId::try_from(record)
+}
+
+/// The wait for a process that was killed and has exited.
+fn has_exited(_killed: &(), _left: Duration) -> Result<bool, cosca::error::Error> {
+    Ok(true)
 }
 
 fn unassessable() -> cosca::error::Error {
@@ -277,8 +302,10 @@ fn a_failed_kill_keeps_the_file() {
     reap_loaded_with(
         Loaded::Current { value: state, found: 2 },
         dir.path(),
+        EXIT_LIMIT,
         real_restore,
         |_| Err(unassessable()),
+        has_exited,
     );
 
     assert!(
@@ -319,8 +346,10 @@ fn a_transient_or_unrecognised_restore_keeps_the_file_where_a_refused_one_clears
         reap_loaded_with(
             Loaded::Current { value: state, found: 2 },
             dir.path(),
+            EXIT_LIMIT,
             |_| Err(error()),
             |_| panic!("a record that did not restore must never reach the kill"),
+            has_exited,
         );
 
         assert_eq!(
@@ -353,15 +382,17 @@ fn an_accounted_record_after_an_unaccounted_one_still_keeps_the_file() {
     reap_loaded_with(
         Loaded::Current { value: state, found: 2 },
         dir.path(),
+        EXIT_LIMIT,
         real_restore,
         |id| {
             killed.lock().unwrap().push(id.pid());
             if id.pid() == 4242 {
                 Err(unassessable())
             } else {
-                Ok(())
+                Ok(Some(()))
             }
         },
+        has_exited,
     );
 
     assert_eq!(
@@ -410,11 +441,13 @@ fn a_record_appended_while_the_reap_kills_survives_the_removal() {
     reap_loaded_with(
         Loaded::Current { value: state, found: 2 },
         dir.path(),
+        EXIT_LIMIT,
         real_restore,
         |_| {
             plugin_state::append_record(dir.path(), late.clone(), None).unwrap();
-            Ok(())
+            Ok(Some(()))
         },
+        has_exited,
     );
 
     assert_eq!(recorded(dir.path()), vec![late]);
@@ -434,7 +467,7 @@ fn an_obsolete_file_rewritten_by_an_append_is_not_cleared() {
     let appended = synthetic_record(8888);
     plugin_state::append_record(dir.path(), appended.clone(), None).unwrap();
 
-    reap_loaded(classified, dir.path());
+    reap_loaded(classified, dir.path(), EXIT_LIMIT);
 
     assert_eq!(recorded(dir.path()), vec![appended]);
 }
@@ -460,14 +493,16 @@ fn a_reap_that_cannot_account_for_a_record_keeps_that_record_and_removes_the_res
     reap_loaded_with(
         Loaded::Current { value: state, found: 2 },
         dir.path(),
+        EXIT_LIMIT,
         real_restore,
         |id| {
             if id.pid() == 4242 {
                 Err(unassessable())
             } else {
-                Ok(())
+                Ok(Some(()))
             }
         },
+        has_exited,
     );
 
     assert_eq!(
@@ -475,6 +510,62 @@ fn a_reap_that_cannot_account_for_a_record_keeps_that_record_and_removes_the_res
         vec![unaccounted],
         "the next start retries only the record this reap could not settle"
     );
+}
+
+#[skuld::test]
+fn a_killed_plugin_not_seen_to_exit_stays_recorded_and_the_others_go() {
+    type Wait = fn() -> Result<bool, cosca::error::Error>;
+    let cases: [(&str, Wait); 2] = [
+        ("still running", || Ok(false)),
+        ("the wait failed", || Err(unassessable())),
+    ];
+    for (case, waited) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        // Records that restore on every host but name no live process.
+        let template = cosca::identity::ProcessId::current()
+            .to_record()
+            .expect("persist this process's identity");
+        let running = cosca::identity::ProcessIdRecord {
+            pid: 4242,
+            ..template.clone()
+        };
+        let exited = cosca::identity::ProcessIdRecord { pid: 4243, ..template };
+        plugin_state::append_record(dir.path(), running.clone(), None).unwrap();
+        plugin_state::append_record(dir.path(), exited.clone(), None).unwrap();
+        let state = plugin_state::PluginState {
+            plugins: vec![running.clone(), exited],
+        };
+        let steps = std::cell::RefCell::new(Vec::new());
+
+        let log = captured(|| {
+            reap_loaded_with(
+                Loaded::Current { value: state, found: 2 },
+                dir.path(),
+                EXIT_LIMIT,
+                real_restore,
+                |id| {
+                    steps.borrow_mut().push(("kill", id.pid()));
+                    Ok(Some(id.pid()))
+                },
+                |pid, _| {
+                    steps.borrow_mut().push(("wait", *pid));
+                    if *pid == 4242 {
+                        waited()
+                    } else {
+                        Ok(true)
+                    }
+                },
+            )
+        });
+
+        assert_eq!(
+            *steps.borrow(),
+            [("kill", 4242), ("kill", 4243), ("wait", 4242), ("wait", 4243)],
+            "{case}: a plugin slow to exit must not keep the others alive"
+        );
+        assert_eq!(recorded(dir.path()), vec![running], "{case}");
+        assert!(log.contains("WARN") && log.contains("4242"), "{case}: got:\n{log}");
+    }
 }
 
 // The blocking reap's join ============================================================================================

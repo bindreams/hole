@@ -274,7 +274,7 @@ fn build_elevation_script_output_compiles_and_roundtrips_via_osascript() {
     // Feed the shipped function's own output to the real AppleScript compiler,
     // minus the admin suffix so no password prompt appears. /bin/echo + argv
     // with quotes, backslash, and spaces proves both compile and round-trip.
-    // The single quote in `a'b` makes shell_escape emit its own `'\''`
+    // The single quote in `a'b` makes `util::shell::quote` emit its own `'\''`
     // backslash, so applescript_quote's backslash-doubling is exercised too.
     let args = ["a\"b", "c\\d", "e f", "a'b"];
     let full = build_elevation_script(Path::new("/bin/echo"), &args);
@@ -296,6 +296,42 @@ fn build_elevation_script_output_compiles_and_roundtrips_via_osascript() {
     );
 }
 
+/// Everything `body` logs, as text.
+fn logs_of(body: impl FnOnce()) -> String {
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::fmt::MakeWriter;
+
+    #[derive(Clone, Default)]
+    struct Captured(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Captured {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> MakeWriter<'a> for Captured {
+        type Writer = Captured;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    let captured = Captured::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(captured.clone())
+        .with_ansi(false)
+        .finish();
+    let _guard = garter::tracing_test::set_default_in_current_thread(subscriber);
+    body();
+    let logged = captured.0.lock().unwrap().clone();
+    String::from_utf8(logged).unwrap()
+}
+
 // The socket `bridge uninstall` removes ===============================================================================
 
 /// The socket is in a folder a standard user can add names to (on Windows `%ProgramData%\hole`), and uninstall
@@ -312,25 +348,28 @@ fn uninstall_does_not_remove_a_file_through_a_users_link_to_a_system_folder() {
         .unwrap();
     let link = util::dir::testing::state_dir_linked_to_a_system_folder(tmp.path());
 
-    let result = remove_bridge_socket(&link.join(scratch.name()));
+    let log = logs_of(|| remove_bridge_socket(&link.join(scratch.name())));
 
     let survived = victim.exists();
     let _ = std::fs::remove_file(&victim);
-    let err = result.unwrap_err();
-    assert_eq!(util::dir::Refusal::from_error(&err), Some(&util::dir::Refusal::Symlink));
+    let refusal = util::dir::Refusal::Symlink.to_string();
+    assert!(log.contains(&refusal), "{log}");
     assert!(survived, "a file in the system's folder was removed");
 }
 
 #[skuld::test]
-fn uninstall_removes_the_socket_and_answers_ok_for_a_missing_one() {
+fn uninstall_removes_the_socket_and_logs_nothing_for_a_missing_one() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("hole-bridge.sock");
     std::fs::write(&path, "stale").unwrap();
 
-    remove_bridge_socket(&path).unwrap();
-    remove_bridge_socket(&path).unwrap();
+    let log = logs_of(|| {
+        remove_bridge_socket(&path);
+        remove_bridge_socket(&path);
+    });
 
     assert!(!path.exists());
+    assert_eq!(log, "");
 }
 
 // `bridge uninstall` orchestration ====================================================================================
@@ -765,6 +804,7 @@ type StepLog = std::cell::RefCell<Vec<String>>;
 struct InstallScript {
     hold: std::io::Result<()>,
     disabled_by: std::io::Result<Option<DisabledBy>>,
+    target: std::io::Result<()>,
     installed: std::io::Result<bool>,
     stop: Result<(), &'static str>,
     deregister: Result<(), &'static str>,
@@ -779,6 +819,7 @@ impl Default for InstallScript {
         Self {
             hold: Ok(()),
             disabled_by: Ok(None),
+            target: Ok(()),
             installed: Ok(false),
             stop: Ok(()),
             deregister: Ok(()),
@@ -813,6 +854,10 @@ fn install_probe_raw(script: InstallScript) -> (Result<(), Box<dyn std::error::E
             script.disabled_by
         },
         || {
+            note("open_target");
+            script.target.map(|()| "the opened target")
+        },
+        || {
             note("is_installed");
             script.installed
         },
@@ -824,7 +869,8 @@ fn install_probe_raw(script: InstallScript) -> (Result<(), Box<dyn std::error::E
             note("deregister");
             script.deregister.map_err(Into::into)
         },
-        |start| {
+        |start, target| {
+            assert_eq!(target, "the opened target");
             note(&format!("register({start:?})"));
             script.register.map_err(Into::into)
         },
@@ -858,7 +904,14 @@ fn a_first_install_registers_automatic_repairs_and_starts() {
     assert!(result.is_ok());
     assert_eq!(
         steps,
-        ["disabled_by", "is_installed", "register(Automatic)", "repair", "start"]
+        [
+            "disabled_by",
+            "open_target",
+            "is_installed",
+            "register(Automatic)",
+            "repair",
+            "start"
+        ]
     );
 }
 
@@ -873,6 +926,7 @@ fn a_reinstall_stops_and_deregisters_first_and_repairs_between_the_registration_
         steps,
         [
             "disabled_by",
+            "open_target",
             "is_installed",
             "stop",
             "deregister",
@@ -897,6 +951,7 @@ fn a_service_an_administrator_disabled_is_registered_disabled_not_started_and_th
         steps,
         [
             "disabled_by",
+            "open_target",
             "is_installed",
             "stop",
             "deregister",
@@ -936,6 +991,36 @@ fn a_start_type_that_cannot_be_read_fails_the_install_before_the_service_changes
     assert_eq!(steps, ["disabled_by"]);
 }
 
+/// The installed bridge keeps running: nothing after the refusal is called.
+#[skuld::test]
+fn a_target_that_is_refused_fails_a_reinstall_before_the_stop_and_the_deregistration() {
+    use hole_bridge::unsafe_folders::{Cause, Purpose, UnsafeFolder, UnsafeFolders};
+    let refusal = UnsafeFolders {
+        purpose: Purpose::Service,
+        folders: vec![UnsafeFolder {
+            path: "/Library/LaunchDaemons".into(),
+            causes: vec![Cause::Mode { mode: 0o777 }],
+        }],
+    };
+    let instructions = refusal.instructions();
+
+    let (result, steps) = install_probe(InstallScript {
+        target: Err(std::io::Error::other(refusal)),
+        installed: Ok(true),
+        ..InstallScript::default()
+    });
+
+    assert_eq!(steps, ["disabled_by", "open_target"]);
+    let e = result.expect_err("a refused target fails the install");
+    assert_eq!(install_failure_text(e.as_ref()), instructions);
+}
+
+#[skuld::test]
+fn an_install_failure_with_no_instructions_is_its_own_text() {
+    let e = std::io::Error::other("disk full");
+    assert_eq!(install_failure_text(&e), "disk full");
+}
+
 #[skuld::test]
 fn a_registration_that_cannot_be_read_fails_the_install_before_the_service_changes() {
     let (result, steps) = install_probe(InstallScript {
@@ -947,7 +1032,7 @@ fn a_registration_that_cannot_be_read_fails_the_install_before_the_service_chang
         .to_string();
     assert!(message.contains("injected"), "{message}");
     assert!(message.contains("the service was not changed"), "{message}");
-    assert_eq!(steps, ["disabled_by", "is_installed"]);
+    assert_eq!(steps, ["disabled_by", "open_target", "is_installed"]);
 }
 
 #[skuld::test]
@@ -962,6 +1047,7 @@ fn the_install_holds_the_start_type_from_before_its_first_read_to_after_its_last
         [
             "hold",
             "disabled_by",
+            "open_target",
             "is_installed",
             "stop",
             "deregister",
@@ -992,45 +1078,19 @@ fn an_install_that_cannot_take_the_start_type_changes_nothing_and_says_why() {
 /// then fails generically; the typed causes are in the log.
 #[skuld::test]
 fn a_failed_stop_or_deregistration_before_a_reinstall_is_logged_with_its_cause() {
-    use std::sync::{Arc, Mutex};
-    use tracing_subscriber::fmt::MakeWriter;
-
-    #[derive(Clone, Default)]
-    struct Captured(Arc<Mutex<Vec<u8>>>);
-
-    impl std::io::Write for Captured {
-        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(buf);
-            Ok(buf.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
-    impl<'a> MakeWriter<'a> for Captured {
-        type Writer = Captured;
-        fn make_writer(&'a self) -> Self::Writer {
-            self.clone()
-        }
-    }
-
-    let captured = Captured::default();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(captured.clone())
-        .with_ansi(false)
-        .finish();
-    let _guard = garter::tracing_test::set_default_in_current_thread(subscriber);
-    let (result, steps) = install_probe(InstallScript {
-        installed: Ok(true),
-        stop: Err("stop refused: process 1234 is alive"),
-        deregister: Err("deregister refused: marked"),
-        register: Err("registration failed"),
-        ..InstallScript::default()
+    let mut probed = None;
+    let logged = logs_of(|| {
+        probed = Some(install_probe(InstallScript {
+            installed: Ok(true),
+            stop: Err("stop refused: process 1234 is alive"),
+            deregister: Err("deregister refused: marked"),
+            register: Err("registration failed"),
+            ..InstallScript::default()
+        }));
     });
+    let (result, steps) = probed.unwrap();
     assert!(result.is_err());
     assert_eq!(steps.last().map(String::as_str), Some("register(Automatic)"));
-    let logged = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
     assert!(logged.contains("WARN"), "{logged:?}");
     assert!(logged.contains("stop refused: process 1234 is alive"), "{logged:?}");
     assert!(logged.contains("deregister refused: marked"), "{logged:?}");

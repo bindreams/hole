@@ -73,9 +73,10 @@ hole bridge unlock
 ```
 
 The recovery route for a {term}`kill switch` block that nothing else can lift: it works with no bridge running. Run it as
-administrator (`sudo` on macOS, with the full path to the binary, as above). In order, it records that Hole should not be connected, removes the standing block,
-clears the server remembered for the **Always connect** startup choice, and records the kill switch as off. It stops with
-an error before changing anything if Hole's bridge service is running: the message names the app's **Unblock Network** action as the
+administrator (`sudo` on macOS, with the full path to the binary, as above). It first removes every block Hole can put up.
+Then it records that Hole should not be connected, clears the server remembered for the **Always connect** startup choice,
+and records the kill switch as off. If a block cannot be removed, the error names it and the kill switch stays on. If one of
+the records cannot be saved, the error says that the network is no longer blocked. It stops with an error before changing anything if Hole's bridge service is running: the message names the app's **Unblock Network** action as the
 route to use then; when the app cannot reach the running bridge, stop the bridge service first, as
 [Troubleshooting](../getting-started/troubleshooting.md#restoring-internet-access) shows. On Windows it may print a warning that it could not prove every boot-time filter gone.
 

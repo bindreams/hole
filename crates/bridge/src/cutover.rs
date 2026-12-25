@@ -7,6 +7,7 @@
 
 pub mod app_dest;
 pub mod apply;
+pub(crate) mod claimed;
 pub mod extract;
 pub mod os;
 
@@ -16,6 +17,9 @@ mod windows_profiles;
 use std::path::{Path, PathBuf};
 
 use tun_engine::routing::failclosed::{Clearance, CoverLock, UnprovenKey};
+pub use tun_engine::routing::failclosed::{CoverKind, ReleaseError};
+pub use tun_engine::RoutingError;
+use util::versioned_file::StoreError;
 
 /// The privileged service's state dir (Windows: `C:\ProgramData\hole\state`),
 /// where the crash-recovery state and the lockdown intent and cover state live.
@@ -210,78 +214,105 @@ pub fn run_detached(_payload: &Path, _target_version: &str) -> std::io::Result<(
     ))
 }
 
-/// Disengage a standing lockdown cover and clear the persisted intent, with no
+/// Release every fail-closed cover and turn the kill switch off, with no
 /// running bridge required.
 ///
-/// The escape hatch must disengage or FAIL LOUD. A failed disengage returns the
-/// error and leaves the target off, the cover engaged and the intent on; a
-/// swallowed failure (e.g. run unprivileged) would instead leave the cover
-/// engaged, egress still blocked, while the intent reads "off".
+/// The way out when nothing else works, so it takes both cover kinds, as the
+/// tray's Unblock does. It must release or FAIL LOUD: a swallowed failure (e.g.
+/// run unprivileged) would leave egress blocked while the intent reads "off".
 ///
 /// Refuses while a bridge is running on the service state dir
 /// ([`service_state_dir`]): a running bridge reconciles the target itself, and the
 /// state files' own locks are in-process only, so racing it from a CLI invocation
-/// would be a two-writer hazard. The refusal names the in-app "Unblock Network"
-/// action, the live-bridge equivalent. A foreground `hole bridge run` on another
+/// would be a two-writer hazard. A foreground `hole bridge run` on another
 /// state dir (its default is the per-user one) is not seen:
 /// bindreams/hole#1214.
 ///
 /// **`Ok` is qualified, and the caller must surface it.** The returned
-/// [`Clearance`] is what the disengage could not prove (on Windows, the two
+/// [`Clearance`] is what the release could not prove (on Windows, the two
 /// boot-time twins on any boot where no bridge engaged). `hole bridge unlock`
 /// prints it with [`release_clearance_report`].
-pub fn unlock() -> std::io::Result<Clearance> {
-    let state_dir = service_state_dir();
-    unlock_with(&state_dir, |lock| {
-        tun_engine::routing::failclosed::disengage_lockdown(lock).map_err(std::io::Error::other)
-    })
+pub fn unlock() -> Result<Clearance, UnlockError> {
+    // The free function for the reason `release_covers` gives.
+    unlock_with(&service_state_dir(), tun_engine::routing::failclosed::release_all)
 }
 
-/// `unlock`'s ordering, with the disengage step injected so tests can drive
-/// the cannot-disengage path without touching the host firewall.
+/// Why [`unlock`] did not finish.
+#[derive(Debug, thiserror::Error)]
+pub enum UnlockError {
+    /// Nothing was changed.
+    #[error("a bridge is running")]
+    BridgeRuns,
+    /// Nothing was changed.
+    #[error("could not find out whether a bridge is running")]
+    Liveness(#[source] std::io::Error),
+    /// The covers of the kinds it names may still block. Lockdown is still recorded as it was.
+    #[error("not every cover could be released")]
+    Release(#[source] ReleaseError),
+    /// Every cover is released. Holds the first record that could not be saved.
+    #[error("the covers are released, but a record could not be saved")]
+    Unsaved(#[source] StoreError),
+}
+
+/// `unlock`'s ordering, with the release injected so tests can drive a failure
+/// without touching the host firewall.
 ///
-/// Liveness check, target off, disengage, clear the auto-connect candidate,
-/// intent off; the first failure returns. The target is recorded off before the
-/// release call, so a reconciler reading it mid-unlock never sees a stale
-/// `Connected`; the intent flips off only after the disengage confirms success.
+/// The release comes before every write: on a full disk nothing can be saved, and
+/// the block must go all the same. Then each record is written whatever became of
+/// the others; every failure is logged and the first one returns. After a failed
+/// release only the target is recorded off, so that the next bridge start lifts
+/// the cover, unless its startup preference makes it connect; the intent stays, as
+/// the kill switch is still up.
 ///
 /// The liveness check is [`crate::liveness::BridgeLiveness::try_acquire`] on the
 /// lock a bridge on `state_dir` holds for its whole lifetime, and it is held across the
 /// whole sequence rather than released after the check. A point-in-time probe
 /// could go stale before the first mutation, letting a bridge that starts
 /// mid-unlock have its live cover restored away and its intent flipped off
-/// underneath it. A bridge starting during the sequence contends on the same lock.
+/// underneath it. A bridge starting during the sequence contends on the same lock,
+/// so it never reads a `Connected` that is about to become `Off`.
 fn unlock_with(
     state_dir: &Path,
-    disengage: impl FnOnce(&CoverLock) -> std::io::Result<Clearance>,
-) -> std::io::Result<Clearance> {
-    let Some(_liveness) = crate::liveness::BridgeLiveness::try_acquire(state_dir, None)? else {
-        return Err(std::io::Error::other(
-            "a bridge instance is running; use the in-app \"Unblock Network\" action instead of `hole bridge unlock`",
-        ));
+    release: impl FnOnce(&CoverLock) -> Result<Clearance, ReleaseError>,
+) -> Result<Clearance, UnlockError> {
+    let Some(_liveness) =
+        crate::liveness::BridgeLiveness::try_acquire(state_dir, None).map_err(UnlockError::Liveness)?
+    else {
+        return Err(UnlockError::BridgeRuns);
     };
     let lock = CoverLock::acquire(state_dir);
-    crate::target::apply(state_dir, None, |_| crate::target::Target::Off)
-        .map_err(|e| std::io::Error::other(format!("could not record target off: {e}")))?;
-    let clearance = disengage(&lock)?;
-    // Same reason `handle_unblock` clears it: `resolve_startup_target` feeds
-    // the candidate to `AlwaysConnect` over an `Off` target, so leaving it
-    // would let the next boot reconnect to the server this escape just freed
-    // the host from.
-    crate::target::apply_startup_preference(state_dir, None, |pref| pref.candidate = None)
-        .map_err(|e| std::io::Error::other(format!("could not clear the auto-connect candidate: {e}")))?;
-    tun_engine::routing::failclosed::lockdown_state::set_enabled(&lock, false, None)
-        .map_err(|e| std::io::Error::other(format!("could not record the lockdown intent off: {e}")))?;
-    // On success the clearance is handed back, never dropped. If the candidate
-    // or the intent write fails, it is lost with the error: bindreams/hole#1325.
-    Ok(clearance)
+    let released = release(&lock);
+    let mut saved = vec![crate::target::apply(state_dir, None, |_| crate::target::Target::Off).map(drop)];
+    if released.is_ok() {
+        // Same reason `handle_unblock` clears it: `resolve_startup_target` feeds
+        // the candidate to `AlwaysConnect` over an `Off` target, so leaving it
+        // would let the next boot reconnect to the server this escape just freed
+        // the host from.
+        saved.push(crate::target::apply_startup_preference(state_dir, None, |pref| pref.candidate = None).map(drop));
+        saved.push(tun_engine::routing::failclosed::lockdown_state::set_enabled(
+            &lock, false, None,
+        ));
+    }
+    let mut unsaved = None;
+    for e in saved.into_iter().filter_map(Result::err) {
+        tracing::error!(
+            error = &e as &dyn std::error::Error,
+            "unlock: a record could not be saved"
+        );
+        unsaved.get_or_insert(e);
+    }
+    match (released, unsaved) {
+        (Err(e), _) => Err(UnlockError::Release(e)),
+        // The clearance is lost with the error: bindreams/hole#1325.
+        (Ok(_), Some(e)) => Err(UnlockError::Unsaved(e)),
+        (Ok(clearance), None) => Ok(clearance),
+    }
 }
 
 /// The uninstaller's escape: clear EVERY fail-closed cover and record the target
 /// off, with no running bridge.
 ///
-/// Wider than [`unlock`], which disengages only the standing cover. Like
-/// [`unlock`] it REFUSES against a live bridge instance, so no in-process posture
+/// Like [`unlock`] it REFUSES against a live bridge instance, so no in-process posture
 /// is left claiming a cover that no longer exists (`release_covers_with` names
 /// which state dirs it probes). The refusal is best-effort: a peer state dir whose
 /// lock cannot be probed is warned about and skipped, and other accounts' dirs
@@ -316,7 +347,7 @@ pub fn release_covers() -> std::io::Result<Clearance> {
         // bridge here, so no `Routing` handle to reach the trait method
         // through. `reconciler_tests.rs`'s sanctioned-caller guard matches both
         // forms so this site is visible to it.
-        |lock| tun_engine::routing::failclosed::release_all(lock).map_err(std::io::Error::other),
+        |lock| tun_engine::routing::failclosed::release_all(lock).map_err(|e| std::io::Error::other(e.cause)),
     )
 }
 
@@ -440,12 +471,12 @@ fn unenumerated_views_line(clearance: &Clearance, running_version: &str) -> Opti
 /// Every state dir OTHER than the service's that a bridge on this host could be
 /// holding its liveness lock in.
 ///
-/// The lock is per-state-dir, but the covers `release_all` sweeps are not: on
-/// Windows they are keyed on compile-time GUIDs and are machine-wide, so a
-/// release that only consulted the service's dir would clear the filters of a
-/// bridge started with a different `--state-dir` while that bridge's posture
-/// still claims them — and its next covered start would skip re-engagement and
-/// run uncovered. `cli.rs` defaults foreground and elevated non-`--service`
+/// The lock is per-state-dir, but the covers `release_all` sweeps are not:
+/// Windows finds them by compile-time GUIDs and macOS finds the standing one by
+/// its pf label, so a release that only consulted the service's dir would clear
+/// the cover of a bridge started with a different `--state-dir` while that
+/// bridge's posture still claims it — and its next covered start would skip
+/// re-engagement and run uncovered. `cli.rs` defaults foreground and elevated non-`--service`
 /// runs to a per-user dir, which is that bridge in practice.
 ///
 /// Disclosed residual: a bridge given an explicit `--state-dir` outside this
@@ -519,7 +550,7 @@ fn other_account_state_dirs() -> Vec<PathBuf> {
 /// `peers` are the other state dirs a bridge could be alive in; a lock held in
 /// any of them refuses the release just as the service's own does. Every peer is
 /// locked, including one whose dir does not exist yet: the exclusion IS this
-/// function, and `release_all` sweeps Windows' covers machine-wide, so a bridge
+/// function, and `release_all` finds the standing cover machine-wide, so a bridge
 /// starting under that account mid-release would engage a cover, record the
 /// posture, lose the filters to this sweep, and skip re-engagement on its next
 /// covered start.
@@ -543,9 +574,10 @@ fn release_covers_with(
     release: impl FnOnce(&CoverLock) -> std::io::Result<Clearance>,
 ) -> std::io::Result<Clearance> {
     let Some(liveness) = crate::liveness::BridgeLiveness::try_acquire(state_dir, None)? else {
-        return Err(std::io::Error::other(
-            "a bridge instance is running; stop the bridge before releasing its fail-closed covers",
-        ));
+        return Err(std::io::Error::other(format!(
+            "a bridge is still running on {}; end it, then uninstall again",
+            state_dir.display()
+        )));
     };
     let mut held = vec![liveness];
     let mut probed: Vec<&Path> = vec![state_dir];

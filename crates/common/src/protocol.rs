@@ -1,4 +1,5 @@
 use crate::config::{FilterRule, ServerEntry};
+use crate::settings::{Revision, SettingsChange, SettingsView};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -95,6 +96,10 @@ pub enum BridgeRequest {
     SetLockdown {
         enabled: bool,
     },
+    /// Read the system-wide settings. Maps to `GET /v1/settings`.
+    GetSettings,
+    /// Make one change to the system-wide settings. Maps to `POST /v1/settings`.
+    ChangeSettings(SettingsChange),
     /// Unconditionally clear every fail-closed cover no running session owns
     /// and turn the kill-switch intent off. Maps to `POST /v1/unblock` — the
     /// tray's escape from a cover stranded by an unclean exit.
@@ -127,7 +132,7 @@ pub enum BridgeRequest {
 
 /// The top of the same ladder, and the last rung: this is what the elevation
 /// flow serializes whole. `BridgeRequest` derives `Serialize` and reaches a
-/// [`ServerEntry`] through three of its variants, so without this impl
+/// [`ServerEntry`] through four of its variants, so without this impl
 /// `dump!(&request)` renders the serde tree, the two transparent newtypes
 /// come out as their inner strings, and neither
 /// [`ProxyConfig`]'s nor [`ServerEntry`]'s `Dump` is ever reached.
@@ -159,6 +164,9 @@ impl dump::Dump for BridgeRequest {
                 "TestServer",
                 vec![field("entry", entry.dump()), field("dns", dump::from_serialize(dns))],
             ),
+            BridgeRequest::ChangeSettings(change) => {
+                DumpValue::Map(vec![(DumpValue::String("ChangeSettings".to_string()), change.dump())])
+            }
             // No `ServerEntry` anywhere in these, so the derived `Serialize`
             // tree is the whole rendering. Narrowly a *secret* claim, not a
             // PII one: `ApplyUpdate` renders `payload_path` / `app_dest`
@@ -170,6 +178,7 @@ impl dump::Dump for BridgeRequest {
             | BridgeRequest::Metrics
             | BridgeRequest::Diagnostics
             | BridgeRequest::SetLockdown { .. }
+            | BridgeRequest::GetSettings
             | BridgeRequest::Unblock
             | BridgeRequest::RefreshAccess
             | BridgeRequest::ApplyUpdate { .. } => dump::from_serialize(self),
@@ -184,6 +193,9 @@ pub const NETWORK_BLOCKED_MESSAGE: &str = "The network is blocking the connectio
      reset or got no response. This usually means a firewall or censorship; \
      try a different server.";
 
+/// Shown when a start is refused because Hole is exiting.
+pub const EXITING_MESSAGE: &str = "Hole is exiting.";
+
 /// Typed outcome of a failed `POST /v1/start` (the 500 body). The concurrent-start
 /// rejection is a `ClientError::ConcurrentStart`, not a variant here, so `Failed`
 /// is always a genuine `ProxyError`.
@@ -196,8 +208,71 @@ pub enum StartError {
     AlreadyRunning,
     /// The network reset/dropped the server handshake (DPI / censorship).
     NetworkBlocked,
+    /// Hole is exiting: the bridge took on no start.
+    Exiting,
     /// Any other `ProxyError`. `message` is the system-authored, PII-free reason.
     Failed { message: String },
+}
+
+/// Why the bridge does not take on what it was asked.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Refusal {
+    /// The bridge is exiting, or already ending.
+    Exiting,
+    /// An update is under way.
+    Updating,
+}
+
+impl Refusal {
+    /// The reason as the `message` of an [`ErrorResponse`].
+    pub fn message(self) -> &'static str {
+        match self {
+            Refusal::Exiting => "Hole is exiting",
+            Refusal::Updating => "Hole is updating",
+        }
+    }
+}
+
+/// What a Disconnect could not undo. The sentence for a person is written where it is shown.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Leftover {
+    /// The record that Hole is meant to be disconnected was not saved.
+    Target,
+    /// A record of installed routes is still there.
+    Routes,
+    /// The record of installed routes cannot be read, so whether any is still there is not known.
+    RoutesUnknown,
+    /// A block is still in force.
+    Cover,
+    /// The block could not be lifted for certain, and whether one is in force could not be found out.
+    CoverUnknown,
+}
+
+/// Why a `POST /v1/stop` did not undo everything (the 500 body).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StopError {
+    /// The connection has ended, and `left` stayed.
+    Incomplete { left: Vec<Leftover> },
+    /// The disconnect did not run to its end. `message` is the system-authored, PII-free reason.
+    Failed { message: String },
+}
+
+/// The body of a 409 on `POST /v1/attach`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Refused {
+    pub reason: Refusal,
+    /// The process that refused: a client that waits for the next bridge waits for this one to end.
+    pub bridge: cosca::identity::ProcessIdRecord,
+}
+
+/// The first line of an attachment's stream.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Hello {
+    /// The process the client is talking to.
+    pub bridge: cosca::identity::ProcessIdRecord,
 }
 
 /// Client-side response enum. Used by the GUI client API and elevation flow.
@@ -205,7 +280,8 @@ pub enum StartError {
 /// these variants internally.
 ///
 /// Error channels split by operation: `Start` failures are the typed
-/// [`StartFailed`](BridgeResponse::StartFailed); every other operation uses
+/// [`StartFailed`](BridgeResponse::StartFailed), `Stop` failures the typed
+/// [`StopFailed`](BridgeResponse::StopFailed); every other operation uses
 /// the stringly `Error { message }`.
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 pub enum BridgeResponse {
@@ -221,16 +297,23 @@ pub enum BridgeResponse {
         /// What the bridge measured about a standing lockdown cover on the
         /// host, as opposed to whether this process owns one.
         cover_presence: CoverPresence,
+        /// Whether a cover that `cover_presence` does not measure may still block: the bridge could not confirm its
+        /// release.
+        release_unconfirmed: bool,
         /// Whether a covered start failed and left the host fail-closed (blocked,
         /// not leaked) while not running. Drives the GUI's distinct blocked state
         /// (Retry / Disconnect).
         blocked_until_connected: bool,
+        /// A client holding another revision reads the settings again.
+        settings_revision: Revision,
     },
     Error {
         message: String,
     },
     /// Typed `POST /v1/start` failure. See [`StartError`].
     StartFailed(StartError),
+    /// Typed `POST /v1/stop` failure. See [`StopError`].
+    StopFailed(StopError),
     Metrics {
         bytes_in: u64,
         bytes_out: u64,
@@ -249,6 +332,29 @@ pub enum BridgeResponse {
     TestServerResult {
         outcome: ServerTestOutcome,
     },
+    /// The settings as they are, or as a change left them.
+    Settings(SettingsView),
+}
+
+/// [`Settings`](BridgeResponse::Settings) holds server addresses, which the derived `Serialize` writes in clear.
+impl dump::Dump for BridgeResponse {
+    fn dump(&self) -> dump::DumpValue {
+        use dump::DumpValue;
+        match self {
+            BridgeResponse::Settings(view) => {
+                DumpValue::Map(vec![(DumpValue::String("Settings".to_string()), view.dump())])
+            }
+            // None of these has a field for a server's address or password.
+            BridgeResponse::Ack
+            | BridgeResponse::Status { .. }
+            | BridgeResponse::Error { .. }
+            | BridgeResponse::StartFailed(_)
+            | BridgeResponse::StopFailed(_)
+            | BridgeResponse::Metrics { .. }
+            | BridgeResponse::Diagnostics { .. }
+            | BridgeResponse::TestServerResult { .. } => dump::from_serialize(self),
+        }
+    }
 }
 
 /// Which parts of the network stack the bridge should install when starting

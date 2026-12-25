@@ -1395,7 +1395,7 @@ impl Cover {
             CoverKind::Transient => {
                 let _ = unsafe { delete_all(engine) };
             }
-            // Lockdown: the same witnessed sweep as `bridge unlock`, so the boot-time record is written. The
+            // Lockdown: the witnessed sweep `disengage_lockdown`, so the boot-time record is written. The
             // shared sublayer/provider are owned by the transient sweep. A user stop RELIES on this Drop to open
             // the host, and Drop cannot return an error, so a failure is warned: silence there is
             // indistinguishable from a clean release.
@@ -1570,24 +1570,26 @@ fn presence_of_keys(what: &str, guids: &[GUID]) -> crate::routing::CoverPresence
     }
 }
 
-/// Fail-loud disengage for the `bridge unlock` escape hatch and the standing guard's `Drop`. Deletes all lockdown and
+/// Nothing to do: see [`super::admit_own_traffic`].
+pub fn admit_own_traffic(_lock: &CoverLock, _own_group: Option<u32>) -> Result<(), RoutingError> {
+    Ok(())
+}
+
+/// Fail-loud disengage for the startup sweep and the standing guard's `Drop`. Deletes all lockdown and
 /// App-ID filters by their fixed GUIDs (idempotent: a "not found" delete is a no-op).
 ///
 /// The outcome carries a failure in two cases: the engine open failed, so nothing was issued (BFE is not running or RPC
 /// failed; not "not elevated", since FWPM opens without elevation), or a delete of a listed key was refused (a code
 /// neither success nor not-found, per [`first_delete_failure`]; an unelevated run opens the engine but cannot write).
-/// `unlock_with` writes the lockdown intent off only after the facade's `Ok`, so an `Ok` over a refused cover key would
-/// tell the operator the host is open while the kill switch is engaged. A refused delete of an unlisted filter (one
+/// An `Ok` over a refused cover key would say that the host is open while the kill switch is engaged. A refused delete of an unlisted filter (one
 /// enumeration found) fails nothing: it is reported through [`Clearance::refused_strangers`]
 /// ([`KeyRole::refusal_fails_the_sweep`]).
 ///
 /// Returns a [`SweepOutcome`], not the facade's `Result`; the facade (`failclosed::disengage_lockdown`) turns it into
 /// `Ok(Clearance)` or `Err`. The [`Clearance`] is not a bare unit, for the reason [`release_all`]'s is: a boot-time key
-/// answers not-found on any boot where its object is not live, so turning the kill switch off in a boot where the
-/// bridge never engaged learns nothing about what may sit behind those two keys. `hole bridge unlock` does not clean
-/// them up on a later engage, because `cutover::unlock_with` records the intent off after this sweep and the pre-delete
-/// runs only from [`engage_lockdown`]. The verdict therefore travels to the caller. An unproven twin does not fail the
-/// disengage ([`Clearance`]); `Clearance::leftover_keys` decides whether an operator hears about it.
+/// answers not-found on any boot where its object is not live, so a sweep in a boot where the bridge never engaged
+/// learns nothing about what may sit behind those two keys. An unproven twin does not fail the disengage
+/// ([`Clearance`]).
 pub(super) fn disengage_lockdown(_lock: &CoverLock, witness: ArmingWitness) -> SweepOutcome {
     let (swept, provider) = unsafe {
         let mut engine = HANDLE::default();
@@ -1617,8 +1619,7 @@ pub(super) fn disengage_lockdown(_lock: &CoverLock, witness: ArmingWitness) -> S
 }
 
 /// Whether a lockdown disengage may report success. Pure and separate from the FFI, so the fail-loud rule is a
-/// table-tested decision and not a discarded return value (which is what let an unelevated `hole bridge unlock` report
-/// a host it had not unlocked).
+/// table-tested decision and not a discarded return value.
 ///
 /// Reads [`first_delete_failure`], the fold `release_all` uses, over the by-key list and the provider sweep's deletes
 /// together, filtered by the key's role ([`KeyRole::refusal_fails_the_sweep`]): a refused unrecognised boot-time filter

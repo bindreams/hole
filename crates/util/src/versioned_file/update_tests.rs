@@ -101,6 +101,8 @@ fn a_placement_that_keeps_the_owner_stages_the_new_file_as_the_old_one() {
     let dir = dir();
     let path = put(&dir, "decision.json", br#"{"version":1,"value":"old"}"#);
     crate::dir::testing::own(&path);
+    // Or the writer reads another account's file in its own folder, which it refuses.
+    crate::dir::testing::own(dir.path());
     let owner_of = |p: &std::path::Path| {
         let meta = std::fs::metadata(p).unwrap();
         (meta.uid(), meta.gid())
@@ -142,7 +144,7 @@ fn a_placement_that_keeps_the_owner_refuses_a_hard_link_and_a_symlink_at_the_nam
     let path = put(&linked, "decision.json", old);
     std::fs::hard_link(&path, linked.path().join("planted")).unwrap();
     let file = VersionedFile::<DecisionFile>::new(linked.path());
-    assert_eq!(refused(&file), Some(Refusal::ForeignFile));
+    assert_eq!(refused(&file), Some(Refusal::SecondName));
     assert_eq!(std::fs::read(&path).unwrap(), old);
 
     let symlinked = dir();
@@ -276,7 +278,7 @@ fn create_new_takes_no_lock_and_leaves_the_generation() {
 
 // observe -------------------------------------------------------------------------------------------------------------
 
-/// A second name for a file is read only when the folder's owner can vouch for it. A test cannot make a file the
+/// A second name for a file of the system's is refused. A test cannot make a file the
 /// system owns without being the system, so the case is stated for any runner (as `read_vouched`'s is).
 #[skuld::test]
 fn observe_applies_the_vouched_file_rule() {
@@ -291,9 +293,9 @@ fn observe_applies_the_vouched_file_rule() {
             Loaded::Unreadable { error, kind } => {
                 assert_eq!(
                     crate::dir::Refusal::from_error(&error),
-                    Some(&crate::dir::Refusal::ForeignFile)
+                    Some(&crate::dir::Refusal::SecondName)
                 );
-                assert_eq!(kind, crate::versioned_file::UnreadableKind::File);
+                assert_eq!(kind, crate::versioned_file::UnreadableKind::SecondName);
             }
             other => panic!("the system never made a file with two names: {other:?}"),
         },
@@ -387,4 +389,47 @@ fn a_placement_asking_for_acl_gets_a_directory_that_can_be_protected() {
         file.create_new(&value, &ProtectsDir { wants_acl: true }).unwrap(),
         CreateOutcome::Created
     );
+}
+
+// In an open directory ================================================================================================
+
+#[skuld::test]
+fn a_file_in_an_open_directory_is_stored_read_and_moved_aside_there() {
+    let dir = dir();
+    let open = crate::dir::Dir::open(dir.path(), false, None).unwrap();
+    let file = VersionedFile::<DecisionFile>::in_dir(&open).unwrap();
+    drop(open);
+
+    file.update(&plain(), |now| {
+        assert!(matches!(now.loaded, Loaded::Absent), "{now:?}");
+        (Change::Store(DecisionFile { value: "v".into() }), ())
+    })
+    .unwrap();
+
+    assert!(matches!(file.observe().loaded, Loaded::Current { value, .. } if value.value == "v"));
+    let (_, outcome) = file.update(&plain(), |_| (Change::MoveAside, ())).unwrap();
+    assert_eq!(
+        outcome,
+        UpdateOutcome::MovedAside("decision.json.unreadable.bak".into())
+    );
+    assert!(dir.path().join("decision.json.unreadable.bak").is_file());
+}
+
+/// The handle it is given was opened without the right.
+#[cfg(windows)]
+#[skuld::test]
+fn a_placement_asking_for_acl_can_protect_an_open_directory() {
+    let dir = dir();
+    let open = crate::dir::Dir::open(dir.path(), false, None).unwrap();
+    let file = VersionedFile::<ClaimFile>::in_dir(&open).unwrap();
+    let store = |wants_acl| {
+        file.update(&ProtectsDir { wants_acl }, |_| {
+            (Change::Store(ClaimFile { value: "v".into() }), ())
+        })
+    };
+
+    assert!(store(false).is_err(), "guard: the handle as given cannot protect it");
+
+    store(true).unwrap();
+    assert!(dir.path().join("claim.json").is_file());
 }

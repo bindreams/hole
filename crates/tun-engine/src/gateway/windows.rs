@@ -65,16 +65,21 @@ pub fn best_route(dest: IpAddr) -> Result<Option<RouteHop>, GatewayError> {
     let Some((row, _)) = best_route_row(dest, None)? else {
         return Ok(None);
     };
+    hop_of(&row).map(Some)
+}
+
+/// The hop `row` names, with its interface's alias.
+pub(super) fn hop_of(row: &MIB_IPFORWARD_ROW2) -> Result<RouteHop, GatewayError> {
     let interface_index = row.InterfaceIndex;
     let interface_alias = interface_alias(&row.InterfaceLuid, interface_index)?;
     let next_hop = from_sockaddr_inet(&row.NextHop);
 
-    debug!(%dest, %next_hop, interface_index, interface_alias, "resolved upstream route");
-    Ok(Some(RouteHop {
+    debug!(%next_hop, interface_index, interface_alias, "resolved upstream route");
+    Ok(RouteHop {
         next_hop,
         interface_index,
         interface_alias,
-    }))
+    })
 }
 
 /// The interface of the route [`best_route`] would answer for `dest`, without naming it, so an interface whose alias
@@ -91,7 +96,7 @@ pub(crate) fn best_source_on(dest: IpAddr, interface_index: u32) -> Result<Optio
 
 /// `GetBestRoute2`'s row for `dest`, and the source address it picks, with the outcomes of [`best_route`]. The lookup
 /// is limited to the interface at `interface`, if given.
-fn best_route_row(
+pub(super) fn best_route_row(
     dest: IpAddr,
     interface: Option<u32>,
 ) -> Result<Option<(MIB_IPFORWARD_ROW2, SOCKADDR_INET)>, GatewayError> {
@@ -130,7 +135,7 @@ fn best_route_row(
     Ok(Some((row, best_source)))
 }
 
-fn interface_alias(luid: &NET_LUID_LH, interface_index: u32) -> Result<String, GatewayError> {
+pub(super) fn interface_alias(luid: &NET_LUID_LH, interface_index: u32) -> Result<String, GatewayError> {
     let mut buf = [0u16; IF_ALIAS_BUF];
     // SAFETY: `luid` is a live reference and `buf` is a fixed-size owned array;
     // the binding passes its length, so the callee cannot overrun it.
@@ -163,7 +168,7 @@ fn to_sockaddr_inet(addr: IpAddr) -> SOCKADDR_INET {
     sa
 }
 
-fn from_sockaddr_inet(sa: &SOCKADDR_INET) -> IpAddr {
+pub(super) fn from_sockaddr_inet(sa: &SOCKADDR_INET) -> IpAddr {
     // SAFETY: `SOCKADDR_INET` is a union whose `si_family` discriminant is
     // readable from every variant (all begin with the family field), and the
     // matching variant is read only for its own family.

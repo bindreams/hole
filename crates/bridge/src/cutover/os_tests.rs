@@ -216,7 +216,7 @@ fn macos_sequence_is_swap_then_graceful_shutdown() {
     let mut os = Recorder::default();
     assert_eq!(run_cutover(&mut os).unwrap(), CutoverOutcome::Started);
     // macOS swaps both images FIRST (the running daemon keeps its old inode),
-    // then triggers its OWN graceful shutdown (SIGTERM rides pm.stop(), so the
+    // then triggers its OWN graceful shutdown (SIGTERM rides pm.stop_with(), so the
     // marker-conditional disarm fires). It does NOT wait-for-exit or start: the
     // inline actor SIGTERMs its own process, so a self-wait + explicit start are
     // unreachable — launchd's KeepAlive=true respawns the now-swapped binary.

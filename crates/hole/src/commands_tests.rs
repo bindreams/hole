@@ -582,7 +582,7 @@ fn status_snap(seq: u64, running: bool, error: Option<&str>) -> crate::state::Pr
         bridge: crate::bridge_state::BridgeState::Answered { running },
         error: error.map(Into::into),
         lockdown_enabled: false,
-        cover_presence: CoverPresence::Absent,
+        cover: crate::state::CoverReport::NONE,
         blocked_until_connected: false,
     }
 }
@@ -603,7 +603,9 @@ fn map_status_emits_full_shape_on_status_ok() {
         ipv6_bypass_available: true,
         lockdown_enabled: false,
         cover_presence: CoverPresence::Absent,
+        release_unconfirmed: false,
         blocked_until_connected: false,
+        settings_revision: hole_common::settings::Revision::absent(),
     });
     let j = map_status_response(resp, status_snap(7, true, None));
     for k in [
@@ -639,7 +641,9 @@ fn map_status_sources_running_seq_error_from_snap() {
         ipv6_bypass_available: true,
         lockdown_enabled: false,
         cover_presence: CoverPresence::Absent,
+        release_unconfirmed: false,
         blocked_until_connected: false,
+        settings_revision: hole_common::settings::Revision::absent(),
     });
     let j = map_status_response(resp, status_snap(9, false, Some("proxy task exited unexpectedly")));
     assert_eq!(j["running"], false, "running from snap");
@@ -710,10 +714,23 @@ fn map_status_names_a_bridge_that_did_not_answer() {
         ipv6_bypass_available: true,
         lockdown_enabled: false,
         cover_presence: CoverPresence::Absent,
+        release_unconfirmed: false,
         blocked_until_connected: false,
+        settings_revision: hole_common::settings::Revision::absent(),
     });
     let j = map_status_response(answered, status_snap(3, false, None));
     assert!(j["bridge_notice"].is_null(), "a bridge that answered has no notice");
+}
+
+/// The poll that found the bridge silent still names the block it last reported.
+#[skuld::test]
+fn map_status_names_a_block_from_the_snapshot() {
+    let open = map_status_response(Err(ClientError::PermissionDenied), status_snap(3, false, None));
+    assert_eq!(open["block_in_force"], false);
+    let mut snap = status_snap(3, false, None);
+    snap.cover.standing = CoverPresence::Live;
+    let blocked = map_status_response(Err(ClientError::PermissionDenied), snap);
+    assert_eq!(blocked["block_in_force"], true);
 }
 
 /// PII guard: on a death the mapper emits the snapshot's path-free sentinel,
@@ -729,7 +746,9 @@ fn map_status_death_error_is_the_sentinel_only() {
         ipv6_bypass_available: true,
         lockdown_enabled: false,
         cover_presence: CoverPresence::Absent,
+        release_unconfirmed: false,
         blocked_until_connected: false,
+        settings_revision: hole_common::settings::Revision::absent(),
     });
     let j = map_status_response(resp, status_snap(4, false, Some("proxy task exited unexpectedly")));
     assert_eq!(j["error"], "proxy task exited unexpectedly");
@@ -1111,9 +1130,9 @@ fn to_import_failure_missing_field_becomes_unrecognized_format() {
 
 #[skuld::test]
 fn to_import_failure_unsupported_plugin_carries_name_and_list() {
-    let err = hole_common::import::ImportError::UnsupportedPlugin {
+    let err = hole_common::import::ImportError::Plugin(hole_common::config::PluginNameError::NotBundled {
         name: "kcptun".to_string(),
-    };
+    });
     let failure = to_import_failure(err);
     match failure {
         ImportFailure::UnsupportedPlugin { plugin, supported } => {

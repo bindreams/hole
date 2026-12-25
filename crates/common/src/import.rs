@@ -1,5 +1,4 @@
-use crate::config::{is_valid_plugin_name, Password, ServerEntry};
-use crate::plugin as known_plugin;
+use crate::config::{check_plugin_name, Password, PluginNameError, ServerEntry};
 use thiserror::Error;
 use uuid::Uuid;
 
@@ -24,18 +23,8 @@ pub enum ImportError {
     MissingField(&'static str),
     #[error("invalid field value: {0}")]
     InvalidValue(String),
-    /// The file specified a plugin name that Hole does not ship. The user
-    /// must modify the profile to use one of the bundled plugins.
-    ///
-    /// The "bundled list" in the error message is derived from
-    /// [`crate::plugin::known_plugin_names_joined`], which lists only the
-    /// user-visible plugins from `crate::plugin::KNOWN_PLUGINS` (the `ex-ray`
-    /// impl-detail entry is hidden), so it cannot drift from that table.
-    #[error(
-        "plugin \"{name}\" is not bundled with Hole. Bundled plugins: {}",
-        crate::plugin::known_plugin_names_joined()
-    )]
-    UnsupportedPlugin { name: String },
+    #[error(transparent)]
+    Plugin(#[from] PluginNameError),
 }
 
 /// Hand-written rather than `#[from]`: the derive would keep the
@@ -136,27 +125,8 @@ fn parse_server_value(value: &serde_json::Value) -> Result<ServerEntry, ImportEr
     let plugin = value.get("plugin").and_then(|v| v.as_str()).map(String::from);
     let plugin_opts = value.get("plugin_opts").and_then(|v| v.as_str()).map(String::from);
 
-    // Two-step plugin validation: shape first (security — reject paths,
-    // shell metacharacters), then membership in the shipped list. The
-    // shape check still has to run because a malformed name like
-    // "/usr/bin/evil" would falsely report as "unknown plugin" otherwise.
-    //
-    // PII boundary: the "invalid shape" message does NOT echo the
-    // rejected name. A user could mistype a password into the plugin
-    // field; the bytes (which fail the alphanumeric+`._-` check) must
-    // not flow through to the user-visible dialog. Tested at
-    // [`invalid_plugin_name_does_not_leak_input`] in import_tests.rs.
     if let Some(ref pname) = plugin {
-        if !is_valid_plugin_name(pname) {
-            return Err(ImportError::InvalidValue(
-                "plugin name must be a simple identifier \
-                 (letters, digits, underscores, hyphens, periods)"
-                    .to_string(),
-            ));
-        }
-        if !known_plugin::is_known(pname) {
-            return Err(ImportError::UnsupportedPlugin { name: pname.clone() });
-        }
+        check_plugin_name(pname)?;
     }
 
     Ok(ServerEntry {

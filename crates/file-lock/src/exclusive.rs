@@ -203,6 +203,7 @@ pub struct Exclusive {
     // Never read: closing it on drop releases the lock.
     #[allow(dead_code)]
     file: File,
+    dir: Dir,
 }
 
 impl Exclusive {
@@ -230,7 +231,7 @@ impl Exclusive {
     /// real caller owns through the owner rule, which an unprivileged test cannot
     /// otherwise make fail.
     fn try_acquire_as(path: &Path, owner: Option<(u32, u32)>, caller: platform::Caller) -> io::Result<Option<Self>> {
-        Ok(platform::open_locked(path, false, owner, caller)?.map(|file| Exclusive { file }))
+        platform::open_locked(path, false, owner, caller)
     }
 
     /// Acquire the lock, blocking until it is available. See [`Self::try_acquire`]
@@ -244,8 +245,13 @@ impl Exclusive {
 
     /// [`Self::acquire`] as `caller`; see [`Self::try_acquire_as`].
     fn acquire_as(path: &Path, owner: Option<(u32, u32)>, caller: platform::Caller) -> io::Result<Self> {
-        let file = platform::open_locked(path, true, owner, caller)?.expect("blocking open_locked always returns Some");
-        Ok(Exclusive { file })
+        Ok(platform::open_locked(path, true, owner, caller)?.expect("blocking open_locked always returns Some"))
+    }
+
+    /// The folder the lock file is in: the handle the file was opened through, so it stays that folder whatever the
+    /// path names later.
+    pub fn dir(&self) -> &Dir {
+        &self.dir
     }
 }
 

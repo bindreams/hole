@@ -6,24 +6,28 @@ records in its {term}`state directory`, clears them on a clean shutdown, and rep
 
 ## When recovery runs
 
-All recovery runs after the IPC socket has bound, so a second bridge instance that fails the bind never touches the first
-one's state. The order, in {src}`crates/bridge/src/foreground.rs` and the two service entry points
+All recovery runs after the IPC socket has bound and with the bridge's liveness lock held
+({src}`crates/bridge/src/liveness.rs`). The lock, not the bind, is what keeps a second bridge from the first one's state:
+one started on the same state directory waits for it until the first has ended. The order, in {src}`crates/bridge/src/foreground.rs` and the two service entry points
 ({src}`crates/bridge/src/platform/windows.rs`, {src}`crates/bridge/src/platform/macos.rs`):
 
 1. **DNS recovery** (`dns::recovery::recover_dns_config`) runs first of the state recoveries. If recovery itself is
    interrupted, the user is left with working DNS and broken routes, which is easier to diagnose than the reverse.
-1. **`boot::recover_then_reconcile`** ({src}`crates/bridge/src/boot.rs`) runs the rest, in this order: route recovery
-   (which also decides what becomes of a cover left behind), the plugin reap, then the reconcile of the persisted target.
-   The reap comes before the reconcile because it kills every recorded plugin and cannot tell a previous bridge's from the
-   one an auto-connect is about to start. IPC is not served until this returns.
+1. **The plugin reap** (`boot::end_left_plugins`, {src}`crates/bridge/src/boot.rs`) comes before the reconcile because it
+   kills every recorded plugin and cannot tell a previous bridge's from the one an auto-connect is about to start. The
+   reconcile takes a value that only the reap makes. On macOS the reap runs before the DNS recovery: the plugin folders
+   are repaired between the two, and a plugin left running may still work in one:
+   [plugin binaries](plugin-binaries.md#macos-the-folder-the-service-keeps).
+1. **`boot::recover_then_reconcile`** runs the rest, in this order: route recovery (which also decides what becomes of a
+   cover left behind), then the reconcile of the persisted target. IPC is not served until this returns.
 1. **The crash-marker sweep** reports a native crash of an earlier run; see [native crashes](native-crashes.md).
 
-The Windows service path differs. Right after the bind and the liveness lock it sweeps the stale update marker and reports
-Running, before any other step. Its remaining steps (`registration::run_startup_steps`) then run in this order: the
-startup repairs (`registration::run_startup_repairs`), DNS recovery, `boot::recover_then_reconcile`, the crash-marker
-sweep, and last the sweep of `hole.exe.old-*` leftovers from a cutover. The foreground bridge and macOS sweep the update
-marker last, after the crash markers. The ETW consumer, whose sweep is in the table below, starts after all the service
-path's steps and before the crash-marker sweep on the foreground path.
+The Windows service path differs. Right after the bind and the liveness lock it sweeps the stale update marker and
+reports Running, before any other step. Its remaining steps (`registration::run_startup_steps`) then run in this order:
+the startup repairs (`registration::run_startup_repairs`), DNS recovery, the plugin reap,
+`boot::recover_then_reconcile`, the crash-marker sweep, and last the sweep of `hole.exe.old-*` leftovers from a cutover.
+The foreground bridge and macOS sweep the update marker last, after the crash markers. The ETW consumer, whose sweep is
+in the table below, starts after all the service path's steps and before the crash-marker sweep on the foreground path.
 
 ## What is recorded
 
@@ -33,7 +37,7 @@ The state directory is described in [the architecture overview](overview.md). It
 | Record                                                                       | Holds                                                              | The replay                                                                                                           | Gone when                     |
 | ---------------------------------------------------------------------------- | ------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------- | ----------------------------- |
 | `bridge-routes.json`                                                         | The routes this run installed, and the identity they went in under | `routing::recover_routes` deletes the routes in `installed`, and nothing else: [route ownership](route-ownership.md) | Every route is confirmed gone |
-| `bridge-plugins.json`                                                        | The identity of each running plugin process                        | `plugin_recovery::reap_recorded_plugins` kills each by exact identity                                                | Every record is accounted for |
+| `bridge-plugins.json`                                                        | The identity of each running plugin process                        | `plugin_recovery::reap_recorded_plugins` kills each, by exact identity, and waits for its exit                       | Every record is accounted for |
 | `bridge-dns.json`                                                            | What an older build's crashed run changed on an adapter            | `dns::recovery::recover_dns_config`, described below                                                                 | Always evaluated once         |
 | The cover's records                                                          | Intent, pf state, the boot-time witness                            | [Recovery, adoption and the cover lock](kill-switch-recovery.md#what-a-startup-measures-and-reads)                   | Per that page                 |
 | ETW sessions (Windows; no file)                                              | The `hole-bridge-etw-<pid>` trace session                          | `etw_sweep::sweep_sessions_with_prefix`, run when the bridge starts its ETW consumer                                 | Always                        |
@@ -48,8 +52,11 @@ same time. The checkpointing that keeps the record accurate, and what recovery d
 
 ### Plugins
 
-The reap removes a record only for a plugin it accounted for: killed, provably gone, or a record this build cannot read
-(an earlier release's format, another platform or boot, or an invalid pid), which is dropped without a kill. A record it
+The reap kills every recorded plugin, then waits for them to exit, at most `EXIT_LIMIT` for all of them
+({src}`crates/bridge/src/exit_limit.rs`): until its exit a killed plugin can still change the folder it works in. The reap
+removes a record only for a plugin it accounted for: one that has exited or is provably gone, or a record this build
+cannot read (an earlier release's format, another platform or boot, or an invalid pid), which is dropped without a kill.
+A plugin that has not exited in time is logged and keeps its record, and the start goes on. A record the reap
 cannot judge keeps the file, and so do a file that is unreadable, from a newer release or corrupt: forgetting a record
 could leave a plugin running that holds a server connection and a local port. A file at an obsolete schema is discarded,
 which accepts a one-time orphan leak. The same reap runs at bridge start, in session teardown, and in the test harness's

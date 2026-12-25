@@ -132,6 +132,9 @@ export interface ProxyStatus {
   error: string | null;
   /// Names a bridge that did not answer; `null` when it answered.
   bridge_notice: string | null;
+  /// Whether Hole blocks the network. A block that could not be ruled out
+  /// counts.
+  block_in_force: boolean;
   /// Filter rules the bridge rejected and is NOT enforcing. `null` when the
   /// bridge could not vouch this poll (a non-Status arm); the UI keeps the
   /// last-known list in that case.

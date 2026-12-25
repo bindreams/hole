@@ -18,15 +18,21 @@ export type ConnectionState =
   | "connection-failed" //  red,       "Connection failed",  click → start (retry)
   | "disconnection-failed"; // green,  "Disconnect failed",  click → stop  (retry)
 
+export type IdleState = Exclude<ConnectionState, "connecting" | "cancelling" | "disconnecting">;
+
 /// Idle states never have a pending IPC request. Polling may overwrite
 /// state only when the current state is in this set — transition states
 /// must not be clobbered mid-flight.
-export const IDLE_STATES = new Set<ConnectionState>([
+export const IDLE_STATES: ReadonlySet<ConnectionState> = new Set<IdleState>([
   "disconnected",
   "connected",
   "connection-failed",
   "disconnection-failed",
 ]);
+
+export function isIdle(state: ConnectionState): state is IdleState {
+  return IDLE_STATES.has(state);
+}
 
 /// Transition states show a spinner. All three are interactive: a click in
 /// `connecting` fires `cancel_proxy`; a click in `cancelling`/`disconnecting`
@@ -34,14 +40,34 @@ export const IDLE_STATES = new Set<ConnectionState>([
 export const TRANSITION_STATES = new Set<ConnectionState>(["connecting", "disconnecting", "cancelling"]);
 
 /// Backend `ToggleOutcome` (Rust enum, lowercase-serialized).
-/// Must match `crates/hole/src/tray.rs::ToggleOutcome`.
-export type ToggleOutcome = "running" | "stopped" | "cancelled";
+/// Must match `crates/hole/src/tray.rs::ToggleOutcome`. `incomplete`: the
+/// proxy is stopped, and the text says what the disconnect could not undo.
+export type ToggleOutcome = "running" | "stopped" | "cancelled" | { incomplete: string };
 
 /// True if the UI represents the proxy as "running" for the user — i.e.
 /// clicking the button should initiate a disconnect. True for `connected`
 /// and for `disconnection-failed` (proxy still up because a stop failed).
 export function isEffectivelyOn(state: ConnectionState): boolean {
   return state === "connected" || state === "disconnection-failed";
+}
+
+/// Whether the sidebar offers Disconnect: Hole blocks the network while nothing runs, so the power button can only
+/// connect.
+export function offersDisconnect(state: ConnectionState, blockInForce: boolean): boolean {
+  return blockInForce && isIdle(state) && !isEffectivelyOn(state);
+}
+
+/// The state a disconnect that failed, or that the user left, settles in. With nothing running before it, it had
+/// only a block to lift, so there is still no connection to claim.
+export function stateAfterFailedDisconnect(before: IdleState): IdleState {
+  switch (before) {
+    case "disconnected":
+    case "connection-failed":
+      return before;
+    case "connected":
+    case "disconnection-failed":
+      return "disconnection-failed";
+  }
 }
 
 /// Human-readable status text shown next to the power button.
@@ -104,6 +130,7 @@ export function powerBtnClassFor(state: ConnectionState): string {
 /// Map the backend-side `ToggleOutcome` variants (serialized lowercase)
 /// to the frontend state that should result when a toggle succeeds.
 export function stateForToggleOutcome(outcome: ToggleOutcome): ConnectionState {
+  if (typeof outcome === "object") return "disconnected";
   switch (outcome) {
     case "running":
       return "connected";

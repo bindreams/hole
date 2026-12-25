@@ -196,14 +196,13 @@ fn launch_gui(show_dashboard: bool) {
             if let Some(instance) = instance {
                 let handle = app.handle().clone();
                 instance.serve(move |args| {
-                    handle.state::<hole::single_instance::LaunchIntake>().admit(|| {
-                        let app = handle.clone();
-                        forwarded_launch::answer(
-                            &args,
-                            |job| handle.run_on_main_thread(job).map_err(std::io::Error::other),
-                            move || tray::open_settings_window(&app),
-                        )
-                    })
+                    let app = handle.clone();
+                    forwarded_launch::answer(
+                        &handle.state::<hole::single_instance::LaunchIntake>(),
+                        &args,
+                        |job| handle.run_on_main_thread(job).map_err(std::io::Error::other),
+                        move || tray::open_settings_window(&app),
+                    )
                 });
             }
             // Manage shared state here (instead of pre-`.setup()`) so that
