@@ -10,7 +10,7 @@ use crate::detached::DetachedWork;
 use crate::known_lockdown::{KnownLockdown, KnownLockdownCell};
 use crate::lifecycle::{AdmissionError, Attachment, Lifecycle};
 use crate::proxy::{Proxy, ProxyError};
-use crate::proxy_manager::{LockdownOffError, ProxyManager, ProxyState};
+use crate::proxy_manager::{admit_own_traffic, until_rules_hold, LockdownOffError, ProxyManager, ProxyState};
 use crate::server_test::{run_server_test, TestConfig};
 use crate::service_stop::StopPhase;
 use crate::settings::{ChangeError, SettingsStore};
@@ -1280,6 +1280,8 @@ const ACCESS_NOT_REFRESHED: &str = "the bridge could not set its socket's access
 ///
 /// Blocking OS calls (the group's members, the list), so they run on the blocking pool. The read and the write are
 /// one section under [`IpcState::access_refresh`], whose guard moves into the blocking task.
+///
+/// The group may be new, so before the answer the bridge's own traffic is admitted too ([`admit_after_refresh`]).
 async fn handle_refresh_access<P: Proxy + 'static, R: Routing + 'static>(
     State(state): State<Arc<IpcState<P, R>>>,
 ) -> Result<Json<EmptyResponse>, (StatusCode, Json<ErrorResponse>)> {
@@ -1289,7 +1291,9 @@ async fn handle_refresh_access<P: Proxy + 'static, R: Routing + 'static>(
         let _one_at_a_time = one_at_a_time;
         apply_socket_permissions(&path)
     });
-    match task.await {
+    let list_set = task.await;
+    admit_after_refresh(&state).await;
+    match list_set {
         Ok(Ok(())) => {
             info!("socket access list set again");
             Ok(Json(EmptyResponse {}))
@@ -1318,6 +1322,33 @@ async fn handle_refresh_access<P: Proxy + 'static, R: Routing + 'static>(
                 }),
             ))
         }
+    }
+}
+
+/// Let the bridge's own traffic through a block that is up already. On macOS a bridge that started before there was a
+/// `hole` group takes it here ([`crate::own_group::OwnGroup::gid`]).
+///
+/// The access list alone decides the request's answer, so a failure is only logged: the next start admits its traffic
+/// again, and fails if it cannot.
+async fn admit_after_refresh<P: Proxy + 'static, R: Routing + 'static>(state: &IpcState<P, R>) {
+    let routing = Arc::clone(&state.routing);
+    let shutdown = state.lifecycle.shutdown_token();
+    let runtime = tokio::runtime::Handle::current();
+    // On the blocking pool, since it waits for the cover lock without holding the proxy lock (see `IpcState::proxy`).
+    let task = tokio::task::spawn_blocking(move || {
+        runtime.block_on(until_rules_hold(&shutdown, || admit_own_traffic(&*routing)))
+    });
+    match task.await {
+        Ok(Ok(())) => {}
+        Ok(Err(ProxyError::Cancelled)) => info!("the bridge is stopping, so its own traffic was not admitted"),
+        Ok(Err(e)) => error!(
+            error = &e as &dyn std::error::Error,
+            "could not let Hole's own traffic through the kill switch's block"
+        ),
+        Err(e) => error!(
+            error = &e as &dyn std::error::Error,
+            "the task that admits Hole's own traffic panicked"
+        ),
     }
 }
 

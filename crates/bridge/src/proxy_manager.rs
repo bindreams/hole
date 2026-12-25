@@ -2225,10 +2225,10 @@ fn tunnel_mode_label(mode: &TunnelMode) -> &'static str {
     }
 }
 
-/// Run `attempt`, a change to the firewall rules, until no other program changes them under it, or the start is
+/// Run `attempt`, a change to the firewall rules, until no other program changes them under it, or `cancel` is
 /// cancelled. A paced re-check: each try reads the rules again, and in the pause an Unblock that waits for the cover
 /// lock gets it.
-async fn until_rules_hold<T>(
+pub(crate) async fn until_rules_hold<T>(
     cancel: &CancellationToken,
     mut attempt: impl FnMut() -> Result<T, tun_engine::RoutingError>,
 ) -> Result<T, ProxyError> {
@@ -2245,7 +2245,7 @@ async fn until_rules_hold<T>(
 }
 
 /// [`Routing::admit_own_traffic`], one section under the cover lock so the lock is never held across an `.await`.
-fn admit_own_traffic<R: Routing>(routing: &R) -> Result<(), tun_engine::RoutingError> {
+pub(crate) fn admit_own_traffic<R: Routing>(routing: &R) -> Result<(), tun_engine::RoutingError> {
     routing.admit_own_traffic(&routing.lock_covers())
 }
 

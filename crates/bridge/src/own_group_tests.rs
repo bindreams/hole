@@ -1,7 +1,9 @@
 use super::*;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::Arc;
 
 /// What [`take_with`] answers, and the group it set.
-fn taken(is_root: bool, group: io::Result<Option<u32>>, set: io::Result<()>) -> (OwnGroup, Option<u32>) {
+fn taken(is_root: bool, group: io::Result<Option<u32>>, set: io::Result<()>) -> (TakeOutcome, Option<u32>) {
     let mut asked = None;
     let own = take_with(
         is_root,
@@ -21,7 +23,7 @@ fn refused() -> io::Error {
 #[skuld::test]
 fn root_takes_the_group_and_answers_the_id_it_took() {
     let (own, set) = taken(true, Ok(Some(501)), Ok(()));
-    assert!(matches!(own, OwnGroup::Taken(501)), "{own:?}");
+    assert!(matches!(own, TakeOutcome::Taken(501)), "{own:?}");
     assert_eq!((own.gid(), set), (Some(501), Some(501)));
 }
 
@@ -29,20 +31,46 @@ fn root_takes_the_group_and_answers_the_id_it_took() {
 #[skuld::test]
 fn a_bridge_that_did_not_take_the_group_has_no_id() {
     let (own, set) = taken(false, Ok(Some(501)), Ok(()));
-    assert!(matches!(own, OwnGroup::NotRoot), "{own:?}");
+    assert!(matches!(own, TakeOutcome::NotRoot), "{own:?}");
     assert_eq!((own.gid(), set), (None, None));
 
     let (own, set) = taken(true, Ok(None), Ok(()));
-    assert!(matches!(own, OwnGroup::Missing), "{own:?}");
+    assert!(matches!(own, TakeOutcome::Missing), "{own:?}");
     assert_eq!((own.gid(), set), (None, None));
 
     let (own, set) = taken(true, Err(refused()), Ok(()));
-    assert!(matches!(own, OwnGroup::Failed(_)), "{own:?}");
+    assert!(matches!(own, TakeOutcome::Failed(_)), "{own:?}");
     assert_eq!((own.gid(), set), (None, None));
 
     let (own, set) = taken(true, Ok(Some(501)), Err(refused()));
-    assert!(matches!(own, OwnGroup::Failed(_)), "{own:?}");
+    assert!(matches!(own, TakeOutcome::Failed(_)), "{own:?}");
     assert_eq!((own.gid(), set), (None, Some(501)));
+}
+
+/// `hole bridge grant-access` can make the group while the bridge runs. A process that has the group sets it no more.
+#[skuld::test]
+fn a_group_made_after_the_start_is_taken_when_its_id_is_next_asked_for() {
+    let made = Arc::new(AtomicBool::new(false));
+    let sets = Arc::new(AtomicU32::new(0));
+    let own = OwnGroup::taken_by({
+        let (made, sets) = (Arc::clone(&made), Arc::clone(&sets));
+        move || {
+            take_with(
+                true,
+                || Ok(made.load(Ordering::SeqCst).then_some(501)),
+                |_| {
+                    sets.fetch_add(1, Ordering::SeqCst);
+                    Ok(())
+                },
+            )
+        }
+    });
+    assert_eq!(own.gid(), None, "guard: there is no group yet");
+
+    made.store(true, Ordering::SeqCst);
+
+    assert_eq!((own.gid(), own.gid()), (Some(501), Some(501)));
+    assert_eq!(sets.load(Ordering::SeqCst), 1);
 }
 
 /// The group belongs to the process, so the real call runs in a child: this test binary, re-executed.
@@ -64,7 +92,13 @@ pub(crate) mod child {
         // SAFETY: takes no pointer and cannot fail.
         let is_root = unsafe { libc::geteuid() } == 0;
 
-        let own = take_with(is_root, || Ok(Some(gid)), os::set_group);
+        // The group is there from the second try on, which another thread makes while this one runs.
+        let group_made = AtomicBool::new(false);
+        let own = OwnGroup::taken_by(move || {
+            let group = group_made.swap(true, Ordering::SeqCst).then_some(gid);
+            take_with(is_root, || Ok(group), os::set_group)
+        });
+        let taken = std::thread::spawn(move || own.gid()).join().expect("take the group");
 
         let id = |flags: &[&str]| {
             let out = Command::new("/usr/bin/id").args(flags).output().expect("run id");
@@ -72,7 +106,7 @@ pub(crate) mod child {
         };
         println!(
             "{ANSWER}{:?}, a child has uid {}, gid {}, real gid {}",
-            own.gid(),
+            taken,
             id(&["-u"]),
             id(&["-g"]),
             id(&["-g", "-r"])

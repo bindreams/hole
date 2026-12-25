@@ -322,7 +322,52 @@ fn lockdown_permits_are_never_syn_only() {
         &build_lockdown_main_ruleset(TUN_IF, v4(), "", Some(HOLE_GID)),
         "the standing lockdown",
     );
-    assert_no_permit_is_syn_only(&build_lockdown_start_ruleset(HOLE_GID, ""), "the start's lockdown");
+    let admitting = build_admitting_ruleset(HOLE_GID, &live_rules(OLDER_COVER));
+    assert_no_permit_is_syn_only(&admitting, "the lockdown with Hole's own programs admitted");
+}
+
+/// `listed`, a listing of a cover after an admission, without the two rules (TCP and UDP) that the permit for `gid` lists
+/// as. The rest is sorted: `pfctl` may reorder rules when it loads them, which changes nothing among permits that are
+/// all `quick`. A block before a permit would, so it fails here.
+#[cfg(target_os = "macos")]
+pub(crate) fn rules_besides_the_permit(listed: &[String], gid: u32) -> Vec<String> {
+    let last_pass = listed.iter().rposition(|rule| rule.starts_with("pass"));
+    let first_block = listed.iter().position(|rule| rule.starts_with("block"));
+    assert!(last_pass < first_block, "a block comes before a permit: {listed:#?}");
+    let (permits, mut others): (Vec<String>, Vec<String>) = listed
+        .iter()
+        .cloned()
+        .partition(|rule| ruleset_permits_own_programs(rule, gid));
+    for protocol in ["tcp", "udp"] {
+        let of_protocol = permits.iter().filter(|p| p.contains(&format!("proto {protocol} ")));
+        assert_eq!(of_protocol.count(), 1, "{protocol}: {listed:#?}");
+    }
+    assert_eq!(permits.len(), 2, "{listed:#?}");
+    others.sort();
+    others
+}
+
+/// What pf would list for a cover is what a start reads, so it must load again as the same rules.
+#[cfg(target_os = "macos")]
+#[skuld::test]
+fn pfs_own_listing_of_a_cover_loads_again_as_the_same_rules() {
+    let listed = |ruleset: &str| -> Vec<String> {
+        pfctl_normalized(ruleset)
+            .into_iter()
+            .filter(|l| l.starts_with("pass") || l.starts_with("block"))
+            .collect()
+    };
+    for server in [v4(), "2001:db8::7".parse().unwrap()] {
+        let mut cover = listed(&build_lockdown_main_ruleset(TUN_IF, server, "", None));
+        assert_eq!(cover.len(), 6, "guard: the listing has the cover's rules: {cover:?}");
+
+        let filter: String = cover.iter().map(|rule| format!("{rule}\n")).collect();
+        let admitted = listed(&build_admitting_ruleset(HOLE_GID, &live_rules(&filter)));
+
+        cover.sort();
+        assert_eq!(rules_besides_the_permit(&admitted, HOLE_GID), cover);
+        assert!(ruleset_carries_our_label(&admitted.join("\n")));
+    }
 }
 
 #[skuld::test]
@@ -629,7 +674,7 @@ fn the_tunnels_ruleset_lets_out_the_server_the_tunnel_and_holes_own_programs() {
          pass out quick on lo0 all no state\n\
          pass in quick on lo0 all no state\n\
          pass out quick from any to 203.0.113.7 no state\n\
-         pass out quick proto { tcp udp } from any to any user root group 501 no state\n\
+         pass out quick proto { tcp udp } from any to any user root group 501 label \"hole-programs-501\" no state\n\
          pass out quick on hole-tun all no state\n\
          block drop out quick inet6 all\n\
          block drop out quick all label \"hole-lockdown\"\n"
@@ -652,42 +697,86 @@ fn the_tunnels_ruleset_without_a_group_names_no_program() {
     );
 }
 
-#[skuld::test]
-fn the_starts_ruleset_lets_out_only_holes_own_programs() {
-    assert_eq!(
-        build_lockdown_start_ruleset(HOLE_GID, NAT),
-        "set block-policy drop\n\
-         set skip on lo0\n\
-         nat on en0 from any to any -> (en0)\n\
-         pass out quick on lo0 all no state\n\
-         pass in quick on lo0 all no state\n\
-         pass out quick proto { tcp udp } from any to any user root group 501 no state\n\
-         block drop out quick inet6 all\n\
-         block drop out quick all label \"hole-lockdown\"\n"
-    );
+// admit_own_traffic (a cover that is already live) --------------------------------------------------------------------
+
+/// `pfctl -sr` over a cover that names a server and a TUN and has no permit for Hole's own programs.
+const OLDER_COVER: &str = "pass out quick on lo0 all no state\n\
+                           pass in quick on lo0 all no state\n\
+                           pass out quick inet from any to 203.0.113.7 no state\n\
+                           pass out quick on utun4 all no state\n\
+                           block drop out quick inet6 all\n\
+                           block drop out quick all label \"hole-lockdown\"\n";
+
+fn live_rules(filter: &str) -> RulesInForce {
+    RulesInForce {
+        filter: filter.to_owned(),
+        nat: NAT.to_owned(),
+    }
 }
 
-// admit_own_traffic (a start under a cover that is already live) ------------------------------------------------------
-
-/// The rulesets a start loads over a host whose cover was measured as `presence`.
-fn loaded_by_a_start(own_group: Option<u32>, presence: CoverPresence) -> Vec<String> {
+/// The rulesets an admission loads over a host whose cover was measured as `presence` and whose filter rules are then
+/// `filter`.
+fn loaded_by_an_admission(own_group: Option<u32>, presence: CoverPresence, filter: &str) -> Vec<String> {
     let mut ops = RecordingEngageOps::default();
-    admit_own_traffic_with(own_group, presence, || Ok(NAT.to_owned()), &mut ops).unwrap();
+    admit_own_traffic_with(own_group, presence, || Ok(live_rules(filter)), &mut ops).unwrap();
     assert!(!ops.log.contains(&"flush_states") && !ops.log.contains(&"drop_token"));
     ops.loaded
 }
 
+/// The server and the TUN may be those of another bridge's running tunnel, and a later bridge without the group reaches
+/// its server only through the server's permit.
 #[skuld::test]
-fn a_start_reloads_a_live_cover_with_the_hosts_nat_rules() {
+fn an_admission_adds_holes_own_programs_and_keeps_every_rule_in_force() {
     assert_eq!(
-        loaded_by_a_start(Some(HOLE_GID), CoverPresence::Live),
-        [build_lockdown_start_ruleset(HOLE_GID, NAT)]
+        loaded_by_an_admission(Some(HOLE_GID), CoverPresence::Live, OLDER_COVER),
+        ["set require-order no\n\
+          set block-policy drop\n\
+          set skip on lo0\n\
+          nat on en0 from any to any -> (en0)\n\
+          pass out quick proto { tcp udp } from any to any user root group 501 label \"hole-programs-501\" no state\n\
+          pass out quick on lo0 all no state\n\
+          pass in quick on lo0 all no state\n\
+          pass out quick inet from any to 203.0.113.7 no state\n\
+          pass out quick on utun4 all no state\n\
+          block drop out quick inet6 all\n\
+          block drop out quick all label \"hole-lockdown\"\n"]
     );
+}
+
+/// [`OLDER_COVER`] after an admission under gid 501, as pf lists it.
+fn admitted_cover() -> String {
+    let permit = |protocol| {
+        format!("pass out quick proto {protocol} all user = 0 group = 501 no state label \"hole-programs-501\"\n")
+    };
+    format!("{}{}{OLDER_COVER}", permit("tcp"), permit("udp"))
+}
+
+#[skuld::test]
+fn a_second_admission_loads_nothing() {
+    assert_eq!(
+        loaded_by_an_admission(Some(501), CoverPresence::Live, &admitted_cover()),
+        Vec::<String>::new()
+    );
+}
+
+/// The `hole` group made anew has another id. 50 is a prefix of the one the cover names.
+#[skuld::test]
+fn an_admission_under_another_gid_adds_that_one() {
+    for gid in [50, 502] {
+        let loaded = loaded_by_an_admission(Some(gid), CoverPresence::Live, &admitted_cover());
+        assert_eq!(loaded.len(), 1, "{gid}");
+        assert!(
+            loaded[0].contains(&format!("user root group {gid} label")),
+            "{}",
+            loaded[0]
+        );
+        assert!(loaded[0].ends_with(&admitted_cover()), "{}", loaded[0]);
+    }
 }
 
 /// Loading over a host that no cover blocks would install one.
 #[skuld::test]
-fn a_start_loads_nothing_where_no_cover_is_confirmed_live() {
+fn an_admission_loads_nothing_where_no_cover_is_confirmed_live() {
     for presence in [
         CoverPresence::Absent,
         CoverPresence::Recorded,
@@ -695,26 +784,43 @@ fn a_start_loads_nothing_where_no_cover_is_confirmed_live() {
         CoverPresence::Unreachable,
     ] {
         assert_eq!(
-            loaded_by_a_start(Some(HOLE_GID), presence),
+            loaded_by_an_admission(Some(HOLE_GID), presence, OLDER_COVER),
             Vec::<String>::new(),
             "{presence:?}"
         );
     }
 }
 
-/// The ruleset in force still lets the server out. A ruleset for the start alone would have no permit left.
+/// The rules read are then the host's own, which are not Hole's to load.
 #[skuld::test]
-fn a_start_without_the_group_keeps_the_ruleset_in_force() {
-    assert_eq!(loaded_by_a_start(None, CoverPresence::Live), Vec::<String>::new());
+fn an_admission_loads_nothing_where_the_cover_was_lifted_since_it_was_measured() {
+    assert_eq!(
+        loaded_by_an_admission(
+            Some(HOLE_GID),
+            CoverPresence::Live,
+            "pass out all flags S/SA keep state\n"
+        ),
+        Vec::<String>::new()
+    );
+}
+
+/// The rules in force still let the server out that they name.
+#[skuld::test]
+fn an_admission_without_the_group_keeps_the_rules_in_force() {
+    assert_eq!(
+        loaded_by_an_admission(None, CoverPresence::Live, OLDER_COVER),
+        Vec::<String>::new()
+    );
 }
 
 #[skuld::test]
-fn a_start_fails_and_keeps_the_cover_when_its_ruleset_does_not_load() {
+fn an_admission_fails_and_keeps_the_cover_when_its_ruleset_does_not_load() {
     let mut ops = RecordingEngageOps {
         fail_load_ruleset: true,
         ..Default::default()
     };
-    assert!(admit_own_traffic_with(Some(HOLE_GID), CoverPresence::Live, || Ok(String::new()), &mut ops).is_err());
+    let rules = || Ok(live_rules(OLDER_COVER));
+    assert!(admit_own_traffic_with(Some(HOLE_GID), CoverPresence::Live, rules, &mut ops).is_err());
     assert_eq!(
         ops.log,
         ["load_ruleset"],
@@ -723,7 +829,7 @@ fn a_start_fails_and_keeps_the_cover_when_its_ruleset_does_not_load() {
 }
 
 #[skuld::test]
-fn a_start_loads_nothing_when_the_hosts_nat_rules_cannot_be_read() {
+fn an_admission_loads_nothing_when_the_rules_in_force_cannot_be_read() {
     let mut ops = RecordingEngageOps::default();
     let result = admit_own_traffic_with(
         Some(HOLE_GID),

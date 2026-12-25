@@ -225,11 +225,13 @@ pub fn engage_lockdown(
     Ok(Cover { _inner: inner })
 }
 
-/// Before a start's first lookup or dial: make a standing cover that is already in force let Hole's own programs out.
-/// Installs none where none is confirmed live, and on failure leaves the block as it was.
+/// Make a standing cover that is already in force let Hole's own programs out: before a start's first lookup or dial, and
+/// when a running bridge may have a new group. Installs none where none is confirmed live, and on failure leaves the
+/// block as it was.
 ///
-/// - **macOS**: loads the current ruleset over the live one, which an older release or a crashed run may have left, and
-///   which names that run's server and TUN. Without `own_group` there is no permit to add, so nothing is loaded.
+/// - **macOS**: adds the permit for `own_group` to the rules in force, unless they have it, and takes none away. An older
+///   release, or a bridge without the group, left them without it. Without `own_group` nothing is loaded, and the rules
+///   in force still let out the server they name.
 /// - **Windows**: nothing to do. The App-ID permits in force name the bridge's file, not one run of it.
 pub fn admit_own_traffic(lock: &CoverLock, own_group: Option<u32>) -> Result<(), RoutingError> {
     platform::admit_own_traffic(lock, own_group)

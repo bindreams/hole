@@ -24,8 +24,7 @@ use crate::service_stop::StopPhase;
 /// writes `bridge.log` into — so all bridge-owned files land in one
 /// place and the CI artifact-upload step can glob for them.
 ///
-/// `own_group` is the group this process took, if it took one
-/// ([`crate::own_group::take`]).
+/// `own_group` is this process's place in the `hole` group.
 ///
 /// `plugin_source` says where the plugins are: a foreground bridge is never
 /// repaired, so it runs from a staged build directory or the folder an admin
@@ -38,7 +37,7 @@ pub fn run(
     ready_notify: Option<&str>,
     version: &str,
     owner: Option<(u32, u32)>,
-    own_group: Option<u32>,
+    own_group: crate::own_group::OwnGroup,
     plugin_source: PluginSource,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let rt = tokio::runtime::Runtime::new()?;
@@ -175,13 +174,13 @@ async fn run_inner(
     ready_notify: Option<&str>,
     version: &str,
     owner: Option<(u32, u32)>,
-    own_group: Option<u32>,
+    own_group: crate::own_group::OwnGroup,
     plugin_source: PluginSource,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let proxy = std::sync::Arc::new(tokio::sync::Mutex::new(
         ProxyManager::new(
             ShadowsocksProxy::new(),
-            SystemRouting::new(state_dir.to_path_buf(), owner).with_own_group(own_group),
+            SystemRouting::new(state_dir.to_path_buf(), owner).with_own_group(move || own_group.gid()),
         )
         .with_plugin_source(plugin_source),
     ));

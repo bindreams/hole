@@ -1692,9 +1692,10 @@ pub trait Routing: Send + Sync {
         app_ids: &[PathBuf],
     ) -> Result<Self::Cover, RoutingError>;
 
-    /// Before a start's first lookup or dial: make a standing cover that is already in force let Hole's own programs
-    /// out. Installs none, and on failure leaves the block as it was. See [`failclosed::admit_own_traffic`].
-    /// Fail-FATAL: the bridge aborts the start on Err.
+    /// Make a standing cover that is already in force let Hole's own programs out. Installs none, and on failure leaves
+    /// the block as it was. See [`failclosed::admit_own_traffic`].
+    ///
+    /// Before a start's first lookup or dial it is fail-FATAL: the bridge aborts the start on Err.
     fn admit_own_traffic(&self, lock: &failclosed::CoverLock) -> Result<(), RoutingError>;
 
     /// Clear every fail-closed cover this provider can install, the transient
@@ -1766,8 +1767,11 @@ pub struct SystemRouting {
     /// hands the real user here); `None` leaves ownership as-is.
     owner: Option<(u32, u32)>,
     /// See [`SystemRouting::with_own_group`].
-    own_group: Option<u32>,
+    own_group: OwnGroupSource,
 }
+
+/// Answers the group this process runs as at the moment it is asked.
+type OwnGroupSource = Box<dyn Fn() -> Option<u32> + Send + Sync>;
 
 impl SystemRouting {
     pub fn new(state_dir: PathBuf, owner: Option<(u32, u32)>) -> Self {
@@ -1776,14 +1780,15 @@ impl SystemRouting {
             installed_tun: Mutex::new(Weak::new()),
             state_dir,
             owner,
-            own_group: None,
+            own_group: Box::new(|| None),
         }
     }
 
     /// The group this process and what it starts run as on macOS, by which the standing cover lets their sockets out.
-    /// `None`, the default, lets none out by group.
-    pub fn with_own_group(mut self, own_group: Option<u32>) -> Self {
-        self.own_group = own_group;
+    /// Asked before every load, since a process can take its group while it runs. `None`, the default, lets none out by
+    /// group.
+    pub fn with_own_group(mut self, own_group: impl Fn() -> Option<u32> + Send + Sync + 'static) -> Self {
+        self.own_group = Box::new(own_group);
         self
     }
 
@@ -1924,14 +1929,14 @@ impl Routing for SystemRouting {
             tun.alias(),
             &resolver,
             app_ids,
-            self.own_group,
+            (self.own_group)(),
             self.owner,
         )
     }
 
     fn admit_own_traffic(&self, lock: &failclosed::CoverLock) -> Result<(), RoutingError> {
         self.assert_own_lock(lock);
-        failclosed::admit_own_traffic(lock, self.own_group)
+        failclosed::admit_own_traffic(lock, (self.own_group)())
     }
 
     fn lock_covers(&self) -> failclosed::CoverLock {

@@ -877,7 +877,7 @@ fn handle_bridge(action: BridgeAction) -> i32 {
             plugin_dir,
         } => {
             // First of all, while this process has no other thread and no child.
-            let own_group = hole_bridge::own_group::take();
+            let own_group = hole_bridge::own_group::OwnGroup::take();
 
             // Resolve the elevated-run owner once: `Some` only for a
             // privileged, non-`--service` run (the daemon and the
@@ -939,7 +939,7 @@ fn handle_bridge(action: BridgeAction) -> i32 {
                         &state_dir,
                         &log_dir,
                         hole::version::VERSION,
-                        own_group.gid(),
+                        own_group,
                         crate::embedded_plugins::PLUGINS,
                     )
                 }
@@ -957,7 +957,7 @@ fn handle_bridge(action: BridgeAction) -> i32 {
                         ready_notify.as_deref(),
                         hole::version::VERSION,
                         owner_ids,
-                        own_group.gid(),
+                        own_group,
                         plugin_source,
                     ),
                     Err(e) => Err(format!("cannot use the --plugin-dir folder: {e}").into()),

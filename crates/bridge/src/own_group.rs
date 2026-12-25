@@ -5,14 +5,60 @@
 //! the job of the version that was installed.
 
 use std::io;
+use std::sync::{Mutex, PoisonError};
 
 use tracing::{info, warn};
 
 use crate::group::GROUP_NAME;
 
-/// What came of [`take`].
+/// This process's place in the `hole` group, asked for whenever it is needed: the group may be made while the bridge
+/// runs (`hole bridge grant-access`).
+pub struct OwnGroup {
+    take: Box<dyn Fn() -> TakeOutcome + Send + Sync>,
+    /// What came of the last try.
+    outcome: Mutex<TakeOutcome>,
+}
+
+impl OwnGroup {
+    /// Make this process run as the `hole` group. Call once, before the process starts a child, so that every child
+    /// inherits the group.
+    pub fn take() -> Self {
+        Self::taken_by(os::take)
+    }
+
+    fn taken_by(take: impl Fn() -> TakeOutcome + Send + Sync + 'static) -> Self {
+        Self {
+            outcome: Mutex::new(take()),
+            take: Box::new(take),
+        }
+    }
+
+    /// The id of the `hole` group, once this process runs as it. A process that does not tries again now.
+    ///
+    /// On macOS `setgid(2)` changes the whole process, whatever threads run. A child or a socket made before the change
+    /// keeps the group it has.
+    pub fn gid(&self) -> Option<u32> {
+        let mut outcome = self.outcome.lock().unwrap_or_else(PoisonError::into_inner);
+        if outcome.gid().is_none() {
+            let again = (self.take)();
+            if std::mem::discriminant(&again) != std::mem::discriminant(&*outcome) {
+                again.log();
+            }
+            *outcome = again;
+        }
+        outcome.gid()
+    }
+
+    /// Say what came of [`OwnGroup::take`], which runs before there is a log. A later try logs only a different outcome.
+    pub fn log(&self) {
+        self.outcome.lock().unwrap_or_else(PoisonError::into_inner).log();
+    }
+}
+
+/// What came of one try to take the group.
 #[derive(Debug)]
-pub enum OwnGroup {
+#[allow(dead_code)] // each system makes only some of these
+enum TakeOutcome {
     /// This system's kill switch names Hole's programs by their files, so there is no group to take.
     Unneeded,
     /// This process runs as the `hole` group, whose id this is.
@@ -25,27 +71,26 @@ pub enum OwnGroup {
     Failed(io::Error),
 }
 
-impl OwnGroup {
+impl TakeOutcome {
     /// The group's id, when this process runs as it.
-    pub fn gid(&self) -> Option<u32> {
+    fn gid(&self) -> Option<u32> {
         match self {
-            OwnGroup::Unneeded => None,
-            OwnGroup::Taken(gid) => Some(*gid),
-            OwnGroup::NotRoot => None,
-            OwnGroup::Missing => None,
-            OwnGroup::Failed(_) => None,
+            TakeOutcome::Unneeded => None,
+            TakeOutcome::Taken(gid) => Some(*gid),
+            TakeOutcome::NotRoot => None,
+            TakeOutcome::Missing => None,
+            TakeOutcome::Failed(_) => None,
         }
     }
 
-    /// Say once what came of it. Apart from [`take`], which runs before there is a log.
-    pub fn log(&self) {
-        const EFFECT: &str = "while the kill switch blocks, Hole itself reaches only its server";
+    fn log(&self) {
+        const EFFECT: &str = "while the kill switch blocks, Hole itself reaches only the server the block names";
         match self {
-            OwnGroup::Unneeded => {}
-            OwnGroup::Taken(gid) => info!(gid, "running as the `{GROUP_NAME}` group"),
-            OwnGroup::NotRoot => warn!("not running as root, so not as the `{GROUP_NAME}` group: {EFFECT}"),
-            OwnGroup::Missing => warn!("there is no `{GROUP_NAME}` group to run as: {EFFECT}"),
-            OwnGroup::Failed(e) => warn!(
+            TakeOutcome::Unneeded => {}
+            TakeOutcome::Taken(gid) => info!(gid, "running as the `{GROUP_NAME}` group"),
+            TakeOutcome::NotRoot => warn!("not running as root, so not as the `{GROUP_NAME}` group: {EFFECT}"),
+            TakeOutcome::Missing => warn!("there is no `{GROUP_NAME}` group to run as: {EFFECT}"),
+            TakeOutcome::Failed(e) => warn!(
                 error = e as &dyn std::error::Error,
                 "could not run as the `{GROUP_NAME}` group: {EFFECT}"
             ),
@@ -53,17 +98,11 @@ impl OwnGroup {
     }
 }
 
-/// Make this process run as the `hole` group. Call once, before the process starts a thread or a child, and hand the
-/// answer on: the group's id is never looked up again for the kill switch.
-pub fn take() -> OwnGroup {
-    os::take()
-}
-
 #[cfg(target_os = "macos")]
 mod os {
     use super::*;
 
-    pub(super) fn take() -> OwnGroup {
+    pub(super) fn take() -> TakeOutcome {
         // SAFETY: takes no pointer and cannot fail.
         let is_root = unsafe { libc::geteuid() } == 0;
         take_with(is_root, || crate::group::group_gid(GROUP_NAME), set_group)
@@ -84,8 +123,8 @@ mod os {
 mod os {
     use super::*;
 
-    pub(super) fn take() -> OwnGroup {
-        OwnGroup::Unneeded
+    pub(super) fn take() -> TakeOutcome {
+        TakeOutcome::Unneeded
     }
 }
 
@@ -94,18 +133,18 @@ fn take_with(
     is_root: bool,
     look_up: impl FnOnce() -> io::Result<Option<u32>>,
     set: impl FnOnce(u32) -> io::Result<()>,
-) -> OwnGroup {
+) -> TakeOutcome {
     if !is_root {
-        return OwnGroup::NotRoot;
+        return TakeOutcome::NotRoot;
     }
     let gid = match look_up() {
         Ok(Some(gid)) => gid,
-        Ok(None) => return OwnGroup::Missing,
-        Err(e) => return OwnGroup::Failed(e),
+        Ok(None) => return TakeOutcome::Missing,
+        Err(e) => return TakeOutcome::Failed(e),
     };
     match set(gid) {
-        Ok(()) => OwnGroup::Taken(gid),
-        Err(e) => OwnGroup::Failed(e),
+        Ok(()) => TakeOutcome::Taken(gid),
+        Err(e) => TakeOutcome::Failed(e),
     }
 }
 

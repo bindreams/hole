@@ -13,6 +13,7 @@
 
 use super::cover_oracle::held_covers;
 use super::permit_scenario::permit_scenario;
+use super::platform::macos_tests::rules_besides_the_permit;
 use super::*;
 use crate::{GLOBAL_NET_STATE, TUN};
 use hole_test_observability::egress::{self, Failure};
@@ -209,8 +210,20 @@ fn macos_lockdown_lets_out_udp_to_the_server_and_no_other_udp() {
     assert_restored(dir.path());
 }
 
-/// A start under a cover that an older release left: that ruleset names no program, and the start must look its server
-/// up. The second load is a later start's, over the ruleset of the first.
+/// The filter rules in force, as pf lists them.
+fn rules_listed() -> Vec<String> {
+    let rules = platform::rules_in_force().expect("HARNESS: pfctl must list the rules");
+    rules.filter.lines().map(str::to_owned).collect()
+}
+
+fn sorted(mut rules: Vec<String>) -> Vec<String> {
+    rules.sort();
+    rules
+}
+
+/// An admission over a cover that names no program, as an older release leaves it. pf must take its own listing back:
+/// every rule stays, the server's and the TUN's permits with them, and the block still holds for everybody else. The
+/// second admission is a later start's, and the third one's group was made anew.
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn macos_lockdown_lets_out_a_start_under_a_cover_that_is_already_live() {
     let dir = tempfile::tempdir().unwrap();
@@ -221,38 +234,46 @@ fn macos_lockdown_lets_out_a_start_under_a_cover_that_is_already_live() {
         SERVER_TLS,
         &[OTHER_TLS],
         || {
+            let admit = |gid| {
+                admit_own_traffic(&CoverLock::acquire(dir.path()), Some(gid)).expect("admit Hole's own programs");
+                rules_listed()
+            };
             let cover = engage(dir.path(), None);
+            let before = rules_listed();
+            for permit in [SERVER, "utun-absent"] {
+                assert!(
+                    before.iter().any(|rule| rule.contains(permit)),
+                    "guard: the cover has a permit for {permit}: {before:#?}"
+                );
+            }
             if reaches(HOLES_OWN, Transport::Tcp, OTHER) {
                 return Err(Failure::Defect(format!(
                     "with no group in the ruleset, {HOLES_OWN:?} got out to {OTHER}"
                 )));
             }
-            for start in ["the first start", "a later start"] {
-                admit_own_traffic(&CoverLock::acquire(dir.path()), Some(HOLE_GID)).expect(start);
-                assert_eq!(
-                    lockdown_cover_presence(dir.path()),
-                    crate::routing::CoverPresence::Live,
-                    "{start} must keep the cover"
-                );
-                // The start's ruleset has no server permit, so the vouch goes out as Hole's own.
-                let own = || reaches(HOLES_OWN, Transport::Tcp, OTHER) && reaches(HOLES_OWN, Transport::Udp, OTHER);
-                let before = own();
-                for who in STRANGERS {
-                    if reaches(who, Transport::Tcp, OTHER) || reaches(who, Transport::Udp, OTHER) {
-                        return Err(Failure::Defect(format!("{start}: {who:?} got out to {OTHER}")));
-                    }
-                }
-                let after = own();
-                if !(before && after) {
-                    return Err(Failure::Failed {
-                        why: format!(
-                            "{start}: {HOLES_OWN:?} to {OTHER}: {before} before and {after} after the blocked ones"
-                        ),
-                        targets: vec![OTHER_TLS.to_owned()],
-                    });
-                }
-            }
-            // The guard still owns the cover: the reload made no second one.
+
+            let first = admit(HOLE_GID);
+            assert_eq!(
+                rules_besides_the_permit(&first, HOLE_GID),
+                sorted(before),
+                "the rules in force stay as they were"
+            );
+            assert_eq!(admit(HOLE_GID), first, "a later start adds nothing");
+            assert_eq!(
+                lockdown_cover_presence(dir.path()),
+                crate::routing::CoverPresence::Live,
+                "the admission must keep the cover"
+            );
+            judge(HOLES_OWN, &STRANGERS, Transport::Tcp)?;
+            judge(HOLES_OWN, &STRANGERS, Transport::Udp)?;
+
+            let other_gid = admit(HOLE_GID + 1);
+            assert_eq!(
+                rules_besides_the_permit(&other_gid, HOLE_GID + 1),
+                sorted(first),
+                "a new group's permit is added to the old one's"
+            );
+            // The guard still owns the cover: the admissions made no second one.
             drop(cover);
             Ok(())
         },
