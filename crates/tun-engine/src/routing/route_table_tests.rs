@@ -39,12 +39,16 @@ fn bypass(server: &str, gateway: Option<&str>, form: RouteForm) -> RouteCommand 
     platform_bypass_teardown_command(server.parse().unwrap(), "Ethernet", gateway, form).unwrap()
 }
 
+/// What a delete exits with. `route.exe` exits 0 for one that failed, `netsh` 1 for a route that is not there, so neither
+/// code may change an answer.
+const EXIT_CODES: [u32; 2] = [0, 1];
+
 const LOW: SplitPrefix = SplitPrefix::v4(Ipv4Addr::UNSPECIFIED, 1);
 const LOW_V6: SplitPrefix = SplitPrefix::v6(Ipv6Addr::UNSPECIFIED, 1);
 
 // The decision ========================================================================================================
 
-/// The delete of a split failed. (what, the prefix, what its interface's name finds, the table, whether it is gone)
+/// (what, the prefix, what its interface's name finds, the table, whether it is gone)
 #[skuld::test]
 fn a_split_is_gone_when_its_own_interface_has_no_row_for_it() {
     let found = |luid| Ok(Some(luid));
@@ -85,29 +89,25 @@ fn a_split_is_gone_when_its_own_interface_has_no_row_for_it() {
             vec![row(OTHER, "0.0.0.0/1", "0.0.0.0")],
             true,
         ),
-        (
-            "its interface cannot be looked up",
-            LOW,
-            Err(io::Error::from_raw_os_error(5)),
-            vec![],
-            false,
-        ),
+        ("its interface cannot be looked up", LOW, Err(5), vec![], false),
     ];
     for (what, prefix, interface, rows, gone) in cases {
-        let answer = confirmed_absent(
-            &exited(1),
-            &split(prefix).target,
-            |name| {
-                assert_eq!(name, "hole-tun", "{what}");
-                interface
-            },
-            |_| Ok(rows),
-        );
-        assert_eq!(answer.is_ok(), gone, "{what}: {answer:?}");
+        for code in EXIT_CODES {
+            let answer = confirmed_absent(
+                &exited(code),
+                &split(prefix).target,
+                |name| {
+                    assert_eq!(name, "hole-tun", "{what}");
+                    interface.map_err(io::Error::from_raw_os_error)
+                },
+                |_| Ok(rows.clone()),
+            );
+            assert_eq!(answer.is_ok(), gone, "{what}, exit {code}: {answer:?}");
+        }
     }
 }
 
-/// The delete of a bypass failed. (what, the delete, the table, whether it is gone)
+/// (what, the delete, the table, whether it is gone)
 #[skuld::test]
 fn a_bypass_is_gone_when_no_interface_has_a_row_for_it() {
     let via = || bypass("203.0.113.7", Some("192.168.1.1"), RouteForm::Via);
@@ -177,50 +177,43 @@ fn a_bypass_is_gone_when_no_interface_has_a_row_for_it() {
         ),
     ];
     for (what, delete, rows, gone) in cases {
-        let answer = confirmed_absent(
-            &exited(1),
-            &delete.target,
-            |name| panic!("{what}: the interface {name} does not decide"),
-            |_| Ok(rows),
-        );
-        assert_eq!(answer.is_ok(), gone, "{what}: {answer:?}");
+        for code in EXIT_CODES {
+            let answer = confirmed_absent(
+                &exited(code),
+                &delete.target,
+                |name| panic!("{what}: the interface {name} does not decide"),
+                |_| Ok(rows.clone()),
+            );
+            assert_eq!(answer.is_ok(), gone, "{what}, exit {code}: {answer:?}");
+        }
     }
 }
 
 #[skuld::test]
 fn a_table_that_cannot_be_read_confirms_nothing() {
     for delete in [split(LOW), bypass("203.0.113.7", Some("192.168.1.1"), RouteForm::Via)] {
-        let answer = confirmed_absent(
-            &exited(1),
-            &delete.target,
-            |_| Ok(Some(HOLE)),
-            |_| {
-                Err(GatewayError::RouteQueryFailed {
-                    code: 5,
-                    source: io::Error::from_raw_os_error(5),
-                })
-            },
-        );
-        assert!(matches!(answer, Err(CommandFailure::Exit(1))), "{answer:?}");
+        for code in EXIT_CODES {
+            let answer = confirmed_absent(
+                &exited(code),
+                &delete.target,
+                |_| Ok(Some(HOLE)),
+                |_| {
+                    Err(GatewayError::RouteQueryFailed {
+                        code: 5,
+                        source: io::Error::from_raw_os_error(5),
+                    })
+                },
+            );
+            assert!(answer.is_err(), "exit {code}: {delete:?}");
+        }
     }
-}
-
-#[skuld::test]
-fn a_delete_that_succeeded_reads_no_table() {
-    let answer = confirmed_absent(
-        &exited(0),
-        &split(LOW).target,
-        |_| panic!("no interface is looked up"),
-        |_| panic!("no table is read"),
-    );
-    assert!(answer.is_ok(), "{answer:?}");
 }
 
 // The real table ======================================================================================================
 
 /// Windows gives its loopback interface a route to each loopback address, so the read is checked without adding one.
 #[skuld::test]
-fn a_failed_delete_is_judged_by_the_machines_own_table() {
+fn a_delete_is_judged_by_the_machines_own_table() {
     let loopback = crate::gateway::best_route(Ipv4Addr::LOCALHOST.into())
         .expect("GetBestRoute2")
         .expect("a route to 127.0.0.1")
@@ -243,7 +236,9 @@ fn a_failed_delete_is_judged_by_the_machines_own_table() {
         (on(Some("hole-test-no-such-adapter"), "127.0.0.1/32", None), true),
     ];
     for (target, gone) in cases {
-        let answer = route_confirmed_absent(&exited(1), &target);
-        assert_eq!(answer.is_ok(), gone, "{target:?}: {answer:?}");
+        for code in EXIT_CODES {
+            let answer = route_confirmed_absent(&exited(code), &target);
+            assert_eq!(answer.is_ok(), gone, "{target:?}, exit {code}: {answer:?}");
+        }
     }
 }

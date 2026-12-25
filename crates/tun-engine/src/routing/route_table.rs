@@ -4,14 +4,14 @@ use std::io;
 use std::net::IpAddr;
 use std::process::Output;
 
-use tracing::{info, warn};
+use tracing::warn;
 
-use super::{exit_status_outcome, RouteTarget};
+use super::{exit_code, RouteTarget};
 use crate::error::CommandFailure;
 use crate::gateway::{ForwardRow, GatewayError};
 
-/// `Ok` when the delete of `target` that ended with `output` succeeded, or when the active table has no row for
-/// `target`. A lookup or a read that fails confirms nothing.
+/// `Ok` when the active table has no row for `target`, whose delete ended with `output`. The exit code decides nothing:
+/// `route.exe` exits 0 for a delete that failed. A lookup or a read that fails confirms nothing.
 ///
 /// `luid_of` finds an interface by its name, `None` for a name no interface has. `rows` reads the table of an
 /// address's family.
@@ -21,19 +21,14 @@ pub(super) fn confirmed_absent(
     luid_of: impl FnOnce(&str) -> io::Result<Option<u64>>,
     rows: impl FnOnce(IpAddr) -> Result<Vec<ForwardRow>, GatewayError>,
 ) -> Result<(), CommandFailure> {
-    let Err(failure) = exit_status_outcome(output) else {
-        return Ok(());
-    };
+    let failure = CommandFailure::Exit(exit_code(output));
     match in_table(target, luid_of, rows) {
+        Ok(false) => Ok(()),
         Ok(true) => Err(failure),
-        Ok(false) => {
-            info!("the route a failed delete names is not in the route table");
-            Ok(())
-        }
         Err(e) => {
             warn!(
                 error = &e as &dyn std::error::Error,
-                "whether the route a failed delete names is gone cannot be told"
+                "whether the route a delete names is gone cannot be told"
             );
             Err(failure)
         }

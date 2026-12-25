@@ -470,7 +470,7 @@ fn the_bypass_follows_the_route_to_the_server() {
         (
             "5.6.7.8",
             Some("192.168.1.1"),
-            "route add 5.6.7.8 mask 255.255.255.255 192.168.1.1",
+            "netsh interface ip add route 5.6.7.8/32 en0 192.168.1.1 store=active",
             "route delete 5.6.7.8 mask 255.255.255.255 192.168.1.1",
             "route -n add -host 5.6.7.8 192.168.1.1",
             "route -n delete -host 5.6.7.8",
@@ -547,16 +547,16 @@ fn a_server_that_needs_no_bypass_gets_none() {
     }
 }
 
-/// `netsh` writes an add to the persistent store by default, where the route outlives a reboot and an uninstall.
+/// `route.exe` exits 0 for an add that failed. `netsh` writes an add to the persistent store by default, where the route
+/// outlives a reboot and an uninstall.
 #[cfg(target_os = "windows")]
 #[skuld::test]
-fn every_netsh_add_stays_out_of_the_persistent_store() {
+fn every_add_is_netshs_and_stays_out_of_the_persistent_store() {
     for server in [ipv4_server(), ipv6_server()] {
         for gateway in [ipv4_gw(), on_link_gw()] {
             for cmd in build_setup_commands("hole-tun", server, &gateway, true) {
-                if cmd.tool == SystemTool::Netsh {
-                    assert_eq!(cmd.args.last().map(String::as_str), Some("store=active"), "{cmd:?}");
-                }
+                assert_eq!(cmd.tool, SystemTool::Netsh, "{cmd:?}");
+                assert_eq!(cmd.args.last().map(String::as_str), Some("store=active"), "{cmd:?}");
             }
         }
     }
@@ -3580,9 +3580,9 @@ fn install_rollback_clears_the_file_when_a_checkpoint_write_failure_leaves_nothi
 
 // Windows bypass-delete gateway scoping ===============================================================================
 //
-// `route.exe`'s own help confirms DELETE's gateway operand is optional but
-// accepted; when supplied it scopes which entry is deleted — unlike macOS,
-// where the gateway is never read. An unscoped delete can take
+// `route.exe` takes DELETE's gateway operand or goes without; when supplied it
+// scopes which entry is deleted (a wrong gateway deletes nothing) — unlike
+// macOS, where the gateway is never read. An unscoped delete can take
 // out a co-resident VPN's route to
 // the same destination.
 
@@ -4264,8 +4264,8 @@ fn rollback_never_erases_extra_unconfirmed_mid_loop() {
 //
 // A `/32` host route is the longest prefix that exists, so `best_route(server)`
 // matches Hole's OWN bypass ahead of every other route once one is installed.
-// Teardown is `BestEffortPhase` (see `run_teardown_command`), so a `route
-// delete` that exits non-zero leaves a prior run's bypass in the table; the
+// Teardown is `BestEffortPhase` (see `run_teardown_command`), so a
+// delete that fails leaves a prior run's bypass in the table; the
 // next start's `default_gateway(server_ip)` would then read back its own
 // stale route and report the PREVIOUS run's interface and gateway instead of
 // querying anything real. `clear_stale_server_bypass` is the guard: run

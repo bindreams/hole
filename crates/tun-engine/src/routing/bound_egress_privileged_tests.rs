@@ -319,6 +319,67 @@ fn routing_global_net_state_another_vpns_route_is_the_machines_default() {
     assert_eq!(read(None), before, "once it is gone");
 }
 
+/// A server of each family, by a gateway and direct: the forms a bypass has.
+fn bypass_forms(gateway: &GatewayInfo) -> [(IpAddr, ServerRoute); 4] {
+    let by = |next_hop| {
+        ServerRoute::NeedsBypass(GatewayInfo {
+            next_hop,
+            ..gateway.clone()
+        })
+    };
+    [
+        (SERVER_IP, by(gateway.next_hop)),
+        (SERVER_IP, by(NextHop::OnLink)),
+        (IPV6_SERVER, by(NextHop::Via(IPV6_GATEWAY))),
+        (IPV6_SERVER, by(NextHop::OnLink)),
+    ]
+}
+
+// A bypass that somebody else added ===================================================================================
+
+/// An install whose bypass is in the table already fails, and leaves that route to the one who added it: here another
+/// Hole, with a record of its own.
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+fn routing_global_net_state_a_bypass_that_is_there_already_fails_the_install() {
+    let runtime = runtime();
+    let _entered = runtime.enter();
+    let theirs = tempfile::tempdir().expect("HARNESS: tempdir for the first record");
+    let ours = tempfile::tempdir().expect("HARNESS: tempdir for the second record");
+    let gateway = read_gateway(&|| held_covers(theirs.path()));
+    let first = SystemRouting::new(theirs.path().to_path_buf(), None);
+    let second = SystemRouting::new(ours.path().to_path_buf(), None);
+    for (server, server_route) in bypass_forms(&gateway) {
+        let case = format!("server {server}, {server_route:?}");
+        let tun = open_test_tun();
+        let routes = install(&first, &tun, server, &server_route).unwrap_or_else(|why| panic!("{case}: {why}"));
+        let server_enters = || {
+            first
+                .enters_tun(server)
+                .unwrap_or_else(|e| panic!("{case}: the server's route: {e:?}"))
+        };
+        assert!(!server_enters(), "{case}: under the splits");
+
+        let Err(failure) = second.install(tun.device.identity(), server, &server_route) else {
+            panic!("{case}: a second bypass counts as installed");
+        };
+        println!("{case}: {failure:?}");
+        assert!(
+            failure.bypass.is_none(),
+            "{case}: the failed bypass counts as installed"
+        );
+        drop(failure);
+        assert!(
+            !server_enters(),
+            "{case}: the failed install deleted a route it did not add"
+        );
+        assert!(
+            !ours.path().join(STATE_FILE_NAME).exists(),
+            "{case}: a route it did not add is recorded"
+        );
+        drop(routes);
+    }
+}
+
 // Routes that went before the stop ====================================================================================
 
 /// Runs `delete` as Hole would, but outside Hole, and prints what the tool answers.
@@ -340,19 +401,7 @@ fn routing_global_net_state_a_stop_after_its_routes_went_leaves_no_record() {
     let gateway = read_gateway(&|| held_covers(state_dir.path()));
     let record = state_dir.path().join(STATE_FILE_NAME);
     let routing = SystemRouting::new(state_dir.path().to_path_buf(), None);
-    let by = |next_hop| {
-        ServerRoute::NeedsBypass(GatewayInfo {
-            next_hop,
-            ..gateway.clone()
-        })
-    };
-    let servers = [
-        (SERVER_IP, by(gateway.next_hop)),
-        (SERVER_IP, by(NextHop::OnLink)),
-        (IPV6_SERVER, by(NextHop::Via(IPV6_GATEWAY))),
-        (IPV6_SERVER, by(NextHop::OnLink)),
-    ];
-    for (server, server_route) in servers {
+    for (server, server_route) in bypass_forms(&gateway) {
         for device_closes in [false, true] {
             let case = format!("server {server}, {server_route:?}, the device closes: {device_closes}");
             let tun = open_test_tun();

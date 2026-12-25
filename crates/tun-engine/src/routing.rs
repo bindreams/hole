@@ -277,9 +277,8 @@ pub(crate) enum FatalPhase {
 ///
 /// **Teardown** is here — not just crash recovery — because setup is NOT
 /// transactional: when a setup command fails midway, the defensive teardown
-/// call may be asked to delete routes that were never installed (empirically
-/// `netsh interface ip delete route 0.0.0.0/1 <adapter>` exits non-zero when
-/// the route is absent, and the bare `route delete <ip>` does the same).
+/// call may be asked to delete routes that were never installed, and `netsh`
+/// exits non-zero for a route that is absent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BestEffortPhase {
     Teardown,
@@ -327,8 +326,11 @@ const _: () = assert!(<BestEffortPhase as Phase>::BEST_EFFORT);
 // Success oracle ======================================================================================================
 //
 // route(8) exits 0 unconditionally even on a routing-socket failure; the
-// only reliable signal is the stderr text `rtmsg()` prints. Windows judges an add by the exit code, and a delete that
-// exits non-zero by the route table (`route_table`).
+// only reliable signal is the stderr text `rtmsg()` prints.
+//
+// Windows: `route.exe` exits 0 for an add of a route that is there and for a delete that found no route, `netsh` exits 1
+// for either (measured on Windows 11). So every add is `netsh`'s and is judged by its exit code, and a delete, which
+// either tool may run, is judged by the route table alone (`route_table`).
 
 /// What macOS `route(8)` prints on stderr ahead of the kernel's reason when the kernel refuses its request.
 #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
@@ -387,7 +389,11 @@ fn route_command_installed(output: &std::process::Output) -> Result<(), CommandF
 }
 #[cfg(target_os = "windows")]
 fn route_command_installed(output: &std::process::Output) -> Result<(), CommandFailure> {
-    exit_status_outcome(output)
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(CommandFailure::Exit(exit_code(output)))
+    }
 }
 
 /// Whether the route `target` names is gone after its delete ended with `output`. route(8)'s text tells a route that
@@ -396,8 +402,8 @@ fn route_command_installed(output: &std::process::Output) -> Result<(), CommandF
 fn route_confirmed_absent(output: &std::process::Output, _target: &RouteTarget) -> Result<(), CommandFailure> {
     macos_route_confirmed_absent(output)
 }
-/// Whether the route `target` names is gone after its delete ended with `output`. `netsh` exits 1 whether the route
-/// was not there or the delete was refused, so after a failed delete the route table decides.
+/// Whether the route `target` names is gone after its delete ended with `output`. The route table decides, whatever the
+/// exit code (see the Success-oracle section above).
 #[cfg(target_os = "windows")]
 fn route_confirmed_absent(output: &std::process::Output, target: &RouteTarget) -> Result<(), CommandFailure> {
     route_table::confirmed_absent(
@@ -406,15 +412,6 @@ fn route_confirmed_absent(output: &std::process::Output, target: &RouteTarget) -
         crate::device::identity::alias_luid,
         gateway::forward_rows,
     )
-}
-
-#[cfg(target_os = "windows")]
-fn exit_status_outcome(output: &std::process::Output) -> Result<(), CommandFailure> {
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(CommandFailure::Exit(exit_code(output)))
-    }
 }
 
 /// The exit code, or `-1` for a child a signal ended.
@@ -873,8 +870,8 @@ where
 /// A `/32` host route is the longest prefix that exists, so a query for
 /// `dest` matches Hole's own bypass ahead of every other route once one is
 /// installed — harmless while the run that installed it owns it, wrong once
-/// that run is gone. Teardown is a [`BestEffortPhase`], so a `route delete`
-/// that exits non-zero leaves the route in the table (see
+/// that run is gone. Teardown is a [`BestEffortPhase`], so a delete that
+/// fails leaves the route in the table and in the record (see
 /// `run_teardown_command`); this re-attempts exactly that delete, scoped to
 /// records whose own `server_ip` is `dest` — a leftover bypass to a
 /// different server cannot poison this query, since the query is itself
@@ -2378,12 +2375,12 @@ fn split_teardown_commands(tun_name: &str, installed: &[RouteId]) -> Vec<RouteCo
 // and delete. A split's delete is built from the id the record names, so a prefix no install plans any more is still
 // deleted by its own prefix.
 
-/// `netsh interface ip|ipv6 <verb> route <prefix> <tun>`.
+/// `netsh interface ip|ipv6 <verb> route <prefix> <interface>`.
 #[cfg(target_os = "windows")]
-fn netsh_split_args(verb: &str, tun_name: &str, prefix: SplitPrefix) -> Vec<String> {
-    let family = match prefix.net() {
-        ipnet::IpNet::V4(_) => "ip",
-        ipnet::IpNet::V6(_) => "ipv6",
+fn netsh_route_args(verb: &str, prefix: IpNet, interface: &str) -> Vec<String> {
+    let family = match prefix {
+        IpNet::V4(_) => "ip",
+        IpNet::V6(_) => "ipv6",
     };
     vec![
         "interface".into(),
@@ -2391,7 +2388,7 @@ fn netsh_split_args(verb: &str, tun_name: &str, prefix: SplitPrefix) -> Vec<Stri
         verb.into(),
         "route".into(),
         prefix.to_string(),
-        tun_name.into(),
+        interface.into(),
     ]
 }
 
@@ -2402,7 +2399,7 @@ const ACTIVE_STORE: &str = "store=active";
 
 #[cfg(target_os = "windows")]
 fn split_setup_command(tun_name: &str, prefix: SplitPrefix, fatal: bool) -> SetupCommand {
-    let mut args = netsh_split_args("add", tun_name, prefix);
+    let mut args = netsh_route_args("add", prefix.net(), tun_name);
     args.push(ACTIVE_STORE.into());
     SetupCommand {
         id: RouteId::Split(prefix),
@@ -2417,7 +2414,7 @@ fn split_teardown_command(tun_name: &str, prefix: SplitPrefix) -> RouteCommand {
     RouteCommand::new(
         RouteId::Split(prefix),
         SystemTool::Netsh,
-        netsh_split_args("delete", tun_name, prefix),
+        netsh_route_args("delete", prefix.net(), tun_name),
         // Other VPNs route the same prefixes through interfaces of their own.
         RouteTarget {
             prefix: prefix.net(),
@@ -2427,67 +2424,23 @@ fn split_teardown_command(tun_name: &str, prefix: SplitPrefix) -> RouteCommand {
     )
 }
 
-/// The bypass for `server_ip` by `gateway`: through its gateway, or by its interface.
+/// The bypass for `server_ip` by `gateway`: through its gateway, or by its interface. Never with `route.exe`, which
+/// exits 0 for an add that failed.
 #[cfg(target_os = "windows")]
 fn platform_bypass_setup_command(server_ip: IpAddr, gateway: &GatewayInfo) -> SetupCommand {
-    let (tool, args) = match (server_ip, gateway.next_hop) {
-        // On-link has no gateway to name, so the route names the interface; only
-        // `netsh interface ip` can do that, unlike the gateway form's `route add`.
-        (IpAddr::V4(_), NextHop::OnLink) => (
-            SystemTool::Netsh,
-            vec![
-                "interface".into(),
-                "ip".into(),
-                "add".into(),
-                "route".into(),
-                format!("{server_ip}/32"),
-                gateway.interface_name.clone(),
-                ACTIVE_STORE.into(),
-            ],
-        ),
-        (IpAddr::V4(_), NextHop::Via(via)) => (
-            SystemTool::Route,
-            vec![
-                "add".into(),
-                format!("{server_ip}"),
-                "mask".into(),
-                "255.255.255.255".into(),
-                format!("{via}"),
-            ],
-        ),
-        (IpAddr::V6(_), NextHop::OnLink) => (
-            SystemTool::Netsh,
-            vec![
-                "interface".into(),
-                "ipv6".into(),
-                "add".into(),
-                "route".into(),
-                format!("{server_ip}/128"),
-                gateway.interface_name.clone(),
-                ACTIVE_STORE.into(),
-            ],
-        ),
-        (IpAddr::V6(_), NextHop::Via(via)) => (
-            SystemTool::Netsh,
-            vec![
-                "interface".into(),
-                "ipv6".into(),
-                "add".into(),
-                "route".into(),
-                format!("{server_ip}/128"),
-                gateway.interface_name.clone(),
-                format!("{via}"),
-                ACTIVE_STORE.into(),
-            ],
-        ),
-    };
-    SetupCommand::fatal(RouteId::ServerBypass, tool, args)
+    let mut args = netsh_route_args("add", server_ip.into(), &gateway.interface_name);
+    if let NextHop::Via(via) = gateway.next_hop {
+        args.push(via.to_string());
+    }
+    args.push(ACTIVE_STORE.into());
+    SetupCommand::fatal(RouteId::ServerBypass, SystemTool::Netsh, args)
 }
 
 /// `route_form` picks the delete's shape, the mirror of the add's: [`state::RouteForm::OnLink`]
 /// names the interface alone. [`state::RouteForm::Via`] adds `original_gateway`, when
-/// known, which scopes which entry is deleted — `route.exe`'s own
-/// help confirms DELETE accepts (and does not require) a gateway argument. `None` (an
+/// known, which scopes which entry is deleted: a delete that names another gateway than the route's
+/// leaves the route. An IPv4 one goes through `route.exe`, which names no interface, so a renamed
+/// adapter does not hide the route from it. `None` (an
 /// IPv4 record migrated from schema 1 or 2, which never persisted a gateway) falls
 /// back to the old unscoped delete — a disclosed residual, not a silent skip.
 ///

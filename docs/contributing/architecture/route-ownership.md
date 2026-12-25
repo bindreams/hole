@@ -41,8 +41,9 @@ sync-group: os
 
 `route delete <server> mask 255.255.255.255 <gateway>` accepts a gateway, and it scopes which entry is deleted. The
 install knows the gateway, so the record carries it as `original_gateway` and the bypass teardown uses it. A takeover
-VPN's route to the same destination has a different gateway, so Hole's delete fails to match it and is a no-op. That
-scoping is from `route.exe`'s documented syntax; nothing in the tree measures a takeover.
+VPN's route to the same destination has a different gateway, so Hole's delete fails to match it and is a no-op. In
+December 2026, on Windows 11, `route.exe` answered "Element not found" to a delete that named another gateway, and the
+route stayed.
 
 The split-route deletes name the TUN interface (`netsh interface ip delete route 0.0.0.0/1 <tun name>`, and the `ipv6`
 form for `::/1` and `8000::/1`), so they match an entry on that interface only. That is from `netsh`'s syntax; nothing in the tree
@@ -168,9 +169,12 @@ not be started confirms nothing on either platform.
   the command was fatal; the reason names no address. Parsing a tool's diagnostics is fragile. Like the reading of `route(8)`
   above, the oracle rests on source reading, not on a measurement in the tree.
 
-- **Windows** judges an add by its exit code. A delete that exits 0 counts as gone. `netsh` exits 1 both for a route that
-  is not there and for a delete it was refused, so after any other exit `route_confirmed_absent` reads the active route
-  table (`GetIpForwardTable2`), and the route is gone when no row matches the `RouteTarget` of its delete:
+- **Windows** judges an add by its exit code. Every add runs `netsh`, which exits 1 when the route is already there.
+  `route.exe` exits 0 then, so no add uses it.
+
+  A delete is judged by the active route table (`GetIpForwardTable2`), whatever its exit code. For a route that is not
+  there `netsh` exits 1, as it does for a delete it was refused, and `route.exe` exits 0. `route_confirmed_absent` reads
+  the table once the delete has run, and the route is gone when no row matches the `RouteTarget` of its delete:
 
   | Route            | A row matches when it has                                                                                           |
   | ---------------- | ------------------------------------------------------------------------------------------------------------------- |
@@ -183,7 +187,11 @@ not be started confirms nothing on either platform.
 
   The interface does not decide for a bypass because the record holds the adapter's name. After a rename that name finds
   no adapter, or another one that took the name, while the route stays in the table: in November 2026, on Windows 11,
-  `netsh` answered "Element not found" to a delete by the old name.
+  `netsh` answered "Element not found" to a delete by the old name. The delete of an IPv4 bypass through a gateway runs
+  `route.exe`, which names no interface, so it finds the route after a rename too.
+
+  The exit codes were measured in December 2026, on Windows 11, in an elevated process. Without elevation `route.exe`
+  exits 1 for an add and a delete.
 
 The table read covers the active store only. In December 2026, on Windows 11, a `netsh ... delete route` for an adapter
 that was not present, also after a reboot, cleared the route from the persistent store and exited 0, so a delete that
@@ -197,7 +205,7 @@ fails leaves nothing there for the name it was given.
 
 | Route to the server            | Windows                                                                          | macOS                                                                                   |
 | ------------------------------ | -------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| Through a gateway, IPv4 server | `route add <server> mask 255.255.255.255 <gateway>`                              | `route -n add -host <server> <gateway>`                                                 |
+| Through a gateway, IPv4 server | `netsh interface ip add route <server>/32 <interface> <gateway> store=active`    | `route -n add -host <server> <gateway>`                                                 |
 | Through a gateway, IPv6 server | `netsh interface ipv6 add route <server>/128 <interface> <gateway> store=active` | `route -n add -inet6 -host <server> <gateway>`                                          |
 | Direct, IPv4 server            | `netsh interface ip add route <server>/32 <interface> store=active`              | `route -n add -net <server>/32 -cloning -interface <interface>`                         |
 | Direct, IPv6 server            | `netsh interface ipv6 add route <server>/128 <interface> store=active`           | `route -n add -inet6 -net <server> -netmask <all ones> -cloning -interface <interface>` |
@@ -208,11 +216,11 @@ the interface the command names. The record holds the gateway and the interface 
 A server given by an IPv4-mapped IPv6 address is looked up, routed and recorded as the IPv4 address its traffic goes to.
 
 `netsh` writes an added route to its persistent store too unless the command says `store=active`, and such a route comes
-back after a reboot and survives an uninstall. Every `netsh` add of Hole, the splits' included, says it. The deletes name
-no store, which by `netsh`'s own help deletes from both, so they also clear a route that an older release left in the
-persistent one.
+back after a reboot and survives an uninstall. Every add of Hole on Windows, the splits' included, says it. The `netsh`
+deletes name no store, which by `netsh`'s own help deletes from both, so they also clear a route that an older release
+left in the persistent one.
 
-A delete repeats the form of the add, and `route_form` says which one it was: a direct route has no gateway to scope the
+A delete names the hop its add named, and `route_form` says which one it was: a direct route has no gateway to scope the
 Windows delete by, and macOS keeps a host route and a one-address network apart.
 
 ## A server the machine's own route keeps reaching

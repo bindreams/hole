@@ -161,10 +161,12 @@ it alone; the exception is a command that could not be spawned.
 
 ## The accepted trade
 
-A false start failure is preferred to a silent leak. Nothing in the tree measures whether a healthy install can legitimately
-exit non-zero, for example over a route that is already there, and no test runs `setup_routes` against a real elevated
-`netsh` or `route` under that condition. Install therefore treats every unconfirmed command as a failure. Do not add
-tolerance for an "already exists" exit code to make a start succeed: a stranded route is better surfaced than routed around.
+A false start failure is preferred to a silent leak, so install treats every unconfirmed command as a failure. An add over a
+route that is already there is one: `netsh` exits 1 for it, and macOS `route` prints the kernel's refusal.
+`routing_global_net_state_a_bypass_that_is_there_already_fails_the_install`
+({src}`crates/tun-engine/src/routing/bound_egress_privileged_tests.rs`) runs that install for each form of the bypass. Do
+not add tolerance for an "already exists" exit code to make a start succeed: a stranded route is better surfaced than
+routed around.
 
 ## Error text
 
