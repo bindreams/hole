@@ -91,9 +91,8 @@ fn network_of(address: IpAddr, length: u8) -> IpNet {
 /// Whether `answer`, the kernel's for a family's unspecified address or for a network that holds it, names the family's
 /// default route with the interface `tun` left out. Otherwise a shorter prefix may.
 ///
-/// A longer prefix than the default route's counts only when it is general and a network. Where one interface holds a
-/// prefix both general and scoped, the kernel answers the scoped one: for the default route itself that names the same
-/// hop.
+/// A longer prefix than the default route's counts only when it is general and a network. A default route may be scoped:
+/// where one interface holds it beside a general prefix keyed on the unspecified address, traffic follows it too.
 fn names_the_default(answer: &Answer, tun: Option<&str>) -> bool {
     match answer {
         Answer::Route(route) => {
