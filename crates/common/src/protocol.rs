@@ -46,29 +46,18 @@ impl Default for FilterMetrics {
 /// maps variants to HTTP endpoints internally.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub enum BridgeRequest {
+    /// Connect. Maps to `POST /v1/start`, whose body is `source`.
+    ///
+    /// Whether the start is auto-connect-covered is for the bridge alone to know. Do not add a field that carries
+    /// that decision from the GUI.
     Start {
-        config: ProxyConfig,
+        source: SessionSource,
         /// Per-attempt idempotency key minted by the GUI (a UUID). Sent on the
         /// wire as the `X-Hole-Attempt-Id` header; the bridge scopes
         /// start-cancellation to it. A struct field, not a
         /// client-side-only header, so it survives the elevation
         /// re-serialization path (`encode_request` / `write_request_file`).
         attempt_id: String,
-        /// The GUI's current startup preference, pushed on every connect so
-        /// the bridge can apply it at its own next boot with no GUI running
-        /// — see `hole_bridge::target::resolve_startup_target`.
-        /// This is a preference the bridge persists, not a decision the GUI
-        /// makes: whether THIS start is auto-connect-covered is for the
-        /// bridge alone to know. Do not add a field that carries that decision
-        /// from the GUI. Sent on the wire as the
-        /// `X-Hole-On-Startup` header (like `attempt_id`), so it survives the
-        /// elevation re-serialization path.
-        ///
-        /// `None` when the caller has no preference to push — the CLI's
-        /// case, which must leave whatever the bridge already has persisted
-        /// untouched rather than stomping it with the wire default.
-        #[serde(default)]
-        on_startup: Option<crate::config::StartupBehavior>,
     },
     Stop,
     /// Cancel the in-flight `Start` whose `attempt_id` matches, or pre-arm a
@@ -79,9 +68,6 @@ pub enum BridgeRequest {
         attempt_id: String,
     },
     Status,
-    Reload {
-        config: ProxyConfig,
-    },
     Metrics,
     Diagnostics,
     TestServer {
@@ -132,7 +118,7 @@ pub enum BridgeRequest {
 
 /// The top of the same ladder, and the last rung: this is what the elevation
 /// flow serializes whole. `BridgeRequest` derives `Serialize` and reaches a
-/// [`ServerEntry`] through four of its variants, so without this impl
+/// [`ServerEntry`] through three of its variants, so without this impl
 /// `dump!(&request)` renders the serde tree, the two transparent newtypes
 /// come out as their inner strings, and neither
 /// [`ProxyConfig`]'s nor [`ServerEntry`]'s `Dump` is ever reached.
@@ -147,19 +133,13 @@ impl dump::Dump for BridgeRequest {
             DumpValue::Map(vec![(DumpValue::String(name.to_string()), DumpValue::Map(body))])
         };
         match self {
-            BridgeRequest::Start {
-                config,
-                attempt_id,
-                on_startup,
-            } => variant(
+            BridgeRequest::Start { source, attempt_id } => variant(
                 "Start",
                 vec![
-                    field("config", config.dump()),
+                    field("source", source.dump()),
                     field("attempt_id", dump::from_serialize(attempt_id)),
-                    field("on_startup", dump::from_serialize(on_startup)),
                 ],
             ),
-            BridgeRequest::Reload { config } => variant("Reload", vec![field("config", config.dump())]),
             BridgeRequest::TestServer { entry, dns } => variant(
                 "TestServer",
                 vec![field("entry", entry.dump()), field("dns", dump::from_serialize(dns))],
@@ -198,7 +178,8 @@ pub const EXITING_MESSAGE: &str = "Hole is exiting.";
 
 /// Typed outcome of a failed `POST /v1/start` (the 500 body). The concurrent-start
 /// rejection is a `ClientError::ConcurrentStart`, not a variant here, so `Failed`
-/// is always a genuine `ProxyError`.
+/// is always a genuine `ProxyError`. A connection is up after `AlreadyRunning` and
+/// `TargetNotRecorded`, and after no other.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum StartError {
@@ -210,6 +191,12 @@ pub enum StartError {
     NetworkBlocked,
     /// Hole is exiting: the bridge took on no start.
     Exiting,
+    /// The system-wide settings name no server to connect to.
+    NoServerSelected,
+    /// The bridge cannot read the system-wide settings.
+    SettingsUnreadable,
+    /// The connection is up, but the bridge could not record that it is wanted: it does not come back by itself.
+    TargetNotRecorded,
     /// Any other `ProxyError`. `message` is the system-authored, PII-free reason.
     Failed { message: String },
 }
@@ -433,10 +420,32 @@ pub struct ProxyConfig {
     pub diagnostic_plugin_tap: bool,
 }
 
+/// Where a session's config comes from.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionSource {
+    /// The system-wide settings, as they are at each connect.
+    Settings,
+    /// This config, whatever the settings are.
+    Explicit(Box<ProxyConfig>),
+}
+
+/// `Serialize` is derived and writes the server's address and password in clear.
+impl dump::Dump for SessionSource {
+    fn dump(&self) -> dump::DumpValue {
+        use dump::DumpValue;
+        match self {
+            SessionSource::Settings => DumpValue::String("settings".to_string()),
+            SessionSource::Explicit(config) => {
+                DumpValue::Map(vec![(DumpValue::String("explicit".to_string()), config.dump())])
+            }
+        }
+    }
+}
+
 /// Same ladder trap as [`crate::config::ServerEntry`]'s, one level up:
 /// `ProxyConfig` derives `Serialize` and holds a `ServerEntry`, so without
-/// this impl `dump!(&config)` — which is what `handle_start` holds — renders
-/// the address and the password in clear.
+/// this impl `dump!(&config)` renders the address and the password in clear.
 impl dump::Dump for ProxyConfig {
     fn dump(&self) -> dump::DumpValue {
         use dump::DumpValue;
@@ -550,8 +559,9 @@ pub enum ServerTestOutcome {
 /// start, not by an explicit test run".
 ///
 /// The bridge test runner clamps real latencies to `>= 1` so it can never
-/// produce this value organically. The GUI's `mark_validated_by_proxy_start`
-/// command writes this value when it observes a Stopped→Running transition.
+/// produce this value organically. The bridge writes it when a connect from the
+/// system-wide settings succeeds, and the GUI's `mark_validated_by_proxy_start`
+/// command when it observes a Stopped→Running transition.
 pub const LATENCY_VALIDATED_ON_CONNECT: u64 = 0;
 
 // Test-server request/response (hand-written; OpenAPI has stub schemas only)

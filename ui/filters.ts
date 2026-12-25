@@ -4,7 +4,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { config, saveConfig } from "./main";
 import { menuKeydown } from "./menu-keys";
-import { showToast } from "./toast";
 import type { FilterEvaluation, FilterRule, InvalidFilter } from "./types";
 
 // Constants ===========================================================================================================
@@ -107,17 +106,10 @@ function applyInvalidFilterBadges(): void {
 
 // Persistence =========================================================================================================
 
-/// Persist the rule list, then push it to the running proxy.
-/// reload_proxy_filters is a no-op on the Rust side when disconnected;
-/// when connected, skipping it would leave live traffic on the old rules
-/// until the next reconnect with no indication in the UI.
+/// Persist the rule list.
 ///
-/// Serialized through `persistChain`: callers fire-and-forget, and two
-/// rapid mutations must not interleave their save/reload pairs — the
-/// proxy must never be reloaded with an older snapshot than the last
-/// save. A reload that follows a FAILED save is harmless: save_config
-/// only replaces the Rust-side config on a successful disk write, so
-/// the reload pushes the unchanged old rules.
+/// Serialized through `persistChain`: callers fire-and-forget, and the saves of
+/// two rapid mutations must land in the order they were made.
 let persistChain: Promise<void> = Promise.resolve();
 
 function persistFilters(): Promise<void> {
@@ -126,12 +118,6 @@ function persistFilters(): Promise<void> {
   invalidateInvalidFilters();
   persistChain = persistChain.then(async () => {
     await saveConfig();
-    try {
-      await invoke("reload_proxy_filters");
-    } catch (err) {
-      console.error("reload_proxy_filters failed:", err);
-      showToast(`Filters saved, but not applied to the running proxy: ${err}`, "error");
-    }
   });
   return persistChain;
 }

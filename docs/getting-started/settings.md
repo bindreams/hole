@@ -148,7 +148,7 @@ Five dots, from the app to the internet. Gray is unknown, green is fine and red 
 | Dot            | What it shows                                                                                   |
 | -------------- | ----------------------------------------------------------------------------------------------- |
 | **App**        | Green whenever the dashboard is running.                                                        |
-| **Bridge**     | Red when the bridge's last start, reload or stop failed.                                        |
+| **Bridge**     | Red when the bridge's last start or stop failed.                                                |
 | **Network**    | Green when the computer has a default route. Hole does not probe it.                            |
 | **VPN Server** | The selected server's last test: red after a failed one. Hover over the dot to read the result. |
 | **Internet**   | Green only after a **Test** passed, not merely after connecting. Gray otherwise, never red.     |

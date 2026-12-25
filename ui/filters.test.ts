@@ -8,9 +8,7 @@ const mainMock: {
   saveConfig: vi.fn<(...args: unknown[]) => void>(),
 };
 const invokeMock = vi.fn<(...args: unknown[]) => Promise<unknown>>();
-const showToastMock = vi.fn();
 vi.mock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => invokeMock(...args) }));
-vi.mock("./toast", () => ({ showToast: (...args: unknown[]) => showToastMock(...args) }));
 vi.mock("./main", () => ({
   get config() {
     return mainMock.config;
@@ -23,9 +21,8 @@ function rules(): { address: string; matching: string; action: string }[] {
   return mainMock.config!.filters as { address: string; matching: string; action: string }[];
 }
 
-/// Drain the persist chain: each persist is save (1 await) + reload
-/// (1 await); a fixed number of microtask turns covers N chained pairs
-/// because every mocked promise is already settled.
+/// Drain the persist chain: a fixed number of microtask turns covers N
+/// chained saves because every mocked promise is already settled.
 async function flushPersist(turns = 8) {
   for (let i = 0; i < turns; i++) await Promise.resolve();
 }
@@ -38,7 +35,6 @@ beforeEach(() => {
   mainMock.saveConfig.mockReset();
   invokeMock.mockReset();
   invokeMock.mockResolvedValue(undefined);
-  showToastMock.mockReset();
   mainMock.config = {
     filters: [
       { address: "*", matching: "wildcard", action: "proxy" },
@@ -283,32 +279,22 @@ describe("external re-renders", () => {
 // Persist-chain, edit-switching, drag-cancel, and abandoned-rule coverage,
 // against this file's fixture (3 rules: *, example.com, 10.0.0.0/8).
 
-describe("reload_proxy_filters on mutation", () => {
-  it("deleting a rule saves and reloads the live proxy", async () => {
+describe("saving on mutation", () => {
+  it("deleting a rule saves", async () => {
     await setup();
     document.querySelectorAll<HTMLElement>(".filter-del")[0]!.click(); // deletes rule index 1
     await flushPersist();
     expect(rules()).toHaveLength(2);
     expect(mainMock.saveConfig).toHaveBeenCalled();
-    expect(invokeMock).toHaveBeenCalledWith("reload_proxy_filters");
   });
 
-  it("a reload failure is surfaced as a toast", async () => {
-    invokeMock.mockRejectedValueOnce("bridge gone");
-    await setup();
-    document.querySelectorAll<HTMLElement>(".filter-del")[0]!.click();
-    await flushPersist();
-    expect(showToastMock).toHaveBeenCalledWith(expect.stringContaining("bridge gone"), "error");
-  });
-
-  it("two rapid mutations serialize: save,reload,save,reload in order", async () => {
+  it("two rapid mutations save one after the other", async () => {
     await setup();
     const order: string[] = [];
     mainMock.saveConfig.mockImplementation(async () => {
-      order.push("save");
-    });
-    invokeMock.mockImplementation(async (cmd: unknown) => {
-      order.push(String(cmd));
+      order.push("begin");
+      await Promise.resolve();
+      order.push("end");
     });
 
     // Two synchronous back-to-back deletes (indices shift after the first).
@@ -316,7 +302,7 @@ describe("reload_proxy_filters on mutation", () => {
     document.querySelectorAll<HTMLElement>(".filter-del")[0]!.click();
     await flushPersist(16);
 
-    expect(order).toEqual(["save", "reload_proxy_filters", "save", "reload_proxy_filters"]);
+    expect(order).toEqual(["begin", "end", "begin", "end"]);
     expect(rules()).toHaveLength(1);
   });
 });

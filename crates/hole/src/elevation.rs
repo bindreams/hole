@@ -132,7 +132,7 @@ pub enum ElevatedOutcome {
     /// Bridge accepted the request (Ack/Status/...) or a bridge-side
     /// cancelled/already-running Start: the confirming Status drives the tray.
     Success,
-    /// A typed start failure (NetworkBlocked / Exiting / Failed); the parent renders it via
+    /// A typed start failure; the parent renders it via
     /// `tray::start_error_toast`.
     StartFailed { error: hole_common::protocol::StartError },
     /// A concurrent-start rejection (409): the bridge was reached and refused.
@@ -176,6 +176,9 @@ pub fn classify_elevated_send(
             StartError::Cancelled | StartError::AlreadyRunning => ElevatedOutcome::Success,
             StartError::NetworkBlocked | StartError::Failed { .. } => ElevatedOutcome::StartFailed { error: e.clone() },
             StartError::Exiting => ElevatedOutcome::StartFailed { error: e.clone() },
+            StartError::NoServerSelected => ElevatedOutcome::StartFailed { error: e.clone() },
+            StartError::SettingsUnreadable => ElevatedOutcome::StartFailed { error: e.clone() },
+            StartError::TargetNotRecorded => ElevatedOutcome::StartFailed { error: e.clone() },
         },
         Ok(BridgeResponse::StopFailed(e)) => ElevatedOutcome::StopFailed { error: e.clone() },
         Ok(BridgeResponse::Error { message }) => ElevatedOutcome::BridgeError {

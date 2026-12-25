@@ -11,7 +11,7 @@ pub(super) fn manager(proxy: MockProxy, routing: MockRouting) -> Manager {
 
 pub(super) fn request(method: &str, route: &str, body: Option<&ProxyConfig>) -> http::Request<axum::body::Body> {
     let body = body.map_or_else(axum::body::Body::empty, |config| {
-        axum::body::Body::from(serde_json::to_vec(config).unwrap())
+        axum::body::Body::from(serde_json::to_vec(&explicit(config)).unwrap())
     });
     http::Request::builder()
         .method(method)
@@ -42,14 +42,14 @@ async fn start(state: &Arc<State>) -> Result<(), StartHandlerError> {
     let answer = handle_start(
         axum::extract::State(Arc::clone(state)),
         axum::http::HeaderMap::new(),
-        Json(sample_config()),
+        Json(explicit(&sample_config())),
     );
     answer.await.map(|_| ())
 }
 
 pub(super) fn connected(config: ProxyConfig) -> Target {
     Target::Connected {
-        config: Box::new(config),
+        source: SessionSource::Explicit(Box::new(config)),
     }
 }
 
@@ -137,37 +137,30 @@ async fn a_stop_during_a_start_waits_for_the_teardown_of_that_start() {
     assert_eq!(target::load(dir.path()), before);
 }
 
+/// Lockdown is on, and the block of an earlier connection is up while the next one starts.
 #[skuld::test]
-async fn a_stop_during_a_reload_keeps_the_kill_switch_block() {
+async fn a_stop_during_a_start_keeps_the_kill_switch_block() {
     let dir = tempfile::tempdir().unwrap();
     lockdown_state::set_enabled(&CoverLock::acquire(dir.path()), true, None).unwrap();
-    let held = Arc::new(HeldStop::default());
-    let proxy = MockProxy {
-        held_stop: Some(Arc::clone(&held)),
-        ..MockProxy::new()
-    };
+    let before = connected(sample_config());
+    target::apply(dir.path(), None, |_| before.clone()).unwrap();
+    // Nothing opens this gate: the start ends by its cancel.
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let (entered_tx, entered) = oneshot::channel();
+    let proxy = MockProxy::gated(gate).with_entered_signal(entered_tx);
     let routing = MockRouting::new(dir.path().to_owned()).with_cover_presence(CoverPresence::Live);
-    let gone = Arc::clone(&routing.standing_cover_gone);
     let released = Arc::clone(&routing.release_all_calls);
     let manager = manager(proxy, routing);
-    let (server, shutdown) = server("stop-during-reload", &manager, dir.path());
-    let started = send(&server.router, request("POST", ROUTE_START, Some(&sample_config()))).await;
-    assert_eq!(started.unwrap().status(), 200);
-
-    let mut other = sample_config();
-    other.local_port += 1;
-    let mut sent = send(&server.router, request("POST", ROUTE_RELOAD, Some(&other)));
-    until(&mut sent, held.entered.notified()).await;
-    assert!(!gone.load(Ordering::SeqCst), "the session's block is up");
+    let (server, shutdown) = server("stop-during-blocked-start", &manager, dir.path());
+    let mut sent = send(&server.router, request("POST", ROUTE_START, Some(&sample_config())));
+    until(&mut sent, entered).await;
 
     drop(sent);
     shutdown.cancel();
-    held.gate.notify_one();
     crate::foreground::serve_until_shutdown(server, &shutdown, &manager, dir.path(), |_| {}).await;
 
-    assert!(!gone.load(Ordering::SeqCst), "the stop lifted the block");
-    assert_eq!(released.load(Ordering::SeqCst), 0);
-    assert_eq!(target::load(dir.path()), connected(sample_config()));
+    assert_eq!(released.load(Ordering::SeqCst), 0, "the stop lifted the block");
+    assert_eq!(target::load(dir.path()), before);
 }
 
 #[skuld::test]

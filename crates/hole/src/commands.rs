@@ -5,9 +5,7 @@ use crate::state::AppState;
 use hole_bridge::filter::{decide_test, RuleSet, TestInput};
 use hole_common::config::{AppConfig, FilterAction, FilterRule, PluginNameError, ServerEntry, ValidationState};
 use hole_common::import;
-use hole_common::protocol::{
-    BridgeRequest, BridgeResponse, ProxyConfig, ServerTestOutcome, LATENCY_VALIDATED_ON_CONNECT,
-};
+use hole_common::protocol::{BridgeRequest, BridgeResponse, ServerTestOutcome};
 use serde::Serialize;
 use std::io::Read;
 use std::net::IpAddr;
@@ -528,26 +526,7 @@ pub async fn test_server(state: State<'_, AppState>, entry_id: String) -> Result
 pub fn mark_validated_by_proxy_start(state: State<AppState>, entry_id: String) -> Result<(), String> {
     let mut cfg = state.config.lock().unwrap();
     if let Some(s) = cfg.servers.iter_mut().find(|s| s.id == entry_id) {
-        let already_real_tested = matches!(
-            &s.validation,
-            Some(ValidationState {
-                outcome: ServerTestOutcome::Reachable { latency_ms },
-                ..
-            }) if *latency_ms != LATENCY_VALIDATED_ON_CONNECT
-        );
-
-        if already_real_tested {
-            if let Some(v) = s.validation.as_mut() {
-                v.tested_at = OffsetDateTime::now_utc();
-            }
-        } else {
-            s.validation = Some(ValidationState {
-                tested_at: OffsetDateTime::now_utc(),
-                outcome: ServerTestOutcome::Reachable {
-                    latency_ms: LATENCY_VALIDATED_ON_CONNECT,
-                },
-            });
-        }
+        s.validation = Some(ValidationState::after_connect(s.validation.as_ref()));
         state.config_store.save(&cfg).map_err(|e| {
             warn!(error = &e as &dyn std::error::Error, path = %state.config_store.path().display(), "mark_validated_by_proxy_start: persist failed");
             e.to_string()
@@ -594,57 +573,6 @@ pub async fn get_public_ip() -> Result<serde_json::Value, String> {
     })
     .await
     .map_err(|e| format!("task join error: {e}"))?
-}
-
-/// Build a `ProxyConfig` from the currently selected server in app config.
-///
-/// Always requests `TunnelMode::Full`; `TunnelMode::SocksOnly` is reachable
-/// via `hole proxy start --tunnel-mode socks-only` and direct IPC.
-///
-/// The "Local proxy server" master toggle (`proxy_server_enabled`) gates
-/// both listener flags: with it off, the bridge receives
-/// `proxy_socks5 = proxy_http = false` and runs a pure-VPN start — the
-/// TUN data plane binds an internal ephemeral SOCKS5 instance and
-/// nothing listens on `local_port` / `local_port_http`. The
-/// nested toggles keep their persisted values for re-enable.
-pub fn build_proxy_config(config: &AppConfig) -> Option<ProxyConfig> {
-    let selected_id = config.selected_server.as_ref()?;
-    let entry = config.servers.iter().find(|s| &s.id == selected_id)?;
-    Some(ProxyConfig {
-        server: entry.clone(),
-        local_port: config.local_port,
-        tunnel_mode: hole_common::protocol::TunnelMode::Full,
-        filters: config.filters.clone(),
-        dns: config.dns.clone(),
-        proxy_socks5: config.proxy_socks5 && config.proxy_server_enabled,
-        proxy_http: config.proxy_http && config.proxy_server_enabled,
-        local_port_http: config.local_port_http,
-        diagnostic_plugin_tap: config.diagnostic_plugin_tap,
-    })
-}
-
-/// Reload the proxy's filter rules from the current config. If the bridge
-/// says the proxy is not running, or cannot be connected to, this is a
-/// no-op (a bridge that restarts on its own keeps its old rules);
-/// if the bridge does not say whether it runs, it fails.
-///
-/// The running check rides the same client-lock acquisition as the
-/// Reload (`BridgeLink::reload_if_running`), so it cannot go stale
-/// against a concurrent Start/Stop: a reload landing during an in-flight
-/// Start queues behind it and applies iff that Start succeeded, and a
-/// stopped proxy is never reloaded — bridge-side `reload` would START it.
-#[tauri::command]
-pub async fn reload_proxy_filters(state: State<'_, AppState>) -> Result<(), String> {
-    let config = {
-        let app_config = state.config.lock().unwrap();
-        build_proxy_config(&app_config)
-    };
-
-    let Some(proxy_config) = config else {
-        return Ok(()); // No server selected.
-    };
-
-    state.link.reload_if_running(proxy_config).await.map(|_| ())
 }
 
 // Filter Test box =====================================================================================================

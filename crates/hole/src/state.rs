@@ -366,7 +366,7 @@ impl BridgeLink {
     }
 
     /// Drive the self-heal hook if the exchange revealed a version mismatch.
-    /// Covers every send path (pooled, oneshot, reload) since all funnel here.
+    /// Covers every send path (pooled, oneshot) since all funnel here.
     fn note_mismatch(&self, result: &Result<BridgeResponse, ClientError>) {
         if let Err(ClientError::VersionMismatch { bridge }) = result {
             (self.self_heal)(bridge.clone());
@@ -476,89 +476,6 @@ impl BridgeLink {
         let result = client.send(req).await;
         self.note_mismatch(&result);
         result
-    }
-
-    /// Send Reload iff the proxy is running, decided at the linearization
-    /// point: Status and Reload ride ONE client-lock acquisition, so the
-    /// check cannot go stale against a concurrent Start/Stop (they queue
-    /// behind this lock). The check is load-bearing: bridge-side `reload`
-    /// on a stopped proxy STARTS it, so an unguarded Reload queued behind
-    /// a failed Start would resurrect the tunnel.
-    ///
-    /// Returns Ok(false) when skipped (the bridge said the proxy is not running, or nothing listens), Ok(true) on a
-    /// successful reload, and Err for every other Status outcome ([`reload_gate`]).
-    pub async fn reload_if_running(&self, config: hole_common::protocol::ProxyConfig) -> Result<bool, String> {
-        let mut guard = self.client.lock().await;
-        let (marker, driver) = self.cutover_state();
-        let decision = cutover_decision(&marker, driver);
-        let status = Self::send_locked(&mut guard, &self.socket_path, BridgeRequest::Status).await;
-        self.note_mismatch(&status);
-        let unreached = self.record(ReqKind::Status, decision, &status);
-        let outcome = match reload_gate(&status) {
-            ReloadGate::Send => {
-                let reload = Self::send_locked(&mut guard, &self.socket_path, BridgeRequest::Reload { config }).await;
-                self.note_mismatch(&reload);
-                match reload {
-                    Ok(BridgeResponse::Ack) => Ok(true),
-                    Ok(BridgeResponse::Error { message }) => Err(message),
-                    Ok(_) => Err("unexpected response from bridge".into()),
-                    Err(e) => Err(e.to_string()),
-                }
-            }
-            ReloadGate::NotRunning => Ok(false), // Changes apply on next start.
-            ReloadGate::Fail(message) => Err(message),
-        };
-        drop(guard);
-        if let Some(unreached) = unreached {
-            self.finish_unreached(unreached).await;
-        }
-        outcome
-    }
-}
-
-/// What a Status exchange allows [`BridgeLink::reload_if_running`] to do.
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum ReloadGate {
-    /// The proxy runs: send the Reload.
-    Send,
-    /// No proxy runs: skip the Reload (bridge-side it would start one).
-    NotRunning,
-    /// The exchange does not say whether the proxy runs; the rules cannot be applied.
-    Fail(String),
-}
-
-/// The bridge's own `running: false` and a failed connect (`Connection`) skip a reload; every other outcome fails it,
-/// so the caller reports that the rules were not applied. A failed connect is not proof that no proxy runs: a busy
-/// bridge, or one its service manager restarts with its persisted filters, keeps the old rules.
-pub(crate) fn reload_gate(status: &Result<BridgeResponse, ClientError>) -> ReloadGate {
-    use BridgeResponse as R;
-    use ClientError as E;
-    let unexpected = || ReloadGate::Fail("unexpected response from bridge".into());
-    let failed = |e: &ClientError| ReloadGate::Fail(e.to_string());
-    match status {
-        Ok(R::Status { running: true, .. }) => ReloadGate::Send,
-        Ok(R::Status { running: false, .. }) => ReloadGate::NotRunning,
-        Ok(R::Error { message }) => ReloadGate::Fail(message.clone()),
-        Ok(R::Ack) => unexpected(),
-        Ok(R::StartFailed(_)) => unexpected(),
-        Ok(R::StopFailed(_)) => unexpected(),
-        Ok(R::Metrics { .. }) => unexpected(),
-        Ok(R::Diagnostics { .. }) => unexpected(),
-        Ok(R::TestServerResult { .. }) => unexpected(),
-        Ok(R::Settings(_)) => unexpected(),
-        Err(E::Connection(_)) => ReloadGate::NotRunning,
-        Err(e @ E::Closed(_)) => failed(e),
-        Err(e @ E::PermissionDenied) => failed(e),
-        Err(e @ E::NotSent(_)) => failed(e),
-        Err(e @ E::Transport(_)) => failed(e),
-        Err(e @ E::UnusableReply(_)) => failed(e),
-        Err(e @ E::VersionMismatch { .. }) => failed(e),
-        Err(e @ E::ConsentRequired { .. }) => failed(e),
-        Err(e @ E::CutoverInProgress { .. }) => failed(e),
-        Err(e @ E::PayloadVerificationFailed { .. }) => failed(e),
-        Err(e @ E::InvalidUpdateDestination { .. }) => failed(e),
-        Err(e @ E::ConcurrentStart) => failed(e),
-        Err(e @ E::ChangeRejected { .. }) => failed(e),
     }
 }
 
@@ -926,7 +843,6 @@ impl ReqKind {
             BridgeRequest::Start { .. } => Self::Start,
             BridgeRequest::Stop => Self::Stop,
             BridgeRequest::Cancel { .. }
-            | BridgeRequest::Reload { .. }
             | BridgeRequest::Metrics
             | BridgeRequest::Diagnostics
             | BridgeRequest::TestServer { .. }
@@ -1059,6 +975,10 @@ pub(crate) fn observe(
         (Start, Ok(R::StartFailed(StartError::NetworkBlocked))) => answered(false),
         // An Exit ends the session.
         (Start, Ok(R::StartFailed(StartError::Exiting))) => answered(false),
+        (Start, Ok(R::StartFailed(StartError::NoServerSelected))) => answered(false),
+        (Start, Ok(R::StartFailed(StartError::SettingsUnreadable))) => answered(false),
+        // Only the record of the connection failed.
+        (Start, Ok(R::StartFailed(StartError::TargetNotRecorded))) => answered(true),
         (Start, Ok(R::StartFailed(StartError::Failed { .. }))) => answered(false),
         (Start, Ok(R::StartFailed(StartError::AlreadyRunning))) => answered(true),
         (Start, Ok(R::Status { .. })) => contract_breach(kind, result),

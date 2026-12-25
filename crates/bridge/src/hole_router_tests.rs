@@ -27,7 +27,7 @@ use crate::dns::forwarder::DnsForwarder;
 use crate::drop_sink::block_log::SUPPRESS_DURATION;
 use crate::drop_sink::{FlowProto, LoggingDropSink};
 use crate::endpoint::{InterfaceEndpoint, LocalDnsEndpoint, Socks5Endpoint};
-use crate::filter::rules::RuleSet;
+use crate::filter::rules::LiveRules;
 use crate::test_support::log_capture::VecWriter;
 use hole_common::config::{DnsConfig, DnsProtocol, FilterAction};
 use hole_common::plugin::HalfClose;
@@ -69,17 +69,7 @@ fn router_with_bypass(proxy_udp: bool, bypass: BypassUpstream) -> HoleRouter {
     let pinger = BypassPinger::new(bypass, CancellationToken::new());
     let bypass = InterfaceEndpoint::new(bypass);
     let drops = LoggingDropSink::new();
-    HoleRouter::new(proxy, bypass, pinger, drops, v4(OWN_SERVER, 8388), RuleSet::default())
-}
-
-// Lifecycle smoke =====================================================================================================
-
-#[skuld::test]
-fn swap_rules_updates_and_invalid_filters_reads() {
-    let r = router_with(true, true);
-    assert!(r.invalid_filters().is_empty());
-    r.swap_rules(RuleSet::default());
-    assert!(r.invalid_filters().is_empty());
+    HoleRouter::new(proxy, bypass, pinger, drops, v4(OWN_SERVER, 8388), LiveRules::default())
 }
 
 // Capability flags on the real endpoint types =========================================================================
@@ -216,7 +206,7 @@ fn router_with_local_dns(proxy_udp: bool, bypass_v6: bool) -> HoleRouter {
         drops,
         Some(local_dns),
         v4(OWN_SERVER, 8388),
-        RuleSet::default(),
+        LiveRules::default(),
     )
 }
 

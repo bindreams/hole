@@ -1010,7 +1010,6 @@ struct Reading {
 
 fn readings() -> Vec<Reading> {
     use crate::{dns_state, plugin_state};
-    use hole_common::config::StartupBehavior;
     vec![
         Reading {
             name: "dns_state::load",
@@ -1040,18 +1039,6 @@ fn readings() -> Vec<Reading> {
             // `Off` is what an absent file reads as too, but a planted name is not absent: it reads `Unreadable`.
             write_valid: |dir| target_records::save(dir, &Target::Off, None).unwrap(),
             reads_it: |dir| matches!(target::load(dir), Target::Off),
-        },
-        Reading {
-            name: "target::load_startup_preference",
-            file: target::STARTUP_PREFERENCE_FILE_NAME,
-            write_valid: |dir| {
-                let preference = target::StartupPreference {
-                    on_startup: StartupBehavior::AlwaysConnect,
-                    candidate: None,
-                };
-                target_records::save_startup_preference(dir, &preference, None).unwrap();
-            },
-            reads_it: |dir| target::load_startup_preference(dir).on_startup == StartupBehavior::AlwaysConnect,
         },
         Reading {
             name: "SettingsStore::settings",

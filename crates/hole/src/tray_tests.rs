@@ -8,7 +8,7 @@
 use super::*;
 use crate::bridge_client::ClientError;
 use hole_common::config_store::ConfigStore;
-use hole_common::protocol::{BridgeResponse, StartError, NETWORK_BLOCKED_MESSAGE};
+use hole_common::protocol::{BridgeResponse, SessionSource, StartError, NETWORK_BLOCKED_MESSAGE};
 use skuld::temp_dir;
 use std::path::Path;
 use std::sync::Mutex;
@@ -126,6 +126,14 @@ fn start_response_outcomes() {
         panic!("a start refused by an Exit is a failure");
     };
     assert_eq!(exiting, "Hole is exiting.");
+    for error in [
+        StartError::NoServerSelected,
+        StartError::SettingsUnreadable,
+        StartError::TargetNotRecorded,
+    ] {
+        let toast = start_error_toast(&error);
+        assert!(matches!(sf(error), Fail(shown) if shown == toast));
+    }
     assert!(matches!(sf(StartError::Failed { message: "boom".into() }), Fail(_)));
     assert!(matches!(
         outcome_for_start_response(&Err(ClientError::PermissionDenied)),
@@ -158,6 +166,18 @@ fn network_blocked_renders_clean_toast() {
     // The shared kind→toast producer (also used by the elevated path) renders
     // NetworkBlocked clean and Failed wrapped; a non-failure kind degrades safely.
     assert_eq!(start_error_toast(&StartError::NetworkBlocked), NETWORK_BLOCKED_MESSAGE);
+    assert_eq!(
+        start_error_toast(&StartError::NoServerSelected),
+        "Import a server first, or select one in the list."
+    );
+    assert_eq!(
+        start_error_toast(&StartError::SettingsUnreadable),
+        "Hole's settings file could not be read. Change any setting to start a new one; the old file is kept."
+    );
+    assert_eq!(
+        start_error_toast(&StartError::TargetNotRecorded),
+        "Connected, but Hole could not record it; it will not reconnect by itself."
+    );
     assert_eq!(
         start_error_toast(&StartError::Failed {
             message: "plugin failed".into()
@@ -210,9 +230,8 @@ async fn an_elevated_success_is_settled_from_the_request_and_the_status_after_it
     use crate::state::state_tests::{noop_hook, serve_router, standing, status_response, test_link, test_socket_path};
     use axum::{routing::get, Json, Router};
     let start = BridgeRequest::Start {
-        config: hole_common::protocol::ProxyConfig::default(),
+        source: SessionSource::Explicit(Box::default()),
         attempt_id: "a".into(),
-        on_startup: None,
     };
     let running = Router::new().route(
         hole_common::protocol::ROUTE_STATUS,
@@ -681,12 +700,12 @@ fn external_bridge_denied_toast_is_actionable() {
 // Structural guard ====================================================================================================
 
 /// The startup-connect decision lives in the bridge
-/// (`hole_bridge::target::startup_should_connect`); the GUI has no copy of it.
-/// Same idiom as `the_standing_cover_field_has_exactly_one_reader`: a name
-/// reappearing in non-test GUI source would mean a second decider crept back in.
+/// (`hole_bridge::target::resolve_startup_target`); the GUI only stores the setting.
+/// Same idiom as `the_standing_cover_field_has_exactly_one_reader`: a variant
+/// named in non-test GUI source would mean a second decider crept back in.
 #[skuld::test]
 fn the_gui_no_longer_decides() {
-    let needle = "startup_should_connect";
+    let needle = "StartupBehavior::";
     let src_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
 
     let mut matches: Vec<(String, usize, String)> = Vec::new();

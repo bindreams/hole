@@ -11,6 +11,7 @@
 
 use super::proxy_manager_tests::{covered_now, rt, test_config, MockProxy, MockRouting, MockRoutingState};
 use super::*;
+use crate::test_support::explicit;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tun_engine::routing::failclosed::lockdown_state;
@@ -37,9 +38,13 @@ async fn covered_start_holding_the_cover(
     cfg.dns.enabled = true;
     cfg.dns.servers = vec!["127.0.0.1".parse().unwrap()];
 
-    pm.start_cancellable(&cfg, covered_now(&pm), tokio_util::sync::CancellationToken::new())
-        .await
-        .unwrap_err();
+    pm.start_cancellable(
+        &explicit(&cfg),
+        covered_now(&pm),
+        tokio_util::sync::CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
     assert!(
         pm.blocked_until_connected(),
         "setup: the failed covered start must hold the cover"
@@ -327,9 +332,13 @@ fn an_externally_released_cover_is_not_silently_reused() {
         // attempt succeeds all the way through instead of failing again.
         let cfg = test_config();
 
-        pm.start_cancellable(&cfg, covered_now(&pm), tokio_util::sync::CancellationToken::new())
-            .await
-            .expect("the superseded zombie must not block a fresh, successful retry");
+        pm.start_cancellable(
+            &explicit(&cfg),
+            covered_now(&pm),
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .expect("the superseded zombie must not block a fresh, successful retry");
 
         assert_eq!(
             st.cover_disengage_calls.load(Ordering::SeqCst),

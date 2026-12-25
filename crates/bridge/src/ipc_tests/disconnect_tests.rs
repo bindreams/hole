@@ -1,6 +1,6 @@
 //! A Disconnect ends with no session, no target and no block, whatever was running, and says what it could not undo.
 
-use super::ownership_tests::{connected, manager, request, send, server, until};
+use super::ownership_tests::{connected, request, send, until};
 use super::*;
 use crate::proxy_manager::proxy_manager_tests::{
     covered_now, test_config, MockProxy as ManagerProxy, MockProxyState, MockRouting as ManagerRouting,
@@ -40,14 +40,10 @@ impl Bridge {
         bridge
     }
 
-    /// [`Self::blocked`], and a server is recorded: as the target, and for the next start of the bridge.
+    /// [`Self::blocked`], and a connection is recorded as the target.
     fn blocked_with_records() -> Self {
         let bridge = Self::blocked();
         target::apply(bridge.dir.path(), None, |_| connected(test_config())).unwrap();
-        target::apply_startup_preference(bridge.dir.path(), None, |preference| {
-            preference.candidate = Some(Box::new(test_config()));
-        })
-        .unwrap();
         bridge
     }
 
@@ -234,7 +230,10 @@ async fn a_disconnect_after_a_failed_covered_start_lifts_both_blocks() {
     config.dns.servers = vec![closed.ip()];
     let coverage = covered_now(&bridge.manager);
     let token = lifecycle().admit_start().unwrap();
-    let failed = bridge.manager.start_cancellable(&config, coverage, token).await;
+    let failed = bridge
+        .manager
+        .start_cancellable(&explicit(&config), coverage, token)
+        .await;
     assert!(failed.is_err() && bridge.manager.blocked_until_connected());
     *bridge.routing.cover_presence.lock().unwrap() = CoverPresence::Live;
     let bridge = bridge.serve();
@@ -247,19 +246,12 @@ async fn a_disconnect_after_a_failed_covered_start_lifts_both_blocks() {
 #[skuld::test]
 async fn a_disconnect_keeps_the_lockdown_setting() {
     let bridge = Bridge::blocked();
-    target::apply_startup_preference(bridge.dir.path(), None, |preference| {
-        preference.on_startup = StartupBehavior::AlwaysConnect;
-        preference.candidate = Some(Box::new(test_config()));
-    })
-    .unwrap();
-    let before = target::load_startup_preference(bridge.dir.path());
     let bridge = bridge.serve();
 
     assert_eq!(bridge.disconnect().await, []);
 
     let status = bridge.status().await;
     assert!(!status.cover_presence.is_present() && status.lockdown_enabled);
-    assert_eq!(target::load_startup_preference(bridge.dir.path()), before);
 }
 
 /// The setting has no record: only the block found at the start says that Lockdown is on.
@@ -303,11 +295,7 @@ async fn a_connect_after_a_disconnect_blocks_again_while_the_lockdown_setting_ca
 }
 
 /// The files a person's "off" is saved to.
-const RECORDS: [&str; 3] = [
-    target::STATE_FILE_NAME,
-    lockdown_state::STATE_FILE_NAME,
-    target::STARTUP_PREFERENCE_FILE_NAME,
-];
+const RECORDS: [&str; 2] = [target::STATE_FILE_NAME, lockdown_state::STATE_FILE_NAME];
 
 /// The two ways to turn Lockdown off.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -362,10 +350,6 @@ async fn an_unblock_saves_every_record_it_can() {
             (
                 lockdown_state::STATE_FILE_NAME,
                 lockdown_state::load_intent(dir) == lockdown_state::Intent::Off,
-            ),
-            (
-                target::STARTUP_PREFERENCE_FILE_NAME,
-                target::load_startup_preference(dir).candidate.is_none(),
             ),
         ];
         let unsaved: Vec<_> = saved
@@ -592,37 +576,23 @@ async fn a_disconnect_names_everything_it_could_not_undo() {
     assert_eq!(bridge.disconnect().await, [Leftover::Target, Leftover::Cover]);
 }
 
-/// Lockdown is on, and the reload has stopped the session and kept its block when the Disconnect comes.
+/// Lockdown is on, and the block of an earlier connection is still up when the Disconnect ends the next one's start.
 #[skuld::test]
-async fn a_disconnect_during_a_reload_lifts_the_block() {
-    let dir = tempfile::tempdir().unwrap();
-    lockdown_state::set_enabled(&CoverLock::acquire(dir.path()), true, None).unwrap();
-    let held = Arc::new(HeldStop::default());
-    let proxy = MockProxy {
-        held_stop: Some(Arc::clone(&held)),
-        ..MockProxy::new()
-    };
-    let routing = MockRouting::new(dir.path().to_owned()).with_cover_presence(CoverPresence::Live);
-    let gone = Arc::clone(&routing.standing_cover_gone);
-    let released = Arc::clone(&routing.release_all_calls);
-    let manager = manager(proxy, routing);
-    let (server, _shutdown) = server("disconnect-during-reload", &manager, dir.path());
-    let started = send(&server.router, request("POST", ROUTE_START, Some(&sample_config()))).await;
-    assert_eq!(started.unwrap().status(), 200);
-    let mut other = sample_config();
-    other.local_port += 1;
-    let mut reload = send(&server.router, request("POST", ROUTE_RELOAD, Some(&other)));
-    until(&mut reload, held.entered.notified()).await;
+async fn a_disconnect_during_a_start_lifts_the_block_that_was_up() {
+    // Nothing opens this gate: the start ends by its cancel.
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let (entered_tx, entered) = oneshot::channel();
+    let bridge = Bridge::over(ManagerProxy::with_start_gate(gate).with_entered_signal(entered_tx));
+    lockdown_state::set_enabled(&CoverLock::acquire(bridge.dir.path()), true, None).unwrap();
+    *bridge.routing.cover_presence.lock().unwrap() = CoverPresence::Live;
+    let bridge = bridge.serve();
+    let mut start = send(&bridge.router, request("POST", ROUTE_START, Some(&test_config())));
+    until(&mut start, entered).await;
 
-    let mut disconnect = send(&server.router, request("POST", ROUTE_STOP, None));
-    assert!(poll_once(disconnect.as_mut()).is_pending());
-    // The Disconnect's own task cancels the reload's start, and then waits for the proxy.
-    tokio::task::yield_now().await;
-    held.gate.notify_one();
+    let disconnected = bridge.disconnect().await;
 
-    assert_eq!(reload.await.unwrap().status(), 500, "the reload is cancelled");
-    assert!(!gone.load(Ordering::SeqCst), "the reload itself keeps the block");
-    assert_eq!(disconnect.await.unwrap().status(), 200);
-    assert_eq!(released.load(Ordering::SeqCst), 1);
-    assert_eq!(target::load(dir.path()), Target::Off);
+    assert_eq!(disconnected, []);
+    assert_eq!(start.await.unwrap().status(), 500, "the start is cancelled");
+    assert_eq!(bridge.left().await, (false, false, Target::Off));
+    assert!(bridge.status().await.lockdown_enabled);
 }

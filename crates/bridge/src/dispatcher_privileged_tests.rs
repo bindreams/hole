@@ -43,7 +43,7 @@
 #![allow(clippy::disallowed_methods)] // this fixture builds its own root cancel token; see clippy.toml
 
 use super::*;
-use crate::filter::rules::RuleSet;
+use crate::filter::rules::LiveRules;
 use crate::test_support::skuld_fixtures::{GLOBAL_NET_STATE, TUN};
 use garter::tracing_test::set_default_in_current_thread;
 use tracing_subscriber::fmt;
@@ -84,7 +84,7 @@ async fn open_dispatcher_the_production_way() -> Dispatcher {
         None,
         false,
         hole_common::plugin::HalfClose::Carried,
-        RuleSet::default(),
+        LiveRules::default(),
         None,
         &cancel,
     )

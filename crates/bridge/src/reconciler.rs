@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use hole_common::config::StartupBehavior;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tun_engine::routing::failclosed::lockdown_state::Intent;
@@ -16,9 +17,8 @@ use crate::coverage::Coverage;
 use crate::dns::system::Dns;
 use crate::proxy::Proxy;
 use crate::proxy_manager::{ProxyManager, ProxyState};
+use crate::settings::Settings;
 use crate::target::{self, SessionEvent, Target};
-#[cfg(test)]
-use hole_common::protocol::ProxyConfig;
 
 // Steps ===============================================================================================================
 
@@ -271,7 +271,7 @@ pub fn step_order(cover: CoverStep, tunnel: TunnelStep) -> [Phase; 2] {
 /// blocked.
 ///
 /// Before deciding anything, the persisted target is folded through
-/// `target::resolve_startup_target` against the GUI-pushed startup preference,
+/// `target::resolve_startup_target` against the startup setting,
 /// so reconciliation afterward has exactly one input. The resolved value is
 /// persisted via `target::apply` before use, not merely held in memory:
 /// `DoNotConnect` must durably write `Off` so a later status read (or a
@@ -283,20 +283,23 @@ where
     R: Routing + 'static,
     D: Dns,
 {
-    // X first, then the cover lock (the order is `state.proxy` -> cover lock). The startup preference is read under
-    // the lock, in the same section that applies it: an Unblock that landed between a read and the apply would
-    // otherwise have its `Off` overwritten from the candidate it cleared, and the boot would reconnect to the
-    // server the user just escaped.
+    // X first, then the cover lock (the order is `state.proxy` -> cover lock), which orders this write of the target
+    // with an Unblock's.
     let mut pm = proxy.lock().await;
+    let on_startup = match &*pm.settings_handle().settings_async().await {
+        Settings::Read { settings, .. } => settings.on_startup,
+        // No authority to connect without a decision that can be read.
+        Settings::Unreadable => StartupBehavior::default(),
+        Settings::ReadFailed { .. } => StartupBehavior::default(),
+    };
     let routing = pm.routing_handle();
     let state_dir = routing.state_dir().to_path_buf();
     let owner = routing.owner();
     let target = match tokio::task::spawn_blocking(move || {
         let lock = routing.lock_covers();
-        let pref = target::load_startup_preference(lock.state_dir());
         target::apply(lock.state_dir(), owner, move |current| {
             // Nothing records earlier starts, so every start counts as the boot's first.
-            target::resolve_startup_target(current, pref.on_startup, pref.candidate, ThisBoot::FirstStart)
+            target::resolve_startup_target(current, on_startup, ThisBoot::FirstStart)
         })
     })
     .await
@@ -362,7 +365,7 @@ where
             // see the fn doc.
             Phase::Cover(CoverStep::Engage) | Phase::Cover(CoverStep::Hold) => {}
             Phase::Tunnel(TunnelStep::Start) => {
-                let Target::Connected { config } = &target else {
+                let Target::Connected { source } = &target else {
                     debug_assert!(false, "tunnel_step only yields Start for Target::Connected");
                     continue;
                 };
@@ -381,7 +384,7 @@ where
                 // force, and one that fails after it releases what it
                 // installed (`release_failed_start_cover`).
                 if let Err(error) = pm
-                    .start_cancellable(config, Coverage::Uncovered, cancel.child_token())
+                    .start_cancellable(source, Coverage::Uncovered, cancel.child_token())
                     .await
                 {
                     tracing::warn!(

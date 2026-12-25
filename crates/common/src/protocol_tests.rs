@@ -46,28 +46,12 @@ fn version_response_roundtrips_and_route_const_exists() {
 #[skuld::test]
 fn bridge_request_start_json_roundtrip() {
     let req = BridgeRequest::Start {
-        config: sample_config(),
+        source: SessionSource::Explicit(Box::new(sample_config())),
         attempt_id: "attempt-1".into(),
-        on_startup: Some(crate::config::StartupBehavior::AlwaysConnect),
     };
     let json = serde_json::to_vec(&req).unwrap();
     let decoded: BridgeRequest = serde_json::from_slice(&json).unwrap();
     assert_eq!(decoded, req);
-}
-
-#[skuld::test]
-fn bridge_request_start_on_startup_defaults_for_old_clients() {
-    // An older GUI serializes Start without `on_startup`; it must decode to
-    // `None` ("no preference pushed", exactly like a genuinely absent
-    // `X-Hole-On-Startup` header) via serde's `#[serde(default)]`, not to
-    // `Some(StartupBehavior::default())` — an old client's silence must not
-    // be read as an explicit push of the wire default.
-    let json = r#"{"Start":{"config":{"server":{"id":"i","name":"n","server":"1.2.3.4","server_port":8388,"method":"aes-256-gcm","password":"p","plugin":null,"plugin_opts":null,"validation":null},"local_port":4073,"filters":[],"dns":{"enabled":true,"servers":["1.1.1.1"],"protocol":"https","allow_insecure_bootstrap":false},"local_port_http":4074,"diagnostic_plugin_tap":false},"attempt_id":"a"}}"#;
-    let decoded: BridgeRequest = serde_json::from_str(json).unwrap();
-    match decoded {
-        BridgeRequest::Start { on_startup, .. } => assert_eq!(on_startup, None),
-        other => panic!("expected Start, got {other:?}"),
-    }
 }
 
 #[skuld::test]
@@ -81,16 +65,6 @@ fn bridge_request_stop_json_roundtrip() {
 #[skuld::test]
 fn bridge_request_status_json_roundtrip() {
     let req = BridgeRequest::Status;
-    let json = serde_json::to_vec(&req).unwrap();
-    let decoded: BridgeRequest = serde_json::from_slice(&json).unwrap();
-    assert_eq!(decoded, req);
-}
-
-#[skuld::test]
-fn bridge_request_reload_json_roundtrip() {
-    let req = BridgeRequest::Reload {
-        config: sample_config(),
-    };
     let json = serde_json::to_vec(&req).unwrap();
     let decoded: BridgeRequest = serde_json::from_slice(&json).unwrap();
     assert_eq!(decoded, req);
@@ -171,6 +145,22 @@ fn bridge_response_error_json_roundtrip() {
     assert_eq!(decoded, resp);
 }
 
+// SessionSource wire form =============================================================================================
+
+/// The body of `POST /v1/start`, and what the target file holds.
+#[skuld::test]
+fn a_session_source_has_one_wire_form() {
+    let config = sample_config();
+    let explicit = format!(r#"{{"explicit":{}}}"#, serde_json::to_string(&config).unwrap());
+    for (source, json) in [
+        (SessionSource::Settings, r#""settings""#.to_owned()),
+        (SessionSource::Explicit(Box::new(config)), explicit),
+    ] {
+        assert_eq!(serde_json::to_string(&source).unwrap(), json);
+        assert_eq!(serde_json::from_str::<SessionSource>(&json).unwrap(), source);
+    }
+}
+
 // StartError wire compatibility =======================================================================================
 
 #[skuld::test]
@@ -180,6 +170,9 @@ fn start_error_round_trips() {
         (StartError::AlreadyRunning, r#"{"kind":"already_running"}"#),
         (StartError::NetworkBlocked, r#"{"kind":"network_blocked"}"#),
         (StartError::Exiting, r#"{"kind":"exiting"}"#),
+        (StartError::NoServerSelected, r#"{"kind":"no_server_selected"}"#),
+        (StartError::SettingsUnreadable, r#"{"kind":"settings_unreadable"}"#),
+        (StartError::TargetNotRecorded, r#"{"kind":"target_not_recorded"}"#),
     ] {
         assert_eq!(serde_json::to_string(&e).unwrap(), json);
         assert_eq!(serde_json::from_str::<StartError>(json).unwrap(), e);
@@ -352,7 +345,6 @@ fn route_constants_are_correct() {
     assert_eq!(ROUTE_START, "/v1/start");
     assert_eq!(ROUTE_STOP, "/v1/stop");
     assert_eq!(ROUTE_CANCEL, "/v1/cancel");
-    assert_eq!(ROUTE_RELOAD, "/v1/reload");
 }
 
 #[skuld::test]
@@ -741,19 +733,15 @@ fn proxy_config_json_round_trips_the_exact_address() {
 }
 
 /// One level further up than `ProxyConfig`'s. `BridgeRequest` derives
-/// `Serialize` and reaches a `ServerEntry` through four of its variants, so
+/// `Serialize` and reaches a `ServerEntry` through three of its variants, so
 /// without its own `Dump` impl `dump!(&request)` renders the serde tree and
 /// both transparent newtypes come out as their inner strings.
 #[skuld::test]
 fn bridge_request_dump_omits_the_address_and_password() {
     let requests = [
         BridgeRequest::Start {
-            config: secret_config(),
+            source: SessionSource::Explicit(Box::new(secret_config())),
             attempt_id: "attempt-1".into(),
-            on_startup: None,
-        },
-        BridgeRequest::Reload {
-            config: secret_config(),
         },
         BridgeRequest::TestServer {
             entry: secret_config().server,
@@ -808,9 +796,8 @@ fn bridge_request_dump_still_renders_non_secret_payload() {
     let mut config = secret_config();
     config.local_port = 40731;
     let rendered = dump::dump!(&BridgeRequest::Start {
-        config,
+        source: SessionSource::Explicit(Box::new(config)),
         attempt_id: "attempt-8".into(),
-        on_startup: None,
     })
     .to_string();
     assert!(rendered.contains("Start"), "{rendered}");

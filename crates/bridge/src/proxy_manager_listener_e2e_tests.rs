@@ -23,7 +23,7 @@ use crate::test_support::rt;
 use crate::test_support::skuld_fixtures::*;
 use crate::test_support::socks5_client::{http_get_request, socks5_request};
 use hole_common::config::ServerEntry;
-use hole_common::protocol::{BridgeRequest, BridgeResponse, ProxyConfig, StartError, TunnelMode};
+use hole_common::protocol::{BridgeRequest, BridgeResponse, ProxyConfig, SessionSource, StartError, TunnelMode};
 use std::net::SocketAddr;
 use std::path::Path;
 use std::time::Duration;
@@ -66,9 +66,8 @@ fn base_config(ss: &SsServerHandle, local_port: u16, local_port_http: u16) -> Pr
 async fn start_expect_ack(harness: &mut DistHarness, config: ProxyConfig) {
     let resp = harness
         .send(BridgeRequest::Start {
-            config,
+            source: SessionSource::Explicit(Box::new(config)),
             attempt_id: "e2e".into(),
-            on_startup: Some(hole_common::config::StartupBehavior::default()),
         })
         .await
         .expect("send Start");
@@ -79,9 +78,8 @@ async fn start_expect_ack(harness: &mut DistHarness, config: ProxyConfig) {
 async fn start_expect_error(harness: &mut DistHarness, config: ProxyConfig) -> String {
     let resp = harness
         .send(BridgeRequest::Start {
-            config,
+            source: SessionSource::Explicit(Box::new(config)),
             attempt_id: "e2e".into(),
-            on_startup: Some(hole_common::config::StartupBehavior::default()),
         })
         .await
         .expect("send Start");
@@ -262,14 +260,11 @@ fn e2e_both_listeners_bound(
     });
 }
 
-// Reload hot-path =====================================================================================================
+// Reconnect with other listeners ======================================================================================
 
-/// Regression guard for the structural-same check in `ProxyManager::reload`.
-/// Toggling `proxy_http` alone (every other structural field unchanged)
-/// must NOT take reload's no-op fast path — the HTTP listener must
-/// actually bind.
+/// A reconnect that differs in `proxy_http` alone binds the HTTP listener.
 #[skuld::test(labels = [DIST_BIN])]
-fn e2e_reload_toggling_http_listener_rebinds(
+fn e2e_reconnect_toggling_http_listener_binds_it(
     #[fixture(dist_dir)] dist: &Path,
     #[fixture(ssserver_none)] ss: &SsServerHandle,
     #[fixture(http_target_loopback)] http: &HttpTarget,
@@ -285,15 +280,10 @@ fn e2e_reload_toggling_http_listener_rebinds(
         let http_addr: SocketAddr = format!("127.0.0.1:{http_port}").parse().unwrap();
         assert_port_unbound_recorded("http", http_addr).await;
 
-        // Flip HTTP on, keep every other structural field identical so a
-        // reload that ignored the listener fields would short-circuit.
-        let mut reloaded = config;
-        reloaded.proxy_http = true;
-        let resp = harness
-            .send(BridgeRequest::Reload { config: reloaded })
-            .await
-            .expect("send Reload");
-        assert!(matches!(resp, BridgeResponse::Ack), "reload should Ack, got {resp:?}");
+        harness.send(BridgeRequest::Stop).await.expect("send Stop");
+        let mut changed = config;
+        changed.proxy_http = true;
+        start_expect_ack(&mut harness, changed).await;
 
         roundtrip_http_connect(&mut harness, http_addr, http).await;
 

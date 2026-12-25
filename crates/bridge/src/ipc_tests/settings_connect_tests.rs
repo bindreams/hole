@@ -1,0 +1,301 @@
+//! Connecting from the system-wide settings over the bridge's routes, and changing them while connected.
+
+use super::*;
+
+use hole_common::config::{FilterAction, FilterRule, MatchType, ValidationState};
+use hole_common::protocol::{ServerTestOutcome, LATENCY_VALIDATED_ON_CONNECT};
+use hole_common::settings::RuleId;
+
+use crate::proxy_manager::proxy_manager_tests::session_decides;
+use crate::settings;
+
+const FROM_SETTINGS: Target = Target::Connected {
+    source: SessionSource::Settings,
+};
+
+/// A bridge over a state dir of its own.
+struct Bridge {
+    manager: super::ownership_tests::Manager,
+    state: Arc<IpcState<MockProxy, MockRouting>>,
+    router: axum::Router,
+    dir: tempfile::TempDir,
+    start_calls: Arc<AtomicU32>,
+    releases: Arc<AtomicU32>,
+}
+
+/// One server is listed and selected.
+fn bridge(proxy: MockProxy) -> Bridge {
+    let bridge = fresh_bridge(proxy);
+    save_settings(bridge.dir.path(), one_server());
+    bridge
+}
+
+/// A bridge with no settings yet.
+fn fresh_bridge(proxy: MockProxy) -> Bridge {
+    let dir = tempfile::tempdir().unwrap();
+    let start_calls = Arc::clone(&proxy.start_calls);
+    let routing = MockRouting::new(dir.path().to_owned());
+    let releases = Arc::clone(&routing.release_all_calls);
+    let manager = super::ownership_tests::manager(proxy, routing);
+    let state = ipc_state(Arc::clone(&manager));
+    let router = build_router(Arc::clone(&state), "test");
+    Bridge {
+        manager,
+        state,
+        router,
+        dir,
+        start_calls,
+        releases,
+    }
+}
+
+fn one_server() -> [SettingsChange; 3] {
+    let server = sample_config().server;
+    [
+        SettingsChange::AddServers(vec![server.clone()]),
+        SettingsChange::SelectServer { id: server.id },
+        SettingsChange::SetDnsEnabled(false),
+    ]
+}
+
+fn block_example() -> SettingsChange {
+    SettingsChange::AddRule {
+        id: RuleId("r1".into()),
+        rule: FilterRule {
+            address: "example.com".into(),
+            matching: MatchType::Exactly,
+            action: FilterAction::Block,
+        },
+    }
+}
+
+fn post<T: serde::Serialize>(route: &str, body: &T) -> http::Request<axum::body::Body> {
+    http::Request::post(route)
+        .header("content-type", "application/json")
+        .body(serde_json::to_vec(body).unwrap().into())
+        .unwrap()
+}
+
+impl Bridge {
+    async fn send(&self, request: http::Request<axum::body::Body>) -> (StatusCode, Bytes) {
+        let answer = self.router.clone().oneshot(request).await.unwrap();
+        let status = answer.status();
+        (status, answer.into_body().collect().await.unwrap().to_bytes())
+    }
+
+    async fn start(&self, source: &SessionSource) -> Result<(), StartError> {
+        match self.send(post(ROUTE_START, source)).await {
+            (StatusCode::OK, _) => Ok(()),
+            (_, body) => Err(serde_json::from_slice(&body).unwrap()),
+        }
+    }
+
+    async fn change(&self, change: &SettingsChange) {
+        let (status, body) = self.send(post(ROUTE_SETTINGS, change)).await;
+        assert_eq!(status, 200, "{body:?}");
+    }
+
+    async fn decides(&self, domain: &str) -> FilterAction {
+        session_decides(&*self.manager.lock().await, domain)
+    }
+
+    async fn running(&self) -> bool {
+        self.manager.lock().await.state() == ProxyState::Running
+    }
+
+    fn starts(&self) -> u32 {
+        self.start_calls.load(Ordering::SeqCst)
+    }
+
+    /// What the settings file says about the one server.
+    fn validation(&self) -> Option<ServerTestOutcome> {
+        match &*SettingsStore::new(self.dir.path(), None).settings() {
+            Settings::Read { settings, .. } => settings.servers[0].validation.as_ref().map(|v| v.outcome.clone()),
+            unread => panic!("{unread:?}"),
+        }
+    }
+}
+
+#[skuld::test]
+async fn a_start_records_its_source() {
+    let explicit = explicit(&sample_config());
+    for source in [SessionSource::Settings, explicit] {
+        let bridge = bridge(MockProxy::new());
+
+        bridge.start(&source).await.unwrap();
+
+        assert_eq!(target::load(bridge.dir.path()), Target::Connected { source });
+    }
+}
+
+/// The running session stays, and so does the record of what it is.
+#[skuld::test]
+async fn a_start_over_a_running_session_changes_nothing() {
+    let bridge = bridge(MockProxy::new());
+    let explicit = explicit(&sample_config());
+    bridge.start(&explicit).await.unwrap();
+
+    let second = bridge.start(&SessionSource::Settings).await;
+
+    assert_eq!(second, Err(StartError::AlreadyRunning));
+    assert_eq!(bridge.starts(), 1);
+    assert_eq!(target::load(bridge.dir.path()), Target::Connected { source: explicit });
+}
+
+/// Refused before anything is touched: the block of an earlier connection and the target stay as they were.
+#[skuld::test]
+async fn a_start_without_a_config_is_answered_and_changes_nothing() {
+    let unreadable = fresh_bridge(MockProxy::new());
+    std::fs::write(unreadable.dir.path().join(settings::STATE_FILE_NAME), "not json").unwrap();
+    for (bridge, answer) in [
+        (fresh_bridge(MockProxy::new()), StartError::NoServerSelected),
+        (unreadable, StartError::SettingsUnreadable),
+    ] {
+        target::apply(bridge.dir.path(), None, |_| FROM_SETTINGS).unwrap();
+
+        assert_eq!(bridge.start(&SessionSource::Settings).await, Err(answer.clone()));
+
+        assert_eq!(
+            (bridge.starts(), bridge.releases.load(Ordering::SeqCst)),
+            (0, 0),
+            "{answer:?}"
+        );
+        assert_eq!(target::load(bridge.dir.path()), FROM_SETTINGS, "{answer:?}");
+        assert!(bridge.manager.lock().await.last_error().is_some(), "{answer:?}");
+        // An own config needs no settings.
+        bridge.start(&explicit(&sample_config())).await.unwrap();
+    }
+}
+
+/// A folder has the target file's name.
+#[skuld::test]
+async fn a_failed_target_write_is_answered() {
+    let bridge = bridge(MockProxy::new());
+    std::fs::create_dir(bridge.dir.path().join(target::STATE_FILE_NAME)).unwrap();
+
+    let answer = bridge.start(&SessionSource::Settings).await;
+
+    assert_eq!(answer, Err(StartError::TargetNotRecorded));
+    assert!(bridge.running().await, "the connection stays up");
+}
+
+#[skuld::test]
+async fn a_connect_from_the_settings_validates_the_server() {
+    let bridge = bridge(MockProxy::new());
+
+    bridge.start(&SessionSource::Settings).await.unwrap();
+
+    let connected = ServerTestOutcome::Reachable {
+        latency_ms: LATENCY_VALIDATED_ON_CONNECT,
+    };
+    assert_eq!(bridge.validation(), Some(connected));
+}
+
+#[skuld::test]
+async fn a_connect_keeps_the_latency_a_test_measured() {
+    let bridge = bridge(MockProxy::new());
+    let measured = ServerTestOutcome::Reachable { latency_ms: 12 };
+    let tested = ValidationState {
+        outcome: measured.clone(),
+        ..ValidationState::after_connect(None)
+    };
+    let id = sample_config().server.id;
+    bridge.state.settings.record_validation(&id, tested).unwrap();
+
+    bridge.start(&SessionSource::Settings).await.unwrap();
+
+    assert_eq!(bridge.validation(), Some(measured));
+}
+
+#[skuld::test]
+async fn a_connect_that_fails_or_has_its_own_config_validates_nothing() {
+    let failing = bridge(MockProxy::failing());
+    failing.start(&SessionSource::Settings).await.unwrap_err();
+    let own = bridge(MockProxy::new());
+    own.start(&explicit(&sample_config())).await.unwrap();
+
+    assert_eq!((failing.validation(), own.validation()), (None, None));
+}
+
+#[skuld::test]
+async fn a_filter_change_swaps_a_live_settings_session_and_starts_nothing() {
+    let bridge = bridge(MockProxy::new());
+    bridge.start(&SessionSource::Settings).await.unwrap();
+    assert_eq!(bridge.decides("example.com").await, FilterAction::Proxy);
+
+    bridge.change(&block_example()).await;
+
+    assert_eq!(bridge.decides("example.com").await, FilterAction::Block);
+    assert_eq!((bridge.starts(), bridge.releases.load(Ordering::SeqCst)), (1, 0));
+    assert_eq!(target::load(bridge.dir.path()), FROM_SETTINGS);
+}
+
+#[skuld::test]
+async fn a_filter_change_leaves_an_explicit_session_alone() {
+    let bridge = bridge(MockProxy::new());
+    bridge.start(&explicit(&sample_config())).await.unwrap();
+
+    bridge.change(&block_example()).await;
+
+    assert_eq!(bridge.decides("example.com").await, FilterAction::Proxy);
+    assert_eq!(bridge.starts(), 1);
+}
+
+#[skuld::test]
+async fn a_filter_change_with_no_session_starts_nothing() {
+    let bridge = bridge(MockProxy::new());
+
+    bridge.change(&block_example()).await;
+
+    assert_eq!((bridge.starts(), bridge.running().await), (0, false));
+    assert_eq!(target::load(bridge.dir.path()), Target::Off);
+}
+
+/// The start has read the settings, and is held by the test when they change.
+#[skuld::test]
+async fn a_change_during_a_connect_reaches_the_session() {
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let (entered_tx, entered) = oneshot::channel();
+    let bridge = bridge(MockProxy::gated(Arc::clone(&gate)).with_entered_signal(entered_tx));
+    let mut start = Box::pin(bridge.start(&SessionSource::Settings));
+    tokio::select! {
+        biased;
+        entered = entered => entered.unwrap(),
+        answer = &mut start => panic!("answered early: {answer:?}"),
+    }
+
+    let change = block_example();
+    let mut change = Box::pin(bridge.change(&change));
+    assert!(poll_once(change.as_mut()).is_pending());
+    gate.notify_one();
+    let (started, ()) = tokio::join!(start, change);
+
+    started.unwrap();
+    assert_eq!(bridge.decides("example.com").await, FilterAction::Block);
+}
+
+/// An Unblock holds the cover lock for as long as its release takes. A change does not wait for it, and in whichever
+/// order the two come, the target stays off.
+#[skuld::test]
+async fn an_unblock_and_a_change_leave_off() {
+    let unblock = || {
+        http::Request::post(ROUTE_UNBLOCK)
+            .body(axum::body::Body::empty())
+            .unwrap()
+    };
+
+    let before = bridge(MockProxy::new());
+    before.start(&SessionSource::Settings).await.unwrap();
+    before.change(&block_example()).await;
+    assert_eq!(before.send(unblock()).await.0, 200);
+    assert_eq!(target::load(before.dir.path()), Target::Off, "the change came first");
+
+    let after = bridge(MockProxy::new());
+    after.start(&SessionSource::Settings).await.unwrap();
+    assert_eq!(after.send(unblock()).await.0, 200);
+    let held = CoverLock::acquire(after.dir.path());
+    after.change(&block_example()).await;
+    drop(held);
+    assert_eq!(target::load(after.dir.path()), Target::Off, "the Unblock came first");
+    assert_eq!(after.decides("example.com").await, FilterAction::Block);
+}

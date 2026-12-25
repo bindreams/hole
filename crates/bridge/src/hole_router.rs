@@ -59,7 +59,6 @@ use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 
-use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use tun_engine::helpers::{BypassPinger, PingerError};
 use tun_engine::{IcmpAnswer, IcmpQuery, IcmpRoute, Router, TcpFlow, TcpMeta, UdpFlow, UdpMeta};
@@ -68,7 +67,7 @@ use crate::drop_sink::{DropSink, LoggingDropSink};
 use crate::endpoint::{Endpoint, InterfaceEndpoint, LocalDnsEndpoint, Socks5Endpoint};
 use crate::filter;
 use crate::filter::engine::{decide, ConnInfo, L4Proto};
-use crate::filter::rules::RuleSet;
+use crate::filter::rules::LiveRules;
 use hole_common::config::FilterAction;
 
 mod drop_reason;
@@ -112,7 +111,7 @@ pub struct HoleRouter {
     local_dns: Option<Box<dyn Endpoint>>,
     /// The server the session is connected to, its address in canonical form.
     own_server: SocketAddr,
-    rules: Arc<ArcSwap<RuleSet>>,
+    rules: LiveRules,
 }
 
 impl HoleRouter {
@@ -122,7 +121,7 @@ impl HoleRouter {
         pinger: BypassPinger,
         drops: LoggingDropSink,
         own_server: SocketAddr,
-        rules: RuleSet,
+        rules: LiveRules,
     ) -> Self {
         Self::with_endpoints(
             Box::new(proxy),
@@ -145,7 +144,7 @@ impl HoleRouter {
         drops: LoggingDropSink,
         local_dns: Option<LocalDnsEndpoint>,
         own_server: SocketAddr,
-        rules: RuleSet,
+        rules: LiveRules,
     ) -> Self {
         Self::with_endpoints(
             Box::new(proxy),
@@ -175,7 +174,7 @@ impl HoleRouter {
         drops: Box<dyn DropSink>,
         local_dns: Option<Box<dyn Endpoint>>,
         own_server: SocketAddr,
-        rules: RuleSet,
+        rules: LiveRules,
     ) -> Self {
         Self {
             proxy,
@@ -184,18 +183,8 @@ impl HoleRouter {
             drops: Arc::from(drops),
             local_dns,
             own_server: SocketAddr::new(own_server.ip().to_canonical(), own_server.port()),
-            rules: Arc::new(ArcSwap::from_pointee(rules)),
+            rules,
         }
-    }
-
-    /// Hot-swap the filter rules.
-    pub fn swap_rules(&self, new_rules: RuleSet) {
-        self.rules.store(Arc::new(new_rules));
-    }
-
-    /// Invalid (dropped) rules from the current ruleset.
-    pub fn invalid_filters(&self) -> Vec<hole_common::protocol::InvalidFilter> {
-        self.rules.load().dropped.clone()
     }
 }
 
@@ -301,7 +290,7 @@ impl Router for HoleRouter {
 
 impl HoleRouter {
     async fn dispatch_tcp(&self, flow: &mut TcpFlow, dst: SocketAddr) -> io::Result<()> {
-        let current_rules = self.rules.load();
+        let current_rules = self.rules.current();
 
         // Sniffer peek, only when domain rules exist: recovers TLS SNI or HTTP Host
         // from the first `PEEK_BUF_SIZE` bytes so domain rules can match.
@@ -352,7 +341,7 @@ impl HoleRouter {
             domain: None,
             proto: L4Proto::Udp,
         };
-        let current_rules = self.rules.load();
+        let current_rules = self.rules.current();
         let decision = decide(&current_rules, &conn_info);
         drop(current_rules);
 
@@ -380,7 +369,7 @@ impl HoleRouter {
             domain: None,
             proto: L4Proto::Icmp,
         };
-        let decision = decide(&self.rules.load(), &conn_info);
+        let decision = decide(&self.rules.current(), &conn_info);
         let rule_index = decision.rule_index.map(|i| i as u32);
 
         match self.resolve_icmp(decision.action, query.dst, rule_index) {

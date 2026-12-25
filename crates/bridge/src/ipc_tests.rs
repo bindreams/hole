@@ -37,13 +37,7 @@ struct MockTraffic {
 
 struct MockProxy {
     fail_start: AtomicBool,
-    /// If `Some(n)`, `start` succeeds for its first `n` calls and fails
-    /// (with `fail_message`) on every call after — independent of
-    /// `fail_start`, which fails from the very first call. Lets a test
-    /// drive a `reload` whose *initial* start succeeded but whose
-    /// stop+start slow-path retry fails.
-    fail_from_call: Option<u32>,
-    start_calls: AtomicU32,
+    start_calls: Arc<AtomicU32>,
     traffic: Arc<MockTraffic>,
     /// If Some, `start` awaits this gate before returning. Used to
     /// simulate a slow start so tests can race `POST /v1/cancel` against
@@ -81,8 +75,7 @@ impl MockProxy {
     fn new() -> Self {
         Self {
             fail_start: AtomicBool::new(false),
-            fail_from_call: None,
-            start_calls: AtomicU32::new(0),
+            start_calls: Arc::new(AtomicU32::new(0)),
             traffic: Arc::new(MockTraffic::default()),
             start_gate: None,
             start_entered: std::sync::Mutex::new(None),
@@ -104,17 +97,6 @@ impl MockProxy {
     fn failing_with(message: &str) -> Self {
         Self {
             fail_start: AtomicBool::new(true),
-            fail_message: message.to_string(),
-            ..Self::new()
-        }
-    }
-
-    /// Succeeds on the first `start` call, fails every one after — for a
-    /// test driving a `reload` whose initial start must succeed and whose
-    /// slow-path retry must fail.
-    fn failing_from_second_start(message: &str) -> Self {
-        Self {
-            fail_from_call: Some(1),
             fail_message: message.to_string(),
             ..Self::new()
         }
@@ -146,10 +128,8 @@ impl Proxy for MockProxy {
             gate.notified().await;
         }
         assert!(!self.panic_next_start.swap(false, Ordering::SeqCst), "a mock panic");
-        let call_index = self.start_calls.fetch_add(1, Ordering::SeqCst);
-        let fails_this_call =
-            self.fail_start.load(Ordering::SeqCst) || self.fail_from_call.is_some_and(|n| call_index >= n);
-        if fails_this_call {
+        self.start_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_start.load(Ordering::SeqCst) {
             return Err(ProxyError::Runtime(io::Error::other(self.fail_message.clone())));
         }
         // Fresh session ⇒ fresh counters (production: a new Server
@@ -462,7 +442,7 @@ impl RoutesInstalled for MockRoutes {
 // Helpers =============================================================================================================
 
 use crate::test_support::rt;
-use crate::test_support::target_records;
+use crate::test_support::{explicit, save_settings};
 
 /// Build a mock proxy manager backed by a throw-away state dir. Uses
 /// `tempfile::tempdir().keep()` so the directory is created but its
@@ -633,7 +613,7 @@ async fn post_start(
     config: &ProxyConfig,
     attempt_id: &str,
 ) -> http::Response<hyper::body::Incoming> {
-    let body_bytes = serde_json::to_vec(config).unwrap();
+    let body_bytes = serde_json::to_vec(&explicit(config)).unwrap();
     let req = http::Request::builder()
         .method("POST")
         .uri(ROUTE_START)
@@ -694,18 +674,6 @@ async fn post_refresh_access(client: &mut TestClient) -> http::Response<hyper::b
         .uri(hole_common::protocol::ROUTE_REFRESH_ACCESS)
         .header("host", "localhost")
         .body(Full::new(Bytes::new()))
-        .unwrap();
-    client.send(req).await
-}
-
-async fn post_reload(client: &mut TestClient, config: &ProxyConfig) -> http::Response<hyper::body::Incoming> {
-    let body_bytes = serde_json::to_vec(config).unwrap();
-    let req = http::Request::builder()
-        .method("POST")
-        .uri(ROUTE_RELOAD)
-        .header("host", "localhost")
-        .header("content-type", "application/json")
-        .body(Full::new(Bytes::from(body_bytes)))
         .unwrap();
     client.send(req).await
 }
@@ -1825,103 +1793,6 @@ fn start_failure_returns_error() {
     });
 }
 
-#[skuld::test]
-fn setting_the_target_persists_the_startup_preference() {
-    // At the IPC layer rather than the pure save/load round-trip
-    // `target_tests.rs` covers: an actual Start
-    // request carrying `x-hole-on-startup` writes the preference, and a
-    // fresh `load_startup_preference` (no in-memory state carried over,
-    // simulating a bridge restart) reads it back.
-    rt().block_on(async {
-        let path = test_socket_path("on-startup-persist");
-        let state_dir = tempfile::tempdir().unwrap().keep();
-        let server = IpcServer::bind(&path, mock_proxy_in(state_dir.clone()), "test", lifecycle()).unwrap();
-        let handle = tokio::spawn(async move {
-            server.run_once().await.unwrap();
-        });
-
-        let mut client = TestClient::connect(&path).await;
-        let req = http::Request::builder()
-            .method("POST")
-            .uri(ROUTE_START)
-            .header("host", "localhost")
-            .header("content-type", "application/json")
-            .header(ATTEMPT_ID_HEADER, "t")
-            .header(ON_STARTUP_HEADER, "always_connect")
-            .body(Full::new(Bytes::from(serde_json::to_vec(&sample_config()).unwrap())))
-            .unwrap();
-        consume(client.send(req).await).await;
-
-        let pref = target::load_startup_preference(&state_dir);
-        assert_eq!(
-            pref.on_startup,
-            StartupBehavior::AlwaysConnect,
-            "a fresh load must read back the preference the IPC Start carried"
-        );
-
-        drop(client);
-        handle.abort();
-        let _ = handle.await;
-    });
-}
-
-#[skuld::test]
-fn a_start_with_no_startup_preference_leaves_the_persisted_one_alone() {
-    // The CLI has no Settings preference to push and sends no
-    // `X-Hole-On-Startup` header at all (distinct from an old client, which
-    // omits it not knowing it exists — both look identical on the wire, and
-    // are handled identically: nothing pushed). Either way, a Start missing
-    // the header must never downgrade a persisted preference (e.g. a real
-    // `AlwaysConnect` the GUI set) down to the wire default. It still
-    // records the connect as the fallback candidate for `AlwaysConnect` —
-    // that much is true regardless of who started it.
-    rt().block_on(async {
-        let path = test_socket_path("on-startup-noop");
-        let state_dir = tempfile::tempdir().unwrap().keep();
-        target_records::save_startup_preference(
-            &state_dir,
-            &target::StartupPreference {
-                on_startup: StartupBehavior::AlwaysConnect,
-                candidate: None,
-            },
-            None,
-        )
-        .unwrap();
-        let server = IpcServer::bind(&path, mock_proxy_in(state_dir.clone()), "test", lifecycle()).unwrap();
-        let handle = tokio::spawn(async move {
-            server.run_once().await.unwrap();
-        });
-
-        let mut client = TestClient::connect(&path).await;
-        let req = http::Request::builder()
-            .method("POST")
-            .uri(ROUTE_START)
-            .header("host", "localhost")
-            .header("content-type", "application/json")
-            .header(ATTEMPT_ID_HEADER, "t")
-            // deliberately no ON_STARTUP_HEADER
-            .body(Full::new(Bytes::from(serde_json::to_vec(&sample_config()).unwrap())))
-            .unwrap();
-        consume(client.send(req).await).await;
-
-        let pref = target::load_startup_preference(&state_dir);
-        assert_eq!(
-            pref.on_startup,
-            StartupBehavior::AlwaysConnect,
-            "a Start with no on_startup header must not overwrite the persisted preference"
-        );
-        assert_eq!(
-            pref.candidate.map(|c| c.server.server.expose().to_owned()),
-            Some(sample_config().server.server.expose().to_owned()),
-            "a successful start still updates the AlwaysConnect fallback candidate"
-        );
-
-        drop(client);
-        handle.abort();
-        let _ = handle.await;
-    });
-}
-
 /// Build an `IpcState` directly (bypassing `IpcServer::bind*`, which cannot
 /// wire up the test-only persist gate) so `persist_after_start` can be
 /// parked exactly inside its write window — between `start_cancellable`
@@ -1961,7 +1832,7 @@ async fn a_stop_landing_while_a_start_persists_does_not_get_reverted_to_connecte
         handle_start(
             axum::extract::State(state_a),
             axum::http::HeaderMap::new(),
-            Json(sample_config()),
+            Json(explicit(&sample_config())),
         )
         .await
     });
@@ -2006,7 +1877,7 @@ async fn a_second_start_cannot_begin_while_the_first_is_still_persisting() {
         handle_start(
             axum::extract::State(state_a),
             axum::http::HeaderMap::new(),
-            Json(sample_config()),
+            Json(explicit(&sample_config())),
         )
         .await
     });
@@ -2020,7 +1891,7 @@ async fn a_second_start_cannot_begin_while_the_first_is_still_persisting() {
     let start_b = handle_start(
         axum::extract::State(state_b),
         axum::http::HeaderMap::new(),
-        Json(sample_config()),
+        Json(explicit(&sample_config())),
     )
     .await;
     assert!(
@@ -2056,123 +1927,10 @@ fn ipc_start_never_engages_the_cover_even_on_failure() {
     });
 }
 
-#[skuld::test]
-fn reload_request_reloads_proxy() {
-    rt().block_on(async {
-        let path = test_socket_path("reload");
-        let pm = mock_proxy();
-        let server = IpcServer::bind(&path, pm, "test", lifecycle()).unwrap();
-        let handle = tokio::spawn(async move {
-            server.run_once().await.unwrap();
-        });
-
-        let mut client = TestClient::connect(&path).await;
-
-        // Start first
-        consume(post_start(&mut client, &sample_config(), "t").await).await;
-
-        // Reload
-        assert_eq!(consume(post_reload(&mut client, &sample_config()).await).await, 200);
-
-        // Should still be running after reload
-        let status = get_status(&mut client).await;
-        assert!(status.running, "expected running=true after Reload");
-
-        // Cleanup
-        consume(post_stop(&mut client).await).await;
-
-        drop(client);
-        handle.abort();
-        let _ = handle.await;
-    });
-}
-
-/// Build an `IpcState` directly, over a routing that owns `dir` (what `handle_start`/`handle_reload` persist
+/// Build an `IpcState` directly, over a routing that owns `dir` (what `handle_start` persists
 /// through), without the persist-gate machinery `ipc_state_with_persist_gate` adds.
-fn ipc_state_with_dir(dir: PathBuf) -> Arc<IpcState<MockProxy, MockRouting>> {
-    ipc_state_with_dir_and_proxy(dir, MockProxy::new())
-}
-
-/// As [`ipc_state_with_dir`], but with a caller-supplied `MockProxy` — for a
-/// test that needs its `start` calls to behave differently across a
-/// start/reload sequence (e.g. succeed then fail).
 fn ipc_state_with_dir_and_proxy(dir: PathBuf, proxy: MockProxy) -> Arc<IpcState<MockProxy, MockRouting>> {
     ipc_state(Arc::new(Mutex::new(ProxyManager::new(proxy, MockRouting::new(dir)))))
-}
-
-#[skuld::test]
-async fn reload_persists_the_new_config_on_the_hot_swap_path() {
-    // 4d0e66d7: a reload whose config is structurally the same (only
-    // filters differ) takes `ProxyManager::reload`'s fast, hot-swap path,
-    // which never calls `start_cancellable` — so nothing wrote the new
-    // config to the persisted target until this handler does. Left
-    // unpersisted, a crash right after this reload would recover with the
-    // PRE-reload filters, silently reverting the swap.
-    let dir = tempfile::tempdir().unwrap().keep();
-    let state = ipc_state_with_dir(dir.clone());
-
-    let _ = handle_start(
-        axum::extract::State(state.clone()),
-        axum::http::HeaderMap::new(),
-        Json(sample_config()),
-    )
-    .await
-    .expect("start must succeed");
-
-    let mut reloaded = sample_config();
-    reloaded.filters = vec![hole_common::config::FilterRule {
-        address: "example.com".to_string(),
-        matching: hole_common::config::MatchType::Exactly,
-        action: hole_common::config::FilterAction::Block,
-    }];
-
-    let _ = handle_reload(axum::extract::State(state.clone()), Json(reloaded.clone()))
-        .await
-        .expect("reload must succeed");
-
-    match target::load(&dir) {
-        Target::Connected { config } => assert_eq!(
-            *config, reloaded,
-            "a hot-swapped reload must persist the NEW config, filters included"
-        ),
-        other => panic!("expected Target::Connected after a successful reload, got {other:?}"),
-    }
-}
-
-#[skuld::test]
-async fn reload_persists_the_new_config_on_the_stop_start_path() {
-    // 4d0e66d7: a reload whose config differs structurally (here,
-    // `local_port`) takes `ProxyManager::reload`'s slow stop+start path,
-    // which calls `ProxyManager::start` directly — the ProxyManager-level
-    // entry point that, like `handle_start`'s own call to
-    // `start_cancellable`, never persists on its own (persistence is this
-    // IPC layer's job, same division `persist_after_start` already keeps
-    // for a plain Start).
-    let dir = tempfile::tempdir().unwrap().keep();
-    let state = ipc_state_with_dir(dir.clone());
-
-    let _ = handle_start(
-        axum::extract::State(state.clone()),
-        axum::http::HeaderMap::new(),
-        Json(sample_config()),
-    )
-    .await
-    .expect("start must succeed");
-
-    let mut reloaded = sample_config();
-    reloaded.local_port = sample_config().local_port + 1;
-
-    let _ = handle_reload(axum::extract::State(state.clone()), Json(reloaded.clone()))
-        .await
-        .expect("reload must succeed");
-
-    match target::load(&dir) {
-        Target::Connected { config } => assert_eq!(
-            *config, reloaded,
-            "a stop+start reload must persist the NEW config, not the pre-reload one"
-        ),
-        other => panic!("expected Target::Connected after a successful reload, got {other:?}"),
-    }
 }
 
 #[skuld::test]
@@ -2618,7 +2376,7 @@ async fn a_failed_start_logs_the_cause_the_toast_points_at() {
         super::handle_start(
             axum::extract::State(ipc_state(gateway_failing_proxy())),
             axum::http::HeaderMap::new(),
-            Json(sample_config()),
+            Json(explicit(&sample_config())),
         )
         .await
     };
@@ -2696,22 +2454,27 @@ async fn a_failed_stop_logs_the_cause() {
 }
 
 #[skuld::test]
-async fn a_failed_reload_logs_the_cause() {
+async fn a_failed_start_logs_the_cause() {
     let (subscriber, writer) = redacting_capture();
     let result = {
         let _g = garter::tracing_test::set_default_in_current_thread(subscriber);
-        super::handle_reload(
+        super::handle_start(
             axum::extract::State(ipc_state(gateway_failing_proxy())),
-            Json(sample_config()),
+            axum::http::HeaderMap::new(),
+            Json(explicit(&sample_config())),
         )
         .await
     };
 
-    let Err((_, Json(body))) = result else {
-        panic!("a failed reload must be reported");
+    let Err(StartHandlerError::Failed(error)) = result else {
+        panic!("a failed start must be reported");
     };
     assert_eq!(
-        body.message, "gateway detection failed: Could not read the system routing table. See bridge.log for details.",
+        error,
+        StartError::Failed {
+            message: "gateway detection failed: Could not read the system routing table. See bridge.log for details."
+                .to_owned()
+        },
         "the toast text must stay the fixed sentence"
     );
     let log = writer.snapshot();
@@ -2761,24 +2524,25 @@ async fn a_failed_teardown_after_a_dead_session_logs_the_cause_on_metrics() {
 
 /// Asked for by the user, or by the process's end: no failure.
 #[skuld::test]
-async fn a_cancelled_reload_is_not_logged_as_a_failure() {
+async fn a_cancelled_start_is_not_logged_as_a_failure() {
     let state = ipc_state(mock_proxy());
     let (subscriber, writer) = redacting_capture();
     let result = {
         let _g = garter::tracing_test::set_default_in_current_thread(subscriber);
-        let mut reload = Box::pin(super::handle_reload(
+        let mut start = Box::pin(super::handle_start(
             axum::extract::State(Arc::clone(&state)),
-            Json(sample_config()),
+            axum::http::HeaderMap::new(),
+            Json(explicit(&sample_config())),
         ));
-        assert!(poll_once(reload.as_mut()).is_pending());
+        assert!(poll_once(start.as_mut()).is_pending());
         state.lifecycle.stop_starts();
-        reload.await
+        start.await
     };
 
-    let Err((_, Json(body))) = result else {
-        panic!("the reload was not cancelled");
+    let Err(StartHandlerError::Failed(error)) = result else {
+        panic!("the start was not cancelled");
     };
-    assert_eq!(body.message, ProxyError::Cancelled.to_string());
+    assert_eq!(error, StartError::Cancelled);
     let log = writer.snapshot();
     assert!(!log.contains("ERROR"), "{log}");
 }
@@ -3811,7 +3575,7 @@ async fn start_request_arms_redaction_before_it_logs() {
         let _ = super::handle_start(
             axum::extract::State(ipc_state(mock_proxy())),
             axum::http::HeaderMap::new(),
-            Json(redaction_config()),
+            Json(explicit(&redaction_config())),
         )
         .await;
         emit_third_party_line(REDACT_ADDR);
@@ -3824,7 +3588,7 @@ async fn start_request_arms_redaction_before_it_logs() {
     );
     let log = writer.snapshot();
     assert!(
-        log.contains("ProxyManager::start_cancellable entered"),
+        log.contains("ProxyManager::start_cancellable: config built"),
         "the handler did not reach the start path at all: {log}"
     );
     assert!(!log.contains(REDACT_ADDR), "the address reached the log: {log}");
@@ -3915,7 +3679,7 @@ async fn an_outgoing_error_carrying_the_address_is_redacted() {
     let result = super::handle_start(
         axum::extract::State(ipc_state(proxy)),
         axum::http::HeaderMap::new(),
-        Json(redaction_config()),
+        Json(explicit(&redaction_config())),
     )
     .await;
 
@@ -3930,64 +3694,53 @@ async fn an_outgoing_error_carrying_the_address_is_redacted() {
     assert!(wire.contains(&token), "the outgoing error lost its token: {wire}");
 }
 
-/// `handle_reload` must arm and redact exactly as `handle_start`
-/// does. `reload`'s slow path (`stop()` + `start(config)`) runs precisely
-/// when the incoming server differs from the running one — i.e. exactly
-/// when the incoming host has never been armed in this process
-/// (`start_inner` only arms the *resolved IP*, never the configured host).
-/// Unarmed, a failure on that path would put the configured address in clear
-/// into both `bridge.log` and this handler's error body.
+/// The request names no server: its address is first read from the settings file, inside the start.
 #[skuld::test]
-async fn reload_to_a_different_server_that_fails_is_redacted_in_log_and_response() {
+async fn a_failed_start_from_the_settings_is_redacted_in_log_and_response() {
     let (subscriber, writer) = redacting_capture();
-    let token = hole_common::logging::redact_arm::token_for(REDACT_ENTRY_ID);
-
+    let mut server = redaction_config().server;
+    server.id = "connect-from-settings-redaction".to_owned();
+    server.server = "203.0.113.181".into();
+    let address = server.server.expose().to_owned();
+    let token = hole_common::logging::redact_arm::token_for(&server.id);
     let dir = tempfile::tempdir().unwrap().keep();
+    save_settings(
+        &dir,
+        [
+            SettingsChange::AddServers(vec![server.clone()]),
+            SettingsChange::SelectServer { id: server.id },
+        ],
+    );
     let state = ipc_state_with_dir_and_proxy(
         dir,
-        MockProxy::failing_from_second_start(&format!("creating connection to {REDACT_ADDR}:443 failed")),
+        MockProxy::failing_with(&format!("creating connection to {address}:443 failed")),
+    );
+    assert_eq!(
+        util::redact::redact_str(&address),
+        address,
+        "the address must start unarmed"
     );
 
-    // `redaction_config()`'s server (id `REDACT_ENTRY_ID`, address
-    // `REDACT_ADDR`) differs from `sample_config()`'s, so `reload`'s
-    // `structural_same` check is false and it takes the stop+start slow
-    // path — the one `MockProxy::failing_from_second_start` is built to fail.
-    let reloaded = redaction_config();
-
-    let (status, body) = {
+    let result = {
         let _g = garter::tracing_test::set_default_in_current_thread(subscriber);
-        let _ = handle_start(
-            axum::extract::State(state.clone()),
+        let result = handle_start(
+            axum::extract::State(state),
             axum::http::HeaderMap::new(),
-            Json(sample_config()),
+            Json(SessionSource::Settings),
         )
-        .await
-        .expect("initial start must succeed");
-
-        let result = handle_reload(axum::extract::State(state.clone()), Json(reloaded)).await;
-        emit_third_party_line(REDACT_ADDR);
-
-        let Err((status, Json(body))) = result else {
-            panic!("expected the stop+start reload to fail");
-        };
-        (status, body)
+        .await;
+        emit_third_party_line(&address);
+        result
     };
 
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-    assert!(
-        !body.message.contains(REDACT_ADDR),
-        "the response body carried the address: {}",
-        body.message
-    );
-    assert!(
-        body.message.contains(&token),
-        "the response body lost its token: {}",
-        body.message
-    );
-
-    let log = writer.snapshot();
-    assert!(!log.contains(REDACT_ADDR), "the address reached the log: {log}");
-    assert!(log.contains(&token), "the token is missing from the log: {log}");
+    let Err(StartHandlerError::Failed(error)) = result else {
+        panic!("the start must fail");
+    };
+    let answer = serde_json::to_string(&error).unwrap();
+    for text in [answer, writer.snapshot()] {
+        assert!(!text.contains(&address), "the address got out: {text}");
+        assert!(text.contains(&token), "the token is missing: {text}");
+    }
 }
 
 // Unblock vs post-start persist =======================================================================================
@@ -3996,19 +3749,22 @@ async fn reload_to_a_different_server_that_fails_is_redacted_in_log_and_response
 /// Start-vs-Stop race, because `handle_stop` takes that same lock and simply
 /// queues. It cannot close Start-vs-Unblock: `handle_unblock` takes NO proxy
 /// lock by design (it must work while a wedged teardown holds one), so it runs
-/// *inside* the start's persist window. The start's records must yield to the
-/// unblock's `Off`, while its `on_startup` push (a preference, not a record of
-/// what happened) still lands.
+/// *inside* the start's persist window. The start's record must yield to the
+/// unblock's `Off`.
 #[skuld::test]
 async fn an_unblock_during_the_post_start_persist_is_not_reverted() {
     let dir = tempfile::tempdir().unwrap().keep();
     let (state, persist_gate, persist_entered) = ipc_state_with_persist_gate(dir.clone());
 
     let state_a = state.clone();
-    let mut headers = axum::http::HeaderMap::new();
-    headers.insert(ON_STARTUP_HEADER, "always_connect".parse().unwrap());
-    let start =
-        tokio::spawn(async move { handle_start(axum::extract::State(state_a), headers, Json(sample_config())).await });
+    let start = tokio::spawn(async move {
+        handle_start(
+            axum::extract::State(state_a),
+            axum::http::HeaderMap::new(),
+            Json(explicit(&sample_config())),
+        )
+        .await
+    });
 
     // Park until the start is known to be inside its persist window.
     persist_entered.await.expect("persist_after_start never entered");
@@ -4026,16 +3782,6 @@ async fn an_unblock_during_the_post_start_persist_is_not_reverted() {
         target::load(&dir),
         Target::Off,
         "an Unblock that committed while Start was mid-persist was silently reverted to Connected"
-    );
-    let pref = target::load_startup_preference(&dir);
-    assert!(
-        pref.candidate.is_none(),
-        "the declined target write still recorded an auto-connect candidate, leaving the two records disagreeing about what the user last asked for"
-    );
-    assert_eq!(
-        pref.on_startup,
-        StartupBehavior::AlwaysConnect,
-        "the on_startup push is a preference and stands whatever the unblock did"
     );
 }
 
@@ -4065,7 +3811,7 @@ fn the_unblock_and_the_start_persist_run_under_the_cover_lock() {
         "the cover lock is the one ordering of these writers: no second mutex beside it"
     );
     let ordering_sites = regex::Regex::new(
-        r"\block_covers\(|\btarget::apply\(|\bwrite_start_records\(|\bapply_startup_preference\(|\bset_enabled\(|\bgeneration\.load\(|\bgeneration\.fetch_add\(",
+        r"\block_covers\(|\btarget::apply\(|\bset_enabled\(|\bgeneration\.load\(|\bgeneration\.fetch_add\(",
     )
     .unwrap();
     let sites = crate::reconciler::reconciler_tests::call_sites_by_function(src, &ordering_sites);
@@ -4094,11 +3840,11 @@ fn the_unblock_and_the_start_persist_run_under_the_cover_lock() {
         );
     }
 
-    // The start reads the counter under the lock, before its first write.
+    // The start reads the counter under the lock, before its write.
     let start = sites_of("persist_after_start");
     assert!(
-        position(&start, "generation.load(") < position(&start, "write_start_records("),
-        "the start must read `unblock_generation` before its writes: {start:?}"
+        position(&start, "generation.load(") < position(&start, "target::apply("),
+        "the start must read `unblock_generation` before its write: {start:?}"
     );
     // The unblock bumps under the lock, and only after the `Off` target write that succeeded.
     let unblock = sites_of("handle_unblock");
@@ -4199,27 +3945,6 @@ fn a_start_during_exit_is_refused_as_exiting() {
 }
 
 #[skuld::test]
-fn a_reload_during_exit_is_refused() {
-    rt().block_on(async {
-        let path = test_socket_path("reload-during-exit");
-        let proxy = mock_proxy();
-        let lifecycle = lifecycle();
-        let server = IpcServer::bind(&path, Arc::clone(&proxy), "test", lifecycle.clone()).unwrap();
-        let handle = tokio::spawn(async move { server.run_once().await });
-        let mut client = TestClient::connect(&path).await;
-        lifecycle.begin_exit(|| false).unwrap();
-
-        let refused = post_reload(&mut client, &sample_config()).await;
-
-        assert_eq!(refused.status(), 500);
-        assert_eq!(parse_error_body(refused).await.message, "Hole is exiting");
-        assert_eq!(proxy.lock().await.state(), ProxyState::Stopped);
-        drop(client);
-        handle.await.unwrap().unwrap();
-    });
-}
-
-#[skuld::test]
 fn an_update_during_exit_is_refused_and_claims_no_marker() {
     rt().block_on(async {
         let path = test_socket_path("update-during-exit");
@@ -4272,7 +3997,7 @@ async fn a_start_that_waits_for_the_proxy_is_cancelled_by_an_exit() {
     let mut start = Box::pin(handle_start(
         axum::extract::State(Arc::clone(&state)),
         axum::http::HeaderMap::new(),
-        Json(sample_config()),
+        Json(explicit(&sample_config())),
     ));
     assert!(poll_once(start.as_mut()).is_pending());
 
@@ -4283,25 +4008,6 @@ async fn a_start_that_waits_for_the_proxy_is_cancelled_by_an_exit() {
         panic!("the start outlived the Exit");
     };
     assert_eq!(error, StartError::Cancelled);
-    assert_eq!(proxy.lock().await.state(), ProxyState::Stopped);
-}
-
-/// As [`a_start_that_waits_for_the_proxy_is_cancelled_by_an_exit`], for the start a reload makes.
-#[skuld::test]
-async fn a_reload_that_waits_for_the_proxy_is_cancelled_by_an_exit() {
-    let proxy = mock_proxy();
-    let state = ipc_state(Arc::clone(&proxy));
-    let held = proxy.lock().await;
-    let mut reload = Box::pin(handle_reload(
-        axum::extract::State(Arc::clone(&state)),
-        Json(sample_config()),
-    ));
-    assert!(poll_once(reload.as_mut()).is_pending());
-
-    state.lifecycle.begin_exit(|| false).unwrap();
-    drop(held);
-
-    assert!(reload.await.is_err(), "the reload's start outlived the Exit");
     assert_eq!(proxy.lock().await.state(), ProxyState::Stopped);
 }
 
@@ -4316,7 +4022,7 @@ async fn a_disconnect_ends_a_running_start() {
     let start = tokio::spawn(handle_start(
         axum::extract::State(Arc::clone(&state)),
         axum::http::HeaderMap::new(),
-        Json(sample_config()),
+        Json(explicit(&sample_config())),
     ));
     entered_rx.await.expect("MockProxy::start never entered");
 
@@ -4345,7 +4051,7 @@ async fn a_disconnect_outlives_the_client_that_asked_for_it() {
     let start = tokio::spawn(handle_start(
         axum::extract::State(Arc::clone(&state)),
         axum::http::HeaderMap::new(),
-        Json(sample_config()),
+        Json(explicit(&sample_config())),
     ));
     // The start has a session and holds the lock; it saves `Connected` once the gate opens.
     persist_entered.await.expect("persist_after_start never entered");
@@ -4584,7 +4290,7 @@ async fn requests_that_follow_an_attach_never_run() {
 
     let dir = tempfile::tempdir().unwrap().keep();
     target::apply(&dir, None, |_| Target::Connected {
-        config: Box::new(sample_config()),
+        source: SessionSource::Explicit(Box::new(sample_config())),
     })
     .unwrap();
     let state = ipc_state(mock_proxy_in(dir.clone()));
@@ -4618,7 +4324,7 @@ async fn a_disconnect_accepted_just_before_the_shutdown_saves_off() {
     let path = test_socket_path("disconnect-then-shutdown");
     let dir = tempfile::tempdir().unwrap().keep();
     target::apply(&dir, None, |_| Target::Connected {
-        config: Box::new(sample_config()),
+        source: SessionSource::Explicit(Box::new(sample_config())),
     })
     .unwrap();
     let proxy = mock_proxy_in(dir.clone());
@@ -4645,7 +4351,7 @@ async fn a_shutdown_leaves_the_target_connected() {
     let path = test_socket_path("shutdown-keeps-target");
     let dir = tempfile::tempdir().unwrap().keep();
     let connected = Target::Connected {
-        config: Box::new(sample_config()),
+        source: SessionSource::Explicit(Box::new(sample_config())),
     };
     target::apply(&dir, None, |_| connected.clone()).unwrap();
     let proxy = mock_proxy_in(dir.clone());
@@ -4989,3 +4695,6 @@ mod ownership_tests;
 
 #[path = "ipc_tests/settings_tests.rs"]
 mod settings_tests;
+
+#[path = "ipc_tests/settings_connect_tests.rs"]
+mod settings_connect_tests;

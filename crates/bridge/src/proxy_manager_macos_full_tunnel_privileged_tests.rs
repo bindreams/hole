@@ -73,7 +73,7 @@ use crate::test_support::rt;
 use crate::test_support::skuld_fixtures::*;
 use crate::test_support::split_routes::{split_routes_held, utun_address_held, SPLIT_HIGH_PROBE, SPLIT_LOW_PROBE};
 use hole_common::config::{DnsConfig, ServerEntry};
-use hole_common::protocol::{BridgeRequest, BridgeResponse, ProxyConfig, TunnelMode};
+use hole_common::protocol::{BridgeRequest, BridgeResponse, ProxyConfig, SessionSource, TunnelMode};
 use hole_test_observability::egress;
 use tun_engine::test_utils::{
     held_covers, lookup_route, nameservers, resolver_set, DnsConfigNotify, RouteLookup, NETWORK_CONTROL,
@@ -235,9 +235,8 @@ async fn run_macos_full_tunnel_os_state_e2e(dist: &Path, ss: &SsServerHandle) {
     egress::rerun_uncovered("macos full tunnel: Start", NETWORK_CONTROL, &held, async || {
         let resp = harness
             .send(BridgeRequest::Start {
-                config: config.clone(),
+                source: SessionSource::Explicit(Box::new(config.clone())),
                 attempt_id: "macos-full-tunnel-os-state-e2e".into(),
-                on_startup: Some(hole_common::config::StartupBehavior::default()),
             })
             .await
             .expect("send Start");

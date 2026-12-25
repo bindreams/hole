@@ -124,9 +124,9 @@ an Unblock waits and then reads `Off`. Two guards cover the start that was alrea
 The standing install asks again under the cover lock, from the record and from `KnownLockdown`, and an Unblock makes it
 install nothing (`install_standing_cover`), also one that could not save its `Off`. A record that was lost since the
 start began does not: the start's own answer stands, and with the install the run takes over the claim
-(`KnownLockdown::SeenOn`), so that a reload blocks again, for the new server. `unblock_generation` is read by the
+(`KnownLockdown::SeenOn`), so that a later connect blocks again, for its own server. `unblock_generation` is read by the
 handler before the proxy lock and compared under the cover lock when the start writes its records
-(`persist_after_start`), so such a start does not write a `Connected` target or an auto-connect candidate over the
+(`persist_after_start`), so such a start does not write a `Connected` target over the
 Unblock's `Off`. The same counter gates the transient cover's engage, which no production start reaches.
 
 ## Who owns a cover

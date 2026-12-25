@@ -51,7 +51,7 @@ caller that chooses a sink that may hold a path (`gui.log`) and never the bridge
 Every file the bridge reads back across a restart is a `util::versioned_file::VersionedFile`
 ({src}`crates/util/src/versioned_file.rs`). Each is one flat JSON object, `{"version": N, ...}`, where every version of the
 payload is its own frozen type linked to the one before. The files are `bridge-routes.json`, `bridge-target.json`,
-`bridge-startup.json`, `bridge-settings.json`, `bridge-plugins.json`, `bridge-dns.json`, the plugin folder's `layout.json`, and the cover's
+`bridge-settings.json`, `bridge-plugins.json`, `bridge-dns.json`, the plugin folder's `layout.json`, and the cover's
 `bridge-failclosed.json`, `bridge-lockdown.json`, `bridge-lockdown-pf.json` and `bridge-boottime.json`. The update marker
 `update-in-progress.json` is a `VersionedFile` too, but it lives in the log directory
 ([update cutover](update-cutover.md#the-update-marker)). The module doc is the reference for adding a version.

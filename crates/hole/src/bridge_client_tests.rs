@@ -1,7 +1,8 @@
 use super::*;
 use axum::Json;
 use hole_common::protocol::{
-    BridgeRequest, BridgeResponse, CoverPresence, DiagnosticsResponse, EmptyResponse, MetricsResponse, StatusResponse,
+    BridgeRequest, BridgeResponse, CoverPresence, DiagnosticsResponse, EmptyResponse, MetricsResponse, SessionSource,
+    StatusResponse,
 };
 use hyper::body::Incoming;
 use std::path::PathBuf;
@@ -49,10 +50,6 @@ async fn spawn_mock_bridge(path: &std::path::Path) -> tokio::task::JoinHandle<()
         )
         .route(
             hole_common::protocol::ROUTE_CANCEL,
-            axum::routing::post(|| async { Json(EmptyResponse {}) }),
-        )
-        .route(
-            hole_common::protocol::ROUTE_RELOAD,
             axum::routing::post(|| async { Json(EmptyResponse {}) }),
         )
         .route(
@@ -180,8 +177,7 @@ fn send_start_receives_ack() {
         let resp = client
             .send(BridgeRequest::Start {
                 attempt_id: "id-123".into(),
-                on_startup: Some(hole_common::config::StartupBehavior::default()),
-                config: hole_common::protocol::ProxyConfig {
+                source: SessionSource::Explicit(Box::new(hole_common::protocol::ProxyConfig {
                     server: hole_common::config::ServerEntry {
                         id: "id".into(),
                         name: "S".into(),
@@ -204,7 +200,7 @@ fn send_start_receives_ack() {
                     proxy_http: false,
                     local_port_http: 4074,
                     diagnostic_plugin_tap: false,
-                },
+                })),
             })
             .await
             .unwrap();
@@ -428,9 +424,8 @@ fn start_and_cancel_send_attempt_id_header() {
         let mut client = BridgeClient::connect(&path).await.unwrap();
         client
             .send(BridgeRequest::Start {
-                config: hole_common::protocol::ProxyConfig::default(),
+                source: SessionSource::Explicit(Box::default()),
                 attempt_id: "id-123".into(),
-                on_startup: Some(hole_common::config::StartupBehavior::default()),
             })
             .await
             .unwrap();
@@ -451,133 +446,6 @@ fn start_and_cancel_send_attempt_id_header() {
                 ("cancel".to_owned(), "id-123".to_owned()),
             ]
         );
-    });
-}
-
-#[skuld::test]
-fn start_sends_x_hole_on_startup_header_only_when_a_preference_is_pushed() {
-    // The wire seam for the bridge-owned startup connect: a Start carrying `Some` preference
-    // (the GUI's case) sends it on the wire; `None` (the CLI's case — no
-    // Settings preference to push) omits the header entirely rather than
-    // sending some default, so the bridge knows to leave whatever it already
-    // has persisted untouched (see `crate::bridge_client`'s `Start` arm and
-    // `hole_bridge::ipc::on_startup_from`).
-    rt().block_on(async {
-        let path = test_socket_path("on-startup-header");
-        let listener = hole_bridge::socket::LocalListener::bind(&path).unwrap();
-        let captured: std::sync::Arc<std::sync::Mutex<Vec<String>>> =
-            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let cap = captured.clone();
-        let router = axum::Router::new()
-            .route(
-                hole_common::protocol::ROUTE_START,
-                axum::routing::post(move |headers: axum::http::HeaderMap| {
-                    let cap = cap.clone();
-                    async move {
-                        let v = headers
-                            .get("x-hole-on-startup")
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap_or("<absent>")
-                            .to_owned();
-                        cap.lock().unwrap().push(v);
-                        Json(EmptyResponse {})
-                    }
-                }),
-            )
-            .layer(axum::middleware::map_response(
-                |mut resp: axum::response::Response| async move {
-                    resp.headers_mut().insert(
-                        "x-hole-bridge-version",
-                        axum::http::HeaderValue::from_static(hole::version::VERSION),
-                    );
-                    resp
-                },
-            ));
-        let server = tokio::spawn(async move {
-            let stream = listener.accept().await.unwrap();
-            let io = hyper_util::rt::TokioIo::new(stream);
-            let service = hyper::service::service_fn(move |req: http::Request<Incoming>| {
-                let router = router.clone();
-                async move {
-                    use tower::ServiceExt;
-                    let resp = router.oneshot(req.map(axum::body::Body::new)).await.unwrap();
-                    Ok::<_, std::convert::Infallible>(resp)
-                }
-            });
-            let _ = hyper::server::conn::http1::Builder::new()
-                .serve_connection(io, service)
-                .await;
-        });
-
-        let mut client = BridgeClient::connect(&path).await.unwrap();
-        use hole_common::config::StartupBehavior;
-        for on_startup in [
-            Some(StartupBehavior::DoNotConnect),
-            Some(StartupBehavior::RestoreLastState),
-            Some(StartupBehavior::AlwaysConnect),
-            None,
-        ] {
-            client
-                .send(BridgeRequest::Start {
-                    config: hole_common::protocol::ProxyConfig::default(),
-                    attempt_id: "id".into(),
-                    on_startup,
-                })
-                .await
-                .unwrap();
-        }
-        drop(client);
-        let _ = server.await;
-        assert_eq!(
-            captured.lock().unwrap().clone(),
-            vec![
-                "do_not_connect".to_owned(),
-                "restore_last_state".to_owned(),
-                "always_connect".to_owned(),
-                "<absent>".to_owned(),
-            ],
-            "Some(_) must send the mapped header; None must omit it entirely"
-        );
-    });
-}
-
-#[skuld::test]
-fn send_reload_receives_ack() {
-    rt().block_on(async {
-        let path = test_socket_path("reload");
-        let _mock = spawn_mock_bridge(&path).await;
-
-        let mut client = BridgeClient::connect(&path).await.unwrap();
-        let resp = client
-            .send(BridgeRequest::Reload {
-                config: hole_common::protocol::ProxyConfig {
-                    server: hole_common::config::ServerEntry {
-                        id: "id".into(),
-                        name: "S".into(),
-                        server: "1.2.3.4".into(),
-                        server_port: 8388,
-                        method: "aes-256-gcm".into(),
-                        password: "pw".into(),
-                        plugin: None,
-                        plugin_opts: None,
-                        validation: None,
-                    },
-                    local_port: 4073,
-                    tunnel_mode: hole_common::protocol::TunnelMode::Full,
-                    filters: Vec::new(),
-                    dns: hole_common::config::DnsConfig {
-                        enabled: false,
-                        ..hole_common::config::DnsConfig::default()
-                    },
-                    proxy_socks5: true,
-                    proxy_http: false,
-                    local_port_http: 4074,
-                    diagnostic_plugin_tap: false,
-                },
-            })
-            .await
-            .unwrap();
-        assert_eq!(resp, BridgeResponse::Ack);
     });
 }
 
@@ -654,8 +522,7 @@ fn start_500_maps_to_typed_start_failed() {
         let resp = client
             .send(BridgeRequest::Start {
                 attempt_id: "id-123".into(),
-                on_startup: Some(hole_common::config::StartupBehavior::default()),
-                config: hole_common::protocol::ProxyConfig {
+                source: SessionSource::Explicit(Box::new(hole_common::protocol::ProxyConfig {
                     server: hole_common::config::ServerEntry {
                         id: "id".into(),
                         name: "S".into(),
@@ -678,7 +545,7 @@ fn start_500_maps_to_typed_start_failed() {
                     proxy_http: false,
                     local_port_http: 4074,
                     diagnostic_plugin_tap: false,
-                },
+                })),
             })
             .await
             .unwrap();
@@ -1284,9 +1151,8 @@ async fn start_raw(
     let _m = spawn_start_raw(path, status, body.to_string()).await;
     let mut c = BridgeClient::connect(path).await.unwrap();
     c.send(BridgeRequest::Start {
-        config: hole_common::protocol::ProxyConfig::default(),
+        source: SessionSource::Explicit(Box::default()),
         attempt_id: "a".into(),
-        on_startup: Some(hole_common::config::StartupBehavior::default()),
     })
     .await
 }

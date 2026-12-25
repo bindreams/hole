@@ -10,7 +10,7 @@
 //!    state into a per-test tempdir.
 //! 3. Takes references to the process-scoped ssserver / http_target
 //!    fixtures (shared across tests for speed).
-//! 4. Sends `BridgeRequest::Start { config: ProxyConfig { tunnel_mode: SocksOnly, ... } }`
+//! 4. Sends a `BridgeRequest::Start` with an explicit `ProxyConfig { tunnel_mode: SocksOnly, ... }`
 //!    over IPC. `SocksOnly` tells the bridge to bind its SOCKS5 listener
 //!    without touching TUN, routes, or the wintun/DNS/gateway pipeline,
 //!    so the subprocess does not need elevation.
@@ -50,7 +50,7 @@ use crate::test_support::rt;
 use crate::test_support::skuld_fixtures::*;
 use crate::test_support::socks5_client::{http_get_request, socks5_request};
 use hole_common::config::ServerEntry;
-use hole_common::protocol::{BridgeRequest, BridgeResponse, ProxyConfig, TunnelMode};
+use hole_common::protocol::{BridgeRequest, BridgeResponse, ProxyConfig, SessionSource, TunnelMode};
 use plugin_e2e::ssserver::random_password_for;
 use shadowsocks::crypto::CipherKind;
 use std::net::SocketAddr;
@@ -133,9 +133,8 @@ async fn run_socks_only_e2e(dist: &Path, ss: &SsServerHandle, http: &HttpTarget)
     let mut harness = DistHarness::spawn(dist).await.expect("spawn DistHarness");
     let resp = harness
         .send(BridgeRequest::Start {
-            config,
+            source: SessionSource::Explicit(Box::new(config)),
             attempt_id: "e2e".into(),
-            on_startup: Some(hole_common::config::StartupBehavior::default()),
         })
         .await
         .expect("send Start");
@@ -191,9 +190,8 @@ fn e2e_metrics_report_tunnel_traffic(
         let mut harness = DistHarness::spawn(dist).await.expect("spawn DistHarness");
         let resp = harness
             .send(BridgeRequest::Start {
-                config: config_template.clone(),
+                source: SessionSource::Explicit(Box::new(config_template.clone())),
                 attempt_id: "e2e".into(),
-                on_startup: Some(hole_common::config::StartupBehavior::default()),
             })
             .await
             .expect("send Start");
@@ -223,9 +221,8 @@ fn e2e_metrics_report_tunnel_traffic(
         };
         let resp = harness
             .send(BridgeRequest::Start {
-                config: config2,
+                source: SessionSource::Explicit(Box::new(config2)),
                 attempt_id: "e2e".into(),
-                on_startup: Some(hole_common::config::StartupBehavior::default()),
             })
             .await
             .expect("send Start 2");
@@ -286,9 +283,8 @@ fn e2e_galoshes_chain_reports_udp_available(
         let mut harness = DistHarness::spawn(dist).await.expect("spawn DistHarness");
         let resp = harness
             .send(BridgeRequest::Start {
-                config,
+                source: SessionSource::Explicit(Box::new(config)),
                 attempt_id: "e2e".into(),
-                on_startup: Some(hole_common::config::StartupBehavior::default()),
             })
             .await
             .expect("send Start");
@@ -414,9 +410,8 @@ async fn run_unowned_destination_e2e(dist: &Path, ss: &SsServerHandle, mode: Tun
     let mut harness = DistHarness::spawn(dist).await.expect("spawn DistHarness");
     let resp = harness
         .send(BridgeRequest::Start {
-            config,
+            source: SessionSource::Explicit(Box::new(config)),
             attempt_id: "e2e".into(),
-            on_startup: Some(hole_common::config::StartupBehavior::default()),
         })
         .await
         .expect("send Start");
@@ -424,8 +419,7 @@ async fn run_unowned_destination_e2e(dist: &Path, ss: &SsServerHandle, mode: Tun
 
     // A rule that fails to compile is dropped, not enforced, so a matcher or
     // serialization regression would silently remove the re-entry guard.
-    // Caveat: `invalid_filters` is `unwrap_or_default()` when no dispatcher
-    // exists, so on the SocksOnly arm it is vacuously empty. Real guard on
+    // Caveat: a SocksOnly session has no filter rules, so on the SocksOnly arm it is vacuously empty. Real guard on
     // Full, no-op on the control.
     let status = harness.send(BridgeRequest::Status).await.expect("send Status");
     let BridgeResponse::Status {
@@ -564,9 +558,8 @@ mod tun {
         let mut harness = DistHarness::spawn(dist).await.expect("spawn DistHarness");
         let resp = harness
             .send(BridgeRequest::Start {
-                config,
+                source: SessionSource::Explicit(Box::new(config)),
                 attempt_id: "e2e".into(),
-                on_startup: Some(hole_common::config::StartupBehavior::default()),
             })
             .await
             .expect("send Start");
@@ -676,9 +669,8 @@ fn lifecycle_start_twice_returns_error(
         let mut harness = DistHarness::spawn(dist).await.unwrap();
         let resp1 = harness
             .send(BridgeRequest::Start {
-                config: config.clone(),
+                source: SessionSource::Explicit(Box::new(config.clone())),
                 attempt_id: "e2e".into(),
-                on_startup: Some(hole_common::config::StartupBehavior::default()),
             })
             .await
             .unwrap();
@@ -686,9 +678,8 @@ fn lifecycle_start_twice_returns_error(
 
         let resp2 = harness
             .send(BridgeRequest::Start {
-                config,
+                source: SessionSource::Explicit(Box::new(config)),
                 attempt_id: "e2e".into(),
-                on_startup: Some(hole_common::config::StartupBehavior::default()),
             })
             .await
             .unwrap();
@@ -720,10 +711,10 @@ fn lifecycle_stop_when_idle_is_noop(#[fixture(dist_dir)] dist: &Path) {
     });
 }
 
-/// Test 9: reload swaps the proxy config. The new local_port must bind
-/// after reload; the subprocess keeps running throughout.
+/// Test 9: a disconnect, then a connect with another local_port. The new
+/// port must bind; the subprocess keeps running throughout.
 #[skuld::test(labels = [DIST_BIN])]
-fn lifecycle_reload_changes_local_port(
+fn lifecycle_reconnect_changes_local_port(
     #[fixture(dist_dir)] dist: &Path,
     #[fixture(ssserver_none)] ss: &SsServerHandle,
     #[fixture(http_target_loopback)] http: &HttpTarget,
@@ -748,9 +739,8 @@ fn lifecycle_reload_changes_local_port(
         let mut harness = DistHarness::spawn(dist).await.unwrap();
         harness
             .send(BridgeRequest::Start {
-                config: config1.clone(),
+                source: SessionSource::Explicit(Box::new(config1.clone())),
                 attempt_id: "e2e".into(),
-                on_startup: Some(hole_common::config::StartupBehavior::default()),
             })
             .await
             .unwrap();
@@ -762,8 +752,18 @@ fn lifecycle_reload_changes_local_port(
             local_port: port2,
             ..config1
         };
-        let resp = harness.send(BridgeRequest::Reload { config: config2 }).await.unwrap();
-        assert!(matches!(resp, BridgeResponse::Ack), "reload should Ack, got {resp:?}");
+        harness.send(BridgeRequest::Stop).await.unwrap();
+        let resp = harness
+            .send(BridgeRequest::Start {
+                source: SessionSource::Explicit(Box::new(config2)),
+                attempt_id: "e2e-again".into(),
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(resp, BridgeResponse::Ack),
+            "the reconnect should Ack, got {resp:?}"
+        );
         assert_socks5_roundtrip(&mut harness, port2, http).await;
 
         harness.send(BridgeRequest::Stop).await.unwrap();
@@ -799,9 +799,8 @@ fn lifecycle_state_file_absent_in_socks_only_mode(
         let state_file = harness.state_dir.path().join("bridge-routes.json");
         harness
             .send(BridgeRequest::Start {
-                config,
+                source: SessionSource::Explicit(Box::new(config)),
                 attempt_id: "e2e".into(),
-                on_startup: Some(hole_common::config::StartupBehavior::default()),
             })
             .await
             .unwrap();
@@ -864,9 +863,8 @@ fn cipher_chacha20_ietf_poly1305_roundtrip(
         let mut harness = DistHarness::spawn(dist).await.unwrap();
         harness
             .send(BridgeRequest::Start {
-                config,
+                source: SessionSource::Explicit(Box::new(config)),
                 attempt_id: "e2e".into(),
-                on_startup: Some(hole_common::config::StartupBehavior::default()),
             })
             .await
             .unwrap();
@@ -921,9 +919,8 @@ fn cipher_2022_blake3_aes_256_gcm_roundtrip(
         let mut harness = DistHarness::spawn(dist).await.unwrap();
         harness
             .send(BridgeRequest::Start {
-                config,
+                source: SessionSource::Explicit(Box::new(config)),
                 attempt_id: "e2e".into(),
-                on_startup: Some(hole_common::config::StartupBehavior::default()),
             })
             .await
             .unwrap();

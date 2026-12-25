@@ -1,4 +1,4 @@
-use crate::protocol::ServerTestOutcome;
+use crate::protocol::{ServerTestOutcome, LATENCY_VALIDATED_ON_CONNECT};
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 use std::path::Path;
@@ -97,34 +97,6 @@ pub enum StartupBehavior {
     AlwaysConnect,
 }
 
-impl StartupBehavior {
-    /// Wire representation for the `X-Hole-On-Startup` header. A header value
-    /// isn't run through serde, so this spells out the same
-    /// `rename_all = "snake_case"` strings by hand. Single source of truth for
-    /// both the client's header emission and the bridge's header parsing.
-    pub fn as_header_value(self) -> &'static str {
-        match self {
-            Self::DoNotConnect => "do_not_connect",
-            Self::RestoreLastState => "restore_last_state",
-            Self::AlwaysConnect => "always_connect",
-        }
-    }
-
-    /// Parse a `X-Hole-On-Startup` header value. `None` (the header is
-    /// genuinely absent — an older client, or one with no preference to
-    /// push, like the CLI) is distinguished from a present-but-garbled
-    /// value, which fails safe to the wire default rather than being treated
-    /// as absent: only a caller that says nothing gets nothing pushed.
-    pub fn from_header_value(value: Option<&str>) -> Option<Self> {
-        match value? {
-            "do_not_connect" => Some(Self::DoNotConnect),
-            "restore_last_state" => Some(Self::RestoreLastState),
-            "always_connect" => Some(Self::AlwaysConnect),
-            _ => Some(Self::default()),
-        }
-    }
-}
-
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Theme {
@@ -216,8 +188,8 @@ pub struct AppConfig {
     pub theme: Theme,
     /// Master switch for the user-facing local proxy listeners
     /// ("Local proxy server" in settings). When false,
-    /// `build_proxy_config` zeroes `proxy_socks5` / `proxy_http` in the
-    /// outgoing `ProxyConfig` and the bridge runs a pure-VPN start: the
+    /// `hole_bridge::session_config::session_config` clears `proxy_socks5` /
+    /// `proxy_http` and the bridge runs a pure-VPN start: the
     /// TUN data plane binds an internal ephemeral SOCKS5 instance and
     /// nothing listens on `local_port` / `local_port_http`. The nested
     /// toggles keep their persisted values for re-enable.
@@ -439,6 +411,22 @@ pub struct ValidationState {
     #[serde(with = "time::serde::rfc3339")]
     pub tested_at: OffsetDateTime,
     pub outcome: ServerTestOutcome,
+}
+
+impl ValidationState {
+    /// What a connect that reached the server just now makes of the `last` state. A latency that a test measured stays.
+    pub fn after_connect(last: Option<&Self>) -> Self {
+        let outcome = match last.map(|last| &last.outcome) {
+            Some(reached @ ServerTestOutcome::Reachable { .. }) => reached.clone(),
+            Some(_) | None => ServerTestOutcome::Reachable {
+                latency_ms: LATENCY_VALIDATED_ON_CONNECT,
+            },
+        };
+        Self {
+            tested_at: OffsetDateTime::now_utc(),
+            outcome,
+        }
+    }
 }
 
 // Validation ==========================================================================================================

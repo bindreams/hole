@@ -1,12 +1,12 @@
 use hole_common::config::ServerEntry;
-use hole_common::protocol::{BridgeRequest, ProxyConfig, TunnelMode};
+use hole_common::protocol::{BridgeRequest, ProxyConfig, SessionSource, TunnelMode};
 
 #[skuld::test]
 fn encode_request_roundtrips() {
     use base64::Engine;
 
     let request = BridgeRequest::Start {
-        config: ProxyConfig {
+        source: SessionSource::Explicit(Box::new(ProxyConfig {
             server: ServerEntry {
                 id: "test".into(),
                 name: "Test".into(),
@@ -29,9 +29,8 @@ fn encode_request_roundtrips() {
             proxy_http: false,
             local_port_http: 4074,
             diagnostic_plugin_tap: false,
-        },
+        })),
         attempt_id: "elev-test".into(),
-        on_startup: Some(hole_common::config::StartupBehavior::default()),
     };
 
     let b64 = super::encode_request(&request);
@@ -63,7 +62,7 @@ fn encode_status_request() {
 #[skuld::test]
 fn write_request_file_roundtrip() {
     let request = BridgeRequest::Start {
-        config: ProxyConfig {
+        source: SessionSource::Explicit(Box::new(ProxyConfig {
             server: ServerEntry {
                 id: "test".into(),
                 name: "Test".into(),
@@ -86,9 +85,8 @@ fn write_request_file_roundtrip() {
             proxy_http: false,
             local_port_http: 4074,
             diagnostic_plugin_tap: false,
-        },
+        })),
         attempt_id: "elev-test".into(),
-        on_startup: Some(hole_common::config::StartupBehavior::default()),
     };
 
     let temp_path = super::write_request_file(&request).unwrap();
@@ -108,7 +106,7 @@ fn request_file_is_deleted_on_drop() {
 #[skuld::test]
 fn read_request_file_roundtrip() {
     let request = BridgeRequest::Start {
-        config: ProxyConfig {
+        source: SessionSource::Explicit(Box::new(ProxyConfig {
             server: ServerEntry {
                 id: "test".into(),
                 name: "Test".into(),
@@ -131,9 +129,8 @@ fn read_request_file_roundtrip() {
             proxy_http: false,
             local_port_http: 4074,
             diagnostic_plugin_tap: false,
-        },
+        })),
         attempt_id: "elev-test".into(),
-        on_startup: Some(hole_common::config::StartupBehavior::default()),
     };
 
     let temp_path = super::write_request_file(&request).unwrap();
@@ -176,7 +173,7 @@ fn read_request_file_never_echoes_the_payload() {
     const SECRET_TAG: &str = "hunter2-SECRET";
     let payloads = [
         format!(
-            r#"{{"Start":{{"config":{{"server":{{"id":"x","name":"x","server":"203.0.113.7","server_port":8388,"method":"aes-256-gcm","password":{MISTYPED_PW}}},"local_port":4073}},"attempt_id":"a"}}}}"#
+            r#"{{"Start":{{"source":{{"explicit":{{"server":{{"id":"x","name":"x","server":"203.0.113.7","server_port":8388,"method":"aes-256-gcm","password":{MISTYPED_PW}}},"local_port":4073}}}},"attempt_id":"a"}}}}"#
         ),
         format!(r#"{{"{SECRET_TAG}":{{}}}}"#),
     ];
@@ -209,9 +206,8 @@ fn start_attempt_id_survives_request_file_roundtrip() {
     // bridge_client would be dropped on the elevated replay — then an elevated
     // Start could never match a pre-arm.
     let request = BridgeRequest::Start {
-        config: ProxyConfig::default(),
+        source: SessionSource::Explicit(Box::default()),
         attempt_id: "elev-attempt-42".into(),
-        on_startup: Some(hole_common::config::StartupBehavior::default()),
     };
     let temp_path = super::write_request_file(&request).unwrap();
     let path = temp_path.to_path_buf();

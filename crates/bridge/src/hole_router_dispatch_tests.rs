@@ -37,7 +37,7 @@ use tun_engine::{ClientSide, IcmpAnswer, IcmpQuery, IcmpRoute, QueryKind, Refusa
 use crate::drop_sink::recording::{Dropped, RecordingDropSink};
 use crate::drop_sink::{FlowProto, LoggingDropSink};
 use crate::endpoint::mock::{MockEndpoint, Served, BOTH_FAMILIES};
-use crate::filter::rules::RuleSet;
+use crate::filter::rules::{LiveRules, RuleSet};
 use hole_common::config::{FilterAction, FilterRule, MatchType};
 use tracing_subscriber::filter::LevelFilter;
 use tun_engine::gateway::BypassUpstream;
@@ -128,6 +128,10 @@ impl Pinger for FakePinger {
 }
 
 fn wire(slots: Slots, rules: RuleSet) -> Wired {
+    wire_live(slots, LiveRules::new(rules))
+}
+
+fn wire_live(slots: Slots, rules: LiveRules) -> Wired {
     let (proxy, proxy_rx) = match slots.proxy_plugin {
         Some(plugin) => MockEndpoint::with_plugin("proxy", slots.proxy_supports_udp, BOTH_FAMILIES, plugin),
         None => MockEndpoint::new("proxy", slots.proxy_supports_udp, BOTH_FAMILIES),
@@ -413,7 +417,7 @@ async fn the_own_server_record_holds_no_address() {
         Box::new(LoggingDropSink::new()),
         None,
         v4(OWN_SERVER, 8388),
-        rules(&[("server.example", MatchType::Exactly, FilterAction::Proxy)]),
+        LiveRules::new(rules(&[("server.example", MatchType::Exactly, FilterAction::Proxy)])),
     );
     let (flow, _client) = tcp_flow(b"GET / HTTP/1.1\r\nHost: server.example\r\n\r\n");
     let meta = TcpMeta {
@@ -431,6 +435,25 @@ async fn the_own_server_record_holds_no_address() {
     assert!(line.contains("port=8388"), "{line}");
     assert!(!log.contains(OWN_SERVER), "{log}");
     assert!(!log.contains("server.example"), "{log}");
+}
+
+// Rules swapped under a session =======================================================================================
+
+#[skuld::test]
+async fn a_swap_of_the_rules_decides_the_next_flow() {
+    let dst = v4("198.51.100.9", 443);
+    let live = LiveRules::new(rules(&[("198.51.100.9", MatchType::Exactly, FilterAction::Bypass)]));
+    let mut w = wire_live(Slots::default(), live.clone());
+
+    route_tcp_and_udp(&w.router, dst).await;
+    live.swap(rules(&[("198.51.100.9", MatchType::Exactly, FilterAction::Proxy)]));
+    route_tcp_and_udp(&w.router, dst).await;
+
+    for (name, served) in [("bypass", &mut w.bypass), ("proxy", &mut w.proxy)] {
+        assert_eq!(served.try_recv(), Ok(Served::Tcp(dst)), "{name}");
+        assert_eq!(served.try_recv(), Ok(Served::Udp(dst)), "{name}");
+        assert!(served.try_recv().is_err(), "{name} served a flow of the other rules");
+    }
 }
 
 // UDP-drop privacy invariant ==========================================================================================

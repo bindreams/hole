@@ -1,7 +1,8 @@
 //! The system-wide settings on disk: `bridge-settings.json` in the bridge's state directory.
 //!
 //! Only the bridge writes the file, through its one [`SettingsStore`]: [`SettingsStore::apply_change`] makes one
-//! [`SettingsChange`], and [`SettingsStore::record_validation`] keeps a server's test result. The file holds the
+//! [`SettingsChange`], [`SettingsStore::record_validation`] keeps a server's test result, and
+//! [`SettingsStore::record_connected`] that a connect reached it. The file holds the
 //! servers' passwords, so it is written through [`SecretStatePlacement`], and what leaves the bridge is a
 //! [`SettingsView`], which has none.
 
@@ -203,6 +204,20 @@ impl SettingsStore {
     /// Keeps `validation` with the server `id`. Writes nothing when there is no such server, or this release cannot
     /// read the file. Blocks on file I/O.
     pub fn record_validation(&self, id: &str, validation: ValidationState) -> Result<(), StoreError> {
+        self.update_validation(id, |_| validation)
+    }
+
+    /// Keeps that a connect reached the server `id` just now. A latency that a test measured stays. Otherwise as
+    /// [`Self::record_validation`].
+    pub fn record_connected(&self, id: &str) -> Result<(), StoreError> {
+        self.update_validation(id, ValidationState::after_connect)
+    }
+
+    fn update_validation(
+        &self,
+        id: &str,
+        validation: impl FnOnce(Option<&ValidationState>) -> ValidationState,
+    ) -> Result<(), StoreError> {
         self.update(|now| {
             let Some(now) = now else {
                 tracing::warn!("a server's test result is dropped: the settings cannot be read");
@@ -213,7 +228,7 @@ impl SettingsStore {
                 tracing::debug!("a server's test result is dropped: the server is gone");
                 return Ok(None);
             };
-            server.validation = Some(validation);
+            server.validation = Some(validation(server.validation.as_ref()));
             Ok((*now != settings).then_some(settings))
         })
         .map(drop)

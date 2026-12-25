@@ -70,14 +70,14 @@ for that warning, so an incomplete corpus can weaken a diagnostic message and ca
 
 The registry starts empty, and these are the places that arm it:
 
-| Where                                                                 | What it arms                             |
-| --------------------------------------------------------------------- | ---------------------------------------- |
-| The app, when it loads or saves the config (`arm_config`)             | Every entry, not only the selected one   |
-| The bridge's `handle_start`, `handle_reload` and test-server handlers | The entry's configured address           |
-| The command line, on a request it is about to send (`cli.rs`)         | The entry's configured address           |
-| The DoH bootstrap, on every start including a held-cover retry        | The resolved IP, under the entry's token |
+| Where                                                          | What it arms                             |
+| -------------------------------------------------------------- | ---------------------------------------- |
+| The app, when it loads or saves the config (`arm_config`)      | Every entry, not only the selected one   |
+| The bridge's `start_cancellable` and test-server handler       | The entry's configured address           |
+| The command line, on a request it is about to send (`cli.rs`)  | The entry's configured address           |
+| The DoH bootstrap, on every start including a held-cover retry | The resolved IP, under the entry's token |
 
-The bridge arms the configured address in its IPC handlers because a start itself arms only the resolved IP. The
+The bridge arms the configured address before its first line that can hold it: the DoH bootstrap arms only the resolved IP. The
 support bundle is scrubbed with the app's registry.
 
 ## Prevention by type
@@ -115,7 +115,7 @@ does not pick per field. A `Serialize` type that transitively holds a `ServerAdd
 of its own is rendered through the serde tree, which shows the inner string, and the newtype's `Dump` is never reached.
 So **every such type needs its own `Dump` impl.** They are `ServerEntry`, `AppConfig`, `ProxyConfig`,
 `TestServerRequest`, `BridgeRequest`, `BridgeResponse`, `SystemSettings`, `SettingsChange`, `SettingsView`, `ServerView`, and the bridge's
-persisted `TargetFile`, `PersistedTarget`, `StartupPreferenceFile` and `SettingsFile`. The bridge's `Target` is not `Serialize`, so the rule does not require its `Dump` impl; it has
+persisted `TargetFile`, `PersistedTarget`, their first versions, and `SettingsFile`. The bridge's `Target` is not `Serialize`, so the rule does not require its `Dump` impl; it has
 one so that `dump!` reaches `ProxyConfig`'s rather than the `Debug` rung. The impls of `BridgeRequest`, `BridgeResponse` and `AppConfig` are exhaustive with no `_` arm: a new
 variant of the first two, or a new `AppConfig` field, must say whether it carries a secret.
 
@@ -137,7 +137,7 @@ fields.
 **A parse error.** `serde_json::Error`'s `Display` quotes the input back, either the offending value or an arbitrary
 string from an unknown variant or field, and nearly every JSON the workspace parses can hold a protected value: the
 config, an imported profile, the elevation payload (a whole `BridgeRequest` in transit), and the bridge's state files.
-Of those, `bridge-target.json`, `bridge-startup.json` and `bridge-settings.json` hold a password, `bridge-routes.json` holds the server IP, and
+Of those, `bridge-target.json` and `bridge-settings.json` can hold a password, `bridge-routes.json` holds the server IP, and
 `bridge-lockdown-pf.json` holds a captured pf ruleset that can contain the address. `ParseFailure` and
 `describe_parse_error` ({src}`crates/util/src/parse_error.rs`) are the one door: a category plus a line and column, never a
 fragment. They live in `util` because `tun-engine` parses two of those files and does not depend on `hole-common`;

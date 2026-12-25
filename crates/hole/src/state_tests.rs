@@ -1,7 +1,7 @@
 use super::*;
 use crate::bridge_client::ClientError;
 use crate::setup::BridgeInstallStatus;
-use hole_common::protocol::{BridgeResponse, StartError};
+use hole_common::protocol::{BridgeResponse, SessionSource, StartError};
 use hole_common::update_marker::{Marker, MarkerInfo};
 
 /// A report of the standing cover alone.
@@ -389,9 +389,7 @@ fn transport_err() -> ClientError {
 
 use axum::routing::{get, post};
 use axum::Json;
-use hole_common::protocol::{
-    EmptyResponse, Leftover, StatusResponse, ROUTE_RELOAD, ROUTE_START, ROUTE_STATUS, ROUTE_STOP,
-};
+use hole_common::protocol::{EmptyResponse, Leftover, StatusResponse, ROUTE_START, ROUTE_STATUS, ROUTE_STOP};
 use hyper::body::Incoming;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -560,8 +558,7 @@ async fn start_ack_commits_true() {
     let resp = link
         .send(BridgeRequest::Start {
             attempt_id: "x".into(),
-            on_startup: Some(hole_common::config::StartupBehavior::default()),
-            config: test_proxy_config(),
+            source: SessionSource::Explicit(Box::new(test_proxy_config())),
         })
         .await
         .unwrap();
@@ -1125,22 +1122,6 @@ async fn wedge_with_a_driver_record_whose_pid_names_no_process_surfaces_failure(
     assert_wedge_surfaces_failure("pid 0", dir.path()).await;
 }
 
-// reload_if_running Status leg also surfaces the wedge.
-#[skuld::test]
-async fn wedge_via_reload_surfaces_failure() {
-    let dir = tempfile::tempdir().unwrap();
-    marker_in(dir.path());
-    let link = link_with(
-        "/nonexistent/socket".into(),
-        dir.path(),
-        cosca::identity::Liveness::Dead,
-    );
-    link.cell().commit(true);
-    let _ = link.reload_if_running(test_proxy_config()).await;
-    let s = link.cell().snapshot();
-    assert!(!s.running() && s.error.as_deref() == Some(super::UPDATE_FAILED));
-}
-
 #[skuld::test]
 fn commit_update_failed_is_idempotent() {
     let cell = super::ProxyStateCell::new();
@@ -1327,8 +1308,7 @@ async fn concurrent_requests_commit_in_bridge_order() {
         async move {
             link.send(BridgeRequest::Start {
                 attempt_id: "x".into(),
-                on_startup: Some(hole_common::config::StartupBehavior::default()),
-                config: test_proxy_config(),
+                source: SessionSource::Explicit(Box::new(test_proxy_config())),
             })
             .await
         }
@@ -1358,114 +1338,6 @@ async fn concurrent_requests_commit_in_bridge_order() {
             blocked_until_connected: false
         }
     );
-}
-
-#[skuld::test]
-async fn reload_if_running_skips_when_stopped() {
-    let path = test_socket_path("reload-stopped");
-    let reloads = Arc::new(AtomicUsize::new(0));
-    let reloads2 = reloads.clone();
-    let router = axum::Router::new()
-        .route(ROUTE_STATUS, get(|| async { Json(status_response(false)) }))
-        .route(
-            ROUTE_RELOAD,
-            post(move || {
-                let reloads = reloads2.clone();
-                async move {
-                    reloads.fetch_add(1, Ordering::SeqCst);
-                    Json(EmptyResponse {})
-                }
-            }),
-        );
-    let _mock = serve_router(&path, router).await;
-
-    let link = test_link(path, noop_hook());
-    let reloaded = link.reload_if_running(test_proxy_config()).await.unwrap();
-    assert!(!reloaded);
-    // The resurrection guard: bridge-side `reload` on a stopped proxy
-    // STARTS it, so the Reload must never have been sent.
-    assert_eq!(reloads.load(Ordering::SeqCst), 0);
-}
-
-#[skuld::test]
-async fn reload_if_running_reloads_when_running() {
-    let path = test_socket_path("reload-running");
-    let reloads = Arc::new(AtomicUsize::new(0));
-    let reloads2 = reloads.clone();
-    let router = axum::Router::new()
-        .route(ROUTE_STATUS, get(|| async { Json(status_response(true)) }))
-        .route(
-            ROUTE_RELOAD,
-            post(move || {
-                let reloads = reloads2.clone();
-                async move {
-                    reloads.fetch_add(1, Ordering::SeqCst);
-                    Json(EmptyResponse {})
-                }
-            }),
-        );
-    let _mock = serve_router(&path, router).await;
-
-    let link = test_link(path, noop_hook());
-    let reloaded = link.reload_if_running(test_proxy_config()).await.unwrap();
-    assert!(reloaded);
-    assert_eq!(reloads.load(Ordering::SeqCst), 1);
-    // The Status leg committed the observation.
-    assert_eq!(
-        link.cell().snapshot(),
-        ProxySnapshot {
-            seq: 1,
-            bridge: BridgeState::Answered { running: true },
-            error: None,
-            lockdown_enabled: false,
-            cover: CoverReport::NONE,
-            blocked_until_connected: false
-        }
-    );
-}
-
-#[skuld::test]
-async fn a_status_reply_the_app_cannot_read_fails_the_reload_instead_of_skipping_it() {
-    // The tray still says Connected (an unusable reply commits nothing), so a silent skip would leave the tunnel on
-    // the old rules while the command reports success.
-    let cases = [
-        ("reload-status-404", axum::Router::new()),
-        (
-            "reload-status-garbled",
-            axum::Router::new().route(ROUTE_STATUS, get(|| async { Json(serde_json::json!({ "bogus": 1 })) })),
-        ),
-    ];
-    for (name, router) in cases {
-        let path = test_socket_path(name);
-        let reloads = Arc::new(AtomicUsize::new(0));
-        let reloads2 = reloads.clone();
-        let router = router.route(
-            ROUTE_RELOAD,
-            post(move || {
-                let reloads = reloads2.clone();
-                async move {
-                    reloads.fetch_add(1, Ordering::SeqCst);
-                    Json(EmptyResponse {})
-                }
-            }),
-        );
-        let _mock = serve_router(&path, router).await;
-        let link = test_link(path, noop_hook());
-        link.cell().commit(true);
-
-        let reloaded = link.reload_if_running(test_proxy_config()).await;
-
-        assert!(reloaded.is_err(), "{name}: {reloaded:?}");
-        assert_eq!(reloads.load(Ordering::SeqCst), 0, "{name}: a reload was sent");
-        assert!(link.cell().snapshot().running(), "{name}: the tray view changed");
-    }
-}
-
-#[skuld::test]
-async fn a_reload_with_no_bridge_listening_is_skipped() {
-    // Nothing listens, so no proxy runs: the reload is a no-op, as the filter editor relies on.
-    let link = test_link(test_socket_path("reload-no-bridge"), noop_hook());
-    assert!(!link.reload_if_running(test_proxy_config()).await.unwrap());
 }
 
 // resolve_bridge_socket ===============================================================================================
@@ -1636,6 +1508,9 @@ enum Outcome {
     StartCancelled,
     StartNetworkBlocked,
     StartExiting,
+    StartNoServerSelected,
+    StartSettingsUnreadable,
+    StartTargetNotRecorded,
     StartFailed,
     StartAlreadyRunning,
     Metrics,
@@ -1660,7 +1535,7 @@ enum Outcome {
     ChangeRejected,
 }
 
-const EVERY_OUTCOME: [Outcome; 31] = {
+const EVERY_OUTCOME: [Outcome; 34] = {
     use Outcome::*;
     [
         Ack,
@@ -1672,6 +1547,9 @@ const EVERY_OUTCOME: [Outcome; 31] = {
         StartCancelled,
         StartNetworkBlocked,
         StartExiting,
+        StartNoServerSelected,
+        StartSettingsUnreadable,
+        StartTargetNotRecorded,
         StartFailed,
         StartAlreadyRunning,
         Metrics,
@@ -1710,6 +1588,9 @@ impl Outcome {
             Ok(BridgeResponse::StartFailed(StartError::Cancelled)) => Self::StartCancelled,
             Ok(BridgeResponse::StartFailed(StartError::NetworkBlocked)) => Self::StartNetworkBlocked,
             Ok(BridgeResponse::StartFailed(StartError::Exiting)) => Self::StartExiting,
+            Ok(BridgeResponse::StartFailed(StartError::NoServerSelected)) => Self::StartNoServerSelected,
+            Ok(BridgeResponse::StartFailed(StartError::SettingsUnreadable)) => Self::StartSettingsUnreadable,
+            Ok(BridgeResponse::StartFailed(StartError::TargetNotRecorded)) => Self::StartTargetNotRecorded,
             Ok(BridgeResponse::StartFailed(StartError::Failed { .. })) => Self::StartFailed,
             Ok(BridgeResponse::StartFailed(StartError::AlreadyRunning)) => Self::StartAlreadyRunning,
             Ok(BridgeResponse::Metrics { .. }) => Self::Metrics,
@@ -1750,6 +1631,9 @@ impl Outcome {
             Self::StartCancelled => Ok(BridgeResponse::StartFailed(StartError::Cancelled)),
             Self::StartNetworkBlocked => Ok(BridgeResponse::StartFailed(StartError::NetworkBlocked)),
             Self::StartExiting => Ok(BridgeResponse::StartFailed(StartError::Exiting)),
+            Self::StartNoServerSelected => Ok(BridgeResponse::StartFailed(StartError::NoServerSelected)),
+            Self::StartSettingsUnreadable => Ok(BridgeResponse::StartFailed(StartError::SettingsUnreadable)),
+            Self::StartTargetNotRecorded => Ok(BridgeResponse::StartFailed(StartError::TargetNotRecorded)),
             Self::StartFailed => Ok(BridgeResponse::StartFailed(StartError::Failed { message: message() })),
             Self::StartAlreadyRunning => Ok(BridgeResponse::StartFailed(StartError::AlreadyRunning)),
             Self::Metrics => Ok(BridgeResponse::Metrics {
@@ -1866,6 +1750,9 @@ fn seen_after(outcome: Outcome) -> ([Seen; 4], [Seen; 4]) {
         Outcome::StartCancelled => same([X, F, X, N]),
         Outcome::StartNetworkBlocked => same([X, F, X, N]),
         Outcome::StartExiting => same([X, F, X, N]),
+        Outcome::StartNoServerSelected => same([X, F, X, N]),
+        Outcome::StartSettingsUnreadable => same([X, F, X, N]),
+        Outcome::StartTargetNotRecorded => same([X, T, X, N]),
         Outcome::StartFailed => same([X, F, X, N]),
         Outcome::StartAlreadyRunning => same([X, T, X, N]),
         Outcome::Metrics => same([X, X, X, N]),
@@ -2022,71 +1909,6 @@ async fn every_exchange_outcome_commits_only_what_the_bridge_said() {
         }
     }
     assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
-}
-
-/// What the reload gate does with a Status exchange of each outcome.
-fn reload_gate_for(outcome: Outcome) -> &'static str {
-    match outcome {
-        Outcome::StatusRunning => "send",
-        Outcome::StatusStopped => "not running",
-        // No listener: no bridge, so no proxy.
-        Outcome::Connection => "not running",
-        Outcome::Ack => "fail",
-        Outcome::BridgeError => "fail",
-        Outcome::StopIncomplete => "fail",
-        Outcome::StopFailed => "fail",
-        Outcome::StartCancelled => "fail",
-        Outcome::StartNetworkBlocked => "fail",
-        Outcome::StartExiting => "fail",
-        Outcome::StartFailed => "fail",
-        Outcome::StartAlreadyRunning => "fail",
-        Outcome::Metrics => "fail",
-        Outcome::Diagnostics => "fail",
-        Outcome::TestServerResult => "fail",
-        Outcome::Settings => "fail",
-        Outcome::PermissionDenied => "fail",
-        Outcome::Closed => "fail",
-        Outcome::Transport => "fail",
-        Outcome::NotEncoded => "fail",
-        Outcome::NotBuilt => "fail",
-        Outcome::UnexpectedStatus => "fail",
-        Outcome::Undecodable => "fail",
-        Outcome::OverLimit => "fail",
-        Outcome::VersionMismatch => "fail",
-        Outcome::ConsentRequired => "fail",
-        Outcome::CutoverInProgress => "fail",
-        Outcome::PayloadVerificationFailed => "fail",
-        Outcome::InvalidUpdateDestination => "fail",
-        Outcome::ConcurrentStart => "fail",
-        Outcome::ChangeRejected => "fail",
-    }
-}
-
-#[skuld::test]
-async fn only_a_definite_not_running_skips_a_reload() {
-    let mut wrong = Vec::new();
-    for outcome in EVERY_OUTCOME {
-        let actual = match super::reload_gate(&outcome.make().await) {
-            super::ReloadGate::Send => "send",
-            super::ReloadGate::NotRunning => "not running",
-            super::ReloadGate::Fail(_) => "fail",
-        };
-        if actual != reload_gate_for(outcome) {
-            wrong.push(format!(
-                "{outcome:?}: expected {}, got {actual}",
-                reload_gate_for(outcome)
-            ));
-        }
-    }
-    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
-}
-
-#[skuld::test]
-async fn a_failed_reload_gate_carries_the_bridges_own_message() {
-    assert_eq!(
-        super::reload_gate(&Ok(err_resp("teardown failed"))),
-        super::ReloadGate::Fail("teardown failed".into())
-    );
 }
 
 #[skuld::test]
@@ -2290,8 +2112,7 @@ async fn a_start_or_stop_written_to_a_pooled_connection_the_bridge_closed_is_not
         .route(ROUTE_STOP, post(|| async { Json(EmptyResponse {}) }));
     let start = BridgeRequest::Start {
         attempt_id: "x".into(),
-        on_startup: Some(hole_common::config::StartupBehavior::default()),
-        config: test_proxy_config(),
+        source: SessionSource::Explicit(Box::new(test_proxy_config())),
     };
     let mut sent_again = Vec::new();
     for (name, request) in [("redial-start", start), ("redial-stop", BridgeRequest::Stop)] {

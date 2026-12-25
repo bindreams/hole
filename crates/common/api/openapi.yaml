@@ -75,27 +75,12 @@ paths:
             cancel a later, unrelated attempt. Absent/empty disables pre-arm
             scoping for that request (fail-safe: a start never consumes a pre-arm,
             a cancel never arms); the GUI/CLI always send a non-empty value.
-        - in: header
-          name: X-Hole-On-Startup
-          required: false
-          schema:
-            type: string
-            enum: [do_not_connect, restore_last_state, always_connect]
-          description: >-
-            The GUI's current startup preference, persisted alongside the target
-            (`bridge-startup.json`) so the bridge can apply it at its own next
-            boot with no GUI running (#979). Absent (e.g. the CLI, which
-            has no preference to push) leaves whatever preference is already
-            persisted untouched — it is never read as a push of
-            `restore_last_state`. This is a preference the GUI pushes, not a
-            decision it makes: whether THIS start is itself auto-connect-covered
-            is for the bridge alone to decide.
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/ProxyConfig"
+              $ref: "#/components/schemas/SessionSource"
       responses:
         "200":
           description: Proxy started
@@ -382,30 +367,6 @@ paths:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
 
-  /v1/reload:
-    post:
-      summary: Reload the proxy with new configuration
-      operationId: reloadProxy
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              $ref: "#/components/schemas/ProxyConfig"
-      responses:
-        "200":
-          description: Proxy reloaded
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/EmptyResponse"
-        "500":
-          description: Failed to reload proxy, or refused because Hole is exiting
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/ErrorResponse"
-
   /v1/metrics:
     get:
       summary: Get connection metrics
@@ -535,7 +496,9 @@ components:
       description: |
         Not code-generated; see protocol.rs::StartError. Tagged union with a `kind`
         discriminator: cancelled, already_running, network_blocked, exiting,
-        failed {message}.
+        no_server_selected, settings_unreadable, target_not_recorded,
+        failed {message}. After target_not_recorded the connection is up: only the
+        record that it is wanted could not be saved.
         Concurrent-start is surfaced client-side as ClientError::ConcurrentStart (a
         generic ErrorResponse on the 409).
       required:
@@ -776,6 +739,23 @@ components:
             ignores this field.
 
     # Documentation-only schemas (not code-generated; hand-written in Rust)
+    SessionSource:
+      description: |
+        Hand-written in protocol.rs — included here for spec completeness.
+
+        Where the session's config comes from: the string `settings` for the
+        system-wide settings, as they are at each connect, or
+        `{"explicit": ProxyConfig}` for that config, whatever the settings are.
+      oneOf:
+        - type: string
+          enum: [settings]
+        - type: object
+          required:
+            - explicit
+          properties:
+            explicit:
+              $ref: "#/components/schemas/ProxyConfig"
+
     ProxyConfig:
       type: object
       description: |

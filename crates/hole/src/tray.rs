@@ -2,11 +2,10 @@
 
 use crate::bridge_client::ClientError;
 use crate::bridge_state::BridgeState;
-use crate::commands::build_proxy_config;
 use crate::setup::{InstallGate, CHANGE_IN_PROGRESS_ERROR};
 use crate::state::{AppState, BridgeLink, CoverReport, HostBlock};
 use hole::tray_icons;
-use hole_common::protocol::{BridgeRequest, BridgeResponse, CoverPresence, Leftover, StopError};
+use hole_common::protocol::{BridgeRequest, BridgeResponse, CoverPresence, Leftover, SessionSource, StopError};
 use hole_common::version::ReleaseVersion;
 use serde::Serialize;
 use tauri::menu::{CheckMenuItem, MenuEvent, MenuItem, PredefinedMenuItem};
@@ -96,8 +95,8 @@ pub(crate) fn bridge_error_toast(message: &str) -> String {
 pub(crate) const CONCURRENT_START_MESSAGE: &str = "Another start is already in progress.";
 
 /// Final toast for a typed start failure, shared by the live-Connect and elevated
-/// paths so they read identically. `NetworkBlocked` and `Exiting` are host-free and
-/// self-contained (shown raw); every other genuine failure is wrapped by [`bridge_error_toast`].
+/// paths so they read identically. `Failed` carries the bridge's own text and is wrapped by
+/// [`bridge_error_toast`]; every other genuine failure has its own sentence.
 /// Cancelled/AlreadyRunning are routed to outcomes by callers and don't reach here;
 /// if one does, log it and render a safe generic string rather than panic.
 pub(crate) fn start_error_toast(kind: &hole_common::protocol::StartError) -> String {
@@ -105,6 +104,15 @@ pub(crate) fn start_error_toast(kind: &hole_common::protocol::StartError) -> Str
     match kind {
         StartError::NetworkBlocked => hole_common::protocol::NETWORK_BLOCKED_MESSAGE.to_string(),
         StartError::Exiting => hole_common::protocol::EXITING_MESSAGE.to_string(),
+        StartError::NoServerSelected => "Import a server first, or select one in the list.".to_string(),
+        StartError::SettingsUnreadable => {
+            "Hole's settings file could not be read. Change any setting to start a new one; \
+                                           the old file is kept."
+                .to_string()
+        }
+        StartError::TargetNotRecorded => {
+            "Connected, but Hole could not record it; it will not reconnect by itself.".to_string()
+        }
         StartError::Failed { message } => bridge_error_toast(message),
         StartError::Cancelled | StartError::AlreadyRunning => {
             warn!(?kind, "start_error_toast reached with a non-failure variant");
@@ -204,6 +212,9 @@ pub(crate) fn outcome_for_start_response(
             StartError::AlreadyRunning => StartDecision::Outcome(ToggleOutcome::Running),
             StartError::NetworkBlocked | StartError::Failed { .. } => StartDecision::Fail(start_error_toast(e)),
             StartError::Exiting => StartDecision::Fail(start_error_toast(e)),
+            StartError::NoServerSelected => StartDecision::Fail(start_error_toast(e)),
+            StartError::SettingsUnreadable => StartDecision::Fail(start_error_toast(e)),
+            StartError::TargetNotRecorded => StartDecision::Fail(start_error_toast(e)),
         },
         // An unexpected variant on the Start path is a same-build contract breach —
         // warn and fail gracefully (no panic), never silently treat it as success.
@@ -924,35 +935,14 @@ async fn set_proxy_enabled_inner(
         }
     }
 
-    // Resolve the start payload BEFORE claiming the transition slot — a
-    // request that cannot proceed must not flash "Connecting..." in the
-    // tray.
-    let proxy_config = if enable {
-        let config = state.config.lock().unwrap();
-        match build_proxy_config(&config) {
-            Some(pc) => Some(pc),
-            None => {
-                return Err("No server is selected. Open the Dashboard and select a server before connecting.".into())
-            }
-        }
-    } else {
-        None
-    };
-
     let Some(_transition) = TransitionGuard::begin(app, enable) else {
         return Err("Another connect or disconnect is already in progress.".into());
     };
 
     let result: Result<ToggleOutcome, String> = if enable {
-        // Push the current Settings preference alongside the connect: the
-        // bridge persists it and applies it at its own next boot, with no GUI
-        // running. This is a preference push, not a decision; the GUI does not
-        // decide whether a start is auto-connect-covered.
-        let on_startup = state.config.lock().unwrap().on_startup;
         let request = BridgeRequest::Start {
-            config: proxy_config.expect("built above for the enable path"),
+            source: SessionSource::Settings,
             attempt_id,
-            on_startup: Some(on_startup),
         };
         let response = state.bridge_send(request.clone()).await;
         match outcome_for_start_response(&response) {

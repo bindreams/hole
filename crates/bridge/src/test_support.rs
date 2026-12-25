@@ -47,6 +47,22 @@ pub(crate) mod split_routes;
 pub(crate) mod target_records;
 pub(crate) mod udp_echo;
 
+/// The source of a session that keeps `config`.
+pub(crate) fn explicit(config: &hole_common::protocol::ProxyConfig) -> hole_common::protocol::SessionSource {
+    hole_common::protocol::SessionSource::Explicit(Box::new(config.clone()))
+}
+
+/// Makes `changes` to the settings in `state_dir`, as a bridge that ran there earlier did.
+pub(crate) fn save_settings(
+    state_dir: &std::path::Path,
+    changes: impl IntoIterator<Item = hole_common::settings::SettingsChange>,
+) {
+    let store = crate::settings::SettingsStore::new(state_dir, None);
+    for change in changes {
+        store.apply_change(change).unwrap();
+    }
+}
+
 /// An ordered log several mocks append to, so a test reads the order their resources were released in.
 pub(crate) type EventLog = std::sync::Arc<std::sync::Mutex<Vec<&'static str>>>;
 

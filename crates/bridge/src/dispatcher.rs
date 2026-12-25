@@ -21,7 +21,7 @@ use tun_engine::{Assigned, Device, Engine, MutDeviceConfig, TunIdentity};
 
 use crate::drop_sink::LoggingDropSink;
 use crate::endpoint::{InterfaceEndpoint, LocalDnsEndpoint, Socks5Endpoint};
-use crate::filter::rules::RuleSet;
+use crate::filter::rules::LiveRules;
 use crate::hole_router::HoleRouter;
 #[cfg(target_os = "windows")]
 use crate::proxy::config::WINDOWS_TUN_ALIAS;
@@ -69,10 +69,9 @@ pub(crate) async fn drain(handle: &mut JoinHandle<()>) -> DriverExit {
     }
 }
 
-/// The main dispatcher — owns the TUN device (via the engine driver)
-/// and coordinates per-connection filter decisions (via `HoleRouter`).
+/// The main dispatcher — owns the TUN device and the
+/// `HoleRouter` that decides each connection (via the engine driver).
 pub struct Dispatcher {
-    router: Arc<HoleRouter>,
     cancel: CancellationToken,
     /// Cleared only once a [`DriverExit`] exists for it — a `shutdown()`
     /// future dropped mid-drain leaves this `Some` so `Drop` can still
@@ -106,7 +105,7 @@ impl Dispatcher {
     ///   falling back to the clear-text bypass (privacy invariant).
     /// - `half_close`: what an app's half close does on the way to the server.
     ///   `Socks5Endpoint` holds back one that would lose the answer.
-    /// - `rules`: compiled filter rules.
+    /// - `rules`: the session's filter rules.
     /// - `local_dns_endpoint`: optional in-tunnel DNS interceptor. When
     ///   `Some`, the router diverts UDP/53 flows to it. Callers pass
     ///   `Some` whenever DNS is enabled (and not SocksOnly mode).
@@ -123,7 +122,7 @@ impl Dispatcher {
         plugin_name: Option<String>,
         plugin_supports_udp: bool,
         half_close: hole_common::plugin::HalfClose,
-        rules: RuleSet,
+        rules: LiveRules,
         local_dns_endpoint: Option<LocalDnsEndpoint>,
         cancel: &CancellationToken,
     ) -> Result<Option<Self>, DispatcherStartError> {
@@ -224,7 +223,7 @@ impl Dispatcher {
         // Its socket readers stop with the dispatcher.
         let pinger = BypassPinger::new(bypass, subsystem_cancel.child_token());
         let drops = LoggingDropSink::new();
-        let router = Arc::new(HoleRouter::with_local_dns(
+        let router: Arc<dyn tun_engine::Router> = Arc::new(HoleRouter::with_local_dns(
             proxy,
             InterfaceEndpoint::new(bypass),
             pinger,
@@ -237,8 +236,7 @@ impl Dispatcher {
         // Build the engine. DNS queries traverse the tunnel like any other
         // traffic (no DnsInterceptor), and names are recovered from TLS/HTTP
         // peek at connect time.
-        let router_for_engine: Arc<dyn tun_engine::Router> = router.clone();
-        let engine = Engine::build(device, router_for_engine, |c| {
+        let engine = Engine::build(device, router, |c| {
             c.icmp_gateway_v4 = Some(TUN_GATEWAY);
             c.icmp_gateway_v6 = Some(TUN_GATEWAY6);
         })
@@ -253,7 +251,6 @@ impl Dispatcher {
         debug!("Dispatcher started (local_port={local_port}, bypass={bypass:?})");
 
         Ok(Some(Self {
-            router,
             cancel: subsystem_cancel,
             driver_handle: Some(driver_handle),
             driver_abort,
@@ -272,16 +269,6 @@ impl Dispatcher {
     /// missing planned route, an IPv6 split included (open, bindreams/hole#1299).
     pub fn ipv6_assigned(&self) -> Option<Assigned> {
         self.ipv6_assigned
-    }
-
-    /// Get the list of invalid (dropped) filter rules from the current ruleset.
-    pub fn invalid_filters(&self) -> Vec<hole_common::protocol::InvalidFilter> {
-        self.router.invalid_filters()
-    }
-
-    /// Hot-swap the filter rules without restarting the dispatcher.
-    pub fn swap_rules(&self, new_rules: RuleSet) {
-        self.router.swap_rules(new_rules);
     }
 
     /// The identity of the TUN device this dispatcher opened — the LUID and

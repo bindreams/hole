@@ -16,8 +16,8 @@
 use std::path::Path;
 use std::time::Instant;
 
-use hole_common::config::{DnsConfig, FilterAction, FilterRule, MatchType, StartupBehavior};
-use hole_common::protocol::{BridgeRequest, BridgeResponse, ProxyConfig, TunnelMode};
+use hole_common::config::{DnsConfig, FilterAction, FilterRule, MatchType};
+use hole_common::protocol::{BridgeRequest, BridgeResponse, ProxyConfig, SessionSource, TunnelMode};
 use hole_test_observability::egress::{read_with_network_up, rerun_uncovered};
 use tun_engine::test_utils::{
     hide_scoped_defaults, http_exchange, quic_exchange, HTTP_TARGET, NETWORK_CONTROL, QUIC_TARGET,
@@ -159,9 +159,8 @@ async fn run_bypass_rule_e2e(dist: &Path, ss: &SsServerHandle) {
 
     let outcome = rerun_uncovered("bypass rule e2e", NETWORK_CONTROL, &held, async || {
         let start = BridgeRequest::Start {
-            config: config.clone(),
+            source: SessionSource::Explicit(Box::new(config.clone())),
             attempt_id: "bypass-rule-e2e".into(),
-            on_startup: Some(StartupBehavior::default()),
         };
         let start = timed(&mut harness, "Start", start).await;
         if !matches!(start, BridgeResponse::Ack) {

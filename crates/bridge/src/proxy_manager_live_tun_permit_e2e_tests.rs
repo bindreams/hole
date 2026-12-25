@@ -65,7 +65,7 @@ use crate::test_support::port_alloc::allocate_ephemeral_port;
 use crate::test_support::rt;
 use crate::test_support::skuld_fixtures::*;
 use hole_common::config::{DnsConfig, FilterAction, FilterRule, MatchType, ServerEntry};
-use hole_common::protocol::{BridgeRequest, BridgeResponse, ProxyConfig, TunnelMode};
+use hole_common::protocol::{BridgeRequest, BridgeResponse, ProxyConfig, SessionSource, TunnelMode};
 use hole_test_observability::egress::Failure;
 use tun_engine::test_utils::{classify, describe_output, EscapeGuard, OwnedRoute, ProbeFate, RecordSpec};
 use tun_engine::GatewayInfo;
@@ -398,9 +398,8 @@ async fn run_live_tun_permit_session(dist: &Path, ss: &SsServerHandle) {
     hole_test_observability::egress::rerun_uncovered("live-tun-permit phase A", &control, &held, async || {
         let resp = harness
             .send(BridgeRequest::Start {
-                config: config.clone(),
+                source: SessionSource::Explicit(Box::new(config.clone())),
                 attempt_id: "live-tun-permit-e2e-a".into(),
-                on_startup: Some(hole_common::config::StartupBehavior::default()),
             })
             .await
             .expect("HARNESS: send Start (phase A)");
@@ -474,9 +473,8 @@ async fn run_live_tun_permit_session(dist: &Path, ss: &SsServerHandle) {
 
                 let start_b = harness
                     .send(BridgeRequest::Start {
-                        config: config.clone(),
+                        source: SessionSource::Explicit(Box::new(config.clone())),
                         attempt_id: "live-tun-permit-e2e-b".into(),
-                        on_startup: Some(hole_common::config::StartupBehavior::default()),
                     })
                     .await;
                 let start_b_acked = matches!(start_b, Ok(BridgeResponse::Ack));

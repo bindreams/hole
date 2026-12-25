@@ -241,7 +241,7 @@ next cutover, `bridge install` or the GUI's Repair resets it.
   since a later start reconciles toward it, and pf does not survive a reboot.
 - **A stop that never returns is not covered.** The Windows stop wait has no bound, and neither does `ProxyManager`'s
   teardown, so against a hung stop the release never runs.
-- **A release that succeeds while the trailing bookkeeping fails** leaves a stale auto-connect candidate or a stale legacy
+- **A release that succeeds while the trailing bookkeeping fails** leaves a stale
   `bridge-lockdown.json` label. The target is already `Off`, so reconciliation still converges.
 - **A persistent filter from a later Hole build under an unknown key** survives unlock and uninstall
   ([#1242](https://github.com/bindreams/hole/issues/1242)).

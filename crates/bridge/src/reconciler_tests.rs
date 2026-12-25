@@ -1,12 +1,14 @@
 use super::*;
 use hole_common::config::ServerEntry;
-use hole_common::protocol::TunnelMode;
+use hole_common::config::{FilterAction, FilterRule, MatchType, StartupBehavior};
+use hole_common::protocol::{ProxyConfig, SessionSource, TunnelMode};
+use hole_common::settings::{RuleId, SettingsChange};
 use std::sync::atomic::Ordering;
 
-use crate::proxy_manager::proxy_manager_tests::{MockProxy, MockRouting};
+use crate::proxy_manager::proxy_manager_tests::{session_decides, MockProxy, MockRouting};
 use crate::proxy_manager::ProxyState;
 use crate::test_support::rt;
-use crate::test_support::target_records;
+use crate::test_support::{save_settings, target_records};
 use tun_engine::routing::failclosed::{lockdown_state, CoverLock};
 use tun_engine::routing::{CoverRecovery, Recovery};
 
@@ -39,7 +41,7 @@ fn test_config() -> ProxyConfig {
 
 fn connected() -> Target {
     Target::Connected {
-        config: Box::new(test_config()),
+        source: SessionSource::Explicit(Box::new(test_config())),
     }
 }
 
@@ -263,7 +265,7 @@ fn connectable_config() -> ProxyConfig {
 
 fn connectable() -> Target {
     Target::Connected {
-        config: Box::new(connectable_config()),
+        source: SessionSource::Explicit(Box::new(connectable_config())),
     }
 }
 
@@ -402,21 +404,16 @@ fn startup_recovery_runs_before_reconciliation() {
 }
 
 #[skuld::test]
-fn reconcile_once_honours_a_do_not_connect_startup_preference() {
+fn reconcile_once_honours_do_not_connect() {
     rt().block_on(async {
         let dir = tempfile::tempdir().unwrap();
         // The user was connected when the machine went down...
         target_records::save(dir.path(), &connectable(), None).unwrap();
-        // ...but had pushed "do not connect on startup" before that.
-        target_records::save_startup_preference(
+        // ...but had set "do not connect on startup" before that.
+        save_settings(
             dir.path(),
-            &target::StartupPreference {
-                on_startup: hole_common::config::StartupBehavior::DoNotConnect,
-                candidate: None,
-            },
-            None,
-        )
-        .unwrap();
+            [SettingsChange::SetOnStartup(StartupBehavior::DoNotConnect)],
+        );
 
         let routing = MockRouting::new(dir.path().to_path_buf());
         let pm = ProxyManager::new(MockProxy::new(), routing);
@@ -437,40 +434,110 @@ fn reconcile_once_honours_a_do_not_connect_startup_preference() {
     });
 }
 
+/// Lists `servers` in the settings of `state_dir`, and selects the last one.
+fn save_servers<const N: usize>(state_dir: &std::path::Path, servers: [ServerEntry; N]) {
+    let selected = servers[N - 1].id.clone();
+    save_settings(
+        state_dir,
+        [
+            SettingsChange::AddServers(servers.into()),
+            SettingsChange::SelectServer { id: selected },
+            SettingsChange::SetDnsEnabled(false),
+        ],
+    );
+}
+
 #[skuld::test]
-fn reconcile_once_honours_an_always_connect_startup_preference_with_a_candidate() {
+fn reconcile_once_honours_always_connect_over_an_off_target() {
     rt().block_on(async {
         let dir = tempfile::tempdir().unwrap();
-        // Nothing persisted (a fresh install, or a prior explicit stop)...
         target_records::save(dir.path(), &Target::Off, None).unwrap();
-        // ...but the GUI pushed AlwaysConnect with the last-connected config
-        // as the candidate to substitute.
-        target_records::save_startup_preference(
+        save_servers(dir.path(), [connectable_config().server]);
+        save_settings(
             dir.path(),
-            &target::StartupPreference {
-                on_startup: hole_common::config::StartupBehavior::AlwaysConnect,
-                candidate: Some(Box::new(connectable_config())),
-            },
-            None,
-        )
-        .unwrap();
-
-        let routing = MockRouting::new(dir.path().to_path_buf());
-        let pm = ProxyManager::new(MockProxy::new(), routing);
+            [SettingsChange::SetOnStartup(StartupBehavior::AlwaysConnect)],
+        );
+        let pm = ProxyManager::new(MockProxy::new(), MockRouting::new(dir.path().to_path_buf()));
         let proxy = Arc::new(Mutex::new(pm));
 
         reconcile_once(&proxy, &never_cancelled()).await;
 
-        assert_eq!(
-            proxy.lock().await.state(),
-            ProxyState::Running,
-            "AlwaysConnect with a pushed candidate must start the tunnel even over a persisted Off target"
-        );
+        assert_eq!(proxy.lock().await.state(), ProxyState::Running);
         assert_eq!(
             target::load(dir.path()),
-            connectable(),
+            Target::Connected {
+                source: SessionSource::Settings
+            },
             "the resolved target must be durably persisted, so a later read sees what actually reconciled"
         );
+    });
+}
+
+/// The settings cannot say whether to connect, so the target alone does.
+#[skuld::test]
+fn reconcile_once_restores_the_last_state_when_the_settings_cannot_be_read() {
+    rt().block_on(async {
+        for (target, expected) in [(Target::Off, ProxyState::Stopped), (connectable(), ProxyState::Running)] {
+            let dir = tempfile::tempdir().unwrap();
+            target_records::save(dir.path(), &target, None).unwrap();
+            std::fs::write(dir.path().join(crate::settings::STATE_FILE_NAME), "not json").unwrap();
+            let pm = ProxyManager::new(MockProxy::new(), MockRouting::new(dir.path().to_path_buf()));
+            let proxy = Arc::new(Mutex::new(pm));
+
+            reconcile_once(&proxy, &never_cancelled()).await;
+
+            assert_eq!(proxy.lock().await.state(), expected, "{target:?}");
+            assert_eq!(target::load(dir.path()), target);
+        }
+    });
+}
+
+/// The bridge was connected from the settings, and they were changed before it ran again.
+#[skuld::test]
+fn a_restarted_bridge_connects_with_the_file() {
+    rt().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let old = connectable_config().server;
+        save_servers(dir.path(), [old.clone()]);
+        let connected = Target::Connected {
+            source: SessionSource::Settings,
+        };
+        target_records::save(dir.path(), &connected, None).unwrap();
+        let new = ServerEntry {
+            id: "new-id".into(),
+            server: "127.0.0.2".into(),
+            server_port: 8399,
+            ..old
+        };
+        save_servers(dir.path(), [new]);
+        let rule = FilterRule {
+            address: "example.com".into(),
+            matching: MatchType::Exactly,
+            action: FilterAction::Block,
+        };
+        save_settings(
+            dir.path(),
+            [SettingsChange::AddRule {
+                id: RuleId("r1".into()),
+                rule,
+            }],
+        );
+        let mock = MockProxy::new();
+        let started = mock.state_handle();
+        let pm = ProxyManager::new(mock, MockRouting::new(dir.path().to_path_buf()));
+        let proxy = Arc::new(Mutex::new(pm));
+
+        reconcile_once(&proxy, &never_cancelled()).await;
+
+        let pm = proxy.lock().await;
+        assert_eq!(pm.state(), ProxyState::Running, "{:?}", pm.last_error());
+        let config = started.last_config.lock().unwrap();
+        assert_eq!(
+            config.as_ref().unwrap().server[0].config.addr().to_string(),
+            "127.0.0.2:8399"
+        );
+        assert_eq!(session_decides(&pm, "example.com"), FilterAction::Block);
+        assert_eq!(target::load(dir.path()), connected);
     });
 }
 
@@ -981,36 +1048,6 @@ fn cover_presence_is_never_compared_against_a_variant() {
          Unreachable, which resolves an uncertain probe toward \"nothing is blocking\" — the one \
          direction an escape-offering site must never take.",
         offenders.join("\n  ")
-    );
-}
-
-/// The boot reconcile reads the startup preference and applies it in one section under the cover lock: an Unblock
-/// that landed between a read and the apply would have its `Off` overwritten from the candidate it cleared (the
-/// boot would reconnect to the server the user just escaped). Asserted by source, not by interleaving: neither
-/// step has a point a test can park at.
-#[skuld::test]
-fn reconcile_once_reads_the_startup_preference_under_the_cover_lock() {
-    let src = include_str!("reconciler.rs");
-    let sites = regex::Regex::new(r"\block_covers\(|\bload_startup_preference\(|\btarget::apply\(").unwrap();
-    let in_function: Vec<String> = call_sites_by_function(src, &sites)
-        .into_iter()
-        .filter(|(name, line)| name == "reconcile_once" && !line.starts_with("//"))
-        .map(|(_, line)| line)
-        .collect();
-    let position = |needle: &str| {
-        in_function
-            .iter()
-            .position(|line| line.contains(needle))
-            .unwrap_or_else(|| panic!("no site contains `{needle}`: {in_function:?}"))
-    };
-
-    assert!(
-        position("lock_covers(") < position("load_startup_preference("),
-        "the preference is read after the cover lock is taken: {in_function:?}"
-    );
-    assert!(
-        position("load_startup_preference(") < position("target::apply("),
-        "and applied after it is read, in the same section: {in_function:?}"
     );
 }
 

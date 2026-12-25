@@ -26,7 +26,7 @@ pub enum CoverPlan {
     /// host, it is uncovered from the release until the standing cover engages after the plugin chain and
     /// `routing.install`; a start that fails first never engages it (open: bindreams/hole#1206).
     HandToLockdown,
-    /// A manual connect or reload: release the held transient cover; the host is fail-open by design.
+    /// A manual connect: release the held transient cover; the host is fail-open by design.
     FailOpen,
 }
 

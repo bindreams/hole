@@ -1423,6 +1423,12 @@ pub(crate) fn start_error_cli(e: &hole_common::protocol::StartError) -> (i32, Op
         StartError::Cancelled | StartError::AlreadyRunning => (0, None),
         StartError::NetworkBlocked => (1, Some(hole_common::protocol::NETWORK_BLOCKED_MESSAGE.to_string())),
         StartError::Exiting => (1, Some(hole_common::protocol::EXITING_MESSAGE.to_string())),
+        StartError::NoServerSelected => (1, Some("no server is selected in Hole's settings".to_string())),
+        StartError::SettingsUnreadable => (1, Some("Hole's settings file could not be read".to_string())),
+        StartError::TargetNotRecorded => (
+            1,
+            Some("connected, but Hole could not record it; it will not reconnect by itself".to_string()),
+        ),
         StartError::Failed { message } => (1, Some(format!("bridge rejected start: {message}"))),
     }
 }
@@ -1564,10 +1570,12 @@ fn send_bridge_request_at(
 /// groups the same variants as secret-free for the same reason).
 pub(crate) fn arm_request_redaction(request: &hole_common::protocol::BridgeRequest) {
     use hole_common::logging::redact_arm::{arm_server, arm_settings_change};
-    use hole_common::protocol::BridgeRequest;
+    use hole_common::protocol::{BridgeRequest, SessionSource};
     match request {
-        BridgeRequest::Start { config, .. } => arm_server(&config.server),
-        BridgeRequest::Reload { config, .. } => arm_server(&config.server),
+        BridgeRequest::Start { source, .. } => match source {
+            SessionSource::Settings => {}
+            SessionSource::Explicit(config) => arm_server(&config.server),
+        },
         BridgeRequest::TestServer { entry, .. } => arm_server(entry),
         BridgeRequest::ChangeSettings(change) => arm_settings_change(change),
         BridgeRequest::Stop
@@ -1634,7 +1642,7 @@ fn read_server_entry_file(path: &std::path::Path) -> Result<hole_common::config:
 }
 
 fn handle_proxy(action: ProxyAction) -> i32 {
-    use hole_common::protocol::{BridgeRequest, BridgeResponse, ProxyConfig};
+    use hole_common::protocol::{BridgeRequest, BridgeResponse, ProxyConfig, SessionSource};
 
     match action {
         ProxyAction::Start {
@@ -1653,7 +1661,7 @@ fn handle_proxy(action: ProxyAction) -> i32 {
                 }
             };
             let request = BridgeRequest::Start {
-                config: ProxyConfig {
+                source: SessionSource::Explicit(Box::new(ProxyConfig {
                     server: entry,
                     local_port,
                     tunnel_mode: tunnel_mode.into(),
@@ -1663,13 +1671,9 @@ fn handle_proxy(action: ProxyAction) -> i32 {
                     proxy_http: http,
                     local_port_http,
                     diagnostic_plugin_tap: false,
-                },
+                })),
                 // CLI-initiated start has no paired cancel; a fresh id is fine.
                 attempt_id: uuid::Uuid::new_v4().to_string(),
-                // The CLI has no Settings preference to push; `None` leaves
-                // whatever startup preference is already persisted untouched
-                // (a `Some` here would stomp a real GUI preference).
-                on_startup: None,
             };
             match send_bridge_request_inner(request) {
                 Ok(BridgeResponse::Ack) => {

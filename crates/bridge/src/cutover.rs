@@ -261,7 +261,7 @@ pub enum UnlockError {
 /// the block must go all the same. Then each record is written whatever became of
 /// the others; every failure is logged and the first one returns. After a failed
 /// release only the target is recorded off, so that the next bridge start lifts
-/// the cover, unless its startup preference makes it connect; the intent stays, as
+/// the cover, unless the startup setting makes it connect; the intent stays, as
 /// the kill switch is still up.
 ///
 /// The liveness check is [`crate::liveness::BridgeLiveness::try_acquire`] on the
@@ -284,11 +284,6 @@ fn unlock_with(
     let released = release(&lock);
     let mut saved = vec![crate::target::apply(state_dir, None, |_| crate::target::Target::Off).map(drop)];
     if released.is_ok() {
-        // Same reason `handle_unblock` clears it: `resolve_startup_target` feeds
-        // the candidate to `AlwaysConnect` over an `Off` target, so leaving it
-        // would let the next boot reconnect to the server this escape just freed
-        // the host from.
-        saved.push(crate::target::apply_startup_preference(state_dir, None, |pref| pref.candidate = None).map(drop));
         saved.push(tun_engine::routing::failclosed::lockdown_state::set_enabled(
             &lock, false, None,
         ));
@@ -627,12 +622,6 @@ fn release_covers_with(
     }
 
     // Best-effort from here — see the fatality note on `release_covers`.
-    if let Err(e) = crate::target::apply_startup_preference(state_dir, None, |pref| pref.candidate = None) {
-        tracing::warn!(
-            error = &e as &dyn std::error::Error,
-            "covers released, but the auto-connect candidate could not be cleared"
-        );
-    }
     if let Err(e) = tun_engine::routing::failclosed::lockdown_state::set_enabled(&lock, false, None) {
         tracing::warn!(
             error = &e as &dyn std::error::Error,

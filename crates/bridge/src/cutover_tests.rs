@@ -210,7 +210,7 @@ fn unlock_refuses_against_a_live_bridge() {
 
 fn connected() -> crate::target::Target {
     crate::target::Target::Connected {
-        config: Box::new(crate::proxy_manager::proxy_manager_tests::test_config()),
+        source: crate::test_support::explicit(&crate::proxy_manager::proxy_manager_tests::test_config()),
     }
 }
 
@@ -218,21 +218,13 @@ fn connected() -> crate::target::Target {
 /// write fail.
 #[skuld::test]
 fn unlock_lifts_the_block_and_saves_what_it_can_when_a_record_cannot_be_saved() {
-    use crate::target::{STARTUP_PREFERENCE_FILE_NAME, STATE_FILE_NAME};
-    let records = [
-        STATE_FILE_NAME,
-        STARTUP_PREFERENCE_FILE_NAME,
-        lockdown_state::STATE_FILE_NAME,
-    ];
+    use crate::target::STATE_FILE_NAME;
+    let records = [STATE_FILE_NAME, lockdown_state::STATE_FILE_NAME];
     let mut wrong = Vec::new();
     for unwritable in records {
         let dir = tempfile::tempdir().unwrap();
         lockdown_state::set_enabled(&CoverLock::acquire(dir.path()), true, None).unwrap();
         crate::target::apply(dir.path(), None, |_| connected()).unwrap();
-        crate::target::apply_startup_preference(dir.path(), None, |pref| {
-            pref.candidate = Some(Box::new(crate::proxy_manager::proxy_manager_tests::test_config()));
-        })
-        .unwrap();
         std::fs::remove_file(dir.path().join(unwritable)).unwrap();
         std::fs::create_dir(dir.path().join(unwritable)).unwrap();
 
@@ -246,10 +238,6 @@ fn unlock_lifts_the_block_and_saves_what_it_can_when_a_record_cannot_be_saved() 
             (
                 STATE_FILE_NAME,
                 crate::target::load(dir.path()) == crate::target::Target::Off,
-            ),
-            (
-                STARTUP_PREFERENCE_FILE_NAME,
-                crate::target::load_startup_preference(dir.path()).candidate.is_none(),
             ),
             (
                 lockdown_state::STATE_FILE_NAME,
@@ -268,7 +256,7 @@ fn unlock_lifts_the_block_and_saves_what_it_can_when_a_record_cannot_be_saved() 
 
 #[skuld::test]
 fn unlock_over_a_target_it_cannot_read_leaves_off_and_keeps_a_backup() {
-    let newer: &[u8] = br#"{"version":2,"target":{"state":"off"}}"#;
+    let newer: &[u8] = br#"{"version":3,"target":{"state":"off"}}"#;
     for unreadable in [b"not json".as_slice(), newer] {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(crate::target::STATE_FILE_NAME), unreadable).unwrap();

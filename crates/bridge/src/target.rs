@@ -1,14 +1,12 @@
 //! The persisted TARGET both surfaces (lockdown, tunnel) reconcile toward.
 //!
 //! Distinct from `bridge-lockdown.json`'s `Intent` (a *preference* that
-//! survives disconnects): this file records what the user last asked to
-//! connect to, and is the one fact the bridge can read before any GUI
-//! exists — the boot requirement forces it to be root-owned and
-//! process-independent. That is why the connection parameters live here rather
-//! than being read from the user's own config file at reconcile time; see
-//! `docs/contributing/architecture/kill-switch.md`.
+//! survives disconnects): this file records whether the user last asked to be
+//! connected, and with whose config; see
+//! `docs/contributing/architecture/kill-switch.md`. The config itself is read
+//! at each connect ([`crate::session_config`]).
 //!
-//! Both files here are `VersionedFile`s of role `Decision`, like the sibling
+//! The file is a `VersionedFile` of role `Decision`, like the sibling
 //! `lockdown_state.rs`, but with a different lean on load failure: an
 //! unreadable lockdown intent is read as armed (keep protecting); an
 //! unreadable target is read as [`Target::Unreadable`], which is neither `Off`
@@ -18,7 +16,7 @@
 use std::path::Path;
 
 use hole_common::config::StartupBehavior;
-use hole_common::protocol::ProxyConfig;
+use hole_common::protocol::{ProxyConfig, SessionSource, TunnelMode};
 use serde::{Deserialize, Serialize};
 use util::versioned_file::{Change, Loaded, Obsolete, Role, Schema, StoreError, VersionedFile, VersionedState};
 
@@ -38,11 +36,32 @@ struct TargetFile {
 }
 
 impl Schema for TargetFile {
-    const VERSION: u32 = 1;
-    type Prev = Obsolete<0>;
+    const VERSION: u32 = 2;
+    type Prev = TargetFileV1;
 
-    fn upgrade(prev: Obsolete<0>) -> Self {
-        match prev {}
+    /// Before v2 only the app connected in [`TunnelMode::Full`], and always with the settings; a config with another
+    /// mode came from the command line.
+    ///
+    /// Contract: a v1 target is upgraded only in a state folder whose settings were seeded from the same config, so
+    /// that `Settings` names the server the user was connected to.
+    ///
+    /// The contract does not hold once an older Hole has come back, which it can in three ways: this version is
+    /// uninstalled and an older one installed, a failed Windows install is rolled back by the installer, or an older
+    /// Hole.app is copied over this one. What is changed in the older version is not carried over when this version is
+    /// installed again: the servers and settings are the ones from before the older version came back. If the older
+    /// version was left connected, this one connects to the server selected in its own settings, which may be a
+    /// different one.
+    fn upgrade(prev: TargetFileV1) -> Self {
+        let target = match prev.target {
+            PersistedTargetV1::Off => PersistedTarget::Off,
+            PersistedTargetV1::Connected { config } => PersistedTarget::Connected {
+                source: match config.tunnel_mode {
+                    TunnelMode::Full => SessionSource::Settings,
+                    TunnelMode::SocksOnly => SessionSource::Explicit(config),
+                },
+            },
+        };
+        TargetFile { target }
     }
 }
 
@@ -66,17 +85,43 @@ fn target_file(state_dir: &Path) -> VersionedFile<TargetFile> {
 #[serde(tag = "state", rename_all = "snake_case")]
 enum PersistedTarget {
     Off,
+    Connected { source: SessionSource },
+}
+
+/// The payload of Hole 0.7.0 to 0.7.2, which kept the whole config of the connection.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct TargetFileV1 {
+    pub(crate) target: PersistedTargetV1,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub(crate) enum PersistedTargetV1 {
+    Off,
     Connected { config: Box<ProxyConfig> },
 }
 
+impl Schema for TargetFileV1 {
+    const VERSION: u32 = 1;
+    type Prev = Obsolete<0>;
+
+    fn upgrade(prev: Obsolete<0>) -> Self {
+        match prev {}
+    }
+}
+
+impl VersionedState for TargetFileV1 {
+    const FILE_NAME: &'static str = STATE_FILE_NAME;
+    const ROLE: Role = Role::Decision;
+}
+
 /// [`Target`]'s `Dump` impl below exists because `Target` has no `Serialize`
-/// to fall through to. These two do: a `dump!` on either would render the serde
-/// tree and never reach `ProxyConfig::dump`, so each has its own impl. They are
-/// private to this module, but visibility does not make a secret safe: a later
-/// `pub` or a `dump!` inside the module would leak the config.
+/// to fall through to. The on-disk types do: a `dump!` on one would render the
+/// serde tree and never reach `ProxyConfig::dump`, so each has its own impl. They
+/// are private to this crate, but visibility does not make a secret safe: a later
+/// `pub` or a `dump!` inside the crate would leak the config.
 ///
-/// Destructured rather than field-accessed, here and in
-/// [`StartupPreferenceFile`]'s impl below: a new field fails compilation
+/// Destructured rather than field-accessed: a new field fails compilation
 /// until someone decides whether it is a secret, where a `self.field` list
 /// would let it vanish from the dump silently.
 impl dump::Dump for TargetFile {
@@ -92,7 +137,25 @@ impl dump::Dump for PersistedTarget {
         use dump::DumpValue;
         match self {
             PersistedTarget::Off => DumpValue::String("off".to_string()),
-            PersistedTarget::Connected { config } => config.dump(),
+            PersistedTarget::Connected { source } => source.dump(),
+        }
+    }
+}
+
+impl dump::Dump for TargetFileV1 {
+    fn dump(&self) -> dump::DumpValue {
+        use dump::DumpValue;
+        let TargetFileV1 { target } = self;
+        DumpValue::Map(vec![(DumpValue::String("target".into()), target.dump())])
+    }
+}
+
+impl dump::Dump for PersistedTargetV1 {
+    fn dump(&self) -> dump::DumpValue {
+        use dump::DumpValue;
+        match self {
+            PersistedTargetV1::Off => DumpValue::String("off".to_string()),
+            PersistedTargetV1::Connected { config } => config.dump(),
         }
     }
 }
@@ -100,12 +163,12 @@ impl dump::Dump for PersistedTarget {
 // Target ==============================================================================================================
 
 /// What both surfaces reconcile toward. A closed classification rather than
-/// a bool-plus-config, so "the user asked to connect to X" and "we could not
+/// a bool-plus-source, so "the user asked to be connected" and "we could not
 /// find out" cannot be confused — the same shape `Intent` already uses for
 /// the sibling lockdown-preference file, and for the same reason: conflating
 /// them is a policy bug, not a representation nicety.
 ///
-/// Holds a [`ProxyConfig`], which transitively holds a `ServerAddress` — see
+/// Holds a [`SessionSource`], which can hold a `ServerAddress` — see
 /// [`Dump`](dump::Dump) below and `docs/contributing/architecture/redaction.md`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Target {
@@ -113,7 +176,7 @@ pub enum Target {
     Off,
     /// The file parsed at the current schema and records the connection the
     /// user asked for.
-    Connected { config: Box<ProxyConfig> },
+    Connected { source: SessionSource },
     /// No file at all, or a file that failed to read/parse/version-check.
     /// Authorises neither surface: not "connect" (there is nothing to
     /// connect to) and not "disarm" (losing the record is not the user
@@ -127,7 +190,7 @@ impl From<PersistedTarget> for Target {
     fn from(p: PersistedTarget) -> Self {
         match p {
             PersistedTarget::Off => Target::Off,
-            PersistedTarget::Connected { config } => Target::Connected { config },
+            PersistedTarget::Connected { source } => Target::Connected { source },
         }
     }
 }
@@ -164,7 +227,7 @@ pub(crate) fn load(state_dir: &Path) -> Target {
 fn persisted(target: &Target) -> PersistedTarget {
     match target {
         Target::Off => PersistedTarget::Off,
-        Target::Connected { config } => PersistedTarget::Connected { config: config.clone() },
+        Target::Connected { source } => PersistedTarget::Connected { source: source.clone() },
         Target::Unreadable => {
             debug_assert!(false, "Target::Unreadable has no on-disk form");
             PersistedTarget::Off
@@ -216,20 +279,10 @@ pub fn apply(
         .map(|(next, _)| next)
 }
 
-// Startup preference ==================================================================================================
-
-/// Pure launch-time decision: should the bridge auto-connect at its own next
-/// boot? `last_enabled` is the persisted last-honored intent.
-pub fn startup_should_connect(behavior: StartupBehavior, last_enabled: bool) -> bool {
-    match behavior {
-        StartupBehavior::DoNotConnect => false,
-        StartupBehavior::RestoreLastState => last_enabled,
-        StartupBehavior::AlwaysConnect => true,
-    }
-}
+// Startup =============================================================================================================
 
 /// What the bridge should reconcile toward when it starts, given the
-/// persisted target and the GUI's pushed startup preference: one decider,
+/// persisted target and the startup setting: one decider,
 /// not two — it produces the target before reconciliation, which
 /// therefore has exactly one input.
 ///
@@ -239,164 +292,42 @@ pub fn startup_should_connect(behavior: StartupBehavior, last_enabled: bool) -> 
 /// - `DoNotConnect` always writes `Off`, regardless of what was persisted.
 /// - `RestoreLastState` leaves the persisted target exactly as read —
 ///   `Connected`, `Off`, and `Unreadable` all pass through unchanged.
-/// - `AlwaysConnect` keeps an already-`Connected` target as-is (its config is
-///   already fully specified); over `Off`/`Unreadable` it substitutes
-///   `candidate` — the last-connected config, pushed alongside `on_startup`
-///   — when one was ever pushed, and otherwise leaves the target unchanged:
-///   there is nothing to fabricate a connection from.
-pub fn resolve_startup_target(
-    persisted: Target,
-    behavior: StartupBehavior,
-    candidate: Option<Box<ProxyConfig>>,
-    boot: ThisBoot,
-) -> Target {
+/// - `AlwaysConnect` keeps an already-`Connected` target as-is, whatever its
+///   source; over `Off`/`Unreadable` it connects from the settings, an Unblock
+///   before this start included.
+pub fn resolve_startup_target(persisted: Target, behavior: StartupBehavior, boot: ThisBoot) -> Target {
     match (boot, behavior) {
         (ThisBoot::Restart, _) => persisted,
         (ThisBoot::FirstStart, StartupBehavior::DoNotConnect) => Target::Off,
         (ThisBoot::FirstStart, StartupBehavior::RestoreLastState) => persisted,
-        (ThisBoot::FirstStart, StartupBehavior::AlwaysConnect) => connected(persisted, candidate),
+        (ThisBoot::FirstStart, StartupBehavior::AlwaysConnect) => connected(persisted),
         // An unknown boot takes the answer that leaves the person connected.
         (ThisBoot::Unknown, StartupBehavior::DoNotConnect) => persisted,
         (ThisBoot::Unknown, StartupBehavior::RestoreLastState) => persisted,
-        (ThisBoot::Unknown, StartupBehavior::AlwaysConnect) => connected(persisted, candidate),
+        (ThisBoot::Unknown, StartupBehavior::AlwaysConnect) => connected(persisted),
     }
 }
 
-/// `persisted` if it is connected, else a connection from `candidate` if there is one.
-fn connected(persisted: Target, candidate: Option<Box<ProxyConfig>>) -> Target {
-    match (persisted, candidate) {
-        (persisted @ Target::Connected { .. }, _) => persisted,
-        (Target::Off | Target::Unreadable, Some(config)) => Target::Connected { config },
-        (persisted @ (Target::Off | Target::Unreadable), None) => persisted,
-    }
-}
-
-/// Filename for the GUI-pushed startup preference, alongside
-/// `STATE_FILE_NAME` in the same root-owned state directory. A separate file
-/// rather than a field on the target file: it is written by exactly one path
-/// (`handle_start`, on every connect) and read by exactly one (boot
-/// reconciliation).
-pub(crate) const STARTUP_PREFERENCE_FILE_NAME: &str = "bridge-startup.json";
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-struct StartupPreferenceFile {
-    on_startup: StartupBehavior,
-    candidate: Option<Box<ProxyConfig>>,
-}
-
-impl Schema for StartupPreferenceFile {
-    const VERSION: u32 = 1;
-    type Prev = Obsolete<0>;
-
-    fn upgrade(prev: Obsolete<0>) -> Self {
-        match prev {}
-    }
-}
-
-/// The user's latest decision: a file this release cannot read is backed up, then replaced.
-impl VersionedState for StartupPreferenceFile {
-    const FILE_NAME: &'static str = STARTUP_PREFERENCE_FILE_NAME;
-    const ROLE: Role = Role::Decision;
-}
-
-util::assert_contiguous!(StartupPreferenceFile);
-
-fn startup_file(state_dir: &Path) -> VersionedFile<StartupPreferenceFile> {
-    VersionedFile::new(state_dir)
-}
-
-/// Same live trap as [`TargetFile`]'s: `Serialize` derived, `ProxyConfig`
-/// inside.
-impl dump::Dump for StartupPreferenceFile {
-    fn dump(&self) -> dump::DumpValue {
-        use dump::DumpValue;
-        let StartupPreferenceFile { on_startup, candidate } = self;
-        let candidate = match candidate {
-            Some(config) => config.dump(),
-            None => DumpValue::Null,
-        };
-        DumpValue::Map(vec![
-            (DumpValue::String("on_startup".into()), dump::from_serialize(on_startup)),
-            (DumpValue::String("candidate".into()), candidate),
-        ])
-    }
-}
-
-/// The GUI-pushed startup preference: what to do at the bridge's own next
-/// boot (`on_startup`), and the last connect config to fall back on for
-/// `AlwaysConnect` when the persisted target itself carries none (`candidate`
-/// — see [`resolve_startup_target`]). Holds a [`ProxyConfig`], so — like
-/// [`Target`] — logging it must go through its (derived, safe: `ProxyConfig`
-/// already redacts) `Debug`, never a raw field read.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct StartupPreference {
-    pub on_startup: StartupBehavior,
-    pub candidate: Option<Box<ProxyConfig>>,
-}
-
-impl From<&StartupPreference> for StartupPreferenceFile {
-    fn from(pref: &StartupPreference) -> Self {
-        StartupPreferenceFile {
-            on_startup: pref.on_startup,
-            candidate: pref.candidate.clone(),
-        }
-    }
-}
-
-/// The one `Loaded` -> [`StartupPreference`] match. Absent and every file this release cannot read give the default
-/// (`RestoreLastState`, no candidate) — the same conservative lean as an absent target: no authority to
-/// always-connect without an explicit push.
-fn preference_of(loaded: &Loaded<StartupPreferenceFile>) -> StartupPreference {
-    match loaded {
-        Loaded::Current { value, .. } => StartupPreference {
-            on_startup: value.on_startup,
-            candidate: value.candidate.clone(),
+/// `persisted` if it is connected, else a connection from the settings.
+fn connected(persisted: Target) -> Target {
+    match persisted {
+        Target::Connected { source } => Target::Connected { source },
+        Target::Off => Target::Connected {
+            source: SessionSource::Settings,
         },
-        Loaded::Absent => StartupPreference::default(),
-        Loaded::Obsolete { .. } => StartupPreference::default(),
-        Loaded::Newer { .. } => StartupPreference::default(),
-        Loaded::Corrupt { .. } => StartupPreference::default(),
-        Loaded::Unreadable { .. } => StartupPreference::default(),
+        Target::Unreadable => Target::Connected {
+            source: SessionSource::Settings,
+        },
     }
-}
-
-/// Load the startup preference. See [`preference_of`] for how each failure reads.
-pub(crate) fn load_startup_preference(state_dir: &Path) -> StartupPreference {
-    preference_of(&startup_file(state_dir).observe().loaded)
-}
-
-/// The only read-modify-write surface for `bridge-startup.json`: reads the
-/// preference fresh under the file's in-process lock, applies `f` and stores
-/// the result. A file this release cannot read is backed up before it is
-/// replaced.
-///
-/// The target and the preference are read together by `resolve_startup_target`,
-/// and a torn pair is what lets an escape be undone: `handle_unblock` clearing
-/// the candidate while a concurrent `persist_after_start` re-adds it leaves
-/// `Off` plus a live candidate, which `AlwaysConnect` then reconnects from.
-/// Each file has its own lock, so the pair is made atomic by the cover lock, which every writer of both holds
-/// across them (`persist_after_start`, `handle_unblock`, `reconcile_once`).
-pub(crate) fn apply_startup_preference(
-    state_dir: &Path,
-    owner: Option<(u32, u32)>,
-    f: impl FnOnce(&mut StartupPreference),
-) -> Result<(), StoreError> {
-    startup_file(state_dir)
-        .update(&SecretStatePlacement { owner }, |observed| {
-            let mut pref = preference_of(&observed.loaded);
-            f(&mut pref);
-            (Change::Store(StartupPreferenceFile::from(&pref)), ())
-        })
-        .map(|_| ())
 }
 
 // Dump ================================================================================================================
 
-/// `Target::Connected` transitively holds a `ServerAddress` (via
+/// `Target::Connected` can hold a `ServerAddress` (via `SessionSource` ->
 /// `ProxyConfig` -> `ServerEntry` -> `ServerAddress`), so it needs its own
 /// `Dump` impl — the same ladder trap `ServerEntry`'s and `ProxyConfig`'s
 /// own `Dump` impls exist to close (see their doc comments in
-/// `hole_common::config`/`hole_common::protocol`). `ProxyConfig` already
+/// `hole_common::config`/`hole_common::protocol`). `SessionSource` already
 /// redacts the address and the password; this impl exists only to route a
 /// `dump!(&target)` call down to it instead of silently falling through to
 /// the (non-existent, since `Target` has no `Serialize`) derive ladder.
@@ -406,7 +337,7 @@ impl dump::Dump for Target {
         match self {
             Target::Off => DumpValue::String("off".to_string()),
             Target::Unreadable => DumpValue::String("unreadable".to_string()),
-            Target::Connected { config } => config.dump(),
+            Target::Connected { source } => source.dump(),
         }
     }
 }
@@ -437,7 +368,7 @@ pub enum SessionEvent {
     /// same target immediately, so it must survive across the restart.
     CutoverRestart,
     /// A transient retry/reconnect blip. Reconciliation working, not a
-    /// decision to disconnect.
+    /// decision to disconnect. No production code reports one now.
     Blipped,
     /// A clean machine shutdown (launchd SIGTERM / SCM Stop with no cutover
     /// marker present). Must NOT be confused with a Disconnect: a user who
@@ -475,7 +406,7 @@ impl SessionEvent {
 /// is the whole reason a cutover disarms rather than releases the cover
 /// (see `crate::reconciler`).
 ///
-/// Over [`Target::Unreadable`]: there is no config to preserve, so an event
+/// Over [`Target::Unreadable`]: there is no source to preserve, so an event
 /// that would otherwise "leave the target unchanged" leaves it `Unreadable`
 /// (nothing to lose by not deciding); an event that reaches a definite
 /// outcome regardless of the prior value (`GaveUp`) still

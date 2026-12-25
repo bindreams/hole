@@ -240,8 +240,8 @@ listener is either the one the user enabled (**Local proxy server** on) or an in
 
 - Full tunnel with neither listener enabled is the pure-VPN start, not an error. `ProxyManager::acquire` allocates a
   loopback port with `port_alloc::bind_ephemeral` (TCP and UDP), `build_ss_config` receives it as `internal_socks5_port`, and
-  nothing is bound on the configured ports. The GUI sends this configuration when the master toggle is off:
-  `build_proxy_config` ({src}`crates/hole/src/commands.rs`) ANDs both listener flags with `proxy_server_enabled`.
+  nothing is bound on the configured ports. A connect from the settings asks for this when the master toggle is off:
+  `session_config` ({src}`crates/bridge/src/session_config.rs`) ANDs both listener flags with `proxy_server_enabled`.
 - `TunnelRequiresSocks5` exists because the mixed case (a fixed HTTP port next to an internal SOCKS5 one) would put the
   fixed port inside `bind_ephemeral`'s retry loop, which has no bound by design. A real conflict on a fixed port must
   surface instead.

@@ -179,7 +179,6 @@ fn launch_gui(show_dashboard: bool) {
             commands::get_public_ip,
             commands::test_server,
             commands::mark_validated_by_proxy_start,
-            commands::reload_proxy_filters,
             commands::evaluate_filter,
             tray::start_proxy,
             tray::stop_proxy,
