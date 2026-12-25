@@ -243,63 +243,183 @@ fn a_server_whose_route_discards_its_traffic_is_warned_about() {
     assert!(!log.contains("203.0.113.7"), "{log}");
 }
 
-/// Windows' rule: the longest prefix that holds the unspecified address, Hole's TUN left out.
+/// Hole's TUN in the tests of the machine's default route.
+const HOLE: &str = "utun7";
+
+/// Whether the kernel's one answer for `0.0.0.0` or `::` is the machine's default route.
+#[skuld::test]
+fn an_answer_names_the_default_unless_a_shorter_route_may_stand_behind_it() {
+    const SCOPED: c_int = libc::RTF_IFSCOPE;
+    let on = |interface: &str, network: &str, flags| Answer::Route(route(network, "0.0.0.0", interface, flags));
+    let discards = |network: &str| Answer::Discards(route(network, "0.0.0.0", "utun4", libc::RTF_REJECT));
+
+    // (what, the answer, whether it names the default)
+    let cases = [
+        ("no route", Answer::NoRoute, true),
+        ("the default route", on("en0", "0.0.0.0/0", GATEWAY), true),
+        ("a scoped default route", on("en0", "0.0.0.0/0", GATEWAY | SCOPED), true),
+        ("another VPN's half", on("utun4", "0.0.0.0/1", 0), true),
+        ("a scoped half", on("utun4", "0.0.0.0/1", SCOPED), false),
+        ("a cloned host", on("en0", "0.0.0.0/32", CLONED), false),
+        ("a host route", on("en0", "0.0.0.0/32", HOST), false),
+        ("a half on Hole's TUN", on(HOLE, "0.0.0.0/1", 0), false),
+        ("a default route on Hole's TUN", on(HOLE, "0.0.0.0/0", 0), false),
+        ("a half that discards", discards("0.0.0.0/1"), false),
+    ];
+    for (what, answer, names) in cases {
+        assert_eq!(names_the_default(&answer, Some(HOLE)), names, "{what}");
+    }
+    assert!(
+        names_the_default(&on(HOLE, "0.0.0.0/1", 0), None),
+        "with no TUN none is left out"
+    );
+}
+
+/// Windows' rule: the longest prefix that holds the unspecified address, Hole's TUN left out. The kernel sends each
+/// answer to every routing socket on the machine, so the usual read is one question.
 #[skuld::test]
 fn the_default_is_the_longest_route_outside_the_tun() {
-    const HOLE: &str = "utun7";
     const V4: IpAddr = DEFAULT_V4;
     const V6: IpAddr = DEFAULT_V6;
+    /// The address itself, then each prefix length down to 0.
+    const WALK_V4: usize = 1 + 33;
+    const WALK_V6: usize = 1 + 129;
     let wifi = || route("0.0.0.0/0", "192.168.1.1", "en0", GATEWAY);
     let wifi6 = || route("::/0", "fe80::1", "en0", GATEWAY);
     let vpn = |flags| route("0.0.0.0/1", "0.0.0.0", "utun4", flags);
     let vpn6 = || route("::/1", "::", "utun4", 0);
     let hole = || route("0.0.0.0/1", "0.0.0.0", HOLE, 0);
+    let hole6 = || route("::/1", "::", HOLE, 0);
     let upper_half = || route("128.0.0.0/1", "0.0.0.0", "utun4", 0);
+    let clone = || route("0.0.0.0/32", "0.0.0.0", "en0", CLONED);
     let scoped = || route("0.0.0.0/0", "192.168.1.1", "en0", GATEWAY | libc::RTF_IFSCOPE);
+    let rejecting = || route("0.0.0.0/0", "0.0.0.0", "lo0", libc::RTF_REJECT);
 
-    // (what, the table, the family, the winner)
+    // (what, the family, the route its unspecified address takes, the table, the winner, the questions)
     let cases = [
-        ("no routes", vec![], V4, None),
-        ("the default route", vec![wifi()], V4, Some(wifi())),
-        ("the tunnel holds the address", vec![hole(), wifi()], V4, Some(wifi())),
-        ("only the tunnel has a route", vec![hole()], V4, None),
-        ("another VPN's half", vec![wifi(), vpn(0)], V4, Some(vpn(0))),
-        ("another VPN's IPv6 half", vec![wifi6(), vpn6()], V6, Some(vpn6())),
+        ("no routes", V4, None, vec![], None, 1),
+        ("the default route", V4, Some(wifi()), vec![wifi()], Some(wifi()), 1),
         (
-            "a half only interface-bound sockets look up",
-            vec![wifi(), vpn(libc::RTF_IFSCOPE)],
+            "the IPv6 default route",
+            V6,
+            Some(wifi6()),
+            vec![wifi6()],
+            Some(wifi6()),
+            1,
+        ),
+        (
+            "another VPN's half",
             V4,
-            Some(wifi()),
+            Some(vpn(0)),
+            vec![wifi(), vpn(0)],
+            Some(vpn(0)),
+            1,
+        ),
+        (
+            "another VPN's IPv6 half",
+            V6,
+            Some(vpn6()),
+            vec![wifi6(), vpn6()],
+            Some(vpn6()),
+            1,
         ),
         (
             "a default held scoped beside the general one",
-            vec![scoped()],
             V4,
             Some(scoped()),
+            vec![scoped()],
+            Some(scoped()),
+            1,
         ),
-        ("IPv6 does not stand in for IPv4", vec![wifi6()], V4, None),
-        ("a route that is no default", vec![upper_half()], V4, None),
+        (
+            "the tunnel holds the address",
+            V4,
+            Some(hole()),
+            vec![hole(), wifi()],
+            Some(wifi()),
+            WALK_V4,
+        ),
+        (
+            "the tunnel holds the IPv6 address",
+            V6,
+            Some(hole6()),
+            vec![hole6(), wifi6()],
+            Some(wifi6()),
+            WALK_V6,
+        ),
+        (
+            "only the tunnel has a route",
+            V4,
+            Some(hole()),
+            vec![hole()],
+            None,
+            WALK_V4,
+        ),
+        (
+            "IPv6 does not stand in for IPv4",
+            V4,
+            Some(hole()),
+            vec![hole(), wifi6()],
+            None,
+            WALK_V4,
+        ),
+        (
+            "a route that is no default",
+            V4,
+            Some(hole()),
+            vec![hole(), upper_half()],
+            None,
+            WALK_V4,
+        ),
+        (
+            "a half only interface-bound sockets look up",
+            V4,
+            Some(vpn(libc::RTF_IFSCOPE)),
+            vec![wifi(), vpn(libc::RTF_IFSCOPE)],
+            Some(wifi()),
+            WALK_V4,
+        ),
+        (
+            "a cloned route to the address itself",
+            V4,
+            Some(clone()),
+            vec![clone(), wifi()],
+            Some(wifi()),
+            WALK_V4,
+        ),
+        (
+            "a half that discards its traffic",
+            V4,
+            Some(vpn(libc::RTF_REJECT)),
+            vec![wifi(), vpn(libc::RTF_REJECT)],
+            Some(wifi()),
+            WALK_V4,
+        ),
+        (
+            "a default that discards its traffic",
+            V4,
+            Some(rejecting()),
+            vec![rejecting()],
+            None,
+            WALK_V4,
+        ),
     ];
-    for (what, table, family, winner) in cases {
+    for (what, family, host, table, winner, questions) in cases {
+        let asked = std::cell::Cell::new(0);
         let hop = default_hop(family, Some(HOLE), |query| {
-            let Query::Network(network) = query else {
-                panic!("{what}: only networks are asked for");
+            asked.set(asked.get() + 1);
+            let route = match query {
+                Query::Host(address) => {
+                    assert_eq!(address, family, "{what}");
+                    host.as_ref()
+                }
+                Query::Network(network) => table.iter().find(|route| route.network == network),
             };
-            Ok(found(table.iter().find(|route| route.network == network).cloned()))
+            Ok(route.map_or(Answer::NoRoute, |route| answer_to(query, route.clone())))
         });
         assert_eq!(hop.expect(what), winner.map(|route| route.hop), "{what}");
+        assert_eq!(asked.get(), questions, "{what}: the questions");
     }
-
-    let without_a_tun = default_hop(V4, None, |query| {
-        Ok(found(
-            matches!(query, Query::Network(n) if n == hole().network).then(hole),
-        ))
-    });
-    assert_eq!(
-        without_a_tun.expect("the lookup"),
-        Some(hole().hop),
-        "with no TUN none is left out"
-    );
 }
 
 /// What the server needs once the splits are in: nothing where its own route is narrower than they are, else a route
@@ -482,6 +602,16 @@ fn gateway_global_net_state_the_kernel_answers_for_loopback_and_the_default() {
         .expect("the default route covers it");
     assert_eq!(Some(host.hop.next_hop), start.gateway_ip());
     assert_eq!(host.hop.interface_alias, start.interface_name);
+
+    // The question `default_hop` asks: on a machine with an ordinary default route its answer needs no walk.
+    let unspecified = lookup(Query::Host(DEFAULT_V4)).expect("the lookup");
+    println!("{DEFAULT_V4}: {unspecified:x?}");
+    println!(
+        "{DEFAULT_V6}: {:x?}",
+        lookup(Query::Host(DEFAULT_V6)).expect("the lookup")
+    );
+    assert!(names_the_default(&unspecified, None), "{unspecified:?}");
+    assert_eq!(unspecified.route().map(|route| route.hop), Some(host.hop));
 }
 
 /// A server on this machine itself is never refused. The kernel's answers are printed: `stands` reads the flags macOS

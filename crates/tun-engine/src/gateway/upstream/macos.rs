@@ -1,7 +1,8 @@
 //! macOS: the kernel's own lookups, over a routing socket (`RTM_GET`).
 //!
-//! The machine's default routes are read by exact key, from the longest prefix that can hold the unspecified address
-//! down, as Windows' are chosen: traffic follows another VPN's `0.0.0.0/1`, so its hop is the machine's default.
+//! A default route of the machine is the longest prefix that holds the unspecified address, as Windows' is chosen:
+//! traffic follows another VPN's `0.0.0.0/1`, so its hop is the machine's default. The lookup of that address itself
+//! answers with it, since Hole's splits leave the address out.
 
 use std::ffi::c_int;
 use std::io::{Error, ErrorKind};
@@ -87,23 +88,43 @@ fn network_of(address: IpAddr, length: u8) -> IpNet {
     IpNet::new(address, length).expect("no longer than the address").trunc()
 }
 
+/// Whether `answer`, the kernel's for a family's unspecified address or for a network that holds it, names the family's
+/// default route with the interface `tun` left out. Otherwise a shorter prefix may.
+///
+/// A longer prefix than the default route's counts only when it is general and a network. Where one interface holds a
+/// prefix both general and scoped, the kernel answers the scoped one: for the default route itself that names the same
+/// hop.
+fn names_the_default(answer: &Answer, tun: Option<&str>) -> bool {
+    match answer {
+        Answer::Route(route) => {
+            let of_the_tun = tun == Some(route.hop.interface_alias.as_str());
+            let general_network = route.is_general() && route.flags & libc::RTF_HOST == 0;
+            !of_the_tun && (route.network.prefix_len() == 0 || general_network)
+        }
+        Answer::Discards(_) => false,
+        // No route holds the address.
+        Answer::NoRoute => true,
+    }
+}
+
 /// The default route of the family whose unspecified address is `unspecified`, when the interface `tun` has none: the
 /// longest prefix that holds that address.
 ///
-/// A longer prefix than the default route's counts only when it is general. Where one interface holds a prefix both
-/// general and scoped, the kernel answers the scoped one: for the default route itself that names the same hop.
+/// The kernel sends each answer to every routing socket on the machine, so the prefixes are asked for one by one only
+/// when its answer for the address itself does not settle it.
 fn default_hop(
     unspecified: IpAddr,
     tun: Option<&str>,
     lookup: impl Fn(Query) -> Result<Answer, GatewayError>,
 ) -> Result<Option<RouteHop>, GatewayError> {
+    let answer = lookup(Query::Host(unspecified))?;
+    if names_the_default(&answer, tun) {
+        return Ok(answer.route().map(|route| route.hop));
+    }
     for length in (0..=IpNet::from(unspecified).prefix_len()).rev() {
-        let Some(route) = lookup(Query::Network(network_of(unspecified, length)))?.route() else {
-            continue;
-        };
-        let of_the_tun = tun == Some(route.hop.interface_alias.as_str());
-        if !of_the_tun && (length == 0 || route.is_general()) {
-            return Ok(Some(route.hop));
+        let answer = lookup(Query::Network(network_of(unspecified, length)))?;
+        if answer != Answer::NoRoute && names_the_default(&answer, tun) {
+            return Ok(answer.route().map(|route| route.hop));
         }
     }
     Ok(None)
