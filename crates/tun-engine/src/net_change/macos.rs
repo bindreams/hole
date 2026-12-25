@@ -9,6 +9,9 @@ use tokio::io::Interest;
 
 use crate::routing_socket::{self, header, receive};
 
+// `<net/route.h>`; `libc` does not declare it for macOS.
+const RTM_REDIRECT: c_int = 0x6;
+
 /// The kernel queues the messages in the socket, so those that come while nobody waits are kept.
 pub(super) struct Source(AsyncFd<Socket>);
 
@@ -37,9 +40,17 @@ impl Source {
 }
 
 /// Whether a message of this type tells of a changed route or interface. `RTM_GET` answers a read, which may be the
-/// one that a wake led to. An address alone moves no route.
+/// one that a wake led to. An address alone moves no route. A redirect sets the route to one
+/// host, and the kernel announces it in no other way.
 fn is_change(kind: c_int) -> bool {
-    [libc::RTM_IFINFO, libc::RTM_ADD, libc::RTM_DELETE, libc::RTM_CHANGE].contains(&kind)
+    [
+        libc::RTM_IFINFO,
+        libc::RTM_ADD,
+        libc::RTM_DELETE,
+        libc::RTM_CHANGE,
+        RTM_REDIRECT,
+    ]
+    .contains(&kind)
 }
 
 #[cfg(test)]

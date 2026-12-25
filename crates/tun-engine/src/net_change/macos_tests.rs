@@ -61,6 +61,7 @@ fn only_a_changed_route_or_interface_is_a_change() {
         (libc::RTM_ADD, true),
         (libc::RTM_DELETE, true),
         (libc::RTM_CHANGE, true),
+        (RTM_REDIRECT, true),
         (libc::RTM_NEWADDR, false),
         (libc::RTM_DELADDR, false),
         (libc::RTM_GET, false),
