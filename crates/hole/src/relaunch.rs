@@ -27,8 +27,6 @@
 
 use std::path::Path;
 
-use crate::single_instance::StartedProcess;
-
 pub(crate) const AWAIT_ENV: &str = "HOLE_AWAIT_EXIT_PID";
 const READY: &str = "READY";
 
@@ -60,16 +58,18 @@ fn successor_env(show_dashboard: bool) -> Option<&'static str> {
 /// Until this process ends, the successor only waits for that and holds nothing, so ending it is safe.
 pub struct Successor(std::process::Child);
 
-impl StartedProcess for Successor {
-    fn end(&mut self) -> std::io::Result<()> {
-        // No wait after a failed kill: the successor waits for this process, so each would wait for the other.
-        self.0.kill()?;
-        self.0.wait()?;
-        Ok(())
-    }
-}
-
 impl Successor {
+    /// Ends the process and returns once it is gone.
+    pub fn end(mut self) {
+        // No wait after a failed kill: the successor waits for this process, so each would wait for the other.
+        if let Err(e) = self.0.kill().and_then(|()| self.0.wait()) {
+            tracing::error!(
+                error = &e as &dyn std::error::Error,
+                "relaunch: could not end the successor; Hole starts again after this app exits"
+            );
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn pid(&self) -> u32 {
         self.0.id()

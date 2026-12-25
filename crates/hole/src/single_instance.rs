@@ -22,7 +22,7 @@ use file_lock::Exclusive;
 use hole_bridge::socket::{Address, BlockingListener, BlockingStream};
 
 mod intake;
-pub use intake::{Handoff, LaunchIntake, LaunchKind, ReopenStep, StartedProcess};
+pub use intake::{Handoff, LaunchIntake, LaunchKind, ReopenStep};
 
 #[cfg_attr(target_os = "windows", path = "single_instance/windows.rs")]
 #[cfg_attr(target_os = "macos", path = "single_instance/macos.rs")]

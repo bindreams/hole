@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
 use super::Forward;
+use crate::relaunch::Successor;
 
 /// The app's answer to forwarded launches. Tauri-managed.
 #[derive(Default)]
@@ -38,13 +39,10 @@ enum Phase {
     /// A handoff is under way and has started no successor yet.
     HandingOff { handoff: u64 },
     /// The handoff's successor is starting: the app goes if it comes up and stays if it does not.
-    SuccessorStarting {
-        handoff: u64,
-        successor: Box<dyn StartedProcess>,
-    },
+    SuccessorStarting { handoff: u64, successor: Successor },
     /// The app is going and the successor takes over, unless [`LaunchIntake::leave`], [`LaunchIntake::begin_exit`] or
     /// [`LaunchIntake::finish_exit`] ends it.
-    HandedOff(Box<dyn StartedProcess>),
+    HandedOff(Successor),
     /// A person chose Exit and it has not ended. `asked` is what launches and reopens have asked for since.
     Exiting { asked: Option<LaunchKind> },
     /// The app is going and nothing takes over. Final.
@@ -91,8 +89,7 @@ impl LaunchIntake {
     }
 
     /// The app was told to exit: from here on every launch is declined and no successor is started, and a successor
-    /// already started is gone when this returns, unless ending it failed, which is logged. What an exit under way
-    /// remembered is dropped. Call it before the first step of an exit that cannot fail. The exit that completes a
+    /// already started is gone when this returns. What an exit under way remembered is dropped. Call it before the first step of an exit that cannot fail. The exit that completes a
     /// handoff does not call it.
     pub fn leave(&self) {
         self.finish_exit();
@@ -100,26 +97,21 @@ impl LaunchIntake {
 
     /// A person chose Exit, which can still fail: call [`finish_exit`](Self::finish_exit) or
     /// [`abort_exit`](Self::abort_exit) when it has ended. Until then launches and reopens are remembered, and no
-    /// handoff begins or goes on. A successor, still starting or already handed over to, is gone when this returns
-    /// `Ok`: the exit would wait for its process. Changes nothing if the app is already leaving or exiting.
-    ///
-    /// Fails if the successor could not be ended. The exit has then failed and changed nothing: the handoff goes on, or
-    /// stays complete, and the exit can be tried again.
-    pub fn begin_exit(&self) -> io::Result<()> {
+    /// handoff begins or goes on. A successor, still starting or already handed over to, is gone when this
+    /// returns: the exit would wait for its process. Changes nothing if the app is already leaving or exiting.
+    pub fn begin_exit(&self) {
         let mut phase = self.phase();
-        match &mut *phase {
+        match std::mem::replace(&mut *phase, Phase::Exiting { asked: None }) {
             Phase::Running => {}
             Phase::HandingOff { .. } => {}
             // Under the lock, as in `finish_exit`.
-            Phase::SuccessorStarting { successor, .. } => successor.end()?,
-            Phase::HandedOff(successor) => successor.end()?,
-            Phase::Exiting { .. } => return Ok(()),
-            Phase::Leaving => return Ok(()),
+            Phase::SuccessorStarting { successor, .. } => successor.end(),
+            Phase::HandedOff(successor) => successor.end(),
+            exiting @ Phase::Exiting { .. } => *phase = exiting,
+            Phase::Leaving => *phase = Phase::Leaving,
         }
-        *phase = Phase::Exiting { asked: None };
         // A launch waiting for a handoff is now one made during an exit.
         self.changed.notify_all();
-        Ok(())
     }
 
     /// The exit failed and the app stays. Answers what was asked during it, for the caller to act on. Changes nothing,
@@ -147,8 +139,8 @@ impl LaunchIntake {
         self.changed.notify_all();
         match left {
             // Under the lock: whoever sees `Leaving` may end the process, and the successor must be gone by then.
-            Phase::SuccessorStarting { mut successor, .. } => end_or_log(&mut *successor),
-            Phase::HandedOff(mut successor) => end_or_log(&mut *successor),
+            Phase::SuccessorStarting { successor, .. } => successor.end(),
+            Phase::HandedOff(successor) => successor.end(),
             Phase::Exiting { asked } => return asked,
             Phase::Running => {}
             Phase::HandingOff { .. } => {}
@@ -204,23 +196,6 @@ impl LaunchIntake {
     }
 }
 
-/// The process a handoff starts to take over from this one, for the intake to end.
-pub trait StartedProcess: Send {
-    /// Ends the process and returns once it is gone. One that has already ended is no error. After an error the process
-    /// may still run, and `end` can be called again.
-    fn end(&mut self) -> io::Result<()>;
-}
-
-/// [`StartedProcess::end`] where the app goes on whether or not the successor is gone.
-fn end_or_log(successor: &mut dyn StartedProcess) {
-    if let Err(e) = successor.end() {
-        tracing::error!(
-            error = &e as &dyn std::error::Error,
-            "relaunch: could not end the successor; Hole starts again after this app exits"
-        );
-    }
-}
-
 /// What the caller of [`LaunchIntake::reopen`] does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReopenStep {
@@ -260,15 +235,12 @@ impl Handoff<'_> {
     /// comes either before it, or after the successor is there to be ended.
     ///
     /// Returns what `spawn` returned beside the successor. Call it once.
-    pub fn start<S: StartedProcess + 'static, R>(&self, spawn: impl FnOnce() -> io::Result<(S, R)>) -> io::Result<R> {
+    pub fn start<R>(&self, spawn: impl FnOnce() -> io::Result<(Successor, R)>) -> io::Result<R> {
         let mut phase = self.intake.phase();
         match *phase {
             Phase::HandingOff { handoff } if handoff == self.number => {
                 let (successor, rest) = spawn()?;
-                *phase = Phase::SuccessorStarting {
-                    handoff,
-                    successor: Box::new(successor),
-                };
+                *phase = Phase::SuccessorStarting { handoff, successor };
                 Ok(rest)
             }
             _ => Err(told_to_exit()),
@@ -298,9 +270,7 @@ impl Drop for Handoff<'_> {
         match std::mem::take(&mut *phase) {
             Phase::HandingOff { handoff } if handoff == self.number => {}
             // Under the lock, as in `finish_exit`.
-            Phase::SuccessorStarting { handoff, mut successor } if handoff == self.number => {
-                end_or_log(&mut *successor)
-            }
+            Phase::SuccessorStarting { handoff, successor } if handoff == self.number => successor.end(),
             // Completed or overtaken: the phase is no longer this handoff's to change.
             left => *phase = left,
         }
