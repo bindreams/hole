@@ -23,14 +23,12 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use smoltcp::wire::Ipv6Cidr;
-use tracing::warn;
 use windows::Win32::Foundation::{
-    ERROR_NOT_FOUND, ERROR_NOT_SUPPORTED, ERROR_OBJECT_ALREADY_EXISTS, HANDLE, NO_ERROR, WIN32_ERROR,
+    ERROR_NOT_FOUND, ERROR_NOT_SUPPORTED, ERROR_OBJECT_ALREADY_EXISTS, NO_ERROR, WIN32_ERROR,
 };
 use windows::Win32::NetworkManagement::IpHelper::{
-    CancelMibChangeNotify2, ConvertInterfaceIndexToLuid, CreateUnicastIpAddressEntry, GetIpInterfaceEntry,
-    InitializeUnicastIpAddressEntry, MibAddInstance, NotifyIpInterfaceChange, MIB_IPINTERFACE_ROW,
-    MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_ROW,
+    ConvertInterfaceIndexToLuid, CreateUnicastIpAddressEntry, GetIpInterfaceEntry, InitializeUnicastIpAddressEntry,
+    MibAddInstance, NotifyIpInterfaceChange, MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_ROW,
 };
 use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 use windows::Win32::Networking::WinSock::{
@@ -39,6 +37,7 @@ use windows::Win32::Networking::WinSock::{
 
 use super::Assigned;
 use crate::error::DeviceError;
+use crate::mib_notification::Registration;
 
 #[cfg(test)]
 #[path = "windows_tests.rs"]
@@ -166,34 +165,6 @@ struct WaitContext {
     sender: Mutex<Option<SyncSender<()>>>,
 }
 
-/// Owns the IP Helper registration and the boxed context behind it.
-struct Registration {
-    handle: HANDLE,
-    context: *mut WaitContext,
-}
-
-impl Drop for Registration {
-    fn drop(&mut self) {
-        // Cancel while holding NO lock: `CancelMibChangeNotify2` blocks until
-        // an in-flight callback returns, and Microsoft documents a deadlock if
-        // the cancelling thread owns a resource that callback needs.
-        // SAFETY: `handle` came from a successful `NotifyIpInterfaceChange`.
-        let status = unsafe { CancelMibChangeNotify2(self.handle) };
-        if status != NO_ERROR {
-            // The callback can still fire and read the context, so leaking it
-            // is the only sound option.
-            warn!(
-                code = status.0,
-                "CancelMibChangeNotify2 failed; leaking the interface-change context"
-            );
-            return;
-        }
-        // SAFETY: the cancel above guarantees no callback can still read the
-        // context, and it was created with `Box::into_raw`.
-        drop(unsafe { Box::from_raw(self.context) });
-    }
-}
-
 unsafe extern "system" fn on_interface_change(
     context: *const core::ffi::c_void,
     row: *const MIB_IPINTERFACE_ROW,
@@ -204,8 +175,8 @@ unsafe extern "system" fn on_interface_change(
     }
     // An unwind across the FFI boundary is undefined behaviour.
     let _ = std::panic::catch_unwind(|| {
-        // SAFETY: registered with a `Box::into_raw(WaitContext)` that
-        // `Registration::drop` reclaims only after `CancelMibChangeNotify2`.
+        // SAFETY: registered with a `WaitContext` that `Registration` keeps
+        // alive for as long as this can run.
         let ctx = unsafe { &*context.cast::<WaitContext>() };
         // SAFETY: `Row` is NULL only for `MibInitialNotification`, filtered
         // above and never requested (`initialnotification = false`).
@@ -239,28 +210,22 @@ unsafe extern "system" fn on_interface_change(
 /// absent.
 fn wait_for_ipv6_interface(luid: u64, budget: Duration) -> Appearance {
     let (tx, rx) = sync_channel(1);
-    let context = Box::into_raw(Box::new(WaitContext {
+    let context = WaitContext {
         luid,
         sender: Mutex::new(Some(tx)),
-    }));
-    let mut handle = HANDLE::default();
-    // SAFETY: `context` is a live `Box::into_raw`, and `handle` is a live
-    // out-parameter. `initialnotification = false` — see this fn's doc.
-    let status = unsafe {
-        NotifyIpInterfaceChange(
-            AF_UNSPEC,
-            Some(on_interface_change),
-            Some(context.cast()),
-            false,
-            &mut handle,
-        )
     };
-    if status != NO_ERROR {
-        // SAFETY: registration failed, so no callback exists to read it.
-        drop(unsafe { Box::from_raw(context) });
-        return Appearance::Failed(status);
-    }
-    let _registration = Registration { handle, context };
+    // SAFETY: `on_interface_change` reads its context as a shared
+    // `WaitContext` and never blocks. `initialnotification = false` — see this
+    // fn's doc.
+    let registration = unsafe {
+        Registration::new(context, |context, handle| {
+            NotifyIpInterfaceChange(AF_UNSPEC, Some(on_interface_change), Some(context), false, handle)
+        })
+    };
+    let _registration = match registration {
+        Ok(registration) => registration,
+        Err(status) => return Appearance::Failed(status),
+    };
 
     match ip_interface_exists(luid) {
         Ok(true) => return Appearance::Appeared,

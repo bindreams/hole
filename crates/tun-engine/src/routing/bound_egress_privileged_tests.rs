@@ -21,67 +21,21 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use hole_test_observability::egress::{read_with_network_up, rerun_uncovered};
 
-use crate::device::{Device, MutDeviceConfig, TunName};
 use crate::gateway::{get_default_gateway_info, upstream, upstream_route, GatewayInfo, NextHop, ServerRoute};
 use crate::helpers::{create_bypass_tcp, create_bypass_udp};
 use crate::routing::state::STATE_FILE_NAME;
 use crate::routing::{InstalledRoutes, RoutedFamilies, RoutesInstalled, Routing, SystemRouting};
 use crate::routing::{SystemServerBypass, SystemSplitRoutes};
 use crate::test_utils::{
-    held_covers, hide_scoped_defaults, http_exchange, lookup_route, quic_exchange, OwnedRoute, RouteLookup,
-    HTTP_TARGET, NETWORK_CONTROL, QUIC_TARGET,
+    held_covers, hide_scoped_defaults, http_exchange, lookup_route, open_test_tun, quic_exchange, OwnedRoute,
+    RouteLookup, TestTun, HTTP_TARGET, NETWORK_CONTROL, QUIC_TARGET,
 };
 use crate::{GLOBAL_NET_STATE, TUN};
 
 /// TEST-NET-1: an install's server whose bypass route nothing uses.
 const SERVER_IP: IpAddr = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
 
-/// Both distinct from production's `TUN_SUBNET`/`TUN_SUBNET6`, so a developer's running Hole does not collide.
-const TEST_TUN_V4: &str = "10.255.235.1/24";
-const TEST_TUN_V6: &str = "fd3c:9e1a:52b4::1/64";
-
-/// Outside `hole-tun*`, so neither the adapter nor [`RemoveAdapter`]'s `<name>*` sweep meets a bridge's.
-const WINDOWS_TUN_NAME: &str = "routing-test-tun";
-
-// The test TUN ========================================================================================================
-
-/// Removes the Windows adapter on every exit path. A no-op on macOS, where the utun goes with its descriptor.
-struct RemoveAdapter;
-
-impl Drop for RemoveAdapter {
-    fn drop(&mut self) {
-        crate::test_utils::adapter_cleanup::remove_adapter(WINDOWS_TUN_NAME);
-    }
-}
-
-/// Fields drop in order: the device, then its adapter.
-struct TestTun {
-    device: Device,
-    _adapter: RemoveAdapter,
-}
-
-/// A TUN built as `Dispatcher::new` builds production's. Must run inside a tokio runtime: on Unix the device registers
-/// its descriptor with the reactor that is entered.
-fn open_test_tun() -> TestTun {
-    #[cfg(target_os = "windows")]
-    crate::device::wintun::ensure_loaded().expect("HARNESS: ensure_loaded (wintun.dll)");
-    let adapter = RemoveAdapter;
-    let device = Device::build(|c: &mut MutDeviceConfig| {
-        c.tun_name = if cfg!(target_os = "macos") {
-            TunName::KernelAssigned
-        } else {
-            WINDOWS_TUN_NAME.into()
-        };
-        c.mtu = 1400;
-        c.ipv4 = Some(TEST_TUN_V4.parse().expect("literal"));
-        c.ipv6 = Some(TEST_TUN_V6.parse().expect("literal"));
-    })
-    .expect("HARNESS: Device::build");
-    TestTun {
-        device,
-        _adapter: adapter,
-    }
-}
+// The install =========================================================================================================
 
 /// What `install` added. Dropping it deletes the splits, then the server bypass.
 type Routes = InstalledRoutes<SystemSplitRoutes, SystemServerBypass>;
