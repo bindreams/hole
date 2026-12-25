@@ -17,6 +17,8 @@ mod upstream;
 pub use error::GatewayError;
 #[cfg(target_os = "macos")]
 use upstream::platform;
+#[cfg(all(test, target_os = "macos"))]
+pub(crate) use upstream::platform::macos_tests::assert_the_choice_is_the_kernels;
 pub use upstream::{enters_tun, upstream, Upstream};
 
 /// The raw upstream-route lookup. Public so the privileged integration test can
@@ -374,6 +376,19 @@ pub fn interface_index_by_name(name: &str) -> std::io::Result<u32> {
         return Err(std::io::Error::other(format!("if_nametoindex failed for '{name}'")));
     }
     Ok(idx)
+}
+
+/// The BSD name of the interface at `interface_index`.
+#[cfg(target_os = "macos")]
+pub(crate) fn interface_name(interface_index: u32) -> std::io::Result<String> {
+    let mut name = [0 as libc::c_char; libc::IF_NAMESIZE];
+    // SAFETY: `name` is exactly the IF_NAMESIZE bytes `if_indextoname` requires.
+    if unsafe { libc::if_indextoname(interface_index, name.as_mut_ptr()) }.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: on success the buffer holds a NUL-terminated interface name.
+    let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) };
+    Ok(name.to_string_lossy().into_owned())
 }
 
 // Reachability probes =================================================================================================

@@ -274,6 +274,8 @@ fn routing_global_net_state_upstream_is_the_same_with_the_splits_in() {
     let by_the_gateway = ServerRoute::NeedsBypass(gateway);
     let mut routes = install(&routing, &tun, SERVER_IP, &by_the_gateway).unwrap_or_else(|why| panic!("{why}"));
     assert_eq!(upstream("under the splits"), before);
+    #[cfg(target_os = "macos")]
+    crate::gateway::assert_the_choice_is_the_kernels(Some(tun.device.identity()));
     assert!(
         !server_enters_tun("under the splits"),
         "the server's own route keeps it outside the TUN"

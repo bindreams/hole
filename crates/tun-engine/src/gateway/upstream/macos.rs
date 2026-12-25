@@ -1,8 +1,8 @@
-//! macOS: the kernel's own lookups, over a routing socket (`RTM_GET`).
+//! macOS: the route table, copied in one read (`sysctl`, `NET_RT_DUMP`), and the kernel's own lookup of one address
+//! over a routing socket (`RTM_GET`).
 //!
-//! A default route of the machine is the longest prefix that holds the unspecified address, as Windows' is chosen:
-//! traffic follows another VPN's `0.0.0.0/1`, so its hop is the machine's default. The lookup of that address itself
-//! answers with it, since Hole's splits leave the address out.
+//! A network can be in the table more than once: general, for every socket, and scoped, for the sockets bound to one
+//! interface.
 
 use std::ffi::c_int;
 use std::io::{Error, ErrorKind};
@@ -15,7 +15,7 @@ use tracing::{debug, info, warn};
 
 use super::{outlasts_the_splits, ServerHop, Upstream};
 use crate::device::TunIdentity;
-use crate::gateway::{GatewayError, RouteHop};
+use crate::gateway::{interface_name, GatewayError, RouteHop};
 use crate::routing_socket::{header, open, receive};
 
 const DEFAULT_V4: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
@@ -24,46 +24,71 @@ const DEFAULT_V6: IpAddr = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
 /// The loopback interface.
 const LOOPBACK: &str = "lo0";
 
-/// What the kernel is asked for.
-#[derive(Debug, Clone, Copy)]
-enum Query {
-    /// The route a new connection to this address takes.
-    Host(IpAddr),
-    /// The route whose key is exactly this network.
-    Network(IpNet),
-}
-
-/// One route as the kernel holds it.
+/// One route in the table.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct KernelRoute {
+struct TableRoute {
     /// The network the route is keyed on, a single address for a host route.
     network: IpNet,
-    hop: RouteHop,
+    /// Unspecified for a route with no gateway. `None`: the gateway is no IP address.
+    next_hop: Option<IpAddr>,
+    interface_index: u32,
     flags: c_int,
 }
 
-impl KernelRoute {
-    /// Whether every socket's lookup finds the route: not a clone, which expires, nor one that only sockets bound to
-    /// its interface look up.
-    fn is_general(&self) -> bool {
-        self.flags & (libc::RTF_WASCLONED | libc::RTF_IFSCOPE) == 0
+impl TableRoute {
+    fn is_scoped(&self) -> bool {
+        self.flags & libc::RTF_IFSCOPE != 0
+    }
+
+    /// Whether the kernel made the route for one address from a network's. It expires.
+    fn is_clone(&self) -> bool {
+        self.flags & libc::RTF_WASCLONED != 0
+    }
+
+    /// Whether the route rejects its traffic, or drops it.
+    fn discards(&self) -> bool {
+        self.flags & (libc::RTF_REJECT | libc::RTF_BLACKHOLE) != 0
+    }
+
+    /// Whether both are one route, read twice. The flags may differ: only a lookup's answer has `RTF_DONE`.
+    fn is_same_as(&self, other: &Self) -> bool {
+        let key = |route: &Self| (route.network, route.interface_index, route.next_hop);
+        key(self) == key(other)
+    }
+
+    fn hop(&self, interface_alias: String) -> Result<RouteHop, GatewayError> {
+        let next_hop = self
+            .next_hop
+            .ok_or_else(|| query_failed(malformed("a gateway route with no IP gateway")))?;
+        Ok(RouteHop {
+            next_hop,
+            interface_index: self.interface_index,
+            interface_alias,
+        })
     }
 }
 
-/// What the kernel answers to a [`Query`].
+/// The route the kernel's lookup of an address found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct FoundRoute {
+    route: TableRoute,
+    interface_alias: String,
+}
+
+/// What the kernel's lookup of an address answers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Answer {
-    Route(KernelRoute),
-    /// The route that matches rejects its traffic, or drops it.
-    Discards(KernelRoute),
+    Route(FoundRoute),
+    /// The route that matches discards its traffic.
+    Discards(FoundRoute),
     NoRoute,
 }
 
 impl Answer {
     /// The route, if it carries traffic.
-    fn route(self) -> Option<KernelRoute> {
+    fn route(self) -> Option<FoundRoute> {
         match self {
-            Self::Route(route) => Some(route),
+            Self::Route(found) => Some(found),
             Self::Discards(_) => None,
             Self::NoRoute => None,
         }
@@ -71,111 +96,133 @@ impl Answer {
 }
 
 pub(super) fn upstream(tun: Option<&TunIdentity>) -> Result<Upstream, GatewayError> {
-    let tun = tun.map(TunIdentity::alias);
-    Ok(Upstream {
-        ipv4: default_hop(DEFAULT_V4, tun, lookup)?,
-        ipv6: default_hop(DEFAULT_V6, tun, lookup)?,
-    })
+    upstream_with(tun.map(TunIdentity::alias), read_table, alias_of)
 }
 
 pub(super) fn enters_tun(dest: IpAddr, tun: &TunIdentity) -> Result<bool, GatewayError> {
-    let route = lookup(Query::Host(dest))?.route();
-    Ok(route.is_some_and(|route| route.hop.interface_alias == tun.alias()))
+    let found = lookup(dest)?.route();
+    Ok(found.is_some_and(|found| found.interface_alias == tun.alias()))
 }
 
-/// The network of `length` that holds `address`.
-fn network_of(address: IpAddr, length: u8) -> IpNet {
-    IpNet::new(address, length).expect("no longer than the address").trunc()
-}
-
-/// Whether `answer`, the kernel's for a family's unspecified address or for a network that holds it, names the family's
-/// default route with the interface `tun` left out. Otherwise a shorter prefix may.
-///
-/// A longer prefix than the default route's counts only when it is general and a network. A default route may be scoped:
-/// where one interface holds it beside a general prefix keyed on the unspecified address, traffic follows it too.
-fn names_the_default(answer: &Answer, tun: Option<&str>) -> bool {
-    match answer {
-        Answer::Route(route) => {
-            let of_the_tun = tun == Some(route.hop.interface_alias.as_str());
-            let general_network = route.is_general() && route.flags & libc::RTF_HOST == 0;
-            !of_the_tun && (route.network.prefix_len() == 0 || general_network)
-        }
-        Answer::Discards(_) => false,
-        // No route holds the address.
-        Answer::NoRoute => true,
-    }
-}
-
-/// The default route of the family whose unspecified address is `unspecified`, when the interface `tun` has none: the
-/// longest prefix that holds that address.
-///
-/// The kernel sends each answer to every routing socket on the machine, so the prefixes are asked for one by one only
-/// when its answer for the address itself does not settle it.
-fn default_hop(
-    unspecified: IpAddr,
+/// Both families' default routes from one read of the table, the routes on the interface `tun` left out.
+fn upstream_with(
     tun: Option<&str>,
-    lookup: impl Fn(Query) -> Result<Answer, GatewayError>,
-) -> Result<Option<RouteHop>, GatewayError> {
-    let answer = lookup(Query::Host(unspecified))?;
-    if names_the_default(&answer, tun) {
-        return Ok(answer.route().map(|route| route.hop));
-    }
-    for length in (0..=IpNet::from(unspecified).prefix_len()).rev() {
-        let answer = lookup(Query::Network(network_of(unspecified, length)))?;
-        if answer != Answer::NoRoute && names_the_default(&answer, tun) {
-            return Ok(answer.route().map(|route| route.hop));
+    read_table: impl Fn() -> Result<Vec<TableRoute>, GatewayError>,
+    alias_of: impl Fn(u32) -> Result<String, GatewayError>,
+) -> Result<Upstream, GatewayError> {
+    let outside_the_tun =
+        |route: &TableRoute| tun.is_none_or(|tun| !alias_of(route.interface_index).is_ok_and(|alias| alias == tun));
+    loop {
+        let table = read_table()?;
+        let mut hops = [None, None];
+        let mut interface_gone = false;
+        for (hop, unspecified) in hops.iter_mut().zip([DEFAULT_V4, DEFAULT_V6]) {
+            if let Some(route) = default_route(&table, unspecified, outside_the_tun) {
+                *hop = hop_of(route, &read_table, &alias_of)?;
+                interface_gone |= hop.is_none();
+            }
+        }
+        if !interface_gone {
+            let [ipv4, ipv6] = hops;
+            return Ok(Upstream { ipv4, ipv6 });
         }
     }
-    Ok(None)
+}
+
+/// The hop of `route`, an entry of the table read last. `None`: its interface has gone since, and the route with it.
+fn hop_of(
+    route: &TableRoute,
+    read_table: impl Fn() -> Result<Vec<TableRoute>, GatewayError>,
+    alias_of: impl Fn(u32) -> Result<String, GatewayError>,
+) -> Result<Option<RouteHop>, GatewayError> {
+    match alias_of(route.interface_index) {
+        Ok(alias) => route.hop(alias).map(Some),
+        Err(e) if read_table()?.contains(route) => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
+/// The default route, as [`Upstream`] defines it, of the family whose unspecified address is `unspecified`, among the
+/// routes that `counts` accepts.
+///
+/// The longest general network picks the interface. Where that interface also has scoped networks that hold the address,
+/// the kernel answers every socket with the longest of those (`rt_lookup_common`, `bsd/net/route.c`), so it gives the
+/// gateway. A scoped route on another interface decides nothing.
+fn default_route(
+    table: &[TableRoute],
+    unspecified: IpAddr,
+    counts: impl Fn(&TableRoute) -> bool,
+) -> Option<&TableRoute> {
+    let networks = || {
+        table.iter().filter(|route| {
+            let is_network = route.flags & libc::RTF_HOST == 0 && !route.is_clone();
+            route.network.contains(&unspecified) && is_network && !route.discards() && counts(route)
+        })
+    };
+    let length = |route: &&TableRoute| route.network.prefix_len();
+    let general = networks().filter(|route| !route.is_scoped()).max_by_key(length)?;
+    let scoped = networks()
+        .filter(|route| route.is_scoped() && route.interface_index == general.interface_index)
+        .max_by_key(length);
+    Some(scoped.unwrap_or(general))
 }
 
 /// The route to `dest`, read before the splits go in. `None`: the machine has no route to it.
 pub(super) fn server_route(dest: IpAddr) -> Result<Option<ServerHop>, GatewayError> {
-    server_route_with(dest, lookup)
+    server_route_with(dest, || lookup(dest), read_table, alias_of)
 }
 
 /// The interface of the route to `dest` now.
 pub(in crate::gateway) fn best_route_interface(dest: IpAddr) -> Result<Option<u32>, GatewayError> {
-    Ok(lookup(Query::Host(dest))?
-        .route()
-        .map(|route| route.hop.interface_index))
+    Ok(lookup(dest)?.route().map(|found| found.route.interface_index))
 }
 
 fn server_route_with(
     dest: IpAddr,
-    lookup: impl Fn(Query) -> Result<Answer, GatewayError>,
+    lookup: impl Fn() -> Result<Answer, GatewayError>,
+    read_table: impl Fn() -> Result<Vec<TableRoute>, GatewayError>,
+    alias_of: impl Fn(u32) -> Result<String, GatewayError>,
 ) -> Result<Option<ServerHop>, GatewayError> {
-    let mut read = lookup(Query::Host(dest))?;
     loop {
-        let route = match read {
-            Answer::Route(route) => route,
-            Answer::Discards(route) => {
+        let FoundRoute { route, interface_alias } = match lookup()? {
+            Answer::Route(found) => found,
+            Answer::Discards(found) => {
                 warn!(
-                    interface = %route.hop.interface_alias,
-                    prefix_length = route.network.prefix_len(),
+                    interface = %found.interface_alias,
+                    prefix_length = found.route.network.prefix_len(),
                     "the route to the server discards its traffic, so the server cannot be reached"
                 );
                 return Ok(None);
             }
             Answer::NoRoute => return Ok(None),
         };
+        let own = route.hop(interface_alias)?;
         if route.flags & libc::RTF_GATEWAY != 0 {
             return Ok(Some(ServerHop {
-                hop: route.hop,
+                hop: own,
                 stands: false,
             }));
         }
-        let stands = stands(dest, &route, &lookup)?;
-        let hop = if stands {
-            route.hop.clone()
-        } else {
-            bypass_hop(dest, &route, &lookup)?
-        };
-        // The table may have changed between the reads above: they describe one route only if it still stands.
-        read = lookup(Query::Host(dest))?;
-        if !matches!(&read, Answer::Route(again) if again.hop == route.hop) {
+        let table = read_table()?;
+        // The lookup and the table are two reads: they describe one state only if the route is still there.
+        if !table.iter().any(|held| held.is_same_as(&route)) {
+            debug!("the route to the server changed while it was read; reading again");
             continue;
         }
+        let stands = stands(dest, &table);
+        // This machine's own addresses leave by `lo0`: the gateway is no way to them.
+        let gateway = if stands || own.interface_alias == LOOPBACK {
+            None
+        } else {
+            default_gateway(dest, &table)
+        };
+        let hop = match gateway {
+            Some(gateway) => hop_of(gateway, &read_table, &alias_of)?,
+            None => Some(own),
+        };
+        let Some(hop) = hop else {
+            continue;
+        };
         info!(
             interface = %hop.interface_alias,
             stands,
@@ -185,107 +232,141 @@ fn server_route_with(
     }
 }
 
-/// Whether the machine's own route still carries `dest` once the splits are in; `route` is the direct one `dest` takes
-/// now. An unscoped lookup starts from the longest unscoped prefix, so a route there that is longer than the split
-/// keeps every lookup as it is, whichever interface it names.
-///
-/// `false` also means "cannot be told": where one interface holds a prefix both scoped and unscoped, the kernel answers
-/// the scoped one. A scoped route on another interface hides nothing.
-fn stands(
-    dest: IpAddr,
-    route: &KernelRoute,
-    lookup: impl Fn(Query) -> Result<Answer, GatewayError>,
-) -> Result<bool, GatewayError> {
-    if route.is_general() && outlasts_the_splits(dest, route.network.prefix_len()) {
-        return Ok(true);
-    }
-    // A clone hides the network it was cloned from.
-    let lengths = (0..=IpNet::from(dest).prefix_len()).rev();
-    for length in lengths.filter(|&length| outlasts_the_splits(dest, length)) {
-        let network = Query::Network(network_of(dest, length));
-        if lookup(network)?.route().is_some_and(|route| route.is_general()) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+/// Whether the machine's own routes still carry `dest` once the splits are in. The kernel's lookup starts from the
+/// longest general route, so one that is longer than the split keeps every lookup as it is, whichever interface it
+/// names.
+fn stands(dest: IpAddr, table: &[TableRoute]) -> bool {
+    table.iter().any(|route| {
+        let is_general = !route.is_scoped() && !route.is_clone();
+        let carries_dest = route.network.contains(&dest) && !route.discards();
+        is_general && carries_dest && outlasts_the_splits(dest, route.network.prefix_len())
+    })
 }
 
-/// The hop of the bypass to `dest`, whose direct `route` the splits would replace: the default gateway, or the route's
-/// own interface when there is none. The default gateway and this machine's own addresses, which leave by `lo0`, have
-/// no way through the gateway.
-fn bypass_hop(
-    dest: IpAddr,
-    route: &KernelRoute,
-    lookup: impl Fn(Query) -> Result<Answer, GatewayError>,
-) -> Result<RouteHop, GatewayError> {
-    if route.hop.interface_alias == LOOPBACK {
-        return Ok(route.hop.clone());
-    }
+/// The `/0` route whose gateway can carry a bypass to `dest`. `None`: there is no such route, it names no gateway, or
+/// `dest` is that gateway.
+fn default_gateway(dest: IpAddr, table: &[TableRoute]) -> Option<&TableRoute> {
     let unspecified = if dest.is_ipv4() { DEFAULT_V4 } else { DEFAULT_V6 };
-    let default = lookup(Query::Network(network_of(unspecified, 0)))?.route();
-    let gateway = default.filter(|default| ![unspecified, dest].contains(&default.hop.next_hop));
-    Ok(gateway.unwrap_or_else(|| route.clone()).hop)
+    default_route(table, unspecified, |route| route.network.prefix_len() == 0)
+        .filter(|route| ![Some(unspecified), Some(dest)].contains(&route.next_hop))
+}
+
+/// The name of the interface at `interface_index`.
+fn alias_of(interface_index: u32) -> Result<String, GatewayError> {
+    interface_name(interface_index).map_err(|source| GatewayError::InterfaceNameUnavailable {
+        interface_index,
+        source,
+    })
+}
+
+fn query_failed(source: Error) -> GatewayError {
+    warn!(error = &source as &dyn std::error::Error, "reading the routes failed");
+    GatewayError::RouteQueryFailed {
+        code: source.raw_os_error().unwrap_or(0) as u32,
+        source,
+    }
+}
+
+// The route table =====================================================================================================
+
+/// The routes of both families, as they were at one moment.
+fn read_table() -> Result<Vec<TableRoute>, GatewayError> {
+    dump().and_then(|dump| parse_table(&dump)).map_err(query_failed)
+}
+
+/// The kernel's copy of the table: one `RTM_GET` message per route. The kernel writes it under one hold of the table's
+/// lock (`sysctl_rtsock`, `bsd/net/rtsock.c`), and tells no routing socket.
+fn dump() -> std::io::Result<Vec<u8>> {
+    const BOTH_FAMILIES: c_int = 0;
+    let mut name = [libc::CTL_NET, libc::PF_ROUTE, 0, BOTH_FAMILIES, libc::NET_RT_DUMP, 0];
+    let mut read = |buffer: *mut u8, size: &mut usize| {
+        // SAFETY: `name` holds as many numbers as its length says, and `buffer` is null or has room for `size` bytes.
+        let status = unsafe {
+            libc::sysctl(
+                name.as_mut_ptr(),
+                name.len() as libc::c_uint,
+                buffer.cast(),
+                size,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if status == 0 {
+            Ok(())
+        } else {
+            Err(Error::last_os_error())
+        }
+    };
+    loop {
+        let mut size = 0;
+        read(std::ptr::null_mut(), &mut size)?;
+        let mut table = vec![0; size];
+        match read(table.as_mut_ptr(), &mut size) {
+            Ok(()) => {
+                table.truncate(size);
+                return Ok(table);
+            }
+            Err(e) if e.raw_os_error() == Some(libc::ENOMEM) => {
+                debug!("the route table grew while it was read; reading again");
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// The routes in `dump`.
+fn parse_table(mut dump: &[u8]) -> std::io::Result<Vec<TableRoute>> {
+    let mut routes = Vec::new();
+    while !dump.is_empty() {
+        let length = header(dump).map(|header| usize::from(header.rtm_msglen));
+        let (message, rest) = length
+            .and_then(|length| dump.split_at_checked(length))
+            .ok_or_else(|| malformed("a route table that ends within a message"))?;
+        routes.push(parse(message)?.0);
+        dump = rest;
+    }
+    Ok(routes)
 }
 
 // The routing socket ==================================================================================================
 
-/// The kernel's answer to `query`.
-fn lookup(query: Query) -> Result<Answer, GatewayError> {
-    let answer = loop {
-        match ask(query) {
+/// The route a new connection to `dest` takes. The kernel sends the answer to every routing socket on the machine.
+fn lookup(dest: IpAddr) -> Result<Answer, GatewayError> {
+    let found = loop {
+        match ask(dest) {
             Ok(Reply::Lost) => debug!("the routing socket dropped the answer; asking again"),
             Ok(Reply::NoRoute) => return Ok(Answer::NoRoute),
-            Ok(Reply::Message(message)) => break parse(&message),
+            Ok(Reply::Message(message)) => break parse_answer(&message),
             Err(e) => break Err(e),
         }
     };
-    let route = answer.map_err(|source| {
-        warn!(
-            error = &source as &dyn std::error::Error,
-            "the routing socket's lookup failed"
-        );
-        GatewayError::RouteQueryFailed {
-            code: source.raw_os_error().unwrap_or(0) as u32,
-            source,
-        }
-    })?;
-    Ok(answer_to(query, route))
-}
-
-/// What `route`, the kernel's reply to `query`, says.
-fn answer_to(query: Query, route: KernelRoute) -> Answer {
-    // For a key that is not in the table the kernel may answer with the default route instead.
-    if let Query::Network(network) = query {
-        if route.network != network || route.flags & libc::RTF_HOST != 0 {
-            return Answer::NoRoute;
-        }
-    }
-    if route.flags & (libc::RTF_REJECT | libc::RTF_BLACKHOLE) != 0 {
+    let found = found.map_err(query_failed)?;
+    if found.route.discards() {
         debug!("the route that matches discards its traffic");
-        return Answer::Discards(route);
+        return Ok(Answer::Discards(found));
     }
-    Answer::Route(route)
+    Ok(Answer::Route(found))
 }
 
 enum Reply {
-    /// The `RTM_GET` message that answers the query.
+    /// The `RTM_GET` message that answers the question.
     Message(Vec<u8>),
     NoRoute,
     /// The socket's buffer had no room for the answer.
     Lost,
 }
 
-/// Tells one query's answer from another's on the same process id.
+/// Tells one question's answer from another's on the same process id.
 static SEQUENCE: AtomicI32 = AtomicI32::new(0);
 
 /// Asks the kernel once, on a socket of its own.
 ///
 /// The kernel appends the answer to the socket's buffer within the `write` (`route_output`, `bsd/net/rtsock.c`), so
 /// a buffer read empty without it means it was dropped, and no read waits.
-fn ask(query: Query) -> std::io::Result<Reply> {
+fn ask(dest: IpAddr) -> std::io::Result<Reply> {
     let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let socket = open()?;
-    if let Err(e) = socket.send(&request(query, sequence)) {
+    if let Err(e) = socket.send(&request(dest, sequence)) {
         return match e.raw_os_error() {
             Some(libc::ESRCH) => Ok(Reply::NoRoute),
             _ => Err(e),
@@ -310,16 +391,10 @@ fn ask(query: Query) -> std::io::Result<Reply> {
     }
 }
 
-/// The `RTM_GET` message for `query`: the header, then the socket addresses `rtm_addrs` names, in bit order.
-fn request(query: Query, sequence: i32) -> Vec<u8> {
-    let (address, mask) = match query {
-        Query::Host(address) => (address, None),
-        Query::Network(network) => (network.network(), Some(network.netmask())),
-    };
-    let mut addresses = sockaddr_of(address);
-    if let Some(mask) = mask {
-        addresses.extend(sockaddr_of(mask));
-    }
+/// The `RTM_GET` message that asks for the route to `dest`: the header, then the socket addresses `rtm_addrs` names, in
+/// bit order.
+fn request(dest: IpAddr, sequence: i32) -> Vec<u8> {
+    let mut addresses = sockaddr_of(dest);
     // An empty interface address asks for the interface's name in the answer.
     // SAFETY: all zeroes is a valid `sockaddr_dl`.
     let mut interface: libc::sockaddr_dl = unsafe { std::mem::zeroed() };
@@ -332,7 +407,7 @@ fn request(query: Query, sequence: i32) -> Vec<u8> {
     header.rtm_msglen = (size_of::<libc::rt_msghdr>() + addresses.len()) as u16;
     header.rtm_version = libc::RTM_VERSION as u8;
     header.rtm_type = libc::RTM_GET as u8;
-    header.rtm_addrs = libc::RTA_DST | libc::RTA_IFP | if mask.is_some() { libc::RTA_NETMASK } else { 0 };
+    header.rtm_addrs = libc::RTA_DST | libc::RTA_IFP;
     header.rtm_seq = sequence;
 
     let mut message = bytes_of(&header).to_vec();
@@ -374,11 +449,20 @@ fn bytes_of<T: Copy>(value: &T) -> &[u8] {
     unsafe { std::slice::from_raw_parts((value as *const T).cast(), size_of::<T>()) }
 }
 
-// The answer ==========================================================================================================
+// The messages ========================================================================================================
 
-/// The route an `RTM_GET` answer describes.
-fn parse(message: &[u8]) -> std::io::Result<KernelRoute> {
-    let malformed = |what: &'static str| Error::new(ErrorKind::InvalidData, what);
+/// The route in the kernel's answer to [`request`].
+fn parse_answer(message: &[u8]) -> std::io::Result<FoundRoute> {
+    let (route, addresses) = parse(message)?;
+    let interface_alias = addresses
+        .interface
+        .and_then(link_name)
+        .ok_or_else(|| malformed("a route with no interface name"))?;
+    Ok(FoundRoute { route, interface_alias })
+}
+
+/// The route an `RTM_GET` message describes, and the message's addresses.
+fn parse(message: &[u8]) -> std::io::Result<(TableRoute, Addresses<'_>)> {
     let header = header(message).ok_or_else(|| malformed("a routing message shorter than its header"))?;
     let addresses = Addresses::read(header.rtm_addrs, &message[size_of::<libc::rt_msghdr>()..])
         .ok_or_else(|| malformed("a routing message shorter than its addresses"))?;
@@ -394,27 +478,23 @@ fn parse(message: &[u8]) -> std::io::Result<KernelRoute> {
         addresses.netmask.map_or(0, |mask| mask_length(mask, destination))
     };
     let next_hop = if header.rtm_flags & libc::RTF_GATEWAY != 0 {
-        addresses
-            .gateway
-            .and_then(ip_of)
-            .ok_or_else(|| malformed("a gateway route with no IP gateway"))?
+        addresses.gateway.and_then(ip_of)
     } else if destination.is_ipv4() {
-        DEFAULT_V4
+        Some(DEFAULT_V4)
     } else {
-        DEFAULT_V6
+        Some(DEFAULT_V6)
     };
-    Ok(KernelRoute {
+    let route = TableRoute {
         network: IpNet::new(destination, length).map_err(|_| malformed("a netmask longer than its address"))?,
-        hop: RouteHop {
-            next_hop,
-            interface_index: u32::from(header.rtm_index),
-            interface_alias: addresses
-                .interface
-                .and_then(link_name)
-                .ok_or_else(|| malformed("a route with no interface name"))?,
-        },
+        next_hop,
+        interface_index: u32::from(header.rtm_index),
         flags: header.rtm_flags,
-    })
+    };
+    Ok((route, addresses))
+}
+
+fn malformed(what: &'static str) -> Error {
+    Error::new(ErrorKind::InvalidData, what)
 }
 
 /// The socket addresses of a routing message, each cut to its own length.
@@ -500,4 +580,4 @@ fn link_name(sockaddr: &[u8]) -> Option<String> {
 
 #[cfg(test)]
 #[path = "macos_tests.rs"]
-mod macos_tests;
+pub(in crate::gateway) mod macos_tests;
