@@ -234,6 +234,32 @@ impl Refusal {
     }
 }
 
+/// What a Disconnect could not undo. The sentence for a person is written where it is shown.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Leftover {
+    /// The record that Hole is meant to be disconnected was not saved.
+    Target,
+    /// A record of installed routes is still there.
+    Routes,
+    /// The record of installed routes cannot be read, so whether any is still there is not known.
+    RoutesUnknown,
+    /// A block is still in force.
+    Cover,
+    /// The block could not be lifted for certain, and whether one is in force could not be found out.
+    CoverUnknown,
+}
+
+/// Why a `POST /v1/stop` did not undo everything (the 500 body).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StopError {
+    /// The connection has ended, and `left` stayed.
+    Incomplete { left: Vec<Leftover> },
+    /// The disconnect did not run to its end. `message` is the system-authored, PII-free reason.
+    Failed { message: String },
+}
+
 /// The body of a 409 on `POST /v1/attach`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Refused {
@@ -254,7 +280,8 @@ pub struct Hello {
 /// these variants internally.
 ///
 /// Error channels split by operation: `Start` failures are the typed
-/// [`StartFailed`](BridgeResponse::StartFailed); every other operation uses
+/// [`StartFailed`](BridgeResponse::StartFailed), `Stop` failures the typed
+/// [`StopFailed`](BridgeResponse::StopFailed); every other operation uses
 /// the stringly `Error { message }`.
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 pub enum BridgeResponse {
@@ -270,6 +297,9 @@ pub enum BridgeResponse {
         /// What the bridge measured about a standing lockdown cover on the
         /// host, as opposed to whether this process owns one.
         cover_presence: CoverPresence,
+        /// Whether a cover that `cover_presence` does not measure may still block: the bridge could not confirm its
+        /// release.
+        release_unconfirmed: bool,
         /// Whether a covered start failed and left the host fail-closed (blocked,
         /// not leaked) while not running. Drives the GUI's distinct blocked state
         /// (Retry / Disconnect).
@@ -282,6 +312,8 @@ pub enum BridgeResponse {
     },
     /// Typed `POST /v1/start` failure. See [`StartError`].
     StartFailed(StartError),
+    /// Typed `POST /v1/stop` failure. See [`StopError`].
+    StopFailed(StopError),
     Metrics {
         bytes_in: u64,
         bytes_out: u64,
@@ -317,6 +349,7 @@ impl dump::Dump for BridgeResponse {
             | BridgeResponse::Status { .. }
             | BridgeResponse::Error { .. }
             | BridgeResponse::StartFailed(_)
+            | BridgeResponse::StopFailed(_)
             | BridgeResponse::Metrics { .. }
             | BridgeResponse::Diagnostics { .. }
             | BridgeResponse::TestServerResult { .. } => dump::from_serialize(self),

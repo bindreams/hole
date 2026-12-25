@@ -122,9 +122,8 @@ Hole changes the computer's routes and DNS settings to send traffic through the 
 disconnects. If it is stopped in the middle, or the {term}`kill switch` is holding traffic back, the computer can be left
 without internet. Work down this list and stop when the internet is back. The first two steps need no terminal.
 
-1. **Disconnect or Unblock Network.** Click the power button, or choose **Disconnect** in the {term}`tray` menu. If the
-   tray menu shows **Unblock Network (disconnects, turns Lockdown off)**, choose that: it removes the block and turns the
-   {term}`kill switch` off.
+1. **Disconnect or Unblock Network.** Choose **Disconnect** in the {term}`tray` menu. If the tray menu shows **Unblock
+   Network (disconnects, turns Lockdown off)**, choose that: it removes the block and turns the {term}`kill switch` off.
 
 1. **Restart the computer.** Hole's bridge starts with the computer, and when it starts it cleans up the routes and
    plugin processes that a crashed run left behind. After updating from 0.6.0, 0.7.0 or 0.7.1 on macOS, a plugin left
@@ -143,7 +142,7 @@ without internet. Work down this list and stop when the internet is back. The fi
    ```
 
    `hole.exe` is a graphical program, so PowerShell would not wait for a plain `hole bridge unlock`; `Start-Process -Wait` makes it wait, and the number it prints is the result. `0` means the block is lifted. Anything else means
-   unlock refused or failed: run both lines again.
+   unlock refused, could not lift the block, or could not save that the kill switch is off: run both lines again.
 
    On a Mac, in Terminal:
 

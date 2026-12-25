@@ -871,7 +871,7 @@ fn admit_own_traffic_with<T: CoverRulesetOps + ?Sized>(
 }
 
 /// Fail-loud disengage of the standing cover: restore the host ([`restore_standing`]: the captured snapshot, else
-/// `/etc/pf.conf`), clear the record, drop our pf refcount ([`release`]). `bridge unlock`, the startup sweep when the
+/// `/etc/pf.conf`), clear the record, drop our pf refcount ([`release`]). [`release_all`], the startup sweep when the
 /// intent is off, the standing guard's `Drop` and the back-out of a failed engage come here.
 ///
 /// Gates on [`lockdown_cover_presence`] (pf's own answer folded with the state file), not on the file alone: pf's label

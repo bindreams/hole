@@ -4,6 +4,14 @@ use crate::setup::BridgeInstallStatus;
 use hole_common::protocol::{BridgeResponse, StartError};
 use hole_common::update_marker::{Marker, MarkerInfo};
 
+/// A report of the standing cover alone.
+pub(crate) fn standing(standing: CoverPresence) -> CoverReport {
+    CoverReport {
+        standing,
+        release_unconfirmed: false,
+    }
+}
+
 fn sample_marker() -> MarkerInfo {
     marker_naming(
         cosca::identity::ProcessId::current()
@@ -98,7 +106,7 @@ fn cell_bumps_seq_only_on_change() {
             bridge: BridgeState::Answered { running: false },
             error: None,
             lockdown_enabled: false,
-            cover_presence: CoverPresence::Absent,
+            cover: CoverReport::NONE,
             blocked_until_connected: false
         }
     );
@@ -112,7 +120,7 @@ fn cell_bumps_seq_only_on_change() {
             bridge: BridgeState::Answered { running: true },
             error: None,
             lockdown_enabled: false,
-            cover_presence: CoverPresence::Absent,
+            cover: CoverReport::NONE,
             blocked_until_connected: false
         }
     );
@@ -124,7 +132,7 @@ fn cell_bumps_seq_only_on_change() {
             bridge: BridgeState::Answered { running: false },
             error: None,
             lockdown_enabled: false,
-            cover_presence: CoverPresence::Absent,
+            cover: CoverReport::NONE,
             blocked_until_connected: false
         }
     );
@@ -145,7 +153,7 @@ async fn cell_wakes_watchers_only_on_change() {
             bridge: BridgeState::Answered { running: true },
             error: None,
             lockdown_enabled: false,
-            cover_presence: CoverPresence::Absent,
+            cover: CoverReport::NONE,
             blocked_until_connected: false,
         }
     );
@@ -156,11 +164,11 @@ fn commit_status_carries_lockdown_fields() {
     let cell = ProxyStateCell::new();
     // Initial snapshot defaults the lockdown fields to false.
     let s0 = cell.snapshot();
-    assert!(!s0.lockdown_enabled && s0.cover_presence == CoverPresence::Absent);
+    assert!(!s0.lockdown_enabled && s0.cover.standing == CoverPresence::Absent);
     // A Status commit threads both lockdown bools alongside `running`.
-    cell.commit_status(true, None, true, CoverPresence::Absent, false);
+    cell.commit_status(true, None, true, standing(CoverPresence::Absent), false);
     let s1 = cell.snapshot();
-    assert!(s1.running() && s1.lockdown_enabled && s1.cover_presence == CoverPresence::Absent);
+    assert!(s1.running() && s1.lockdown_enabled && s1.cover.standing == CoverPresence::Absent);
     assert_eq!(s1.seq, 1, "seq bumped on change");
 }
 
@@ -170,15 +178,15 @@ fn commit_preserves_lockdown_fields() {
     // `commit_status`); its `..*snap` must NOT clobber the lockdown warning state
     // a prior Status established (`enabled && !active` is the tray warning state).
     let cell = ProxyStateCell::new();
-    cell.commit_status(true, None, true, CoverPresence::Absent, false); // running + lockdown enabled, not active
+    cell.commit_status(true, None, true, standing(CoverPresence::Absent), false); // running + lockdown enabled, not active
     let before = cell.snapshot();
-    assert!(before.lockdown_enabled && before.cover_presence == CoverPresence::Absent);
+    assert!(before.lockdown_enabled && before.cover.standing == CoverPresence::Absent);
 
     cell.commit(false); // a Stop/transport observation knows only `running`
     let after = cell.snapshot();
     assert!(!after.running(), "running flipped to false");
     assert!(
-        after.lockdown_enabled && after.cover_presence == CoverPresence::Absent,
+        after.lockdown_enabled && after.cover.standing == CoverPresence::Absent,
         "commit must preserve the lockdown fields, got {after:?}"
     );
     assert_eq!(after.seq, before.seq + 1, "running change bumps seq");
@@ -186,17 +194,17 @@ fn commit_preserves_lockdown_fields() {
 
 #[skuld::test]
 fn commit_clears_blocked_on_a_settled_running_edge() {
-    // Go-Offline from the blocked state (running=false, blocked=true) sends Stop;
-    // the Ack commits running=false. Running is ALREADY false, so without clearing
+    // A settled non-Status answer over the blocked state commits running=false.
+    // Running is ALREADY false, so without clearing
     // blocked this would short-circuit and leave the tray showing "Blocked" until
     // the next Status poll. A settled running edge resolves the transient blocked
     // sub-state, so commit clears the flag AND bumps seq to repaint immediately.
     let cell = ProxyStateCell::new();
-    cell.commit_status(false, None, false, CoverPresence::Absent, true); // enter the blocked state
+    cell.commit_status(false, None, false, standing(CoverPresence::Absent), true); // enter the blocked state
     let before = cell.snapshot();
     assert!(before.blocked_until_connected, "precondition: blocked");
 
-    cell.commit(false); // the Stop Ack — running already false
+    cell.commit(false); // running already false
     let after = cell.snapshot();
     assert!(
         !after.blocked_until_connected,
@@ -219,7 +227,7 @@ fn commit_status_carries_error_on_death() {
         false,
         Some("proxy task exited unexpectedly".into()),
         false,
-        CoverPresence::Absent,
+        standing(CoverPresence::Absent),
         false,
     );
     let snap = cell.snapshot();
@@ -233,7 +241,13 @@ fn commit_clears_error_on_non_status_running_change() {
     // A non-Status running edge (Start/Stop/Cancel) is user-initiated and
     // carries no death reason — `commit` must clear any prior error.
     let cell = ProxyStateCell::new();
-    cell.commit_status(true, Some("synthetic".into()), false, CoverPresence::Absent, false); // running -> true with an error
+    cell.commit_status(
+        true,
+        Some("synthetic".into()),
+        false,
+        standing(CoverPresence::Absent),
+        false,
+    ); // running -> true with an error
     assert_eq!(cell.snapshot().error.as_deref(), Some("synthetic"));
     cell.commit(false); // clean stop via the non-Status path
     assert_eq!(cell.snapshot().error, None, "non-Status commit must clear error");
@@ -247,7 +261,7 @@ fn reconnect_clears_death_error() {
         false,
         Some("proxy task exited unexpectedly".into()),
         false,
-        CoverPresence::Absent,
+        standing(CoverPresence::Absent),
         false,
     );
     cell.commit(true); // reconnect via a Start Ack
@@ -266,7 +280,7 @@ fn a_death_reason_survives_a_coalesced_unreachable_bridge() {
         false,
         Some("proxy task exited unexpectedly".into()),
         false,
-        CoverPresence::Absent,
+        standing(CoverPresence::Absent),
         false,
     );
     cell.commit_unanswered(ServiceState::Managed(BridgeInstallStatus::Installed));
@@ -289,7 +303,7 @@ fn proxy_snapshot_serializes_error() {
         bridge: BridgeState::Answered { running: false },
         error: Some("boom".into()),
         lockdown_enabled: false,
-        cover_presence: CoverPresence::Absent,
+        cover: CoverReport::NONE,
         blocked_until_connected: false,
     })
     .unwrap();
@@ -299,7 +313,7 @@ fn proxy_snapshot_serializes_error() {
         bridge: BridgeState::Answered { running: false },
         error: None,
         lockdown_enabled: false,
-        cover_presence: CoverPresence::Absent,
+        cover: CoverReport::NONE,
         blocked_until_connected: false,
     })
     .unwrap();
@@ -314,7 +328,7 @@ fn proxy_snapshot_serializes_error() {
         bridge: BridgeState::Unanswered(NoAnswer::NoAccess),
         error: None,
         lockdown_enabled: false,
-        cover_presence: CoverPresence::Absent,
+        cover: CoverReport::NONE,
         blocked_until_connected: false,
     })
     .unwrap();
@@ -333,6 +347,7 @@ fn observed_error_only_from_status_ok() {
         ipv6_bypass_available: true,
         lockdown_enabled: false,
         cover_presence: CoverPresence::Absent,
+        release_unconfirmed: false,
         blocked_until_connected: false,
         settings_revision: hole_common::settings::Revision::absent(),
     });
@@ -356,6 +371,7 @@ fn status_resp(running: bool) -> BridgeResponse {
         ipv6_bypass_available: true,
         lockdown_enabled: false,
         cover_presence: CoverPresence::Absent,
+        release_unconfirmed: false,
         blocked_until_connected: false,
         settings_revision: hole_common::settings::Revision::absent(),
     }
@@ -373,12 +389,14 @@ fn transport_err() -> ClientError {
 
 use axum::routing::{get, post};
 use axum::Json;
-use hole_common::protocol::{EmptyResponse, StatusResponse, ROUTE_RELOAD, ROUTE_START, ROUTE_STATUS, ROUTE_STOP};
+use hole_common::protocol::{
+    EmptyResponse, Leftover, StatusResponse, ROUTE_RELOAD, ROUTE_START, ROUTE_STATUS, ROUTE_STOP,
+};
 use hyper::body::Incoming;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-fn test_socket_path(suffix: &str) -> PathBuf {
+pub(crate) fn test_socket_path(suffix: &str) -> PathBuf {
     std::env::temp_dir().join(format!("hole-link-test-{}-{suffix}.sock", std::process::id()))
 }
 
@@ -409,7 +427,7 @@ fn test_proxy_config() -> hole_common::protocol::ProxyConfig {
     }
 }
 
-fn status_response(running: bool) -> StatusResponse {
+pub(crate) fn status_response(running: bool) -> StatusResponse {
     StatusResponse {
         running,
         uptime_secs: 0,
@@ -419,6 +437,7 @@ fn status_response(running: bool) -> StatusResponse {
         ipv6_bypass_available: true,
         lockdown_enabled: false,
         cover_presence: CoverPresence::Absent,
+        release_unconfirmed: false,
         blocked_until_connected: false,
         settings_revision: hole_common::settings::Revision::absent(),
     }
@@ -426,7 +445,7 @@ fn status_response(running: bool) -> StatusResponse {
 
 /// A no-op self-heal hook for `BridgeLink` tests that don't exercise a
 /// version mismatch.
-fn noop_hook() -> SelfHealHook {
+pub(crate) fn noop_hook() -> SelfHealHook {
     std::sync::Arc::new(|_| {})
 }
 
@@ -435,7 +454,7 @@ fn noop_hook() -> SelfHealHook {
 /// where a stray cutover marker would make the cutover decision `Mask` and hold
 /// the snapshot, breaking these transport-error assertions. A non-existent dir
 /// reads as "no marker" (the `read` ENOENT path), keeping every test hermetic.
-fn test_link(socket_path: PathBuf, self_heal: SelfHealHook) -> BridgeLink {
+pub(crate) fn test_link(socket_path: PathBuf, self_heal: SelfHealHook) -> BridgeLink {
     let marker_dir = std::env::temp_dir().join(format!(
         "hole-link-marker-{}-{}",
         std::process::id(),
@@ -489,7 +508,7 @@ fn sweeping_dead_stub(dir: PathBuf) -> DriverLiveness {
 /// reconnects after transport errors, and `send_oneshot` always dials
 /// fresh). Each connection is served on its own task so a parked handler
 /// cannot block later accepts.
-async fn serve_router(path: &std::path::Path, router: axum::Router) -> tokio::task::JoinHandle<()> {
+pub(crate) async fn serve_router(path: &std::path::Path, router: axum::Router) -> tokio::task::JoinHandle<()> {
     serve_router_on(hole_bridge::socket::LocalListener::bind(path).unwrap(), router)
 }
 
@@ -554,7 +573,7 @@ async fn start_ack_commits_true() {
             bridge: BridgeState::Answered { running: true },
             error: None,
             lockdown_enabled: false,
-            cover_presence: CoverPresence::Absent,
+            cover: CoverReport::NONE,
             blocked_until_connected: false
         }
     );
@@ -622,7 +641,7 @@ async fn transport_error_names_the_service_state() {
                 bridge: BridgeState::Unanswered(NoAnswer::Unreachable(ServiceState::Managed(status))),
                 error: None,
                 lockdown_enabled: false,
-                cover_presence: CoverPresence::Absent,
+                cover: CoverReport::NONE,
                 blocked_until_connected: false
             },
             "{status:?}"
@@ -741,6 +760,54 @@ async fn a_refused_connection_commits_no_access() {
     assert_eq!(snap.seq, 2);
 }
 
+/// A Status answer over a stopped proxy with `cover` over the host.
+fn status_with(cover: CoverReport) -> Result<BridgeResponse, ClientError> {
+    Ok(BridgeResponse::Status {
+        running: false,
+        uptime_secs: 0,
+        error: None,
+        invalid_filters: Vec::new(),
+        udp_proxy_available: true,
+        ipv6_bypass_available: true,
+        lockdown_enabled: true,
+        cover_presence: cover.standing,
+        release_unconfirmed: cover.release_unconfirmed,
+        blocked_until_connected: false,
+        settings_revision: hole_common::settings::Revision::absent(),
+    })
+}
+
+#[skuld::test]
+async fn a_confirmed_disconnect_leaves_no_block_when_the_next_status_is_refused() {
+    let covers = [
+        standing(CoverPresence::Live),
+        CoverReport {
+            standing: CoverPresence::Absent,
+            release_unconfirmed: true,
+        },
+    ];
+    for (cover, elevated) in covers.into_iter().flat_map(|cover| [(cover, false), (cover, true)]) {
+        let case = format!("{cover:?}, elevated: {elevated}");
+        let link = test_link(test_socket_path("disconnect-then-refused"), noop_hook());
+        let record = |kind, result| assert!(link.record(kind, CutoverDecision::PassThrough, &result).is_none());
+        record(ReqKind::Status, status_with(cover));
+        assert_eq!(link.cell().snapshot().block(), super::HostBlock::KillSwitch, "{case}");
+
+        if elevated {
+            link.stop_answered_to_elevated_run(BridgeResponse::Ack).await;
+        } else {
+            record(ReqKind::Stop, Ok(BridgeResponse::Ack));
+        }
+        record(ReqKind::Status, Err(ClientError::PermissionDenied));
+        let snap = link.cell().snapshot();
+        assert_eq!(snap.block(), super::HostBlock::Open, "{case}");
+        assert!(snap.lockdown_enabled);
+
+        record(ReqKind::Status, status_with(cover));
+        assert_eq!(link.cell().snapshot().block(), super::HostBlock::KillSwitch, "{case}");
+    }
+}
+
 #[skuld::test]
 async fn a_refusal_during_an_abandoned_cutover_is_not_a_failed_update() {
     // A refusal says nothing about the tunnel, so it is no evidence the cutover wedged.
@@ -773,7 +840,7 @@ async fn a_refusal_keeps_what_the_last_answer_said_about_the_host() {
         false,
         Some("proxy task exited unexpectedly".into()),
         true,
-        CoverPresence::Live,
+        standing(CoverPresence::Live),
         true,
     );
     assert!(link
@@ -791,7 +858,7 @@ async fn a_refusal_keeps_what_the_last_answer_said_about_the_host() {
             bridge: BridgeState::Unanswered(NoAnswer::NoAccess),
             error: Some("proxy task exited unexpectedly".into()),
             lockdown_enabled: true,
-            cover_presence: CoverPresence::Live,
+            cover: standing(CoverPresence::Live),
             blocked_until_connected: true,
         }
     );
@@ -816,7 +883,7 @@ async fn transport_error_holds_snapshot_while_marker_present() {
             bridge: BridgeState::Answered { running: true },
             error: None,
             lockdown_enabled: false,
-            cover_presence: CoverPresence::Absent,
+            cover: CoverReport::NONE,
             blocked_until_connected: false
         },
         "marker present => transport error holds the last snapshot"
@@ -923,7 +990,7 @@ async fn wedge_reachable_carries_lockdown_change() {
     let s = link.cell().snapshot();
     assert!(!s.running() && s.error.as_deref() == Some(super::UPDATE_FAILED));
     assert!(
-        s.lockdown_enabled && s.cover_presence == CoverPresence::Absent,
+        s.lockdown_enabled && s.cover.standing == CoverPresence::Absent,
         "the wedge Status's lockdown fields must apply, not the stale prior ones"
     );
 }
@@ -1090,16 +1157,16 @@ fn commit_update_failed_applies_a_lockdown_change() {
     // A wedge whose Status carried a lockdown change must surface UPDATE_FAILED
     // AND the new lockdown fields — not preserve the stale prior ones.
     let cell = super::ProxyStateCell::new();
-    cell.commit_status(true, None, false, CoverPresence::Absent, false); // connected, no lockdown
+    cell.commit_status(true, None, false, standing(CoverPresence::Absent), false); // connected, no lockdown
     cell.commit_update_failed(
         super::UPDATE_FAILED,
         Stopped::Answered,
-        Some((true, CoverPresence::Absent, false)),
+        Some((true, standing(CoverPresence::Absent), false)),
     );
     let s = cell.snapshot();
     assert!(!s.running() && s.error.as_deref() == Some(super::UPDATE_FAILED));
     assert!(
-        s.lockdown_enabled && s.cover_presence == CoverPresence::Absent,
+        s.lockdown_enabled && s.cover.standing == CoverPresence::Absent,
         "the wedge's lockdown fields apply"
     );
     // Re-committing the same wedge + lockdown is idempotent.
@@ -1107,17 +1174,17 @@ fn commit_update_failed_applies_a_lockdown_change() {
     cell.commit_update_failed(
         super::UPDATE_FAILED,
         Stopped::Answered,
-        Some((true, CoverPresence::Absent, false)),
+        Some((true, standing(CoverPresence::Absent), false)),
     );
     assert_eq!(cell.snapshot().seq, seq);
     // A lockdown change bumps seq even though running/error are unchanged.
     cell.commit_update_failed(
         super::UPDATE_FAILED,
         Stopped::Answered,
-        Some((true, CoverPresence::Live, false)),
+        Some((true, standing(CoverPresence::Live), false)),
     );
     let s2 = cell.snapshot();
-    assert!(s2.cover_presence != CoverPresence::Absent && s2.seq == seq + 1);
+    assert!(s2.cover.standing != CoverPresence::Absent && s2.seq == seq + 1);
 }
 
 // Real seam, alive, through send(): held.
@@ -1191,7 +1258,7 @@ async fn oneshot_never_commits() {
             bridge: BridgeState::Answered { running: true },
             error: None,
             lockdown_enabled: false,
-            cover_presence: CoverPresence::Absent,
+            cover: CoverReport::NONE,
             blocked_until_connected: false
         }
     );
@@ -1224,7 +1291,7 @@ async fn untracked_requests_never_commit() {
             bridge: BridgeState::Answered { running: false },
             error: None,
             lockdown_enabled: false,
-            cover_presence: CoverPresence::Absent,
+            cover: CoverReport::NONE,
             blocked_until_connected: false
         }
     );
@@ -1287,7 +1354,7 @@ async fn concurrent_requests_commit_in_bridge_order() {
             bridge: BridgeState::Answered { running: true },
             error: None,
             lockdown_enabled: false,
-            cover_presence: CoverPresence::Absent,
+            cover: CoverReport::NONE,
             blocked_until_connected: false
         }
     );
@@ -1351,7 +1418,7 @@ async fn reload_if_running_reloads_when_running() {
             bridge: BridgeState::Answered { running: true },
             error: None,
             lockdown_enabled: false,
-            cover_presence: CoverPresence::Absent,
+            cover: CoverReport::NONE,
             blocked_until_connected: false
         }
     );
@@ -1444,6 +1511,7 @@ fn classify_lockdown_is_fail_closed_three_state() {
             } else {
                 CoverPresence::Absent
             },
+            release_unconfirmed: false,
             blocked_until_connected: false,
             settings_revision: hole_common::settings::Revision::absent(),
         })
@@ -1472,7 +1540,7 @@ fn classify_lockdown_is_fail_closed_three_state() {
     );
     assert_eq!(
         super::observed_lockdown(&status(true)),
-        Some((true, CoverPresence::Live, false))
+        Some((true, standing(CoverPresence::Live), false))
     );
     assert_eq!(super::observed_lockdown(&Ok(BridgeResponse::Ack)), None);
     assert_eq!(super::observed_lockdown(&Err(ClientError::PermissionDenied)), None);
@@ -1563,6 +1631,8 @@ enum Outcome {
     StatusRunning,
     StatusStopped,
     BridgeError,
+    StopIncomplete,
+    StopFailed,
     StartCancelled,
     StartNetworkBlocked,
     StartExiting,
@@ -1590,13 +1660,15 @@ enum Outcome {
     ChangeRejected,
 }
 
-const EVERY_OUTCOME: [Outcome; 29] = {
+const EVERY_OUTCOME: [Outcome; 31] = {
     use Outcome::*;
     [
         Ack,
         StatusRunning,
         StatusStopped,
         BridgeError,
+        StopIncomplete,
+        StopFailed,
         StartCancelled,
         StartNetworkBlocked,
         StartExiting,
@@ -1633,6 +1705,8 @@ impl Outcome {
             Ok(BridgeResponse::Status { running: true, .. }) => Self::StatusRunning,
             Ok(BridgeResponse::Status { running: false, .. }) => Self::StatusStopped,
             Ok(BridgeResponse::Error { .. }) => Self::BridgeError,
+            Ok(BridgeResponse::StopFailed(StopError::Incomplete { .. })) => Self::StopIncomplete,
+            Ok(BridgeResponse::StopFailed(StopError::Failed { .. })) => Self::StopFailed,
             Ok(BridgeResponse::StartFailed(StartError::Cancelled)) => Self::StartCancelled,
             Ok(BridgeResponse::StartFailed(StartError::NetworkBlocked)) => Self::StartNetworkBlocked,
             Ok(BridgeResponse::StartFailed(StartError::Exiting)) => Self::StartExiting,
@@ -1669,6 +1743,10 @@ impl Outcome {
             Self::StatusRunning => Ok(status_resp(true)),
             Self::StatusStopped => Ok(status_resp(false)),
             Self::BridgeError => Ok(err_resp("teardown failed")),
+            Self::StopIncomplete => Ok(BridgeResponse::StopFailed(StopError::Incomplete {
+                left: vec![Leftover::Cover],
+            })),
+            Self::StopFailed => Ok(BridgeResponse::StopFailed(StopError::Failed { message: message() })),
             Self::StartCancelled => Ok(BridgeResponse::StartFailed(StartError::Cancelled)),
             Self::StartNetworkBlocked => Ok(BridgeResponse::StartFailed(StartError::NetworkBlocked)),
             Self::StartExiting => Ok(BridgeResponse::StartFailed(StartError::Exiting)),
@@ -1754,6 +1832,8 @@ enum Seen {
     Nothing,
     /// The proxy runs, or does not.
     Running(bool),
+    /// The proxy does not run, and no block is in force.
+    Disconnected,
     /// This account has no access.
     NoAccess,
     /// The bridge did not answer; the service manager names its state.
@@ -1774,12 +1854,15 @@ fn seen_after(outcome: Outcome) -> ([Seen; 4], [Seen; 4]) {
     const X: Seen = Breach;
     let same = |row: [Seen; 4]| (row, row);
     match outcome {
-        Outcome::Ack => same([X, T, F, N]),
+        Outcome::Ack => same([X, T, Disconnected, N]),
         Outcome::StatusRunning => same([T, X, X, N]),
         // The restart gap of a cutover is no Disconnected.
         Outcome::StatusStopped => ([F, X, X, N], [N, X, X, N]),
-        // Stop: the follow-up Status settles it.
-        Outcome::BridgeError => same([N, X, N, N]),
+        Outcome::BridgeError => same([N, X, X, N]),
+        // What it left, and so whether a block is in force, only a Status says.
+        Outcome::StopIncomplete => same([X, X, F, N]),
+        // The follow-up Status settles it.
+        Outcome::StopFailed => same([X, X, N, N]),
         Outcome::StartCancelled => same([X, F, X, N]),
         Outcome::StartNetworkBlocked => same([X, F, X, N]),
         Outcome::StartExiting => same([X, F, X, N]),
@@ -1817,7 +1900,10 @@ fn before() -> ProxySnapshot {
         bridge: BridgeState::Answered { running: true },
         error: None,
         lockdown_enabled: true,
-        cover_presence: CoverPresence::Live,
+        cover: CoverReport {
+            standing: CoverPresence::Live,
+            release_unconfirmed: true,
+        },
         blocked_until_connected: true,
     }
 }
@@ -1827,10 +1913,10 @@ fn before() -> ProxySnapshot {
 fn snapshot_after(seen: Seen, decision: CutoverDecision, status_answer: bool) -> ProxySnapshot {
     let s0 = before();
     let changed = ProxySnapshot { seq: 2, ..s0.clone() };
-    let (lockdown_enabled, cover_presence, answered_blocked) = if status_answer {
-        (false, CoverPresence::Absent, false)
+    let (lockdown_enabled, cover, answered_blocked) = if status_answer {
+        (false, CoverReport::NONE, false)
     } else {
-        (s0.lockdown_enabled, s0.cover_presence, s0.blocked_until_connected)
+        (s0.lockdown_enabled, s0.cover, s0.blocked_until_connected)
     };
     let wedged = decision == CutoverDecision::UnmaskFailed;
     match seen {
@@ -1843,14 +1929,21 @@ fn snapshot_after(seen: Seen, decision: CutoverDecision, status_answer: bool) ->
             bridge: BridgeState::Answered { running: false },
             error: Some(UPDATE_FAILED.to_string()),
             lockdown_enabled,
-            cover_presence,
+            cover,
             blocked_until_connected: answered_blocked,
+            ..changed
+        },
+        Seen::Disconnected => ProxySnapshot {
+            bridge: BridgeState::Answered { running: false },
+            error: wedged.then(|| UPDATE_FAILED.to_string()),
+            cover: CoverReport::NONE,
+            blocked_until_connected: false,
             ..changed
         },
         Seen::Running(running) => ProxySnapshot {
             bridge: BridgeState::Answered { running },
             lockdown_enabled,
-            cover_presence,
+            cover,
             blocked_until_connected: false,
             ..changed
         },
@@ -1913,13 +2006,8 @@ async fn every_exchange_outcome_commits_only_what_the_bridge_said() {
                     service_stub(BridgeInstallStatus::Running),
                 );
                 let s0 = before();
-                link.cell().commit_status(
-                    true,
-                    None,
-                    s0.lockdown_enabled,
-                    s0.cover_presence,
-                    s0.blocked_until_connected,
-                );
+                link.cell()
+                    .commit_status(true, None, s0.lockdown_enabled, s0.cover, s0.blocked_until_connected);
                 assert_eq!(link.cell().snapshot(), s0);
                 if let Some(unreached) = link.record(kind, decision, &result) {
                     link.finish_unreached(unreached).await;
@@ -1945,6 +2033,8 @@ fn reload_gate_for(outcome: Outcome) -> &'static str {
         Outcome::Connection => "not running",
         Outcome::Ack => "fail",
         Outcome::BridgeError => "fail",
+        Outcome::StopIncomplete => "fail",
+        Outcome::StopFailed => "fail",
         Outcome::StartCancelled => "fail",
         Outcome::StartNetworkBlocked => "fail",
         Outcome::StartExiting => "fail",
@@ -2020,7 +2110,8 @@ async fn a_reply_the_app_cannot_read_changes_nothing() {
         let _mock = serve_router(&path, router).await;
         let marker_dir = tempfile::tempdir().unwrap();
         let (link, asked) = link_counting_probe(path, marker_dir.path());
-        link.cell().commit_status(true, None, true, CoverPresence::Live, true);
+        link.cell()
+            .commit_status(true, None, true, standing(CoverPresence::Live), true);
         let before = link.cell().snapshot();
         let result = link.send(request).await;
         assert!(
@@ -2377,4 +2468,37 @@ async fn an_exchange_under_the_cutover_mask_discards_the_service_managers_older_
     assert!(first.is_err(), "{first:?}");
     assert!(masked.is_err(), "{masked:?}");
     assert_eq!(link.cell().snapshot().bridge, BridgeState::Answered { running: true });
+}
+
+// HostBlock ===========================================================================================================
+
+#[skuld::test]
+fn every_block_the_bridge_reports_reaches_the_tray_and_the_dashboard() {
+    use HostBlock::*;
+    // (standing cover, a release that was not confirmed, blocked until connected, the block)
+    let table = [
+        (CoverPresence::Absent, false, false, Open),
+        (CoverPresence::Absent, false, true, ConnectFailed),
+        (CoverPresence::Absent, true, false, KillSwitch),
+        (CoverPresence::Absent, true, true, ConnectFailed),
+        (CoverPresence::Live, false, false, KillSwitch),
+        (CoverPresence::Live, false, true, ConnectFailed),
+        (CoverPresence::Live, true, false, KillSwitch),
+        (CoverPresence::Recorded, false, false, KillSwitch),
+        (CoverPresence::Indeterminate, false, false, KillSwitch),
+        (CoverPresence::Unreachable, false, false, KillSwitch),
+    ];
+    for (standing, release_unconfirmed, until_connected, block) in table {
+        let cover = CoverReport {
+            standing,
+            release_unconfirmed,
+        };
+        let cell = ProxyStateCell::new();
+        cell.commit_status(false, None, true, cover, until_connected);
+        let snap = cell.snapshot();
+        let case = format!("{cover:?} until_connected={until_connected}");
+        assert_eq!(snap.block(), block, "{case}");
+        let event = serde_json::to_value(&snap).unwrap();
+        assert_eq!(event["block_in_force"], serde_json::json!(block != Open), "{case}");
+    }
 }

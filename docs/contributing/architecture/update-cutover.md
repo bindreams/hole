@@ -79,10 +79,11 @@ record](kill-switch-uninstall.md#the-disabled-service-and-its-record)).
 :sync: macos
 
 The actor runs inline in the bridge, on a task spawned before the handler sends its response. Nothing depends on it
-running after the response: the marker is already written. It swaps first, and then runs `launchctl kill SIGTERM` against
-its own service. SIGTERM takes the graceful shutdown (`pm.stop()`); the routes and DNS tear down, and what the shutdown does
-to a cover while the marker is set is on [the kill switch page](kill-switch.md#transitions). It does not wait and does not start anything: it
-cannot return past its own SIGTERM. launchd's `KeepAlive=true` respawns the now-swapped binary.
+running after the response: the marker is already written. It swaps first, and then runs `launchctl kill SIGTERM`
+against its own service. SIGTERM takes the graceful shutdown (`pm.stop_with()`); the routes and DNS tear down, and what
+the shutdown does to a cover while the marker is set is on [the kill switch page](kill-switch.md#transitions). It does
+not wait and does not start anything: it cannot return past its own SIGTERM. launchd's `KeepAlive=true` respawns the
+now-swapped binary.
 ```
 ````
 

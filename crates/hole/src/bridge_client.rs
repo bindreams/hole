@@ -2,10 +2,10 @@
 
 use bytes::Bytes;
 use hole_common::protocol::{
-    BridgeRequest, BridgeResponse, DiagnosticsResponse, ErrorResponse, LockdownRequest, MetricsResponse,
-    StatusResponse, TestServerRequest, TestServerResponse, UpdateApplyRequest, ROUTE_CANCEL, ROUTE_DIAGNOSTICS,
-    ROUTE_LOCKDOWN, ROUTE_METRICS, ROUTE_REFRESH_ACCESS, ROUTE_RELOAD, ROUTE_SETTINGS, ROUTE_START, ROUTE_STATUS,
-    ROUTE_STOP, ROUTE_TEST_SERVER, ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY,
+    BridgeRequest, BridgeResponse, DiagnosticsResponse, ErrorResponse, LockdownRequest, MetricsResponse, StartError,
+    StatusResponse, StopError, TestServerRequest, TestServerResponse, UpdateApplyRequest, ROUTE_CANCEL,
+    ROUTE_DIAGNOSTICS, ROUTE_LOCKDOWN, ROUTE_METRICS, ROUTE_REFRESH_ACCESS, ROUTE_RELOAD, ROUTE_SETTINGS, ROUTE_START,
+    ROUTE_STATUS, ROUTE_STOP, ROUTE_TEST_SERVER, ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY,
 };
 use hole_common::settings::SettingsView;
 use http_body_util::{BodyExt, Full};
@@ -181,6 +181,7 @@ impl BridgeClient {
                         ipv6_bypass_available: status.ipv6_bypass_available,
                         lockdown_enabled: status.lockdown_enabled,
                         cover_presence: status.cover_presence,
+                        release_unconfirmed: status.release_unconfirmed,
                         blocked_until_connected: status.blocked_until_connected,
                         settings_revision: status.settings_revision,
                     })
@@ -204,7 +205,8 @@ impl BridgeClient {
                 } else if resp.status() == http::StatusCode::CONFLICT {
                     Err(ClientError::ConcurrentStart)
                 } else if resp.status().is_server_error() {
-                    Ok(BridgeResponse::StartFailed(parse_start_error(resp).await))
+                    let failed = |message| StartError::Failed { message };
+                    Ok(BridgeResponse::StartFailed(parse_typed_error(resp, failed).await))
                 } else {
                     Err(ClientError::UnusableReply(ReplyError::UnexpectedStatus(resp.status())))
                 }
@@ -213,8 +215,11 @@ impl BridgeClient {
                 let resp = self.http_post(ROUTE_STOP, Vec::new(), &[]).await?;
                 if resp.status().is_success() {
                     Ok(BridgeResponse::Ack)
+                } else if resp.status().is_server_error() {
+                    let failed = |message| StopError::Failed { message };
+                    Ok(BridgeResponse::StopFailed(parse_typed_error(resp, failed).await))
                 } else {
-                    parse_generic_error(resp).await
+                    Err(ClientError::UnusableReply(ReplyError::UnexpectedStatus(resp.status())))
                 }
             }
             BridgeRequest::Cancel { attempt_id } => {
@@ -533,27 +538,21 @@ async fn parse_generic_error(resp: http::Response<hyper::body::Incoming>) -> Res
     }
 }
 
-/// Read the Start-500 typed `StartError`, with distinct warn-logged fallbacks for a
-/// read failure vs an unparseable body (an unparseable body is a same-build contract
-/// breach — logged, never panics).
-async fn parse_start_error(resp: http::Response<hyper::body::Incoming>) -> hole_common::protocol::StartError {
-    use hole_common::protocol::StartError;
+/// Read the typed error of a 500, with distinct warn-logged fallbacks, made by `failed`, for a read failure vs an
+/// unparseable body (an unparseable body is a same-build contract breach — logged, never panics).
+async fn parse_typed_error<E: serde::de::DeserializeOwned>(
+    resp: http::Response<hyper::body::Incoming>,
+    failed: impl FnOnce(String) -> E,
+) -> E {
     match read_body(resp).await {
-        Ok(body) => match serde_json::from_slice::<StartError>(&body) {
-            Ok(e) => e,
-            Err(e) => {
-                let preview = String::from_utf8_lossy(&body[..body.len().min(256)]).into_owned();
-                warn!(error = &e as &dyn std::error::Error, body = %preview, "unparseable StartError body (same-build contract breach)");
-                StartError::Failed {
-                    message: "unknown error".to_string(),
-                }
-            }
-        },
+        Ok(body) => serde_json::from_slice(&body).unwrap_or_else(|e| {
+            let preview = String::from_utf8_lossy(&body[..body.len().min(256)]).into_owned();
+            warn!(error = &e as &dyn std::error::Error, body = %preview, "unparseable typed error body (same-build contract breach)");
+            failed("unknown error".to_string())
+        }),
         Err(e) => {
-            warn!(error = &e as &dyn std::error::Error, "failed to read start-error body");
-            StartError::Failed {
-                message: "failed to read error response".to_string(),
-            }
+            warn!(error = &e as &dyn std::error::Error, "failed to read a typed error body");
+            failed("failed to read error response".to_string())
         }
     }
 }

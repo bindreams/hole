@@ -57,7 +57,6 @@ fn sweep_wiring_reports_and_deletes_bridge_marker() {
 
 #[skuld::test]
 fn shutdown_reason_keys_on_marker() {
-    // A plain SIGTERM/Ctrl+C must not read as `UserStopped`, which moves the target to `Off`.
     use crate::target::SessionEvent;
     assert_eq!(super::shutdown_reason(true), SessionEvent::CutoverRestart);
     assert_eq!(super::shutdown_reason(false), SessionEvent::ProcessExiting);
@@ -232,7 +231,10 @@ impl Routing for StubRouting {
     fn admit_own_traffic(&self, _: &tun_engine::routing::failclosed::CoverLock) -> Result<(), RoutingError> {
         Ok(())
     }
-    fn release_all_covers(&self, _: &tun_engine::routing::failclosed::CoverLock) -> Result<(), RoutingError> {
+    fn release_all_covers(
+        &self,
+        _: &tun_engine::routing::failclosed::CoverLock,
+    ) -> Result<(), tun_engine::routing::failclosed::ReleaseError> {
         Ok(())
     }
     fn lock_covers(&self) -> tun_engine::routing::failclosed::CoverLock {
@@ -414,7 +416,7 @@ fn ctrl_break_resolves_shutdown_signal() {
     });
 }
 
-// dev-console's SIGTERM (relayed by sudo) must trigger graceful `pm.stop()`
+// dev-console's SIGTERM (relayed by sudo) must trigger the graceful stop
 // instead of an ungraceful default-disposition kill that leaks routes/DNS
 // `shutdown_signal()` installs the SIGTERM handler SYNCHRONOUSLY when called,
 // so raising the signal immediately after is non-fatal and is observed by the

@@ -48,6 +48,7 @@ function makeHarness(): Harness {
     invoke: h.invoke as ToggleDeps["invoke"],
     getState: () => h.state,
     setState: h.setState,
+    startDisconnecting: () => h.setState("disconnecting"),
     updatePublicIp: h.updatePublicIp,
     showToast: h.showToast,
     getConfig: () => null,
@@ -200,6 +201,18 @@ describe("toggleFromIdle: outcome handling", () => {
     expect(proxyCalls).toEqual(["start_proxy", "stop_proxy"]);
     // Final state honors the user's cancel intent: Stopped → disconnected.
     expect(h.state).toBe("disconnected");
+  });
+
+  it("shows what the follow-up stop could not undo", async () => {
+    const h = makeHarness();
+    h.invoke.mockImplementation((cmd: string) =>
+      Promise.resolve(cmd === "stop_proxy" ? { incomplete: "The network is still blocked." } : "running"),
+    );
+    const toggled = toggleFromIdle(true, h.deps);
+    h.deps.setState("cancelling");
+    await toggled;
+    expect(h.state).toBe("disconnected");
+    expect(h.showToast.mock.calls).toEqual([["The network is still blocked.", "error"]]);
   });
 });
 

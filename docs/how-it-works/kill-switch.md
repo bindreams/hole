@@ -49,7 +49,7 @@ states the case exactly.
 | A connect fails before it installs the block                         | A block already in force stays                                                                                            | T3          |
 | A connect fails while it installs the block                          | Windows: a block already in force stays. macOS: lifted                                                                    | T4          |
 | A connect fails after the block went up                              | Lifted. On Windows, if the check that the boot-time part is in place fails, the block stays                               | T5, T6      |
-| You click **Disconnect**, or choose **Exit**                         | Lifted, when a connection is running; with none running, for instance after a failed connect, it stays                    | T7, T8      |
+| You click **Disconnect**                                             | Lifted, whether or not a connection is running. If it cannot be lifted, Hole says so                                      | T7, T8      |
 | The Shadowsocks client or the plugin stops on its own                | Lifted when the app next asks for the status, because Hole gives up and disconnects then                                  | T9          |
 | The machine shuts down or restarts while Hole is connected           | Windows: meant to stay in force, but nothing that spans a reboot has been measured. macOS: gone until Hole connects again | T17         |
 | You choose **Unblock Network** in the tray                           | Lifted, and Lockdown is switched off. A connection that is running is not ended                                           | T12         |
@@ -62,10 +62,9 @@ tunnel Hole has abandoned. Hole notices a Shadowsocks client or plugin that stop
 for its status. With no app running, for instance after a boot-time connect with the tray gone, the block stays until one
 does.
 
-Four rows read against what a kill switch is for: a failed connect lifts the block, Disconnect with no connection
-running leaves it, **Unblock Network** does not disconnect although its label says it does, and a start with **Do not
-connect** lifts it. Hole does all four today. Open issues track the last three:
-[#1295](https://github.com/bindreams/hole/issues/1295), [#1282](https://github.com/bindreams/hole/issues/1282) and
+Three rows read against what a kill switch is for: a failed connect lifts the block, **Unblock Network** does not
+disconnect although its label says it does, and a start with **Do not connect** lifts it. Hole does all three today. Open
+issues track the last two: [#1282](https://github.com/bindreams/hole/issues/1282) and
 [#1294](https://github.com/bindreams/hole/issues/1294).
 
 A connection that starts under the block looks the server's name up through the resolver you picked, which the block
@@ -74,8 +73,8 @@ kill switch is blocking, this fallback does not work: the computer's own DNS is 
 another resolver, or Disconnect and connect again.
 
 ``````{important}
-If you are left with a block, choose **Unblock Network** in the tray. When the app cannot reach the bridge, stop the
-bridge service and run [`hole bridge unlock`](../reference/cli.md#hole-bridge-unlock) as an administrator:
+If you are left with a block, choose **Disconnect** in the tray or the dashboard. When the app cannot reach the bridge,
+stop the bridge service and run [`hole bridge unlock`](../reference/cli.md#hole-bridge-unlock) as an administrator:
 
 `````{tab-set}
 ---

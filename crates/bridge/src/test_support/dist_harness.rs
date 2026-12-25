@@ -622,6 +622,7 @@ impl BridgeIpcClient {
                         ipv6_bypass_available: status.ipv6_bypass_available,
                         lockdown_enabled: status.lockdown_enabled,
                         cover_presence: status.cover_presence,
+                        release_unconfirmed: status.release_unconfirmed,
                         blocked_until_connected: status.blocked_until_connected,
                         settings_revision: status.settings_revision,
                     })
@@ -656,7 +657,8 @@ impl BridgeIpcClient {
                 if resp.status().is_success() {
                     Ok(BridgeResponse::Ack)
                 } else {
-                    parse_bridge_error(resp).await
+                    let body = read_body(resp).await?;
+                    Ok(BridgeResponse::StopFailed(serde_json::from_slice(&body)?))
                 }
             }
             BridgeRequest::Cancel { attempt_id } => {

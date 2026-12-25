@@ -23,7 +23,7 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tun_engine::gateway::{BypassUpstream, DefaultInterfaces, GatewayError, GatewayInfo, NextHop, ServerRoute};
-use tun_engine::routing::failclosed::{lockdown_state, CoverKind, CoverLock, InstallStamp};
+use tun_engine::routing::failclosed::{lockdown_state, CoverKind, CoverLock, InstallStamp, ReleaseError};
 use tun_engine::routing::{
     self, state as route_state, InstallFailure, InstallResult, InstalledRoutes, RouteId, RoutedFamilies,
     RoutesInstalled, Routing,
@@ -98,7 +98,7 @@ impl MockProxy {
         m
     }
 
-    fn with_start_gate(gate: Arc<tokio::sync::Notify>) -> Self {
+    pub(crate) fn with_start_gate(gate: Arc<tokio::sync::Notify>) -> Self {
         let mut m = Self::new();
         m.start_gate = Some(gate);
         m
@@ -109,7 +109,7 @@ impl MockProxy {
         self
     }
 
-    fn with_entered_signal(mut self, tx: oneshot::Sender<()>) -> Self {
+    pub(crate) fn with_entered_signal(mut self, tx: oneshot::Sender<()>) -> Self {
         self.start_entered = std::sync::Mutex::new(Some(tx));
         self
     }
@@ -208,7 +208,7 @@ type InstallHook = Box<dyn FnOnce() + Send>;
 pub(crate) struct MockRoutingState {
     install_calls: AtomicU32,
     pub(crate) teardown_calls: AtomicU32,
-    fail_install: AtomicBool,
+    pub(crate) fail_install: AtomicBool,
     fail_gateway: AtomicBool,
     pub(crate) cover_engage_calls: AtomicU32,
     pub(crate) cover_disengage_calls: AtomicU32,
@@ -226,8 +226,9 @@ pub(crate) struct MockRoutingState {
     /// Number of `release_all_covers` calls, so a test can assert the
     /// unconditional escape fired exactly once (or not at all).
     pub(crate) release_all_calls: AtomicU32,
-    /// `release_all_covers` returns `RoutingError::RouteSetup` when set.
+    /// `release_all_covers` fails when set, for the kinds in `failed_release`.
     pub(crate) fail_release: AtomicBool,
+    pub(crate) failed_release: std::sync::Mutex<Vec<CoverKind>>,
     /// The guard's own `Drop` (mirroring the real `Cover::drop` calling `lockdown_disengage`) leaves the measured
     /// presence untouched instead of clearing it when set. The Drop is a second release attempt only after a FAILED
     /// sweep (after a successful one the guard is stale and deletes nothing), so this simulates BOTH real attempts
@@ -247,6 +248,8 @@ pub(crate) struct MockRoutingState {
     last_lockdown_tun_alias: std::sync::Mutex<Option<String>>,
     /// The `app_ids` the last `install_lockdown` call was handed.
     pub(crate) last_lockdown_app_ids: std::sync::Mutex<Option<Vec<PathBuf>>>,
+    /// The server the last installed standing cover lets out.
+    pub(crate) last_lockdown_server_ip: std::sync::Mutex<Option<IpAddr>>,
     /// Last `server_ip` passed to `install_failclosed_cover`, so a test can assert
     /// the cover permits exactly the resolved server IP.
     last_cover_server_ip: std::sync::Mutex<Option<IpAddr>>,
@@ -305,12 +308,14 @@ impl Default for MockRoutingState {
             fail_cover: AtomicBool::new(false),
             release_all_calls: AtomicU32::new(0),
             fail_release: AtomicBool::new(false),
+            failed_release: std::sync::Mutex::new(vec![CoverKind::Transient, CoverKind::Lockdown]),
             fail_lockdown_disengage_on_drop: AtomicBool::new(false),
             last_install_server_ip: std::sync::Mutex::new(None),
             last_install_route: std::sync::Mutex::new(None),
             last_install_tun_alias: std::sync::Mutex::new(None),
             last_lockdown_tun_alias: std::sync::Mutex::new(None),
             last_lockdown_app_ids: std::sync::Mutex::new(None),
+            last_lockdown_server_ip: std::sync::Mutex::new(None),
             last_cover_server_ip: std::sync::Mutex::new(None),
             last_cover_resolver_ip: std::sync::Mutex::new(None),
             fail_cover_for_resolvers: std::sync::Mutex::new(std::collections::HashSet::new()),
@@ -634,7 +639,7 @@ impl Routing for MockRouting {
     fn install_lockdown(
         &self,
         lock: &CoverLock,
-        _server_ip: IpAddr,
+        server_ip: IpAddr,
         tun: &TunIdentity,
         app_ids: &[std::path::PathBuf],
     ) -> Result<MockCover, RoutingError> {
@@ -648,6 +653,7 @@ impl Routing for MockRouting {
             }
             return Err(RoutingError::RulesChanged);
         }
+        *self.state.last_lockdown_server_ip.lock().unwrap() = Some(server_ip);
         *self.state.last_lockdown_app_ids.lock().unwrap() = Some(app_ids.to_vec());
         *self.state.last_lockdown_tun_alias.lock().unwrap() = Some(tun.alias().to_owned());
         self.state.lockdown_engage_calls.fetch_add(1, Ordering::SeqCst);
@@ -685,11 +691,14 @@ impl Routing for MockRouting {
         None
     }
 
-    fn release_all_covers(&self, lock: &CoverLock) -> Result<(), RoutingError> {
+    fn release_all_covers(&self, lock: &CoverLock) -> Result<(), ReleaseError> {
         self.state.release_all_calls.fetch_add(1, Ordering::SeqCst);
         if self.state.fail_release.load(Ordering::SeqCst) {
             self.state.events.lock().unwrap().push("release failed");
-            return Err(RoutingError::RouteSetup("mock release_all_covers failure".into()));
+            return Err(ReleaseError {
+                failed: self.state.failed_release.lock().unwrap().clone(),
+                cause: RoutingError::RouteSetup("mock release_all_covers failure".into()),
+            });
         }
         // All or nothing: the mock answers with the table's stated outcome and never models a sweep that
         // releases one kind and fails the other. A success outdates every guard; a failure outdates none.
@@ -1103,7 +1112,7 @@ fn start_reaches_dns_apply_when_the_forwarder_answers() {
 
         assert_eq!(dns_state.calls().len(), 1, "Dns::apply must be called exactly once");
 
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
     });
 }
 
@@ -1167,7 +1176,7 @@ fn install_and_lockdown_name_the_device_dns_was_given() {
             "Dns::apply must be handed the SAME device install/install_lockdown named"
         );
 
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
     });
 }
 
@@ -1182,7 +1191,7 @@ fn start_transitions_to_running() {
         assert!(pm.uptime_secs() == 0 || pm.uptime_secs() == 1);
 
         // Cleanup
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
     });
 }
 
@@ -1193,7 +1202,7 @@ fn stop_transitions_to_stopped() {
         pm.start(&test_config()).await.unwrap();
         assert_eq!(pm.state(), ProxyState::Running);
 
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
         assert_eq!(pm.state(), ProxyState::Stopped);
     });
 }
@@ -1204,7 +1213,7 @@ fn stop_when_stopped_is_noop() {
         let (mut pm, _dir) = new_manager(MockProxy::new());
         assert_eq!(pm.state(), ProxyState::Stopped);
 
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
         assert_eq!(pm.state(), ProxyState::Stopped);
     });
 }
@@ -1218,7 +1227,7 @@ fn start_when_running_returns_already_running() {
         let err = pm.start(&test_config()).await.unwrap_err();
         assert!(matches!(err, ProxyError::AlreadyRunning));
 
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
     });
 }
 
@@ -1244,7 +1253,7 @@ fn reload_with_same_server_hot_swaps_rules() {
         // start was NOT called a second time (hot swap, no restart)
         assert_eq!(state.start_calls.load(Ordering::SeqCst), 1);
 
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
         assert_eq!(pm.state(), ProxyState::Stopped);
     });
 }
@@ -1267,7 +1276,7 @@ fn reload_with_different_server_restarts() {
         // start was called a second time (stop + start)
         assert_eq!(state.start_calls.load(Ordering::SeqCst), 2);
 
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
         assert_eq!(pm.state(), ProxyState::Stopped);
     });
 }
@@ -1394,7 +1403,7 @@ async fn assert_failed_start_released(label: &str, pm: &mut DnsManager, watched:
         "{label}: release order"
     );
 
-    pm.stop().await.unwrap();
+    pm.disconnect_and_open(|_| {}).await.unwrap();
     assert_eq!(
         watched.proxy.stop_calls.load(Ordering::SeqCst),
         proxy_stops,
@@ -1731,7 +1740,7 @@ fn a_reload_to_a_refused_plugin_keeps_the_running_session() {
             );
             assert_eq!(pm.last_error(), None, "{label}: the running session shows an error");
 
-            pm.stop().await.unwrap();
+            pm.disconnect_and_open(|_| {}).await.unwrap();
         }
     });
 }
@@ -1781,11 +1790,12 @@ fn a_start_cancelled_at_its_pre_flight_check_reaps_recorded_plugins() {
             &MockProxy::new(),
             &MockRouting::new(dir.path().to_path_buf()),
             &crate::test_support::mock_dns::MockDns::new(),
+            &KnownLockdownCell::default(),
             &config,
             IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)),
             None,
             false,
-            false,
+            Intent::Unset,
             crate::proxy::plugin::admit_plugin(&crate::proxy::PluginSource::build_dir(install), &config.server)
                 .expect("the install holds ex-ray"),
             cancel,
@@ -2010,7 +2020,7 @@ fn stop_clears_death_reason() {
         // A fresh start then a clean stop must leave no death reason behind.
         state.crashed.store(false, Ordering::SeqCst);
         pm.start(&test_config()).await.unwrap();
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
         assert_eq!(pm.death_reason(), None);
     });
 }
@@ -2042,7 +2052,7 @@ fn check_health_clears_active_config_so_reload_restarts() {
         assert_eq!(pm.state(), ProxyState::Running);
         assert_eq!(state.start_calls.load(Ordering::SeqCst), 2);
 
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
     });
 }
 
@@ -2058,7 +2068,7 @@ fn check_health_does_not_mark_healthy_task_as_crashed() {
         assert_eq!(pm.check_health(), None);
         assert_eq!(pm.state(), ProxyState::Running);
 
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
     });
 }
 
@@ -2174,7 +2184,7 @@ fn uptime_increases_while_running() {
         pm.shift_started_at_for_test(Duration::from_millis(1100));
         assert!(pm.uptime_secs() >= 1);
 
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
         // After stop, uptime should be 0
         assert_eq!(pm.uptime_secs(), 0);
     });
@@ -2205,7 +2215,7 @@ fn sample_traffic_reports_cumulative_totals() {
         assert_eq!(m.totals.bytes_in, 1_048_576);
         assert_eq!(m.totals.bytes_out, 65_536);
 
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
     });
 }
 
@@ -2222,7 +2232,7 @@ fn sample_traffic_speed_is_zero_on_first_sample() {
         assert_eq!(m.speed_in_bps, 0, "no window exists before the first sample");
         assert_eq!(m.speed_out_bps, 0);
 
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
     });
 }
 
@@ -2245,7 +2255,7 @@ async fn sample_traffic_computes_speed_over_window() {
     assert_eq!(m.speed_in_bps, 8_000_000, "1_000_000 bytes over exactly 1s");
     assert_eq!(m.speed_out_bps, 4_000_000);
 
-    pm.stop().await.unwrap();
+    pm.disconnect_and_open(|_| {}).await.unwrap();
 }
 
 #[skuld::test]
@@ -2257,7 +2267,7 @@ fn sample_traffic_resets_on_restart() {
         pm.start(&test_config()).await.unwrap();
         let _ = pm.sample_traffic().expect("running");
         state.bytes_in.fetch_add(1_000, Ordering::SeqCst);
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
 
         // MockProxy::start zeroes the counters, mirroring the fresh
         // FlowStat a new shadowsocks Server creates.
@@ -2270,7 +2280,7 @@ fn sample_traffic_resets_on_restart() {
             "fresh session inherits no window"
         );
 
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
     });
 }
 
@@ -2292,7 +2302,7 @@ fn stop_runs_mock_teardown_not_real_netsh() {
         pm.start(&test_config()).await.unwrap();
         assert_eq!(routing_state.teardown_calls.load(Ordering::SeqCst), 0);
 
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
         assert_eq!(
             routing_state.teardown_calls.load(Ordering::SeqCst),
             1,
@@ -2313,7 +2323,7 @@ fn proxy_manager_tests_never_spawn_routing_subprocess() {
         let (mut pm, _dir) = new_manager(MockProxy::new());
         for _ in 0..10 {
             pm.start(&test_config()).await.unwrap();
-            pm.stop().await.unwrap();
+            pm.disconnect_and_open(|_| {}).await.unwrap();
         }
     });
 
@@ -2398,7 +2408,7 @@ fn lockdown_off_does_not_engage_cover() {
             "lockdown OFF must be byte-identical to today (no engage)"
         );
 
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
         assert_eq!(st.lockdown_disengage_calls.load(Ordering::SeqCst), 0);
     });
 }
@@ -2430,7 +2440,7 @@ fn lockdown_on_engages_after_install_and_is_released_on_stop() {
             "still engaged while running"
         );
 
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
         assert_eq!(pm.cover_presence(), CoverPresence::Absent, "cover released after stop");
         assert_eq!(
             st.release_all_calls.load(Ordering::SeqCst),
@@ -2491,7 +2501,7 @@ fn a_start_repeats_an_install_that_the_rules_changed_under() {
         pm.start(&test_config()).await.unwrap();
         assert!(st.changed_rules.lock().unwrap().is_empty());
         assert_eq!(st.lockdown_engage_calls.load(Ordering::SeqCst), 1);
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
 
         let token = CancellationToken::new();
         // The last entry comes first; the other one is left for a try that must not happen.
@@ -2545,7 +2555,7 @@ fn a_standing_start_that_arrives_during_an_unblock_installs_nothing() {
         held_rx.recv().unwrap();
         let start = scope.spawn(|| {
             arrived_tx.send(()).unwrap();
-            install_standing_cover(&*routing, ip, &tun, &[])
+            install_standing_cover(&*routing, &KnownLockdownCell::default(), Intent::On, ip, &tun, &[])
         });
         arrived_rx.recv().unwrap();
         go_tx.send(()).unwrap();
@@ -2556,6 +2566,97 @@ fn a_standing_start_that_arrives_during_an_unblock_installs_nothing() {
     assert!(installed.is_none(), "the start read the Off the Unblock recorded");
     assert_eq!(st.lockdown_engage_calls.load(Ordering::SeqCst), 0);
     assert_eq!(st.release_all_calls.load(Ordering::SeqCst), 1);
+}
+
+/// The ways a Lockdown record can be lost.
+const LOST_RECORDS: [&str; 2] = ["unreadable", "missing"];
+
+fn lose_lockdown_record(state_dir: &Path, lost: &str) {
+    let record = state_dir.join(lockdown_state::STATE_FILE_NAME);
+    match lost {
+        "unreadable" => std::fs::write(record, b"{corrupt").unwrap(),
+        "missing" => std::fs::remove_file(record).unwrap(),
+        other => panic!("{other}"),
+    }
+}
+
+/// A connection whose Lockdown record said on when it began. With `lost`, the record goes before its block is installed.
+/// A later start needs another permit of the gate.
+async fn connected_under_lockdown(
+    state_dir: &Path,
+    lost: Option<&str>,
+) -> (
+    ProxyManager<MockProxy, MockRouting>,
+    Arc<MockRoutingState>,
+    Arc<tokio::sync::Notify>,
+) {
+    lockdown_state::set_enabled(&CoverLock::acquire(state_dir), true, None).unwrap();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let (entered_tx, entered) = oneshot::channel();
+    let proxy = MockProxy::with_start_gate(Arc::clone(&gate)).with_entered_signal(entered_tx);
+    let routing = MockRouting::new(state_dir.to_path_buf());
+    let st = routing.state();
+    let mut pm = ProxyManager::new(proxy, routing);
+
+    let config = test_config();
+    let (started, ()) = tokio::join!(pm.start(&config), async {
+        entered.await.expect("the start reaches the proxy");
+        if let Some(lost) = lost {
+            lose_lockdown_record(state_dir, lost);
+        }
+        gate.notify_one();
+    });
+    started.unwrap();
+    (pm, st, gate)
+}
+
+#[skuld::test]
+fn a_start_that_began_with_lockdown_on_blocks_although_its_record_was_lost_meanwhile() {
+    let mut wrong = Vec::new();
+    for lost in LOST_RECORDS {
+        rt().block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut pm, st, _gate) = connected_under_lockdown(dir.path(), Some(lost)).await;
+            if st.lockdown_engage_calls.load(Ordering::SeqCst) != 1 {
+                wrong.push(format!("{lost}: connected with no block"));
+            }
+            pm.disconnect_and_open(|_| {}).await.unwrap();
+        });
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The block names the server it lets out, so one left from the connection before stops the new one's traffic.
+#[skuld::test]
+fn a_reload_to_another_server_blocks_for_that_server_although_the_lockdown_record_was_lost() {
+    let mut wrong = Vec::new();
+    for (lost, before_the_block) in LOST_RECORDS.into_iter().flat_map(|lost| [(lost, true), (lost, false)]) {
+        rt().block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let (mut pm, st, gate) = connected_under_lockdown(dir.path(), before_the_block.then_some(lost)).await;
+            let target = Target::Connected {
+                config: Box::new(test_config()),
+            };
+            target_records::save(dir.path(), &target, None).unwrap();
+            // The install writes a missing record again.
+            lose_lockdown_record(dir.path(), lost);
+
+            let mut other = test_config();
+            other.server.server = "10.0.0.1".into();
+            gate.notify_one();
+            pm.reload(&other, CancellationToken::new()).await.unwrap();
+
+            let blocks = pm.cover_presence();
+            let lets_out = *st.last_lockdown_server_ip.lock().unwrap();
+            if (blocks, lets_out) != (CoverPresence::Live, Some("10.0.0.1".parse().unwrap())) {
+                wrong.push(format!(
+                    "{lost}, before the block: {before_the_block}: the block is {blocks:?} and lets out {lets_out:?}"
+                ));
+            }
+            pm.disconnect_and_open(|_| {}).await.unwrap();
+        });
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// Order B: the Unblock begins while the standing install is inside its OS step and releases wholly after it; the
@@ -2570,7 +2671,8 @@ fn an_unblock_waits_for_a_standing_install_in_flight_and_then_releases_it() {
     let (entered, go) = st.park_install(0);
 
     let installed = std::thread::scope(|scope| {
-        let start = scope.spawn(|| install_standing_cover(&*routing, ip, &tun, &[]));
+        let start =
+            scope.spawn(|| install_standing_cover(&*routing, &KnownLockdownCell::default(), Intent::On, ip, &tun, &[]));
         entered.recv().unwrap();
         let unblock = scope.spawn(|| {
             let lock = routing.lock_covers();
@@ -2634,7 +2736,7 @@ fn user_stop_tears_down_routes_before_releasing_the_lockdown_cover() {
         pm.start(&test_config()).await.unwrap();
 
         st.events.lock().unwrap().clear();
-        pm.stop_with(SessionEvent::UserStopped).await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
 
         assert_eq!(
             *st.events.lock().unwrap(),
@@ -2648,7 +2750,7 @@ fn user_stop_tears_down_routes_before_releasing_the_lockdown_cover() {
 
 use crate::service_stop::StopPhase;
 
-/// Runs `stop_with_progress(UserStopped)` and returns each entered phase with
+/// Runs `stop_with_progress(ProcessExiting)` and returns each entered phase with
 /// the teardown work already finished at that moment: (phase, DNS restored,
 /// proxy stops completed, route teardowns completed).
 async fn stop_recording_phases<D: crate::dns::system::Dns>(
@@ -2658,7 +2760,7 @@ async fn stop_recording_phases<D: crate::dns::system::Dns>(
     routing: &MockRoutingState,
 ) -> Vec<(StopPhase, bool, u32, u32)> {
     let mut seen = Vec::new();
-    pm.stop_with_progress(SessionEvent::UserStopped, |phase| {
+    pm.stop_with_progress(SessionEvent::ProcessExiting, |phase| {
         seen.push((
             phase,
             dns_restored(),
@@ -2717,7 +2819,7 @@ fn stopping_an_idle_manager_enters_only_the_target_persist() {
         let routing = MockRouting::new(dir.path().to_path_buf());
         let mut pm = ProxyManager::new(MockProxy::new(), routing);
         let mut seen = Vec::new();
-        pm.stop_with_progress(SessionEvent::UserStopped, |phase| seen.push(phase))
+        pm.stop_with_progress(SessionEvent::ProcessExiting, |phase| seen.push(phase))
             .await
             .unwrap();
         assert_eq!(seen, vec![StopPhase::PersistTarget]);
@@ -2735,7 +2837,7 @@ fn stop_with_cutover_disarms_lockdown_but_user_stop_disengages() {
             let mut pm = new_manager_with_lockdown(MockProxy::new(), routing, true);
             pm.start(&test_config()).await.unwrap();
 
-            pm.stop_with(SessionEvent::UserStopped).await.unwrap();
+            pm.disconnect_and_open(|_| {}).await.unwrap();
             assert_eq!(pm.cover_presence(), CoverPresence::Absent, "user stop opens the host");
             assert_eq!(st.release_all_calls.load(Ordering::SeqCst), 1, "the sweep released");
             assert_eq!(
@@ -3030,7 +3132,7 @@ fn stop_clears_last_error() {
         // Inject a stale error to simulate "previous failed start" residue.
         pm.last_error = Some("stale error from a previous run".into());
 
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
         assert_eq!(pm.state(), ProxyState::Stopped);
         assert!(
             pm.last_error().is_none(),
@@ -3057,7 +3159,7 @@ fn start_writes_state_file_then_stop_clears_it() {
         };
         assert_eq!(loaded.server_ip, IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)));
 
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
         assert!(!state_path.exists(), "state file must be cleared on clean stop");
     });
 }
@@ -3163,7 +3265,7 @@ fn start_cancellable_succeeds_when_not_cancelled() {
             .await
             .unwrap();
         assert_eq!(pm.state(), ProxyState::Running);
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
     });
 }
 
@@ -3270,7 +3372,7 @@ fn start_cancellable_late_cancel_on_finished_token_is_noop() {
         assert_eq!(pm.state(), ProxyState::Running);
         assert!(pm.last_error().is_none());
 
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
     });
 }
 
@@ -3350,7 +3452,7 @@ fn pure_vpn_start_binds_internal_ephemeral_socks5() {
             assert_ne!(sock.port(), config.local_port, "configured port must stay unused");
         }
 
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
     });
 }
 
@@ -3425,7 +3527,7 @@ fn reload_when_not_running_starts() {
         assert_eq!(pm.state(), ProxyState::Running);
         assert_eq!(state.start_calls.load(Ordering::SeqCst), 1);
 
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
     });
 }
 // DNS-apply instrumentation tests =====================================================================================
@@ -3573,7 +3675,7 @@ fn dns_apply_targets_only_the_hole_tun() {
             calls[0].targets
         );
 
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
     });
 }
 
@@ -3721,7 +3823,7 @@ fn successful_confinement_does_not_abort_the_start() {
             .expect("start must succeed with a successful confinement");
         assert_eq!(pm.state(), ProxyState::Running);
 
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
     });
 }
 
@@ -3905,7 +4007,7 @@ fn full_start_on_a_split_adapter_host_bypasses_ipv6_by_the_ipv6_adapter() {
             Some(ServerRoute::NeedsBypass(server_route)),
             "the server bypass follows the route to the server"
         );
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
     });
 }
 
@@ -3923,7 +4025,7 @@ fn full_start_succeeds_when_the_ipv4_default_reaches_no_ipv4() {
         pm.start(&ipv6_server_config()).await.unwrap();
 
         assert!(pm.ipv6_bypass_available(), "IPv6 Bypass is unaffected");
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
     });
 }
 
@@ -3940,7 +4042,7 @@ fn full_start_on_an_ipv4_only_host_has_no_ipv6_bypass() {
         pm.start(&test_config()).await.unwrap();
 
         assert!(!pm.ipv6_bypass_available());
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
     });
 }
 
@@ -3975,7 +4077,7 @@ fn full_start_survives_one_unreadable_family_and_follows_the_route_to_the_server
                 .unwrap_or_else(|e| panic!("{case}: Start failed: {e:?}"));
 
             assert_eq!(pm.ipv6_bypass_available(), ipv6_bypass, "{case}");
-            pm.stop().await.unwrap();
+            pm.disconnect_and_open(|_| {}).await.unwrap();
         });
     }
 }
@@ -4000,7 +4102,7 @@ fn full_start_resolves_server_ip_via_doh_and_routes_with_it() {
             Some(expected),
             "bypass route got the DoH-resolved IP"
         );
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
     });
 }
 
@@ -4035,7 +4137,7 @@ fn bare_ss_dials_doh_resolved_ip_not_hostname() {
             }
         }
 
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
     });
 }
 
@@ -4355,7 +4457,7 @@ mod self_test {
                 .await
                 .unwrap();
             assert_eq!(pm.state(), ProxyState::Running);
-            pm.stop().await.unwrap();
+            pm.disconnect_and_open(|_| {}).await.unwrap();
         });
     }
 
@@ -4610,11 +4712,11 @@ mod self_test {
             pm.start_cancellable(&cfg, covered_now(&pm), CancellationToken::new())
                 .await
                 .unwrap_err();
-            pm.stop_with(SessionEvent::UserStopped).await.unwrap();
+            pm.disconnect_and_open(|_| {}).await.unwrap();
             assert_eq!(
-                st.cover_disengage_calls.load(Ordering::SeqCst),
+                st.release_all_calls.load(Ordering::SeqCst),
                 1,
-                "a user Disconnect disengages the held cover"
+                "a user Disconnect releases the held cover"
             );
             assert!(!pm.blocked_until_connected());
         });
@@ -4670,7 +4772,7 @@ mod self_test {
             assert!(pm.blocked_until_connected());
 
             let mut seen = Vec::new();
-            pm.stop_with_progress(SessionEvent::UserStopped, |phase| {
+            pm.stop_with_progress(SessionEvent::ProcessExiting, |phase| {
                 seen.push((phase, st.cover_disengage_calls.load(Ordering::SeqCst)));
             })
             .await
@@ -4711,15 +4813,15 @@ mod self_test {
                 .await
                 .unwrap_err();
             assert!(pm.blocked_until_connected());
-            pm.stop().await.unwrap();
+            pm.disconnect_and_open(|_| {}).await.unwrap();
             assert!(
                 !pm.blocked_until_connected(),
                 "a user Disconnect opens the blocked host"
             );
             assert_eq!(
-                st.cover_disengage_calls.load(Ordering::SeqCst),
+                st.release_all_calls.load(Ordering::SeqCst),
                 1,
-                "stop disengages the retained cover"
+                "the Disconnect releases the retained cover"
             );
             assert!(
                 pm.last_error().is_none(),
@@ -4812,7 +4914,7 @@ mod self_test {
                 "success releases the cover"
             );
             assert!(!pm.blocked_until_connected());
-            pm.stop().await.unwrap();
+            pm.disconnect_and_open(|_| {}).await.unwrap();
         });
     }
 
@@ -7119,7 +7221,7 @@ mod self_test {
             assert_ne!(pm.cover_presence(), CoverPresence::Absent);
             assert!(!pm.blocked_until_connected());
 
-            pm.stop().await.unwrap();
+            pm.disconnect_and_open(|_| {}).await.unwrap();
             assert_eq!(pm.cover_presence(), CoverPresence::Absent);
             assert!(!pm.blocked_until_connected());
 
@@ -7198,7 +7300,7 @@ mod self_test {
             assert_eq!(pm.state(), ProxyState::Running);
             assert_ne!(pm.cover_presence(), CoverPresence::Absent);
 
-            pm.stop().await.unwrap();
+            pm.disconnect_and_open(|_| {}).await.unwrap();
         });
     }
 
@@ -7273,8 +7375,6 @@ mod self_test {
 }
 
 // Adopted-cover claim =================================================================================================
-//
-// See `ProxyManager::adopted_standing_cover` for the two facts these split.
 
 #[skuld::test]
 fn lockdown_enabled_reports_armed_when_the_intent_file_is_unreadable() {
@@ -7347,7 +7447,7 @@ fn an_adopted_cover_makes_the_connect_path_expect_a_standing_cover() {
             !pm.standing_cover_expected(),
             "baseline: an empty state dir expects none"
         );
-        pm.set_standing_cover_adopted(true);
+        pm.set_known_lockdown(KnownLockdown::SeenOn);
         assert!(pm.standing_cover_expected());
         assert!(pm.lockdown_enabled(), "and the tray reports armed");
 
@@ -7357,21 +7457,21 @@ fn an_adopted_cover_makes_the_connect_path_expect_a_standing_cover() {
             1,
             "the adopted cover must be refreshed by this start's install_lockdown"
         );
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
     });
 }
 
 #[skuld::test]
-fn a_user_stop_that_dropped_a_standing_cover_clears_only_the_live_half() {
+fn a_user_stop_that_dropped_a_standing_cover_leaves_lockdown_on() {
     rt().block_on(async {
         let dir = tempfile::tempdir().unwrap();
         let routing = MockRouting::new(dir.path().to_path_buf());
         let st = routing.state();
         let mut pm = ProxyManager::new(MockProxy::new(), routing);
-        pm.set_standing_cover_adopted(true);
+        pm.set_known_lockdown(KnownLockdown::SeenOn);
         pm.start(&test_config()).await.unwrap();
 
-        pm.stop_with(SessionEvent::UserStopped).await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
         assert_eq!(
             pm.cover_presence(),
             CoverPresence::Absent,
@@ -7383,14 +7483,10 @@ fn a_user_stop_that_dropped_a_standing_cover_clears_only_the_live_half() {
             0,
             "not a guard's drop"
         );
-        assert!(
-            !pm.standing_cover_adopted(),
-            "no cover is live any more, so the claim itself must clear"
-        );
         assert_eq!(
             lockdown_state::load_intent(dir.path()),
             lockdown_state::Intent::On,
-            "but the armed half is durable: only turn_lockdown_off may clear it"
+            "the start recorded it, and only turn_lockdown_off may clear it"
         );
         assert!(pm.lockdown_enabled(), "so the tray still reports the switch armed");
         assert!(pm.standing_cover_expected(), "and the next start re-engages");
@@ -7405,7 +7501,7 @@ fn a_cutover_stop_keeps_the_claim() {
         let dir = tempfile::tempdir().unwrap();
         let routing = MockRouting::new(dir.path().to_path_buf());
         let mut pm = ProxyManager::new(MockProxy::new(), routing);
-        pm.set_standing_cover_adopted(true);
+        pm.set_known_lockdown(KnownLockdown::SeenOn);
         pm.start(&test_config()).await.unwrap();
         // `cover_step`'s `Off` arm ignores intent outright, so reaching the
         // `Connected` arm's `Hold` (what a cutover needs) requires the
@@ -7426,10 +7522,7 @@ fn a_cutover_stop_keeps_the_claim() {
             CoverPresence::Live,
             "a cutover disarms rather than releases"
         );
-        assert!(
-            pm.lockdown_enabled(),
-            "the cover still holds the host, so the claim stands"
-        );
+        assert!(pm.lockdown_enabled(), "a cutover is no request to turn Lockdown off");
         assert!(pm.standing_cover_expected());
     });
 }
@@ -7472,11 +7565,11 @@ fn an_adopted_kill_switch_survives_a_stop_and_start() {
         let routing = MockRouting::new(dir.path().to_path_buf());
         let st = routing.state();
         let mut pm = ProxyManager::new(MockProxy::new(), routing);
-        pm.set_standing_cover_adopted(true);
+        pm.set_known_lockdown(KnownLockdown::SeenOn);
 
         pm.start(&test_config()).await.unwrap();
         assert_eq!(st.lockdown_engage_calls.load(Ordering::SeqCst), 1);
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
 
         assert!(
             pm.standing_cover_expected(),
@@ -7488,7 +7581,36 @@ fn an_adopted_kill_switch_survives_a_stop_and_start() {
             2,
             "the second start must install the standing cover again"
         );
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
+    });
+}
+
+/// No connection ran, so nothing recorded what the adopted block said. A Disconnect lifts it and Lockdown stays on.
+#[skuld::test]
+fn a_disconnect_that_lifts_an_adopted_block_keeps_the_kill_switch_on() {
+    rt().block_on(async {
+        for record in [None, Some("{corrupt")] {
+            let dir = tempfile::tempdir().unwrap();
+            if let Some(text) = record {
+                std::fs::write(dir.path().join(lockdown_state::STATE_FILE_NAME), text).unwrap();
+            }
+            let routing = MockRouting::new(dir.path().to_path_buf());
+            let st = routing.state();
+            *st.cover_presence.lock().unwrap() = CoverPresence::Live;
+            let mut pm = ProxyManager::new(MockProxy::new(), routing);
+            pm.set_known_lockdown(KnownLockdown::SeenOn);
+
+            pm.disconnect_and_open(|_| {}).await.unwrap();
+            assert_eq!(pm.cover_presence(), CoverPresence::Absent, "{record:?}");
+
+            pm.start(&test_config()).await.unwrap();
+            assert_eq!(
+                (pm.lockdown_enabled(), pm.cover_presence()),
+                (true, CoverPresence::Live),
+                "{record:?}: the next connection blocks"
+            );
+            pm.disconnect_and_open(|_| {}).await.unwrap();
+        }
     });
 }
 
@@ -7502,7 +7624,7 @@ fn a_config_edit_does_not_disarm_an_adopted_kill_switch() {
         let routing = MockRouting::new(dir.path().to_path_buf());
         let st = routing.state();
         let mut pm = ProxyManager::new(MockProxy::new(), routing);
-        pm.set_standing_cover_adopted(true);
+        pm.set_known_lockdown(KnownLockdown::SeenOn);
         pm.start(&test_config()).await.unwrap();
 
         let mut edited = test_config();
@@ -7515,12 +7637,12 @@ fn a_config_edit_does_not_disarm_an_adopted_kill_switch() {
             "the restarted session must come up under a standing cover"
         );
         assert!(pm.lockdown_enabled(), "and the tray must still read armed");
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
     });
 }
 
 #[skuld::test]
-fn an_unexpected_session_death_retires_the_claim_too() {
+fn an_unexpected_session_death_releases_the_cover_after_the_session() {
     // The release is a consequence of the target moving to `Off`, and it must follow the session
     // teardown it covered, not precede it.
     rt().block_on(async {
@@ -7530,7 +7652,7 @@ fn an_unexpected_session_death_retires_the_claim_too() {
         let routing = MockRouting::new(dir.path().to_path_buf());
         let st = routing.state();
         let mut pm = ProxyManager::new(proxy, routing);
-        pm.set_standing_cover_adopted(true);
+        pm.set_known_lockdown(KnownLockdown::SeenOn);
         pm.start(&test_config()).await.unwrap();
         target_records::save(
             dir.path(),
@@ -7560,23 +7682,19 @@ fn an_unexpected_session_death_retires_the_claim_too() {
 }
 
 #[skuld::test]
-fn a_user_stop_whose_release_does_not_confirm_keeps_the_claim_and_the_escape() {
-    // An unconditional `set_standing_cover_adopted(false)` right after the guard's silent Drop
-    // would clear the claim even when the OS-level release did not confirm, and the Unblock item
-    // would disappear exactly in the failure case it exists to cover. Asserted against
-    // `CoverPresence`, the measured OS fact, rather than the internal claim: a false "released" is
-    // worse than a stale "still armed".
+fn a_user_stop_whose_release_does_not_confirm_keeps_the_escape() {
+    // The Unblock item follows `CoverPresence`, the measured OS fact.
     rt().block_on(async {
         let dir = tempfile::tempdir().unwrap();
         let routing = MockRouting::new(dir.path().to_path_buf());
         let st = routing.state();
         let mut pm = ProxyManager::new(MockProxy::new(), routing);
-        pm.set_standing_cover_adopted(true);
+        pm.set_known_lockdown(KnownLockdown::SeenOn);
         pm.start(&test_config()).await.unwrap();
 
         st.fail_release.store(true, Ordering::SeqCst);
         st.fail_lockdown_disengage_on_drop.store(true, Ordering::SeqCst);
-        pm.stop_with(SessionEvent::UserStopped).await.unwrap();
+        assert_eq!(pm.disconnect_and_open(|_| {}).await, Err(vec![Leftover::Cover]));
 
         assert_eq!(
             st.release_all_calls.load(Ordering::SeqCst),
@@ -7588,15 +7706,12 @@ fn a_user_stop_whose_release_does_not_confirm_keeps_the_claim_and_the_escape() {
             tun_engine::routing::CoverPresence::Live,
             "an unconfirmed release must leave the measured cover reading engaged"
         );
-        assert!(
-            pm.lockdown_enabled(),
-            "the escape must stay on the tray when the release did not confirm"
-        );
+        assert!(pm.lockdown_enabled());
     });
 }
 
 #[skuld::test]
-fn a_crashed_session_whose_release_does_not_confirm_keeps_the_claim() {
+fn a_crashed_session_whose_release_does_not_confirm_keeps_the_escape() {
     // Same proof as above, over `check_health`'s teardown of a dead session,
     // asserted against `CoverPresence` for the same reason.
     rt().block_on(async {
@@ -7606,7 +7721,7 @@ fn a_crashed_session_whose_release_does_not_confirm_keeps_the_claim() {
         let routing = MockRouting::new(dir.path().to_path_buf());
         let st = routing.state();
         let mut pm = ProxyManager::new(proxy, routing);
-        pm.set_standing_cover_adopted(true);
+        pm.set_known_lockdown(KnownLockdown::SeenOn);
         pm.start(&test_config()).await.unwrap();
 
         st.fail_release.store(true, Ordering::SeqCst);
@@ -7638,7 +7753,7 @@ fn turning_lockdown_off_mid_session_clears_a_stale_adopted_claim() {
         let dir = tempfile::tempdir().unwrap();
         let routing = MockRouting::new(dir.path().to_path_buf());
         let mut pm = ProxyManager::new(MockProxy::new(), routing);
-        pm.set_standing_cover_adopted(true);
+        pm.set_known_lockdown(KnownLockdown::SeenOn);
         pm.start(&test_config()).await.unwrap();
 
         pm.turn_lockdown_off().expect("a running session must not error");
@@ -7651,7 +7766,7 @@ fn turning_lockdown_off_mid_session_clears_a_stale_adopted_claim() {
             "a stale adopted claim must not keep the tray reporting armed over a recorded off"
         );
 
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
     });
 }
 
@@ -7659,13 +7774,13 @@ fn turning_lockdown_off_mid_session_clears_a_stale_adopted_claim() {
 fn lockdown_reads_honor_an_out_of_process_off_over_a_stale_claim() {
     // `hole bridge unlock` (cutover::unlock_with) writes `enabled: false`
     // straight into the running bridge's bridge-lockdown.json — it never goes
-    // through `turn_lockdown_off`, so `adopted_standing_cover` stays set.
+    // through `turn_lockdown_off`, so the run still knows `SeenOn`.
     // Simulated here the same way: writing the state file directly, not via
     // any ProxyManager setter.
     let dir = tempfile::tempdir().unwrap();
     let routing = MockRouting::new(dir.path().to_path_buf());
-    let mut pm = ProxyManager::new(MockProxy::new(), routing);
-    pm.set_standing_cover_adopted(true);
+    let pm = ProxyManager::new(MockProxy::new(), routing);
+    pm.set_known_lockdown(KnownLockdown::SeenOn);
 
     lockdown_state::set_enabled(&CoverLock::acquire(dir.path()), false, None).unwrap();
 
@@ -7681,15 +7796,12 @@ fn lockdown_reads_honor_an_out_of_process_off_over_a_stale_claim() {
 
 #[skuld::test]
 fn an_out_of_process_unlock_prevents_the_next_start_from_re_engaging_the_cover() {
-    // Reintroduction proof: with the pre-fix `adopted_standing_cover ||
-    // intent.reads_armed()` fold, this start re-installs the cover the user
-    // just escaped via `hole bridge unlock`.
     rt().block_on(async {
         let dir = tempfile::tempdir().unwrap();
         let routing = MockRouting::new(dir.path().to_path_buf());
         let st = routing.state();
         let mut pm = ProxyManager::new(MockProxy::new(), routing);
-        pm.set_standing_cover_adopted(true);
+        pm.set_known_lockdown(KnownLockdown::SeenOn);
 
         lockdown_state::set_enabled(&CoverLock::acquire(dir.path()), false, None).unwrap();
 
@@ -7699,7 +7811,7 @@ fn an_out_of_process_unlock_prevents_the_next_start_from_re_engaging_the_cover()
             0,
             "a fixed re-read must not re-arm the cover the user just escaped"
         );
-        pm.stop().await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
     });
 }
 
@@ -7835,7 +7947,7 @@ fn a_user_disconnect_with_an_unreachable_probe_releases_the_cover() {
         pm.start(&test_config()).await.unwrap();
         *st.cover_presence.lock().unwrap() = CoverPresence::Unreachable;
 
-        pm.stop_with(SessionEvent::UserStopped).await.unwrap();
+        pm.disconnect_and_open(|_| {}).await.unwrap();
 
         assert_eq!(
             st.release_all_calls.load(Ordering::SeqCst),
