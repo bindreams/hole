@@ -11,7 +11,7 @@ pub fn init(log_dir: &Path) -> LogGuard {
     hole_common::logging::init_dual(
         log_dir,
         hole_common::logging::ProcessKind::Gui,
-        "gui.log",
+        hole_common::logging::ProcessKind::Gui.log_file(),
         &file,
         &stderr,
         None,

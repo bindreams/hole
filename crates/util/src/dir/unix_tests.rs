@@ -852,7 +852,7 @@ fn name(text: &str) -> CString {
 /// runner's.
 fn give_as(maker: u32, parent: &Path) -> io::Result<()> {
     let dir = Dir::open(parent, false, None).unwrap();
-    give_made_folder(dir.file().as_raw_fd(), &name("hole"), maker, mine() + 2)
+    give_made_folder(dir.file().as_raw_fd(), &name("hole"), maker, (mine() + 2, SAME_GROUP))
 }
 
 #[skuld::test]
@@ -952,5 +952,5 @@ fn a_made_folder_that_is_already_the_receivers_needs_no_hand_over() {
     std::fs::create_dir(tmp.path().join("hole")).unwrap();
     let dir = Dir::open(tmp.path(), false, None).unwrap();
 
-    give_made_folder(dir.file().as_raw_fd(), &name("hole"), mine(), mine()).unwrap();
+    give_made_folder(dir.file().as_raw_fd(), &name("hole"), mine(), (mine(), SAME_GROUP)).unwrap();
 }

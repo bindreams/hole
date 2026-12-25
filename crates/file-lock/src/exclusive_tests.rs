@@ -54,6 +54,51 @@ fn try_acquire_reports_contention_without_blocking_or_erroring() {
 }
 
 #[skuld::test]
+fn a_lock_taken_through_its_folder_meets_one_taken_by_its_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("target.json.lock");
+    let dir = Dir::open(tmp.path(), false, None).unwrap();
+    let name = path.file_name().unwrap();
+
+    let through = Exclusive::try_acquire_in(&dir, name).unwrap().unwrap();
+    assert!(Exclusive::try_acquire(&path, None).unwrap().is_none());
+    assert!(through.is_at(name).unwrap());
+    drop(through);
+
+    let _by_path = Exclusive::try_acquire(&path, None).unwrap().unwrap();
+    assert!(Exclusive::try_acquire_in(&dir, name).unwrap().is_none());
+}
+
+#[skuld::test]
+fn a_link_at_the_name_is_refused_through_the_folder_too() {
+    let tmp = tempfile::tempdir().unwrap();
+    let elsewhere = tmp.path().join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    plant_link(&elsewhere, &tmp.path().join("lock"));
+    let dir = Dir::open(tmp.path(), false, None).unwrap();
+
+    let refused = Exclusive::try_acquire_in(&dir, OsStr::new("lock"))
+        .map(drop)
+        .unwrap_err();
+
+    assert_eq!(Refused::from_error(&refused).unwrap().why, Refusal::Symlink);
+}
+
+#[skuld::test]
+#[cfg(unix)]
+fn a_lock_file_that_lost_its_name_to_another_is_not_at_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = Dir::open(tmp.path(), false, None).unwrap();
+    let name = OsStr::new("lock");
+    let lock = Exclusive::try_acquire_in(&dir, name).unwrap().unwrap();
+
+    std::fs::remove_file(tmp.path().join(name)).unwrap();
+    assert!(!lock.is_at(name).unwrap());
+    std::fs::write(tmp.path().join(name), b"").unwrap();
+    assert!(!lock.is_at(name).unwrap());
+}
+
+#[skuld::test]
 fn dropping_the_first_guard_frees_the_path_for_a_later_try_acquire() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("target.json.lock");

@@ -9,7 +9,8 @@ folders](privileged-folders.md).
 
 A lock on a file goes through `file_lock::Exclusive` ({src}`crates/file-lock/src/exclusive.rs`: `flock` on Unix,
 `LockFileEx` on Windows), not a second implementation. The bridge's liveness lock, `bridge-liveness.lock` in the state
-directory, is built on it ({src}`crates/bridge/src/liveness.rs`). It is held for the bridge's whole run, and `hole bridge unlock` takes it to refuse to run against a live bridge. A state file takes no lock file of its own.
+directory, is built on it ({src}`crates/bridge/src/liveness.rs`). It is held for the bridge's whole run, and `hole bridge unlock` takes it to refuse to run against a live bridge. So does [a take of a bridge's
+folder](privileged-folders.md#the-bridges-own-folders). A state file takes no lock file of its own.
 
 Whatever is at the lock's name is chosen by an attacker, and the name can change between any two calls that take it.
 `Exclusive` therefore decides on what an attacker cannot change once the file is open. The protocol, in the module doc:
@@ -34,6 +35,10 @@ time, and every later step on the lock file goes through that handle, which `Exc
 locked folder; see [the walk and the ownership-transition rule](privileged-folders.md#the-ownership-transition-rule). With an
 `owner`, the final directory must be owned by it or by this process. Windows has no unix ids and does not check. Missing
 directories above the file are created relative to their parent's handle, never by `create_dir_all` on a path.
+
+`Exclusive::try_acquire_in` locks a file in a `Dir` the caller holds, and expects no owner. A take of a folder uses it: the
+folder's owner is not the right one yet. Until the folder is closed to others the name can be given to another file, so the
+take asks `Exclusive::is_at` afterwards.
 
 ### What is refused
 

@@ -83,11 +83,23 @@ fn open_name(dir: &Dir, name: &OsStr, path: &Path) -> io::Result<Option<File>> {
 pub(super) fn open_locked(
     path: &Path,
     block: bool,
-    _owner: Option<(u32, u32)>,
-    _caller: Caller,
+    owner: Option<(u32, u32)>,
+    caller: Caller,
 ) -> io::Result<Option<Exclusive>> {
     let (parent, name) = split(path)?;
     let dir = Dir::open(parent, true, None).map_err(|err| Refused::from_dir_error(path, err))?;
+    lock_in(dir, name, path, block, owner, caller)
+}
+
+/// [`open_locked`] for the file `name` in `dir`. `path` is what a refusal calls it.
+pub(super) fn lock_in(
+    dir: Dir,
+    name: &OsStr,
+    path: &Path,
+    block: bool,
+    _owner: Option<(u32, u32)>,
+    _caller: Caller,
+) -> io::Result<Option<Exclusive>> {
     let file = loop {
         if let Some(file) = open_name(&dir, name, path)? {
             break file;

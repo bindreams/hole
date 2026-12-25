@@ -24,6 +24,10 @@ pub mod access_list {
         Ok(false)
     }
 
+    pub fn lets_others_in(_file: &File, _trusted: &[libc::uid_t]) -> io::Result<bool> {
+        Ok(false)
+    }
+
     pub(in crate::dir) fn clear(_file: &File) -> io::Result<()> {
         Ok(())
     }
@@ -258,20 +262,29 @@ fn open_made_folder(dir: RawFd, name: &CString, maker: u32) -> io::Result<OwnedF
     Ok(made)
 }
 
-/// Hands the folder `name` in `dir`, which the walk just made as the process of uid `maker`, to `uid` (the group is
-/// left as it is). The handle that [`open_made_folder`] judged is the one handed over.
-fn give_made_folder(dir: RawFd, name: &CString, maker: u32, uid: u32) -> io::Result<()> {
+/// A `gid` for `fchown` that leaves the group as it is.
+const SAME_GROUP: u32 = libc::gid_t::MAX;
+
+/// Hands the folder `name` in `dir`, which the walk just made as the process of uid `maker`, to `uid` and `gid`. The
+/// handle that [`open_made_folder`] judged is the one handed over.
+fn give_made_folder(dir: RawFd, name: &CString, maker: u32, (uid, gid): (u32, u32)) -> io::Result<()> {
     if uid == maker {
         return Ok(());
     }
     let made = open_made_folder(dir, name, maker)?;
-    // SAFETY: the descriptor is open for the call; a group of `-1` leaves the group alone.
-    check(unsafe { libc::fchown(made.as_raw_fd(), uid, libc::gid_t::MAX) }).map(|_| ())
+    // SAFETY: the descriptor is open for the call.
+    check(unsafe { libc::fchown(made.as_raw_fd(), uid, gid) }).map(|_| ())
 }
 
 /// Opens the directory `name` in `cur`, or makes progress towards it: `Ok(Some(next))` is the directory;
 /// `Ok(None)` is a followed symlink whose target was put in front of the walk's steps.
-fn descend(cur: &Standing, name: &OsStr, create: bool, walk: &mut Walk) -> io::Result<Option<Standing>> {
+fn descend(
+    cur: &Standing,
+    name: &OsStr,
+    create: bool,
+    owner: Option<(u32, u32)>,
+    walk: &mut Walk,
+) -> io::Result<Option<Standing>> {
     let cname = cstr(name)?;
     loop {
         let open_err = match open_dir_at(cur.fd.as_raw_fd(), &cname) {
@@ -288,9 +301,10 @@ fn descend(cur: &Standing, name: &OsStr, create: bool, walk: &mut Walk) -> io::R
                 match check(unsafe { libc::mkdirat(cur.fd.as_raw_fd(), cname.as_ptr(), 0o777) }) {
                     Ok(_) => {
                         // The folder is the maker's on disk. Below a user's link it must be the user's, or the next
-                        // walk through the link refuses what this one made.
-                        if let Some(&uid) = walk.trail.led_by() {
-                            give_made_folder(cur.fd.as_raw_fd(), &cname, caller()?, uid)?;
+                        // walk through the link refuses what this one made. Elsewhere it is the expected owner's.
+                        let receiver = walk.trail.led_by().map(|&uid| (uid, SAME_GROUP)).or(owner);
+                        if let Some(receiver) = receiver {
+                            give_made_folder(cur.fd.as_raw_fd(), &cname, caller()?, receiver)?;
                         }
                     }
                     Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
@@ -340,7 +354,7 @@ pub(super) fn open_dir(path: &Path, create: bool, owner: Option<(u32, u32)>, cal
                 };
             }
             Step::Name(name) => {
-                if let Some(next) = descend(&cur, &name, create, &mut walk)? {
+                if let Some(next) = descend(&cur, &name, create, owner, &mut walk)? {
                     cur = next;
                 }
             }
@@ -358,6 +372,22 @@ pub(super) fn open_dir(path: &Path, create: bool, owner: Option<(u32, u32)>, cal
 }
 
 // Operations relative to a directory ----------------------------------------------------------------------------------
+
+/// [`super::Dir::take_file`].
+pub(super) fn take_file(dir: &File, name: &OsStr, owner: (u32, u32), mode: u32) -> io::Result<()> {
+    let file = open_file(dir, name, OpenFile::Read)?;
+    let found = file.metadata()?;
+    if found.nlink() > 1 {
+        return Err(Refusal::SecondName.into_io_error());
+    }
+    if (found.uid(), found.gid()) != owner {
+        // SAFETY: the descriptor is open for the call.
+        check(unsafe { libc::fchown(file.as_raw_fd(), owner.0, owner.1) })?;
+    }
+    // After the owner: a file's owner can write a new list.
+    access_list::clear(&file)?;
+    file.set_permissions(std::fs::Permissions::from_mode((found.mode() | 0o600) & mode))
+}
 
 /// `mkdirat`, then [`open_new_folder`].
 #[allow(clippy::unnecessary_cast)] // `mode_t` is `u16` on macOS, `u32` on Linux

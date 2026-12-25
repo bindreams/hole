@@ -471,28 +471,8 @@ fn applescript_quote(s: &str) -> String {
 // Install/uninstall orchestration =====================================================================================
 
 /// Run `bridge install` — idempotent, handles upgrades.
-///
-/// `repair_user_data_dir` is the path to a (possibly root-owned-by-mistake)
-/// user data directory that the GUI wants the elevated install to reclaim
-/// for the invoking user before doing anything else. Best-effort on macOS;
-/// no-op everywhere else.
-pub fn install_bridge(repair_user_data_dir: Option<&Path>) -> Result<(), Box<dyn std::error::Error>> {
+pub fn install_bridge() -> Result<(), Box<dyn std::error::Error>> {
     let binary_path = bridge_binary_path()?;
-
-    // Reclaim ownership of an existing user data dir if the GUI asked us to.
-    // Runs before everything else so the rest of the install can write into
-    // user-home subdirs as needed (and so that even a crash mid-install
-    // leaves the user with a healthy data dir for the next attempt).
-    if let Some(path) = repair_user_data_dir {
-        #[cfg(target_os = "macos")]
-        if let Ok(u) = hole_bridge::group::resolve_real_user() {
-            repair::run(path, u.uid, u.gid);
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            let _ = path; // suppress unused on non-macOS
-        }
-    }
 
     // Create the access group and add the installing user, before the service
     // starts: the bridge reads the group's members when it binds its socket.
@@ -754,24 +734,14 @@ fn uninstall_bridge_with<Hold>(
 }
 
 /// The arguments of the elevated `hole bridge` run that does what `prompt`
-/// offers. `--repair-user-data-dir` belongs to the install alone.
-pub(crate) fn elevated_bridge_args(
-    prompt: InstallPrompt,
-    log_dir: &str,
-    repair_user_data_dir: Option<&str>,
-) -> Vec<String> {
-    let build = |verb: &str, user_data_dir: Option<&str>| {
-        let mut args: Vec<String> = ["bridge", verb, "--log-dir", log_dir].map(String::from).into();
-        if let Some(dir) = user_data_dir {
-            args.extend(["--repair-user-data-dir".to_string(), dir.to_string()]);
-        }
-        args
+/// offers.
+pub(crate) fn elevated_bridge_args(prompt: InstallPrompt, log_dir: &str) -> [&str; 4] {
+    let verb = match prompt {
+        InstallPrompt::Install => "install",
+        InstallPrompt::Repair => "install",
+        InstallPrompt::Enable => "enable",
     };
-    match prompt {
-        InstallPrompt::Install => build("install", repair_user_data_dir),
-        InstallPrompt::Repair => build("install", repair_user_data_dir),
-        InstallPrompt::Enable => build("enable", None),
-    }
+    ["bridge", verb, "--log-dir", log_dir]
 }
 
 /// Run `bridge enable`: set the service to start automatically and start it.
@@ -816,15 +786,9 @@ pub async fn prompt_bridge_install(app: tauri::AppHandle, prompt: InstallPrompt)
         }
     };
 
-    // `--repair-user-data-dir` lets the elevated install reclaim ownership
-    // of the unprivileged user data dir if a previous install ran as root
-    // via osascript and left it root-owned.
-    let user_data_dir_arg = dirs::config_dir().map(|d| d.join("hole").to_string_lossy().into_owned());
-
     let result = tokio::task::spawn_blocking({
         let exe = exe.clone();
-        let user_data_dir_arg = user_data_dir_arg.clone();
-        move || run_elevated_bridge(&exe, prompt, user_data_dir_arg.as_deref())
+        move || run_elevated_bridge(&exe, prompt)
     })
     .await;
 
@@ -872,18 +836,11 @@ pub async fn prompt_bridge_install(app: tauri::AppHandle, prompt: InstallPrompt)
 /// becomes the `log_path` of `SetupError::ExitCode`, so the user can
 /// attach the full file to support if the truncated copy in the dialog
 /// isn't sufficient.
-fn run_elevated_bridge(
-    exe: &Path,
-    prompt: InstallPrompt,
-    repair_user_data_dir: Option<&str>,
-) -> Result<(), SetupError> {
+fn run_elevated_bridge(exe: &Path, prompt: InstallPrompt) -> Result<(), SetupError> {
     let tempdir = tempfile::TempDir::with_prefix("hole-install-")?;
     let log_dir_arg = tempdir.path().to_string_lossy().into_owned();
 
-    let args = elevated_bridge_args(prompt, &log_dir_arg, repair_user_data_dir);
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-
-    match run_elevated(exe, &args) {
+    match run_elevated(exe, &elevated_bridge_args(prompt, &log_dir_arg)) {
         Ok(()) => Ok(()),
         Err(SetupError::ExitCode {
             code,
@@ -930,130 +887,6 @@ async fn poll_bridge_ipc() -> bool {
     }
     false
 }
-
-// Ownership repair (macOS) ============================================================================================
-
-/// Reclaim ownership of a directory tree that was created root-owned by an
-/// earlier elevated install (the osascript admin-privileges context
-/// preserves `HOME` from the unprivileged parent, so root-mode CLI helpers
-/// happily wrote `~/Library/Application Support/hole/` and friends as
-/// root). This module walks the tree and `lchown`s every entry to the
-/// caller-supplied `target_uid`/`target_gid` (the resolved interactive user).
-///
-/// Safety-critical: runs as root, so any symlink confusion is a privilege
-/// escalation primitive. Constraints:
-///
-/// - `walkdir` with `.follow_links(false)` (the default; set explicitly).
-/// - `lchown` (not `chown`) on every entry, so symlink ENTRIES get
-///   re-owned, not their TARGETS.
-/// - Regular files with `nlink > 1` are skipped — a hard link planted in a
-///   writable subdir could otherwise re-own a file outside the tree.
-/// - The top-level `path` itself, if a symlink, is refused (warning
-///   logged, install continues).
-///
-/// Best-effort. Failures are logged at `warn` level (with a summary line)
-/// but do not abort the install.
-#[cfg(target_os = "macos")]
-mod repair {
-    use std::os::unix::fs::MetadataExt;
-    use std::path::Path;
-
-    pub(super) fn run(path: &Path, target_uid: u32, target_gid: u32) {
-        // Path may not exist (first install on a clean machine) — nothing to do.
-        let Ok(top_meta) = std::fs::symlink_metadata(path) else {
-            return;
-        };
-        if top_meta.file_type().is_symlink() {
-            cli_log!(warn, "refusing to repair ownership of symlink: {}", path.display());
-            return;
-        }
-
-        // Skip the walk entirely when the tree is already healthy.
-        if top_meta.uid() == target_uid && top_meta.gid() == target_gid {
-            return;
-        }
-
-        let mut repaired = 0usize;
-        let mut skipped = 0usize;
-        let mut failed = 0usize;
-
-        for entry in walkdir::WalkDir::new(path).follow_links(false) {
-            let entry = match entry {
-                Ok(e) => e,
-                Err(e) => {
-                    cli_log!(warn, "walkdir error under {}: {e}", path.display());
-                    failed += 1;
-                    continue;
-                }
-            };
-            let entry_path = entry.path();
-            let meta = match entry.metadata() {
-                Ok(m) => m,
-                Err(e) => {
-                    cli_log!(warn, "stat failed for {}: {e}", entry_path.display());
-                    failed += 1;
-                    continue;
-                }
-            };
-
-            // Already correctly owned — skip the chown call.
-            if meta.uid() == target_uid && meta.gid() == target_gid {
-                continue;
-            }
-
-            // Refuse to chown a regular file with extra hard links: an
-            // attacker with prior write access in the tree could plant a
-            // hard link to a file outside the tree, and changing the
-            // ownership of one hard link silently re-owns the other.
-            if meta.file_type().is_file() && meta.nlink() > 1 {
-                cli_log!(
-                    warn,
-                    "skipping {} (nlink={}): refusing to chown hard-linked file",
-                    entry_path.display(),
-                    meta.nlink(),
-                );
-                skipped += 1;
-                continue;
-            }
-
-            // lchown: do not follow symlinks (the entry returned by
-            // walkdir with follow_links(false) is the symlink itself; we
-            // re-own the link, never its target).
-            if let Err(e) = std::os::unix::fs::lchown(entry_path, Some(target_uid), Some(target_gid)) {
-                cli_log!(warn, "lchown failed for {}: {e}", entry_path.display());
-                failed += 1;
-                continue;
-            }
-            repaired += 1;
-        }
-
-        cli_log!(
-            info,
-            "repaired ownership: {repaired} entries chowned, {skipped} skipped, {failed} failed (path={})",
-            path.display(),
-        );
-    }
-}
-
-/// Recovery walk for an elevated, non-`--service` bridge run: reclaim the
-/// user data tree at `path` for `uid`/`gid` (the resolved interactive user).
-/// Thin wrapper over the hardened [`repair::run`] walk; called from the CLI
-/// `bridge run` entrypoint. macOS-only; a no-op everywhere else.
-///
-/// `pub` (not `pub(crate)`) for the same reason as the other `cli.rs`-called
-/// helpers here: `setup` compiles into both the lib and the bin, and the
-/// sole caller lives in the bin-only `cli` module — `pub` keeps the lib
-/// compilation from flagging it as dead code.
-#[cfg(target_os = "macos")]
-pub fn repair_user_data_tree(path: &std::path::Path, uid: u32, gid: u32) {
-    repair::run(path, uid, gid);
-}
-
-/// Non-macOS twin of [`repair_user_data_tree`]: the root-owned-user-tree bug
-/// is macOS-specific (osascript-admin elevation), so this is a no-op.
-#[cfg(not(target_os = "macos"))]
-#[allow(dead_code)] // sole caller (cli.rs bridge-run path) is macOS-gated; `pub` alone doesn't spare the bin compilation
-pub fn repair_user_data_tree(_path: &std::path::Path, _uid: u32, _gid: u32) {}
 
 #[cfg(test)]
 #[path = "setup_tests.rs"]

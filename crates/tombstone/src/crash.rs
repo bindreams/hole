@@ -807,17 +807,22 @@ pub fn sweep(log_dir: &Path) {
     sweep_in(&dir, entries.flatten().map(|entry| entry.file_name()));
 }
 
+/// Whether `name` is one a crash marker has, and so one [`sweep`] reads. In any letter case, as Windows and the default
+/// macOS volume look names up.
+pub fn is_marker_name(name: &OsStr) -> bool {
+    name.to_str().is_some_and(|name| {
+        let name = name.to_ascii_lowercase();
+        name.starts_with("crash-") && name.ends_with(".marker")
+    })
+}
+
 /// [`sweep`] of the markers among `names`, all names in `dir`.
 pub fn sweep_in(dir: &Dir, names: impl IntoIterator<Item = OsString>) {
     let Ok(reader) = dir.reader() else {
         return;
     };
     for name in names {
-        let is_marker = name
-            .to_str()
-            .map(|n| n.starts_with("crash-") && n.ends_with(".marker"))
-            .unwrap_or(false);
-        if !is_marker {
+        if !is_marker_name(&name) {
             continue;
         }
         report_one(&reader, &name);

@@ -74,6 +74,18 @@ fn protect_dir(dir: &Dir) -> io::Result<()> {
     // `bridge-lockdown.json`, the lock files) fall back to whatever default
     // the creating token supplies instead of the policy set here.
     let sddl = state_sddl().replace("(A;;", "(A;OICI;");
+    // What is in the folder is changed only where someone else could get in through it: a folder a person named may hold
+    // more than Hole's files.
+    let private = crate::own_folders::lets_no_one_else_in(dir).unwrap_or_else(|e| {
+        tracing::warn!(
+            error = &e as &dyn std::error::Error,
+            "could not tell who can use the state folder; its access list is applied to what is in it too"
+        );
+        false
+    });
+    if private {
+        return dir.set_security(&sddl.replacen("D:", "D:P", 1));
+    }
     crate::ipc::set_dacl_from_sddl_on_handle(dir.file(), &sddl, true)
 }
 

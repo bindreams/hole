@@ -67,7 +67,8 @@ fn bridge_argv_posix_includes_ready_notify() {
             "--state-dir",
             "/tmp/hole-dev/state",
             "--ready-notify",
-            "127.0.0.1:5000/tok"
+            "127.0.0.1:5000/tok",
+            "--chown-dirs"
         ]
     );
 }
@@ -140,7 +141,8 @@ fn bridge_argv_windows_has_no_sudo() {
             "--state-dir",
             "C:\\t\\state",
             "--ready-notify",
-            "127.0.0.1:5000/tok"
+            "127.0.0.1:5000/tok",
+            "--chown-dirs"
         ]
     );
 }

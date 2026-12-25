@@ -128,6 +128,18 @@ async fn sweep_emits_breadcrumb_and_deletes_marker() {
 }
 
 #[skuld::test]
+async fn a_marker_whose_name_differs_in_letter_case_is_swept() {
+    let dir = tempfile::tempdir().unwrap();
+    write_marker(dir.path(), "bridge", 7);
+    let marker = dir.path().join("CRASH-bridge-7.Marker");
+    std::fs::rename(dir.path().join("crash-bridge-7.marker"), &marker).unwrap();
+
+    crate::sweep(dir.path());
+
+    assert!(!marker.exists());
+}
+
+#[skuld::test]
 async fn sweep_reports_multiple_markers() {
     let dir = tempfile::tempdir().expect("tempdir");
     write_marker(dir.path(), "bridge", 1);

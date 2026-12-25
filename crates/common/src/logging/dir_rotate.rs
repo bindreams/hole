@@ -34,6 +34,15 @@ pub struct DirRotate {
     noticed: bool,
 }
 
+/// The names the log `name` is kept under: itself, the one it is rotated to, and the fallback.
+pub fn names_of(name: &std::ffi::OsStr) -> [OsString; 3] {
+    let mut rotated = name.to_os_string();
+    rotated.push(".1");
+    let mut fallback = rotated.clone();
+    fallback.push(".fallback");
+    [name.to_os_string(), rotated, fallback]
+}
+
 impl DirRotate {
     /// `owner` is given the active file each time it is created, so the user can read it without elevating, and is
     /// the only owner an existing active file may have.
@@ -52,13 +61,10 @@ impl DirRotate {
         notice: impl FnMut(&io::Error) + Send + 'static,
     ) -> Self {
         assert!(limit > 0, "a log file that holds no bytes cannot be rotated");
-        let mut rotated = name.to_os_string();
-        rotated.push(".1");
-        let mut fallback = rotated.clone();
-        fallback.push(".fallback");
+        let [name, rotated, fallback] = names_of(name);
         let mut this = Self {
             dir,
-            name: name.to_os_string(),
+            name,
             rotated,
             fallback,
             limit,

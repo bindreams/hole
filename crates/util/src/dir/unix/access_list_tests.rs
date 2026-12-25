@@ -56,3 +56,16 @@ fn every_entry_is_read() {
         "everyone deny delete",
     ]));
 }
+
+#[skuld::test]
+fn an_entry_that_allows_others_only_reading_lets_them_in() {
+    let tmp = tempfile::tempdir().unwrap();
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    let me = unsafe { libc::geteuid() };
+    let let_in = || lets_others_in(&File::open(tmp.path()).unwrap(), &[0, me]).unwrap();
+    add_to_access_list(tmp.path(), "everyone deny delete");
+    add_to_access_list(tmp.path(), "user:root allow list,search");
+    assert!(!let_in());
+    add_to_access_list(tmp.path(), "everyone allow list");
+    assert!(let_in());
+}

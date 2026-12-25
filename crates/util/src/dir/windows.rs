@@ -49,6 +49,9 @@ use super::{EntryKind, OpenFile, Refusal};
 
 mod link;
 use link::{Sid, Step};
+mod security;
+pub use security::with_file_privileges;
+use security::Descriptor;
 mod status;
 pub(in crate::dir) use status::read_to_end;
 pub use status::{is_deleted, nt_status};
@@ -94,6 +97,19 @@ fn nt_open(
     disposition: NTCREATEFILE_CREATE_DISPOSITION,
     flags: NTCREATEFILE_CREATE_OPTIONS,
 ) -> io::Result<File> {
+    nt_open_with(root, name, rights, share, disposition, flags, None)
+}
+
+/// [`nt_open`], with the `security` of what it creates; `None` is the system's default.
+fn nt_open_with(
+    root: Option<&File>,
+    name: &[u16],
+    rights: FILE_ACCESS_RIGHTS,
+    share: FILE_SHARE_MODE,
+    disposition: NTCREATEFILE_CREATE_DISPOSITION,
+    flags: NTCREATEFILE_CREATE_OPTIONS,
+    security: Option<&Descriptor>,
+) -> io::Result<File> {
     let bytes = u16::try_from(name.len() * 2).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     let unicode = UNICODE_STRING {
         Length: bytes,
@@ -105,12 +121,12 @@ fn nt_open(
         RootDirectory: root.map_or(HANDLE::default(), |handle| HANDLE(handle.as_raw_handle())),
         ObjectName: &unicode,
         Attributes: OBJECT_ATTRIBUTE_FLAGS(OBJ_CASE_INSENSITIVE.0),
-        SecurityDescriptor: std::ptr::null(),
+        SecurityDescriptor: security.map_or(std::ptr::null(), |security| security.as_ptr().0.cast()),
         SecurityQualityOfService: std::ptr::null(),
     };
     let mut handle = HANDLE::default();
     let mut status_block = IO_STATUS_BLOCK::default();
-    // SAFETY: `attributes` and the `unicode` and `name` it points to outlive the call; the out-pointers are
+    // SAFETY: `attributes` and the `unicode`, `name` and `security` it points to outlive the call; the out-pointers are
     // live locals; no extended attributes are passed (null, length 0).
     let status = unsafe {
         NtCreateFile(
@@ -187,6 +203,18 @@ fn kind_from(handle: &File) -> io::Result<EntryKind> {
 
 /// Who owns what `file` is open on, which must be open with `READ_CONTROL`.
 pub(super) fn owner_of(file: &File) -> io::Result<Owner<Sid>> {
+    owner_sid(file).map(|sid| link::classify(&sid))
+}
+
+/// # Safety
+/// `sid` points at a valid SID that stays alive for the call.
+unsafe fn sid_bytes(sid: PSID) -> Sid {
+    // SAFETY: valid by the caller's promise, and so as long as `GetLengthSid` says.
+    unsafe { std::slice::from_raw_parts(sid.0.cast::<u8>(), GetLengthSid(sid) as usize) }.to_vec()
+}
+
+/// [`owner_of`], as the SID.
+fn owner_sid(file: &File) -> io::Result<Sid> {
     let mut owner = PSID::default();
     let mut descriptor = PSECURITY_DESCRIPTOR::default();
     // SAFETY: the handle is open with `READ_CONTROL`; the out-pointers are live locals.
@@ -205,16 +233,12 @@ pub(super) fn owner_of(file: &File) -> io::Result<Owner<Sid>> {
     if status != ERROR_SUCCESS {
         return Err(io::Error::from_raw_os_error(status.0 as i32));
     }
-    let bytes = (!owner.0.is_null()).then(|| {
-        // SAFETY: `owner` points into `descriptor`, a valid SID, until it is freed below.
-        unsafe { std::slice::from_raw_parts(owner.0.cast::<u8>(), GetLengthSid(owner) as usize) }.to_vec()
-    });
+    // SAFETY: `owner` points into `descriptor`, a valid SID, until it is freed below.
+    let bytes = (!owner.0.is_null()).then(|| unsafe { sid_bytes(owner) });
     // SAFETY: `descriptor` was allocated by `GetSecurityInfo` for the caller to free, and nothing
     // points into it any more.
     unsafe { LocalFree(Some(HLOCAL(descriptor.0))) };
-    bytes
-        .map(|bytes| link::classify(&bytes))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "the file has no owner"))
+    bytes.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "the file has no owner"))
 }
 
 /// Gives `file`, open with `WRITE_OWNER`, to the principal `sid`.
@@ -782,6 +806,65 @@ fn reopen(dir: &File, rights: FILE_ACCESS_RIGHTS) -> io::Result<File> {
 /// `dir` opened again for use and with [`ACL_RIGHTS`].
 pub(super) fn reopen_for_acl(dir: &File) -> io::Result<File> {
     reopen(dir, access(&[dir_rights(true), ACL_RIGHTS]))
+}
+
+/// [`super::Dir::set_security`].
+pub(super) fn set_dir_security(dir: &File, security: &str) -> io::Result<()> {
+    Descriptor::parse(security)?.set_on(dir, |rights| reopen(dir, rights))
+}
+
+/// [`super::Dir::lets_this_process_add`]. Without `FILE_OPEN_FOR_BACKUP_INTENT`, which the privileges need.
+pub(super) fn lets_this_process_add(dir: &File) -> io::Result<bool> {
+    match nt_open(
+        Some(dir),
+        &[],
+        dir_rights(true),
+        SHARE_ALL,
+        FILE_OPEN,
+        options(&[FILE_DIRECTORY_FILE]),
+    ) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// [`super::Dir::create_dir`].
+pub(super) fn create_dir(dir: &File, name: &OsStr, security: &str) -> io::Result<File> {
+    nt_open_with(
+        Some(dir),
+        &wide(name)?,
+        dir_rights(true),
+        SHARE_ALL,
+        FILE_CREATE,
+        options(&[FILE_DIRECTORY_FILE, FILE_OPEN_FOR_BACKUP_INTENT]),
+        Some(&Descriptor::parse(security)?),
+    )
+}
+
+/// [`super::Dir::take_file`].
+pub(super) fn take_file(dir: &File, name: &OsStr, security: &str) -> io::Result<()> {
+    let security = Descriptor::parse(security)?;
+    let file = nt_open(
+        Some(dir),
+        &wide(name)?,
+        access(&[FILE_READ_ATTRIBUTES, READ_CONTROL]),
+        SHARE_ALL,
+        FILE_OPEN,
+        options(OPEN_AS_ITSELF),
+    )?;
+    match kind_from(&file)? {
+        EntryKind::File => {}
+        EntryKind::Symlink => return Err(Refusal::Symlink.into_io_error()),
+        EntryKind::Directory | EntryKind::Other => return Err(Refusal::NotRegular.into_io_error()),
+    }
+    if info(&file)?.nNumberOfLinks > 1 {
+        return Err(Refusal::SecondName.into_io_error());
+    }
+    // The empty name relative to a handle is the same file.
+    security.set_on(&file, |rights| {
+        nt_open(Some(&file), &[], rights, SHARE_ALL, FILE_OPEN, options(OPEN_AS_ITSELF))
+    })
 }
 
 /// Every name in `dir`, listed through a handle opened again from it with `FILE_LIST_DIRECTORY`.

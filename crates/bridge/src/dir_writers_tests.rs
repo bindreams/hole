@@ -540,6 +540,40 @@ fn plugin_folder_writers() -> Vec<Writer> {
     }]
 }
 
+/// Makes `dir` as a bridge's state folder, lets others into it and takes it.
+fn take_folder(dir: &Path, owner: Owner) -> io::Result<()> {
+    use crate::own_folders::{own_folders_tests::let_others_in, prepare, FolderKind};
+    let prepare = || prepare(&[(FolderKind::State, dir)], owner, true).map_err(io::Error::other);
+    prepare()?;
+    let_others_in(dir);
+    prepare().map(drop)
+}
+
+fn taken_folder_writers() -> Vec<Writer> {
+    vec![
+        Writer {
+            name: "a taken folder, its settings",
+            sources: &[
+                "crates/bridge/src/own_folders.rs",
+                "crates/bridge/src/own_folders/macos.rs",
+                "crates/bridge/src/own_folders/windows.rs",
+            ],
+            names: &[crate::target::STATE_FILE_NAME],
+            at_a_planted_name: AtAPlantedName::LeavesWhatIsThere,
+            runs_here: true,
+            run: take_folder,
+        },
+        Writer {
+            name: "a taken folder, its crash records",
+            sources: &[],
+            names: &[route_state::STATE_FILE_NAME],
+            at_a_planted_name: AtAPlantedName::Replaces,
+            runs_here: true,
+            run: take_folder,
+        },
+    ]
+}
+
 fn writers() -> Vec<Writer> {
     use tun_engine::routing::failclosed::{boottime_witness, lockdown_state};
     let mut rows = vec![
@@ -784,6 +818,7 @@ fn writers() -> Vec<Writer> {
             },
         },
     ];
+    rows.extend(taken_folder_writers());
     rows.extend(macos_writers());
     rows.extend(plugin_folder_writers());
     rows.extend(windows_writers());
@@ -1982,6 +2017,8 @@ const WRITES_A_DIR: &[&str] = &[
     ".append_own_file",
     ".write_atomic",
     ".rename_noreplace",
+    ".rename_to_free",
+    ".take_file",
 ];
 
 /// Whether the production source `text` changes a state directory: it calls one of [`WRITES_A_DIR`].
@@ -2172,12 +2209,6 @@ const BY_NAME_ALLOWED: &[(&str, &str, usize, &str)] = &[
         "std::fs::set_permissions",
         1,
         "the GUI's own user config folder, changed as the user",
-    ),
-    (
-        "crates/hole/src/setup.rs",
-        "std::os::unix::fs::lchown",
-        1,
-        "open owner question: the macOS repair of a user's data folder walks it as root and changes each entry by path",
     ),
     (
         "crates/util/src/ownership.rs",

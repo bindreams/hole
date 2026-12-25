@@ -767,28 +767,13 @@ fn every_prompt_has_a_failure_headline_naming_what_failed() {
 }
 
 #[skuld::test]
-fn the_elevated_run_per_prompt_is_install_install_enable_and_only_install_reclaims_the_data_dir() {
-    let args = |prompt, repair| elevated_bridge_args(prompt, "LOG", repair);
-    let install = [
-        "bridge",
-        "install",
-        "--log-dir",
-        "LOG",
-        "--repair-user-data-dir",
-        "DATA",
-    ];
-    assert_eq!(args(InstallPrompt::Install, Some("DATA")), install);
-    assert_eq!(
-        args(InstallPrompt::Install, None),
-        ["bridge", "install", "--log-dir", "LOG"]
-    );
+fn the_elevated_run_per_prompt_is_install_install_enable() {
+    let args = |prompt| elevated_bridge_args(prompt, "LOG");
+    let install = ["bridge", "install", "--log-dir", "LOG"];
+    assert_eq!(args(InstallPrompt::Install), install);
     // A repair re-registers the service: the same run as the install.
-    assert_eq!(args(InstallPrompt::Repair, Some("DATA")), install);
-    // Enable edits the one registration it finds; the data dir is not its business.
-    assert_eq!(
-        args(InstallPrompt::Enable, Some("DATA")),
-        ["bridge", "enable", "--log-dir", "LOG"]
-    );
+    assert_eq!(args(InstallPrompt::Repair), install);
+    assert_eq!(args(InstallPrompt::Enable), ["bridge", "enable", "--log-dir", "LOG"]);
 }
 
 // `bridge install` orchestration ======================================================================================

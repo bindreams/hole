@@ -796,7 +796,7 @@ fn lifecycle_state_file_absent_in_socks_only_mode(
         };
 
         let mut harness = DistHarness::spawn(dist).await.unwrap();
-        let state_file = harness.state_dir.path().join("bridge-routes.json");
+        let state_file = harness.state_dir.join("bridge-routes.json");
         harness
             .send(BridgeRequest::Start {
                 config,

@@ -7,8 +7,8 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 
-use super::{split, Exclusive, Refusal, Refused};
-use util::dir::{Dir, FileId, OpenFile};
+use super::{names, split, Exclusive, Refusal, Refused};
+use util::dir::{Dir, OpenFile};
 
 /// What `fstat` says about the opened lock file; the only input to [`vet`].
 #[derive(Clone, Copy, Debug)]
@@ -38,7 +38,7 @@ pub(super) enum Verdict {
 /// at the name, and the two look alike. One owned by anyone else is refused.
 /// Without an `owner`, no ownership is expected and none is checked.
 ///
-/// The file is regular: [`open_locked_with`] refuses anything else before it takes the lock.
+/// The file is regular: [`lock_in_with`] refuses anything else before it takes the lock.
 pub(super) fn vet(facts: Facts, euid: u32, owner: Option<(u32, u32)>) -> Result<Verdict, Refusal> {
     debug_assert!(
         facts.regular,
@@ -117,11 +117,6 @@ fn open_name(dir: &Dir, name: &OsStr, path: &Path) -> io::Result<Option<Opened>>
     }
 }
 
-/// Whether `name` in `dir` still names the file `file` is open on.
-fn names(dir: &Dir, name: &OsStr, file: &File) -> io::Result<bool> {
-    Ok(dir.id_of(name)? == Some(FileId::of(file)?))
-}
-
 /// `flock` exclusive, blocking or not per `block`; `Ok(false)` when not blocking and held elsewhere.
 fn lock(file: &File, block: bool) -> io::Result<bool> {
     let op = if block {
@@ -150,7 +145,25 @@ pub(super) fn open_locked(
     owner: Option<(u32, u32)>,
     euid: Caller,
 ) -> io::Result<Option<Exclusive>> {
-    let Some(Locked { file, dir, changeable }) = open_locked_with(path, block, owner, euid, || {})? else {
+    let (parent, name) = split(path)?;
+    lock_in(open_parent(parent, path, owner, euid)?, name, path, block, owner, euid)
+}
+
+/// The folder a lock path is in, made if missing.
+fn open_parent(parent: &Path, path: &Path, owner: Option<(u32, u32)>, euid: Caller) -> io::Result<Dir> {
+    Dir::open_as(parent, true, owner, euid).map_err(|err| Refused::from_dir_error(path, err))
+}
+
+/// [`open_locked`] for the file `name` in `dir`. `path` is what a refusal calls it.
+pub(super) fn lock_in(
+    dir: Dir,
+    name: &OsStr,
+    path: &Path,
+    block: bool,
+    owner: Option<(u32, u32)>,
+    euid: Caller,
+) -> io::Result<Option<Exclusive>> {
+    let Some(Locked { file, dir, changeable }) = lock_in_with(dir, name, path, block, owner, euid, || {})? else {
         return Ok(None);
     };
     if changeable {
@@ -159,18 +172,32 @@ pub(super) fn open_locked(
     Ok(Some(Exclusive { file, dir }))
 }
 
-/// [`open_locked`] with `after_open` run right after each open: the point where
-/// another principal's change to the name matters.
+/// [`open_locked`] as [`lock_in_with`] does it.
+#[cfg(test)]
 pub(super) fn open_locked_with(
+    path: &Path,
+    block: bool,
+    owner: Option<(u32, u32)>,
+    euid: Caller,
+    after_open: impl FnMut(),
+) -> io::Result<Option<Locked>> {
+    let (parent, name) = split(path)?;
+    let dir = open_parent(parent, path, owner, euid)?;
+    lock_in_with(dir, name, path, block, owner, euid, after_open)
+}
+
+/// [`lock_in`] with `after_open` run right after each open: the point where
+/// another principal's change to the name matters.
+fn lock_in_with(
+    dir: Dir,
+    name: &OsStr,
     path: &Path,
     block: bool,
     owner: Option<(u32, u32)>,
     euid: Caller,
     mut after_open: impl FnMut(),
 ) -> io::Result<Option<Locked>> {
-    let (parent, name) = split(path)?;
-    // Everything below goes through this handle, never through `path` again.
-    let dir = Dir::open_as(parent, true, owner, euid).map_err(|err| Refused::from_dir_error(path, err))?;
+    // Everything goes through the handle, never through `path`.
     loop {
         let Some(Opened { file, created }) = open_name(&dir, name, path)? else {
             continue;

@@ -154,7 +154,7 @@ async fn run_bypass_rule_e2e(dist: &Path, ss: &SsServerHandle) {
     };
 
     let mut harness = DistHarness::spawn(dist).await.expect("HARNESS: spawn DistHarness");
-    let state_dir = harness.state_dir.path().to_path_buf();
+    let state_dir = harness.state_dir.clone();
     let held = || hole_state(&state_dir);
 
     let outcome = rerun_uncovered("bypass rule e2e", NETWORK_CONTROL, &held, async || {

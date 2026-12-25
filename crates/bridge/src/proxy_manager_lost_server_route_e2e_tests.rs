@@ -128,7 +128,7 @@ async fn run_lost_server_route_e2e(dist: &Path) {
     let mut harness = DistHarness::spawn_with(dist, bridge_command)
         .await
         .expect("HARNESS: spawn DistHarness");
-    let state_dir = harness.state_dir.path().to_path_buf();
+    let state_dir = harness.state_dir.clone();
     let held = || hole_state(&state_dir);
     let upstream = read_with_network_up(
         "lost server route: the default gateway",

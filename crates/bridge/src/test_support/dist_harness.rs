@@ -124,13 +124,12 @@ pub(crate) fn command_under_ulimit(limit: &str, program: &Path) -> Command {
 pub(crate) struct DistHarness {
     /// Ephemeral per-test socket path. The file goes when this is dropped, also after a failed start.
     pub socket_path: TempPath,
-    /// Per-test state directory. Held for the harness lifetime so tests
-    /// can read `bridge-routes.json` (and so the tempdir is cleaned up
-    /// on drop).
-    pub state_dir: TempDir,
-    /// Log directory override for the subprocess. Held to keep it alive
-    /// and out of the default log path.
-    log_dir: TempDir,
+    /// Per-test state directory, made by the bridge, for tests to read `bridge-routes.json`.
+    pub state_dir: PathBuf,
+    /// Log directory override for the subprocess, made by the bridge.
+    log_dir: PathBuf,
+    /// Holds both.
+    _folders: TempDir,
     hole_exe: PathBuf,
     /// `None` inside `Drop`, and after a failed [`Self::restart`].
     child: Option<Child>,
@@ -185,14 +184,17 @@ impl DistHarness {
             )));
         }
 
-        let state_dir = new_tempdir()?;
-        let log_dir = new_tempdir()?;
+        // The bridge makes both: it refuses a folder whose owner or permissions are not the ones it makes.
+        let folders = new_tempdir()?;
+        let state_dir = folders.path().join("state");
+        let log_dir = folders.path().join("logs");
         let socket_path = TempPath::try_from_path(Self::mint_socket_path())?;
-        let bridge = Self::start_bridge(&hole_exe, command, &socket_path, state_dir.path(), log_dir.path()).await?;
+        let bridge = Self::start_bridge(&hole_exe, command, &socket_path, &state_dir, &log_dir).await?;
         Ok(Self {
             socket_path,
             state_dir,
             log_dir,
+            _folders: folders,
             hole_exe,
             child: Some(bridge.child),
             client: bridge.client,
@@ -211,8 +213,8 @@ impl DistHarness {
             &self.hole_exe,
             command_for,
             &self.socket_path,
-            self.state_dir.path(),
-            self.log_dir.path(),
+            &self.state_dir,
+            &self.log_dir,
         )
         .await?;
         self.child = Some(bridge.child);
@@ -334,7 +336,7 @@ impl DistHarness {
 
     /// The bridge's `bridge.log`.
     pub(crate) fn log_file(&self) -> PathBuf {
-        self.log_dir.path().join("bridge.log")
+        self.log_dir.join("bridge.log")
     }
 
     /// Whether the bridge process has exited.
@@ -439,7 +441,7 @@ impl Drop for DistHarness {
 
         // Reap any plugin processes the bridge spawned, through the same
         // identity-checked reap the bridge itself uses.
-        crate::plugin_recovery::reap_recorded_plugins(self.state_dir.path());
+        crate::plugin_recovery::reap_recorded_plugins(&self.state_dir);
     }
 }
 

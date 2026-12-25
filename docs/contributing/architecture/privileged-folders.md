@@ -49,8 +49,8 @@ on Windows).
    running bridge to set them again and never touches the socket itself.
 1. **Set mode and owner through the open file.** `fchown`, `fchmod` and the Windows ACL go to the handle of a temp file,
    before it is renamed into place (`Dir::write_atomic`, `Dir::stage`). A folder is handed over the same way by
-   `Dir::secure`. On macOS a folder that must be root's alone also has its access list taken off, by a call of its own
-   (`Dir::clear_access_list`); a folder a person may have named, such as a log folder, keeps the list they gave it.
+   `Dir::secure`, and a file already in the folder by `Dir::take_file`, which refuses one with a second name. On macOS a
+   folder whose access list must go has it taken off by a call of its own (`Dir::clear_access_list`).
 1. **Close a folder before listing it for removal.** `Dir::remove_tree` makes each directory of the tree its own account's,
    with mode 0700 and no access list, and only then lists it, once. The folder the tree is in must already be one others
    cannot change.
@@ -86,10 +86,52 @@ O_NOFOLLOW`), requires the handle to be a directory the bridge itself owns, and 
 the owner is set through a handle re-opened for the purpose and compared with the made one, which takes the restore
 privilege an elevated token holds.
 
-A folder made on a path with no user's link is left as its maker's, on Windows too. A folder SYSTEM made there is
-Administrators-owned, and if a user later puts a link they own above it, the walk refuses it on every start after. Unix
-hands the final folder over in `Dir::secure`; Windows has no counterpart (`secure_dir` there does nothing).
+On Unix a folder made on a path with no user's link is given, the same way, to the owner the caller names. With no owner
+named, and on Windows, it is left as its maker's. A folder SYSTEM made there is Administrators-owned, and if a user later
+puts a link they own above it, the walk refuses it on every start after.
 ```
+
+## The bridge's own folders
+
+`own_folders::prepare` ({src}`crates/bridge/src/own_folders.rs`) judges the state folder and the log folder of a bridge,
+makes a missing one, and takes one that is not right if the caller allows it. `hole bridge run` without `--service` calls
+it before it opens its log and before it binds its socket. [What it accepts and what a person
+sees](../bridge-cli.md#the-directories-of-a-bridge-run-by-hand) is on the commands page.
+
+- **Everything is looked at before anything is done.** One folder that is refused keeps the other from being made or taken.
+- **What a folder must be** is decided per kind of folder (`FolderKind`) and platform: `as_made` in
+  {src}`crates/bridge/src/own_folders/macos.rs` and {src}`crates/bridge/src/own_folders/windows.rs`. On Windows the
+  folder must also let this process add files, which an entry that denies can prevent. An entry that only new files
+  inherit counts like any other, and an entry of a type the code does not read is an error. If the members of
+  Administrators cannot be listed, an account that may be one is not trusted.
+- **A failed name lookup does not make a folder unusable**, as a failed read of its owner, mode or access list does. The
+  account is shown by its SID or number.
+- **A take works through the one handle that was judged**, and in this order: hold `bridge-liveness.lock` in the folder;
+  judge the folder again; make it this process's alone; check that the lock's name still is the locked file, and lock what
+  is there if not; take the lock file; rename the crash records and take Hole's other files, by name; give the folder its
+  owner and permissions; judge it once more. While it is this process's alone the folder still counts as wrong
+  (on Unix by its sticky bit, on Windows because no one has full control of it), so a take that is cut off is done again.
+- **Every take holds the lock**, of a log folder too, which may be the state folder of a running bridge. The lock file is
+  opened or made with no look at its owner ([file lock](file-lock.md#cross-process-locks)).
+- **After a take a bridge can lock the folder.** What is at the lock file's name and is not a plain file with that one name
+  is renamed once the folder is this process's alone, and a new lock file is made. On Unix the old file stays locked
+  meanwhile. Windows cannot rename a locked file, so there the old lock is dropped first and a bridge that takes it in
+  between makes the rename fail.
+- **Two states are closed without the lock**, as it can be had only after that: something else than a file is at the
+  lock's name, or there is no lock file and the folder's owner has no right to make one.
+- **A take that fails leaves the folder closed.** Another take may be at work in it, so its old owner and permissions are
+  not restored. The message says what the folder was and what it is, unless nothing was changed.
+- **One folder that is both** is taken once, as the state folder, whether one path or two lead to it.
+- **Which files are Hole's** is one table, {src}`crates/bridge/src/own_folders/files.rs`, with the folder each lives in: a
+  take of a log folder leaves the files of a state folder alone. A file the bridge starts to keep in either folder needs a
+  line there. A file with one fixed name is looked up by that name, so the volume decides which spellings are the same.
+  The logs and the crash markers are found in a listing, in any letter case.
+- **A crash record that cannot be renamed ends the take** if it is a file. The bridge reads nothing else at such a name, so
+  a folder there is left and listed. A long name is cut short to make room for `.set-aside`.
+- **A take that fails says what it did.** `FoldersError` carries the folders already taken, the one it was at with the files
+  changed in it, and the path of the file it failed at.
+- **No access list is propagated.** Windows can apply a folder's new list to everything in it; this code sets it on the
+  folder alone (`Dir::set_security`), as a folder a person named can hold more than Hole's files.
 
 ## System folders Hole writes in (macOS)
 

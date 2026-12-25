@@ -297,6 +297,82 @@ fn a_second_walk_through_a_users_link_accepts_the_folders_the_first_walk_made() 
     Dir::open(&path.join("deeper"), true, None).unwrap();
 }
 
+/// The ids a test may give a file to: another account's when it runs as root, its own otherwise.
+#[cfg(unix)]
+fn a_receiver(tmp: &Path) -> (u32, u32) {
+    let (uid, gid) = lstat_owner(tmp).unwrap();
+    match uid {
+        0 => (4242, 4243),
+        uid => (uid, gid),
+    }
+}
+
+/// As root, the folders on the way go to the owner too; anyone else's are theirs already.
+#[cfg(unix)]
+#[skuld::test]
+fn every_folder_made_for_an_owner_is_given_to_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let owner = a_receiver(tmp.path());
+
+    Dir::open(&tmp.path().join("a").join("b"), true, Some(owner)).unwrap();
+
+    assert_eq!(lstat_owner(&tmp.path().join("a")), Some(owner));
+    assert_eq!(lstat_owner(&tmp.path().join("a").join("b")), Some(owner));
+}
+
+// take_file -----------------------------------------------------------------------------------------------------------
+
+#[cfg(unix)]
+#[skuld::test]
+fn a_taken_file_is_the_owners_with_the_mode_cut_down() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = Dir::open(tmp.path(), false, None).unwrap();
+    let owner = a_receiver(tmp.path());
+
+    for (before, cut_to, after) in [(0o666, 0o600, 0o600), (0o666, 0o644, 0o644), (0o440, 0o644, 0o640)] {
+        let path = tmp.path().join("f");
+        std::fs::write(&path, b"x").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(before)).unwrap();
+
+        dir.take_file(&name("f"), owner, cut_to).unwrap();
+
+        assert_eq!(lstat_owner(&path), Some(owner));
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777, after);
+        std::fs::remove_file(&path).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[skuld::test]
+fn what_is_not_a_file_with_one_name_is_not_taken() {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = Dir::open(tmp.path(), false, None).unwrap();
+    let owner = a_receiver(tmp.path());
+    let real = tmp.path().join("real");
+    std::fs::write(&real, b"x").unwrap();
+    std::fs::hard_link(&real, tmp.path().join("second")).unwrap();
+    plant_file_symlink(&real, &tmp.path().join("link"));
+    std::fs::create_dir(tmp.path().join("folder")).unwrap();
+    let as_found = || {
+        let meta = std::fs::metadata(&real).unwrap();
+        (meta.uid(), meta.gid(), meta.mode())
+    };
+    let before = as_found();
+
+    for (taken, refusal) in [
+        ("second", Refusal::SecondName),
+        ("link", Refusal::Symlink),
+        ("folder", Refusal::NotRegular),
+    ] {
+        let err = dir.take_file(&name(taken), owner, 0o600).unwrap_err();
+        assert_eq!(Refusal::from_error(&err), Some(&refusal), "{taken}: {err:?}");
+    }
+
+    assert_eq!(as_found(), before);
+}
+
 // open_file / id_of / unlink ==========================================================================================
 
 #[skuld::test]
@@ -1229,6 +1305,21 @@ fn rename_noreplace_moves_to_a_free_name_and_never_replaces() {
         kind(dir.rename_noreplace(&name("absent"), &name("y"))),
         Some(io::ErrorKind::NotFound)
     );
+}
+
+#[skuld::test]
+fn rename_to_free_takes_the_first_free_name_and_replaces_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = Dir::open(tmp.path(), false, None).unwrap();
+    std::fs::write(tmp.path().join("from"), b"from").unwrap();
+    std::fs::write(tmp.path().join("aside1"), b"theirs").unwrap();
+    let aside = |n| name(&format!("aside{n}"));
+
+    assert_eq!(dir.rename_to_free(&name("from"), aside).unwrap(), Some(name("aside2")));
+
+    assert_eq!(std::fs::read(tmp.path().join("aside1")).unwrap(), b"theirs");
+    assert_eq!(std::fs::read(tmp.path().join("aside2")).unwrap(), b"from");
+    assert_eq!(dir.rename_to_free(&name("from"), aside).unwrap(), None);
 }
 
 #[skuld::test]

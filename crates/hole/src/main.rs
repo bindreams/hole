@@ -221,6 +221,14 @@ fn launch_gui(show_dashboard: bool) {
                     .kind(MessageDialogKind::Error)
                     .show(|_| {});
             }
+            if util::ownership::is_someone_elses(&config_dir) {
+                use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+                app.dialog()
+                    .message(hole::config_recovery::foreign_folder_dialog_message(&config_dir))
+                    .title(hole::config_recovery::FOREIGN_FOLDER_DIALOG_TITLE)
+                    .kind(MessageDialogKind::Error)
+                    .show(|_| {});
+            }
             app.manage(hole::update::UpdateState::default());
             app.manage(tray::TransitionSlot::new());
             app.manage(hole::dashboard::DashboardWindow::new());

@@ -18,7 +18,7 @@ pub fn init(log_dir: &Path, owner: Option<(u32, u32)>) -> LogGuard {
     hole_common::logging::init_dual(
         log_dir,
         hole_common::logging::ProcessKind::Bridge,
-        "bridge.log",
+        hole_common::logging::ProcessKind::Bridge.log_file(),
         &file,
         &stderr,
         owner,

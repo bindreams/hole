@@ -8,9 +8,10 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 
-use util::dir::{Dir, EntryKind, ReadDir};
+use util::dir::{Dir, ReadDir};
 
 use crate::access::access_to;
+use crate::own_folders::{find, Found};
 use crate::unsafe_folders::{Cause, Purpose, UnsafeFolder, UnsafeFolders};
 
 /// The mode of a folder [`open_folders`] makes. It is made with it too, so no umask lets others change the folder
@@ -145,23 +146,11 @@ pub(crate) fn judge(path: &Path, owner: u32) -> Judged {
 
 /// [`judge`], with a folder that could not be looked at as an error.
 pub(crate) fn look(path: &Path, owner: u32) -> io::Result<Judged> {
-    // By its name in the folder above first: the open below follows a link that root or `owner` made. Once the folder
-    // above has passed, only they can swap the name between the two.
-    if let (Some(above), Some(name)) = (path.parent(), path.file_name()) {
-        let above = match ReadDir::open(above) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Judged::Missing),
-            opened => opened?,
-        };
-        match above.kind_of(name)? {
-            None => return Ok(Judged::Missing),
-            Some(EntryKind::Symlink) => return Ok(Judged::Refused(vec![Cause::Link])),
-            Some(EntryKind::File | EntryKind::Other) => return Ok(Judged::Refused(vec![Cause::NotAFolder])),
-            Some(EntryKind::Directory) => {}
-        }
-    }
-    let folder = match Dir::open(path, false, None) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Judged::Missing),
-        opened => opened?,
+    // Once the folder above has passed, only root and `owner` can swap the name between the two looks of `find`.
+    let folder = match find(path)? {
+        Found::Folder(folder) => folder,
+        Found::Missing => return Ok(Judged::Missing),
+        Found::Unusable(cause) => return Ok(Judged::Refused(vec![cause])),
     };
     let causes = access_to(folder.file(), owner)?.causes(owner);
     Ok(if causes.is_empty() {
