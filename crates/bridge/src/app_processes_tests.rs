@@ -338,11 +338,13 @@ fn an_app_whose_bundle_was_deleted_is_listed() {
 }
 
 /// The kernel no longer vouches for a program whose volume was detached by force, and the program runs on. `cat` reads its
-/// stdin, which this process holds open, and needs no more of its file. Both copies are signed as Hole, so the listing
+/// stdin, which this process holds open, and needs no more of its file once it has echoed a byte. Both copies are signed as Hole, so the listing
 /// leaves `program` out only if its signature is gone.
 #[cfg(target_os = "macos")]
 #[skuld::test(labels = [HOLE_PROCESSES], serial = HOLE_PROCESSES)]
 fn a_program_with_no_valid_signature_is_listed_only_under_hole_s_name() {
+    use std::io::{Read as _, Write as _};
+
     let dir = tempfile::tempdir().unwrap();
     let [contents, volume, image] = ["contents", "volume", "image.dmg"].map(|name| dir.path().join(name));
     std::fs::create_dir(&volume).unwrap();
@@ -357,11 +359,20 @@ fn a_program_with_no_valid_signature_is_listed_only_under_hole_s_name() {
         &[&volume, &image],
     );
     let [mut hole, mut program] = ["hole", "program"].map(|name| {
-        Command::new(volume.join(name))
+        let mut child = Command::new(volume.join(name))
             .stdin(Stdio::piped())
-            .stdout(Stdio::null())
+            .stdout(Stdio::piped())
             .spawn()
-            .expect("run a program from the volume")
+            .expect("run a program from the volume");
+        let mut echoed = [0; 1];
+        child.stdin.as_mut().unwrap().write_all(b"x").expect("write to cat");
+        child
+            .stdout
+            .as_mut()
+            .unwrap()
+            .read_exact(&mut echoed)
+            .expect("read cat's echo");
+        child
     });
     run(hdiutil, &["detach", "-quiet", "-force"], &[&volume]);
 
