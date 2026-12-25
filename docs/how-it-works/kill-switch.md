@@ -17,11 +17,14 @@ While the block is in force, an outgoing connection is allowed only if it is one
 - traffic to the machine itself (loopback);
 - traffic through Hole's own {term}`TUN` device, so [everything the tunnel carries](tun.md) flows normally;
 - traffic to your {term}`Shadowsocks` server's address, from any program, since Hole's own connection to it has to leave
-  outside the tunnel (on Windows any protocol, on macOS TCP only);
+  outside the tunnel;
 - on Windows, anything run from the files of Hole's own programs, the bridge and the plugin, which are identified by
   their file. The bridge, the app and the `hole` command line are one file, so the app's own connections pass too.
-  That includes the connections the bridge opens for a **Bypass** rule, so on Windows Bypass traffic still leaves. macOS
-  cannot tell programs apart, so there a Bypass rule's traffic is blocked like the rest.
+- on macOS, TCP and UDP from the bridge and the plugin, which are identified by the user and the group they run as. The
+  app itself runs as you, so its own connections are blocked.
+
+The connections the bridge opens for a **Bypass** rule are its own, so Bypass traffic still leaves. The one exception is
+a ping on macOS, whose firewall does not know which program sent it.
 
 Everything else is blocked, and that includes devices on your local network, such as a printer or a file server. The
 block stops connections leaving the machine and does nothing about incoming ones.
@@ -32,7 +35,7 @@ Ticking **Lockdown** records a preference, which the bridge keeps across disconn
 installed until Hole next connects. During a connect, it goes up right after the routes, before DNS is pointed at the
 tunnel. If you tick Lockdown while connected, nothing is blocked yet: the block arrives at the next connect.
 
-A connect in SOCKS-only mode has no tunnel, so it installs no block and does not refresh one that is already in force.
+A connect in SOCKS-only mode has no tunnel, so it installs no block, and one that is already in force stays.
 
 After that, what happens to the block depends on whether you or Hole decided to disconnect. The **Rule** column names
 the row of the contributor reference's [transition table](../contributing/architecture/kill-switch.md#transitions) that
@@ -65,9 +68,10 @@ connect** lifts it. Hole does all four today. Open issues track the last three:
 [#1295](https://github.com/bindreams/hole/issues/1295), [#1282](https://github.com/bindreams/hole/issues/1282) and
 [#1294](https://github.com/bindreams/hole/issues/1294).
 
-On macOS, a connection that restarts under the block has to look the server up again, and the block there lets through
-only TCP to the server's address. When the server is given by name the lookup can fail, the restart then fails, and the
-block stays until you choose **Unblock Network**.
+A connection that starts under the block looks the server's name up through the resolver you picked, which the block
+lets through. With **Allow insecure bootstrap** on, a failed lookup falls back to the computer's ordinary DNS. While the
+kill switch is blocking, this fallback does not work: the computer's own DNS is blocked like everything else. Choose
+another resolver, or Disconnect and connect again.
 
 ``````{important}
 If you are left with a block, choose **Unblock Network** in the tray. When the app cannot reach the bridge, stop the
@@ -103,7 +107,7 @@ If `unlock` answers that a bridge is running, wait a moment and run it again.
 ## What the block does not do
 
 A connection that the list permits is not inspected: the server connection
-leaves outside the tunnel by design, and on Windows the programs of Hole itself are trusted to behave. It also protects
+leaves outside the tunnel by design, and the programs of Hole itself are trusted to behave. It also protects
 only the computer it runs on, and only outgoing traffic.
 
 The [contributor reference](../contributing/architecture/kill-switch.md) has the platform differences, how the block

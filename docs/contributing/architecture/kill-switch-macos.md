@@ -7,7 +7,7 @@ it. The terms are defined in [the kill switch](kill-switch.md#vocabulary).
 
 ## The ruleset
 
-`build_lockdown_main_ruleset(tun_name, server_ip, nat_snapshot)` returns the whole main ruleset, loaded with `pfctl -f -`
+`build_lockdown_main_ruleset(tun_name, server_ip, nat_snapshot, own_group)` returns the whole main ruleset, loaded with `pfctl -f -`
 and never with `-Fa`:
 
 ```text
@@ -16,7 +16,8 @@ set skip on lo0
 <the host's nat rules, carried forward>
 pass out quick on lo0 all no state
 pass in quick on lo0 all no state
-pass out quick proto tcp from any to <server> no state
+pass out quick from any to <server> no state
+pass out quick proto { tcp udp } from any to any user root group <hole's gid> no state
 pass out quick on <utunN> all no state
 block drop out quick inet6 all
 block drop out quick all label "hole-lockdown"
@@ -25,9 +26,14 @@ block drop out quick all label "hole-lockdown"
 - **The ruleset is the host's whole egress policy while it is in force.** `set` lines are legal only in the main
   ruleset, and the host's `nat` rules (captured with `pfctl -sn`) are carried forward so the session does not flush
   translation. Order is `require-order`: options, translation, filter.
-- **The server permit is by address and TCP only.** pf has no per-process match, so there is no equivalent of the Windows
-  App-ID permit, and the source comment records that UDP is to be added "once a UDP-transport plugin lands". The permit
-  precedes the IPv6 block so an IPv6 server is not killed.
+- **The server permit is by address, for any protocol.** `server_permit` is the one builder of it, for this ruleset and
+  the transient cover's. The permit precedes the IPv6 block so an IPv6 server is not killed.
+- **Hole's own programs are permitted by user and group.** pf cannot match a program, as the Windows App-ID permit does.
+  It matches the *effective* user and group of the socket that sends a packet. The bridge takes the `hole` group before
+  it starts a thread or a child (`own_group::take`), and ex-ray and galoshes inherit it. Both halves of the rule are
+  needed: people who may use Hole are in the group, and many macOS services run as root. pf knows the owner of TCP and
+  UDP sockets only. The gid in the rule is the one the bridge took; a bridge that took none loads the ruleset without
+  this line.
 - **The TUN permit names the kernel-assigned `utunN`**, read back from `TunIdentity` for the session.
 - **The label is load-bearing.** `hole-lockdown` is the only evidence of a live cover that does not come from the state
   directory, and `lockdown_cover_presence` reads it back out of `pfctl -s labels`. Without it presence is file-only, which
@@ -121,6 +127,8 @@ Windows is meant to cover the equivalent window with [boot-time filters](kill-sw
 ## What a macOS restart under the cover has to do
 
 A restart keeps the block but tears down the TUN device and its routes, and the new start resolves a hostname server over
-DoH straight to the resolver, which the ruleset (loopback, the TUN, TCP to the previous server address) does not permit.
-A hostname server can therefore leave the restart failing with the block still in force until the user chooses Unblock
-Network ([#1286](https://github.com/bindreams/hole/issues/1286)).
+DoH straight to the resolver. The ruleset in force may have been loaded by an older release, which had no group permit.
+So before the lookup the start calls `Routing::admit_own_traffic`, under the cover lock. Over a cover that pf confirms
+(`Live`) it loads `build_lockdown_start_ruleset`: the ruleset above without the server and the TUN permits, which would
+name the previous run's. Over any other presence it loads nothing, so it never installs a cover. A load that fails leaves
+the ruleset in force as it was and fails the start. `engage_lockdown` then loads the full ruleset, as in any start.

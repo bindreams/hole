@@ -125,6 +125,9 @@ can mean something on the network is interfering.
 With **Allow insecure bootstrap** on, a failed secure lookup falls back to the computer's ordinary DNS. Hole then
 connects, but the network can see which server you looked up and could have changed the answer. The setting applies
 whether or not the forwarder is on.
+
+While the [kill switch](#lockdown) is blocking, this fallback does not work: the computer's own DNS is blocked like
+everything else. Choose another resolver, or Disconnect and connect again.
 ```
 
 ## The right-hand column
