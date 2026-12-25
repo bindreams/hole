@@ -38,6 +38,7 @@ impl FolderKind {
 const FIXED: &[(&str, OwnFile, FolderKind)] = &[
     (route_state::STATE_FILE_NAME, OwnFile::CrashRecord, FolderKind::State),
     (dns_state::STATE_FILE_NAME, OwnFile::CrashRecord, FolderKind::State),
+    (dns_state::SUPERSEDED_FILE_NAME, OwnFile::CrashRecord, FolderKind::State),
     (plugin_state::STATE_FILE_NAME, OwnFile::CrashRecord, FolderKind::State),
     (
         hole_common::update_marker::MARKER_FILE,

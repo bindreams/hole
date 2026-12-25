@@ -224,6 +224,23 @@ fn a_file_is_holes_if_the_volume_opens_it_by_the_name_hole_uses() {
     }
 }
 
+/// `scripts/network-reset.py` reads this one back by its name.
+#[skuld::test]
+fn nothing_opens_by_the_name_of_the_superseded_dns_record_after_a_take() {
+    for name in [
+        "bridge-dns.superseded.json",
+        "BRIDGE-dns.superseded.json",
+        "bridge-dn\u{17f}.superseded.json",
+    ] {
+        let run = Run::with_wrong_state();
+        fs::write(run.state.join(name), b"x").unwrap();
+
+        run.take();
+
+        assert!(!run.state.join("bridge-dns.superseded.json").exists(), "{name}");
+    }
+}
+
 #[skuld::test]
 fn what_is_not_holes_in_a_taken_folder_stays_as_it_is() {
     let run = Run::with_wrong_state();
