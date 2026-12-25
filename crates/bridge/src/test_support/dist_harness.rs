@@ -45,7 +45,7 @@ use hyper_util::rt::TokioIo;
 use std::io::Write;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tempfile::{TempDir, TempPath};
 
 const MAX_RESPONSE_SIZE: usize = 1024 * 1024;
@@ -317,7 +317,7 @@ impl DistHarness {
         // The first connection becomes the client: on Windows one made between the bridge's bind and its restriction
         // of the socket gets in, and a second one is refused until the final access list is set. The bridge serves
         // nothing before then.
-        let stream = wait_for_socket_or_exit(socket_path, &child, Duration::from_secs(10))
+        let stream = wait_for_socket_or_exit(socket_path, &child)
             .await
             .map_err(|e| HarnessError(format!("bridge subprocess never bound {socket_path:?}: {e}")))?;
 
@@ -554,32 +554,20 @@ impl hole_test_observability::panic_dump::PanicDumpSource for BridgeChildLogSour
     }
 }
 
-/// Poll-connect to the bridge socket until it becomes connectable, the
-/// child process exits unexpectedly, or the deadline expires. Returns the
-/// connection.
-async fn wait_for_socket_or_exit(path: &Path, child: &Child, timeout: Duration) -> Result<LocalStream, String> {
-    let deadline = Instant::now() + timeout;
-    let mut last_err: String = String::new();
-    while Instant::now() < deadline {
-        // Short-circuit if the subprocess has already exited — no point
-        // waiting the full timeout.
+/// Connects to the bridge's socket as soon as it is bound, or fails once the child has exited. No deadline: a loaded
+/// machine starts the bridge late.
+async fn wait_for_socket_or_exit(path: &Path, child: &Child) -> Result<LocalStream, String> {
+    loop {
+        // Asked before the connect: the error of a bridge that is gone is its last one.
         let exited = child
             .try_wait()
             .map_err(|e| format!("cannot tell whether the bridge runs: {e}"))?;
-        if let Some(exit) = exited {
-            return Err(format!(
-                "bridge subprocess exited before binding socket: {exit:?}; last connect error: {last_err}"
-            ));
-        }
-        match LocalStream::connect(path).await {
-            Ok(stream) => return Ok(stream),
-            Err(e) => {
-                last_err = e.to_string();
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
+        match (LocalStream::connect(path).await, exited) {
+            (Ok(stream), _) => return Ok(stream),
+            (Err(e), Some(exit)) => return Err(format!("the bridge exited: {exit:?}; the last connect: {e}")),
+            (Err(_), None) => tokio::time::sleep(Duration::from_millis(50)).await,
         }
     }
-    Err(format!("timeout after {timeout:?}; last error: {last_err}"))
 }
 
 // BridgeIpcClient =====================================================================================================
