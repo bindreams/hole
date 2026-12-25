@@ -271,7 +271,8 @@ impl FileId {
     }
 }
 
-/// How a path leads to its folder, every link resolved as [`Dir::open`] does.
+/// How a path leads to its folder, every link resolved as [`Dir::open`] does. A path that goes out of a missing folder by
+/// `..` has no route: an open would make that folder on the way.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Route {
     /// The folders that are there and that the path goes through, the one it ends at included.
@@ -284,6 +285,13 @@ impl Route {
     pub fn of(path: &Path) -> io::Result<Route> {
         platform::route_of(path)
     }
+}
+
+fn left_a_missing_folder() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        "the path leads out of a folder that is not there",
+    )
 }
 
 /// Why a directory could not be closed to others, and whether it was changed before that was known.

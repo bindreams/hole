@@ -111,7 +111,8 @@ sees](../bridge-cli.md#the-directories-of-a-bridge-run-by-hand) is on the comman
   the way to another does not get its own kind's permissions. In a folder that others can still change, they can put
   another folder at a name below it that was taken already. The order is read from the walk that opens the path
   (`util::dir::Route`): the folders it goes through, and how many are missing. The text of two paths does not tell it, as
-  links and letter case give one folder many paths.
+  links and letter case give one folder many paths. A path that leaves a missing folder by `..` is refused, as macOS
+  itself refuses it: two such paths can each lead through the other's folder, and no order is then right.
 - **A take works through the one handle that was judged**, and in this order: hold `bridge-liveness.lock` in the folder;
   judge the folder again; make it this process's alone; check that the lock's name still is the locked file, and lock what
   is there if not; take the lock file; rename the crash records and take Hole's other files, by name; give the folder its
@@ -137,7 +138,7 @@ sees](../bridge-cli.md#the-directories-of-a-bridge-run-by-hand) is on the comman
   does not know. A file with one fixed name is looked up by that name, so the volume decides which spellings are the same.
   The logs and the crash markers are found in a listing, in any letter case. So are the backups of a file that could not
   be read (`<name>.unreadable.bak`), which are taken like a setting, and the superseded DNS records, which are crash
-  records.
+  records, and what a store that was cut short left (`.<name>.<pid>.<n>.tmp`), which is taken like a setting.
 - **A crash record that cannot be renamed ends the take** if it is a file. The bridge reads nothing else at such a name, so
   a folder there is left and listed. A long name is cut short to make room for `.set-aside`.
 - **A take that fails says what it did.** `FoldersError` carries the folders already taken, the one it was at with the files

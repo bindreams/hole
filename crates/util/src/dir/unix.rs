@@ -374,7 +374,7 @@ fn walk_to(
     while let Some(step) = walk.steps.pop_front() {
         if let Some(missing) = route.as_mut().map(|route| &mut route.missing).filter(|n| **n > 0) {
             match step {
-                Step::Parent => *missing -= 1,
+                Step::Parent => return Err(super::left_a_missing_folder()),
                 Step::Name(_) => *missing += 1,
                 Step::Root => unreachable!("only a link leads back to the root, and none is below a missing folder"),
             }

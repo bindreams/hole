@@ -25,6 +25,14 @@ fn what_lives_in_a_state_folder_is_known_only_there() {
             Some(OwnFile::Setting),
             Some(OwnFile::Setting),
         ),
+        // A volume can take these for the names above, and so for Hole's files.
+        ("Bridge-DNS.superseded.json", Some(OwnFile::CrashRecord), None),
+        ("bridge-dns.SUPERSEDED.2.json", Some(OwnFile::CrashRecord), None),
+        ("BRIDGE-target.json.unreadable.bak", Some(OwnFile::Setting), None),
+        // What a store that was cut short leaves: it holds what the file was to hold.
+        (".bridge-target.json.4242.0.tmp", Some(OwnFile::Setting), None),
+        (".Bridge-Routes.json.4242.0.tmp", Some(OwnFile::Setting), None),
+        (".config.json.4242.0.tmp", None, None),
         ("bridge-settings.json.bak", None, None),
         ("config.json.unreadable.bak", None, None),
     ];

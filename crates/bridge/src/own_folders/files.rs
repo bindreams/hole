@@ -5,6 +5,7 @@ use std::ffi::{OsStr, OsString};
 use hole_common::logging::{dir_rotate, ProcessKind};
 use tun_engine::routing::failclosed::{boottime_witness, lockdown_state};
 use tun_engine::routing::state as route_state;
+use util::dir::is_temp_of;
 use util::versioned_file;
 
 use super::{platform, FolderKind};
@@ -69,16 +70,19 @@ pub(crate) fn fixed(folder: FolderKind) -> impl Iterator<Item = (&'static str, O
 }
 
 /// The file of Hole's that has this name out of many of its kind, or `None`, in a folder of the kind `folder`: a crash
-/// marker or a log, in either kind of folder and in any letter case, as what reads them finds them in a listing; a DNS
-/// record that was superseded; or a backup of a file with one name, which may hold what that file held.
+/// marker or a log, in either kind of folder; a DNS record that was superseded; or a backup of a file with one name, or
+/// what a store of it that was cut short left, which may hold what that file held. In any letter case: the volume may
+/// take the name for Hole's.
 pub(crate) fn numbered(folder: FolderKind, name: &OsStr) -> Option<OwnFile> {
-    if tombstone::is_marker_name(name) {
+    let name = name.to_ascii_lowercase();
+    if tombstone::is_marker_name(&name) {
         return Some(OwnFile::CrashRecord);
     }
-    if folder.takes(FolderKind::State) && dns_state::is_superseded_name(name) {
+    if folder.takes(FolderKind::State) && dns_state::is_superseded_name(&name) {
         return Some(OwnFile::CrashRecord);
     }
-    if versioned_file::live_name_of(name).is_some_and(|live| fixed(folder).any(|(own, _)| own == live)) {
+    let holds_what = |own: &str| versioned_file::live_name_of(&name) == Some(own) || is_temp_of(&name, OsStr::new(own));
+    if fixed(folder).any(|(own, _)| holds_what(own)) {
         return Some(OwnFile::Setting);
     }
     let is_a_log = ProcessKind::ALL

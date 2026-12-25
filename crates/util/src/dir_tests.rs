@@ -332,13 +332,24 @@ fn a_route_counts_the_folders_an_open_would_make() {
         ("there", 0),
         ("new", 1),
         ("there/new/below", 2),
-        ("there/new/../other", 1),
-        ("there/new/../../there", 0),
+        ("there/../new", 1),
         ("link", 2),
         ("link/below", 3),
     ] {
         assert_eq!(Route::of(&tmp.path().join(path)).unwrap().missing, missing, "{path}");
     }
+}
+
+/// Windows takes the `..` out of a path before anything is looked up.
+#[cfg(unix)]
+#[skuld::test]
+fn a_path_that_leaves_a_missing_folder_has_no_route() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    let error = Route::of(&tmp.path().join("new").join("..").join("other")).unwrap_err();
+
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    assert_eq!(error.to_string(), "the path leads out of a folder that is not there");
 }
 
 #[skuld::test]
