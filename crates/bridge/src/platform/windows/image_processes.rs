@@ -35,9 +35,6 @@ use super::{LIVE_BINARY, SERVICE_NAME};
 use crate::disable_record::{creation_time_of, has_exited, ProcessListEntry, Stamp};
 use crate::service_scm::call_error::{ScmCall, ScmCallError};
 
-/// The failure limit on all the waits of one pass together.
-pub const EXIT_LIMIT: Duration = Duration::from_secs(30);
-
 /// To wait for a process's exit, and to read its creation time, its token and whether it is exiting.
 const HOLD_ACCESS: PROCESS_ACCESS_RIGHTS =
     PROCESS_ACCESS_RIGHTS(PROCESS_SYNCHRONIZE.0 | PROCESS_QUERY_LIMITED_INFORMATION.0);

@@ -465,10 +465,9 @@ fn plugin_folder_writers() -> Vec<Writer> {
     use crate::plugin_repair::{apply, layout_stamp, EmbeddedPlugin, PluginDirLayout, RepairOutcome};
 
     fn layout_at(dir: &Path, owner: Owner) -> PluginDirLayout {
-        PluginDirLayout {
-            dir: dir.to_path_buf(),
-            owner: owner.expect("the unix owner is always given"),
-        }
+        let above = dir.parent().expect("a folder below the test's");
+        let owner = owner.expect("the unix owner is always given");
+        PluginDirLayout::new(dir.to_path_buf(), above.to_path_buf(), owner).expect("a folder in another")
     }
     fn plugins() -> Vec<EmbeddedPlugin> {
         [
@@ -489,6 +488,7 @@ fn plugin_folder_writers() -> Vec<Writer> {
             RepairOutcome::Converged => Ok(()),
             RepairOutcome::Repaired { .. } => Ok(()),
             RepairOutcome::Refused(_) => Err(io::Error::other(LeftAsItIs)),
+            RepairOutcome::UnsafeAbove(folder) => Err(io::Error::other(format!("{folder:?}"))),
             RepairOutcome::Degraded { failures, notes } => Err(io::Error::other(format!("{failures:?} {notes:?}"))),
         }
     }

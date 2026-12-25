@@ -804,11 +804,11 @@ pub fn sweep(log_dir: &Path) {
     let Ok(entries) = std::fs::read_dir(log_dir) else {
         return;
     };
-    sweep_dir(&dir, entries.flatten().map(|entry| entry.file_name()));
+    sweep_in(&dir, entries.flatten().map(|entry| entry.file_name()));
 }
 
 /// [`sweep`] of the markers among `names`, all names in `dir`.
-fn sweep_dir(dir: &Dir, names: impl IntoIterator<Item = OsString>) {
+pub fn sweep_in(dir: &Dir, names: impl IntoIterator<Item = OsString>) {
     let Ok(reader) = dir.reader() else {
         return;
     };

@@ -4,15 +4,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::Arc;
 
 use util::dir::{Dir, EntryKind, ReadDir};
 
-use crate::unsafe_folders::{Cause, FolderAccess, UnsafeFolder, UnsafeFolders};
-
-mod access_list;
+use crate::access::access_to;
+use crate::unsafe_folders::{Cause, UnsafeFolder, UnsafeFolders};
 
 /// The mode of a folder [`OwnedFile::open`] makes. It is made with it too, so no umask lets others change the folder
 /// before it is its owner's.
@@ -119,7 +118,7 @@ impl OwnedFile {
 }
 
 /// What a look at a folder found.
-enum Judged {
+pub(crate) enum Judged {
     /// Only root and the expected owner can change it.
     Passed(Dir),
     Missing,
@@ -127,11 +126,12 @@ enum Judged {
 }
 
 /// Looks at the folder at `path`. It does not fail: what keeps a folder from being looked at is a cause too.
-fn judge(path: &Path, owner: u32) -> Judged {
+pub(crate) fn judge(path: &Path, owner: u32) -> Judged {
     look(path, owner).unwrap_or_else(|e| Judged::Refused(vec![Cause::Unreadable(e.into())]))
 }
 
-fn look(path: &Path, owner: u32) -> io::Result<Judged> {
+/// [`judge`], with a folder that could not be looked at as an error.
+pub(crate) fn look(path: &Path, owner: u32) -> io::Result<Judged> {
     // By its name in the folder above first: the open below follows a link that root or `owner` made. Once the folder
     // above has passed, only they can swap the name between the two.
     if let (Some(above), Some(name)) = (path.parent(), path.file_name()) {
@@ -150,7 +150,7 @@ fn look(path: &Path, owner: u32) -> io::Result<Judged> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Judged::Missing),
         opened => opened?,
     };
-    let causes = access_to(&folder, owner)?.causes(owner);
+    let causes = access_to(folder.file(), owner)?.causes(owner);
     Ok(if causes.is_empty() {
         Judged::Passed(folder)
     } else {
@@ -181,32 +181,24 @@ fn make(path: &Path, owner: (u32, u32)) -> Result<Dir, Vec<Cause>> {
             Judged::Missing => {}
         }
     };
-    made.secure(Some(owner), Some(FOLDER_MODE))
-        .map_err(|e| vec![Cause::NotMade(e.into())])?;
-    // What a volume makes of a new folder is its own: it is judged like any other.
-    let causes = access_to(&made, owner.0)
-        .map_err(|e| vec![Cause::Unreadable(e.into())])?
-        .causes(owner.0);
-    if causes.is_empty() {
-        Ok(made)
-    } else {
-        Err(causes)
-    }
+    hand_over(&made, owner, FOLDER_MODE)?;
+    Ok(made)
 }
 
-/// Who may change `folder`; root and `owner` (a uid) are not "others". A list that cannot be read is part of the
-/// answer, not a failure: the owner and the mode are read all the same.
-///
-/// The list is read before the owner and the mode. Once it lets no one else change the folder, only its owner can, and
-/// an owner who is not root cannot make root the owner: what is read next cannot have been put there to pass.
-fn access_to(folder: &Dir, owner: u32) -> io::Result<FolderAccess> {
-    let list_lets_others_change = access_list::lets_others_change(folder.file(), &[0, owner]).map_err(Into::into);
-    let meta = folder.file().metadata()?;
-    Ok(FolderAccess {
-        uid: meta.uid(),
-        mode: meta.mode() & 0o7777,
-        list_lets_others_change,
-    })
+/// Makes `made`, a folder this process has just made, `owner`'s at `mode` with no access list, and says what still lets
+/// others change it: what a volume makes of a new folder is its own, so it is judged like any other.
+pub(crate) fn hand_over(made: &Dir, owner: (u32, u32), mode: u32) -> Result<(), Vec<Cause>> {
+    // The owner first: a folder's owner can write a new list.
+    made.secure(Some(owner), Some(mode))
+        .and_then(|()| made.clear_access_list())
+        .map_err(|e| vec![Cause::NotMade(e.into())])?;
+    let causes = access_to(made.file(), owner.0)
+        .map_err(|e| vec![Cause::Unreadable(e.into())])?
+        .causes(owner.0);
+    match causes.is_empty() {
+        true => Ok(()),
+        false => Err(causes),
+    }
 }
 
 /// Removes the file or link at `path` (never a link's target) and the temp files a write of it left, through a handle

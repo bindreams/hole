@@ -12,6 +12,23 @@ use std::path::{Component, Path};
 use super::trail::{Owner, Trail};
 use super::{EntryKind, OpenFile, Refusal};
 
+#[cfg(target_os = "macos")]
+pub mod access_list;
+/// Only macOS has the access lists that `chmod +a` writes.
+#[cfg(not(target_os = "macos"))]
+pub mod access_list {
+    use std::fs::File;
+    use std::io;
+
+    pub fn lets_others_change(_file: &File, _trusted: &[libc::uid_t]) -> io::Result<bool> {
+        Ok(false)
+    }
+
+    pub(in crate::dir) fn clear(_file: &File) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Who is opening: this process's effective uid.
 pub type Caller = u32;
 
@@ -544,18 +561,23 @@ struct Level {
 
 /// What a name in an open directory turned out to be.
 enum Entered {
-    /// A file or a link, now unlinked.
-    Unlinked,
-    /// A directory, opened and listed.
+    /// A file or a link, now unlinked, or nothing.
+    Gone,
+    /// A directory, opened, closed to others and listed.
     Directory(Level),
 }
 
-/// Unlinks `name` in `parent` if it is not a directory; otherwise opens it, with no link followed, and lists it.
-fn enter(parent: &File, name: &OsStr) -> io::Result<Entered> {
+/// Unlinks `name` in `parent` if it is not a directory; otherwise opens it, with no link followed, [closes](close) it
+/// and only then lists it.
+fn enter(
+    parent: &File,
+    name: &OsStr,
+    list: &mut impl FnMut(&File) -> io::Result<Vec<OsString>>,
+) -> io::Result<Entered> {
     let cname = cstr(name)?;
     if fstatat_nofollow(parent.as_raw_fd(), &cname)?.kind() != EntryKind::Directory {
         unlink(parent, name)?;
-        return Ok(Entered::Unlinked);
+        return Ok(Entered::Gone);
     }
     let dir = File::from(open_fd(
         parent.as_raw_fd(),
@@ -563,7 +585,8 @@ fn enter(parent: &File, name: &OsStr) -> io::Result<Entered> {
         libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
         0,
     )?);
-    let pending = names(&dir)?;
+    close(&dir)?;
+    let pending = list(&dir)?;
     Ok(Entered::Directory(Level {
         dir,
         name: name.to_owned(),
@@ -572,13 +595,51 @@ fn enter(parent: &File, name: &OsStr) -> io::Result<Entered> {
     }))
 }
 
+/// Makes `dir` one in which only root and this process's account can add, remove or swap a name: this account's, with
+/// no access list, mode 0700.
+fn close(dir: &File) -> io::Result<()> {
+    // SAFETY: geteuid and getegid take no arguments and cannot fail.
+    let me = unsafe { (libc::geteuid(), libc::getegid()) };
+    let found = fstat(dir.as_raw_fd())?;
+    if (found.uid, found.gid) != me {
+        // SAFETY: the descriptor is open for the call.
+        check(unsafe { libc::fchown(dir.as_raw_fd(), me.0, me.1) })?;
+    }
+    access_list::clear(dir)?;
+    dir.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+    // Until the list went, an entry of it could let someone take the directory back. They cannot give it to this
+    // account again, so an owner that is right now stays right.
+    match fstat(dir.as_raw_fd())?.uid {
+        uid if uid == me.0 => Ok(()),
+        uid => Err(Refusal::ForeignOwner { uid }.into_io_error()),
+    }
+}
+
+/// `gone` for a name that is not there: a removal has nothing to do for it.
+fn unless_gone<T>(result: io::Result<T>, gone: T) -> io::Result<T> {
+    match result {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(gone),
+        result => result,
+    }
+}
+
 /// `name` in `dir` and, if it is a directory, everything below it. Each level is opened through its parent's handle
 /// with no link followed, and one failing entry does not stop the others: the first failure is returned once the rest
 /// were tried. The levels wait on the heap, one descriptor each, so a tree deeper than the process has descriptors
 /// fails at an open, and the stack never grows with the depth.
 pub(super) fn remove_tree(dir: &File, name: &OsStr) -> io::Result<()> {
-    let mut levels = match enter(dir, name)? {
-        Entered::Unlinked => return Ok(()),
+    remove_tree_with(dir, name, names)
+}
+
+/// [`remove_tree`] with the listing of a directory handed in: a test sees there what the directory is when it is
+/// listed, and can act right after as another process of the same account.
+fn remove_tree_with(
+    dir: &File,
+    name: &OsStr,
+    mut list: impl FnMut(&File) -> io::Result<Vec<OsString>>,
+) -> io::Result<()> {
+    let mut levels = match unless_gone(enter(dir, name, &mut list), Entered::Gone)? {
+        Entered::Gone => return Ok(()),
         Entered::Directory(root) => vec![root],
     };
     loop {
@@ -586,8 +647,8 @@ pub(super) fn remove_tree(dir: &File, name: &OsStr) -> io::Result<()> {
             return Ok(());
         };
         if let Some(entry) = top.pending.pop() {
-            match enter(&top.dir, &entry) {
-                Ok(Entered::Unlinked) => {}
+            match unless_gone(enter(&top.dir, &entry, &mut list), Entered::Gone) {
+                Ok(Entered::Gone) => {}
                 Ok(Entered::Directory(level)) => levels.push(level),
                 Err(e) => {
                     top.failure.get_or_insert(e);
@@ -603,12 +664,7 @@ pub(super) fn remove_tree(dir: &File, name: &OsStr) -> io::Result<()> {
             Some(e) => Err(e),
             None => {
                 let parent = levels.last().map_or(dir, |level| &level.dir);
-                // SAFETY: the name is a valid NUL-terminated string and `parent` an open directory.
-                cstr(&done.name)
-                    .and_then(|cname| {
-                        check(unsafe { libc::unlinkat(parent.as_raw_fd(), cname.as_ptr(), libc::AT_REMOVEDIR) })
-                    })
-                    .map(|_| ())
+                unless_gone(remove_dir(parent, &done.name), ())
             }
         };
         match levels.last_mut() {
@@ -620,6 +676,11 @@ pub(super) fn remove_tree(dir: &File, name: &OsStr) -> io::Result<()> {
             None => return outcome,
         }
     }
+}
+
+fn remove_dir(parent: &File, name: &OsStr) -> io::Result<()> {
+    // SAFETY: the name is a valid NUL-terminated string and `parent` an open directory.
+    check(unsafe { libc::unlinkat(parent.as_raw_fd(), cstr(name)?.as_ptr(), libc::AT_REMOVEDIR) }).map(|_| ())
 }
 
 /// `from` to `to`, both in `dir`, replacing `to`. `_temp` is the open file at `from`: Windows renames by its handle.

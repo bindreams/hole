@@ -1,9 +1,11 @@
 //! Who a test runs as, and the extended attributes of the files it makes, for the tests of what root runs on macOS.
 
-use std::ffi::{CString, OsStr};
+use std::ffi::CString;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
+
+pub(crate) use util::dir::testing::{access_list_of, add_to_access_list, run};
 
 pub(crate) const USER: u32 = 4242;
 
@@ -41,28 +43,4 @@ pub(crate) fn xattr_list_len(path: &Path) -> isize {
     let len = unsafe { libc::listxattr(c_path(path).as_ptr(), std::ptr::null_mut(), 0, libc::XATTR_NOFOLLOW) };
     assert!(len >= 0, "list the attributes: {}", io::Error::last_os_error());
     len
-}
-
-/// Adds `entry` to the access list of `path`, in the words of `chmod +a`.
-pub(crate) fn add_to_access_list(path: &Path, entry: &str) {
-    run("/bin/chmod", &["+a".as_ref(), entry.as_ref(), path.as_os_str()]);
-}
-
-/// The entries of `path`'s access list, as `ls -le` prints them.
-pub(crate) fn access_list_of(path: &Path) -> Vec<String> {
-    let listing = run("/bin/ls", &["-lde".as_ref(), path.as_os_str()]);
-    String::from_utf8(listing)
-        .unwrap()
-        .lines()
-        .skip(1)
-        .map(str::to_string)
-        .collect()
-}
-
-/// Runs `program`, which must succeed, and returns what it printed.
-pub(crate) fn run(program: &str, args: &[&OsStr]) -> Vec<u8> {
-    #[allow(clippy::disallowed_methods)] // a test fixture, at an absolute path
-    let output = std::process::Command::new(program).args(args).output().unwrap();
-    assert!(output.status.success(), "{program} {args:?}: {output:?}");
-    output.stdout
 }

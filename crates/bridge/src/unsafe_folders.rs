@@ -1,6 +1,6 @@
-//! System folders Hole cannot put what root runs in or below, because someone other than root can change them or because
-//! it cannot tell or make them so, and what a person does about each. The folders belong to the system, so Hole changes
-//! nothing about one that exists.
+//! System folders Hole cannot put what root runs in or below, or run it from, because someone other than root can
+//! change them or because it cannot tell or make them so, and what a person does about each. The folders belong to the
+//! system, so Hole changes nothing about one that exists.
 
 use std::fmt;
 use std::io;
@@ -91,6 +91,12 @@ impl fmt::Display for Cause {
     }
 }
 
+/// `causes` in one line, each as a person reads it.
+pub fn list_causes(causes: &[Cause]) -> String {
+    let each: Vec<String> = causes.iter().map(Cause::to_string).collect();
+    each.join(", ")
+}
+
 /// The error a look at a folder, or the making of one, answered. Two are equal when a person would read the same.
 #[derive(Debug, Clone)]
 pub struct FolderError(Arc<io::Error>);
@@ -109,13 +115,19 @@ impl PartialEq for FolderError {
 
 impl Eq for FolderError {}
 
+impl std::error::Error for FolderError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
 impl fmt::Display for FolderError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         fmt::Display::fmt(&self.0, f)
     }
 }
 
-/// Who may change a folder, as its open handle says.
+/// Who may change a folder, or a file in one, as its open handle says.
 #[derive(Debug, Clone)]
 pub struct FolderAccess {
     pub uid: u32,
@@ -188,29 +200,31 @@ pub struct UnsafeFolders(pub Vec<UnsafeFolder>);
 fn describe(folders: &[UnsafeFolder]) -> String {
     let folders: Vec<String> = folders
         .iter()
-        .map(|folder| {
-            let causes: Vec<String> = folder.causes.iter().map(Cause::to_string).collect();
-            format!("{} ({})", folder.path.display(), causes.join(", "))
-        })
+        .map(|folder| format!("{} ({})", folder.path.display(), list_causes(&folder.causes)))
         .collect();
     folders.join(" and ")
 }
 
+/// Each folder, what is wrong with it and what to do, with every command that helps.
+pub fn what_to_do(folders: &[UnsafeFolder]) -> String {
+    let lines: Vec<String> = folders.iter().map(UnsafeFolder::line).collect();
+    let mut told = lines.join("\n");
+    let commands: Vec<String> = folders.iter().flat_map(UnsafeFolder::commands).collect();
+    if !commands.is_empty() {
+        told.push_str("\n\nRun this in Terminal:\n\n");
+        told.push_str(&commands.join("\n"));
+    }
+    told
+}
+
 impl UnsafeFolders {
-    /// What to tell the person: each folder, what is wrong with it and what to do, with every command that helps.
+    /// What to tell the person: why nothing was written, then [`what_to_do`].
     pub fn instructions(&self) -> String {
-        let lines: Vec<String> = self.0.iter().map(UnsafeFolder::line).collect();
-        let mut instructions = format!(
+        format!(
             "Hole does not put its service where someone other than root can change it, or in a folder it cannot check. \
              Fix these, then try again.\n\n{}",
-            lines.join("\n")
-        );
-        let commands: Vec<String> = self.0.iter().flat_map(UnsafeFolder::commands).collect();
-        if !commands.is_empty() {
-            instructions.push_str("\n\nRun this in Terminal:\n\n");
-            instructions.push_str(&commands.join("\n"));
-        }
-        instructions
+            what_to_do(&self.0)
+        )
     }
 
     /// [`Self::instructions`] of the refusal in `err`, or `None` if `err` holds none.

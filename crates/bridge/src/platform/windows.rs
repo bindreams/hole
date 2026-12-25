@@ -47,9 +47,8 @@ pub use autostart_entries::{
 mod image_processes;
 #[path = "windows/leftovers.rs"]
 mod leftovers;
-pub use image_processes::{
-    end_processes_running, EndFailure, EndProcessesError, EndReport, ProcessFailure, EXIT_LIMIT,
-};
+pub use crate::exit_limit::EXIT_LIMIT;
+pub use image_processes::{end_processes_running, EndFailure, EndProcessesError, EndReport, ProcessFailure};
 pub use leftovers::LeftoverFailure;
 #[path = "windows/process_access.rs"]
 pub mod process_access;
@@ -391,8 +390,11 @@ where
     }
 
     async fn boot_sequence(&mut self) {
+        use tun_engine::routing::Routing;
+        let state_dir = self.proxy.lock().await.routing_handle().state_dir().to_path_buf();
+        let left_plugins = crate::boot::end_left_plugins(&state_dir).await;
         // Reconcile the persisted target before any GUI or client can connect.
-        crate::boot::recover_then_reconcile(&self.proxy, &self.shutdown).await;
+        crate::boot::recover_then_reconcile(&self.proxy, &self.shutdown, left_plugins).await;
     }
 
     async fn sweep_crash_markers(&mut self) {
