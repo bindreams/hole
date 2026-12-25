@@ -17,6 +17,9 @@ mod upstream;
 pub use error::GatewayError;
 #[cfg(target_os = "macos")]
 use upstream::platform;
+/// The rows of the forwarding table, for the question whether a route is still there.
+#[cfg(target_os = "windows")]
+pub(crate) use upstream::platform::{forward_rows, ForwardRow};
 pub use upstream::{enters_tun, upstream, Upstream};
 
 /// The raw upstream-route lookup. Public so the privileged integration test can

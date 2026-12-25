@@ -95,7 +95,7 @@ Every route command runs in a *phase*, and a phase belongs to one of two familie
 
 Install is not transactional: a command can fail halfway through the set. That is why *teardown* is best-effort too, and
 not only crash recovery. The defensive teardown after a failed install may be asked to delete a route that never went in,
-and the platform tools exit non-zero for that.
+and `netsh` exits non-zero for that.
 
 ## The pairing is a type
 

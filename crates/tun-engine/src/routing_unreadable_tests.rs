@@ -139,7 +139,7 @@ fn install_over(dir: &Path) -> (Option<String>, bool) {
             ran.set(true);
             Err(CommandFailure::Exit(1))
         },
-        |_, _, _| {
+        |_, _| {
             ran.set(true);
             Ok(())
         },
@@ -206,7 +206,7 @@ fn install_sweeps_a_leftover_record_that_has_an_unknown_field() {
         server(),
         &gateway(),
         |_, _, _| Err(CommandFailure::Exit(1)),
-        |_, argv, _| {
+        |RouteCommand { args: argv, .. }, _| {
             swept.borrow_mut().push(argv.join(" "));
             Ok(())
         },
@@ -231,8 +231,8 @@ fn recover_over(dir: &Path) -> (Vec<String>, bool) {
         dir,
         None,
         Some("hole-tun"),
-        |tool, args, _| {
-            commands.borrow_mut().push(argv_of(tool, args).join(" "));
+        |RouteCommand { tool, args, .. }, _| {
+            commands.borrow_mut().push(argv_of(*tool, args).join(" "));
             Ok(())
         },
         |_, _| {},
@@ -298,7 +298,7 @@ fn the_stale_bypass_clear_leaves_an_unreadable_record_alone_and_names_it() {
         let ran = Cell::new(false);
 
         let logs = logs_of(|| {
-            clear_stale_server_bypass(&state::file(dir.path()), None, "9.9.9.9".parse().unwrap(), |_, _, _| {
+            clear_stale_server_bypass(&state::file(dir.path()), None, "9.9.9.9".parse().unwrap(), |_, _| {
                 ran.set(true);
                 Ok(())
             });
@@ -319,7 +319,7 @@ fn the_stale_bypass_clear_acts_on_a_record_that_has_an_unknown_field() {
     write_record(dir.path(), WITH_UNKNOWN_FIELD);
     let ran = Cell::new(false);
 
-    clear_stale_server_bypass(&state::file(dir.path()), None, "9.9.9.9".parse().unwrap(), |_, _, _| {
+    clear_stale_server_bypass(&state::file(dir.path()), None, "9.9.9.9".parse().unwrap(), |_, _| {
         ran.set(true);
         Ok(())
     });
@@ -385,7 +385,7 @@ fn the_stale_bypass_clear_leaves_a_record_whose_read_fails_alone_and_names_it() 
     let ran = Cell::new(false);
 
     let logs = errors_of(|| {
-        clear_stale_server_bypass(&state::file(dir.path()), None, "9.9.9.9".parse().unwrap(), |_, _, _| {
+        clear_stale_server_bypass(&state::file(dir.path()), None, "9.9.9.9".parse().unwrap(), |_, _| {
             ran.set(true);
             Ok(())
         });
@@ -472,7 +472,7 @@ fn a_checkpoint_refused_mid_install_fails_the_install_as_state_unreadable() {
             ran.set(true);
             Ok(())
         },
-        |_, _, _| Ok(()),
+        |_, _| Ok(()),
     );
 
     match result {
@@ -504,7 +504,7 @@ fn teardown_over_a_record_whose_read_fails_leaves_it_and_names_it() {
 
     let logs = logs_of(|| {
         // The delete is not confirmed, so the route would stay recorded.
-        routing.rollback_and_record(&[V4_LOW], persisted, vec![RouteId::ServerBypass], |_, _, _| {
+        routing.rollback_and_record(&[V4_LOW], persisted, vec![RouteId::ServerBypass], |_, _| {
             Err(CommandFailure::Exit(1))
         });
     });
@@ -620,8 +620,8 @@ fn routes_over(
 /// delete and notes it. Returns the deletes it issued.
 fn tear_down(mut routes: ManuallyDrop<InstalledRoutes<SystemSplitRoutes, SystemServerBypass>>) -> Vec<String> {
     let commands = RefCell::new(Vec::new());
-    let runner = |tool, args: &[String], _| {
-        commands.borrow_mut().push(argv_of(tool, args).join(" "));
+    let runner = |RouteCommand { tool, args, .. }: &RouteCommand, _| {
+        commands.borrow_mut().push(argv_of(*tool, args).join(" "));
         Ok(())
     };
     routes.splits.teardown_with(runner);
@@ -709,7 +709,7 @@ fn roll_back_everything(routing: &SystemRouting) {
             ..persisted_with_no_routes()
         },
         Vec::new(),
-        |_, _, _| Ok(()),
+        |_, _| Ok(()),
     );
 }
 
@@ -770,7 +770,7 @@ fn recover_while(dir: &Path, during: impl Fn()) -> String {
             dir,
             None,
             Some("hole-tun"),
-            |_, _, _| {
+            |_, _| {
                 if first.replace(false) {
                     during();
                 }

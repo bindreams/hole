@@ -91,6 +91,42 @@ fn best_default(routes: &[TableRoute], tun: Option<u64>, unspecified: IpAddr) ->
         })
 }
 
+/// A row of the forwarding table, whatever its interface's state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ForwardRow {
+    pub luid: u64,
+    pub prefix: IpNet,
+    pub next_hop: IpAddr,
+}
+
+/// Every row in the table of `address`'s family, those of disconnected interfaces included.
+pub(crate) fn forward_rows(address: IpAddr) -> Result<Vec<ForwardRow>, GatewayError> {
+    let Some(table) = ForwardTable::read(family_of(address))? else {
+        return Ok(Vec::new());
+    };
+    Ok(table.rows().iter().map(forward_row).collect())
+}
+
+fn forward_row(row: &MIB_IPFORWARD_ROW2) -> ForwardRow {
+    ForwardRow {
+        luid: luid(&row.InterfaceLuid),
+        prefix: prefix_of(row),
+        next_hop: from_sockaddr_inet(&row.NextHop),
+    }
+}
+
+fn family_of(address: IpAddr) -> ADDRESS_FAMILY {
+    match address {
+        IpAddr::V4(_) => AF_INET,
+        IpAddr::V6(_) => AF_INET6,
+    }
+}
+
+fn prefix_of(row: &MIB_IPFORWARD_ROW2) -> IpNet {
+    let address = from_sockaddr_inet(&row.DestinationPrefix.Prefix);
+    IpNet::new(address, row.DestinationPrefix.PrefixLength).expect("the kernel's prefix length fits its address family")
+}
+
 /// Frees the table on every exit.
 struct ForwardTable(*mut MIB_IPFORWARD_TABLE2);
 
@@ -131,18 +167,13 @@ impl Drop for ForwardTable {
 
 /// The routes that hold `dest` and whose interface carries traffic for its family.
 fn routes_to(dest: IpAddr) -> Result<Vec<TableRoute>, GatewayError> {
-    let family = match dest {
-        IpAddr::V4(_) => AF_INET,
-        IpAddr::V6(_) => AF_INET6,
-    };
+    let family = family_of(dest);
     let Some(table) = ForwardTable::read(family)? else {
         return Ok(Vec::new());
     };
     let mut routes = Vec::new();
     for row in table.rows() {
-        let address = from_sockaddr_inet(&row.DestinationPrefix.Prefix);
-        let prefix = IpNet::new(address, row.DestinationPrefix.PrefixLength)
-            .expect("the kernel's prefix length fits its address family");
+        let prefix = prefix_of(row);
         if !prefix.contains(&dest) {
             continue;
         }

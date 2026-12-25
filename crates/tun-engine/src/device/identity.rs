@@ -50,6 +50,42 @@ pub enum Incumbent {
     Foreign,
 }
 
+/// ERROR_INVALID_PARAMETER — what `ConvertInterfaceAliasToLuid` returns
+/// when the alias doesn't match an installed adapter (matches the
+/// established convention in `hole_bridge::dns::system::windows::alias_to_guid`,
+/// the same FFI's other sanctioned caller).
+#[cfg(any(target_os = "windows", test))]
+const ALIAS_NOT_FOUND: u32 = 87;
+
+/// The LUID of the interface `alias` names, or `ConvertInterfaceAliasToLuid`'s status.
+#[cfg(target_os = "windows")]
+fn resolve_alias(alias: &str) -> Result<u64, u32> {
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::NO_ERROR;
+    use windows::Win32::NetworkManagement::IpHelper::ConvertInterfaceAliasToLuid;
+    use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
+
+    let mut luid = NET_LUID_LH::default();
+    // SAFETY: the `HSTRING` is a NUL-terminated UTF-16 buffer that outlives the call; `luid` is an owned out-param.
+    // Pure read — no handle opened, no adapter touched.
+    let status = unsafe { ConvertInterfaceAliasToLuid(&HSTRING::from(alias), &mut luid) };
+    if status != NO_ERROR {
+        return Err(status.0);
+    }
+    // SAFETY: `Value` is the whole union as an integer.
+    Ok(unsafe { luid.Value })
+}
+
+/// The LUID of the interface `alias` names; `None` when no interface has that name. Any other failure is an error.
+#[cfg(target_os = "windows")]
+pub(crate) fn alias_luid(alias: &str) -> std::io::Result<Option<u64>> {
+    match resolve_alias(alias) {
+        Ok(luid) => Ok(Some(luid)),
+        Err(ALIAS_NOT_FOUND) => Ok(None),
+        Err(status) => Err(std::io::Error::from_raw_os_error(status as i32)),
+    }
+}
+
 /// Map a raw `ConvertInterfaceAliasToLuid` status plus an optionally-resolved
 /// adapter GUID to an [`Incumbent`] verdict. Pure — no FFI — so the four
 /// classification tests need no device.
@@ -62,12 +98,6 @@ pub enum Incumbent {
 /// and `identity_tests.rs` exercises it on every platform.
 #[cfg(any(target_os = "windows", test))]
 fn classify_incumbent(status: u32, guid: Option<u128>, expect: u128) -> std::io::Result<Incumbent> {
-    // ERROR_INVALID_PARAMETER — what `ConvertInterfaceAliasToLuid` returns
-    // when the alias doesn't match an installed adapter (matches the
-    // established convention in `hole_bridge::dns::system::windows::alias_to_guid`,
-    // the same FFI's other sanctioned caller).
-    const ALIAS_NOT_FOUND: u32 = 87;
-
     if status == ALIAS_NOT_FOUND {
         return Ok(Incumbent::None);
     }
@@ -88,20 +118,15 @@ fn classify_incumbent(status: u32, guid: Option<u128>, expect: u128) -> std::io:
 /// on macOS.
 #[cfg(target_os = "windows")]
 pub fn probe_incumbent(alias: &str, expect: u128) -> std::io::Result<Incumbent> {
-    use windows::core::{GUID, PCWSTR};
+    use windows::core::GUID;
     use windows::Win32::Foundation::{ERROR_SUCCESS, WIN32_ERROR};
-    use windows::Win32::NetworkManagement::IpHelper::{ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToGuid};
+    use windows::Win32::NetworkManagement::IpHelper::ConvertInterfaceLuidToGuid;
     use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
 
-    let wide: Vec<u16> = alias.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut luid = NET_LUID_LH::default();
-    // SAFETY: `wide` is a NUL-terminated UTF-16 buffer; `luid` is an owned
-    // out-param whose address is valid for the call. Pure read — no handle
-    // opened, no adapter touched.
-    let rc: WIN32_ERROR = unsafe { ConvertInterfaceAliasToLuid(PCWSTR(wide.as_ptr()), &mut luid) };
-    if rc != ERROR_SUCCESS {
-        return classify_incumbent(rc.0, None, expect);
-    }
+    let luid = match resolve_alias(alias) {
+        Ok(luid) => NET_LUID_LH { Value: luid },
+        Err(status) => return classify_incumbent(status, None, expect),
+    };
 
     let mut guid = GUID::zeroed();
     // SAFETY: `luid` was just populated by the successful call above;
@@ -111,7 +136,7 @@ pub fn probe_incumbent(alias: &str, expect: u128) -> std::io::Result<Incumbent> 
         return Err(std::io::Error::from_raw_os_error(rc2.0 as i32));
     }
 
-    classify_incumbent(rc.0, Some(guid.to_u128()), expect)
+    classify_incumbent(ERROR_SUCCESS.0, Some(guid.to_u128()), expect)
 }
 
 /// The identity of an opened TUN adapter — its LUID and the alias it was

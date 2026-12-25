@@ -29,8 +29,8 @@ thread finishes the detach after the close returns
 ([`ifnet_detach_final`](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/net/dlil.c#L5645)):
 it unplumbs each protocol, and freeing a protocol deletes every route through the interface (`if_proto_free` calls
 [`if_rtproto_del`](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/net/if.c#L6143)). On
-Windows a later delete that names the closed device then fails and the route stays recorded. On macOS a split delete
-names no interface, so once the detach has run, one can only remove another owner's route to the same prefix.
+Windows a later delete that names the closed device then fails, and the route table no longer holds the route, so it
+counts as gone ([what counts as gone](#what-counts-as-gone)). On macOS a split delete names no interface, so once the detach has run, one can only remove another owner's route to the same prefix.
 
 ````{tab-set}
 ---
@@ -148,18 +148,16 @@ unless the server is loopback), because an id with no teardown command can never
 for ever; an empty survivor is dropped.
 
 Without that, a reconnect to the same server, which shares `tun_name` and often `server_ip` with a carried-forward
-group, would issue a byte-identical delete twice. On Windows the first delete removes the route, the second finds it
-absent and exits non-zero, which Windows never counts as confirmed ([what counts as gone](#what-counts-as-gone)), so the
-group stays recorded. On macOS the split deletes are unscoped, so the second one removes whatever a third party claimed
-after the first freed the prefix, which is the harm route ownership exists to prevent. `recover_groups` also runs every
-group's split deletes before any bypass delete, and issues each distinct argv once across all groups: a split delete's
+group, would issue a byte-identical delete twice. On macOS the split deletes are unscoped, so the second one removes
+whatever a third party claimed after the first freed the prefix, which is the harm route ownership exists to prevent.
+`recover_groups` also runs every group's split deletes before any bypass delete, and issues each distinct argv once across all groups: a split delete's
 argv depends only on its prefix and, on Windows, `tun_name`, so two groups with different servers can still produce the
 same command.
 
 ## What counts as gone
 
-`exec_one` decides from the process result whether the route's state is confirmed. The fatal phase asks whether the add
-worked; every best-effort phase asks whether the route is gone.
+The fatal phase asks whether the add worked; every best-effort phase asks whether the route is gone. A delete that could
+not be started confirms nothing on either platform.
 
 - **macOS** `route(8)` is read as exiting 0 whenever it gets as far as the routing socket, so a zero exit is no evidence
   of success. A non-zero exit is: the command never reached the kernel, so neither oracle confirms anything. Past that,
@@ -169,10 +167,27 @@ worked; every best-effort phase asks whether the route is gone.
   carries the kernel's reason to the error a person reads ("reported: Can't assign requested address"), whether or not
   the command was fatal; the reason names no address. Parsing a tool's diagnostics is fragile. Like the reading of `route(8)`
   above, the oracle rests on source reading, not on a measurement in the tree.
-- **Windows** `route.exe` and `netsh` exit non-zero on a failed add, so the exit code is enough there. For a delete it is
-  not: the code records that an absent route and one that needed elevation both exited 1 with no distinguishing text. So
-  `route_confirmed_absent` trusts only exit 0, and a delete that fails for any reason stays recorded rather than risk
-  forgetting a route that is still there. No test in the tree pins the observation itself.
+
+- **Windows** judges an add by its exit code. A delete that exits 0 counts as gone. `netsh` exits 1 both for a route that
+  is not there and for a delete it was refused, so after any other exit `route_confirmed_absent` reads the active route
+  table (`GetIpForwardTable2`), and the route is gone when no row matches the `RouteTarget` of its delete:
+
+  | Route            | A row matches when it has                                                                                           |
+  | ---------------- | ------------------------------------------------------------------------------------------------------------------- |
+  | Split            | The split's prefix, on the TUN's own interface. Other VPNs route the same `/1` prefixes on theirs                   |
+  | Bypass, `Via`    | The server's single-address prefix and the recorded gateway, on any interface. With no gateway recorded, the prefix |
+  | Bypass, `OnLink` | The server's single-address prefix, on any interface                                                                |
+
+  Every row counts, those of a disconnected interface included. A split whose interface no longer exists went with it. If
+  the interface lookup fails in any other way, or the table cannot be read, the route stays recorded.
+
+  The interface does not decide for a bypass because the record holds the adapter's name. After a rename that name finds
+  no adapter, or another one that took the name, while the route stays in the table: in November 2026, on Windows 11,
+  `netsh` answered "Element not found" to a delete by the old name.
+
+The table read covers the active store only. In December 2026, on Windows 11, a `netsh ... delete route` for an adapter
+that was not present, also after a reboot, cleared the route from the persistent store and exited 0, so a delete that
+fails leaves nothing there for the name it was given.
 
 ## The form of the bypass
 

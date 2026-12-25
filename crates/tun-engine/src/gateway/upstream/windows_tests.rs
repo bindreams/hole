@@ -104,6 +104,25 @@ fn a_row_is_a_route_only_where_its_interface_carries_it() {
     }
 }
 
+/// A route stays in the table while its interface is disconnected, and then counts for no traffic.
+#[skuld::test]
+fn a_row_of_an_interface_that_carries_no_traffic_is_still_a_row() {
+    let row = MIB_IPFORWARD_ROW2 {
+        InterfaceLuid: NET_LUID_LH { Value: 4 },
+        ..Default::default()
+    };
+    let prefix: IpNet = "0.0.0.0/0".parse().unwrap();
+    let disconnected = MIB_IPINTERFACE_ROW::default();
+    assert_eq!(table_route(&row, prefix, &disconnected), None);
+
+    let expected = ForwardRow {
+        luid: 4,
+        prefix,
+        next_hop: V4,
+    };
+    assert_eq!(forward_row(&row), expected);
+}
+
 #[skuld::test]
 fn with_no_tunnel_no_route_is_left_out() {
     let table = [
