@@ -1414,9 +1414,9 @@ fn ipc_send_b64_at(base64_request: &str, socket_path: &std::path::Path) -> i32 {
     send_bridge_request_at(request, None, socket_path)
 }
 
-/// CLI disposition for a typed start failure: process exit code + an optional error
-/// line. Cancelled/AlreadyRunning are success-equivalent (0); a block and any other
-/// failure are errors (1). Shared by both CLI start paths so exit codes never diverge.
+/// CLI disposition for a typed start error: process exit code + an optional line for
+/// stderr. The code is 0 where the connection is up or the start was cancelled, else 1.
+/// Shared by both CLI start paths so exit codes never diverge.
 pub(crate) fn start_error_cli(e: &hole_common::protocol::StartError) -> (i32, Option<String>) {
     use hole_common::protocol::StartError;
     match e {
@@ -1426,7 +1426,7 @@ pub(crate) fn start_error_cli(e: &hole_common::protocol::StartError) -> (i32, Op
         StartError::NoServerSelected => (1, Some("no server is selected in Hole's settings".to_string())),
         StartError::SettingsUnreadable => (1, Some("Hole's settings file could not be read".to_string())),
         StartError::TargetNotRecorded => (
-            1,
+            0,
             Some("connected, but Hole could not record it; it will not reconnect by itself".to_string()),
         ),
         StartError::Failed { message } => (1, Some(format!("bridge rejected start: {message}"))),
@@ -1685,6 +1685,7 @@ fn handle_proxy(action: ProxyAction) -> i32 {
                     match &e {
                         StartError::AlreadyRunning => println!("proxy already running on local_port {local_port}"),
                         StartError::Cancelled => println!("proxy start cancelled"),
+                        StartError::TargetNotRecorded => println!("proxy started on local_port {local_port}"),
                         _ => {}
                     }
                     let (code, log) = start_error_cli(&e);

@@ -7,6 +7,7 @@
 use std::sync::Arc;
 
 use hole_common::config::StartupBehavior;
+use hole_common::protocol::SessionSource;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 use tun_engine::routing::failclosed::lockdown_state::Intent;
@@ -17,6 +18,7 @@ use crate::coverage::Coverage;
 use crate::dns::system::Dns;
 use crate::proxy::Proxy;
 use crate::proxy_manager::{ProxyManager, ProxyState};
+use crate::session_config::{session_config, NoConfig};
 use crate::settings::Settings;
 use crate::target::{self, SessionEvent, Target};
 
@@ -286,7 +288,9 @@ where
     // X first, then the cover lock (the order is `state.proxy` -> cover lock), which orders this write of the target
     // with an Unblock's.
     let mut pm = proxy.lock().await;
-    let on_startup = match &*pm.settings_handle().settings_async().await {
+    let settings = pm.settings_handle().settings_async().await;
+    let config = session_config(&SessionSource::Settings, &settings).map(drop);
+    let on_startup = match &*settings {
         Settings::Read { settings, .. } => settings.on_startup,
         // No authority to connect without a decision that can be read.
         Settings::Unreadable => StartupBehavior::default(),
@@ -299,7 +303,7 @@ where
         let lock = routing.lock_covers();
         target::apply(lock.state_dir(), owner, move |current| {
             // Nothing records earlier starts, so every start counts as the boot's first.
-            target::resolve_startup_target(current, on_startup, ThisBoot::FirstStart)
+            target::resolve_startup_target(current, on_startup, ThisBoot::FirstStart, &config)
         })
     })
     .await
@@ -320,6 +324,15 @@ where
             Target::Unreadable
         }
     };
+
+    // Unreadable settings may have said to connect.
+    let may_be_wanted = on_startup == StartupBehavior::AlwaysConnect || config == Err(NoConfig::SettingsUnreadable);
+    if let (Err(reason), Target::Off | Target::Unreadable, true) = (&config, &target, may_be_wanted) {
+        tracing::warn!(
+            error = reason as &dyn std::error::Error,
+            "this start connects to nothing"
+        );
+    }
 
     let intent = pm.effective_lockdown_intent();
     let presence = pm.cover_presence();

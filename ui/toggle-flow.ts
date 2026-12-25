@@ -60,10 +60,12 @@ export interface ToggleDeps {
   beginOp(): Operation;
 }
 
-/// Applies an outcome, and shows what a disconnect could not undo.
+/// Applies an outcome, and shows the message it carries.
 function settle(outcome: ToggleOutcome, deps: ToggleDeps): void {
   deps.setState(stateForToggleOutcome(outcome));
-  if (typeof outcome === "object") deps.showToast(outcome.incomplete, "error");
+  if (typeof outcome === "object") {
+    deps.showToast("unrecorded" in outcome ? outcome.unrecorded : outcome.incomplete, "error");
+  }
 }
 
 /// Issue `start_proxy`/`stop_proxy` — explicit intent on the wire, so
@@ -107,7 +109,8 @@ export async function toggleFromIdle(goingToConnect: boolean, deps: ToggleDeps, 
   // owns the transition. If the user escaped the wedged cancel meanwhile, a
   // superseding op now owns the UI and the started proxy is reconciled by the
   // observation gate instead.
-  if (op.isCurrent() && deps.getState() === "cancelling" && outcome === "running") {
+  const connected = stateForToggleOutcome(outcome) === "connected";
+  if (op.isCurrent() && deps.getState() === "cancelling" && connected) {
     console.info("cancel raced with successful start — firing follow-up stop");
     const stopOp = deps.beginOp();
     const stopFailed = stateAfterFailedDisconnect("connected");
@@ -142,7 +145,7 @@ export async function toggleFromIdle(goingToConnect: boolean, deps: ToggleDeps, 
   // await, since supersession can happen across the suspension point. Sequence
   // the persist BEFORE the reload so loadConfig() sees the new validation state.
   const config = deps.getConfig();
-  if (goingToConnect && outcome === "running" && config?.selected_server && op.isCurrent()) {
+  if (goingToConnect && connected && config?.selected_server && op.isCurrent()) {
     try {
       await deps.invoke("mark_validated_by_proxy_start", { entryId: config.selected_server });
     } catch (err) {

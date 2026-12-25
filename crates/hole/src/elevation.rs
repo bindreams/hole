@@ -132,8 +132,7 @@ pub enum ElevatedOutcome {
     /// Bridge accepted the request (Ack/Status/...) or a bridge-side
     /// cancelled/already-running Start: the confirming Status drives the tray.
     Success,
-    /// A typed start failure; the parent renders it via
-    /// `tray::start_error_toast`.
+    /// A typed start error; the parent settles it as it would its own.
     StartFailed { error: hole_common::protocol::StartError },
     /// A concurrent-start rejection (409): the bridge was reached and refused.
     ConcurrentStart,

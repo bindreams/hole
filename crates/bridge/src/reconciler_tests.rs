@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 
 use crate::proxy_manager::proxy_manager_tests::{session_decides, MockProxy, MockRouting};
 use crate::proxy_manager::ProxyState;
+use crate::test_support::log_capture::VecWriter;
 use crate::test_support::rt;
 use crate::test_support::{save_settings, target_records};
 use tun_engine::routing::failclosed::{lockdown_state, CoverLock};
@@ -471,6 +472,92 @@ fn reconcile_once_honours_always_connect_over_an_off_target() {
             "the resolved target must be durably persisted, so a later read sees what actually reconciled"
         );
     });
+}
+
+/// A block is left in force and the kill switch is on. It stays while the person is meant to be connected, and goes
+/// when nothing is to connect: held with nobody to replace it, it would keep the computer offline.
+#[skuld::test]
+fn a_start_holds_a_leftover_block_only_for_a_connection() {
+    let off = Target::Off;
+    let from_settings = Target::Connected {
+        source: SessionSource::Settings,
+    };
+    type Prepare = fn(&std::path::Path);
+    let always: Prepare = |dir| save_settings(dir, [SettingsChange::SetOnStartup(StartupBehavior::AlwaysConnect)]);
+    let always_with_a_server: Prepare = |dir| {
+        save_servers(dir, [connectable_config().server]);
+        save_settings(dir, [SettingsChange::SetOnStartup(StartupBehavior::AlwaysConnect)]);
+    };
+    let unreadable: Prepare = |dir| {
+        std::fs::write(dir.join(crate::settings::STATE_FILE_NAME), "not json").unwrap();
+    };
+    let stopped = ProxyState::Stopped;
+    let cases = [
+        ("off, no server", &off, always, 1, stopped, &off),
+        ("off, no settings", &off, unreadable, 1, stopped, &off),
+        (
+            "off, a server",
+            &off,
+            always_with_a_server,
+            0,
+            ProxyState::Running,
+            &from_settings,
+        ),
+        (
+            "connected, no server",
+            &from_settings,
+            always,
+            0,
+            stopped,
+            &from_settings,
+        ),
+        (
+            "connected, no settings",
+            &from_settings,
+            unreadable,
+            0,
+            stopped,
+            &from_settings,
+        ),
+    ];
+    for (name, recorded, prepare, releases, state, resolved) in cases {
+        // One thread, so that the log of all of it is captured.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            target_records::save(dir.path(), recorded, None).unwrap();
+            prepare(dir.path());
+            lockdown_state::set_enabled(&CoverLock::acquire(dir.path()), true, None).unwrap();
+            let routing = MockRouting::new(dir.path().to_path_buf());
+            let host = routing.state();
+            *host.cover_presence.lock().unwrap() = CoverPresence::Live;
+            let proxy = Arc::new(Mutex::new(ProxyManager::new(MockProxy::new(), routing)));
+
+            let log = VecWriter::new();
+            let guard = garter::tracing_test::set_default_in_current_thread(
+                tracing_subscriber::fmt()
+                    .with_writer(log.clone())
+                    .with_ansi(false)
+                    .finish(),
+            );
+
+            reconcile_once(&proxy, &never_cancelled()).await;
+
+            drop(guard);
+            let log = log.snapshot_string();
+            assert_eq!(
+                log.matches("this start connects to nothing").count(),
+                releases as usize,
+                "{name}: {log}"
+            );
+            assert_eq!(host.release_all_calls.load(Ordering::SeqCst), releases, "{name}");
+            assert_eq!(proxy.lock().await.state(), state, "{name}");
+            assert_eq!(&target::load(dir.path()), resolved, "{name}");
+        });
+    }
 }
 
 /// The settings cannot say whether to connect, so the target alone does.

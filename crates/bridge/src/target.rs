@@ -21,6 +21,7 @@ use serde::{Deserialize, Serialize};
 use util::versioned_file::{Change, Loaded, Obsolete, Role, Schema, StoreError, VersionedFile, VersionedState};
 
 use crate::boot_session::ThisBoot;
+use crate::session_config::NoConfig;
 use crate::state_placement::SecretStatePlacement;
 
 // Schema ==============================================================================================================
@@ -294,30 +295,38 @@ pub fn apply(
 ///   `Connected`, `Off`, and `Unreadable` all pass through unchanged.
 /// - `AlwaysConnect` keeps an already-`Connected` target as-is, whatever its
 ///   source; over `Off`/`Unreadable` it connects from the settings, an Unblock
-///   before this start included.
-pub fn resolve_startup_target(persisted: Target, behavior: StartupBehavior, boot: ThisBoot) -> Target {
+///   before this start included. Where `config` says that they give nothing to
+///   connect with, it leaves the target as read: a `Connected` that cannot
+///   start would hold a leftover block nobody asked for.
+pub fn resolve_startup_target(
+    persisted: Target,
+    behavior: StartupBehavior,
+    boot: ThisBoot,
+    config: &Result<(), NoConfig>,
+) -> Target {
     match (boot, behavior) {
         (ThisBoot::Restart, _) => persisted,
         (ThisBoot::FirstStart, StartupBehavior::DoNotConnect) => Target::Off,
         (ThisBoot::FirstStart, StartupBehavior::RestoreLastState) => persisted,
-        (ThisBoot::FirstStart, StartupBehavior::AlwaysConnect) => connected(persisted),
+        (ThisBoot::FirstStart, StartupBehavior::AlwaysConnect) => connected(persisted, config),
         // An unknown boot takes the answer that leaves the person connected.
         (ThisBoot::Unknown, StartupBehavior::DoNotConnect) => persisted,
         (ThisBoot::Unknown, StartupBehavior::RestoreLastState) => persisted,
-        (ThisBoot::Unknown, StartupBehavior::AlwaysConnect) => connected(persisted),
+        (ThisBoot::Unknown, StartupBehavior::AlwaysConnect) => connected(persisted, config),
     }
 }
 
-/// `persisted` if it is connected, else a connection from the settings.
-fn connected(persisted: Target) -> Target {
-    match persisted {
-        Target::Connected { source } => Target::Connected { source },
-        Target::Off => Target::Connected {
-            source: SessionSource::Settings,
-        },
-        Target::Unreadable => Target::Connected {
-            source: SessionSource::Settings,
-        },
+/// `persisted` if it is connected, else a connection from the settings if they give one.
+fn connected(persisted: Target, config: &Result<(), NoConfig>) -> Target {
+    let from_settings = Target::Connected {
+        source: SessionSource::Settings,
+    };
+    match (persisted, config) {
+        (Target::Connected { source }, _) => Target::Connected { source },
+        (Target::Off, Ok(())) => from_settings,
+        (Target::Off, Err(_)) => Target::Off,
+        (Target::Unreadable, Ok(())) => from_settings,
+        (Target::Unreadable, Err(_)) => Target::Unreadable,
     }
 }
 

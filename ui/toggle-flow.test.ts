@@ -216,6 +216,37 @@ describe("toggleFromIdle: outcome handling", () => {
   });
 });
 
+describe("a connect that is up and could not be recorded", () => {
+  const TEXT = "Connected, but Hole could not record it; it will not reconnect by itself.";
+
+  it("shows the connection and the warning", async () => {
+    const h = makeHarness();
+    h.invoke.mockImplementation((cmd: string) =>
+      Promise.resolve(cmd === "start_proxy" ? { unrecorded: TEXT } : undefined),
+    );
+    h.deps.getConfig = () => ({ selected_server: "srv-1" }) as never;
+    await toggleFromIdle(true, h.deps);
+    expect(h.state).toBe("connected");
+    expect(h.showToast.mock.calls).toEqual([[TEXT, "error"]]);
+    // The server was reached, so it is marked as after any connect.
+    expect(h.invoke).toHaveBeenCalledWith("mark_validated_by_proxy_start", { entryId: "srv-1" });
+  });
+
+  it("is stopped when Cancel raced with it", async () => {
+    const h = makeHarness();
+    h.invoke.mockImplementation((cmd: string) =>
+      Promise.resolve(cmd === "start_proxy" ? { unrecorded: TEXT } : "stopped"),
+    );
+    const toggled = toggleFromIdle(true, h.deps, "a");
+    h.deps.setState("cancelling");
+    await toggled;
+    expect(h.invoke.mock.calls).toEqual([["start_proxy", { attemptId: "a" }], ["stop_proxy"]]);
+    expect(h.state).toBe("disconnected");
+    // It says that the connection is up, which it no longer is.
+    expect(h.showToast).not.toHaveBeenCalled();
+  });
+});
+
 describe("mark_validated_by_proxy_start failure surfacing", () => {
   it("toasts when the validation mark fails after a successful connect", async () => {
     const h = makeHarness();

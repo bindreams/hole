@@ -354,13 +354,17 @@ fn start_error_cli_disposition() {
     for (error, text) in [
         (StartError::NoServerSelected, "no server is selected in Hole's settings"),
         (StartError::SettingsUnreadable, "Hole's settings file could not be read"),
-        (
-            StartError::TargetNotRecorded,
-            "connected, but Hole could not record it; it will not reconnect by itself",
-        ),
     ] {
         assert_eq!(start_error_cli(&error), (1, Some(text.to_string())));
     }
+    assert_eq!(
+        start_error_cli(&StartError::TargetNotRecorded),
+        (
+            0,
+            Some("connected, but Hole could not record it; it will not reconnect by itself".to_string())
+        ),
+        "the connect worked"
+    );
     assert_eq!(
         start_error_cli(&StartError::Failed { message: "x".into() }),
         (1, Some("bridge rejected start: x".to_string()))

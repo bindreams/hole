@@ -108,6 +108,8 @@ fn transport_err() -> ClientError {
     ClientError::Connection(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused"))
 }
 
+const UNRECORDED: &str = "Connected, but Hole could not record it; it will not reconnect by itself.";
+
 #[skuld::test]
 fn start_response_outcomes() {
     use StartDecision::*;
@@ -126,14 +128,13 @@ fn start_response_outcomes() {
         panic!("a start refused by an Exit is a failure");
     };
     assert_eq!(exiting, "Hole is exiting.");
-    for error in [
-        StartError::NoServerSelected,
-        StartError::SettingsUnreadable,
-        StartError::TargetNotRecorded,
-    ] {
-        let toast = start_error_toast(&error);
-        assert!(matches!(sf(error), Fail(shown) if shown == toast));
+    for error in [StartError::NoServerSelected, StartError::SettingsUnreadable] {
+        assert!(matches!(sf(error), Fail(_)));
     }
+    assert!(
+        matches!(sf(StartError::TargetNotRecorded), Outcome(ToggleOutcome::Unrecorded(text)) if text == UNRECORDED),
+        "the connection is up"
+    );
     assert!(matches!(sf(StartError::Failed { message: "boom".into() }), Fail(_)));
     assert!(matches!(
         outcome_for_start_response(&Err(ClientError::PermissionDenied)),
@@ -163,30 +164,22 @@ fn network_blocked_renders_clean_toast() {
     assert!(!toast.contains("Bridge error:"), "no Bridge error: prefix: {toast}");
     assert!(toast.contains("firewall or censorship"), "{toast}");
 
-    // The shared kind→toast producer (also used by the elevated path) renders
-    // NetworkBlocked clean and Failed wrapped; a non-failure kind degrades safely.
-    assert_eq!(start_error_toast(&StartError::NetworkBlocked), NETWORK_BLOCKED_MESSAGE);
+    // The elevated path takes its texts from here too: NetworkBlocked clean, Failed wrapped.
+    let toast = |error| outcome_for_start_error(&error).unwrap_err();
+    assert_eq!(toast(StartError::NetworkBlocked), NETWORK_BLOCKED_MESSAGE);
     assert_eq!(
-        start_error_toast(&StartError::NoServerSelected),
+        toast(StartError::NoServerSelected),
         "Import a server first, or select one in the list."
     );
     assert_eq!(
-        start_error_toast(&StartError::SettingsUnreadable),
+        toast(StartError::SettingsUnreadable),
         "Hole's settings file could not be read. Change any setting to start a new one; the old file is kept."
     );
     assert_eq!(
-        start_error_toast(&StartError::TargetNotRecorded),
-        "Connected, but Hole could not record it; it will not reconnect by itself."
-    );
-    assert_eq!(
-        start_error_toast(&StartError::Failed {
+        toast(StartError::Failed {
             message: "plugin failed".into()
         }),
         "Bridge error: plugin failed"
-    );
-    assert_eq!(
-        start_error_toast(&StartError::Cancelled),
-        "Bridge error: unexpected start outcome"
     );
 }
 
@@ -218,9 +211,36 @@ fn stop_response_outcomes() {
 
 /// The dashboard reads the outcome as this JSON (`ui/connection-state.ts`).
 #[skuld::test]
-fn an_incomplete_outcome_carries_its_text() {
+fn an_outcome_with_a_message_carries_its_text() {
     let outcome = ToggleOutcome::Incomplete("left".into());
     assert_eq!(serde_json::to_string(&outcome).unwrap(), r#"{"incomplete":"left"}"#);
+    let outcome = ToggleOutcome::Unrecorded("up".into());
+    assert_eq!(serde_json::to_string(&outcome).unwrap(), r#"{"unrecorded":"up"}"#);
+}
+
+/// The connection an elevated run made is up, whatever the bridge could not save about it.
+#[skuld::test]
+async fn an_elevated_connect_that_was_not_recorded_is_running() {
+    use crate::elevation::ElevationResult;
+    use crate::state::state_tests::{noop_hook, serve_router, status_response, test_link, test_socket_path};
+    use axum::{routing::get, Json, Router};
+    let path = test_socket_path("elevated-unrecorded");
+    let bridge = Router::new().route(
+        hole_common::protocol::ROUTE_STATUS,
+        get(|| async { Json(status_response(true)) }),
+    );
+    let _bridge = serve_router(&path, bridge).await;
+    let link = test_link(path, noop_hook());
+    let start = BridgeRequest::Start {
+        source: SessionSource::Settings,
+        attempt_id: "a".into(),
+    };
+
+    let run = ElevationResult::StartFailed(StartError::TargetNotRecorded);
+    let outcome = settle_elevated_run(&link, &start, run).await;
+
+    assert_eq!(outcome, Ok(ToggleOutcome::Unrecorded(UNRECORDED.into())));
+    assert!(link.cell().snapshot().running(), "the app shows the connection");
 }
 
 /// The Status after an elevated run may tell nothing. Then a Disconnect still leaves no block, and a Connect changes

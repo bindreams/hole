@@ -243,25 +243,35 @@ fn resolve_startup_target_table() {
     };
     let off = Target::Off;
     let unreadable = Target::Unreadable;
+    let yes = Ok(());
+    let no_server = Err(NoConfig::NoServerSelected);
+    let no_file = Err(NoConfig::SettingsUnreadable);
     #[rustfmt::skip]
     let table = [
-        // behavior, boot, then the answer over: Off, Unreadable, Connected{Settings}, Connected{Explicit}
-        (DoNotConnect,     FirstStart, [&off,      &off,        &off,      &off]),
-        (RestoreLastState, FirstStart, [&off,      &unreadable, &settings, &explicit]),
-        (AlwaysConnect,    FirstStart, [&settings, &settings,   &settings, &explicit]),
-        (DoNotConnect,     Restart,    [&off,      &unreadable, &settings, &explicit]),
-        (RestoreLastState, Restart,    [&off,      &unreadable, &settings, &explicit]),
-        (AlwaysConnect,    Restart,    [&off,      &unreadable, &settings, &explicit]),
-        (DoNotConnect,     Unknown,    [&off,      &unreadable, &settings, &explicit]),
-        (RestoreLastState, Unknown,    [&off,      &unreadable, &settings, &explicit]),
-        (AlwaysConnect,    Unknown,    [&settings, &settings,   &settings, &explicit]),
+        // behavior, boot, whether the settings give a config, then the answer over: Off, Unreadable,
+        // Connected{Settings}, Connected{Explicit}
+        (DoNotConnect,     FirstStart, yes,       [&off,      &off,        &off,      &off]),
+        (RestoreLastState, FirstStart, yes,       [&off,      &unreadable, &settings, &explicit]),
+        (AlwaysConnect,    FirstStart, yes,       [&settings, &settings,   &settings, &explicit]),
+        (DoNotConnect,     Restart,    yes,       [&off,      &unreadable, &settings, &explicit]),
+        (RestoreLastState, Restart,    yes,       [&off,      &unreadable, &settings, &explicit]),
+        (AlwaysConnect,    Restart,    yes,       [&off,      &unreadable, &settings, &explicit]),
+        (DoNotConnect,     Unknown,    yes,       [&off,      &unreadable, &settings, &explicit]),
+        (RestoreLastState, Unknown,    yes,       [&off,      &unreadable, &settings, &explicit]),
+        (AlwaysConnect,    Unknown,    yes,       [&settings, &settings,   &settings, &explicit]),
+        (DoNotConnect,     FirstStart, no_server, [&off,      &off,        &off,      &off]),
+        (RestoreLastState, FirstStart, no_server, [&off,      &unreadable, &settings, &explicit]),
+        (AlwaysConnect,    FirstStart, no_server, [&off,      &unreadable, &settings, &explicit]),
+        (AlwaysConnect,    FirstStart, no_file,   [&off,      &unreadable, &settings, &explicit]),
+        (AlwaysConnect,    Restart,    no_server, [&off,      &unreadable, &settings, &explicit]),
+        (AlwaysConnect,    Unknown,    no_server, [&off,      &unreadable, &settings, &explicit]),
     ];
-    for (behavior, boot, answers) in table {
+    for (behavior, boot, config, answers) in table {
         for (persisted, answer) in [&off, &unreadable, &settings, &explicit].into_iter().zip(answers) {
             assert_eq!(
-                &resolve_startup_target(persisted.clone(), behavior, boot),
+                &resolve_startup_target(persisted.clone(), behavior, boot, &config),
                 answer,
-                "{behavior:?}, {boot:?}, over {persisted:?}"
+                "{behavior:?}, {boot:?}, {config:?}, over {persisted:?}"
             );
         }
     }
