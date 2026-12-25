@@ -16,6 +16,7 @@
 //! - [`helpers`] — ready-made splice primitives for SOCKS5 proxy, raw
 //!   bypass, and SOCKS5 UDP relay — use them inside a `Router` impl.
 //! - [`net`] — small OS-level socket-binding utilities.
+//! - [`net_change`] — word that the machine's routes or interfaces changed.
 //!
 //! ## Test-isolation contract
 //!
@@ -75,9 +76,10 @@ pub mod helpers;
 #[cfg(target_os = "windows")]
 mod mib_notification;
 pub mod net;
-#[cfg(target_os = "windows")]
 pub mod net_change;
 pub mod routing;
+#[cfg(target_os = "macos")]
+mod routing_socket;
 #[cfg(any(test, feature = "test-utils"))]
 #[doc(hidden)]
 pub mod sim;

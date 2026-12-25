@@ -12,7 +12,11 @@ use crate::{GLOBAL_NET_STATE, TUN};
 
 /// TEST-NET-3: no traffic of the machine goes there.
 const NETWORK: &str = "203.0.113.0/24";
-const LOOPBACK: &str = "Loopback Pseudo-Interface 1";
+const LOOPBACK: &str = if cfg!(target_os = "macos") {
+    "lo0"
+} else {
+    "Loopback Pseudo-Interface 1"
+};
 
 /// The failure bound on the kernel's notification, which might never come.
 const KERNEL_BOUND: Duration = Duration::from_secs(30);

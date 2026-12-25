@@ -7,8 +7,7 @@ use std::sync::Arc;
 use tokio::sync::Notify;
 use windows::Win32::Foundation::WIN32_ERROR;
 use windows::Win32::NetworkManagement::IpHelper::{
-    MibAddInstance, MibDeleteInstance, MibParameterNotification, NotifyIpInterfaceChange, NotifyRouteChange2,
-    MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE,
+    NotifyIpInterfaceChange, NotifyRouteChange2, MIB_IPFORWARD_ROW2, MIB_IPINTERFACE_ROW, MIB_NOTIFICATION_TYPE,
 };
 use windows::Win32::Networking::WinSock::AF_UNSPEC;
 
@@ -54,15 +53,7 @@ impl Source {
     }
 }
 
-/// Whether a notification reports a change.
-fn is_change(kind: MIB_NOTIFICATION_TYPE) -> bool {
-    [MibAddInstance, MibDeleteInstance, MibParameterNotification].contains(&kind)
-}
-
-unsafe extern "system" fn on_change<Row>(context: *const c_void, _row: *const Row, kind: MIB_NOTIFICATION_TYPE) {
-    if !is_change(kind) {
-        return;
-    }
+unsafe extern "system" fn on_change<Row>(context: *const c_void, _row: *const Row, _kind: MIB_NOTIFICATION_TYPE) {
     // An unwind across the FFI boundary is undefined behaviour, and the reader's waker is its executor's code.
     let _ = std::panic::catch_unwind(|| {
         // SAFETY: registered with an `Arc<Notify>` that `Registration` keeps alive for as long as this can run.
