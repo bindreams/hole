@@ -5,11 +5,12 @@ use std::ffi::OsStr;
 use std::io;
 
 use util::account::current_user_sid;
-use util::dir::Dir;
+use util::dir::{Dir, NotClosed, ADMINISTRATORS, SYSTEM, SYSTEM_ACCOUNTS};
 
 use super::{FolderKind, Mismatch, Owner};
 use crate::group;
 use crate::liveness::BridgeLiveness;
+use crate::unsafe_folders::FolderError;
 
 mod access;
 use access::{Access, Entry, Rights};
@@ -17,9 +18,6 @@ use access::{Access, Entry, Rights};
 /// None besides those of every platform: the filters of the kill switch are the system's to list.
 pub(super) const CRASH_RECORDS: &[&str] = &[];
 
-const SYSTEM: &str = "S-1-5-18";
-const ADMINISTRATORS: &str = "S-1-5-32-544";
-const TRUSTED_INSTALLER: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
 /// `CREATOR OWNER`: in a folder's list, whoever makes a file there, which only those the list lets in can do.
 const CREATOR_OWNER: &str = "S-1-3-0";
 /// `OWNER RIGHTS`: whoever owns the folder, and the owner is judged by itself.
@@ -30,27 +28,41 @@ pub(super) fn privileged<R>(f: impl FnOnce() -> R) -> io::Result<R> {
     util::dir::with_file_privileges(f)
 }
 
+/// The answer of [`as_made`].
+struct Verdict {
+    right: bool,
+    /// Why the administrators could not be listed. An account that may be one of them was then not trusted, and the
+    /// folder is not right.
+    administrators_unlisted: Option<io::Error>,
+}
+
 /// Whether the folder is right, for the account `me`: one of Hole's trusted accounts owns it and has full control of it,
 /// and no other account may do more than its kind allows. `administrators` lists the members of that group; it is asked
 /// for only when the list names an account that is none of the well-known ones. If they cannot be listed, such an account
 /// is not trusted.
 ///
 /// An entry that only what is made in the folder inherits counts too: Hole's files would carry it.
-fn as_made(access: &Access, kind: FolderKind, me: &str, administrators: impl Fn() -> io::Result<Vec<String>>) -> bool {
+fn as_made(
+    access: &Access,
+    kind: FolderKind,
+    me: &str,
+    administrators: impl Fn() -> io::Result<Vec<String>>,
+) -> Verdict {
     let members = OnceCell::new();
-    let list_members = || {
-        administrators().unwrap_or_else(|e| {
-            tracing::warn!(
-                error = &e as &dyn std::error::Error,
-                "could not list the administrators; a folder one of them can use counts as open to others"
-            );
-            Vec::new()
-        })
-    };
     let trusted = |sid: &str| {
-        [SYSTEM, ADMINISTRATORS, TRUSTED_INSTALLER, me].contains(&sid)
-            || members.get_or_init(list_members).iter().any(|member| member == sid)
+        sid == me
+            || SYSTEM_ACCOUNTS.iter().any(|account| account.sid == sid)
+            || matches!(members.get_or_init(&administrators), Ok(members) if members.iter().any(|member| member == sid))
     };
+    let right = only_trusted_accounts_control(access, kind, trusted);
+    Verdict {
+        right,
+        administrators_unlisted: members.into_inner().and_then(Result::err),
+    }
+}
+
+/// [`as_made`], given which accounts are trusted.
+fn only_trusted_accounts_control(access: &Access, kind: FolderKind, trusted: impl Fn(&str) -> bool) -> bool {
     if !trusted(&access.owner) {
         return false;
     }
@@ -82,12 +94,13 @@ fn as_made(access: &Access, kind: FolderKind, me: &str, administrators: impl Fn(
 pub(super) fn mismatch(folder: &Dir, kind: FolderKind, _owner: Owner) -> io::Result<Option<Mismatch>> {
     let access = Access::of(folder.file())?;
     let me = current_user_sid()?;
-    if as_made(&access, kind, &me, group::administrators) && folder.lets_this_process_add()? {
+    let verdict = as_made(&access, kind, &me, group::administrators);
+    if verdict.right && folder.lets_this_process_add()? {
         return Ok(None);
     }
     let made = Access {
         owner: me.clone(),
-        entries: [SYSTEM, ADMINISTRATORS, &me]
+        entries: [SYSTEM.sid, ADMINISTRATORS.sid, &me]
             .map(|sid| Entry {
                 sid: sid.to_owned(),
                 rights: Rights::Full,
@@ -99,32 +112,42 @@ pub(super) fn mismatch(folder: &Dir, kind: FolderKind, _owner: Owner) -> io::Res
     Ok(Some(Mismatch {
         is: access.describe(group::account_name),
         should: made.describe(group::account_name),
+        administrators_unlisted: verdict.administrators_unlisted.map(FolderError::from),
     }))
 }
 
-/// Whether no account but the trusted ones has any access to `folder`.
+/// Whether `folder` is right as a state folder: a trusted account owns it and has full control, and no other account has
+/// any access.
 pub(crate) fn lets_no_one_else_in(folder: &Dir) -> io::Result<bool> {
     let me = current_user_sid()?;
-    Ok(as_made(
+    let verdict = as_made(
         &Access::of(folder.file())?,
         FolderKind::State,
         &me,
         group::administrators,
-    ))
+    );
+    if let Some(e) = &verdict.administrators_unlisted {
+        tracing::warn!(
+            error = e as &dyn std::error::Error,
+            "could not list the administrators; a folder one of them can use counts as open to others"
+        );
+    }
+    Ok(verdict.right)
 }
 
-/// Full control for SYSTEM, Administrators and `me`, nothing for anyone else and nothing inherited. `flags` are the
-/// entries' inheritance flags.
-fn private_list(me: &str, flags: &str) -> String {
-    [SYSTEM, ADMINISTRATORS, me]
-        .iter()
+/// The access list of a state folder and of the files Hole keeps in it: full control for SYSTEM, Administrators and
+/// `user`, nothing for anyone else and nothing inherited. `flags` are the entries' inheritance flags.
+pub(crate) fn private_list(user: Option<&str>, flags: &str) -> String {
+    [SYSTEM.sid, ADMINISTRATORS.sid]
+        .into_iter()
+        .chain(user)
         .fold("D:P".to_owned(), |list, sid| format!("{list}(A;{flags};FA;;;{sid})"))
 }
 
 /// Makes the folder `name` in `above`, from the start with the list it keeps.
 pub(super) fn make(above: &Dir, name: &OsStr, _kind: FolderKind, _owner: Owner) -> io::Result<()> {
     above
-        .create_dir(name, &private_list(&current_user_sid()?, "OICI"))
+        .create_dir(name, &private_list(Some(&current_user_sid()?), "OICI"))
         .map(drop)
 }
 
@@ -140,20 +163,22 @@ pub(super) fn while_renamed<R>(lock: Option<BridgeLiveness>, f: impl FnOnce() ->
 }
 
 /// Makes `folder` this account's alone, and not yet right: with every right but to delete it, so not full control.
-pub(super) fn close(folder: &Dir) -> io::Result<()> {
-    let me = current_user_sid()?;
-    folder.set_security(&format!("O:{me}D:P(A;;0x1e01ff;;;{me})"))
+pub(super) fn close(folder: &Dir) -> Result<(), NotClosed> {
+    current_user_sid()
+        .and_then(|me| folder.set_security(&format!("O:{me}D:P(A;;0x1e01ff;;;{me})")))
+        // Owner and list are set in one step.
+        .map_err(|error| NotClosed { changed: false, error })
 }
 
 /// Gives `folder` the list Hole makes one with.
 pub(super) fn open_up(folder: &Dir, _kind: FolderKind, _owner: Owner) -> io::Result<()> {
     let me = current_user_sid()?;
-    folder.set_security(&format!("O:{me}{}", private_list(&me, "OICI")))
+    folder.set_security(&format!("O:{me}{}", private_list(Some(&me), "OICI")))
 }
 
 pub(super) fn take_file(folder: &Dir, name: &OsStr, _owner: Owner, _mode: u32) -> io::Result<()> {
     let me = current_user_sid()?;
-    folder.take_file(name, &format!("O:{me}{}", private_list(&me, "")))
+    folder.take_file(name, &format!("O:{me}{}", private_list(Some(&me), "")))
 }
 
 #[cfg(test)]

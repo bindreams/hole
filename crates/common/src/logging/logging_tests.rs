@@ -9,6 +9,8 @@
 
 #![allow(clippy::disallowed_methods)] // attended test: bare-name host tools
 
+#[cfg(target_os = "macos")]
+use crate::TUN;
 use serde::{Deserialize, Serialize};
 use skuld::temp_dir;
 use std::path::Path;
@@ -944,12 +946,21 @@ fn init_dual_creates_the_log_dir_and_the_file(#[fixture(temp_dir)] dir: &Path) {
 fn init_dual_gives_the_log_dir_it_makes_and_the_file_to_the_owner(#[fixture(temp_dir)] dir: &Path) {
     use std::os::unix::fs::MetadataExt;
 
-    // Another account where the test may give files away, which is as root.
     let own = dir.metadata().unwrap();
-    let owner = match own.uid() {
-        0 => (4242, 4243),
-        uid => (uid, own.gid()),
-    };
+    assert_init_dual_gives_what_it_makes_to(dir, (own.uid(), own.gid()));
+}
+
+/// As root, on the elevated lane: only root can give files to another account.
+#[cfg(target_os = "macos")]
+#[skuld::test(labels = [TUN], serial = TUN)]
+fn init_dual_gives_the_log_dir_it_makes_and_the_file_to_another_account(#[fixture(temp_dir)] dir: &Path) {
+    assert_init_dual_gives_what_it_makes_to(dir, (4242, 4243));
+}
+
+#[cfg(unix)]
+fn assert_init_dual_gives_what_it_makes_to(dir: &Path, owner: (u32, u32)) {
+    use std::os::unix::fs::MetadataExt;
+
     let log_dir = dir.join("logs");
     let exe = std::env::current_exe().expect("current_exe");
 

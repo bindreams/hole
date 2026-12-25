@@ -32,8 +32,7 @@ impl Placement for SecretStatePlacement {
     }
 }
 
-/// SDDL for the state directory and its files: SYSTEM + Administrators (from
-/// [`crate::ipc::SDDL_BASE`]) plus this process's own user, since the unix ids of
+/// [`crate::own_folders::private_list`] for this process's own user, since the unix ids of
 /// `owner` say nothing about a Windows principal. Under the `--service` daemon that is
 /// SYSTEM, so the extra ACE is redundant and harmless; under elevation it is the invoking
 /// user, whose access the unix arm preserves via `fchown` and which a bare
@@ -49,17 +48,15 @@ impl Placement for SecretStatePlacement {
 /// an administrator in both run modes), leaving the password world-readable
 /// is not.
 #[cfg(windows)]
-fn state_sddl() -> String {
-    match util::account::current_user_sid() {
-        Ok(sid) => format!("{}(A;;GA;;;{sid})", crate::ipc::SDDL_BASE),
-        Err(e) => {
-            tracing::warn!(
-                error = &e as &dyn std::error::Error,
-                "could not resolve this process's user SID; state DACL is admin-only"
-            );
-            crate::ipc::SDDL_BASE.to_string()
-        }
+fn state_sddl(flags: &str) -> String {
+    let user = util::account::current_user_sid();
+    if let Err(e) = &user {
+        tracing::warn!(
+            error = e as &dyn std::error::Error,
+            "could not resolve this process's user SID; state DACL is admin-only"
+        );
     }
+    crate::own_folders::private_list(user.ok().as_deref(), flags)
 }
 
 /// `protect = true` is the load-bearing half: it detaches the object from its
@@ -73,7 +70,7 @@ fn protect_dir(dir: &Dir) -> io::Result<()> {
     // files written later by other modules (`bridge-routes.json`,
     // `bridge-lockdown.json`, the lock files) fall back to whatever default
     // the creating token supplies instead of the policy set here.
-    let sddl = state_sddl().replace("(A;;", "(A;OICI;");
+    let sddl = state_sddl("OICI");
     // What is in the folder is changed only where someone else could get in through it: a folder a person named may hold
     // more than Hole's files.
     let private = crate::own_folders::lets_no_one_else_in(dir).unwrap_or_else(|e| {
@@ -84,7 +81,7 @@ fn protect_dir(dir: &Dir) -> io::Result<()> {
         false
     });
     if private {
-        return dir.set_security(&sddl.replacen("D:", "D:P", 1));
+        return dir.set_security(&sddl);
     }
     crate::ipc::set_dacl_from_sddl_on_handle(dir.file(), &sddl, true)
 }
@@ -98,7 +95,7 @@ fn protect_dir(_dir: &Dir) -> io::Result<()> {
 
 #[cfg(windows)]
 fn protect_file(file: &File) -> io::Result<()> {
-    crate::ipc::set_dacl_from_sddl_on_handle(file, &state_sddl(), true)
+    crate::ipc::set_dacl_from_sddl_on_handle(file, &state_sddl(""), true)
 }
 
 #[cfg(not(windows))]

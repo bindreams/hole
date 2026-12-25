@@ -320,6 +320,43 @@ fn every_folder_made_for_an_owner_is_given_to_it() {
     assert_eq!(lstat_owner(&tmp.path().join("a").join("b")), Some(owner));
 }
 
+// Route ---------------------------------------------------------------------------------------------------------------
+
+#[skuld::test]
+fn a_route_counts_the_folders_an_open_would_make() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir(tmp.path().join("there")).unwrap();
+    testing::plant_link(&tmp.path().join("gone").join("deeper"), &tmp.path().join("link"));
+
+    for (path, missing) in [
+        ("there", 0),
+        ("new", 1),
+        ("there/new/below", 2),
+        ("there/new/../other", 1),
+        ("there/new/../../there", 0),
+        ("link", 2),
+        ("link/below", 3),
+    ] {
+        assert_eq!(Route::of(&tmp.path().join(path)).unwrap().missing, missing, "{path}");
+    }
+}
+
+#[skuld::test]
+fn a_route_names_the_folders_it_goes_through() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (real, below) = (tmp.path().join("real"), tmp.path().join("real").join("below"));
+    std::fs::create_dir_all(&below).unwrap();
+    testing::plant_link(&real, &tmp.path().join("link"));
+    let id = |path: &Path| FileId::of(Dir::open(path, false, None).unwrap().file()).unwrap();
+
+    let there = Route::of(&tmp.path().join("link").join("below")).unwrap();
+    let missing = Route::of(&real.join("new").join("newer")).unwrap();
+
+    assert!(there.through.contains(&id(&real)));
+    assert_eq!(there.through.last(), Some(&id(&below)));
+    assert_eq!(missing.through.last(), Some(&id(&real)));
+}
+
 // take_file -----------------------------------------------------------------------------------------------------------
 
 #[cfg(unix)]
@@ -355,6 +392,7 @@ fn what_is_not_a_file_with_one_name_is_not_taken() {
     std::fs::hard_link(&real, tmp.path().join("second")).unwrap();
     plant_file_symlink(&real, &tmp.path().join("link"));
     std::fs::create_dir(tmp.path().join("folder")).unwrap();
+    let _socket = std::os::unix::net::UnixListener::bind(tmp.path().join("s")).unwrap();
     let as_found = || {
         let meta = std::fs::metadata(&real).unwrap();
         (meta.uid(), meta.gid(), meta.mode())
@@ -365,6 +403,7 @@ fn what_is_not_a_file_with_one_name_is_not_taken() {
         ("second", Refusal::SecondName),
         ("link", Refusal::Symlink),
         ("folder", Refusal::NotRegular),
+        ("s", Refusal::NotRegular),
     ] {
         let err = dir.take_file(&name(taken), owner, 0o600).unwrap_err();
         assert_eq!(Refusal::from_error(&err), Some(&refusal), "{taken}: {err:?}");

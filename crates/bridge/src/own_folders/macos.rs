@@ -5,7 +5,7 @@ use std::io;
 use std::os::unix::fs::MetadataExt;
 
 use tun_engine::routing::failclosed::{failclosed_state, lockdown_pf_state};
-use util::dir::{access_list, Dir};
+use util::dir::{access_list, Dir, NotClosed};
 
 use super::{FolderKind, Mismatch, Owner};
 use crate::dir_ops;
@@ -64,6 +64,7 @@ pub(super) fn mismatch(folder: &Dir, kind: FolderKind, owner: Owner) -> io::Resu
     Ok(Some(Mismatch {
         is: format!("{}{list}", ownership(found.uid(), found.gid(), found.mode())),
         should: format!("{}{no_list}", ownership(uid, gid, kind.mode())),
+        administrators_unlisted: None,
     }))
 }
 
@@ -154,21 +155,19 @@ pub(super) fn while_renamed<R>(lock: Option<BridgeLiveness>, f: impl FnOnce() ->
 }
 
 /// Makes `folder` this process's alone, and not yet right.
-pub(super) fn close(folder: &Dir) -> io::Result<()> {
-    give(folder, ids(None), 0o700 | BEING_TAKEN)
+pub(super) fn close(folder: &Dir) -> Result<(), NotClosed> {
+    folder.close_to_others(0o700 | BEING_TAKEN)
 }
 
 /// Makes `folder` the owner's, as Hole makes it.
-pub(super) fn open_up(folder: &Dir, kind: FolderKind, owner: Owner) -> io::Result<()> {
-    give(folder, ids(owner), kind.mode())
-}
-
+///
 /// The owner first: a folder's owner can write a new list. A failed change of owner is an error here, which
 /// [`Dir::secure`] only logs.
-fn give(folder: &Dir, (uid, gid): (u32, u32), mode: u32) -> io::Result<()> {
+pub(super) fn open_up(folder: &Dir, kind: FolderKind, owner: Owner) -> io::Result<()> {
+    let (uid, gid) = ids(owner);
     std::os::unix::fs::fchown(folder.file(), Some(uid), Some(gid))?;
     folder.clear_access_list()?;
-    folder.secure(None, Some(mode))
+    folder.secure(None, Some(kind.mode()))
 }
 
 pub(super) fn take_file(folder: &Dir, name: &OsStr, owner: Owner, mode: u32) -> io::Result<()> {

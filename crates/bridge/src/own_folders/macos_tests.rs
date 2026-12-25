@@ -63,7 +63,7 @@ fn an_access_list_that_lets_others_read_is_wrong_for_the_state_folder_alone() {
     add_to_access_list(tmp.path(), "everyone allow list");
 
     assert_eq!(mismatch(&folder, FolderKind::Logs, None).unwrap(), None);
-    let Mismatch { is, should } = mismatch(&folder, FolderKind::State, None).unwrap().unwrap();
+    let Mismatch { is, should, .. } = mismatch(&folder, FolderKind::State, None).unwrap().unwrap();
     assert!(
         is.ends_with(" rwx------ with an access list that lets others in"),
         "{is}"
@@ -77,7 +77,7 @@ fn a_folder_of_another_owner_is_wrong() {
     let folder = folder_with(tmp.path(), 0o700);
     let (uid, gid) = ids(None);
 
-    let Mismatch { is, should } = mismatch(&folder, FolderKind::State, Some((uid + 1_000_000, gid)))
+    let Mismatch { is, should, .. } = mismatch(&folder, FolderKind::State, Some((uid + 1_000_000, gid)))
         .unwrap()
         .unwrap();
 

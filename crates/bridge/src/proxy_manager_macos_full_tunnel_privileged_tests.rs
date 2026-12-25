@@ -223,7 +223,7 @@ async fn run_macos_full_tunnel_os_state_e2e(dist: &Path, ss: &SsServerHandle) {
     let configured_servers: Vec<String> = config.dns.servers.iter().map(ToString::to_string).collect();
 
     let mut harness = DistHarness::spawn(dist).await.expect("HARNESS: spawn DistHarness");
-    let state_dir = harness.state_dir.clone();
+    let state_dir = harness.files.state_dir.clone();
     let held = || held_state(&state_dir);
 
     // Register for configd's change post BEFORE the mutating call, so the

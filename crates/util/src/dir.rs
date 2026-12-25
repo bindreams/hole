@@ -88,7 +88,7 @@ use windows as platform;
 pub use platform::access_list;
 pub use platform::Caller;
 #[cfg(windows)]
-pub use platform::{is_deleted, nt_status, with_file_privileges};
+pub use platform::{is_deleted, nt_status, with_file_privileges, ADMINISTRATORS, SYSTEM, SYSTEM_ACCOUNTS};
 pub use read_dir::ReadDir;
 
 /// The file at `path` as the system resolves it, every link followed, open to read. Anything but a regular file on a
@@ -136,7 +136,7 @@ impl Refusal {
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Refusal::Symlink => f.write_str("a directory in the path is a symbolic link"),
+            Refusal::Symlink => f.write_str("a name in the path is a symbolic link"),
             Refusal::NotDirectory => f.write_str("a component of the path is not a directory"),
             #[cfg(unix)]
             Refusal::ForeignOwner { uid } => write!(f, "the directory is owned by uid {uid}"),
@@ -271,6 +271,30 @@ impl FileId {
     }
 }
 
+/// How a path leads to its folder, every link resolved as [`Dir::open`] does.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Route {
+    /// The folders that are there and that the path goes through, the one it ends at included.
+    pub through: Vec<FileId>,
+    /// How many folders [`Dir::open`] would make for it.
+    pub missing: usize,
+}
+
+impl Route {
+    pub fn of(path: &Path) -> io::Result<Route> {
+        platform::route_of(path)
+    }
+}
+
+/// Why a directory could not be closed to others, and whether it was changed before that was known.
+#[derive(Debug, thiserror::Error)]
+#[error("the directory could not be closed to other accounts")]
+pub struct NotClosed {
+    pub changed: bool,
+    #[source]
+    pub error: io::Error,
+}
+
 /// An open directory to write in. Every operation takes a single file name inside it; what only reads is a
 /// [`ReadDir`], which has no write methods on any platform.
 pub struct Dir {
@@ -335,7 +359,10 @@ impl Dir {
 
     /// Makes the file `name` one only the accounts `security` names can change, in the words of [`Self::set_security`].
     /// Goes through one file. Nothing is changed and the error is a [`Refusal`] when a link or anything else that is not a
-    /// regular file is there, or the file has a second name; the same condition on this directory as on Unix.
+    /// regular file is there, or the file has a second name.
+    ///
+    /// Only this process's account, SYSTEM and administrators may be able to change this directory: a second name that
+    /// somebody takes away while this looks would pass for a file's only one.
     #[cfg(windows)]
     pub fn take_file(&self, name: &OsStr, security: &str) -> io::Result<()> {
         single_component(name)?;
@@ -348,6 +375,13 @@ impl Dir {
     pub fn create_dir(&self, name: &OsStr, security: &str) -> io::Result<Dir> {
         single_component(name)?;
         platform::create_dir(&self.file, name, security).map(|file| Dir { file })
+    }
+
+    /// Makes the directory one in which only root and this process's account can add, remove or swap a name: this
+    /// account's, with no access list and with `mode`, which must let no one else write.
+    #[cfg(unix)]
+    pub fn close_to_others(&self, mode: u32) -> Result<(), NotClosed> {
+        platform::close(&self.file, mode)
     }
 
     /// Gives the directory itself the access list of `security`, SDDL text (`O:...D:P...`), and its owner if it names
@@ -593,7 +627,7 @@ impl Dir {
     /// [`Self::secure`] goes first.
     #[cfg(unix)]
     pub fn clear_access_list(&self) -> io::Result<()> {
-        platform::access_list::clear(&self.file)
+        platform::access_list::clear(&self.file).map(drop)
     }
 
     /// Writes `bytes` to `name` as a whole or not at all: a same-directory temp file is written,

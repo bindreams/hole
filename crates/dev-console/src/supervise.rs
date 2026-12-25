@@ -339,6 +339,7 @@ async fn startup_and_supervise(
         &bridge_bin.to_string_lossy(),
         &socket_path.to_string_lossy(),
         &state_dir.to_string_lossy(),
+        &run_dir.to_string_lossy(),
         &ready.notify_arg(),
     );
     let mut cmd = Command::new();

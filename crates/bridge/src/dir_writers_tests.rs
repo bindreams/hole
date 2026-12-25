@@ -30,10 +30,13 @@ use tun_engine::routing::state as route_state;
 use util::dir::testing::{plant_link, user_dir};
 use util::dir::{Dir, Refusal};
 
+use crate::own_folders::{files, FolderKind};
 use crate::settings;
 use crate::target::{self, Target};
 use crate::test_support::target_records;
-use util::versioned_file::{CreateOutcome, DefaultPlacement, Obsolete, Role, Schema, StoreError, VersionedState};
+use util::versioned_file::{
+    Change, CreateOutcome, DefaultPlacement, Obsolete, Role, Schema, StoreError, VersionedState,
+};
 
 mod scan;
 
@@ -165,6 +168,9 @@ struct Writer {
     sources: &'static [&'static str],
     /// The names in the writer's directory it acts on, which a user can plant.
     names: &'static [&'static str],
+    /// The bridge folder the files it leaves live in. `None` for a writer of another folder, or of files only a test
+    /// has: a take knows none of those.
+    home: Option<FolderKind>,
     /// What it does at one.
     at_a_planted_name: AtAPlantedName,
     /// Whether this platform runs the row: a writer of another platform is listed for its sources only.
@@ -254,6 +260,17 @@ fn store_a_setting(dir: &Path, owner: Owner) -> Result<(), settings::ChangeError
         .map(drop)
 }
 
+/// As a past release wrote it: no code of this one does.
+fn store_dns_state(dir: &Path, owner: Owner) -> Result<(), StoreError> {
+    let state = crate::dns_state::DnsState {
+        advertised: Vec::new(),
+        adapters: Vec::new(),
+    };
+    crate::dns_state::file(dir)
+        .update(&DefaultPlacement { owner }, |_| (Change::Store(state), ()))
+        .map(drop)
+}
+
 /// Of this host, so `update_marker::read` restores its driver and answers `Present`.
 fn marker_info() -> MarkerInfo {
     MarkerInfo {
@@ -297,6 +314,7 @@ fn macos_writers() -> Vec<Writer> {
     vec![
         Writer {
             name: "the pf cover state, swapped",
+            home: Some(FolderKind::State),
             sources: &["crates/tun-engine/src/routing/failclosed/pf_record.rs"],
             names: &[failclosed_state::STATE_FILE_NAME],
             at_a_planted_name: AtAPlantedName::Replaces,
@@ -313,6 +331,7 @@ fn macos_writers() -> Vec<Writer> {
         },
         Writer {
             name: "the pf cover state, cleared",
+            home: Some(FolderKind::State),
             sources: &[],
             names: &[failclosed_state::STATE_FILE_NAME],
             at_a_planted_name: AtAPlantedName::Replaces,
@@ -329,6 +348,7 @@ fn macos_writers() -> Vec<Writer> {
         },
         Writer {
             name: "the pf lockdown state, swapped",
+            home: Some(FolderKind::State),
             sources: &[],
             names: &[lockdown_pf_state::STATE_FILE_NAME],
             at_a_planted_name: AtAPlantedName::Replaces,
@@ -347,6 +367,7 @@ fn macos_writers() -> Vec<Writer> {
         },
         Writer {
             name: "the pf lockdown state, cleared",
+            home: Some(FolderKind::State),
             sources: &[],
             names: &[lockdown_pf_state::STATE_FILE_NAME],
             at_a_planted_name: AtAPlantedName::Replaces,
@@ -363,6 +384,7 @@ fn macos_writers() -> Vec<Writer> {
         },
         Writer {
             name: "the service's helper and plist, installed",
+            home: None,
             sources: &["crates/bridge/src/dir_ops.rs"],
             names: &["com.hole.bridge", "com.hole.bridge.plist"],
             at_a_planted_name: AtAPlantedName::Replaces,
@@ -382,6 +404,7 @@ fn macos_writers() -> Vec<Writer> {
         },
         Writer {
             name: "the helper an update stages",
+            home: None,
             sources: &["crates/bridge/src/dir_ops.rs"],
             names: &["com.hole.bridge.staged"],
             at_a_planted_name: AtAPlantedName::Replaces,
@@ -410,6 +433,7 @@ fn macos_writers() -> Vec<Writer> {
 fn macos_writers() -> Vec<Writer> {
     vec![Writer {
         name: "the pf states and the service's files (macOS)",
+        home: None,
         sources: &[
             "crates/tun-engine/src/routing/failclosed/pf_record.rs",
             "crates/bridge/src/dir_ops.rs",
@@ -426,6 +450,7 @@ fn macos_writers() -> Vec<Writer> {
 fn windows_writers() -> Vec<Writer> {
     vec![Writer {
         name: "the old binaries beside the bridge, swept",
+        home: None,
         sources: &["crates/bridge/src/platform/windows.rs"],
         names: &["hole.exe.old-0.0.1"],
         at_a_planted_name: AtAPlantedName::RemovesOnlyAFile,
@@ -451,6 +476,7 @@ fn windows_writers() -> Vec<Writer> {
 fn windows_writers() -> Vec<Writer> {
     vec![Writer {
         name: "the old binaries beside the bridge, swept (Windows)",
+        home: None,
         sources: &["crates/bridge/src/platform/windows.rs"],
         names: &[],
         at_a_planted_name: AtAPlantedName::RemovesOnlyAFile,
@@ -495,6 +521,7 @@ fn plugin_folder_writers() -> Vec<Writer> {
     vec![
         Writer {
             name: "the plugin folder, repaired",
+            home: None,
             sources: &["crates/bridge/src/plugin_repair/apply.rs"],
             names: &["ex-ray", "galoshes"],
             at_a_planted_name: AtAPlantedName::Replaces,
@@ -503,6 +530,7 @@ fn plugin_folder_writers() -> Vec<Writer> {
         },
         Writer {
             name: "the plugin folder's layout file, stored",
+            home: None,
             sources: &["crates/bridge/src/plugin_repair/layout_stamp.rs"],
             names: &[layout_stamp::STAMP_FILE_NAME],
             at_a_planted_name: AtAPlantedName::Replaces,
@@ -515,6 +543,7 @@ fn plugin_folder_writers() -> Vec<Writer> {
         },
         Writer {
             name: "the plugin folder, removed",
+            home: None,
             sources: &[],
             // The folder's own name, in its parent.
             names: &["Hole"],
@@ -529,6 +558,7 @@ fn plugin_folder_writers() -> Vec<Writer> {
 fn plugin_folder_writers() -> Vec<Writer> {
     vec![Writer {
         name: "the plugin folder (unix)",
+        home: None,
         sources: &[
             "crates/bridge/src/plugin_repair/apply.rs",
             "crates/bridge/src/plugin_repair/layout_stamp.rs",
@@ -542,7 +572,7 @@ fn plugin_folder_writers() -> Vec<Writer> {
 
 /// Makes `dir` as a bridge's state folder, lets others into it and takes it.
 fn take_folder(dir: &Path, owner: Owner) -> io::Result<()> {
-    use crate::own_folders::{own_folders_tests::let_others_in, prepare, FolderKind};
+    use crate::own_folders::{own_folders_tests::let_others_in, prepare};
     let prepare = || prepare(&[(FolderKind::State, dir)], owner, true).map_err(io::Error::other);
     prepare()?;
     let_others_in(dir);
@@ -553,6 +583,7 @@ fn taken_folder_writers() -> Vec<Writer> {
     vec![
         Writer {
             name: "a taken folder, its settings",
+            home: Some(FolderKind::State),
             sources: &[
                 "crates/bridge/src/own_folders.rs",
                 "crates/bridge/src/own_folders/macos.rs",
@@ -565,6 +596,7 @@ fn taken_folder_writers() -> Vec<Writer> {
         },
         Writer {
             name: "a taken folder, its crash records",
+            home: Some(FolderKind::State),
             sources: &[],
             names: &[route_state::STATE_FILE_NAME],
             at_a_planted_name: AtAPlantedName::Replaces,
@@ -579,6 +611,7 @@ fn writers() -> Vec<Writer> {
     let mut rows = vec![
         Writer {
             name: "the lock",
+            home: None,
             sources: &[
                 "crates/file-lock/src/exclusive/unix.rs",
                 "crates/file-lock/src/exclusive/windows.rs",
@@ -590,6 +623,7 @@ fn writers() -> Vec<Writer> {
         },
         Writer {
             name: "the route record, written",
+            home: Some(FolderKind::State),
             sources: &[
                 "crates/util/src/versioned_file/store.rs",
                 "crates/util/src/versioned_file/update.rs",
@@ -604,6 +638,7 @@ fn writers() -> Vec<Writer> {
         },
         Writer {
             name: "the route record, removed",
+            home: Some(FolderKind::State),
             sources: &[],
             names: &[route_state::STATE_FILE_NAME],
             at_a_planted_name: AtAPlantedName::Replaces,
@@ -615,6 +650,7 @@ fn writers() -> Vec<Writer> {
         },
         Writer {
             name: "the target file",
+            home: Some(FolderKind::State),
             sources: &["crates/bridge/src/target.rs"],
             names: &[target::STATE_FILE_NAME],
             at_a_planted_name: AtAPlantedName::Replaces,
@@ -622,7 +658,23 @@ fn writers() -> Vec<Writer> {
             run: |dir, owner| target_records::save(dir, &Target::Off, owner).map_err(io::Error::other),
         },
         Writer {
+            name: "the startup preference",
+            home: Some(FolderKind::State),
+            sources: &[],
+            names: &[target::STARTUP_PREFERENCE_FILE_NAME],
+            at_a_planted_name: AtAPlantedName::Replaces,
+            runs_here: true,
+            run: |dir, owner| {
+                let preference = target::StartupPreference {
+                    on_startup: hole_common::config::StartupBehavior::AlwaysConnect,
+                    candidate: None,
+                };
+                target_records::save_startup_preference(dir, &preference, owner).map_err(io::Error::other)
+            },
+        },
+        Writer {
             name: "the settings file, changed",
+            home: Some(FolderKind::State),
             sources: &["crates/bridge/src/settings.rs"],
             names: &[settings::STATE_FILE_NAME],
             at_a_planted_name: AtAPlantedName::Replaces,
@@ -631,6 +683,7 @@ fn writers() -> Vec<Writer> {
         },
         Writer {
             name: "the layout stamp",
+            home: None,
             sources: &["crates/common/src/layout.rs"],
             names: &[LAYOUT_STAMP_NAME],
             at_a_planted_name: AtAPlantedName::Replaces,
@@ -639,6 +692,7 @@ fn writers() -> Vec<Writer> {
         },
         Writer {
             name: "a file a layout step creates",
+            home: None,
             sources: &[],
             names: &[LAYOUT_FILE_NAME],
             at_a_planted_name: AtAPlantedName::LeavesWhatIsThere,
@@ -647,6 +701,7 @@ fn writers() -> Vec<Writer> {
         },
         Writer {
             name: "the update marker, claimed",
+            home: Some(FolderKind::Logs),
             sources: &["crates/common/src/update_marker.rs"],
             names: &[MARKER_FILE],
             at_a_planted_name: AtAPlantedName::ClaimedElsewhere,
@@ -658,6 +713,7 @@ fn writers() -> Vec<Writer> {
         },
         Writer {
             name: "the update marker, stamped",
+            home: Some(FolderKind::Logs),
             sources: &[],
             names: &[MARKER_FILE],
             at_a_planted_name: AtAPlantedName::Replaces,
@@ -670,6 +726,7 @@ fn writers() -> Vec<Writer> {
         },
         Writer {
             name: "the update marker, cleared",
+            home: Some(FolderKind::Logs),
             sources: &[],
             names: &[MARKER_FILE],
             at_a_planted_name: AtAPlantedName::Replaces,
@@ -678,6 +735,7 @@ fn writers() -> Vec<Writer> {
         },
         Writer {
             name: "the plugin state, appended",
+            home: Some(FolderKind::State),
             sources: &["crates/bridge/src/plugin_state.rs"],
             names: &[crate::plugin_state::STATE_FILE_NAME],
             at_a_planted_name: AtAPlantedName::Replaces,
@@ -686,6 +744,7 @@ fn writers() -> Vec<Writer> {
         },
         Writer {
             name: "the plugin state, reaped",
+            home: Some(FolderKind::State),
             sources: &[],
             names: &[crate::plugin_state::STATE_FILE_NAME],
             at_a_planted_name: AtAPlantedName::Replaces,
@@ -698,6 +757,7 @@ fn writers() -> Vec<Writer> {
         },
         Writer {
             name: "the plugin state, cleared when obsolete",
+            home: Some(FolderKind::State),
             sources: &[],
             names: &[crate::plugin_state::STATE_FILE_NAME],
             at_a_planted_name: AtAPlantedName::Replaces,
@@ -709,6 +769,7 @@ fn writers() -> Vec<Writer> {
         },
         Writer {
             name: "the dns state, cleared",
+            home: Some(FolderKind::State),
             sources: &[],
             names: &[crate::dns_state::STATE_FILE_NAME],
             at_a_planted_name: AtAPlantedName::Replaces,
@@ -720,6 +781,7 @@ fn writers() -> Vec<Writer> {
         },
         Writer {
             name: "the dns state, superseded",
+            home: Some(FolderKind::State),
             sources: &["crates/bridge/src/dns_state.rs"],
             // The name it moves aside; where it moves it to (a free name, never a taken one) is not a name it acts on.
             names: &[crate::dns_state::STATE_FILE_NAME],
@@ -728,7 +790,22 @@ fn writers() -> Vec<Writer> {
             run: |dir, _| crate::dns_state::supersede(dir),
         },
         Writer {
+            name: "the dns state an older build left, superseded",
+            home: Some(FolderKind::State),
+            sources: &[],
+            // The row above has the name both act on; here the file is there each time.
+            names: &[],
+            at_a_planted_name: AtAPlantedName::Replaces,
+            runs_here: true,
+            run: |dir, owner| {
+                store_dns_state(dir, owner).map_err(io::Error::other)?;
+                crate::dns_state::supersede(dir)?;
+                store_dns_state(dir, owner).map_err(io::Error::other)
+            },
+        },
+        Writer {
             name: "the lockdown state, saved",
+            home: Some(FolderKind::State),
             sources: &["crates/tun-engine/src/routing/failclosed/lockdown_state.rs"],
             names: &[lockdown_state::STATE_FILE_NAME],
             at_a_planted_name: AtAPlantedName::Replaces,
@@ -739,6 +816,7 @@ fn writers() -> Vec<Writer> {
         },
         Writer {
             name: "the lockdown state, promoted",
+            home: Some(FolderKind::State),
             sources: &["crates/tun-engine/src/routing/failclosed/lockdown_state.rs"],
             names: &[lockdown_state::STATE_FILE_NAME],
             at_a_planted_name: AtAPlantedName::Replaces,
@@ -758,6 +836,7 @@ fn writers() -> Vec<Writer> {
         },
         Writer {
             name: "the boot-time witness, recorded",
+            home: Some(FolderKind::State),
             sources: &["crates/tun-engine/src/routing/failclosed/boottime_witness.rs"],
             names: &[boottime_witness::STATE_FILE_NAME],
             at_a_planted_name: AtAPlantedName::Replaces,
@@ -769,6 +848,7 @@ fn writers() -> Vec<Writer> {
         },
         Writer {
             name: "the socket, bound",
+            home: None,
             // `dir.rs`: `make_dir_and_free_name`, which the bind makes its room with.
             sources: &["crates/bridge/src/socket.rs", "crates/util/src/dir.rs"],
             names: &[SOCKET_NAME],
@@ -784,6 +864,7 @@ fn writers() -> Vec<Writer> {
         },
         Writer {
             name: "the crash marker, written",
+            home: Some(FolderKind::Logs),
             sources: &["crates/tombstone/src/crash.rs"],
             names: &[CRASH_MARKER_NAME],
             at_a_planted_name: AtAPlantedName::WritesElsewhere,
@@ -793,6 +874,7 @@ fn writers() -> Vec<Writer> {
         },
         Writer {
             name: "the crash marker, swept",
+            home: Some(FolderKind::Logs),
             sources: &[],
             names: &[CRASH_MARKER_NAME],
             at_a_planted_name: AtAPlantedName::Replaces,
@@ -804,6 +886,7 @@ fn writers() -> Vec<Writer> {
         },
         Writer {
             name: "the log, rotated",
+            home: Some(FolderKind::Logs),
             sources: &[
                 "crates/common/src/logging.rs",
                 "crates/common/src/logging/dir_rotate.rs",
@@ -1027,6 +1110,38 @@ fn every_writer_runs_twice_below_a_link_the_user_owns() {
     }
 }
 
+// What a take makes of what a writer leaves ---------------------------------------------------------------------------
+
+/// The lock file is taken before any other, so it is in no list of the others.
+#[skuld::test]
+fn every_file_a_writer_leaves_in_a_bridge_folder_is_one_a_take_knows() {
+    let mut unknown = Vec::new();
+    for writer in writers_here() {
+        let Some(home) = writer.home else { continue };
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("hole");
+        run_twice(&writer, &dir, "with no link on the path");
+        let left = match std::fs::read_dir(&dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            left => left.unwrap(),
+        };
+        for entry in left {
+            let name = entry.unwrap().file_name();
+            let known = name == crate::liveness::LOCK_FILE_NAME
+                || files::fixed(home).any(|(own, _)| name == own)
+                || files::numbered(home, &name).is_some();
+            if !known {
+                unknown.push(format!("{}: {name:?}", writer.name));
+            }
+        }
+    }
+
+    assert!(
+        unknown.is_empty(),
+        "a take of the folder leaves these behind: add each to `own_folders/files.rs`: {unknown:#?}"
+    );
+}
+
 // What a planted name does to a reader --------------------------------------------------------------------------------
 //
 // The readers of the same names run privileged too, and open them as `O_RDONLY`: a FIFO planted at the name makes a
@@ -1050,17 +1165,7 @@ fn readings() -> Vec<Reading> {
         Reading {
             name: "dns_state::load",
             file: dns_state::STATE_FILE_NAME,
-            write_valid: |dir| {
-                let state = dns_state::DnsState {
-                    advertised: Vec::new(),
-                    adapters: Vec::new(),
-                };
-                dns_state::file(dir)
-                    .update(&util::versioned_file::DefaultPlacement::default(), |_| {
-                        (util::versioned_file::Change::Store(state), ())
-                    })
-                    .unwrap();
-            },
+            write_valid: |dir| store_dns_state(dir, None).unwrap(),
             reads_it: |dir| dns_state::load(dir).is_some(),
         },
         Reading {

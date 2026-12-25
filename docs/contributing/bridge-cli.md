@@ -85,12 +85,16 @@ The following directories have the wrong permissions:
 The command has been aborted for safety reasons. Use `--chown-dirs` to take ownership of the directories automatically.
 ```
 
+On Windows a line below the directory says so if the members of Administrators could not be listed. An account that may be
+one of them then counts as another account.
+
 With `--chown-dirs` the bridge gives each such directory the owner and the permissions in the message, prints what it
 changed, and starts:
 
 - Hole's own files in the directory, recognized by name, are given the same owner, and permissions no
   wider than those of the files Hole makes. In a log directory these are the logs and the lock file
-  `bridge-liveness.lock`, which the bridge makes if it is missing.
+  `bridge-liveness.lock`, which the bridge makes if it is missing. Backups of a file that could not be read
+  (`<name>.unreadable.bak`) are among them.
 - Anything else that has the name `bridge-liveness.lock` (a link, a directory, a file with a second name) is renamed to
   `bridge-liveness.lock.set-aside`, and a new lock file is made.
 - Hole's crash records in it are renamed to `<name>.set-aside` and not used, so what the run that wrote them
@@ -102,8 +106,9 @@ changed, and starts:
 - A directory that a running bridge uses as its state directory is refused, also when it is named as the log directory.
   If its owner and permissions were changed before the bridge was found, they stay changed, and the bridge may have no
   access to its files. The message says what they were and what they are. End that bridge and run the command again.
-- If a directory or a file cannot be taken, the command names it, prints what it had changed by then and exits with 1. The
-  directory still counts as wrong, and the next run with `--chown-dirs` takes it from there.
+- If a directory or a file cannot be taken, the command names it, prints what it had changed by then, a lock file it made
+  included, and exits with 1. The directory still counts as wrong, and the next run with `--chown-dirs` takes it from
+  there.
 
 Do not run two commands with `--chown-dirs` on one directory at the same time: the second can rename the crash records
 of a bridge that the first one started.

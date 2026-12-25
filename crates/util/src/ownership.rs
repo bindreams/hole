@@ -27,13 +27,21 @@ pub fn chown_path(_path: &Path, _uid: u32, _gid: u32) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Whether something is at `path` that belongs to another account than this process's. Always false off macOS.
+/// Whether something is at `path` that belongs to another account than this process's. What cannot be examined is logged
+/// and counts as this account's. Always false off macOS.
 #[cfg(target_os = "macos")]
 pub fn is_someone_elses(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
     // SAFETY: geteuid takes no arguments and cannot fail.
     let me = unsafe { libc::geteuid() };
-    std::fs::symlink_metadata(path).is_ok_and(|found| found.uid() != me)
+    match std::fs::symlink_metadata(path) {
+        Ok(found) => found.uid() != me,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            tracing::warn!(error = &e as &dyn std::error::Error, path = %path.display(), "could not tell whose a path is");
+            false
+        }
+    }
 }
 
 #[cfg(not(target_os = "macos"))]

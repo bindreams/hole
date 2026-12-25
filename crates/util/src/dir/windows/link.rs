@@ -27,22 +27,38 @@ const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
 const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
 const SYMLINK_FLAG_RELATIVE: u32 = 0x1;
 
-/// SYSTEM, Administrators and TrustedInstaller: the principals whose links and folders a user cannot have made.
-const PRIVILEGED: [&[u8]; 3] = [
-    // S-1-5-18
-    &[1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0],
-    // S-1-5-32-544
-    &[1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 32, 2, 0, 0],
-    // S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464
-    &[
+/// An account of the system's, by its SID.
+pub struct SystemAccount {
+    /// As `S-1-...`.
+    pub sid: &'static str,
+    /// As `GetSecurityInfo` hands it out.
+    bytes: &'static [u8],
+}
+
+pub const SYSTEM: SystemAccount = SystemAccount {
+    sid: "S-1-5-18",
+    bytes: &[1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0],
+};
+
+pub const ADMINISTRATORS: SystemAccount = SystemAccount {
+    sid: "S-1-5-32-544",
+    bytes: &[1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 32, 2, 0, 0],
+};
+
+const TRUSTED_INSTALLER: SystemAccount = SystemAccount {
+    sid: "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464",
+    bytes: &[
         1, 6, 0, 0, 0, 0, 0, 5, 80, 0, 0, 0, 0xb5, 0x89, 0xfb, 0x38, 0x19, 0x84, 0xc2, 0xcb, 0x5c, 0x6c, 0x23, 0x6d,
         0x57, 0x00, 0x77, 0x6e, 0xc0, 0x02, 0x64, 0x87,
     ],
-];
+};
+
+/// The principals whose links and folders a user cannot have made.
+pub const SYSTEM_ACCOUNTS: [SystemAccount; 3] = [SYSTEM, ADMINISTRATORS, TRUSTED_INSTALLER];
 
 /// Whether `sid` is one of the system's own, or a user's.
 pub(super) fn classify(sid: &[u8]) -> Owner<Sid> {
-    match PRIVILEGED.contains(&sid) {
+    match SYSTEM_ACCOUNTS.iter().any(|account| account.bytes == sid) {
         true => Owner::Privileged,
         false => Owner::User(sid.to_vec()),
     }

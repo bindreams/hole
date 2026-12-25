@@ -118,10 +118,10 @@ fn allows_others(file: &File, trusted: &[uid_t], rights: u64) -> io::Result<bool
 }
 
 /// Takes the access list off `file`. A file without one is not written to, so an unchangeable file is an error only if
-/// it has a list. A list that cannot be read is taken off too.
-pub(in crate::dir) fn clear(file: &File) -> io::Result<()> {
+/// it has a list. A list that cannot be read is taken off too. Returns whether the file was written to.
+pub(in crate::dir) fn clear(file: &File) -> io::Result<bool> {
     if matches!(list_of(file), Ok(None)) {
-        return Ok(());
+        return Ok(false);
     }
     // SAFETY: takes no arguments.
     let filesec = unsafe { filesec_init() };
@@ -138,7 +138,7 @@ pub(in crate::dir) fn clear(file: &File) -> io::Result<()> {
     });
     // SAFETY: `filesec` came from `filesec_init` and is freed once.
     unsafe { filesec_free(filesec) };
-    cleared
+    cleared.map(|()| true)
 }
 
 /// # Safety

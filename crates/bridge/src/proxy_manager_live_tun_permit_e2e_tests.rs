@@ -386,7 +386,7 @@ async fn run_live_tun_permit_session(dist: &Path, ss: &SsServerHandle) {
     };
 
     let mut harness = DistHarness::spawn(dist).await.expect("HARNESS: spawn DistHarness");
-    let state_dir = harness.state_dir.clone();
+    let state_dir = harness.files.state_dir.clone();
     let held = || tun_engine::test_utils::held_covers(&state_dir);
 
     // Phase A — harness control, cover OFF. A completed three-way handshake
@@ -464,7 +464,7 @@ async fn run_live_tun_permit_session(dist: &Path, ss: &SsServerHandle) {
                 // "no assertion while covered" discipline below, not a substitute for it:
                 // deferring every assert until after release means the guard's unwind path
                 // is normally never exercised at all.
-                let guard = EscapeGuard::over(&RECORD, &harness.state_dir);
+                let guard = EscapeGuard::over(&RECORD, &harness.files.state_dir);
                 // Phase B — cover ON. From here until the explicit `drop(guard)` below,
                 // NO assertion/expect/unwrap that could plausibly fail runs: every
                 // outcome — including a failed arm, a failed Start, or a failed IPC call

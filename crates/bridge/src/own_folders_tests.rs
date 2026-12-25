@@ -12,8 +12,8 @@ mod os;
 #[path = "own_folders_tests/windows_tests.rs"]
 mod os;
 
-pub(crate) use os::let_others_in;
-use os::{access_of, keep_from_changing, pin, KEEP_THE_OWNER_OUT, OWNER};
+pub(crate) use os::{access_of, let_others_in};
+use os::{keep_from_changing, pin, KEEP_THE_OWNER_OUT, OWNER};
 
 /// A change to a folder, and what a failed test calls it.
 type NamedChange = (&'static str, fn(&Path));
@@ -70,7 +70,7 @@ fn assert_a_bridge_starts_in(folder: &Path) {
 }
 
 /// The names in `folder`, sorted.
-fn names(folder: &Path) -> Vec<String> {
+pub(super) fn names(folder: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(folder)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
@@ -101,11 +101,11 @@ fn in_use(reason: Reason) -> PathBuf {
     }
 }
 
-/// The folder at `path`, as a take that judged it holds it.
-fn opened(path: &Path) -> Dir {
-    match find(path).unwrap() {
-        Found::Folder(folder) => folder,
-        _ => panic!("the folder is there"),
+/// The state folder at `path`, which is wrong, as a take that judged it holds it.
+fn judged(path: &Path) -> (Dir, Taken) {
+    match judge(path, FolderKind::State, OWNER) {
+        Judged::Wrong(mismatch, folder) => (folder, Taken::nothing_yet(path, mismatch)),
+        _ => panic!("the folder is there and wrong"),
     }
 }
 
@@ -158,14 +158,19 @@ fn a_taken_folder_is_right_for_the_next_run() {
 #[skuld::test]
 fn holes_settings_in_a_taken_folder_are_taken_and_its_crash_records_set_aside() {
     let run = Run::with_wrong_state();
-    for name in ["bridge-target.json", "bridge-routes.json", "bridge-plugins.json"] {
+    for name in [
+        "bridge-target.json",
+        "bridge-settings.json",
+        "bridge-routes.json",
+        "bridge-plugins.json",
+    ] {
         fs::write(run.state.join(name), name).unwrap();
     }
     fs::write(run.state.join("bridge-routes.json.set-aside"), b"an earlier one").unwrap();
 
     let taken = run.take();
 
-    assert_eq!(taken.files, [LOCK, "bridge-target.json"]);
+    assert_eq!(taken.files, [LOCK, "bridge-target.json", "bridge-settings.json"]);
     assert_eq!(
         taken.set_aside,
         [
@@ -178,6 +183,25 @@ fn holes_settings_in_a_taken_folder_are_taken_and_its_crash_records_set_aside() 
     assert_eq!(read("bridge-routes.json.set-aside.2"), "bridge-routes.json");
     assert_eq!(read("bridge-routes.json.set-aside"), "an earlier one");
     assert!(!run.state.join("bridge-routes.json").exists());
+}
+
+#[skuld::test]
+fn a_backup_of_a_state_file_is_taken_with_the_folder_the_file_lives_in() {
+    let run = Run::with_wrong_state();
+    let_others_in(&run.logs);
+    let of_the_target = "bridge-target.json.unreadable.bak";
+    let of_the_marker = "update-in-progress.json.unreadable.2.bak";
+    let of_neither = "notes.json.unreadable.bak";
+    for folder in [&run.state, &run.logs] {
+        for name in [of_the_target, of_the_marker, of_neither] {
+            fs::write(folder.join(name), b"x").unwrap();
+        }
+    }
+
+    let taken = run.prepare(true).unwrap();
+
+    assert_eq!(taken[0].files, [LOCK, of_the_target, of_the_marker]);
+    assert_eq!(taken[1].files, [LOCK, of_the_marker]);
 }
 
 /// Which names are one name is for the volume to say.
@@ -278,7 +302,7 @@ fn one_folder_that_cannot_be_taken_keeps_the_other_from_being_taken() {
 fn a_take_that_was_cut_off_is_done_again() {
     let run = Run::with_wrong_state();
     fs::write(run.state.join("bridge-routes.json"), b"record").unwrap();
-    platform::close(&opened(&run.state)).unwrap();
+    platform::close(&judged(&run.state).0).unwrap();
 
     assert_eq!(refused(run.prepare(false)).0, vec![run.state.clone()]);
     assert_eq!(run.take().set_aside.len(), 1);
@@ -397,15 +421,14 @@ fn a_folder_its_owner_cannot_add_a_file_to_is_taken() {
 fn a_take_that_waited_for_another_leaves_what_the_bridge_after_it_wrote() {
     let run = Run::with_wrong_state();
     // Judged wrong, and then another run takes the folder, starts in it and leaves a record.
-    let judged = opened(&run.state);
+    let (judged, mut taken) = judged(&run.state);
     run.take();
     fs::write(run.state.join("bridge-routes.json"), b"record").unwrap();
     let before = (access_of(&run.state), names(&run.state));
 
-    let mut taken = None;
-    take(&run.state, FolderKind::State, OWNER, &judged, &mut taken).unwrap();
+    take(FolderKind::State, OWNER, &judged, &mut taken).unwrap();
 
-    assert_eq!(taken, None);
+    assert!(taken.changed_nothing(), "{taken:?}");
     assert_eq!((access_of(&run.state), names(&run.state)), before);
 }
 
@@ -414,15 +437,15 @@ fn a_take_that_waited_for_another_leaves_what_the_bridge_after_it_wrote() {
 #[skuld::test]
 fn a_lock_file_put_in_the_place_of_the_locked_one_before_the_folder_was_closed_is_the_one_that_counts() {
     let run = Run::with_wrong_state();
-    let folder = opened(&run.state);
+    let (folder, _) = judged(&run.state);
     let lock_and_remove = || {
         let lock = BridgeLiveness::try_acquire_in(&folder).unwrap();
         fs::remove_file(run.state.join(LOCK)).unwrap();
         lock
     };
     let take = |lock| {
-        let mut taken = None;
-        let done = take_locked(&run.state, FolderKind::State, OWNER, &folder, lock, &mut taken);
+        let (_, mut taken) = judged(&run.state);
+        let done = take_locked(FolderKind::State, OWNER, &folder, lock, &mut taken);
         (done, taken)
     };
     let was = access_of(&run.state);
@@ -431,38 +454,37 @@ fn a_lock_file_put_in_the_place_of_the_locked_one_before_the_folder_was_closed_i
     let running = BridgeLiveness::try_acquire_in(&folder).unwrap().unwrap();
     let (refused, taken) = take(lock);
     assert_eq!(in_use(refused.unwrap_err()), run.state);
-    assert!(taken.is_some());
+    assert!(taken.folder_changed);
     assert_ne!(access_of(&run.state), was);
     drop(running);
 
     let (done, taken) = take(lock_and_remove());
     done.unwrap();
-    assert_eq!(taken.unwrap().files, [LOCK]);
+    assert_eq!(taken.files, [LOCK]);
     assert_a_bridge_starts_in(&run.state);
 }
 
 #[skuld::test]
 fn a_folder_closed_without_its_lock_stays_closed_when_a_bridge_is_found_and_that_is_said() {
     let run = Run::with_wrong_state();
-    let folder = opened(&run.state);
+    let (folder, mut taken) = judged(&run.state);
     let _running = BridgeLiveness::try_acquire_in(&folder).unwrap().unwrap();
     let was = access_of(&run.state);
 
-    let mut taken = None;
-    let refused = take_locked(&run.state, FolderKind::State, OWNER, &folder, None, &mut taken);
+    let refused = take_locked(FolderKind::State, OWNER, &folder, None, &mut taken);
 
     assert_eq!(in_use(refused.unwrap_err()), run.state);
-    assert!(taken.is_some());
+    assert!(taken.folder_changed && !taken.lock_file_made);
     let now = access_of(&run.state);
     platform::close(&folder).unwrap();
     assert_eq!(access_of(&run.state), now);
     assert_ne!(now, was);
 
-    // The next one changes nothing, and says nothing about a change.
-    let mut taken = None;
-    let refused = take_locked(&run.state, FolderKind::State, OWNER, &folder, None, &mut taken);
-    assert_eq!(in_use(refused.unwrap_err()), run.state);
-    assert_eq!((taken, access_of(&run.state)), (None, now));
+    // The next one finds the bridge before it closes the folder, and has nothing to say about a change.
+    let error = run.prepare(true).unwrap_err();
+    assert_eq!((error.taken, error.begun), (vec![], None));
+    assert_eq!(in_use(error.reason), run.state);
+    assert_eq!(access_of(&run.state), now);
 }
 
 #[skuld::test]
@@ -473,8 +495,8 @@ fn a_take_that_may_not_change_the_folder_says_nothing_about_a_change() {
     let before = access_of(&run.state);
 
     // Not through `prepare`, which enables the privileges that pass over an access list.
-    let mut taken = None;
-    let done = take(&run.state, FolderKind::State, OWNER, &opened(&run.state), &mut taken);
+    let (folder, mut taken) = judged(&run.state);
+    let done = take(FolderKind::State, OWNER, &folder, &mut taken);
 
     match done {
         Err(Reason::NotTaken { path, error }) => {
@@ -485,7 +507,23 @@ fn a_take_that_may_not_change_the_folder_says_nothing_about_a_change() {
         }
         other => panic!("it was taken: {other:?}"),
     }
-    assert_eq!((taken, access_of(&run.state)), (None, before));
+    assert!(taken.changed_nothing(), "{taken:?}");
+    assert_eq!(access_of(&run.state), before);
+}
+
+#[skuld::test]
+fn a_take_that_may_not_change_the_folder_says_that_it_made_a_lock_file() {
+    let run = Run::with_wrong_state();
+    let _kept = keep_from_changing(&run.state);
+    let before = access_of(&run.state);
+
+    let (folder, mut taken) = judged(&run.state);
+    take(FolderKind::State, OWNER, &folder, &mut taken).unwrap_err();
+
+    assert_eq!(access_of(&run.state), before);
+    assert!(!taken.folder_changed);
+    // macOS lets nobody add a file to a folder that cannot be changed.
+    assert_eq!(taken.lock_file_made, run.state.join(LOCK).exists(), "{taken:?}");
 }
 
 #[skuld::test]
@@ -563,10 +601,59 @@ fn what_nothing_reads_at_a_crash_records_name_is_left_when_it_cannot_be_renamed(
     let taken = run.take();
 
     assert_eq!(taken.set_aside, []);
-    assert_eq!(
-        taken.left,
-        [("bridge-routes.json".into(), "the file is not a regular file".into())]
-    );
+    let (name, why) = &taken.left[0];
+    assert_eq!((taken.left.len(), name.as_str()), (1, "bridge-routes.json"));
+    let error = why.strip_prefix("the file is not a regular file, and it could not be renamed: ");
+    assert!(error.is_some_and(|error| !error.is_empty()), "{why}");
+}
+
+/// Whatever is made in the temporary folder, on the way to another folder too, others get into.
+fn an_open_temp_dir() -> TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    let_others_in(tmp.path());
+    tmp
+}
+
+#[skuld::test]
+fn nested_folders_are_made_and_taken_from_the_top_however_they_are_spelled() {
+    for (upper, lower) in [
+        (FolderKind::Logs, FolderKind::State),
+        (FolderKind::State, FolderKind::Logs),
+    ] {
+        // Two folders where the volume tells the spellings apart.
+        for spelled in ["upper", "Upper"] {
+            let tmp = an_open_temp_dir();
+            let above = tmp.path().join("hole");
+            let top = above.join("upper");
+            let below = above.join(spelled).join("lower");
+            let prepare = |chown| prepare(&[(lower, &below), (upper, &top)], OWNER, chown);
+
+            assert_eq!(prepare(false).unwrap(), [], "{lower:?} in {upper:?}, {spelled}");
+            assert_eq!(prepare(false).unwrap(), [], "{lower:?} in {upper:?}, {spelled}");
+
+            let_others_in(&top);
+            let_others_in(&below);
+            let taken: Vec<PathBuf> = prepare(true).unwrap().into_iter().map(|taken| taken.path).collect();
+            if top.join("lower").exists() {
+                assert_eq!(taken, [top.clone(), below.clone()], "{lower:?} in {upper:?}, {spelled}");
+            }
+            assert_eq!(prepare(false).unwrap(), [], "{lower:?} in {upper:?}, {spelled}");
+        }
+    }
+}
+
+#[skuld::test]
+fn a_missing_folder_another_ones_path_leads_through_by_a_link_is_made_first() {
+    let tmp = an_open_temp_dir();
+    let logs = tmp.path().join("hole").join("logs");
+    let elsewhere = tempfile::tempdir().unwrap();
+    plant_link(&logs, &elsewhere.path().join("link"));
+    let state = elsewhere.path().join("link").join("state");
+
+    let taken = prepare(&[(FolderKind::State, &state), (FolderKind::Logs, &logs)], OWNER, false).unwrap();
+
+    assert_eq!(taken, []);
+    assert!(logs.join("state").is_dir());
 }
 
 #[skuld::test]
@@ -603,7 +690,12 @@ fn mismatch(is: &str, should: &str) -> Mismatch {
     Mismatch {
         is: is.to_owned(),
         should: should.to_owned(),
+        administrators_unlisted: None,
     }
+}
+
+fn nothing_yet(is: &str) -> Taken {
+    Taken::nothing_yet(Path::new("/var/db"), mismatch(is, "bob:bob rwx------"))
 }
 
 #[skuld::test]
@@ -650,12 +742,12 @@ fn the_refusal_of_a_folder_the_flag_does_nothing_about_does_not_name_it() {
 #[skuld::test]
 fn the_warning_says_all_that_was_changed_and_what_was_not() {
     let taken = Taken {
-        path: "/var/db".into(),
-        was: "alice:alice rwxr-x---".into(),
         now: Ok("bob:bob rwx------".into()),
+        folder_changed: true,
         files: vec!["bridge-target.json".into(), "bridge-startup.json".into()],
         set_aside: vec![("bridge-routes.json".into(), "bridge-routes.json.set-aside".into())],
         left: vec![("bridge.log".into(), "a second name".into())],
+        ..nothing_yet("alice:alice rwxr-x---")
     };
 
     assert_eq!(
@@ -672,12 +764,9 @@ fn a_take_cut_off_by_a_running_bridge_says_what_the_folder_was_and_is_now() {
     let error = FoldersError {
         taken: vec![],
         begun: Some(Box::new(Taken {
-            path: "/var/db".into(),
-            was: "bob:bob r-xr-xr-x".into(),
             now: Ok("bob:bob rwx-----T".into()),
-            files: vec![],
-            set_aside: vec![],
-            left: vec![],
+            folder_changed: true,
+            ..nothing_yet("bob:bob r-xr-xr-x")
         })),
         reason: Reason::InUse("/var/db".into()),
     };
@@ -695,12 +784,9 @@ fn what_cannot_be_read_after_a_take_was_cut_off_is_said_beside_the_reason() {
     let error = FoldersError {
         taken: vec![],
         begun: Some(Box::new(Taken {
-            path: "/var/db".into(),
-            was: "bob:bob r-xr-xr-x".into(),
             now: Err(io::Error::other("the volume is gone").into()),
-            files: vec![],
-            set_aside: vec![],
-            left: vec![],
+            folder_changed: true,
+            ..nothing_yet("bob:bob r-xr-xr-x")
         })),
         reason: Reason::InUse("/var/db".into()),
     };
@@ -712,4 +798,75 @@ fn what_cannot_be_read_after_a_take_was_cut_off_is_said_beside_the_reason() {
          A bridge is running in /var/db. The command has been aborted. That bridge may have no access to its files now. \
          End it and run the command again."
     );
+}
+
+#[skuld::test]
+fn a_folder_in_which_only_the_lock_file_was_made_is_not_said_to_be_taken() {
+    let error = FoldersError {
+        taken: vec![],
+        begun: Some(Box::new(Taken {
+            lock_file_made: true,
+            ..nothing_yet("alice:alice rwxrwxrwx")
+        })),
+        reason: not_taken(Path::new("/var/db"), io::Error::other("denied")),
+    };
+
+    assert_eq!(
+        error.instructions(),
+        "Left /var/db as it was.\n  \
+         Made bridge-liveness.lock in it\n\
+         Could not take ownership of /var/db: denied. The command has been aborted."
+    );
+}
+
+#[skuld::test]
+fn a_folder_that_is_still_wrong_and_one_that_cannot_be_read_are_told_apart() {
+    let still = Reason::StillWrong(WrongFolder {
+        path: "/var/db".into(),
+        mismatch: mismatch("alice:alice rwxrwxrwx", "bob:bob rwx------"),
+    });
+    let unreadable = Reason::Unreadable {
+        path: "/var/db".into(),
+        error: io::Error::other("the volume is gone").into(),
+    };
+
+    assert_eq!(
+        still.instructions(),
+        "/var/db is still alice:alice rwxrwxrwx instead of bob:bob rwx------. The command has been aborted."
+    );
+    assert_eq!(
+        unreadable.instructions(),
+        "Could not read who owns /var/db and who has access to it: the volume is gone. The command has been aborted."
+    );
+}
+
+#[skuld::test]
+fn administrators_that_could_not_be_listed_are_told_of_with_the_folder() {
+    let mismatch = Mismatch {
+        administrators_unlisted: Some(io::Error::other("no answer").into()),
+        ..mismatch("owned by alice", "owned by bob")
+    };
+    let why =
+        "The members of the Administrators group could not be listed (no answer), so an account that may be one of \
+               them counts as another account.";
+    let wrong = WrongFolder {
+        path: "/var/db".into(),
+        mismatch: mismatch.clone(),
+    };
+    let refused = Reason::Refused {
+        wrong: vec![wrong.clone()],
+        unusable: vec![],
+    };
+    let taken = Taken {
+        folder_changed: true,
+        ..Taken::nothing_yet(Path::new("/var/db"), mismatch)
+    };
+
+    for told in [
+        refused.instructions(),
+        taken.summary(),
+        Reason::StillWrong(wrong).instructions(),
+    ] {
+        assert!(told.contains(why), "{told}");
+    }
 }

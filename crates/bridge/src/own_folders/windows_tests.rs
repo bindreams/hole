@@ -1,5 +1,9 @@
 use super::*;
 
+const SYSTEM: &str = util::dir::SYSTEM.sid;
+const ADMINISTRATORS: &str = util::dir::ADMINISTRATORS.sid;
+const TRUSTED_INSTALLER: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+
 const ME: &str = "S-1-5-21-1-2-3-1001";
 /// A member of Administrators.
 const ADMIN: &str = "S-1-5-21-1-2-3-1002";
@@ -31,7 +35,7 @@ fn verdicts(owner: &str, more: &[Entry]) -> (bool, bool) {
         entries,
         denied: vec![],
     };
-    let of = |kind| as_made(&access, kind, ME, || Ok(vec![ADMIN.to_owned()]));
+    let of = |kind| as_made(&access, kind, ME, || Ok(vec![ADMIN.to_owned()])).right;
     (of(FolderKind::State), of(FolderKind::Logs))
 }
 
@@ -69,12 +73,15 @@ fn a_folder_no_trusted_account_controls_in_full_is_not_right() {
             entries,
             denied: vec![],
         };
-        assert!(!as_made(&access, FolderKind::Logs, ME, || Ok(vec![])), "{access:?}");
+        assert!(
+            !as_made(&access, FolderKind::Logs, ME, || Ok(vec![])).right,
+            "{access:?}"
+        );
     }
 }
 
 #[skuld::test]
-fn the_administrators_are_looked_up_only_for_an_unknown_account_and_a_failure_trusts_none() {
+fn the_administrators_are_looked_up_only_for_an_unknown_account_and_a_failure_trusts_none_and_is_returned() {
     let judge = |sid| {
         let access = Access {
             owner: SYSTEM.to_owned(),
@@ -83,8 +90,11 @@ fn the_administrators_are_looked_up_only_for_an_unknown_account_and_a_failure_tr
         };
         as_made(&access, FolderKind::State, ME, || Err(io::Error::other("unreadable")))
     };
-    assert!(judge(ADMINISTRATORS));
-    assert!(!judge(ALICE));
+    let known = judge(ADMINISTRATORS);
+    assert!(known.right && known.administrators_unlisted.is_none());
+    let unknown = judge(ALICE);
+    assert!(!unknown.right);
+    assert_eq!(unknown.administrators_unlisted.unwrap().to_string(), "unreadable");
 }
 
 #[skuld::test]

@@ -5,13 +5,14 @@ use std::ffi::{OsStr, OsString};
 use hole_common::logging::{dir_rotate, ProcessKind};
 use tun_engine::routing::failclosed::{boottime_witness, lockdown_state};
 use tun_engine::routing::state as route_state;
+use util::versioned_file;
 
 use super::{platform, FolderKind};
-use crate::{dns_state, plugin_state, target};
+use crate::{dns_state, plugin_state, settings, target};
 
 /// What a file of Hole's holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum OwnFile {
+pub(crate) enum OwnFile {
     /// What a run did to the computer, for the next one to undo or to report.
     CrashRecord,
     /// What the person chose, and what Hole keeps for its reports. May hold passwords.
@@ -36,7 +37,6 @@ impl FolderKind {
 const FIXED: &[(&str, OwnFile, FolderKind)] = &[
     (route_state::STATE_FILE_NAME, OwnFile::CrashRecord, FolderKind::State),
     (dns_state::STATE_FILE_NAME, OwnFile::CrashRecord, FolderKind::State),
-    (dns_state::SUPERSEDED_FILE_NAME, OwnFile::CrashRecord, FolderKind::State),
     (plugin_state::STATE_FILE_NAME, OwnFile::CrashRecord, FolderKind::State),
     (
         hole_common::update_marker::MARKER_FILE,
@@ -44,6 +44,7 @@ const FIXED: &[(&str, OwnFile, FolderKind)] = &[
         FolderKind::Logs,
     ),
     (target::STATE_FILE_NAME, OwnFile::Setting, FolderKind::State),
+    (settings::STATE_FILE_NAME, OwnFile::Setting, FolderKind::State),
     (
         target::STARTUP_PREFERENCE_FILE_NAME,
         OwnFile::Setting,
@@ -54,8 +55,8 @@ const FIXED: &[(&str, OwnFile, FolderKind)] = &[
 ];
 
 /// The files with one name that a take of a folder of the kind `folder` takes. They are looked up by that name, as the
-/// bridge does it: which other spellings a volume opens them by is its own.
-pub(super) fn fixed(folder: FolderKind) -> impl Iterator<Item = (&'static str, OwnFile)> {
+/// bridge does, so the volume decides which other spellings match.
+pub(crate) fn fixed(folder: FolderKind) -> impl Iterator<Item = (&'static str, OwnFile)> {
     let of_the_platform = platform::CRASH_RECORDS
         .iter()
         .map(|name| (*name, OwnFile::CrashRecord, FolderKind::State));
@@ -67,11 +68,18 @@ pub(super) fn fixed(folder: FolderKind) -> impl Iterator<Item = (&'static str, O
         .map(|(name, file, _)| (name, file))
 }
 
-/// The file of Hole's that has this name out of many of its kind (a crash marker or a log), or `None`. A folder of either
-/// kind can have it. In any letter case, as what reads them finds them in a listing.
-pub(super) fn numbered(name: &OsStr) -> Option<OwnFile> {
+/// The file of Hole's that has this name out of many of its kind, or `None`, in a folder of the kind `folder`: a crash
+/// marker or a log, in either kind of folder and in any letter case, as what reads them finds them in a listing; a DNS
+/// record that was superseded; or a backup of a file with one name, which may hold what that file held.
+pub(crate) fn numbered(folder: FolderKind, name: &OsStr) -> Option<OwnFile> {
     if tombstone::is_marker_name(name) {
         return Some(OwnFile::CrashRecord);
+    }
+    if folder.takes(FolderKind::State) && dns_state::is_superseded_name(name) {
+        return Some(OwnFile::CrashRecord);
+    }
+    if versioned_file::live_name_of(name).is_some_and(|live| fixed(folder).any(|(own, _)| own == live)) {
+        return Some(OwnFile::Setting);
     }
     let is_a_log = ProcessKind::ALL
         .iter()
@@ -83,8 +91,8 @@ pub(super) fn numbered(name: &OsStr) -> Option<OwnFile> {
 /// The longest name every volume takes: 255 bytes on Linux, and no fewer characters elsewhere.
 const LONGEST_NAME: usize = 255;
 
-/// The `n`th name that something not to be used is moved to: its own, cut short if need be, and what says so.
-/// No name here is one Hole reads.
+/// The `n`th name an unused file is moved to: its own name, cut short if need be, plus a `.set-aside` suffix. Hole reads
+/// no such name.
 pub(super) fn aside_name(name: &OsStr, n: u64) -> OsString {
     let suffix = match n {
         1 => ".set-aside".to_owned(),

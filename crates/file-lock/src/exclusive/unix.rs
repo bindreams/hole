@@ -93,11 +93,12 @@ struct Opened {
     created: bool,
 }
 
-/// A locked file, the folder it was opened through, and whether [`changes`] let its mode be set (its owner is set
-/// after, by [`open_locked`]).
+/// A locked file, the folder it was opened through, whether this call made it, and whether [`changes`] let its mode be
+/// set (its owner is set after, by [`open_locked`]).
 pub(super) struct Locked {
     pub file: File,
     dir: Dir,
+    created: bool,
     changeable: bool,
 }
 
@@ -163,16 +164,26 @@ pub(super) fn lock_in(
     owner: Option<(u32, u32)>,
     euid: Caller,
 ) -> io::Result<Option<Exclusive>> {
-    let Some(Locked { file, dir, changeable }) = lock_in_with(dir, name, path, block, owner, euid, || {})? else {
+    let Some(locked) = lock_in_with(dir, name, path, block, owner, euid, || {})? else {
         return Ok(None);
     };
+    let Locked {
+        file,
+        dir,
+        created,
+        changeable,
+    } = locked;
     if changeable {
         chown_fd(&file, owner)?;
     }
-    Ok(Some(Exclusive { file, dir }))
+    Ok(Some(Exclusive {
+        file,
+        dir,
+        made_its_file: created,
+    }))
 }
 
-/// [`open_locked`] as [`lock_in_with`] does it.
+/// [`lock_in_with`] for a lock path.
 #[cfg(test)]
 pub(super) fn open_locked_with(
     path: &Path,
@@ -236,7 +247,12 @@ fn lock_in_with(
         if changeable {
             file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
-        return Ok(Some(Locked { file, dir, changeable }));
+        return Ok(Some(Locked {
+            file,
+            dir,
+            created,
+            changeable,
+        }));
     }
 }
 

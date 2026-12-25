@@ -63,16 +63,16 @@ pub(super) fn caller() -> Caller {
 }
 
 /// Opens the lock name without following a reparse point and shares everything but
-/// `DELETE`, so nobody can remove or rename the name while the handle is open.
+/// `DELETE`, so nobody can remove or rename the name while the handle is open. Returns whether it made the file too.
 /// `Ok(None)` when the name vanished between the two opens.
-fn open_name(dir: &Dir, name: &OsStr, path: &Path) -> io::Result<Option<File>> {
+fn open_name(dir: &Dir, name: &OsStr, path: &Path) -> io::Result<Option<(File, bool)>> {
     match dir.open_file(name, OpenFile::CreateNew { mode: 0o600 }) {
-        Ok(file) => return Ok(Some(file)),
+        Ok(file) => return Ok(Some((file, true))),
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
         Err(err) => return Err(Refused::from_failed_open(dir, name, path, err)),
     }
     match dir.open_file(name, OpenFile::Existing) {
-        Ok(file) => Ok(Some(file)),
+        Ok(file) => Ok(Some((file, false))),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(Refused::from_failed_open(dir, name, path, err)),
     }
@@ -100,9 +100,9 @@ pub(super) fn lock_in(
     _owner: Option<(u32, u32)>,
     _caller: Caller,
 ) -> io::Result<Option<Exclusive>> {
-    let file = loop {
-        if let Some(file) = open_name(&dir, name, path)? {
-            break file;
+    let (file, made_its_file) = loop {
+        if let Some(opened) = open_name(&dir, name, path)? {
+            break opened;
         }
     };
 
@@ -125,7 +125,11 @@ pub(super) fn lock_in(
     // covers the whole file.
     let result = unsafe { LockFileEx(handle, flags, None, u32::MAX, u32::MAX, &mut overlapped) };
     match result {
-        Ok(()) => Ok(Some(Exclusive { file, dir })),
+        Ok(()) => Ok(Some(Exclusive {
+            file,
+            dir,
+            made_its_file,
+        })),
         Err(e) => {
             if !block && e.code() == ERROR_LOCK_VIOLATION.to_hresult() {
                 return Ok(None);

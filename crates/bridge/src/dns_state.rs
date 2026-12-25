@@ -11,6 +11,7 @@
 //! `docs/contributing/architecture/crash-recovery.md` (section DNS), which also
 //! describes the sweep.
 
+use std::ffi::OsStr;
 use std::net::IpAddr;
 use std::path::Path;
 
@@ -156,6 +157,15 @@ fn superseded_file_name(n: u64) -> String {
         1 => SUPERSEDED_FILE_NAME.to_owned(),
         n => format!("bridge-dns.superseded.{n}.json"),
     }
+}
+
+/// Whether [`supersede`] gives a file this name.
+pub(crate) fn is_superseded_name(name: &OsStr) -> bool {
+    let number = name
+        .to_str()
+        .and_then(|name| name.strip_prefix("bridge-dns.superseded.")?.strip_suffix(".json"))
+        .and_then(|number| number.parse().ok());
+    name == SUPERSEDED_FILE_NAME || number.is_some_and(|n: u64| n > 1 && name == superseded_file_name(n).as_str())
 }
 
 /// Rename the state file to [`SUPERSEDED_FILE_NAME`]: the upgrade sweep's "evaluated once, not fully confirmed"

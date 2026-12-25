@@ -118,18 +118,88 @@ pub(crate) fn command_under_ulimit(limit: &str, program: &Path) -> Command {
     command
 }
 
+/// Where one bridge keeps its files. The bridge makes the two folders unless the test did.
+pub(crate) struct BridgeFiles {
+    /// Ephemeral per-test socket path. The file goes when this is dropped, also after a failed start.
+    pub socket_path: TempPath,
+    pub state_dir: PathBuf,
+    pub log_dir: PathBuf,
+    /// Holds both.
+    _folders: TempDir,
+}
+
+impl BridgeFiles {
+    pub(crate) fn new() -> Result<Self, HarnessError> {
+        let folders = new_tempdir()?;
+        Ok(Self {
+            socket_path: TempPath::try_from_path(DistHarness::mint_socket_path())?,
+            state_dir: folders.path().join("state"),
+            log_dir: folders.path().join("logs"),
+            _folders: folders,
+        })
+    }
+
+    /// Makes `command`, which runs `hole`, run a bridge with these files.
+    fn run_bridge(&self, command: &mut Command) -> Result<(), HarnessError> {
+        command
+            .arg("bridge")
+            .arg("run")
+            .arg("--socket-path")
+            .arg(self.socket_path.as_os_str())
+            .arg("--state-dir")
+            .arg(&self.state_dir)
+            .arg("--log-dir")
+            .arg(&self.log_dir)
+            // Force debug logs in the bridge subprocess so e2e diagnostics
+            // (proxy startup transitions, in-bridge SOCKS5 self-test) are
+            // visible in the test's captured stderr. Deliberately do NOT
+            // also set RUST_LOG: `from_env_lossy()` would pick it up at
+            // equal specificity to our `add_directive` and the winner is
+            // tracing-subscriber version-dependent.
+            //
+            // `shadowsocks_service=debug` puts ss-local's per-connection lines
+            // (CONNECT target, tunnel established, relay errors) in `bridge.log`,
+            // which the panic hook dumps. Not `trace`: it renders the config,
+            // password included.
+            //
+            // `tun_engine::engine::driver=debug` puts a flow's endpoint error (a bypass dial that failed, with its
+            // `io::Error`) in `bridge.log`.
+            //
+            // `hole_bridge::diagnostics::etw=info`: at debug, ETW's unknown-event lines (measured on a Windows CI
+            // runner at about 1.3 MB/s) rotate the 10 MB `bridge.log` every few seconds, and only one rotated file is
+            // kept, so a line logged a minute before a test reads the log is gone.
+            .env(
+                "HOLE_BRIDGE_LOG",
+                "hole_bridge=debug,hole_bridge::diagnostics::etw=info,shadowsocks_service=debug,\
+                 tun_engine::engine::driver=debug",
+            )
+            .env("HOLE_BRIDGE_SELF_TEST", "1");
+        command.stdin(Stdio::null())?;
+        Ok(())
+    }
+}
+
+/// The staged `hole`.
+pub(crate) fn hole_in(dist_bin_dir: &Path) -> Result<PathBuf, HarnessError> {
+    let hole_exe = dist_bin_dir.join(format!("hole{}", std::env::consts::EXE_SUFFIX));
+    if !hole_exe.is_file() {
+        return Err(HarnessError(format!("hole binary missing from dist dir: {hole_exe:?}")));
+    }
+    // A truncated binary spawns as an empty script on macOS and exits 0, which surfaces as
+    // "bridge exited before binding socket" with no hint of the cause.
+    if std::fs::metadata(&hole_exe)?.len() == 0 {
+        return Err(HarnessError(format!(
+            "hole binary in dist dir is empty (truncated by a concurrent stager or build?): {hole_exe:?}"
+        )));
+    }
+    Ok(hole_exe)
+}
+
 /// A running `hole bridge run` subprocess + a connected IPC client.
 ///
 /// See the module-level doc for lifetime and shutdown semantics.
 pub(crate) struct DistHarness {
-    /// Ephemeral per-test socket path. The file goes when this is dropped, also after a failed start.
-    pub socket_path: TempPath,
-    /// Per-test state directory, made by the bridge, for tests to read `bridge-routes.json`.
-    pub state_dir: PathBuf,
-    /// Log directory override for the subprocess, made by the bridge.
-    log_dir: PathBuf,
-    /// Holds both.
-    _folders: TempDir,
+    pub files: BridgeFiles,
     hole_exe: PathBuf,
     /// `None` inside `Drop`, and after a failed [`Self::restart`].
     child: Option<Child>,
@@ -167,34 +237,25 @@ impl DistHarness {
         dist_bin_dir: &Path,
         command: impl FnOnce(&Path) -> Command,
     ) -> Result<Self, HarnessError> {
+        Self::spawn_over(dist_bin_dir, BridgeFiles::new()?, command, |_| Ok(())).await
+    }
+
+    /// [`Self::spawn_with`], over `files`, with the bridge's command finished by `finish`.
+    pub(crate) async fn spawn_over(
+        dist_bin_dir: &Path,
+        files: BridgeFiles,
+        command: impl FnOnce(&Path) -> Command,
+        finish: impl FnOnce(&mut Command) -> Result<(), HarnessError>,
+    ) -> Result<Self, HarnessError> {
         // Note: the workspace panic-dump dispatcher is installed pre-main
         // by `hole_test_observability::install` (via the `register!`
         // macro's `ctor::declarative::ctor!` block), so it is already
         // active before any fallible work here.
 
-        let hole_exe = dist_bin_dir.join(format!("hole{}", std::env::consts::EXE_SUFFIX));
-        if !hole_exe.is_file() {
-            return Err(HarnessError(format!("hole binary missing from dist dir: {hole_exe:?}")));
-        }
-        // A truncated binary spawns as an empty script on macOS and exits 0, which surfaces as
-        // "bridge exited before binding socket" with no hint of the cause.
-        if std::fs::metadata(&hole_exe)?.len() == 0 {
-            return Err(HarnessError(format!(
-                "hole binary in dist dir is empty (truncated by a concurrent stager or build?): {hole_exe:?}"
-            )));
-        }
-
-        // The bridge makes both: it refuses a folder whose owner or permissions are not the ones it makes.
-        let folders = new_tempdir()?;
-        let state_dir = folders.path().join("state");
-        let log_dir = folders.path().join("logs");
-        let socket_path = TempPath::try_from_path(Self::mint_socket_path())?;
-        let bridge = Self::start_bridge(&hole_exe, command, &socket_path, &state_dir, &log_dir).await?;
+        let hole_exe = hole_in(dist_bin_dir)?;
+        let bridge = Self::start_bridge(&hole_exe, command, finish, &files).await?;
         Ok(Self {
-            socket_path,
-            state_dir,
-            log_dir,
-            _folders: folders,
+            files,
             hole_exe,
             child: Some(bridge.child),
             client: bridge.client,
@@ -209,66 +270,28 @@ impl DistHarness {
         old.kill()?;
         old.wait()?;
         drop(old);
-        let bridge = Self::start_bridge(
-            &self.hole_exe,
-            command_for,
-            &self.socket_path,
-            &self.state_dir,
-            &self.log_dir,
-        )
-        .await?;
+        let bridge = Self::start_bridge(&self.hole_exe, command_for, |_| Ok(()), &self.files).await?;
         self.child = Some(bridge.child);
         self.client = bridge.client;
         self._panic_dump_guard = Some(bridge.panic_dump_guard);
         Ok(())
     }
 
-    async fn start_bridge(
+    /// Starts the bridge process and waits for nothing.
+    pub(crate) async fn spawn_child(
         hole_exe: &Path,
         command: impl FnOnce(&Path) -> Command,
-        socket_path: &Path,
-        state_dir: &Path,
-        log_dir: &Path,
-    ) -> Result<StartedBridge, HarnessError> {
+        finish: impl FnOnce(&mut Command) -> Result<(), HarnessError>,
+        files: &BridgeFiles,
+    ) -> Result<Child, HarnessError> {
         let mut cmd = command(hole_exe);
-        cmd.arg("bridge")
-            .arg("run")
-            .arg("--socket-path")
-            .arg(socket_path.as_os_str())
-            .arg("--state-dir")
-            .arg(state_dir)
-            .arg("--log-dir")
-            .arg(log_dir)
-            // Force debug logs in the bridge subprocess so e2e diagnostics
-            // (proxy startup transitions, in-bridge SOCKS5 self-test) are
-            // visible in the test's captured stderr. Deliberately do NOT
-            // also set RUST_LOG: `from_env_lossy()` would pick it up at
-            // equal specificity to our `add_directive` and the winner is
-            // tracing-subscriber version-dependent.
-            //
-            // `shadowsocks_service=debug` puts ss-local's per-connection lines
-            // (CONNECT target, tunnel established, relay errors) in `bridge.log`,
-            // which the panic hook dumps. Not `trace`: it renders the config,
-            // password included.
-            //
-            // `tun_engine::engine::driver=debug` puts a flow's endpoint error (a bypass dial that failed, with its
-            // `io::Error`) in `bridge.log`.
-            //
-            // `hole_bridge::diagnostics::etw=info`: at debug, ETW's unknown-event lines (measured on a Windows CI
-            // runner at about 1.3 MB/s) rotate the 10 MB `bridge.log` every few seconds, and only one rotated file is
-            // kept, so a line logged a minute before a test reads the log is gone.
-            .env(
-                "HOLE_BRIDGE_LOG",
-                "hole_bridge=debug,hole_bridge::diagnostics::etw=info,shadowsocks_service=debug,\
-                 tun_engine::engine::driver=debug",
-            )
-            .env("HOLE_BRIDGE_SELF_TEST", "1")
-            .kill_on_drop(true);
-        cmd.stdin(Stdio::null())?;
+        files.run_bridge(&mut cmd)?;
+        cmd.kill_on_drop(true);
         // Inherit stdout/stderr so any startup panics or tracing
         // output reach the test harness's own captured output.
         cmd.stdout(Stdio::inherit())?;
         cmd.stderr(Stdio::inherit())?;
+        finish(&mut cmd)?;
         // A job: once the spawn returns, the bridge and its plugins end with this process. `Opaque`: the bridge's own
         // contained spawns still make their own groups, as the installed bridge's do.
         // Ctrl+C does not reach the bridge: a tunnel test ended by it leaves its route to the test server behind.
@@ -298,6 +321,17 @@ impl DistHarness {
         // cosca falls back to a weaker containment without failing the spawn, and a killed test would leave the bridge.
         #[cfg(windows)]
         assert_eq!(child.containment(), cosca::Containment::JobObject);
+        Ok(child)
+    }
+
+    async fn start_bridge(
+        hole_exe: &Path,
+        command: impl FnOnce(&Path) -> Command,
+        finish: impl FnOnce(&mut Command) -> Result<(), HarnessError>,
+        files: &BridgeFiles,
+    ) -> Result<StartedBridge, HarnessError> {
+        let (socket_path, log_dir): (&Path, &Path) = (&files.socket_path, &files.log_dir);
+        let child = Self::spawn_child(hole_exe, command, finish, files).await?;
 
         let child_pid = child.pid();
         eprintln!(
@@ -336,7 +370,7 @@ impl DistHarness {
 
     /// The bridge's `bridge.log`.
     pub(crate) fn log_file(&self) -> PathBuf {
-        self.log_dir.join("bridge.log")
+        self.files.log_dir.join("bridge.log")
     }
 
     /// Whether the bridge process has exited.
@@ -441,7 +475,7 @@ impl Drop for DistHarness {
 
         // Reap any plugin processes the bridge spawned, through the same
         // identity-checked reap the bridge itself uses.
-        crate::plugin_recovery::reap_recorded_plugins(&self.state_dir);
+        crate::plugin_recovery::reap_recorded_plugins(&self.files.state_dir);
     }
 }
 
@@ -558,7 +592,7 @@ impl hole_test_observability::panic_dump::PanicDumpSource for BridgeChildLogSour
 
 /// Connects to the bridge's socket as soon as it is bound, or fails once the child has exited. No deadline: a loaded
 /// machine starts the bridge late. Each new error is printed, so a run that waits here says why.
-async fn wait_for_socket_or_exit(path: &Path, child: &Child) -> Result<LocalStream, String> {
+pub(crate) async fn wait_for_socket_or_exit(path: &Path, child: &Child) -> Result<LocalStream, String> {
     let mut printed = String::new();
     loop {
         // Asked before the connect: the error of a bridge that is gone is its last one.

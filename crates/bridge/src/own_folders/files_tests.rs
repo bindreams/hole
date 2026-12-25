@@ -1,27 +1,37 @@
 use super::*;
 
+/// That a state folder's list is complete is for `dir_writers_tests` to say.
 #[skuld::test]
-fn a_state_folder_has_every_file_with_one_name_and_a_log_folder_one() {
-    let mut expected = vec![
-        ("bridge-routes.json", OwnFile::CrashRecord),
-        ("bridge-dns.json", OwnFile::CrashRecord),
-        ("bridge-dns.superseded.json", OwnFile::CrashRecord),
-        ("bridge-plugins.json", OwnFile::CrashRecord),
-        ("update-in-progress.json", OwnFile::CrashRecord),
-        ("bridge-target.json", OwnFile::Setting),
-        ("bridge-startup.json", OwnFile::Setting),
-        ("bridge-lockdown.json", OwnFile::Setting),
-        ("bridge-boottime.json", OwnFile::Setting),
+fn a_log_folder_has_one_file_with_one_name_and_a_state_folder_has_it_too() {
+    let of_the_logs: Vec<_> = fixed(FolderKind::Logs).collect();
+
+    assert_eq!(of_the_logs, [("update-in-progress.json", OwnFile::CrashRecord)]);
+    assert!(fixed(FolderKind::State).any(|own| own == of_the_logs[0]));
+}
+
+#[skuld::test]
+fn what_lives_in_a_state_folder_is_known_only_there() {
+    // (name, in a state folder, in a log folder)
+    let table = [
+        ("bridge-dns.superseded.json", Some(OwnFile::CrashRecord), None),
+        ("bridge-dns.superseded.2.json", Some(OwnFile::CrashRecord), None),
+        ("bridge-dns.superseded.1.json", None, None),
+        ("bridge-dns.superseded.old.json", None, None),
+        ("bridge-settings.json.unreadable.bak", Some(OwnFile::Setting), None),
+        ("bridge-settings.json.unreadable.7.bak", Some(OwnFile::Setting), None),
+        ("bridge-routes.json.unreadable.bak", Some(OwnFile::Setting), None),
+        (
+            "update-in-progress.json.unreadable.bak",
+            Some(OwnFile::Setting),
+            Some(OwnFile::Setting),
+        ),
+        ("bridge-settings.json.bak", None, None),
+        ("config.json.unreadable.bak", None, None),
     ];
-    if cfg!(target_os = "macos") {
-        expected.push(("bridge-failclosed.json", OwnFile::CrashRecord));
-        expected.push(("bridge-lockdown-pf.json", OwnFile::CrashRecord));
+    for (name, in_state, in_logs) in table {
+        let known = [FolderKind::State, FolderKind::Logs].map(|kind| numbered(kind, OsStr::new(name)));
+        assert_eq!(known, [in_state, in_logs], "{name:?}");
     }
-    assert_eq!(fixed(FolderKind::State).collect::<Vec<_>>(), expected);
-    assert_eq!(
-        fixed(FolderKind::Logs).collect::<Vec<_>>(),
-        [("update-in-progress.json", OwnFile::CrashRecord)]
-    );
 }
 
 #[skuld::test]
@@ -38,7 +48,9 @@ fn a_crash_marker_and_a_log_are_known_by_the_form_of_their_names() {
         ("notes.log", None),
     ];
     for (name, expected) in table {
-        assert_eq!(numbered(OsStr::new(name)), expected, "{name:?}");
+        for kind in [FolderKind::State, FolderKind::Logs] {
+            assert_eq!(numbered(kind, OsStr::new(name)), expected, "{name:?} in {kind:?}");
+        }
     }
 }
 
@@ -47,7 +59,7 @@ fn a_record_set_aside_has_a_name_hole_does_not_know() {
     for record in ["bridge-routes.json", "crash-bridge-42.marker", "bridge.log"] {
         for n in [1, 2] {
             let aside = aside_name(OsStr::new(record), n);
-            assert_eq!(numbered(&aside), None, "{aside:?}");
+            assert_eq!(numbered(FolderKind::State, &aside), None, "{aside:?}");
             assert!(fixed(FolderKind::State).all(|(name, _)| aside != *name), "{aside:?}");
         }
     }

@@ -437,6 +437,19 @@ mod access_lists {
     }
 
     #[skuld::test]
+    fn a_directory_that_cannot_be_closed_is_said_to_be_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folder = tmp.path().join("folder");
+        std::fs::create_dir(&folder).unwrap();
+        let dir = File::open(&folder).unwrap();
+
+        let refused = while_unchangeable(&folder, || close(&dir, 0o700)).unwrap_err();
+
+        assert!(!refused.changed);
+        assert_eq!(refused.error.raw_os_error(), Some(libc::EPERM));
+    }
+
+    #[skuld::test]
     fn a_directory_that_cannot_be_closed_is_the_error_and_the_others_go() {
         let tmp = tempfile::tempdir().unwrap();
         let root = a_tree(tmp.path());
@@ -485,6 +498,19 @@ fn a_directory_others_may_write_is_closed_to_them_before_it_is_listed() {
     let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
     assert_eq!(listed, [(false, 0o700, uid, gid), (true, 0o700, uid, gid)]);
     assert!(!tree.exists());
+}
+
+#[skuld::test]
+fn a_closed_directory_is_this_accounts_with_the_mode_asked_for() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+    let dir = File::open(tmp.path()).unwrap();
+
+    close(&dir, 0o1700).unwrap();
+
+    let meta = dir.metadata().unwrap();
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    assert_eq!((meta.mode() & 0o7777, meta.uid()), (0o1700, unsafe { libc::geteuid() }));
 }
 
 /// The names go once their directory is listed, as another process of the same account can make them.

@@ -53,10 +53,14 @@ impl BridgeLiveness {
         Ok(Exclusive::try_acquire(&state_dir.join(LOCK_FILE_NAME), owner)?.map(Self))
     }
 
-    /// [`Self::try_acquire`] in the open folder `folder`, whoever owns it and an existing lock file: for taking the
-    /// folder over.
+    /// [`Self::try_acquire`] in the open `folder`, whoever owns the folder or an existing lock file: for taking it over.
     pub(crate) fn try_acquire_in(folder: &Dir) -> io::Result<Option<Self>> {
         Ok(Exclusive::try_acquire_in(folder, OsStr::new(LOCK_FILE_NAME))?.map(Self))
+    }
+
+    /// Whether this made the lock file, and did not find it there.
+    pub(crate) fn made_its_file(&self) -> bool {
+        self.0.made_its_file()
     }
 
     /// Whether the lock file's name still is the locked file, so that a bridge that starts meets this lock.

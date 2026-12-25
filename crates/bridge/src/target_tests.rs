@@ -831,7 +831,7 @@ fn windows_state_dir_and_files_are_not_readable_by_users() {
         // `D:PAI(A;;FA;;;SY)(A;OICIIO;GA;;;SY)...(A;;FA;;;LA)(A;OICIIO;GA;;;LA)`.
         //
         // Every abbreviation below names a principal that ALREADY has access
-        // through `SDDL_BASE` (SYSTEM, Administrators) or is an administrator
+        // through the list itself (SYSTEM, Administrators) or is an administrator
         // account, so accepting them cannot mask the case this guards: a
         // genuinely non-privileged elevation-mode owner has no abbreviation
         // and must appear verbatim.
@@ -844,6 +844,23 @@ fn windows_state_dir_and_files_are_not_readable_by_users() {
              lock the elevation-mode owner out of their own state dir: {sddl}"
         );
     }
+}
+
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn a_save_into_a_private_folder_leaves_what_else_is_in_it_as_it_is() {
+    use crate::own_folders::{prepare, FolderKind};
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path().join("state");
+    prepare(&[(FolderKind::State, &state)], None, false).unwrap();
+    let theirs = state.join("notes.txt");
+    std::fs::write(&theirs, b"x").unwrap();
+    crate::own_folders::own_folders_tests::let_others_in(&theirs);
+    let before = dacl_sddl(&theirs);
+
+    save(&state, &Target::Off, None).unwrap();
+
+    assert_eq!(dacl_sddl(&theirs), before);
 }
 
 /// An entry of a type Hole does not read makes the look at the folder's list fail.

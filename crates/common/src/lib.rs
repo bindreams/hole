@@ -39,6 +39,11 @@ fn main() {
     skuld::run_all();
 }
 
+/// The elevated-lane label (skuld filter name `tun`).
+#[cfg(all(test, target_os = "macos"))]
+#[skuld::label]
+pub(crate) const TUN: skuld::Label;
+
 #[cfg(test)]
 #[allow(clippy::assertions_on_constants)]
 #[skuld::test]

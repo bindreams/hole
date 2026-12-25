@@ -183,13 +183,13 @@ pub(crate) enum BridgeAction {
         /// environment the bridge was started with. Not for the service, whose folder is fixed
         #[arg(long, conflicts_with = "service")]
         plugin_dir: Option<std::path::PathBuf>,
-        /// Take the state and the log directory when other accounts can change them, or read the state directory. Each
-        /// is given the owner and the permissions Hole makes one with, and so are Hole's own files in it, by name.
-        /// Nothing else in it is changed. Crash records found there are renamed and not used. Without this, such a
-        /// directory is named and the command ends. No effect with `--service`
+        /// Take a state or log directory whose owner or permissions are not the ones Hole makes. Each is given the owner
+        /// and the permissions Hole makes one with, and so are Hole's own files in it, by name. Nothing else in it is
+        /// changed. Crash records found there are renamed and not used. Without this, such a directory is named and the
+        /// command ends. No effect with `--service`
         #[arg(long, overrides_with = "no_chown_dirs")]
         chown_dirs: bool,
-        /// Do not change a state or log directory that other accounts can change: the default
+        /// Do not take such a directory: the default
         #[arg(long, overrides_with = "chown_dirs")]
         no_chown_dirs: bool,
     },

@@ -18,7 +18,7 @@ fn chmod(path: &Path, mode: u32) {
 }
 
 /// Everything a take could change about `path`.
-pub(super) fn access_of(path: &Path) -> String {
+pub(crate) fn access_of(path: &Path) -> String {
     let meta = std::fs::symlink_metadata(path).unwrap();
     format!(
         "{} {} {:o} {:?}",
@@ -54,6 +54,31 @@ fn set_flags(path: &Path, flags: libc::c_uint) {
     // SAFETY: the path is a NUL-terminated string that outlives the call.
     let rc = unsafe { libc::chflags(c_path.as_ptr(), flags) };
     assert_eq!(rc, 0, "chflags: {}", std::io::Error::last_os_error());
+}
+
+fn mode_of(path: &Path) -> u32 {
+    std::fs::metadata(path).unwrap().mode() & 0o7777
+}
+
+#[skuld::test]
+fn what_is_made_and_taken_has_the_modes_hole_uses() {
+    use super::*;
+    let run = Run::new();
+    let modes = || (mode_of(&run.state), mode_of(&run.logs));
+
+    run.prepare(false).unwrap();
+    assert_eq!(modes(), (0o700, 0o755));
+
+    let (setting, log) = (run.state.join("bridge-target.json"), run.logs.join("bridge.log"));
+    for file in [&setting, &log] {
+        std::fs::write(file, b"").unwrap();
+        chmod(file, 0o666);
+    }
+    let_others_in(&run.state);
+    let_others_in(&run.logs);
+    run.prepare(true).unwrap();
+    assert_eq!(modes(), (0o700, 0o755));
+    assert_eq!((mode_of(&setting), mode_of(&log)), (0o600, 0o644));
 }
 
 /// As root, on the elevated lane (the `TUN` label): only root can take a folder of another account.
@@ -107,5 +132,20 @@ mod as_root {
             .unwrap()
             .expect("a bridge starts in the taken folder");
         assert_eq!(fs::metadata(&elsewhere).unwrap().uid(), ALICE);
+    }
+
+    /// `util`'s own tests do not run as root.
+    #[skuld::test(labels = [TUN], serial = TUN)]
+    fn every_folder_made_on_the_way_to_one_is_the_owners() {
+        const BOB: u32 = 4243;
+        let run = Run::new();
+
+        Dir::open(&run.state, true, Some((BOB, BOB))).unwrap();
+
+        let hole = run.state.parent().unwrap();
+        for made in [&run.state, hole, hole.parent().unwrap()] {
+            let found = fs::metadata(made).unwrap();
+            assert_eq!((found.uid(), found.gid()), (BOB, BOB), "{made:?}");
+        }
     }
 }

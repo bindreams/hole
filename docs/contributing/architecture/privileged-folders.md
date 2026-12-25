@@ -103,14 +103,22 @@ sees](../bridge-cli.md#the-directories-of-a-bridge-run-by-hand) is on the comman
   {src}`crates/bridge/src/own_folders/macos.rs` and {src}`crates/bridge/src/own_folders/windows.rs`. On Windows the
   folder must also let this process add files, which an entry that denies can prevent. An entry that only new files
   inherit counts like any other, and an entry of a type the code does not read is an error. If the members of
-  Administrators cannot be listed, an account that may be one is not trusted.
-- **A failed name lookup does not make a folder unusable**, as a failed read of its owner, mode or access list does. The
+  Administrators cannot be listed, an account that may be one is not trusted, and what is said of the folder names the
+  error (`Mismatch::administrators_unlisted`): the bridge has no log yet.
+- **Unlike a failed read of its owner, mode or access list, a failed name lookup does not make a folder unusable.** The
   account is shown by its SID or number.
+- **A folder comes before one whose path goes through it**, when they are made and when they are taken. A folder made on
+  the way to another does not get its own kind's permissions. In a folder that others can still change, they can put
+  another folder at a name below it that was taken already. The order is read from the walk that opens the path
+  (`util::dir::Route`): the folders it goes through, and how many are missing. The text of two paths does not tell it, as
+  links and letter case give one folder many paths.
 - **A take works through the one handle that was judged**, and in this order: hold `bridge-liveness.lock` in the folder;
   judge the folder again; make it this process's alone; check that the lock's name still is the locked file, and lock what
   is there if not; take the lock file; rename the crash records and take Hole's other files, by name; give the folder its
   owner and permissions; judge it once more. While it is this process's alone the folder still counts as wrong
   (on Unix by its sticky bit, on Windows because no one has full control of it), so a take that is cut off is done again.
+- **On Unix the owner is read again once the access list is gone** (`Dir::close_to_others`). An entry of the list could let
+  someone take the folder back after its owner was set. If they did, the take fails.
 - **Every take holds the lock**, of a log folder too, which may be the state folder of a running bridge. The lock file is
   opened or made with no look at its owner ([file lock](file-lock.md#cross-process-locks)).
 - **After a take a bridge can lock the folder.** What is at the lock file's name and is not a plain file with that one name
@@ -120,12 +128,16 @@ sees](../bridge-cli.md#the-directories-of-a-bridge-run-by-hand) is on the comman
 - **Two states are closed without the lock**, as it can be had only after that: something else than a file is at the
   lock's name, or there is no lock file and the folder's owner has no right to make one.
 - **A take that fails leaves the folder closed.** Another take may be at work in it, so its old owner and permissions are
-  not restored. The message says what the folder was and what it is, unless nothing was changed.
+  not restored. The message says what the folder was and what it is, or that it was left as it was. What a take changed is
+  recorded as it is done (`Taken`): two access lists can read the same and differ.
 - **One folder that is both** is taken once, as the state folder, whether one path or two lead to it.
 - **Which files are Hole's** is one table, {src}`crates/bridge/src/own_folders/files.rs`, with the folder each lives in: a
   take of a log folder leaves the files of a state folder alone. A file the bridge starts to keep in either folder needs a
-  line there. A file with one fixed name is looked up by that name, so the volume decides which spellings are the same.
-  The logs and the crash markers are found in a listing, in any letter case.
+  line there: a test runs each writer listed in {src}`crates/bridge/src/dir_writers_tests.rs` and fails for a file a take
+  does not know. A file with one fixed name is looked up by that name, so the volume decides which spellings are the same.
+  The logs and the crash markers are found in a listing, in any letter case. So are the backups of a file that could not
+  be read (`<name>.unreadable.bak`), which are taken like a setting, and the superseded DNS records, which are crash
+  records.
 - **A crash record that cannot be renamed ends the take** if it is a file. The bridge reads nothing else at such a name, so
   a folder there is left and listed. A long name is cut short to make room for `.set-aside`.
 - **A take that fails says what it did.** `FoldersError` carries the folders already taken, the one it was at with the files

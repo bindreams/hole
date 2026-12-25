@@ -10,7 +10,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path};
 
 use super::trail::{Owner, Trail};
-use super::{EntryKind, OpenFile, Refusal};
+use super::{EntryKind, NotClosed, OpenFile, Refusal, Route};
 
 #[cfg(target_os = "macos")]
 pub mod access_list;
@@ -28,8 +28,8 @@ pub mod access_list {
         Ok(false)
     }
 
-    pub(in crate::dir) fn clear(_file: &File) -> io::Result<()> {
-        Ok(())
+    pub(in crate::dir) fn clear(_file: &File) -> io::Result<bool> {
+        Ok(false)
     }
 }
 
@@ -334,6 +334,32 @@ fn descend(
 }
 
 pub(super) fn open_dir(path: &Path, create: bool, owner: Option<(u32, u32)>, caller: Caller) -> io::Result<File> {
+    let (cur, trail) = walk_to(path, create, owner, None)?;
+    trail.end_at(|| cur.owner())?;
+    if let Some((uid, _)) = owner {
+        let found = fstat(cur.fd.as_raw_fd())?.uid;
+        if found != uid && found != caller {
+            return Err(Refusal::ForeignOwner { uid: found }.into_io_error());
+        }
+    }
+    Ok(File::from(reopen_for_use(cur.fd.as_raw_fd())?))
+}
+
+/// [`Route::of`].
+pub(super) fn route_of(path: &Path) -> io::Result<Route> {
+    let mut route = Route::default();
+    walk_to(path, false, None, Some(&mut route))?;
+    Ok(route)
+}
+
+/// Walks `path` to its last folder, or, with a `route` to note, to the last one that is there: what is missing is then
+/// counted and is no error.
+fn walk_to(
+    path: &Path,
+    create: bool,
+    owner: Option<(u32, u32)>,
+    mut route: Option<&mut Route>,
+) -> io::Result<(Standing, Trail<u32>)> {
     let mut walk = Walk {
         steps: steps_of(path),
         trail: Trail::new(MAX_LINKS),
@@ -346,6 +372,14 @@ pub(super) fn open_dir(path: &Path, create: bool, owner: Option<(u32, u32)>, cal
         walk.steps.pop_front();
     }
     while let Some(step) = walk.steps.pop_front() {
+        if let Some(missing) = route.as_mut().map(|route| &mut route.missing).filter(|n| **n > 0) {
+            match step {
+                Step::Parent => *missing -= 1,
+                Step::Name(_) => *missing += 1,
+                Step::Root => unreachable!("only a link leads back to the root, and none is below a missing folder"),
+            }
+            continue;
+        }
         match step {
             Step::Root => cur = Standing { fd: open_start("/")? },
             Step::Parent => {
@@ -353,29 +387,26 @@ pub(super) fn open_dir(path: &Path, create: bool, owner: Option<(u32, u32)>, cal
                     fd: open_dir_at(cur.fd.as_raw_fd(), &CString::new("..").expect("no NUL"))?,
                 };
             }
-            Step::Name(name) => {
-                if let Some(next) = descend(&cur, &name, create, owner, &mut walk)? {
-                    cur = next;
-                }
-            }
+            Step::Name(name) => match (descend(&cur, &name, create, owner, &mut walk), route.as_mut()) {
+                (Ok(Some(next)), _) => cur = next,
+                (Ok(None), _) => {}
+                (Err(e), Some(route)) if e.kind() == io::ErrorKind::NotFound => route.missing = 1,
+                (Err(e), _) => return Err(e),
+            },
+        }
+        if let Some(route) = route.as_mut() {
+            let here = fstat(cur.fd.as_raw_fd())?;
+            route.through.push(super::FileId((here.dev, here.ino)));
         }
     }
-
-    walk.trail.end_at(|| cur.owner())?;
-    if let Some((uid, _)) = owner {
-        let found = fstat(cur.fd.as_raw_fd())?.uid;
-        if found != uid && found != caller {
-            return Err(Refusal::ForeignOwner { uid: found }.into_io_error());
-        }
-    }
-    Ok(File::from(reopen_for_use(cur.fd.as_raw_fd())?))
+    Ok((cur, walk.trail))
 }
 
 // Operations relative to a directory ----------------------------------------------------------------------------------
 
 /// [`super::Dir::take_file`].
 pub(super) fn take_file(dir: &File, name: &OsStr, owner: (u32, u32), mode: u32) -> io::Result<()> {
-    let file = open_file(dir, name, OpenFile::Read)?;
+    let file = open_file(dir, name, OpenFile::Read).map_err(|err| refusal_of_unopenable(dir, name, err))?;
     let found = file.metadata()?;
     if found.nlink() > 1 {
         return Err(Refusal::SecondName.into_io_error());
@@ -387,6 +418,21 @@ pub(super) fn take_file(dir: &File, name: &OsStr, owner: (u32, u32), mode: u32) 
     // After the owner: a file's owner can write a new list.
     access_list::clear(&file)?;
     file.set_permissions(std::fs::Permissions::from_mode((found.mode() | 0o600) & mode))
+}
+
+/// `err`, a failed [`OpenFile::Read`] of `name`, as the refusal of what is there if that is no regular file: a socket
+/// fails the open itself, with an error that differs per platform.
+fn refusal_of_unopenable(dir: &File, name: &OsStr, err: io::Error) -> io::Error {
+    if Refusal::from_error(&err).is_some() {
+        return err;
+    }
+    match kind_of(dir, name) {
+        Ok(Some(kind)) => match OpenFile::Read.refusal_of(|| Ok(kind)) {
+            Ok(Some(refusal)) => refusal.into_io_error(),
+            Ok(None) | Err(_) => err,
+        },
+        Ok(None) | Err(_) => err,
+    }
 }
 
 /// `mkdirat`, then [`open_new_folder`].
@@ -615,7 +661,7 @@ fn enter(
         libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW,
         0,
     )?);
-    close(&dir)?;
+    close(&dir, 0o700).map_err(|not_closed| not_closed.error)?;
     let pending = list(&dir)?;
     Ok(Entered::Directory(Level {
         dir,
@@ -625,18 +671,26 @@ fn enter(
     }))
 }
 
-/// Makes `dir` one in which only root and this process's account can add, remove or swap a name: this account's, with
-/// no access list, mode 0700.
-fn close(dir: &File) -> io::Result<()> {
+/// [`super::Dir::close_to_others`].
+pub(super) fn close(dir: &File, mode: u32) -> Result<(), NotClosed> {
+    debug_assert_eq!(mode & 0o022, 0, "a directory others may write is not closed to them");
+    let mut changed = false;
+    close_noting(dir, mode, &mut changed).map_err(|error| NotClosed { changed, error })
+}
+
+/// [`close`], with `changed` set once a step of it has changed the directory.
+fn close_noting(dir: &File, mode: u32, changed: &mut bool) -> io::Result<()> {
     // SAFETY: geteuid and getegid take no arguments and cannot fail.
     let me = unsafe { (libc::geteuid(), libc::getegid()) };
     let found = fstat(dir.as_raw_fd())?;
     if (found.uid, found.gid) != me {
         // SAFETY: the descriptor is open for the call.
         check(unsafe { libc::fchown(dir.as_raw_fd(), me.0, me.1) })?;
+        *changed = true;
     }
-    access_list::clear(dir)?;
-    dir.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+    *changed |= access_list::clear(dir)?;
+    dir.set_permissions(std::fs::Permissions::from_mode(mode))?;
+    *changed = true;
     // Until the list went, an entry of it could let someone take the directory back. They cannot give it to this
     // account again, so an owner that is right now stays right.
     match fstat(dir.as_raw_fd())?.uid {

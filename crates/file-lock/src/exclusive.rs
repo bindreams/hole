@@ -205,9 +205,9 @@ fn names(dir: &Dir, name: &OsStr, file: &File) -> io::Result<bool> {
 /// releases every `flock`/`LockFileEx` lock held through it — no explicit
 /// unlock call is needed or made).
 pub struct Exclusive {
-    // Closing it on drop releases the lock.
     file: File,
     dir: Dir,
+    made_its_file: bool,
 }
 
 impl Exclusive {
@@ -263,6 +263,11 @@ impl Exclusive {
     /// [`Self::acquire`] as `caller`; see [`Self::try_acquire_as`].
     fn acquire_as(path: &Path, owner: Option<(u32, u32)>, caller: platform::Caller) -> io::Result<Self> {
         Ok(platform::open_locked(path, true, owner, caller)?.expect("blocking open_locked always returns Some"))
+    }
+
+    /// Whether this acquisition made the lock file, and did not find it there.
+    pub fn made_its_file(&self) -> bool {
+        self.made_its_file
     }
 
     /// The folder the lock file is in: the handle the file was opened through, so it stays that folder whatever the

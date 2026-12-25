@@ -25,6 +25,18 @@ fn try_acquire_creates_the_file_if_absent() {
 }
 
 #[skuld::test]
+fn a_lock_says_whether_it_made_its_file() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("a.lock");
+
+    let first = Exclusive::try_acquire(&path, None).unwrap().unwrap();
+    assert!(first.made_its_file());
+    drop(first);
+
+    assert!(!Exclusive::try_acquire(&path, None).unwrap().unwrap().made_its_file());
+}
+
+#[skuld::test]
 fn both_entries_keep_the_folder_of_the_lock_file() {
     let tmp = tempfile::tempdir().unwrap();
     let folder = tmp.path().join("made");

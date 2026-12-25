@@ -45,10 +45,11 @@ use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
 
 use super::trail::{Owner, Trail};
-use super::{EntryKind, OpenFile, Refusal};
+use super::{EntryKind, OpenFile, Refusal, Route};
 
 mod link;
 use link::{Sid, Step};
+pub use link::{ADMINISTRATORS, SYSTEM, SYSTEM_ACCOUNTS};
 mod security;
 pub use security::with_file_privileges;
 use security::Descriptor;
@@ -592,8 +593,27 @@ fn lookup_rights() -> Rights {
     }
 }
 
+/// [`Route::of`].
+pub(super) fn route_of(path: &Path) -> io::Result<Route> {
+    let mut route = Route::default();
+    walk(path, false, lookup_rights(), Some(&mut route))?;
+    Ok(route)
+}
+
 /// Walks `path`; `last` is what its final directory is opened with.
 fn walk_to(path: &Path, create: bool, last: Rights) -> io::Result<File> {
+    let mut walk = walk(path, create, last, None)?;
+    walk.trail.end_at(|| walk.here().owner())?;
+    let end = walk.stack.pop().expect("a walk always stands in a directory");
+    match end.complete {
+        true => Ok(end.file),
+        false => reopen_complete(&walk, end, last.wanted),
+    }
+}
+
+/// The walk of `path`, ended at its last folder, or, with a `route` to note, at the last one that is there: what is
+/// missing is then counted and is no error.
+fn walk(path: &Path, create: bool, last: Rights, mut route: Option<&mut Route>) -> io::Result<Walk> {
     let rights_for = |is_last| match is_last {
         true => last,
         false => lookup_rights(),
@@ -607,6 +627,14 @@ fn walk_to(path: &Path, create: bool, last: Rights) -> io::Result<File> {
     let first = open_root(&root, rights_for(walk.steps.is_empty()), walk.steps.is_empty())?;
     walk.stack.push(first);
     while let Some(step) = walk.steps.pop_front() {
+        if let Some(missing) = route.as_mut().map(|route| &mut route.missing).filter(|n| **n > 0) {
+            match step {
+                Step::Parent => *missing -= 1,
+                Step::Name(_) => *missing += 1,
+                Step::Root(_) => unreachable!("only a link leads back to a root, and none is below a missing folder"),
+            }
+            continue;
+        }
         let last = walk.steps.is_empty();
         match step {
             Step::Root(root) => walk.stack = vec![open_root(&root, rights_for(last), last)?],
@@ -620,19 +648,20 @@ fn walk_to(path: &Path, create: bool, last: Rights) -> io::Result<File> {
                 walk.stack.pop();
             }
             Step::Name(name) => {
-                if let Some(next) = descend(&mut walk, &name, create, rights_for(last), last)? {
-                    walk.stack.push(next);
+                let next = descend(&mut walk, &name, create, rights_for(last), last);
+                match (next, route.as_mut()) {
+                    (Ok(Some(next)), _) => walk.stack.push(next),
+                    (Ok(None), _) => {}
+                    (Err(e), Some(route)) if e.kind() == io::ErrorKind::NotFound => route.missing = 1,
+                    (Err(e), _) => return Err(e),
                 }
             }
         }
+        if let Some(route) = route.as_mut() {
+            route.through.push(super::FileId(file_id(&walk.here().file)?));
+        }
     }
-
-    walk.trail.end_at(|| walk.here().owner())?;
-    let end = walk.stack.pop().expect("a walk always stands in a directory");
-    match end.complete {
-        true => Ok(end.file),
-        false => reopen_complete(&walk, end, rights_for(true).wanted),
-    }
+    Ok(walk)
 }
 
 /// `end`, which the walk came back to through `..` and so holds for lookup only, opened again with `rights`: from

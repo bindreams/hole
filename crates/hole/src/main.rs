@@ -222,6 +222,7 @@ fn launch_gui(show_dashboard: bool) {
                     .show(|_| {});
             }
             if util::ownership::is_someone_elses(&config_dir) {
+                tracing::warn!(path = %config_dir.display(), "the settings folder belongs to another account");
                 use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
                 app.dialog()
                     .message(hole::config_recovery::foreign_folder_dialog_message(&config_dir))

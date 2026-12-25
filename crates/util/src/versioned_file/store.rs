@@ -361,8 +361,8 @@ fn backup_name(live: &str, attempt: u64) -> OsString {
     .into()
 }
 
-/// The live file `name` is a backup name of: the inverse of [`backup_name`].
-fn live_name_of(name: &OsStr) -> Option<&str> {
+/// The live file that `name` is a backup name of, or `None` if it is no such name.
+pub fn live_name_of(name: &OsStr) -> Option<&str> {
     let (live, attempt) = name.to_str()?.strip_suffix(BACKUP_END)?.rsplit_once(BACKUP_MARK)?;
     let attempt = match attempt {
         "" => 1,

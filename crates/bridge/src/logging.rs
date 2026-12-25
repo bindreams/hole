@@ -10,9 +10,8 @@ use std::path::Path;
 /// else mirrors the file sink — so an unset environment behaves exactly as
 /// before. `RUST_LOG` is honored upstream of both via `from_env_lossy`.
 ///
-/// `owner` (the real user's `(uid, gid)` on macOS) is threaded into
-/// [`hole_common::logging::init_dual`] so the elevated bridge hands `bridge.log`
-/// and its log dir back to the user; `None` off-macOS / for the unprivileged GUI.
+/// `owner` (the real user's `(uid, gid)` on macOS) goes to [`hole_common::logging::init_dual`], which gives it
+/// `bridge.log` and any directory it makes; `None` off macOS.
 pub fn init(log_dir: &Path, owner: Option<(u32, u32)>) -> LogGuard {
     let (file, stderr) = hole_common::logging::resolve_sink_directives("hole_bridge=info", Some("HOLE_BRIDGE_LOG"));
     hole_common::logging::init_dual(
