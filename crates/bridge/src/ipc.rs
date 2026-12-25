@@ -16,6 +16,7 @@ use crate::service_stop::StopPhase;
 use crate::shared_proxy::{ProxyGuard, SharedProxy};
 use crate::socket::LocalListener;
 use crate::target::{self, Target};
+use crate::unreleased_covers::UnreleasedCovers;
 use crate::unsafe_folders::UnsafeFolders;
 use axum::extract::State;
 use axum::http::StatusCode;
@@ -154,6 +155,8 @@ pub(crate) struct IpcState<P: Proxy, R: Routing> {
     pub(crate) unblock_generation: Arc<std::sync::atomic::AtomicU64>,
     /// The manager's [`KnownLockdown`]. `handle_unblock` sets it under the cover lock once its release confirmed.
     pub(crate) known_lockdown: KnownLockdownCell,
+    /// The manager's [`UnreleasedCovers`].
+    pub(crate) unreleased_covers: UnreleasedCovers,
     // std::sync::Mutex — never held across .await. See StartCancelState docs.
     pub(crate) start_cancel: Arc<std::sync::Mutex<StartCancelState>>,
     /// This bridge's build version, stamped on every response
@@ -194,12 +197,13 @@ impl<P: Proxy + 'static, R: Routing + 'static> IpcState<P, R> {
         socket_path: PathBuf,
         lifecycle: Lifecycle,
     ) -> Self {
-        let (routing, unblock_generation, known_lockdown, plugin_source) = {
+        let (routing, unblock_generation, known_lockdown, unreleased_covers, plugin_source) = {
             let pm = proxy.try_lock().expect("proxy mutex must be uncontended at bind time");
             (
                 pm.routing_handle(),
                 pm.unblock_generation_handle(),
                 pm.known_lockdown_handle(),
+                pm.unreleased_covers_handle(),
                 pm.plugin_source_handle(),
             )
         };
@@ -211,6 +215,7 @@ impl<P: Proxy + 'static, R: Routing + 'static> IpcState<P, R> {
             routing,
             unblock_generation,
             known_lockdown,
+            unreleased_covers,
             start_cancel: Arc::new(std::sync::Mutex::new(StartCancelState::default())),
             version: version.to_owned(),
             log_dir,
@@ -529,7 +534,8 @@ async fn handle_status<P: Proxy + 'static, R: Routing + 'static>(
             CoverPresence::Unreachable
         });
     Json(StatusResponse {
-        cover_presence: wire_cover_presence(presence),
+        // Read after the measurement, so a release that fails in between is not hidden.
+        cover_presence: wire_cover_presence(state.unreleased_covers.over(presence)),
         ..snapshot
     })
 }
@@ -1032,13 +1038,16 @@ async fn handle_unblock<P: Proxy + 'static, R: Routing + 'static>(
     let owner = routing.owner();
     let generation = Arc::clone(&state.unblock_generation);
     let known_lockdown = state.known_lockdown.clone();
+    let unreleased_covers = state.unreleased_covers.clone();
     let outcome = tokio::task::spawn_blocking(move || -> Result<(), UnblockFailure> {
         let lock = routing.lock_covers();
         let state_dir = lock.state_dir();
         // Unconditional, with no presence probe in front of it. `release_all_covers` is documented idempotent,
         // so a check here would be check-then-act on an operation that needs none — and at the escape hatch a
         // stale `Absent` is the one wrong answer that matters.
-        routing.release_all_covers(&lock).map_err(UnblockFailure::Release)?;
+        unreleased_covers
+            .release_all(&*routing, &lock)
+            .map_err(UnblockFailure::Release)?;
         // As in `ProxyManager::turn_lockdown_off`, before the writes.
         known_lockdown.set(&lock, KnownLockdown::TurnedOff);
 

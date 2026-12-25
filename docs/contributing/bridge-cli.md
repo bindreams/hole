@@ -56,8 +56,7 @@ service. On Windows the bridge starts it, detached, as LocalSystem, because a se
 SCM.
 
 `hole bridge release-covers` is hidden. The MSI's uninstall runs it: it releases every fail-closed cover and records the
-kill switch as off. It is wider than `unlock`, since it also clears a transient cover that no later bridge start is left
-to sweep, and like `unlock` it refuses while a bridge is alive. `hole bridge uninstall --keep-covers` is hidden for the
+kill switch as off. Like `unlock` it refuses while a bridge is alive, and it also looks for a bridge started by hand. `hole bridge uninstall --keep-covers` is hidden for the
 MSI's major-upgrade path: it removes the service but leaves every cover engaged. `hole bridge unlock` is the command for
 recovery.
 ```

@@ -122,7 +122,7 @@ without internet. Work down this list and stop when the internet is back. The fi
    ```
 
    `hole.exe` is a graphical program, so PowerShell would not wait for a plain `hole bridge unlock`; `Start-Process -Wait` makes it wait, and the number it prints is the result. `0` means the block is lifted. Anything else means
-   unlock refused or failed: run both lines again.
+   unlock refused, could not lift the block, or could not save that the kill switch is off: run both lines again.
 
    On a Mac, in Terminal:
 

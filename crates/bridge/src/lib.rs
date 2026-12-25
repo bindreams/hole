@@ -48,6 +48,7 @@ pub(crate) mod session;
 pub(crate) mod shared_proxy;
 pub mod socket;
 pub mod target;
+pub mod unreleased_covers;
 pub mod unsafe_folders;
 
 // Cross-cutting test helpers. Deviates from the sibling `foo_tests.rs`

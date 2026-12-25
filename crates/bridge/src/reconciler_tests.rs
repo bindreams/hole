@@ -534,9 +534,10 @@ fn enclosing_fn(lines: &[&str], idx: usize) -> String {
 /// Every form the cover release is reachable through: the `Routing` trait
 /// method, and the `failclosed::release_all` free function it wraps. A caller
 /// with no bridge (and so no `Routing` handle) can only use the latter, so a
-/// pattern naming only the former guards nothing against it.
+/// pattern naming only the former guards nothing against it. The free function can also be handed on as a value.
 fn cover_release_pattern() -> regex::Regex {
-    regex::Regex::new(r"\brelease_all(?:_covers)?\s*\(").expect("cover-release regex must compile")
+    regex::Regex::new(r"\brelease_all(?:_covers)?\s*\(|\bfailclosed::release_all\)")
+        .expect("cover-release regex must compile")
 }
 
 /// An undocumented extra caller of the cover release would mean a new release
@@ -562,6 +563,8 @@ fn cover_release_has_the_known_sanctioned_caller_set() {
         // a persistent WFP filter before the binary is deleted. Its
         // own liveness refusal is what keeps it from desyncing a live posture.
         ("cutover.rs", "release_covers"),
+        ("cutover.rs", "unlock"), // the way out with no bridge: no `Routing` handle, and the liveness refusal, as above.
+        ("unreleased_covers.rs", "release_all"), // the one way the four callers inside the bridge reach the trait.
     ];
 
     let mut matches: Vec<(String, String, String)> = Vec::new();
@@ -602,7 +605,7 @@ fn cover_release_has_the_known_sanctioned_caller_set() {
         msg.push_str(
             "A failure here means one of three things: a new, undocumented release path was added \
              (the real defect — add it to `sanctioned` above only after writing down, next to the \
-             call, why it cannot route through one of the existing five), a sanctioned call was \
+             call, why it cannot route through one of the existing ones), a sanctioned call was \
              renamed or removed (update `sanctioned` to match), or a comment/doc string in a walked \
              file now quotes the pattern, which is a false positive and should be reworded.",
         );

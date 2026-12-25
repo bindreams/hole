@@ -123,7 +123,8 @@ Every mutation of a cover inside the bridge runs under one lock per state direct
 The cost is disclosed in code and not hidden: an Unblock waits for an engage in flight, and a start that begins during
 an Unblock waits and then reads `Off`. Two guards cover the start that was already running when an Unblock committed.
 The standing install asks again under the cover lock, from the record and from `KnownLockdown`, and an Unblock makes it
-install nothing (`install_standing_cover`), also one that could not save its `Off`. `unblock_generation` is read by the
+install nothing (`install_standing_cover`), also one that could not save its `Off`. A record that was lost since the
+start began does not: the start's own answer stands. `unblock_generation` is read by the
 handler before the proxy lock and compared under the cover lock when the start writes its records
 (`persist_after_start`), so such a start does not write a `Connected` target or an auto-connect candidate over the
 Unblock's `Off`. The same counter gates the transient cover's engage, which no production start reaches.
@@ -136,8 +137,10 @@ those facts are about the host and not about anything a live process remembers. 
 whether the manager is idle, holds a pending start or holds a session, because teardown ordering needs it, but no site
 derives cover state from it. Two structural tests hold this: `no_bridge_source_derives_cover_state_from_a_session`
 counts reads of the session's cover field, and `cover_release_has_the_known_sanctioned_caller_set` lists every caller of
-the unconditional cover release (`release_all_covers` and the free `release_all` behind it): `handle_unblock`,
-`turn_lockdown_off`, `ProxyManager::release_covers`, `reconcile_once` and `cutover::release_covers`.
+the unconditional cover release (`release_all_covers` and the free `release_all` behind it). Inside the bridge those are
+`handle_unblock`, `turn_lockdown_off`, `ProxyManager::release_covers` and `reconcile_once`, all through
+`UnreleasedCovers::release_all`, which remembers the kinds it could not confirm. Outside it they are `cutover::unlock` and
+`cutover::release_covers`.
 
 ## Disclosed residuals
 

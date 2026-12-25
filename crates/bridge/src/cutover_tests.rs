@@ -17,16 +17,30 @@ fn service_state_dir_matches_install_convention() {
 // leave the cover engaged (egress blocked) while intent reads off — misleading.
 use tun_engine::routing::failclosed::{lockdown_state, CoverLock};
 
+fn not_released(failed: Vec<CoverKind>) -> ReleaseError {
+    ReleaseError {
+        failed,
+        cause: tun_engine::RoutingError::RouteSetup("cannot disengage / not elevated".into()),
+    }
+}
+
 #[skuld::test]
 fn unlock_failing_disengage_does_not_flip_intent() {
     let dir = tempfile::tempdir().unwrap();
     lockdown_state::set_enabled(&CoverLock::acquire(dir.path()), true, None).unwrap();
+    crate::target::apply(dir.path(), None, |_| connected()).unwrap();
 
-    let result = unlock_with(dir.path(), |_lock| {
-        Err(std::io::Error::other("cannot disengage / not elevated"))
-    });
+    let result = unlock_with(dir.path(), |_lock| Err(not_released(vec![CoverKind::Transient])));
 
-    assert!(result.is_err(), "unlock must fail loud when it cannot disengage");
+    let Err(UnlockError::Release(e)) = result else {
+        panic!("unlock must fail loud when it cannot disengage: {result:?}");
+    };
+    assert_eq!(e.failed, [CoverKind::Transient]);
+    assert_eq!(
+        crate::target::load(dir.path()),
+        crate::target::Target::Off,
+        "the next start then does not connect, and sweeps the cover"
+    );
     assert!(
         lockdown_state::load_enabled(dir.path()),
         "intent must stay ON when the cover could not be disengaged"
@@ -187,33 +201,69 @@ fn unlock_refuses_against_a_live_bridge() {
         panic!("disengage must never run while a bridge instance is live")
     });
 
-    let err = result.expect_err("unlock must refuse while a bridge instance is running");
-    assert!(
-        err.to_string().contains("Unblock Network"),
-        "must name the in-app action as the alternative: {err}"
-    );
+    assert!(matches!(result, Err(UnlockError::BridgeRuns)), "{result:?}");
     assert!(
         lockdown_state::load_enabled(dir.path()),
         "a refused unlock must not touch the persisted intent"
     );
 }
 
+fn connected() -> crate::target::Target {
+    crate::target::Target::Connected {
+        config: Box::new(crate::proxy_manager::proxy_manager_tests::test_config()),
+    }
+}
+
+/// On a full disk nothing can be saved, and the block must go all the same. A folder in the place of a record makes its
+/// write fail.
 #[skuld::test]
-fn unlock_records_the_target_off_before_releasing() {
-    let dir = tempfile::tempdir().unwrap();
-    lockdown_state::set_enabled(&CoverLock::acquire(dir.path()), true, None).unwrap();
+fn unlock_lifts_the_block_and_saves_what_it_can_when_a_record_cannot_be_saved() {
+    use crate::target::{STARTUP_PREFERENCE_FILE_NAME, STATE_FILE_NAME};
+    let records = [
+        STATE_FILE_NAME,
+        STARTUP_PREFERENCE_FILE_NAME,
+        lockdown_state::STATE_FILE_NAME,
+    ];
+    let mut wrong = Vec::new();
+    for unwritable in records {
+        let dir = tempfile::tempdir().unwrap();
+        lockdown_state::set_enabled(&CoverLock::acquire(dir.path()), true, None).unwrap();
+        crate::target::apply(dir.path(), None, |_| connected()).unwrap();
+        crate::target::apply_startup_preference(dir.path(), None, |pref| {
+            pref.candidate = Some(Box::new(crate::proxy_manager::proxy_manager_tests::test_config()));
+        })
+        .unwrap();
+        std::fs::remove_file(dir.path().join(unwritable)).unwrap();
+        std::fs::create_dir(dir.path().join(unwritable)).unwrap();
 
-    let result = unlock_with(dir.path(), |_lock| {
-        assert_eq!(
-            crate::target::load(dir.path()),
-            crate::target::Target::Off,
-            "target must already be recorded off before the release call"
-        );
-        Ok(Clearance::proven())
-    });
+        let mut released = false;
+        let result = unlock_with(dir.path(), |_lock| {
+            released = true;
+            Ok(Clearance::proven())
+        });
 
-    assert!(result.is_ok(), "{result:?}");
-    assert_eq!(crate::target::load(dir.path()), crate::target::Target::Off);
+        let saved = [
+            (
+                STATE_FILE_NAME,
+                crate::target::load(dir.path()) == crate::target::Target::Off,
+            ),
+            (
+                STARTUP_PREFERENCE_FILE_NAME,
+                crate::target::load_startup_preference(dir.path()).candidate.is_none(),
+            ),
+            (
+                lockdown_state::STATE_FILE_NAME,
+                lockdown_state::load_intent(dir.path()) == lockdown_state::Intent::Off,
+            ),
+        ];
+        let others_saved = saved.iter().all(|(file, saved)| *saved || *file == unwritable);
+        if !(released && others_saved && matches!(result, Err(UnlockError::Unsaved(_)))) {
+            wrong.push(format!(
+                "{unwritable}: released: {released}, the others saved: {others_saved}, {result:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 #[skuld::test]

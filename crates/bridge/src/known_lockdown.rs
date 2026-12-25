@@ -42,6 +42,17 @@ impl KnownLockdown {
     }
 }
 
+/// The intent a start installs its block by, from the one it `began` with and the one in effect `now`. A person who
+/// turned Lockdown off or on in between is an `Off` or an `On`; a record that was lost in between is neither.
+pub fn intent_at_install(began: Intent, now: Intent) -> Intent {
+    match now {
+        Intent::On => Intent::On,
+        Intent::Off => Intent::Off,
+        Intent::Unset => began,
+        Intent::Unreadable => began,
+    }
+}
+
 /// The run's [`KnownLockdown`], shared by the manager and the Unblock handler, which takes no proxy lock. Written under
 /// the cover lock, so a decision made under that lock holds until its act is done.
 #[derive(Debug, Clone, Default)]

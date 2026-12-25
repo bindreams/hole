@@ -1182,6 +1182,18 @@ impl CoverPresence {
     pub fn is_confirmed_live(self) -> bool {
         matches!(self, CoverPresence::Live)
     }
+
+    /// The answer for the whole host while a cover this one does not measure
+    /// (it is the standing cover's alone) may still block.
+    pub fn with_unmeasured_cover(self) -> Self {
+        match self {
+            CoverPresence::Live => CoverPresence::Live,
+            CoverPresence::Recorded => CoverPresence::Recorded,
+            CoverPresence::Absent => CoverPresence::Indeterminate,
+            CoverPresence::Indeterminate => CoverPresence::Indeterminate,
+            CoverPresence::Unreachable => CoverPresence::Unreachable,
+        }
+    }
 }
 
 /// The outcome of [`decide_cover_recovery`]: one action, plus whether the

@@ -10,16 +10,15 @@ terms are defined in [the kill switch](kill-switch.md#vocabulary).
 
 | Door                                                                                        | Refuses against a live bridge? | Failure is fatal for                                                         |
 | ------------------------------------------------------------------------------------------- | ------------------------------ | ---------------------------------------------------------------------------- |
-| `hole bridge unlock` (`cutover::unlock`, T13)                                               | Yes, the service's bridge only | The whole command                                                            |
+| `hole bridge unlock` (`cutover::unlock`, T13)                                               | Yes, the service's bridge only | The command, which still tries its other writes                              |
 | `hole bridge release-covers` (`cutover::release_covers`), and `hole bridge uninstall` (T14) | Yes                            | The target write and the release itself; the trailing bookkeeping only warns |
 | The in-process doors (Unblock, untick; T12, T11)                                            | No: they run inside the bridge | Their request                                                                |
 
 What each door releases is in [Transitions](kill-switch.md#transitions).
 
-`unlock` clears only the standing cover because the transient cover's authority inside a live bridge is that bridge's own
-posture, and an out-of-process delete would leave it claiming a cover that no longer exists. The uninstall is wider,
-because no later bridge start exists to sweep a transient cover that an earlier crash stranded. The desync is prevented
-structurally, not by ordering: both out-of-process doors take the bridge's **liveness lock** (`BridgeLiveness::try_acquire`),
+Each of them releases both cover kinds. A cover's authority inside a live bridge is that bridge's own posture, and an
+out-of-process delete would leave it claiming a cover that no longer exists. That desync is prevented structurally, not by
+ordering: both out-of-process doors take the bridge's **liveness lock** (`BridgeLiveness::try_acquire`),
 the lock a running bridge holds for its whole life, and refuse when it is held. A lock held across the whole sequence also
 stops a bridge that starts mid-way from having its live cover restored away.
 

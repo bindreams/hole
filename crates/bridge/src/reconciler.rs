@@ -343,7 +343,7 @@ where
                     let presence = routing.lockdown_cover_presence();
                     let target = target::load(lock.state_dir());
                     match cover_step(intent, presence, &target) {
-                        CoverStep::Release => Some(routing.release_all_covers(&lock)),
+                        CoverStep::Release => Some(pm.unreleased_covers_handle().release_all(&*routing, &lock)),
                         CoverStep::Hold | CoverStep::Engage => None,
                     }
                 };

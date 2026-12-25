@@ -275,12 +275,12 @@ pub(crate) enum BridgeAction {
         #[arg(long)]
         target_version: String,
     },
-    /// Disengage a standing lockdown cover when no bridge is alive to do it
-    /// (elevated recovery hatch; last-writer-wins, not a privilege gate).
+    /// Remove every block Hole left on the network and turn the kill switch off
+    /// when no bridge is alive to do it (elevated recovery hatch;
+    /// last-writer-wins, not a privilege gate).
     Unlock,
     /// Internal (the MSI's uninstall): release every fail-closed cover and
-    /// record the target off. Wider than `unlock` — it also clears a transient
-    /// cover that no later bridge start is left to sweep.
+    /// record the target off.
     ///
     /// Hidden because `unlock` is the user-facing hatch; like `unlock`, this
     /// refuses against a live bridge.
@@ -1076,7 +1076,7 @@ fn handle_bridge(action: BridgeAction) -> i32 {
                 0
             }
             Err(e) => {
-                cli_log!(error, "unlock failed: {e}");
+                cli_log!(error, "unlock failed: {}", unlock_error_cli(&e));
                 1
             }
         },
@@ -1433,6 +1433,35 @@ pub(crate) fn stop_error_cli(e: &hole_common::protocol::StopError) -> Vec<String
     match e {
         StopError::Incomplete { left } => left.iter().map(|&left| leftover_cli(left).to_owned()).collect(),
         StopError::Failed { message } => vec![format!("bridge rejected stop: {message}")],
+    }
+}
+
+/// Why an unlock failed, for someone at a terminal.
+pub(crate) fn unlock_error_cli(e: &hole_bridge::cutover::UnlockError) -> String {
+    use hole_bridge::cutover::UnlockError;
+    match e {
+        UnlockError::BridgeRuns => {
+            "a bridge instance is running; use the in-app \"Unblock Network\" action instead of `hole bridge unlock`"
+                .to_owned()
+        }
+        UnlockError::Liveness(e) => format!("Hole could not find out whether its bridge is running: {e}"),
+        UnlockError::Release(e) => {
+            let kinds: Vec<_> = e.failed.iter().map(|&kind| unreleased_cli(kind)).collect();
+            format!("{}: {}", kinds.join("; "), e.cause)
+        }
+        UnlockError::Unsaved(e) => format!(
+            "the network is no longer blocked, but Hole could not save that. It may connect or block again when it next \
+             starts: {e}"
+        ),
+    }
+}
+
+/// What a cover that could not be released means, for someone at a terminal.
+fn unreleased_cli(kind: hole_bridge::cutover::CoverKind) -> &'static str {
+    use hole_bridge::cutover::CoverKind;
+    match kind {
+        CoverKind::Lockdown => "the kill switch may still block the network",
+        CoverKind::Transient => "the block of a failed connection may still be in force",
     }
 }
 

@@ -1774,7 +1774,7 @@ fn a_start_cancelled_at_its_pre_flight_check_reaps_recorded_plugins() {
             IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7)),
             None,
             false,
-            false,
+            Intent::Unset,
             crate::proxy::plugin::admit_plugin(&crate::proxy::PluginSource::build_dir(install), &config.server)
                 .expect("the install holds ex-ray"),
             cancel,
@@ -2534,7 +2534,7 @@ fn a_standing_start_that_arrives_during_an_unblock_installs_nothing() {
         held_rx.recv().unwrap();
         let start = scope.spawn(|| {
             arrived_tx.send(()).unwrap();
-            install_standing_cover(&*routing, &KnownLockdownCell::default(), ip, &tun, &[])
+            install_standing_cover(&*routing, &KnownLockdownCell::default(), Intent::On, ip, &tun, &[])
         });
         arrived_rx.recv().unwrap();
         go_tx.send(()).unwrap();
@@ -2545,6 +2545,42 @@ fn a_standing_start_that_arrives_during_an_unblock_installs_nothing() {
     assert!(installed.is_none(), "the start read the Off the Unblock recorded");
     assert_eq!(st.lockdown_engage_calls.load(Ordering::SeqCst), 0);
     assert_eq!(st.release_all_calls.load(Ordering::SeqCst), 1);
+}
+
+/// Lockdown is on when the start begins, and its record cannot be read, or is gone, when the block is installed.
+#[skuld::test]
+fn a_start_that_began_with_lockdown_on_blocks_although_its_record_was_lost_meanwhile() {
+    let mut wrong = Vec::new();
+    for lost in ["unreadable", "missing"] {
+        rt().block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            lockdown_state::set_enabled(&CoverLock::acquire(dir.path()), true, None).unwrap();
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let (entered_tx, entered) = oneshot::channel();
+            let proxy = MockProxy::with_start_gate(Arc::clone(&gate)).with_entered_signal(entered_tx);
+            let routing = MockRouting::new(dir.path().to_path_buf());
+            let st = routing.state();
+            let mut pm = ProxyManager::new(proxy, routing);
+
+            let record = dir.path().join(lockdown_state::STATE_FILE_NAME);
+            let config = test_config();
+            let (started, ()) = tokio::join!(pm.start(&config), async {
+                entered.await.expect("the start reaches the proxy");
+                match lost {
+                    "unreadable" => std::fs::write(&record, b"{corrupt").unwrap(),
+                    _ => std::fs::remove_file(&record).unwrap(),
+                }
+                gate.notify_one();
+            });
+
+            started.unwrap();
+            if st.lockdown_engage_calls.load(Ordering::SeqCst) != 1 {
+                wrong.push(format!("{lost}: connected with no block"));
+            }
+            pm.disconnect_and_open(|_| {}).await.unwrap();
+        });
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// Order B: the Unblock begins while the standing install is inside its OS step and releases wholly after it; the
@@ -2559,7 +2595,8 @@ fn an_unblock_waits_for_a_standing_install_in_flight_and_then_releases_it() {
     let (entered, go) = st.park_install(0);
 
     let installed = std::thread::scope(|scope| {
-        let start = scope.spawn(|| install_standing_cover(&*routing, &KnownLockdownCell::default(), ip, &tun, &[]));
+        let start =
+            scope.spawn(|| install_standing_cover(&*routing, &KnownLockdownCell::default(), Intent::On, ip, &tun, &[]));
         entered.recv().unwrap();
         let unblock = scope.spawn(|| {
             let lock = routing.lock_covers();

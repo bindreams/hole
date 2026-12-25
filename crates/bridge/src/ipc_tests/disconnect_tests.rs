@@ -116,6 +116,14 @@ impl Serving {
         send(&self.router, change).await.unwrap().status()
     }
 
+    /// Asks for a release by one of the routes that make one, and ignores the answer.
+    async fn release(&self, route: &str) {
+        match route {
+            ROUTE_LOCKDOWN => drop(self.set_lockdown(false).await),
+            route => drop(self.send("POST", route).await),
+        }
+    }
+
     async fn turn_lockdown_off(&self, door: Door) -> StatusCode {
         match door {
             Door::Unblock => self.send("POST", ROUTE_UNBLOCK).await.0,
@@ -448,6 +456,41 @@ async fn a_disconnect_whose_release_fails_says_what_was_measured_after_it() {
             wrong.push(format!(
                 "{failed:?} not released over {presence:?}: expected {expected:?}, got {left:?}"
             ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Status shows what a release could not lift, so the app offers a way out, until a release confirms. The presence
+/// that is measured throughout is `Absent`: it does not see a transient block.
+#[skuld::test]
+async fn status_counts_a_transient_block_that_would_not_go_until_a_release_confirms() {
+    use hole_common::protocol::CoverPresence::{Absent, Indeterminate};
+    const RELEASES: [&str; 3] = [ROUTE_STOP, ROUTE_UNBLOCK, ROUTE_LOCKDOWN];
+    let cases: [(&[CoverKind], _); 3] = [
+        (&[CoverKind::Transient], Indeterminate),
+        (&[CoverKind::Transient, CoverKind::Lockdown], Indeterminate),
+        (&[CoverKind::Lockdown], Absent),
+    ];
+    let mut wrong = Vec::new();
+    for (kinds, expected) in cases {
+        for fails in RELEASES {
+            for confirms in RELEASES {
+                let bridge = Bridge::new().serve();
+                *bridge.routing.failed_release.lock().unwrap() = kinds.to_vec();
+                bridge.routing.fail_release.store(true, Ordering::SeqCst);
+                bridge.release(fails).await;
+                let after_failure = bridge.status().await.cover_presence;
+                bridge.routing.fail_release.store(false, Ordering::SeqCst);
+                bridge.release(confirms).await;
+                let after_release = bridge.status().await.cover_presence;
+                if (after_failure, after_release) != (expected, Absent) {
+                    wrong.push(format!(
+                        "{kinds:?} not released by {fails}: expected {expected:?}, got {after_failure:?}; \
+                         then released by {confirms}: {after_release:?}"
+                    ));
+                }
+            }
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

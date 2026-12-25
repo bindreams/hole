@@ -957,10 +957,8 @@ fn a_code_that_is_neither_success_nor_not_found_is_a_failure_not_a_removal() {
 
 // `disengage_lockdown`'s fail-loud verdict ----------------------------------------------------------------------------
 //
-// `hole bridge unlock` flips the persisted kill-switch intent off ONLY on this
-// function's success (`cutover::unlock_with`). An `Ok` over a host it did not
-// unlock leaves the cover engaged with the intent reading "off" — egress
-// blocked and nothing left that will reconcile it.
+// An `Ok` over a host it did not open says that egress is free while the cover
+// is still engaged.
 
 #[skuld::test]
 fn a_refused_delete_fails_the_disengage_instead_of_reporting_success() {
@@ -1119,11 +1117,10 @@ fn a_disengage_releases_the_lockdown_kind_only_when_every_delete_held() {
     );
 }
 
-// What `bridge unlock` hands back -------------------------------------------------------------------------------------
+// What a disengage hands back -----------------------------------------------------------------------------------------
 //
-// `disengage_lockdown` returns a `Clearance`, not a bare `Ok`: `unlock` exists so there is no next engage.
-// `cutover::unlock_with` writes the intent OFF in the statement after it, and the pre-delete that would clear the key
-// runs only from `engage_lockdown`, which an off intent prevents. So the verdict has to travel.
+// `disengage_lockdown` returns a `Clearance`, not a bare `Ok`: the pre-delete that would clear an unproven key runs only
+// from `engage_lockdown`, which an off intent prevents. So the verdict has to travel.
 
 #[skuld::test]
 fn a_disengage_that_found_nothing_still_reports_what_it_could_not_prove() {

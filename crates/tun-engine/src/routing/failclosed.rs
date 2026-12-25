@@ -309,8 +309,7 @@ pub fn reclaim_stale_tun_permit(lock: &CoverLock, tun_name: &str) {
 }
 
 /// Fail-loud disengage of a standing lockdown cover, with no running bridge.
-/// Unlike [`recover_lockdown`]'s best-effort `Sweep`, this propagates failure, so `bridge unlock` can refuse to claim
-/// success (and refuse to write the intent off) while the cover is still engaged. An absent cover is `Ok`; a real
+/// Unlike [`recover_lockdown`]'s best-effort `Sweep`, this propagates failure. An absent cover is `Ok`; a real
 /// failure (not elevated, engine open, `pfctl`) is `Err`. A pf refcount that will not drop is only logged.
 ///
 /// `Ok` carries a [`Clearance`], as [`release_all`]'s does. macOS answers [`Clearance::proven`]: pf has no
@@ -336,8 +335,8 @@ pub fn lockdown_cover_presence(state_dir: &Path) -> crate::routing::CoverPresenc
 }
 
 /// Clear every fail-closed cover this platform can install, the transient and the standing one. The caller asks nothing
-/// about presence first. The tray's Unblock item and turning the kill switch off both reach the host through
-/// this function. The reasoning is in docs/contributing/architecture/kill-switch.md#the-release-contract.
+/// about presence first. Every way out a person has reaches the host through this function. The reasoning is in
+/// docs/contributing/architecture/kill-switch.md#the-release-contract.
 ///
 /// 1. **Unconditional.** Idempotent, and `Ok` on a clean host. macOS releases by reloading pf rules, which would destroy
 ///    another program's on a clean host, so it needs evidence: pf's label or a record for the standing cover (a pf that
