@@ -14,13 +14,16 @@
 // caller-supplied token to propagate.
 #![allow(clippy::disallowed_methods)]
 
+use std::future::Future as _;
 use std::io;
 use std::net::SocketAddr;
+use std::pin::{pin, Pin};
+use std::task::{Context, Poll, Waker};
 
 use smoltcp::socket::tcp;
 use smoltcp::wire::{TcpControl, TcpSeqNumber};
-use tokio::io::{Empty, Join, Sink};
-use tokio::sync::{mpsc, oneshot};
+use tokio::io::{AsyncWriteExt, Empty, Join, ReadBuf, Sink};
+use tokio::sync::oneshot;
 
 use super::super::icmp::IcmpQuery;
 use super::super::router::IcmpRoute;
@@ -28,6 +31,7 @@ use super::super::tcp_test_support::*;
 use super::super::udp_flow::UdpFlow;
 use super::*;
 use crate::engine::config::MutEngineConfig;
+use crate::sim::{recording_router, Dispatch};
 
 // Helpers =============================================================================================================
 
@@ -332,12 +336,10 @@ async fn a_half_closing_router_still_receives_the_clients_final_bytes() {
     assert_eq!(out[0].ack, Some(TcpSeqNumber(1001 + 100 + 1)));
 }
 
-/// The router task ended and dropped its flow, so the client's final bytes cannot
-/// be delivered. Pins that they stay in `rx_buffer` through `relay_tcp_data`, and
-/// that `cleanup_finished_connections` still emits the ACK covering them and the
-/// FIN before removing the socket: they are acknowledged, then dropped.
+/// The router task ended and dropped its flow, so the client's final bytes cannot be delivered. Their ACK and the FIN's
+/// still leave. The client has finished sending, so no reset follows.
 #[skuld::test]
-async fn a_dropped_router_leaves_the_clients_final_bytes_undelivered() {
+async fn final_bytes_that_find_the_router_gone_are_acknowledged() {
     let (dropped_tx, dropped_rx) = oneshot::channel();
     let mut d = driver_with(4, Arc::new(DroppingRouter(std::sync::Mutex::new(Some(dropped_tx)))));
     let (handle, synack_seq) = admit_one(&mut d, client(), dest(), 1000, 0);
@@ -363,13 +365,8 @@ async fn a_dropped_router_leaves_the_clients_final_bytes_undelivered() {
 
     dropped_rx.await.expect("the router task dropped its flow");
     d.relay_tcp_data();
-    assert_eq!(
-        d.stack.socket(handle).recv_queue(),
-        100,
-        "nothing can be delivered once the router is gone"
-    );
-
     d.cleanup_finished_connections();
+    assert!(!d.connections.contains_key(&handle));
     let out = tcp_out(&mut d.stack);
     assert_eq!(
         out.len(),
@@ -377,6 +374,9 @@ async fn a_dropped_router_leaves_the_clients_final_bytes_undelivered() {
         "the ACK covering the undelivered bytes and the FIN still reached the wire before removal"
     );
     assert_eq!(out[0].ack, Some(TcpSeqNumber(1001 + 100 + 1)));
+
+    d.stack.poll(t(6));
+    assert!(tcp_out(&mut d.stack).is_empty());
 }
 
 /// Pins the `Router::route_tcp` contract: a router that drops its `TcpFlow`
@@ -417,9 +417,9 @@ async fn router_written_data_reaches_the_client_intact() {
     d.stack.poll(t(2));
     assert_eq!(d.stack.socket(handle).state(), tcp::State::Established);
 
-    let (tx, rx) = mpsc::channel(4);
-    d.connections.get_mut(&handle).unwrap().from_handler = rx;
-    tx.try_send(b"hello from router".to_vec()).unwrap();
+    let (mut flow, client) = TcpFlow::new(Arc::clone(&d.sniffer_semaphore));
+    d.connections.get_mut(&handle).unwrap().client = client;
+    flow.write_all(b"hello from router").await.unwrap();
 
     d.relay_tcp_data();
     d.stack.poll(t(3));
@@ -508,6 +508,444 @@ async fn a_connection_whose_client_never_answers_is_reclaimed() {
     d.cleanup_finished_connections();
 
     assert!(!d.connections.contains_key(&handle), "the stalled connection is gone");
+}
+
+// The app's close =====================================================================================================
+
+/// An app connected through the engine, with the test in the Router's place.
+struct AppConnection {
+    d: TestDriver,
+    handle: SocketHandle,
+    flow: TcpFlow,
+    /// Keeps the router task, and so the connection's permit, until the test ends.
+    _release: oneshot::Sender<()>,
+    /// The next byte the app sends.
+    seq: u32,
+    /// The next byte the app expects.
+    ack: u32,
+    now: i64,
+}
+
+impl AppConnection {
+    async fn open() -> Self {
+        Self::open_with(|_| {}).await
+    }
+
+    /// [`open`](Self::open), on an engine `prepare` has been through.
+    async fn open_with(prepare: impl FnOnce(&mut TestDriver)) -> Self {
+        let (router, mut dispatch) = recording_router();
+        let mut d = driver_with(4, router);
+        prepare(&mut d);
+        let (handle, ack) = admit_one(&mut d, client(), dest(), 1000, 4);
+        let (flow, release) = loop {
+            match dispatch.recv().await.expect("the engine dispatches the connection") {
+                Dispatch::Tcp { meta, flow, release } if meta.dst == dest() => break (flow, release),
+                _ => {}
+            }
+        };
+        let mut app = Self {
+            d,
+            handle,
+            flow,
+            _release: release,
+            seq: 1001,
+            ack,
+            now: 5,
+        };
+        app.send(TcpControl::None, &[]);
+        assert_eq!(app.d.stack.socket(handle).state(), tcp::State::Established);
+        app
+    }
+
+    /// One pass of the engine over a segment from the app. Returns what the engine wrote back.
+    fn send(&mut self, control: TcpControl, payload: &[u8]) -> Vec<Segment> {
+        let packet = segment(client(), dest(), control, self.seq, Some(self.ack), payload);
+        self.seq += payload.len() as u32 + u32::from(control == TcpControl::Fin);
+        self.pass(Some(&packet))
+    }
+
+    /// One pass of the engine, with or without a packet.
+    fn pass(&mut self, packet: Option<&[u8]>) -> Vec<Segment> {
+        self.now += 1;
+        self.d.settle_packet(packet, t(self.now));
+        tcp_out(&mut self.d.stack)
+    }
+
+    /// Read what `out` carries as the app, in order: the bytes, and whether the connection's end came with them.
+    fn receive(&mut self, out: Vec<Segment>) -> (Vec<u8>, bool) {
+        let mut bytes = Vec::new();
+        for segment in out {
+            if segment.seq.0 as u32 != self.ack {
+                continue;
+            }
+            self.ack = self.ack.wrapping_add(segment.payload.len() as u32);
+            bytes.extend(segment.payload);
+            if segment.control == TcpControl::Fin {
+                self.ack = self.ack.wrapping_add(1);
+                return (bytes, true);
+            }
+        }
+        (bytes, false)
+    }
+
+    /// How the Router learns that the client's connection ended, if it has.
+    fn client_end(&self) -> Poll<ClientEnd> {
+        pin!(self.flow.client_end()).poll(&mut Context::from_waker(Waker::noop()))
+    }
+
+    /// The Router is done with the connection.
+    fn router_drops_the_flow(&mut self) {
+        self.flow = TcpFlow::new(Arc::clone(&self.d.sniffer_semaphore)).0;
+    }
+
+    /// `out` ends in a reset the app's system accepts, and the engine holds nothing of the connection.
+    fn assert_reset(&self, out: &[Segment]) {
+        let last = out.last().expect("the engine answers the app");
+        assert_eq!(last.control, TcpControl::Rst);
+        assert_eq!(last.seq.0 as u32, self.ack);
+        assert_eq!(last.ack.map(|ack| ack.0 as u32), Some(self.seq));
+        assert!(self.d.connections.is_empty(), "the reset connection is gone");
+    }
+
+    /// Send numbered chunks until the Router's channel is full and bytes wait in the socket. Returns everything sent.
+    fn send_more_than_the_router_took(&mut self) -> Vec<u8> {
+        let mut sent = Vec::new();
+        let mut chunk = 0u32;
+        while self.d.stack.socket(self.handle).recv_queue() == 0 {
+            let payload = chunk.to_be_bytes();
+            self.send(TcpControl::None, &payload);
+            sent.extend(payload);
+            chunk += 1;
+        }
+        sent
+    }
+}
+
+/// What a Router reads from `flow` without waiting: the bytes, and whether the flow's end follows them.
+fn read_now(flow: &mut TcpFlow) -> (Vec<u8>, bool) {
+    let mut bytes = Vec::new();
+    loop {
+        let mut chunk = [0u8; 2048];
+        let mut buf = ReadBuf::new(&mut chunk);
+        match Pin::new(&mut *flow).poll_read(&mut Context::from_waker(Waker::noop()), &mut buf) {
+            Poll::Pending => return (bytes, false),
+            Poll::Ready(result) => {
+                result.expect("a flow's read never fails");
+                if buf.filled().is_empty() {
+                    return (bytes, true);
+                }
+                bytes.extend_from_slice(buf.filled());
+            }
+        }
+    }
+}
+
+#[skuld::test]
+async fn a_connection_the_app_closed_ends_for_the_router_and_leaves_the_engine() {
+    let mut app = AppConnection::open().await;
+
+    app.send(TcpControl::Fin, &[]);
+    assert_eq!(
+        read_now(&mut app.flow),
+        (vec![], true),
+        "the Router reads the end of the connection its app closed"
+    );
+
+    // The Router ends with its upstream, and the app acknowledges the engine's own FIN.
+    app.flow.shutdown().await.unwrap();
+    let out = app.pass(None);
+    assert_eq!(app.receive(out), (vec![], true));
+    app.send(TcpControl::None, &[]);
+    assert!(app.d.connections.is_empty(), "the closed connection is gone");
+}
+
+#[skuld::test]
+async fn an_app_that_closes_only_its_sending_half_receives_the_whole_answer() {
+    let mut app = AppConnection::open().await;
+    app.send(TcpControl::Fin, b"request");
+    // The answer starts only after the engine has had a pass to act on the app's half close.
+    app.pass(None);
+
+    // Larger than the socket's transmit buffer, so it takes several passes.
+    let answer: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+    app.flow.write_all(&answer).await.unwrap();
+    app.flow.shutdown().await.unwrap();
+
+    let mut received = Vec::new();
+    let mut out = app.pass(None);
+    loop {
+        assert!(!out.is_empty(), "the answer stopped after {} bytes", received.len());
+        let (bytes, ended) = app.receive(out);
+        received.extend(bytes);
+        out = app.send(TcpControl::None, &[]);
+        if ended {
+            break;
+        }
+    }
+    assert!(
+        received == answer,
+        "{} of {} bytes, or altered",
+        received.len(),
+        answer.len()
+    );
+    assert!(app.d.connections.is_empty(), "the finished connection is gone");
+}
+
+#[skuld::test]
+async fn what_the_app_sent_before_its_close_reaches_a_slow_router_before_the_end() {
+    let mut app = AppConnection::open().await;
+    let mut sent = app.send_more_than_the_router_took();
+    app.send(TcpControl::Fin, b"last");
+    sent.extend(b"last");
+
+    let (mut received, mut ended) = read_now(&mut app.flow);
+    while !ended {
+        app.pass(None);
+        let (bytes, end) = read_now(&mut app.flow);
+        assert!(
+            end || !bytes.is_empty(),
+            "after {} of {} bytes the flow has neither bytes nor its end",
+            received.len(),
+            sent.len()
+        );
+        received.extend(bytes);
+        ended = end;
+    }
+    assert_eq!(received, sent);
+}
+
+/// The Router closed its half first, so the app's FIN finishes the connection while bytes still wait in the socket.
+#[skuld::test]
+async fn an_app_closing_last_does_not_lose_what_a_slow_router_has_not_read() {
+    let mut app = AppConnection::open().await;
+    app.flow.shutdown().await.unwrap();
+    let out = app.pass(None);
+    assert_eq!(app.receive(out), (vec![], true));
+
+    let mut sent = app.send_more_than_the_router_took();
+    app.send(TcpControl::Fin, b"last");
+    sent.extend(b"last");
+    assert!(app.d.connections.is_empty(), "the finished connection is gone");
+
+    let mut received = Vec::new();
+    app.flow.read_to_end(&mut received).await.unwrap();
+    assert_eq!(received, sent);
+}
+
+/// The app closed first, and the Router closed its half before it had read everything.
+#[skuld::test]
+async fn an_app_closing_first_does_not_lose_what_a_slow_router_has_not_read() {
+    let mut app = AppConnection::open().await;
+    let mut sent = app.send_more_than_the_router_took();
+    app.send(TcpControl::Fin, b"last");
+    sent.extend(b"last");
+
+    app.flow.shutdown().await.unwrap();
+    let out = app.pass(None);
+    assert_eq!(app.receive(out), (vec![], true));
+    app.send(TcpControl::None, &[]);
+    assert!(app.d.connections.is_empty(), "the finished connection is gone");
+
+    let mut received = Vec::new();
+    app.flow.read_to_end(&mut received).await.unwrap();
+    assert_eq!(received, sent);
+}
+
+#[skuld::test]
+async fn an_app_that_resets_leaves_every_byte_and_says_so_at_once() {
+    let mut app = AppConnection::open().await;
+    let sent = app.send_more_than_the_router_took();
+    assert_eq!(app.client_end(), Poll::Pending);
+
+    app.send(TcpControl::Rst, &[]);
+    assert!(app.d.connections.is_empty(), "the reset connection is gone");
+    assert_eq!(app.client_end(), Poll::Ready(ClientEnd::Reset));
+    assert_eq!(read_now(&mut app.flow), (sent, true));
+}
+
+/// As when an answer reaches the system of an app that has closed.
+#[skuld::test]
+async fn an_app_that_finished_and_then_resets_has_finished() {
+    let mut app = AppConnection::open().await;
+    let mut sent = app.send_more_than_the_router_took();
+    app.send(TcpControl::Fin, b"last");
+    sent.extend(b"last");
+    assert_eq!(app.client_end(), Poll::Pending);
+
+    app.send(TcpControl::Rst, &[]);
+    assert!(app.d.connections.is_empty(), "the reset connection is gone");
+    assert_eq!(app.client_end(), Poll::Ready(ClientEnd::Finished));
+    assert_eq!(read_now(&mut app.flow), (sent, true));
+}
+
+/// The Router had read everything before the FIN, so only its end is left to say.
+#[skuld::test]
+async fn an_app_that_finished_ends_as_finished_even_with_nothing_left_to_read() {
+    let mut app = AppConnection::open().await;
+    app.send(TcpControl::Fin, b"request");
+    app.pass(None);
+    assert_eq!(read_now(&mut app.flow), (b"request".to_vec(), true));
+    assert_eq!(app.client_end(), Poll::Pending, "it may still wait for the answer");
+
+    app.send(TcpControl::Rst, &[]);
+    assert_eq!(app.client_end(), Poll::Ready(ClientEnd::Finished));
+}
+
+#[skuld::test]
+async fn an_app_that_falls_silent_counts_as_reset() {
+    let mut app = AppConnection::open().await;
+    let sent = app.send_more_than_the_router_took();
+
+    app.now += MutEngineConfig::default().tcp_peer_timeout.as_millis() as i64 + 1;
+    app.pass(None);
+    assert!(app.d.connections.is_empty(), "the silent connection is gone");
+    assert_eq!(app.client_end(), Poll::Ready(ClientEnd::Reset));
+    assert_eq!(read_now(&mut app.flow), (sent, true));
+}
+
+/// A new SYN from the same address finds bytes of the old connection that the Router has not read.
+#[skuld::test]
+async fn a_superseded_connection_loses_no_byte_and_ends_as_its_app_left_it() {
+    for (finished, end) in [(false, ClientEnd::Reset), (true, ClientEnd::Finished)] {
+        let mut app = AppConnection::open_with(free_the_lowest_slot).await;
+        let mut sent = app.send_more_than_the_router_took();
+        if finished {
+            app.send(TcpControl::Fin, b"last");
+            sent.extend(b"last");
+        }
+        let stale = app.handle;
+
+        app.pass(Some(&syn(client(), dest(), 900_000)));
+        assert!(!app.d.connections.contains_key(&stale), "superseded");
+        assert_eq!(app.d.connections.len(), 1, "by the new connection");
+        assert_eq!(app.client_end(), Poll::Ready(end));
+        assert_eq!(read_now(&mut app.flow), (sent, true), "{end:?}");
+    }
+}
+
+#[skuld::test]
+async fn a_driver_that_goes_away_counts_as_a_reset() {
+    let AppConnection { d, flow, _release, .. } = AppConnection::open().await;
+    drop(d);
+    assert_eq!(flow.client_end().await, ClientEnd::Reset);
+}
+
+#[skuld::test]
+async fn an_app_still_there_after_the_router_ended_its_side_has_not_ended() {
+    let mut app = AppConnection::open().await;
+    app.flow.shutdown().await.unwrap();
+    let out = app.pass(None);
+    assert_eq!(app.receive(out), (vec![], true));
+    app.send(TcpControl::None, b"more");
+
+    assert_eq!(app.client_end(), Poll::Pending);
+    assert_eq!(read_now(&mut app.flow), (b"more".to_vec(), false));
+}
+
+// The app after its flow is gone ======================================================================================
+
+fn has_reset(out: &[Segment]) -> bool {
+    out.iter().any(|segment| segment.control == TcpControl::Rst)
+}
+
+#[skuld::test]
+async fn an_app_that_still_sends_after_the_flow_is_gone_gets_its_end_and_then_a_reset() {
+    let mut app = AppConnection::open().await;
+    app.router_drops_the_flow();
+
+    let out = app.send(TcpControl::None, b"more");
+    assert!(!has_reset(&out), "the end comes first");
+    assert_eq!(app.receive(out), (vec![], true));
+
+    let out = app.send(TcpControl::None, b" and more");
+    app.assert_reset(&out);
+}
+
+#[skuld::test]
+async fn an_app_whose_last_bytes_find_the_flow_gone_gets_the_answer_and_an_ordinary_end() {
+    for answer in ["", "answer"] {
+        let mut app = AppConnection::open().await;
+        app.flow.write_all(answer.as_bytes()).await.unwrap();
+        app.router_drops_the_flow();
+
+        let out = app.send(TcpControl::Fin, b"last");
+        assert!(!has_reset(&out), "{answer:?}");
+        assert_eq!(app.receive(out), (answer.into(), true));
+        let out = app.send(TcpControl::None, &[]);
+        assert!(!has_reset(&out), "{answer:?}");
+        assert!(
+            app.d.connections.is_empty(),
+            "the finished connection is gone: {answer:?}"
+        );
+    }
+}
+
+#[skuld::test]
+async fn bytes_that_waited_in_the_socket_when_the_flow_went_count_as_sent_to_nobody() {
+    let mut app = AppConnection::open().await;
+    app.send_more_than_the_router_took();
+    app.router_drops_the_flow();
+
+    let out = app.pass(None);
+    assert_eq!(app.receive(out), (vec![], true));
+    let out = app.send(TcpControl::None, &[]);
+    app.assert_reset(&out);
+}
+
+#[skuld::test]
+async fn an_app_that_still_sends_gets_the_whole_answer_of_a_flow_that_is_gone_before_the_reset() {
+    let mut app = AppConnection::open().await;
+    // It takes so many passes that the app sends more meanwhile than the socket holds.
+    let answer: Vec<u8> = (0..5_000_000u32).map(|i| (i % 251) as u8).collect();
+    app.flow.write_all(&answer).await.unwrap();
+    app.router_drops_the_flow();
+
+    let mut received = Vec::new();
+    let mut ended = false;
+    let first = app.seq;
+    while !ended {
+        let out = app.send(TcpControl::None, &[1; CLIENT_MSS as usize]);
+        assert!(!has_reset(&out), "reset after {} bytes", received.len());
+        let last = out.last().expect("the engine answers the app");
+        assert_eq!(
+            last.ack.map(|ack| ack.0 as u32),
+            Some(app.seq),
+            "the app cannot go on sending after {} bytes of the answer",
+            received.len()
+        );
+        let (bytes, end) = app.receive(out);
+        received.extend(bytes);
+        ended = end;
+    }
+    assert!(
+        received == answer,
+        "{} of {} bytes, or altered",
+        received.len(),
+        answer.len()
+    );
+
+    assert!(
+        (app.seq - first) as usize > MutEngineConfig::default().tcp_rx_buf_size,
+        "the app sent more than the socket holds"
+    );
+
+    assert!(!has_reset(&app.pass(None)), "the app has not acknowledged the end yet");
+    let out = app.send(TcpControl::None, &[]);
+    app.assert_reset(&out);
+}
+
+#[skuld::test]
+async fn an_app_that_sends_nothing_after_the_flow_is_gone_is_not_reset() {
+    let mut app = AppConnection::open().await;
+    app.send(TcpControl::None, b"request");
+    assert_eq!(read_now(&mut app.flow), (b"request".to_vec(), false));
+    app.router_drops_the_flow();
+
+    let out = app.pass(None);
+    assert_eq!(app.receive(out), (vec![], true));
+    assert!(!has_reset(&app.send(TcpControl::None, &[])));
+    assert!(!has_reset(&app.send(TcpControl::Fin, &[])));
+    assert!(app.d.connections.is_empty(), "the closed connection is gone");
 }
 
 // settle_packet ordering ==============================================================================================

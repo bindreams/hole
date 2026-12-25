@@ -9,7 +9,8 @@ folders](privileged-folders.md).
 
 A lock on a file goes through `file_lock::Exclusive` ({src}`crates/file-lock/src/exclusive.rs`: `flock` on Unix,
 `LockFileEx` on Windows), not a second implementation. The bridge's liveness lock, `bridge-liveness.lock` in the state
-directory, is built on it ({src}`crates/bridge/src/liveness.rs`). It is held for the bridge's whole run, and `hole bridge unlock` takes it to refuse to run against a live bridge. A state file takes no lock file of its own.
+directory, is built on it ({src}`crates/bridge/src/liveness.rs`). It is held for the bridge's whole run, and `hole bridge unlock` takes it to refuse to run against a live bridge. So does [a take of a bridge's
+folder](privileged-folders.md#the-bridges-own-folders). A state file takes no lock file of its own.
 
 Whatever is at the lock's name is chosen by an attacker, and the name can change between any two calls that take it.
 `Exclusive` therefore decides on what an attacker cannot change once the file is open. The protocol, in the module doc:
@@ -30,10 +31,14 @@ single-named file the owner owns, is re-permissioned. Windows opens without `FIL
 the name can be neither removed nor renamed.
 
 The directory above the lock is as attacker-writable as the name. `Exclusive` opens it first as a `Dir`, one component at a
-time, and every later step on the lock file goes through that handle; see [the walk and the ownership-transition
-rule](privileged-folders.md#the-ownership-transition-rule). With an `owner`, the final directory must be owned by it or by
-this process. Windows has no unix ids and does not check. Missing directories above the file are created relative to their
-parent's handle, never by `create_dir_all` on a path.
+time, and every later step on the lock file goes through that handle, which `Exclusive::dir` lends to code that works in the
+locked folder; see [the walk and the ownership-transition rule](privileged-folders.md#the-ownership-transition-rule). With an
+`owner`, the final directory must be owned by it or by this process. Windows has no unix ids and does not check. Missing
+directories above the file are created relative to their parent's handle, never by `create_dir_all` on a path.
+
+`Exclusive::try_acquire_in` locks a file in a `Dir` the caller holds, and expects no owner. A take of a folder uses it: the
+folder's owner is not the right one yet. Until the folder is closed to others the name can be given to another file, so the
+take asks `Exclusive::is_at` afterwards.
 
 ### What is refused
 
@@ -51,7 +56,7 @@ caller that chooses a sink that may hold a path (`gui.log`) and never the bridge
 Every file the bridge reads back across a restart is a `util::versioned_file::VersionedFile`
 ({src}`crates/util/src/versioned_file.rs`). Each is one flat JSON object, `{"version": N, ...}`, where every version of the
 payload is its own frozen type linked to the one before. The files are `bridge-routes.json`, `bridge-target.json`,
-`bridge-startup.json`, `bridge-plugins.json`, `bridge-dns.json`, the plugin folder's `layout.json`, and the cover's
+`bridge-startup.json`, `bridge-settings.json`, `bridge-plugins.json`, `bridge-dns.json`, the plugin folder's `layout.json`, and the cover's
 `bridge-failclosed.json`, `bridge-lockdown.json`, `bridge-lockdown-pf.json` and `bridge-boottime.json`. The update marker
 `update-in-progress.json` is a `VersionedFile` too, but it lives in the log directory
 ([update cutover](update-cutover.md#the-update-marker)). The module doc is the reference for adding a version.
@@ -78,9 +83,10 @@ Three more properties follow from the contract:
   not.
 - **An error names the file, never its directory** (`StoreError::Unreadable`, `ReadFailed`).
 
-Exclusion is in two parts. `observe` and `update` take an in-process lock keyed by the file's path, so two threads never
-interleave a read with the write that depends on it. It does not exclude another process; for the bridge's state files that
-is the liveness lock above, held by the running bridge and by every command that writes state. The update marker is outside
-it: the Windows cutover child writes it, and its claim is a create-new. `create_new` takes no lock,
-since the rename that publishes the file refuses to replace and is atomic across processes. The cover has a separate lock
-for its own changes ([the cover lock](kill-switch-recovery.md#the-cover-lock)).
+Exclusion is in two parts. `observe` and `update` take an in-process lock keyed by the file's path (by the directory's
+identity for a file opened with `VersionedFile::in_dir`), so two threads never interleave a read with the write that depends
+on it. It does not exclude another process; for the bridge's state files that is the liveness lock above, held by the running
+bridge and by every command that writes state. The update marker is outside it: the Windows cutover child writes it, and its
+claim is a create-new. `create_new` takes no lock, since the rename that publishes the file refuses to replace and is atomic
+across processes. The cover has a separate lock for its own changes ([the cover
+lock](kill-switch-recovery.md#the-cover-lock)).

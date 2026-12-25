@@ -127,87 +127,118 @@ pub async fn run_roundtrip(
     cfg: &RoundtripConfig,
 ) -> Roundtrip {
     let started = Instant::now();
+    let chain = match ClientChain::start(client_plugin_path, client_opts, server_host, server_port, cfg).await {
+        Ok(chain) => chain,
+        Err(failure) => return Roundtrip::ChainFailed(failure),
+    };
+    let outcome = run_tunnel(chain.listen, method, password, sentinel, cfg, started).await;
+    chain.stop().await;
+    outcome
+}
 
-    // Reserve SS_LOCAL, spawn the client chain, and await its readiness.
-    // Retried, unboundedly, only on `StartError::BindConflict` — real
-    // ephemeral-port saturation, which no retry budget should mask. Every
-    // other outcome (ready, a non-conflict `StartError`, a dropped sender, or
-    // the per-attempt `cfg.ready_timeout` firing) ends the loop, so an
-    // ambiguous or wedged child cannot spin. The outer bound is the
-    // `test-plugin-e2e` step's `timeout-minutes` in `ci.yaml`, which fails the
-    // step with its log kept; the milestone logging below leaves evidence in
-    // that log if it fires.
-    let mut attempt: u64 = 1;
-    let (listen, cancel, handle) = loop {
-        // SS_LOCAL: why this reservation is TCP+UDP is in the `ports` module doc.
-        let local = match ports::reserve_ss_local().await {
-            Ok(addr) => addr,
-            Err(e) => return Roundtrip::ChainFailed(ChainFailure::Reservation(e)),
-        };
+/// A running client-mode plugin chain.
+pub struct ClientChain {
+    /// Where a shadowsocks client connects.
+    pub listen: SocketAddr,
+    cancel: CancellationToken,
+    handle: tokio::task::JoinHandle<garter::Result<()>>,
+}
 
-        // Sanctioned: this crate is outside the bridge cancel chain
-        // (clippy.toml `CancellationToken::new` rule); the chain owns this
-        // token's whole life.
-        #[allow(clippy::disallowed_methods)]
-        let cancel = CancellationToken::new();
-        let (ready_tx, ready_rx) = oneshot::channel();
-        let plugin = garter::BinaryPlugin::new(client_plugin_path, client_opts).readiness(cfg.client_readiness);
-        let runner = garter::ChainRunner::new()
-            .add(Box::new(plugin))
-            .cancel_token(cancel.clone())
-            .on_ready(ready_tx);
+impl ClientChain {
+    /// Start `client_plugin_path` in client mode towards a server-mode plugin at `(server_host, server_port)`.
+    pub async fn start(
+        client_plugin_path: &str,
+        client_opts: Option<&str>,
+        server_host: &str,
+        server_port: u16,
+        cfg: &RoundtripConfig,
+    ) -> Result<Self, ChainFailure> {
+        // Reserve SS_LOCAL, spawn the client chain, and await its readiness.
+        // Retried, unboundedly, only on `StartError::BindConflict` — real
+        // ephemeral-port saturation, which no retry budget should mask. Every
+        // other outcome (ready, a non-conflict `StartError`, a dropped sender, or
+        // the per-attempt `cfg.ready_timeout` firing) ends the loop, so an
+        // ambiguous or wedged child cannot spin. The outer bound is the
+        // `test-plugin-e2e` step's `timeout-minutes` in `ci.yaml`, which fails the
+        // step with its log kept; the milestone logging below leaves evidence in
+        // that log if it fires.
+        let mut attempt: u64 = 1;
+        loop {
+            // SS_LOCAL: why this reservation is TCP+UDP is in the `ports` module doc.
+            let local = match ports::reserve_ss_local().await {
+                Ok(addr) => addr,
+                Err(e) => return Err(ChainFailure::Reservation(e)),
+            };
 
-        let env = garter::PluginEnv {
-            local_host: local.ip(),
-            local_port: local.port(),
-            remote_host: server_host.to_string(),
-            remote_port: server_port,
-            // `ChainRunner::run` ignores this field for a `BinaryPlugin`
-            // chain — the child's `SS_PLUGIN_OPTIONS` is set from
-            // `BinaryPlugin::new`'s `options` (see garter/src/binary.rs).
-            // Setting it here would be dead.
-            plugin_options: None,
-        };
-        let handle = tokio::spawn(async move { runner.run(env).await });
+            // Sanctioned: this crate is outside the bridge cancel chain
+            // (clippy.toml `CancellationToken::new` rule); the chain owns this
+            // token's whole life.
+            #[allow(clippy::disallowed_methods)]
+            let cancel = CancellationToken::new();
+            let (ready_tx, ready_rx) = oneshot::channel();
+            let plugin = garter::BinaryPlugin::new(client_plugin_path, client_opts).readiness(cfg.client_readiness);
+            let runner = garter::ChainRunner::new()
+                .add(Box::new(plugin))
+                .cancel_token(cancel.clone())
+                .on_ready(ready_tx);
 
-        match timeout(cfg.ready_timeout, ready_rx).await {
-            Ok(Ok(Ok(chain_ready))) => break (chain_ready.listen, cancel, handle),
-            Ok(Ok(Err(garter::StartError::BindConflict { addr, errno }))) => {
-                if attempt == 1 || attempt.is_multiple_of(10) {
-                    tracing::info!(
-                        attempt,
-                        %addr,
-                        errno,
-                        "client plugin SS_LOCAL bind conflict; retrying with a fresh port"
-                    );
+            let env = garter::PluginEnv {
+                local_host: local.ip(),
+                local_port: local.port(),
+                remote_host: server_host.to_string(),
+                remote_port: server_port,
+                // `ChainRunner::run` ignores this field for a `BinaryPlugin`
+                // chain — the child's `SS_PLUGIN_OPTIONS` is set from
+                // `BinaryPlugin::new`'s `options` (see garter/src/binary.rs).
+                // Setting it here would be dead.
+                plugin_options: None,
+            };
+            let handle = tokio::spawn(async move { runner.run(env).await });
+
+            match timeout(cfg.ready_timeout, ready_rx).await {
+                Ok(Ok(Ok(chain_ready))) => {
+                    return Ok(Self {
+                        listen: chain_ready.listen,
+                        cancel,
+                        handle,
+                    })
                 }
-                cancel.cancel();
-                let _ = handle.await;
-                attempt = attempt.saturating_add(1);
-            }
-            Ok(Ok(Err(start_err))) => {
-                cancel.cancel();
-                let _ = handle.await;
-                return Roundtrip::ChainFailed(ChainFailure::Start(start_err));
-            }
-            Ok(Err(_recv)) => {
-                cancel.cancel();
-                return Roundtrip::ChainFailed(ChainFailure::ReadyDropped(handle.await));
-            }
-            Err(elapsed) => {
-                cancel.cancel();
-                handle.abort();
-                return Roundtrip::ChainFailed(ChainFailure::ReadyTimeout(elapsed));
+                Ok(Ok(Err(garter::StartError::BindConflict { addr, errno }))) => {
+                    if attempt == 1 || attempt.is_multiple_of(10) {
+                        tracing::info!(
+                            attempt,
+                            %addr,
+                            errno,
+                            "client plugin SS_LOCAL bind conflict; retrying with a fresh port"
+                        );
+                    }
+                    cancel.cancel();
+                    let _ = handle.await;
+                    attempt = attempt.saturating_add(1);
+                }
+                Ok(Ok(Err(start_err))) => {
+                    cancel.cancel();
+                    let _ = handle.await;
+                    return Err(ChainFailure::Start(start_err));
+                }
+                Ok(Err(_recv)) => {
+                    cancel.cancel();
+                    return Err(ChainFailure::ReadyDropped(handle.await));
+                }
+                Err(elapsed) => {
+                    cancel.cancel();
+                    handle.abort();
+                    return Err(ChainFailure::ReadyTimeout(elapsed));
+                }
             }
         }
-    };
+    }
 
-    let outcome = run_tunnel(listen, method, password, sentinel, cfg, started).await;
-
-    // Graceful chain teardown (SIP003u shutdown), then await the runner task.
-    cancel.cancel();
-    let _ = handle.await;
-    outcome
+    /// Graceful chain teardown (SIP003u shutdown), then await the runner task.
+    pub async fn stop(self) {
+        self.cancel.cancel();
+        let _ = self.handle.await;
+    }
 }
 
 async fn run_tunnel(

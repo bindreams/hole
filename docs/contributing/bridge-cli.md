@@ -23,7 +23,14 @@ Options of `bridge run`:
 
 - `--socket-path`, `--log-dir`, `--state-dir` override the default locations. The folder of a `--socket-path` gets the
   same link walk as the default folder, and nothing more: Hole does not require the bridge to own it, and whoever passes
-  it vouches for it. The safety work is on the default path of a production install.
+  it vouches for it. The safety work is on the default path of a production install. Do not point `--state-dir` at the
+  service's own directory (`/var/db/hole/state` on macOS). While your bridge runs there, `hole bridge uninstall` removes
+  the service but cannot lift the kill switch's block and fails: end your bridge and uninstall again. After a reinstall
+  the new service does not answer until your bridge has ended.
+  On macOS a bridge run this way refuses an update: an update needs the installed service.
+- `--chown-dirs`, `--no-chown-dirs`: what to do when the state or the log directory is not as Hole makes it. The last one
+  given wins, and the default is `--no-chown-dirs`. See [The directories of a bridge run by
+  hand](#the-directories-of-a-bridge-run-by-hand). Neither has an effect with `--service`.
 - `--plugin-dir DIR` runs the plugins found in `DIR` instead of the ones beside the executable. The bridge reads the
   folder and never writes it. It cannot be combined with `--service`. On macOS the folder must carry a current
   `layout.json` stamp, which says it is a Hole plugin folder but not who can write it, so name only a folder that only
@@ -59,6 +66,55 @@ MSI's major-upgrade path: it removes the service but leaves every cover engaged.
 recovery.
 ```
 
+### The directories of a bridge run by hand
+
+Before `hole bridge run` writes a log or opens its socket, it looks at its state directory and its log directory,
+wherever their paths come from. A missing directory is made, with the missing ones above it. One that exists is used
+only if it is as Hole makes it:
+
+| Directory | macOS                                                                                                                                                   | Windows                                                                                                                                                                      |
+| --------- | ------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| State     | Yours (with `sudo`, the account that ran `sudo`), mode `rwx------`, and no access list entry that lets another account in                               | Owned by you, SYSTEM, TrustedInstaller, Administrators or a member of Administrators. One of them has full control, and no other account has any access.                     |
+| Log       | Yours (with `sudo`, the account that ran `sudo`), mode `rwxr-xr-x` or stricter for others, and no access list entry that lets another account change it | Owned by you, SYSTEM, TrustedInstaller, Administrators or a member of Administrators. One of them has full control, and other accounts can read at most, new files included. |
+
+Otherwise the command names each such directory, changes nothing and exits with 1:
+
+```text
+The following directories have the wrong permissions:
+/var/db: alice:alice rwxr-x--- instead of bob:bob rwx------
+The command has been aborted for safety reasons. Use `--chown-dirs` to take ownership of the directories automatically.
+```
+
+On Windows a line below the directory says so if the members of Administrators could not be listed. An account that may be
+one of them then counts as another account.
+
+With `--chown-dirs` the bridge gives each such directory the owner and the permissions in the message, prints what it
+changed, and starts:
+
+- Hole's own files in the directory, recognized by name, are given the same owner, and permissions no
+  wider than those of the files Hole makes. In a log directory these are the logs and the lock file
+  `bridge-liveness.lock`, which the bridge makes if it is missing. Backups of a file that could not be read
+  (`<name>.unreadable.bak`) are among them.
+- Anything else that has the name `bridge-liveness.lock` (a link, a directory, a file with a second name) is renamed to
+  `bridge-liveness.lock.set-aside`, and a new lock file is made.
+- Hole's crash records in it are renamed to `<name>.set-aside` and not used, so what the run that wrote them
+  left on the computer is not undone. A restart of the computer removes it. Without a restart,
+  `scripts/network-reset.py` removes the routes into the tunnel and, on Windows, the adapter. Remove the route to the
+  server, which `bridge-routes.json.set-aside` names, and end a plugin that still runs by hand. In a log directory these
+  records are the crash markers and the update marker.
+- Nothing else in the directory is changed: no other file, no folder, no link, and no file that has a second name.
+- A directory that a running bridge uses as its state directory is refused, also when it is named as the log directory.
+  If its owner and permissions were changed before the bridge was found, they stay changed, and the bridge may have no
+  access to its files. The message says what they were and what they are. End that bridge and run the command again.
+- If a directory or a file cannot be taken, the command names it, prints what it had changed by then, a lock file it made
+  included, and exits with 1. The directory still counts as wrong, and the next run with `--chown-dirs` takes it from
+  there.
+
+Do not run two commands with `--chown-dirs` on one directory at the same time: the second can rename the crash records
+of a bridge that the first one started.
+
+A path that is a link or not a directory, or that cannot be read, is refused with or without the flag.
+
 ## `hole proxy`
 
 These wrap the IPC requests the app sends, and read a `ServerEntry` (`server`, `server_port`, `method`, `password`, and
@@ -70,6 +126,8 @@ the installed bridge from a shell without the GUI.
 | `hole proxy start --config-file PATH`       | Starts the proxy with the server in the file.              |
 | `hole proxy stop`                           | Stops the proxy.                                           |
 | `hole proxy test-server --config-file PATH` | Runs one connectivity test against the server in the file. |
+
+Ctrl+C on `hole proxy start` ends only the command. The bridge goes on with the start, and `hole proxy stop` ends it.
 
 Options of `proxy start`:
 

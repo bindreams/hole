@@ -68,8 +68,9 @@ impl super::pf_record::PfRecord for LockdownPfState {
 
 impl super::StateFile<LockdownPfState> {
     /// The release's restore choice: the baseline a standing release loads, or `None` when it must reload
-    /// `/etc/pf.conf`. Every release of the standing cover asks it, and an unusable or unreadable record says here that
-    /// it has no snapshot to restore. That is a log line, so this is not a pure query: ask it once per release.
+    /// `/etc/pf.conf`. Every release of the standing cover asks it, and a missing, unusable or unreadable record says
+    /// here that it has no snapshot to restore. That is a log line, so this is not a pure query: ask it once per
+    /// release.
     ///
     /// A record with no captured baseline has none to load: its `main_snapshot` is empty, and loading that would leave
     /// a pass-all host. No record at all means presence was established by pf's label alone.
@@ -78,7 +79,13 @@ impl super::StateFile<LockdownPfState> {
         match self {
             StateFile::Present(st) if st.main_snapshot_captured => Some(st),
             StateFile::Present(_) => None,
-            StateFile::Absent => None,
+            StateFile::Absent => {
+                tracing::warn!(
+                    "standing lockdown-pf-state file is gone; no snapshot to restore, falling back to the default \
+                     ruleset, and the pf enable refcount it named may stay until a reboot"
+                );
+                None
+            }
             StateFile::Unusable { .. } => {
                 tracing::warn!(
                     "standing lockdown-pf-state file is unusable; no snapshot to restore, falling back to the \

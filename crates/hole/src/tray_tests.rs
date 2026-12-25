@@ -93,6 +93,10 @@ fn start_response_outcomes() {
         Outcome(ToggleOutcome::Running)
     ));
     assert!(matches!(sf(StartError::NetworkBlocked), Fail(_)));
+    let Fail(exiting) = sf(StartError::Exiting) else {
+        panic!("a start refused by an Exit is a failure");
+    };
+    assert_eq!(exiting, "Hole is exiting.");
     assert!(matches!(sf(StartError::Failed { message: "boom".into() }), Fail(_)));
     assert!(matches!(
         outcome_for_start_response(&Err(ClientError::PermissionDenied)),
@@ -489,6 +493,7 @@ fn status_resp(running: bool) -> BridgeResponse {
         lockdown_enabled: false,
         cover_presence: CoverPresence::Absent,
         blocked_until_connected: false,
+        settings_revision: hole_common::settings::Revision::absent(),
     }
 }
 

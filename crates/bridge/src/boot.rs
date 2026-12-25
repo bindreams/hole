@@ -11,15 +11,35 @@ use crate::dns::system::Dns;
 use crate::proxy::Proxy;
 use crate::proxy_manager::ProxyManager;
 
-/// Recover what a previous bridge left behind, then reconcile the persisted
+/// Proof that this start reaped a previous bridge's recorded plugins (best effort). Required by what must not run
+/// beside them: the plugin-folder preparation and the reconcile.
+pub struct LeftPluginsEnded(());
+
+/// Ends the plugins a previous bridge left recorded under `state_dir`. Runs once, after this bridge took the liveness
+/// lock: the reap kills every plugin the state file records and cannot tell a previous bridge's from this one's.
+pub async fn end_left_plugins(state_dir: &Path) -> LeftPluginsEnded {
+    crate::plugin_recovery::reap_recorded_plugins_blocking(state_dir).await;
+    LeftPluginsEnded(())
+}
+
+/// Recover the routes a previous bridge left behind, then reconcile the persisted
 /// target. Runs once, after the IPC socket is bound and before it is served.
-pub async fn recover_then_reconcile<P, R, D>(proxy: &Arc<Mutex<ProxyManager<P, R, D>>>, cancel: &CancellationToken)
-where
+pub async fn recover_then_reconcile<P, R, D>(
+    proxy: &Arc<Mutex<ProxyManager<P, R, D>>>,
+    cancel: &CancellationToken,
+    left_plugins: LeftPluginsEnded,
+) where
     P: Proxy,
     R: Routing + 'static,
     D: Dns,
 {
-    recover_then_reconcile_with(proxy, cancel, crate::route_recovery::recover_bridge_routes).await;
+    recover_then_reconcile_with(
+        proxy,
+        cancel,
+        left_plugins,
+        crate::route_recovery::recover_bridge_routes,
+    )
+    .await;
 }
 
 /// [`recover_then_reconcile`] with the route-recovery verdict injected, for
@@ -27,6 +47,7 @@ where
 pub(crate) async fn recover_then_reconcile_with<P, R, D, F>(
     proxy: &Arc<Mutex<ProxyManager<P, R, D>>>,
     cancel: &CancellationToken,
+    _left_plugins: LeftPluginsEnded,
     recover: F,
 ) where
     P: Proxy,
@@ -34,12 +55,7 @@ pub(crate) async fn recover_then_reconcile_with<P, R, D, F>(
     D: Dns,
     F: FnOnce(&Path, Option<(u32, u32)>) -> Recovery + Send + 'static,
 {
-    let state_dir = proxy.lock().await.routing_handle().state_dir().to_path_buf();
     crate::route_recovery::recover_and_record(proxy, recover).await;
-    // Before the reconcile: the reap kills every plugin the state file records
-    // and cannot tell a previous bridge's from the one the reconcile's
-    // auto-connect is about to record.
-    crate::plugin_recovery::reap_recorded_plugins_blocking(&state_dir).await;
     crate::reconciler::reconcile_once(proxy, cancel).await;
 }
 

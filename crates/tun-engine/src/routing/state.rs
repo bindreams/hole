@@ -21,11 +21,12 @@ use util::versioned_file::{
 };
 
 use super::split::HALVES;
-use super::RouteId;
+use super::{RouteId, IPV6_FORM_BEFORE_SCHEMA_5};
+use crate::gateway::NextHop;
 
 // Types ===============================================================================================================
 
-/// The IPv4 server-bypass route's form when this record's own routes went
+/// The server-bypass route's form when this record's own routes went
 /// in — [`crate::gateway::NextHop`] at install time, persisted so a later
 /// teardown (possibly a different process, after a crash) rebuilds the
 /// matching delete command instead of guessing.
@@ -46,6 +47,15 @@ pub enum RouteForm {
     OnLink,
 }
 
+impl From<NextHop> for RouteForm {
+    fn from(next_hop: NextHop) -> Self {
+        match next_hop {
+            NextHop::Via(_) => Self::Via,
+            NextHop::OnLink => Self::OnLink,
+        }
+    }
+}
+
 /// Filename of the persisted state file under `state_dir`. Exported so
 /// external tooling (notably `scripts/network-reset.py`) can reference the
 /// single source of truth.
@@ -60,15 +70,13 @@ pub struct RouteState {
     pub tun_name: String,
     pub server_ip: IpAddr,
     pub interface_name: String,
-    /// The gateway `install` bypassed the tunnel through when this record's
-    /// own routes went in. `None` only for a record migrated from schema 1
-    /// or 2, which never persisted it — those deletes fall back to the old
-    /// unscoped form (a disclosed residual). A fresh write always sets `Some`.
+    /// The gateway of `install`'s route to the server, which the server bypass
+    /// went through when `installed` names one. `None` for an on-link route,
+    /// and for a record migrated from schema 1 or 2, which never persisted it:
+    /// those deletes fall back to the old unscoped form.
     pub original_gateway: Option<IpAddr>,
-    /// The form `original_gateway`'s bypass route was installed in — see
-    /// [`RouteForm`]. Migrated records default to [`RouteForm::Via`], same as
-    /// `original_gateway` defaulting to `None`: on-link support postdates
-    /// every schema this migrates from.
+    /// The form the server bypass was installed in — see [`RouteForm`]. Says
+    /// nothing when `installed` names no bypass.
     pub route_form: RouteForm,
     /// The routes that run got into the table. Recovery deletes these and
     /// nothing else — see [`RouteId`] for the delete-side selectivity this
@@ -283,6 +291,14 @@ impl Schema for RouteStateV4 {
     }
 }
 
+/// The form whose delete finds the bypass a release before schema 5 added for `server_ip` and recorded as `recorded`.
+fn form_before_schema_5(server_ip: IpAddr, recorded: RouteForm) -> RouteForm {
+    match server_ip {
+        IpAddr::V4(_) => recorded,
+        IpAddr::V6(_) => IPV6_FORM_BEFORE_SCHEMA_5,
+    }
+}
+
 impl From<StaleRecordV4> for StaleRecord {
     fn from(old: StaleRecordV4) -> Self {
         Self {
@@ -290,7 +306,7 @@ impl From<StaleRecordV4> for StaleRecord {
             server_ip: old.server_ip,
             interface_name: old.interface_name,
             original_gateway: old.original_gateway,
-            route_form: old.route_form,
+            route_form: form_before_schema_5(old.server_ip, old.route_form),
             installed: old.installed.into_iter().map(RouteId::from).collect(),
         }
     }
@@ -308,7 +324,7 @@ impl Schema for RouteState {
             server_ip: prev.server_ip,
             interface_name: prev.interface_name,
             original_gateway: prev.original_gateway,
-            route_form: prev.route_form,
+            route_form: form_before_schema_5(prev.server_ip, prev.route_form),
             installed: prev.installed.into_iter().map(RouteId::from).collect(),
             stale: prev.stale.into_iter().map(StaleRecord::from).collect(),
         }

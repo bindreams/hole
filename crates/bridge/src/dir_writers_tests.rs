@@ -22,6 +22,7 @@ use std::ffi::OsStr;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use hole_common::layout::{FolderLayout, FolderLock, Migrated, Step, StepError, StepFolder};
 use hole_common::logging::dir_rotate::DirRotate;
 use hole_common::update_marker::{self, MarkerInfo, MARKER_FILE};
 use tun_engine::routing::failclosed::CoverLock;
@@ -29,9 +30,13 @@ use tun_engine::routing::state as route_state;
 use util::dir::testing::{plant_link, user_dir};
 use util::dir::{Dir, Refusal};
 
+use crate::own_folders::{files, FolderKind};
+use crate::settings;
 use crate::target::{self, Target};
 use crate::test_support::target_records;
-use util::versioned_file::{CreateOutcome, StoreError};
+use util::versioned_file::{
+    Change, CreateOutcome, DefaultPlacement, Obsolete, Role, Schema, StoreError, VersionedState,
+};
 
 mod scan;
 
@@ -52,6 +57,8 @@ enum AtAPlantedName {
     KeepsAFileItsOwnerOwns,
     /// A claim that is lost: `AlreadyExists`, with the planted name left as it was.
     ClaimedElsewhere,
+    /// Creates only at a free name: whatever is planted there stays, and the writer succeeds without it or refuses.
+    LeavesWhatIsThere,
     /// Writes under another name and leaves the planted one as it was.
     WritesElsewhere,
     /// Removes a regular file at the name, a hard link included, and may leave anything else there: the sweep of an
@@ -62,6 +69,9 @@ enum AtAPlantedName {
 impl AtAPlantedName {
     /// Whether `result` of running the writer is what this kind answers, given what the folder shows afterwards.
     fn accepts(self, result: &io::Result<()>, after: &Afterwards) -> Result<(), String> {
+        if matches!(self, AtAPlantedName::LeavesWhatIsThere) && !after.name_leads_to_the_victim {
+            return Err("did not leave what was planted at the name".to_owned());
+        }
         if let Err(err) = result {
             let refusal = is_a_refusal(err);
             let lost_claim =
@@ -83,6 +93,7 @@ impl AtAPlantedName {
             }
             AtAPlantedName::KeepsAFileItsOwnerOwns => Ok(()),
             AtAPlantedName::ClaimedElsewhere => Err("succeeded at a name somebody else holds".to_owned()),
+            AtAPlantedName::LeavesWhatIsThere => Ok(()),
             AtAPlantedName::WritesElsewhere if after.holds_another_name => Ok(()),
             AtAPlantedName::WritesElsewhere => Err("succeeded, and wrote nothing under another name".to_owned()),
             AtAPlantedName::RemovesOnlyAFile if after.name_leads_to_the_victim && !after.name_is_a_link => {
@@ -121,7 +132,8 @@ fn left_as_it_is_unless_nothing_was_there(outcome: util::versioned_file::UpdateO
 }
 
 /// Whether `err` is, or wraps, a refusal that names what it refused: the walk's (`util::dir::Refusal`), the lock's, a
-/// versioned file's decision to leave a file it cannot read as it is, or the update marker's refusal to stamp one.
+/// versioned file's decision to leave a file it cannot read as it is, a layout step's that the name has to be freed, or
+/// the update marker's refusal to stamp one.
 fn is_a_refusal(err: &io::Error) -> bool {
     util::error::links(err).any(|link| {
         let versioned_file_left_it = matches!(
@@ -132,6 +144,7 @@ fn is_a_refusal(err: &io::Error) -> bool {
             || link.downcast_ref::<file_lock::Refused>().is_some()
             || link.downcast_ref::<LeftAsItIs>().is_some()
             || link.downcast_ref::<update_marker::NoMarkerToStamp>().is_some()
+            || matches!(link.downcast_ref::<StepError>(), Some(StepError::NotAFile { .. }))
             || versioned_file_left_it
     })
 }
@@ -155,6 +168,9 @@ struct Writer {
     sources: &'static [&'static str],
     /// The names in the writer's directory it acts on, which a user can plant.
     names: &'static [&'static str],
+    /// The bridge folder the files it leaves live in. `None` for a writer of another folder, or of files only a test
+    /// has: a take knows none of those.
+    home: Option<FolderKind>,
     /// What it does at one.
     at_a_planted_name: AtAPlantedName,
     /// Whether this platform runs the row: a writer of another platform is listed for its sources only.
@@ -170,6 +186,90 @@ const LOG_FALLBACK_NAME: &str = "bridge.log.1.fallback";
 const SOCKET_NAME: &str = "hole-bridge.sock";
 const CRASH_PID: u32 = 4242;
 const CRASH_MARKER_NAME: &str = "crash-bridge-4242.marker";
+const LAYOUT_STAMP_NAME: &str = "writers-layout.json";
+const LAYOUT_FILE_NAME: &str = "writers-layout-file.json";
+
+/// A chain of one step that makes one file.
+struct OneFileLayout;
+
+impl FolderLayout for OneFileLayout {
+    const STAMP_FILE: &'static str = LAYOUT_STAMP_NAME;
+    const LOCK_FILE: &'static str = LOCK_NAME;
+    const STEPS: &'static [Step] = &[make_layout_file];
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct LayoutFile {}
+
+impl Schema for LayoutFile {
+    const VERSION: u32 = 1;
+    type Prev = Obsolete<0>;
+    fn upgrade(prev: Obsolete<0>) -> Self {
+        match prev {}
+    }
+}
+
+impl VersionedState for LayoutFile {
+    const FILE_NAME: &'static str = LAYOUT_FILE_NAME;
+    const ROLE: Role = Role::Decision;
+}
+
+fn make_layout_file(folder: &StepFolder<'_>) -> Result<(), StepError> {
+    folder.create(LayoutFile {})?;
+    Ok(())
+}
+
+fn migrate_locked(dir: &Path, owner: Owner) -> io::Result<Migrated> {
+    let lock = FolderLock::<OneFileLayout>::acquire(dir, owner)?;
+    Ok(hole_common::layout::migrate(&lock, &DefaultPlacement { owner }))
+}
+
+/// [`migrate_locked`], giving what `migrate` reports as the writer's result.
+fn migrate_one_file(dir: &Path, owner: Owner) -> io::Result<()> {
+    match migrate_locked(dir, owner)? {
+        Migrated::AtTop { .. } => Ok(()),
+        Migrated::Advanced { .. } => Ok(()),
+        Migrated::Newer { .. } => Ok(()),
+        Migrated::Stopped { error, .. } => Err(io::Error::other(error)),
+        Migrated::StampUnreadable => Err(io::Error::other(LeftAsItIs)),
+    }
+}
+
+/// [`migrate_one_file`] with no stamp from an earlier run, so that the step runs each time.
+fn create_the_layout_file(dir: &Path, owner: Owner) -> io::Result<()> {
+    match std::fs::remove_file(dir.join(LAYOUT_STAMP_NAME)) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
+        _ => migrate_one_file(dir, owner),
+    }
+}
+
+/// Adds a rule under a new id, so that every run has something to store.
+fn store_a_setting(dir: &Path, owner: Owner) -> Result<(), settings::ChangeError> {
+    use hole_common::config::{FilterAction, FilterRule, MatchType};
+    use hole_common::settings::{RuleId, SettingsChange};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static RULES: AtomicU64 = AtomicU64::new(0);
+    let rule = FilterRule {
+        address: "example.com".to_owned(),
+        matching: MatchType::Exactly,
+        action: FilterAction::Block,
+    };
+    let id = RuleId(RULES.fetch_add(1, Ordering::Relaxed).to_string());
+    settings::SettingsStore::new(dir, owner)
+        .apply_change(SettingsChange::AddRule { id, rule })
+        .map(drop)
+}
+
+/// As a past release wrote it: no code of this one does.
+fn store_dns_state(dir: &Path, owner: Owner) -> Result<(), StoreError> {
+    let state = crate::dns_state::DnsState {
+        advertised: Vec::new(),
+        adapters: Vec::new(),
+    };
+    crate::dns_state::file(dir)
+        .update(&DefaultPlacement { owner }, |_| (Change::Store(state), ()))
+        .map(drop)
+}
 
 /// Of this host, so `update_marker::read` restores its driver and answers `Present`.
 fn marker_info() -> MarkerInfo {
@@ -214,6 +314,7 @@ fn macos_writers() -> Vec<Writer> {
     vec![
         Writer {
             name: "the pf cover state, swapped",
+            home: Some(FolderKind::State),
             sources: &["crates/tun-engine/src/routing/failclosed/pf_record.rs"],
             names: &[failclosed_state::STATE_FILE_NAME],
             at_a_planted_name: AtAPlantedName::Replaces,
@@ -230,6 +331,7 @@ fn macos_writers() -> Vec<Writer> {
         },
         Writer {
             name: "the pf cover state, cleared",
+            home: Some(FolderKind::State),
             sources: &[],
             names: &[failclosed_state::STATE_FILE_NAME],
             at_a_planted_name: AtAPlantedName::Replaces,
@@ -246,6 +348,7 @@ fn macos_writers() -> Vec<Writer> {
         },
         Writer {
             name: "the pf lockdown state, swapped",
+            home: Some(FolderKind::State),
             sources: &[],
             names: &[lockdown_pf_state::STATE_FILE_NAME],
             at_a_planted_name: AtAPlantedName::Replaces,
@@ -264,6 +367,7 @@ fn macos_writers() -> Vec<Writer> {
         },
         Writer {
             name: "the pf lockdown state, cleared",
+            home: Some(FolderKind::State),
             sources: &[],
             names: &[lockdown_pf_state::STATE_FILE_NAME],
             at_a_planted_name: AtAPlantedName::Replaces,
@@ -278,14 +382,62 @@ fn macos_writers() -> Vec<Writer> {
                 _ => Ok(()),
             },
         },
+        Writer {
+            name: "the service's helper and plist, installed",
+            home: None,
+            sources: &["crates/bridge/src/dir_ops.rs"],
+            names: &["com.hole.bridge", "com.hole.bridge.plist"],
+            at_a_planted_name: AtAPlantedName::Replaces,
+            runs_here: true,
+            run: |dir, owner| {
+                let app = tempfile::tempdir()?;
+                let source = app.path().join("hole");
+                std::fs::write(&source, b"hole fixture")?;
+                let files = crate::platform::os::ServiceFiles {
+                    helper: dir.join("com.hole.bridge"),
+                    plist: dir.join("com.hole.bridge.plist"),
+                    dirs: vec![dir.join("log")],
+                    owner: owner.expect("the unix owner is always given"),
+                };
+                crate::platform::os::write_service_files(&files, &files.open_target(&source)?)
+            },
+        },
+        Writer {
+            name: "the helper an update stages",
+            home: None,
+            sources: &["crates/bridge/src/dir_ops.rs"],
+            names: &["com.hole.bridge.staged"],
+            at_a_planted_name: AtAPlantedName::Replaces,
+            runs_here: true,
+            run: |dir, owner| {
+                let payload = tempfile::tempdir()?;
+                let app = payload.path().join("Hole.app");
+                std::fs::create_dir_all(app.join("Contents/MacOS"))?;
+                std::fs::write(app.join("Contents/MacOS/hole"), b"hole fixture")?;
+                let targz = payload.path().join("payload.tar.gz");
+                payload_archive::pack_targz(&app, &targz)?;
+                let stage = crate::cutover::extract::HelperStage {
+                    path: dir.join("com.hole.bridge.staged"),
+                    owner: owner.expect("the unix owner is always given"),
+                };
+                let images = crate::cutover::extract::extract_to(&targz, &payload.path().join("state"), stage)?;
+                // Kept, as the swap keeps it.
+                images.helper.swapped_in();
+                Ok(())
+            },
+        },
     ]
 }
 
 #[cfg(not(target_os = "macos"))]
 fn macos_writers() -> Vec<Writer> {
     vec![Writer {
-        name: "the pf states (macOS)",
-        sources: &["crates/tun-engine/src/routing/failclosed/pf_record.rs"],
+        name: "the pf states and the service's files (macOS)",
+        home: None,
+        sources: &[
+            "crates/tun-engine/src/routing/failclosed/pf_record.rs",
+            "crates/bridge/src/dir_ops.rs",
+        ],
         names: &[],
         at_a_planted_name: AtAPlantedName::Replaces,
         runs_here: false,
@@ -298,6 +450,7 @@ fn macos_writers() -> Vec<Writer> {
 fn windows_writers() -> Vec<Writer> {
     vec![Writer {
         name: "the old binaries beside the bridge, swept",
+        home: None,
         sources: &["crates/bridge/src/platform/windows.rs"],
         names: &["hole.exe.old-0.0.1"],
         at_a_planted_name: AtAPlantedName::RemovesOnlyAFile,
@@ -323,6 +476,7 @@ fn windows_writers() -> Vec<Writer> {
 fn windows_writers() -> Vec<Writer> {
     vec![Writer {
         name: "the old binaries beside the bridge, swept (Windows)",
+        home: None,
         sources: &["crates/bridge/src/platform/windows.rs"],
         names: &[],
         at_a_planted_name: AtAPlantedName::RemovesOnlyAFile,
@@ -337,10 +491,9 @@ fn plugin_folder_writers() -> Vec<Writer> {
     use crate::plugin_repair::{apply, layout_stamp, EmbeddedPlugin, PluginDirLayout, RepairOutcome};
 
     fn layout_at(dir: &Path, owner: Owner) -> PluginDirLayout {
-        PluginDirLayout {
-            dir: dir.to_path_buf(),
-            owner: owner.expect("the unix owner is always given"),
-        }
+        let above = dir.parent().expect("a folder below the test's");
+        let owner = owner.expect("the unix owner is always given");
+        PluginDirLayout::new(dir.to_path_buf(), above.to_path_buf(), owner).expect("a folder in another")
     }
     fn plugins() -> Vec<EmbeddedPlugin> {
         [
@@ -361,12 +514,14 @@ fn plugin_folder_writers() -> Vec<Writer> {
             RepairOutcome::Converged => Ok(()),
             RepairOutcome::Repaired { .. } => Ok(()),
             RepairOutcome::Refused(_) => Err(io::Error::other(LeftAsItIs)),
+            RepairOutcome::UnsafeAbove(folder) => Err(io::Error::other(format!("{folder:?}"))),
             RepairOutcome::Degraded { failures, notes } => Err(io::Error::other(format!("{failures:?} {notes:?}"))),
         }
     }
     vec![
         Writer {
             name: "the plugin folder, repaired",
+            home: None,
             sources: &["crates/bridge/src/plugin_repair/apply.rs"],
             names: &["ex-ray", "galoshes"],
             at_a_planted_name: AtAPlantedName::Replaces,
@@ -375,6 +530,7 @@ fn plugin_folder_writers() -> Vec<Writer> {
         },
         Writer {
             name: "the plugin folder's layout file, stored",
+            home: None,
             sources: &["crates/bridge/src/plugin_repair/layout_stamp.rs"],
             names: &[layout_stamp::STAMP_FILE_NAME],
             at_a_planted_name: AtAPlantedName::Replaces,
@@ -387,6 +543,7 @@ fn plugin_folder_writers() -> Vec<Writer> {
         },
         Writer {
             name: "the plugin folder, removed",
+            home: None,
             sources: &[],
             // The folder's own name, in its parent.
             names: &["Hole"],
@@ -401,6 +558,7 @@ fn plugin_folder_writers() -> Vec<Writer> {
 fn plugin_folder_writers() -> Vec<Writer> {
     vec![Writer {
         name: "the plugin folder (unix)",
+        home: None,
         sources: &[
             "crates/bridge/src/plugin_repair/apply.rs",
             "crates/bridge/src/plugin_repair/layout_stamp.rs",
@@ -412,11 +570,48 @@ fn plugin_folder_writers() -> Vec<Writer> {
     }]
 }
 
+/// Makes `dir` as a bridge's state folder, lets others into it and takes it.
+fn take_folder(dir: &Path, owner: Owner) -> io::Result<()> {
+    use crate::own_folders::{own_folders_tests::let_others_in, prepare};
+    let prepare = || prepare(&[(FolderKind::State, dir)], owner, true).map_err(io::Error::other);
+    prepare()?;
+    let_others_in(dir);
+    prepare().map(drop)
+}
+
+fn taken_folder_writers() -> Vec<Writer> {
+    vec![
+        Writer {
+            name: "a taken folder, its settings",
+            home: Some(FolderKind::State),
+            sources: &[
+                "crates/bridge/src/own_folders.rs",
+                "crates/bridge/src/own_folders/macos.rs",
+                "crates/bridge/src/own_folders/windows.rs",
+            ],
+            names: &[crate::target::STATE_FILE_NAME],
+            at_a_planted_name: AtAPlantedName::LeavesWhatIsThere,
+            runs_here: true,
+            run: take_folder,
+        },
+        Writer {
+            name: "a taken folder, its crash records",
+            home: Some(FolderKind::State),
+            sources: &[],
+            names: &[route_state::STATE_FILE_NAME],
+            at_a_planted_name: AtAPlantedName::Replaces,
+            runs_here: true,
+            run: take_folder,
+        },
+    ]
+}
+
 fn writers() -> Vec<Writer> {
     use tun_engine::routing::failclosed::{boottime_witness, lockdown_state};
     let mut rows = vec![
         Writer {
             name: "the lock",
+            home: None,
             sources: &[
                 "crates/file-lock/src/exclusive/unix.rs",
                 "crates/file-lock/src/exclusive/windows.rs",
@@ -428,6 +623,7 @@ fn writers() -> Vec<Writer> {
         },
         Writer {
             name: "the route record, written",
+            home: Some(FolderKind::State),
             sources: &[
                 "crates/util/src/versioned_file/store.rs",
                 "crates/util/src/versioned_file/update.rs",
@@ -442,6 +638,7 @@ fn writers() -> Vec<Writer> {
         },
         Writer {
             name: "the route record, removed",
+            home: Some(FolderKind::State),
             sources: &[],
             names: &[route_state::STATE_FILE_NAME],
             at_a_planted_name: AtAPlantedName::Replaces,
@@ -453,6 +650,7 @@ fn writers() -> Vec<Writer> {
         },
         Writer {
             name: "the target file",
+            home: Some(FolderKind::State),
             sources: &["crates/bridge/src/target.rs"],
             names: &[target::STATE_FILE_NAME],
             at_a_planted_name: AtAPlantedName::Replaces,
@@ -460,7 +658,50 @@ fn writers() -> Vec<Writer> {
             run: |dir, owner| target_records::save(dir, &Target::Off, owner).map_err(io::Error::other),
         },
         Writer {
+            name: "the startup preference",
+            home: Some(FolderKind::State),
+            sources: &[],
+            names: &[target::STARTUP_PREFERENCE_FILE_NAME],
+            at_a_planted_name: AtAPlantedName::Replaces,
+            runs_here: true,
+            run: |dir, owner| {
+                let preference = target::StartupPreference {
+                    on_startup: hole_common::config::StartupBehavior::AlwaysConnect,
+                    candidate: None,
+                };
+                target_records::save_startup_preference(dir, &preference, owner).map_err(io::Error::other)
+            },
+        },
+        Writer {
+            name: "the settings file, changed",
+            home: Some(FolderKind::State),
+            sources: &["crates/bridge/src/settings.rs"],
+            names: &[settings::STATE_FILE_NAME],
+            at_a_planted_name: AtAPlantedName::Replaces,
+            runs_here: true,
+            run: |dir, owner| store_a_setting(dir, owner).map_err(io::Error::other),
+        },
+        Writer {
+            name: "the layout stamp",
+            home: None,
+            sources: &["crates/common/src/layout.rs"],
+            names: &[LAYOUT_STAMP_NAME],
+            at_a_planted_name: AtAPlantedName::Replaces,
+            runs_here: true,
+            run: migrate_one_file,
+        },
+        Writer {
+            name: "a file a layout step creates",
+            home: None,
+            sources: &[],
+            names: &[LAYOUT_FILE_NAME],
+            at_a_planted_name: AtAPlantedName::LeavesWhatIsThere,
+            runs_here: true,
+            run: create_the_layout_file,
+        },
+        Writer {
             name: "the update marker, claimed",
+            home: Some(FolderKind::Logs),
             sources: &["crates/common/src/update_marker.rs"],
             names: &[MARKER_FILE],
             at_a_planted_name: AtAPlantedName::ClaimedElsewhere,
@@ -472,6 +713,7 @@ fn writers() -> Vec<Writer> {
         },
         Writer {
             name: "the update marker, stamped",
+            home: Some(FolderKind::Logs),
             sources: &[],
             names: &[MARKER_FILE],
             at_a_planted_name: AtAPlantedName::Replaces,
@@ -484,6 +726,7 @@ fn writers() -> Vec<Writer> {
         },
         Writer {
             name: "the update marker, cleared",
+            home: Some(FolderKind::Logs),
             sources: &[],
             names: &[MARKER_FILE],
             at_a_planted_name: AtAPlantedName::Replaces,
@@ -492,6 +735,7 @@ fn writers() -> Vec<Writer> {
         },
         Writer {
             name: "the plugin state, appended",
+            home: Some(FolderKind::State),
             sources: &["crates/bridge/src/plugin_state.rs"],
             names: &[crate::plugin_state::STATE_FILE_NAME],
             at_a_planted_name: AtAPlantedName::Replaces,
@@ -500,6 +744,7 @@ fn writers() -> Vec<Writer> {
         },
         Writer {
             name: "the plugin state, reaped",
+            home: Some(FolderKind::State),
             sources: &[],
             names: &[crate::plugin_state::STATE_FILE_NAME],
             at_a_planted_name: AtAPlantedName::Replaces,
@@ -512,6 +757,7 @@ fn writers() -> Vec<Writer> {
         },
         Writer {
             name: "the plugin state, cleared when obsolete",
+            home: Some(FolderKind::State),
             sources: &[],
             names: &[crate::plugin_state::STATE_FILE_NAME],
             at_a_planted_name: AtAPlantedName::Replaces,
@@ -523,6 +769,7 @@ fn writers() -> Vec<Writer> {
         },
         Writer {
             name: "the dns state, cleared",
+            home: Some(FolderKind::State),
             sources: &[],
             names: &[crate::dns_state::STATE_FILE_NAME],
             at_a_planted_name: AtAPlantedName::Replaces,
@@ -534,6 +781,7 @@ fn writers() -> Vec<Writer> {
         },
         Writer {
             name: "the dns state, superseded",
+            home: Some(FolderKind::State),
             sources: &["crates/bridge/src/dns_state.rs"],
             // The name it moves aside; where it moves it to (a free name, never a taken one) is not a name it acts on.
             names: &[crate::dns_state::STATE_FILE_NAME],
@@ -542,7 +790,22 @@ fn writers() -> Vec<Writer> {
             run: |dir, _| crate::dns_state::supersede(dir),
         },
         Writer {
+            name: "the dns state an older build left, superseded",
+            home: Some(FolderKind::State),
+            sources: &[],
+            // The row above has the name both act on; here the file is there each time.
+            names: &[],
+            at_a_planted_name: AtAPlantedName::Replaces,
+            runs_here: true,
+            run: |dir, owner| {
+                store_dns_state(dir, owner).map_err(io::Error::other)?;
+                crate::dns_state::supersede(dir)?;
+                store_dns_state(dir, owner).map_err(io::Error::other)
+            },
+        },
+        Writer {
             name: "the lockdown state, saved",
+            home: Some(FolderKind::State),
             sources: &["crates/tun-engine/src/routing/failclosed/lockdown_state.rs"],
             names: &[lockdown_state::STATE_FILE_NAME],
             at_a_planted_name: AtAPlantedName::Replaces,
@@ -553,6 +816,7 @@ fn writers() -> Vec<Writer> {
         },
         Writer {
             name: "the lockdown state, promoted",
+            home: Some(FolderKind::State),
             sources: &["crates/tun-engine/src/routing/failclosed/lockdown_state.rs"],
             names: &[lockdown_state::STATE_FILE_NAME],
             at_a_planted_name: AtAPlantedName::Replaces,
@@ -572,6 +836,7 @@ fn writers() -> Vec<Writer> {
         },
         Writer {
             name: "the boot-time witness, recorded",
+            home: Some(FolderKind::State),
             sources: &["crates/tun-engine/src/routing/failclosed/boottime_witness.rs"],
             names: &[boottime_witness::STATE_FILE_NAME],
             at_a_planted_name: AtAPlantedName::Replaces,
@@ -583,6 +848,7 @@ fn writers() -> Vec<Writer> {
         },
         Writer {
             name: "the socket, bound",
+            home: None,
             // `dir.rs`: `make_dir_and_free_name`, which the bind makes its room with.
             sources: &["crates/bridge/src/socket.rs", "crates/util/src/dir.rs"],
             names: &[SOCKET_NAME],
@@ -598,6 +864,7 @@ fn writers() -> Vec<Writer> {
         },
         Writer {
             name: "the crash marker, written",
+            home: Some(FolderKind::Logs),
             sources: &["crates/tombstone/src/crash.rs"],
             names: &[CRASH_MARKER_NAME],
             at_a_planted_name: AtAPlantedName::WritesElsewhere,
@@ -607,6 +874,7 @@ fn writers() -> Vec<Writer> {
         },
         Writer {
             name: "the crash marker, swept",
+            home: Some(FolderKind::Logs),
             sources: &[],
             names: &[CRASH_MARKER_NAME],
             at_a_planted_name: AtAPlantedName::Replaces,
@@ -618,6 +886,7 @@ fn writers() -> Vec<Writer> {
         },
         Writer {
             name: "the log, rotated",
+            home: Some(FolderKind::Logs),
             sources: &[
                 "crates/common/src/logging.rs",
                 "crates/common/src/logging/dir_rotate.rs",
@@ -632,6 +901,7 @@ fn writers() -> Vec<Writer> {
             },
         },
     ];
+    rows.extend(taken_folder_writers());
     rows.extend(macos_writers());
     rows.extend(plugin_folder_writers());
     rows.extend(windows_writers());
@@ -840,6 +1110,38 @@ fn every_writer_runs_twice_below_a_link_the_user_owns() {
     }
 }
 
+// What a take makes of what a writer leaves ---------------------------------------------------------------------------
+
+/// The lock file is taken before any other, so it is in no list of the others.
+#[skuld::test]
+fn every_file_a_writer_leaves_in_a_bridge_folder_is_one_a_take_knows() {
+    let mut unknown = Vec::new();
+    for writer in writers_here() {
+        let Some(home) = writer.home else { continue };
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("hole");
+        run_twice(&writer, &dir, "with no link on the path");
+        let left = match std::fs::read_dir(&dir) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            left => left.unwrap(),
+        };
+        for entry in left {
+            let name = entry.unwrap().file_name();
+            let known = name == crate::liveness::LOCK_FILE_NAME
+                || files::fixed(home).any(|(own, _)| name == own)
+                || files::numbered(home, &name).is_some();
+            if !known {
+                unknown.push(format!("{}: {name:?}", writer.name));
+            }
+        }
+    }
+
+    assert!(
+        unknown.is_empty(),
+        "a take of the folder leaves these behind: add each to `own_folders/files.rs`: {unknown:#?}"
+    );
+}
+
 // What a planted name does to a reader --------------------------------------------------------------------------------
 //
 // The readers of the same names run privileged too, and open them as `O_RDONLY`: a FIFO planted at the name makes a
@@ -863,17 +1165,7 @@ fn readings() -> Vec<Reading> {
         Reading {
             name: "dns_state::load",
             file: dns_state::STATE_FILE_NAME,
-            write_valid: |dir| {
-                let state = dns_state::DnsState {
-                    advertised: Vec::new(),
-                    adapters: Vec::new(),
-                };
-                dns_state::file(dir)
-                    .update(&util::versioned_file::DefaultPlacement::default(), |_| {
-                        (util::versioned_file::Change::Store(state), ())
-                    })
-                    .unwrap();
-            },
+            write_valid: |dir| store_dns_state(dir, None).unwrap(),
             reads_it: |dir| dns_state::load(dir).is_some(),
         },
         Reading {
@@ -900,6 +1192,19 @@ fn readings() -> Vec<Reading> {
                 target_records::save_startup_preference(dir, &preference, None).unwrap();
             },
             reads_it: |dir| target::load_startup_preference(dir).on_startup == StartupBehavior::AlwaysConnect,
+        },
+        Reading {
+            name: "SettingsStore::settings",
+            file: settings::STATE_FILE_NAME,
+            write_valid: |dir| store_a_setting(dir, None).unwrap(),
+            reads_it: |dir| matches!(&*settings::SettingsStore::new(dir, None).settings(), settings::Settings::Read { settings, .. } if !settings.filters.is_empty()),
+        },
+        Reading {
+            name: "layout::migrate, the stamp",
+            file: LAYOUT_STAMP_NAME,
+            write_valid: |dir| migrate_one_file(dir, None).unwrap(),
+            // It answers `AtTop` only for a stamp it read.
+            reads_it: |dir| matches!(migrate_locked(dir, None).unwrap(), Migrated::AtTop { .. }),
         },
         Reading {
             name: "update_marker::read",
@@ -992,7 +1297,7 @@ fn warnings_for_a_file(file: &str, content: &str, read: fn(&Path)) -> String {
 /// call of it.
 type ParseFailureReader = (&'static str, &'static str, &'static str, fn(&Path));
 
-fn parse_failure_readers() -> [ParseFailureReader; 3] {
+fn parse_failure_readers() -> [ParseFailureReader; 4] {
     use crate::{dns_state, plugin_state};
     [
         ("update_marker::read", MARKER_FILE, r#""version":3,"driver":"#, |dir| {
@@ -1004,6 +1309,14 @@ fn parse_failure_readers() -> [ParseFailureReader; 3] {
             r#""version":1,"adapters":"#,
             |dir| {
                 let _ = dns_state::load(dir);
+            },
+        ),
+        (
+            "SettingsStore::settings",
+            settings::STATE_FILE_NAME,
+            r#""version":1,"revision":"r","settings":"#,
+            |dir| {
+                let _ = settings::SettingsStore::new(dir, None).settings();
             },
         ),
         (
@@ -1138,6 +1451,11 @@ const JSON_PARSE_ALLOWED: &[(&str, &str, &str)] = &[
     ),
     (
         "crates/bridge/src/test_support/dist_harness.rs",
+        "let view: SettingsView = serde_json::from_slice(&body)?",
+        "test support: the harness parses the IPC replies of a bridge the test started",
+    ),
+    (
+        "crates/bridge/src/test_support/dist_harness.rs",
         "let err: ErrorResponse = serde_json::from_slice(&body).unwrap_or(",
         "test support: the harness parses the IPC replies of a bridge the test started",
     ),
@@ -1257,6 +1575,10 @@ const BY_PATH_ALLOWED: &[(&str, &str)] = &[
     ("crates/bridge/src/bin/test_plugin.rs", "a test binary"),
     ("crates/bridge/src/bin/test_service.rs", "a test binary"),
     (
+        "crates/bridge/src/test_support/bridge_log.rs",
+        "test support: reads the log of a process the test started",
+    ),
+    (
         "crates/bridge/src/test_support/dist_harness.rs",
         "test support: reads the log of a process the test started",
     ),
@@ -1269,6 +1591,14 @@ const BY_PATH_ALLOWED: &[(&str, &str)] = &[
         "test support: reads a capture the test made",
     ),
     ("crates/util/src/dir/testing.rs", "test fixtures"),
+    (
+        "crates/util/src/dir/unix.rs",
+        "`open_regular`, for the payload and the `Info.plist` an update request names: opened as the system resolves the path, without waiting, and refused unless the open handle is a regular file. The payload's trust is its signature, checked on the private copy, and the bundle's is its identity, not their paths",
+    ),
+    (
+        "crates/util/src/dir/windows.rs",
+        "`open_regular`: see `dir/unix.rs`",
+    ),
     (
         "crates/common/src/config.rs",
         "the GUI's own user config: syncs the folder of the file the user's GUI wrote",
@@ -1647,6 +1977,7 @@ const STATE_MODULES: &[&str] = &[
     "crates/bridge/src/plugin_state.rs",
     "crates/bridge/src/plugin_recovery.rs",
     "crates/bridge/src/target.rs",
+    "crates/common/src/layout.rs",
     "crates/common/src/update_marker.rs",
     "crates/tun-engine/src/routing/failclosed/boottime_witness.rs",
     "crates/tun-engine/src/routing/failclosed/failclosed_state.rs",
@@ -1787,9 +2118,12 @@ const WRITES_A_DIR: &[&str] = &[
     "Dir::open*",
     "make_dir_and_free_name",
     "VersionedFile::new",
+    "VersionedFile::in_dir",
     ".append_own_file",
     ".write_atomic",
     ".rename_noreplace",
+    ".rename_to_free",
+    ".take_file",
 ];
 
 /// Whether the production source `text` changes a state directory: it calls one of [`WRITES_A_DIR`].
@@ -1838,6 +2172,7 @@ fn the_completeness_scan_sees_every_way_to_write_into_a_state_directory() {
 make_dir_and_free_name(dir, name)?;"
     ));
     assert!(opens_a_dir("VersionedFile::<State>::new(dir)"));
+    assert!(opens_a_dir("VersionedFile::<State>::in_dir(lock.dir())?"));
     assert!(opens_a_dir(
         "let dir = util::dir::Dir::open_as(path, true, owner, caller)?;"
     ));
@@ -1933,10 +2268,22 @@ fn by_name_calls(text: &str) -> Vec<String> {
 /// made by 0.7.1 or earlier is in.
 const BY_NAME_ALLOWED: &[(&str, &str, usize, &str)] = &[
     (
+        "crates/util/src/dir/unix.rs",
+        "std::fs::OpenOptions::new",
+        1,
+        "opens to read only, the files an update request names: see BY_PATH_ALLOWED",
+    ),
+    (
+        "crates/util/src/dir/windows.rs",
+        "std::fs::OpenOptions::new",
+        1,
+        "opens to read only, the files an update request names: see BY_PATH_ALLOWED",
+    ),
+    (
         "crates/bridge/src/cutover/extract.rs",
         "std::fs::set_permissions",
         1,
-        "open owner question: the folder that stages an update payload is the state dir, which only the service owns",
+        "macOS: in the service's state folder, which StagingFolders::new has checked: only root can change a name on the way to it",
     ),
     (
         "crates/bridge/src/ipc.rs",
@@ -1963,22 +2310,10 @@ const BY_NAME_ALLOWED: &[(&str, &str, usize, &str)] = &[
         "open owner question: socket folder (the mode of the socket file, by path)",
     ),
     (
-        "crates/bridge/src/platform/macos.rs",
-        "std::fs::set_permissions",
-        1,
-        "the install runs once as root, on a file in /Library/PrivilegedHelperTools, which only root can add names to",
-    ),
-    (
         "crates/common/src/config.rs",
         "std::fs::set_permissions",
         1,
         "the GUI's own user config folder, changed as the user",
-    ),
-    (
-        "crates/hole/src/setup.rs",
-        "std::os::unix::fs::lchown",
-        1,
-        "open owner question: the macOS repair of a user's data folder walks it as root and changes each entry by path",
     ),
     (
         "crates/util/src/ownership.rs",
@@ -2006,21 +2341,21 @@ const BY_NAME_ALLOWED: &[(&str, &str, usize, &str)] = &[
     ),
     (
         "crates/bridge/src/cutover/extract.rs",
-        "std::fs::copy",
-        2,
-        "open owner question: the macOS update cutover stages and extracts by path in the state dir; on Windows, the install folder: %ProgramFiles%\\hole, which users cannot add names to, or wherever 0.7.1 or earlier installed it",
+        "std::fs::File::create",
+        1,
+        "macOS: the service's state folder, which StagingFolders::new has checked: only root can change a name on the way to it; Windows: the install folder: %ProgramFiles%\\hole, which users cannot add names to, or wherever 0.7.1 or earlier installed it",
     ),
     (
         "crates/bridge/src/cutover/extract.rs",
         "std::fs::create_dir_all",
-        3,
-        "open owner question: the macOS update cutover stages and extracts by path in the state dir; on Windows, the install folder: %ProgramFiles%\\hole, which users cannot add names to, or wherever 0.7.1 or earlier installed it",
+        1,
+        "macOS: the service's state folder, which StagingFolders::new has checked: only root can change a name on the way to it; Windows: the install folder: %ProgramFiles%\\hole, which users cannot add names to, or wherever 0.7.1 or earlier installed it",
     ),
     (
         "crates/bridge/src/cutover/extract.rs",
         "std::fs::remove_dir_all",
-        3,
-        "open owner question: the macOS update cutover stages and extracts by path in the state dir; on Windows, the install folder: %ProgramFiles%\\hole, which users cannot add names to, or wherever 0.7.1 or earlier installed it",
+        1,
+        "macOS: the service's state folder, which StagingFolders::new has checked: only root can change a name on the way to it; Windows: the install folder: %ProgramFiles%\\hole, which users cannot add names to, or wherever 0.7.1 or earlier installed it",
     ),
     (
         "crates/bridge/src/cutover/os/windows.rs",
@@ -2035,52 +2370,22 @@ const BY_NAME_ALLOWED: &[(&str, &str, usize, &str)] = &[
         "the install folder: %ProgramFiles%\\hole, which users cannot add names to, or wherever 0.7.1 or earlier installed it (the swap of the installed binaries)",
     ),
     (
-        "crates/bridge/src/ipc.rs",
-        "std::fs::remove_dir_all",
-        7,
-        "open owner question: the macOS update cutover stages and extracts by path in the state dir (the private payload dir); on Windows, the install folder: %ProgramFiles%\\hole, which users cannot add names to, or wherever 0.7.1 or earlier installed it",
-    ),
-    (
-        "crates/bridge/src/platform/macos.rs",
-        "std::fs::copy",
-        1,
-        "the install and uninstall run as root, in /Library/PrivilegedHelperTools, /Library/LaunchDaemons, /var/log/hole and /var/db/hole/state, which only root can add names to",
-    ),
-    (
         "crates/bridge/src/platform/macos.rs",
         "std::fs::create_dir_all",
-        3,
-        "the install and uninstall run as root, in /Library/PrivilegedHelperTools, /Library/LaunchDaemons, /var/log/hole and /var/db/hole/state, which only root can add names to",
-    ),
-    (
-        "crates/bridge/src/platform/macos.rs",
-        "std::fs::remove_file",
         1,
-        "the install and uninstall run as root, in /Library/PrivilegedHelperTools, /Library/LaunchDaemons, /var/log/hole and /var/db/hole/state, which only root can add names to",
-    ),
-    (
-        "crates/bridge/src/platform/macos.rs",
-        "std::fs::rename",
-        1,
-        "the install and uninstall run as root, in /Library/PrivilegedHelperTools, /Library/LaunchDaemons, /var/log/hole and /var/db/hole/state, which only root can add names to",
-    ),
-    (
-        "crates/bridge/src/platform/macos.rs",
-        "std::fs::write",
-        1,
-        "the install and uninstall run as root, in /Library/PrivilegedHelperTools, /Library/LaunchDaemons, /var/log/hole and /var/db/hole/state, which only root can add names to",
+        "open owner question: the install makes Hole's log and state folders by path when they are missing, whoever owns the folder above them",
     ),
     (
         "crates/bridge/src/platform/swap.rs",
         "std::fs::remove_dir_all",
         1,
-        "open owner question: the macOS update cutover stages and extracts by path in the state dir (the swap moves the staged images out of it and removes what is left)",
+        "macOS: the swap removes what is left in the service's state folder, which StagingFolders::new has checked",
     ),
     (
         "crates/bridge/src/platform/swap.rs",
         "std::fs::rename",
         1,
-        "open owner question: the macOS update cutover stages and extracts by path in the state dir (the swap moves the staged images out of it and removes what is left)",
+        "the swap of the staged helper onto the installed one, both in /Library/PrivilegedHelperTools, which only root can add names to",
     ),
     (
         "crates/bridge/src/platform/windows.rs",
@@ -2089,10 +2394,16 @@ const BY_NAME_ALLOWED: &[(&str, &str, usize, &str)] = &[
         "open owner question: install() makes the log and state folders under %ProgramData%\\hole, which users can add names to (the DACL follow-up)",
     ),
     (
-        "crates/bridge/src/test_support/dist_harness.rs",
-        "std::fs::remove_file",
+        "crates/bridge/src/test_support/hole_processes.rs",
+        "std::fs::copy",
         1,
-        "test support: removes the socket of a process the test started",
+        "test support: a copy of the test binary as `hole.exe`, in the test's own folder",
+    ),
+    (
+        "crates/bridge/src/test_support/hole_processes.rs",
+        "std::fs::create_dir_all",
+        1,
+        "test support: a copy of the test binary as `hole.exe`, in the test's own folder",
     ),
     (
         "crates/bridge/src/test_support/plugin_install.rs",

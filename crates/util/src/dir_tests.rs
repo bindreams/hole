@@ -297,6 +297,132 @@ fn a_second_walk_through_a_users_link_accepts_the_folders_the_first_walk_made() 
     Dir::open(&path.join("deeper"), true, None).unwrap();
 }
 
+/// The ids a test may give a file to: another account's when it runs as root, its own otherwise.
+#[cfg(unix)]
+fn a_receiver(tmp: &Path) -> (u32, u32) {
+    let (uid, gid) = lstat_owner(tmp).unwrap();
+    match uid {
+        0 => (4242, 4243),
+        uid => (uid, gid),
+    }
+}
+
+/// As root, the folders on the way go to the owner too; anyone else's are theirs already.
+#[cfg(unix)]
+#[skuld::test]
+fn every_folder_made_for_an_owner_is_given_to_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let owner = a_receiver(tmp.path());
+
+    Dir::open(&tmp.path().join("a").join("b"), true, Some(owner)).unwrap();
+
+    assert_eq!(lstat_owner(&tmp.path().join("a")), Some(owner));
+    assert_eq!(lstat_owner(&tmp.path().join("a").join("b")), Some(owner));
+}
+
+// Route ---------------------------------------------------------------------------------------------------------------
+
+#[skuld::test]
+fn a_route_counts_the_folders_an_open_would_make() {
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::create_dir(tmp.path().join("there")).unwrap();
+    testing::plant_link(&tmp.path().join("gone").join("deeper"), &tmp.path().join("link"));
+
+    for (path, missing) in [
+        ("there", 0),
+        ("new", 1),
+        ("there/new/below", 2),
+        ("there/../new", 1),
+        ("link", 2),
+        ("link/below", 3),
+    ] {
+        assert_eq!(Route::of(&tmp.path().join(path)).unwrap().missing, missing, "{path}");
+    }
+}
+
+/// Windows takes the `..` out of a path before anything is looked up.
+#[cfg(unix)]
+#[skuld::test]
+fn a_path_that_leaves_a_missing_folder_has_no_route() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    let error = Route::of(&tmp.path().join("new").join("..").join("other")).unwrap_err();
+
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    assert_eq!(error.to_string(), "the path leads out of a folder that is not there");
+}
+
+#[skuld::test]
+fn a_route_names_the_folders_it_goes_through() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (real, below) = (tmp.path().join("real"), tmp.path().join("real").join("below"));
+    std::fs::create_dir_all(&below).unwrap();
+    testing::plant_link(&real, &tmp.path().join("link"));
+    let id = |path: &Path| FileId::of(Dir::open(path, false, None).unwrap().file()).unwrap();
+
+    let there = Route::of(&tmp.path().join("link").join("below")).unwrap();
+    let missing = Route::of(&real.join("new").join("newer")).unwrap();
+
+    assert!(there.through.contains(&id(&real)));
+    assert_eq!(there.through.last(), Some(&id(&below)));
+    assert_eq!(missing.through.last(), Some(&id(&real)));
+}
+
+// take_file -----------------------------------------------------------------------------------------------------------
+
+#[cfg(unix)]
+#[skuld::test]
+fn a_taken_file_is_the_owners_with_the_mode_cut_down() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = Dir::open(tmp.path(), false, None).unwrap();
+    let owner = a_receiver(tmp.path());
+
+    for (before, cut_to, after) in [(0o666, 0o600, 0o600), (0o666, 0o644, 0o644), (0o440, 0o644, 0o640)] {
+        let path = tmp.path().join("f");
+        std::fs::write(&path, b"x").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(before)).unwrap();
+
+        dir.take_file(&name("f"), owner, cut_to).unwrap();
+
+        assert_eq!(lstat_owner(&path), Some(owner));
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777, after);
+        std::fs::remove_file(&path).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[skuld::test]
+fn what_is_not_a_file_with_one_name_is_not_taken() {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = Dir::open(tmp.path(), false, None).unwrap();
+    let owner = a_receiver(tmp.path());
+    let real = tmp.path().join("real");
+    std::fs::write(&real, b"x").unwrap();
+    std::fs::hard_link(&real, tmp.path().join("second")).unwrap();
+    plant_file_symlink(&real, &tmp.path().join("link"));
+    std::fs::create_dir(tmp.path().join("folder")).unwrap();
+    let _socket = std::os::unix::net::UnixListener::bind(tmp.path().join("s")).unwrap();
+    let as_found = || {
+        let meta = std::fs::metadata(&real).unwrap();
+        (meta.uid(), meta.gid(), meta.mode())
+    };
+    let before = as_found();
+
+    for (taken, refusal) in [
+        ("second", Refusal::SecondName),
+        ("link", Refusal::Symlink),
+        ("folder", Refusal::NotRegular),
+        ("s", Refusal::NotRegular),
+    ] {
+        let err = dir.take_file(&name(taken), owner, 0o600).unwrap_err();
+        assert_eq!(Refusal::from_error(&err), Some(&refusal), "{taken}: {err:?}");
+    }
+
+    assert_eq!(as_found(), before);
+}
+
 // open_file / id_of / unlink ==========================================================================================
 
 #[skuld::test]
@@ -401,7 +527,39 @@ fn owner_of_refuses_a_file_with_a_second_name() {
     std::fs::hard_link(tmp.path().join("f"), tmp.path().join("second")).unwrap();
 
     let err = dir.owner_of(&name("f")).unwrap_err();
-    assert_eq!(Refusal::from_error(&err), Some(&Refusal::ForeignFile), "{err:?}");
+    assert_eq!(Refusal::from_error(&err), Some(&Refusal::SecondName), "{err:?}");
+}
+
+// are_one_file --------------------------------------------------------------------------------------------------------
+
+#[skuld::test]
+fn two_names_are_one_file_only_when_that_file_has_two_names() {
+    let (a, b) = ((1, 10), (1, 11));
+    for (first, second, one_file) in [
+        (Some((a, 2)), Some((a, 2)), true),
+        (Some((a, 3)), Some((a, 3)), true),
+        // Two files whose 64-bit ids agree, as they can on ReFS.
+        (Some((a, 1)), Some((a, 1)), false),
+        (Some((a, 2)), Some((b, 2)), false),
+        (Some((a, 2)), None, false),
+        (None, Some((a, 2)), false),
+        (None, None, false),
+    ] {
+        assert_eq!(is_one_file(first, second), one_file, "{first:?} and {second:?}");
+    }
+}
+
+#[skuld::test]
+fn a_hard_link_and_its_original_are_one_file_and_a_copy_is_not() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = Dir::open(tmp.path(), false, None).unwrap();
+    std::fs::write(tmp.path().join("a"), b"x").unwrap();
+    std::fs::write(tmp.path().join("copy"), b"x").unwrap();
+    std::fs::hard_link(tmp.path().join("a"), tmp.path().join("link")).unwrap();
+
+    for (other, one_file) in [("link", true), ("copy", false), ("absent", false)] {
+        assert_eq!(dir.are_one_file(&name("a"), &name(other)).unwrap(), one_file, "{other}");
+    }
 }
 
 #[skuld::test]
@@ -438,14 +596,68 @@ fn a_name_that_is_not_one_file_name_is_refused_by_every_operation() {
             "{bad:?}"
         );
         assert_eq!(kind(dir.id_of(&bad)), Some(io::ErrorKind::InvalidInput), "{bad:?}");
+        assert_eq!(
+            kind(dir.are_one_file(&name("a"), &bad)),
+            Some(io::ErrorKind::InvalidInput),
+            "{bad:?}"
+        );
         assert_eq!(kind(dir.owner_of(&bad)), Some(io::ErrorKind::InvalidInput), "{bad:?}");
         assert_eq!(kind(dir.unlink(&bad)), Some(io::ErrorKind::InvalidInput), "{bad:?}");
+        #[cfg(unix)]
+        assert_eq!(
+            kind(dir.create_dir(&bad, 0o700)),
+            Some(io::ErrorKind::InvalidInput),
+            "{bad:?}"
+        );
         assert_eq!(
             kind(dir.write_atomic(&bad, b"", None, |_| Ok(())).map(|_| ())),
             Some(io::ErrorKind::InvalidInput),
             "{bad:?}"
         );
     }
+}
+
+// create_dir ==========================================================================================================
+
+#[cfg(unix)]
+#[skuld::test]
+fn create_dir_makes_the_directory_with_the_mode_asked_and_opens_it() {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = Dir::open(tmp.path(), false, None).unwrap();
+
+    let made = dir.create_dir(&name("new"), 0o700).unwrap();
+
+    let found = std::fs::symlink_metadata(tmp.path().join("new")).unwrap();
+    assert!(found.is_dir());
+    assert_eq!(found.mode() & 0o777, 0o700);
+    assert_eq!(Some(FileId::of(made.file()).unwrap()), dir.id_of(&name("new")).unwrap());
+}
+
+#[cfg(unix)]
+#[skuld::test]
+fn create_dir_takes_nothing_that_is_at_the_name() {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = Dir::open(tmp.path(), false, None).unwrap();
+    std::fs::create_dir(tmp.path().join("folder")).unwrap();
+    std::fs::write(tmp.path().join("file"), b"x").unwrap();
+    plant_link(&tmp.path().join("folder"), &tmp.path().join("link"));
+    plant_link(&tmp.path().join("nowhere"), &tmp.path().join("dangling"));
+    let as_found = |taken: &str| {
+        let meta = std::fs::symlink_metadata(tmp.path().join(taken)).unwrap();
+        (meta.ino(), meta.mode(), meta.uid())
+    };
+
+    for taken in ["folder", "file", "link", "dangling"] {
+        let before = as_found(taken);
+
+        let made = dir.create_dir(&name(taken), 0o700);
+
+        assert_eq!(kind(made), Some(io::ErrorKind::AlreadyExists), "{taken}");
+        assert_eq!(as_found(taken), before, "{taken}");
+    }
+    assert!(!tmp.path().join("nowhere").exists(), "made through a link");
 }
 
 // write_atomic ========================================================================================================
@@ -594,6 +806,61 @@ fn read_vouched_refuses_a_fifo_at_the_name_and_does_not_block() {
     assert_eq!(Refusal::from_error(&err), Some(&Refusal::NotRegular));
 }
 
+#[skuld::test]
+fn open_regular_reads_a_file_and_refuses_a_folder_and_a_device() {
+    use std::io::Read;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("file");
+    std::fs::write(&file, b"content").unwrap();
+    let mut read = Vec::new();
+    open_regular(&file).unwrap().read_to_end(&mut read).unwrap();
+    assert_eq!(read, b"content");
+
+    let device = Path::new(if cfg!(windows) { r"\\.\NUL" } else { "/dev/zero" });
+    for path in [tmp.path(), device] {
+        assert!(open_regular(path).is_err(), "{path:?}");
+    }
+}
+
+/// `Metadata::is_file` is true of a pipe.
+#[cfg(windows)]
+#[skuld::test]
+fn open_regular_refuses_a_named_pipe() {
+    let pipe = format!(r"\\.\pipe\hole-open-regular-test-{}", std::process::id());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _entered = rt.enter();
+    let _server = tokio::net::windows::named_pipe::ServerOptions::new()
+        .first_pipe_instance(true)
+        .create(&pipe)
+        .unwrap();
+
+    let err = open_regular(Path::new(&pipe)).unwrap_err();
+
+    assert_eq!(Refusal::from_error(&err), Some(&Refusal::NotRegular), "{err}");
+}
+
+/// Opening a FIFO to read waits for a writer. The first call has one and the second does not, and both return.
+#[cfg(unix)]
+#[skuld::test]
+fn open_regular_refuses_a_fifo_and_does_not_wait_for_it() {
+    use std::os::unix::ffi::OsStrExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let fifo = tmp.path().join("fifo");
+    let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `c_path` is a valid NUL-terminated path.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+
+    // Open for both ends, which waits for nobody.
+    let writer = std::fs::OpenOptions::new().read(true).write(true).open(&fifo).unwrap();
+    let err = open_regular(&fifo).unwrap_err();
+    assert_eq!(Refusal::from_error(&err), Some(&Refusal::NotRegular), "{err}");
+
+    drop(writer);
+    let err = open_regular(&fifo).unwrap_err();
+    assert_eq!(Refusal::from_error(&err), Some(&Refusal::NotRegular), "{err}");
+}
+
 // A test cannot make a file the system owns without being the system, so each case below is stated for any runner: the
 // files a test makes belong to whoever runs it, and the system's are refused a second name.
 
@@ -608,10 +875,23 @@ fn read_vouched_reads_a_second_name_for_a_file_unless_the_runner_is_the_system()
     match super::testing::runner_is_the_system() {
         true => {
             let err = read.expect_err("the system never made a file with two names");
-            assert_eq!(Refusal::from_error(&err), Some(&Refusal::ForeignFile), "{err:?}");
+            assert_eq!(Refusal::from_error(&err), Some(&Refusal::SecondName), "{err:?}");
         }
         false => assert_eq!(read.unwrap(), b"theirs"),
     }
+}
+
+/// The app run once "as administrator" makes the account's folder as Administrators, and the person's own files are
+/// in it.
+#[skuld::test]
+fn read_vouched_reads_the_runners_own_file_in_a_folder_of_the_systems() {
+    let scratch = SystemScratch::new();
+    let file = tempfile::NamedTempFile::new_in(scratch.root()).unwrap();
+    std::fs::write(file.path(), b"mine").unwrap();
+
+    let read = read_vouched(scratch.root(), file.path().file_name().unwrap());
+
+    assert_eq!(read.unwrap(), b"mine");
 }
 
 // What an open refuses to hold ----------------------------------------------------------------------------------------
@@ -1078,6 +1358,21 @@ fn rename_noreplace_moves_to_a_free_name_and_never_replaces() {
 }
 
 #[skuld::test]
+fn rename_to_free_takes_the_first_free_name_and_replaces_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = Dir::open(tmp.path(), false, None).unwrap();
+    std::fs::write(tmp.path().join("from"), b"from").unwrap();
+    std::fs::write(tmp.path().join("aside1"), b"theirs").unwrap();
+    let aside = |n| name(&format!("aside{n}"));
+
+    assert_eq!(dir.rename_to_free(&name("from"), aside).unwrap(), Some(name("aside2")));
+
+    assert_eq!(std::fs::read(tmp.path().join("aside1")).unwrap(), b"theirs");
+    assert_eq!(std::fs::read(tmp.path().join("aside2")).unwrap(), b"from");
+    assert_eq!(dir.rename_to_free(&name("from"), aside).unwrap(), None);
+}
+
+#[skuld::test]
 fn sync_flushes_a_directory() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = Dir::open(tmp.path(), false, None).unwrap();
@@ -1276,7 +1571,7 @@ fn remove_tree_removes_a_folder_with_everything_below_it_and_nothing_a_link_poin
 
 #[cfg(unix)]
 #[skuld::test]
-fn remove_tree_of_a_file_or_a_link_is_an_unlink_and_of_nothing_is_not_found() {
+fn remove_tree_of_a_file_or_a_link_is_an_unlink_and_of_nothing_does_nothing() {
     let tmp = tempfile::tempdir().unwrap();
     let dir = Dir::open(tmp.path(), false, None).unwrap();
     let outside = tmp.path().join("outside");
@@ -1287,8 +1582,8 @@ fn remove_tree_of_a_file_or_a_link_is_an_unlink_and_of_nothing_is_not_found() {
     dir.remove_tree(&name("file")).unwrap();
     dir.remove_tree(&name("link")).unwrap();
 
+    dir.remove_tree(&name("absent")).unwrap();
     assert_eq!(names(tmp.path()), [name("outside")]);
-    assert_eq!(kind(dir.remove_tree(&name("absent"))), Some(io::ErrorKind::NotFound));
     assert_eq!(kind(dir.remove_tree(&name("a/b"))), Some(io::ErrorKind::InvalidInput));
 }
 
@@ -1306,6 +1601,89 @@ fn unlink_frees_the_name_at_once_even_while_a_reader_holds_the_file() {
 
     assert!(recreated.is_ok(), "the name is still taken: {:?}", recreated.err());
     drop(reader);
+}
+
+// Temp files a stage left =============================================================================================
+
+#[skuld::test]
+fn the_temp_of_a_stage_is_a_temp_of_its_name_and_of_no_other() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = Dir::open(tmp.path(), false, None).unwrap();
+
+    let staged = dir.stage(&name("state.json"), b"new", None, |_| Ok(())).unwrap();
+    let listed = names(tmp.path());
+    drop(staged);
+
+    assert_eq!(listed.len(), 1, "{listed:?}");
+    assert!(is_temp_of(&listed[0], &name("state.json")), "{listed:?}");
+    assert!(!is_temp_of(&listed[0], &name("state")), "{listed:?}");
+}
+
+#[skuld::test]
+fn only_a_name_shaped_like_a_stages_temp_is_a_temp_of_the_name() {
+    for (candidate, is_temp) in [
+        (".state.json.4242.0.tmp", true),
+        (".state.json.1.123456789.tmp", true),
+        ("state.json", false),
+        ("state.json.4242.0.tmp", false),
+        (".state.json.tmp", false),
+        (".state.json.4242.tmp", false),
+        (".state.json.4242.0.1.tmp", false),
+        (".state.json.x.0.tmp", false),
+        (".state.json.4242..tmp", false),
+        (".state.json.4242.0.tmp.bak", false),
+        (".other.json.4242.0.tmp", false),
+        (".state.json.other.4242.0.tmp", false),
+    ] {
+        assert_eq!(
+            is_temp_of(&name(candidate), &name("state.json")),
+            is_temp,
+            "{candidate}"
+        );
+    }
+}
+
+#[skuld::test]
+fn removing_the_temps_of_a_name_leaves_the_name_and_everything_else() {
+    let tmp = tempfile::tempdir().unwrap();
+    for left in [
+        "state.json",
+        ".state.json.4242.0.tmp",
+        ".state.json.4243.7.tmp",
+        ".other.json.4242.0.tmp",
+        ".state.json.x.0.tmp",
+    ] {
+        std::fs::write(tmp.path().join(left), b"x").unwrap();
+    }
+    let dir = Dir::open(tmp.path(), false, None).unwrap();
+
+    dir.remove_temps_of(&name("state.json")).unwrap();
+
+    assert_eq!(
+        names(tmp.path()),
+        vec![
+            name(".other.json.4242.0.tmp"),
+            name(".state.json.x.0.tmp"),
+            name("state.json")
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[skuld::test]
+fn a_link_shaped_like_a_temp_is_removed_as_itself() {
+    let tmp = tempfile::tempdir().unwrap();
+    let target = tmp.path().join("target");
+    std::fs::write(&target, b"not a temp").unwrap();
+    let held = tmp.path().join("held");
+    std::fs::create_dir(&held).unwrap();
+    std::os::unix::fs::symlink(&target, held.join(".state.json.1.0.tmp")).unwrap();
+    let dir = Dir::open(&held, false, None).unwrap();
+
+    dir.remove_temps_of(&name("state.json")).unwrap();
+
+    assert!(names(&held).is_empty());
+    assert_eq!(std::fs::read(&target).unwrap(), b"not a temp");
 }
 
 // A file replaced under a reader ======================================================================================
@@ -1335,6 +1713,6 @@ fn a_file_replaced_after_it_was_opened_is_read_whole_and_vouched_for() {
     // reads a file with no name, so a runner of any privilege reaches it through this count.
     assert_eq!(platform::read_to_end(old.try_clone().unwrap()).unwrap(), b"old");
     assert_eq!(links_of(&old), 0);
-    assert!(platform::is_vouched_for(&dir.file, &old).unwrap());
+    platform::vouch_for(&dir.file, &old, &platform::caller().unwrap()).unwrap();
     assert_eq!(dir.reader().unwrap().read_vouched("name".as_ref()).unwrap(), b"new");
 }

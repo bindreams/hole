@@ -114,10 +114,10 @@ are `#[serde(transparent)]`, so the payload's JSON shape is unchanged.
 does not pick per field. A `Serialize` type that transitively holds a `ServerAddress` or a `Password` and has no `Dump`
 of its own is rendered through the serde tree, which shows the inner string, and the newtype's `Dump` is never reached.
 So **every such type needs its own `Dump` impl.** They are `ServerEntry`, `AppConfig`, `ProxyConfig`,
-`TestServerRequest`, `BridgeRequest`, and the bridge's persisted `TargetFile`, `PersistedTarget` and
-`StartupPreferenceFile`. The bridge's `Target` is not `Serialize`, so the rule does not require its `Dump` impl; it has
-one so that `dump!` reaches `ProxyConfig`'s rather than the `Debug` rung. The impls of `BridgeRequest` and `AppConfig` are exhaustive with no `_` arm, so a new field or
-variant must say whether it carries a secret.
+`TestServerRequest`, `BridgeRequest`, `BridgeResponse`, `SystemSettings`, `SettingsChange`, `SettingsView`, `ServerView`, and the bridge's
+persisted `TargetFile`, `PersistedTarget`, `StartupPreferenceFile` and `SettingsFile`. The bridge's `Target` is not `Serialize`, so the rule does not require its `Dump` impl; it has
+one so that `dump!` reaches `ProxyConfig`'s rather than the `Debug` rung. The impls of `BridgeRequest`, `BridgeResponse` and `AppConfig` are exhaustive with no `_` arm: a new
+variant of the first two, or a new `AppConfig` field, must say whether it carries a secret.
 
 One type the rule reads as covering is deliberately not covered: `ImportOutcome`. `crates/hole` has no `dump` dependency,
 so nothing there can call `dump!`, and adding the impl would mean adding the capability. Each container's `Dump` impl has a test
@@ -137,7 +137,7 @@ fields.
 **A parse error.** `serde_json::Error`'s `Display` quotes the input back, either the offending value or an arbitrary
 string from an unknown variant or field, and nearly every JSON the workspace parses can hold a protected value: the
 config, an imported profile, the elevation payload (a whole `BridgeRequest` in transit), and the bridge's state files.
-Of those, `bridge-target.json` and `bridge-startup.json` hold a password, `bridge-routes.json` holds the server IP, and
+Of those, `bridge-target.json`, `bridge-startup.json` and `bridge-settings.json` hold a password, `bridge-routes.json` holds the server IP, and
 `bridge-lockdown-pf.json` holds a captured pf ruleset that can contain the address. `ParseFailure` and
 `describe_parse_error` ({src}`crates/util/src/parse_error.rs`) are the one door: a category plus a line and column, never a
 fragment. They live in `util` because `tun-engine` parses two of those files and does not depend on `hole-common`;

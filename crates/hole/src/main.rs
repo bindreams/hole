@@ -196,14 +196,13 @@ fn launch_gui(show_dashboard: bool) {
             if let Some(instance) = instance {
                 let handle = app.handle().clone();
                 instance.serve(move |args| {
-                    handle.state::<hole::single_instance::LaunchIntake>().admit(|| {
-                        let app = handle.clone();
-                        forwarded_launch::answer(
-                            &args,
-                            |job| handle.run_on_main_thread(job).map_err(std::io::Error::other),
-                            move || tray::open_settings_window(&app),
-                        )
-                    })
+                    let app = handle.clone();
+                    forwarded_launch::answer(
+                        &handle.state::<hole::single_instance::LaunchIntake>(),
+                        &args,
+                        |job| handle.run_on_main_thread(job).map_err(std::io::Error::other),
+                        move || tray::open_settings_window(&app),
+                    )
                 });
             }
             // Manage shared state here (instead of pre-`.setup()`) so that
@@ -219,6 +218,15 @@ fn launch_gui(show_dashboard: bool) {
                 app.dialog()
                     .message(hole::config_recovery::recovery_dialog_message(&recovery))
                     .title(hole::config_recovery::RECOVERY_DIALOG_TITLE)
+                    .kind(MessageDialogKind::Error)
+                    .show(|_| {});
+            }
+            if util::ownership::is_someone_elses(&config_dir) {
+                tracing::warn!(path = %config_dir.display(), "the settings folder belongs to another account");
+                use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+                app.dialog()
+                    .message(hole::config_recovery::foreign_folder_dialog_message(&config_dir))
+                    .title(hole::config_recovery::FOREIGN_FOLDER_DIALOG_TITLE)
                     .kind(MessageDialogKind::Error)
                     .show(|_| {});
             }

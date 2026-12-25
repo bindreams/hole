@@ -67,6 +67,55 @@ Where a message contains "(1234ms)", the number is how long the attempt ran, in 
 
 A message that is not here, or one that keeps coming back, is a reason to [collect the logs](#collecting-the-logs).
 
+## A system folder Hole cannot use
+
+On a Mac, setup or an update can stop with a message that begins "Hole does not put its service where someone other than
+root can change it". Hole's service runs with administrator rights, so Hole installs it only in system folders that nobody
+else can change and that it can check. The message names each folder to fix (`/Library`,
+`/Library/PrivilegedHelperTools` or `/Library/LaunchDaemons`), what is wrong with it and what to do. Fix them all, then
+try again. Until you do, a Hole that was already installed keeps running as it was. If `/Library` itself is a link, is
+not a folder or cannot be checked, the folders in it are not looked at yet, and the next try can name them.
+
+Where the message gives commands, run them in Terminal:
+
+| Command in the message      | What it fixes                                                          |
+| --------------------------- | ---------------------------------------------------------------------- |
+| `sudo chown root:wheel ...` | The folder belongs to another account. It gives it back to the system. |
+| `sudo chmod go-w ...`       | The folder's permissions let other accounts write in it.               |
+| `sudo chmod -N ...`         | The folder's access list lets other accounts change it. It is removed. |
+
+The other problems have no command:
+
+| What the message says               | What to do                                                              |
+| ----------------------------------- | ----------------------------------------------------------------------- |
+| it is a link                        | Hole does not work through a link. Replace the link with a real folder. |
+| it is not a folder                  | Move what is there out of the way.                                      |
+| it could not be opened or checked   | The message includes the error from macOS. Try again.                   |
+| it is missing and could not be made | The message includes the error from macOS. Try again.                   |
+
+If one of the last two stays when you try again, [collect the logs](#collecting-the-logs) and report it as described in
+[Getting help](#getting-help).
+
+Any problem above with `/Library` or `/Library/Application Support`, which hold Hole's plugin folder, also stops a
+connection to a server that uses a plugin. The message begins "Hole will not run its bundled plugin". Fix the
+folder as the message says, then restart the computer: Hole checks the folder when its service starts.
+
+### A folder an update cannot use
+
+On a Mac, an update can also stop with a message that begins "Hole does not prepare an update where someone other than root
+can change it". Hole prepares an update in `/var/db/hole/state`, so nobody but the system may be able to change that
+folder, `/var/db/hole` or `/var/db`. Nothing was updated, and Hole keeps running as it was, connected or not. The message names
+each folder to fix and what is wrong with it. The commands and the other steps are the ones above; run every command in the
+message, then update again.
+
+The commands change the named folders and not the files in them. If a file in `/var/db/hole/state` belongs to another
+account, Hole does not use it once the folder is the system's again, so check your server and the **Lockdown** setting
+after the update.
+
+The message "an update needs Hole's installed service, and this bridge was started by hand" means the app is talking to a
+{term}`bridge` that someone started from a terminal. End that bridge, restart the computer so that Hole's own service
+answers, connect once, then update again.
+
 ## Restoring internet access
 
 Hole changes the computer's routes and DNS settings to send traffic through the tunnel, and it puts them back when it
@@ -104,6 +153,7 @@ without internet. Work down this list and stop when the internet is back. The fi
    ```
 
    On a Mac, if `launchctl bootout` says the service could not be found, it is already stopped: run the unlock line.
+   If the unlock line answers that a bridge is running, wait a moment and run it again.
    If stopping the service does not finish, restart the computer and begin again from the top of this list. See
    the [command line reference](../reference/cli.md#hole-bridge-unlock). The bridge starts again the next time the
    computer starts.

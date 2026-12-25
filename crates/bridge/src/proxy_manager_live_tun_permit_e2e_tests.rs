@@ -152,7 +152,7 @@ fn probe_tunnel() -> ProbeFate {
 // the same thing: it is `-interface`-only (own module doc), which means
 // "this destination is directly reachable via this interface" — correct for
 // this crate's on-link TUN split routes, wrong for `8.8.8.8`, a real host
-// reached through a real gateway. Passing `Some(gw.gateway_ip)` there used
+// reached through a real gateway. Passing `gw.gateway_ip()` there used
 // to trip that path's own `assert!(nexthop.is_none(), ...)` (a harness
 // assertion doing its job, left untouched); silently dropping to `None`
 // instead would have cleared the panic but still installed an on-link
@@ -196,11 +196,7 @@ impl Bypass {
 /// ahead of that split once installed.
 fn install_bypass_route(gw: &GatewayInfo) -> Bypass {
     if cfg!(target_os = "windows") {
-        let route = OwnedRoute::add(
-            &format!("{NO_LEAK_TARGET_IP}/32"),
-            &gw.interface_name,
-            Some(gw.gateway_ip),
-        );
+        let route = OwnedRoute::add(&format!("{NO_LEAK_TARGET_IP}/32"), &gw.interface_name, gw.gateway_ip());
         // Read the table back via the kernel's own lookup for the real
         // destination — distinguishes "add failed" from "add succeeded but
         // another route still wins a metric tiebreak". The route is already
@@ -252,20 +248,21 @@ fn macos_route_confirmed_absent(out: &std::process::Output) -> bool {
 
 impl MacosGatewayRoute {
     fn add(dest: IpAddr, gw: &GatewayInfo) -> Self {
+        let gateway = gw.gateway_ip().expect("HARNESS: the default route names a gateway");
         let out = Command::new("route")
-            .args(["-n", "add", "-host", &dest.to_string(), &gw.gateway_ip.to_string()])
+            .args(["-n", "add", "-host", &dest.to_string(), &gateway.to_string()])
             .output()
-            .unwrap_or_else(|e| panic!("HARNESS: failed to spawn route add -host {dest} {}: {e}", gw.gateway_ip));
+            .unwrap_or_else(|e| panic!("HARNESS: failed to spawn route add -host {dest} {gateway}: {e}"));
         if !macos_route_command_succeeded(&out) {
             panic!(
                 "HARNESS: adding gateway route for {dest} via {} failed: {}",
-                gw.gateway_ip,
+                gateway,
                 describe_output(&out)
             );
         }
         Self {
             dest,
-            gateway: gw.gateway_ip,
+            gateway,
             interface: gw.interface_name.clone(),
         }
     }
@@ -389,7 +386,7 @@ async fn run_live_tun_permit_session(dist: &Path, ss: &SsServerHandle) {
     };
 
     let mut harness = DistHarness::spawn(dist).await.expect("HARNESS: spawn DistHarness");
-    let state_dir = harness.state_dir.path().to_path_buf();
+    let state_dir = harness.files.state_dir.clone();
     let held = || tun_engine::test_utils::held_covers(&state_dir);
 
     // Phase A — harness control, cover OFF. A completed three-way handshake
@@ -467,7 +464,7 @@ async fn run_live_tun_permit_session(dist: &Path, ss: &SsServerHandle) {
                 // "no assertion while covered" discipline below, not a substitute for it:
                 // deferring every assert until after release means the guard's unwind path
                 // is normally never exercised at all.
-                let guard = EscapeGuard::over(&RECORD, harness.state_dir.path());
+                let guard = EscapeGuard::over(&RECORD, &harness.files.state_dir);
                 // Phase B — cover ON. From here until the explicit `drop(guard)` below,
                 // NO assertion/expect/unwrap that could plausibly fail runs: every
                 // outcome — including a failed arm, a failed Start, or a failed IPC call

@@ -183,6 +183,15 @@ pub(crate) enum BridgeAction {
         /// environment the bridge was started with. Not for the service, whose folder is fixed
         #[arg(long, conflicts_with = "service")]
         plugin_dir: Option<std::path::PathBuf>,
+        /// Take a state or log directory whose owner or permissions are not the ones Hole makes. Each is given the owner
+        /// and the permissions Hole makes one with, and so are Hole's own files in it, by name. Nothing else in it is
+        /// changed. Crash records found there are renamed and not used. Without this, such a directory is named and the
+        /// command ends. No effect with `--service`
+        #[arg(long, overrides_with = "no_chown_dirs")]
+        chown_dirs: bool,
+        /// Do not take such a directory: the default
+        #[arg(long, overrides_with = "chown_dirs")]
+        no_chown_dirs: bool,
     },
     /// Install and start the bridge service
     Install {
@@ -192,13 +201,6 @@ pub(crate) enum BridgeAction {
         /// in the failure dialog).
         #[arg(long)]
         log_dir: Option<std::path::PathBuf>,
-        /// Repair ownership of a user data directory tree that an earlier
-        /// elevated install left root-owned (macOS only — a no-op
-        /// elsewhere). The walk is bounded to this exact path; symlinks
-        /// are never followed; hard-linked files are skipped. Best-effort:
-        /// failures are logged but do not abort the install.
-        #[arg(long)]
-        repair_user_data_dir: Option<std::path::PathBuf>,
     },
     /// Set the bridge service to start automatically and start it (requires elevation)
     Enable {
@@ -516,12 +518,36 @@ fn to_ids(u: &hole_bridge::group::RealUser) -> (u32, u32) {
     (u.uid, u.gid)
 }
 
-/// `state_dir` as an absolute path, so a service whose cwd is `C:\Windows\System32` or `/` does not read it relative
+/// `dir` as an absolute path, so a service whose cwd is `C:\Windows\System32` or `/` does not read it relative
 /// to that. Links are not resolved: the walk of `util::dir` judges every one in the path, and a path resolved here
 /// would have none left for it to refuse. An error when there is no absolute form (an empty path, or a working
 /// directory that cannot be read): the relative path is not a fallback, it is the thing this prevents.
-fn absolute_state_dir(state_dir: std::path::PathBuf) -> std::io::Result<std::path::PathBuf> {
-    std::path::absolute(&state_dir)
+fn absolute_dir(dir: std::path::PathBuf) -> std::io::Result<std::path::PathBuf> {
+    std::path::absolute(dir)
+}
+
+/// Makes sure that the two folders of a bridge run by hand are as Hole makes them, and says on stderr what
+/// `--chown-dirs` changed. Returns the log folder as an absolute path, or what to tell the person instead of starting.
+fn own_folders(
+    state_dir: &std::io::Result<std::path::PathBuf>,
+    log_dir: std::path::PathBuf,
+    owner: Option<(u32, u32)>,
+    chown_dirs: bool,
+) -> Result<std::path::PathBuf, String> {
+    use hole_bridge::own_folders::{prepare, FolderKind};
+
+    let state_dir = state_dir
+        .as_ref()
+        .map_err(|e| format!("bridge error: cannot resolve the state directory: {e}"))?;
+    let log_dir = absolute_dir(log_dir).map_err(|e| format!("bridge error: cannot resolve the log directory: {e}"))?;
+    let folders = [
+        (FolderKind::State, state_dir.as_path()),
+        (FolderKind::Logs, log_dir.as_path()),
+    ];
+    for taken in prepare(&folders, owner, chown_dirs).map_err(|e| e.instructions())? {
+        eprintln!("Warning: {}", taken.summary());
+    }
+    Ok(log_dir)
 }
 
 /// Where a foreground bridge finds its plugins: beside `exe`, its executable (a staged build directory), unless
@@ -604,7 +630,7 @@ pub(crate) fn dispatch(command: Command) -> ! {
             hole_common::logging::init(
                 &d,
                 hole_common::logging::ProcessKind::Command,
-                "gui-cli.log",
+                hole_common::logging::ProcessKind::Command.log_file(),
                 "hole=info",
                 cli_owner,
             )
@@ -875,11 +901,13 @@ fn handle_bridge(action: BridgeAction) -> i32 {
             state_dir,
             ready_notify,
             plugin_dir,
+            chown_dirs,
+            no_chown_dirs: _, // it only takes `--chown-dirs` back
         } => {
             // Resolve the elevated-run owner once: `Some` only for a
             // privileged, non-`--service` run (the daemon and the
             // unprivileged GUI both get `None`). The owner picks the
-            // user-home log/state dirs and chowns the files we write.
+            // user-home log/state dirs and is given what we make in them.
             #[cfg(target_os = "macos")]
             let owner = resolved_owner(service);
             #[cfg(target_os = "macos")]
@@ -888,34 +916,42 @@ fn handle_bridge(action: BridgeAction) -> i32 {
             let owner_ids: Option<(u32, u32)> = None;
 
             // Precedence: explicit `--log-dir` or the resolved-user home (for an
-            // elevated user-scoped run) → `HOLE_LOG_DIR` env → default. The chown
-            // happens regardless of which dir wins, since `init_dual` chowns
-            // `log_dir` with `owner_ids`.
+            // elevated user-scoped run) → `HOLE_LOG_DIR` env → default.
             #[cfg(target_os = "macos")]
             let log_dir = hole_common::logging::resolve_log_dir(
                 log_dir.or_else(|| owner.as_ref().map(|u| user_log_dir(&u.home))),
             );
             #[cfg(not(target_os = "macos"))]
             let log_dir = hole_common::logging::resolve_log_dir(log_dir);
+
+            #[cfg(target_os = "macos")]
+            let state_dir = state_dir.or_else(|| owner.as_ref().map(|u| user_state_dir(&u.home)));
+            let state_dir = absolute_dir(state_dir.unwrap_or_else(hole_common::paths::default_state_dir));
+
+            // Before the log is opened in one of them, and before the socket is there for others to reach.
+            let log_dir = if service {
+                log_dir
+            } else {
+                match own_folders(&state_dir, log_dir, owner_ids, chown_dirs) {
+                    Ok(log_dir) => log_dir,
+                    Err(refusal) => {
+                        eprintln!("{refusal}");
+                        return 1;
+                    }
+                }
+            };
+
             let _guard = hole_bridge::logging::init(&log_dir, owner_ids);
             tracing::info!("hole bridge starting");
-
-            // Reclaim ownership of an already-existing user data tree that an
-            // earlier elevated run left root-owned. Best-effort; the walk is
-            // hardened (lchown, refuse symlink top, skip nlink>1).
-            #[cfg(target_os = "macos")]
-            if let (Some(u), Some((uid, gid))) = (owner.as_ref(), owner_ids) {
-                crate::setup::repair_user_data_tree(&u.home.join("Library/Application Support/hole"), uid, gid);
-            }
+            // Before anything opens a socket or starts a plugin.
+            hole_bridge::descriptor_limit::raise();
 
             if service && ready_notify.is_some() {
                 cli_log!(error, "--ready-notify is not supported with --service");
                 return 2;
             }
 
-            #[cfg(target_os = "macos")]
-            let state_dir = state_dir.or_else(|| owner.as_ref().map(|u| user_state_dir(&u.home)));
-            let state_dir = match absolute_state_dir(state_dir.unwrap_or_else(hole_common::paths::default_state_dir)) {
+            let state_dir = match state_dir {
                 Ok(state_dir) => state_dir,
                 Err(e) => {
                     cli_log!(error, "bridge error: cannot resolve the state directory: {e}");
@@ -967,7 +1003,6 @@ fn handle_bridge(action: BridgeAction) -> i32 {
         }
         BridgeAction::Install {
             log_dir: _, // consumed by `resolve_cli_log_dir` already
-            repair_user_data_dir,
         } => {
             // Header line — guarantees the gui-cli.log identifies the build
             // and host even if the rest of the install fails immediately.
@@ -978,8 +1013,12 @@ fn handle_bridge(action: BridgeAction) -> i32 {
                 std::env::consts::OS,
                 std::env::consts::ARCH,
             );
-            if let Err(e) = crate::setup::install_bridge(repair_user_data_dir.as_deref()) {
-                cli_log!(error, "bridge install failed: {e}");
+            if let Err(e) = crate::setup::install_bridge() {
+                cli_log!(
+                    error,
+                    "bridge install failed: {}",
+                    crate::setup::install_failure_text(e.as_ref())
+                );
                 return 1;
             }
             0
@@ -1416,6 +1455,7 @@ pub(crate) fn start_error_cli(e: &hole_common::protocol::StartError) -> (i32, Op
     match e {
         StartError::Cancelled | StartError::AlreadyRunning => (0, None),
         StartError::NetworkBlocked => (1, Some(hole_common::protocol::NETWORK_BLOCKED_MESSAGE.to_string())),
+        StartError::Exiting => (1, Some(hole_common::protocol::EXITING_MESSAGE.to_string())),
         StartError::Failed { message } => (1, Some(format!("bridge rejected start: {message}"))),
     }
 }
@@ -1456,6 +1496,7 @@ fn send_bridge_request_at(
         Ok(BridgeResponse::Metrics { .. }) => 0,
         Ok(BridgeResponse::Diagnostics { .. }) => 0,
         Ok(BridgeResponse::TestServerResult { .. }) => 0,
+        Ok(BridgeResponse::Settings(_)) => 0,
         Ok(BridgeResponse::Error { message }) => {
             cli_log!(error, "bridge error: {message}");
             1
@@ -1491,18 +1532,20 @@ fn send_bridge_request_at(
 /// `impl Dump for BridgeRequest` in `crates/common/src/protocol.rs`, which
 /// groups the same variants as secret-free for the same reason).
 pub(crate) fn arm_request_redaction(request: &hole_common::protocol::BridgeRequest) {
-    use hole_common::logging::redact_arm::arm_server;
+    use hole_common::logging::redact_arm::{arm_server, arm_settings_change};
     use hole_common::protocol::BridgeRequest;
     match request {
         BridgeRequest::Start { config, .. } => arm_server(&config.server),
         BridgeRequest::Reload { config, .. } => arm_server(&config.server),
         BridgeRequest::TestServer { entry, .. } => arm_server(entry),
+        BridgeRequest::ChangeSettings(change) => arm_settings_change(change),
         BridgeRequest::Stop
         | BridgeRequest::Cancel { .. }
         | BridgeRequest::Status
         | BridgeRequest::Metrics
         | BridgeRequest::Diagnostics
         | BridgeRequest::SetLockdown { .. }
+        | BridgeRequest::GetSettings
         | BridgeRequest::Unblock
         | BridgeRequest::RefreshAccess
         | BridgeRequest::ApplyUpdate { .. } => {}

@@ -9,6 +9,8 @@
 
 #![allow(clippy::disallowed_methods)] // attended test: bare-name host tools
 
+#[cfg(target_os = "macos")]
+use crate::TUN;
 use serde::{Deserialize, Serialize};
 use skuld::temp_dir;
 use std::path::Path;
@@ -941,20 +943,31 @@ fn init_dual_creates_the_log_dir_and_the_file(#[fixture(temp_dir)] dir: &Path) {
 
 #[cfg(unix)]
 #[skuld::test]
-fn init_dual_hands_the_log_dir_and_file_to_the_owner_when_the_os_allows(#[fixture(temp_dir)] dir: &Path) {
+fn init_dual_gives_the_log_dir_it_makes_and_the_file_to_the_owner(#[fixture(temp_dir)] dir: &Path) {
     use std::os::unix::fs::MetadataExt;
 
-    let foreign = dir.metadata().unwrap().uid() + 2;
-    let scratch = dir.join("scratch");
-    std::fs::write(&scratch, b"").unwrap();
-    let allowed = std::os::unix::fs::chown(&scratch, Some(foreign), None).is_ok();
+    let own = dir.metadata().unwrap();
+    assert_init_dual_gives_what_it_makes_to(dir, (own.uid(), own.gid()));
+}
+
+/// As root, on the elevated lane: only root can give files to another account.
+#[cfg(target_os = "macos")]
+#[skuld::test(labels = [TUN], serial = TUN)]
+fn init_dual_gives_the_log_dir_it_makes_and_the_file_to_another_account(#[fixture(temp_dir)] dir: &Path) {
+    assert_init_dual_gives_what_it_makes_to(dir, (4242, 4243));
+}
+
+#[cfg(unix)]
+fn assert_init_dual_gives_what_it_makes_to(dir: &Path, owner: (u32, u32)) {
+    use std::os::unix::fs::MetadataExt;
+
     let log_dir = dir.join("logs");
     let exe = std::env::current_exe().expect("current_exe");
 
     let status = Command::new(&exe)
         .env("HOLE_LOGGING_TEST_KIND", "redact_file")
         .env("HOLE_LOGGING_TEST_LOG_DIR", &log_dir)
-        .env("HOLE_LOGGING_TEST_OWNER", format!("{foreign}:{foreign}"))
+        .env("HOLE_LOGGING_TEST_OWNER", format!("{}:{}", owner.0, owner.1))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -962,12 +975,10 @@ fn init_dual_hands_the_log_dir_and_file_to_the_owner_when_the_os_allows(#[fixtur
         .expect("spawn child");
 
     assert!(status.success(), "child failed with status {status:?}");
-    assert_eq!(log_dir.metadata().unwrap().uid() == foreign, allowed, "the directory");
-    assert_eq!(
-        log_dir.join("test.log").metadata().unwrap().uid() == foreign,
-        allowed,
-        "the file"
-    );
+    for made in [log_dir.clone(), log_dir.join("test.log")] {
+        let found = made.metadata().unwrap();
+        assert_eq!((found.uid(), found.gid()), owner, "{made:?}");
+    }
 }
 
 /// A failed flush of Rust's stdout buffer is reported as a loss unless the relay already reports it (redirected) or the

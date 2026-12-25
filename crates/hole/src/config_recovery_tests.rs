@@ -13,6 +13,15 @@ fn recovery(backup: Result<PathBuf, std::io::Error>) -> ConfigRecovery {
 }
 
 #[skuld::test]
+fn the_foreign_folder_dialog_has_a_command_that_can_be_pasted() {
+    let message = foreign_folder_dialog_message(Path::new("/Users/bob/Library/Application Support/hole"));
+    assert!(
+        message.ends_with(r#"sudo chown -R "$(id -un)" '/Users/bob/Library/Application Support/hole'"#),
+        "{message}"
+    );
+}
+
+#[skuld::test]
 fn message_with_backup_names_the_backup_file() {
     let msg = recovery_dialog_message(&recovery(Ok(PathBuf::from(
         "/cfg/config.json.2026-06-10T14-23-05Z.bak",

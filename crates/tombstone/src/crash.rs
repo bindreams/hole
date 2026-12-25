@@ -782,8 +782,8 @@ unsafe impl crash_handler::CrashEvent for MarkerCrashEvent {
 ///
 /// The directory is opened once, without following a link the ownership-transition rule does not allow, and every
 /// marker is read and removed by its name inside that handle (see "The log directory" above): a symlink at a
-/// marker name is reported unreadable and removed as itself, a FIFO is never waited for, and so is a marker the
-/// directory's owner cannot vouch for (`ReadDir::read_vouched`).
+/// marker name is reported unreadable and removed as itself, a FIFO is never waited for, and so is a marker
+/// `ReadDir::read_vouched` refuses.
 pub fn sweep(log_dir: &Path) {
     let dir = match Dir::open(log_dir, false, None) {
         Ok(dir) => dir,
@@ -804,20 +804,25 @@ pub fn sweep(log_dir: &Path) {
     let Ok(entries) = std::fs::read_dir(log_dir) else {
         return;
     };
-    sweep_dir(&dir, entries.flatten().map(|entry| entry.file_name()));
+    sweep_in(&dir, entries.flatten().map(|entry| entry.file_name()));
+}
+
+/// Whether `name` is one a crash marker has, and so one [`sweep`] reads. In any letter case, as Windows and the default
+/// macOS volume look names up.
+pub fn is_marker_name(name: &OsStr) -> bool {
+    name.to_str().is_some_and(|name| {
+        let name = name.to_ascii_lowercase();
+        name.starts_with("crash-") && name.ends_with(".marker")
+    })
 }
 
 /// [`sweep`] of the markers among `names`, all names in `dir`.
-fn sweep_dir(dir: &Dir, names: impl IntoIterator<Item = OsString>) {
+pub fn sweep_in(dir: &Dir, names: impl IntoIterator<Item = OsString>) {
     let Ok(reader) = dir.reader() else {
         return;
     };
     for name in names {
-        let is_marker = name
-            .to_str()
-            .map(|n| n.starts_with("crash-") && n.ends_with(".marker"))
-            .unwrap_or(false);
-        if !is_marker {
+        if !is_marker_name(&name) {
             continue;
         }
         report_one(&reader, &name);

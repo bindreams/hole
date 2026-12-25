@@ -11,6 +11,7 @@
 //! `docs/contributing/architecture/crash-recovery.md` (section DNS), which also
 //! describes the sweep.
 
+use std::ffi::OsStr;
 use std::net::IpAddr;
 use std::path::Path;
 
@@ -158,13 +159,22 @@ fn superseded_file_name(n: u64) -> String {
     }
 }
 
+/// Whether [`supersede`] gives a file this name.
+pub(crate) fn is_superseded_name(name: &OsStr) -> bool {
+    let number = name
+        .to_str()
+        .and_then(|name| name.strip_prefix("bridge-dns.superseded.")?.strip_suffix(".json"))
+        .and_then(|number| number.parse().ok());
+    name == SUPERSEDED_FILE_NAME || number.is_some_and(|n: u64| n > 1 && name == superseded_file_name(n).as_str())
+}
+
 /// Rename the state file to [`SUPERSEDED_FILE_NAME`]: the upgrade sweep's "evaluated once, not fully confirmed"
 /// outcome. The bridge never reads the superseded name, so the sweep's value-equality gate cannot re-arm on a later,
 /// unrelated coincidence; `scripts/network-reset.py` reads both names, so the escape survives the rename.
 /// A missing source file is `Ok`.
 ///
 /// Never clobbers an existing superseded file. The move is one rename that refuses to replace
-/// ([`util::dir::Dir::rename_noreplace`]), so no probe-then-move race exists. When the canonical name is taken (this
+/// ([`util::dir::Dir::rename_to_free`]), so no probe-then-move race exists. When the canonical name is taken (this
 /// ran twice without the first file being cleared: reinstall, rollback, a second crash), the older file keeps it
 /// and the newer one goes to the first free [`superseded_file_name`]. A superseded file exists because an earlier
 /// restore did not fully succeed, so the newer file's recorded priors may already be Hole's own dead resolver IPs;
@@ -182,25 +192,15 @@ pub fn supersede(state_dir: &Path) -> std::io::Result<()> {
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
     };
-    let mut n = 1u64;
-    loop {
-        let to = superseded_file_name(n);
-        match dir.rename_noreplace(STATE_FILE_NAME.as_ref(), to.as_ref()) {
-            Ok(()) => {
-                if n > 1 {
-                    tracing::warn!(
-                        kept = SUPERSEDED_FILE_NAME,
-                        archived = to,
-                        "dns_state: bridge-dns.superseded.json already existed; archived the newer file instead of overwriting it. The archive is forensic only — nothing reads it back."
-                    );
-                }
-                return Ok(());
-            }
-            Err(e) if e.kind() == ErrorKind::AlreadyExists => n += 1,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-            Err(e) => return Err(e),
-        }
+    let moved = dir.rename_to_free(STATE_FILE_NAME.as_ref(), |n| superseded_file_name(n).into())?;
+    if let Some(to) = moved.filter(|to| to != SUPERSEDED_FILE_NAME) {
+        tracing::warn!(
+            kept = SUPERSEDED_FILE_NAME,
+            archived = ?to,
+            "dns_state: bridge-dns.superseded.json already existed; archived the newer file instead of overwriting it. The archive is forensic only — nothing reads it back."
+        );
     }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -61,7 +61,7 @@ use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use util::dir::{self, Dir, EntryKind};
+use util::dir::{self, Dir, EntryKind, FileId};
 
 #[cfg(unix)]
 mod unix;
@@ -193,6 +193,11 @@ fn split(path: &Path) -> io::Result<(&Path, &OsStr)> {
     Ok((parent.unwrap_or(Path::new(".")), name))
 }
 
+/// Whether `name` in `dir` names the file `file` is open on.
+fn names(dir: &Dir, name: &OsStr, file: &File) -> io::Result<bool> {
+    Ok(dir.id_of(name)? == Some(FileId::of(file)?))
+}
+
 // Exclusive ===========================================================================================================
 
 /// A held exclusive lock on the file at the path it was acquired for.
@@ -200,9 +205,9 @@ fn split(path: &Path) -> io::Result<(&Path, &OsStr)> {
 /// releases every `flock`/`LockFileEx` lock held through it — no explicit
 /// unlock call is needed or made).
 pub struct Exclusive {
-    // Never read: closing it on drop releases the lock.
-    #[allow(dead_code)]
     file: File,
+    dir: Dir,
+    made_its_file: bool,
 }
 
 impl Exclusive {
@@ -230,7 +235,20 @@ impl Exclusive {
     /// real caller owns through the owner rule, which an unprivileged test cannot
     /// otherwise make fail.
     fn try_acquire_as(path: &Path, owner: Option<(u32, u32)>, caller: platform::Caller) -> io::Result<Option<Self>> {
-        Ok(platform::open_locked(path, false, owner, caller)?.map(|file| Exclusive { file }))
+        platform::open_locked(path, false, owner, caller)
+    }
+
+    /// [`Self::try_acquire`] for the file `name` in the open folder `dir`, whoever owns an existing one: no owner is
+    /// expected, and none is given. For a caller that is about to take the folder over, whose owner is not the right
+    /// one yet. The refusals that are about the file, and the lock itself, are the same.
+    pub fn try_acquire_in(dir: &Dir, name: &OsStr) -> io::Result<Option<Self>> {
+        platform::lock_in(dir.try_clone()?, name, Path::new(name), false, None, platform::caller())
+    }
+
+    /// Whether `name` in [`Self::dir`] still is the locked file. Whoever can change the folder can put another file at
+    /// the name, which the next caller would lock instead (not on Windows, which keeps the name of an open lock file).
+    pub fn is_at(&self, name: &OsStr) -> io::Result<bool> {
+        names(&self.dir, name, &self.file)
     }
 
     /// Acquire the lock, blocking until it is available. See [`Self::try_acquire`]
@@ -244,8 +262,18 @@ impl Exclusive {
 
     /// [`Self::acquire`] as `caller`; see [`Self::try_acquire_as`].
     fn acquire_as(path: &Path, owner: Option<(u32, u32)>, caller: platform::Caller) -> io::Result<Self> {
-        let file = platform::open_locked(path, true, owner, caller)?.expect("blocking open_locked always returns Some");
-        Ok(Exclusive { file })
+        Ok(platform::open_locked(path, true, owner, caller)?.expect("blocking open_locked always returns Some"))
+    }
+
+    /// Whether this acquisition made the lock file, and did not find it there.
+    pub fn made_its_file(&self) -> bool {
+        self.made_its_file
+    }
+
+    /// The folder the lock file is in: the handle the file was opened through, so it stays that folder whatever the
+    /// path names later.
+    pub fn dir(&self) -> &Dir {
+        &self.dir
     }
 }
 

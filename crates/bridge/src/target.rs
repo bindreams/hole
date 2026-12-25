@@ -15,17 +15,15 @@
 //! nor `Connected`: no authority to connect, and none to disarm either. A
 //! file that is absent altogether reads as `Off`.
 
-use std::fs::File;
-use std::io;
 use std::path::Path;
 
 use hole_common::config::StartupBehavior;
 use hole_common::protocol::ProxyConfig;
 use serde::{Deserialize, Serialize};
-use util::dir::Dir;
-use util::versioned_file::{
-    Change, Loaded, Obsolete, Placement, Role, Schema, StoreError, VersionedFile, VersionedState,
-};
+use util::versioned_file::{Change, Loaded, Obsolete, Role, Schema, StoreError, VersionedFile, VersionedState};
+
+use crate::boot_session::ThisBoot;
+use crate::state_placement::SecretStatePlacement;
 
 // Schema ==============================================================================================================
 
@@ -157,7 +155,7 @@ pub(crate) fn load(state_dir: &Path) -> Target {
     target_of(&target_file(state_dir).observe().loaded)
 }
 
-// Placement ===========================================================================================================
+// On-disk form ========================================================================================================
 
 /// Passing [`Target::Unreadable`] is a caller error — there is no on-disk
 /// representation for "couldn't read it", so this asserts in debug builds
@@ -172,153 +170,6 @@ fn persisted(target: &Target) -> PersistedTarget {
             PersistedTarget::Off
         }
     }
-}
-
-/// Where the state files are written: the directory is handed to `owner` at 0700 (unix) or given the state DACL
-/// (Windows, opened with the right to rewrite it), and each file is sealed through its own handle before the rename,
-/// because the directory may belong to the interactive user.
-struct TargetPlacement {
-    owner: Option<(u32, u32)>,
-}
-
-impl Placement for TargetPlacement {
-    fn owner(&self) -> Option<(u32, u32)> {
-        self.owner
-    }
-
-    fn prepare_dir(&self, dir: &Dir) -> io::Result<()> {
-        dir.secure(self.owner, Some(0o700))?;
-        protect_dir(dir)
-    }
-
-    fn prepare_tmp(&self, tmp: &File) -> io::Result<()> {
-        protect_file(tmp)
-    }
-
-    fn open_for_acl(&self) -> bool {
-        true
-    }
-}
-
-/// The SID of the user this process runs as, as an SDDL string.
-///
-/// Needed because `owner: Option<(u32, u32)>` carries unix ids, which say
-/// nothing about a Windows principal. Under the `--service` daemon this is
-/// SYSTEM (already in [`crate::ipc::SDDL_BASE`], so the extra ACE is
-/// redundant and harmless); under elevation it is the invoking user, whose
-/// access the unix arm preserves via `fchown` and which a bare
-/// SYSTEM+Administrators DACL would otherwise revoke on their own state dir.
-#[cfg(windows)]
-pub(crate) fn current_user_sid() -> std::io::Result<String> {
-    use windows::core::PWSTR;
-    use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
-    use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
-    use windows::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
-    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-    let mut token = HANDLE::default();
-    // SAFETY: `GetCurrentProcess` returns a pseudo-handle that needs no close;
-    // `token` is an out-param the call fills on success.
-    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
-        .map_err(|e| std::io::Error::other(format!("OpenProcessToken failed: {e}")))?;
-
-    // Size the buffer. This call is EXPECTED to fail with
-    // ERROR_INSUFFICIENT_BUFFER and only exists to populate `len`, so its
-    // result is deliberately discarded rather than checked.
-    let mut len = 0u32;
-    // SAFETY: passing a null buffer with zero length is the documented way to
-    // query the required size.
-    let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut len) };
-
-    // `Vec<u64>`, not `Vec<u8>`: `TOKEN_USER` has pointer alignment, and
-    // forming a reference to it out of a byte vector (alignment 1) is
-    // undefined behaviour even when the address happens to land aligned.
-    let words = (len as usize).div_ceil(std::mem::size_of::<u64>()).max(1);
-    let mut buf = vec![0u64; words];
-    // SAFETY: `buf` is at least `len` bytes, which is the size the call above
-    // reported for this token's `TOKEN_USER`.
-    let info = unsafe { GetTokenInformation(token, TokenUser, Some(buf.as_mut_ptr().cast()), len, &mut len) };
-    // SAFETY: `token` came from `OpenProcessToken` and is not used again.
-    unsafe {
-        let _ = CloseHandle(token);
-    }
-    info.map_err(|e| std::io::Error::other(format!("GetTokenInformation(TokenUser) failed: {e}")))?;
-
-    // SAFETY: on success the buffer holds a `TOKEN_USER` whose `Sid` points
-    // into that same allocation, which outlives this borrow.
-    let user = unsafe { &*(buf.as_ptr() as *const TOKEN_USER) };
-    let mut raw = PWSTR::null();
-    // SAFETY: `user.User.Sid` is a valid SID for the lifetime of `buf`; `raw`
-    // receives a LocalAlloc'd string freed below.
-    unsafe { ConvertSidToStringSidW(user.User.Sid, &mut raw) }
-        .map_err(|e| std::io::Error::other(format!("ConvertSidToStringSidW failed: {e}")))?;
-    // SAFETY: `raw` is a NUL-terminated wide string owned by us until LocalFree.
-    let sid = unsafe { raw.to_string() };
-    // Freed BEFORE propagating: an early `?` on the conversion would leak the
-    // allocation on the one path where the string turns out to be unusable.
-    // SAFETY: `raw` came from LocalAlloc inside `ConvertSidToStringSidW`.
-    unsafe {
-        let _ = LocalFree(Some(std::mem::transmute::<PWSTR, HLOCAL>(raw)));
-    }
-    sid.map_err(|e| std::io::Error::other(format!("SID was not valid UTF-16: {e}")))
-}
-
-/// SDDL for the state directory and its files: SYSTEM + Administrators (from
-/// [`crate::ipc::SDDL_BASE`]) plus this process's own user.
-///
-/// Deliberately NOT `crate::ipc::build_sddl`, which unconditionally grants the
-/// `hole` GROUP full control — that group exists so non-admin users can reach
-/// the IPC socket, and these files hold the shadowsocks password. Reusing it
-/// would grant the secret to exactly the population this DACL excludes.
-///
-/// A failed SID lookup degrades to SYSTEM + Administrators rather than
-/// failing the write: losing the owner's own access is recoverable (they are
-/// an administrator in both run modes), leaving the password world-readable
-/// is not.
-#[cfg(windows)]
-fn state_sddl() -> String {
-    match current_user_sid() {
-        Ok(sid) => format!("{}(A;;GA;;;{sid})", crate::ipc::SDDL_BASE),
-        Err(e) => {
-            tracing::warn!(
-                error = &e as &dyn std::error::Error,
-                "could not resolve this process's user SID; state DACL is admin-only"
-            );
-            crate::ipc::SDDL_BASE.to_string()
-        }
-    }
-}
-
-/// `protect = true` is the load-bearing half: it detaches the object from its
-/// parent's inheritance, which is what drops `C:\ProgramData`'s
-/// `BUILTIN\Users` read ACE. Without it this call changes nothing that
-/// matters.
-#[cfg(windows)]
-fn protect_dir(dir: &util::dir::Dir) -> std::io::Result<()> {
-    // `OICI` on every ACE: object- and container-inherit. Without it a
-    // PROTECTED directory DACL leaves children inheriting NOTHING, so state
-    // files written later by other modules (`bridge-routes.json`,
-    // `bridge-lockdown.json`, the lock files) fall back to whatever default
-    // the creating token supplies instead of the policy set here.
-    let sddl = state_sddl().replace("(A;;", "(A;OICI;");
-    crate::ipc::set_dacl_from_sddl_on_handle(dir.file(), &sddl, true)
-}
-
-/// The mode is the unix half of [`util::dir::Dir::secure`] and
-/// [`util::dir::Dir::write_atomic`]; there is no ACL to set.
-#[cfg(not(windows))]
-fn protect_dir(_dir: &util::dir::Dir) -> std::io::Result<()> {
-    Ok(())
-}
-
-#[cfg(windows)]
-fn protect_file(file: &std::fs::File) -> std::io::Result<()> {
-    crate::ipc::set_dacl_from_sddl_on_handle(file, &state_sddl(), true)
-}
-
-#[cfg(not(windows))]
-fn protect_file(_file: &std::fs::File) -> std::io::Result<()> {
-    Ok(())
 }
 
 // Apply ===============================================================================================================
@@ -350,7 +201,7 @@ pub fn apply(
     f: impl FnOnce(Target) -> Target,
 ) -> Result<Target, StoreError> {
     target_file(state_dir)
-        .update(&TargetPlacement { owner }, |observed| {
+        .update(&SecretStatePlacement { owner }, |observed| {
             let current = target_of(&observed.loaded);
             let next = f(current.clone());
             let change = match (&next, &observed.loaded) {
@@ -377,10 +228,13 @@ pub fn startup_should_connect(behavior: StartupBehavior, last_enabled: bool) -> 
     }
 }
 
-/// What the bridge should reconcile toward at its own boot, given the
+/// What the bridge should reconcile toward when it starts, given the
 /// persisted target and the GUI's pushed startup preference: one decider,
-/// not two — the startup behaviour is applied first, to produce the
-/// target, so reconciliation afterward has exactly one input.
+/// not two — it produces the target before reconciliation, which
+/// therefore has exactly one input.
+///
+/// A [`ThisBoot::Restart`] returns `persisted`, ignoring `behavior`. On a
+/// [`ThisBoot::FirstStart`]:
 ///
 /// - `DoNotConnect` always writes `Off`, regardless of what was persisted.
 /// - `RestoreLastState` leaves the persisted target exactly as read —
@@ -394,17 +248,26 @@ pub fn resolve_startup_target(
     persisted: Target,
     behavior: StartupBehavior,
     candidate: Option<Box<ProxyConfig>>,
+    boot: ThisBoot,
 ) -> Target {
-    match behavior {
-        StartupBehavior::DoNotConnect => Target::Off,
-        StartupBehavior::RestoreLastState => persisted,
-        StartupBehavior::AlwaysConnect => match persisted {
-            Target::Connected { .. } => persisted,
-            Target::Off | Target::Unreadable => match candidate {
-                Some(config) => Target::Connected { config },
-                None => persisted,
-            },
-        },
+    match (boot, behavior) {
+        (ThisBoot::Restart, _) => persisted,
+        (ThisBoot::FirstStart, StartupBehavior::DoNotConnect) => Target::Off,
+        (ThisBoot::FirstStart, StartupBehavior::RestoreLastState) => persisted,
+        (ThisBoot::FirstStart, StartupBehavior::AlwaysConnect) => connected(persisted, candidate),
+        // An unknown boot takes the answer that leaves the person connected.
+        (ThisBoot::Unknown, StartupBehavior::DoNotConnect) => persisted,
+        (ThisBoot::Unknown, StartupBehavior::RestoreLastState) => persisted,
+        (ThisBoot::Unknown, StartupBehavior::AlwaysConnect) => connected(persisted, candidate),
+    }
+}
+
+/// `persisted` if it is connected, else a connection from `candidate` if there is one.
+fn connected(persisted: Target, candidate: Option<Box<ProxyConfig>>) -> Target {
+    match (persisted, candidate) {
+        (persisted @ Target::Connected { .. }, _) => persisted,
+        (Target::Off | Target::Unreadable, Some(config)) => Target::Connected { config },
+        (persisted @ (Target::Off | Target::Unreadable), None) => persisted,
     }
 }
 
@@ -519,7 +382,7 @@ pub(crate) fn apply_startup_preference(
     f: impl FnOnce(&mut StartupPreference),
 ) -> Result<(), StoreError> {
     startup_file(state_dir)
-        .update(&TargetPlacement { owner }, |observed| {
+        .update(&SecretStatePlacement { owner }, |observed| {
             let mut pref = preference_of(&observed.loaded);
             f(&mut pref);
             (Change::Store(StartupPreferenceFile::from(&pref)), ())

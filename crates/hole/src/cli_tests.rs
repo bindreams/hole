@@ -186,6 +186,8 @@ fn dispatch_exempts_bridge_run_from_cli_log_guard() {
             state_dir: None,
             ready_notify: None,
             plugin_dir: None,
+            chown_dirs: false,
+            no_chown_dirs: false,
         },
     };
     assert!(!should_install_cli_log_guard(&cmd));
@@ -220,10 +222,7 @@ fn dispatch_exempts_bridge_log_from_cli_log_guard() {
 fn dispatch_installs_cli_log_guard_for_write_actions() {
     assert!(should_install_cli_log_guard(&Command::Upgrade { yes: false }));
     assert!(should_install_cli_log_guard(&Command::Bridge {
-        action: BridgeAction::Install {
-            log_dir: None,
-            repair_user_data_dir: None,
-        },
+        action: BridgeAction::Install { log_dir: None },
     }));
     assert!(should_install_cli_log_guard(&Command::Bridge {
         action: BridgeAction::Uninstall {
@@ -346,6 +345,10 @@ fn start_error_cli_disposition() {
     assert_eq!(
         (code, log.as_deref()),
         (1, Some(hole_common::protocol::NETWORK_BLOCKED_MESSAGE))
+    );
+    assert_eq!(
+        start_error_cli(&StartError::Exiting),
+        (1, Some("Hole is exiting.".to_string()))
     );
     assert_eq!(
         start_error_cli(&StartError::Failed { message: "x".into() }),
@@ -562,23 +565,18 @@ fn decode_b64_request_round_trips_a_well_formed_payload() {
 // `bridge install` flag parsing =======================================================================================
 //
 // The GUI's elevated-install path passes `--log-dir` to redirect the CLI's
-// gui-cli.log into a per-invocation temp directory and
-// `--repair-user-data-dir` to reclaim a root-owned user data tree (macOS).
+// gui-cli.log into a per-invocation temp directory.
 
 #[skuld::test]
 fn bridge_install_parses_with_no_flags() {
     let cli = Cli::try_parse_from(["hole", "bridge", "install"]).expect("parse bridge install");
     let Some(Command::Bridge {
-        action: BridgeAction::Install {
-            log_dir,
-            repair_user_data_dir,
-        },
+        action: BridgeAction::Install { log_dir },
     }) = cli.command
     else {
         panic!("expected Command::Bridge::Install");
     };
     assert!(log_dir.is_none(), "default log_dir is None");
-    assert!(repair_user_data_dir.is_none(), "default repair_user_data_dir is None");
 }
 
 #[skuld::test]
@@ -586,7 +584,7 @@ fn bridge_install_parses_log_dir_flag() {
     let cli = Cli::try_parse_from(["hole", "bridge", "install", "--log-dir", "/tmp/hole-install-XXXX"])
         .expect("parse bridge install --log-dir");
     let Some(Command::Bridge {
-        action: BridgeAction::Install { log_dir, .. },
+        action: BridgeAction::Install { log_dir },
     }) = cli.command
     else {
         panic!("expected Command::Bridge::Install");
@@ -594,53 +592,29 @@ fn bridge_install_parses_log_dir_flag() {
     assert_eq!(log_dir, Some(std::path::PathBuf::from("/tmp/hole-install-XXXX")));
 }
 
-#[skuld::test]
-fn bridge_install_parses_repair_user_data_dir_flag() {
-    let cli = Cli::try_parse_from([
-        "hole",
-        "bridge",
-        "install",
-        "--repair-user-data-dir",
-        "/Users/test/Library/Application Support/hole",
-    ])
-    .expect("parse bridge install --repair-user-data-dir");
-    let Some(Command::Bridge {
-        action: BridgeAction::Install {
-            repair_user_data_dir, ..
-        },
-    }) = cli.command
-    else {
-        panic!("expected Command::Bridge::Install");
-    };
-    assert_eq!(
-        repair_user_data_dir,
-        Some(std::path::PathBuf::from("/Users/test/Library/Application Support/hole"))
-    );
-}
+// `bridge run --[no-]chown-dirs` ======================================================================================
 
 #[skuld::test]
-fn bridge_install_parses_both_flags() {
-    let cli = Cli::try_parse_from([
-        "hole",
-        "bridge",
-        "install",
-        "--log-dir",
-        "/tmp/L",
-        "--repair-user-data-dir",
-        "/tmp/R",
-    ])
-    .expect("parse bridge install with both flags");
-    let Some(Command::Bridge {
-        action: BridgeAction::Install {
-            log_dir,
-            repair_user_data_dir,
-        },
-    }) = cli.command
-    else {
-        panic!("expected Command::Bridge::Install");
-    };
-    assert_eq!(log_dir, Some(std::path::PathBuf::from("/tmp/L")));
-    assert_eq!(repair_user_data_dir, Some(std::path::PathBuf::from("/tmp/R")));
+fn the_last_of_the_two_chown_flags_wins() {
+    let table: [(&[&str], bool); 6] = [
+        (&[], false),
+        (&["--chown-dirs"], true),
+        (&["--no-chown-dirs"], false),
+        (&["--chown-dirs", "--no-chown-dirs"], false),
+        (&["--no-chown-dirs", "--chown-dirs"], true),
+        (&["--service", "--chown-dirs"], true),
+    ];
+    for (flags, expected) in table {
+        let args = ["hole", "bridge", "run"].iter().chain(flags);
+        let cli = Cli::try_parse_from(args).unwrap_or_else(|e| panic!("{flags:?}: {e}"));
+        let Some(Command::Bridge {
+            action: BridgeAction::Run { chown_dirs, .. },
+        }) = cli.command
+        else {
+            panic!("expected Command::Bridge::Run");
+        };
+        assert_eq!(chown_dirs, expected, "{flags:?}");
+    }
 }
 
 // `bridge log --log-dir` position-independence ========================================================================
@@ -744,7 +718,6 @@ fn resolve_cli_log_dir_honors_install_log_dir_override() {
     let cmd = Command::Bridge {
         action: BridgeAction::Install {
             log_dir: Some(custom.clone()),
-            repair_user_data_dir: None,
         },
     };
     let resolved = resolve_cli_log_dir(&cmd);
@@ -754,10 +727,7 @@ fn resolve_cli_log_dir_honors_install_log_dir_override() {
 #[skuld::test]
 fn resolve_cli_log_dir_falls_back_to_default_without_override() {
     let cmd = Command::Bridge {
-        action: BridgeAction::Install {
-            log_dir: None,
-            repair_user_data_dir: None,
-        },
+        action: BridgeAction::Install { log_dir: None },
     };
     let resolved = resolve_cli_log_dir(&cmd);
     assert_eq!(resolved, Some(hole_common::logging::default_log_dir()));
@@ -939,6 +909,8 @@ fn resolve_cli_log_dir_returns_none_for_exempt_commands() {
             state_dir: None,
             ready_notify: None,
             plugin_dir: None,
+            chown_dirs: false,
+            no_chown_dirs: false,
         },
     })
     .is_none());
@@ -1078,6 +1050,23 @@ fn cli_proxy_start_arms_the_config_file_entry(#[fixture(temp_dir)] dir: &Path) {
     let _ = super::send_bridge_request_inner_at(request, &unarmed_socket_path("proxy-start"));
 
     assert_eq!(util::redact::redact_str("203.0.113.7"), token_for(ENTRY_ID));
+}
+
+#[skuld::test]
+fn a_settings_change_arms_the_addresses_it_brings() {
+    use hole_common::logging::redact_arm::token_for;
+    use hole_common::protocol::BridgeRequest;
+    use hole_common::settings::SettingsChange;
+
+    const ENTRY_ID: &str = "77777777-0000-4000-8000-000000000000";
+    let mut entry = hole_common::config::ServerEntry::default_placeholder();
+    entry.id = ENTRY_ID.to_string();
+    entry.server = "203.0.113.11".into();
+
+    let request = BridgeRequest::ChangeSettings(SettingsChange::AddServers(vec![entry]));
+    let _ = super::send_bridge_request_inner_at(request, &unarmed_socket_path("change-settings"));
+
+    assert_eq!(util::redact::redact_str("203.0.113.11"), token_for(ENTRY_ID));
 }
 
 #[skuld::test]
@@ -1333,13 +1322,13 @@ fn the_state_dir_keeps_the_link_the_walk_must_judge(#[fixture(temp_dir)] temp_di
     let link = temp_dir.join("state");
     util::dir::testing::plant_link(&root, &link);
 
-    assert_eq!(super::absolute_state_dir(link.clone()).unwrap(), link);
+    assert_eq!(super::absolute_dir(link.clone()).unwrap(), link);
 }
 
 #[skuld::test]
 fn a_relative_state_dir_is_joined_to_the_cwd_even_when_it_does_not_exist() {
     let relative = std::path::PathBuf::from("no-such-folder").join("state");
-    let absolute = super::absolute_state_dir(relative.clone()).unwrap();
+    let absolute = super::absolute_dir(relative.clone()).unwrap();
 
     assert_eq!(absolute, std::env::current_dir().unwrap().join(relative));
 }
@@ -1348,7 +1337,7 @@ fn a_relative_state_dir_is_joined_to_the_cwd_even_when_it_does_not_exist() {
 /// service's working directory, which is the thing the function exists to prevent.
 #[skuld::test]
 fn a_state_dir_with_no_absolute_form_is_an_error() {
-    let err = super::absolute_state_dir(std::path::PathBuf::new()).unwrap_err();
+    let err = super::absolute_dir(std::path::PathBuf::new()).unwrap_err();
 
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
 }

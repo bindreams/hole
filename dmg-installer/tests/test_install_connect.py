@@ -123,11 +123,10 @@ def bridge(
     b = Bridge(hole=installed_app / "Contents" / "MacOS" / "hole")
 
     log_dir = tmp_path_factory.mktemp("install-log")
-    user_data_dir = Path.home() / "Library" / "Application Support" / "hole"
     ready = False
     try:
         # The arguments the GUI's install runs (`setup::elevated_bridge_args`).
-        r = b.run("bridge", "install", "--log-dir", str(log_dir), "--repair-user-data-dir", str(user_data_dir))
+        r = b.run("bridge", "install", "--log-dir", str(log_dir))
         if r.returncode != 0:
             b.fail("hole bridge install failed", r)
 

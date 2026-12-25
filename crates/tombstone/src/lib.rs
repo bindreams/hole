@@ -8,7 +8,7 @@
 
 pub mod crash;
 
-pub use crash::{attach, sweep};
+pub use crash::{attach, is_marker_name, sweep, sweep_in};
 
 // Install the workspace test subscriber + panic hook on test binaries.
 // dev-dep is cfg(test)-gated (dev-dependencies only link for tests).

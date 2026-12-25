@@ -5,10 +5,10 @@ use std::fs::File;
 use std::io;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use super::{frame, CannotRead, Chain, ChainError, VersionedState};
-use crate::dir::{Dir, EntryKind, ReadDir, Staged};
+use super::{frame, generation, CannotRead, Chain, ChainError, VersionedState};
+use crate::dir::{Dir, EntryKind, FileId, ReadDir, Staged};
 use crate::parse_error::ParseFailure;
 
 /// The file-system calls the type makes, so a test can fail or hold one
@@ -27,7 +27,7 @@ pub trait Fs: Send + Sync {
         dir.rename_noreplace(from, to)
     }
 
-    /// The vouched read: a file the folder's owner cannot vouch for is refused (`Refusal::ForeignFile`).
+    /// The vouched read ([`ReadDir::read_vouched`]).
     fn read(&self, dir: &ReadDir, name: &OsStr) -> io::Result<Vec<u8>> {
         dir.read_vouched(name)
     }
@@ -203,11 +203,24 @@ const fn assert_unversioned_as_valid<S: VersionedState>() {
     }
 }
 
+/// How the directory of a [`VersionedFile`] is reached.
+pub(super) enum Folder {
+    /// By this path, resolved again for each call.
+    At(PathBuf),
+    /// Through this handle.
+    Open(Dir),
+}
+
 /// One state file, `S::FILE_NAME` in a directory.
+///
+/// Reads through one value warn of a read that fails once, until a read succeeds or fails in another way.
 pub struct VersionedFile<S: VersionedState> {
-    pub(super) dir: PathBuf,
-    pub(super) path: PathBuf,
+    pub(super) folder: Folder,
+    path: PathBuf,
+    pub(super) key: generation::Key,
     pub(super) fs: Arc<dyn Fs>,
+    /// The text of the failure the last read through this value ended with, if it did.
+    pub(super) last_failure: Mutex<Option<String>>,
     _schema: PhantomData<fn() -> S>,
 }
 
@@ -221,12 +234,32 @@ impl<S: VersionedState> VersionedFile<S> {
         } else {
             dir
         };
+        let path = dir.join(S::FILE_NAME);
         Self {
-            dir: dir.to_path_buf(),
-            path: dir.join(S::FILE_NAME),
+            folder: Folder::At(dir.to_path_buf()),
+            key: generation::Key::Path(path.clone()),
+            path,
             fs: Arc::new(StdFs),
+            last_failure: Mutex::default(),
             _schema: PhantomData,
         }
+    }
+
+    /// The file in the open directory `dir`: every call works in that directory, whatever its path names by then. The
+    /// caller has judged its owner when it opened it; no call here does again.
+    ///
+    /// The in-process lock and the generation are those of the open directory: they are not the ones of the same file
+    /// reached by path ([`Self::new`]), so what keeps other writers out has to cover this process too.
+    pub fn in_dir(dir: &Dir) -> io::Result<Self> {
+        const { assert_unversioned_as_valid::<S>() };
+        Ok(Self {
+            folder: Folder::Open(dir.try_clone()?),
+            key: generation::Key::InFolder(FileId::of(dir.file())?, S::FILE_NAME),
+            path: PathBuf::from(S::FILE_NAME),
+            fs: Arc::new(StdFs),
+            last_failure: Mutex::default(),
+            _schema: PhantomData,
+        })
     }
 
     /// A file whose reads, links and publishes go through `fs`.
@@ -235,6 +268,7 @@ impl<S: VersionedState> VersionedFile<S> {
         Self { fs, ..Self::new(dir) }
     }
 
+    /// Of a file in an open directory ([`Self::in_dir`]) only its name.
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -249,11 +283,11 @@ impl<S: VersionedState> VersionedFile<S> {
     pub(super) fn move_aside_in(&self, dir: &Dir) -> io::Result<Option<PathBuf>> {
         let mut attempt = 1u64;
         loop {
-            let backup = self.backup_name(attempt);
+            let backup = backup_name(S::FILE_NAME, attempt);
             match self.fs.rename_noreplace(dir, self.file_name(), &backup) {
                 Ok(()) => {
                     self.log_backup("moved a state file aside", &backup);
-                    return Ok(Some(self.dir.join(backup)));
+                    return Ok(Some(self.path.with_file_name(backup)));
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => attempt += 1,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -285,7 +319,7 @@ impl<S: VersionedState> VersionedFile<S> {
     pub(super) fn link_to_free_backup(&self, dir: &Dir) -> io::Result<Option<OsString>> {
         let mut attempt = 1u64;
         loop {
-            let backup = self.backup_name(attempt);
+            let backup = backup_name(S::FILE_NAME, attempt);
             match self.fs.hard_link(dir, self.file_name(), &backup) {
                 Ok(()) => return Ok(Some(backup)),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => attempt += 1,
@@ -312,13 +346,73 @@ impl<S: VersionedState> VersionedFile<S> {
     pub(super) fn log_backup(&self, what: &str, backup: &OsStr) {
         tracing::warn!(file = S::FILE_NAME, backup = %backup.to_string_lossy(), "{what}");
     }
+}
 
-    fn backup_name(&self, attempt: u64) -> OsString {
-        match attempt {
-            1 => format!("{}.unreadable.bak", S::FILE_NAME),
-            n => format!("{}.unreadable.{n}.bak", S::FILE_NAME),
+/// What a backup's name has between the live file's name and the attempt, and at its end.
+const BACKUP_MARK: &str = ".unreadable";
+const BACKUP_END: &str = ".bak";
+
+/// The backup name of the file `live` that the `attempt`th try takes, from 1.
+fn backup_name(live: &str, attempt: u64) -> OsString {
+    match attempt {
+        1 => format!("{live}{BACKUP_MARK}{BACKUP_END}"),
+        n => format!("{live}{BACKUP_MARK}.{n}{BACKUP_END}"),
+    }
+    .into()
+}
+
+/// The live file that `name` is a backup name of, or `None` if it is no such name.
+pub fn live_name_of(name: &OsStr) -> Option<&str> {
+    let (live, attempt) = name.to_str()?.strip_suffix(BACKUP_END)?.rsplit_once(BACKUP_MARK)?;
+    let attempt = match attempt {
+        "" => 1,
+        numbered => numbered.strip_prefix('.')?.parse().ok()?,
+    };
+    (!live.is_empty() && attempt > 0 && backup_name(live, attempt) == name).then_some(live)
+}
+
+/// Unlinks every backup name in `dir` that is still a second name of the live file: a store that ended between its
+/// backup link and its publish leaves one, and a system-owned file with two names is not read. A backup that is a file
+/// of its own stays.
+///
+/// The caller holds whatever keeps other processes from writing the files of `dir`: a store in flight has such a name
+/// too. A name that cannot be judged or unlinked is logged and stays, and the file it names reads as before.
+pub fn remove_leftover_backups(dir: &Dir) {
+    remove_leftover_backups_with(dir, &StdFs);
+}
+
+/// [`remove_leftover_backups`] with its unlinks through `fs`.
+///
+/// Reachable outside this crate only with the `test-support` feature.
+pub fn remove_leftover_backups_with(dir: &Dir, fs: &dyn Fs) {
+    let names = match dir.reader().and_then(|reader| reader.names()) {
+        Ok(names) => names,
+        Err(e) => {
+            tracing::error!(
+                error = &e as &dyn std::error::Error,
+                "a folder could not be searched for leftover backup names"
+            );
+            return;
         }
-        .into()
+    };
+    for name in &names {
+        let Some(live) = live_name_of(name) else { continue };
+        let backup = name.to_string_lossy();
+        match dir
+            .are_one_file(OsStr::new(live), name)
+            .and_then(|leftover| match leftover {
+                true => fs.remove_file(dir, name).map(|()| true),
+                false => Ok(false),
+            }) {
+            Ok(true) => tracing::warn!(file = live, %backup, "removed the backup name a cut-off store left"),
+            Ok(false) => {}
+            Err(e) => tracing::error!(
+                file = live,
+                %backup,
+                error = &e as &dyn std::error::Error,
+                "a leftover backup name could not be removed"
+            ),
+        }
     }
 }
 

@@ -1,0 +1,111 @@
+use super::*;
+
+const SYSTEM: &str = util::dir::SYSTEM.sid;
+const ADMINISTRATORS: &str = util::dir::ADMINISTRATORS.sid;
+const TRUSTED_INSTALLER: &str = "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464";
+
+const ME: &str = "S-1-5-21-1-2-3-1001";
+/// A member of Administrators.
+const ADMIN: &str = "S-1-5-21-1-2-3-1002";
+const ALICE: &str = "S-1-5-21-1-2-3-1003";
+const USERS: &str = "S-1-5-32-545";
+const CREATOR_GROUP: &str = "S-1-3-1";
+
+fn entry(sid: &str, rights: Rights) -> Entry {
+    Entry {
+        sid: sid.to_owned(),
+        rights,
+        only_inherited: false,
+    }
+}
+
+fn inherited(sid: &str, rights: Rights) -> Entry {
+    Entry {
+        only_inherited: true,
+        ..entry(sid, rights)
+    }
+}
+
+/// Whether a folder `owner` owns, with full control for this account and `more`, is right for (state, logs).
+fn verdicts(owner: &str, more: &[Entry]) -> (bool, bool) {
+    let mut entries = vec![entry(ME, Rights::Full)];
+    entries.extend_from_slice(more);
+    let access = Access {
+        owner: owner.to_owned(),
+        entries,
+        denied: vec![],
+    };
+    let of = |kind| as_made(&access, kind, ME, || Ok(vec![ADMIN.to_owned()])).right;
+    (of(FolderKind::State), of(FolderKind::Logs))
+}
+
+#[skuld::test]
+fn only_a_trusted_account_may_own_the_folder() {
+    for owner in [ME, SYSTEM, ADMINISTRATORS, TRUSTED_INSTALLER, ADMIN] {
+        assert_eq!(verdicts(owner, &[]), (true, true), "{owner}");
+    }
+    assert_eq!(verdicts(ALICE, &[]), (false, false));
+}
+
+#[skuld::test]
+fn others_may_read_the_logs_and_change_nothing() {
+    for sid in [ALICE, USERS, CREATOR_GROUP] {
+        assert_eq!(verdicts(ME, &[entry(sid, Rights::Read)]), (false, true), "{sid}");
+        assert_eq!(verdicts(ME, &[entry(sid, Rights::Change)]), (false, false), "{sid}");
+        assert_eq!(verdicts(ME, &[entry(sid, Rights::Full)]), (false, false), "{sid}");
+        assert_eq!(verdicts(ME, &[inherited(sid, Rights::Change)]), (false, false), "{sid}");
+    }
+    for sid in [SYSTEM, ADMINISTRATORS, ADMIN, CREATOR_OWNER, OWNER_RIGHTS] {
+        assert_eq!(verdicts(ME, &[entry(sid, Rights::Full)]), (true, true), "{sid}");
+    }
+}
+
+#[skuld::test]
+fn a_folder_no_trusted_account_controls_in_full_is_not_right() {
+    for entries in [
+        vec![],
+        vec![entry(ME, Rights::Change)],
+        vec![inherited(ME, Rights::Full)],
+        vec![entry(CREATOR_OWNER, Rights::Full)],
+    ] {
+        let access = Access {
+            owner: ME.to_owned(),
+            entries,
+            denied: vec![],
+        };
+        assert!(
+            !as_made(&access, FolderKind::Logs, ME, || Ok(vec![])).right,
+            "{access:?}"
+        );
+    }
+}
+
+#[skuld::test]
+fn the_administrators_are_looked_up_only_for_an_unknown_account_and_a_failure_trusts_none_and_is_returned() {
+    let judge = |sid| {
+        let access = Access {
+            owner: SYSTEM.to_owned(),
+            entries: vec![entry(ME, Rights::Full), entry(sid, Rights::Full)],
+            denied: vec![],
+        };
+        as_made(&access, FolderKind::State, ME, || Err(io::Error::other("unreadable")))
+    };
+    let known = judge(ADMINISTRATORS);
+    assert!(known.right && known.administrators_unlisted.is_none());
+    let unknown = judge(ALICE);
+    assert!(!unknown.right);
+    assert_eq!(unknown.administrators_unlisted.unwrap().to_string(), "unreadable");
+}
+
+#[skuld::test]
+fn a_well_known_account_is_shown_by_name_and_an_unknown_one_by_sid() {
+    // The names are in Windows' language; the machine's own lookup the other way knows them.
+    let system = group::account_name(SYSTEM).unwrap();
+    assert_eq!(group::lookup_sid(&system).unwrap().as_deref(), Some(SYSTEM), "{system}");
+    assert_eq!(group::account_name(ALICE).unwrap(), ALICE);
+}
+
+#[skuld::test]
+fn the_machine_has_an_administrator() {
+    assert!(!group::administrators().unwrap().is_empty());
+}

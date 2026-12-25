@@ -1,11 +1,12 @@
 //! Platform-agnostic AF_UNIX listener and stream for local IPC.
 //!
 //! On macOS: wraps `tokio::net::UnixListener` / `UnixStream` directly.
-//! On Windows: uses `socket2` to create AF_UNIX sockets, with `spawn_blocking`
-//! for accept (IOCP-based async I/O works on any Winsock handle).
+//! On Windows: uses `socket2` to create AF_UNIX sockets, and polls a non-blocking
+//! accept (IOCP-based async I/O works on any Winsock handle).
 
 use std::io;
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 // macOS ===============================================================================================================
 
@@ -86,6 +87,29 @@ mod imp {
     }
 
     impl Unpin for LocalStream {}
+
+    /// Blocks, without a time limit, until a `recv` or an `accept` on `socket` has an answer.
+    pub(super) fn wait_until_readable(socket: &socket2::Socket) -> io::Result<()> {
+        use std::os::fd::AsRawFd as _;
+        let mut fd = libc::pollfd {
+            fd: socket.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            // SAFETY: `fd` is one live entry, and `socket` is open for the whole call.
+            match unsafe { libc::poll(&mut fd, 1, -1) } {
+                0 => unreachable!("poll without a time limit ran out of time"),
+                1.. => return Ok(()),
+                _ => {
+                    let e = io::Error::last_os_error();
+                    if e.kind() != io::ErrorKind::Interrupted {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+    }
 }
 
 // Windows =============================================================================================================
@@ -94,16 +118,16 @@ mod imp {
 mod imp {
     use socket2::Socket;
     use std::io;
-    use std::os::windows::io::{FromRawSocket, IntoRawSocket};
+    use std::os::windows::io::{AsRawSocket, FromRawSocket, IntoRawSocket};
     use std::path::Path;
     use std::pin::Pin;
-    use std::sync::Arc;
     use std::task::{Context, Poll};
     use std::time::Duration;
     use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+    use windows::Win32::Networking::WinSock::{WSAPoll, POLLRDNORM, SOCKET, WSAPOLLFD};
 
     pub struct LocalListener {
-        inner: Arc<Socket>,
+        inner: Socket,
     }
 
     pub struct LocalStream {
@@ -116,9 +140,10 @@ mod imp {
         }
 
         /// Bind with a restrictive DACL (SYSTEM + Administrators only) applied
-        /// between `bind()` and `listen()`. No connections are possible before
-        /// `listen()`, so this eliminates the TOCTOU race where the socket
-        /// inherits a permissive DACL from the parent directory. The final
+        /// between `bind()` and `listen()`. Windows checks access when a
+        /// connect opens the socket file, so one that opens it between the
+        /// `bind()` and the restriction is judged by the list inherited from
+        /// the parent directory, and can still reach the listener. The final
         /// DACL (adding the `hole` group) is applied later by
         /// `apply_socket_permissions()` in `ipc.rs`.
         pub fn bind_restricted(path: &Path) -> io::Result<Self> {
@@ -131,26 +156,18 @@ mod imp {
                 // Use the shared base SDDL with P (protected) prefix to block
                 // inherited ACEs from the parent directory.
                 let sddl = crate::ipc::SDDL_BASE.replacen("D:", "D:P", 1);
-                if let Err(e) = crate::ipc::set_dacl_from_sddl(path, &sddl, true) {
-                    let _ = super::remove(path);
-                    return Err(e);
-                }
+                crate::ipc::set_dacl_from_sddl(path, &sddl, true)?;
             }
             socket.listen(128)?;
-            // Non-blocking so accept() returns immediately with WouldBlock
-            // when no connection is pending. This prevents spawn_blocking
-            // from holding the blocking thread pool during shutdown.
+            // `accept` runs on a runtime thread, so it must not block.
             socket.set_nonblocking(true)?;
-            Ok(Self {
-                inner: Arc::new(socket),
-            })
+            Ok(Self { inner: socket })
         }
 
         pub async fn accept(&self) -> io::Result<LocalStream> {
             loop {
-                let socket = Arc::clone(&self.inner);
-                match tokio::task::spawn_blocking(move || socket.accept()).await {
-                    Ok(Ok((client, _addr))) => {
+                match self.inner.accept() {
+                    Ok((client, _addr)) => {
                         client.set_nonblocking(true)?;
                         let raw = client.into_raw_socket();
                         // SAFETY: raw socket is a valid AF_UNIX socket. TcpStream is used
@@ -160,14 +177,13 @@ mod imp {
                         let tokio_stream = tokio::net::TcpStream::from_std(std_stream)?;
                         return Ok(LocalStream { inner: tokio_stream });
                     }
-                    Ok(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => {
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                         // Yield to tokio between accept polls so the task
                         // can be cancelled on shutdown.
                         tokio::time::sleep(Duration::from_millis(50)).await;
                         continue;
                     }
-                    Ok(Err(e)) => return Err(e),
-                    Err(e) => return Err(io::Error::other(format!("accept task panicked: {e}"))),
+                    Err(e) => return Err(e),
                 }
             }
         }
@@ -177,7 +193,7 @@ mod imp {
         pub async fn connect(path: &Path) -> io::Result<Self> {
             let path = path.to_owned();
             let stream = tokio::task::spawn_blocking(move || -> io::Result<std::net::TcpStream> {
-                let socket = super::Address::new(&path)?.connect()?;
+                let socket = super::Address::new(&path)?.connect()?.0;
                 socket.set_nonblocking(true)?;
                 let raw = socket.into_raw_socket();
                 // SAFETY: same as accept — AF_UNIX socket used for I/O only.
@@ -212,6 +228,22 @@ mod imp {
     }
 
     impl Unpin for LocalStream {}
+
+    /// Blocks, without a time limit, until a `recv` or an `accept` on `socket` has an answer. The receive side must not
+    /// be shut down at this end: `WSAPoll` never reports that.
+    pub(super) fn wait_until_readable(socket: &Socket) -> io::Result<()> {
+        let mut fds = [WSAPOLLFD {
+            fd: SOCKET(socket.as_raw_socket() as usize),
+            events: POLLRDNORM,
+            ..Default::default()
+        }];
+        // SAFETY: `fds` is a live array of one entry, and `socket` is open for the whole call.
+        match unsafe { WSAPoll(fds.as_mut_ptr(), 1, -1) } {
+            0 => unreachable!("WSAPoll without a time limit ran out of time"),
+            1.. => Ok(()),
+            _ => Err(io::Error::last_os_error()),
+        }
+    }
 }
 
 pub use imp::{LocalListener, LocalStream};
@@ -273,7 +305,8 @@ pub fn bind(path: &Path) -> io::Result<LocalListener> {
 ///
 /// On macOS, restricts the socket file to mode 0600 right after the bind.
 /// On Windows, applies a protected DACL (SYSTEM + Administrators only) between
-/// `bind()` and `listen()` to prevent a TOCTOU race on socket permissions.
+/// `bind()` and `listen()`; a connect that opens the file before that is not
+/// held to it.
 #[allow(dead_code)]
 pub(crate) fn bind_restricted(path: &Path) -> io::Result<LocalListener> {
     LocalListener::bind_restricted(path)
@@ -306,25 +339,120 @@ impl Address {
     }
 
     /// Makes the folder if missing, frees the name (a stale socket is removed), binds and listens.
-    pub fn bind(&self) -> io::Result<socket2::Socket> {
+    pub fn bind(&self) -> io::Result<BlockingListener> {
         let socket = self.bind_without_listen()?;
         socket.listen(128)?;
-        Ok(socket)
+        // `accept` waits before it takes a connection; taking one must not block.
+        socket.set_nonblocking(true)?;
+        Ok(BlockingListener(socket))
     }
 
-    /// [`bind`](Self::bind) without the `listen`: no connection is possible until the caller listens, so it can set
-    /// the socket's permissions first.
-    pub fn bind_without_listen(&self) -> io::Result<socket2::Socket> {
+    /// [`bind`](Self::bind) without the `listen`: no connection completes until the caller listens. On Windows a
+    /// connect that opened the socket file before the caller set its permissions is not held to them.
+    fn bind_without_listen(&self) -> io::Result<socket2::Socket> {
         make_room(&self.path)?;
         let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
         socket.bind(&self.addr)?;
         Ok(socket)
     }
 
-    pub fn connect(&self) -> io::Result<socket2::Socket> {
+    pub fn connect(&self) -> io::Result<BlockingStream> {
         let socket = socket2::Socket::new(socket2::Domain::UNIX, socket2::Type::STREAM, None)?;
         socket.connect(&self.addr)?;
-        Ok(socket)
+        Ok(BlockingStream(socket))
+    }
+}
+
+/// A listener made by [`Address::bind`].
+pub struct BlockingListener(socket2::Socket);
+
+impl BlockingListener {
+    /// Blocks until a peer connects.
+    pub fn accept(&self) -> io::Result<BlockingStream> {
+        self.accept_with(socket2::Socket::accept)
+    }
+
+    /// [`accept`](Self::accept) with the step that takes a connection and closes it to inheritance handed in.
+    fn accept_with(
+        &self,
+        mut take: impl FnMut(&socket2::Socket) -> io::Result<(socket2::Socket, socket2::SockAddr)>,
+    ) -> io::Result<BlockingStream> {
+        loop {
+            imp::wait_until_readable(&self.0)?;
+            let taken = {
+                let _no_child_starts = lock_inheritable();
+                take(&self.0)
+            };
+            match taken {
+                Ok((socket, _)) => {
+                    // An accepted socket can have the listener's mode.
+                    socket.set_nonblocking(false)?;
+                    return Ok(BlockingStream(socket));
+                }
+                // The connection that ended the wait is gone.
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e),
+            }
+        }
+    }
+}
+
+/// Held while a [`BlockingListener`] takes a connection, and while a child that must not inherit one starts.
+static INHERITABLE: Mutex<()> = Mutex::new(());
+
+/// The lock guards no data, so a poisoned one is as good as any.
+fn lock_inheritable() -> MutexGuard<'static, ()> {
+    INHERITABLE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Runs `spawn`, which starts a child process, so that the child inherits no connection that a [`BlockingListener`] of
+/// this process accepts. On macOS, accepting one and closing it to inheritance are two system calls, and a child
+/// started between them would keep the connection open after this process has closed it or ended. (On Windows, an
+/// accepted socket is as closed to inheritance as its listener from the start: measured on build 26100.)
+///
+/// Every start of a child that waits for this process to end goes through here: with such a connection, the peer and
+/// the child could wait for each other. Any other child would only delay the peer until the child ends.
+///
+/// No accept takes a connection until `spawn` returns, so it must not wait for the child.
+pub fn spawn_without_connections<R>(spawn: impl FnOnce() -> R) -> R {
+    let _no_accept = lock_inheritable();
+    spawn()
+}
+
+/// One end of a blocking connection. It never lends its socket, so every read goes through its [`io::Read`].
+///
+/// On Windows a blocking `recv` on an AF_UNIX socket can wait forever: if the peer shuts down or closes just as the
+/// `recv` starts to wait, the wake-up can be lost (measured on Windows 11 build 26100, `afunix.sys` 10.0.26100.1150:
+/// <https://github.com/bindreams/hole/issues/1525>). A read here first waits in `WSAPoll`, which did not lose it in
+/// the same measurement. <https://github.com/dotnet/runtime/issues/139515> reports the same loss for overlapped
+/// receives only.
+///
+/// A read has no time limit: it ends when the peer sends, shuts down or closes.
+#[derive(Debug)]
+pub struct BlockingStream(socket2::Socket);
+
+impl BlockingStream {
+    /// Ends what this end sends: the peer reads the end of the stream. There is no way to shut down the receive side,
+    /// because on Windows a later read would wait forever.
+    pub fn shutdown_write(&self) -> io::Result<()> {
+        self.0.shutdown(std::net::Shutdown::Write)
+    }
+}
+
+impl io::Read for BlockingStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        imp::wait_until_readable(&self.0)?;
+        io::Read::read(&mut self.0, buf)
+    }
+}
+
+impl io::Write for BlockingStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        io::Write::write(&mut self.0, buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        io::Write::flush(&mut self.0)
     }
 }
 

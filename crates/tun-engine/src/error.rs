@@ -21,6 +21,10 @@ pub enum RoutingError {
     /// the log, not a toast; use [`RoutingError::redacted`] for a toast.
     #[error("{}", state_unreadable(&path.display()))]
     StateUnreadable { path: PathBuf },
+    /// macOS: another program replaced the pf rules while Hole read them. The same call may succeed when it is made
+    /// again; the caller that can be cancelled is the one that repeats it.
+    #[error("another program changed the firewall rules while Hole read them")]
+    RulesChanged,
 }
 
 fn state_unreadable(record: &dyn std::fmt::Display) -> String {
@@ -38,6 +42,7 @@ impl RoutingError {
         match self {
             RoutingError::Gateway(_) => self.to_string(),
             RoutingError::RouteSetup(_) => self.to_string(),
+            RoutingError::RulesChanged => self.to_string(),
             RoutingError::StateUnreadable { .. } => state_unreadable(&crate::routing::state::STATE_FILE_NAME),
         }
     }
@@ -119,12 +124,12 @@ impl From<SetupFailure> for RoutingError {
     }
 }
 
-/// A route command that did not succeed: the spawn failed, or the child exited
-/// non-zero. Only the FATAL (install) phase produces one — best-effort cleanup
+/// A route command that did not succeed: the spawn failed, the child exited
+/// non-zero, or macOS `route(8)` reported a refusal. Only the FATAL (install) phase produces one — best-effort cleanup
 /// has no error channel at all. See `routing`'s "Execution" section.
 ///
 /// `Display` is PII-free by construction — program name (`netsh` / `route`),
-/// position within the phase, exit code. A [`RoutingError::RouteSetup`] built
+/// position within the phase, and the exit code or the kernel's error text. A [`RoutingError::RouteSetup`] built
 /// from this reaches a GUI toast verbatim (`StartError::Failed`), so the argv
 /// (which carries the server IP and the upstream interface name) and the
 /// child's stdout/stderr are logged at `warn` by the runner instead.
@@ -147,6 +152,23 @@ pub(crate) enum CommandFailure {
     Spawn(std::io::Error),
     #[error("exited with code {0}")]
     Exit(i32),
+    /// macOS `route(8)` exited 0 although the kernel refused the request. `reason` is the kernel's error text as
+    /// `route` printed it, which holds no address.
+    #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
+    #[error("reported: {reason}")]
+    Refused { reason: String },
+}
+
+impl CommandFailure {
+    /// Whether this says why the command failed, so that no cause need be guessed.
+    pub(crate) fn says_why(&self) -> bool {
+        match self {
+            Self::Spawn(_) => true,
+            Self::Exit(_) => false,
+            #[cfg(any(target_os = "macos", test, feature = "test-utils"))]
+            Self::Refused { .. } => true,
+        }
+    }
 }
 
 /// Errors surfaced by the `device` module: TUN lifecycle and platform

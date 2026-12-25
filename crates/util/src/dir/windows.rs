@@ -38,27 +38,31 @@ use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_EXECUTE, FILE_FULL_DIR_INFO,
     FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
     FILE_SHARE_MODE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK, FILE_WRITE_ATTRIBUTES, READ_CONTROL,
-    SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
+    SECURITY_IDENTIFICATION, SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
 };
 use windows::Win32::System::Ioctl::FSCTL_GET_REPARSE_POINT;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
 
 use super::trail::{Owner, Trail};
-use super::{EntryKind, OpenFile, Refusal};
+use super::{EntryKind, OpenFile, Refusal, Route};
 
 mod link;
 use link::{Sid, Step};
+pub use link::{ADMINISTRATORS, SYSTEM, SYSTEM_ACCOUNTS};
+mod security;
+pub use security::with_file_privileges;
+use security::Descriptor;
 mod status;
 pub(in crate::dir) use status::read_to_end;
 pub use status::{is_deleted, nt_status};
 
-/// Nothing on Windows depends on who is opening.
-pub struct Caller;
+/// Who is reading: the user this process runs as. The walk does not depend on it.
+pub struct Caller(Owner<Sid>);
 
 /// The running process as a [`Caller`].
-pub(super) fn caller() -> Caller {
-    Caller
+pub(super) fn caller() -> io::Result<Caller> {
+    Ok(Caller(link::classify(&crate::account::current_user()?)))
 }
 
 /// `(volume serial number, file index)`.
@@ -94,6 +98,19 @@ fn nt_open(
     disposition: NTCREATEFILE_CREATE_DISPOSITION,
     flags: NTCREATEFILE_CREATE_OPTIONS,
 ) -> io::Result<File> {
+    nt_open_with(root, name, rights, share, disposition, flags, None)
+}
+
+/// [`nt_open`], with the `security` of what it creates; `None` is the system's default.
+fn nt_open_with(
+    root: Option<&File>,
+    name: &[u16],
+    rights: FILE_ACCESS_RIGHTS,
+    share: FILE_SHARE_MODE,
+    disposition: NTCREATEFILE_CREATE_DISPOSITION,
+    flags: NTCREATEFILE_CREATE_OPTIONS,
+    security: Option<&Descriptor>,
+) -> io::Result<File> {
     let bytes = u16::try_from(name.len() * 2).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
     let unicode = UNICODE_STRING {
         Length: bytes,
@@ -105,12 +122,12 @@ fn nt_open(
         RootDirectory: root.map_or(HANDLE::default(), |handle| HANDLE(handle.as_raw_handle())),
         ObjectName: &unicode,
         Attributes: OBJECT_ATTRIBUTE_FLAGS(OBJ_CASE_INSENSITIVE.0),
-        SecurityDescriptor: std::ptr::null(),
+        SecurityDescriptor: security.map_or(std::ptr::null(), |security| security.as_ptr().0.cast()),
         SecurityQualityOfService: std::ptr::null(),
     };
     let mut handle = HANDLE::default();
     let mut status_block = IO_STATUS_BLOCK::default();
-    // SAFETY: `attributes` and the `unicode` and `name` it points to outlive the call; the out-pointers are
+    // SAFETY: `attributes` and the `unicode`, `name` and `security` it points to outlive the call; the out-pointers are
     // live locals; no extended attributes are passed (null, length 0).
     let status = unsafe {
         NtCreateFile(
@@ -147,9 +164,30 @@ pub(super) fn info(handle: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     Ok(info)
 }
 
-fn kind_from(handle: &File) -> io::Result<EntryKind> {
+/// [`super::open_regular`].
+pub(super) fn open_regular(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        // The path can name a pipe, whose server could otherwise act as this process.
+        .security_qos_flags(SECURITY_IDENTIFICATION.0)
+        .open(path)?;
+    // A pipe has a file's metadata.
+    if !is_on_disk(&file) || !file.metadata()?.is_file() {
+        return Err(Refusal::NotRegular.into_io_error());
+    }
+    Ok(file)
+}
+
+/// Whether `file` is open on a file or folder of a disk, and not on a pipe or a device.
+fn is_on_disk(file: &File) -> bool {
     // SAFETY: the handle is open for the call.
-    if unsafe { GetFileType(HANDLE(handle.as_raw_handle())) } != FILE_TYPE_DISK {
+    unsafe { GetFileType(HANDLE(file.as_raw_handle())) == FILE_TYPE_DISK }
+}
+
+fn kind_from(handle: &File) -> io::Result<EntryKind> {
+    if !is_on_disk(handle) {
         return Ok(EntryKind::Other);
     }
     let attributes = info(handle)?.dwFileAttributes;
@@ -166,6 +204,18 @@ fn kind_from(handle: &File) -> io::Result<EntryKind> {
 
 /// Who owns what `file` is open on, which must be open with `READ_CONTROL`.
 pub(super) fn owner_of(file: &File) -> io::Result<Owner<Sid>> {
+    owner_sid(file).map(|sid| link::classify(&sid))
+}
+
+/// # Safety
+/// `sid` points at a valid SID that stays alive for the call.
+unsafe fn sid_bytes(sid: PSID) -> Sid {
+    // SAFETY: valid by the caller's promise, and so as long as `GetLengthSid` says.
+    unsafe { std::slice::from_raw_parts(sid.0.cast::<u8>(), GetLengthSid(sid) as usize) }.to_vec()
+}
+
+/// [`owner_of`], as the SID.
+fn owner_sid(file: &File) -> io::Result<Sid> {
     let mut owner = PSID::default();
     let mut descriptor = PSECURITY_DESCRIPTOR::default();
     // SAFETY: the handle is open with `READ_CONTROL`; the out-pointers are live locals.
@@ -184,16 +234,12 @@ pub(super) fn owner_of(file: &File) -> io::Result<Owner<Sid>> {
     if status != ERROR_SUCCESS {
         return Err(io::Error::from_raw_os_error(status.0 as i32));
     }
-    let bytes = (!owner.0.is_null()).then(|| {
-        // SAFETY: `owner` points into `descriptor`, a valid SID, until it is freed below.
-        unsafe { std::slice::from_raw_parts(owner.0.cast::<u8>(), GetLengthSid(owner) as usize) }.to_vec()
-    });
+    // SAFETY: `owner` points into `descriptor`, a valid SID, until it is freed below.
+    let bytes = (!owner.0.is_null()).then(|| unsafe { sid_bytes(owner) });
     // SAFETY: `descriptor` was allocated by `GetSecurityInfo` for the caller to free, and nothing
     // points into it any more.
     unsafe { LocalFree(Some(HLOCAL(descriptor.0))) };
-    bytes
-        .map(|bytes| link::classify(&bytes))
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "the file has no owner"))
+    bytes.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "the file has no owner"))
 }
 
 /// Gives `file`, open with `WRITE_OWNER`, to the principal `sid`.
@@ -547,8 +593,27 @@ fn lookup_rights() -> Rights {
     }
 }
 
+/// [`Route::of`].
+pub(super) fn route_of(path: &Path) -> io::Result<Route> {
+    let mut route = Route::default();
+    walk(path, false, lookup_rights(), Some(&mut route))?;
+    Ok(route)
+}
+
 /// Walks `path`; `last` is what its final directory is opened with.
 fn walk_to(path: &Path, create: bool, last: Rights) -> io::Result<File> {
+    let mut walk = walk(path, create, last, None)?;
+    walk.trail.end_at(|| walk.here().owner())?;
+    let end = walk.stack.pop().expect("a walk always stands in a directory");
+    match end.complete {
+        true => Ok(end.file),
+        false => reopen_complete(&walk, end, last.wanted),
+    }
+}
+
+/// The walk of `path`, ended at its last folder, or, with a `route` to note, at the last one that is there: what is
+/// missing is then counted and is no error.
+fn walk(path: &Path, create: bool, last: Rights, mut route: Option<&mut Route>) -> io::Result<Walk> {
     let rights_for = |is_last| match is_last {
         true => last,
         false => lookup_rights(),
@@ -562,6 +627,14 @@ fn walk_to(path: &Path, create: bool, last: Rights) -> io::Result<File> {
     let first = open_root(&root, rights_for(walk.steps.is_empty()), walk.steps.is_empty())?;
     walk.stack.push(first);
     while let Some(step) = walk.steps.pop_front() {
+        if let Some(missing) = route.as_mut().map(|route| &mut route.missing).filter(|n| **n > 0) {
+            match step {
+                Step::Parent => return Err(super::left_a_missing_folder()),
+                Step::Name(_) => *missing += 1,
+                Step::Root(_) => unreachable!("only a link leads back to a root, and none is below a missing folder"),
+            }
+            continue;
+        }
         let last = walk.steps.is_empty();
         match step {
             Step::Root(root) => walk.stack = vec![open_root(&root, rights_for(last), last)?],
@@ -575,19 +648,20 @@ fn walk_to(path: &Path, create: bool, last: Rights) -> io::Result<File> {
                 walk.stack.pop();
             }
             Step::Name(name) => {
-                if let Some(next) = descend(&mut walk, &name, create, rights_for(last), last)? {
-                    walk.stack.push(next);
+                let next = descend(&mut walk, &name, create, rights_for(last), last);
+                match (next, route.as_mut()) {
+                    (Ok(Some(next)), _) => walk.stack.push(next),
+                    (Ok(None), _) => {}
+                    (Err(e), Some(route)) if e.kind() == io::ErrorKind::NotFound => route.missing = 1,
+                    (Err(e), _) => return Err(e),
                 }
             }
         }
+        if let Some(route) = route.as_mut() {
+            route.through.push(super::FileId(file_id(&walk.here().file)?));
+        }
     }
-
-    walk.trail.end_at(|| walk.here().owner())?;
-    let end = walk.stack.pop().expect("a walk always stands in a directory");
-    match end.complete {
-        true => Ok(end.file),
-        false => reopen_complete(&walk, end, rights_for(true).wanted),
-    }
+    Ok(walk)
 }
 
 /// `end`, which the walk came back to through `..` and so holds for lookup only, opened again with `rights`: from
@@ -699,11 +773,10 @@ fn open_file_with(dir: &File, name: &OsStr, how: OpenFile, caller_rights: Option
     Ok(file)
 }
 
-/// Whether the folder's owner can vouch for `file`, a file read from `dir`: see [`super::trail::may_read`].
-pub(super) fn is_vouched_for(dir: &File, file: &File) -> io::Result<bool> {
-    super::trail::may_read(&owner_of(file)?, u64::from(info(file)?.nNumberOfLinks), || {
-        owner_of(dir)
-    })
+/// Refuses `file`, a file `reader` reads from `dir`, where [`super::trail::may_read`] does.
+pub(super) fn vouch_for(dir: &File, file: &File, reader: &Caller) -> io::Result<()> {
+    let links = u64::from(info(file)?.nNumberOfLinks);
+    super::trail::may_read(&owner_of(file)?, links, &reader.0, || owner_of(dir))
 }
 
 /// Whether a file found at a log's name is one a privileged writer may append to: one with no other name, as the
@@ -723,7 +796,8 @@ pub(super) fn create_temp(dir: &File, name: &OsStr) -> io::Result<File> {
     )
 }
 
-pub(super) fn id_of(dir: &File, name: &OsStr) -> io::Result<Option<FileId>> {
+/// The file at `name` and how many names it has, or `None` if there is nothing.
+pub(super) fn id_and_links_of(dir: &File, name: &OsStr) -> io::Result<Option<(FileId, u64)>> {
     match nt_open(
         Some(dir),
         &wide(name)?,
@@ -732,7 +806,10 @@ pub(super) fn id_of(dir: &File, name: &OsStr) -> io::Result<Option<FileId>> {
         FILE_OPEN,
         options(OPEN_AS_ITSELF),
     ) {
-        Ok(handle) => file_id(&handle).map(Some),
+        Ok(handle) => {
+            let info = info(&handle)?;
+            Ok(Some((id_in(&info), u64::from(info.nNumberOfLinks))))
+        }
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err),
     }
@@ -743,17 +820,85 @@ pub(super) fn ids_of(_dir: &File, _name: &OsStr) -> io::Result<Option<(u32, u32)
     Ok(None)
 }
 
-/// Every name in `dir`, listed through a handle opened again from it with `FILE_LIST_DIRECTORY`: an open of the empty
-/// name relative to a handle opens the same file.
-pub(super) fn names(dir: &File) -> io::Result<Vec<OsString>> {
-    let listing = nt_open(
+/// `dir` opened again with `rights`: an open of the empty name relative to a handle opens the same file.
+fn reopen(dir: &File, rights: FILE_ACCESS_RIGHTS) -> io::Result<File> {
+    nt_open(
         Some(dir),
         &[],
-        FILE_LIST_DIRECTORY,
+        rights,
         SHARE_ALL,
         FILE_OPEN,
         options(&[FILE_DIRECTORY_FILE, FILE_OPEN_FOR_BACKUP_INTENT]),
+    )
+}
+
+/// `dir` opened again for use and with [`ACL_RIGHTS`].
+pub(super) fn reopen_for_acl(dir: &File) -> io::Result<File> {
+    reopen(dir, access(&[dir_rights(true), ACL_RIGHTS]))
+}
+
+/// [`super::Dir::set_security`].
+pub(super) fn set_dir_security(dir: &File, security: &str) -> io::Result<()> {
+    Descriptor::parse(security)?.set_on(dir, |rights| reopen(dir, rights))
+}
+
+/// [`super::Dir::lets_this_process_add`]. Without `FILE_OPEN_FOR_BACKUP_INTENT`, which the privileges need.
+pub(super) fn lets_this_process_add(dir: &File) -> io::Result<bool> {
+    match nt_open(
+        Some(dir),
+        &[],
+        dir_rights(true),
+        SHARE_ALL,
+        FILE_OPEN,
+        options(&[FILE_DIRECTORY_FILE]),
+    ) {
+        Ok(_) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Ok(false),
+        Err(err) => Err(err),
+    }
+}
+
+/// [`super::Dir::create_dir`].
+pub(super) fn create_dir(dir: &File, name: &OsStr, security: &str) -> io::Result<File> {
+    nt_open_with(
+        Some(dir),
+        &wide(name)?,
+        dir_rights(true),
+        SHARE_ALL,
+        FILE_CREATE,
+        options(&[FILE_DIRECTORY_FILE, FILE_OPEN_FOR_BACKUP_INTENT]),
+        Some(&Descriptor::parse(security)?),
+    )
+}
+
+/// [`super::Dir::take_file`].
+pub(super) fn take_file(dir: &File, name: &OsStr, security: &str) -> io::Result<()> {
+    let security = Descriptor::parse(security)?;
+    let file = nt_open(
+        Some(dir),
+        &wide(name)?,
+        access(&[FILE_READ_ATTRIBUTES, READ_CONTROL]),
+        SHARE_ALL,
+        FILE_OPEN,
+        options(OPEN_AS_ITSELF),
     )?;
+    match kind_from(&file)? {
+        EntryKind::File => {}
+        EntryKind::Symlink => return Err(Refusal::Symlink.into_io_error()),
+        EntryKind::Directory | EntryKind::Other => return Err(Refusal::NotRegular.into_io_error()),
+    }
+    if info(&file)?.nNumberOfLinks > 1 {
+        return Err(Refusal::SecondName.into_io_error());
+    }
+    // The empty name relative to a handle is the same file.
+    security.set_on(&file, |rights| {
+        nt_open(Some(&file), &[], rights, SHARE_ALL, FILE_OPEN, options(OPEN_AS_ITSELF))
+    })
+}
+
+/// Every name in `dir`, listed through a handle opened again from it with `FILE_LIST_DIRECTORY`.
+pub(super) fn names(dir: &File) -> io::Result<Vec<OsString>> {
+    let listing = reopen(dir, FILE_LIST_DIRECTORY)?;
     names_listed_by(|buffer| {
         // SAFETY: `listing` is an open directory with the list right, synchronous; `buffer` is writable for its size.
         unsafe {
@@ -809,11 +954,14 @@ pub(super) fn kind_of(dir: &File, name: &OsStr) -> io::Result<Option<EntryKind>>
 }
 
 pub(super) fn file_id(file: &File) -> io::Result<FileId> {
-    let info = info(file)?;
-    Ok((
+    Ok(id_in(&info(file)?))
+}
+
+fn id_in(info: &BY_HANDLE_FILE_INFORMATION) -> FileId {
+    (
         u64::from(info.dwVolumeSerialNumber),
         u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
-    ))
+    )
 }
 
 pub(super) fn unlink(dir: &File, name: &OsStr) -> io::Result<()> {

@@ -434,6 +434,34 @@ fn unblock_during_a_session_disarms_a_promoted_adopted_switch() {
     });
 }
 
+/// A live block this state folder has no record of: the session did not install it, and Disconnect lifts it all the same.
+#[skuld::test]
+fn a_disconnect_releases_a_live_cover_with_no_record() {
+    rt().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let routing = MockRouting::new(dir.path().to_path_buf());
+        let st = routing.state();
+        *st.cover_presence.lock().unwrap() = CoverPresence::Live;
+        let mut pm = ProxyManager::new(MockProxy::new(), routing);
+        pm.start(&test_config()).await.unwrap();
+        assert_eq!(
+            st.lockdown_engage_calls.load(Ordering::SeqCst),
+            0,
+            "setup: the session holds no cover of its own"
+        );
+        assert_eq!(pm.cover_presence(), CoverPresence::Live, "setup: the block stands");
+
+        pm.stop().await.unwrap();
+
+        assert_eq!(st.release_all_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            pm.cover_presence(),
+            CoverPresence::Absent,
+            "Disconnect must open the host"
+        );
+    });
+}
+
 // Transient cover on a clean shutdown =================================================================================
 
 /// The `PendingStart` arm must not group `CutoverRestart | Blipped | ProcessExiting` as `disarm()`
