@@ -46,16 +46,20 @@ const TUN: skuld::Label;
 #[skuld::label]
 const GLOBAL_NET_STATE: skuld::Label;
 
+// The guard is private to the crate, so this binary compiles its file again.
+#[cfg(target_os = "windows")]
+#[path = "../src/mib_notification.rs"]
+mod mib_notification;
+
 #[cfg(target_os = "windows")]
 mod windows_impl {
+    use super::mib_notification::Registration;
     use super::{GLOBAL_NET_STATE, TUN};
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{channel, Sender};
-    use std::sync::Arc;
 
-    use windows::Win32::Foundation::{ERROR_NOT_FOUND, HANDLE, NO_ERROR};
+    use windows::Win32::Foundation::{ERROR_NOT_FOUND, NO_ERROR};
     use windows::Win32::NetworkManagement::IpHelper::{
-        CancelMibChangeNotify2, ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToIndex, GetUnicastIpAddressEntry,
+        ConvertInterfaceAliasToLuid, ConvertInterfaceLuidToIndex, GetUnicastIpAddressEntry,
         NotifyUnicastIpAddressChange, MIB_NOTIFICATION_TYPE, MIB_UNICASTIPADDRESS_ROW,
     };
     use windows::Win32::NetworkManagement::Ndis::NET_LUID_LH;
@@ -101,84 +105,15 @@ mod windows_impl {
         Pending,
     }
 
-    /// Owns both the registration handle and the boxed [`Sender`] its context
-    /// pointer targets, so one `Drop` cancels the registration before the box
-    /// releases — regardless of which order the two were constructed in.
-    /// Declaration order alone does not give this: `tx` was declared before
-    /// `notify` below, so a panic unwinding past both would drop `tx` (and
-    /// free the box) FIRST, while the kernel-held registration still points
-    /// into it — a leak turned into a use-after-free, reachable from every
-    /// `panic!` in the `DadVerdict` match below, not just a happy-path
-    /// return. Bundling them means there is no order left to get wrong.
-    struct AddressChangeRegistration {
-        notify: HANDLE,
-        /// Never read after registration — kept alive only because `notify`
-        /// holds a raw pointer into it until cancelled.
-        _tx: Box<Sender<u32>>,
-        /// Test-only observability: set once `Drop` confirms the cancel
-        /// succeeded. `None` in the privileged test's real usage. A second
-        /// real `CancelMibChangeNotify2` on an already-cancelled handle is
-        /// itself unsafe (confirmed empirically: it corrupted the heap) —
-        /// this flag is what lets `address_change_registration_cancels_on_drop_
-        /// even_through_an_early_return` observe the cancel ran without
-        /// touching the handle again.
-        cancel_confirmed: Option<Arc<AtomicBool>>,
-    }
-
-    impl AddressChangeRegistration {
-        /// Registers `tx` boxed, so its address is stable for the
-        /// registration's context pointer.
-        ///
-        /// # Safety
-        /// The boxed `tx` outlives the registration (this `Drop` cancels it
-        /// before the box releases), so the callback's context pointer stays
-        /// valid throughout.
-        fn register(tx: Sender<u32>) -> Self {
-            Self::register_with(tx, None)
-        }
-
-        fn register_with(tx: Sender<u32>, cancel_confirmed: Option<Arc<AtomicBool>>) -> Self {
-            let tx = Box::new(tx);
-            let mut notify = HANDLE::default();
-            let status = unsafe {
-                NotifyUnicastIpAddressChange(
-                    AF_INET,
-                    Some(on_address_change),
-                    Some(&*tx as *const Sender<u32> as *const core::ffi::c_void),
-                    false,
-                    &mut notify,
-                )
-            };
-            assert_eq!(status, NO_ERROR, "NotifyUnicastIpAddressChange failed: {status:?}");
-            Self {
-                notify,
-                _tx: tx,
-                cancel_confirmed,
-            }
-        }
-    }
-
-    impl Drop for AddressChangeRegistration {
-        fn drop(&mut self) {
-            // SAFETY: `self.notify` is the live handle `register`'s
-            // successful call produced.
-            let cancelled = unsafe { CancelMibChangeNotify2(self.notify) };
-            // Gated on `!panicking()`: a failed cancel during unwind must not
-            // itself panic — a second panic during unwind aborts the process,
-            // destroying the ORIGINAL failure message this Drop is running to
-            // preserve (a leaked, still-armed registration either way; abort
-            // just also erases the diagnostic).
-            if cancelled != NO_ERROR && !std::thread::panicking() {
-                panic!("CancelMibChangeNotify2 failed: {cancelled:?}");
-            }
-            if cancelled == NO_ERROR {
-                if let Some(flag) = &self.cancel_confirmed {
-                    flag.store(true, Ordering::SeqCst);
-                }
-            }
-            // `_tx` (and the box `notify`'s context pointer named) drops only
-            // after this line — the registration is confirmed gone first.
-        }
+    /// Sends the interface index of every address change to `tx` until it is dropped.
+    fn register(tx: Sender<u32>) -> Registration<Sender<u32>> {
+        // SAFETY: `on_address_change` reads its context as a shared `Sender<u32>`, and only sends.
+        let registration = unsafe {
+            Registration::new(tx, |context, handle| {
+                NotifyUnicastIpAddressChange(AF_INET, Some(on_address_change), Some(context), false, handle)
+            })
+        };
+        registration.unwrap_or_else(|status| panic!("NotifyUnicastIpAddressChange failed: {status:?}"))
     }
 
     /// The notification callback.
@@ -203,9 +138,8 @@ mod windows_impl {
         if context.is_null() || row.is_null() {
             return;
         }
-        // SAFETY: `context` is the boxed `Sender` passed to
-        // `NotifyUnicastIpAddressChange`, kept alive until after
-        // `CancelMibChangeNotify2`. `row` is kernel-owned and valid for the
+        // SAFETY: `context` is the `Sender` that `Registration` keeps alive for as
+        // long as this can run. `row` is kernel-owned and valid for the
         // duration of the callback; `InterfaceIndex` is one of the three members
         // the API documents as populated.
         let tx = unsafe { &*(context as *const Sender<u32>) };
@@ -279,7 +213,7 @@ mod windows_impl {
         // Registered BEFORE the adapter exists, so the address's DAD transition
         // cannot be missed in the gap between creation and subscription.
         let (tx, rx) = channel::<u32>();
-        let registration = AddressChangeRegistration::register(tx);
+        let registration = register(tx);
 
         let _guard = AdapterGuard;
         let _device = tun_engine::Device::build(|c| {
@@ -354,41 +288,6 @@ mod windows_impl {
             hop.next_hop.is_unspecified(),
             "an on-link destination must resolve to an unspecified next hop, got {}",
             hop.next_hop
-        );
-    }
-
-    /// Proves `AddressChangeRegistration`'s cancel-before-release ordering
-    /// directly, without the elevation the privileged test above needs for
-    /// `Device::build`. `NotifyUnicastIpAddressChange`/`CancelMibChangeNotify2`
-    /// registration is itself unprivileged — only creating the wintun adapter
-    /// needs the elevated token — so this is the ONE piece of that test
-    /// reachable unelevated, and the one that guards against a leaked callback.
-    ///
-    /// Drops the guard via an early return (not the end of its natural
-    /// scope — the same "control leaves before the happy-path cleanup"
-    /// shape a `panic!` unwind has) and proves the cancel already ran, via
-    /// `cancel_confirmed` — a second REAL `CancelMibChangeNotify2` on the
-    /// same handle is not a safe way to observe this (confirmed empirically:
-    /// it corrupted the heap), so `Drop`'s own confirmation is
-    /// the only sound signal. Mutates no OS routing/adapter state, so —
-    /// unlike the test above — it carries neither `TUN` nor
-    /// `GLOBAL_NET_STATE` and runs in the ordinary unprivileged pass.
-    #[skuld::test]
-    fn address_change_registration_cancels_on_drop_even_through_an_early_return() {
-        fn construct_and_drop_early(tx: Sender<u32>, cancel_confirmed: Arc<AtomicBool>) {
-            let _registration = AddressChangeRegistration::register_with(tx, Some(cancel_confirmed));
-            // early return — exercises the same "control leaves before the
-            // happy-path cleanup" shape a `panic!` unwind has, dropping
-            // `_registration` here rather than at some later, explicit point.
-        }
-
-        let (tx, _rx) = channel::<u32>();
-        let cancel_confirmed = Arc::new(AtomicBool::new(false));
-        construct_and_drop_early(tx, Arc::clone(&cancel_confirmed));
-
-        assert!(
-            cancel_confirmed.load(Ordering::SeqCst),
-            "the registration's Drop must have cancelled it by the time the early return returns"
         );
     }
 }

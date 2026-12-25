@@ -6,17 +6,17 @@
 
 use std::ffi::c_int;
 use std::io::{Error, ErrorKind};
-use std::mem::{offset_of, size_of, MaybeUninit};
+use std::mem::{offset_of, size_of};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use ipnet::IpNet;
-use socket2::{Domain, Socket, Type};
 use tracing::{debug, info, warn};
 
 use super::{outlasts_the_splits, ServerHop, Upstream};
 use crate::device::TunIdentity;
 use crate::gateway::{GatewayError, RouteHop};
+use crate::routing_socket::{header, open, receive};
 
 const DEFAULT_V4: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
 const DEFAULT_V6: IpAddr = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
@@ -284,26 +284,19 @@ static SEQUENCE: AtomicI32 = AtomicI32::new(0);
 /// a buffer read empty without it means it was dropped, and no read waits.
 fn ask(query: Query) -> std::io::Result<Reply> {
     let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let socket = Socket::new(Domain::from(libc::PF_ROUTE), Type::RAW, None)?;
+    let socket = open()?;
     if let Err(e) = socket.send(&request(query, sequence)) {
         return match e.raw_os_error() {
             Some(libc::ESRCH) => Ok(Reply::NoRoute),
             _ => Err(e),
         };
     }
-    let mut buffer = [MaybeUninit::<u8>::uninit(); 4096];
     loop {
-        let read = match socket.recv_with_flags(&mut buffer, libc::MSG_DONTWAIT) {
-            Ok(read) => read,
+        let message = match receive(&socket) {
+            Ok(message) => message,
             Err(e) if e.kind() == ErrorKind::WouldBlock => return Ok(Reply::Lost),
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         };
-        // SAFETY: `recv` initialized the first `read` bytes.
-        let message: Vec<u8> = buffer[..read]
-            .iter()
-            .map(|byte| unsafe { byte.assume_init() })
-            .collect();
         // Every routing socket also gets the messages of other processes and of the kernel.
         let Some(header) = header(&message) else {
             continue;
@@ -315,13 +308,6 @@ fn ask(query: Query) -> std::io::Result<Reply> {
             return Ok(Reply::Message(message));
         }
     }
-}
-
-/// The message's header; `None` for a message too short for one, as a link or address event may be.
-fn header(message: &[u8]) -> Option<libc::rt_msghdr> {
-    (message.len() >= size_of::<libc::rt_msghdr>())
-        // SAFETY: the bytes are there, and every bit pattern is a valid `rt_msghdr`.
-        .then(|| unsafe { message.as_ptr().cast::<libc::rt_msghdr>().read_unaligned() })
 }
 
 /// The `RTM_GET` message for `query`: the header, then the socket addresses `rtm_addrs` names, in bit order.
