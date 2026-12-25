@@ -7,6 +7,7 @@ use crate::proxy_manager::proxy_manager_tests::{
     MockRoutingState,
 };
 use hole_common::protocol::Leftover;
+use tun_engine::routing::{CoverRecovery, Recovery, StartupRecovery};
 
 /// A bridge over the manager's own mocks, whose block a release takes down.
 struct Bridge {
@@ -69,8 +70,9 @@ impl Bridge {
     fn serve(self) -> Serving {
         let manager = Arc::new(Mutex::new(self.manager));
         let log_dir = self.dir.path().to_owned();
-        let state = IpcState::new(manager, "test", log_dir, PathBuf::new(), lifecycle());
+        let state = IpcState::new(Arc::clone(&manager), "test", log_dir, PathBuf::new(), lifecycle());
         Serving {
+            manager,
             router: build_router(Arc::new(state), "test"),
             dir: self.dir,
             routing: self.routing,
@@ -80,6 +82,7 @@ impl Bridge {
 }
 
 struct Serving {
+    manager: Arc<Mutex<ProxyManager<ManagerProxy, ManagerRouting>>>,
     router: axum::Router,
     dir: tempfile::TempDir,
     routing: Arc<MockRoutingState>,
@@ -135,10 +138,17 @@ impl Serving {
         serde_json::from_slice(&self.send("GET", ROUTE_STATUS).await.1).unwrap()
     }
 
+    /// What Status says of the standing cover, and whether a release was not confirmed.
+    async fn reported_covers(&self) -> (hole_common::protocol::CoverPresence, bool) {
+        let status = self.status().await;
+        (status.cover_presence, status.release_unconfirmed)
+    }
+
     /// Whether a proxy runs, whether a block is in force, and the target.
     async fn left(&self) -> (bool, bool, Target) {
         let status = self.status().await;
-        let blocked = status.cover_presence.is_present() || status.blocked_until_connected;
+        let blocked =
+            status.cover_presence.is_present() || status.release_unconfirmed || status.blocked_until_connected;
         (status.running, blocked, target::load(self.dir.path()))
     }
 }
@@ -255,7 +265,7 @@ async fn a_disconnect_keeps_the_lockdown_setting() {
 async fn a_disconnect_that_lifts_an_adopted_block_leaves_lockdown_on() {
     let bridge = Bridge::new();
     *bridge.routing.cover_presence.lock().unwrap() = CoverPresence::Live;
-    bridge.manager.set_known_lockdown(KnownLockdown::FoundOn);
+    bridge.manager.set_known_lockdown(KnownLockdown::SeenOn);
     bridge.routing.fail_release.store(true, Ordering::SeqCst);
     let bridge = bridge.serve();
 
@@ -275,7 +285,7 @@ async fn a_connect_after_a_disconnect_blocks_again_while_the_lockdown_setting_ca
     let bridge = Bridge::new();
     std::fs::write(bridge.dir.path().join(lockdown_state::STATE_FILE_NAME), b"{corrupt").unwrap();
     *bridge.routing.cover_presence.lock().unwrap() = CoverPresence::Live;
-    bridge.manager.set_known_lockdown(KnownLockdown::FoundOn);
+    bridge.manager.set_known_lockdown(KnownLockdown::SeenOn);
     bridge.routing.fail_install.store(true, Ordering::SeqCst);
     let bridge = bridge.serve();
     let connect = || send(&bridge.router, request("POST", ROUTE_START, Some(&test_config())));
@@ -414,7 +424,7 @@ async fn a_connect_after_an_unblock_that_could_not_save_lockdown_off_installs_no
     // A folder takes the name of the setting's file.
     std::fs::create_dir(bridge.dir.path().join(lockdown_state::STATE_FILE_NAME)).unwrap();
     *bridge.routing.cover_presence.lock().unwrap() = CoverPresence::Live;
-    bridge.manager.set_known_lockdown(KnownLockdown::FoundOn);
+    bridge.manager.set_known_lockdown(KnownLockdown::SeenOn);
     let bridge = bridge.serve();
 
     assert_eq!(bridge.turn_lockdown_off(Door::Unblock).await, 500);
@@ -461,16 +471,17 @@ async fn a_disconnect_whose_release_fails_says_what_was_measured_after_it() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// Status shows what a release could not lift, so the app offers a way out, until a release confirms. The presence
-/// that is measured throughout is `Absent`: it does not see a transient block.
+const RELEASES: [&str; 3] = [ROUTE_STOP, ROUTE_UNBLOCK, ROUTE_LOCKDOWN];
+
+/// Status says that a release could not be confirmed, so the app offers a way out, until one is. The presence stays what
+/// is measured, which is `Absent` throughout: it does not see a transient block.
 #[skuld::test]
 async fn status_counts_a_transient_block_that_would_not_go_until_a_release_confirms() {
-    use hole_common::protocol::CoverPresence::{Absent, Indeterminate};
-    const RELEASES: [&str; 3] = [ROUTE_STOP, ROUTE_UNBLOCK, ROUTE_LOCKDOWN];
-    let cases: [(&[CoverKind], _); 3] = [
-        (&[CoverKind::Transient], Indeterminate),
-        (&[CoverKind::Transient, CoverKind::Lockdown], Indeterminate),
-        (&[CoverKind::Lockdown], Absent),
+    use hole_common::protocol::CoverPresence::Absent;
+    let cases: [(&[CoverKind], bool); 3] = [
+        (&[CoverKind::Transient], true),
+        (&[CoverKind::Transient, CoverKind::Lockdown], true),
+        (&[CoverKind::Lockdown], false),
     ];
     let mut wrong = Vec::new();
     for (kinds, expected) in cases {
@@ -480,13 +491,13 @@ async fn status_counts_a_transient_block_that_would_not_go_until_a_release_confi
                 *bridge.routing.failed_release.lock().unwrap() = kinds.to_vec();
                 bridge.routing.fail_release.store(true, Ordering::SeqCst);
                 bridge.release(fails).await;
-                let after_failure = bridge.status().await.cover_presence;
+                let after_failure = bridge.reported_covers().await;
                 bridge.routing.fail_release.store(false, Ordering::SeqCst);
                 bridge.release(confirms).await;
-                let after_release = bridge.status().await.cover_presence;
-                if (after_failure, after_release) != (expected, Absent) {
+                let after_release = bridge.reported_covers().await;
+                if (after_failure, after_release) != ((Absent, expected), (Absent, false)) {
                     wrong.push(format!(
-                        "{kinds:?} not released by {fails}: expected {expected:?}, got {after_failure:?}; \
+                        "{kinds:?} not released by {fails}: expected {expected}, got {after_failure:?}; \
                          then released by {confirms}: {after_release:?}"
                     ));
                 }
@@ -494,6 +505,31 @@ async fn status_counts_a_transient_block_that_would_not_go_until_a_release_confi
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The block of an older bridge, which the sweep at the start of this one could not lift.
+#[skuld::test]
+async fn status_counts_a_transient_block_that_startup_could_not_lift_until_a_release_confirms() {
+    use hole_common::protocol::CoverPresence::Absent;
+    for confirms in RELEASES {
+        let bridge = Bridge::new().serve();
+        #[allow(clippy::disallowed_methods)]
+        // Test-side root token; production roots live at the three entry points.
+        let cancel = CancellationToken::new();
+        crate::boot::recover_then_reconcile_with(&bridge.manager, &cancel, |_, _| StartupRecovery {
+            standing: Recovery {
+                action: CoverRecovery::Noop,
+                record_intent_on: false,
+                presence: CoverPresence::Absent,
+            },
+            unreleased: vec![CoverKind::Transient],
+        })
+        .await;
+        assert_eq!(bridge.reported_covers().await, (Absent, true));
+
+        bridge.release(confirms).await;
+        assert_eq!(bridge.reported_covers().await, (Absent, false), "{confirms}");
+    }
 }
 
 #[skuld::test]

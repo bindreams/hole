@@ -288,6 +288,9 @@ pub enum BridgeResponse {
         /// What the bridge measured about a standing lockdown cover on the
         /// host, as opposed to whether this process owns one.
         cover_presence: CoverPresence,
+        /// Whether a cover that `cover_presence` does not measure may still block: the bridge could not confirm its
+        /// release.
+        release_unconfirmed: bool,
         /// Whether a covered start failed and left the host fail-closed (blocked,
         /// not leaked) while not running. Drives the GUI's distinct blocked state
         /// (Retry / Disconnect).

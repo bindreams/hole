@@ -260,8 +260,9 @@ pub enum UnlockError {
 /// The release comes before every write: on a full disk nothing can be saved, and
 /// the block must go all the same. Then each record is written whatever became of
 /// the others; every failure is logged and the first one returns. After a failed
-/// release only the target is recorded off, so that the next bridge start sweeps
-/// the cover instead of connecting; the intent stays, as the kill switch is still up.
+/// release only the target is recorded off, so that the next bridge start lifts
+/// the cover, unless its startup preference makes it connect; the intent stays, as
+/// the kill switch is still up.
 ///
 /// The liveness check is [`crate::liveness::BridgeLiveness::try_acquire`] on the
 /// lock a bridge on `state_dir` holds for its whole lifetime, and it is held across the

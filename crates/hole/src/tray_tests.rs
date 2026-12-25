@@ -207,7 +207,7 @@ fn an_incomplete_outcome_carries_its_text() {
 /// nothing.
 #[skuld::test]
 async fn an_elevated_success_is_settled_from_the_request_and_the_status_after_it() {
-    use crate::state::state_tests::{noop_hook, serve_router, status_response, test_link, test_socket_path};
+    use crate::state::state_tests::{noop_hook, serve_router, standing, status_response, test_link, test_socket_path};
     use axum::{routing::get, Json, Router};
     let start = BridgeRequest::Start {
         config: hole_common::protocol::ProxyConfig::default(),
@@ -239,7 +239,8 @@ async fn an_elevated_success_is_settled_from_the_request_and_the_status_after_it
         let path = test_socket_path(&format!("elevated-{name}"));
         let _bridge = serve_router(&path, bridge).await;
         let link = test_link(path, noop_hook());
-        link.cell().commit_status(false, None, true, CoverPresence::Live, false);
+        link.cell()
+            .commit_status(false, None, true, standing(CoverPresence::Live), false);
 
         assert_eq!(settle_elevated_success(&link, &request).await, outcome, "{name}");
 
@@ -281,6 +282,31 @@ fn lockdown_enabled_but_absent_renders_warning_label() {
         label.to_lowercase().contains("warning") || label.contains('!'),
         "enabled+absent must signal a warning, got {label:?}"
     );
+}
+
+/// A transient cover that may still block does not stand in for the kill switch's own: the label still warns, and the
+/// person is offered the way out.
+#[skuld::test]
+fn an_unconfirmed_release_offers_unblock_and_keeps_the_lockdown_warning() {
+    let answer = |release_unconfirmed| {
+        let mut status = status_resp(false);
+        if let BridgeResponse::Status {
+            lockdown_enabled,
+            release_unconfirmed: unconfirmed,
+            ..
+        } = &mut status
+        {
+            (*lockdown_enabled, *unconfirmed) = (true, release_unconfirmed);
+        }
+        let (enabled, cover, _) = crate::state::observed_lockdown(&Ok(status)).expect("a Status tells the covers");
+        (
+            lockdown_menu_label(enabled, cover.standing),
+            escape_items(cover, false).unblock,
+        )
+    };
+    let not_engaged = "Lockdown: On (warning: not engaged)";
+    assert_eq!(answer(false), (not_engaged.to_owned(), false));
+    assert_eq!(answer(true), (not_engaged.to_owned(), true));
 }
 
 #[skuld::test]
@@ -455,75 +481,33 @@ fn whats_new_opens_the_page_only_of_the_version_it_showed() {
 
 #[skuld::test]
 fn escape_items_offers_unblock_and_disconnect_independently() {
-    // Exhaustive over the gate's real domain: every `CoverPresence` variant x
-    // `offers_disconnect`. The escape is gated on observed cover
-    // presence alone, never on recorded session posture, so `running` is not an
+    // `unblock` is gated on what may block alone, never on recorded session posture, so `running` is not an
     // input and crossing it in would only duplicate rows.
-    let table = [
-        // (cover_presence, offers_disconnect, expect_disconnect, expect_unblock)
-        (CoverPresence::Live, true, true, true),
-        (CoverPresence::Live, false, false, true),
-        (CoverPresence::Recorded, true, true, true),
-        (CoverPresence::Recorded, false, false, true),
-        (CoverPresence::Indeterminate, true, true, true),
-        (CoverPresence::Indeterminate, false, false, true),
-        (CoverPresence::Unreachable, true, true, true),
-        (CoverPresence::Unreachable, false, false, true),
-        (CoverPresence::Absent, true, true, false),
-        (CoverPresence::Absent, false, false, false),
+    let covers = [
+        // (standing cover, a release that was not confirmed, expect_unblock)
+        (CoverPresence::Absent, false, false),
+        (CoverPresence::Absent, true, true),
+        (CoverPresence::Live, false, true),
+        (CoverPresence::Live, true, true),
+        (CoverPresence::Recorded, false, true),
+        (CoverPresence::Recorded, true, true),
+        (CoverPresence::Indeterminate, false, true),
+        (CoverPresence::Indeterminate, true, true),
+        (CoverPresence::Unreachable, false, true),
+        (CoverPresence::Unreachable, true, true),
     ];
-    for (cover_presence, offers_disconnect, expect_disconnect, expect_unblock) in table {
-        let escapes = escape_items(cover_presence, offers_disconnect);
-        assert_eq!(
-            escapes,
-            EscapeItems {
-                disconnect: expect_disconnect,
-                unblock: expect_unblock,
-            },
-            "cover_presence={cover_presence:?} offers_disconnect={offers_disconnect}"
-        );
-    }
-}
-
-#[skuld::test]
-fn the_escape_is_offered_when_a_cover_is_recorded_but_intent_is_off() {
-    // A cover recorded from a prior run, observed while intent reads off,
-    // still needs an escape: presence is what gates it, not intent.
-    let escapes = escape_items(CoverPresence::Recorded, false);
-    assert!(escapes.unblock, "a Recorded cover must still offer the unblock escape");
-}
-
-#[skuld::test]
-fn only_a_confirmed_absent_cover_hides_the_escape() {
-    for presence in [
-        CoverPresence::Live,
-        CoverPresence::Recorded,
-        CoverPresence::Indeterminate,
-        CoverPresence::Unreachable,
-    ] {
-        assert!(
-            escape_items(presence, false).unblock,
-            "{presence:?} must offer the unblock escape"
-        );
-    }
-    assert!(
-        !escape_items(CoverPresence::Absent, false).unblock,
-        "only a confirmed Absent cover hides the unblock escape"
-    );
-}
-
-#[skuld::test]
-fn an_unreachable_probe_keeps_the_escape_offered() {
-    // A probe that could not determine the truth must never resolve toward
-    // "nothing is blocking" — Indeterminate and Unreachable both keep the
-    // unblock escape offered (with no session running), same as a confirmed
-    // Live/Recorded cover.
-    for presence in [CoverPresence::Indeterminate, CoverPresence::Unreachable] {
-        let escapes = escape_items(presence, false);
-        assert!(
-            escapes.unblock,
-            "an uncertain probe ({presence:?}) must still offer the unblock escape"
-        );
+    for (standing, release_unconfirmed, unblock) in covers {
+        let cover = CoverReport {
+            standing,
+            release_unconfirmed,
+        };
+        for disconnect in [false, true] {
+            assert_eq!(
+                escape_items(cover, disconnect),
+                EscapeItems { disconnect, unblock },
+                "{cover:?} offers_disconnect={disconnect}"
+            );
+        }
     }
 }
 
@@ -580,6 +564,7 @@ fn status_resp(running: bool) -> BridgeResponse {
         ipv6_bypass_available: true,
         lockdown_enabled: false,
         cover_presence: CoverPresence::Absent,
+        release_unconfirmed: false,
         blocked_until_connected: false,
     }
 }

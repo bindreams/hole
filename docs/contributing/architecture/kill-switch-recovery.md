@@ -60,7 +60,8 @@ axes. Four rules produce it:
 
 A sweep of the *transient* cover (`recover_cover`) runs after this, unconditionally and outside every presence branch,
 and is told whether the standing cover is being adopted so that macOS skips the `/etc/pf.conf` reload that would wipe it.
-It exists for the leftovers of an older bridge. Startup therefore always touches the transient cover's objects. This
+It exists for the leftovers of an older bridge. A sweep that fails is remembered in `UnreleasedCovers`, so Status reports
+it and the tray offers Unblock Network. Startup therefore always touches the transient cover's objects. This
 step removes the standing cover only on an explicit recorded `Off`; an adopt leaves it in place apart from the one Windows
 reclaim of its TUN permit, below. An adopted cover is not safe yet: the reconcile that follows can release it, on a
 target of `Off` and on an `Unset` intent as well (T16 in [Transitions](kill-switch.md#transitions)).
@@ -70,7 +71,7 @@ target of `Off` and on an `Unset` intent as well (T16 in [Transitions](kill-swit
 Adopt keeps the host blocked across the restart, until the reconcile after it decides otherwise, and it deliberately does
 almost nothing itself. It never disengages the cover,
 on either platform. It records the claim *Lockdown is on, because its cover was found up at start*
-(`KnownLockdown::FoundOn`), and it does that only for a *measured* `Live`, since `Adopt` also covers
+(`KnownLockdown::SeenOn`), and it does that only for a *measured* `Live`, since `Adopt` also covers
 `Recorded` and `Indeterminate`, which the operating system did not confirm.
 
 - **The volatile permits are refreshed by the next connect, not by recovery.** The TUN and server permits name the
@@ -124,7 +125,8 @@ The cost is disclosed in code and not hidden: an Unblock waits for an engage in 
 an Unblock waits and then reads `Off`. Two guards cover the start that was already running when an Unblock committed.
 The standing install asks again under the cover lock, from the record and from `KnownLockdown`, and an Unblock makes it
 install nothing (`install_standing_cover`), also one that could not save its `Off`. A record that was lost since the
-start began does not: the start's own answer stands. `unblock_generation` is read by the
+start began does not: the start's own answer stands, and with the install the run takes over the claim
+(`KnownLockdown::SeenOn`), so that a reload blocks again, for the new server. `unblock_generation` is read by the
 handler before the proxy lock and compared under the cover lock when the start writes its records
 (`persist_after_start`), so such a start does not write a `Connected` target or an auto-connect candidate over the
 Unblock's `Off`. The same counter gates the transient cover's engage, which no production start reaches.

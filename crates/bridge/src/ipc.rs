@@ -509,6 +509,7 @@ async fn handle_status<P: Proxy + 'static, R: Routing + 'static>(
             lockdown_enabled: pm.lockdown_enabled(),
             // Filled in below, once the lock is released.
             cover_presence: hole_common::protocol::CoverPresence::Absent,
+            release_unconfirmed: false,
             blocked_until_connected: pm.blocked_until_connected(),
         }
     });
@@ -534,8 +535,9 @@ async fn handle_status<P: Proxy + 'static, R: Routing + 'static>(
             CoverPresence::Unreachable
         });
     Json(StatusResponse {
+        cover_presence: wire_cover_presence(presence),
         // Read after the measurement, so a release that fails in between is not hidden.
-        cover_presence: wire_cover_presence(state.unreleased_covers.over(presence)),
+        release_unconfirmed: state.unreleased_covers.any_unmeasured(),
         ..snapshot
     })
 }

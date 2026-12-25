@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
-use tun_engine::routing::{Recovery, Routing};
+use tun_engine::routing::{Routing, StartupRecovery};
 
 use crate::dns::system::Dns;
 use crate::proxy::Proxy;
@@ -32,7 +32,7 @@ pub(crate) async fn recover_then_reconcile_with<P, R, D, F>(
     P: Proxy,
     R: Routing + 'static,
     D: Dns,
-    F: FnOnce(&Path, Option<(u32, u32)>) -> Recovery + Send + 'static,
+    F: FnOnce(&Path, Option<(u32, u32)>) -> StartupRecovery + Send + 'static,
 {
     let state_dir = proxy.lock().await.routing_handle().state_dir().to_path_buf();
     crate::route_recovery::recover_and_record(proxy, recover).await;

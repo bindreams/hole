@@ -445,13 +445,18 @@ components:
           $ref: "#/components/schemas/CoverPresence"
           description: >-
             What the bridge measured about a standing lockdown cover on the
-            host, rather than whether this process owns one. A measured `absent`
-            is reported as `indeterminate` while a transient cover that the
-            bridge tried to release was not confirmed gone. A required field, not
+            host, rather than whether this process owns one. A required field, not
             defaulted: a version-skewed reply is caught by the
             `x-hole-bridge-version` header before this body is ever parsed
             (see `check_version`), so an older/newer client never reaches a
             missing-field decode here.
+        release_unconfirmed:
+          type: boolean
+          default: false
+          description: >-
+            Whether a cover that `cover_presence` does not measure may still
+            block: the bridge tried to release a transient cover in this run and
+            could not confirm that it is gone. False again once a release confirms.
         blocked_until_connected:
           type: boolean
           default: false

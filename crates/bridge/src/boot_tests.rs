@@ -10,7 +10,7 @@ use crate::test_support::reap_child::EchoChild;
 use crate::test_support::rt;
 use crate::test_support::target_records;
 use std::sync::atomic::Ordering;
-use tun_engine::routing::{CoverPresence, CoverRecovery, Recovery};
+use tun_engine::routing::{CoverPresence, CoverRecovery, Recovery, StartupRecovery};
 
 fn connectable() -> Target {
     Target::Connected {
@@ -112,10 +112,13 @@ fn the_boot_reconcile_sees_the_cover_route_recovery_adopted() {
         // Test-side root token; production roots live at the three entry points.
         let cancel = CancellationToken::new();
 
-        recover_then_reconcile_with(&proxy, &cancel, |_, _| Recovery {
-            action: CoverRecovery::Adopt,
-            record_intent_on: false,
-            presence: CoverPresence::Live,
+        recover_then_reconcile_with(&proxy, &cancel, |_, _| StartupRecovery {
+            standing: Recovery {
+                action: CoverRecovery::Adopt,
+                record_intent_on: false,
+                presence: CoverPresence::Live,
+            },
+            unreleased: Vec::new(),
         })
         .await;
 

@@ -39,7 +39,7 @@ fn unlock_failing_disengage_does_not_flip_intent() {
     assert_eq!(
         crate::target::load(dir.path()),
         crate::target::Target::Off,
-        "the next start then does not connect, and sweeps the cover"
+        "the next start then lifts the cover, unless its startup choice makes it connect"
     );
     assert!(
         lockdown_state::load_enabled(dir.path()),

@@ -4,7 +4,7 @@ use crate::bridge_client::ClientError;
 use crate::bridge_state::BridgeState;
 use crate::commands::build_proxy_config;
 use crate::setup::{InstallGate, CHANGE_IN_PROGRESS_ERROR};
-use crate::state::{AppState, BridgeLink, HostBlock};
+use crate::state::{AppState, BridgeLink, CoverReport, HostBlock};
 use hole::tray_icons;
 use hole_common::protocol::{BridgeRequest, BridgeResponse, CoverPresence, Leftover, StopError};
 use hole_common::version::ReleaseVersion;
@@ -344,13 +344,13 @@ fn unblock_dialog_message(response: &Result<BridgeResponse, crate::bridge_client
 
 // Tray creation =======================================================================================================
 
-/// Tray label for the lockdown toggle from the (enabled, cover_presence)
-/// snapshot. `enabled && cover_presence == Absent` is a warning state, never
+/// Tray label for the lockdown toggle from the intent and the measured
+/// standing cover. `enabled && standing == Absent` is a warning state, never
 /// silent green. Every non-`Absent` reading — including
 /// `Indeterminate`/`Unreachable`, an uncertain probe — renders as engaged: an
 /// uncertain probe must never resolve toward "nothing is blocking".
-fn lockdown_menu_label(enabled: bool, cover_presence: CoverPresence) -> String {
-    match (enabled, !cover_presence.is_present()) {
+fn lockdown_menu_label(enabled: bool, standing: CoverPresence) -> String {
+    match (enabled, !standing.is_present()) {
         (true, false) => "Lockdown: On".into(),
         (true, true) => "Lockdown: On (warning: not engaged)".into(),
         (false, _) => "Lockdown".into(),
@@ -415,16 +415,15 @@ struct EscapeItems {
 }
 
 /// Resolve which escape items to show. The two conditions are independent;
-/// a table test covers every `(cover_presence, offers_disconnect)`
-/// pair. `unblock` keys on `cover_presence` alone: the escape's handler
+/// a table test covers every `(cover, offers_disconnect)`
+/// pair. `unblock` keys on `cover` alone: the escape's handler
 /// (`ipc::handle_unblock`) reads no session posture, so the affordance must
 /// not pretend one exists and this signature carries no input it does not
-/// read. `Indeterminate`/`Unreachable` count as present: an uncertain probe
-/// must never resolve toward "nothing is blocking".
-fn escape_items(cover_presence: CoverPresence, offers_disconnect: bool) -> EscapeItems {
+/// read.
+fn escape_items(cover: CoverReport, offers_disconnect: bool) -> EscapeItems {
     EscapeItems {
         disconnect: offers_disconnect,
-        unblock: cover_presence.is_present(),
+        unblock: cover.may_block(),
     }
 }
 
@@ -522,7 +521,7 @@ fn whats_new_target(shown: &ReleaseVersion, stored: &hole::update::UpdateCheck) 
 /// `bridge` is the bridge's actual state (from the `ProxyStateCell`,
 /// never persisted config); `transition` is an in-flight
 /// connect/disconnect target, rendered as Connecting…/Disconnecting…
-/// with the action item disabled. `lockdown_enabled`/`cover_presence` render
+/// with the action item disabled. `lockdown_enabled`/`cover` render
 /// the standing kill-switch toggle.
 fn build_tray_menu(
     app: &AppHandle,
@@ -530,7 +529,7 @@ fn build_tray_menu(
     bridge: BridgeState,
     transition: Option<bool>,
     lockdown_enabled: bool,
-    cover_presence: CoverPresence,
+    cover: CoverReport,
     block: HostBlock,
 ) -> Result<(tauri::menu::Menu<tauri::Wry>, String), tauri::Error> {
     // The action item carries the intent its label displays: a click dispatches
@@ -560,7 +559,7 @@ fn build_tray_menu(
     let lockdown = CheckMenuItem::with_id(
         app,
         ID_LOCKDOWN,
-        lockdown_menu_label(lockdown_enabled, cover_presence),
+        lockdown_menu_label(lockdown_enabled, cover.standing),
         true,
         lockdown_enabled,
         None::<&str>,
@@ -580,7 +579,7 @@ fn build_tray_menu(
     let whats_new_item = update_menu_item(labels.whats_new)?;
 
     let mut items: Vec<&dyn tauri::menu::IsMenuItem<tauri::Wry>> = vec![&status, &connect];
-    let escapes = escape_items(cover_presence, acts.show_disconnect);
+    let escapes = escape_items(cover, acts.show_disconnect);
     if escapes.disconnect {
         items.push(&disconnect);
     }
@@ -655,7 +654,7 @@ pub fn create_tray(app: &tauri::App) -> Result<TrayIcon, tauri::Error> {
         snap.bridge,
         None,
         snap.lockdown_enabled,
-        snap.cover_presence,
+        snap.cover,
         snap.block(),
     )?;
     let icon = tray_icons::tray_image(snap.running().into());
@@ -711,7 +710,7 @@ pub fn rebuild_tray_menu(app: &AppHandle) {
             snap.bridge,
             transition,
             snap.lockdown_enabled,
-            snap.cover_presence,
+            snap.cover,
             snap.block(),
         ) {
             Ok((menu, tooltip)) => {

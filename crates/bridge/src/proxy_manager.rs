@@ -46,7 +46,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 use tun_engine::gateway::{BypassUpstream, DefaultInterfaces, GatewayInfo};
 use tun_engine::routing::failclosed::lockdown_state::{self, Intent};
-use tun_engine::routing::failclosed::{CoverLock, ReleaseError};
+use tun_engine::routing::failclosed::{CoverKind, CoverLock, ReleaseError};
 use tun_engine::routing::state as route_state;
 use tun_engine::routing::{CoverGuard, CoverPresence, RoutesInstalled, Routing, SystemRouting};
 
@@ -701,11 +701,16 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         self.last_ech_doh.as_deref()
     }
 
-    /// Record what this run knows about Lockdown. Startup recovery says [`KnownLockdown::FoundOn`] of a cover it
+    /// Record what this run knows about Lockdown. Startup recovery says [`KnownLockdown::SeenOn`] of a cover it
     /// *measured* as live (see `crate::route_recovery`). Lifting the cover leaves it: only turning Lockdown on or off
     /// moves it afterwards.
     pub fn set_known_lockdown(&self, known: KnownLockdown) {
         self.known_lockdown.set(&self.routing.lock_covers(), known);
+    }
+
+    /// Record the kinds of cover that startup recovery could not confirm gone.
+    pub(crate) fn set_unreleased_covers(&self, kinds: Vec<CoverKind>) {
+        self.unreleased_covers.set(&self.routing.lock_covers(), kinds);
     }
 
     #[cfg(test)]
@@ -1994,7 +1999,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         if self.release_covers(&lock, cover).is_err() {
             // The release may fail over an open host, so what the user hears is measured after it.
             let measured = self.routing.lockdown_cover_presence();
-            left.extend(cover_left(self.unreleased_covers.over(measured)));
+            left.extend(cover_left(measured, self.unreleased_covers.any_unmeasured()));
         }
         drop(lock);
 
@@ -2220,17 +2225,17 @@ fn tunnel_mode_label(mode: &TunnelMode) -> &'static str {
     }
 }
 
-/// What a release that could not be confirmed left, from the presence after it, as [`UnreleasedCovers::over`] tells it.
-/// `None`: the network is open. Only `Live` says that a block is there: `Recorded` is Hole's own record, which the
-/// operating system did not confirm.
-fn cover_left(presence: CoverPresence) -> Option<Leftover> {
+/// What a release that could not be confirmed left, from the presence `measured` after it and
+/// [`UnreleasedCovers::any_unmeasured`]. `None`: the network is open. Only `Live` says that a block is there: `Recorded`
+/// is Hole's own record, which the operating system did not confirm.
+fn cover_left(measured: CoverPresence, any_unmeasured: bool) -> Option<Leftover> {
     use tun_engine::routing::CoverPresence as Probed;
-    match presence {
+    match measured {
         Probed::Live => Some(Leftover::Cover),
         Probed::Recorded => Some(Leftover::CoverUnknown),
         Probed::Indeterminate => Some(Leftover::CoverUnknown),
         Probed::Unreachable => Some(Leftover::CoverUnknown),
-        Probed::Absent => None,
+        Probed::Absent => any_unmeasured.then_some(Leftover::CoverUnknown),
     }
 }
 
@@ -2258,6 +2263,11 @@ fn install_standing_cover<R: Routing>(
         return Ok(None);
     }
     let cover = routing.install_lockdown(&lock, server_ip, tun, app_ids)?;
+    if !now.installs_standing_cover() {
+        // Only this start still knew that Lockdown is on. A reload has to know it too: otherwise it keeps this block,
+        // which is for the old server and TUN, or connects without one.
+        known_lockdown.set(&lock, KnownLockdown::SeenOn);
+    }
     promote_adopted_claim(&lock, routing.owner());
     Ok(Some(cover))
 }

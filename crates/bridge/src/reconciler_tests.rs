@@ -8,7 +8,7 @@ use crate::proxy_manager::ProxyState;
 use crate::test_support::rt;
 use crate::test_support::target_records;
 use tun_engine::routing::failclosed::{lockdown_state, CoverLock};
-use tun_engine::routing::{CoverRecovery, Recovery};
+use tun_engine::routing::{CoverRecovery, Recovery, StartupRecovery};
 
 fn test_config() -> ProxyConfig {
     ProxyConfig {
@@ -346,6 +346,10 @@ fn a_start_over_an_empty_state_folder_releases_a_live_cover() {
             tun_engine::routing::decide_cover_recovery(lockdown_state::load_intent(dir.path()), CoverPresence::Live);
         assert!(recovered.record_intent_on);
         lockdown_state::promote_unrecorded(&CoverLock::acquire(dir.path()), None).unwrap();
+        let recovered = StartupRecovery {
+            standing: recovered,
+            unreleased: Vec::new(),
+        };
         crate::route_recovery::record_recovery_outcome(Ok(recovered), &proxy).await;
         reconcile_once(&proxy, &never_cancelled()).await;
 
@@ -381,10 +385,13 @@ fn startup_recovery_runs_before_reconciliation() {
         // does, since the real `recover_routes` free function needs
         // elevation and cannot be mocked through `Routing`.
         crate::route_recovery::record_recovery_outcome(
-            Ok(Recovery {
-                action: CoverRecovery::Adopt,
-                record_intent_on: false,
-                presence: CoverPresence::Live,
+            Ok(StartupRecovery {
+                standing: Recovery {
+                    action: CoverRecovery::Adopt,
+                    record_intent_on: false,
+                    presence: CoverPresence::Live,
+                },
+                unreleased: Vec::new(),
             }),
             &proxy,
         )

@@ -260,7 +260,7 @@ impl BridgeLink {
         &self,
         decision: CutoverDecision,
         resolved: Resolved,
-        status: Option<(Option<String>, (bool, CoverPresence, bool))>,
+        status: Option<(Option<String>, (bool, CoverReport, bool))>,
     ) {
         let lockdown = status.as_ref().map(|(_, lockdown)| *lockdown);
         if let (Resolved::Stopped(stopped), CutoverDecision::UnmaskFailed) = (resolved, decision) {
@@ -284,7 +284,7 @@ impl BridgeLink {
             Resolved::Stopped(Stopped::Unreachable(service)) => return self.cell.commit_unanswered(service),
         };
         match status {
-            Some((error, (le, cp, blk))) => self.cell.commit_status(running, error, le, cp, blk),
+            Some((error, (le, cover, blk))) => self.cell.commit_status(running, error, le, cover, blk),
             None => self.cell.commit(running),
         }
     }
@@ -583,9 +583,7 @@ pub struct ProxySnapshot {
     pub error: Option<String>,
     /// Standing kill-switch intent, from the bridge's StatusResponse.
     pub lockdown_enabled: bool,
-    /// What the bridge measured about a standing lockdown cover on the host.
-    /// `enabled && == Absent` is a tray warning state, never silent green.
-    pub cover_presence: CoverPresence,
+    pub cover: CoverReport,
     /// Whether a covered start (auto-connect) failed and left the host
     /// fail-closed (blocked, not leaked) while not running — a distinct blocked
     /// state (Retry / Disconnect), never silent Disconnected.
@@ -601,11 +599,33 @@ impl ProxySnapshot {
     pub fn block(&self) -> HostBlock {
         if self.blocked_until_connected {
             HostBlock::ConnectFailed
-        } else if self.cover_presence.is_present() {
+        } else if self.cover.may_block() {
             HostBlock::KillSwitch
         } else {
             HostBlock::Open
         }
+    }
+}
+
+/// What the bridge reports about its covers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoverReport {
+    /// The standing kill-switch cover, as measured. `Absent` with Lockdown on is a tray warning state, never silent
+    /// green.
+    pub standing: CoverPresence,
+    /// The bridge could not confirm the release of a cover that `standing` does not measure.
+    pub release_unconfirmed: bool,
+}
+
+impl CoverReport {
+    pub const NONE: Self = Self {
+        standing: CoverPresence::Absent,
+        release_unconfirmed: false,
+    };
+
+    /// Whether a cover may block the network. One that could not be ruled out counts.
+    pub fn may_block(self) -> bool {
+        self.standing.is_present() || self.release_unconfirmed
     }
 }
 
@@ -652,14 +672,14 @@ impl From<ProxySnapshot> for ProxySnapshotWire {
             bridge_notice: snap.bridge.notice(),
             error: snap.error,
             lockdown_enabled: snap.lockdown_enabled,
-            cover_presence: snap.cover_presence,
+            cover_presence: snap.cover.standing,
             blocked_until_connected: snap.blocked_until_connected,
         }
     }
 }
 
-/// What a Disconnect confirms about the kill switch's block: it is gone.
-const COVER_AFTER_DISCONNECT: CoverPresence = CoverPresence::Absent;
+/// What a Disconnect confirms: every cover is gone.
+const COVER_AFTER_DISCONNECT: CoverReport = CoverReport::NONE;
 
 /// Single owner of the GUI's view of "is the proxy running".
 pub struct ProxyStateCell {
@@ -679,7 +699,7 @@ impl ProxyStateCell {
             bridge: BridgeState::Answered { running: false },
             error: None,
             lockdown_enabled: false,
-            cover_presence: CoverPresence::Absent,
+            cover: CoverReport::NONE,
             blocked_until_connected: false,
         });
         Self { tx }
@@ -722,11 +742,11 @@ impl ProxyStateCell {
         });
     }
 
-    /// `cover_presence` is `None` where the exchange does not tell it.
-    fn commit_bridge(&self, bridge: BridgeState, cover_presence: Option<CoverPresence>) {
+    /// `cover` is `None` where the exchange does not tell it.
+    fn commit_bridge(&self, bridge: BridgeState, cover: Option<CoverReport>) {
         self.tx.send_if_modified(|snap| {
-            let cover_presence = cover_presence.unwrap_or(snap.cover_presence);
-            if snap.bridge == bridge && !snap.blocked_until_connected && snap.cover_presence == cover_presence {
+            let cover = cover.unwrap_or(snap.cover);
+            if snap.bridge == bridge && !snap.blocked_until_connected && snap.cover == cover {
                 return false;
             }
             *snap = ProxySnapshot {
@@ -738,7 +758,7 @@ impl ProxyStateCell {
                     None
                 },
                 lockdown_enabled: snap.lockdown_enabled,
-                cover_presence,
+                cover,
                 blocked_until_connected: false,
             };
             true
@@ -755,14 +775,14 @@ impl ProxyStateCell {
         running: bool,
         error: Option<String>,
         lockdown_enabled: bool,
-        cover_presence: CoverPresence,
+        cover: CoverReport,
         blocked_until_connected: bool,
     ) {
         let bridge = BridgeState::Answered { running };
         self.tx.send_if_modified(|snap| {
             if snap.bridge == bridge
                 && snap.lockdown_enabled == lockdown_enabled
-                && snap.cover_presence == cover_presence
+                && snap.cover == cover
                 && snap.blocked_until_connected == blocked_until_connected
             {
                 return false;
@@ -772,14 +792,14 @@ impl ProxyStateCell {
                 bridge,
                 error,
                 lockdown_enabled,
-                cover_presence,
+                cover,
                 blocked_until_connected,
             };
             true
         });
     }
 
-    /// `lockdown` is `Some((enabled, cover_presence, blocked))` when the
+    /// `lockdown` is `Some((enabled, cover, blocked))` when the
     /// triggering Status carried fresh values (apply them) and `None`
     /// otherwise (what `stopped` tells, else preserve prior). Idempotent — bumps `seq` only when
     /// the bridge state, error, or one of those values actually changes.
@@ -787,19 +807,19 @@ impl ProxyStateCell {
         &self,
         reason: &'static str,
         stopped: Stopped,
-        lockdown: Option<(bool, CoverPresence, bool)>,
+        lockdown: Option<(bool, CoverReport, bool)>,
     ) {
         let bridge = stopped.state();
         self.tx.send_if_modified(|snap| {
-            let (le, cp, blk) = lockdown.unwrap_or(match stopped {
+            let (le, cover, blk) = lockdown.unwrap_or(match stopped {
                 Stopped::Disconnected => (snap.lockdown_enabled, COVER_AFTER_DISCONNECT, false),
-                Stopped::Answered => (snap.lockdown_enabled, snap.cover_presence, snap.blocked_until_connected),
-                Stopped::Unreachable(_) => (snap.lockdown_enabled, snap.cover_presence, snap.blocked_until_connected),
+                Stopped::Answered => (snap.lockdown_enabled, snap.cover, snap.blocked_until_connected),
+                Stopped::Unreachable(_) => (snap.lockdown_enabled, snap.cover, snap.blocked_until_connected),
             });
             if snap.bridge == bridge
                 && snap.error.as_deref() == Some(reason)
                 && snap.lockdown_enabled == le
-                && snap.cover_presence == cp
+                && snap.cover == cover
                 && snap.blocked_until_connected == blk
             {
                 return false;
@@ -809,7 +829,7 @@ impl ProxyStateCell {
                 bridge,
                 error: Some(reason.to_string()),
                 lockdown_enabled: le,
-                cover_presence: cp,
+                cover,
                 blocked_until_connected: blk,
             };
             true
@@ -1101,17 +1121,24 @@ pub fn classify_lockdown(result: &Result<BridgeResponse, ClientError>) -> Lockdo
     }
 }
 
-/// The lockdown (enabled, active) + blocked-until-connected flags a Status
+/// The Lockdown intent, the covers and the blocked-until-connected flag a Status
 /// exchange revealed, if any. Only a `Status` Ok carries them; every other
 /// exchange yields None (leave the snapshot's prior fields untouched).
-pub(crate) fn observed_lockdown(result: &Result<BridgeResponse, ClientError>) -> Option<(bool, CoverPresence, bool)> {
+pub(crate) fn observed_lockdown(result: &Result<BridgeResponse, ClientError>) -> Option<(bool, CoverReport, bool)> {
     match result {
         Ok(BridgeResponse::Status {
             lockdown_enabled,
             cover_presence,
+            release_unconfirmed,
             blocked_until_connected,
             ..
-        }) => Some((*lockdown_enabled, *cover_presence, *blocked_until_connected)),
+        }) => {
+            let cover = CoverReport {
+                standing: *cover_presence,
+                release_unconfirmed: *release_unconfirmed,
+            };
+            Some((*lockdown_enabled, cover, *blocked_until_connected))
+        }
         _ => None,
     }
 }

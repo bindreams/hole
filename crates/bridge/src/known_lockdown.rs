@@ -11,8 +11,9 @@ pub enum KnownLockdown {
     /// Nothing: the record decides.
     #[default]
     ByRecord,
-    /// Startup recovery found the standing cover live. It stands in for a record that is missing or cannot be read.
-    FoundOn,
+    /// This run found the standing cover live at its start, or installed it. It stands in for a record that is missing or
+    /// cannot be read.
+    SeenOn,
     /// The person turned Lockdown off, by Unblock or by the setting, whether or not that could be saved.
     TurnedOff,
 }
@@ -27,11 +28,11 @@ impl KnownLockdown {
             (K::ByRecord, Intent::Unset) => Intent::Unset,
             (K::ByRecord, Intent::Unreadable) => Intent::Unreadable,
 
-            (K::FoundOn, Intent::On) => Intent::On,
+            (K::SeenOn, Intent::On) => Intent::On,
             // `hole bridge unlock` records it from another process, which cannot reach this value.
-            (K::FoundOn, Intent::Off) => Intent::Off,
-            (K::FoundOn, Intent::Unset) => Intent::On,
-            (K::FoundOn, Intent::Unreadable) => Intent::On,
+            (K::SeenOn, Intent::Off) => Intent::Off,
+            (K::SeenOn, Intent::Unset) => Intent::On,
+            (K::SeenOn, Intent::Unreadable) => Intent::On,
 
             // A record that still says On is one the "off" could not be saved over.
             (K::TurnedOff, Intent::On) => Intent::Off,

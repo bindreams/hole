@@ -582,7 +582,7 @@ fn status_snap(seq: u64, running: bool, error: Option<&str>) -> crate::state::Pr
         bridge: crate::bridge_state::BridgeState::Answered { running },
         error: error.map(Into::into),
         lockdown_enabled: false,
-        cover_presence: CoverPresence::Absent,
+        cover: crate::state::CoverReport::NONE,
         blocked_until_connected: false,
     }
 }
@@ -603,6 +603,7 @@ fn map_status_emits_full_shape_on_status_ok() {
         ipv6_bypass_available: true,
         lockdown_enabled: false,
         cover_presence: CoverPresence::Absent,
+        release_unconfirmed: false,
         blocked_until_connected: false,
     });
     let j = map_status_response(resp, status_snap(7, true, None));
@@ -639,6 +640,7 @@ fn map_status_sources_running_seq_error_from_snap() {
         ipv6_bypass_available: true,
         lockdown_enabled: false,
         cover_presence: CoverPresence::Absent,
+        release_unconfirmed: false,
         blocked_until_connected: false,
     });
     let j = map_status_response(resp, status_snap(9, false, Some("proxy task exited unexpectedly")));
@@ -710,6 +712,7 @@ fn map_status_names_a_bridge_that_did_not_answer() {
         ipv6_bypass_available: true,
         lockdown_enabled: false,
         cover_presence: CoverPresence::Absent,
+        release_unconfirmed: false,
         blocked_until_connected: false,
     });
     let j = map_status_response(answered, status_snap(3, false, None));
@@ -722,7 +725,7 @@ fn map_status_names_a_block_from_the_snapshot() {
     let open = map_status_response(Err(ClientError::PermissionDenied), status_snap(3, false, None));
     assert_eq!(open["block_in_force"], false);
     let mut snap = status_snap(3, false, None);
-    snap.cover_presence = CoverPresence::Live;
+    snap.cover.standing = CoverPresence::Live;
     let blocked = map_status_response(Err(ClientError::PermissionDenied), snap);
     assert_eq!(blocked["block_in_force"], true);
 }
@@ -740,6 +743,7 @@ fn map_status_death_error_is_the_sentinel_only() {
         ipv6_bypass_available: true,
         lockdown_enabled: false,
         cover_presence: CoverPresence::Absent,
+        release_unconfirmed: false,
         blocked_until_connected: false,
     });
     let j = map_status_response(resp, status_snap(4, false, Some("proxy task exited unexpectedly")));

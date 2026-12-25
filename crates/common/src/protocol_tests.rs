@@ -152,6 +152,7 @@ fn bridge_response_status_json_roundtrip() {
         ipv6_bypass_available: false,
         lockdown_enabled: false,
         cover_presence: CoverPresence::Absent,
+        release_unconfirmed: false,
         blocked_until_connected: true,
     };
     let json = serde_json::to_vec(&resp).unwrap();
@@ -286,6 +287,7 @@ fn status_response_json_roundtrip() {
         ipv6_bypass_available: true,
         lockdown_enabled: false,
         cover_presence: CoverPresence::Absent,
+        release_unconfirmed: true,
         blocked_until_connected: false,
     };
     let json = serde_json::to_string(&resp).unwrap();
@@ -304,6 +306,7 @@ fn status_response_without_error() {
         ipv6_bypass_available: true,
         lockdown_enabled: false,
         cover_presence: CoverPresence::Absent,
+        release_unconfirmed: false,
         blocked_until_connected: false,
     };
     let json = serde_json::to_string(&resp).unwrap();
@@ -362,15 +365,15 @@ fn route_unblock_matches_the_spec_path() {
 }
 
 #[skuld::test]
-fn status_response_lockdown_enabled_defaults_false_for_old_clients() {
+fn status_response_block_flags_default_false_when_a_bridge_does_not_send_them() {
     use crate::protocol::StatusResponse;
-    // An old client sends a StatusResponse JSON without `lockdown_enabled`;
-    // serde-default must fill it as false (matching udp/ipv6 fields).
+    // An old bridge sends a StatusResponse JSON without these fields; serde-default fills them as false.
     // `cover_presence` is included because it is required, not defaulted
     // (see the next test).
     let json = r#"{"running":true,"uptime_secs":0,"cover_presence":"absent"}"#;
     let s: StatusResponse = serde_json::from_str(json).unwrap();
     assert!(!s.lockdown_enabled);
+    assert!(!s.release_unconfirmed);
 }
 
 #[skuld::test]

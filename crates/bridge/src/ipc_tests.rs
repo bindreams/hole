@@ -895,6 +895,7 @@ fn status_when_not_running_returns_false() {
                 ipv6_bypass_available: true,
                 lockdown_enabled: false,
                 cover_presence: hole_common::protocol::CoverPresence::Absent,
+                release_unconfirmed: false,
                 blocked_until_connected: false,
             }
         );
