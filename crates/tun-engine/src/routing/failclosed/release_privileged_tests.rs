@@ -727,8 +727,7 @@ fn macos_recover_cover_clears_a_cover_whose_state_file_is_unreadable() {
                 )
                 .run();
 
-            // What it left is checked below.
-            let _ = crate::routing::failclosed::recover_cover(&CoverLock::acquire(dir.path()), false);
+            crate::routing::failclosed::recover_cover(&CoverLock::acquire(dir.path()), false);
 
             // The cover is gone before the verdict is judged; a rerun engages a new token.
             verdict.inspect_err(|_| drop_token(&token)).map(|()| token)

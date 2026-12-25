@@ -59,8 +59,7 @@ axes. Four rules produce it:
 
 A sweep of the *transient* cover (`recover_cover`) runs after this, unconditionally and outside every presence branch,
 and is told whether the standing cover is being adopted so that macOS skips the `/etc/pf.conf` reload that would wipe it.
-It exists for the leftovers of an older bridge. A sweep that fails is remembered in `UnreleasedCovers`, so Status reports
-it and the tray offers Unblock Network. Startup therefore always touches the transient cover's objects. This
+It exists for the leftovers of an older bridge. Startup therefore always touches the transient cover's objects. This
 step removes the standing cover only on an explicit recorded `Off`; an adopt leaves it in place apart from the one Windows
 reclaim of its TUN permit, below. An adopted cover is not safe yet: the reconcile that follows can release it, on a
 target of `Off` and on an `Unset` intent as well (T16 in [Transitions](kill-switch.md#transitions)).

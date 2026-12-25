@@ -58,7 +58,7 @@ Only `Absent` means nothing is blocking. `Indeterminate` and `Unreachable` mean 
 site that offers an escape resolves them toward "still blocked". `CoverPresence::is_present` is that rule written once;
 comparing against a single variant at a call site would drop the two uncertain answers, and a test forbids it.
 
-The presence is measured for the standing cover only. When a release or the sweep at the bridge's start could not confirm
+The presence is measured for the standing cover only. When a release in this run could not confirm
 that a transient cover is gone, Status says so in a field of its own, `release_unconfirmed`, until a release confirms it
 (`UnreleasedCovers` in {src}`crates/bridge/src/unreleased_covers.rs`). The app offers its ways out when either the presence
 or that field says that something may block (`CoverReport::may_block` in {src}`crates/hole/src/state.rs`). The label of the
@@ -217,8 +217,8 @@ does not trap a machine whose connection Hole has abandoned. Whether one plugin 
 decided. An `Unreadable` target holds the cover whatever the intent says, because `cover_step` answers `Hold` for it
 before it looks at anything else. The intent a teardown or a reconcile uses is `effective_lockdown_intent`
 ({src}`crates/bridge/src/proxy_manager.rs`), not the file alone: it reads the record through what this run knows
-(`KnownLockdown`, {src}`crates/bridge/src/known_lockdown.rs`). A cover found live at start, or installed by a
-start whose record was lost meanwhile, turns an `Unset` or `Unreadable` intent into `On`, and a recorded `Off` still
+(`KnownLockdown`, {src}`crates/bridge/src/known_lockdown.rs`). A cover found live at start or installed in
+this run turns an `Unset` or `Unreadable` intent into `On`, and a recorded `Off` still
 wins. Lockdown turned off in this run is `Off`, also over a recorded `On` that could not be replaced.
 
 *Kept* means `disarm`: the guard is consumed and the process lets go of its handle, but the filters stay. The next bridge
@@ -367,7 +367,7 @@ cover is already in force, which a start that fails before its own install leave
 connect failed" state depends on a held transient cover, and so cannot be reached.
 
 What is still live is the sweep. `recover_routes` removes a transient cover left behind by an older bridge on every
-start and tells the bridge when it could not confirm that ([Vocabulary](#vocabulary)), and `release_all` clears both cover
+start, and `release_all` clears both cover
 kinds. The transient code, its resolver permit and the retry repair around it remain in the tree; their detail is in the module docs of {src}`crates/bridge/src/proxy_manager.rs` and
 {src}`crates/tun-engine/src/routing/failclosed.rs`.
 

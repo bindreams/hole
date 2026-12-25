@@ -180,14 +180,11 @@ pub fn engage(
 /// skips the `/etc/pf.conf` reload).
 ///
 /// Outdates the transient stamps only when the sweep released the cover: one that failed leaves it in force, so a
-/// guard still holding it keeps its stamp and its drop retries. That failure is logged and returned.
-pub fn recover_cover(lock: &CoverLock, adopting: bool) -> Result<(), ReleaseError> {
-    platform::recover_cover(lock, adopting).map_err(|cause| ReleaseError {
-        failed: vec![CoverKind::Transient],
-        cause,
-    })?;
-    lock.outdate_stamps(CoverKind::Transient);
-    Ok(())
+/// guard still holding it keeps its stamp and its drop retries.
+pub fn recover_cover(lock: &CoverLock, adopting: bool) {
+    if platform::recover_cover(lock, adopting).is_ok() {
+        lock.outdate_stamps(CoverKind::Transient);
+    }
 }
 
 /// Engage the standing lockdown cover (loopback + TUN + onward-server + —on

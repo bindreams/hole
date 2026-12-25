@@ -235,7 +235,7 @@ fn recover_over(dir: &Path) -> (Vec<String>, bool) {
             commands.borrow_mut().push(argv_of(tool, args).join(" "));
             Ok(())
         },
-        |_, _| Ok(()),
+        |_, _| {},
         || failclosed::lockdown_state::Intent::Off,
         || CoverPresence::Absent,
         |_lock, _, _| cover_reached.set(true),
@@ -776,7 +776,7 @@ fn recover_while(dir: &Path, during: impl Fn()) -> String {
                 }
                 Ok(())
             },
-            |_, _| Ok(()),
+            |_, _| {},
             || failclosed::lockdown_state::Intent::Off,
             || CoverPresence::Absent,
             |_lock, _, _| {},

@@ -7,7 +7,6 @@ use crate::proxy_manager::proxy_manager_tests::{
     MockRoutingState,
 };
 use hole_common::protocol::Leftover;
-use tun_engine::routing::{CoverRecovery, Recovery, StartupRecovery};
 
 /// A bridge over the manager's own mocks, whose block a release takes down.
 struct Bridge {
@@ -68,11 +67,15 @@ impl Bridge {
     }
 
     fn serve(self) -> Serving {
-        let manager = Arc::new(Mutex::new(self.manager));
         let log_dir = self.dir.path().to_owned();
-        let state = IpcState::new(Arc::clone(&manager), "test", log_dir, PathBuf::new(), lifecycle());
+        let state = IpcState::new(
+            Arc::new(Mutex::new(self.manager)),
+            "test",
+            log_dir,
+            PathBuf::new(),
+            lifecycle(),
+        );
         Serving {
-            manager,
             router: build_router(Arc::new(state), "test"),
             dir: self.dir,
             routing: self.routing,
@@ -82,7 +85,6 @@ impl Bridge {
 }
 
 struct Serving {
-    manager: Arc<Mutex<ProxyManager<ManagerProxy, ManagerRouting>>>,
     router: axum::Router,
     dir: tempfile::TempDir,
     routing: Arc<MockRoutingState>,
@@ -505,32 +507,6 @@ async fn status_counts_a_transient_block_that_would_not_go_until_a_release_confi
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-}
-
-/// The block of an older bridge, which the sweep at the start of this one could not lift.
-#[skuld::test]
-async fn status_counts_a_transient_block_that_startup_could_not_lift_until_a_release_confirms() {
-    use hole_common::protocol::CoverPresence::Absent;
-    for confirms in RELEASES {
-        let bridge = Bridge::new().serve();
-        #[allow(clippy::disallowed_methods)]
-        // Test-side root token; production roots live at the three entry points.
-        let cancel = CancellationToken::new();
-        let left_plugins = crate::boot::end_left_plugins(bridge.dir.path()).await;
-        crate::boot::recover_then_reconcile_with(&bridge.manager, &cancel, left_plugins, |_, _| StartupRecovery {
-            standing: Recovery {
-                action: CoverRecovery::Noop,
-                record_intent_on: false,
-                presence: CoverPresence::Absent,
-            },
-            unreleased: vec![CoverKind::Transient],
-        })
-        .await;
-        assert_eq!(bridge.reported_covers().await, (Absent, true));
-
-        bridge.release(confirms).await;
-        assert_eq!(bridge.reported_covers().await, (Absent, false), "{confirms}");
-    }
 }
 
 #[skuld::test]

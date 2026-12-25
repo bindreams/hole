@@ -46,7 +46,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 use tun_engine::gateway::{BypassUpstream, DefaultInterfaces, GatewayInfo, ServerRoute};
 use tun_engine::routing::failclosed::lockdown_state::{self, Intent};
-use tun_engine::routing::failclosed::{CoverKind, CoverLock, ReleaseError};
+use tun_engine::routing::failclosed::{CoverLock, ReleaseError};
 use tun_engine::routing::state as route_state;
 use tun_engine::routing::{CoverGuard, CoverPresence, RoutesInstalled, Routing, SystemRouting};
 
@@ -706,11 +706,6 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
     /// moves it afterwards.
     pub fn set_known_lockdown(&self, known: KnownLockdown) {
         self.known_lockdown.set(&self.routing.lock_covers(), known);
-    }
-
-    /// Record the kinds of cover that startup recovery could not confirm gone.
-    pub(crate) fn set_unreleased_covers(&self, kinds: Vec<CoverKind>) {
-        self.unreleased_covers.set(&self.routing.lock_covers(), kinds);
     }
 
     #[cfg(test)]
@@ -2263,11 +2258,9 @@ fn install_standing_cover<R: Routing>(
         return Ok(None);
     }
     let cover = routing.install_lockdown(&lock, server_ip, tun, app_ids)?;
-    if !now.installs_standing_cover() {
-        // Only this start still knew that Lockdown is on. A reload has to know it too: otherwise it keeps this block,
-        // which is for the old server and TUN, or connects without one.
-        known_lockdown.set(&lock, KnownLockdown::SeenOn);
-    }
+    // The record can be lost while this block stands. A reload that only knew the record would then keep the block,
+    // which is for the old server and TUN, or connect without one.
+    known_lockdown.set(&lock, KnownLockdown::SeenOn);
     promote_adopted_claim(&lock, routing.owner());
     Ok(Some(cover))
 }

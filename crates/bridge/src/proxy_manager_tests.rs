@@ -2562,11 +2562,11 @@ fn lose_lockdown_record(state_dir: &Path, lost: &str) {
     }
 }
 
-/// A connection whose Lockdown record said on when it began, and was lost before its block was installed. A later start
-/// needs another permit of the gate.
-async fn connected_while_the_record_was_lost(
+/// A connection whose Lockdown record said on when it began. With `lost`, the record goes before its block is installed.
+/// A later start needs another permit of the gate.
+async fn connected_under_lockdown(
     state_dir: &Path,
-    lost: &str,
+    lost: Option<&str>,
 ) -> (
     ProxyManager<MockProxy, MockRouting>,
     Arc<MockRoutingState>,
@@ -2583,7 +2583,9 @@ async fn connected_while_the_record_was_lost(
     let config = test_config();
     let (started, ()) = tokio::join!(pm.start(&config), async {
         entered.await.expect("the start reaches the proxy");
-        lose_lockdown_record(state_dir, lost);
+        if let Some(lost) = lost {
+            lose_lockdown_record(state_dir, lost);
+        }
         gate.notify_one();
     });
     started.unwrap();
@@ -2596,7 +2598,7 @@ fn a_start_that_began_with_lockdown_on_blocks_although_its_record_was_lost_meanw
     for lost in LOST_RECORDS {
         rt().block_on(async {
             let dir = tempfile::tempdir().unwrap();
-            let (mut pm, st, _gate) = connected_while_the_record_was_lost(dir.path(), lost).await;
+            let (mut pm, st, _gate) = connected_under_lockdown(dir.path(), Some(lost)).await;
             if st.lockdown_engage_calls.load(Ordering::SeqCst) != 1 {
                 wrong.push(format!("{lost}: connected with no block"));
             }
@@ -2610,10 +2612,10 @@ fn a_start_that_began_with_lockdown_on_blocks_although_its_record_was_lost_meanw
 #[skuld::test]
 fn a_reload_to_another_server_blocks_for_that_server_although_the_lockdown_record_was_lost() {
     let mut wrong = Vec::new();
-    for lost in LOST_RECORDS {
+    for (lost, before_the_block) in LOST_RECORDS.into_iter().flat_map(|lost| [(lost, true), (lost, false)]) {
         rt().block_on(async {
             let dir = tempfile::tempdir().unwrap();
-            let (mut pm, st, gate) = connected_while_the_record_was_lost(dir.path(), lost).await;
+            let (mut pm, st, gate) = connected_under_lockdown(dir.path(), before_the_block.then_some(lost)).await;
             let target = Target::Connected {
                 config: Box::new(test_config()),
             };
@@ -2629,7 +2631,9 @@ fn a_reload_to_another_server_blocks_for_that_server_although_the_lockdown_recor
             let blocks = pm.cover_presence();
             let lets_out = *st.last_lockdown_server_ip.lock().unwrap();
             if (blocks, lets_out) != (CoverPresence::Live, Some("10.0.0.1".parse().unwrap())) {
-                wrong.push(format!("{lost}: the block is {blocks:?} and lets out {lets_out:?}"));
+                wrong.push(format!(
+                    "{lost}, before the block: {before_the_block}: the block is {blocks:?} and lets out {lets_out:?}"
+                ));
             }
             pm.disconnect_and_open(|_| {}).await.unwrap();
         });

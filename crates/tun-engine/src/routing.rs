@@ -1084,8 +1084,8 @@ pub(crate) fn run_capturing<P: Phase>(
 ///
 /// Covers: decides what to do with a standing lockdown cover from the recorded
 /// intent and the measured presence ([`decide_cover_recovery`]), acts on it,
-/// then sweeps any transient cover. Returns what came of both, so the caller can
-/// record "a standing cover is live this run" and which cover may still block.
+/// then sweeps any transient cover. Returns that [`Recovery`] so the caller can
+/// record "a standing cover is live this run".
 ///
 /// `owner` is [`Routing::owner`], the uid/gid every bridge write into
 /// `state_dir` carries: recovery's intent repair may create the directory and
@@ -1094,7 +1094,7 @@ pub(crate) fn run_capturing<P: Phase>(
 /// `tun_name` is the caller's configured TUN device name where it has a
 /// compile-time one (Windows: `WINDOWS_TUN_ALIAS`), and `None` on macOS, where
 /// the kernel assigns it. See `recover_routes_with`.
-pub fn recover_routes(state_dir: &Path, owner: Option<(u32, u32)>, tun_name: Option<&str>) -> StartupRecovery {
+pub fn recover_routes(state_dir: &Path, owner: Option<(u32, u32)>, tun_name: Option<&str>) -> Recovery {
     recover_routes_with(
         state_dir,
         owner,
@@ -1218,15 +1218,6 @@ pub struct Recovery {
     pub presence: CoverPresence,
 }
 
-/// What [`recover_routes`] did about the covers.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StartupRecovery {
-    pub standing: Recovery,
-    /// The kinds that the transient sweep could not confirm gone. A standing cover that would not go is only logged: its
-    /// presence is measured whenever it is asked for.
-    pub unreleased: Vec<failclosed::CoverKind>,
-}
-
 /// Pure recovery decision over the two measured axes. Performs **no I/O**: it
 /// picks one [`CoverRecovery`], sets `record_intent_on`, and returns.
 ///
@@ -1309,10 +1300,10 @@ pub(crate) fn recover_routes_with<R, S, I, P, L>(
     lockdown_intent: I,
     lockdown_present: P,
     lockdown_recover: L,
-) -> StartupRecovery
+) -> Recovery
 where
     R: Fn(SystemTool, &[String], BestEffortPhase) -> Result<(), CommandFailure>,
-    S: FnOnce(&failclosed::CoverLock, bool) -> Result<(), failclosed::ReleaseError>,
+    S: FnOnce(&failclosed::CoverLock, bool),
     I: FnOnce() -> failclosed::lockdown_state::Intent,
     P: FnOnce() -> CoverPresence,
     L: FnOnce(&failclosed::CoverLock, CoverRecovery, Option<&str>),
@@ -1519,13 +1510,9 @@ where
     // it) — passed as `adopt`. Note this is `adopt`, NOT the raw presence: on a
     // Sweep (intent off, cover present) the standing ruleset is being torn down,
     // so the transient restore SHOULD run.
-    let swept = sweep_cover(&lock, adopt);
+    sweep_cover(&lock, adopt);
 
-    StartupRecovery {
-        standing: decision,
-        // Logged by the sweep.
-        unreleased: swept.err().map_or_else(Vec::new, |e| e.failed),
-    }
+    decision
 }
 
 // Routing trait =======================================================================================================

@@ -1,5 +1,4 @@
-use tun_engine::routing::failclosed::CoverKind;
-use tun_engine::routing::{CoverPresence, CoverRecovery, Recovery, StartupRecovery};
+use tun_engine::routing::{CoverPresence, CoverRecovery, Recovery};
 
 use crate::known_lockdown::KnownLockdown;
 use crate::proxy::ShadowsocksProxy;
@@ -16,14 +15,11 @@ fn fresh_manager(dir: &std::path::Path) -> ProxyManager<ShadowsocksProxy, System
     ProxyManager::new(ShadowsocksProxy::new(), SystemRouting::new(dir.to_path_buf(), None))
 }
 
-fn recovery(action: CoverRecovery, presence: CoverPresence, unreleased: &[CoverKind]) -> StartupRecovery {
-    StartupRecovery {
-        standing: Recovery {
-            action,
-            record_intent_on: false,
-            presence,
-        },
-        unreleased: unreleased.to_vec(),
+fn recovery(action: CoverRecovery, presence: CoverPresence) -> Recovery {
+    Recovery {
+        action,
+        record_intent_on: false,
+        presence,
     }
 }
 
@@ -46,7 +42,7 @@ async fn record_recovery_outcome_sets_the_claim_from_action_and_presence() {
     for (action, presence, expected) in cases {
         let dir = tempfile::tempdir().unwrap();
         let proxy = std::sync::Arc::new(tokio::sync::Mutex::new(fresh_manager(dir.path())));
-        crate::route_recovery::record_recovery_outcome(Ok(recovery(action, presence, &[])), &proxy).await;
+        crate::route_recovery::record_recovery_outcome(Ok(recovery(action, presence)), &proxy).await;
         assert_eq!(
             proxy.lock().await.known_lockdown() == KnownLockdown::SeenOn,
             expected,
@@ -69,7 +65,7 @@ async fn record_recovery_outcome_leaves_the_claim_false_when_the_task_panics() {
     let proxy = std::sync::Arc::new(tokio::sync::Mutex::new(fresh_manager(dir.path())));
     proxy.lock().await.set_known_lockdown(KnownLockdown::SeenOn);
 
-    let outcome = tokio::task::spawn_blocking(|| -> StartupRecovery { panic!("forced panic for the test") }).await;
+    let outcome = tokio::task::spawn_blocking(|| -> Recovery { panic!("forced panic for the test") }).await;
     assert!(outcome.is_err(), "the spawned task must have actually panicked");
 
     crate::route_recovery::record_recovery_outcome(outcome, &proxy).await;
@@ -77,26 +73,6 @@ async fn record_recovery_outcome_leaves_the_claim_false_when_the_task_panics() {
         proxy.lock().await.known_lockdown() == KnownLockdown::ByRecord,
         "a panicked recovery task must leave the claim false"
     );
-}
-
-/// A transient cover that startup could not confirm gone may still block, and no measurement of the standing cover shows
-/// it. A recovery that broke off confirmed nothing.
-#[skuld::test]
-async fn a_cover_that_startup_recovery_could_not_release_is_remembered() {
-    let recovered = |unreleased: &[CoverKind]| recovery(CoverRecovery::Noop, CoverPresence::Absent, unreleased);
-    let broken_off = tokio::task::spawn_blocking(|| -> StartupRecovery { panic!("forced panic for the test") }).await;
-    let cases = [
-        ("released", Ok(recovered(&[])), false),
-        ("not released", Ok(recovered(&[CoverKind::Transient])), true),
-        ("broken off", broken_off, true),
-    ];
-    for (case, outcome, expected) in cases {
-        let dir = tempfile::tempdir().unwrap();
-        let proxy = std::sync::Arc::new(tokio::sync::Mutex::new(fresh_manager(dir.path())));
-        crate::route_recovery::record_recovery_outcome(outcome, &proxy).await;
-        let remembered = proxy.lock().await.unreleased_covers_handle().any_unmeasured();
-        assert_eq!(remembered, expected, "{case}");
-    }
 }
 
 /// End-to-end through the real, unmockable `tun_engine::routing::recover_routes`
