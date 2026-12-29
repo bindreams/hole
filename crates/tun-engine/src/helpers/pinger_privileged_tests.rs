@@ -969,14 +969,7 @@ async fn read_tun_until_tail(tun: &tun::AsyncDevice, probe: [u8; 16], tail: [u8;
 #[cfg(target_os = "macos")]
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn bypass_query_leaves_by_the_upstream_interface() {
-    use std::io::{BufRead, BufReader, Read};
-    use std::process::{Command, Stdio};
-    use std::sync::mpsc::RecvTimeoutError;
-
-    use crate::test_utils::lookup_route;
-
-    // The external-event exception: the kernel may never send the echo out of the interface.
-    const CAPTURE_BOUND: Duration = Duration::from_secs(10);
+    use crate::test_utils::{lookup_route, Capture};
 
     let rt = runtime();
     // Read before the split routes shadow the default route.
@@ -986,32 +979,7 @@ fn bypass_query_leaves_by_the_upstream_interface() {
     let (_tun, alias) = open_tun(&rt, "pinger-test-tun", "10.255.239.1/24", None);
     let routes = add_split_routes_v4(&alias);
 
-    let mut tcpdump = Tcpdump(
-        Command::new("tcpdump")
-            .args(["-i", &gateway.interface_name, "-n", "-U", "-w", "-", "icmp"])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("HARNESS: tcpdump is the measurement apparatus and must be present"),
-    );
-    // It is capturing once it says it listens; it says nothing more before exiting on failure.
-    let mut stderr = BufReader::new(tcpdump.0.stderr.take().expect("piped"));
-    let mut line = String::new();
-    while !line.contains("listening on") {
-        line.clear();
-        let read = stderr.read_line(&mut line).expect("HARNESS: read tcpdump's stderr");
-        assert_ne!(read, 0, "HARNESS: tcpdump exited before listening");
-    }
-    let mut stdout = tcpdump.0.stdout.take().expect("piped");
-    let (chunks_tx, chunks) = std::sync::mpsc::channel::<Vec<u8>>();
-    std::thread::spawn(move || {
-        let mut buf = [0u8; 4096];
-        while let Ok(n @ 1..) = stdout.read(&mut buf) {
-            if chunks_tx.send(buf[..n].to_vec()).is_err() {
-                return;
-            }
-        }
-    });
+    let mut capture = Capture::start(&gateway.interface_name, "icmp");
 
     let cancel = CancellationToken::new();
     let pinger = BypassPinger::new(
@@ -1046,26 +1014,9 @@ fn bypass_query_leaves_by_the_upstream_interface() {
     });
     assert!(sent, "the socket's send buffer must take the echo");
 
-    let mut captured = Vec::new();
-    let seen = loop {
-        if captured.windows(16).any(|w| w == probe) {
-            break Ok(());
-        }
-        match chunks.recv_timeout(CAPTURE_BOUND) {
-            Ok(chunk) => captured.extend_from_slice(&chunk),
-            Err(RecvTimeoutError::Timeout) => break Err(format!("tcpdump did not see it within {CAPTURE_BOUND:?}")),
-            Err(RecvTimeoutError::Disconnected) => {
-                // Ends the wait below if it was only its stdout that failed.
-                let _ = tcpdump.0.kill();
-                let status = tcpdump.0.wait().expect("HARNESS: reap tcpdump");
-                let mut said = String::new();
-                let read = stderr.read_to_string(&mut said);
-                break Err(format!("tcpdump's output ended: {status}; stderr ({read:?}): {said:?}"));
-            }
-        }
-    };
+    let seen = capture.wait_for(&probe);
     let still_hidden = hidden.assert_still_hidden(OFF_BOX.into());
-    drop(tcpdump);
+    drop(capture);
     drop(routes);
     drop(hidden);
     cancel.cancel();
@@ -1076,17 +1027,5 @@ fn bypass_query_leaves_by_the_upstream_interface() {
 
     if let Err(why) = seen {
         panic!("the echo must leave by {}: {why}", gateway.interface_name);
-    }
-}
-
-/// Stops `tcpdump` on every exit path.
-#[cfg(target_os = "macos")]
-struct Tcpdump(std::process::Child);
-
-#[cfg(target_os = "macos")]
-impl Drop for Tcpdump {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
     }
 }

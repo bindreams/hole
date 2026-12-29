@@ -199,13 +199,19 @@ fn server_permit(server_ip: IpAddr) -> String {
 /// Both halves are load-bearing. The group alone names every person who may use Hole, and root alone names most of
 /// macOS's services. pf reads the owner of TCP and UDP sockets only (`pf.conf(5)`), so the rule names the two.
 ///
-/// The label is how [`ruleset_permits_own_programs`] finds the rule in a listing.
+/// So is [`ANY_PORT`], though it excludes no socket: pf matches a fragment without looking at `user` and `group`, and
+/// then skips a TCP or UDP rule that has a port condition (xnu's `pf_test_fragment`). Without one the rule would let out
+/// every fragment, a virtual machine's among them. Hole's own are not affected: pf sees a socket's packet before the
+/// kernel fragments it.
 fn own_programs_permit(own_group: u32) -> String {
     permit(&format!(
-        "pass out quick proto {{ tcp udp }} from any to any user root group {own_group} {}",
+        "pass out quick proto {{ tcp udp }} from any to any {ANY_PORT} user root group {own_group} {}",
         own_programs_label(own_group)
     ))
 }
+
+/// The port condition of [`own_programs_permit`], as `pfctl -sr` prints it too.
+const ANY_PORT: &str = "port 1:65535";
 
 /// The `label` clause of [`own_programs_permit`], as `pfctl -sr` prints it too. It carries the gid, so that a permit for
 /// another group is not taken for this one.
@@ -269,7 +275,10 @@ pub(crate) fn ruleset_carries_our_label(rules: &str) -> bool {
 
 /// Whether a `pfctl -sr` listing has the permit for Hole's own programs under `own_group`.
 fn ruleset_permits_own_programs(rules: &str, own_group: u32) -> bool {
-    rules.contains(&own_programs_label(own_group))
+    let label = own_programs_label(own_group);
+    rules
+        .lines()
+        .any(|rule| rule.contains(&label) && rule.contains(ANY_PORT))
 }
 
 /// Fold a `pfctl -s labels` invocation into pf's answer about our label.

@@ -674,7 +674,7 @@ fn the_tunnels_ruleset_lets_out_the_server_the_tunnel_and_holes_own_programs() {
          pass out quick on lo0 all no state\n\
          pass in quick on lo0 all no state\n\
          pass out quick from any to 203.0.113.7 no state\n\
-         pass out quick proto { tcp udp } from any to any user root group 501 label \"hole-programs-501\" no state\n\
+         pass out quick proto { tcp udp } from any to any port 1:65535 user root group 501 label \"hole-programs-501\" no state\n\
          pass out quick on hole-tun all no state\n\
          block drop out quick inet6 all\n\
          block drop out quick all label \"hole-lockdown\"\n"
@@ -733,7 +733,7 @@ fn an_admission_adds_holes_own_programs_and_keeps_every_rule_in_force() {
           set block-policy drop\n\
           set skip on lo0\n\
           nat on en0 from any to any -> (en0)\n\
-          pass out quick proto { tcp udp } from any to any user root group 501 label \"hole-programs-501\" no state\n\
+          pass out quick proto { tcp udp } from any to any port 1:65535 user root group 501 label \"hole-programs-501\" no state\n\
           pass out quick on lo0 all no state\n\
           pass in quick on lo0 all no state\n\
           pass out quick inet from any to 203.0.113.7 no state\n\
@@ -746,7 +746,10 @@ fn an_admission_adds_holes_own_programs_and_keeps_every_rule_in_force() {
 /// [`OLDER_COVER`] after an admission under gid 501, as pf lists it.
 fn admitted_cover() -> String {
     let permit = |protocol| {
-        format!("pass out quick proto {protocol} all user = 0 group = 501 no state label \"hole-programs-501\"\n")
+        format!(
+            "pass out quick proto {protocol} from any to any port 1:65535 user = 0 group = 501 no state \
+             label \"hole-programs-501\"\n"
+        )
     };
     format!("{}{}{OLDER_COVER}", permit("tcp"), permit("udp"))
 }
@@ -756,6 +759,19 @@ fn a_second_admission_loads_nothing() {
     assert_eq!(
         loaded_by_an_admission(Some(501), CoverPresence::Live, &admitted_cover()),
         Vec::<String>::new()
+    );
+}
+
+/// A permit without the port condition lets out everybody's fragments, so it does not stand in for this one.
+#[skuld::test]
+fn an_admission_over_a_permit_without_ports_adds_the_one_with_them() {
+    let without_ports = admitted_cover().replace("from any to any port 1:65535", "all");
+    let loaded = loaded_by_an_admission(Some(501), CoverPresence::Live, &without_ports);
+    assert_eq!(loaded.len(), 1);
+    assert!(
+        loaded[0].contains(" port 1:65535 user root group 501 "),
+        "{}",
+        loaded[0]
     );
 }
 

@@ -15,8 +15,12 @@ use super::cover_oracle::held_covers;
 use super::permit_scenario::permit_scenario;
 use super::platform::macos_tests::rules_besides_the_permit;
 use super::*;
+use crate::engine::emit::build_udp_packet;
+use crate::test_utils::Capture;
 use crate::{GLOBAL_NET_STATE, TUN};
 use hole_test_observability::egress::{self, Failure};
+use socket2::{Domain, Protocol, Socket, Type};
+use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 
@@ -287,5 +291,83 @@ fn macos_lockdown_lets_out_everyone_where_a_start_found_no_cover() {
     let dir = tempfile::tempdir().unwrap();
     wait_for_baseline(dir.path());
     admit_own_traffic(&CoverLock::acquire(dir.path()), Some(HOLE_GID)).unwrap();
+    assert_restored(dir.path());
+}
+
+/// The MF flag of an IPv4 header.
+const MORE_FRAGMENTS: u16 = 0x2000;
+
+/// Sends the first fragment of a UDP datagram from this process to [`OTHER`], with `payload` in it. The rest never comes.
+fn send_fragment(payload: &[u8; 16]) {
+    let to = std::net::SocketAddrV4::new(OTHER.parse().unwrap(), 9);
+    // The kernel fills in an unspecified source.
+    let mut packet = build_udp_packet("0.0.0.0:4286".parse().unwrap(), to.into(), payload);
+    // `ip(4)`: these two are in host byte order.
+    let len = packet.len() as u16;
+    packet[2..4].copy_from_slice(&len.to_ne_bytes());
+    packet[6..8].copy_from_slice(&MORE_FRAGMENTS.to_ne_bytes());
+
+    let socket = Socket::new(Domain::IPV4, Type::RAW, Some(Protocol::from(libc::IPPROTO_RAW)))
+        .expect("HARNESS: a raw socket (this test needs root)");
+    let on: libc::c_int = 1;
+    // SAFETY: the option value is a live `c_int` of the size given.
+    let set = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::IPPROTO_IP,
+            libc::IP_HDRINCL,
+            (&raw const on).cast(),
+            size_of_val(&on) as libc::socklen_t,
+        )
+    };
+    assert_eq!(set, 0, "HARNESS: IP_HDRINCL: {}", std::io::Error::last_os_error());
+    // The answer does not say whether pf dropped it.
+    let _ = socket.send_to(&packet, &to.into());
+}
+
+/// pf does not ask whose socket sent a fragment. The one that leaves after the release is of the same flow as the one sent
+/// under the cover, so once it is captured the earlier one would have been.
+#[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
+fn macos_lockdown_lets_out_no_fragment_of_a_stranger() {
+    let dir = tempfile::tempdir().unwrap();
+    wait_for_baseline(dir.path());
+    // SAFETY: takes no pointer and cannot fail.
+    let own_gid = unsafe { libc::getegid() };
+    assert_ne!(own_gid, HOLE_GID, "HARNESS: this process is no stranger");
+    let interface = crate::gateway::get_default_gateway_info()
+        .expect("HARNESS: the default gateway")
+        .interface_name;
+    permit_scenario("fragments", dir.path(), SERVER_TLS, &[OTHER_TLS], || {
+        for admitted in [false, true] {
+            let mut capture = Capture::start(&interface, "udp");
+            let [before, under_the_cover, after] = rand::random::<[[u8; 16]; 3]>();
+            send_fragment(&before);
+            capture
+                .wait_for(&before)
+                .expect("HARNESS: with no cover, the fragment must leave");
+
+            let cover = engage(dir.path(), (!admitted).then_some(HOLE_GID));
+            if admitted {
+                admit_own_traffic(&CoverLock::acquire(dir.path()), Some(HOLE_GID)).expect("admit Hole's own programs");
+            }
+            assert!(
+                rules_listed().iter().any(|rule| rule.contains("hole-programs-4286")),
+                "guard: the cover permits Hole's own programs"
+            );
+            send_fragment(&under_the_cover);
+            drop(cover);
+
+            send_fragment(&after);
+            capture
+                .wait_for(&after)
+                .expect("HARNESS: after the release, the fragment must leave");
+            if capture.has(&under_the_cover) {
+                return Err(Failure::Defect(format!(
+                    "a UDP fragment that is not Hole's got out to {OTHER} (permit added to a live cover: {admitted})"
+                )));
+            }
+        }
+        Ok(())
+    });
     assert_restored(dir.path());
 }
