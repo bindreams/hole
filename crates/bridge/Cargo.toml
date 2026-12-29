@@ -41,6 +41,7 @@ doctest = false
 [dependencies]
 cosca = { workspace = true }
 hole-common = { path = "../common" }
+semver = { workspace = true }
 tombstone = { path = "../tombstone" }
 util = { path = "../util" }
 tun-engine = { path = "../tun-engine" }

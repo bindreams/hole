@@ -1388,7 +1388,7 @@ mod child_and_lock {
         let outcome = run_while_holding(
             || lock.try_acquire(),
             marker_dir.path(),
-            || run_in(install_dir.path(), payload.path(), "9.9.9"),
+            || run_in(install_dir.path(), payload.path(), &semver::Version::new(9, 9, 9)),
         );
         let error = outcome.expect_err("the payload lacks a bundled file");
         assert!(error.to_string().contains(missing.as_str()), "{error}");

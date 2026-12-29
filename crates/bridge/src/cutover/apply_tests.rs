@@ -207,12 +207,57 @@ fn macos_cutover_that_cannot_start_removes_the_helper_the_update_staged() {
     let dir = tempfile::tempdir().unwrap();
     let staged = staged_images(dir.path());
     let helper = staged.helper.path().to_path_buf();
-    let err = spawn_actor(staged, "9.9.9", None, dir.path(), &DetachedWork::default()).unwrap_err();
+    let err = spawn_actor(
+        staged,
+        &accepted_update("9.9.9", "hole-9.9.9-darwin-arm64.tar.gz"),
+        None,
+        dir.path(),
+        &DetachedWork::default(),
+    )
+    .unwrap_err();
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     assert!(
         std::fs::symlink_metadata(&helper).is_err(),
         "the staged helper outlived the cutover that never started"
     );
+}
+
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn the_cutover_child_is_given_the_version_in_the_archives_name() {
+    for target_version in ["0.8.0", "0.0.1", "9.9.9", "", "test", r"x\..\y", "x/../y"] {
+        let update = accepted_update(target_version, "hole-0.8.0-windows-amd64.zip");
+
+        let command = windows::cutover_command(Path::new(r"C:\hole\hole.exe"), Path::new(r"C:\hole\staged"), &update);
+
+        assert_eq!(command.get_program(), r"C:\hole\hole.exe");
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            [
+                "bridge",
+                "cutover",
+                "--payload",
+                r"C:\hole\staged",
+                "--target-version",
+                "0.8.0"
+            ],
+            "{target_version:?}"
+        );
+    }
+}
+
+/// What the bridge takes from a request that names `target_version`, for the archive `name`.
+fn accepted_update(target_version: &str, name: &str) -> AcceptedUpdate {
+    let request = UpdateApplyRequest {
+        payload_path: "payload".into(),
+        target_version: target_version.into(),
+        consent: true,
+        sha256sums: String::new(),
+        sha256sums_minisig: String::new(),
+        asset_name: name.into(),
+        app_dest: None,
+    };
+    AcceptedUpdate::new(request, name.parse().unwrap())
 }
 
 #[cfg(target_os = "windows")]

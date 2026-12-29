@@ -5,6 +5,8 @@
 
 use std::path::{Path, PathBuf};
 
+use semver::Version;
+
 use crate::cutover::os::{CutoverOs, ServiceHold};
 use crate::platform::os::{RetireSession, StopSession, SERVICE_NAME};
 use crate::service_scm::retire::{self, Hardened, Opening};
@@ -29,7 +31,7 @@ pub struct WindowsCutoverOs {
     /// wintun.dll, debug symbols, NOTICES.md), in order.
     pub images: Vec<ImageMove>,
     /// Target version, used for the `.old-<ver>` rename-away name.
-    pub target_version: String,
+    pub target_version: Version,
 }
 
 /// What follows the file name in a rename-away name ([`old_name`]), before the version.
@@ -38,7 +40,7 @@ pub const LEFTOVER_INFIX: &str = ".old-";
 /// Rename-away name for the live binary: `<file>.old-<ver>`. The live image keeps
 /// this inode (held `FILE_SHARE_DELETE`), so the canonical path is freed for the
 /// new bytes; the next bridge start sweeps `*.old-*` once no process maps it.
-pub fn old_name(installed: &Path, target_version: &str) -> PathBuf {
+pub fn old_name(installed: &Path, target_version: &Version) -> PathBuf {
     // A BINDIR entry always has a filename; a missing one is a caller bug, not a
     // runtime condition to paper over with an empty rename target.
     debug_assert!(
@@ -121,7 +123,11 @@ impl WindowsSwapStep for FsSwapStep {
 /// set commits, so any failure rolls back to the prior consistent set. The
 /// drivers differ in primitive (rename-away/move-in retaining `.old-<ver>` here
 /// vs `renamex_np` exchange there).
-fn execute_image_swaps<O: WindowsSwapStep>(images: &[ImageMove], target_version: &str, ops: &O) -> std::io::Result<()> {
+fn execute_image_swaps<O: WindowsSwapStep>(
+    images: &[ImageMove],
+    target_version: &Version,
+    ops: &O,
+) -> std::io::Result<()> {
     let mut completed: Vec<Completed> = Vec::with_capacity(images.len());
     for (index, img) in images.iter().enumerate() {
         let old = old_name(&img.installed, target_version);

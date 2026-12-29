@@ -129,6 +129,7 @@ pub enum BridgeRequest {
     /// lockdown-on).
     ApplyUpdate {
         payload_path: PathBuf,
+        /// See [`UpdateApplyRequest::target_version`].
         target_version: String,
         consent: bool,
         /// The release `SHA256SUMS` manifest text the GUI already fetched, so the
@@ -136,7 +137,7 @@ pub enum BridgeRequest {
         sha256sums: String,
         /// The minisign signature over `sha256sums`.
         sha256sums_minisig: String,
-        /// The payload's filename, used to find its hash in `sha256sums`.
+        /// See [`UpdateApplyRequest::asset_name`].
         asset_name: String,
         /// macOS only: the GUI's `current_exe`-derived `.app` swap target. A
         /// HINT the bridge re-validates (the bundle there must be a genuine
@@ -616,13 +617,18 @@ pub struct LockdownRequest {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UpdateApplyRequest {
     pub payload_path: String,
+    /// Ignored: the bridge takes the version from `asset_name`. An app sends it because the bridge of 0.7.2 and earlier
+    /// refuses a request without it.
+    #[serde(default)]
     pub target_version: String,
     pub consent: bool,
     /// The release `SHA256SUMS` manifest text (for offline re-verification).
     pub sha256sums: String,
     /// The minisign signature over `sha256sums`.
     pub sha256sums_minisig: String,
-    /// The payload's filename, used to find its hash in `sha256sums`.
+    /// The payload's filename in `sha256sums`. The bridge takes the update's version and platform from it, and refuses
+    /// what is not newer than itself or not for its platform
+    /// ([`UpdateAsset::installable`](crate::update_asset::UpdateAsset::installable)).
     pub asset_name: String,
     /// macOS only: the GUI's `current_exe`-derived `.app` swap target. A HINT the
     /// bridge re-validates against `CFBundleIdentifier == com.hole.app` — never a

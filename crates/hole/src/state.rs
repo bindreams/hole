@@ -556,6 +556,7 @@ pub(crate) fn reload_gate(status: &Result<BridgeResponse, ClientError>) -> Reloa
         Err(e @ E::ConsentRequired { .. }) => failed(e),
         Err(e @ E::CutoverInProgress { .. }) => failed(e),
         Err(e @ E::PayloadVerificationFailed { .. }) => failed(e),
+        Err(e @ E::UpdateRefused(_)) => failed(e),
         Err(e @ E::InvalidUpdateDestination { .. }) => failed(e),
         Err(e @ E::ConcurrentStart) => failed(e),
         Err(e @ E::ChangeRejected { .. }) => failed(e),
@@ -1047,6 +1048,7 @@ pub(crate) fn observe(
         (Status | Start | Stop, Err(E::ConsentRequired { .. })) => contract_breach(kind, result),
         (Status | Start | Stop, Err(E::CutoverInProgress { .. })) => contract_breach(kind, result),
         (Status | Start | Stop, Err(E::PayloadVerificationFailed { .. })) => contract_breach(kind, result),
+        (Status | Start | Stop, Err(E::UpdateRefused(_))) => contract_breach(kind, result),
         (Status | Start | Stop, Err(E::InvalidUpdateDestination { .. })) => contract_breach(kind, result),
         // Only a settings change is answered with this.
         (Status | Start | Stop, Err(E::ChangeRejected { .. })) => contract_breach(kind, result),

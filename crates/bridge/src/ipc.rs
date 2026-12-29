@@ -4,6 +4,7 @@ use tun_engine::routing::failclosed::{lockdown_state, ReleaseError};
 use tun_engine::routing::{CoverPresence, Routing};
 
 use crate::coverage::Coverage;
+use crate::cutover::apply::AcceptedUpdate;
 use crate::cutover::claimed::ClaimedUpdate;
 use crate::cutover::extract::{ServiceFolder, StageError, StagingFolders, StagingFoldersError};
 use crate::detached::DetachedWork;
@@ -33,6 +34,8 @@ use hole_common::protocol::{
     ROUTE_STOP, ROUTE_TEST_SERVER, ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY, ROUTE_VERSION,
 };
 use hole_common::settings::{SettingsChange, SettingsView};
+use hole_common::update_asset::{PlatformKind, UpdateAsset, UpdateRefusal};
+use hole_common::version::BuildVersion;
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;
 use std::convert::Infallible;
@@ -168,6 +171,8 @@ pub(crate) struct IpcState<P: Proxy, R: Routing> {
     /// (`X-Hole-Bridge-Version`) and served at `/v1/version` so a
     /// freshly-updated GUI can detect a still-old bridge.
     pub(crate) version: String,
+    /// `version` as the version an update is compared with; `None` if it does not parse, and then no update is taken.
+    installed: Option<BuildVersion>,
     /// Service log dir — where the cutover marker is written (GUI-readable).
     pub(crate) log_dir: PathBuf,
     /// The socket this server listens on: the file whose access list a refresh request rebuilds.
@@ -226,6 +231,15 @@ impl<P: Proxy + 'static, R: Routing + 'static> IpcState<P, R> {
             unreleased_covers,
             start_cancel: Arc::new(std::sync::Mutex::new(StartCancelState::default())),
             version: version.to_owned(),
+            installed: BuildVersion::parse(version)
+                .inspect_err(|e| {
+                    error!(
+                        version,
+                        error = e as &dyn std::error::Error,
+                        "the bridge cannot read its own version, so it takes no update"
+                    );
+                })
+                .ok(),
             log_dir,
             socket_path,
             access_refresh: Arc::new(Mutex::new(())),
@@ -1325,18 +1339,16 @@ async fn handle_refresh_access<P: Proxy + 'static, R: Routing + 'static>(
 async fn handle_update_apply<P: Proxy + 'static, R: Routing + 'static>(
     State(state): State<Arc<IpcState<P, R>>>,
     Json(req): Json<UpdateApplyRequest>,
-) -> Result<Json<EmptyResponse>, (StatusCode, Json<ErrorResponse>)> {
+) -> Result<Json<EmptyResponse>, UpdateApplyError> {
     let log_dir = &state.log_dir;
 
     // Single-occupancy: refuse a second cutover.
     if crate::cutover::apply::cutover_in_progress(log_dir) {
-        return Err((
-            StatusCode::CONFLICT,
-            Json(ErrorResponse {
-                message: "a cutover is already in progress".into(),
-            }),
-        ));
+        return Err(update_failure(StatusCode::CONFLICT, "a cutover is already in progress".into()).into());
     }
+
+    // Refused early; `reverify` checks the signed list under this same name before anything is installed.
+    let asset = installable_asset(state.installed.as_ref(), &req.asset_name)?;
 
     // `standing_cover_expected`, NOT the tray's `lockdown_enabled`: the gate
     // asks whether a standing cover holds the update gap. An unreadable intent
@@ -1354,12 +1366,11 @@ async fn handle_update_apply<P: Proxy + 'static, R: Routing + 'static>(
     match crate::cutover::apply::consent_gate(lockdown_on, req.consent) {
         Ok(()) => {}
         Err(crate::cutover::apply::ConsentError::Required) => {
-            return Err((
+            return Err(update_failure(
                 StatusCode::FORBIDDEN,
-                Json(ErrorResponse {
-                    message: "a lockdown-off update requires explicit consent".into(),
-                }),
-            ));
+                "a lockdown-off update requires explicit consent".into(),
+            )
+            .into());
         }
     }
 
@@ -1412,12 +1423,11 @@ async fn handle_update_apply<P: Proxy + 'static, R: Routing + 'static>(
     let driver = match cosca::identity::ProcessId::current().to_record() {
         Ok(record) => record,
         Err(e) => {
-            return Err((
+            return Err(update_failure(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    message: format!("cutover marker write failed: {e}"),
-                }),
-            ));
+                format!("cutover marker write failed: {e}"),
+            )
+            .into());
         }
     };
     let marker = build_cutover_marker(driver);
@@ -1430,20 +1440,14 @@ async fn handle_update_apply<P: Proxy + 'static, R: Routing + 'static>(
     match claimed {
         Ok(CreateOutcome::Created) => {}
         Ok(CreateOutcome::Taken) => {
-            return Err((
-                StatusCode::CONFLICT,
-                Json(ErrorResponse {
-                    message: "a cutover is already in progress".to_string(),
-                }),
-            ));
+            return Err(update_failure(StatusCode::CONFLICT, "a cutover is already in progress".to_string()).into());
         }
         Err(e) => {
-            return Err((
+            return Err(update_failure(
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(ErrorResponse {
-                    message: format!("cutover marker write failed: {e}"),
-                }),
-            ));
+                format!("cutover marker write failed: {e}"),
+            )
+            .into());
         }
     }
 
@@ -1451,10 +1455,49 @@ async fn handle_update_apply<P: Proxy + 'static, R: Routing + 'static>(
     // In a task of its own: a client that goes away drops this handler, which ends the waiting, not the update. The
     // marker names this living process, so an update dropped half-way would refuse every later update and Exit.
     let detached = state.detached.clone();
-    let update = detached.spawn_update(finish_claimed_update(state, claimed, req, app_dest));
+    let accepted = AcceptedUpdate::new(req, asset);
+    let update = detached.spawn_update(finish_claimed_update(state, claimed, accepted, app_dest));
     answer_or(update, UPDATE_PANICKED)
         .await
         .unwrap_or_else(|message| Err(update_failure(StatusCode::INTERNAL_SERVER_ERROR, message)))
+        .map_err(UpdateApplyError::from)
+}
+
+/// The archive called `name`, if this bridge, whose own version is `installed`, takes it.
+fn installable_asset(installed: Option<&BuildVersion>, name: &str) -> Result<UpdateAsset, UpdateApplyError> {
+    let installed = installed.ok_or_else(|| {
+        update_failure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the bridge cannot read its own version".into(),
+        )
+    })?;
+    UpdateAsset::installable(name, installed, PlatformKind::HOST).map_err(|refusal| {
+        info!(reason = %refusal, "an update was refused");
+        UpdateApplyError::Refused(refusal)
+    })
+}
+
+/// An [`UpdateFailure`], or a refusal of the archive.
+#[derive(Debug)]
+enum UpdateApplyError {
+    /// This bridge does not take the archive.
+    Refused(UpdateRefusal),
+    Failed(UpdateFailure),
+}
+
+impl From<UpdateFailure> for UpdateApplyError {
+    fn from(failure: UpdateFailure) -> Self {
+        Self::Failed(failure)
+    }
+}
+
+impl IntoResponse for UpdateApplyError {
+    fn into_response(self) -> axum::response::Response {
+        match self {
+            Self::Refused(refusal) => (StatusCode::PRECONDITION_FAILED, Json(refusal)).into_response(),
+            Self::Failed(failure) => failure.into_response(),
+        }
+    }
 }
 
 /// The answer to an update that launched no cutover.
@@ -1464,10 +1507,10 @@ type UpdateFailure = (StatusCode, Json<ErrorResponse>);
 async fn finish_claimed_update<P: Proxy + 'static, R: Routing + 'static>(
     state: Arc<IpcState<P, R>>,
     claimed: ClaimedUpdate,
-    req: UpdateApplyRequest,
+    update: AcceptedUpdate,
     app_dest: Option<PathBuf>,
 ) -> Result<Json<EmptyResponse>, UpdateFailure> {
-    match launch_update(&state, claimed.folders(), req, app_dest).await {
+    match launch_update(&state, claimed.folders(), update, app_dest).await {
         Ok(()) => {
             claimed.launched();
             Ok(Json(EmptyResponse {}))
@@ -1485,10 +1528,10 @@ async fn finish_claimed_update<P: Proxy + 'static, R: Routing + 'static>(
 async fn launch_update<P: Proxy + 'static, R: Routing + 'static>(
     state: &IpcState<P, R>,
     folders: &StagingFolders,
-    req: UpdateApplyRequest,
+    update: AcceptedUpdate,
     app_dest: Option<PathBuf>,
 ) -> Result<(), UpdateFailure> {
-    let staged = stage_update(state, &req, folders).await?;
+    let staged = stage_update(state, &update, folders).await?;
     // The images are extracted. Not after the launch: a cutover that fails clears the marker, and another update may
     // then use this folder.
     folders.remove_payload();
@@ -1499,13 +1542,7 @@ async fn launch_update<P: Proxy + 'static, R: Routing + 'static>(
     state
         .lifecycle
         .launch_cutover(|| {
-            crate::cutover::apply::spawn_actor(
-                staged,
-                &req.target_version,
-                app_dest.as_deref(),
-                &state.log_dir,
-                &state.detached,
-            )
+            crate::cutover::apply::spawn_actor(staged, &update, app_dest.as_deref(), &state.log_dir, &state.detached)
         })
         .map_err(update_refused)?
         .map_err(|e| {
@@ -1514,7 +1551,7 @@ async fn launch_update<P: Proxy + 'static, R: Routing + 'static>(
                 format!("cutover failed to start: {e}"),
             )
         })?;
-    info!(target_version = %req.target_version, "update cutover kicked off");
+    info!(target_version = %update.asset.version(), "update cutover kicked off");
     Ok(())
 }
 
@@ -1537,12 +1574,12 @@ fn staging_failure(failure: StageError) -> UpdateFailure {
 /// Copies the payload into `folders`, verifies the copy and extracts it.
 ///
 /// The copy is in a bridge-private, non-attacker-writable directory, and ONLY it is verified and extracted — never
-/// `req.payload_path` again. This closes the verify/extract TOCTOU: a hole-group member can pass a genuinely-signed
+/// `update.payload_path` again. This closes the verify/extract TOCTOU: a hole-group member can pass a genuinely-signed
 /// payload (verify passes) and overwrite the file before extract opens it.
 /// The claimed marker guarantees a single occupant, so the fixed staging path is never raced.
 async fn stage_update<P: Proxy + 'static, R: Routing + 'static>(
     state: &IpcState<P, R>,
-    req: &UpdateApplyRequest,
+    update: &AcceptedUpdate,
     folders: &StagingFolders,
 ) -> Result<crate::cutover::extract::ExtractedImages, UpdateFailure> {
     let staging_panicked = |e: tokio::task::JoinError| {
@@ -1552,7 +1589,7 @@ async fn stage_update<P: Proxy + 'static, R: Routing + 'static>(
         )
     };
 
-    let source = PathBuf::from(&req.payload_path);
+    let source = update.payload_path.clone();
     let private_dir = folders.payload().to_owned();
     let lifecycle = state.lifecycle.clone();
     let copy = move || {
@@ -1563,11 +1600,11 @@ async fn stage_update<P: Proxy + 'static, R: Routing + 'static>(
 
     // The GUI is untrusted in the bridge's model, so a verify failure is a corruption/tamper event the user must see
     // distinctly (422), while a staging I/O failure is a server fault (500).
-    let asset_name = req.asset_name.clone();
-    let sha256sums = req.sha256sums.clone();
-    let sha256sums_minisig = req.sha256sums_minisig.clone();
+    let named = update.asset.clone();
+    let sha256sums = update.sha256sums.clone();
+    let sha256sums_minisig = update.sha256sums_minisig.clone();
     let verify = move || {
-        crate::cutover::extract::reverify(&payload, &asset_name, &sha256sums, &sha256sums_minisig)
+        crate::cutover::extract::reverify(&payload, &named, &sha256sums, &sha256sums_minisig)
             .map(|()| payload)
             .map_err(|e| {
                 update_failure(
@@ -1580,9 +1617,9 @@ async fn stage_update<P: Proxy + 'static, R: Routing + 'static>(
 
     let images = folders.images().to_owned();
     let extract = move || crate::cutover::extract::extract(&payload, &images).map_err(|e| extraction_failure(&e));
-    info!(target_version = %req.target_version, "extracting update payload...");
+    info!(target_version = %update.asset.version(), "extracting update payload...");
     let staged = update_step(&state.lifecycle, extract, |e| extraction_failure(&e)).await?;
-    info!(target_version = %req.target_version, "update payload extracted");
+    info!(target_version = %update.asset.version(), "update payload extracted");
     Ok(staged)
 }
 

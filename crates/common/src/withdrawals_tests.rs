@@ -79,12 +79,14 @@ fn parsed(payload: &str) -> Withdrawals {
 fn a_signed_list_parses() {
     let list = parsed(PAYLOAD);
 
-    let entry = list.for_version(&version("0.7.0"), "windows-amd64").unwrap();
+    let entry = list.for_version(&version("0.7.0"), PlatformKind::WindowsAmd64).unwrap();
     assert_eq!(entry.reason, "Uninstalling from Settings fails and rolls back.");
     assert_eq!(entry.url, "https://github.com/bindreams/hole/issues/1342");
     assert_eq!(entry.platforms.as_deref(), Some(&["windows-amd64".to_string()][..]));
     assert_eq!(
-        list.for_version(&version("0.6.0"), "darwin-arm64").unwrap().platforms,
+        list.for_version(&version("0.6.0"), PlatformKind::DarwinArm64)
+            .unwrap()
+            .platforms,
         None
     );
 }
@@ -117,7 +119,9 @@ fn any_one_valid_signature_is_enough() {
 
     for key in [&first, &second] {
         let list = parse_signed_with_key(&text, &key.public()).unwrap();
-        assert!(list.for_version(&version("0.7.0"), "windows-amd64").is_some());
+        assert!(list
+            .for_version(&version("0.7.0"), PlatformKind::WindowsAmd64)
+            .is_some());
     }
 }
 
@@ -218,14 +222,18 @@ withdrawn:
 ";
     let list = parsed(payload);
 
-    assert!(list.for_version(&version("0.7.0"), "windows-amd64").is_some());
+    assert!(list
+        .for_version(&version("0.7.0"), PlatformKind::WindowsAmd64)
+        .is_some());
 }
 
 #[skuld::test]
 fn an_empty_list_matches_nothing() {
     let list = parsed("withdrawn: []\n");
 
-    assert!(list.for_version(&version("0.7.0"), "windows-amd64").is_none());
+    assert!(list
+        .for_version(&version("0.7.0"), PlatformKind::WindowsAmd64)
+        .is_none());
 }
 
 // matching ============================================================================================================
@@ -234,14 +242,14 @@ fn an_empty_list_matches_nothing() {
 fn an_entry_for_another_platform_does_not_match() {
     let list = parsed(PAYLOAD);
 
-    assert!(list.for_version(&version("0.7.0"), "darwin-arm64").is_none());
+    assert!(list.for_version(&version("0.7.0"), PlatformKind::DarwinArm64).is_none());
 }
 
 #[skuld::test]
 fn an_entry_without_platforms_matches_every_platform() {
     let list = parsed(PAYLOAD);
 
-    for platform in ["windows-amd64", "darwin-arm64", "darwin-amd64"] {
+    for platform in PlatformKind::ALL {
         assert!(list.for_version(&version("0.6.0"), platform).is_some(), "{platform}");
     }
 }
@@ -257,14 +265,18 @@ withdrawn:
 ";
     let list = parsed(payload);
 
-    assert!(list.for_version(&version("0.7.0"), "windows-amd64").is_none());
+    assert!(list
+        .for_version(&version("0.7.0"), PlatformKind::WindowsAmd64)
+        .is_none());
 }
 
 #[skuld::test]
 fn another_version_does_not_match() {
     let list = parsed(PAYLOAD);
 
-    assert!(list.for_version(&version("0.7.1"), "windows-amd64").is_none());
+    assert!(list
+        .for_version(&version("0.7.1"), PlatformKind::WindowsAmd64)
+        .is_none());
 }
 
 // the committed file ==================================================================================================
@@ -284,7 +296,9 @@ fn the_committed_list_verifies_with_the_shipped_key() {
 #[skuld::test]
 fn a_payload_is_read_by_the_same_rules_without_a_signature() {
     let list = parse_payload(PAYLOAD).unwrap();
-    assert!(list.for_version(&version("0.7.0"), "windows-amd64").is_some());
+    assert!(list
+        .for_version(&version("0.7.0"), PlatformKind::WindowsAmd64)
+        .is_some());
 
     let err = parse_payload("withdrawn:\n  - version: 0.7.0\n    url: https://example.com\n").unwrap_err();
     assert!(matches!(err, WithdrawalListError::Payload(_)), "{err:?}");

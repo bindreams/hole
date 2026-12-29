@@ -4,9 +4,11 @@ use hole_common::version::ReleaseVersion;
 
 fn offer(version: &str) -> UpdateInfo {
     UpdateInfo {
-        version: ReleaseVersion::parse(version).unwrap(),
+        asset: hole_common::update_asset::UpdateAsset::new(
+            (*ReleaseVersion::parse(version).unwrap()).clone(),
+            hole_common::update_asset::PlatformKind::WindowsAmd64,
+        ),
         asset_url: "https://example.com/asset".to_string(),
-        asset_name: "asset".to_string(),
         sha256sums_url: "https://example.com/SHA256SUMS".to_string(),
         sha256sums_minisig_url: "https://example.com/SHA256SUMS.minisig".to_string(),
         html_url: Some(format!("https://example.com/releases/{version}")),
