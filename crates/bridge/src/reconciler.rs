@@ -261,10 +261,10 @@ pub fn step_order(cover: CoverStep, tunnel: TunnelStep) -> [Phase; 2] {
 ///
 /// At the moment this runs, no session has ever started on this
 /// `ProxyManager`, so `tunnel_step` can only decide `Start` or `Hold`, never
-/// `Stop`. A bare `CoverStep::Engage` with no accompanying
-/// `TunnelStep::Start` cannot arise either: `Engage` only arises for
-/// `Target::Connected`, whose `tunnel_step` is unconditionally `Start` here.
-/// So `Phase::Cover(Engage)` is a no-op in this driver — the standing cover's
+/// `Stop`. While an update is unfinished it is always `Hold`: this start
+/// connects to nothing, whatever the target asks for, and a standing cover
+/// stays for as long as the target and the lockdown intent say.
+/// `Phase::Cover(Engage)` is a no-op in this driver — the standing cover's
 /// actual engage happens inside `start_cancellable`'s own
 /// `standing_cover_expected()` gate, once the TUN device and routes it needs
 /// exist. `start_cancellable` is called with `Coverage::Uncovered`, so no
@@ -334,7 +334,11 @@ where
     // Unreadable settings may have said to connect.
     let may_be_wanted =
         on_startup == Some(StartupBehavior::AlwaysConnect) || config == Err(NoConfig::SettingsUnreadable);
-    if let (Err(reason), Target::Off | Target::Unreadable, true) = (&config, &target, may_be_wanted) {
+    let nothing_starts = match on_startup {
+        Some(_) => matches!(target, Target::Off | Target::Unreadable) && may_be_wanted,
+        None => true,
+    };
+    if let (Err(reason), true) = (&config, nothing_starts) {
         tracing::warn!(
             error = reason as &dyn std::error::Error,
             "this start connects to nothing"
@@ -346,7 +350,11 @@ where
     let session_live = pm.state() == ProxyState::Running;
 
     let cover = cover_step(intent, presence, &target);
-    let tunnel = tunnel_step(session_live, &target);
+    let tunnel = match on_startup {
+        Some(_) => tunnel_step(session_live, &target),
+        // The choice that cannot be read may be "Do not connect".
+        None => TunnelStep::Hold,
+    };
 
     for phase in step_order(cover, tunnel) {
         match phase {

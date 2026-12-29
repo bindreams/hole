@@ -172,7 +172,7 @@ fn an_unfinished_update_names_the_file_and_what_to_do() {
         assert_eq!(
             UnfinishedUpdate { file, problem }.message(),
             format!(
-                "Hole could not finish updating its settings: {cause}. Quit Hole and open it again. If this stays, see \
+                "Hole could not finish updating its settings: {cause}. Restart the computer. If this stays, see \
                  Troubleshooting."
             )
         );

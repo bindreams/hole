@@ -231,7 +231,7 @@ impl UnfinishedUpdate {
             FileProblem::NotAFile => format!("{file} is not a file"),
         };
         format!(
-            "Hole could not finish updating its settings: {cause}. Quit Hole and open it again. If this stays, see \
+            "Hole could not finish updating its settings: {cause}. Restart the computer. If this stays, see \
              Troubleshooting."
         )
     }

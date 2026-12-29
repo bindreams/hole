@@ -575,19 +575,54 @@ fn a_start_with_an_unfinished_update_connects_to_nothing_and_stores_nothing() {
         let host = routing.state();
         *host.cover_presence.lock().unwrap() = CoverPresence::Live;
         let proxy = Arc::new(Mutex::new(ProxyManager::new(MockProxy::new(), routing)));
-        let folder = crate::boot::open_state_folder(&proxy).await.unwrap();
+        let _folder = crate::boot::open_state_folder(&proxy).await.unwrap();
 
         reconcile_once(&proxy, &never_cancelled()).await;
 
         let pm = proxy.lock().await;
         assert_eq!(pm.state(), ProxyState::Stopped);
-        assert_eq!(
-            pm.last_error().map(ToOwned::to_owned),
-            folder.unfinished_update().map(|unfinished| unfinished.message())
-        );
+        assert_eq!(pm.last_error(), None, "no connect was tried");
         assert_eq!(host.release_all_calls.load(Ordering::SeqCst), 0);
         assert_eq!(
             std::fs::read(dir.path().join(old_records::TARGET_FILE)).unwrap(),
+            record
+        );
+    });
+}
+
+/// The connection was made from the command line, whose record holds all it takes to connect again. The person had
+/// chosen "Do not connect", and the settings that say so cannot be used yet.
+#[skuld::test]
+fn a_start_with_an_unfinished_update_does_not_repeat_a_command_line_connection() {
+    use crate::test_support::old_records;
+    rt().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = old_records::config_with("cli", "tunnel_mode", "socks_only".into());
+        config["server"]["server"] = "127.0.0.1".into();
+        let record = old_records::target(Some(config.clone()));
+        std::fs::write(dir.path().join(old_records::TARGET_FILE), &record).unwrap();
+        std::fs::write(
+            dir.path().join(old_records::STARTUP_FILE),
+            old_records::startup("do_not_connect", Some(config)),
+        )
+        .unwrap();
+        lockdown_state::set_enabled(&CoverLock::acquire(dir.path()), true, None).unwrap();
+        std::fs::create_dir(dir.path().join(crate::settings::STATE_FILE_NAME)).unwrap();
+        let routing = MockRouting::new(dir.path().to_path_buf());
+        let host = routing.state();
+        *host.cover_presence.lock().unwrap() = CoverPresence::Live;
+        let proxy = Arc::new(Mutex::new(ProxyManager::new(MockProxy::new(), routing)));
+        let folder = crate::boot::open_state_folder(&proxy).await.unwrap();
+        assert!(folder.unfinished_update().is_some(), "setup");
+
+        reconcile_once(&proxy, &never_cancelled()).await;
+
+        let pm = proxy.lock().await;
+        assert_eq!(pm.state(), ProxyState::Stopped);
+        assert_eq!(pm.last_error(), None, "no connect was tried");
+        assert_eq!(host.release_all_calls.load(Ordering::SeqCst), 0, "the block stays");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(old_records::TARGET_FILE)).unwrap(),
             record
         );
     });

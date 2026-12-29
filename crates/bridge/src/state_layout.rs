@@ -84,16 +84,17 @@ fn seed(target: &Loaded<TargetFileV1>, startup: &Loaded<StartupPreferenceV1>) ->
         Loaded::Obsolete { .. } => None,
         Loaded::Newer { .. } => None,
     };
+    let connected = connected_config(target).and_then(from_the_app);
     let last = || startup.and_then(|startup| startup.candidate.as_deref());
-    let source = connected_from_the_app(target).or_else(last);
+    let source = connected.or_else(|| last().and_then(from_the_app));
     SystemSettings {
         on_startup: startup.map(|startup| startup.on_startup).unwrap_or_default(),
         ..source.map(settings_of).unwrap_or_default()
     }
 }
 
-/// The config the target asks for, unless it came from the command line: that one was never the user's settings.
-fn connected_from_the_app(target: &Loaded<TargetFileV1>) -> Option<&ProxyConfig> {
+/// The config the target asks for.
+fn connected_config(target: &Loaded<TargetFileV1>) -> Option<&ProxyConfig> {
     let target = match target {
         Loaded::Current { value, .. } => &value.target,
         Loaded::Absent => return None,
@@ -105,10 +106,16 @@ fn connected_from_the_app(target: &Loaded<TargetFileV1>) -> Option<&ProxyConfig>
     };
     match target {
         PersistedTargetV1::Off => None,
-        PersistedTargetV1::Connected { config } => match config.tunnel_mode {
-            TunnelMode::Full => Some(config),
-            TunnelMode::SocksOnly => None,
-        },
+        PersistedTargetV1::Connected { config } => Some(config),
+    }
+}
+
+/// `config`, unless it came from the command line: that one was never the user's settings. Only the command line asks
+/// for another tunnel mode, and 0.7.x wrote the config of every connection to both files.
+fn from_the_app(config: &ProxyConfig) -> Option<&ProxyConfig> {
+    match config.tunnel_mode {
+        TunnelMode::Full => Some(config),
+        TunnelMode::SocksOnly => None,
     }
 }
 

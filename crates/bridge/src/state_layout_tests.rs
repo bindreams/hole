@@ -32,7 +32,8 @@ fn seed_table() {
     let last = |on_startup, id| Some(startup(on_startup, Some(config(id))));
     let later_release = Some(json!({ "version": 2, "target": { "state": "off" } }).to_string());
 
-    let command_line = connected(config_with("cli", "tunnel_mode", json!("socks_only")));
+    let cli = || config_with("cli", "tunnel_mode", json!("socks_only"));
+    let command_line = connected(cli());
     let mut no_listeners = config("home");
     no_listeners["proxy_socks5"] = json!(false);
     no_listeners["proxy_http"] = json!(false);
@@ -111,9 +112,24 @@ fn seed_table() {
         ),
         (
             "connected in another tunnel mode, no last one kept",
-            command_line,
+            command_line.clone(),
             None,
             SystemSettings::default(),
+        ),
+        (
+            "connected from the command line: 0.7.x wrote its config to both files",
+            command_line.clone(),
+            Some(startup("restore_last_state", Some(cli()))),
+            SystemSettings::default(),
+        ),
+        (
+            "connected from the command line, always connect",
+            command_line,
+            Some(startup("always_connect", Some(cli()))),
+            SystemSettings {
+                on_startup: AlwaysConnect,
+                ..SystemSettings::default()
+            },
         ),
         (
             "after an Unblock",
