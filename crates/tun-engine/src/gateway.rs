@@ -1,9 +1,9 @@
 //! Default gateway detection.
 //!
-//! On Windows the upstream route comes from the OS routing table
-//! (`platform::best_route` -> `GetBestRoute2`), which names every adapter class.
-//! On macOS it comes from the `default-net` crate. `gateway/error.rs` holds the
-//! failure vocabulary both share.
+//! The routes come from the system's own routing table: on Windows by
+//! `GetBestRoute2` and `GetIpForwardTable2`, which name every adapter class, on
+//! macOS by the routing socket and `sysctl` (`gateway/upstream/macos.rs`).
+//! `gateway/error.rs` holds the failure vocabulary both share.
 
 pub mod error;
 
@@ -23,7 +23,7 @@ pub use upstream::{enters_tun, upstream, Upstream};
 
 /// The raw upstream-route lookup. Public so the privileged integration test can
 /// drive it against a real wintun adapter, which is the only proof that this
-/// path does not have `default-net`'s interface-type blind spot.
+/// path sees every interface type.
 #[cfg(target_os = "windows")]
 pub use platform::best_route;
 /// The source the kernel picks for a destination on one interface: the key of the path MTU it enforces.
@@ -145,19 +145,13 @@ pub struct DefaultInterfaces {
 }
 
 /// Detect the system's default gateway IP and original interface name.
-#[cfg(target_os = "windows")]
 pub fn get_default_gateway_info() -> Result<GatewayInfo, GatewayError> {
     classify_probed(platform::best_route(IPV4_DEFAULT)?)
 }
 
-/// The IPv4 unspecified address: a lookup for `::` returns ERROR_NOT_FOUND on a working IPv4-only host, which would
-/// render as "no default route".
-#[cfg(target_os = "windows")]
+/// The IPv4 unspecified address: a lookup for `::` finds nothing on a working IPv4-only host, which would render as
+/// "no default route".
 const IPV4_DEFAULT: IpAddr = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
-
-/// macOS's reader answers for a destination, so it is asked for one that every default route covers.
-#[cfg(target_os = "macos")]
-const IPV4_DEFAULT: IpAddr = IpAddr::V4(IPV4_REACH_TARGET);
 
 /// Each family's default interface: the interface of the route to [`IPV4_DEFAULT`] when [`probe_ipv4`] passes on it,
 /// and of the route to [`IPV6_REACH_TARGET`] when [`probe_ipv6`] passes on it.
@@ -182,61 +176,6 @@ fn reachable_defaults(
     }
 }
 
-/// `default-net` reports a failed query as text only, so that text becomes the
-/// error's `source()`. `code` is `0`: `default-net` exposes no OS status, so
-/// there is none to record.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn default_net_query_failed(default_net_error: String) -> GatewayError {
-    GatewayError::RouteQueryFailed {
-        code: 0,
-        source: std::io::Error::other(default_net_error),
-    }
-}
-
-/// The OS index of the default interface `name`, which `default-net` reported
-/// at `default_net_index`. A failed lookup is logged with that index, as the
-/// Windows path does: the error's `Display` omits it, and a logged error chain renders
-/// `Display` only.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn index_or_unavailable(
-    name: &str,
-    default_net_index: u32,
-    lookup: impl FnOnce(&str) -> std::io::Result<u32>,
-) -> Result<u32, GatewayError> {
-    lookup(name).map_err(|source| {
-        warn!(
-            interface_index = default_net_index,
-            error = &source as &dyn std::error::Error,
-            "the default interface's name does not resolve to an OS index"
-        );
-        GatewayError::InterfaceNameUnavailable {
-            interface_index: default_net_index,
-            source,
-        }
-    })
-}
-
-/// Detect the system's default gateway IP and original interface name.
-#[cfg(target_os = "macos")]
-pub fn get_default_gateway_info() -> Result<GatewayInfo, GatewayError> {
-    let iface = default_net::get_default_interface().map_err(default_net_query_failed)?;
-
-    let interface_alias = iface.name.clone();
-    let interface_index = index_or_unavailable(&iface.name, iface.index, interface_index_by_name)?;
-    let next_hop = iface
-        .gateway
-        .as_ref()
-        .map(|gw| gw.ip_addr)
-        .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
-
-    let info = classify_probed(Some(RouteHop {
-        next_hop,
-        interface_index,
-        interface_alias,
-    }))?;
-    reject_macos_on_link(info)
-}
-
 /// Detect the upstream route to `dest` — the destination-scoped counterpart
 /// of [`get_default_gateway_info`], used where the caller has a specific
 /// server address to route around (`SystemRouting::default_gateway`).
@@ -244,10 +183,9 @@ pub fn get_default_gateway_info() -> Result<GatewayInfo, GatewayError> {
 /// `dest` is never IPv4-mapped: that traffic takes the route of the IPv4 address.
 pub fn upstream_route(dest: IpAddr) -> Result<ServerRoute, GatewayError> {
     debug_assert_eq!(dest, dest.to_canonical());
-    let found = upstream::server_route(dest)?;
-    let stands = found.as_ref().is_some_and(|found| found.stands);
-    let route = classify_probed(found.map(|found| found.hop))?;
-    Ok(if stands {
+    let found = upstream::server_route(dest)?.ok_or(GatewayError::NoServerRoute)?;
+    let route = classify_probed(Some(found.hop))?;
+    Ok(if found.stands {
         ServerRoute::Stands(route)
     } else {
         ServerRoute::NeedsBypass(route)
@@ -311,19 +249,6 @@ pub(crate) fn classify_hop(
 fn classify_probed(hop: Option<RouteHop>) -> Result<GatewayInfo, GatewayError> {
     let index = hop.as_ref().map(|h| h.interface_index);
     classify_hop(hop, index.is_some_and(probe_ipv4), index.is_some_and(probe_ipv6))
-}
-
-/// [`get_default_gateway_info`] answers a gateway on macOS, so an on-link default route is `NoDefaultRoute` there
-/// even though [`classify_hop`] accepts it. A start does not ask this: it reads [`upstream_route`].
-///
-/// Pure and platform-independent so it is testable without macOS; the platform
-/// gate is at its one call site, not in this function.
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-fn reject_macos_on_link(info: GatewayInfo) -> Result<GatewayInfo, GatewayError> {
-    match info.next_hop {
-        NextHop::OnLink => Err(GatewayError::NoDefaultRoute),
-        NextHop::Via(_) => Ok(info),
-    }
 }
 
 // Interface index detection ===========================================================================================

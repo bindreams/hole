@@ -217,17 +217,13 @@ class Outbound:
 
 
 @contextmanager
-def run_ss_server(
-    kind: str, tmp_path: Path, outbound: Outbound | None = None, listen: str | None = None
-) -> Iterator[SsServer]:
+def run_ss_server(kind: str, tmp_path: Path, outbound: Outbound | None = None) -> Iterator[SsServer]:
     """A shadowsocks server, plain or fronted by a server-mode plugin, via the plugin-e2e fixture.
 
     `kind` is the `ss_plugin_server` argument. With `outbound`, the server's own dials leave through that interface, not
     the routing table, or they loop back into the tunnel of the machine it runs on; on Windows its sockets are also bound
-    to the address. `listen` is the address the server, or the plugin in front of it,
-    listens on: loopback when `None`. It needs an `outbound`.
+    to the address. The server, or the plugin in front of it, then listens on that address too, else on loopback.
     """
-    assert outbound is not None or listen is None, "a listen address comes with an outbound interface"
     # Cargo reads a relative `CARGO_TARGET_DIR` from where it ran, the repo root; pytest runs in the suite's folder.
     target_dir = REPO_ROOT / os.environ.get("CARGO_TARGET_DIR", "target")
     exe = (
@@ -236,7 +232,7 @@ def run_ss_server(
     assert exe.is_file(), f"{exe} missing - run `cargo build -p plugin-e2e --example ss_plugin_server`"
 
     # The example reads the listen address after the interface and its address.
-    server_args = [outbound.interface, outbound.address, *([listen] if listen else [])] if outbound else []
+    server_args = [outbound.interface, outbound.address, outbound.address] if outbound else []
     stderr_path = tmp_path / "ss_plugin_server.stderr"
     with stderr_path.open("wb") as stderr:
         proc = subprocess.Popen(
@@ -279,14 +275,14 @@ def run_ss_server(
 
 @contextmanager
 def run_far_side(kind: str, tmp_path: Path, machine: "MachineView") -> Iterator[SsServer]:
-    """`run_ss_server` for a full tunnel, as the machine says it is reached.
+    """`run_ss_server` for a full tunnel: a server at the address of the machine's default interface.
 
-    The server's own dials leave through the machine's default interface (on Windows, bound to its address). It listens
-    where the machine says it is reached (`machine.far_side_address()`), TCP and UDP both, and its description names
-    that address.
+    The server's own dials leave through that interface (on Windows, bound to its address). It listens there for TCP and
+    UDP both, and its description names that address. The system keeps a route of its own for an address of the
+    machine's own, so the product adds none (`server_route_problems`).
     """
     outbound = Outbound(machine.default_interface(), machine.default_interface_address())
-    with run_ss_server(kind, tmp_path, outbound, machine.far_side_address()) as server:
+    with run_ss_server(kind, tmp_path, outbound) as server:
         yield server
 
 
@@ -514,15 +510,8 @@ class MachineView(Protocol):
         ...
 
     def default_interface_address(self) -> str:
-        """The IPv4 address of `default_interface()`, which the far side's sockets are bound to on Windows."""
-        ...
-
-    def far_side_address(self) -> str | None:
-        """The address a far side on this machine listens on, or `None` for loopback.
-
-        The product adds no route for an address of the machine's own (`server_route_problems`). `None` where it adds
-        one and the system refuses it.
-        """
+        """The IPv4 address of `default_interface()`: where the far side listens, and what its sockets are bound to on
+        Windows."""
         ...
 
     def snapshot(self) -> Snapshot:
@@ -856,12 +845,13 @@ def server_route_problems(before: Snapshot, during: Snapshot, address: str) -> l
 
 
 def tunnel_problems(machine: MachineView, before: Snapshot, during: Snapshot, address: str) -> list[str]:
-    """What `during` shows wrong with the tunnel the start made: its DNS, its interface and routes, and, for a far side
-    that is not on loopback, a route added to the server. The start's settle waits for this to be empty."""
-    problems = dns_problems(before, during) + device_problems(before, during, machine.left_out_of_tunnel())
-    if not ipaddress.ip_address(address).is_loopback:
-        problems += server_route_problems(before, during, address)
-    return problems
+    """What `during` shows wrong with the tunnel the start made: its DNS, its interface and routes, and a
+    route added to the server. The start's settle waits for this to be empty."""
+    return [
+        *dns_problems(before, during),
+        *device_problems(before, during, machine.left_out_of_tunnel()),
+        *server_route_problems(before, during, address),
+    ]
 
 
 def show_machine(when: str, snapshot: Snapshot) -> None:
@@ -973,7 +963,7 @@ def full_tunnel_journey(
     and routes (`device_problems`), and after the stop the machine is as it was and the person's lookups work
     (`stop_problems`).
 
-    For a server that is not on loopback it also checks that the product added no route to it (`server_route_problems`).
+    It also checks that the product added no route to the server (`server_route_problems`).
     Every server here is on this machine, so the journey does not see the route that keeps the connection to a remote one
     out of the tunnel.
 
