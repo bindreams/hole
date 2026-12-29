@@ -808,6 +808,43 @@ async fn a_confirmed_disconnect_leaves_no_block_when_the_next_status_is_refused(
     }
 }
 
+/// A success proves that every block the bridge could see is gone. One it could not ask about stays in the report
+/// until the next Status.
+#[skuld::test]
+fn a_confirmed_disconnect_keeps_only_a_presence_the_bridge_could_not_ask_about() {
+    // (the standing presence before, after)
+    let table = [
+        (CoverPresence::Live, CoverPresence::Absent),
+        (CoverPresence::Recorded, CoverPresence::Absent),
+        (CoverPresence::Absent, CoverPresence::Absent),
+        (CoverPresence::Indeterminate, CoverPresence::Absent),
+        (CoverPresence::Unreachable, CoverPresence::Unreachable),
+    ];
+    type Commit = fn(&ProxyStateCell);
+    let commits: [(&str, Commit); 2] = [
+        ("an answered Disconnect", ProxyStateCell::commit_disconnected),
+        ("one during an abandoned update", |cell| {
+            cell.commit_update_failed(super::UPDATE_FAILED, Stopped::Disconnected, None)
+        }),
+    ];
+    for (name, commit) in commits {
+        for (before, after) in table {
+            let cell = ProxyStateCell::new();
+            let cover = CoverReport {
+                standing: before,
+                release_unconfirmed: true,
+            };
+            cell.commit_status(false, None, true, cover, true);
+
+            commit(&cell);
+
+            let snap = cell.snapshot();
+            assert_eq!(snap.cover, standing(after), "{name} over {before:?}");
+            assert!(!snap.blocked_until_connected, "{name} over {before:?}");
+        }
+    }
+}
+
 #[skuld::test]
 async fn a_refusal_during_an_abandoned_cutover_is_not_a_failed_update() {
     // A refusal says nothing about the tunnel, so it is no evidence the cutover wedged.

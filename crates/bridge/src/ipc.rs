@@ -621,9 +621,9 @@ const LOCKDOWN_PANICKED: &str = "the kill-switch change did not finish";
 const UPDATE_PANICKED: &str = "the update did not finish";
 const SETTINGS_CHANGE_PANICKED: &str = "the settings change did not finish";
 
-/// Wire-level mirror of `tun_engine::routing::CoverPresence`, variant for
-/// variant — `crates/hole` and `crates/common` do not depend on `tun-engine`,
-/// so the measured probe result needs a crate-local type to cross the wire.
+/// Wire-level form of `tun_engine::routing::CoverPresence`; `NotPermitted` goes over as `Unreachable`. `crates/hole`
+/// and `crates/common` do not depend on `tun-engine`, so the measured probe result needs a crate-local type to cross
+/// the wire.
 /// A free function, not a `From` impl: both types are foreign to this crate,
 /// so the orphan rule forbids the trait.
 fn wire_cover_presence(p: tun_engine::routing::CoverPresence) -> hole_common::protocol::CoverPresence {
@@ -635,6 +635,7 @@ fn wire_cover_presence(p: tun_engine::routing::CoverPresence) -> hole_common::pr
         Probed::Absent => Wire::Absent,
         Probed::Indeterminate => Wire::Indeterminate,
         Probed::Unreachable => Wire::Unreachable,
+        Probed::NotPermitted => Wire::Unreachable,
     }
 }
 

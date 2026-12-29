@@ -443,17 +443,19 @@ async fn a_disconnect_whose_release_fails_says_what_was_measured_after_it() {
     const TRANSIENT: &[CoverKind] = &[CoverKind::Transient];
     const BOTH: &[CoverKind] = &[CoverKind::Transient, CoverKind::Lockdown];
     // The presence is the standing block's alone.
-    let cases: [(&[CoverKind], CoverPresence, &[Leftover]); 12] = [
+    let cases: [(&[CoverKind], CoverPresence, &[Leftover]); 14] = [
         (STANDING, CoverPresence::Live, &[Leftover::Cover]),
         (STANDING, CoverPresence::Recorded, &[Leftover::CoverUnknown]),
         (STANDING, CoverPresence::Indeterminate, &[Leftover::CoverUnknown]),
         (STANDING, CoverPresence::Unreachable, &[Leftover::CoverUnknown]),
         (STANDING, CoverPresence::Absent, &[]),
+        (STANDING, CoverPresence::NotPermitted, &[]),
         (TRANSIENT, CoverPresence::Live, &[Leftover::Cover]),
         (TRANSIENT, CoverPresence::Recorded, &[Leftover::CoverUnknown]),
         (TRANSIENT, CoverPresence::Indeterminate, &[Leftover::CoverUnknown]),
         (TRANSIENT, CoverPresence::Unreachable, &[Leftover::CoverUnknown]),
         (TRANSIENT, CoverPresence::Absent, &[Leftover::CoverUnknown]),
+        (TRANSIENT, CoverPresence::NotPermitted, &[Leftover::CoverUnknown]),
         (BOTH, CoverPresence::Live, &[Leftover::Cover]),
         (BOTH, CoverPresence::Absent, &[Leftover::CoverUnknown]),
     ];

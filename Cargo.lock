@@ -8725,6 +8725,7 @@ dependencies = [
  "smoltcp",
  "socket2",
  "static_assertions",
+ "stepstool",
  "system-configuration 0.7.0",
  "tempfile",
  "thiserror 2.0.18",

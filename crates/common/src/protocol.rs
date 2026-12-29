@@ -21,6 +21,21 @@ impl CoverPresence {
     pub fn is_present(self) -> bool {
         !matches!(self, CoverPresence::Absent)
     }
+
+    /// What a confirmed Disconnect leaves of this reading, until the next Status. The success proves that every block
+    /// the bridge could see is gone, not that it could see them all.
+    pub fn after_disconnect(self) -> Self {
+        match self {
+            CoverPresence::Live => CoverPresence::Absent,
+            CoverPresence::Recorded => CoverPresence::Absent,
+            CoverPresence::Absent => CoverPresence::Absent,
+            // Only a Windows query answers so. Success there takes a confirmed delete of every filter, or a later query
+            // that answers `Absent`.
+            CoverPresence::Indeterminate => CoverPresence::Absent,
+            // A Mac bridge without root answers success without having been able to ask pf.
+            CoverPresence::Unreachable => CoverPresence::Unreachable,
+        }
+    }
 }
 
 #[allow(clippy::derivable_impls)] // FilterMetrics is code-generated without Default

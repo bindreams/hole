@@ -613,7 +613,8 @@ components:
       type: string
       description: |
         What the bridge measured about a standing lockdown cover on the host
-        — mirrors `tun_engine::routing::CoverPresence` one-for-one. `live` is
+        — mirrors `tun_engine::routing::CoverPresence`, except that
+        `NotPermitted` is sent as `unreachable`. `live` is
         "any residue found", tolerating an interrupted sweep. `recorded` is
         unconfirmed-by-the-OS but locally on file. `indeterminate` and
         `unreachable` mean the probe could not give a real answer; every
