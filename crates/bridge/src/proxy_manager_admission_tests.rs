@@ -11,6 +11,7 @@ use crate::own_group::own_group_tests::{group_made_later, group_taken, programs_
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 use tun_engine::routing::failclosed::lockdown_state;
+use tun_engine::routing::{CoverRecovery, Recovery};
 use tun_engine::RoutingError;
 
 /// Answers no lookup. Counts them, and keeps how many admissions the first one came after.
@@ -76,6 +77,88 @@ fn a_start_admits_its_own_traffic_before_it_looks_the_server_up() {
         );
         assert_eq!(*f.lookup.admissions_before.lock().unwrap(), Some(1));
         assert_eq!(*f.routing.admissions.lock().unwrap(), [programs_named(Some(501), None)]);
+    });
+}
+
+/// What a recovery that measured `presence` and decided on `action` says.
+fn recovery(action: CoverRecovery, presence: CoverPresence) -> Recovery {
+    Recovery {
+        action,
+        record_intent_on: false,
+        presence,
+    }
+}
+
+/// The bridge is not serving yet, and the start it makes at boot, if any, comes later: a block that names no program of
+/// Hole's would stop everything it does until then.
+#[skuld::test]
+fn a_recovery_that_finds_a_live_cover_admits_holes_own_traffic() {
+    use CoverPresence::{Absent, Live, Recorded};
+    let cases = [
+        (CoverRecovery::Adopt, Live, 1),
+        (CoverRecovery::Adopt, Recorded, 0),
+        (CoverRecovery::Sweep, Live, 0),
+        (CoverRecovery::Noop, Absent, 0),
+    ];
+    rt().block_on(async {
+        for (action, presence, admissions) in cases {
+            let f = fixture(true);
+            let pm = Arc::new(tokio::sync::Mutex::new(f.pm));
+
+            crate::route_recovery::recover_and_record(&pm, move |_, _| recovery(action, presence)).await;
+
+            assert_eq!(
+                *f.routing.admissions.lock().unwrap(),
+                vec![programs_named(Some(501), None); admissions],
+                "({action:?}, {presence:?})"
+            );
+        }
+    });
+}
+
+/// The bridge serves an Unblock only after its recovery, so it does not wait there for another program's changes.
+#[skuld::test]
+fn a_recovery_tries_the_admission_once_and_keeps_what_it_knows() {
+    rt().block_on(async {
+        for failure in [
+            RoutingError::RouteSetup("mock admission failure".into()),
+            RoutingError::RulesChanged,
+        ] {
+            let f = fixture(true);
+            f.routing.admission_failures.lock().unwrap().push((None, failure));
+            let pm = Arc::new(tokio::sync::Mutex::new(f.pm));
+
+            crate::route_recovery::recover_and_record(&pm, |_, _| recovery(CoverRecovery::Adopt, CoverPresence::Live))
+                .await;
+
+            assert_eq!(f.routing.admissions.lock().unwrap().len(), 1);
+            assert_eq!(pm.lock().await.known_lockdown(), KnownLockdown::SeenOn);
+        }
+    });
+}
+
+#[skuld::test]
+fn a_boot_admits_holes_own_traffic_before_it_looks_the_server_up() {
+    rt().block_on(async {
+        let f = fixture(true);
+        let connect = crate::target::Target::Connected {
+            config: Box::new(f.config),
+        };
+        crate::test_support::target_records::save(f._dir.path(), &connect, None).unwrap();
+        *f.routing.cover_presence.lock().unwrap() = CoverPresence::Live;
+        let pm = Arc::new(tokio::sync::Mutex::new(f.pm));
+
+        let left_plugins = crate::boot::end_left_plugins(f._dir.path()).await;
+        crate::boot::recover_then_reconcile_with(&pm, &CancellationToken::new(), left_plugins, |_, _| {
+            recovery(CoverRecovery::Adopt, CoverPresence::Live)
+        })
+        .await;
+
+        assert_eq!(
+            *f.lookup.admissions_before.lock().unwrap(),
+            Some(2),
+            "the recovery's and the start's"
+        );
     });
 }
 

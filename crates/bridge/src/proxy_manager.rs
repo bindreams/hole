@@ -908,7 +908,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         // A standing cover that an earlier run left names that run's server and, from an older release, nothing of
         // Hole's own, so it can block the lookup below.
         if self.standing_cover_expected() {
-            match admit(&self.routing, &self.own_group, &cancel).await {
+            match admit(&self.routing, &self.own_group, Some(&cancel)).await {
                 Ok(()) => {}
                 Err(ProxyError::Cancelled) => return Err(self.cancelled_start()),
                 Err(e) => {
@@ -2253,7 +2253,7 @@ fn tunnel_mode_label(mode: &TunnelMode) -> &'static str {
 
 /// Run `attempt`, a change to the firewall rules, until no other program changes them under it, or `cancel` is
 /// cancelled. A paced re-check: each try reads the rules again, and in the pause an Unblock that waits for the cover
-/// lock gets it. The first try is made even when `cancel` is cancelled already.
+/// lock gets it.
 async fn until_rules_hold<T>(
     cancel: &CancellationToken,
     mut attempt: impl FnMut() -> Result<T, tun_engine::RoutingError>,
@@ -2280,22 +2280,26 @@ async fn until_rules_hold<T>(
     }
 }
 
-/// [`Routing::admit_own_traffic`], repeated until no other program changes the rules under it. Each try is one section
-/// under the cover lock, and asks for the group in it.
+/// [`Routing::admit_own_traffic`], and again while another program changes the rules under it, until `repeat_until` is
+/// cancelled. `None`: one try. Each is one section under the cover lock, and asks for the group in it.
 ///
 /// On the blocking pool, since it can wait for the cover lock and runs `pfctl`.
 pub(crate) async fn admit<R: Routing>(
     routing: &Arc<R>,
     own_group: &OwnGroup,
-    cancel: &CancellationToken,
+    repeat_until: Option<&CancellationToken>,
 ) -> Result<(), ProxyError> {
-    let (routing, own_group, cancel) = (Arc::clone(routing), own_group.clone(), cancel.clone());
+    let (routing, own_group, cancel) = (Arc::clone(routing), own_group.clone(), repeat_until.cloned());
     let runtime = tokio::runtime::Handle::current();
     let task = tokio::task::spawn_blocking(move || {
-        runtime.block_on(until_rules_hold(&cancel, || {
+        let attempt = || {
             let lock = routing.lock_covers();
             routing.admit_own_traffic(&lock, own_group.own_programs(None).as_ref())
-        }))
+        };
+        match cancel {
+            Some(cancel) => runtime.block_on(until_rules_hold(&cancel, attempt)),
+            None => Ok(attempt()?),
+        }
     });
     task.await
         .unwrap_or_else(|panicked| Err(ProxyError::Runtime(panicked.into())))

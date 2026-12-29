@@ -1339,7 +1339,7 @@ async fn refresh_access<P: Proxy, R: Routing + 'static>(state: Arc<IpcState<P, R
 async fn admit_after_refresh<P: Proxy, R: Routing + 'static>(state: &IpcState<P, R>) {
     let shutdown = state.lifecycle.shutdown_token();
     // Without the proxy lock, since it waits for the cover lock (see `IpcState::proxy`).
-    let admitted = admit(&state.routing, &state.own_group, &shutdown).await;
+    let admitted = admit(&state.routing, &state.own_group, Some(&shutdown)).await;
     match admitted {
         Ok(()) => {}
         Err(ProxyError::Cancelled) => info!("the bridge is stopping, so its own traffic was not admitted"),

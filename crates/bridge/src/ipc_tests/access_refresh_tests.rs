@@ -1,4 +1,5 @@
-//! That a refresh of the socket's access list is the bridge's own work.
+//! That a refresh of the socket's access list is the bridge's own work, and that no admission of Hole's own traffic keeps
+//! an Unblock from its answer.
 
 use super::ownership_tests::{manager, request, send, server, until};
 use super::*;
@@ -53,4 +54,28 @@ async fn a_stop_waits_for_the_admission_of_a_refresh() {
     serve.await;
 
     assert_eq!(admissions.lock().unwrap().len(), 1);
+}
+
+/// The way out of a block must not hang on letting Hole's own traffic through it.
+#[skuld::test]
+async fn an_unblock_is_answered_after_a_recovery_that_could_not_admit_holes_own_traffic() {
+    let dir = tempfile::tempdir().unwrap();
+    lockdown_state::set_enabled(&CoverLock::acquire(dir.path()), true, None).unwrap();
+    let routing = MockRouting::new(dir.path().to_owned());
+    let refused = RoutingError::RouteSetup("mock admission failure".into());
+    routing.admission_failures.lock().unwrap().push(refused);
+    let admissions = Arc::clone(&routing.admissions);
+    let manager = manager(MockProxy::new(), routing);
+    let (server, _shutdown) = server("unblock-after-recovery", &manager, dir.path());
+
+    crate::route_recovery::recover_and_record(&manager, |_, _| tun_engine::routing::Recovery {
+        action: tun_engine::routing::CoverRecovery::Adopt,
+        record_intent_on: false,
+        presence: tun_engine::routing::CoverPresence::Live,
+    })
+    .await;
+    assert_eq!(admissions.lock().unwrap().len(), 1, "guard: the recovery made its try");
+
+    let unblocked = send(&server.router, request("POST", ROUTE_UNBLOCK, None)).await;
+    assert_eq!(unblocked.unwrap().status(), 200);
 }
