@@ -87,11 +87,6 @@ windows = { version = "0.62", features = [
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-# Used by `setup::repair` to walk the user data dir on a one-shot
-# ownership repair triggered by the elevated `bridge install`. macOS-only
-# because the bug it fixes (osascript-admin elevation creating user-home
-# files as root) doesn't occur on Windows (UAC same-user elevation).
-walkdir = "2"
 # LaunchAgent plist edits in `autostart_registration`: the dashboard flag is
 # migrated in place, so the file is read and rewritten rather than regenerated.
 plist = "1"

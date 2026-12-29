@@ -83,6 +83,16 @@ fn list_of(file: &File) -> io::Result<Option<Allocated>> {
 /// that only what is made in a folder inherits counts too: the files written there would carry it. A list that cannot
 /// be read is an error.
 pub fn lets_others_change(file: &File, trusted: &[uid_t]) -> io::Result<bool> {
+    allows_others(file, trusted, !READ_ONLY)
+}
+
+/// [`lets_others_change`], with reading counted too: whether an entry allows anyone but `trusted` anything at all.
+pub fn lets_others_in(file: &File, trusted: &[uid_t]) -> io::Result<bool> {
+    allows_others(file, trusted, !0)
+}
+
+/// Whether an entry of `file`'s access list allows anyone but `trusted` any of `rights`.
+fn allows_others(file: &File, trusted: &[uid_t], rights: u64) -> io::Result<bool> {
     let Some(list) = list_of(file)? else {
         return Ok(false);
     };
@@ -100,7 +110,7 @@ pub fn lets_others_change(file: &File, trusted: &[uid_t]) -> io::Result<bool> {
             Err(e) => return Err(e),
         }
         // SAFETY: `acl_get_entry` succeeded, so `entry` is an entry of `list`, which is live.
-        if unsafe { allows_a_change(entry)? && !trusted.contains(&whom(entry)?) } {
+        if unsafe { allows_any_of(entry, rights)? && !trusted.contains(&whom(entry)?) } {
             return Ok(true);
         }
         which = ACL_NEXT_ENTRY;
@@ -108,10 +118,10 @@ pub fn lets_others_change(file: &File, trusted: &[uid_t]) -> io::Result<bool> {
 }
 
 /// Takes the access list off `file`. A file without one is not written to, so an unchangeable file is an error only if
-/// it has a list. A list that cannot be read is taken off too.
-pub(in crate::dir) fn clear(file: &File) -> io::Result<()> {
+/// it has a list. A list that cannot be read is taken off too. Returns whether the file was written to.
+pub(in crate::dir) fn clear(file: &File) -> io::Result<bool> {
     if matches!(list_of(file), Ok(None)) {
-        return Ok(());
+        return Ok(false);
     }
     // SAFETY: takes no arguments.
     let filesec = unsafe { filesec_init() };
@@ -128,19 +138,19 @@ pub(in crate::dir) fn clear(file: &File) -> io::Result<()> {
     });
     // SAFETY: `filesec` came from `filesec_init` and is freed once.
     unsafe { filesec_free(filesec) };
-    cleared
+    cleared.map(|()| true)
 }
 
 /// # Safety
 /// `entry` is an entry of a live access list.
-unsafe fn allows_a_change(entry: *mut c_void) -> io::Result<bool> {
+unsafe fn allows_any_of(entry: *mut c_void, rights: u64) -> io::Result<bool> {
     let (mut tag, mut mask) = (0, 0);
     // SAFETY: `entry` is the caller's promise, and both out-pointers are valid.
     unsafe {
         check(acl_get_tag_type(entry, &mut tag))?;
         check(acl_get_permset_mask_np(entry, &mut mask))?;
     }
-    Ok(tag == ACL_EXTENDED_ALLOW && mask & !READ_ONLY != 0)
+    Ok(tag == ACL_EXTENDED_ALLOW && mask & rights != 0)
 }
 
 /// # Safety

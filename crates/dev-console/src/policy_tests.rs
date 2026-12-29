@@ -52,6 +52,7 @@ fn bridge_argv_posix_includes_ready_notify() {
         "/stage/hole",
         "/tmp/hole-dev.sock",
         "/tmp/hole-dev/state",
+        "/repo/.tmp/dev-run/now",
         "127.0.0.1:5000/tok",
     );
     assert_eq!(
@@ -66,8 +67,11 @@ fn bridge_argv_posix_includes_ready_notify() {
             "/tmp/hole-dev.sock",
             "--state-dir",
             "/tmp/hole-dev/state",
+            "--log-dir",
+            "/repo/.tmp/dev-run/now",
             "--ready-notify",
-            "127.0.0.1:5000/tok"
+            "127.0.0.1:5000/tok",
+            "--chown-dirs"
         ]
     );
 }
@@ -127,6 +131,7 @@ fn bridge_argv_windows_has_no_sudo() {
         "C:\\stage\\hole.exe",
         "C:\\t\\hole-dev.sock",
         "C:\\t\\state",
+        "C:\\repo\\.tmp\\dev-run\\now",
         "127.0.0.1:5000/tok",
     );
     assert_eq!(
@@ -139,8 +144,11 @@ fn bridge_argv_windows_has_no_sudo() {
             "C:\\t\\hole-dev.sock",
             "--state-dir",
             "C:\\t\\state",
+            "--log-dir",
+            "C:\\repo\\.tmp\\dev-run\\now",
             "--ready-notify",
-            "127.0.0.1:5000/tok"
+            "127.0.0.1:5000/tok",
+            "--chown-dirs"
         ]
     );
 }

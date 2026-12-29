@@ -35,8 +35,8 @@
 //! system or another account owns is refused. The walk follows at most as many
 //! links as the OS itself does in one path (`MAX_LINKS`), which also refuses a
 //! loop; a link met again after its target was walked counts again (`Trail`'s
-//! `followed`). A folder it makes below a user's link is given to that user. The
-//! final name of a file operation is never followed. The rule, the bound and the
+//! `followed`). A folder it makes below a user's link is given to that user, and
+//! any other it makes to the `owner` it was given. The final name of a file operation is never followed. The rule, the bound and the
 //! hand-over are in `docs/contributing/architecture/privileged-folders.md`.
 //!
 //! Given an `owner` (unix ids), the final directory must be owned by it or by
@@ -88,7 +88,7 @@ use windows as platform;
 pub use platform::access_list;
 pub use platform::Caller;
 #[cfg(windows)]
-pub use platform::{is_deleted, nt_status};
+pub use platform::{is_deleted, nt_status, with_file_privileges, ADMINISTRATORS, SYSTEM, SYSTEM_ACCOUNTS};
 pub use read_dir::ReadDir;
 
 /// The file at `path` as the system resolves it, every link followed, open to read. Anything but a regular file on a
@@ -136,7 +136,7 @@ impl Refusal {
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Refusal::Symlink => f.write_str("a directory in the path is a symbolic link"),
+            Refusal::Symlink => f.write_str("a name in the path is a symbolic link"),
             Refusal::NotDirectory => f.write_str("a component of the path is not a directory"),
             #[cfg(unix)]
             Refusal::ForeignOwner { uid } => write!(f, "the directory is owned by uid {uid}"),
@@ -271,6 +271,38 @@ impl FileId {
     }
 }
 
+/// How a path leads to its folder, every link resolved as [`Dir::open`] does. A path that goes out of a missing folder by
+/// `..` has no route: an open would make that folder on the way.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Route {
+    /// The folders that are there and that the path goes through, the one it ends at included.
+    pub through: Vec<FileId>,
+    /// How many folders [`Dir::open`] would make for it.
+    pub missing: usize,
+}
+
+impl Route {
+    pub fn of(path: &Path) -> io::Result<Route> {
+        platform::route_of(path)
+    }
+}
+
+fn left_a_missing_folder() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        "the path leads out of a folder that is not there",
+    )
+}
+
+/// Why a directory could not be closed to others, and whether it was changed before that was known.
+#[derive(Debug, thiserror::Error)]
+#[error("the directory could not be closed to other accounts")]
+pub struct NotClosed {
+    pub changed: bool,
+    #[source]
+    pub error: io::Error,
+}
+
 /// An open directory to write in. Every operation takes a single file name inside it; what only reads is a
 /// [`ReadDir`], which has no write methods on any platform.
 pub struct Dir {
@@ -280,7 +312,8 @@ pub struct Dir {
 impl Dir {
     /// Opens the directory at `path`, following a link only under the ownership-transition rule (module doc).
     /// With `create`, a missing component is created relative to its parent's handle (unix: mode
-    /// `0o777` before the umask, as `create_dir_all`). `owner`: see the module doc.
+    /// `0o777` before the umask, as `create_dir_all`) and given to `owner` before the next one is made in it.
+    /// `owner`: see the module doc.
     pub fn open(path: &Path, create: bool, owner: Option<(u32, u32)>) -> io::Result<Dir> {
         Self::open_as(path, create, owner, platform::caller()?)
     }
@@ -289,6 +322,21 @@ impl Dir {
     #[doc(hidden)]
     pub fn open_as(path: &Path, create: bool, owner: Option<(u32, u32)>, caller: Caller) -> io::Result<Dir> {
         platform::open_dir(path, create, owner, caller).map(|file| Dir { file })
+    }
+
+    /// [`Self::open`] of a directory that is there, whether or not this process may add to it: for a caller that will
+    /// give itself that right. Only Windows asks for it at the open.
+    pub fn open_to_take(path: &Path) -> io::Result<Dir> {
+        #[cfg(windows)]
+        return platform::open_dir_read(path).map(|file| Dir { file });
+        #[cfg(unix)]
+        return Self::open(path, false, None);
+    }
+
+    /// Whether the directory's access list lets this process add to it, without a privilege that passes over the list.
+    #[cfg(windows)]
+    pub fn lets_this_process_add(&self) -> io::Result<bool> {
+        platform::lets_this_process_add(&self.file)
     }
 
     /// Makes the directory `name` here, with `mode` before the umask, and opens it. `AlreadyExists` if the name is
@@ -302,6 +350,53 @@ impl Dir {
     pub fn create_dir(&self, name: &OsStr, mode: u32) -> io::Result<Dir> {
         single_component(name)?;
         platform::create_dir(&self.file, name, mode).map(|file| Dir { file })
+    }
+
+    /// Makes the file `name` one only `owner` can change: `owner`'s, with no access list (macOS), and its mode, given
+    /// the owner's read and write, cut down to the bits of `mode`. Goes through one handle. Nothing is changed and
+    /// the error is a [`Refusal`] when a link or anything else that is not a regular file is there, or the file has a
+    /// second name.
+    ///
+    /// Only this process's account and root may be able to change this directory: a second name that somebody takes
+    /// away while this looks would pass for a file's only one.
+    #[cfg(unix)]
+    pub fn take_file(&self, name: &OsStr, owner: (u32, u32), mode: u32) -> io::Result<()> {
+        single_component(name)?;
+        platform::take_file(&self.file, name, owner, mode)
+    }
+
+    /// Makes the file `name` one only the accounts `security` names can change, in the words of [`Self::set_security`].
+    /// Goes through one file. Nothing is changed and the error is a [`Refusal`] when a link or anything else that is not a
+    /// regular file is there, or the file has a second name.
+    ///
+    /// Only this process's account, SYSTEM and administrators may be able to change this directory: a second name that
+    /// somebody takes away while this looks would pass for a file's only one.
+    #[cfg(windows)]
+    pub fn take_file(&self, name: &OsStr, security: &str) -> io::Result<()> {
+        single_component(name)?;
+        platform::take_file(&self.file, name, security)
+    }
+
+    /// Makes the directory `name` here with the access list of `security`, SDDL text, from the moment it is there, and
+    /// opens it. `AlreadyExists` if the name is taken, by anything, a link included.
+    #[cfg(windows)]
+    pub fn create_dir(&self, name: &OsStr, security: &str) -> io::Result<Dir> {
+        single_component(name)?;
+        platform::create_dir(&self.file, name, security).map(|file| Dir { file })
+    }
+
+    /// Makes the directory one in which only root and this process's account can add, remove or swap a name: this
+    /// account's, with no access list and with `mode`, which must let no one else write.
+    #[cfg(unix)]
+    pub fn close_to_others(&self, mode: u32) -> Result<(), NotClosed> {
+        platform::close(&self.file, mode)
+    }
+
+    /// Gives the directory itself the access list of `security`, SDDL text (`O:...D:P...`), and its owner if it names
+    /// one. Nothing the folder above grants is inherited any more, and what is in the directory stays as it is.
+    #[cfg(windows)]
+    pub fn set_security(&self, security: &str) -> io::Result<()> {
+        platform::set_dir_security(&self.file, security)
     }
 
     /// The same directory through a second handle, whatever its path names by now.
@@ -379,6 +474,21 @@ impl Dir {
         single_component(from)?;
         single_component(to)?;
         platform::rename_noreplace(&self.file, from, to)
+    }
+
+    /// Renames `from` to the first of the names `to` gives for 1, 2, ... that is free, and returns that name. `None`
+    /// when `from` is not there. Never replaces anything: each attempt is a [`Self::rename_noreplace`].
+    pub fn rename_to_free(&self, from: &OsStr, to: impl Fn(u64) -> OsString) -> io::Result<Option<OsString>> {
+        let mut attempt = 1u64;
+        loop {
+            let name = to(attempt);
+            match self.rename_noreplace(from, &name) {
+                Ok(()) => return Ok(Some(name)),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => attempt += 1,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(err),
+            }
+        }
     }
 
     /// Flushes the directory, making the renames and unlinks done in it durable. A volume with no directory flush
@@ -525,7 +635,7 @@ impl Dir {
     /// [`Self::secure`] goes first.
     #[cfg(unix)]
     pub fn clear_access_list(&self) -> io::Result<()> {
-        platform::access_list::clear(&self.file)
+        platform::access_list::clear(&self.file).map(drop)
     }
 
     /// Writes `bytes` to `name` as a whole or not at all: a same-directory temp file is written,

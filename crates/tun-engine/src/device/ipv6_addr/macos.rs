@@ -31,18 +31,23 @@ use util::system_tool::SystemTool;
 
 use super::Assigned;
 use crate::error::DeviceError;
+use crate::gateway::interface_name;
 
 #[cfg(test)]
 #[path = "macos_tests.rs"]
 mod macos_tests;
 
 pub(super) fn assign(if_index: u32, cidr: Ipv6Cidr) -> Result<Assigned, DeviceError> {
-    let Some(if_name) = interface_name(if_index) else {
-        warn!(
-            if_index,
-            "if_indextoname failed; the TUN interface holds no IPv6 address"
-        );
-        return Ok(Assigned::Ipv6StackAbsent);
+    let if_name = match interface_name(if_index) {
+        Ok(if_name) => if_name,
+        Err(e) => {
+            warn!(
+                if_index,
+                error = &e as &dyn std::error::Error,
+                "if_indextoname failed; the TUN interface holds no IPv6 address"
+            );
+            return Ok(Assigned::Ipv6StackAbsent);
+        }
     };
 
     let args = ifconfig_alias_args(&if_name, cidr);
@@ -82,21 +87,6 @@ pub(super) fn assign(if_index: u32, cidr: Ipv6Cidr) -> Result<Assigned, DeviceEr
         "ifconfig alias failed; the TUN interface holds no IPv6 address"
     );
     Ok(Assigned::Ipv6StackAbsent)
-}
-
-/// The interface's kernel-assigned name, or `None` when the lookup fails.
-fn interface_name(if_index: u32) -> Option<String> {
-    let mut buf = [0 as libc::c_char; libc::IF_NAMESIZE];
-    // SAFETY: `buf` is exactly the IF_NAMESIZE bytes `if_indextoname` requires.
-    if unsafe { libc::if_indextoname(if_index, buf.as_mut_ptr()) }.is_null() {
-        return None;
-    }
-    // SAFETY: on success the buffer holds a NUL-terminated interface name.
-    Some(
-        unsafe { std::ffi::CStr::from_ptr(buf.as_ptr()) }
-            .to_string_lossy()
-            .into_owned(),
-    )
 }
 
 /// The arguments `ifconfig` runs with; the program is always [`SystemTool::Ifconfig`].

@@ -70,6 +70,7 @@
 //! that introduced it.
 
 use std::cmp::Ordering;
+use std::ffi::OsStr;
 use std::io;
 use std::marker::PhantomData;
 use std::path::Path;
@@ -173,6 +174,22 @@ impl<L: FolderLayout> FolderLock<L> {
     /// [`Self::acquire`] without the wait. `None`: another holder has it.
     pub fn try_acquire(dir: &Path, owner: Option<(u32, u32)>) -> io::Result<Option<Self>> {
         Ok(Exclusive::try_acquire(&dir.join(L::LOCK_FILE), owner)?.map(|file| Self::of(file, owner)))
+    }
+
+    /// [`Self::try_acquire`] in the open folder `dir`, whoever owns the folder or an existing lock file
+    /// ([`Exclusive::try_acquire_in`]): for taking the folder over.
+    pub fn try_acquire_in(dir: &Dir) -> io::Result<Option<Self>> {
+        Ok(Exclusive::try_acquire_in(dir, OsStr::new(L::LOCK_FILE))?.map(|file| Self::of(file, None)))
+    }
+
+    /// Whether this acquisition made the lock file, and did not find it there.
+    pub fn made_its_file(&self) -> bool {
+        self.file.made_its_file()
+    }
+
+    /// Whether the lock file's name still is the locked file ([`Exclusive::is_at`]).
+    pub fn is_in_place(&self) -> io::Result<bool> {
+        self.file.is_at(OsStr::new(L::LOCK_FILE))
     }
 
     fn of(file: Exclusive, owner: Option<(u32, u32)>) -> Self {

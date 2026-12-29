@@ -31,7 +31,7 @@ impl Drop for RemoveAdapter {
 }
 
 /// Read the live `MIB_IPINTERFACE_ROW` for `luid`'s `family`.
-fn read_row(luid: u64, ipv6: bool) -> MIB_IPINTERFACE_ROW {
+pub(crate) fn read_row(luid: u64, ipv6: bool) -> MIB_IPINTERFACE_ROW {
     let af = if ipv6 { AF_INET6 } else { AF_INET };
     let mut row = MIB_IPINTERFACE_ROW {
         Family: af,

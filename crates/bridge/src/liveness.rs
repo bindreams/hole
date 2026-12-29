@@ -24,9 +24,12 @@
 use std::io;
 use std::path::Path;
 
-use hole_common::layout::FolderLock;
+use hole_common::layout::{FolderLayout, FolderLock};
+use util::dir::Dir;
 
 use crate::state_layout::StateLayout;
+
+pub(crate) const LOCK_FILE_NAME: &str = StateLayout::LOCK_FILE;
 
 /// A held claim that "a bridge is running", for as long as this value lives.
 /// [`crate::state_folder::StateFolder`] is this claim on a folder whose files
@@ -54,6 +57,21 @@ impl BridgeLiveness {
     /// The lock of the state folder, which this claim is.
     pub(crate) fn lock(&self) -> &FolderLock<StateLayout> {
         &self.0
+    }
+
+    /// [`Self::try_acquire`] in the open `folder`, whoever owns the folder or an existing lock file: for taking it over.
+    pub(crate) fn try_acquire_in(folder: &Dir) -> io::Result<Option<Self>> {
+        Ok(FolderLock::try_acquire_in(folder)?.map(Self))
+    }
+
+    /// Whether this made the lock file, and did not find it there.
+    pub(crate) fn made_its_file(&self) -> bool {
+        self.0.made_its_file()
+    }
+
+    /// Whether the lock file's name still is the locked file, so that a bridge that starts meets this lock.
+    pub(crate) fn is_in_place(&self) -> io::Result<bool> {
+        self.0.is_in_place()
     }
 }
 
