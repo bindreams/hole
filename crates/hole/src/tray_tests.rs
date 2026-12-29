@@ -293,7 +293,8 @@ async fn a_disconnect_withdraws_the_ways_out_only_from_a_block_the_bridge_could_
             link.send(request).await.expect(&case);
             let snap = link.cell().snapshot();
             let acts = tray_actions(snap.bridge, None, snap.block());
-            assert_eq!(escape_items(snap.cover, acts.show_disconnect), offered, "{case}");
+            let escapes = escape_items(snap.block(), None, snap.lockdown_enabled, acts.show_disconnect);
+            assert_eq!(escapes, offered, "{case}");
         }
     }
 }
@@ -348,10 +349,11 @@ fn an_unconfirmed_release_offers_unblock_and_keeps_the_lockdown_warning() {
         {
             (*lockdown_enabled, *unconfirmed) = (true, release_unconfirmed);
         }
-        let (enabled, cover, _) = crate::state::observed_lockdown(&Ok(status)).expect("a Status tells the covers");
+        let (enabled, cover, connect_failed) =
+            crate::state::observed_lockdown(&Ok(status)).expect("a Status tells the covers");
         (
             lockdown_menu_label(enabled, cover.standing),
-            escape_items(cover, false).unblock,
+            unblock_in_menu(false, None, enabled, cover, connect_failed).is_some(),
         )
     };
     let not_engaged = "Lockdown: On (warning: not engaged)";
@@ -533,8 +535,6 @@ fn whats_new_opens_the_page_only_of_the_version_it_showed() {
 
 #[skuld::test]
 fn escape_items_offers_unblock_and_disconnect_independently() {
-    // `unblock` is gated on what may block alone, never on recorded session posture, so `running` is not an
-    // input and crossing it in would only duplicate rows.
     let covers = [
         // (standing cover, a release that was not confirmed, expect_unblock)
         (CoverPresence::Absent, false, false),
@@ -553,13 +553,100 @@ fn escape_items_offers_unblock_and_disconnect_independently() {
             standing,
             release_unconfirmed,
         };
+        let cell = crate::state::ProxyStateCell::new();
+        cell.commit_status(false, None, false, cover, false);
+        let block = cell.snapshot().block();
         for disconnect in [false, true] {
             assert_eq!(
-                escape_items(cover, disconnect),
+                escape_items(block, None, false, disconnect),
                 EscapeItems { disconnect, unblock },
                 "{cover:?} offers_disconnect={disconnect}"
             );
         }
+    }
+}
+
+/// Whether the menu offers Unblock: `None` when it does not, else whether the item is enabled.
+fn unblock_in_menu(
+    running: bool,
+    transition: Option<bool>,
+    lockdown_enabled: bool,
+    cover: CoverReport,
+    connect_failed: bool,
+) -> Option<bool> {
+    let cell = crate::state::ProxyStateCell::new();
+    cell.commit_status(running, None, lockdown_enabled, cover, connect_failed);
+    let snap = cell.snapshot();
+    let acts = tray_actions(snap.bridge, transition, snap.block());
+    connection_items(&acts, transition, snap.lockdown_enabled, snap.block())
+        .iter()
+        .find(|item| item.id == ID_UNBLOCK)
+        .map(|item| item.enabled)
+}
+
+/// Connecting, disconnecting and neither.
+const EVERY_TRANSITION: [Option<bool>; 3] = [Some(true), Some(false), None];
+
+#[skuld::test]
+fn unblock_is_offered_and_enabled_over_a_block_in_every_transition() {
+    use crate::state::state_tests::standing;
+    let unconfirmed = CoverReport {
+        standing: CoverPresence::Absent,
+        release_unconfirmed: true,
+    };
+    // (what the bridge last reported of its covers, a failed connect holds a block)
+    let blocks = [
+        (standing(CoverPresence::Live), false),
+        (standing(CoverPresence::Unreachable), false),
+        (unconfirmed, false),
+        (CoverReport::NONE, true),
+    ];
+    for transition in EVERY_TRANSITION {
+        for (cover, connect_failed) in blocks {
+            for (running, lockdown) in [(false, false), (false, true), (true, false), (true, true)] {
+                assert_eq!(
+                    unblock_in_menu(running, transition, lockdown, cover, connect_failed),
+                    Some(true),
+                    "{transition:?} {cover:?} connect_failed={connect_failed} running={running} lockdown={lockdown}"
+                );
+            }
+        }
+    }
+}
+
+/// With Lockdown on, a connect installs a block that no Status reports before the connect ends.
+#[skuld::test]
+fn a_transition_under_lockdown_offers_unblock_before_the_bridge_reports_a_block() {
+    for running in [false, true] {
+        let offered = |transition, lockdown| unblock_in_menu(running, transition, lockdown, CoverReport::NONE, false);
+        for transition in [Some(true), Some(false)] {
+            assert_eq!(
+                offered(transition, true),
+                Some(true),
+                "{transition:?} running={running}"
+            );
+            assert_eq!(offered(transition, false), None, "{transition:?} running={running}");
+        }
+        assert_eq!(offered(None, true), None, "running={running}");
+        assert_eq!(offered(None, false), None, "running={running}");
+    }
+}
+
+/// Only Unblock stays usable in a transition: a second Connect or Disconnect would be refused.
+#[skuld::test]
+fn the_primary_action_is_greyed_in_a_transition() {
+    for transition in EVERY_TRANSITION {
+        let acts = tray_actions(
+            BridgeState::Answered { running: false },
+            transition,
+            HostBlock::KillSwitch,
+        );
+        let items = connection_items(&acts, transition, true, HostBlock::KillSwitch);
+        assert_eq!(
+            (items[0].id, items[0].enabled),
+            (ID_CONNECT, transition.is_none()),
+            "{transition:?}"
+        );
     }
 }
 

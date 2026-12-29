@@ -171,5 +171,5 @@ the unconditional cover release (`release_all_covers` and the free `release_all`
   label, so with its record gone `release_all` answers `Ok` over it.
 - **An unreadable `bridge-lockdown.json` has two folds.** `reads_armed` (`On` or `Unreadable`) drives the status reply,
   which the tray reads for the Lockdown checkbox and label and the CLI's update-consent check reads as "lockdown on". `installs_standing_cover` (`On` only) drives the connect path, so without a claim the same record installs nothing at
-  connect, and the tray can read `Lockdown: On (warning: not engaged)`. The tray's Unblock item does not depend on either:
-  it follows the measured presence of a cover.
+  connect, and the tray can read `Lockdown: On (warning: not engaged)`. The tray's Unblock item depends on
+  neither while no connect or disconnect is under way: it follows the measured presence of a cover.

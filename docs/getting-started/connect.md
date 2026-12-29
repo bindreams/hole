@@ -85,7 +85,8 @@ the **^** arrow), or the menu bar on a Mac. Click the icon to open the dashboard
 The menu shows the status, a **Connect** or **Disconnect** item, **Start at Login**, **Lockdown**, **Dashboard...** and
 **Exit**. When a new version is found, an **Install Update (v...)** item with the version appears too. While a block
 is in force, so does an **Unblock Network** item, and with no connection running, **Disconnect (lifts the block)** beside
-**Connect**.
+**Connect**. With Lockdown on, **Unblock Network** is also there while Hole connects or disconnects, and it works even if
+that never finishes.
 
 The status, also shown when you point at the icon, is **Connected** or **Disconnected** while Hole can reach its
 {term}`bridge`. When it cannot, the status says why: **Bridge not installed**, **Bridge stopped**, **Bridge disabled**,

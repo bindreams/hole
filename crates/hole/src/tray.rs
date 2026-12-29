@@ -414,17 +414,58 @@ struct EscapeItems {
     unblock: bool,
 }
 
-/// Resolve which escape items to show. The two conditions are independent;
-/// a table test covers every `(cover, offers_disconnect)`
-/// pair. `unblock` keys on `cover` alone: the escape's handler
-/// (`ipc::handle_unblock`) reads no session posture, so the affordance must
-/// not pretend one exists and this signature carries no input it does not
-/// read.
-fn escape_items(cover: CoverReport, offers_disconnect: bool) -> EscapeItems {
+/// Resolve which escape items to show. The two conditions are independent.
+/// `unblock` follows what may block, whatever the connection does. In a transition under Lockdown that is more than
+/// the last report says: a connect installs the block before it ends, and the bridge answers no Status until then.
+fn escape_items(
+    block: HostBlock,
+    transition: Option<bool>,
+    lockdown_enabled: bool,
+    offers_disconnect: bool,
+) -> EscapeItems {
     EscapeItems {
         disconnect: offers_disconnect,
-        unblock: cover.may_block(),
+        unblock: block.in_force() || (transition.is_some() && lockdown_enabled),
     }
+}
+
+/// A menu item that acts on the connection or the block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ConnectionItem {
+    id: &'static str,
+    text: &'static str,
+    enabled: bool,
+}
+
+/// The primary action, then the escapes on offer, in menu order.
+fn connection_items(
+    acts: &TrayActions,
+    transition: Option<bool>,
+    lockdown_enabled: bool,
+    block: HostBlock,
+) -> Vec<ConnectionItem> {
+    let escapes = escape_items(block, transition, lockdown_enabled, acts.show_disconnect);
+    let mut items = vec![ConnectionItem {
+        id: acts.action_id,
+        text: acts.action_text,
+        enabled: transition.is_none(),
+    }];
+    if escapes.disconnect {
+        items.push(ConnectionItem {
+            id: ID_DISCONNECT,
+            text: "Disconnect (lifts the block)",
+            enabled: transition.is_none(),
+        });
+    }
+    if escapes.unblock {
+        items.push(ConnectionItem {
+            id: ID_UNBLOCK,
+            text: UNBLOCK_ITEM_LABEL,
+            // The way out of a connect or disconnect that hangs.
+            enabled: true,
+        });
+    }
+    items
 }
 
 /// An update menu item's id. The two kinds carry the version their label shows, so a click acts on
@@ -537,22 +578,10 @@ fn build_tray_menu(
     let acts = tray_actions(bridge, transition, block);
 
     let status = MenuItem::with_id(app, ID_STATUS, acts.status, false, None::<&str>)?;
-    let connect = MenuItem::with_id(
-        app,
-        acts.action_id,
-        acts.action_text,
-        transition.is_none(),
-        None::<&str>,
-    )?;
-    let disconnect = MenuItem::with_id(
-        app,
-        ID_DISCONNECT,
-        "Disconnect (lifts the block)",
-        transition.is_none(),
-        None::<&str>,
-    )?;
-    // Built unconditionally; `escape_items` decides whether it is shown.
-    let unblock = MenuItem::with_id(app, ID_UNBLOCK, UNBLOCK_ITEM_LABEL, transition.is_none(), None::<&str>)?;
+    let connection = connection_items(&acts, transition, lockdown_enabled, block)
+        .into_iter()
+        .map(|item| MenuItem::with_id(app, item.id, item.text, item.enabled, None::<&str>))
+        .collect::<Result<Vec<_>, _>>()?;
     let autostart = CheckMenuItem::with_id(app, ID_AUTOSTART, "Start at Login", true, false, None::<&str>)?;
     // Checked tracks intent; the warning label covers the enabled-but-inactive
     // state since a checkmark alone can't signal "armed but not engaged".
@@ -578,14 +607,8 @@ fn build_tray_menu(
     let install_item = update_menu_item(labels.install)?;
     let whats_new_item = update_menu_item(labels.whats_new)?;
 
-    let mut items: Vec<&dyn tauri::menu::IsMenuItem<tauri::Wry>> = vec![&status, &connect];
-    let escapes = escape_items(cover, acts.show_disconnect);
-    if escapes.disconnect {
-        items.push(&disconnect);
-    }
-    if escapes.unblock {
-        items.push(&unblock);
-    }
+    let mut items: Vec<&dyn tauri::menu::IsMenuItem<tauri::Wry>> = vec![&status];
+    items.extend(connection.iter().map(|i| i as &dyn tauri::menu::IsMenuItem<tauri::Wry>));
     items.extend([
         &sep1 as &dyn tauri::menu::IsMenuItem<tauri::Wry>,
         &autostart,
@@ -1140,13 +1163,10 @@ fn handle_tray_event(app: &AppHandle, event: MenuEvent) {
             let app_handle = app.clone();
             tauri::async_runtime::spawn(async move {
                 let state = app_handle.state::<AppState>();
-                let response = state.bridge_send(BridgeRequest::Unblock).await;
-                let dialog_message = unblock_dialog_message(&response);
-                // Re-fetch Status and rebuild on every branch so the escape
-                // stays available for a retry.
-                let _ = state.bridge_send(BridgeRequest::Status).await;
+                let response = state.link.unblock().await;
                 rebuild_tray_menu(&app_handle);
-                if let Some(message) = dialog_message {
+                if let Some(message) = unblock_dialog_message(&response) {
+                    let app_handle = app_handle.clone();
                     tauri::async_runtime::spawn_blocking(move || {
                         use tauri_plugin_dialog::DialogExt;
                         app_handle
@@ -1156,6 +1176,10 @@ fn handle_tray_event(app: &AppHandle, event: MenuEvent) {
                             .blocking_show();
                     });
                 }
+                // Last, because it waits for a request that hangs. It corrects the menu if a Status answered from
+                // before the Unblock was committed after it.
+                let _ = state.bridge_send(BridgeRequest::Status).await;
+                rebuild_tray_menu(&app_handle);
             });
         }
         ID_LOCKDOWN => {

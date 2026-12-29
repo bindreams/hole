@@ -1301,6 +1301,124 @@ async fn oneshot_never_commits() {
     );
 }
 
+/// A link that believes the kill switch blocks, to a bridge that answers an Unblock and never answers a Start. Beside
+/// it, the Start under way on the client the app's requests share: it has reached the bridge.
+async fn link_with_a_hung_start(name: &str) -> (Arc<BridgeLink>, impl std::future::Future + Unpin) {
+    let path = test_socket_path(name);
+    let arrived = Arc::new(tokio::sync::Notify::new());
+    let start_arrived = Arc::clone(&arrived);
+    let hang = move || async move {
+        start_arrived.notify_one();
+        std::future::pending::<Json<EmptyResponse>>().await
+    };
+    let router = axum::Router::new().route(ROUTE_START, post(hang)).route(
+        hole_common::protocol::ROUTE_UNBLOCK,
+        post(|| async { Json(EmptyResponse {}) }),
+    );
+    let _server = serve_router(&path, router).await;
+    let link = Arc::new(test_link(path, noop_hook()));
+    link.cell()
+        .commit_status(false, None, true, standing(CoverPresence::Live), false);
+    let starting = Arc::clone(&link);
+    let mut start = Box::pin(async move {
+        starting
+            .send(BridgeRequest::Start {
+                attempt_id: "x".into(),
+                on_startup: None,
+                config: test_proxy_config(),
+            })
+            .await
+    });
+    tokio::select! {
+        answer = &mut start => panic!("the Start was answered: {answer:?}"),
+        () = arrived.notified() => {}
+    }
+    (link, start)
+}
+
+/// A tokio mutex hands a released lock to whoever queued for it, so `try_lock` then fails.
+#[skuld::test]
+async fn an_unblock_does_not_queue_for_the_client_of_a_hung_request() {
+    use std::future::Future;
+    let (link, start) = link_with_a_hung_start("unblock-queue").await;
+    let mut click = Box::pin(link.unblock());
+    std::future::poll_fn(|cx| {
+        let _ = click.as_mut().poll(cx);
+        std::task::Poll::Ready(())
+    })
+    .await;
+
+    drop(start);
+
+    assert!(
+        link.client.try_lock().is_ok(),
+        "the Unblock waits for the shared client"
+    );
+}
+
+/// Where this one would wait for the Start, `an_unblock_does_not_queue_for_the_client_of_a_hung_request` fails.
+#[skuld::test]
+async fn unblocks_are_answered_and_shown_while_another_request_hangs() {
+    let (link, _start) = link_with_a_hung_start("unblock-hung").await;
+
+    let clicks = tokio::join!(link.unblock(), link.unblock());
+
+    assert!(
+        matches!(clicks, (Ok(BridgeResponse::Ack), Ok(BridgeResponse::Ack))),
+        "{clicks:?}"
+    );
+    assert!(link.client.try_lock().is_err(), "the Start still holds the client");
+    let snap = link.cell().snapshot();
+    assert_eq!(
+        (snap.lockdown_enabled, snap.cover, snap.block()),
+        (false, CoverReport::NONE, HostBlock::Open)
+    );
+}
+
+/// A success says that Lockdown is off and every block the bridge could see is gone, and nothing about the tunnel.
+/// Every other outcome leaves the way out in the menu.
+#[skuld::test]
+async fn an_unblock_commits_only_its_success() {
+    for outcome in EVERY_OUTCOME {
+        for decision in [
+            CutoverDecision::PassThrough,
+            CutoverDecision::Mask,
+            CutoverDecision::UnmaskFailed,
+        ] {
+            let link = test_link(test_socket_path("unblock-table"), noop_hook());
+            let s0 = before();
+            link.cell()
+                .commit_status(true, None, s0.lockdown_enabled, s0.cover, s0.blocked_until_connected);
+            let unreached = link.record(ReqKind::of(&BridgeRequest::Unblock), decision, &outcome.make().await);
+            assert!(unreached.is_none(), "{outcome:?} / {decision:?}");
+            let expected = match outcome {
+                Outcome::Ack => ProxySnapshot {
+                    seq: 2,
+                    lockdown_enabled: false,
+                    cover: CoverReport::NONE,
+                    blocked_until_connected: false,
+                    ..s0
+                },
+                _ => s0,
+            };
+            assert_eq!(link.cell().snapshot(), expected, "{outcome:?} / {decision:?}");
+        }
+    }
+}
+
+/// A Mac bridge without root answers success without having been able to ask pf.
+#[skuld::test]
+fn an_unblock_keeps_a_block_the_bridge_could_not_see() {
+    let link = test_link(test_socket_path("unblock-unseen"), noop_hook());
+    link.cell()
+        .commit_status(false, None, true, standing(CoverPresence::Unreachable), false);
+    let unblock = ReqKind::of(&BridgeRequest::Unblock);
+    let unreached = link.record(unblock, CutoverDecision::PassThrough, &Ok(BridgeResponse::Ack));
+    assert!(unreached.is_none());
+    let snap = link.cell().snapshot();
+    assert_eq!((snap.lockdown_enabled, snap.block()), (false, HostBlock::KillSwitch));
+}
+
 #[skuld::test]
 async fn untracked_requests_never_commit() {
     let path = test_socket_path("untracked");

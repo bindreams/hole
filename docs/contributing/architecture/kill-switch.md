@@ -42,7 +42,10 @@ before any app exists and without reading the user's own config file, so the fil
 and depends on no other process. For the `--service` bridge that directory is a system location; a bridge started by hand
 keeps it in the invoking user's profile ([overview](overview.md)). An unreadable intent counts as armed for the Lockdown
 checkbox and label, and installs no cover at connect ([T1](#transitions)); an unreadable target authorises neither connecting nor
-disarming. The tray's **Unblock Network** item follows what may still block, not the intent.
+disarming. The tray's **Unblock Network** item follows what may still block, not the intent. The one time it reads the
+Lockdown setting is while the app connects or disconnects: a connect installs the block before it ends, and the bridge
+answers no Status until then. The item is never greyed, and its request goes to the bridge on a connection of its own,
+so a connect or disconnect that hangs does not hold it up.
 
 The presence values:
 
