@@ -9,6 +9,7 @@ use hyper_util::rt::TokioIo;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
+use std::sync::Arc;
 use tokio::io::AsyncBufReadExt as _;
 use tokio::task::JoinHandle;
 use tun_engine::gateway::{GatewayInfo, NextHop, ServerRoute};
@@ -179,7 +180,7 @@ impl Routing for StubRouting {
     type Splits = StubRoutes;
     type Bypass = ();
     type Cover = StubCover;
-    fn install(&self, _: &TunIdentity, _: IpAddr, _: &ServerRoute) -> InstallResult<StubRoutes, ()> {
+    fn install(&self, _: &Arc<TunIdentity>, _: IpAddr, _: &ServerRoute) -> InstallResult<StubRoutes, ()> {
         Ok(InstalledRoutes {
             splits: StubRoutes {
                 _state_dir: self.state_dir.clone(),

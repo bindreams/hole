@@ -61,7 +61,7 @@ fn install_routes(
     routing: &MockRouting,
 ) -> tun_engine::routing::InstallResult<<MockRouting as Routing>::Splits, <MockRouting as Routing>::Bypass> {
     let gateway = routing.default_gateway(SERVER_IP).unwrap();
-    routing.install(&tun(), SERVER_IP, &gateway)
+    routing.install(&Arc::new(tun()), SERVER_IP, &gateway)
 }
 
 fn standing_cover(routing: &MockRouting) -> <MockRouting as Routing>::Cover {

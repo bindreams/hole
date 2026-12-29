@@ -28,7 +28,10 @@ ask for `hole-tun` there.
 
 Who reads the identity afterwards:
 
-- `Routing::install` takes `tun.alias()` as the interface for the split routes, on both platforms.
+- `Routing::install` takes `tun.alias()` as the interface for the split routes, on both platforms. `SystemRouting`
+  keeps a `Weak` to the identity from before its first route command, and the dispatcher holds the `Arc` until the device
+  has closed. All that time `Routing::upstream` leaves the TUN out of the machine's default routes, and
+  `Routing::enters_tun` answers for it.
 - `Routing::install_lockdown` takes `tun.alias()` for the cover's permit on the TUN interface. How each platform turns
   the alias into a permit is in [what the cover permits](kill-switch.md#what-the-cover-permits).
 - On Windows, the LUID goes to the DNS-egress confinement and to the interface-metric call in `Dispatcher::new`.

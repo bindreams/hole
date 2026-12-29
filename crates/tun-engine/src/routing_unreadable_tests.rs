@@ -612,7 +612,6 @@ fn routes_over(
             installed,
             ..persisted_with_no_routes()
         },
-        Arc::new(tun("hole-tun")),
     ))
 }
 

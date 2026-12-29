@@ -86,8 +86,9 @@ pub struct Dispatcher {
     /// The identity of the TUN device this dispatcher opened. Captured
     /// before the device is consumed by `Engine::build`; threaded to
     /// `Dns::apply` so DNS is confined to the adapter this process actually
-    /// opened.
-    identity: TunIdentity,
+    /// opened. `Routing::install` keeps only a `Weak` to it, so it lasts until
+    /// this dispatcher drops, after the device has closed.
+    identity: Arc<TunIdentity>,
 }
 
 impl Dispatcher {
@@ -211,7 +212,7 @@ impl Dispatcher {
         let ipv6_assigned = device.ipv6_assigned();
 
         // Captured BEFORE `Engine::build` consumes `device` below.
-        let identity = device.identity().clone();
+        let identity = Arc::new(device.identity().clone());
 
         // Cancellation token drives shutdown.
         #[allow(clippy::disallowed_methods)]
@@ -287,7 +288,7 @@ impl Dispatcher {
     /// The identity of the TUN device this dispatcher opened — the LUID and
     /// alias of the concrete OS object, not a name lookup. Threaded to
     /// `Routing::install`, `Routing::install_lockdown` and `Dns::apply`.
-    pub fn identity(&self) -> &TunIdentity {
+    pub fn identity(&self) -> &Arc<TunIdentity> {
         &self.identity
     }
 

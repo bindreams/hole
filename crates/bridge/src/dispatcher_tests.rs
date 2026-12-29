@@ -49,7 +49,7 @@ pub(crate) fn build_dispatcher_over_cancel<F: Future<Output = ()> + Send + 'stat
         driver_abort,
         bomb: drop_bomb::DebugDropBomb::new("Dispatcher dropped without shutdown().await"),
         ipv6_assigned: None,
-        identity: tun_engine::TunIdentity::synthetic(0xFEED, "dispatcher-tests-tun"),
+        identity: Arc::new(tun_engine::TunIdentity::synthetic(0xFEED, "dispatcher-tests-tun")),
     }
 }
 

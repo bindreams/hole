@@ -17,15 +17,17 @@
 
 #![allow(clippy::disallowed_methods)] // attended test: bare-name host tools
 
+use std::cell::RefCell;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 use hole_test_observability::egress::{read_with_network_up, rerun_uncovered};
+use util::system_tool::SystemTool;
 
 use crate::gateway::{get_default_gateway_info, upstream, upstream_route, GatewayInfo, NextHop, ServerRoute};
 use crate::helpers::{create_bypass_tcp, create_bypass_udp};
 use crate::routing::state::STATE_FILE_NAME;
-use crate::routing::{InstalledRoutes, RoutedFamilies, RoutesInstalled, Routing, SystemRouting};
-use crate::routing::{SystemServerBypass, SystemSplitRoutes};
+use crate::routing::{exec_one, BestEffortPhase, FatalPhase, InstalledRoutes, RoutedFamilies, RoutesInstalled};
+use crate::routing::{Routing, SystemRouting, SystemServerBypass, SystemSplitRoutes};
 use crate::test_utils::{
     held_covers, hide_scoped_defaults, http_exchange, lookup_route, open_test_tun, quic_exchange, OwnedRoute,
     RouteLookup, TestTun, HTTP_TARGET, NETWORK_CONTROL, QUIC_TARGET,
@@ -49,7 +51,7 @@ fn install(
     server_route: &ServerRoute,
 ) -> Result<Routes, String> {
     let routes = routing
-        .install(tun.device.identity(), server, server_route)
+        .install(&tun.identity, server, server_route)
         .map_err(|failure| format!("install failed: {:?}", failure.error))?;
     let families = routes.splits.routed_families();
     if families != (RoutedFamilies { v4: true, v6: true }) {
@@ -187,8 +189,9 @@ fn routing_global_net_state_the_default_gateway_can_be_the_server() {
     });
 }
 
-/// The machine's own default routes read the same with the splits in as without them, and `enters_tun` follows the
-/// server's own route: with it the server stays outside the TUN, without it the splits take the server in.
+/// The machine's own default routes read the same between any two route commands of an install and with the splits in
+/// as without them, and `enters_tun` follows the server's own route: with it the server stays outside the TUN, without
+/// it the splits take the server in.
 #[skuld::test(labels = [TUN, GLOBAL_NET_STATE], serial = TUN)]
 fn routing_global_net_state_upstream_is_the_same_with_the_splits_in() {
     let runtime = runtime();
@@ -226,7 +229,36 @@ fn routing_global_net_state_upstream_is_the_same_with_the_splits_in() {
 
     let tun = open_test_tun();
     let by_the_gateway = ServerRoute::NeedsBypass(gateway);
-    let mut routes = install(&routing, &tun, SERVER_IP, &by_the_gateway).unwrap_or_else(|why| panic!("{why}"));
+    // Collected, not asserted in the runners: a panic there would leave the routes in with no guard to delete them.
+    let strayed = RefCell::new(Vec::new());
+    let read_after = |tool: SystemTool, args: &[String]| {
+        let read = upstream("between two route commands");
+        if read != before {
+            strayed.borrow_mut().push((tool.display_with(args), read));
+        }
+    };
+    let mut routes = routing
+        .install_with(
+            &tun.identity,
+            SERVER_IP,
+            &by_the_gateway,
+            |tool, args, phase| {
+                let outcome = exec_one::<FatalPhase>(tool, args, phase);
+                read_after(tool, args);
+                outcome
+            },
+            |tool, args, phase| {
+                let outcome = exec_one::<BestEffortPhase>(tool, args, phase);
+                read_after(tool, args);
+                outcome
+            },
+        )
+        .unwrap_or_else(|failure| panic!("install failed: {:?}", failure.error));
+    let strayed = strayed.take();
+    assert!(
+        strayed.is_empty(),
+        "the default routes read {strayed:?} while the routes went in, not {before:?}"
+    );
     assert_eq!(upstream("under the splits"), before);
     #[cfg(target_os = "macos")]
     crate::gateway::assert_the_choice_is_the_kernels(Some(tun.device.identity()));

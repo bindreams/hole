@@ -46,8 +46,8 @@ pub(crate) const SCHEMA_4_RECORD: &str = r#"{
 }"#;
 
 /// The TUN an install leads its splits into.
-pub(crate) fn tun(alias: &str) -> TunIdentity {
-    TunIdentity::synthetic(7, alias)
+pub(crate) fn tun(alias: &str) -> Arc<TunIdentity> {
+    Arc::new(TunIdentity::synthetic(7, alias))
 }
 
 fn command_failure(failure: SetupFailure) -> RouteCommandError {
@@ -169,12 +169,7 @@ type Issued = (SystemTool, Vec<String>);
 fn guard_deletes(record: RouteState) -> (Vec<Issued>, Vec<Issued>) {
     let tmp = tempfile::tempdir().unwrap();
     // Disarmed: the guards' drops would issue real route commands for anything still recorded.
-    let mut routes = ManuallyDrop::new(InstalledRoutes::over(
-        Arc::new(state::file(tmp.path())),
-        None,
-        record,
-        Arc::new(tun("hole-tun")),
-    ));
+    let mut routes = ManuallyDrop::new(InstalledRoutes::over(Arc::new(state::file(tmp.path())), None, record));
     fn issue(
         seen: &RefCell<Vec<Issued>>,
     ) -> impl Fn(SystemTool, &[String], BestEffortPhase) -> Result<(), CommandFailure> + '_ {
@@ -1426,7 +1421,6 @@ fn the_split_guard_reports_the_families_its_install_confirmed() {
         Arc::new(state::file(tmp.path())),
         None,
         session_state(without_a_split(&planned_routes(ipv4_server(), &ipv4_gw()), true)),
-        Arc::new(tun("hole-tun")),
     ));
     assert_eq!(routes.splits.routed_families(), RoutedFamilies { v4: true, v6: false });
 }
@@ -3188,19 +3182,98 @@ fn installed_guards(routing: &SystemRouting) -> ManuallyDrop<InstalledRoutes<Sys
     }
 }
 
-/// The TUN whose routes `upstream` leaves out and `enters_tun` looks for is the one of the splits standing now.
+/// Every route command of an install, its rollback and both teardowns runs with the TUN known, so that
+/// [`Routing::upstream`] leaves it out while routes go in and come out. Only its owner letting go, as the device closes,
+/// forgets it: not the split guard, whose delete may not be confirmed.
 #[skuld::test]
-fn the_tun_is_remembered_for_as_long_as_its_split_guard() {
+fn the_tun_is_known_to_every_route_command_and_until_its_device_closes() {
     let dir = tempfile::tempdir().unwrap();
     let routing = SystemRouting::new(dir.path().to_path_buf(), None);
-    assert_eq!(routing.installed_tun(), None, "nothing installed yet");
+    let device_tun = tun("hole-tun");
+    let known = || routing.installed_tun() == Some(tun("hole-tun"));
+    // Which step each route command belongs to, and whether the TUN was known while it ran.
+    let commands: RefCell<Vec<(&str, bool)>> = RefCell::new(Vec::new());
+    let ran = |step: &'static str| commands.borrow_mut().push((step, known()));
 
-    let routes = installed_guards(&routing);
-    assert_eq!(routing.installed_tun().as_deref(), Some(&tun("hole-tun")));
+    // An install that fails at its second split, and cannot confirm the rollback of the first. A loopback server gets
+    // no bypass, so no guard comes back.
+    let splits_added = Cell::new(0);
+    let failed = routing.install_with(
+        &device_tun,
+        "127.0.0.1".parse().unwrap(),
+        &ipv4_gw(),
+        |_, _, _| {
+            ran("setup");
+            splits_added.set(splits_added.get() + 1);
+            match splits_added.get() {
+                1 => Ok(()),
+                _ => Err(CommandFailure::Exit(1)),
+            }
+        },
+        |_, _, _| {
+            ran("rollback");
+            Err(CommandFailure::Exit(1))
+        },
+    );
+    assert!(failed.is_err_and(|failure| failure.bypass.is_none()));
 
-    // Its record lists every route, so a plain drop would issue real deletes.
+    // The next install first deletes what that one left.
+    let result = routing.install_with(
+        &device_tun,
+        ipv4_server(),
+        &ipv4_gw(),
+        |_, _, _| {
+            ran("setup");
+            Ok(())
+        },
+        |_, _, _| {
+            ran("sweep");
+            Ok(())
+        },
+    );
+    // Disarmed until the record names nothing: the guards' drops issue REAL netsh/route commands.
+    let mut routes = match result {
+        Ok(routes) => ManuallyDrop::new(routes),
+        Err(failure) => {
+            std::mem::forget(failure);
+            panic!("install succeeds when every command does");
+        }
+    };
+    routes.splits.teardown_with(|_, _, _| {
+        ran("split teardown");
+        Err(CommandFailure::Exit(1))
+    });
+    routes
+        .bypass
+        .as_mut()
+        .expect(SERVER_GETS_A_BYPASS)
+        .teardown_with(|_, _, _| {
+            ran("bypass teardown");
+            Ok(())
+        });
+
+    let mut commands = commands.into_inner();
+    assert!(
+        commands.iter().all(|(_, known)| *known),
+        "the TUN was unknown to a route command: {commands:?}"
+    );
+    commands.dedup_by_key(|(step, _)| *step);
+    assert_eq!(
+        commands.iter().map(|(step, _)| *step).collect::<Vec<_>>(),
+        [
+            "setup",
+            "rollback",
+            "sweep",
+            "setup",
+            "split teardown",
+            "bypass teardown"
+        ],
+    );
+
     drop_with_nothing_recorded(ManuallyDrop::into_inner(routes));
-    assert_eq!(routing.installed_tun(), None, "the splits are gone");
+    assert!(known(), "the split guard is gone, the device is not");
+    drop(device_tun);
+    assert_eq!(routing.installed_tun(), None, "the device is gone");
 }
 
 /// Drops the guards once their record names no route, so that the drops run no command.

@@ -1808,7 +1808,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             .identity()
             .clone();
         #[cfg(test)]
-        let tun_identity = tun_engine::TunIdentity::synthetic(0xFEED, WINDOWS_TUN_ALIAS);
+        let tun_identity = std::sync::Arc::new(tun_engine::TunIdentity::synthetic(0xFEED, WINDOWS_TUN_ALIAS));
 
         // The TUN's IPv6 verdict, read from the dispatcher because `Engine::build` has consumed the
         // device. Logged only. The probe of the TUN's own name decides whether the route runner stops at a
@@ -1874,7 +1874,13 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         if forwarder.is_some() {
             let advertise_ips: Vec<IpAddr> = config.dns.servers.clone();
             session.dns = match dns
-                .apply(advertise_ips, routed, tun_identity, server_ip, cancel.clone())
+                .apply(
+                    advertise_ips,
+                    routed,
+                    (*tun_identity).clone(),
+                    server_ip,
+                    cancel.clone(),
+                )
                 .await
             {
                 Ok(a) => Some(a),

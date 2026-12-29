@@ -464,7 +464,7 @@ impl Routing for MockRouting {
 
     fn install(
         &self,
-        tun: &TunIdentity,
+        tun: &Arc<TunIdentity>,
         server_ip: IpAddr,
         server_route: &ServerRoute,
     ) -> InstallResult<MockRoutes, MockBypass> {
