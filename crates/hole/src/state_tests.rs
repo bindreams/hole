@@ -350,6 +350,7 @@ fn observed_error_only_from_status_ok() {
         release_unconfirmed: false,
         blocked_until_connected: false,
         settings_revision: hole_common::settings::Revision::absent(),
+        folder_repair: hole_common::protocol::FolderRepair::None,
     });
     assert_eq!(
         observed_error(&status).as_deref(),
@@ -374,6 +375,7 @@ fn status_resp(running: bool) -> BridgeResponse {
         release_unconfirmed: false,
         blocked_until_connected: false,
         settings_revision: hole_common::settings::Revision::absent(),
+        folder_repair: hole_common::protocol::FolderRepair::None,
     }
 }
 
@@ -440,6 +442,7 @@ pub(crate) fn status_response(running: bool) -> StatusResponse {
         release_unconfirmed: false,
         blocked_until_connected: false,
         settings_revision: hole_common::settings::Revision::absent(),
+        folder_repair: hole_common::protocol::FolderRepair::None,
     }
 }
 
@@ -774,6 +777,7 @@ fn status_with(cover: CoverReport) -> Result<BridgeResponse, ClientError> {
         release_unconfirmed: cover.release_unconfirmed,
         blocked_until_connected: false,
         settings_revision: hole_common::settings::Revision::absent(),
+        folder_repair: hole_common::protocol::FolderRepair::None,
     })
 }
 
@@ -1551,6 +1555,7 @@ fn classify_lockdown_is_fail_closed_three_state() {
             release_unconfirmed: false,
             blocked_until_connected: false,
             settings_revision: hole_common::settings::Revision::absent(),
+            folder_repair: hole_common::protocol::FolderRepair::None,
         })
     };
     assert_eq!(

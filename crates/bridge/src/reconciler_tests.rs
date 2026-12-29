@@ -541,7 +541,7 @@ fn enclosing_fn(lines: &[&str], idx: usize) -> String {
 /// with no bridge (and so no `Routing` handle) can only use the latter, so a
 /// pattern naming only the former guards nothing against it. The free function can also be handed on as a value.
 fn cover_release_pattern() -> regex::Regex {
-    regex::Regex::new(r"\brelease_all(?:_covers)?\s*\(|\bfailclosed::release_all\)")
+    regex::Regex::new(r"\brelease_all(?:_covers)?\s*\(|\bfailclosed::release_all[),]")
         .expect("cover-release regex must compile")
 }
 

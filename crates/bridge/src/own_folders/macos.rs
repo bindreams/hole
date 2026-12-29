@@ -25,6 +25,8 @@ impl FolderKind {
         match self {
             FolderKind::State => 0o700,
             FolderKind::Logs => 0o755,
+            FolderKind::ServiceState => 0o700,
+            FolderKind::ServiceRoot => 0o755,
         }
     }
 }
@@ -139,6 +141,53 @@ pub(super) fn make(above: &Dir, name: &OsStr, kind: FolderKind, owner: Owner) ->
     let made = above.create_dir(name, kind.mode())?;
     dir_ops::hand_over(&made, ids(owner), kind.mode())
         .map_err(|causes| io::Error::other(crate::unsafe_folders::list_causes(&causes)))
+}
+
+/// Takes off `folder` the flags that keep it from being changed.
+pub(super) fn unfreeze(folder: &Dir) -> io::Result<()> {
+    folder.clear_immutable()
+}
+
+/// [`unfreeze`] for what is at `name` in `folder`.
+pub(super) fn unfreeze_file(folder: &Dir, name: &OsStr) -> io::Result<()> {
+    folder.clear_immutable_of(name)
+}
+
+/// The lock on the folder itself of the one take that may act in it. The lock file is not enough: another take can rename
+/// it while it is held.
+pub(super) struct OnlyTake<'a>(&'a Dir);
+
+impl Drop for OnlyTake<'_> {
+    fn drop(&mut self) {
+        // The lock file's handle carries a duplicate of this one, so closing this one would not end the lock.
+        if let Err(e) = self.0.file().unlock() {
+            tracing::warn!(
+                error = &e as &dyn std::error::Error,
+                "could not unlock a folder that was taken"
+            );
+        }
+    }
+}
+
+/// `None` while another take has the lock.
+pub(super) fn only_take(folder: &Dir) -> io::Result<Option<OnlyTake<'_>>> {
+    match folder.file().try_lock() {
+        Ok(()) => Ok(Some(OnlyTake(folder))),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+/// Returns once no take has the lock of [`only_take`].
+pub(super) fn wait_for_takes(folder: &Dir) -> io::Result<()> {
+    folder.file().lock()?;
+    drop(OnlyTake(folder));
+    Ok(())
+}
+
+/// Gives a right `folder` to the service's account. That is root, as whoever runs this.
+pub(super) fn give_to_the_service(_folder: &Dir, _kind: FolderKind) -> io::Result<()> {
+    Ok(())
 }
 
 /// Whether this process owns `folder`.

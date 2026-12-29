@@ -19,6 +19,10 @@ fn plist_has_bridge_run_args() {
     // ProgramArguments should include "bridge" and "run" as separate entries
     assert!(plist.contains("<string>bridge</string>"), "missing 'bridge' arg");
     assert!(plist.contains("<string>run</string>"), "missing 'run' arg");
+    assert!(
+        plist.contains("<string>--chown-dirs</string>"),
+        "missing '--chown-dirs'"
+    );
 }
 
 #[skuld::test]

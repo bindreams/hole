@@ -10,6 +10,7 @@ use crate::cutover::extract::{ServiceFolder, StageError, StagingFolders, Staging
 use crate::detached::DetachedWork;
 use crate::known_lockdown::{KnownLockdown, KnownLockdownCell};
 use crate::lifecycle::{AdmissionError, Attachment, Lifecycle};
+use crate::own_folders::service::{self, Repair};
 use crate::proxy::{Proxy, ProxyError};
 use crate::proxy_manager::{LockdownOffError, ProxyManager, ProxyState};
 use crate::server_test::{run_server_test, TestConfig};
@@ -27,7 +28,7 @@ use axum::response::IntoResponse;
 use axum::Json;
 use hole_common::config::StartupBehavior;
 use hole_common::protocol::{
-    DiagnosticsResponse, EmptyResponse, ErrorResponse, Hello, InvalidFilter, Leftover, LockdownRequest,
+    DiagnosticsResponse, EmptyResponse, ErrorResponse, FolderRepair, Hello, InvalidFilter, Leftover, LockdownRequest,
     MetricsResponse, ProxyConfig, Refused, StartError, StatusResponse, StopError, TestServerRequest,
     TestServerResponse, UpdateApplyRequest, VersionResponse, ROUTE_ATTACH, ROUTE_CANCEL, ROUTE_DIAGNOSTICS,
     ROUTE_LOCKDOWN, ROUTE_METRICS, ROUTE_REFRESH_ACCESS, ROUTE_RELOAD, ROUTE_SETTINGS, ROUTE_START, ROUTE_STATUS,
@@ -41,7 +42,7 @@ use hyper_util::rt::TokioIo;
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Mutex;
@@ -194,6 +195,8 @@ pub(crate) struct IpcState<P: Proxy, R: Routing> {
     pub(crate) test_server_config: TestConfig,
     /// The state folder of the installed service when this bridge is it: the only one an update stages in on macOS.
     pub(crate) service_folder: Option<ServiceFolder>,
+    /// [`IpcServer::report_repairs`]
+    pub(crate) folder_repair: Arc<OnceLock<FolderRepair>>,
 }
 
 impl<P: Proxy + 'static, R: Routing + 'static> IpcState<P, R> {
@@ -249,6 +252,7 @@ impl<P: Proxy + 'static, R: Routing + 'static> IpcState<P, R> {
             persist_entered: std::sync::Mutex::new(None),
             test_server_config: TestConfig::production(plugin_source),
             service_folder: None,
+            folder_repair: Arc::default(),
         }
     }
 }
@@ -265,6 +269,8 @@ pub struct IpcServer {
     pub(crate) lifecycle: Lifecycle,
     /// The handlers' [`IpcState::detached`].
     pub(crate) detached: DetachedWork,
+    /// The handlers' [`IpcState::folder_repair`].
+    folder_repair: Arc<OnceLock<FolderRepair>>,
 }
 
 impl IpcServer {
@@ -303,6 +309,7 @@ impl IpcServer {
 
         let lifecycle = state.lifecycle.clone();
         let detached = state.detached.clone();
+        let folder_repair = Arc::clone(&state.folder_repair);
         let version = state.version.clone();
         let router = build_router(Arc::new(state), &version);
         Ok(Self {
@@ -310,7 +317,15 @@ impl IpcServer {
             router,
             lifecycle,
             detached,
+            folder_repair,
         })
+    }
+
+    /// Makes `Status` say what was repaired of the service's folders, for as long as this bridge runs. The start calls it
+    /// once, before anything is served.
+    pub(crate) fn report_repairs(&self, repairs: &[Repair]) {
+        let first = self.folder_repair.set(service::to_report(repairs));
+        debug_assert!(first.is_ok(), "a service starts once");
     }
 
     /// Test-only shim: production calls `bind_with_log_dir`. The log dir defaults to a fresh temp dir so per-test
@@ -366,6 +381,7 @@ impl IpcServer {
             router,
             lifecycle: _,
             detached,
+            folder_repair: _,
         } = self;
         info!("IPC server listening");
         let mut tasks = tokio::task::JoinSet::new();
@@ -593,6 +609,7 @@ async fn handle_status<P: Proxy + 'static, R: Routing + 'static>(
         release_unconfirmed: state.unreleased_covers.any_unmeasured(),
         blocked_until_connected: proxy.blocked_until_connected,
         settings_revision: state.settings.settings_async().await.revision(),
+        folder_repair: state.folder_repair.get().copied().unwrap_or(FolderRepair::None),
     })
 }
 

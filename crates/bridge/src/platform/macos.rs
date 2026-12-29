@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use tracing::info;
 
 use crate::dir_ops::{read_vouched_file, OwnedFile};
+use crate::own_folders::service::{repair_for_an_install, AtStart};
 use crate::plugin_repair::{EmbeddedPlugin, PluginDirLayout, Prepared, RepairOutcome, RepairVerdict};
 use crate::proxy::PluginSource;
 use crate::service_start::InstallStart;
@@ -80,6 +81,7 @@ pub fn generate_plist(binary_path: &str) -> String {
         <string>{log_dir}</string>
         <string>--state-dir</string>
         <string>{state_dir}</string>
+        <string>--chown-dirs</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -184,6 +186,7 @@ pub fn install_as(start: InstallStart, target: InstallTarget) -> std::io::Result
         InstallStart::Automatic => {}
         InstallStart::LeaveDisabled => unreachable!("only the Windows bridge reports a disabled service"),
     }
+    repair_for_an_install().map_err(std::io::Error::other)?;
     write_service_files(&ServiceFiles::system(), &target)?;
 
     // Use modern launchctl bootstrap (replaces deprecated `load -w`)
@@ -559,14 +562,16 @@ fn running_verdict(registration: Registration) -> std::io::Result<bool> {
 /// next to `bridge.log`).
 ///
 /// `plugins` are the plugin binaries `hole` carries; the service makes [`PLUGIN_DIR`] hold exactly those before it
-/// serves anything.
+/// serves anything. `folders` is what is known of the service's own folders by now.
 pub fn run(
     socket_path: &std::path::Path,
     state_dir: &std::path::Path,
     log_dir: &std::path::Path,
     version: &str,
     plugins: &'static [EmbeddedPlugin],
+    folders: AtStart,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let folders = folders.root_repaired()?;
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(async {
         // The repair of this start writes it; the plugin source reads it.
@@ -605,9 +610,10 @@ pub fn run(
         // Held for this bridge's entire run — see crate::liveness's module
         // doc and foreground.rs's identical acquisition.
         let state_dir_liveness = state_dir.to_path_buf();
-        let _liveness =
-            tokio::task::spawn_blocking(move || crate::liveness::BridgeLiveness::acquire(&state_dir_liveness, None))
-                .await??;
+        let (repairs, _liveness) = tokio::task::spawn_blocking(move || folders.repair_and_lock(&state_dir_liveness))
+            .await?
+            .map_err(|e| e as Box<dyn std::error::Error>)?;
+        server.report_repairs(&repairs);
         // Repairs come first: a bridge wedged or stopped in any later step never reaches a repair placed after it
         // (Windows does the same, `registration::run_startup_steps`). Nothing is served yet, and the one bridge that
         // holds the liveness lock is the only repairer. The reap of an earlier bridge's plugins comes first, since one

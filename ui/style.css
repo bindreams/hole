@@ -1354,6 +1354,20 @@ the rows that actually toggle `hidden`. */
   margin: 0.3rem 0;
 }
 
+/* Notice of a repaired folder =====  */
+.folder-notice {
+  margin: 0;
+  padding: 0.6rem 0.8rem;
+  background: var(--amber-bg);
+  color: var(--amber-text);
+  font-size: 0.8rem;
+  line-height: 1.4;
+}
+
+.folder-notice[hidden] {
+  display: none;
+}
+
 /* Toast =====  */
 .toast-container {
   position: fixed;

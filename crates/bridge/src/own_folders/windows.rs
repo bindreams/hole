@@ -28,6 +28,16 @@ pub(super) fn privileged<R>(f: impl FnOnce() -> R) -> io::Result<R> {
     util::dir::with_file_privileges(f)
 }
 
+/// Whether other accounts may add files and folders. An installed service's folder inherits that from `ProgramData`.
+fn others_may_add(kind: FolderKind) -> bool {
+    match kind {
+        FolderKind::State => false,
+        FolderKind::Logs => false,
+        FolderKind::ServiceState => false,
+        FolderKind::ServiceRoot => true,
+    }
+}
+
 /// The answer of [`as_made`].
 struct Verdict {
     right: bool,
@@ -78,6 +88,7 @@ fn only_trusted_accounts_control(access: &Access, kind: FolderKind, trusted: imp
         }
         let allowed = match rights {
             Rights::Read => kind.others_may_read(),
+            Rights::Add => others_may_add(kind),
             Rights::Change | Rights::Full => false,
         };
         if allowed {
@@ -144,11 +155,60 @@ pub(crate) fn private_list(user: Option<&str>, flags: &str) -> String {
         .fold("D:P".to_owned(), |list, sid| format!("{list}(A;{flags};FA;;;{sid})"))
 }
 
+/// The access list Hole makes a folder with. `user` has full control, as the system's accounts have.
+fn made_list(kind: FolderKind, user: Option<&str>) -> String {
+    let list = private_list(user, "OICI");
+    match kind {
+        FolderKind::State => list,
+        FolderKind::Logs => list,
+        FolderKind::ServiceState => list,
+        // Every account may read, as in the folder that `ProgramData` makes.
+        FolderKind::ServiceRoot => format!("{list}(A;OICI;0x1200a9;;;BU)"),
+    }
+}
+
 /// Makes the folder `name` in `above`, from the start with the list it keeps.
-pub(super) fn make(above: &Dir, name: &OsStr, _kind: FolderKind, _owner: Owner) -> io::Result<()> {
+pub(super) fn make(above: &Dir, name: &OsStr, kind: FolderKind, _owner: Owner) -> io::Result<()> {
     above
-        .create_dir(name, &private_list(Some(&current_user_sid()?), "OICI"))
+        .create_dir(name, &made_list(kind, Some(&current_user_sid()?)))
         .map(drop)
+}
+
+/// Windows has no flag that keeps an administrator from changing a folder.
+pub(super) fn unfreeze(_folder: &Dir) -> io::Result<()> {
+    Ok(())
+}
+
+/// See [`unfreeze`]: a read-only file can be renamed.
+pub(super) fn unfreeze_file(_folder: &Dir, _name: &OsStr) -> io::Result<()> {
+    Ok(())
+}
+
+/// What the one take that may act in a folder holds besides the lock file: nothing, since Windows lets nobody rename or
+/// remove a locked file.
+pub(super) struct OnlyTake;
+
+pub(super) fn only_take(_folder: &Dir) -> io::Result<Option<OnlyTake>> {
+    Ok(Some(OnlyTake))
+}
+
+/// See [`OnlyTake`]: there is nothing to wait for but the lock file.
+pub(super) fn wait_for_takes(_folder: &Dir) -> io::Result<()> {
+    Ok(())
+}
+
+/// Gives a right `folder` to the service's account, SYSTEM, without the entry of the person who runs this: the service
+/// cannot always tell that they are an administrator. A folder that is right without that entry is left as it is.
+pub(super) fn give_to_the_service(folder: &Dir, kind: FolderKind) -> io::Result<()> {
+    if is_right_without_a_person(&Access::of(folder.file())?, kind) {
+        return Ok(());
+    }
+    folder.set_security(&format!("O:SY{}", made_list(kind, None)))
+}
+
+/// Whether the folder is right when only the system's own accounts are trusted.
+fn is_right_without_a_person(access: &Access, kind: FolderKind) -> bool {
+    as_made(access, kind, SYSTEM.sid, || Ok(Vec::new())).right
 }
 
 /// Whether this process's account owns `folder`.
@@ -171,9 +231,9 @@ pub(super) fn close(folder: &Dir) -> Result<(), NotClosed> {
 }
 
 /// Gives `folder` the list Hole makes one with.
-pub(super) fn open_up(folder: &Dir, _kind: FolderKind, _owner: Owner) -> io::Result<()> {
+pub(super) fn open_up(folder: &Dir, kind: FolderKind, _owner: Owner) -> io::Result<()> {
     let me = current_user_sid()?;
-    folder.set_security(&format!("O:{me}{}", private_list(Some(&me), "OICI")))
+    folder.set_security(&format!("O:{me}{}", made_list(kind, Some(&me))))
 }
 
 pub(super) fn take_file(folder: &Dir, name: &OsStr, _owner: Owner, _mode: u32) -> io::Result<()> {

@@ -146,6 +146,38 @@ sees](../bridge-cli.md#the-directories-of-a-bridge-run-by-hand) is on the comman
 - **No access list is propagated.** Windows can apply a folder's new list to everything in it; this code sets it on the
   folder alone (`Dir::set_security`), as a folder a person named can hold more than Hole's files.
 
+### The folders of the installed service
+
+The service checks its own two folders at every start and repairs them with the same take
+({src}`crates/bridge/src/own_folders/service.rs`). The outer folder is `C:\ProgramData\hole` on Windows and `/var/db/hole`
+on macOS (`FolderKind::ServiceRoot`), and the state folder is `state` in it (`FolderKind::ServiceState`).
+
+| Who                                                 | Outer folder                                         | State folder                                                                     | If the folder is in use | If a repair fails                                                                                                              |
+| --------------------------------------------------- | ---------------------------------------------------- | -------------------------------------------------------------------------------- | ----------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| The service                                         | Before it opens its log and its socket               | Right before it takes `bridge-liveness.lock`, in `RootRepaired::repair_and_lock` | Waits                   | The service ends                                                                                                               |
+| `hole bridge install`                               | Before it writes the service's files or registration | Right after the outer folder                                                     | Fails                   | The install fails                                                                                                              |
+| `hole bridge unlock`, `release-covers`, `uninstall` | Before it takes the lock                             | Right after the outer folder                                                     | Refuses                 | The covers are released with an empty temporary folder in place of the state folder, and the command says what it did not save |
+
+- **What is right.** The state folder is as one of a bridge run by hand, for SYSTEM or root. Other accounts may read the
+  outer folder. On Windows they may also add names to it, which it inherits from `C:\ProgramData`. An entry
+  that lets them change the files made in it is wrong.
+- **What is kept.** The same files as in a take by hand: the settings and the target are taken, and the crash records are
+  renamed. A repair does not lift a block.
+- **A link in the place of either folder is removed**, and a folder is made. What the link led to is not touched.
+- **The lock comes before every change to the state folder**, so that no two repairs act in it at once. On Windows a locked
+  file cannot be renamed. On macOS it can, so there a repair also holds an `flock` on the folder itself. The outer folder has
+  no lock: each repair sets one owner and one list in it, and either result is right.
+- **macOS flags** (`uchg`, `uappnd`, `schg`, `sappnd`) are cleared from the folder and from Hole's files first. They stop root too.
+- **What the service says.** Each repair is a warning in the log, without paths or accounts. `Status` carries `folder_repair`
+  until the service ends, and the dashboard shows it. If the outer folder cannot be repaired on Windows, no log is opened in
+  it, and the service's exit code is the system's error, or 1.
+- **The service is registered with `--chown-dirs`.** `--service` alone does the same, and `--no-chown-dirs` makes the service end
+  instead of repairing.
+- **Limits.** A folder that changes while the service runs is looked at again at the next start. A program that had a folder open
+  before a repair keeps its access until it ends. A program that holds one of Hole's files open so that it cannot be renamed or
+  changed makes the repair fail, and one that holds the lock file, or on
+  macOS a lock on the folder itself, makes the service wait.
+
 ## System folders Hole writes in (macOS)
 
 The install puts the helper in `/Library/PrivilegedHelperTools` and the property list in `/Library/LaunchDaemons`, and an

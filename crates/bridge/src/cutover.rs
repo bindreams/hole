@@ -22,6 +22,8 @@ pub use tun_engine::routing::failclosed::{CoverKind, ReleaseError};
 pub use tun_engine::RoutingError;
 use util::versioned_file::StoreError;
 
+use crate::own_folders::service::{self, Repair, RepairError};
+
 /// The privileged service's state dir (Windows: `C:\ProgramData\hole\state`),
 /// where the crash-recovery state and the lockdown intent and cover state live.
 /// `unlock` needs it without a running bridge, so it resolves the same
@@ -233,9 +235,71 @@ pub fn run_detached(_payload: &Path, _target_version: &Version) -> std::io::Resu
 /// [`Clearance`] is what the release could not prove (on Windows, the two
 /// boot-time twins on any boot where no bridge engaged). `hole bridge unlock`
 /// prints it with [`release_clearance_report`].
-pub fn unlock() -> Result<Clearance, UnlockError> {
-    // The free function for the reason `release_covers` gives.
-    unlock_with(&service_state_dir(), tun_engine::routing::failclosed::release_all)
+pub fn unlock() -> Result<Released, UnlockError> {
+    unlock_in(
+        &service_state_dir(),
+        service::repair_both,
+        // The free function for the reason `release_covers` gives.
+        tun_engine::routing::failclosed::release_all,
+    )
+}
+
+/// What [`unlock`] and [`release_covers`] did when every cover is gone.
+#[derive(Debug)]
+pub struct Released {
+    pub clearance: Clearance,
+    /// What was repaired of the service's folders. An error: they could not be repaired, so their records were not used
+    /// and nothing was saved in them.
+    pub folders: Result<Vec<Repair>, RepairError>,
+}
+
+impl Released {
+    /// What the person who released the covers has to know, for the build `running_version`.
+    pub fn report(&self, running_version: &str) -> Vec<String> {
+        let mut report = match &self.folders {
+            Ok(repairs) => repairs.iter().map(Repair::summary).collect(),
+            Err(e) => vec![format!(
+                "covers released, but {e}. Nothing was saved there: that you are disconnected and that the kill switch \
+                 is off is not recorded, and an installed Hole may connect or block again when it next starts"
+            )],
+        };
+        report.extend(release_clearance_report(&self.clearance, running_version));
+        report
+    }
+}
+
+/// [`unlock_with`] in the state folder that `repair` repairs, or in an empty one if it cannot.
+fn unlock_in(
+    state_dir: &Path,
+    repair: impl FnOnce(&Path) -> Result<Vec<Repair>, RepairError>,
+    release: impl FnOnce(&CoverLock) -> Result<Clearance, ReleaseError>,
+) -> Result<Released, UnlockError> {
+    let folders = repair(state_dir);
+    let clearance = match &folders {
+        Ok(_) => {
+            let released = unlock_with(state_dir, release);
+            leave_to_the_service(state_dir);
+            released?
+        }
+        Err(e) if e.is_in_use() => return Err(UnlockError::BridgeRuns),
+        Err(e) => {
+            tracing::warn!("releasing without the service's records: {e}");
+            let no_records = tempfile::tempdir().map_err(UnlockError::Liveness)?;
+            unlock_with(no_records.path(), release)?
+        }
+    };
+    Ok(Released { clearance, folders })
+}
+
+/// The files written here gave the person who runs this an entry in the folder's access list (Windows). A bridge that runs
+/// by now has the same permissions as before.
+fn leave_to_the_service(state_dir: &Path) {
+    if let Err(e) = service::give_to_the_service(state_dir) {
+        tracing::warn!(
+            error = &e as &dyn std::error::Error,
+            "could not give the state folder back to the service"
+        );
+    }
 }
 
 /// Why [`unlock`] did not finish.
@@ -338,18 +402,47 @@ fn unlock_with(
 /// (`bridge-boottime.json`).
 ///
 /// The reasoning is in `docs/contributing/architecture/kill-switch-uninstall.md`.
-pub fn release_covers() -> std::io::Result<Clearance> {
-    let state_dir = service_state_dir();
-    let others = peer_state_dirs();
-    release_covers_with(
-        &state_dir,
-        &others,
+pub fn release_covers() -> std::io::Result<Released> {
+    release_covers_in(
+        &service_state_dir(),
+        &peer_state_dirs(),
+        service::repair_both,
         // The free function, not `Routing::release_all_covers`: there is no
         // bridge here, so no `Routing` handle to reach the trait method
         // through. `reconciler_tests.rs`'s sanctioned-caller guard matches both
         // forms so this site is visible to it.
         |lock| tun_engine::routing::failclosed::release_all(lock).map_err(|e| std::io::Error::other(e.cause)),
     )
+}
+
+/// [`release_covers_with`] in the state folder that `repair` repairs, or in an empty one if it cannot.
+fn release_covers_in(
+    state_dir: &Path,
+    peers: &[PathBuf],
+    repair: impl FnOnce(&Path) -> Result<Vec<Repair>, RepairError>,
+    release: impl FnOnce(&CoverLock) -> std::io::Result<Clearance>,
+) -> std::io::Result<Released> {
+    let folders = repair(state_dir);
+    let clearance = match &folders {
+        Ok(_) => {
+            let released = release_covers_with(state_dir, peers, release);
+            leave_to_the_service(state_dir);
+            released?
+        }
+        Err(e) if e.is_in_use() => return Err(bridge_runs_in(state_dir)),
+        Err(e) => {
+            tracing::warn!("releasing without the service's records: {e}");
+            release_covers_with(tempfile::tempdir()?.path(), peers, release)?
+        }
+    };
+    Ok(Released { clearance, folders })
+}
+
+fn bridge_runs_in(state_dir: &Path) -> std::io::Error {
+    std::io::Error::other(format!(
+        "a bridge is still running on {}; end it, then uninstall again",
+        state_dir.display()
+    ))
 }
 
 /// The operator's last word on a cover release, or `None` when the sweep proved
@@ -575,10 +668,7 @@ fn release_covers_with(
     release: impl FnOnce(&CoverLock) -> std::io::Result<Clearance>,
 ) -> std::io::Result<Clearance> {
     let Some(liveness) = crate::liveness::BridgeLiveness::try_acquire(state_dir, None)? else {
-        return Err(std::io::Error::other(format!(
-            "a bridge is still running on {}; end it, then uninstall again",
-            state_dir.display()
-        )));
+        return Err(bridge_runs_in(state_dir));
     };
     let mut held = vec![liveness];
     let mut probed: Vec<&Path> = vec![state_dir];

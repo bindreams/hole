@@ -10,7 +10,8 @@ folders](privileged-folders.md).
 A lock on a file goes through `file_lock::Exclusive` ({src}`crates/file-lock/src/exclusive.rs`: `flock` on Unix,
 `LockFileEx` on Windows), not a second implementation. The bridge's liveness lock, `bridge-liveness.lock` in the state
 directory, is built on it ({src}`crates/bridge/src/liveness.rs`). It is held for the bridge's whole run, and `hole bridge unlock` takes it to refuse to run against a live bridge. So does [a take of a bridge's
-folder](privileged-folders.md#the-bridges-own-folders). A state file takes no lock file of its own.
+folder](privileged-folders.md#the-bridges-own-folders). The error of a lock that cannot be taken names no path:
+`NotLocked::path` has it, and the service's log and the command line print it with `liveness::text_with_lock_file`. A state file takes no lock file of its own.
 
 Whatever is at the lock's name is chosen by an attacker, and the name can change between any two calls that take it.
 `Exclusive` therefore decides on what an attacker cannot change once the file is open. The protocol, in the module doc:

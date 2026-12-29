@@ -638,6 +638,21 @@ impl Dir {
         platform::access_list::clear(&self.file).map(drop)
     }
 
+    /// Takes off the directory the flags that keep it from being changed, by root too (`chflags(1)`: immutable and
+    /// append-only).
+    #[cfg(target_os = "macos")]
+    pub fn clear_immutable(&self) -> io::Result<()> {
+        platform::flags::clear(&self.file)
+    }
+
+    /// [`Self::clear_immutable`] of what is at `name`, itself and not what it points at. A regular file with a second
+    /// name is left as it is: it may be somebody's file elsewhere. So is what cannot be opened.
+    #[cfg(target_os = "macos")]
+    pub fn clear_immutable_of(&self, name: &OsStr) -> io::Result<()> {
+        single_component(name)?;
+        platform::flags::clear_of(&self.file, name)
+    }
+
     /// Writes `bytes` to `name` as a whole or not at all: a same-directory temp file is written,
     /// synced, sealed to its owner (unix: `fchmod 0600`, `fchown(owner)`), passed to `protect` (the
     /// place for a Windows ACL) and then renamed over `name`. Everything is done through the temp

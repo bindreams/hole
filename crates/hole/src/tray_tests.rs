@@ -619,6 +619,7 @@ fn status_resp(running: bool) -> BridgeResponse {
         release_unconfirmed: false,
         blocked_until_connected: false,
         settings_revision: hole_common::settings::Revision::absent(),
+        folder_repair: hole_common::protocol::FolderRepair::None,
     }
 }
 

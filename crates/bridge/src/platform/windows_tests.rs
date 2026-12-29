@@ -402,10 +402,31 @@ fn the_registered_service_runs_the_bridge_as_local_system_whatever_its_start_typ
                 "--log-dir",
                 "logs",
                 "--state-dir",
-                "state"
+                "state",
+                "--chown-dirs"
             ],
             "{start:?}"
         );
+    }
+}
+
+#[skuld::test]
+fn a_service_that_could_not_repair_its_folder_exits_with_the_systems_error() {
+    use crate::own_folders::{FolderKind, Reason};
+    let not_repaired = |error| RepairError {
+        folder: FolderKind::ServiceRoot,
+        reason: Reason::NotTaken {
+            path: "hole".into(),
+            error,
+        },
+    };
+    let table: [(Box<dyn std::error::Error>, u32); 3] = [
+        (not_repaired(std::io::Error::from_raw_os_error(32)).into(), 32),
+        (not_repaired(std::io::Error::other("no code")).into(), 1),
+        (std::io::Error::from_raw_os_error(5).into(), 1),
+    ];
+    for (error, code) in table {
+        assert_eq!(exit_code_of(&*error), code, "{error}");
     }
 }
 

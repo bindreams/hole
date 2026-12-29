@@ -30,9 +30,9 @@ pub(crate) fn access_of(path: &Path) -> String {
 }
 
 /// Keeps a file or folder from being renamed or changed, by root too, until it is dropped.
-pub(super) struct Pin(PathBuf);
+pub(crate) struct Pin(PathBuf);
 
-pub(super) fn pin(path: &Path) -> Pin {
+pub(crate) fn pin(path: &Path) -> Pin {
     set_flags(path, libc::UF_IMMUTABLE);
     Pin(path.to_path_buf())
 }
@@ -53,12 +53,13 @@ impl Drop for Pin {
     }
 }
 
-fn set_flags(path: &Path, flags: libc::c_uint) {
+/// Of `path` itself, also if it is a link.
+pub(crate) fn set_flags(path: &Path, flags: libc::c_uint) {
     use std::os::unix::ffi::OsStrExt;
     let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
     // SAFETY: the path is a NUL-terminated string that outlives the call.
-    let rc = unsafe { libc::chflags(c_path.as_ptr(), flags) };
-    assert_eq!(rc, 0, "chflags: {}", std::io::Error::last_os_error());
+    let rc = unsafe { libc::lchflags(c_path.as_ptr(), flags) };
+    assert_eq!(rc, 0, "lchflags: {}", std::io::Error::last_os_error());
 }
 
 fn mode_of(path: &Path) -> u32 {

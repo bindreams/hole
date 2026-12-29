@@ -116,6 +116,42 @@ The message "an update needs Hole's installed service, and this bridge was start
 {term}`bridge` that someone started from a terminal. End that bridge, restart the computer so that Hole's own service
 answers, connect once, then update again.
 
+## A notice about Hole's folder
+
+Hole's service checks the permissions of its own folder each time it starts. The notice stays in the dashboard, for every
+account, until the service starts again and finds nothing to repair.
+
+| The notice says                                             | What Hole did                                                                       | What to do                                                                   |
+| ----------------------------------------------------------- | ----------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| Other accounts on this computer could change Hole's folder. | It closed the folder to them and kept your settings, **Lockdown** included.         | Check that the servers and the filter rules are yours. Restart the computer. |
+| Hole's folder had been replaced by a link to another place. | It removed the link and made the folder again. What the link led to is still there. | Check your settings, **Lockdown** included: some may be missing.             |
+
+A program that already had the folder open keeps its access until you restart the computer.
+
+### A service that does not start on Windows
+
+If Hole's service cannot repair its folder, it stops, and it may write no new line in `C:\ProgramData\hole\logs\bridge.log`.
+The reason is then in its exit code. In a terminal:
+
+```powershell
+sc.exe query HoleBridge
+```
+
+The number after `WIN32_EXIT_CODE` is an error of Windows, and `net helpmsg` with that number prints its text:
+
+```powershell
+net helpmsg 32
+```
+
+Error 32 means that another program has one of Hole's files open. End that program or restart the computer. For any other
+number, restart the computer. If the service still does not start, [collect the logs](#collecting-the-logs) and report the
+number as described in [Getting help](#getting-help).
+
+On a Mac the reason is in `/var/log/hole/bridge.log`.
+
+A program that holds Hole's lock file, `bridge-liveness.lock`, delays the service, `hole bridge unlock` and an uninstall. End
+that program or restart the computer.
+
 ## Restoring internet access
 
 Hole changes the computer's routes and DNS settings to send traffic through the tunnel, and it puts them back when it

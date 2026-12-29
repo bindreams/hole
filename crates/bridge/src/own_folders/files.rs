@@ -27,8 +27,11 @@ impl FolderKind {
     fn takes(self, home: FolderKind) -> bool {
         match (self, home) {
             (FolderKind::State, _) => true,
-            (FolderKind::Logs, FolderKind::State) => false,
+            (FolderKind::ServiceState, _) => true,
             (FolderKind::Logs, FolderKind::Logs) => true,
+            (FolderKind::Logs, FolderKind::State | FolderKind::ServiceState | FolderKind::ServiceRoot) => false,
+            // None of the files is right in it, only in the folders below it.
+            (FolderKind::ServiceRoot, _) => false,
         }
     }
 }

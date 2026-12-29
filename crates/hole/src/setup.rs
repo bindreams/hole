@@ -641,9 +641,10 @@ pub fn uninstall_bridge(keep_covers: bool) -> Result<(), Box<dyn std::error::Err
         // it — a clearance reported in one path and dropped in the other is
         // how the two drift.
         || {
-            let clearance = hole_bridge::cutover::release_covers()?;
-            if let Some(report) = hole_bridge::cutover::release_clearance_report(&clearance, hole::version::VERSION) {
-                cli_log!(warn, "{report}");
+            let released =
+                hole_bridge::cutover::release_covers().map_err(|e| hole_bridge::liveness::text_with_lock_file(&e))?;
+            for line in released.report(hole::version::VERSION) {
+                cli_log!(warn, "{line}");
             }
             Ok(())
         },

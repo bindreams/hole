@@ -19,6 +19,7 @@ const defaultInvokeImpl = (cmd: string, _args?: unknown): Promise<unknown> => {
       error: null,
       invalid_filters: [],
       udp_proxy_available: null,
+      folder_repair: null,
       ipv6_bypass_available: null,
     });
   if (cmd === "get_metrics")
@@ -190,6 +191,7 @@ describe("init ordering", () => {
           error: null,
           invalid_filters: [],
           udp_proxy_available: null,
+          folder_repair: null,
           ipv6_bypass_available: null,
         });
       if (cmd === "get_metrics")

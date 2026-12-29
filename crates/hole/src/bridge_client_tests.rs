@@ -37,6 +37,7 @@ async fn spawn_mock_bridge(path: &std::path::Path) -> tokio::task::JoinHandle<()
                     release_unconfirmed: false,
                     blocked_until_connected: false,
                     settings_revision: hole_common::settings::Revision::absent(),
+                    folder_repair: hole_common::protocol::FolderRepair::None,
                 })
             }),
         )
@@ -133,6 +134,7 @@ fn send_status_request_receives_response() {
                 release_unconfirmed: false,
                 blocked_until_connected: false,
                 settings_revision: hole_common::settings::Revision::absent(),
+                folder_repair: hole_common::protocol::FolderRepair::None,
             }
         );
     });
@@ -156,6 +158,7 @@ fn the_status_carries_the_revision_the_bridge_sent() {
             release_unconfirmed: false,
             blocked_until_connected: false,
             settings_revision: sent.clone(),
+            folder_repair: hole_common::protocol::FolderRepair::None,
         };
         let answer = move || async move { Json(status) };
         let router = axum::Router::new().route(hole_common::protocol::ROUTE_STATUS, axum::routing::get(answer));
@@ -604,6 +607,7 @@ async fn spawn_error_bridge(path: &std::path::Path) -> tokio::task::JoinHandle<(
                     release_unconfirmed: false,
                     blocked_until_connected: false,
                     settings_revision: hole_common::settings::Revision::absent(),
+                    folder_repair: hole_common::protocol::FolderRepair::None,
                 })
             }),
         )
@@ -759,6 +763,7 @@ async fn spawn_status_mock(path: &std::path::Path, version: Option<&'static str>
                 release_unconfirmed: false,
                 blocked_until_connected: false,
                 settings_revision: hole_common::settings::Revision::absent(),
+                folder_repair: hole_common::protocol::FolderRepair::None,
             })
         }),
     );

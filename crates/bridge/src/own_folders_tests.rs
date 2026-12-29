@@ -12,8 +12,11 @@ mod os;
 #[path = "own_folders_tests/windows_tests.rs"]
 mod os;
 
+pub(crate) use os::pin;
+#[cfg(target_os = "macos")]
+pub(crate) use os::set_flags;
 pub(crate) use os::{access_of, let_others_in};
-use os::{keep_from_changing, pin, without_privileges, KEEP_THE_OWNER_OUT, OWNER};
+use os::{keep_from_changing, without_privileges, KEEP_THE_OWNER_OUT, OWNER};
 
 /// A change to a folder, and what a failed test calls it.
 type NamedChange = (&'static str, fn(&Path));
@@ -70,7 +73,7 @@ fn assert_a_bridge_starts_in(folder: &Path) {
 }
 
 /// The names in `folder`, sorted.
-pub(super) fn names(folder: &Path) -> Vec<String> {
+pub(crate) fn names(folder: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(folder)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())

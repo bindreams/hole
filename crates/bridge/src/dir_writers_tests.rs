@@ -587,6 +587,7 @@ fn taken_folder_writers() -> Vec<Writer> {
             sources: &[
                 "crates/bridge/src/own_folders.rs",
                 "crates/bridge/src/own_folders/macos.rs",
+                "crates/bridge/src/own_folders/service.rs",
                 "crates/bridge/src/own_folders/windows.rs",
             ],
             names: &[crate::target::STATE_FILE_NAME],
@@ -2395,8 +2396,8 @@ const BY_NAME_ALLOWED: &[(&str, &str, usize, &str)] = &[
     (
         "crates/bridge/src/platform/windows.rs",
         "std::fs::create_dir_all",
-        2,
-        "open owner question: install() makes the log and state folders under %ProgramData%\\hole, which users can add names to (the DACL follow-up)",
+        1,
+        "install() makes the log folder under %ProgramData%\\hole, right after that folder was checked; users can add names to it (the DACL follow-up)",
     ),
     (
         "crates/bridge/src/test_support/hole_processes.rs",

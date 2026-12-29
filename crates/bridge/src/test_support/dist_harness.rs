@@ -661,6 +661,7 @@ impl BridgeIpcClient {
                         release_unconfirmed: status.release_unconfirmed,
                         blocked_until_connected: status.blocked_until_connected,
                         settings_revision: status.settings_revision,
+                        folder_repair: status.folder_repair,
                     })
                 } else {
                     parse_bridge_error(resp).await

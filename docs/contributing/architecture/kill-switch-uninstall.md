@@ -16,6 +16,9 @@ terms are defined in [the kill switch](kill-switch.md#vocabulary).
 
 What each door releases is in [Transitions](kill-switch.md#transitions).
 
+The first two doors repair [the service's folders](privileged-folders.md#the-folders-of-the-installed-service) first. If that
+fails they release with an empty temporary folder in place of the state folder, record nothing in the state folder, and say so.
+
 Each of them releases both cover kinds. A cover's authority inside a live bridge is that bridge's own posture, and an
 out-of-process delete would leave it claiming a cover that no longer exists. That desync is prevented structurally, not by
 ordering: both out-of-process doors take the bridge's **liveness lock** (`BridgeLiveness::try_acquire`),

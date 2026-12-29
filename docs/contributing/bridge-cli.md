@@ -30,7 +30,9 @@ Options of `bridge run`:
   On macOS a bridge run this way refuses an update: an update needs the installed service.
 - `--chown-dirs`, `--no-chown-dirs`: what to do when the state or the log directory is not as Hole makes it. The last one
   given wins, and the default is `--no-chown-dirs`. See [The directories of a bridge run by
-  hand](#the-directories-of-a-bridge-run-by-hand). Neither has an effect with `--service`.
+  hand](#the-directories-of-a-bridge-run-by-hand). With `--service` the default is
+  `--chown-dirs`, for [the folders of the installed
+  service](architecture/privileged-folders.md#the-folders-of-the-installed-service).
 - `--plugin-dir DIR` runs the plugins found in `DIR` instead of the ones beside the executable. The bridge reads the
   folder and never writes it. It cannot be combined with `--service`. On macOS the folder must carry a current
   `layout.json` stamp, which says it is a Hole plugin folder but not who can write it, so name only a folder that only

@@ -1398,3 +1398,65 @@ mod child_and_lock {
         );
     }
 }
+
+// The service's folders, repaired before a release ====================================================================
+
+fn not_repaired(reason: crate::own_folders::Reason) -> RepairError {
+    RepairError {
+        folder: crate::own_folders::FolderKind::ServiceState,
+        reason,
+    }
+}
+
+#[skuld::test]
+fn a_release_with_a_folder_that_cannot_be_repaired_uses_and_writes_nothing_in_it_and_says_so() {
+    use crate::own_folders::Reason;
+    let dir = tempfile::tempdir().unwrap();
+    let broken = |_: &std::path::Path| Err(not_repaired(Reason::Privileges(std::io::Error::other("no"))));
+    let elsewhere = |lock: &CoverLock| {
+        assert_ne!(lock.state_dir(), dir.path());
+        Clearance::proven()
+    };
+
+    let unlocked = unlock_in(dir.path(), broken, |lock| Ok(elsewhere(lock))).unwrap();
+    let released = release_covers_in(dir.path(), &[], broken, |lock| Ok(elsewhere(lock))).unwrap();
+
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    for released in [unlocked, released] {
+        let report = released.report(RUNNING_VERSION);
+        assert!(report[0].contains("Nothing was saved there"), "{report:?}");
+    }
+}
+
+#[skuld::test]
+fn a_release_is_refused_while_a_bridge_runs_in_a_folder_to_be_repaired() {
+    use crate::own_folders::Reason;
+    let dir = tempfile::tempdir().unwrap();
+    let in_use = |dir: &std::path::Path| Err(not_repaired(Reason::InUse(dir.to_path_buf())));
+
+    let unlocked = unlock_in(dir.path(), in_use, |_| panic!("released under a bridge"));
+    let released = release_covers_in(dir.path(), &[], in_use, |_| panic!("released under a bridge"));
+
+    assert!(matches!(unlocked, Err(UnlockError::BridgeRuns)), "{unlocked:?}");
+    released.unwrap_err();
+}
+
+#[skuld::test]
+fn a_release_in_a_repaired_folder_saves_there_and_reports_the_repair() {
+    let repaired = || Repair::LinkRemoved(crate::own_folders::FolderKind::ServiceState);
+    let release = |_: &CoverLock| Clearance::proven();
+    for uninstall in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        crate::target::apply(dir.path(), None, |_| connected()).unwrap();
+        let repair = |_: &std::path::Path| Ok(vec![repaired()]);
+
+        let released = if uninstall {
+            release_covers_in(dir.path(), &[], repair, |lock| Ok(release(lock))).unwrap()
+        } else {
+            unlock_in(dir.path(), repair, |lock| Ok(release(lock))).unwrap()
+        };
+
+        assert_eq!(crate::target::load(dir.path()), crate::target::Target::Off);
+        assert_eq!(released.report(RUNNING_VERSION), [repaired().summary()]);
+    }
+}

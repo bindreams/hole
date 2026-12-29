@@ -1,3 +1,4 @@
+use super::access::access_tests::access_with;
 use super::*;
 
 const SYSTEM: &str = util::dir::SYSTEM.sid;
@@ -108,4 +109,52 @@ fn a_well_known_account_is_shown_by_name_and_an_unknown_one_by_sid() {
 #[skuld::test]
 fn the_machine_has_an_administrator() {
     assert!(!group::administrators().unwrap().is_empty());
+}
+
+/// Whether a folder of the service that SYSTEM owns, with the list `sddl`, is right.
+fn is_right_for_the_service(sddl: &str, kind: FolderKind) -> bool {
+    let access = Access {
+        owner: SYSTEM.to_owned(),
+        ..access_with(sddl)
+    };
+    is_right_without_a_person(&access, kind)
+}
+
+/// The lists of an installed Hole 0.7.2. Any account may add a file to the outer folder.
+#[skuld::test]
+fn the_folders_of_a_healthy_install_are_right() {
+    let root = "D:AI(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIIOID;GA;;;CO)(A;OICIID;0x1200a9;;;BU)\
+                (A;CIID;DCLCRPCR;;;BU)";
+    let state = "D:PAI(A;;FA;;;SY)(A;OICIIO;GA;;;SY)(A;;FA;;;BA)(A;OICIIO;GA;;;BA)";
+    assert!(is_right_for_the_service(root, FolderKind::ServiceRoot));
+    assert!(is_right_for_the_service(state, FolderKind::ServiceState));
+    assert!(!is_right_for_the_service(root, FolderKind::ServiceState));
+}
+
+#[skuld::test]
+fn an_outer_folder_whose_files_others_may_change_is_wrong() {
+    let table = [
+        ("(A;CI;DCLCRPCR;;;BU)", true),
+        ("(A;OICI;DCLCRPCR;;;BU)", false),
+        ("(A;OICIIO;FW;;;BU)", false),
+        ("(A;CI;DT;;;BU)", false),
+        ("(A;CI;0x1301bf;;;BU)", false),
+    ];
+    for (entry, right) in table {
+        let list = format!("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA){entry}");
+        assert_eq!(
+            is_right_for_the_service(&list, FolderKind::ServiceRoot),
+            right,
+            "{entry}"
+        );
+    }
+}
+
+#[skuld::test]
+fn a_folder_is_given_to_the_service_without_the_persons_entry() {
+    let with_a_person = made_list(FolderKind::ServiceState, Some(ME));
+    assert!(!is_right_for_the_service(&with_a_person, FolderKind::ServiceState));
+    for kind in [FolderKind::ServiceState, FolderKind::ServiceRoot] {
+        assert!(is_right_for_the_service(&made_list(kind, None), kind), "{kind:?}");
+    }
 }

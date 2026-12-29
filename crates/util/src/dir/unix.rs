@@ -14,6 +14,8 @@ use super::{EntryKind, NotClosed, OpenFile, Refusal, Route};
 
 #[cfg(target_os = "macos")]
 pub mod access_list;
+#[cfg(target_os = "macos")]
+pub(super) mod flags;
 /// Only macOS has the access lists that `chmod +a` writes.
 #[cfg(not(target_os = "macos"))]
 pub mod access_list {

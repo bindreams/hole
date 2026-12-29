@@ -143,7 +143,13 @@ export interface ProxyStatus {
   /// poll arm); the UI keeps the last-known value in that case.
   udp_proxy_available: boolean | null;
   ipv6_bypass_available: boolean | null;
+  /// What the service had to do to its own folders when it started. `null` when the bridge could not vouch for it; the UI
+  /// keeps the last-known value in that case.
+  folder_repair: FolderRepair | null;
 }
+
+/// `FolderRepair` in `crates/common/api/openapi.yaml`.
+export type FolderRepair = "none" | "permissions" | "link_removed";
 
 export interface Metrics {
   bytes_in: number;

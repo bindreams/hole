@@ -666,24 +666,30 @@ fn bridge_install_parses_log_dir_flag() {
 
 #[skuld::test]
 fn the_last_of_the_two_chown_flags_wins() {
-    let table: [(&[&str], bool); 6] = [
-        (&[], false),
-        (&["--chown-dirs"], true),
-        (&["--no-chown-dirs"], false),
-        (&["--chown-dirs", "--no-chown-dirs"], false),
-        (&["--no-chown-dirs", "--chown-dirs"], true),
-        (&["--service", "--chown-dirs"], true),
+    // What is passed, whether folders are taken without `--service`, and with it.
+    let table: [(&[&str], bool, bool); 6] = [
+        (&[], false, true),
+        (&["--chown-dirs"], true, true),
+        (&["--no-chown-dirs"], false, false),
+        (&["--chown-dirs", "--no-chown-dirs"], false, false),
+        (&["--no-chown-dirs", "--chown-dirs"], true, true),
+        (&["--service", "--chown-dirs"], true, true),
     ];
-    for (flags, expected) in table {
+    for (flags, by_hand, by_the_service) in table {
         let args = ["hole", "bridge", "run"].iter().chain(flags);
         let cli = Cli::try_parse_from(args).unwrap_or_else(|e| panic!("{flags:?}: {e}"));
         let Some(Command::Bridge {
-            action: BridgeAction::Run { chown_dirs, .. },
+            action:
+                BridgeAction::Run {
+                    chown_dirs,
+                    no_chown_dirs,
+                    ..
+                },
         }) = cli.command
         else {
             panic!("expected Command::Bridge::Run");
         };
-        assert_eq!(chown_dirs, expected, "{flags:?}");
+        assert_eq!((chown_dirs, !no_chown_dirs), (by_hand, by_the_service), "{flags:?}");
     }
 }
 

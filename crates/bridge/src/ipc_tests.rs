@@ -918,6 +918,7 @@ fn status_when_not_running_returns_false() {
                 release_unconfirmed: false,
                 blocked_until_connected: false,
                 settings_revision: hole_common::settings::Revision::absent(),
+                folder_repair: hole_common::protocol::FolderRepair::None,
             }
         );
         drop(client);
@@ -946,6 +947,30 @@ fn multiple_requests_on_same_connection() {
         handle.abort();
         let _ = handle.await;
     });
+}
+
+#[skuld::test]
+fn status_tells_what_the_start_repaired_as_long_as_the_bridge_runs() {
+    use crate::own_folders::FolderKind;
+    use hole_common::protocol::FolderRepair;
+    let link = || Repair::LinkRemoved(FolderKind::ServiceState);
+    for (repairs, told) in [(vec![], FolderRepair::None), (vec![link()], FolderRepair::LinkRemoved)] {
+        rt().block_on(async {
+            let path = test_socket_path("repaired");
+            let server = IpcServer::bind(&path, mock_proxy(), "test", lifecycle()).unwrap();
+            server.report_repairs(&repairs);
+            let handle = tokio::spawn(async move { server.run_once().await.unwrap() });
+
+            let mut client = TestClient::connect(&path).await;
+            for _ in 0..2 {
+                assert_eq!(get_status(&mut client).await.folder_repair, told);
+            }
+
+            drop(client);
+            handle.abort();
+            let _ = handle.await;
+        });
+    }
 }
 
 #[skuld::test]
