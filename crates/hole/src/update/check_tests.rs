@@ -4,7 +4,7 @@ use hole_common::version::ReleaseVersion;
 use crate::update::Withdrawal;
 
 fn platform_asset_name(version: &str) -> String {
-    format!("hole-{version}-{}", xtask_lib::asset::host_update_asset_suffix())
+    UpdateAsset::new(semver::Version::parse(version).unwrap(), HOST).to_string()
 }
 
 fn tag(name: &str) -> GitHubTag {
@@ -124,7 +124,7 @@ fn candidate_tags_filters_other_product_tracks() {
 fn a_withdrawn_tag_is_not_a_candidate() {
     let tags = vec![hole_tag("0.8.0"), hole_tag("0.7.1")];
     let running = BuildVersion::parse("0.7.0").unwrap();
-    let list = withdrawals("0.8.0", Some(&[host().id()]));
+    let list = withdrawals("0.8.0", Some(&[HOST.id()]));
 
     let result = candidate_tags(&tags, &running, &list);
 
@@ -163,7 +163,7 @@ fn a_tag_withdrawn_on_every_platform_is_not_a_candidate() {
 fn a_snapshot_skips_its_own_withdrawn_version() {
     let tags = vec![hole_tag("0.7.0")];
     let running = BuildVersion::parse("0.7.0-snapshot+git.0123abc").unwrap();
-    let list = withdrawals("0.7.0", Some(&[host().id()]));
+    let list = withdrawals("0.7.0", Some(&[HOST.id()]));
 
     assert!(candidate_tags(&tags, &running, &list).is_empty());
     assert_eq!(candidate_tags(&tags, &running, &Withdrawals::default()).len(), 1);
@@ -174,7 +174,7 @@ fn a_snapshot_skips_its_own_withdrawn_version() {
 #[skuld::test]
 fn the_running_version_is_reported_when_listed() {
     let running = BuildVersion::parse("0.7.0").unwrap();
-    let list = withdrawals("0.7.0", Some(&[host().id()]));
+    let list = withdrawals("0.7.0", Some(&[HOST.id()]));
 
     let found = running_withdrawn(&running, &list).unwrap();
 
@@ -185,7 +185,7 @@ fn the_running_version_is_reported_when_listed() {
 fn a_snapshot_of_a_withdrawn_version_is_not_reported() {
     let snapshot = BuildVersion::parse("0.7.0-snapshot+git.0123abc").unwrap();
     let release = BuildVersion::parse("0.7.0").unwrap();
-    let list = withdrawals("0.7.0", Some(&[host().id()]));
+    let list = withdrawals("0.7.0", Some(&[HOST.id()]));
 
     assert!(running_withdrawn(&snapshot, &list).is_none());
     assert!(running_withdrawn(&release, &list).is_some());
@@ -213,9 +213,9 @@ fn release_qualifies_valid() {
     let name = platform_asset_name("1.0.0");
     let r = release("releases/hole/v1.0.0", false, false, full_asset_set("1.0.0"));
     let info = release_qualifies(&r).unwrap();
-    assert_eq!(info.version, ReleaseVersion::parse("1.0.0").unwrap());
+    assert_eq!(info.version(), ReleaseVersion::parse("1.0.0").unwrap());
     assert_eq!(info.asset_url, format!("https://example.com/{name}"));
-    assert_eq!(info.asset_name, name);
+    assert_eq!(info.asset.to_string(), name);
     assert_eq!(info.sha256sums_url, "https://example.com/SHA256SUMS");
     assert_eq!(info.sha256sums_minisig_url, "https://example.com/SHA256SUMS.minisig");
 }
@@ -235,7 +235,7 @@ fn a_release_whose_page_is_not_https_is_offered_without_a_notes_link() {
 
         let info = release_qualifies(&r).unwrap_or_else(|| panic!("{page:?} hid a valid release"));
         assert_eq!(info.html_url, None, "{page:?}");
-        assert_eq!(info.version, ReleaseVersion::parse("1.0.0").unwrap(), "{page:?}");
+        assert_eq!(info.version(), ReleaseVersion::parse("1.0.0").unwrap(), "{page:?}");
     }
 }
 
@@ -283,6 +283,48 @@ fn release_qualifies_no_matching_asset_returns_none() {
 fn a_release_whose_archive_is_named_for_another_version_returns_none() {
     let r = release("releases/hole/v1.0.0", false, false, full_asset_set("0.9.0"));
     assert!(release_qualifies(&r).is_none());
+}
+
+/// A release holds one archive per platform; only this platform's is taken, wherever it is listed.
+#[skuld::test]
+fn only_this_platforms_archive_qualifies() {
+    let named = |platform| UpdateAsset::new(semver::Version::new(1, 0, 0), platform).to_string();
+    let listed = |platforms: &[PlatformKind]| {
+        let mut assets: Vec<GitHubAsset> = platforms
+            .iter()
+            .map(|&platform| asset(&named(platform), &format!("https://example.com/{}", named(platform))))
+            .collect();
+        assets.push(asset("SHA256SUMS", "https://example.com/SHA256SUMS"));
+        assets.push(asset("SHA256SUMS.minisig", "https://example.com/SHA256SUMS.minisig"));
+        release("releases/hole/v1.0.0", false, false, assets)
+    };
+    let mut platforms: Vec<PlatformKind> = PlatformKind::ALL.into_iter().filter(|&p| p != HOST).collect();
+
+    assert_eq!(release_qualifies(&listed(&platforms)), None);
+
+    platforms.push(HOST);
+    let info = release_qualifies(&listed(&platforms)).unwrap();
+    assert_eq!(info.asset_url, format!("https://example.com/{}", named(HOST)));
+}
+
+#[skuld::test]
+fn a_release_passed_over_for_its_archives_is_logged_with_its_tag() {
+    let writer = garter::test_utils::WaitableWriter::new();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(writer.clone())
+        .with_ansi(false)
+        .finish();
+    let _g = garter::tracing_test::set_default_in_current_thread(subscriber);
+    let r = release("releases/hole/v1.0.0", false, false, full_asset_set("0.9.0"));
+
+    assert_eq!(release_qualifies(&r), None);
+
+    let log = writer.snapshot();
+    assert_eq!(log.lines().count(), 1, "{log}");
+    for expected in ["WARN", "releases/hole/v1.0.0", &platform_asset_name("1.0.0")] {
+        assert!(log.contains(expected), "{expected:?} is missing: {log}");
+    }
+    assert!(!log.contains("https://"), "{log}");
 }
 
 #[skuld::test]

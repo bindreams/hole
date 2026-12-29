@@ -41,31 +41,34 @@ pub(crate) struct GitHubAsset {
 
 // Platform ============================================================================================================
 
-#[cfg(not(any(
-    all(target_os = "windows", target_arch = "x86_64"),
-    all(target_os = "macos", target_arch = "aarch64"),
-    all(target_os = "macos", target_arch = "x86_64"),
-)))]
-compile_error!("unsupported platform for auto-update asset matching");
-
 /// The platform whose archive this build is updated from.
-fn host() -> PlatformKind {
-    PlatformKind::host().expect("the app is built only for the platforms it is released for")
-}
+const HOST: PlatformKind = match PlatformKind::HOST {
+    Some(platform) => platform,
+    None => panic!("the app is built only for the platforms it is released for"),
+};
 
 // Public API ==========================================================================================================
 
 /// Information about an available update.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateInfo {
-    pub version: ReleaseVersion,
+    /// The release's archive for this platform: the offer's name and version.
+    pub asset: UpdateAsset,
     pub asset_url: String,
-    pub asset_name: String,
     pub sha256sums_url: String,
     pub sha256sums_minisig_url: String,
     /// The release page, which shows its notes: `Some` only for an `https` URL with a host, the only kind
     /// the app hands to the system's opener. A release with another kind of link is still offered.
     pub html_url: Option<String>,
+}
+
+impl UpdateInfo {
+    /// The release on offer.
+    pub fn version(&self) -> ReleaseVersion {
+        let release = self.asset.release();
+        debug_assert_eq!(*release, *self.asset.version(), "an offer is of a release");
+        release
+    }
 }
 
 /// What one check found.
@@ -109,8 +112,7 @@ fn check_with(
     fetch_list: impl FnOnce() -> Result<Withdrawals, UpdateError>,
     fetch_tags: impl FnOnce() -> Result<Vec<GitHubTag>, UpdateError>,
 ) -> Result<UpdateCheck, UpdateError> {
-    let running = BuildVersion::parse(crate::version::VERSION)
-        .map_err(|e| UpdateError::Io(std::io::Error::other(format!("failed to parse current version: {e}"))))?;
+    let running = crate::version::build_version();
 
     let withdrawals = fetch_list()?;
     let running_withdrawn = running_withdrawn(&running, &withdrawals).cloned();
@@ -214,7 +216,7 @@ pub(crate) fn candidate_tags(
             if !running.is_updated_by(&ver) {
                 return None;
             }
-            if let Some(withdrawal) = withdrawals.for_version(&ver, host()) {
+            if let Some(withdrawal) = withdrawals.for_version(&ver, HOST) {
                 info!(version = %ver, url = %withdrawal.url, "skipping a withdrawn release");
                 return None;
             }
@@ -233,31 +235,35 @@ pub(crate) fn running_withdrawn<'a>(running: &BuildVersion, withdrawals: &'a Wit
     if running.is_snapshot() {
         return None;
     }
-    withdrawals.for_version(&running.release(), host())
+    withdrawals.for_version(&running.release(), HOST)
 }
 
-/// Check if a release qualifies as an update: not draft, not prerelease, has this platform's archive of the tag's own
-/// version with both `SHA256SUMS` and `SHA256SUMS.minisig` manifest files.
+/// Check if a release qualifies as an update: not draft, not prerelease, has this platform's archive named for the
+/// tag's version, plus `SHA256SUMS` and `SHA256SUMS.minisig`.
 pub(crate) fn release_qualifies(release: &GitHubRelease) -> Option<UpdateInfo> {
     if release.draft || release.prerelease {
         return None;
     }
 
     let version = parse_hole_tag(&release.tag_name)?;
-    let asset = release.assets.iter().find(|a| {
-        a.name
-            .parse::<UpdateAsset>()
-            .is_ok_and(|archive| archive.platform() == host() && *archive.version() == *version)
-    })?;
+    let asset = UpdateAsset::new((*version).clone(), HOST);
+    let name = asset.to_string();
+    let Some(archive) = release.assets.iter().find(|a| a.name == name) else {
+        warn!(
+            tag = %release.tag_name,
+            missing = %name,
+            "passing over a release that has no archive for this platform and version"
+        );
+        return None;
+    };
 
     // Both manifest files must be present for the release to qualify.
     let sha256sums = release.assets.iter().find(|a| a.name == "SHA256SUMS")?;
     let sha256sums_minisig = release.assets.iter().find(|a| a.name == "SHA256SUMS.minisig")?;
 
     Some(UpdateInfo {
-        version,
-        asset_url: asset.browser_download_url.clone(),
-        asset_name: asset.name.clone(),
+        asset,
+        asset_url: archive.browser_download_url.clone(),
         sha256sums_url: sha256sums.browser_download_url.clone(),
         sha256sums_minisig_url: sha256sums_minisig.browser_download_url.clone(),
         html_url: is_https_url(&release.html_url).then(|| release.html_url.clone()),

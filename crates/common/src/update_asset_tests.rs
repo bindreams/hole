@@ -31,7 +31,9 @@ fn an_archives_name_gives_its_version_and_platform() {
 
         assert_eq!(asset.version(), &version(expected_version), "{name}");
         assert_eq!(asset.platform(), expected_platform, "{name}");
-        assert_eq!(asset.to_string(), name);
+        let made = UpdateAsset::new(version(expected_version), expected_platform);
+        assert_eq!(made.to_string(), name);
+        assert_eq!(made, asset, "{name}");
     }
 }
 

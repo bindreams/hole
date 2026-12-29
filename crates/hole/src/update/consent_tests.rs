@@ -105,9 +105,11 @@ fn a_stale_offer_dialog_names_the_version_that_replaces_it() {
     let offered = ReleaseVersion::parse("0.8.0").unwrap();
     let now = UpdateCheck {
         offer: Some(UpdateInfo {
-            version: ReleaseVersion::parse("0.8.1").unwrap(),
+            asset: hole_common::update_asset::UpdateAsset::new(
+                (*ReleaseVersion::parse("0.8.1").unwrap()).clone(),
+                hole_common::update_asset::PlatformKind::WindowsAmd64,
+            ),
             asset_url: String::new(),
-            asset_name: String::new(),
             sha256sums_url: String::new(),
             sha256sums_minisig_url: String::new(),
             html_url: None,

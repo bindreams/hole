@@ -42,6 +42,11 @@ impl ReleaseVersion {
         }
         Ok(Self(v))
     }
+
+    /// The release whose number `version` carries.
+    pub(crate) fn of(version: &semver::Version) -> Self {
+        Self(semver::Version::new(version.major, version.minor, version.patch))
+    }
 }
 
 impl Deref for ReleaseVersion {
@@ -63,7 +68,7 @@ impl fmt::Display for ReleaseVersion {
 /// The version stamped into a build: `MAJOR.MINOR.PATCH[-snapshot+git.HASH][.dirty]`, or `-dev+git.HASH` in place of
 /// `-snapshot` before the first release.
 ///
-/// Held as the semver it is. A `.dirty` on a release's own commit is no semver and is left out.
+/// A `.dirty` on a release's own commit is no semver and is left out.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildVersion(semver::Version);
 
@@ -83,7 +88,7 @@ impl BuildVersion {
 
     /// The release this build carries the number of.
     pub fn release(&self) -> ReleaseVersion {
-        ReleaseVersion(semver::Version::new(self.0.major, self.0.minor, self.0.patch))
+        ReleaseVersion::of(&self.0)
     }
 
     /// Whether the build is ahead of the release it carries the number of.
@@ -92,7 +97,7 @@ impl BuildVersion {
     }
 
     /// Whether `offered` is newer than this build, in semver precedence: the one rule for what may be offered and
-    /// installed over it. A snapshot of a release comes before that release.
+    /// installed over it. A snapshot sorts before the release whose number it carries, although it is built after it.
     pub fn is_updated_by(&self, offered: &semver::Version) -> bool {
         offered.cmp_precedence(&self.0).is_gt()
     }

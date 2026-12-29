@@ -107,7 +107,7 @@ pub enum StaleOffer {
 /// they answered. "Still returns it" means the same version.
 pub fn recheck_offer(offered: &ReleaseVersion, checked: UpdateCheck) -> StaleOffer {
     match checked.offer {
-        Some(ref offer) if offer.version == *offered => StaleOffer::Install(offer.clone()),
+        Some(ref offer) if offer.version() == *offered => StaleOffer::Install(offer.clone()),
         _ => StaleOffer::Replaced {
             offered: offered.clone(),
             now: checked,

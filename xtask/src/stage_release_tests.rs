@@ -443,11 +443,14 @@ fn every_build_first_names_a_build_target_for_the_platform_it_ships_on() {
                     let planned = plan(*group, lane, "1.2.3", platform, Path::new("repo"), || {
                         Ok(PathBuf::from("the-installer"))
                     });
-                    // The hole installer lanes refuse the other OSes; no other pairing errors.
+                    // The hole installer lanes refuse the other OSes, and a platform with no update archive; no other
+                    // pairing errors.
                     if *group == Group::Hole
                         && matches!(
-                            (lane, os),
-                            (Lane::Msi, Os::Linux | Os::Darwin) | (Lane::Dmg, Os::Linux | Os::Windows)
+                            (lane, os, arch),
+                            (Lane::Msi, Os::Linux | Os::Darwin, _)
+                                | (Lane::Msi, Os::Windows, Arch::Arm64)
+                                | (Lane::Dmg, Os::Linux | Os::Windows, _)
                         )
                     {
                         assert!(planned.is_err(), "{group} {lane:?} on {platform} should refuse");
@@ -661,6 +664,7 @@ fn an_installed_hole_reads_the_version_and_the_platform_from_each_staged_update_
         os: Os::Darwin,
         arch: Arch::Amd64,
     };
+    let mut staged = Vec::new();
     for (lane, platform, expected) in [
         (Lane::Msi, WIN, PlatformKind::WindowsAmd64),
         (Lane::Dmg, MAC, PlatformKind::DarwinArm64),
@@ -672,5 +676,7 @@ fn an_installed_hole_reads_the_version_and_the_platform_from_each_staged_update_
 
         assert_eq!(asset.version().to_string(), "1.2.3", "{name}");
         assert_eq!(asset.platform(), expected, "{name}");
+        staged.push(asset.platform());
     }
+    assert_eq!(staged, PlatformKind::ALL);
 }

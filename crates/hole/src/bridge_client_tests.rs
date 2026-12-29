@@ -1000,16 +1000,38 @@ fn a_refused_update_keeps_its_reason() {
         ),
     ] {
         rt().block_on(async {
-            let path = test_socket_path(socket);
-            let listener = hole_bridge::socket::LocalListener::bind(&path).unwrap();
-            let route = axum::routing::post(move || async move { (axum::http::StatusCode::PRECONDITION_FAILED, body) });
-            let router = axum::Router::new().route(hole_common::protocol::ROUTE_UPDATE_APPLY, route);
-            let _mock = serve_one(listener, stamp_version(router));
-            let mut client = BridgeClient::connect(&path).await.unwrap();
-
-            match client.send(an_update()).await {
+            match answered_412(&test_socket_path(socket), body).await {
                 Err(ClientError::UpdateRefused(refusal)) => assert_eq!(refusal, expected),
                 other => panic!("expected {expected:?}, got {other:?}"),
+            }
+        });
+    }
+}
+
+/// What an update answered with HTTP 412 and `body` comes to.
+async fn answered_412(path: &std::path::Path, body: &'static str) -> Result<BridgeResponse, ClientError> {
+    let listener = hole_bridge::socket::LocalListener::bind(path).unwrap();
+    let route = axum::routing::post(move || async move { (axum::http::StatusCode::PRECONDITION_FAILED, body) });
+    let router = axum::Router::new().route(hole_common::protocol::ROUTE_UPDATE_APPLY, route);
+    let _mock = serve_one(listener, stamp_version(router));
+    let mut client = BridgeClient::connect(path).await.unwrap();
+    client.send(an_update()).await
+}
+
+#[skuld::test]
+fn a_412_that_names_no_known_refusal_is_an_unusable_reply() {
+    for (socket, body) in [
+        ("err412-new", r#"{"reason":"something-new"}"#),
+        (
+            "err412-id",
+            r#"{"reason":"other-platform","asset":"plan9-mips","host":null}"#,
+        ),
+        ("err412-text", "precondition failed"),
+    ] {
+        rt().block_on(async {
+            match answered_412(&test_socket_path(socket), body).await {
+                Err(ClientError::UnusableReply(ReplyError::Undecodable(_))) => {}
+                other => panic!("{body}: {other:?}"),
             }
         });
     }

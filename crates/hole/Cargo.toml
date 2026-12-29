@@ -126,8 +126,7 @@ walkdir = "2"
 # wiring guard (`setup_tests.rs`), the same instrument
 # `crates/bridge/src/reconciler_tests.rs` uses for the cover-release callers.
 regex = "1"
-# Test-only: the asset-suffix test checks the update archive suffix against the shared release-asset source
-# (`asset::host_update_asset_suffix`). No features — the `asset` module is feature-independent.
+# `embedded_plugins_tests` (macOS): the names the bundle embeds, from `bindir`. No features.
 xtask-lib = { path = "../../xtask-lib" }
 
 [[test]]

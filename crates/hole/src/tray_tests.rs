@@ -329,9 +329,11 @@ fn offer(version: &str) -> hole::update::UpdateInfo {
 
 fn offer_with_page(version: &str, html_url: Option<&str>) -> hole::update::UpdateInfo {
     hole::update::UpdateInfo {
-        version: hole_common::version::ReleaseVersion::parse(version).unwrap(),
+        asset: hole_common::update_asset::UpdateAsset::new(
+            (*hole_common::version::ReleaseVersion::parse(version).unwrap()).clone(),
+            hole_common::update_asset::PlatformKind::WindowsAmd64,
+        ),
         asset_url: String::new(),
-        asset_name: String::new(),
         sha256sums_url: String::new(),
         sha256sums_minisig_url: String::new(),
         html_url: html_url.map(str::to_string),

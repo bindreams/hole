@@ -710,12 +710,15 @@ async fn post_reload(client: &mut TestClient, config: &ProxyConfig) -> http::Res
     client.send(req).await
 }
 
-/// The version of the bridges these tests update. The published 0.7.2 is newer.
+/// The version of the bridges these tests update; older than the 0.7.2 that `RELEASED_SHA256SUMS` lists.
 const OWN_VERSION: &str = "0.7.1";
 
-/// The name a release gives this platform's update archive.
+/// The name a release gives this platform's update archive, with `version` in the version's place, a version or not.
 fn archive_name(version: &str) -> String {
-    format!("hole-{version}-{}", xtask_lib::asset::host_update_asset_suffix())
+    let host = PlatformKind::HOST.expect("the bridge is tested on a released platform");
+    UpdateAsset::new(semver::Version::new(0, 0, 0), host)
+        .to_string()
+        .replace("0.0.0", version)
 }
 
 /// The status and the message of an update that ended without a cutover.
@@ -731,9 +734,8 @@ async fn post_update_apply(
     payload_path: &str,
     consent: bool,
 ) -> http::Response<hyper::body::Incoming> {
-    // Manifest/sig/asset_name are placeholders: the consent (403) and
-    // single-occupancy (409) gates fire BEFORE re-verification, so these tests
-    // never reach the verify step. The 422 path has its own dedicated test.
+    // The manifest and signature are placeholders: the consent (403) and single-occupancy (409) gates fire before
+    // re-verification. The name must be an installable one, since it is checked before consent.
     let name = archive_name("0.7.2");
     post_update_apply_full(client, payload_path, consent, "sums", "sig", &name, None).await
 }
@@ -1524,7 +1526,6 @@ fn a_payload_that_does_not_match_the_manifest_is_refused_without_its_hash() {
     });
 }
 
-/// What a bridge of 0.7.1 answers to an archive by its name, over the socket.
 #[skuld::test]
 fn an_archive_that_is_not_an_update_for_this_bridge_is_refused_before_anything_is_claimed() {
     let version = |text: &str| semver::Version::parse(text).unwrap();
@@ -1534,7 +1535,7 @@ fn an_archive_that_is_not_an_update_for_this_bridge_is_refused_before_anything_i
     };
     let other_platform = |asset| UpdateRefusal::OtherPlatform {
         asset,
-        host: PlatformKind::host(),
+        host: PlatformKind::HOST,
     };
     let mut expected = vec![
         (archive_name("0.7.0"), not_newer("0.7.0")),
@@ -1560,14 +1561,18 @@ fn an_archive_that_is_not_an_update_for_this_bridge_is_refused_before_anything_i
     rt().block_on(async {
         let path = test_socket_path("update-not-installable");
         let log_dir = tempfile::tempdir().unwrap();
+        // Lockdown is off and no consent is given; an Exit has begun, so the marker cannot be claimed; and the bridge
+        // is not the installed service, so on macOS it has no staging folder.
+        let lifecycle = lifecycle();
+        lifecycle.begin_exit(|| false).unwrap();
         let state = IpcState::new(
             mock_proxy(),
             OWN_VERSION,
             log_dir.path().to_owned(),
             path.to_path_buf(),
-            lifecycle(),
+            lifecycle,
         );
-        let server = IpcServer::bind_state(as_the_service(state)).unwrap();
+        let server = IpcServer::bind_state(state).unwrap();
         let handle = tokio::spawn(async move { server.run_once().await });
         let mut client = TestClient::connect(&path).await;
 
@@ -1575,7 +1580,7 @@ fn an_archive_that_is_not_an_update_for_this_bridge_is_refused_before_anything_i
             let answer = post_update_apply_full(
                 &mut client,
                 "no-such-payload",
-                true,
+                false,
                 RELEASED_SHA256SUMS,
                 RELEASED_SHA256SUMS_MINISIG,
                 &name,
@@ -1631,6 +1636,28 @@ async fn the_version_in_an_update_request_changes_nothing() {
             other => panic!("{target_version:?}: {other:?}"),
         }
     }
+}
+
+#[skuld::test]
+fn a_bridge_that_cannot_read_its_own_version_logs_it_when_built() {
+    let writer = garter::test_utils::WaitableWriter::new();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(writer.clone())
+        .with_ansi(false)
+        .finish();
+    let _g = garter::tracing_test::set_default_in_current_thread(subscriber);
+    let folder = tempfile::tempdir().unwrap();
+
+    let _state = IpcState::new(
+        mock_proxy(),
+        "unreadable",
+        folder.path().to_owned(),
+        PathBuf::new(),
+        lifecycle(),
+    );
+
+    let log = writer.snapshot();
+    assert!(log.contains("cannot read its own version"), "{log}");
 }
 
 #[skuld::test]

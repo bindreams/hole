@@ -1,7 +1,7 @@
 //! A release's update archive, as its file name describes it, and which of them an installed build takes.
 //!
 //! `SHA256SUMS` lists each archive by file name, so the signature that covers the list covers the version and the
-//! platform in the name.
+//! platform in the name. The release names its archives through [`UpdateAsset`] too.
 
 use std::fmt;
 use std::str::FromStr;
@@ -10,13 +10,11 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::version::BuildVersion;
+use crate::version::{BuildVersion, ReleaseVersion};
 
 // PlatformKind ========================================================================================================
 
 /// A platform Hole is released for. Its [`id`](Self::id) names it in the release assets and in the withdrawal list.
-///
-/// The release staging (`xtask_lib::asset::update_asset_suffix`) builds its own `<os>-<arch>.<extension>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PlatformKind {
@@ -36,28 +34,30 @@ impl PlatformKind {
         }
     }
 
-    /// The extension of the platform's update archive.
-    pub const fn archive_extension(self) -> &'static str {
-        match self {
+    /// The platform this build is for; `None` for one Hole is not released for.
+    pub const HOST: Option<Self> = if cfg!(all(target_os = "windows", target_arch = "x86_64")) {
+        Some(Self::WindowsAmd64)
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        Some(Self::DarwinArm64)
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        Some(Self::DarwinAmd64)
+    } else {
+        None
+    };
+
+    /// The platform whose [`id`](Self::id) is `id`.
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|platform| platform.id() == id)
+    }
+
+    /// How the name of the platform's update archive ends: `<id>.<extension>`.
+    pub fn archive_suffix(self) -> String {
+        let extension = match self {
             Self::WindowsAmd64 => "zip",
             Self::DarwinArm64 => "tar.gz",
             Self::DarwinAmd64 => "tar.gz",
-        }
-    }
-
-    /// The platform's [`std::env::consts::OS`] and [`std::env::consts::ARCH`].
-    const fn target(self) -> (&'static str, &'static str) {
-        match self {
-            Self::WindowsAmd64 => ("windows", "x86_64"),
-            Self::DarwinArm64 => ("macos", "aarch64"),
-            Self::DarwinAmd64 => ("macos", "x86_64"),
-        }
-    }
-
-    /// The platform this build is for; `None` for one Hole is not released for.
-    pub fn host() -> Option<Self> {
-        let host = (std::env::consts::OS, std::env::consts::ARCH);
-        Self::ALL.into_iter().find(|platform| platform.target() == host)
+        };
+        format!("{}.{extension}", self.id())
     }
 }
 
@@ -79,18 +79,26 @@ pub struct UpdateAsset {
     platform: PlatformKind,
 }
 
-/// The name is not an update archive's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[error("the file name is not that of an update archive of Hole")]
 pub struct NotAnUpdateArchive;
 
 impl UpdateAsset {
+    pub fn new(version: Version, platform: PlatformKind) -> Self {
+        Self { version, platform }
+    }
+
     pub fn version(&self) -> &Version {
         &self.version
     }
 
     pub fn platform(&self) -> PlatformKind {
         self.platform
+    }
+
+    /// The release whose number the archive carries.
+    pub fn release(&self) -> ReleaseVersion {
+        ReleaseVersion::of(&self.version)
     }
 
     /// The archive called `name`, if the build `installed` on `host` takes it: one for `host` with a newer version.
@@ -127,9 +135,8 @@ impl FromStr for UpdateAsset {
         PlatformKind::ALL
             .into_iter()
             .find_map(|platform| {
-                let version = rest.strip_suffix(&format!("-{platform}.{}", platform.archive_extension()))?;
-                let version = Version::parse(version).ok()?;
-                Some(Self { version, platform })
+                let version = rest.strip_suffix(&format!("-{}", platform.archive_suffix()))?;
+                Some(Self::new(Version::parse(version).ok()?, platform))
             })
             .ok_or(NotAnUpdateArchive)
     }
@@ -138,7 +145,7 @@ impl FromStr for UpdateAsset {
 impl fmt::Display for UpdateAsset {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { version, platform } = self;
-        write!(f, "{PRODUCT}-{version}-{platform}.{}", platform.archive_extension())
+        write!(f, "{PRODUCT}-{version}-{}", platform.archive_suffix())
     }
 }
 

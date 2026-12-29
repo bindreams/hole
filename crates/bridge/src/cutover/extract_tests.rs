@@ -73,7 +73,7 @@ fn reverify_rejects_a_directory_payload() {
 #[skuld::test]
 fn reverify_rejects_a_payload_not_signed_by_the_production_key() {
     // The test manifest is signed by a test keypair, not the production key, so
-    // `reverify` (production-key-locked) must reject even a hash-matching payload.
+    // `reverify` (production-key-locked) must reject it.
     let dir = tempfile::tempdir().unwrap();
     let payload = dir.path().join("payload");
     std::fs::write(&payload, b"hello world").unwrap();

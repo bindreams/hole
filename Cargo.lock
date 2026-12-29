@@ -10724,6 +10724,7 @@ dependencies = [
  "quote",
  "regex",
  "roxmltree 0.21.1",
+ "semver",
  "serde",
  "serde_json",
  "serde_yml 0.0.13",

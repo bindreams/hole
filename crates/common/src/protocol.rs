@@ -122,7 +122,7 @@ pub enum BridgeRequest {
         sha256sums: String,
         /// The minisign signature over `sha256sums`.
         sha256sums_minisig: String,
-        /// The payload's filename, used to find its hash in `sha256sums`.
+        /// See [`UpdateApplyRequest::asset_name`].
         asset_name: String,
         /// macOS only: the GUI's `current_exe`-derived `.app` swap target. A
         /// HINT the bridge re-validates (the bundle there must be a genuine

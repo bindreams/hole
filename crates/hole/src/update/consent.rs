@@ -113,7 +113,7 @@ pub fn stale_offer_dialog_body(offered: &ReleaseVersion, now: &UpdateCheck) -> S
             "Version {offered} is no longer offered. Nothing was installed.
 
 Version {} is available instead; choose Install Update to install it.",
-            offer.version
+            offer.version()
         ),
         None => {
             format!("Version {offered} is no longer offered, and no update is available now. Nothing was installed.")
