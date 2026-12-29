@@ -248,6 +248,56 @@ async fn an_elevated_success_is_settled_from_the_request_and_the_status_after_it
     }
 }
 
+/// A bridge that could not ask about the block may still answer a Disconnect with success. Neither the success nor the
+/// Status after it takes a way out of the menu. Over a block it did see, the success takes both at once.
+#[skuld::test]
+async fn a_disconnect_withdraws_the_ways_out_only_from_a_block_the_bridge_could_see() {
+    use crate::state::state_tests::{noop_hook, serve_router, status_response, test_link, test_socket_path};
+    use axum::{
+        routing::{get, post},
+        Json, Router,
+    };
+    use hole_common::protocol::{EmptyResponse, StatusResponse, ROUTE_STATUS, ROUTE_STOP};
+    use BridgeRequest::{Status, Stop};
+    let both = EscapeItems {
+        disconnect: true,
+        unblock: true,
+    };
+    let neither = EscapeItems {
+        disconnect: false,
+        unblock: false,
+    };
+    // (what Status reports, then each request and the items offered after it)
+    let cases = [
+        (
+            CoverPresence::Unreachable,
+            vec![(Status, both), (Stop, both), (Status, both)],
+        ),
+        (CoverPresence::Live, vec![(Status, both), (Stop, neither)]),
+    ];
+    for (presence, steps) in cases {
+        let report = move || async move {
+            Json(StatusResponse {
+                cover_presence: presence,
+                ..status_response(false)
+            })
+        };
+        let bridge = Router::new()
+            .route(ROUTE_STATUS, get(report))
+            .route(ROUTE_STOP, post(|| async { Json(EmptyResponse {}) }));
+        let path = test_socket_path(&format!("disconnect-over-{presence:?}"));
+        let _bridge = serve_router(&path, bridge).await;
+        let link = test_link(path, noop_hook());
+        for (step, (request, offered)) in steps.into_iter().enumerate() {
+            let case = format!("{presence:?}, step {step} ({request:?})");
+            link.send(request).await.expect(&case);
+            let snap = link.cell().snapshot();
+            let acts = tray_actions(snap.bridge, None, snap.block());
+            assert_eq!(escape_items(snap.cover, acts.show_disconnect), offered, "{case}");
+        }
+    }
+}
+
 #[skuld::test]
 fn persist_intended_enabled_writes_only_on_change(#[fixture(temp_dir)] dir: &Path) {
     let path = dir.join("config.json");

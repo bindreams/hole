@@ -325,14 +325,8 @@ pub fn disengage_lockdown(lock: &CoverLock) -> Result<Clearance, ReleaseError> {
 /// - **Windows**: query every lockdown filter GUID with `FwpmFilterGetByKey0`.
 /// - **macOS**: read our own ruleset label back from `pfctl -s labels`, falling back to `bridge-lockdown-pf.json`.
 ///
-/// [`CoverPresence::Indeterminate`](crate::routing::CoverPresence::Indeterminate)
-/// means the OS was asked and its answer was unusable;
-/// [`CoverPresence::Unreachable`](crate::routing::CoverPresence::Unreachable)
-/// means it could not be asked;
-/// [`CoverPresence::NotPermitted`](crate::routing::CoverPresence::NotPermitted)
-/// means it refuses this process, which is not root (macOS). None of them ever
-/// authorises removing protection on its own — see
-/// [`crate::routing::decide_cover_recovery`].
+/// Each uncertain answer is defined on [`CoverPresence`](crate::routing::CoverPresence). None of them ever authorises
+/// removing protection on its own — see [`crate::routing::decide_cover_recovery`].
 pub fn lockdown_cover_presence(state_dir: &Path) -> crate::routing::CoverPresence {
     platform::lockdown_cover_presence(state_dir)
 }

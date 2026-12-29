@@ -257,16 +257,17 @@ pub(crate) fn pf_label_answer(
             Ok(_) => return LabelAnswer::NotLoaded,
             Err(RoutingError::RulesChanged) => continue,
             Err(e) => {
+                let (answer, why) = if privileged {
+                    (LabelAnswer::Unanswered, "pf gave no answer")
+                } else {
+                    (LabelAnswer::NotPermitted, "this process is not root")
+                };
                 tracing::warn!(
                     error = &e as &dyn std::error::Error,
-                    "`pfctl -s labels` gave no answer, so pf's own word about the lockdown cover \
-                     is unavailable and presence falls back to the state file alone"
+                    "`pfctl -s labels` told nothing about the lockdown cover ({why}), so presence falls back \
+                     to the state file alone"
                 );
-                return if privileged {
-                    LabelAnswer::Unanswered
-                } else {
-                    LabelAnswer::NotPermitted
-                };
+                return answer;
             }
         }
     }

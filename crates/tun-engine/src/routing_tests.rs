@@ -1816,6 +1816,22 @@ use failclosed::lockdown_state::Intent;
 use CoverPresence::{Absent, Indeterminate, Live, NotPermitted, Recorded, Unreachable};
 use CoverRecovery::{Adopt, Noop, Sweep};
 
+/// `Absent` is the one reading that says nothing is blocking.
+#[skuld::test]
+fn only_an_absent_cover_is_not_present() {
+    let table = [
+        (Live, true),
+        (Recorded, true),
+        (Absent, false),
+        (Indeterminate, true),
+        (Unreachable, true),
+        (NotPermitted, true),
+    ];
+    for (presence, present) in table {
+        assert_eq!(presence.is_present(), present, "{presence:?}");
+    }
+}
+
 #[skuld::test]
 fn cover_recovery_on_and_present_adopts() {
     assert_eq!(decide_cover_recovery(Intent::On, Live).action, Adopt);

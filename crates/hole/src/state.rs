@@ -629,6 +629,15 @@ impl CoverReport {
     pub fn may_block(self) -> bool {
         self.standing.is_present() || self.release_unconfirmed
     }
+
+    /// The report a confirmed Disconnect leaves until the next Status. No release is left unconfirmed: a success rules
+    /// that out.
+    pub fn after_disconnect(self) -> Self {
+        Self {
+            standing: self.standing.after_disconnect(),
+            release_unconfirmed: false,
+        }
+    }
 }
 
 /// Whether Hole blocks the network, and what for.
@@ -680,9 +689,6 @@ impl From<ProxySnapshot> for ProxySnapshotWire {
     }
 }
 
-/// What a Disconnect confirms: every cover is gone.
-const COVER_AFTER_DISCONNECT: CoverReport = CoverReport::NONE;
-
 /// Single owner of the GUI's view of "is the proxy running".
 pub struct ProxyStateCell {
     tx: tokio::sync::watch::Sender<ProxySnapshot>,
@@ -717,17 +723,21 @@ impl ProxyStateCell {
     /// must still clear the flag and repaint, not
     /// short-circuit and leave the tray showing "Blocked".
     pub fn commit(&self, running: bool) {
-        self.commit_bridge(BridgeState::Answered { running }, None);
+        self.commit_bridge(BridgeState::Answered { running }, std::convert::identity);
     }
 
-    /// Commit a confirmed Disconnect, as [`commit`](Self::commit) commits a stopped proxy: no block is in force.
+    /// Commit a confirmed Disconnect, as [`commit`](Self::commit) commits a stopped proxy, with the cover report
+    /// [`after_disconnect`](CoverReport::after_disconnect).
     pub fn commit_disconnected(&self) {
-        self.commit_bridge(BridgeState::Answered { running: false }, Some(COVER_AFTER_DISCONNECT));
+        self.commit_bridge(BridgeState::Answered { running: false }, CoverReport::after_disconnect);
     }
 
     /// Commit a bridge that could not be reached, as [`commit`](Self::commit) commits a running state.
     pub fn commit_unanswered(&self, service: ServiceState) {
-        self.commit_bridge(BridgeState::Unanswered(NoAnswer::Unreachable(service)), None);
+        self.commit_bridge(
+            BridgeState::Unanswered(NoAnswer::Unreachable(service)),
+            std::convert::identity,
+        );
     }
 
     /// Commit a refused connection. It says nothing about the tunnel or the host, so the bridge's last report
@@ -744,10 +754,11 @@ impl ProxyStateCell {
         });
     }
 
-    /// `cover` is `None` where the exchange does not tell it.
-    fn commit_bridge(&self, bridge: BridgeState, cover: Option<CoverReport>) {
+    /// `cover` makes the new report from the last one: [`identity`](std::convert::identity) where the exchange does not
+    /// tell it.
+    fn commit_bridge(&self, bridge: BridgeState, cover: fn(CoverReport) -> CoverReport) {
         self.tx.send_if_modified(|snap| {
-            let cover = cover.unwrap_or(snap.cover);
+            let cover = cover(snap.cover);
             if snap.bridge == bridge && !snap.blocked_until_connected && snap.cover == cover {
                 return false;
             }
@@ -814,7 +825,7 @@ impl ProxyStateCell {
         let bridge = stopped.state();
         self.tx.send_if_modified(|snap| {
             let (le, cover, blk) = lockdown.unwrap_or(match stopped {
-                Stopped::Disconnected => (snap.lockdown_enabled, COVER_AFTER_DISCONNECT, false),
+                Stopped::Disconnected => (snap.lockdown_enabled, snap.cover.after_disconnect(), false),
                 Stopped::Answered => (snap.lockdown_enabled, snap.cover, snap.blocked_until_connected),
                 Stopped::Unreachable(_) => (snap.lockdown_enabled, snap.cover, snap.blocked_until_connected),
             });
@@ -957,7 +968,7 @@ impl ReqKind {
 pub enum Stopped {
     /// The bridge said so.
     Answered,
-    /// The bridge confirmed a Disconnect, so no block is in force either.
+    /// The bridge confirmed a Disconnect, so every block it could see is gone too.
     Disconnected,
     /// The bridge could not be reached.
     Unreachable(ServiceState),
@@ -986,7 +997,7 @@ pub(crate) enum Observation {
     Answered {
         running: bool,
     },
-    /// The bridge carried out a Disconnect: nothing runs and no block is in force.
+    /// The bridge carried out a Disconnect: nothing runs, and every block it could see is gone.
     Disconnected,
     /// The bridge refused the connection: this account is not admitted to it.
     Refused,

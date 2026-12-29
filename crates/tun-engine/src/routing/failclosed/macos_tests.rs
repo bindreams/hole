@@ -2075,9 +2075,7 @@ fn presence_fold_is_closed_over_the_probe_and_the_state_file() {
 
 #[skuld::test]
 fn file_only_presence_never_reports_live() {
-    // Pins the file-only body that ships before the pf probe lands: with no pf
-    // answer the fold cannot reach `Live`, so it cannot trigger an intent
-    // repair write off a state file alone.
+    // With no pf answer the fold cannot reach `Live`, so a state file alone cannot trigger an intent repair write.
     for label in [LabelAnswer::Unanswered, LabelAnswer::NotPermitted] {
         for file in [
             StateFile::Absent,
@@ -2278,11 +2276,12 @@ fn pf_label_answer_without_root_reads_no_answer_as_not_permitted() {
 ///
 /// A spawn failure and a non-success exit are different causes with different
 /// remedies, so they get different lines rather than one shared "could not ask".
+/// So do a root and a non-root process, which give opposite Disconnect answers.
 #[skuld::test]
 fn pf_label_answer_warns_which_way_pfctl_failed_to_answer() {
     use tracing_subscriber::layer::{Layer, SubscriberExt};
 
-    let capture = |list: fn() -> Result<std::process::Output, RoutingError>| {
+    let capture = |privileged, list: fn() -> Result<std::process::Output, RoutingError>, expected| {
         let writer = garter::test_utils::WaitableWriter::new();
         let subscriber = tracing_subscriber::registry().with(
             tracing_subscriber::fmt::layer()
@@ -2292,22 +2291,22 @@ fn pf_label_answer_warns_which_way_pfctl_failed_to_answer() {
         );
         {
             let _guard = garter::tracing_test::set_default_in_current_thread(subscriber);
-            assert_eq!(
-                pf_label_answer(true, list),
-                LabelAnswer::Unanswered,
-                "this test's premise: both inputs give the same answer"
-            );
+            assert_eq!(pf_label_answer(privileged, list), expected, "this test's premise");
         }
         writer.snapshot()
     };
 
-    let spawned = capture(|| Err(RoutingError::RouteSetup("mock pfctl spawn failure".into())));
+    let spawned = capture(
+        true,
+        || Err(RoutingError::RouteSetup("mock pfctl spawn failure".into())),
+        LabelAnswer::Unanswered,
+    );
     assert!(
         spawned.contains("pfctl -s labels") && spawned.contains("mock pfctl spawn failure"),
         "a pfctl that never ran must be disclosed, carrying the error that stopped it: {spawned}"
     );
 
-    let exited = capture(|| output_with_status(1));
+    let exited = capture(true, || output_with_status(1), LabelAnswer::Unanswered);
     assert!(
         exited.contains("pfctl -s labels"),
         "a pfctl that ran and exited non-zero must be disclosed too: {exited}"
@@ -2324,6 +2323,12 @@ fn pf_label_answer_warns_which_way_pfctl_failed_to_answer() {
     assert!(
         !only_in(&spawned, &exited).is_empty() && !only_in(&exited, &spawned).is_empty(),
         "the two causes must not share one disclosure:\nspawn: {spawned}\nexit: {exited}"
+    );
+
+    let refused = capture(false, || output_with_status(1), LabelAnswer::NotPermitted);
+    assert!(
+        exited.contains("pf gave no answer") && refused.contains("this process is not root"),
+        "the same failure must say which it was:\nroot: {exited}\nnot root: {refused}"
     );
 }
 

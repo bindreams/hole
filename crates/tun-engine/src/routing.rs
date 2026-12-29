@@ -1184,10 +1184,11 @@ impl CoverPresence {
     /// `Absent` is the ONLY answer that means "nothing is blocking". The
     /// uncertain variants (`Indeterminate`, `Unreachable`, `NotPermitted`) mean
     /// the probe could not give a real answer, and an escape-offering site must resolve
-    /// that toward "still blocked" — never toward "nothing to do". This
-    /// method exists so that rule is written once instead of being re-derived
-    /// as `!= Absent` at each site, where a plausible-looking `== Live`
-    /// silently drops the uncertain variants.
+    /// that toward "still blocked" — never toward "nothing to do", except
+    /// Disconnect on `NotPermitted`, which answers success: such a process has
+    /// nothing of its own to lift. This method exists so that rule is written
+    /// once instead of being re-derived as `!= Absent` at each site, where a
+    /// plausible-looking `== Live` silently drops the uncertain variants.
     pub fn is_present(self) -> bool {
         !matches!(self, CoverPresence::Absent)
     }

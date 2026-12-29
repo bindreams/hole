@@ -19,10 +19,11 @@ The cover decision reads two things. The **intent** comes from `bridge-lockdown.
 
 - **Windows** asks `FwpmFilterGetByKey0` about every lockdown filter GUID. `Live` means *at least one* is found, because a
   sweep that was interrupted midway leaves a partial cover, and probing a single filter would call it `Absent` for ever.
-- **macOS** reads the rule label `hole-lockdown` back out of `pfctl -s labels`. A listing that failed or broke off
-  counts as "could not be asked", unless the label is in it. When the label is not seen, whether pf said no or could not
-  be asked, a record `bridge-lockdown-pf.json` makes the answer `Recorded`. That is the ordinary state after a reboot,
-  with pf off, the label gone and the record kept.
+- **macOS** reads the rule label `hole-lockdown` back out of `pfctl -s labels`. A listing that has the label shows the
+  cover, even if it then failed or broke off. Any other listing that failed or broke off is no answer: "could not be
+  asked" (`Unreachable`) in a root bridge, "pf refuses this process" (`NotPermitted`) in any other. When the label is
+  not seen, whatever the reason, a record `bridge-lockdown-pf.json` makes the answer `Recorded`. That is the ordinary
+  state after a reboot, with pf off, the label gone and the record kept.
 
 The cover's records, all in the bridge's state directory:
 
