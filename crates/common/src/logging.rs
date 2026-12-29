@@ -49,6 +49,17 @@ pub enum ProcessKind {
 }
 
 impl ProcessKind {
+    pub const ALL: [ProcessKind; 3] = [ProcessKind::Command, ProcessKind::Bridge, ProcessKind::Gui];
+
+    /// The name of the log file this kind of process writes.
+    pub fn log_file(self) -> &'static str {
+        match self {
+            ProcessKind::Command => "gui-cli.log",
+            ProcessKind::Bridge => "bridge.log",
+            ProcessKind::Gui => "gui.log",
+        }
+    }
+
     /// The label of this kind's native-crash marker.
     fn label(self) -> &'static str {
         match self {
@@ -821,8 +832,8 @@ where
 /// `hole::logging=debug` is pinned so the logging subsystem itself emits
 /// lifecycle events.
 ///
-/// `kind` labels the native-crash marker. `owner` is the `(uid, gid)` the log
-/// directory and each rotated file are handed to; `None` (the unprivileged GUI)
+/// `kind` labels the native-crash marker. `owner` is the `(uid, gid)` each log
+/// file and each directory made here is given to; `None` (the unprivileged GUI)
 /// leaves ownership alone.
 pub fn init_dual(
     log_dir: &Path,
@@ -833,13 +844,10 @@ pub fn init_dual(
     owner: Option<(u32, u32)>,
 ) -> LogGuard {
     // The log directory sits in the user's profile when the bridge runs elevated on their behalf, so it is
-    // opened once without following a symlink and every step below is by a name inside that handle. The
-    // elevated bridge creates it as root; hand it to the real user so they can read `bridge.log` without
-    // `sudo`. `owner` is `None` for the unprivileged GUI.
+    // opened once without following a symlink and every step below is by a name inside that handle. One it makes
+    // is the owner's; one that was there keeps the owner it has.
     let dir = match Dir::open(log_dir, true, owner) {
         Ok(dir) => {
-            dir.secure(owner, None)
-                .expect("securing a directory with no mode has no step that can fail");
             cleanup_legacy_daily_logs(log_dir, &dir, log_filename);
             Some(dir)
         }

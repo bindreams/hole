@@ -26,6 +26,7 @@ pub mod known_lockdown;
 pub mod lifecycle;
 pub mod liveness;
 pub mod logging;
+pub mod own_folders;
 pub mod platform;
 pub mod plugin_recovery;
 pub mod plugin_repair;

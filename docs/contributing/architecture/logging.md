@@ -30,8 +30,8 @@ succeeds. Only a file that cannot be opened loses lines, and it says so once, on
 
 **The directory is the user's.** When the bridge runs elevated on a user's behalf, its log directory sits in the user's
 profile, so `init_dual` opens it once as a `util::dir::Dir` (a link is followed only under [the ownership-transition
-rule](privileged-folders.md#the-ownership-transition-rule), the final name never; created if missing, handed to the
-user). `DirRotate` ({src}`crates/common/src/logging/dir_rotate.rs`) does the open, the rotation rename and the `chown` of
+rule](privileged-folders.md#the-ownership-transition-rule), the final name never; created for the user if missing). One
+that exists keeps its owner: a bridge run by hand [checks it first](../bridge-cli.md#the-directories-of-a-bridge-run-by-hand). `DirRotate` ({src}`crates/common/src/logging/dir_rotate.rs`) does the open, the rotation rename and the `chown` of
 each fresh file, and `init_dual` removes the files of the old daily-rotation scheme, each by a single name inside that
 handle. A path-based rotator would follow
 whatever the user swapped in for a component of the path, as root. A directory the walk refuses disables the file sink,

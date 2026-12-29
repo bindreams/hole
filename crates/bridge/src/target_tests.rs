@@ -821,7 +821,7 @@ fn windows_state_dir_and_files_are_not_readable_by_users() {
         // `D:PAI(A;;FA;;;SY)(A;OICIIO;GA;;;SY)...(A;;FA;;;LA)(A;OICIIO;GA;;;LA)`.
         //
         // Every abbreviation below names a principal that ALREADY has access
-        // through `SDDL_BASE` (SYSTEM, Administrators) or is an administrator
+        // through the list itself (SYSTEM, Administrators) or is an administrator
         // account, so accepting them cannot mask the case this guards: a
         // genuinely non-privileged elevation-mode owner has no abbreviation
         // and must appear verbatim.
@@ -834,6 +834,49 @@ fn windows_state_dir_and_files_are_not_readable_by_users() {
              lock the elevation-mode owner out of their own state dir: {sddl}"
         );
     }
+}
+
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn a_save_into_a_private_folder_leaves_what_else_is_in_it_as_it_is() {
+    use crate::own_folders::{prepare, FolderKind};
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path().join("state");
+    prepare(&[(FolderKind::State, &state)], None, false).unwrap();
+    let theirs = state.join("notes.txt");
+    std::fs::write(&theirs, b"x").unwrap();
+    crate::own_folders::own_folders_tests::let_others_in(&theirs);
+    let before = dacl_sddl(&theirs);
+
+    save(&state, &Target::Off, None).unwrap();
+
+    assert_eq!(dacl_sddl(&theirs), before);
+}
+
+/// An entry of a type Hole does not read makes the look at the folder's list fail.
+#[cfg(target_os = "windows")]
+#[skuld::test]
+fn windows_a_target_is_saved_in_a_folder_whose_access_list_cannot_be_judged() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let folder = std::fs::OpenOptions::new()
+        .access_mode(0x0006_0000) // READ_CONTROL | WRITE_DAC
+        .custom_flags(0x0200_0000) // FILE_FLAG_BACKUP_SEMANTICS, for a folder
+        .open(tmp.path())
+        .unwrap();
+    crate::test_support::dacl::set_object_dacl(
+        &folder,
+        "D:P(A;OICI;FA;;;WD)(OA;;FR;bf967aba-0de6-11d0-a285-00aa003049e2;;BU)",
+    );
+    let looked =
+        util::dir::Dir::open_for_acl(tmp.path(), false).and_then(|dir| crate::own_folders::lets_no_one_else_in(&dir));
+    looked.expect_err("the list has an entry that is not read");
+
+    save(tmp.path(), &Target::Off, None).unwrap();
+
+    assert_eq!(load(tmp.path()), Target::Off);
+    let list = dacl_sddl(tmp.path());
+    assert!(list.starts_with("D:P") && !list.contains(";WD)"), "{list}");
 }
 
 /// The on-disk shapes are the same ladder as [`Target`]'s, and unlike

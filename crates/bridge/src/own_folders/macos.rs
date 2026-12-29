@@ -1,0 +1,179 @@
+//! Owner, mode and access list.
+
+use std::ffi::{CStr, OsStr};
+use std::io;
+use std::os::unix::fs::MetadataExt;
+
+use tun_engine::routing::failclosed::{failclosed_state, lockdown_pf_state};
+use util::dir::{access_list, Dir, NotClosed};
+
+use super::{FolderKind, Mismatch, Owner};
+use crate::dir_ops;
+use crate::liveness::BridgeLiveness;
+
+/// The packet filter's records.
+pub(super) const CRASH_RECORDS: &[&str] = &[failclosed_state::STATE_FILE_NAME, lockdown_pf_state::STATE_FILE_NAME];
+
+/// Runs `f`: root needs no more to read or to give away a folder.
+pub(super) fn privileged<R>(f: impl FnOnce() -> R) -> io::Result<R> {
+    Ok(f())
+}
+
+impl FolderKind {
+    /// The mode Hole makes the folder with.
+    fn mode(self) -> u32 {
+        match self {
+            FolderKind::State => 0o700,
+            FolderKind::Logs => 0o755,
+        }
+    }
+}
+
+/// `S_ISVTX` on a folder being taken: Hole gives it to no folder of its own, so one with it is not right.
+const BEING_TAKEN: u32 = 0o1000;
+
+/// The bits a folder is judged by: set-user-ID and set-group-ID let no one change it.
+const JUDGED: u32 = 0o1777;
+
+/// Whether `mode` is the one Hole makes a folder with, or, for the other accounts, a stricter one: a umask cuts it.
+fn as_made(mode: u32, made: u32) -> bool {
+    mode & JUDGED & !made == 0 && mode & 0o700 == made & 0o700
+}
+
+fn ids(owner: Owner) -> (u32, u32) {
+    // SAFETY: geteuid and getegid take no arguments and cannot fail.
+    owner.unwrap_or_else(|| unsafe { (libc::geteuid(), libc::getegid()) })
+}
+
+pub(super) fn mismatch(folder: &Dir, kind: FolderKind, owner: Owner) -> io::Result<Option<Mismatch>> {
+    let (uid, gid) = ids(owner);
+    let trusted = [0, uid];
+    // Before the owner and the mode, as `access::access_to` says.
+    let list_lets_others_in = match kind.others_may_read() {
+        true => access_list::lets_others_change(folder.file(), &trusted)?,
+        false => access_list::lets_others_in(folder.file(), &trusted)?,
+    };
+    let found = folder.file().metadata()?;
+    if found.uid() == uid && as_made(found.mode(), kind.mode()) && !list_lets_others_in {
+        return Ok(None);
+    }
+    let (list, no_list) = match list_lets_others_in {
+        true => (" with an access list that lets others in", " with no access list"),
+        false => ("", ""),
+    };
+    Ok(Some(Mismatch {
+        is: format!("{}{list}", ownership(found.uid(), found.gid(), found.mode())),
+        should: format!("{}{no_list}", ownership(uid, gid, kind.mode())),
+        administrators_unlisted: None,
+    }))
+}
+
+/// `owner:group rwxr-xr-x`.
+fn ownership(uid: u32, gid: u32, mode: u32) -> String {
+    let user = name_or_number(user_name(uid), uid);
+    let group = name_or_number(group_name(gid), gid);
+    format!("{user}:{group} {}", mode_text(mode))
+}
+
+/// The name `looked_up` found for `id`, or the number: of an account that has none, or whose name cannot be looked up.
+fn name_or_number(looked_up: io::Result<Option<String>>, id: u32) -> String {
+    looked_up.ok().flatten().unwrap_or_else(|| id.to_string())
+}
+
+/// The mode as `ls -l` prints it, without the kind of file.
+fn mode_text(mode: u32) -> String {
+    let mut text: Vec<char> = (0..9)
+        .map(|bit| match mode & (0o400 >> bit) {
+            0 => '-',
+            _ => ['r', 'w', 'x'][bit % 3],
+        })
+        .collect();
+    if mode & 0o1000 != 0 {
+        text[8] = if mode & 0o001 != 0 { 't' } else { 'T' };
+    }
+    text.into_iter().collect()
+}
+
+/// The name of the account `uid`, or `None` for one that has none.
+fn user_name(uid: u32) -> io::Result<Option<String>> {
+    // SAFETY: `passwd` is plain data, for which all zeroes is a value.
+    let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+    named(|buf, len| {
+        let mut found = std::ptr::null_mut();
+        // SAFETY: every pointer is live for the call, and `buf` is valid for `len` bytes.
+        let rc = unsafe { libc::getpwuid_r(uid, &mut entry, buf, len, &mut found) };
+        (rc, (!found.is_null()).then_some(entry.pw_name))
+    })
+}
+
+/// The name of the group `gid`, or `None` for one that has none.
+fn group_name(gid: u32) -> io::Result<Option<String>> {
+    // SAFETY: `group` is plain data, for which all zeroes is a value.
+    let mut entry: libc::group = unsafe { std::mem::zeroed() };
+    named(|buf, len| {
+        let mut found = std::ptr::null_mut();
+        // SAFETY: every pointer is live for the call, and `buf` is valid for `len` bytes.
+        let rc = unsafe { libc::getgrgid_r(gid, &mut entry, buf, len, &mut found) };
+        (rc, (!found.is_null()).then_some(entry.gr_name))
+    })
+}
+
+/// The name `look_up` finds with the buffer it is given: it returns the call's error number, and the name in the buffer.
+fn named(
+    mut look_up: impl FnMut(*mut libc::c_char, usize) -> (libc::c_int, Option<*mut libc::c_char>),
+) -> io::Result<Option<String>> {
+    let mut buf = vec![0u8; 1024];
+    loop {
+        match look_up(buf.as_mut_ptr().cast(), buf.len()) {
+            (libc::ERANGE, _) => buf.resize(buf.len() * 2, 0),
+            (0, None) => return Ok(None),
+            // SAFETY: the call succeeded, so the name is a NUL-terminated string in `buf`, which is live.
+            (0, Some(name)) => return Ok(Some(unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned())),
+            (error, _) => return Err(io::Error::from_raw_os_error(error)),
+        }
+    }
+}
+
+/// Makes the folder `name` in `above`, from the start with the mode it keeps.
+pub(super) fn make(above: &Dir, name: &OsStr, kind: FolderKind, owner: Owner) -> io::Result<()> {
+    let made = above.create_dir(name, kind.mode())?;
+    dir_ops::hand_over(&made, ids(owner), kind.mode())
+        .map_err(|causes| io::Error::other(crate::unsafe_folders::list_causes(&causes)))
+}
+
+/// Whether this process owns `folder`.
+pub(super) fn is_own(folder: &Dir) -> io::Result<bool> {
+    Ok(folder.file().metadata()?.uid() == ids(None).0)
+}
+
+/// Runs `f`, which renames the lock file, while `lock` is held: whoever waits for it finds the name gone when they get
+/// it, and starts over.
+pub(super) fn while_renamed<R>(lock: Option<BridgeLiveness>, f: impl FnOnce() -> R) -> R {
+    let done = f();
+    drop(lock);
+    done
+}
+
+/// Makes `folder` this process's alone, and not yet right.
+pub(super) fn close(folder: &Dir) -> Result<(), NotClosed> {
+    folder.close_to_others(0o700 | BEING_TAKEN)
+}
+
+/// Makes `folder` the owner's, as Hole makes it.
+///
+/// The owner first: a folder's owner can write a new list. A failed change of owner is an error here, which
+/// [`Dir::secure`] only logs.
+pub(super) fn open_up(folder: &Dir, kind: FolderKind, owner: Owner) -> io::Result<()> {
+    let (uid, gid) = ids(owner);
+    std::os::unix::fs::fchown(folder.file(), Some(uid), Some(gid))?;
+    folder.clear_access_list()?;
+    folder.secure(None, Some(kind.mode()))
+}
+
+pub(super) fn take_file(folder: &Dir, name: &OsStr, owner: Owner, mode: u32) -> io::Result<()> {
+    folder.take_file(name, ids(owner), mode)
+}
+
+#[cfg(test)]
+#[path = "macos_tests.rs"]
+mod macos_tests;

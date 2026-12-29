@@ -124,6 +124,23 @@ pub(crate) fn member_sids() -> io::Result<Vec<String>> {
     os::member_sids(GROUP_NAME)
 }
 
+/// The SID of every member of the machine's `Administrators` group, by whatever name Windows' language gives it.
+#[cfg(target_os = "windows")]
+pub(crate) fn administrators() -> io::Result<Vec<String>> {
+    let group = account_name("S-1-5-32-544")?;
+    // `BUILTIN\Administrators`: the members are asked for by the name alone.
+    os::member_sids(group.rsplit('\\').next().unwrap_or(&group))
+}
+
+/// The account `sid` as Windows shows it (`DOMAIN\name`), or `sid` itself for one that is no longer there.
+#[cfg(target_os = "windows")]
+pub(crate) fn account_name(sid: &str) -> io::Result<String> {
+    os::account_name(sid)
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) use os::sid_to_string;
+
 // macOS implementation ================================================================================================
 
 #[cfg(target_os = "macos")]
@@ -538,12 +555,62 @@ mod os {
         }
     }
 
+    pub fn account_name(sid: &str) -> io::Result<String> {
+        use windows::core::{HSTRING, PCWSTR, PWSTR};
+        use windows::Win32::Foundation::{LocalFree, ERROR_INSUFFICIENT_BUFFER, ERROR_NONE_MAPPED, HLOCAL};
+        use windows::Win32::Security::Authorization::ConvertStringSidToSidW;
+        use windows::Win32::Security::{LookupAccountSidW, PSID, SID_NAME_USE};
+
+        let mut binary = PSID::default();
+        // SAFETY: the text outlives the call; `binary` receives an allocation freed below.
+        unsafe { ConvertStringSidToSidW(&HSTRING::from(sid), &mut binary) }?;
+        let look_up = |name: &mut [u16], domain: &mut [u16]| {
+            let (mut name_len, mut domain_len) = (name.len() as u32, domain.len() as u32);
+            let mut kind = SID_NAME_USE::default();
+            // SAFETY: `binary` is a valid SID and each buffer is writable for the length passed with it.
+            let found = unsafe {
+                LookupAccountSidW(
+                    PCWSTR::null(),
+                    binary,
+                    (!name.is_empty()).then_some(PWSTR(name.as_mut_ptr())),
+                    &mut name_len,
+                    (!domain.is_empty()).then_some(PWSTR(domain.as_mut_ptr())),
+                    &mut domain_len,
+                    &mut kind,
+                )
+            };
+            (found, name_len as usize, domain_len as usize)
+        };
+        let (mut name, mut domain) = (Vec::new(), Vec::new());
+        let shown = loop {
+            match look_up(&mut name, &mut domain) {
+                (Ok(()), name_len, domain_len) => {
+                    let name = String::from_utf16_lossy(&name[..name_len]);
+                    let domain = String::from_utf16_lossy(&domain[..domain_len]);
+                    break Ok(match domain.is_empty() {
+                        true => name,
+                        false => format!("{domain}\\{name}"),
+                    });
+                }
+                (Err(e), name_len, domain_len) if e.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult() => {
+                    name.resize(name_len, 0);
+                    domain.resize(domain_len, 0);
+                }
+                (Err(e), ..) if e.code() == ERROR_NONE_MAPPED.to_hresult() => break Ok(sid.to_owned()),
+                (Err(e), ..) => break Err(e.into()),
+            }
+        };
+        // SAFETY: `binary` was allocated by the conversion for the caller to free, and nothing uses it any more.
+        unsafe { LocalFree(Some(HLOCAL(binary.0))) };
+        shown
+    }
+
     /// `sid` as a string (`S-1-...`).
     ///
     /// # Safety
     ///
     /// `sid` points at a valid SID that stays alive for the call.
-    unsafe fn sid_to_string(sid: windows::Win32::Security::PSID) -> io::Result<String> {
+    pub(crate) unsafe fn sid_to_string(sid: windows::Win32::Security::PSID) -> io::Result<String> {
         use windows::core::PWSTR;
         use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 

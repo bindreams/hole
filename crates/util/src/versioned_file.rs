@@ -67,7 +67,9 @@ pub use chain::{Chain, ChainError, Obsolete, Schema};
 pub use generation::Generation;
 pub use loaded::{CannotRead, Loaded, Raw, UnreadableKind, WhyUnreadable};
 pub use role::{RemoveOver, Role, StoreOver};
-pub use store::{remove_leftover_backups, DefaultPlacement, KeepOwner, Placement, StoreError, VersionedFile};
+pub use store::{
+    live_name_of, remove_leftover_backups, DefaultPlacement, KeepOwner, Placement, StoreError, VersionedFile,
+};
 #[cfg(feature = "test-support")]
 pub use store::{remove_leftover_backups_with, Fs};
 pub use update::{Change, CreateOutcome, Observed, UpdateOutcome};

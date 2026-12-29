@@ -1,4 +1,6 @@
-//! User-facing messaging for config quarantine.
+//! User-facing messaging for settings that cannot be read or saved.
+
+use std::path::Path;
 
 use hole_common::config_store::ConfigRecovery;
 
@@ -24,6 +26,19 @@ pub fn recovery_dialog_message(recovery: &ConfigRecovery) -> String {
             recovery.path.display()
         ),
     }
+}
+
+pub const FOREIGN_FOLDER_DIALOG_TITLE: &str = "Settings cannot be saved";
+
+/// Native-dialog body for a settings folder that belongs to another account, with the command that gives it back.
+/// Hole 0.7.2 and earlier could leave the folder with root.
+pub fn foreign_folder_dialog_message(folder: &Path) -> String {
+    format!(
+        "Hole's settings folder belongs to another account of this computer, so Hole cannot save your settings.\n\n\
+         To fix this, quit Hole, run this in Terminal, and open Hole again:\n\n\
+         sudo chown -R \"$(id -un)\" {}",
+        util::shell::quote(&folder.to_string_lossy())
+    )
 }
 
 #[cfg(test)]
