@@ -714,11 +714,10 @@ fn live_rules(filter: &str) -> RulesInForce {
     }
 }
 
-/// The rulesets an admission loads over a host whose cover was measured as `presence` and whose filter rules are then
-/// `filter`.
-fn loaded_by_an_admission(own_group: Option<u32>, presence: CoverPresence, filter: &str) -> Vec<String> {
+/// The rulesets an admission loads over a host whose filter rules are `filter`.
+fn loaded_by_an_admission(own_group: Option<u32>, filter: &str) -> Vec<String> {
     let mut ops = RecordingEngageOps::default();
-    admit_own_traffic_with(own_group, presence, || Ok(live_rules(filter)), &mut ops).unwrap();
+    admit_own_traffic_with(own_group, || Ok(live_rules(filter)), &mut ops).unwrap();
     assert!(!ops.log.contains(&"flush_states") && !ops.log.contains(&"drop_token"));
     ops.loaded
 }
@@ -728,7 +727,7 @@ fn loaded_by_an_admission(own_group: Option<u32>, presence: CoverPresence, filte
 #[skuld::test]
 fn an_admission_adds_holes_own_programs_and_keeps_every_rule_in_force() {
     assert_eq!(
-        loaded_by_an_admission(Some(HOLE_GID), CoverPresence::Live, OLDER_COVER),
+        loaded_by_an_admission(Some(HOLE_GID), OLDER_COVER),
         ["set require-order no\n\
           set block-policy drop\n\
           set skip on lo0\n\
@@ -757,7 +756,7 @@ fn admitted_cover() -> String {
 #[skuld::test]
 fn a_second_admission_loads_nothing() {
     assert_eq!(
-        loaded_by_an_admission(Some(501), CoverPresence::Live, &admitted_cover()),
+        loaded_by_an_admission(Some(501), &admitted_cover()),
         Vec::<String>::new()
     );
 }
@@ -766,7 +765,7 @@ fn a_second_admission_loads_nothing() {
 #[skuld::test]
 fn an_admission_over_a_permit_without_ports_adds_the_one_with_them() {
     let without_ports = admitted_cover().replace("from any to any port 1:65535", "all");
-    let loaded = loaded_by_an_admission(Some(501), CoverPresence::Live, &without_ports);
+    let loaded = loaded_by_an_admission(Some(501), &without_ports);
     assert_eq!(loaded.len(), 1);
     assert!(
         loaded[0].contains(" port 1:65535 user root group 501 "),
@@ -779,7 +778,7 @@ fn an_admission_over_a_permit_without_ports_adds_the_one_with_them() {
 #[skuld::test]
 fn an_admission_under_another_gid_adds_that_one() {
     for gid in [50, 502] {
-        let loaded = loaded_by_an_admission(Some(gid), CoverPresence::Live, &admitted_cover());
+        let loaded = loaded_by_an_admission(Some(gid), &admitted_cover());
         assert_eq!(loaded.len(), 1, "{gid}");
         assert!(
             loaded[0].contains(&format!("user root group {gid} label")),
@@ -790,43 +789,22 @@ fn an_admission_under_another_gid_adds_that_one() {
     }
 }
 
-/// Loading over a host that no cover blocks would install one.
+/// The rules are then the host's own. Loading a ruleset over them would install a cover.
 #[skuld::test]
-fn an_admission_loads_nothing_where_no_cover_is_confirmed_live() {
-    for presence in [
-        CoverPresence::Absent,
-        CoverPresence::Recorded,
-        CoverPresence::Indeterminate,
-        CoverPresence::Unreachable,
-    ] {
+fn an_admission_loads_nothing_where_no_cover_is_in_force() {
+    for hosts_own in ["", "pass out all flags S/SA keep state\n"] {
         assert_eq!(
-            loaded_by_an_admission(Some(HOLE_GID), presence, OLDER_COVER),
+            loaded_by_an_admission(Some(HOLE_GID), hosts_own),
             Vec::<String>::new(),
-            "{presence:?}"
+            "{hosts_own:?}"
         );
     }
-}
-
-/// The rules read are then the host's own, which are not Hole's to load.
-#[skuld::test]
-fn an_admission_loads_nothing_where_the_cover_was_lifted_since_it_was_measured() {
-    assert_eq!(
-        loaded_by_an_admission(
-            Some(HOLE_GID),
-            CoverPresence::Live,
-            "pass out all flags S/SA keep state\n"
-        ),
-        Vec::<String>::new()
-    );
 }
 
 /// The rules in force still let the server out that they name.
 #[skuld::test]
 fn an_admission_without_the_group_keeps_the_rules_in_force() {
-    assert_eq!(
-        loaded_by_an_admission(None, CoverPresence::Live, OLDER_COVER),
-        Vec::<String>::new()
-    );
+    assert_eq!(loaded_by_an_admission(None, OLDER_COVER), Vec::<String>::new());
 }
 
 #[skuld::test]
@@ -836,7 +814,7 @@ fn an_admission_fails_and_keeps_the_cover_when_its_ruleset_does_not_load() {
         ..Default::default()
     };
     let rules = || Ok(live_rules(OLDER_COVER));
-    assert!(admit_own_traffic_with(Some(HOLE_GID), CoverPresence::Live, rules, &mut ops).is_err());
+    assert!(admit_own_traffic_with(Some(HOLE_GID), rules, &mut ops).is_err());
     assert_eq!(
         ops.log,
         ["load_ruleset"],
@@ -847,12 +825,7 @@ fn an_admission_fails_and_keeps_the_cover_when_its_ruleset_does_not_load() {
 #[skuld::test]
 fn an_admission_loads_nothing_when_the_rules_in_force_cannot_be_read() {
     let mut ops = RecordingEngageOps::default();
-    let result = admit_own_traffic_with(
-        Some(HOLE_GID),
-        CoverPresence::Live,
-        || Err(RoutingError::RulesChanged),
-        &mut ops,
-    );
+    let result = admit_own_traffic_with(Some(HOLE_GID), || Err(RoutingError::RulesChanged), &mut ops);
     assert!(matches!(result, Err(RoutingError::RulesChanged)));
     assert_eq!(ops.log, [""; 0]);
 }

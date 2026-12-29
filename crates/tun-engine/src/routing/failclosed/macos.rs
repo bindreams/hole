@@ -891,34 +891,24 @@ pub fn engage_lockdown(
 }
 
 /// See [`super::admit_own_traffic`].
-pub fn admit_own_traffic(lock: &CoverLock, own_group: Option<u32>) -> Result<(), RoutingError> {
-    admit_own_traffic_with(
-        own_group,
-        lockdown_cover_presence(lock.state_dir()),
-        rules_in_force,
-        &mut RealCoverRulesetOps,
-    )
+pub fn admit_own_traffic(_lock: &CoverLock, own_group: Option<u32>) -> Result<(), RoutingError> {
+    admit_own_traffic_with(own_group, rules_in_force, &mut RealCoverRulesetOps)
 }
 
-/// The load changes the rules of a cover that is confirmed live, and nothing else: over any other presence it could
-/// install one. The record and its token stay as they are, since the cover is the same one. A failed load leaves the
-/// rules in force, so there is nothing to undo.
+/// Loads only over rules that carry Hole's label, so it never installs a cover where there is none. The record and its
+/// token stay as they are, since the cover is the same one. A failed load leaves the rules in force, so there is nothing
+/// to undo.
 ///
 /// A cover that has the permit already is left alone, so repeated starts do not pile up copies.
 fn admit_own_traffic_with<T: CoverRulesetOps + ?Sized>(
     own_group: Option<u32>,
-    presence: crate::routing::CoverPresence,
     read_rules: impl FnOnce() -> Result<RulesInForce, RoutingError>,
     ops: &mut T,
 ) -> Result<(), RoutingError> {
     let Some(own_group) = own_group else { return Ok(()) };
-    if !presence.is_confirmed_live() {
-        return Ok(());
-    }
     let rules = read_rules()?;
-    // Hole's lock keeps out only the bridges of one state directory: anyone else may have replaced the cover since
-    // `presence` was measured, and these are then not its rules.
     if !ruleset_carries_our_label(&rules.filter) {
+        tracing::debug!("no standing cover is in force, so Hole's own programs need no permit");
         return Ok(());
     }
     if ruleset_permits_own_programs(&rules.filter, own_group) {

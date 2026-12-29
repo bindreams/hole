@@ -226,8 +226,8 @@ pub fn engage_lockdown(
 }
 
 /// Make a standing cover that is already in force let Hole's own programs out: before a start's first lookup or dial, and
-/// when a running bridge may have a new group. Installs none where none is confirmed live, and on failure leaves the
-/// block as it was.
+/// when a running bridge may have a new group. Installs none where none is in force, and on failure leaves the block
+/// as it was.
 ///
 /// - **macOS**: adds the permit for `own_group` to the rules in force, unless they have it, and takes none away. An older
 ///   release, or a bridge without the group, left them without it. Without `own_group` nothing is loaded, and the rules
