@@ -33,42 +33,41 @@ pub(crate) fn group_exists(name: &str) -> bool {
     matches!(group_gid(name), Ok(Some(_)))
 }
 
-/// The gid of the local group `name`; `None` when there is no such group.
+/// The gid of the group `name` in the Mac's own directory node; `None` when there is no such group.
 ///
-/// macOS: POSIX `getgrnam_r(3)` (locale-independent; queries the same
-/// `opendirectoryd` backend `dseditgroup` writes to). Not `getgrnam(3)`, which
-/// answers through a buffer the whole process shares: this runs wherever a
-/// socket is bound, and two threads of one process may bind. A name containing
-/// a NUL byte is, by definition, not a valid POSIX group name and is `None`.
+/// `dseditgroup` makes a group in that node when it is given no other. `getgrnam(3)` would ask every directory the Mac
+/// is bound to, and wait for one on the network that does not answer.
 #[cfg(target_os = "macos")]
-pub(crate) fn group_gid(name: &str) -> io::Result<Option<libc::gid_t>> {
-    let Ok(cname) = std::ffi::CString::new(name) else {
-        return Ok(None);
-    };
-    let mut buf = vec![0u8; 1024];
-    loop {
-        // SAFETY: `group` is plain data; the all-zero value is valid and getgrnam_r overwrites it.
-        let mut grp: libc::group = unsafe { std::mem::zeroed() };
-        let mut result: *mut libc::group = std::ptr::null_mut();
-        // SAFETY: cname is NUL-terminated; grp/buf/result outlive the call.
-        let rc = unsafe {
-            libc::getgrnam_r(
-                cname.as_ptr(),
-                &mut grp,
-                buf.as_mut_ptr() as *mut libc::c_char,
-                buf.len(),
-                &mut result,
-            )
-        };
-        if rc == libc::ERANGE {
-            buf.resize(buf.len() * 2, 0);
-            continue;
+pub(crate) fn group_gid(name: &str) -> io::Result<Option<u32>> {
+    let output = util::system_tool::SystemTool::Dscl
+        .command()?
+        .args([".", "-read", &format!("/Groups/{name}"), "PrimaryGroupID"])
+        .output()?;
+    gid_answer(
+        output.status.code(),
+        &String::from_utf8_lossy(&output.stdout),
+        &String::from_utf8_lossy(&output.stderr),
+    )
+}
+
+/// What `dscl . -read /Groups/<name> PrimaryGroupID` said. The exit code tells a group that is not there from a read that
+/// failed; the text of stderr is localized and only quoted.
+#[cfg(any(target_os = "macos", test))]
+fn gid_answer(exit_code: Option<i32>, stdout: &str, stderr: &str) -> io::Result<Option<u32>> {
+    /// The low byte of 14136, the number of `eDSRecordNotFound`.
+    const RECORD_NOT_FOUND: i32 = 56;
+    match exit_code {
+        Some(0) => {
+            let gid = stdout.trim().strip_prefix("PrimaryGroupID:");
+            let gid = gid.and_then(|gid| gid.trim().parse().ok());
+            gid.map(Some)
+                .ok_or_else(|| io::Error::other(format!("dscl gave no group id: {:?}", stdout.trim())))
         }
-        if rc != 0 {
-            return Err(io::Error::from_raw_os_error(rc));
-        }
-        // A null result with rc 0 is "no such group". `gr_gid` is read from `grp`, which this call owns.
-        return Ok((!result.is_null()).then_some(grp.gr_gid));
+        Some(RECORD_NOT_FOUND) => Ok(None),
+        Some(_) | None => Err(io::Error::other(format!(
+            "dscl could not read the group (exit code {exit_code:?}): {}",
+            stderr.trim()
+        ))),
     }
 }
 

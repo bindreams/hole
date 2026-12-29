@@ -500,7 +500,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         self
     }
 
-    /// The shared [`OwnGroup`]: an access refresh asks for the group and takes no proxy lock.
+    /// The shared [`OwnGroup`], for an access refresh, which takes no proxy lock.
     pub(crate) fn own_group_handle(&self) -> OwnGroup {
         self.own_group.clone()
     }
@@ -908,12 +908,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         // A standing cover that an earlier run left names that run's server and, from an older release, nothing of
         // Hole's own, so it can block the lookup below.
         if self.standing_cover_expected() {
-            let admitted = async {
-                self.own_group.ask(&cancel).await?;
-                until_rules_hold(&cancel, || admit_own_traffic(&*self.routing, &self.own_group)).await
-            }
-            .await;
-            match admitted {
+            match until_rules_hold(&cancel, || admit_own_traffic(&*self.routing, &self.own_group)).await {
                 Ok(()) => {}
                 Err(ProxyError::Cancelled) => return Err(self.cancelled_start()),
                 Err(e) => {
@@ -1856,13 +1851,6 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
         // IPv6 split included (open, bindreams/hole#1299).
         let tun_ipv6 = session.dispatcher.as_ref().and_then(|d| d.ipv6_assigned());
 
-        // The group may have been made since this start began. Asked before the routes go in, so that they never wait for
-        // their cover behind a lookup.
-        if intent_at_install(lockdown, effective_intent(known_lockdown, routing.state_dir())).installs_standing_cover()
-        {
-            own_group.ask(cancel).await?;
-        }
-
         // Phase 6: cancel checkpoint before routing.install (sync; mid-
         // call preemption isn't structurally possible — netsh/route
         // shell-outs are uninterruptible from our process).
@@ -2286,7 +2274,6 @@ pub(crate) async fn until_rules_hold<T>(
 }
 
 /// [`Routing::admit_own_traffic`], one section under the cover lock so the lock is never held across an `.await`.
-/// Call after [`OwnGroup::ask`].
 pub(crate) fn admit_own_traffic<R: Routing>(routing: &R, own_group: &OwnGroup) -> Result<(), tun_engine::RoutingError> {
     let lock = routing.lock_covers();
     routing.admit_own_traffic(&lock, own_group.gid())
@@ -2319,8 +2306,8 @@ fn effective_intent(known: &KnownLockdownCell, state_dir: &std::path::Path) -> I
 /// (`handle_unblock`, which takes no `state.proxy` lock) to land. The Unblock holds the lock through its release and its
 /// writes of both, so the read and the install cannot straddle it, and it counts also when it could save nothing.
 ///
-/// The group too is read under the lock: this replaces the rules in force, and an access refresh that took the group and
-/// added its permit to them did so before the lock was taken here. Call after [`OwnGroup::ask`].
+/// The group too is asked for under the lock: this replaces the rules in force, and an access refresh that took the group
+/// and added its permit to them did so before the lock was taken here.
 fn install_standing_cover<R: Routing>(
     routing: &R,
     known_lockdown: &KnownLockdownCell,

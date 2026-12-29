@@ -7,33 +7,24 @@
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use tokio_util::sync::CancellationToken;
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 use crate::group::GROUP_NAME;
-use crate::proxy::ProxyError;
 
 /// This process's place in the `hole` group; clones share it. The group may be made while the bridge runs
-/// (`hole bridge grant-access`), so a bridge without it asks again before it changes the firewall rules.
-///
-/// A lookup can wait for a network directory, and the kill switch's block can make that unreachable. So asking
-/// ([`Self::ask`]) and reading the answer ([`Self::gid`]) are two calls: whoever holds the cover lock, which an Unblock
-/// needs, only reads.
+/// (`hole bridge grant-access`), so a bridge without it looks for it again whenever its id is asked for.
 #[derive(Clone)]
 pub struct OwnGroup(Arc<Inner>);
 
 struct Inner {
     take: Box<dyn Fn() -> TakeOutcome + Send + Sync>,
-    /// What came of the last try. Never locked during one.
+    /// What came of the last try. Held during one, so tries come one after another.
     outcome: Mutex<TakeOutcome>,
-    /// Held by the blocking task that makes a try, so that a lookup that does not return holds one thread, however many
-    /// ask.
-    trying: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl OwnGroup {
-    /// Make this process run as the `hole` group. Call once, before the process starts a child, so that every child
-    /// inherits the group.
+    /// Make this process run as the `hole` group. Call once, before the process starts a plugin, which inherits the
+    /// group.
     pub fn take() -> Self {
         Self::taken_by(os::take)
     }
@@ -42,7 +33,6 @@ impl OwnGroup {
         Self(Arc::new(Inner {
             outcome: Mutex::new(take()),
             take: Box::new(take),
-            trying: Arc::default(),
         }))
     }
 
@@ -51,52 +41,28 @@ impl OwnGroup {
         Self::taken_by(|| TakeOutcome::Unneeded)
     }
 
-    /// The id of the `hole` group, if this process runs as it. Looks nothing up.
-    pub fn gid(&self) -> Option<u32> {
-        self.outcome().gid()
-    }
-
-    /// Try to take the group if this process does not run as it, on the blocking pool. [`Self::gid`] has the answer.
-    /// `cancel` ends the wait and not the try, which may still take the group later.
+    /// The id of the `hole` group, if this process runs as it. A process that does not tries to take the group first.
     ///
     /// On macOS `setgid(2)` changes the whole process, whatever threads run. A child or a socket made before the change
     /// keeps the group it has.
-    pub async fn ask(&self, cancel: &CancellationToken) -> Result<(), ProxyError> {
-        tokio::select! {
-            biased;
-            () = cancel.cancelled() => Err(ProxyError::Cancelled),
-            () = self.try_again() => Ok(()),
-        }
-    }
-
-    async fn try_again(&self) {
-        let one_at_a_time = Arc::clone(&self.0.trying).lock_owned().await;
-        if !self.outcome().may_change() {
-            return;
-        }
-        let own = self.clone();
-        let task = tokio::task::spawn_blocking(move || {
-            let _one_at_a_time = one_at_a_time;
-            let again = (own.0.take)();
-            let mut outcome = own.outcome();
-            if std::mem::discriminant(&again) != std::mem::discriminant(&*outcome) {
+    pub fn gid(&self) -> Option<u32> {
+        let mut outcome = self.outcome();
+        if outcome.may_change() {
+            let again = (self.0.take)();
+            // Nothing new to say about a group that is still not there.
+            if !matches!((&*outcome, &again), (TakeOutcome::Missing, TakeOutcome::Missing)) {
                 again.log();
             }
             *outcome = again;
-        });
-        if let Err(e) = task.await {
-            error!(
-                error = &e as &dyn std::error::Error,
-                "the try to take the `{GROUP_NAME}` group panicked"
-            );
         }
+        outcome.gid()
     }
 
     fn outcome(&self) -> MutexGuard<'_, TakeOutcome> {
         self.0.outcome.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Say what came of [`OwnGroup::take`], which runs before there is a log. A later try logs only a different outcome.
+    /// Say what came of [`OwnGroup::take`], which runs before there is a log.
     pub fn log(&self) {
         self.outcome().log();
     }

@@ -119,8 +119,14 @@ mod macos {
         assert!(!crate::group::group_exists(&missing_group_name()));
     }
 
-    /// A name with an embedded NUL is not a valid POSIX group name and
-    /// returns `false` rather than panicking.
+    /// macOS makes `wheel` in its own node, with the id 0.
+    #[skuld::test]
+    fn the_gid_of_a_group_is_read_from_the_macs_own_node() {
+        assert_eq!(crate::group::group_gid("wheel").unwrap(), Some(0));
+        assert_eq!(crate::group::group_gid(&missing_group_name()).unwrap(), None);
+    }
+
+    /// No program can be given an argument with an embedded NUL. The lookup fails rather than panics.
     #[skuld::test]
     fn group_exists_returns_false_for_name_with_nul() {
         assert!(!crate::group::group_exists("foo\0bar"));
@@ -135,6 +141,29 @@ mod macos {
 }
 
 // Cross-platform tests ================================================================================================
+
+/// The first two were measured on macOS 27.3.1.
+#[skuld::test]
+fn only_dscls_own_exit_code_says_that_there_is_no_group() {
+    use crate::group::gid_answer;
+    let not_found = "<dscl_cmd> DS Error: -14136 (eDSRecordNotFound)";
+
+    assert_eq!(gid_answer(Some(0), "PrimaryGroupID: 80\n", "").unwrap(), Some(80));
+    assert_eq!(gid_answer(Some(56), "", not_found).unwrap(), None);
+    assert_eq!(gid_answer(Some(56), "", "").unwrap(), None);
+
+    for (exit_code, stdout) in [
+        (Some(1), ""),
+        (None, ""),
+        (Some(1), "PrimaryGroupID: 80\n"),
+        (Some(0), ""),
+        (Some(0), "No such key: PrimaryGroupID\n"),
+        (Some(0), "PrimaryGroupID: many\n"),
+    ] {
+        let answer = gid_answer(exit_code, stdout, not_found);
+        assert!(answer.is_err(), "{exit_code:?} {stdout:?}: {answer:?}");
+    }
+}
 
 #[skuld::test]
 fn group_name_is_hole() {

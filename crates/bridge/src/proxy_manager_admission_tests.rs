@@ -7,9 +7,7 @@
 use super::proxy_manager_tests::{rt, test_config, MockProxy, MockRouting, MockRoutingState};
 use super::*;
 use crate::dns::forwarder::UpstreamCause;
-use crate::lifecycle::Lifecycle;
-use crate::own_group::own_group_tests::HeldLookup;
-use std::future::Future;
+use crate::own_group::own_group_tests::group_made_later;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 use tun_engine::routing::failclosed::lockdown_state;
@@ -131,65 +129,6 @@ fn a_start_repeats_an_admission_that_the_rules_changed_under() {
     });
 }
 
-/// A Disconnect ends every start through its token.
-#[skuld::test]
-fn a_stop_ends_a_start_that_waits_for_the_group() {
-    rt().block_on(async {
-        let f = fixture(true);
-        let mut lookup = HeldLookup::new(f._dir.path());
-        let mut pm = f.pm.with_own_group(lookup.own_group.clone());
-        let lifecycle = Lifecycle::new(CancellationToken::new());
-        let token = lifecycle.admit_start().unwrap();
-        let mut start = std::pin::pin!(pm.start_cancellable(&f.config, Coverage::Uncovered, token));
-        tokio::select! {
-            biased;
-            under_lock = lookup.begun.recv() => assert_eq!(under_lock, Some(false), "asked under the cover lock"),
-            ended = &mut start => panic!("the start did not wait for the group: {ended:?}"),
-        }
-
-        lifecycle.stop_starts();
-        let ended = start
-            .as_mut()
-            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
-
-        assert!(
-            matches!(ended, std::task::Poll::Ready(Err(ProxyError::Cancelled))),
-            "{ended:?}"
-        );
-        assert_eq!(f.routing.admissions.load(Ordering::SeqCst), 0);
-    });
-}
-
-/// Each try is made under the cover lock, so none of them looks the group up.
-#[skuld::test]
-fn a_repeated_admission_asks_for_the_group_once() {
-    rt().block_on(async {
-        let f = fixture(true);
-        let mut lookup = HeldLookup::new(f._dir.path());
-        drop(lookup.end);
-        let mut pm = f.pm.with_own_group(lookup.own_group.clone());
-        let changed = || (None, RoutingError::RulesChanged);
-        f.routing
-            .admission_failures
-            .lock()
-            .unwrap()
-            .extend([changed(), changed()]);
-
-        pm.start(&f.config).await.unwrap_err();
-
-        assert_eq!(
-            f.routing.admissions.load(Ordering::SeqCst),
-            3,
-            "guard: two tries failed"
-        );
-        let mut asked = Vec::new();
-        while let Ok(under_lock) = lookup.begun.try_recv() {
-            asked.push(under_lock);
-        }
-        assert_eq!(asked, [false]);
-    });
-}
-
 /// The standing cover replaces the rules in force, and with them the permit that a refresh added meanwhile.
 #[skuld::test]
 fn a_group_made_during_a_start_is_let_out_by_its_standing_cover() {
@@ -198,11 +137,9 @@ fn a_group_made_during_a_start_is_let_out_by_its_standing_cover() {
         let routing = MockRouting::new(dir.path().to_path_buf());
         lockdown_state::set_enabled(&routing.lock_covers(), true, None).unwrap();
         let state = routing.state();
-        let lookup = HeldLookup::new(dir.path());
-        lookup.end.send(None).unwrap();
-        let end = lookup.end;
-        let proxy = MockProxy::new().with_start_hook(move || end.send(Some(501)).unwrap());
-        let mut pm = ProxyManager::new(proxy, routing).with_own_group(lookup.own_group);
+        let (own_group, make) = group_made_later(501);
+        let proxy = MockProxy::new().with_start_hook(make);
+        let mut pm = ProxyManager::new(proxy, routing).with_own_group(own_group);
 
         pm.start(&test_config()).await.unwrap();
 

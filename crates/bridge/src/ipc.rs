@@ -1310,70 +1310,45 @@ async fn handle_refresh_access<P: Proxy + 'static, R: Routing + 'static>(
     }
 }
 
-/// The work of [`handle_refresh_access`]. An error is the 500 body. A shutdown ends each wait for the group in it, and
-/// waits for the rest.
+/// The work of [`handle_refresh_access`]. An error is the 500 body.
 async fn refresh_access<P: Proxy, R: Routing + 'static>(state: Arc<IpcState<P, R>>) -> Result<(), String> {
-    let shutdown = state.lifecycle.shutdown_token();
-    let list_set = reset_access_list(&state, &shutdown).await;
+    let list_set = {
+        let _one_at_a_time = state.access_refresh.lock().await;
+        let path = state.socket_path.clone();
+        // Blocking OS calls: the group's members, the list.
+        let set = tokio::task::spawn_blocking(move || apply_socket_permissions(&path));
+        set.await.map_err(std::io::Error::from).flatten()
+    };
     // Logged here, since the client may be gone.
     match &list_set {
-        Some(Ok(())) => info!("socket access list set again"),
-        Some(Err(e)) => error!(
+        Ok(()) => info!("socket access list set again"),
+        Err(e) => error!(
             error = e as &dyn std::error::Error,
             "failed to refresh the socket's access list"
         ),
-        None => info!("the bridge is stopping, so the socket's access list was not set again"),
     }
-    admit_after_refresh(&state, &shutdown).await;
-    match list_set {
-        Some(Ok(())) => Ok(()),
-        Some(Err(_)) | None => Err(ACCESS_NOT_REFRESHED.to_owned()),
-    }
-}
-
-/// Sets the socket's access list as the bind did. `None`: `shutdown` came before the group was read, and nothing is set.
-///
-/// The group's lookup and the set are blocking OS calls, so they run on the blocking pool.
-async fn reset_access_list<P: Proxy, R: Routing>(
-    state: &IpcState<P, R>,
-    shutdown: &CancellationToken,
-) -> Option<std::io::Result<()>> {
-    let _one_at_a_time = state.access_refresh.lock().await;
-    let group = tokio::select! {
-        biased;
-        () = shutdown.cancelled() => return None,
-        read = tokio::task::spawn_blocking(read_socket_group) => read.map_err(std::io::Error::from).flatten(),
-    };
-    let group = match group {
-        Ok(group) => group,
-        Err(e) => return Some(Err(e)),
-    };
-    let path = state.socket_path.clone();
-    let set = tokio::task::spawn_blocking(move || set_socket_permissions(&path, group));
-    Some(set.await.map_err(std::io::Error::from).flatten())
+    admit_after_refresh(&state).await;
+    list_set.map_err(|_| ACCESS_NOT_REFRESHED.to_owned())
 }
 
 /// Let the bridge's own traffic through a block that is up already. On macOS a bridge that started before there was a
-/// `hole` group takes it here ([`OwnGroup::ask`]).
+/// `hole` group takes it here ([`OwnGroup::gid`]).
 ///
 /// The access list alone decides the request's answer, so a failure is only logged: the next start admits its traffic
 /// again, and fails if it cannot.
-async fn admit_after_refresh<P: Proxy, R: Routing + 'static>(state: &IpcState<P, R>, shutdown: &CancellationToken) {
-    let admitted = async {
-        state.own_group.ask(shutdown).await?;
-        let routing = Arc::clone(&state.routing);
-        let own_group = state.own_group.clone();
-        let shutdown = shutdown.clone();
-        let runtime = tokio::runtime::Handle::current();
-        // On the blocking pool, since it waits for the cover lock without holding the proxy lock (see
-        // `IpcState::proxy`).
-        let task = tokio::task::spawn_blocking(move || {
-            runtime.block_on(until_rules_hold(&shutdown, || admit_own_traffic(&*routing, &own_group)))
-        });
-        task.await
-            .unwrap_or_else(|panicked| Err(ProxyError::Runtime(panicked.into())))
-    }
-    .await;
+async fn admit_after_refresh<P: Proxy, R: Routing + 'static>(state: &IpcState<P, R>) {
+    let shutdown = state.lifecycle.shutdown_token();
+    let routing = Arc::clone(&state.routing);
+    let own_group = state.own_group.clone();
+    let runtime = tokio::runtime::Handle::current();
+    // On the blocking pool, since it waits for the cover lock without holding the proxy lock (see
+    // `IpcState::proxy`).
+    let task = tokio::task::spawn_blocking(move || {
+        runtime.block_on(until_rules_hold(&shutdown, || admit_own_traffic(&*routing, &own_group)))
+    });
+    let admitted = task
+        .await
+        .unwrap_or_else(|panicked| Err(ProxyError::Runtime(panicked.into())));
     match admitted {
         Ok(()) => {}
         Err(ProxyError::Cancelled) => info!("the bridge is stopping, so its own traffic was not admitted"),
@@ -2032,55 +2007,27 @@ fn with_sddl_dacl(
         .map_err(|e| std::io::Error::other(format!("failed to set ACL: {e}")))
 }
 
-/// Sets the permissions of the bridge's socket at `path` from the `hole` group as the account database holds it now.
+/// Sets the access list of the bridge's socket at `path`: SYSTEM, Administrators, the `hole` group, and each member of
+/// the group by its own SID, as the account database holds them now.
 ///
 /// This is the second phase of socket permission setup. The first phase (in `socket.rs`) restricts the socket right
-/// after the bind. The bridge sets them on its own socket only: here at each bind, and in the same two steps when a
-/// client asks it to refresh ([`reset_access_list`]). A group that cannot be looked up is an error and the socket is left
-/// as it was.
-fn apply_socket_permissions(path: &Path) -> std::io::Result<()> {
-    set_socket_permissions(path, read_socket_group()?)
-}
-
-/// The `hole` group as the socket's access list names it.
-#[cfg(target_os = "windows")]
-struct SocketGroup {
-    sid: String,
-    /// The SID of each member, or why they could not be read.
-    members: std::io::Result<Vec<String>>,
-}
-
-/// `None`: there is no `hole` group.
-#[cfg(target_os = "windows")]
-fn read_socket_group() -> std::io::Result<Option<SocketGroup>> {
-    let Some(sid) = crate::group::group_sid()? else {
-        return Ok(None);
-    };
-    let members = crate::group::member_sids();
-    Ok(Some(SocketGroup { sid, members }))
-}
-
-/// Sets the access list of the bridge's socket at `path`: SYSTEM, Administrators, the `hole` group, and each member of
-/// the group by its own SID. A member added or removed while a bridge runs is picked up by its next start or by a refresh
-/// (`hole bridge grant-access` asks for one after it adds a user), not at once.
+/// after the bind. Only the bridge calls this, on its own socket: at each bind, and when a client asks it to refresh
+/// ([`handle_refresh_access`]; `hole bridge grant-access` does, after it adds a user to the group). A member added or
+/// removed while a bridge runs is therefore picked up by its next start or by a refresh, not at once.
 ///
 /// A member's own entry is what admits a user who has not signed in since joining the group. Windows fixes a token's
 /// groups at sign-in, so such a user's processes do not carry the group, but a token always carries its user's SID.
 ///
-/// Without a `hole` group the socket admits SYSTEM and Administrators only, and that is `Ok`. If the group's members could
-/// not be read, or the list with them cannot be set, the group's own entry is set alone ([`set_access_list`]) and the
-/// error is returned.
+/// Without a `hole` group the socket admits SYSTEM and Administrators only, and that is `Ok`. A group that cannot be
+/// looked up is an error and the socket is left as it was. If the group's members cannot be read, or the list with
+/// them cannot be set, the group's own entry is set alone ([`set_access_list`]) and the error is returned.
 #[cfg(target_os = "windows")]
-fn set_socket_permissions(path: &Path, group: Option<SocketGroup>) -> std::io::Result<()> {
-    let Some(SocketGroup {
-        sid: group_sid,
-        members,
-    }) = group
-    else {
+fn apply_socket_permissions(path: &Path) -> std::io::Result<()> {
+    let Some(group_sid) = crate::group::group_sid()? else {
         warn!("'hole' group not found, IPC restricted to admin-only");
         return set_dacl_from_sddl(path, SDDL_BASE, false);
     };
-    let (member_sids, unread) = match members {
+    let (member_sids, unread) = match crate::group::member_sids() {
         Ok(sids) => (sids, None),
         Err(e) => (Vec::new(), Some(e)),
     };
@@ -2171,22 +2118,17 @@ pub(crate) fn build_sddl(group_sid: &str, member_sids: &[String]) -> String {
     sddl
 }
 
-/// The gid of the `hole` group.
-#[cfg(target_os = "macos")]
-struct SocketGroup(libc::gid_t);
-
-/// `None`: there is no `hole` group.
-#[cfg(target_os = "macos")]
-fn read_socket_group() -> std::io::Result<Option<SocketGroup>> {
-    Ok(crate::group::group_gid(crate::group::GROUP_NAME)?.map(SocketGroup))
-}
-
 /// Set socket file ownership to root:hole and mode 0660 on macOS.
 ///
-/// `bind_restricted` in `socket.rs` left the socket with mode 0600. A socket left root-only is an error, except where
-/// there is no `hole` group: then it is set to mode 0600 and that is `Ok`.
+/// This is the second phase of socket permission setup. The first phase
+/// (`bind_restricted` in `socket.rs`) leaves the socket with mode 0600. This
+/// function then sets ownership to root:hole and widens the mode to 0660. Only
+/// the bridge calls it, on its own socket: at each bind, and when a client asks
+/// it to refresh ([`handle_refresh_access`]). A socket left root-only is an error, except where there is no `hole` group:
+/// then it is set to mode 0600 and that is `Ok`. A group that cannot be looked up is an error and the socket is left as
+/// it was.
 #[cfg(target_os = "macos")]
-fn set_socket_permissions(path: &Path, group: Option<SocketGroup>) -> std::io::Result<()> {
+fn apply_socket_permissions(path: &Path) -> std::io::Result<()> {
     use std::ffi::CString;
 
     let path_str = path
@@ -2199,7 +2141,7 @@ fn set_socket_permissions(path: &Path, group: Option<SocketGroup>) -> std::io::R
         )
     })?;
 
-    let Some(SocketGroup(gid)) = group else {
+    let Some(gid) = crate::group::group_gid(crate::group::GROUP_NAME)? else {
         warn!("'hole' group not found, restricting socket to root-only");
         // SAFETY: `c_path` is a valid null-terminated CString. chmod on a valid
         // path is always safe to call.

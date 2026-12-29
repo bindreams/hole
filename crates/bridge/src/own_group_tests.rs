@@ -1,49 +1,17 @@
-// `CancellationToken::new` is the test harness's root signal here (clippy.toml's "Bridge cancellation contract" carve-out).
-#![allow(clippy::disallowed_methods)]
-
 use super::*;
-use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::task::Poll;
 
-use tun_engine::routing::failclosed::CoverLock;
-
-/// The place of a bridge that found no group at its start, and whose every later lookup ends when the test says so.
-pub(crate) struct HeldLookup {
-    pub(crate) own_group: OwnGroup,
-    /// One message for each lookup that begins: whether its thread held the state folder's cover lock. Such a lookup is
-    /// not held, and finds no group.
-    pub(crate) begun: tokio::sync::mpsc::UnboundedReceiver<bool>,
-    /// Each message ends one held lookup, with the group it finds. Dropped, it ends all of them with none.
-    pub(crate) end: std::sync::mpsc::Sender<Option<u32>>,
-}
-
-impl HeldLookup {
-    pub(crate) fn new(state_dir: &std::path::Path) -> Self {
-        let (begun_tx, begun) = tokio::sync::mpsc::unbounded_channel();
-        let (end, ended) = std::sync::mpsc::channel();
-        let ended = Mutex::new(ended);
-        let at_start = AtomicBool::new(true);
-        let state_dir = state_dir.to_owned();
-        let own_group = OwnGroup::taken_by(move || {
-            if at_start.swap(false, Ordering::SeqCst) {
-                return TakeOutcome::Missing;
-            }
-            // `acquire` panics on a thread that holds the lock already.
-            let under_lock = std::panic::catch_unwind(|| drop(CoverLock::acquire(&state_dir))).is_err();
-            let _ = begun_tx.send(under_lock);
-            if under_lock {
-                return TakeOutcome::Missing;
-            }
-            let found = ended.lock().unwrap().recv().ok().flatten();
-            found.map_or(TakeOutcome::Missing, TakeOutcome::Taken)
-        });
-        Self { own_group, begun, end }
-    }
-}
-
-fn poll_once<F: Future>(future: std::pin::Pin<&mut F>) -> Poll<F::Output> {
-    future.poll(&mut std::task::Context::from_waker(std::task::Waker::noop()))
+/// The place of a bridge that finds no group until the returned function has made one with the id `gid`.
+pub(crate) fn group_made_later(gid: u32) -> (OwnGroup, impl Fn() + Send + Sync + 'static) {
+    let made = Arc::new(AtomicBool::new(false));
+    let own_group = OwnGroup::taken_by({
+        let made = Arc::clone(&made);
+        move || match made.load(Ordering::SeqCst) {
+            true => TakeOutcome::Taken(gid),
+            false => TakeOutcome::Missing,
+        }
+    });
+    (own_group, move || made.store(true, Ordering::SeqCst))
 }
 
 /// What [`take_with`] answers, and the group it set.
@@ -93,7 +61,7 @@ fn a_bridge_that_did_not_take_the_group_has_no_id() {
 
 /// `hole bridge grant-access` can make the group while the bridge runs. A process that has the group sets it no more.
 #[skuld::test]
-async fn a_group_made_after_the_start_is_taken_when_it_is_next_asked_for() {
+fn a_group_made_after_the_start_is_taken_when_its_id_is_next_asked_for() {
     let made = Arc::new(AtomicBool::new(false));
     let sets = Arc::new(AtomicU32::new(0));
     let own = OwnGroup::taken_by({
@@ -109,48 +77,44 @@ async fn a_group_made_after_the_start_is_taken_when_it_is_next_asked_for() {
             )
         }
     });
-    let never = CancellationToken::new();
-    own.ask(&never).await.unwrap();
     assert_eq!(own.gid(), None, "guard: there is no group yet");
 
     made.store(true, Ordering::SeqCst);
-    assert_eq!(own.gid(), None, "the group is taken only when it is asked for");
-    own.ask(&never).await.unwrap();
-    own.ask(&never).await.unwrap();
 
-    assert_eq!(own.gid(), Some(501));
+    assert_eq!((own.gid(), own.gid()), (Some(501), Some(501)));
     assert_eq!(sets.load(Ordering::SeqCst), 1);
 }
 
-/// Each lookup that does not return keeps a thread of the pool on which an Unblock runs, too.
+/// A later try can fail in another way than the one before, and `bridge.log` must not keep the old cause as the last.
 #[skuld::test]
-async fn those_who_ask_during_a_lookup_start_no_other_and_can_stop_waiting() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut lookup = HeldLookup::new(dir.path());
-    let own = lookup.own_group.clone();
-    let cancel = CancellationToken::new();
-    let mut first = Box::pin(own.ask(&cancel));
-    let mut second = Box::pin(own.ask(&cancel));
-    assert!(poll_once(first.as_mut()).is_pending());
-    assert!(poll_once(second.as_mut()).is_pending());
+fn every_failed_try_is_logged_and_a_missing_group_once() {
+    let outcomes = Mutex::new(vec![
+        TakeOutcome::Missing,
+        TakeOutcome::Failed(io::Error::other("setgid refused")),
+        TakeOutcome::Failed(io::Error::other("no directory")),
+        TakeOutcome::Missing,
+        TakeOutcome::Missing,
+    ]);
+    let own = OwnGroup::taken_by(move || outcomes.lock().unwrap().pop().unwrap());
 
-    cancel.cancel();
-    assert!(matches!(
-        poll_once(first.as_mut()),
-        Poll::Ready(Err(ProxyError::Cancelled))
-    ));
-    assert!(matches!(
-        poll_once(second.as_mut()),
-        Poll::Ready(Err(ProxyError::Cancelled))
-    ));
+    let writer = crate::test_support::log_capture::VecWriter::new();
+    let subscriber = tracing_subscriber::fmt().with_writer(writer.clone()).finish();
+    let guard = garter::tracing_test::set_default_in_current_thread(subscriber);
+    for _ in 0..4 {
+        own.gid();
+    }
+    drop(guard);
 
-    // The lookup goes on, and the next to ask gets what it finds.
-    lookup.end.send(Some(501)).unwrap();
-    own.ask(&CancellationToken::new()).await.unwrap();
-    assert_eq!(own.gid(), Some(501));
+    let log = writer.snapshot_string();
+    let said = |text: &str| log.matches(text).count();
     assert_eq!(
-        (lookup.begun.try_recv(), lookup.begun.try_recv().is_err()),
-        (Ok(false), true)
+        (
+            said("there is no `hole` group"),
+            said("no directory"),
+            said("setgid refused")
+        ),
+        (1, 1, 1),
+        "{log}"
     );
 }
 
@@ -173,17 +137,13 @@ pub(crate) mod child {
         // SAFETY: takes no pointer and cannot fail.
         let is_root = unsafe { libc::geteuid() } == 0;
 
-        // The group is there from the second try on, which a thread of the blocking pool makes.
+        // The group is there from the second try on, which another thread makes.
         let group_made = AtomicBool::new(false);
         let own = OwnGroup::taken_by(move || {
             let group = group_made.swap(true, Ordering::SeqCst).then_some(gid);
             take_with(is_root, || Ok(group), os::set_group)
         });
-        let runtime = tokio::runtime::Runtime::new().expect("a runtime");
-        runtime
-            .block_on(own.ask(&CancellationToken::new()))
-            .expect("take the group");
-        let taken = own.gid();
+        let taken = std::thread::spawn(move || own.gid()).join().expect("take the group");
 
         let id = |flags: &[&str]| {
             let out = Command::new("/usr/bin/id").args(flags).output().expect("run id");
