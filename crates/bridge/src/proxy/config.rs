@@ -372,6 +372,7 @@ impl From<tun_engine::RoutingError> for ProxyError {
             // The path is in the bridge log (tun-engine logged it); the toast names the file only.
             tun_engine::RoutingError::StateUnreadable { .. } => ProxyError::RouteSetup(e.redacted()),
             tun_engine::RoutingError::RulesChanged => ProxyError::RouteSetup(e.redacted()),
+            tun_engine::RoutingError::TunClosed => ProxyError::RouteSetup(e.redacted()),
         }
     }
 }

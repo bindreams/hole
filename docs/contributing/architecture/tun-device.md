@@ -11,8 +11,8 @@ routes](../../how-it-works/tun.md) first.
 After the device is open, the only correct source of its name is `Device::identity().alias()`, a `TunIdentity`
 ({src}`crates/tun-engine/src/device/identity.rs`). A `TunIdentity` holds the adapter's LUID and alias, and nothing but an
 opened `Device` can produce one (the `synthetic` constructor is test-only), so a name that was merely requested cannot
-stand in for an opened device. `Dispatcher::new` captures it before the engine consumes the device and keeps it for the
-life of the session.
+stand in for an opened device. `Dispatcher::new` copies it before the engine consumes the device and keeps the copy for
+the life of the session.
 
 The name is requested differently per platform, through `TunName`
 ({src}`crates/tun-engine/src/device/config.rs`):
@@ -28,10 +28,12 @@ ask for `hole-tun` there.
 
 Who reads the identity afterwards:
 
-- `Routing::install` takes `tun.alias()` as the interface for the split routes, on both platforms. `SystemRouting`
-  keeps a `Weak` to the identity from before its first route command, and the dispatcher holds the `Arc` until the device
-  has closed. All that time `Routing::upstream` leaves the TUN out of the machine's default routes, and
-  `Routing::enters_tun` answers for it.
+- `Routing::install` takes the alias as the interface for the split routes, on both platforms. It is handed a `Weak` to
+  the identity. The `Arc` belongs to the open `Device`, which the engine's packet loop owns, and is dropped right after
+  the device closes, also when the loop ends by itself. `SystemRouting` keeps the `Weak` from before its first route
+  command: until the device closes, `Routing::upstream` leaves the TUN out of the machine's default routes, and
+  `Routing::enters_tun` answers for it. An install into a closed device fails with `RoutingError::TunClosed` before its
+  first route command.
 - `Routing::install_lockdown` takes `tun.alias()` for the cover's permit on the TUN interface. How each platform turns
   the alias into a permit is in [what the cover permits](kill-switch.md#what-the-cover-permits).
 - On Windows, the LUID goes to the DNS-egress confinement and to the interface-metric call in `Dispatcher::new`.

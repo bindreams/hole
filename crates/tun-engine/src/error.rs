@@ -25,6 +25,9 @@ pub enum RoutingError {
     /// again; the caller that can be cancelled is the one that repeats it.
     #[error("another program changed the firewall rules while Hole read them")]
     RulesChanged,
+    /// The TUN device closed before an install began: no route command ran.
+    #[error("Hole's network adapter closed before its routes could be installed")]
+    TunClosed,
 }
 
 fn state_unreadable(record: &dyn std::fmt::Display) -> String {
@@ -43,6 +46,7 @@ impl RoutingError {
             RoutingError::Gateway(_) => self.to_string(),
             RoutingError::RouteSetup(_) => self.to_string(),
             RoutingError::RulesChanged => self.to_string(),
+            RoutingError::TunClosed => self.to_string(),
             RoutingError::StateUnreadable { .. } => state_unreadable(&crate::routing::state::STATE_FILE_NAME),
         }
     }

@@ -142,7 +142,7 @@ fn open_tun(
         );
     }
     let alias = device.identity().alias().to_string();
-    (device.into_inner().0, alias)
+    (device.tun, alias)
 }
 
 /// The IPv4 routes the bridge installs into the TUN on this platform, added through `alias`; asserts that the one

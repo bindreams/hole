@@ -4,6 +4,28 @@
 
 use super::*;
 
+/// Until the I/O has closed, a route may still lead into the TUN.
+#[skuld::test]
+fn the_identity_outlives_the_io_and_goes_with_the_device() {
+    struct Io<'a>(Weak<TunIdentity>, &'a std::cell::Cell<Option<bool>>);
+    impl Drop for Io<'_> {
+        fn drop(&mut self) {
+            self.1.set(Some(self.0.upgrade().is_some()));
+        }
+    }
+
+    let identity = Arc::new(TunIdentity::synthetic(7, "sim0"));
+    let known_at_close = std::cell::Cell::new(None);
+    let io = Io(Arc::downgrade(&identity), &known_at_close);
+    let device = Device::from_io(io, identity, MutDeviceConfig::default().freeze());
+    let while_open = device.identity_while_open();
+
+    drop(device);
+
+    assert_eq!(known_at_close.get(), Some(true));
+    assert_eq!(while_open.upgrade(), None);
+}
+
 #[skuld::test]
 fn interface_index_from_accepts_a_positive_index() {
     assert_eq!(interface_index_from(Ok(42)).unwrap(), 42);

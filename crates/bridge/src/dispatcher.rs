@@ -7,7 +7,7 @@
 //! loop on a background task.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Instant;
 
 use tokio::task::{AbortHandle, JoinHandle};
@@ -83,12 +83,13 @@ pub struct Dispatcher {
     /// See `SystemDnsApplied` for the same discipline.
     bomb: drop_bomb::DebugDropBomb,
     ipv6_assigned: Option<Assigned>,
-    /// The identity of the TUN device this dispatcher opened. Captured
+    /// The identity of the TUN device this dispatcher opened. Copied
     /// before the device is consumed by `Engine::build`; threaded to
     /// `Dns::apply` so DNS is confined to the adapter this process actually
-    /// opened. `Routing::install` keeps only a `Weak` to it, so it lasts until
-    /// this dispatcher drops, after the device has closed.
-    identity: Arc<TunIdentity>,
+    /// opened.
+    identity: TunIdentity,
+    /// The device's own reference, dead once the driver has closed the device.
+    identity_while_open: Weak<TunIdentity>,
 }
 
 impl Dispatcher {
@@ -206,13 +207,10 @@ impl Dispatcher {
             }
         }
 
-        // Read BEFORE `Engine::build`: that consumes the device through
-        // `Device::into_inner`, which returns only the `AsyncDevice` and the
-        // frozen config, so no later read is possible.
+        // Read BEFORE `Engine::build` consumes `device` below.
         let ipv6_assigned = device.ipv6_assigned();
-
-        // Captured BEFORE `Engine::build` consumes `device` below.
-        let identity = Arc::new(device.identity().clone());
+        let identity = device.identity().clone();
+        let identity_while_open = device.identity_while_open();
 
         // Cancellation token drives shutdown.
         #[allow(clippy::disallowed_methods)]
@@ -263,6 +261,7 @@ impl Dispatcher {
             ),
             ipv6_assigned,
             identity,
+            identity_while_open,
         }))
     }
 
@@ -287,9 +286,16 @@ impl Dispatcher {
 
     /// The identity of the TUN device this dispatcher opened — the LUID and
     /// alias of the concrete OS object, not a name lookup. Threaded to
-    /// `Routing::install`, `Routing::install_lockdown` and `Dns::apply`.
-    pub fn identity(&self) -> &Arc<TunIdentity> {
+    /// `Routing::install_lockdown` and `Dns::apply`.
+    pub fn identity(&self) -> &TunIdentity {
         &self.identity
+    }
+
+    /// [`identity`](Self::identity) for as long as the device is open: dead
+    /// once the driver has ended, also when it ended by itself. Threaded to
+    /// `Routing::install`.
+    pub fn identity_while_open(&self) -> &Weak<TunIdentity> {
+        &self.identity_while_open
     }
 
     /// Graceful shutdown. Cancels the driver, then joins its task with no

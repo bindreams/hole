@@ -1,9 +1,7 @@
 //! A TUN of the production shape (`hole_bridge::dispatcher`) that a privileged test owns.
 
-use std::sync::Arc;
-
 use super::adapter_cleanup::remove_adapter;
-use crate::device::{Device, MutDeviceConfig, TunIdentity, TunName};
+use crate::device::{Device, MutDeviceConfig, TunName};
 
 /// Both distinct from production's `TUN_SUBNET`/`TUN_SUBNET6`, so a developer's running Hole does not collide.
 const TEST_TUN_V4: &str = "10.255.235.1/24";
@@ -25,8 +23,6 @@ impl Drop for RemoveAdapter {
 pub struct TestTun {
     pub device: Device,
     pub adapter: RemoveAdapter,
-    /// Held while the device is open, as `hole_bridge::dispatcher` holds production's.
-    pub identity: Arc<TunIdentity>,
 }
 
 /// A TUN built as `Dispatcher::new` builds production's. Must run inside a tokio runtime: on Unix the device registers
@@ -46,10 +42,5 @@ pub fn open_test_tun() -> TestTun {
         c.ipv6 = Some(TEST_TUN_V6.parse().expect("literal"));
     })
     .expect("HARNESS: Device::build");
-    let identity = Arc::new(device.identity().clone());
-    TestTun {
-        device,
-        adapter,
-        identity,
-    }
+    TestTun { device, adapter }
 }

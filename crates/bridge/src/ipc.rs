@@ -1789,13 +1789,15 @@ fn diagnostics<P: Proxy, R: Routing>(pm: &ProxyManager<P, R>) -> DiagnosticsResp
         "ok".to_string()
     };
 
-    // Network: does the host have a default gateway? Best-effort local
-    // check; does not actually probe the gateway. Routes through
-    // `ProxyManager::default_route` (delegating to `Routing`) so tests hit
-    // `MockRouting`'s stub rather than the host OS. Destination-independent
-    // by design — this poll runs whether or not a session (and so a
-    // `server_ip`) exists.
-    let network = match pm.default_route() {
+    // Network: does the host have a default route of its own, in either
+    // address family? Best-effort local check; does not actually probe the
+    // gateway. Destination-independent by design — this poll runs whether or
+    // not a session (and so a `server_ip`) exists.
+    let network = match pm.upstream() {
+        Ok(tun_engine::gateway::Upstream { ipv4: None, ipv6: None }) => {
+            warn!("diagnostics: the machine has no default route");
+            "error".to_string()
+        }
         Ok(_) => "ok".to_string(),
         Err(e) => {
             warn!(

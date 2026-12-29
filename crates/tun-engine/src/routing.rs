@@ -18,8 +18,7 @@ use util::versioned_file::StoreError;
 use crate::device::TunIdentity;
 use crate::error::{CheckpointFailure, CommandFailure, RouteCommandError, RoutingError, SetupFailure};
 use crate::gateway::{
-    self, get_default_gateway_info, tun_ipv6_available, DefaultInterfaces, GatewayError, GatewayInfo, NextHop,
-    ServerRoute, Upstream,
+    self, tun_ipv6_available, DefaultInterfaces, GatewayError, GatewayInfo, NextHop, ServerRoute, Upstream,
 };
 use split::SplitPrefix;
 
@@ -1612,14 +1611,16 @@ pub trait Routing: Send + Sync {
     /// conversion to a bare name happens once, at this trait boundary;
     /// everything below it keeps using `&str`.
     ///
-    /// The caller holds the `Arc` until it closes the device. The
-    /// implementation keeps only a [`Weak`], stored before the first route
-    /// command, so that [`upstream`](Self::upstream) and
-    /// [`enters_tun`](Self::enters_tun) know the TUN for as long as a route
-    /// may name it.
+    /// `tun` is the open device's own reference
+    /// ([`Device::identity_while_open`](crate::device::Device::identity_while_open)),
+    /// dead once the device has closed. If it is dead already, the install
+    /// fails with [`RoutingError::TunClosed`] before the first route command.
+    /// Otherwise the implementation keeps it from before that command, so that
+    /// [`upstream`](Self::upstream) and [`enters_tun`](Self::enters_tun) know
+    /// the TUN until it closes.
     fn install(
         &self,
-        tun: &Arc<crate::device::TunIdentity>,
+        tun: &Weak<crate::device::TunIdentity>,
         server_ip: IpAddr,
         server_route: &ServerRoute,
     ) -> InstallResult<Self::Splits, Self::Bypass>;
@@ -1631,9 +1632,8 @@ pub trait Routing: Send + Sync {
     ///
     /// Destination-scoped: it answers "what route reaches `dest` specifically",
     /// which can differ from the host's default route, and `install`'s bypass
-    /// must point at the route this call named. For "is there a default route at
-    /// all" with no destination (the diagnostics poll), use
-    /// [`default_route`](Self::default_route).
+    /// must point at the route this call named. For the default routes, with no
+    /// destination (the diagnostics poll), use [`upstream`](Self::upstream).
     ///
     /// Not a pure query in [`SystemRouting`]: it first best-effort deletes a
     /// leftover `ServerBypass` route to `dest` from a prior run if the persisted
@@ -1642,20 +1642,13 @@ pub trait Routing: Send + Sync {
     /// returns. Mocks are pure.
     fn default_gateway(&self, dest: IpAddr) -> Result<ServerRoute, RoutingError>;
 
-    /// Returns the host's default route, independent of any specific
-    /// destination. The diagnostics poll, which has no `server_ip`, reads it to
-    /// answer "can this host reach the Internet at all". See
-    /// [`default_gateway`](Self::default_gateway) for the server-scoped
-    /// counterpart `install` bypasses the server through.
-    fn default_route(&self) -> Result<GatewayInfo, RoutingError>;
-
     /// Returns each address family's default interface, which that family's
     /// `Bypass` flows leave by. Each family's lookup fails on its own.
     fn default_interfaces(&self) -> DefaultInterfaces;
 
-    /// Each address family's default route, that of the TUN given to [`install`](Self::install) left out while its
-    /// device is open: the machine's own, whether or not routes are installed. A read that fails is an error, never a
-    /// missing route.
+    /// The machine's own default route per address family, whether or not routes are installed: the TUN given to
+    /// [`install`](Self::install) is left out while its device is open. A read that fails is an error, never a missing
+    /// route.
     fn upstream(&self) -> Result<Upstream, RoutingError>;
 
     /// Whether a new connection to `dest` would enter the TUN given to [`install`](Self::install) now. `false` before
@@ -1772,7 +1765,7 @@ pub trait Routing: Send + Sync {
 pub struct SystemRouting {
     state_dir: PathBuf,
     record_file: Arc<state::RouteFile>,
-    /// The TUN of the last install, alive for as long as its owner holds the device open.
+    /// The TUN of the last install, alive for as long as its device is open.
     installed_tun: Mutex<Weak<TunIdentity>>,
     /// uid/gid to chown persisted state files to (an elevated user-scoped run
     /// hands the real user here); `None` leaves ownership as-is.
@@ -1860,7 +1853,7 @@ impl Routing for SystemRouting {
 
     fn install(
         &self,
-        tun: &Arc<crate::device::TunIdentity>,
+        tun: &Weak<crate::device::TunIdentity>,
         server_ip: IpAddr,
         server_route: &ServerRoute,
     ) -> InstallResult<Self::Splits, Self::Bypass> {
@@ -1880,10 +1873,6 @@ impl Routing for SystemRouting {
         let leftover = clear_stale_server_bypass(&self.record_file, self.owner, dest, exec_one::<BestEffortPhase>);
         let route = routing_gateway(gateway::upstream_route(dest))?;
         Ok(unless_leftover(route, leftover))
-    }
-
-    fn default_route(&self) -> Result<GatewayInfo, RoutingError> {
-        routing_gateway(get_default_gateway_info())
     }
 
     fn default_interfaces(&self) -> DefaultInterfaces {
@@ -1957,16 +1946,23 @@ impl SystemRouting {
             .clone()
     }
 
-    /// The answer of `read`, which reads the machine's routes and is given Hole's TUN. An install stores its TUN before
-    /// its first route, so a read during which another was stored may have met routes of one it was not given: it is made
-    /// again.
-    fn read_beside_the_tun<T>(&self, read: impl Fn(Option<&TunIdentity>) -> T) -> T {
+    /// `read`'s answer, given Hole's TUN. Repeated if an install stored a TUN meanwhile: installs store it before their
+    /// first route, so `read` may have met routes of a TUN it was not given.
+    fn read_beside_the_tun<T>(
+        &self,
+        read: impl Fn(Option<&TunIdentity>) -> Result<T, GatewayError>,
+    ) -> Result<T, GatewayError> {
         loop {
             let tun = self.installed_tun();
             let answer = read(tun.upgrade().as_deref());
             if tun.ptr_eq(&self.installed_tun()) {
                 return answer;
             }
+            let discarded = answer.err();
+            debug!(
+                error = discarded.as_ref().map(|e| e as &dyn std::error::Error),
+                "an install began while the machine's routes were read; reading them again"
+            );
         }
     }
 
@@ -2011,7 +2007,7 @@ impl SystemRouting {
     ///    report the tunnel up.
     fn install_with<Rs, Rt>(
         &self,
-        tun: &Arc<TunIdentity>,
+        tun: &Weak<TunIdentity>,
         server_ip: IpAddr,
         server_route: &ServerRoute,
         setup_runner: Rs,
@@ -2021,11 +2017,14 @@ impl SystemRouting {
         Rs: Fn(SystemTool, &[String], FatalPhase) -> Result<(), CommandFailure>,
         Rt: Fn(SystemTool, &[String], BestEffortPhase) -> Result<(), CommandFailure> + Copy,
     {
+        // The alias alone: a strong reference kept here would outlive a device that closes during the install.
+        let Some(tun_name) = tun.upgrade().map(|tun| tun.alias().to_owned()) else {
+            return Err(RoutingError::TunClosed.into());
+        };
         // Before the first route command: from the first split on, only this tells Hole's routes from the machine's.
-        *self.installed_tun.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(tun);
+        *self.installed_tun.lock().unwrap_or_else(PoisonError::into_inner) = tun.clone();
         // An IPv4-mapped address is routed, and recorded, as the IPv4 one.
         let server_ip = server_ip.to_canonical();
-        let tun_name = tun.alias();
         let route = server_route.route();
         // Checkpoint template: `setup_routes` calls `checkpoint(ids)` before
         // AND after every route command, so `persisted.installed` — and the
@@ -2036,7 +2035,7 @@ impl SystemRouting {
         // carried-forward debt into `persisted.stale` instead of this
         // install's own first checkpoint racing it for the same on-disk slot.
         let mut persisted = state::RouteState {
-            tun_name: tun_name.to_owned(),
+            tun_name: tun_name.clone(),
             server_ip,
             interface_name: route.interface_name.clone(),
             original_gateway: route.gateway_ip(),
@@ -2055,9 +2054,14 @@ impl SystemRouting {
 
         let mut installed = Vec::new();
         #[allow(clippy::disallowed_methods)] // install_with IS SystemRouting::install's implementation
-        let setup_result = setup_routes(tun_name, server_ip, server_route, &mut installed, setup_runner, |ids| {
-            checkpoint_installed(&mut persisted, &self.record_file, self.owner, ids)
-        });
+        let setup_result = setup_routes(
+            &tun_name,
+            server_ip,
+            server_route,
+            &mut installed,
+            setup_runner,
+            |ids| checkpoint_installed(&mut persisted, &self.record_file, self.owner, ids),
+        );
         // Whatever the last checkpoint durably wrote (see
         // `checkpoint_installed`) but `installed` no longer names (popped
         // after a runner failure — see `setup_routes`'s doc): an id whose

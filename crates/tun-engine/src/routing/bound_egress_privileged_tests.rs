@@ -51,7 +51,7 @@ fn install(
     server_route: &ServerRoute,
 ) -> Result<Routes, String> {
     let routes = routing
-        .install(&tun.identity, server, server_route)
+        .install(&tun.device.identity_while_open(), server, server_route)
         .map_err(|failure| format!("install failed: {:?}", failure.error))?;
     let families = routes.splits.routed_families();
     if families != (RoutedFamilies { v4: true, v6: true }) {
@@ -229,17 +229,17 @@ fn routing_global_net_state_upstream_is_the_same_with_the_splits_in() {
 
     let tun = open_test_tun();
     let by_the_gateway = ServerRoute::NeedsBypass(gateway);
-    // Collected, not asserted in the runners: a panic there would leave the routes in with no guard to delete them.
+    // Collected, not unwrapped or asserted in the runners: a panic there would leave the routes in with no guard to delete them.
     let strayed = RefCell::new(Vec::new());
     let read_after = |tool: SystemTool, args: &[String]| {
-        let read = upstream("between two route commands");
-        if read != before {
+        let read = routing.upstream();
+        if !matches!(&read, Ok(read) if *read == before) {
             strayed.borrow_mut().push((tool.display_with(args), read));
         }
     };
     let mut routes = routing
         .install_with(
-            &tun.identity,
+            &tun.device.identity_while_open(),
             SERVER_IP,
             &by_the_gateway,
             |tool, args, phase| {

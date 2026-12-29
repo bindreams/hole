@@ -13,9 +13,10 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::Weak;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
-use tun_engine::gateway::{GatewayInfo, NextHop, ServerRoute};
+use tun_engine::gateway::{GatewayInfo, NextHop, RouteHop, ServerRoute, Upstream};
 use tun_engine::routing::failclosed::{lockdown_state, CoverKind, CoverLock, ReleaseError};
 use tun_engine::routing::{
     self as routing, state as route_state, InstallResult, InstalledRoutes, RoutedFamilies, RoutesInstalled, Routing,
@@ -218,11 +219,11 @@ impl Drop for MockRunning {
 
 struct MockRouting {
     state_dir: PathBuf,
-    /// Fails BOTH `default_gateway` (server-scoped) and `default_route`
+    /// Fails BOTH `default_gateway` (server-scoped) and `upstream`
     /// (diagnostics) — "the gateway is unavailable" as a caller-independent
     /// fact about the mocked host.
     fail_gateway: AtomicBool,
-    /// Fails ONLY `default_gateway` (server-scoped), leaving `default_route`
+    /// Fails ONLY `default_gateway` (server-scoped), leaving `upstream`
     /// (diagnostics) succeeding — proves the diagnostics poll does not go
     /// through the server-scoped path (`the_diagnostics_probe_does_not_take_a_server`).
     fail_server_gateway_only: AtomicBool,
@@ -242,6 +243,17 @@ struct MockRouting {
     released_under: Arc<std::sync::Mutex<Option<PathBuf>>>,
     /// Set once a standing cover this routing installed is gone: its guard was released, or dropped while armed.
     standing_cover_gone: Arc<AtomicBool>,
+    /// The machine's own default routes, as `upstream` reads them.
+    own_default_routes: Arc<std::sync::Mutex<Upstream>>,
+}
+
+/// A default route of the machine's own.
+fn mock_default_route() -> RouteHop {
+    RouteHop {
+        next_hop: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)),
+        interface_index: 1,
+        interface_alias: "MockEthernet".into(),
+    }
 }
 
 impl MockRouting {
@@ -255,6 +267,10 @@ impl MockRouting {
             cover_presence: std::sync::Mutex::new(tun_engine::routing::CoverPresence::Absent),
             released_under: Arc::new(std::sync::Mutex::new(None)),
             standing_cover_gone: Arc::new(AtomicBool::new(false)),
+            own_default_routes: Arc::new(std::sync::Mutex::new(Upstream {
+                ipv4: Some(mock_default_route()),
+                ipv6: None,
+            })),
         }
     }
 
@@ -275,6 +291,10 @@ impl MockRouting {
             cover_presence: std::sync::Mutex::new(tun_engine::routing::CoverPresence::Absent),
             released_under: Arc::new(std::sync::Mutex::new(None)),
             standing_cover_gone: Arc::new(AtomicBool::new(false)),
+            own_default_routes: Arc::new(std::sync::Mutex::new(Upstream {
+                ipv4: Some(mock_default_route()),
+                ipv6: None,
+            })),
         }
     }
 
@@ -288,6 +308,10 @@ impl MockRouting {
             cover_presence: std::sync::Mutex::new(tun_engine::routing::CoverPresence::Absent),
             released_under: Arc::new(std::sync::Mutex::new(None)),
             standing_cover_gone: Arc::new(AtomicBool::new(false)),
+            own_default_routes: Arc::new(std::sync::Mutex::new(Upstream {
+                ipv4: Some(mock_default_route()),
+                ipv6: None,
+            })),
         }
     }
 }
@@ -298,7 +322,7 @@ impl Routing for MockRouting {
 
     fn install(
         &self,
-        tun: &Arc<TunIdentity>,
+        tun: &Weak<TunIdentity>,
         server_ip: IpAddr,
         server_route: &ServerRoute,
     ) -> InstallResult<MockRoutes, ()> {
@@ -307,7 +331,7 @@ impl Routing for MockRouting {
         // any mutation, so tests that assert on `bridge-routes.json`
         // see the same write-then-clear lifecycle as production.
         let persisted = route_state::RouteState {
-            tun_name: tun.alias().to_owned(),
+            tun_name: tun.upgrade().expect("the TUN is open").alias().to_owned(),
             server_ip,
             interface_name: route.interface_name.clone(),
             original_gateway: route.gateway_ip(),
@@ -326,28 +350,16 @@ impl Routing for MockRouting {
     }
 
     fn default_gateway(&self, _dest: IpAddr) -> Result<ServerRoute, RoutingError> {
-        if self.fail_server_gateway_only.load(Ordering::SeqCst) {
+        if self.fail_server_gateway_only.load(Ordering::SeqCst) || self.fail_gateway.load(Ordering::SeqCst) {
             return Err(crate::test_support::mock_gateway_failure());
         }
-        self.default_route().map(ServerRoute::NeedsBypass)
-    }
-
-    /// Deliberately ignores `fail_server_gateway_only` — that flag configures
-    /// the SERVER-SCOPED mock failure `default_gateway` returns, and this is
-    /// the destination-independent diagnostics probe. If diagnostics routed
-    /// through the server-scoped mock instead,
-    /// `the_diagnostics_probe_does_not_take_a_server` would catch it.
-    fn default_route(&self) -> Result<GatewayInfo, RoutingError> {
-        if self.fail_gateway.load(Ordering::SeqCst) {
-            return Err(crate::test_support::mock_gateway_failure());
-        }
-        Ok(GatewayInfo {
+        Ok(ServerRoute::NeedsBypass(GatewayInfo {
             next_hop: NextHop::Via(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1))),
             interface_name: "MockEthernet".into(),
             interface_index: 1,
             ipv4_available: true,
             ipv6_available: false,
-        })
+        }))
     }
 
     fn default_interfaces(&self) -> tun_engine::gateway::DefaultInterfaces {
@@ -357,8 +369,16 @@ impl Routing for MockRouting {
         }
     }
 
-    fn upstream(&self) -> Result<tun_engine::gateway::Upstream, RoutingError> {
-        unreachable!("the product does not read it yet")
+    /// Deliberately ignores `fail_server_gateway_only` — that flag configures
+    /// the SERVER-SCOPED mock failure `default_gateway` returns, and this is
+    /// the destination-independent diagnostics probe. If diagnostics routed
+    /// through the server-scoped mock instead,
+    /// `the_diagnostics_probe_does_not_take_a_server` would catch it.
+    fn upstream(&self) -> Result<Upstream, RoutingError> {
+        if self.fail_gateway.load(Ordering::SeqCst) {
+            return Err(crate::test_support::mock_gateway_failure());
+        }
+        Ok(self.own_default_routes.lock().unwrap().clone())
     }
 
     fn enters_tun(&self, _dest: IpAddr) -> Result<bool, RoutingError> {
@@ -534,7 +554,7 @@ fn gateway_failing_proxy() -> Arc<Mutex<ProxyManager<MockProxy, MockRouting>>> {
     Arc::new(Mutex::new(ProxyManager::new(MockProxy::new(), routing)))
 }
 
-/// Only the SERVER-SCOPED `default_gateway` fails; `default_route`
+/// Only the SERVER-SCOPED `default_gateway` fails; `upstream`
 /// (diagnostics) still succeeds.
 fn server_gateway_failing_proxy() -> Arc<Mutex<ProxyManager<MockProxy, MockRouting>>> {
     let state_dir = tempfile::tempdir().unwrap().keep();
@@ -2633,7 +2653,7 @@ fn diagnostics_bridge_running() {
         let diag = get_diagnostics(&mut client).await;
         assert_eq!(diag.app, "ok");
         assert_eq!(diag.bridge, "ok");
-        assert_eq!(diag.network, "ok"); // MockRouting.default_gateway() succeeds
+        assert_eq!(diag.network, "ok"); // MockRouting.upstream() names a route
                                         // vpn_server and internet are always "unknown" on the wire — the
                                         // GUI computes them from the selected ServerEntry's persisted
                                         // validation state.
@@ -2677,8 +2697,43 @@ fn diagnostics_network_error_when_gateway_unavailable() {
     });
 }
 
+/// Hole's own routes stand in the table for the whole session: they are no way to the network.
+#[skuld::test]
+fn the_network_light_follows_the_machines_own_default_routes_during_a_session() {
+    rt().block_on(async {
+        let path = test_socket_path("diag-own-default");
+        let routing = MockRouting::new(tempfile::tempdir().unwrap().keep());
+        let own_default_routes = Arc::clone(&routing.own_default_routes);
+        let pm = Arc::new(Mutex::new(ProxyManager::new(MockProxy::new(), routing)));
+        let server = IpcServer::bind(&path, pm, "test", lifecycle()).unwrap();
+        let handle = tokio::spawn(async move {
+            server.run_once().await.unwrap();
+        });
+
+        let mut client = TestClient::connect(&path).await;
+        assert_eq!(consume(post_start(&mut client, &sample_config(), "t").await).await, 200);
+
+        let route = || Some(mock_default_route());
+        for (ipv4, ipv6, light) in [
+            (route(), route(), "ok"),
+            (route(), None, "ok"),
+            (None, route(), "ok"),
+            (None, None, "error"),
+        ] {
+            let routes = Upstream { ipv4, ipv6 };
+            *own_default_routes.lock().unwrap() = routes.clone();
+            assert_eq!(get_diagnostics(&mut client).await.network, light, "{routes:?}");
+        }
+
+        consume(post_stop(&mut client).await).await;
+        drop(client);
+        handle.abort();
+        let _ = handle.await;
+    });
+}
+
 /// The diagnostics poll runs with no session (and so no `server_ip`) —
-/// `ProxyManager::default_route` must not go through the server-scoped
+/// `ProxyManager::upstream` must not go through the server-scoped
 /// `Routing::default_gateway`, which a probe with no server could not even
 /// call correctly. `server_gateway_failing_proxy` fails ONLY the
 /// server-scoped method, so this would read `network: "error"` if

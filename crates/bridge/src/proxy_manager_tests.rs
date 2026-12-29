@@ -17,7 +17,7 @@ use std::io;
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
@@ -238,6 +238,8 @@ pub(crate) struct MockRoutingState {
     /// matches what `install_lockdown` and `Dns::apply` were handed from the
     /// SAME `TunIdentity`.
     last_install_tun_alias: std::sync::Mutex<Option<String>>,
+    /// The TUN of the last `install`, kept as `SystemRouting` keeps it.
+    last_install_tun: std::sync::Mutex<Weak<TunIdentity>>,
     /// `tun.alias()` from the last `install_lockdown` call — see
     /// `last_install_tun_alias`.
     last_lockdown_tun_alias: std::sync::Mutex<Option<String>>,
@@ -306,6 +308,7 @@ impl Default for MockRoutingState {
             last_install_server_ip: std::sync::Mutex::new(None),
             last_install_route: std::sync::Mutex::new(None),
             last_install_tun_alias: std::sync::Mutex::new(None),
+            last_install_tun: std::sync::Mutex::new(Weak::new()),
             last_lockdown_tun_alias: std::sync::Mutex::new(None),
             last_lockdown_app_ids: std::sync::Mutex::new(None),
             last_lockdown_server_ip: std::sync::Mutex::new(None),
@@ -366,7 +369,7 @@ pub(crate) struct MockRouting {
     /// `SystemRouting::new(state_dir, owner)` does the same. Tests hand the
     /// routing a `TempDir` (see `new_manager`) to keep writes isolated.
     state_dir: PathBuf,
-    /// What `default_route` returns, and `default_gateway` as the hop of a bypass.
+    /// What `default_gateway` returns, as the hop of a bypass.
     server_route: GatewayInfo,
     /// What `default_interfaces` answers for IPv4: an interface index, or the error it fails with.
     default_ipv4: Result<Option<u32>, fn() -> GatewayError>,
@@ -464,16 +467,17 @@ impl Routing for MockRouting {
 
     fn install(
         &self,
-        tun: &Arc<TunIdentity>,
+        tun: &Weak<TunIdentity>,
         server_ip: IpAddr,
         server_route: &ServerRoute,
     ) -> InstallResult<MockRoutes, MockBypass> {
-        let tun_name = tun.alias();
+        let tun_name = tun.upgrade().expect("the TUN is open").alias().to_owned();
         let route = server_route.route();
         self.state.install_calls.fetch_add(1, Ordering::SeqCst);
         *self.state.last_install_server_ip.lock().unwrap() = Some(server_ip);
         *self.state.last_install_route.lock().unwrap() = Some(server_route.clone());
-        *self.state.last_install_tun_alias.lock().unwrap() = Some(tun_name.to_owned());
+        *self.state.last_install_tun_alias.lock().unwrap() = Some(tun_name.clone());
+        *self.state.last_install_tun.lock().unwrap() = tun.clone();
 
         // Narrowed by `fail_routes_for` — a real partial install (e.g.
         // another VPN already holding one of the split prefixes) never
@@ -493,7 +497,7 @@ impl Routing for MockRouting {
         // the fail flag is checked). This keeps the file-lifecycle tests
         // honest — they observe the same write-then-clear behavior.
         let persisted = route_state::RouteState {
-            tun_name: tun_name.to_owned(),
+            tun_name,
             server_ip,
             interface_name: route.interface_name.clone(),
             original_gateway: route.gateway_ip(),
@@ -565,14 +569,10 @@ impl Routing for MockRouting {
     }
 
     fn default_gateway(&self, _dest: IpAddr) -> Result<ServerRoute, RoutingError> {
-        self.default_route().map(ServerRoute::NeedsBypass)
-    }
-
-    fn default_route(&self) -> Result<GatewayInfo, RoutingError> {
         if self.state.fail_gateway.load(Ordering::SeqCst) {
             return Err(crate::test_support::mock_gateway_failure());
         }
-        Ok(self.server_route.clone())
+        Ok(ServerRoute::NeedsBypass(self.server_route.clone()))
     }
 
     fn default_interfaces(&self) -> DefaultInterfaces {
@@ -589,7 +589,7 @@ impl Routing for MockRouting {
     }
 
     fn upstream(&self) -> Result<tun_engine::gateway::Upstream, RoutingError> {
-        unreachable!("the product does not read it yet")
+        unreachable!("only the diagnostics poll reads it")
     }
 
     fn enters_tun(&self, _dest: IpAddr) -> Result<bool, RoutingError> {
@@ -1159,6 +1159,24 @@ fn install_and_lockdown_name_the_device_dns_was_given() {
         );
 
         pm.disconnect_and_open(|_| {}).await.unwrap();
+    });
+}
+
+/// `SystemRouting` tells Hole's routes from the machine's only while the identity it was handed is alive.
+#[skuld::test]
+fn the_tun_handed_to_install_is_alive_until_the_session_stops() {
+    rt().block_on(async {
+        let dir = tempfile::tempdir().unwrap();
+        let routing = MockRouting::new(dir.path().to_path_buf());
+        let routing_state = routing.state();
+        let mut pm = ProxyManager::new(MockProxy::new(), routing);
+        let tun_is_open = || routing_state.last_install_tun.lock().unwrap().upgrade().is_some();
+
+        pm.start(&test_config()).await.unwrap();
+        assert!(tun_is_open(), "the session runs");
+
+        pm.disconnect_and_open(|_| {}).await.unwrap();
+        assert!(!tun_is_open(), "the stop closed the device");
     });
 }
 
@@ -2778,14 +2796,14 @@ fn a_full_session_stop_enters_each_phase_before_the_work_it_names() {
 
         let seen = stop_recording_phases(&mut pm, || dns_state.shutdown_called(), &proxy_state, &routing_state).await;
 
-        // The dispatcher and plugin chain do not exist under the mocks, so their
-        // phases are not entered: a phase names work that is about to run.
+        // No plugin is configured, so its phase is not entered: a phase names work that is about to run.
         assert_eq!(
             seen,
             vec![
                 (StopPhase::PersistTarget, false, 0, 0),
                 (StopPhase::RestoreDns, false, 0, 0),
                 (StopPhase::TearDownSplits, true, 0, 0),
+                (StopPhase::StopEngine, true, 0, 1),
                 (StopPhase::StopProxy, true, 0, 1),
                 (StopPhase::TearDownBypass, true, 1, 1),
                 (StopPhase::SettleCover, true, 1, 1),

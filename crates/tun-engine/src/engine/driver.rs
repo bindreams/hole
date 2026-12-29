@@ -32,7 +32,7 @@ use super::router::{IcmpAdmission, Router, TcpMeta, UdpMeta};
 use super::socket_stack::{decide_disposal, Disposal, Handshake, SocketStack};
 use super::tcp_flow::{ClientEnd, ClientSide, TcpFlow};
 use super::udp_flow::{FlowKey, FlowTable, UdpReply};
-use crate::device::DeviceConfig;
+use crate::device::Device;
 
 // Internal state ======================================================================================================
 
@@ -64,7 +64,7 @@ struct IcmpAnswered {
 /// [`Engine::from_io`](super::Engine::from_io) for the framing contract `T`
 /// must uphold.
 pub(crate) struct Driver<T = tun::AsyncDevice> {
-    tun: T,
+    device: Device<T>,
     stack: SocketStack,
     dns_interceptor: Option<Arc<dyn DnsInterceptor>>,
     connections: HashMap<SocketHandle, TcpConn>,
@@ -102,13 +102,14 @@ pub(crate) struct Driver<T = tun::AsyncDevice> {
 
 impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
     pub(crate) fn new(
-        tun: T,
-        device_config: DeviceConfig,
+        device: Device<T>,
         router: Arc<dyn Router>,
         config: Arc<EngineConfig>,
         cancel: CancellationToken,
     ) -> Self {
-        let stack = SocketStack::new(&device_config, &config);
+        let stack = SocketStack::new(&device.config, &config);
+        let tun_ipv4 = device.config.ipv4;
+        let mtu = usize::from(device.config.mtu);
         let epoch = StdInstant::now();
         let (reply_tx, reply_rx) = mpsc::channel(1024);
         // Every queued answer holds a permit, so a sender never waits.
@@ -120,7 +121,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
         };
 
         Self {
-            tun,
+            device,
             stack,
             dns_interceptor: config.dns_interceptor.clone(),
             connections: HashMap::new(),
@@ -130,7 +131,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
             router,
             config,
             epoch,
-            tun_ipv4: device_config.ipv4,
+            tun_ipv4,
             flow_table: FlowTable::new(),
             reply_tx,
             reply_rx,
@@ -141,7 +142,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
             icmp_answer_tx,
             icmp_answer_rx,
             icmp_gateways,
-            mtu: usize::from(device_config.mtu),
+            mtu,
             next_fragment_id: 0,
         }
     }
@@ -162,7 +163,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
                     debug!("TUN driver cancelled");
                     break;
                 }
-                result = self.tun.read(&mut tun_buf) => Some(result),
+                result = self.device.tun.read(&mut tun_buf) => Some(result),
                 _ = poll_interval.tick() => None,
             };
 
@@ -604,7 +605,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> Driver<T> {
     async fn flush_to_tun(&mut self) -> Flush {
         let tx_queue = self.stack.dequeue_tx();
         let replies = std::mem::take(&mut self.pending_tun_writes);
-        egress::flush_all(&mut self.tun, tx_queue, replies, &self.cancel).await
+        egress::flush_all(&mut self.device.tun, tx_queue, replies, &self.cancel).await
     }
 }
 

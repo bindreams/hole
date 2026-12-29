@@ -578,7 +578,7 @@ fn an_ipv4_mapped_server_is_installed_as_the_ipv4_one() {
         #[allow(clippy::disallowed_methods)] // the runners issue nothing
         let routes = routing
             .install_with(
-                &tun("hole-tun"),
+                &Arc::downgrade(&tun("hole-tun")),
                 server.parse().unwrap(),
                 &ipv4_gw(),
                 |tool, args, _| {
@@ -1188,7 +1188,7 @@ fn a_bypass_that_fails_to_go_in_hands_back_nothing() {
 
     // Disarmed: the guards' drops would issue real route commands.
     let result = ManuallyDrop::new(routing.install_with(
-        &tun("hole-tun"),
+        &Arc::downgrade(&tun("hole-tun")),
         ipv4_server(),
         &ipv4_gw(),
         |_, _, _| Err(CommandFailure::Exit(1)),
@@ -1217,7 +1217,7 @@ fn install_rolls_back_and_clears_state_when_a_setup_command_fails() {
     let calls = std::cell::Cell::new(0u32);
     // Disarmed: the guards' drops issue REAL netsh/route commands.
     let result = ManuallyDrop::new(routing.install_with(
-        &tun("hole-tun"),
+        &Arc::downgrade(&tun("hole-tun")),
         "127.0.0.1".parse().unwrap(),
         &ipv4_gw(),
         |_, _, _| {
@@ -1255,7 +1255,7 @@ fn install_persists_state_before_the_setup_phase_runs() {
 
     // Disarmed: the guards' drops issue REAL netsh/route commands.
     let _result = ManuallyDrop::new(routing.install_with(
-        &tun("hole-tun"),
+        &Arc::downgrade(&tun("hole-tun")),
         ipv4_server(),
         &ipv4_gw(),
         |_, _, _| {
@@ -1279,7 +1279,7 @@ fn install_returns_a_guard_when_every_setup_command_succeeds() {
     // Disarmed: the guards' drops issue REAL netsh/route commands, which the
     // `Routing` test-isolation contract forbids from a unit test.
     let result = ManuallyDrop::new(routing.install_with(
-        &tun("hole-tun"),
+        &Arc::downgrade(&tun("hole-tun")),
         ipv4_server(),
         &ipv4_gw(),
         |_, _, _| Ok(()),
@@ -1299,7 +1299,7 @@ fn a_loopback_install_hands_back_no_bypass_guard() {
         let routing = SystemRouting::new(tmp.path().to_path_buf(), None);
         // Disarmed: the guards' drops issue REAL netsh/route commands.
         let result = ManuallyDrop::new(routing.install_with(
-            &tun("hole-tun"),
+            &Arc::downgrade(&tun("hole-tun")),
             ip.parse().unwrap(),
             &ipv4_gw(),
             |_, _, _| Ok(()),
@@ -1322,7 +1322,7 @@ fn incomplete_install_error(failure: impl Fn() -> CommandFailure) -> String {
     let routing = SystemRouting::new(tmp.path().to_path_buf(), None);
     // Disarmed: the bypass guard's drop would issue a real route command.
     let result = ManuallyDrop::new(routing.install_with(
-        &tun("no-such-tun"),
+        &Arc::downgrade(&tun("no-such-tun")),
         ipv4_server(),
         &ipv4_gw(),
         |_, argv, _| {
@@ -3103,7 +3103,7 @@ fn install_adds_the_server_bypass_before_any_split() {
 
     // Disarmed: the guards' drops issue REAL netsh/route commands.
     let result = ManuallyDrop::new(routing.install_with(
-        &tun("hole-tun"),
+        &Arc::downgrade(&tun("hole-tun")),
         ipv4_server(),
         &ipv4_gw(),
         |_, argv, _| {
@@ -3138,7 +3138,7 @@ fn a_bypass_that_fails_to_go_in_fails_the_install_before_any_split() {
 
     // Disarmed: the guards' drops issue REAL netsh/route commands.
     let result = ManuallyDrop::new(routing.install_with(
-        &tun("hole-tun"),
+        &Arc::downgrade(&tun("hole-tun")),
         ipv4_server(),
         &ipv4_gw(),
         |_, argv, _| {
@@ -3167,7 +3167,7 @@ const SERVER_GETS_A_BYPASS: &str = "a non-loopback server's install hands back a
 /// REAL netsh/route commands.
 fn installed_guards(routing: &SystemRouting) -> ManuallyDrop<InstalledRoutes<SystemSplitRoutes, SystemServerBypass>> {
     let result = routing.install_with(
-        &tun("hole-tun"),
+        &Arc::downgrade(&tun("hole-tun")),
         ipv4_server(),
         &ipv4_gw(),
         |_, _, _| Ok(()),
@@ -3191,7 +3191,6 @@ fn the_tun_is_known_to_every_route_command_and_until_its_device_closes() {
     let routing = SystemRouting::new(dir.path().to_path_buf(), None);
     let device_tun = tun("hole-tun");
     let known = || routing.installed_tun().upgrade() == Some(tun("hole-tun"));
-    // Which step each route command belongs to, and whether the TUN was known while it ran.
     let commands: RefCell<Vec<(&str, bool)>> = RefCell::new(Vec::new());
     let ran = |step: &'static str| commands.borrow_mut().push((step, known()));
 
@@ -3199,7 +3198,7 @@ fn the_tun_is_known_to_every_route_command_and_until_its_device_closes() {
     // no bypass, so no guard comes back.
     let splits_added = Cell::new(0);
     let failed = routing.install_with(
-        &device_tun,
+        &Arc::downgrade(&device_tun),
         "127.0.0.1".parse().unwrap(),
         &ipv4_gw(),
         |_, _, _| {
@@ -3219,7 +3218,7 @@ fn the_tun_is_known_to_every_route_command_and_until_its_device_closes() {
 
     // The next install first deletes what that one left.
     let result = routing.install_with(
-        &device_tun,
+        &Arc::downgrade(&device_tun),
         ipv4_server(),
         &ipv4_gw(),
         |_, _, _| {
@@ -3276,6 +3275,32 @@ fn the_tun_is_known_to_every_route_command_and_until_its_device_closes() {
     assert_eq!(routing.installed_tun().upgrade(), None, "the device is gone");
 }
 
+#[skuld::test]
+fn an_install_into_a_closed_device_runs_no_command_and_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let routing = SystemRouting::new(dir.path().to_path_buf(), None);
+    let closed = Arc::downgrade(&tun("hole-tun"));
+    let commands = Cell::new(0);
+    let count = || {
+        commands.set(commands.get() + 1);
+        Ok(())
+    };
+
+    // Disarmed: the guards' drops issue REAL netsh/route commands.
+    let result = ManuallyDrop::new(routing.install_with(
+        &closed,
+        ipv4_server(),
+        &ipv4_gw(),
+        |_, _, _| count(),
+        |_, _, _| count(),
+    ));
+
+    let error = result.as_ref().err().map(|failure| &failure.error);
+    assert!(matches!(error, Some(RoutingError::TunClosed)), "{error:?}");
+    assert_eq!(commands.get(), 0);
+    assert!(!dir.path().join(STATE_FILE_NAME).exists(), "nothing is recorded");
+}
+
 /// The first read finds no TUN, and an install puts its routes in before that read is over.
 #[skuld::test]
 fn a_read_that_an_install_overtakes_is_made_again_with_the_new_tun() {
@@ -3284,11 +3309,12 @@ fn a_read_that_an_install_overtakes_is_made_again_with_the_new_tun() {
     let device_tun = tun("hole-tun");
     let given: RefCell<Vec<Option<String>>> = RefCell::new(Vec::new());
 
-    let answer = routing.read_beside_the_tun(|tun| {
+    let mut answer = None;
+    let read = |tun: Option<&TunIdentity>| {
         given.borrow_mut().push(tun.map(|tun| tun.alias().to_string()));
         if given.borrow().len() == 1 {
             let installed = routing.install_with(
-                &device_tun,
+                &Arc::downgrade(&device_tun),
                 ipv4_server(),
                 &ipv4_gw(),
                 |_, _, _| Ok(()),
@@ -3296,11 +3322,21 @@ fn a_read_that_an_install_overtakes_is_made_again_with_the_new_tun() {
             );
             // Not dropped: the guards' drops issue REAL netsh/route commands.
             assert!(ManuallyDrop::new(installed).is_ok());
+            return Err(GatewayError::NoServerRoute);
         }
-        given.borrow().len()
+        Ok(given.borrow().len())
+    };
+    let log = garter::tracing_test::captured_at(tracing::Level::DEBUG, || {
+        answer = Some(routing.read_beside_the_tun(read));
     });
 
-    assert_eq!(answer, 2, "the answer of the last read");
+    assert!(matches!(answer, Some(Ok(2))), "the answer of the last read: {answer:?}");
+    let overtaken: Vec<&str> = log.lines().filter(|line| line.contains("reading them again")).collect();
+    assert_eq!(overtaken.len(), 1, "{log}");
+    assert!(
+        overtaken[0].contains(" DEBUG ") && overtaken[0].contains(&GatewayError::NoServerRoute.to_string()),
+        "the discarded error: {log}"
+    );
     assert_eq!(given.into_inner(), [None, Some("hole-tun".to_string())]);
 }
 
@@ -3324,7 +3360,7 @@ fn assert_the_stop_deletes_what_the_install_added(server: IpAddr, gateway: &Serv
     let tmp = tempfile::tempdir().unwrap();
     let adds = RefCell::new(Vec::new());
     let result = SystemRouting::new(tmp.path().to_path_buf(), None).install_with(
-        &tun("hole-tun"),
+        &Arc::downgrade(&tun("hole-tun")),
         server,
         gateway,
         |_, argv, _| {
@@ -3377,7 +3413,7 @@ fn recovery_deletes_the_bypass_only_if_one_was_added() {
         let tmp = tempfile::tempdir().unwrap();
         // Disarmed: the guards are never dropped, as in a crash.
         let result = ManuallyDrop::new(SystemRouting::new(tmp.path().to_path_buf(), None).install_with(
-            &tun("hole-tun"),
+            &Arc::downgrade(&tun("hole-tun")),
             ipv4_server(),
             &gateway,
             |_, _, _| Ok(()),
@@ -3478,7 +3514,7 @@ fn install_failing_at_split(
     rollback: impl Fn(&[String]) -> Result<(), CommandFailure> + Copy,
 ) -> ManuallyDrop<InstallFailure<SystemServerBypass>> {
     let result = SystemRouting::new(dir.to_path_buf(), None).install_with(
-        &tun("hole-tun"),
+        &Arc::downgrade(&tun("hole-tun")),
         ipv4_server(),
         &ipv4_gw(),
         |_, argv, _| {
@@ -4560,9 +4596,8 @@ fn an_unresolvable_tool_is_a_spawn_failure_in_every_phase() {
 
 // Gateway failures keep their cause ===================================================================================
 
-/// `SystemRouting::{default_gateway, default_route}` both route their lookup
-/// through `routing_gateway`: the typed error stays in the chain, so the
-/// diagnostic cause `Display` omits is still reachable through `source()`.
+/// `SystemRouting`'s lookups go through `routing_gateway`: the typed error stays in the chain, so the diagnostic
+/// cause `Display` omits is still reachable through `source()`.
 #[skuld::test]
 fn a_gateway_lookup_failure_keeps_its_cause_in_the_source_chain() {
     let lookup: Result<GatewayInfo, _> = Err(GatewayError::RouteQueryFailed {
