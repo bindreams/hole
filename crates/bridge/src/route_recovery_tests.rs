@@ -38,6 +38,7 @@ async fn record_recovery_outcome_sets_the_claim_from_action_and_presence() {
         (CoverRecovery::Sweep, CoverPresence::Indeterminate, false),
         (CoverRecovery::Noop, CoverPresence::Absent, false),
         (CoverRecovery::Noop, CoverPresence::Unreachable, false),
+        (CoverRecovery::Noop, CoverPresence::NotPermitted, false),
     ];
     for (action, presence, expected) in cases {
         let dir = tempfile::tempdir().unwrap();

@@ -35,6 +35,8 @@ harness = false
 [dependencies]
 tun-engine-macros = { path = "../tun-engine-macros" }
 util = { path = "../util" }
+# `is_privileged`: whether pf refuses this process for not being root.
+stepstool = { path = "../stepstool" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

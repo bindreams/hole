@@ -125,7 +125,7 @@ fn udp_available_from_chain(transports: Option<garter::Transports>) -> bool {
 /// Whether an out-of-band reachability probe must be suppressed because
 /// Hole's OWN fail-closed cover — not network censorship — would explain a
 /// blocked egress. A cover from ANY source suppresses it: a MEASURED standing
-/// cover (`cover`, an OS probe — `Indeterminate`/`Unreachable` fold in with
+/// cover (`cover`, an OS probe — `Indeterminate`/`Unreachable`/`NotPermitted` fold in with
 /// `Live`/`Recorded`, since an uncertain probe must never wave the probe
 /// through), this attempt's own held transient cover
 /// (`transient_pending` — `Posture::PendingStart`), or a standing cover this
@@ -2221,8 +2221,9 @@ fn tunnel_mode_label(mode: &TunnelMode) -> &'static str {
 }
 
 /// What a release that could not be confirmed left, from the presence `measured` after it and
-/// [`UnreleasedCovers::any_unmeasured`]. `None`: the network is open. Only `Live` says that a block is there: `Recorded`
-/// is Hole's own record, which the operating system did not confirm.
+/// [`UnreleasedCovers::any_unmeasured`]. `None`: the network is open, or, on `NotPermitted`, nothing of this bridge's
+/// own is left. Only `Live` says that a block is there: `Recorded` is Hole's own record, which the operating system did
+/// not confirm.
 fn cover_left(measured: CoverPresence, any_unmeasured: bool) -> Option<Leftover> {
     use tun_engine::routing::CoverPresence as Probed;
     match measured {
@@ -2230,6 +2231,7 @@ fn cover_left(measured: CoverPresence, any_unmeasured: bool) -> Option<Leftover>
         Probed::Recorded => Some(Leftover::CoverUnknown),
         Probed::Indeterminate => Some(Leftover::CoverUnknown),
         Probed::Unreachable => Some(Leftover::CoverUnknown),
+        Probed::NotPermitted => any_unmeasured.then_some(Leftover::CoverUnknown),
         Probed::Absent => any_unmeasured.then_some(Leftover::CoverUnknown),
     }
 }

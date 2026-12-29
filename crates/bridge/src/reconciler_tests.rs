@@ -115,7 +115,7 @@ fn an_unreachable_firewall_never_yields_release() {
 
 #[skuld::test]
 fn cover_step_is_exhaustive_over_presence() {
-    use CoverPresence::{Absent, Indeterminate, Live, Recorded, Unreachable};
+    use CoverPresence::{Absent, Indeterminate, Live, NotPermitted, Recorded, Unreachable};
     use CoverStep::{Engage, Hold, Release};
 
     // The expected answers are DATA, not recomputed from the same match arms
@@ -126,27 +126,30 @@ fn cover_step_is_exhaustive_over_presence() {
 
     // Target::Off — the engaged block follows the target, so intent never
     // enters. One row per presence.
-    let off_table: [(CoverPresence, CoverStep); 5] = [
+    let off_table: [(CoverPresence, CoverStep); 6] = [
         (Live, Release),
         (Recorded, Release),
         (Indeterminate, Release),
         (Absent, Hold),
         (Unreachable, Hold),
+        (NotPermitted, Hold),
     ];
 
     // Target::Connected — `On`/`Unreadable` authorise engaging, `Off`/`Unset`
     // do not. One row per (armed, presence).
-    let connected_table: [(bool, CoverPresence, CoverStep); 10] = [
+    let connected_table: [(bool, CoverPresence, CoverStep); 12] = [
         (true, Live, Hold),
         (true, Recorded, Engage),
         (true, Indeterminate, Engage),
         (true, Absent, Engage),
         (true, Unreachable, Hold),
+        (true, NotPermitted, Hold),
         (false, Live, Release),
         (false, Recorded, Release),
         (false, Indeterminate, Release),
         (false, Absent, Hold),
         (false, Unreachable, Hold),
+        (false, NotPermitted, Hold),
     ];
 
     for intent in ALL_INTENTS {
@@ -191,12 +194,13 @@ fn cover_step_is_exhaustive_over_presence() {
 /// stops providing it. [`assert_variant_lists_are_complete`] is what makes
 /// them true.
 const ALL_INTENTS: [Intent; 4] = [Intent::On, Intent::Off, Intent::Unset, Intent::Unreadable];
-const ALL_PRESENCES: [CoverPresence; 5] = [
+const ALL_PRESENCES: [CoverPresence; 6] = [
     CoverPresence::Live,
     CoverPresence::Recorded,
     CoverPresence::Absent,
     CoverPresence::Indeterminate,
     CoverPresence::Unreachable,
+    CoverPresence::NotPermitted,
 ];
 
 /// Compile-time proof that the two lists above really are every variant:
@@ -212,7 +216,8 @@ fn assert_variant_lists_are_complete(intent: Intent, presence: CoverPresence) {
         | CoverPresence::Recorded
         | CoverPresence::Absent
         | CoverPresence::Indeterminate
-        | CoverPresence::Unreachable => {}
+        | CoverPresence::Unreachable
+        | CoverPresence::NotPermitted => {}
     }
 }
 

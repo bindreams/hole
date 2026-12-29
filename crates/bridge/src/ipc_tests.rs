@@ -1000,6 +1000,15 @@ fn an_adopted_cover_with_no_session_reports_engaged() {
     });
 }
 
+/// The app has no words of its own for a pf that refuses a bridge without root: it hears that pf could not be asked.
+#[skuld::test]
+fn a_pf_that_refuses_the_process_goes_over_the_wire_as_unreachable() {
+    assert_eq!(
+        wire_cover_presence(tun_engine::routing::CoverPresence::NotPermitted),
+        hole_common::protocol::CoverPresence::Unreachable
+    );
+}
+
 // POST /v1/unblock ====================================================================================================
 
 async fn parse_error_body(resp: http::Response<hyper::body::Incoming>) -> hole_common::protocol::ErrorResponse {

@@ -635,6 +635,7 @@ fn wire_cover_presence(p: tun_engine::routing::CoverPresence) -> hole_common::pr
         Probed::Absent => Wire::Absent,
         Probed::Indeterminate => Wire::Indeterminate,
         Probed::Unreachable => Wire::Unreachable,
+        Probed::NotPermitted => Wire::Unreachable,
     }
 }
 

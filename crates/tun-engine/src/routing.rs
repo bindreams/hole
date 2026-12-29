@@ -1146,7 +1146,7 @@ pub enum CoverRecovery {
 /// Each platform produces a strict subset:
 ///
 /// - **Windows** produces `Live`, `Absent`, `Indeterminate`, `Unreachable`. It keeps no lockdown state file, so `Recorded` has no source there.
-/// - **macOS** produces `Live`, `Recorded`, `Absent`, `Unreachable`. A `pfctl` that runs and prints a labels listing always yields a usable answer, so `Indeterminate` has no source there.
+/// - **macOS** produces `Live`, `Recorded`, `Absent`, `Unreachable`, `NotPermitted`. A `pfctl` that runs and prints a labels listing always yields a usable answer, so `Indeterminate` has no source there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CoverPresence {
     /// The OS confirmed Hole's own standing-lockdown cover, **or a residue of
@@ -1168,22 +1168,26 @@ pub enum CoverPresence {
     /// query returned a code that is neither success nor "filter not found",
     /// e.g. a DACL-denied read).
     Indeterminate,
-    /// The OS could not be asked at all (Windows: the Base Filtering Engine
-    /// could not be reached; macOS: `pfctl` missing or non-executable with no
-    /// state file to fall back on).
+    /// The OS could not be asked (Windows: the Base Filtering Engine could not
+    /// be reached; macOS: `pfctl` did not run or did not answer, in a root
+    /// process with no state file to fall back on).
     Unreachable,
+    /// pf refuses this process, which is not root, and no state file records a
+    /// cover (macOS). Such a process can neither make a cover nor lift one, so
+    /// nothing of its own is left; another bridge's cover is not seen.
+    NotPermitted,
 }
 
 impl CoverPresence {
     /// Whether a cover should be treated as present.
     ///
-    /// `Absent` is the ONLY answer that means "nothing is blocking". The two
-    /// uncertain variants (`Indeterminate`, `Unreachable`) mean the probe
-    /// could not give a real answer, and an escape-offering site must resolve
+    /// `Absent` is the ONLY answer that means "nothing is blocking". The
+    /// uncertain variants (`Indeterminate`, `Unreachable`, `NotPermitted`) mean
+    /// the probe could not give a real answer, and an escape-offering site must resolve
     /// that toward "still blocked" — never toward "nothing to do". This
     /// method exists so that rule is written once instead of being re-derived
     /// as `!= Absent` at each site, where a plausible-looking `== Live`
-    /// silently drops both uncertain variants.
+    /// silently drops the uncertain variants.
     pub fn is_present(self) -> bool {
         !matches!(self, CoverPresence::Absent)
     }
@@ -1223,7 +1227,8 @@ pub struct Recovery {
 ///
 /// The four rules the table below encodes:
 ///
-/// 1. [`CoverPresence::Absent`] and [`CoverPresence::Unreachable`] always yield `Noop` with `record_intent_on = false`.
+/// 1. [`CoverPresence::Absent`], [`CoverPresence::Unreachable`] and [`CoverPresence::NotPermitted`] always yield `Noop`
+///    with `record_intent_on = false`.
 /// 2. `Sweep` requires [`Intent::Off`](failclosed::lockdown_state::Intent::Off) and an actionable presence (`Live | Recorded | Indeterminate`). It is the only action that removes protection, and the only one that mutates the OS at all.
 /// 3. `Adopt` requires an actionable presence and an intent of `On`, `Unreadable`, or `Unset` — with `Unset` additionally requiring positive evidence (`Live | Recorded`), because an unknown intent plus an unusable OS answer is no evidence in any direction.
 /// 4. `record_intent_on` requires `Presence::Live` and an intent of `Unset`. The write is grounded in a positive OS measurement, never inferred, and never over an `Unreadable` record: it already reads armed, and it may hold the user's `Off`, which a write would turn into `On`.
@@ -1241,12 +1246,14 @@ pub fn decide_cover_recovery(intent: failclosed::lockdown_state::Intent, presenc
         (I::On, P::Indeterminate) => (Adopt, false),
         (I::On, P::Absent) => (Noop, false),
         (I::On, P::Unreachable) => (Noop, false),
+        (I::On, P::NotPermitted) => (Noop, false),
 
         (I::Off, P::Live) => (Sweep, false),
         (I::Off, P::Recorded) => (Sweep, false),
         (I::Off, P::Indeterminate) => (Sweep, false),
         (I::Off, P::Absent) => (Noop, false),
         (I::Off, P::Unreachable) => (Noop, false),
+        (I::Off, P::NotPermitted) => (Noop, false),
 
         (I::Unset, P::Live) => (Adopt, true),
         (I::Unset, P::Recorded) => (Adopt, false),
@@ -1254,12 +1261,14 @@ pub fn decide_cover_recovery(intent: failclosed::lockdown_state::Intent, presenc
         (I::Unset, P::Indeterminate) => (Noop, false),
         (I::Unset, P::Absent) => (Noop, false),
         (I::Unset, P::Unreachable) => (Noop, false),
+        (I::Unset, P::NotPermitted) => (Noop, false),
 
         (I::Unreadable, P::Live) => (Adopt, false),
         (I::Unreadable, P::Recorded) => (Adopt, false),
         (I::Unreadable, P::Indeterminate) => (Adopt, false),
         (I::Unreadable, P::Absent) => (Noop, false),
         (I::Unreadable, P::Unreachable) => (Noop, false),
+        (I::Unreadable, P::NotPermitted) => (Noop, false),
     };
     Recovery {
         action,

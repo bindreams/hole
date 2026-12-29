@@ -75,7 +75,7 @@ use util::system_tool::SystemTool;
 use super::failclosed_state as state;
 use super::lockdown_pf_state as lockdown_state;
 use super::pf_record::{self, Cleared};
-use super::standing_evidence::{fold_presence, StandingEvidence};
+use super::standing_evidence::{fold_presence, LabelAnswer, StandingEvidence};
 use super::Clearance;
 use super::StateFile;
 use super::SweepOutcome;
@@ -235,24 +235,26 @@ pub(crate) fn ruleset_carries_our_label(rules: &str) -> bool {
     rules.contains(&format!("label \"{LOCKDOWN_PF_LABEL}\""))
 }
 
-/// Fold a `pfctl -s labels` invocation into pf's answer about our label:
-/// `Some(true)` it is loaded, `Some(false)` it is not, `None` pf could not be
-/// asked (whatever [`pfctl_stdout`] calls a failure).
+/// Fold a `pfctl -s labels` invocation into pf's answer about our label.
 ///
-/// `None`, not `Some(false)`, is what keeps the two-source design honest: a listing that failed or broke off is no
-/// evidence the cover is gone. A label it did print is loaded, whatever failed after it. A listing that another program's
-/// change cut off before our label is made again.
-pub(crate) fn pf_label_answer(mut list: impl FnMut() -> Result<std::process::Output, RoutingError>) -> Option<bool> {
+/// A failure (whatever [`pfctl_stdout`] calls one) is never [`LabelAnswer::NotLoaded`]: a listing that failed or broke
+/// off is no evidence the cover is gone. A label it did print is loaded, whatever failed after it. A listing that
+/// another program's change cut off before our label is made again. `privileged`, not what `pfctl` printed, tells
+/// [`LabelAnswer::NotPermitted`] from [`LabelAnswer::Unanswered`].
+pub(crate) fn pf_label_answer(
+    privileged: bool,
+    mut list: impl FnMut() -> Result<std::process::Output, RoutingError>,
+) -> LabelAnswer {
     loop {
         let out = list();
         let seen = out.as_ref().is_ok_and(|out| {
             out.status.success() && labels_listing_carries_our_label(&String::from_utf8_lossy(&out.stdout))
         });
         if seen {
-            return Some(true);
+            return LabelAnswer::Loaded;
         }
         match pfctl_stdout(out, "pfctl -s labels") {
-            Ok(_) => return Some(false),
+            Ok(_) => return LabelAnswer::NotLoaded,
             Err(RoutingError::RulesChanged) => continue,
             Err(e) => {
                 tracing::warn!(
@@ -260,7 +262,11 @@ pub(crate) fn pf_label_answer(mut list: impl FnMut() -> Result<std::process::Out
                     "`pfctl -s labels` gave no answer, so pf's own word about the lockdown cover \
                      is unavailable and presence falls back to the state file alone"
                 );
-                return None;
+                return if privileged {
+                    LabelAnswer::Unanswered
+                } else {
+                    LabelAnswer::NotPermitted
+                };
             }
         }
     }
@@ -814,7 +820,8 @@ pub fn engage_lockdown(
 /// Gates on [`lockdown_cover_presence`] (pf's own answer folded with the state file), not on the file alone: pf's label
 /// can outlive a lost or corrupted file. Only a presence of
 /// [`CoverPresence::Absent`](crate::routing::CoverPresence::Absent) is a silent `Ok`; one that could not be established
-/// ([`CoverPresence::Unreachable`](crate::routing::CoverPresence::Unreachable) or
+/// ([`CoverPresence::Unreachable`](crate::routing::CoverPresence::Unreachable),
+/// [`CoverPresence::NotPermitted`](crate::routing::CoverPresence::NotPermitted) or
 /// [`CoverPresence::Indeterminate`](crate::routing::CoverPresence::Indeterminate)) refuses rather than claim success
 /// having done nothing. A restore that fails propagates the error and leaves the record, and the token stays held with
 /// it ([`release`]). A token that fails to drop is logged and is not the answer.
@@ -838,7 +845,7 @@ fn disengage_lockdown_with(evidence: StandingEvidence, ops: &mut dyn PfOps) -> R
         CoverPresence::Absent => return Ok(()),
         // Neither source could confirm anything: claiming success would be a false `Ok`. Refuse, and name the manual
         // recovery command.
-        CoverPresence::Unreachable | CoverPresence::Indeterminate => {
+        CoverPresence::Unreachable | CoverPresence::NotPermitted | CoverPresence::Indeterminate => {
             return Err(RoutingError::RouteSetup(
                 "could not determine whether a lockdown cover is present, so it was left alone — \
                  run `sudo pfctl -f /etc/pf.conf` to restore the system firewall manually"
@@ -867,7 +874,9 @@ pub fn lockdown_cover_presence(state_dir: &Path) -> crate::routing::CoverPresenc
 /// same file, where a `Recorded` presence paired with a record that vanished in between would skip `pfctl -X` for a
 /// cover it just confirmed.
 fn standing_evidence(state_dir: &Path) -> StandingEvidence {
-    let pf_label = pf_label_answer(|| pfctl(&["-s", "labels"], None, BestEffortPhase::RecoverCover));
+    let pf_label = pf_label_answer(stepstool::is_privileged(), || {
+        pfctl(&["-s", "labels"], None, BestEffortPhase::RecoverCover)
+    });
     fold_presence(pf_label, pf_record::read::<lockdown_state::LockdownPfState>(state_dir))
 }
 

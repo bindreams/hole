@@ -1813,7 +1813,7 @@ fn recover_orders_lockdown_before_transient_sweep_and_passes_adopting() {
 // decide_cover_recovery ===============================================================================================
 
 use failclosed::lockdown_state::Intent;
-use CoverPresence::{Absent, Indeterminate, Live, Recorded, Unreachable};
+use CoverPresence::{Absent, Indeterminate, Live, NotPermitted, Recorded, Unreachable};
 use CoverRecovery::{Adopt, Noop, Sweep};
 
 #[skuld::test]
@@ -1835,27 +1835,31 @@ fn cover_recovery_absent_is_noop_regardless_of_intent() {
 /// Every cell of the intent x presence table, spelled out. A wildcard here
 /// would let a new variant of either axis silently inherit a neighbour's
 /// answer; the point of the table is that each cell was decided.
-const RECOVERY_TABLE: [(Intent, CoverPresence, CoverRecovery, bool); 20] = [
+const RECOVERY_TABLE: [(Intent, CoverPresence, CoverRecovery, bool); 24] = [
     (Intent::On, Live, Adopt, false),
     (Intent::On, Recorded, Adopt, false),
     (Intent::On, Indeterminate, Adopt, false),
     (Intent::On, Absent, Noop, false),
     (Intent::On, Unreachable, Noop, false),
+    (Intent::On, NotPermitted, Noop, false),
     (Intent::Off, Live, Sweep, false),
     (Intent::Off, Recorded, Sweep, false),
     (Intent::Off, Indeterminate, Sweep, false),
     (Intent::Off, Absent, Noop, false),
     (Intent::Off, Unreachable, Noop, false),
+    (Intent::Off, NotPermitted, Noop, false),
     (Intent::Unset, Live, Adopt, true),
     (Intent::Unset, Recorded, Adopt, false),
     (Intent::Unset, Indeterminate, Noop, false),
     (Intent::Unset, Absent, Noop, false),
     (Intent::Unset, Unreachable, Noop, false),
+    (Intent::Unset, NotPermitted, Noop, false),
     (Intent::Unreadable, Live, Adopt, false),
     (Intent::Unreadable, Recorded, Adopt, false),
     (Intent::Unreadable, Indeterminate, Adopt, false),
     (Intent::Unreadable, Absent, Noop, false),
     (Intent::Unreadable, Unreachable, Noop, false),
+    (Intent::Unreadable, NotPermitted, Noop, false),
 ];
 
 #[skuld::test]
@@ -1886,7 +1890,7 @@ fn cover_recovery_sweeps_only_on_an_explicit_off_intent() {
             );
         }
     }
-    for presence in [Live, Recorded, Indeterminate, Absent, Unreachable] {
+    for presence in [Live, Recorded, Indeterminate, Absent, Unreachable, NotPermitted] {
         for intent in [Intent::On, Intent::Unset, Intent::Unreadable] {
             assert_ne!(
                 decide_cover_recovery(intent, presence).action,
@@ -1903,7 +1907,7 @@ fn cover_recovery_records_intent_only_on_a_live_cover() {
     // inferred from a state file or from an unusable answer, and only over an
     // intent nobody recorded: the same answer `promote_unrecorded` gives.
     for intent in [Intent::On, Intent::Off, Intent::Unset, Intent::Unreadable] {
-        for presence in [Live, Recorded, Indeterminate, Absent, Unreachable] {
+        for presence in [Live, Recorded, Indeterminate, Absent, Unreachable, NotPermitted] {
             let expected = presence == Live && intent == Intent::Unset;
             assert_eq!(
                 decide_cover_recovery(intent, presence).record_intent_on,
@@ -1917,7 +1921,7 @@ fn cover_recovery_records_intent_only_on_a_live_cover() {
 #[skuld::test]
 fn cover_recovery_writes_only_where_the_starts_promotion_would() {
     for intent in [Intent::On, Intent::Off, Intent::Unset, Intent::Unreadable] {
-        for presence in [Live, Recorded, Indeterminate, Absent, Unreachable] {
+        for presence in [Live, Recorded, Indeterminate, Absent, Unreachable, NotPermitted] {
             if decide_cover_recovery(intent, presence).record_intent_on {
                 assert_eq!(
                     presence, Live,
@@ -1934,7 +1938,7 @@ fn cover_recovery_writes_only_where_the_starts_promotion_would() {
 
 #[skuld::test]
 fn cover_recovery_is_inert_when_the_os_is_unreachable_or_clean() {
-    for presence in [Absent, Unreachable] {
+    for presence in [Absent, Unreachable, NotPermitted] {
         for intent in [Intent::On, Intent::Off, Intent::Unset, Intent::Unreadable] {
             assert_eq!(
                 decide_cover_recovery(intent, presence),
