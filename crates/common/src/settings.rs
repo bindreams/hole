@@ -451,6 +451,14 @@ impl SettingsView {
         }
     }
 
+    /// Names the settings this shows. A status answer names the bridge's in the same way.
+    pub fn revision(&self) -> &Revision {
+        match self {
+            Self::Read { revision, .. } => revision,
+            Self::Unreadable { revision, .. } => revision,
+        }
+    }
+
     pub fn unreadable() -> Self {
         Self::Unreadable {
             unreadable: True,

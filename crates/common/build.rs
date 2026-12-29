@@ -6,7 +6,7 @@
 //! `Revision` is hand-written in `settings.rs`; the generated types name that one.
 //!
 //! The remaining schemas — including `ProxyConfig`, `ServerEntry`, `ValidationState`,
-//! `ServerTestOutcome`, `TestServerRequest`, `TestServerResponse`, and `TunnelMode` —
+//! `ServerTestOutcome`, `TestTarget`, `TestServerResponse`, and `TunnelMode` —
 //! are defined in the spec for documentation purposes but are not generated; they are
 //! hand-written in `protocol.rs` and `config.rs`.
 

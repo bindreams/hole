@@ -3643,9 +3643,13 @@ async fn test_server_request_arms_the_configured_and_the_resolved_address() {
 
     let response = super::handle_test_server(
         axum::extract::State(Arc::new(state)),
-        Json(hole_common::protocol::TestServerRequest { entry, dns }),
+        Json(hole_common::protocol::TestTarget::Explicit {
+            entry: Box::new(entry),
+            dns,
+        }),
     )
-    .await;
+    .await
+    .unwrap();
 
     assert_ne!(
         response.0.outcome,

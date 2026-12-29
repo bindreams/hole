@@ -173,6 +173,7 @@ export interface DiagnosticsData {
  * the user has already been shown a dialog for.
  */
 export interface ImportOutcome {
-  appended: Server[];
+  /** The ids of the imported servers. */
+  appended: string[];
   failed: number;
 }

@@ -203,23 +203,15 @@ export async function runTestsBounded(ids: string[], maxInFlight: number) {
 
 function setupEventListeners(): Promise<unknown> {
   // Any import that changed something, from any entry point: File > Import,
-  // the import zone, and drag-drop all land here. The backend has already
-  // parsed, deduped, persisted, and shown a dialog for each failed file —
-  // this is the refresh, not the work. Missing it costs a stale list until
-  // the next config load, never the user's import.
+  // the import zone, and drag-drop all land here. The bridge already keeps
+  // the servers, and a dialog was shown for each failed file.
   const importedReady = listen<ImportOutcome>("servers-imported", async (event) => {
     const { appended, failed } = event.payload;
-    // Unconditionally: the backend emits whenever an import touched the
-    // config, and appending nothing is not the same as changing nothing —
-    // `apply_import` also heals and persists the selected server.
     await loadConfig();
     if (appended.length > 0) {
       // Auto-test the newly imported servers in parallel (bounded).
       // Fire and forget — the validation-changed listener handles repaint.
-      runTestsBounded(
-        appended.map((s) => s.id),
-        TEST_CONCURRENCY,
-      );
+      runTestsBounded(appended, TEST_CONCURRENCY);
     }
     // Failures already got their own blocking dialogs; the summary covers
     // the success/info outcomes, and names any failure count so it can't

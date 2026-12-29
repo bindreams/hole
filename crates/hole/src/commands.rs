@@ -1,18 +1,20 @@
 // Tauri IPC commands (frontend ↔ Rust).
 
 use crate::bridge_client::ClientError;
+use crate::settings_change::{self, ChangeFailure};
 use crate::state::AppState;
 use hole_bridge::filter::{decide_test, RuleSet, TestInput};
 use hole_common::config::{AppConfig, FilterAction, FilterRule, PluginNameError, ServerEntry, ValidationState};
 use hole_common::import;
-use hole_common::protocol::{BridgeRequest, BridgeResponse, ServerTestOutcome};
+use hole_common::protocol::{BridgeRequest, BridgeResponse, ServerTestOutcome, TestTarget};
+use hole_common::settings::{SettingsChange, SettingsView};
 use serde::Serialize;
+use std::future::Future;
 use std::io::Read;
 use std::net::IpAddr;
 use std::path::Path;
 use std::str::FromStr;
-use tauri::{Emitter, State};
-use time::OffsetDateTime;
+use tauri::{AppHandle, Emitter, State};
 use tracing::{debug, info, warn};
 
 const MAX_IMPORT_FILE_SIZE: u64 = 10 * 1024 * 1024;
@@ -48,10 +50,8 @@ pub enum ImportFailure {
     /// show — it never echoes file content (covered by tests in
     /// `import_tests.rs` and `commands_tests.rs`).
     InvalidValue { detail: String },
-    /// Config save to disk failed. Deliberately detail-free; the full
-    /// `ConfigError` (whose Display is path- and content-free) plus the
-    /// config path is recorded in `gui.log` via `warn!`.
-    SaveFailed,
+    /// The file is fine, and its servers are not known to be in the settings.
+    Change(ChangeFailure),
 }
 
 /// Convert an `ImportError` from the parser into the user-facing
@@ -159,61 +159,6 @@ fn validate_and_read_import(path: &Path) -> Result<Vec<ServerEntry>, ImportFailu
     import::import_servers(&json).map_err(to_import_failure)
 }
 
-/// Append `parsed` server entries into `config`, deduplicating by
-/// (server, port, method, password). Returns the actually-appended entries
-/// and the count of dropped duplicates. Emits a single `info!` summary so
-/// every import attempt leaves a trace in `gui.log`.
-///
-/// Pure helper — no Tauri `State`, no `AppHandle`, no `Mutex` — so it is
-/// unit-testable without standing up a real Tauri app. [`import_file`] holds
-/// the lock and persists the resulting config; this helper does NOT save.
-/// Arms every resulting entry: this is the one seam both `import_file` and
-/// the import-dialog / dropped-file paths funnel through.
-fn apply_import(config: &mut AppConfig, parsed: Vec<ServerEntry>) -> (Vec<ServerEntry>, usize) {
-    let parsed_count = parsed.len();
-    let existing_count = config.servers.len();
-
-    let mut appended = Vec::new();
-    for server in parsed {
-        let already_exists = config.servers.iter().any(|s| {
-            s.server == server.server
-                && s.server_port == server.server_port
-                && s.method == server.method
-                && s.password == server.password
-        });
-        if !already_exists {
-            config.servers.push(server.clone());
-            appended.push(server);
-        }
-    }
-    // Before the summary `info!` below, and before the caller's save: an
-    // imported entry the process has never seen must be covered from its
-    // first mention.
-    hole_common::logging::redact_arm::arm_config(config);
-
-    let appended_count = appended.len();
-    let deduped_count = parsed_count - appended_count;
-
-    let selected_before = config.selected_server.clone();
-    auto_select_first_server(config);
-    let selected_after = config.selected_server.clone();
-    let selection_initialized_from_none = selected_before.is_none() && selected_after.is_some();
-    let selection_healed = selected_before.is_some() && selected_before != selected_after;
-
-    info!(
-        parsed = parsed_count,
-        appended = appended_count,
-        deduped = deduped_count,
-        existing_before = existing_count,
-        total_after = existing_count + appended_count,
-        selection_initialized_from_none,
-        selection_healed,
-        "import_file: apply summary"
-    );
-
-    (appended, deduped_count)
-}
-
 /// Select the first server if no valid server is currently selected.
 ///
 /// Handles both `None` and stale selections (pointing to a server ID that no longer exists).
@@ -228,77 +173,69 @@ fn auto_select_first_server(config: &mut AppConfig) {
     }
 }
 
-/// Remove the server with `id` from `config` (matched by id) and heal the
-/// selection if it pointed at the removed entry. Returns whether an entry was
-/// actually removed.
-///
-/// Pure helper — no Tauri `State`, no `Mutex` — so it is unit-testable. The
-/// `#[tauri::command]` wrapper [`delete_server`] holds the lock and persists.
-fn remove_server(config: &mut AppConfig, id: &str) -> bool {
-    let before = config.servers.len();
-    config.servers.retain(|s| s.id != id);
-    let removed = config.servers.len() != before;
-    auto_select_first_server(config);
-    removed
+/// The settings as the bridge last showed them. `None` until it has, and while it does not admit this account.
+#[tauri::command]
+pub fn get_settings(state: State<AppState>) -> Option<SettingsView> {
+    state.settings.view()
 }
 
-/// Import servers from a config file path. Reads the file and parses it.
+/// Makes one change to the system-wide settings, and answers them as they are then: see [`settings_change::change`].
+#[tauri::command]
+pub async fn change_settings(app: AppHandle, change: SettingsChange) -> Result<Option<SettingsView>, String> {
+    settings_change::change(&app, change)
+        .await
+        .map_err(|failure| failure.text())
+}
+
+/// Adds the servers of the file at `path` to the settings, as one change, which `send` makes. Answers the ids of the
+/// ones now listed: a server the settings already had is not added again.
 ///
-/// Returns only the entries that were actually appended to the config —
-/// duplicates of existing servers are silently dropped. The caller uses the
-/// returned IDs to auto-test *new* entries; returning phantom IDs for
-/// deduped entries would produce silent "no server with id …" errors in
-/// the auto-test loop.
-///
-/// Not a Tauri command: every import the user can start goes through
-/// `import_dialog`, which owns the picker and the failure dialogs. Keeping
-/// this off the IPC surface is what stops a second, unguarded import path
-/// from growing back.
-///
-/// Logging: emits `info!` at entry and through [`apply_import`]'s summary;
-/// emits `warn!` on validate/parse failure and on config-save failure. The
-/// save-failure path returns `ImportFailure::SaveFailed` (no detail) — the
-/// full `ConfigError` (path- and content-free) plus the config path land in
-/// `gui.log` via `warn!`.
-pub fn import_file(state: &AppState, path: &Path) -> Result<Vec<ServerEntry>, ImportFailure> {
+/// Not a Tauri command: every import the user can start goes through `import_dialog`, which owns the picker and the
+/// failure dialogs.
+pub(crate) async fn import_file<F>(
+    path: &Path,
+    send: impl FnOnce(SettingsChange) -> F,
+) -> Result<Vec<String>, ImportFailure>
+where
+    F: Future<Output = Result<Option<SettingsView>, ChangeFailure>>,
+{
     info!(path = %path.display(), "import_file: start");
-    let parsed = validate_and_read_import(path).inspect_err(|e| {
+    let servers = validate_and_read_import(path).inspect_err(|e| {
         warn!(path = %path.display(), error = ?e, "import_file: validate/parse failed");
     })?;
-
-    let mut current = state.config.lock().unwrap();
-    // Apply to a copy so a failed save leaves in-memory state unchanged.
-    let mut updated = current.clone();
-    let (appended, _deduped) = apply_import(&mut updated, parsed);
-
-    state.config_store.save(&updated).map_err(|e| {
-        warn!(error = &e as &dyn std::error::Error, path = %state.config_store.path().display(), "import_file: config save failed");
-        ImportFailure::SaveFailed
-    })?;
-    *current = updated;
-
-    Ok(appended)
+    if servers.is_empty() {
+        return Ok(Vec::new());
+    }
+    let offered: Vec<String> = servers.iter().map(|server| server.id.clone()).collect();
+    let view = send(SettingsChange::AddServers(servers))
+        .await
+        .map_err(ImportFailure::Change)?;
+    let parsed = offered.len();
+    let listed = listed_of(offered, view.as_ref());
+    info!(parsed, listed = listed.len(), "import_file: imported");
+    Ok(listed)
 }
 
-/// Delete the server with `entry_id` from the config (by id) and persist.
-///
-/// Membership is backend-owned: removal is a dedicated by-id operation,
-/// like import is for addition — never a side effect of the wholesale
-/// `save_config`, which would drop servers imported concurrently. Idempotent:
-/// deleting an absent id persists the unchanged config and returns `Ok`.
+/// Those of `offered` that `view` lists. All of them when the bridge did not show the settings: it keeps the change, and
+/// which servers it already had is not known.
+fn listed_of(offered: Vec<String>, view: Option<&SettingsView>) -> Vec<String> {
+    match view {
+        Some(SettingsView::Read { settings, .. }) => offered
+            .into_iter()
+            .filter(|id| settings.servers.iter().any(|server| server.id == *id))
+            .collect(),
+        Some(SettingsView::Unreadable { .. }) => Vec::new(),
+        None => offered,
+    }
+}
+
+/// Deletes the server `entry_id` from the settings. A server that is not there is no error.
 #[tauri::command]
-pub fn delete_server(state: State<AppState>, entry_id: String) -> Result<(), String> {
-    let mut current = state.config.lock().unwrap();
-    // Apply to a copy so a failed save leaves in-memory state unchanged.
-    let mut updated = current.clone();
-    let removed = remove_server(&mut updated, &entry_id);
-    state.config_store.save(&updated).map_err(|e| {
-        warn!(error = &e as &dyn std::error::Error, path = %state.config_store.path().display(), "delete_server: config save failed");
-        e.to_string()
-    })?;
-    *current = updated;
-    info!(entry_id = %entry_id, removed, remaining = current.servers.len(), "delete_server");
-    Ok(())
+pub async fn delete_server(app: AppHandle, entry_id: String) -> Result<(), String> {
+    settings_change::change(&app, SettingsChange::DeleteServer { id: entry_id })
+        .await
+        .map(drop)
+        .map_err(|failure| failure.text())
 }
 
 /// Poll the proxy's status. The exchange commits the observation to the
@@ -448,36 +385,14 @@ pub async fn get_diagnostics(state: State<'_, AppState>) -> Result<serde_json::V
     Ok(map_diagnostics_response(bridge_result))
 }
 
-/// Run a one-shot test against the server with the given `entry_id`. The
-/// outcome is persisted on the corresponding `ServerEntry.validation` field
-/// and a `validation-changed` event is emitted to the frontend so cards
-/// rerender.
-///
-/// Per-entry serialization: a per-entry async lock is held for the entire
-/// test duration. Two concurrent calls on the same entry are serialized so
-/// that completion order — not start order — determines the persisted
-/// result. Different entries do NOT contend.
+/// Has the bridge test the server `entry_id` of the settings and keep the result with it. The settings are fetched
+/// then, and `validation-changed` is emitted.
 #[tauri::command]
 pub async fn test_server(state: State<'_, AppState>, entry_id: String) -> Result<ServerTestOutcome, String> {
-    let entry_lock = state.entry_test_lock(&entry_id).await;
-    let _guard = entry_lock.lock().await;
-
-    // Snapshot the entry and the user's DNS config under the std::sync::Mutex
-    // (no `.await` held), so the test bootstraps over the same resolver a real
-    // connect uses.
-    let (entry, dns) = {
-        let cfg = state.config.lock().unwrap();
-        let entry = cfg
-            .servers
-            .iter()
-            .find(|s| s.id == entry_id)
-            .cloned()
-            .ok_or_else(|| format!("no server with id {entry_id}"))?;
-        (entry, cfg.dns.clone())
-    };
-
-    let outcome = match state.bridge_send(BridgeRequest::TestServer { entry, dns }).await {
+    let target = TestTarget::Stored { id: entry_id.clone() };
+    let outcome = match state.bridge_send(BridgeRequest::TestServer { target }).await {
         Ok(BridgeResponse::TestServerResult { outcome }) => outcome,
+        Ok(BridgeResponse::Error { message }) => return Err(message),
         Ok(_) => ServerTestOutcome::InternalError {
             detail: "unexpected bridge response".into(),
         },
@@ -485,28 +400,11 @@ pub async fn test_server(state: State<'_, AppState>, entry_id: String) -> Result
             detail: format!("bridge unreachable: {e}"),
         },
     };
-
-    // Persist. The per-entry async lock guarantees no other test_server on
-    // the same entry is running, so this write is the freshest.
-    {
-        let mut cfg = state.config.lock().unwrap();
-        if let Some(s) = cfg.servers.iter_mut().find(|s| s.id == entry_id) {
-            s.validation = Some(ValidationState {
-                tested_at: OffsetDateTime::now_utc(),
-                outcome: outcome.clone(),
-            });
-            state.config_store.save(&cfg).map_err(|e| {
-                warn!(error = &e as &dyn std::error::Error, path = %state.config_store.path().display(), "test_server: persist validation failed");
-                e.to_string()
-            })?;
-        }
-    }
-
+    state.settings.fetch(&state.link).await;
     state
         .app_handle
         .emit("validation-changed", &entry_id)
         .map_err(|e| e.to_string())?;
-
     Ok(outcome)
 }
 
@@ -515,13 +413,6 @@ pub async fn test_server(state: State<'_, AppState>, entry_id: String) -> Result
 /// result is already on file (`Reachable { latency_ms != 0 }`), only the
 /// timestamp is refreshed; otherwise a fresh sentinel
 /// (`Reachable { latency_ms = LATENCY_VALIDATED_ON_CONNECT }`) is written.
-///
-/// Atomicity: the std::sync::Mutex around `config` is held for the entire
-/// read-modify-write below. This cannot race with another sync command.
-/// It CAN race with `test_server`'s persist (which is async): if
-/// `test_server` is mid-flight when this fires, its later persist will
-/// overwrite this sentinel with the real result — that's the right
-/// priority.
 #[tauri::command]
 pub fn mark_validated_by_proxy_start(state: State<AppState>, entry_id: String) -> Result<(), String> {
     let mut cfg = state.config.lock().unwrap();

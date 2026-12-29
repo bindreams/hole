@@ -4,10 +4,12 @@ use crate::bridge_client::{BridgeClient, ClientError};
 use crate::bridge_state::{BridgeState, NoAnswer, ServiceState};
 use hole_common::config::AppConfig;
 use hole_common::config_store::ConfigStore;
+use hole_common::logging::redact_arm::arm_settings_view;
 use hole_common::protocol::{BridgeRequest, BridgeResponse, CoverPresence, StartError, StopError};
-use std::collections::HashMap;
+use hole_common::settings::SettingsView;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
+use tauri::Emitter;
 use tracing::warn;
 
 /// Shared application state managed by Tauri.
@@ -18,10 +20,7 @@ pub struct AppState {
     /// (currently `test_server` → `validation-changed`).
     pub app_handle: tauri::AppHandle,
     pub(crate) link: BridgeLink,
-    /// Per-entry test serialization. Acquired for the entire duration of a
-    /// `test_server` call so a slower test cannot overwrite a faster newer
-    /// one. Different entries do NOT contend.
-    test_locks: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    pub settings: SettingsCell,
     /// Whether the bridge is externally supervised — the GUI was pointed at a
     /// caller-provided socket via `HOLE_BRIDGE_SOCKET` (dev-console / manual dev
     /// run) instead of the platform default. In that mode the GUI does NOT own
@@ -40,6 +39,15 @@ impl AppState {
         // its own). `hole::selfheal` resolves in both the lib and bin units.
         let hook_app = app_handle.clone();
         let self_heal: SelfHealHook = std::sync::Arc::new(move |bridge| hole::selfheal::trigger(&hook_app, bridge));
+        let events = app_handle.clone();
+        let on_settings_changed = Box::new(move || {
+            if let Err(e) = events.emit(EVENT_SETTINGS_CHANGED, ()) {
+                warn!(
+                    error = &e as &dyn std::error::Error,
+                    "failed to announce the changed settings"
+                );
+            }
+        });
         let (socket_path, externally_supervised) =
             resolve_bridge_socket(std::env::var_os("HOLE_BRIDGE_SOCKET").map(PathBuf::from));
         Self {
@@ -47,21 +55,9 @@ impl AppState {
             config: Mutex::new(config),
             app_handle,
             link: BridgeLink::new(socket_path, self_heal, service_status_probe(externally_supervised)),
-            test_locks: tokio::sync::Mutex::new(HashMap::new()),
+            settings: SettingsCell::new(on_settings_changed),
             bridge_externally_supervised: externally_supervised,
         }
-    }
-
-    /// Fetch (or create on first access) the per-entry async mutex used to
-    /// serialize concurrent `test_server` calls on the same entry. The
-    /// outer mutex around the HashMap is held only for the lookup; the
-    /// inner per-entry mutex is what serializes the test runs.
-    pub async fn entry_test_lock(&self, entry_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut locks = self.test_locks.lock().await;
-        locks
-            .entry(entry_id.to_string())
-            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-            .clone()
     }
 
     pub async fn bridge_send(&self, req: BridgeRequest) -> Result<BridgeResponse, ClientError> {
@@ -477,6 +473,107 @@ impl BridgeLink {
         self.note_mismatch(&result);
         result
     }
+}
+
+// System-wide settings ================================================================================================
+
+/// Emitted when [`SettingsCell::view`] answers something else than before.
+pub const EVENT_SETTINGS_CHANGED: &str = "settings-changed";
+
+/// The system-wide settings as the bridge last showed them to this app.
+pub struct SettingsCell {
+    /// Held from a request until its answer is kept, so the view kept last is the one the bridge answered last.
+    turn: tokio::sync::Mutex<()>,
+    view: Mutex<Option<SettingsView>>,
+    on_change: Box<dyn Fn() + Send + Sync>,
+}
+
+impl SettingsCell {
+    /// `on_change` runs each time [`Self::view`] has come to answer something else.
+    pub fn new(on_change: Box<dyn Fn() + Send + Sync>) -> Self {
+        Self {
+            turn: tokio::sync::Mutex::new(()),
+            view: Mutex::new(None),
+            on_change,
+        }
+    }
+
+    /// `None` until the bridge has shown the settings, and while it does not admit this account.
+    pub fn view(&self) -> Option<SettingsView> {
+        self.view.lock().unwrap().clone()
+    }
+
+    /// Sends a request that is answered with the settings, and keeps them. It has a connection of its own: the pooled
+    /// one is taken for as long as a Start runs.
+    pub async fn send(&self, link: &BridgeLink, request: BridgeRequest) -> Result<BridgeResponse, ClientError> {
+        let _turn = self.turn.lock().await;
+        let result = link.send_oneshot(request).await;
+        match &result {
+            Ok(BridgeResponse::Settings(view)) => self.keep(Some(view)),
+            Err(ClientError::PermissionDenied) => self.keep(None),
+            _ => {}
+        }
+        result
+    }
+
+    /// Asks the bridge for the settings. `None` when it did not show them.
+    pub async fn fetch(&self, link: &BridgeLink) -> Option<SettingsView> {
+        match self.send(link, BridgeRequest::GetSettings).await {
+            Ok(BridgeResponse::Settings(view)) => Some(view),
+            Ok(other) => {
+                warn!(?other, "the bridge did not answer its settings");
+                None
+            }
+            Err(e) => {
+                warn!(
+                    error = &e as &dyn std::error::Error,
+                    "could not fetch the bridge's settings"
+                );
+                None
+            }
+        }
+    }
+
+    /// Catches up with the bridge when `status` names other settings than the ones held.
+    async fn follow(&self, link: &BridgeLink, status: &Result<BridgeResponse, ClientError>) {
+        match status {
+            Ok(BridgeResponse::Status { settings_revision, .. }) => {
+                let held = self.view();
+                if held.as_ref().map(SettingsView::revision) != Some(settings_revision) {
+                    self.fetch(link).await;
+                }
+            }
+            Err(ClientError::PermissionDenied) => {
+                let _turn = self.turn.lock().await;
+                self.keep(None);
+            }
+            _ => {}
+        }
+    }
+
+    /// Call with `turn` held.
+    fn keep(&self, view: Option<&SettingsView>) {
+        // It lists servers that another account imported, and this process never saw.
+        if let Some(view) = view {
+            arm_settings_view(view);
+        }
+        let changed = {
+            let mut held = self.view.lock().unwrap();
+            let changed = held.as_ref() != view;
+            *held = view.cloned();
+            changed
+        };
+        if changed {
+            (self.on_change)();
+        }
+    }
+}
+
+/// One tick of the app's status poll: asks the bridge for its status, which the exchange commits to `link`'s cell, and
+/// for its settings when they are not the ones `settings` holds.
+pub async fn poll_status(link: &BridgeLink, settings: &SettingsCell) {
+    let status = link.send(BridgeRequest::Status).await;
+    settings.follow(link, &status).await;
 }
 
 // Proxy runtime state =================================================================================================

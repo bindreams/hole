@@ -38,19 +38,6 @@ pub enum ToggleOutcome {
     Unrecorded(String),
 }
 
-impl ToggleOutcome {
-    /// Whether the proxy is running after it.
-    fn is_running(&self) -> bool {
-        match self {
-            ToggleOutcome::Running => true,
-            ToggleOutcome::Stopped => false,
-            ToggleOutcome::Cancelled => false,
-            ToggleOutcome::Incomplete(_) => false,
-            ToggleOutcome::Unrecorded(_) => true,
-        }
-    }
-}
-
 /// Marks a connect/disconnect operation as in flight. One transition at a
 /// time: a concurrent opposite toggle is rejected instead of queuing a
 /// contradictory Start/Stop behind the bridge lock (a user's cancel must
@@ -246,26 +233,6 @@ pub(crate) fn outcome_for_stop_response(
         }
         Err(crate::bridge_client::ClientError::PermissionDenied) => StartDecision::NeedsElevation,
         Err(e) => StartDecision::Fail(format!("Failed to connect to bridge: {e}")),
-    }
-}
-
-/// Sole writer of persisted `config.enabled`: records the last user intent the
-/// bridge honored. The startup-connect decision does not read this field: the
-/// bridge decides and persists its own boot-time target from what it observes
-/// and is pushed. Display and direction come from the `ProxyStateCell`, never
-/// this flag.
-pub(crate) fn persist_intended_enabled(
-    config: &std::sync::Mutex<hole_common::config::AppConfig>,
-    store: &hole_common::config_store::ConfigStore,
-    enabled: bool,
-) {
-    let mut config = config.lock().unwrap();
-    if config.enabled == enabled {
-        return;
-    }
-    config.enabled = enabled;
-    if let Err(e) = store.save(&config) {
-        warn!(error = &e as &dyn std::error::Error, path = %store.path().display(), "failed to persist intended enabled state");
     }
 }
 
@@ -853,6 +820,14 @@ async fn settle_elevated_run(
             outcome
         }
         ElevationResult::ConcurrentStart => Err(CONCURRENT_START_MESSAGE.into()),
+        // An answer to a settings change only.
+        ElevationResult::ChangeRejected(message) => {
+            debug_assert!(
+                false,
+                "a connect or a disconnect was refused as a settings change: {message}"
+            );
+            Err(bridge_error_toast(&message))
+        }
         ElevationResult::BridgeError(message) => Err(bridge_error_toast(&message)),
         ElevationResult::Transport(detail) => Err(transport_after_elevation_toast(&detail)),
         ElevationResult::Cancelled => Err("Elevation was cancelled.".into()),
@@ -862,8 +837,7 @@ async fn settle_elevated_run(
 
 /// On success, elevation bypassed the pooled bridge channel. A Disconnect is committed from the helper's success, as
 /// this app's own Ack would be, because the Status after it may be refused. A tracked Status then refreshes the
-/// snapshot, and the returned outcome, which the caller persists as the last honored intent, is read from that
-/// snapshot.
+/// snapshot, and the returned outcome is read from that snapshot.
 async fn settle_elevated_success(link: &BridgeLink, request: &BridgeRequest) -> ToggleOutcome {
     if matches!(request, BridgeRequest::Stop) {
         link.stop_answered_to_elevated_run(BridgeResponse::Ack).await;
@@ -915,9 +889,8 @@ async fn connect_silently(app: &AppHandle) -> Result<ToggleOutcome, String> {
 ///
 /// There is no optimistic state flip and no revert: the bridge exchange
 /// itself commits the observed truth to the `ProxyStateCell` (inside the
-/// client lock), the state-sync watcher repaints the tray and notifies
-/// the webview, and persisted `config.enabled` records only an intent
-/// the bridge actually honored. On failure, one follow-up Status commits
+/// client lock), and the state-sync watcher repaints the tray and notifies
+/// the webview. On failure, one follow-up Status commits
 /// reality — a failed Disconnect cannot re-assert "Connected"
 /// over a stopped tunnel. Used by the tray menu items and the
 /// `start_proxy`/`stop_proxy` commands.
@@ -1009,9 +982,6 @@ async fn set_proxy_enabled_inner(
         }
     };
 
-    if let Ok(outcome) = &result {
-        persist_intended_enabled(&state.config, &state.config_store, outcome.is_running());
-    }
     // One linearized Status commits truth: a failed exchange may have committed nothing (a Stop that did not run to
     // its end) or a pessimistic false, and what a Disconnect left may be a block.
     if matches!(result, Err(_) | Ok(ToggleOutcome::Incomplete(_))) {
@@ -1871,7 +1841,8 @@ pub fn spawn_proxy_state_sync(app: &AppHandle) {
 /// tick doubles as the startup reconcile.
 ///
 /// Startup auto-connect is not this loop's concern: it is the bridge's own
-/// decision, applied at each bridge boot. This poll is purely presentational.
+/// decision, applied at each bridge boot. Each tick only shows what the bridge has: its status, and its settings when
+/// another app or account changed them.
 pub fn spawn_status_reconciler(app: &AppHandle, _settled: LaunchWindowsSettled) {
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -1879,8 +1850,8 @@ pub fn spawn_status_reconciler(app: &AppHandle, _settled: LaunchWindowsSettled) 
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            // The commit happens inside send.
-            let _ = app.state::<AppState>().bridge_send(BridgeRequest::Status).await;
+            let state = app.state::<AppState>();
+            crate::state::poll_status(&state.link, &state.settings).await;
         }
     });
 }

@@ -160,7 +160,48 @@ async fn a_change_that_cannot_be_stored_is_500() {
 
     assert_eq!(status, 500, "{body}");
     let message = serde_json::from_str::<ErrorResponse>(&body).unwrap().message;
-    assert_eq!(message, "the settings could not be saved");
+    assert_eq!(message, "Hole could not save the change.");
+}
+
+/// Only a test of a listed server is kept, and with that server.
+#[skuld::test]
+async fn a_test_of_a_stored_server_keeps_its_result() {
+    let bridge = bridge();
+    // Nothing listens at port 0, so the test is over at once.
+    let entry = ServerEntry {
+        server: "127.0.0.1".into(),
+        server_port: 0,
+        ..server()
+    };
+    let id = entry.id.clone();
+    bridge.change(&SettingsChange::AddServers(vec![entry.clone()])).await;
+    let test = async |target: TestTarget| {
+        let request = http::Request::post(ROUTE_TEST_SERVER)
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&target).unwrap().into())
+            .unwrap();
+        bridge.send(request).await
+    };
+    let kept = || bridge.stored().1.servers[0].validation.clone().map(|v| v.outcome);
+
+    let explicit = TestTarget::Explicit {
+        entry: Box::new(entry),
+        dns: DnsConfig::default(),
+    };
+    let (status, body) = test(explicit).await;
+    assert_eq!((status, kept()), (StatusCode::OK, None), "{body}");
+
+    let (status, body) = test(TestTarget::Stored { id: "gone".into() }).await;
+    let message = serde_json::from_str::<ErrorResponse>(&body).unwrap().message;
+    assert_eq!((status.as_u16(), &*message), (500, "the settings hold no such server"));
+    assert_eq!(kept(), None);
+
+    let before = bridge.revision_in_status().await;
+    let (status, body) = test(TestTarget::Stored { id }).await;
+    assert_eq!(status, 200, "{body}");
+    let answered = serde_json::from_str::<TestServerResponse>(&body).unwrap().outcome;
+    assert_eq!(kept(), Some(answered));
+    assert_ne!(bridge.revision_in_status().await, before, "the apps fetch it");
 }
 
 /// The change waits for the file when its client goes away and the bridge begins to stop.

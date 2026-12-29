@@ -98,9 +98,8 @@ The menu renders the runtime truth, never persisted config:
   time, so a Cancel is never overtaken by a second Start queued behind the bridge lock.
 - Status and connect text are baked into the menu when it is built.
 
-Persisted `config.enabled` records the last intent the bridge honoured, and `tray::persist_intended_enabled` is its only
-writer. The tray never renders from it, so a relaunch cannot show "Connected" over no tunnel. The decision to connect at
-launch is not the app's: the bridge makes it at its own boot, when `target::resolve_startup_target`
+The app keeps no record of whether it was connected, so a relaunch cannot show "Connected" over no tunnel. The decision
+to connect at launch is not the app's: the bridge makes it at its own boot, when `target::resolve_startup_target`
 ({src}`crates/bridge/src/target.rs`), called from the reconciler, folds the **On system startup** setting into the
 target the bridge reconciles toward.
 

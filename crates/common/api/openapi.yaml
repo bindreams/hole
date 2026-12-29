@@ -393,14 +393,14 @@ paths:
 
   /v1/test-server:
     post:
-      summary: Run a one-shot shadowsocks client test against a server entry
+      summary: Run a one-shot shadowsocks client test against a server
       operationId: testServer
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              $ref: "#/components/schemas/TestServerRequest"
+              $ref: "#/components/schemas/TestTarget"
       responses:
         "200":
           description: Test result (the test ran to completion; the outcome may itself be a failure variant)
@@ -409,7 +409,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/TestServerResponse"
         "500":
-          description: The test runner itself failed (not the test outcome)
+          description: The test did not run. The settings cannot be used, or hold no such server.
           content:
             application/json:
               schema:
@@ -875,14 +875,36 @@ components:
             - object
             - "null"
 
-    TestServerRequest:
-      type: object
-      description: "Hand-written in protocol.rs; ServerTestOutcome is a tagged enum, not modeled here."
-      required:
-        - entry
-      properties:
-        entry:
-          $ref: "#/components/schemas/ServerEntry"
+    TestTarget:
+      description: |
+        Hand-written in protocol.rs. `stored` names a server of the system-wide settings, and the bridge keeps the
+        result with it. `explicit` carries a server, and the result is only answered.
+      oneOf:
+        - type: object
+          required:
+            - stored
+          properties:
+            stored:
+              type: object
+              required:
+                - id
+              properties:
+                id:
+                  type: string
+        - type: object
+          required:
+            - explicit
+          properties:
+            explicit:
+              type: object
+              required:
+                - entry
+                - dns
+              properties:
+                entry:
+                  $ref: "#/components/schemas/ServerEntry"
+                dns:
+                  type: object
 
     TestServerResponse:
       type: object

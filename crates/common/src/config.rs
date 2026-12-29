@@ -414,6 +414,14 @@ pub struct ValidationState {
 }
 
 impl ValidationState {
+    /// What a test that ended just now found.
+    pub fn tested_now(outcome: ServerTestOutcome) -> Self {
+        Self {
+            tested_at: OffsetDateTime::now_utc(),
+            outcome,
+        }
+    }
+
     /// What a connect that reached the server just now makes of the `last` state. A latency that a test measured stays.
     pub fn after_connect(last: Option<&Self>) -> Self {
         let outcome = match last.map(|last| &last.outcome) {
@@ -422,10 +430,7 @@ impl ValidationState {
                 latency_ms: LATENCY_VALIDATED_ON_CONNECT,
             },
         };
-        Self {
-            tested_at: OffsetDateTime::now_utc(),
-            outcome,
-        }
+        Self::tested_now(outcome)
     }
 }
 

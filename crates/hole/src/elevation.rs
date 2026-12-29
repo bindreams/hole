@@ -28,7 +28,7 @@ use tracing::{error, info, warn};
 
 /// Show the elevation dialog flow and handle the user's choice.
 ///
-/// Called when a user-initiated tray action fails with PermissionDenied. Returns
+/// Called when a connect, a disconnect or a settings change fails with PermissionDenied. Returns
 /// an [`ElevationResult`] distinguishing success, a propagated bridge error, a
 /// post-elevation transport failure, a cancelled prompt, and a launch failure.
 ///
@@ -50,7 +50,7 @@ pub async fn prompt_elevation(app: &AppHandle, request: BridgeRequest) -> Elevat
     let grant = app
         .dialog()
         .message(
-            "Hole requires administrator permissions to enable the VPN.\n\n\
+            "Hole requires administrator permissions to use the VPN and change its settings.\n\n\
              Grant yourself permanent access?",
         )
         .title("Hole — Permission Required")
@@ -138,6 +138,8 @@ pub enum ElevatedOutcome {
     ConcurrentStart,
     /// A typed stop failure; the parent settles it as it would its own.
     StopFailed { error: hole_common::protocol::StopError },
+    /// The bridge refused a settings change, for the reason in `message`.
+    ChangeRejected { message: String },
     /// Bridge was reached but rejected the request (a generic error). Raw,
     /// toast-ready.
     BridgeError { message: String },
@@ -188,6 +190,9 @@ pub fn classify_elevated_send(
         // honored the request — a success.
         Ok(_) => ElevatedOutcome::Success,
         Err(ClientError::ConcurrentStart) => ElevatedOutcome::ConcurrentStart,
+        Err(ClientError::ChangeRejected { message }) => ElevatedOutcome::ChangeRejected {
+            message: message.clone(),
+        },
         Err(detail) => ElevatedOutcome::Transport {
             detail: detail.to_string(),
         },
@@ -202,6 +207,7 @@ pub enum ElevationResult {
     StartFailed(hole_common::protocol::StartError),
     StopFailed(hole_common::protocol::StopError),
     ConcurrentStart,
+    ChangeRejected(String),
     BridgeError(String),
     Transport(String),
     Cancelled,
@@ -224,6 +230,7 @@ pub fn elevation_result_from(
             ElevatedOutcome::StartFailed { error } => ElevationResult::StartFailed(error),
             ElevatedOutcome::StopFailed { error } => ElevationResult::StopFailed(error),
             ElevatedOutcome::ConcurrentStart => ElevationResult::ConcurrentStart,
+            ElevatedOutcome::ChangeRejected { message } => ElevationResult::ChangeRejected(message),
             ElevatedOutcome::BridgeError { message } => ElevationResult::BridgeError(message),
             ElevatedOutcome::Transport { detail } => ElevationResult::Transport(detail),
         };

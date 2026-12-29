@@ -82,8 +82,7 @@ fn bridge_request_cancel_json_roundtrip() {
 
 #[skuld::test]
 fn bridge_request_test_server_carries_dns_through_roundtrip() {
-    // The Test-Server request must carry the user's DnsConfig so the bridge
-    // bootstraps over the SAME resolver a real connect uses, not the default.
+    // The bridge must bootstrap over the resolver the request names, not the default.
     let custom_dns = crate::config::DnsConfig {
         enabled: true,
         servers: vec!["9.9.9.9".parse().unwrap()],
@@ -92,14 +91,18 @@ fn bridge_request_test_server_carries_dns_through_roundtrip() {
     };
     assert_ne!(custom_dns, crate::config::DnsConfig::default());
     let req = BridgeRequest::TestServer {
-        entry: sample_server(),
-        dns: custom_dns.clone(),
+        target: TestTarget::Explicit {
+            entry: Box::new(sample_server()),
+            dns: custom_dns.clone(),
+        },
     };
     let json = serde_json::to_vec(&req).unwrap();
     let decoded: BridgeRequest = serde_json::from_slice(&json).unwrap();
     assert_eq!(decoded, req);
     match decoded {
-        BridgeRequest::TestServer { dns, .. } => assert_eq!(dns, custom_dns),
+        BridgeRequest::TestServer {
+            target: TestTarget::Explicit { dns, .. },
+        } => assert_eq!(dns, custom_dns),
         other => panic!("expected TestServer, got {other:?}"),
     }
 }
@@ -769,8 +772,7 @@ fn bridge_request_dump_omits_the_address_and_password() {
             attempt_id: "attempt-1".into(),
         },
         BridgeRequest::TestServer {
-            entry: secret_config().server,
-            dns: crate::config::DnsConfig::default(),
+            target: explicit_test(secret_config().server),
         },
     ];
     for req in requests {
@@ -834,11 +836,8 @@ fn bridge_request_dump_still_renders_non_secret_payload() {
 }
 
 #[skuld::test]
-fn test_server_request_dump_omits_the_address_and_password() {
-    let req = TestServerRequest {
-        entry: secret_config().server,
-        dns: crate::config::DnsConfig::default(),
-    };
+fn test_target_dump_omits_the_address_and_password() {
+    let req = explicit_test(secret_config().server);
     let rendered = dump::dump!(&req).to_string();
     assert!(
         !rendered.contains(SECRET_ADDR),
@@ -852,17 +851,13 @@ fn test_server_request_dump_omits_the_address_and_password() {
 /// `DumpValue::Null` — the failure that is worse than no impl at all,
 /// because it reads as covered and renders nothing.
 #[skuld::test]
-fn test_server_request_dump_still_renders_non_secret_payload() {
+fn test_target_dump_still_renders_non_secret_payload() {
     // Distinct values: an id that shares digits with the port would satisfy
     // the port assertion on its own and prove nothing about it.
     let mut entry = secret_config().server;
     entry.id = "id-becfd".into();
     entry.server_port = 40731;
-    let rendered = dump::dump!(&TestServerRequest {
-        entry,
-        dns: crate::config::DnsConfig::default(),
-    })
-    .to_string();
+    let rendered = dump::dump!(&explicit_test(entry)).to_string();
     assert!(
         rendered.contains("id-becfd"),
         "the entry's non-secret fields: {rendered}"
@@ -874,13 +869,19 @@ fn test_server_request_dump_still_renders_non_secret_payload() {
 /// The `Dump` impls are hand-written beside a derived `Serialize`; the wire
 /// form is what the bridge parses and must not drift with them.
 #[skuld::test]
-fn test_server_request_json_round_trips_the_exact_secrets() {
-    let req = TestServerRequest {
-        entry: secret_config().server,
-        dns: crate::config::DnsConfig::default(),
-    };
+fn test_target_json_round_trips_the_exact_secrets() {
+    let req = explicit_test(secret_config().server);
     let json = serde_json::to_string(&req).expect("serialize");
-    let back: TestServerRequest = serde_json::from_str(&json).expect("deserialize");
-    assert_eq!(back.entry.password.expose(), SECRET_PW);
-    assert_eq!(back.entry.server.expose(), SECRET_ADDR);
+    let TestTarget::Explicit { entry, .. } = serde_json::from_str(&json).expect("deserialize") else {
+        panic!("not the explicit target: {json}");
+    };
+    assert_eq!(entry.password.expose(), SECRET_PW);
+    assert_eq!(entry.server.expose(), SECRET_ADDR);
+}
+
+fn explicit_test(entry: ServerEntry) -> TestTarget {
+    TestTarget::Explicit {
+        entry: Box::new(entry),
+        dns: crate::config::DnsConfig::default(),
+    }
 }

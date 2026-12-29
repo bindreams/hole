@@ -1178,8 +1178,10 @@ fn cli_test_server_arms_the_config_file_entry(#[fixture(temp_dir)] dir: &Path) {
     let entry = super::read_server_entry_file(&config_path).expect("read the entry file");
 
     let request = BridgeRequest::TestServer {
-        entry,
-        dns: Default::default(),
+        target: hole_common::protocol::TestTarget::Explicit {
+            entry: Box::new(entry),
+            dns: Default::default(),
+        },
     };
     let _ = super::send_bridge_request_inner_at(request, &unarmed_socket_path("test-server"));
 

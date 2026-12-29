@@ -1604,13 +1604,16 @@ fn send_bridge_request_at(
 /// groups the same variants as secret-free for the same reason).
 pub(crate) fn arm_request_redaction(request: &hole_common::protocol::BridgeRequest) {
     use hole_common::logging::redact_arm::{arm_server, arm_settings_change};
-    use hole_common::protocol::{BridgeRequest, SessionSource};
+    use hole_common::protocol::{BridgeRequest, SessionSource, TestTarget};
     match request {
         BridgeRequest::Start { source, .. } => match source {
             SessionSource::Settings => {}
             SessionSource::Explicit(config) => arm_server(&config.server),
         },
-        BridgeRequest::TestServer { entry, .. } => arm_server(entry),
+        BridgeRequest::TestServer { target } => match target {
+            TestTarget::Stored { .. } => {}
+            TestTarget::Explicit { entry, .. } => arm_server(entry),
+        },
         BridgeRequest::ChangeSettings(change) => arm_settings_change(change),
         BridgeRequest::Stop
         | BridgeRequest::Cancel { .. }
@@ -1769,10 +1772,12 @@ fn handle_proxy(action: ProxyAction) -> i32 {
                     return 1;
                 }
             };
-            // The dev/admin CLI reads only a ServerEntry file — no AppConfig in
-            // hand — so it bootstraps over the default DoH resolver.
-            let dns = hole_common::config::DnsConfig::default();
-            match send_bridge_request_inner(BridgeRequest::TestServer { entry, dns }) {
+            // The file names no DNS resolver, so the default DoH resolver bootstraps the server.
+            let target = hole_common::protocol::TestTarget::Explicit {
+                entry: Box::new(entry),
+                dns: hole_common::config::DnsConfig::default(),
+            };
+            match send_bridge_request_inner(BridgeRequest::TestServer { target }) {
                 Ok(BridgeResponse::TestServerResult { outcome }) => {
                     println!("{outcome:#?}");
                     // Reachable is the only "success" outcome; everything else

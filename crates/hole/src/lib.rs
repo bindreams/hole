@@ -9,7 +9,6 @@ pub mod bridge_client;
 pub mod bridge_state;
 #[macro_use]
 pub mod cli_log;
-pub mod commands;
 pub mod config_recovery;
 pub mod dashboard;
 #[cfg(target_os = "macos")]

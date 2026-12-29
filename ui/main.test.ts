@@ -245,7 +245,7 @@ describe("init ordering", () => {
     const configsBefore = callOrder.filter((c) => c === "invoke:get_config").length;
 
     await handlers["servers-imported"]({
-      payload: { appended: [{ id: "a" }, { id: "b" }], failed: 0 },
+      payload: { appended: ["a", "b"], failed: 0 },
     });
 
     expect(callOrder.filter((c) => c === "invoke:get_config").length).toBe(configsBefore + 1);
@@ -288,7 +288,7 @@ describe("init ordering", () => {
     const { initDone } = await import("./main");
     await initDone;
 
-    await handlers["servers-imported"]({ payload: { appended: [{ id: "a" }], failed: 1 } });
+    await handlers["servers-imported"]({ payload: { appended: ["a"], failed: 1 } });
 
     // The toast must not read as a clean run.
     expect(toast.showToast).toHaveBeenCalledWith(expect.stringContaining("1 file(s) failed"), "success");

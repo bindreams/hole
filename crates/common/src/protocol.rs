@@ -71,11 +71,7 @@ pub enum BridgeRequest {
     Metrics,
     Diagnostics,
     TestServer {
-        entry: ServerEntry,
-        /// The user's current DNS resolver config, so the bridge bootstraps the
-        /// server hostname over the same private DoH a real connect uses (never
-        /// the OS resolver).
-        dns: crate::config::DnsConfig,
+        target: TestTarget,
     },
     /// Set the standing kill switch intent (last-writer-wins). Maps to
     /// `POST /v1/lockdown`.
@@ -140,10 +136,7 @@ impl dump::Dump for BridgeRequest {
                     field("attempt_id", dump::from_serialize(attempt_id)),
                 ],
             ),
-            BridgeRequest::TestServer { entry, dns } => variant(
-                "TestServer",
-                vec![field("entry", entry.dump()), field("dns", dump::from_serialize(dns))],
-            ),
+            BridgeRequest::TestServer { target } => variant("TestServer", vec![field("target", target.dump())]),
             BridgeRequest::ChangeSettings(change) => {
                 DumpValue::Map(vec![(DumpValue::String("ChangeSettings".to_string()), change.dump())])
             }
@@ -533,7 +526,7 @@ impl Default for ProxyConfig {
 /// Outcome of a one-shot per-server test (see `crates/bridge/src/server_test.rs`).
 ///
 /// Hand-written, NOT generated from `openapi.yaml`. The OpenAPI spec contains
-/// only a documentation-only stub for `TestServerRequest`/`TestServerResponse`
+/// only a documentation-only stub for `TestTarget`/`TestServerResponse`
 /// because typify's discriminated-union support for unit variants is awkward
 /// and the type is referenced from both `protocol.rs` and `config.rs`
 /// (`ValidationState`), which would create a circular generation dependency.
@@ -602,30 +595,36 @@ pub const LATENCY_VALIDATED_ON_CONNECT: u64 = 0;
 
 // Test-server request/response (hand-written; OpenAPI has stub schemas only)
 
+/// The server a test is of, and the body of `POST /v1/test-server`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct TestServerRequest {
-    pub entry: ServerEntry,
-    /// The user's current DNS resolver config, so the bridge can bootstrap the
-    /// server hostname over private DoH (never the OS resolver). `#[serde(default)]`
-    /// → `DnsConfig::default()` for older clients.
-    #[serde(default)]
-    pub dns: crate::config::DnsConfig,
+#[serde(rename_all = "snake_case")]
+pub enum TestTarget {
+    /// The server `id` of the system-wide settings, with their DNS resolver. The bridge keeps the result with the
+    /// server.
+    Stored { id: String },
+    /// A server from elsewhere. The result is only answered.
+    Explicit {
+        entry: Box<ServerEntry>,
+        /// Resolves the server's hostname, over private DoH (never the OS resolver).
+        dns: crate::config::DnsConfig,
+    },
 }
 
-/// Same ladder trap as [`ProxyConfig`]'s: this is the wire body
-/// [`BridgeRequest::TestServer`] maps to, and it holds the [`ServerEntry`]
-/// directly.
-impl dump::Dump for TestServerRequest {
+/// Same ladder trap as [`ProxyConfig`]'s: this holds a [`ServerEntry`].
+impl dump::Dump for TestTarget {
     fn dump(&self) -> dump::DumpValue {
         use dump::DumpValue;
-        // Destructured, not field-accessed: a new field fails compilation
-        // here rather than silently vanishing from the dump.
-        let TestServerRequest { entry, dns } = self;
         let key = |k: &str| DumpValue::String(k.to_string());
-        DumpValue::Map(vec![
-            (key("entry"), entry.dump()),
-            (key("dns"), dump::from_serialize(dns)),
-        ])
+        match self {
+            TestTarget::Stored { id: _ } => dump::from_serialize(self),
+            TestTarget::Explicit { entry, dns } => DumpValue::Map(vec![(
+                key("explicit"),
+                DumpValue::Map(vec![
+                    (key("entry"), entry.dump()),
+                    (key("dns"), dump::from_serialize(dns)),
+                ]),
+            )]),
+        }
     }
 }
 

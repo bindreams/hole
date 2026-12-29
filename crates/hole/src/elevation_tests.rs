@@ -266,6 +266,7 @@ fn outcome_samples() -> Vec<ElevatedOutcome> {
         },
         ElevatedOutcome::StopFailed { error: incomplete() },
         ElevatedOutcome::ConcurrentStart,
+        ElevatedOutcome::ChangeRejected { message: "no".into() },
         ElevatedOutcome::BridgeError {
             message: "invalid cipher method: aes-999".into(),
         },
@@ -384,6 +385,10 @@ fn classify_concurrent_start_is_typed() {
     assert_eq!(
         classify_elevated_send(&Err(ClientError::ConcurrentStart)),
         ElevatedOutcome::ConcurrentStart
+    );
+    assert_eq!(
+        classify_elevated_send(&Err(ClientError::ChangeRejected { message: "no".into() })),
+        ElevatedOutcome::ChangeRejected { message: "no".into() }
     );
 }
 

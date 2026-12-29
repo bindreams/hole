@@ -13,6 +13,7 @@ use crate::proxy::{Proxy, ProxyError};
 use crate::proxy_manager::{LockdownOffError, ProxyManager, ProxyState};
 use crate::server_test::{run_server_test, TestConfig};
 use crate::service_stop::StopPhase;
+use crate::session_config::NoConfig;
 use crate::settings::{ChangeError, Settings, SettingsStore};
 use crate::shared_proxy::{ProxyGuard, SharedProxy};
 use crate::socket::LocalListener;
@@ -24,10 +25,11 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use axum::Json;
+use hole_common::config::{DnsConfig, ServerEntry, ValidationState};
 use hole_common::protocol::{
     DiagnosticsResponse, EmptyResponse, ErrorResponse, Hello, InvalidFilter, Leftover, LockdownRequest,
-    MetricsResponse, Refused, SessionSource, StartError, StatusResponse, StopError, TestServerRequest,
-    TestServerResponse, UpdateApplyRequest, VersionResponse, ROUTE_ATTACH, ROUTE_CANCEL, ROUTE_DIAGNOSTICS,
+    MetricsResponse, Refused, ServerTestOutcome, SessionSource, StartError, StatusResponse, StopError,
+    TestServerResponse, TestTarget, UpdateApplyRequest, VersionResponse, ROUTE_ATTACH, ROUTE_CANCEL, ROUTE_DIAGNOSTICS,
     ROUTE_LOCKDOWN, ROUTE_METRICS, ROUTE_REFRESH_ACCESS, ROUTE_SETTINGS, ROUTE_START, ROUTE_STATUS, ROUTE_STOP,
     ROUTE_TEST_SERVER, ROUTE_UNBLOCK, ROUTE_UPDATE_APPLY, ROUTE_VERSION,
 };
@@ -602,7 +604,8 @@ const START_PANICKED: &str = "the start did not finish";
 const DISCONNECT_PANICKED: &str = "the disconnect did not finish";
 const LOCKDOWN_PANICKED: &str = "the kill-switch change did not finish";
 const UPDATE_PANICKED: &str = "the update did not finish";
-const SETTINGS_CHANGE_PANICKED: &str = "the settings change did not finish";
+/// The app shows it.
+const SETTINGS_CHANGE_PANICKED: &str = "Hole could not finish the change.";
 
 /// Wire-level mirror of `tun_engine::routing::CoverPresence`, variant for
 /// variant — `crates/hole` and `crates/common` do not depend on `tun-engine`,
@@ -990,8 +993,8 @@ async fn handle_get_settings<P: Proxy + 'static, R: Routing + 'static>(
     Json(state.settings.settings_async().await.view())
 }
 
-/// The 500 body of a settings change that was not stored. The error's chain goes to bridge.log.
-const SETTINGS_NOT_SAVED: &str = "the settings could not be saved";
+/// The 500 body of a settings change that was not stored, as the app shows it. The error's chain goes to bridge.log.
+const SETTINGS_NOT_SAVED: &str = "Hole could not save the change.";
 
 /// The answer to a settings change whose body is no [`SettingsChange`].
 const SETTINGS_CHANGE_UNPARSABLE: &str = "the settings change could not be read";
@@ -1695,13 +1698,71 @@ fn diagnostics<P: Proxy, R: Routing>(pm: &ProxyManager<P, R>) -> DiagnosticsResp
 
 async fn handle_test_server<P: Proxy + 'static, R: Routing + 'static>(
     State(state): State<Arc<IpcState<P, R>>>,
-    Json(req): Json<TestServerRequest>,
-) -> Json<TestServerResponse> {
-    hole_common::logging::redact_arm::arm_server(&req.entry);
-    let mut cfg = state.test_server_config.clone();
-    cfg.dns = req.dns;
-    let outcome = run_server_test(&req.entry, &cfg).await;
-    Json(TestServerResponse { outcome })
+    Json(target): Json<TestTarget>,
+) -> Result<Json<TestServerResponse>, (StatusCode, Json<ErrorResponse>)> {
+    let run = async |entry: &ServerEntry, dns: DnsConfig| {
+        let mut cfg = state.test_server_config.clone();
+        cfg.dns = dns;
+        run_server_test(entry, &cfg).await
+    };
+    let outcome = match target {
+        TestTarget::Explicit { entry, dns } => {
+            hole_common::logging::redact_arm::arm_server(&entry);
+            run(&entry, dns).await
+        }
+        TestTarget::Stored { id } => {
+            let settings = state.settings.settings_async().await;
+            let (entry, dns) = match stored_server(&settings, &id) {
+                Ok(stored) => stored,
+                Err(message) => return Err((StatusCode::INTERNAL_SERVER_ERROR, Json(ErrorResponse { message }))),
+            };
+            let outcome = run(&entry, dns).await;
+            keep_test_result(&state, id, outcome.clone()).await;
+            outcome
+        }
+    };
+    Ok(Json(TestServerResponse { outcome }))
+}
+
+/// Keeps what a test of the server `id` found with that server. A result that is not stored is logged: the test itself
+/// is answered all the same.
+async fn keep_test_result<P: Proxy + 'static, R: Routing + 'static>(
+    state: &Arc<IpcState<P, R>>,
+    id: String,
+    outcome: ServerTestOutcome,
+) {
+    let settings = Arc::clone(&state.settings);
+    let kept = state.detached.spawn_settings_change(move || {
+        if let Err(e) = settings.record_validation(&id, ValidationState::tested_now(outcome)) {
+            warn!(
+                error = &e as &dyn std::error::Error,
+                "a server's test result was not stored"
+            );
+        }
+    });
+    if let Err(e) = kept.await {
+        error!(
+            error = &e as &dyn std::error::Error,
+            "storing a server's test result panicked"
+        );
+    }
+}
+
+/// The 500 body of a test of a server that the settings do not hold.
+const NO_SUCH_SERVER: &str = "the settings hold no such server";
+
+/// The server `id` and the DNS resolver of the settings, or why there is none.
+fn stored_server(settings: &Settings, id: &str) -> Result<(ServerEntry, DnsConfig), String> {
+    match settings {
+        Settings::Read { settings, .. } => {
+            let server = settings.servers.iter().find(|server| server.id == id);
+            let server = server.ok_or_else(|| NO_SUCH_SERVER.to_owned())?;
+            Ok((server.clone(), settings.dns.clone()))
+        }
+        Settings::Unreadable => Err(NoConfig::SettingsUnreadable.to_string()),
+        Settings::ReadFailed { .. } => Err(NoConfig::SettingsUnreadable.to_string()),
+        Settings::UpdateUnfinished(unfinished) => Err(unfinished.message()),
+    }
 }
 
 async fn handle_version<P: Proxy + 'static, R: Routing + 'static>(

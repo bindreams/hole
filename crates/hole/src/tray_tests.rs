@@ -7,11 +7,7 @@
 
 use super::*;
 use crate::bridge_client::ClientError;
-use hole_common::config_store::ConfigStore;
 use hole_common::protocol::{BridgeResponse, SessionSource, StartError, NETWORK_BLOCKED_MESSAGE};
-use skuld::temp_dir;
-use std::path::Path;
-use std::sync::Mutex;
 
 #[skuld::test]
 fn tray_actions_blocked_offers_retry_and_disconnect() {
@@ -291,30 +287,6 @@ async fn an_elevated_success_is_settled_from_the_request_and_the_status_after_it
 
         assert_eq!(link.cell().snapshot().block(), block, "{name}");
     }
-}
-
-#[skuld::test]
-fn persist_intended_enabled_writes_only_on_change(#[fixture(temp_dir)] dir: &Path) {
-    let path = dir.join("config.json");
-    let (store, config, _) = ConfigStore::load(path.clone(), time::OffsetDateTime::UNIX_EPOCH);
-    let config = Mutex::new(config);
-
-    persist_intended_enabled(&config, &store, true);
-    assert!(config.lock().unwrap().enabled);
-    let (_, reloaded, _) = ConfigStore::load(path.clone(), time::OffsetDateTime::UNIX_EPOCH);
-    assert!(reloaded.enabled, "the change must reach the disk");
-
-    // Unchanged value → no write: delete the file, call with the same
-    // value, assert it was NOT recreated.
-    std::fs::remove_file(&path).unwrap();
-    persist_intended_enabled(&config, &store, true);
-    assert!(!path.exists(), "no-op persist must not touch the disk");
-
-    // …and a CHANGED value after the delete does write again.
-    persist_intended_enabled(&config, &store, false);
-    assert!(path.exists());
-    let (_, reloaded, _) = ConfigStore::load(path, time::OffsetDateTime::UNIX_EPOCH);
-    assert!(!reloaded.enabled);
 }
 
 // lockdown_menu_label =================================================================================================

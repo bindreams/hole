@@ -31,6 +31,7 @@ mod logging;
 mod orphan_sweep;
 mod path_management;
 mod platform;
+mod settings_change;
 mod setup;
 mod state;
 mod tray;
@@ -172,6 +173,8 @@ fn launch_gui(show_dashboard: bool) {
         .invoke_handler(tauri::generate_handler![
             commands::get_config,
             commands::save_config,
+            commands::get_settings,
+            commands::change_settings,
             commands::delete_server,
             commands::get_proxy_status,
             commands::get_metrics,

@@ -1340,6 +1340,160 @@ async fn concurrent_requests_commit_in_bridge_order() {
     );
 }
 
+// SettingsCell ========================================================================================================
+
+/// A view of settings that hold one server, at `address`.
+fn view_of_a_server(address: &str) -> SettingsView {
+    let entry = hole_common::config::ServerEntry {
+        id: "5e771465-0000-4000-8000-000000000000".into(),
+        server: address.into(),
+        ..test_proxy_config().server
+    };
+    let settings = hole_common::settings::SystemSettings {
+        servers: vec![entry],
+        ..Default::default()
+    };
+    SettingsView::of(&hole_common::settings::Revision::fresh(), &settings)
+}
+
+/// Another account, or another app, changed the settings.
+#[skuld::test]
+async fn a_new_revision_is_fetched() {
+    let path = test_socket_path("settings-follow");
+    let shown = Arc::new(Mutex::new(view_of_a_server("192.0.2.1")));
+    let fetches = Arc::new(AtomicUsize::new(0));
+    let status = {
+        let shown = Arc::clone(&shown);
+        move || async move {
+            let settings_revision = shown.lock().unwrap().revision().clone();
+            Json(StatusResponse {
+                settings_revision,
+                ..status_response(false)
+            })
+        }
+    };
+    let settings = {
+        let (shown, fetches) = (Arc::clone(&shown), Arc::clone(&fetches));
+        move || async move {
+            fetches.fetch_add(1, Ordering::SeqCst);
+            Json(shown.lock().unwrap().clone())
+        }
+    };
+    let router = axum::Router::new()
+        .route(ROUTE_STATUS, get(status))
+        .route(hole_common::protocol::ROUTE_SETTINGS, get(settings));
+    let _mock = serve_router(&path, router).await;
+    let link = test_link(path, noop_hook());
+    let announced = Arc::new(AtomicUsize::new(0));
+    let cell = SettingsCell::new(Box::new({
+        let announced = Arc::clone(&announced);
+        move || {
+            announced.fetch_add(1, Ordering::SeqCst);
+        }
+    }));
+    let counts = || (fetches.load(Ordering::SeqCst), announced.load(Ordering::SeqCst));
+
+    for changes in 1..=2 {
+        let now = shown.lock().unwrap().clone();
+
+        poll_status(&link, &cell).await;
+        assert_eq!(cell.view(), Some(now.clone()));
+        assert_eq!(counts(), (changes, changes));
+
+        poll_status(&link, &cell).await;
+        assert_eq!(cell.view(), Some(now));
+        assert_eq!(counts(), (changes, changes), "the revision is the one held");
+
+        *shown.lock().unwrap() = view_of_a_server("192.0.2.2");
+    }
+}
+
+/// The view brings servers that another account imported.
+#[skuld::test]
+async fn a_fetched_view_arms_its_addresses() {
+    let path = test_socket_path("settings-arm");
+    let view = view_of_a_server("fetched.settings-cell.example");
+    let router = axum::Router::new().route(
+        hole_common::protocol::ROUTE_SETTINGS,
+        get(move || async move { Json(view) }),
+    );
+    let _mock = serve_router(&path, router).await;
+    let link = test_link(path, noop_hook());
+
+    SettingsCell::new(Box::new(|| {})).fetch(&link).await.unwrap();
+
+    let logged = util::redact::redact_str("dialing fetched.settings-cell.example").into_owned();
+    assert_eq!(logged, "dialing <server:5e771465>");
+}
+
+/// `BridgeLink::send` holds the pooled client for a whole Start.
+#[skuld::test]
+async fn a_change_does_not_wait_for_a_connect() {
+    let path = test_socket_path("settings-while-connecting");
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let start = {
+        let (entered, release) = (Arc::clone(&entered), Arc::clone(&release));
+        move || async move {
+            entered.notify_one();
+            release.notified().await;
+            Json(EmptyResponse {})
+        }
+    };
+    let view = view_of_a_server("192.0.2.3");
+    let changed = view.clone();
+    let router = axum::Router::new().route(ROUTE_START, post(start)).route(
+        hole_common::protocol::ROUTE_SETTINGS,
+        post(move || async move { Json(changed) }),
+    );
+    let _mock = serve_router(&path, router).await;
+    let link = Arc::new(test_link(path, noop_hook()));
+    let cell = SettingsCell::new(Box::new(|| {}));
+    let change = || BridgeRequest::ChangeSettings(hole_common::settings::SettingsChange::SetProxyHttp(true));
+
+    // The client goes to those who wait for it, in turn. A change that waited would have it now.
+    let connecting = link.client.lock().await;
+    let mut sent = Box::pin(cell.send(&link, change()));
+    let first_poll =
+        std::future::poll_fn(|cx| std::task::Poll::Ready(std::future::Future::poll(sent.as_mut(), cx))).await;
+    assert!(first_poll.is_pending());
+    drop(connecting);
+    assert!(link.client.try_lock().is_ok(), "the change waits for the pooled client");
+    sent.await.unwrap();
+
+    let connect = tokio::spawn({
+        let link = Arc::clone(&link);
+        async move {
+            let source = SessionSource::Settings;
+            let attempt_id = "x".into();
+            link.send(BridgeRequest::Start { source, attempt_id }).await
+        }
+    });
+    entered.notified().await;
+    let answered = cell.send(&link, change()).await;
+    release.notify_one();
+
+    assert!(matches!(answered, Ok(BridgeResponse::Settings(v)) if v == view));
+    connect.await.unwrap().unwrap();
+}
+
+/// An account the bridge no longer admits is shown nothing of the settings.
+#[skuld::test]
+async fn settings_are_dropped_when_the_account_is_refused() {
+    let link = test_link(test_socket_path("settings-refused"), noop_hook());
+    let cell = SettingsCell::new(Box::new(|| {}));
+    cell.keep(Some(&view_of_a_server("192.0.2.4")));
+
+    cell.follow(&link, &Err(transport_err())).await;
+    assert!(
+        cell.view().is_some(),
+        "a bridge that does not answer says nothing of the account"
+    );
+
+    cell.follow(&link, &Err(ClientError::PermissionDenied)).await;
+    assert_eq!(cell.view(), None);
+}
+
 // resolve_bridge_socket ===============================================================================================
 
 #[skuld::test]
@@ -1498,7 +1652,7 @@ fn off_windows_the_driver_is_always_unassessed() {
 /// One outcome `BridgeClient::send` can return. [`Outcome::of`] maps every result onto one, so a new
 /// `ClientError` or `BridgeResponse` variant fails to compile here until the table has a row for it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Outcome {
+pub(crate) enum Outcome {
     Ack,
     StatusRunning,
     StatusStopped,
@@ -1536,7 +1690,7 @@ enum Outcome {
     ChangeRejected,
 }
 
-const EVERY_OUTCOME: [Outcome; 35] = {
+pub(crate) const EVERY_OUTCOME: [Outcome; 35] = {
     use Outcome::*;
     [
         Ack,
@@ -1619,7 +1773,7 @@ impl Outcome {
         }
     }
 
-    async fn make(self) -> Result<BridgeResponse, ClientError> {
+    pub(crate) async fn make(self) -> Result<BridgeResponse, ClientError> {
         use crate::bridge_client::{ReplyError, RequestError};
         let message = || "m".to_string();
         match self {
