@@ -181,8 +181,8 @@ async fn run_inner(
         ProxyManager::new(
             ShadowsocksProxy::new(),
             SystemRouting::new(state_dir.to_path_buf(), owner),
+            own_group,
         )
-        .with_own_group(own_group)
         .with_plugin_source(plugin_source),
     ));
     let proxy_shutdown = std::sync::Arc::clone(&proxy);

@@ -438,8 +438,9 @@ impl<P: Proxy, R: Routing, D: Dns> Posture<P, R, D> {
 }
 
 impl<P: Proxy, R: Routing> ProxyManager<P, R, SystemDns> {
-    pub fn new(proxy: P, routing: R) -> Self {
-        Self::new_with_dns(proxy, routing, SystemDns::default())
+    /// `own_group` is this process's place in the `hole` group, by which the kill switch lets its sockets out on macOS.
+    pub fn new(proxy: P, routing: R, own_group: OwnGroup) -> Self {
+        Self::new_with_dns(proxy, routing, SystemDns::default(), own_group)
     }
 }
 
@@ -449,7 +450,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
     /// shutdown propagation through `start_inner` can be observed
     /// without touching the OS resolver. Production code uses
     /// [`Self::new`].
-    pub fn new_with_dns(proxy: P, routing: R, dns: D) -> Self {
+    pub fn new_with_dns(proxy: P, routing: R, dns: D, own_group: OwnGroup) -> Self {
         Self {
             proxy,
             routing: Arc::new(routing),
@@ -465,7 +466,7 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
             unblock_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             bootstrap: Default::default(),
             plugin_source: Default::default(),
-            own_group: OwnGroup::unneeded(),
+            own_group,
             #[cfg(test)]
             last_ech_doh: None,
         }
@@ -490,13 +491,6 @@ impl<P: Proxy, R: Routing, D: Dns> ProxyManager<P, R, D> {
     /// running executable).
     pub fn with_plugin_source(mut self, source: crate::proxy::PluginSource) -> Self {
         self.plugin_source = source;
-        self
-    }
-
-    /// This process's place in the `hole` group, by which the kill switch lets its sockets out on macOS. A bare `new` has
-    /// none.
-    pub fn with_own_group(mut self, own_group: OwnGroup) -> Self {
-        self.own_group = own_group;
         self
     }
 

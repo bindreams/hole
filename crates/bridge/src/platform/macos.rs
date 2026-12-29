@@ -579,8 +579,8 @@ pub fn run(
                 crate::proxy::ShadowsocksProxy::new(),
                 // No owner: the launchd daemon runs as root and its dirs are root-owned by design.
                 tun_engine::routing::SystemRouting::new(state_dir.to_path_buf(), None),
+                own_group,
             )
-            .with_own_group(own_group)
             .with_plugin_source(service_plugin_source(verdict.clone())),
         ));
         let proxy_shutdown = std::sync::Arc::clone(&proxy);

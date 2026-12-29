@@ -491,6 +491,7 @@ fn mock_proxy_in(state_dir: PathBuf) -> Arc<Mutex<ProxyManager<MockProxy, MockRo
     Arc::new(Mutex::new(ProxyManager::new(
         MockProxy::new(),
         MockRouting::new(state_dir),
+        OwnGroup::unneeded(),
     )))
 }
 
@@ -502,7 +503,7 @@ fn mock_proxy_with_cover_presence(
 ) -> Arc<Mutex<ProxyManager<MockProxy, MockRouting>>> {
     let state_dir = tempfile::tempdir().unwrap().keep();
     let routing = MockRouting::new(state_dir).with_cover_presence(presence);
-    let pm = ProxyManager::new(MockProxy::new(), routing);
+    let pm = ProxyManager::new(MockProxy::new(), routing, OwnGroup::unneeded());
     Arc::new(Mutex::new(pm))
 }
 
@@ -522,7 +523,7 @@ fn mock_proxy_with_release_state() -> (
     let routing = MockRouting::new(state_dir.clone()).with_cover_presence(tun_engine::routing::CoverPresence::Live);
     let release_all_calls = Arc::clone(&routing.release_all_calls);
     let fail_release = Arc::clone(&routing.fail_release);
-    let pm = ProxyManager::new(MockProxy::new(), routing);
+    let pm = ProxyManager::new(MockProxy::new(), routing, OwnGroup::unneeded());
     (Arc::new(Mutex::new(pm)), release_all_calls, fail_release, state_dir)
 }
 
@@ -533,19 +534,30 @@ fn mock_proxy_with_traffic() -> (Arc<Mutex<ProxyManager<MockProxy, MockRouting>>
     let routing = MockRouting::new(state_dir);
     let mock = MockProxy::new();
     let traffic = Arc::clone(&mock.traffic);
-    (Arc::new(Mutex::new(ProxyManager::new(mock, routing))), traffic)
+    (
+        Arc::new(Mutex::new(ProxyManager::new(mock, routing, OwnGroup::unneeded()))),
+        traffic,
+    )
 }
 
 fn failing_proxy() -> Arc<Mutex<ProxyManager<MockProxy, MockRouting>>> {
     let state_dir = tempfile::tempdir().unwrap().keep();
     let routing = MockRouting::new(state_dir);
-    Arc::new(Mutex::new(ProxyManager::new(MockProxy::failing(), routing)))
+    Arc::new(Mutex::new(ProxyManager::new(
+        MockProxy::failing(),
+        routing,
+        OwnGroup::unneeded(),
+    )))
 }
 
 fn gateway_failing_proxy() -> Arc<Mutex<ProxyManager<MockProxy, MockRouting>>> {
     let state_dir = tempfile::tempdir().unwrap().keep();
     let routing = MockRouting::failing_gateway(state_dir);
-    Arc::new(Mutex::new(ProxyManager::new(MockProxy::new(), routing)))
+    Arc::new(Mutex::new(ProxyManager::new(
+        MockProxy::new(),
+        routing,
+        OwnGroup::unneeded(),
+    )))
 }
 
 /// Only the SERVER-SCOPED `default_gateway` fails; `default_route`
@@ -553,7 +565,11 @@ fn gateway_failing_proxy() -> Arc<Mutex<ProxyManager<MockProxy, MockRouting>>> {
 fn server_gateway_failing_proxy() -> Arc<Mutex<ProxyManager<MockProxy, MockRouting>>> {
     let state_dir = tempfile::tempdir().unwrap().keep();
     let routing = MockRouting::failing_server_gateway_only(state_dir);
-    Arc::new(Mutex::new(ProxyManager::new(MockProxy::new(), routing)))
+    Arc::new(Mutex::new(ProxyManager::new(
+        MockProxy::new(),
+        routing,
+        OwnGroup::unneeded(),
+    )))
 }
 
 fn gated_proxy(
@@ -563,7 +579,7 @@ fn gated_proxy(
     let state_dir = tempfile::tempdir().unwrap().keep();
     let routing = MockRouting::new(state_dir);
     let mock = MockProxy::gated(gate).with_entered_signal(entered);
-    Arc::new(Mutex::new(ProxyManager::new(mock, routing)))
+    Arc::new(Mutex::new(ProxyManager::new(mock, routing, OwnGroup::unneeded())))
 }
 
 fn sample_config() -> ProxyConfig {
@@ -1201,7 +1217,11 @@ fn lockdown_off_releases_covers_through_the_same_path() {
 
 /// The IPC state over `routing`: handlers read the state dir from it.
 fn ipc_state_over(routing: MockRouting) -> Arc<IpcState<MockProxy, MockRouting>> {
-    ipc_state(Arc::new(Mutex::new(ProxyManager::new(MockProxy::new(), routing))))
+    ipc_state(Arc::new(Mutex::new(ProxyManager::new(
+        MockProxy::new(),
+        routing,
+        OwnGroup::unneeded(),
+    ))))
 }
 
 #[skuld::test]
@@ -2139,6 +2159,7 @@ fn ipc_state_with_persist_gate(
     let proxy = Arc::new(Mutex::new(ProxyManager::new(
         MockProxy::new(),
         MockRouting::new(dir.clone()),
+        OwnGroup::unneeded(),
     )));
     let gate = Arc::new(tokio::sync::Notify::new());
     let (entered_tx, entered_rx) = oneshot::channel();
@@ -2298,7 +2319,11 @@ fn ipc_state_with_dir(dir: PathBuf) -> Arc<IpcState<MockProxy, MockRouting>> {
 /// test that needs its `start` calls to behave differently across a
 /// start/reload sequence (e.g. succeed then fail).
 fn ipc_state_with_dir_and_proxy(dir: PathBuf, proxy: MockProxy) -> Arc<IpcState<MockProxy, MockRouting>> {
-    ipc_state(Arc::new(Mutex::new(ProxyManager::new(proxy, MockRouting::new(dir)))))
+    ipc_state(Arc::new(Mutex::new(ProxyManager::new(
+        proxy,
+        MockRouting::new(dir),
+        OwnGroup::unneeded(),
+    ))))
 }
 
 #[skuld::test]
@@ -2873,7 +2898,7 @@ async fn started_proxy() -> (
     let mock = MockProxy::new();
     let fail_stop = Arc::clone(&mock.fail_stop);
     let crashed = Arc::clone(&mock.crashed);
-    let proxy = Arc::new(Mutex::new(ProxyManager::new(mock, routing)));
+    let proxy = Arc::new(Mutex::new(ProxyManager::new(mock, routing, OwnGroup::unneeded())));
     proxy.lock().await.start(&sample_config()).await.expect("mock start");
     (proxy, fail_stop, crashed)
 }
@@ -3758,7 +3783,7 @@ fn refresh_with_admission_failures(
         let routing = MockRouting::new(tempfile::tempdir().unwrap().keep());
         *routing.admission_failures.lock().unwrap() = failures;
         let admissions = Arc::clone(&routing.admissions);
-        let pm = ProxyManager::new(MockProxy::new(), routing).with_own_group(group_taken(501));
+        let pm = ProxyManager::new(MockProxy::new(), routing, group_taken(501));
         let proxy = Arc::new(Mutex::new(pm));
         let server = IpcServer::bind(&path, proxy, "test", lifecycle()).unwrap();
         let handle = tokio::spawn(async move {
@@ -4170,6 +4195,7 @@ async fn an_outgoing_error_carrying_the_address_is_redacted() {
     let proxy = Arc::new(Mutex::new(ProxyManager::new(
         MockProxy::failing_with(&format!("creating connection to {REDACT_ADDR}:443 failed")),
         MockRouting::new(tempfile::tempdir().unwrap().keep()),
+        OwnGroup::unneeded(),
     )));
 
     let result = super::handle_start(

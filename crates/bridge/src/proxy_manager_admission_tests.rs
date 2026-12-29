@@ -50,7 +50,7 @@ fn fixture(kill_switch: bool) -> Fixture {
         lookups: AtomicU32::new(0),
         admissions_before: Mutex::new(None),
     });
-    let mut pm = ProxyManager::new(MockProxy::new(), routing).with_own_group(group_taken(501));
+    let mut pm = ProxyManager::new(MockProxy::new(), routing, group_taken(501));
     pm.set_bootstrap_querier_for_test(lookup.clone());
     let mut config = test_config();
     config.server.server = "server.example".into();
@@ -243,7 +243,7 @@ fn a_group_made_during_a_start_is_let_out_by_its_standing_cover() {
         let state = routing.state();
         let (own_group, make) = group_made_later(501);
         let proxy = MockProxy::new().with_start_hook(make);
-        let mut pm = ProxyManager::new(proxy, routing).with_own_group(own_group);
+        let mut pm = ProxyManager::new(proxy, routing, own_group);
 
         pm.start(&test_config()).await.unwrap();
 
